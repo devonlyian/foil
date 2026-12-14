@@ -1,0 +1,82 @@
+{
+  "skills": {
+    "design-md": {
+      "commit": "953d8f86cb1d19517afc93350e376b56778ee73e",
+      "computedHash": "b5cd94034bb0d1da309db669a754f149b8bcdf5585c281f522f28f258d4fd933",
+      "skillPath": "plugins/stitch-utilities/skills/design-md/SKILL.md",
+      "source": "google-labs-code/stitch-skills",
+      "sourceType": "github"
+    },
+    "enhance-prompt": {
+      "commit": "953d8f86cb1d19517afc93350e376b56778ee73e",
+      "computedHash": "db82ccce387dbe18310325d77e66d72f2d64948838dfb456103d558c58c62dbb",
+      "skillPath": "plugins/stitch-utilities/skills/enhance-prompt/SKILL.md",
+      "source": "google-labs-code/stitch-skills",
+      "sourceType": "github"
+    },
+    "gpui-kit": {
+      "commit": "b64949200b2ad48bf0dc58b8a7f62420dbd11d98",
+      "computedHash": "dd0794ae29721882510a89c0f90faa61aeb25c370b9df90e4310e7d709d8f041",
+      "skillPath": "skills/gpui-kit/SKILL.md",
+      "source": "longbridge/gpui-kit",
+      "sourceType": "github"
+    },
+    "gpui-kit-design-guides": {
+      "commit": "b64949200b2ad48bf0dc58b8a7f62420dbd11d98",
+      "computedHash": "2c1e75bcbaee18aea9908aed7799c5c6eb00b37127b7cec2d9f99bbffe3df3ea",
+      "skillPath": "skills/gpui-kit-design-guides/SKILL.md",
+      "source": "longbridge/gpui-kit",
+      "sourceType": "github"
+    },
+    "stitch::code-to-design": {
+      "commit": "953d8f86cb1d19517afc93350e376b56778ee73e",
+      "computedHash": "d7848e176886db22e7d6de98ea61bde53aa2a79e23c545ff9716c1fe0412df3e",
+      "skillPath": "plugins/stitch-design/skills/code-to-design/SKILL.md",
+      "source": "google-labs-code/stitch-skills",
+      "sourceType": "github"
+    },
+    "stitch::extract-design-md": {
+      "commit": "953d8f86cb1d19517afc93350e376b56778ee73e",
+      "computedHash": "5b43a637f993ecf4bbe0193f07b5bca2caa2432e7d2aab67f68e8128e7d5dc42",
+      "skillPath": "plugins/stitch-design/skills/extract-design-md/SKILL.md",
+      "source": "google-labs-code/stitch-skills",
+      "sourceType": "github"
+    },
+    "stitch::extract-static-html": {
+      "commit": "953d8f86cb1d19517afc93350e376b56778ee73e",
+      "computedHash": "99264c9c9d85aafb9639643dba68d370c9dc85edba1f3014df0667450e769645",
+      "skillPath": "plugins/stitch-design/skills/extract-static-html/SKILL.md",
+      "source": "google-labs-code/stitch-skills",
+      "sourceType": "github"
+    },
+    "stitch::generate-design": {
+      "commit": "953d8f86cb1d19517afc93350e376b56778ee73e",
+      "computedHash": "1b13d859d86cf5977d369419c4a8ba6c5822f52e478742568b2d5cb912e0ebc3",
+      "skillPath": "plugins/stitch-design/skills/generate-design/SKILL.md",
+      "source": "google-labs-code/stitch-skills",
+      "sourceType": "github"
+    },
+    "stitch::manage-design-system": {
+      "commit": "953d8f86cb1d19517afc93350e376b56778ee73e",
+      "computedHash": "69d691b1c9b3d78e2cdc704e620e15586598ff7a31a400cbdbecc1592fc45ee1",
+      "skillPath": "plugins/stitch-design/skills/manage-design-system/SKILL.md",
+      "source": "google-labs-code/stitch-skills",
+      "sourceType": "github"
+    },
+    "stitch::upload-to-stitch": {
+      "commit": "953d8f86cb1d19517afc93350e376b56778ee73e",
+      "computedHash": "6b5b6b49cffa6afab9413114a6781904b10ee66ef23a995c0a97a35d20a2598b",
+      "skillPath": "plugins/stitch-design/skills/upload-to-stitch/SKILL.md",
+      "source": "google-labs-code/stitch-skills",
+      "sourceType": "github"
+    },
+    "taste-design": {
+      "commit": "953d8f86cb1d19517afc93350e376b56778ee73e",
+      "computedHash": "d101901322826f194c39909ebd8e6e1826ef454f0cbcd434578f03f32c71e5dd",
+      "skillPath": "plugins/stitch-utilities/skills/taste-design/SKILL.md",
+      "source": "google-labs-code/stitch-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

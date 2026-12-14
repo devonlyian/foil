@@ -1,0 +1,21 @@
+[package]
+name = "foil-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "foil"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+foil-dsp.workspace = true
+foil-audio.workspace = true
+foil-ai.workspace = true
+foil-registry.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true

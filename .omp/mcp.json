@@ -1,0 +1,11 @@
+{
+	"mcpServers": {
+		"stitch": {
+			"type": "http",
+			"url": "https://stitch.googleapis.com/mcp",
+			"headers": {
+				"X-Goog-Api-Key": "!printenv STITCH_API_KEY || security find-generic-password -a \"$USER\" -s stitch-api-key -w"
+			}
+		}
+	}
+}

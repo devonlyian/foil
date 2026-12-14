@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+
+[workspace.dependencies]
+foil-dsp = { path = "crates/foil-dsp" }
+foil-audio = { path = "crates/foil-audio" }
+foil-ai = { path = "crates/foil-ai" }
+foil-registry = { path = "crates/foil-registry" }
+
+# UI — gpui-kit pins and re-exports its matching GPUI; do not add `gpui` separately.
+gpui-kit = "0.13.0"
+
+# DSP & MR analysis
+cpal = "0.18.2"
+symphonia = { version = "0.6.1", features = ["mp3"] }
+rustfft = "6.4.1"
+ebur128 = "0.1.11"
+rubato = "5.1.1"
+
+# Plugin hosting
+clack-host = "0.2.0"
+
+# AI orchestration
+reqwest = { version = "0.13.5", features = ["json"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+schemars = "1.2.3"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util"] }
+
+# Storage & security
+keyring = "4.2.0"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+toml = "1.2.3"
+
+# Common
+anyhow = "1.0.105"
+thiserror = "2.0.21"
+clap = { version = "4.6.10", features = ["derive"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

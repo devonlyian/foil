@@ -1,0 +1,23 @@
+[package]
+name = "foil-gpui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "foil-app"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+foil-dsp.workspace = true
+foil-audio.workspace = true
+foil-ai.workspace = true
+foil-registry.workspace = true
+gpui-kit.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }

@@ -1,0 +1,3 @@
+[alias]
+app = ["run", "--locked", "-p", "foil-gpui", "--bin", "foil-app"]
+foil = ["run", "--locked", "-p", "foil-cli", "--bin", "foil", "--"]

@@ -1,0 +1,14 @@
+[package]
+name = "foil-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+foil-dsp.workspace = true
+cpal.workspace = true
+clack-host.workspace = true
+thiserror.workspace = true

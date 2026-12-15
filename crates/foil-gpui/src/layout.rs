@@ -103,6 +103,16 @@ pub(crate) struct Layout {
     pub(crate) show_inspector: bool,
 }
 
+impl Layout {
+    pub(crate) fn output_summary(self) -> bool {
+        self.width >= INLINE_SIDE_WIDTH
+    }
+
+    pub(crate) fn compact_transport(self) -> bool {
+        self.width < NARROW_HEADER_WIDTH
+    }
+}
+
 impl Panels {
     pub(crate) fn set_dock(&mut self, dock: Option<Dock>) {
         self.dock = dock;

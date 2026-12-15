@@ -12,6 +12,7 @@ dbg_macro = "deny"
 todo = "deny"
 
 [workspace.dependencies]
+foil-project = { path = "crates/foil-project" }
 foil-dsp = { path = "crates/foil-dsp" }
 foil-audio = { path = "crates/foil-audio" }
 foil-ai = { path = "crates/foil-ai" }
@@ -42,10 +43,18 @@ keyring = "4.2.0"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 toml = "1.2.3"
 
+# Real-time streaming
+rtrb = "0.4.1"
+
 # Common
 anyhow = "1.0.105"
 thiserror = "2.0.21"
 clap = { version = "4.6.10", features = ["derive"] }
+async-channel = "2.5.0"
+tempfile = "3.27.0"
+
+# Testing
+stats_alloc = "0.1.10"
 
 [profile.release]
 lto = "thin"

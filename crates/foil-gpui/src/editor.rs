@@ -1,4 +1,6 @@
-use std::rc::Rc;
+use std::{ops::Range, sync::Arc};
+
+use foil_project::session::{Clip, Command, Material, Note};
 
 use gpui_kit::{component::Disableable as _, *};
 
@@ -6,13 +8,18 @@ use crate::{
     arrange::{FoilApp, button, column, row},
     layout::Layout,
     messages::editor as m,
-    session::{Clip, Command, Material, Note},
     theme::{LABEL_SIZE, MONO, Palette, TITLE, palette, unit},
     timeline::TimeAxis,
+    waveforms::WaveSpan,
 };
 
 impl FoilApp {
-    pub(crate) fn editor(&self, l: Layout, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn editor(
+        &self,
+        l: Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let colors = palette(cx);
         let dock = column()
             .id("clip-editor")
@@ -21,7 +28,7 @@ impl FoilApp {
             .flex_none()
             .overflow_hidden()
             .bg(colors.panel);
-        let Some(id) = self.clip_id() else {
+        let Some(clip) = self.selected_clip() else {
             return dock
                 .justify_center()
                 .items_center()
@@ -30,9 +37,11 @@ impl FoilApp {
                 .into_any_element();
         };
 
-        let clip = self.session.clip(id);
         let param = clip.param();
-        let value = self.value(param);
+        let Some(value) = self.value(param) else {
+            return dock.into_any_element();
+        };
+        let name = SharedString::from(clip.shared_name());
         let (min, max) = param.bounds();
         let (kind, label, formatted, lower, higher) = if clip.is_audio() {
             (
@@ -56,14 +65,16 @@ impl FoilApp {
                 .accessibility_label(name)
                 .tooltip(name)
                 .disabled(disabled)
-                .on_click(cx.listener(move |app, event: &ClickEvent, _, cx| {
+                .on_click(cx.listener(move |app, event: &ClickEvent, window, cx| {
                     let step = if event.modifiers().shift && !param.integral() {
                         0.1
                     } else {
                         1.
                     };
-                    let next = (app.value(param) + direction * step).clamp(min, max);
-                    app.execute(Command::Set(param, next), cx);
+                    if let Some(value) = app.value(param) {
+                        let next = (value + direction * step).clamp(min, max);
+                        app.execute(Command::Set(param, next), window, cx);
+                    }
                 }))
         };
         let decrease = step("edit-decrease", "−", lower, -1., value <= min);
@@ -76,9 +87,9 @@ impl FoilApp {
             .font_family(MONO)
             .w(unit(72.))
             .text_center()
-            .child(
-                self.readout(crate::adjustment::Site::Editor, param, cx)
-                    .w_full(),
+            .children(
+                self.readout(crate::adjustment::Site::Editor, param, value, cx)
+                    .map(|button| button.w_full()),
             );
         #[cfg(test)]
         let measure = gpui_kit::test::TestSupportExt::test_support(measure);
@@ -96,6 +107,21 @@ impl FoilApp {
             .child(measure)
             .child(increase);
 
+        let beats = clip.beat_range(self.session.tempo());
+        let device_width = f64::from(
+            f32::from(unit(l.work - gutter(l.work)).to_pixels(window.rem_size()))
+                * window.scale_factor(),
+        );
+        let wav = WaveSpan::new(clip, &beats, beats.clone(), device_width);
+        let status = wav
+            .as_ref()
+            .and_then(|span| self.waveform_feedback(span, cx));
+        let playhead = Some(self.transport.beat);
+        let material = if let Some(span) = wav {
+            wav_material(Arc::clone(clip), beats, value, span, playhead, cx)
+        } else {
+            clip_material(Arc::clone(clip), beats, value, playhead, colors, None)
+        };
         dock.child(
             row()
                 .h_8()
@@ -114,26 +140,21 @@ impl FoilApp {
                         .font_family(TITLE)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(colors.text)
-                        .child(clip.name),
+                        .child(name.clone()),
                 )
                 .child(div().flex_none().text_color(colors.secondary).child(kind))
+                .children(status)
                 .child(controls),
         )
         .child(
             div()
                 .id("edit-material")
                 .role(Role::Image)
-                .aria_label(m::material_name(clip.name, kind))
+                .aria_label(m::material_name(&name, kind))
                 .flex_1()
                 .min_h_0()
                 .overflow_hidden()
-                .child(clip_material(
-                    clip.clone(),
-                    value,
-                    true,
-                    Some(self.transport.beat),
-                    colors,
-                )),
+                .child(material),
         )
         .into_any_element()
     }
@@ -141,22 +162,50 @@ impl FoilApp {
 
 /// Fill the parent's content box with the full clip. Arrange owns the clip bed,
 /// name and any viewport cropping; Edit adds scales and separate data lanes.
-pub(crate) fn material(clip: Rc<Clip>, value: f32, editing: bool, cx: &App) -> AnyElement {
-    clip_material(clip, value, editing, None, palette(cx))
+pub(crate) fn material(clip: Arc<Clip>, beats: Range<f64>, value: f32, cx: &App) -> AnyElement {
+    clip_material(clip, beats, value, None, palette(cx), None)
+}
+
+pub(crate) fn gutter(width: f32) -> f32 {
+    76_f32.min(width / 4.)
+}
+
+pub(crate) fn wav_material(
+    clip: Arc<Clip>,
+    beats: Range<f64>,
+    value: f32,
+    span: WaveSpan,
+    playhead: Option<f64>,
+    cx: &Context<FoilApp>,
+) -> AnyElement {
+    clip_material(
+        clip,
+        beats,
+        value,
+        playhead,
+        palette(cx),
+        Some((span, cx.weak_entity())),
+    )
 }
 
 fn clip_material(
-    clip: Rc<Clip>,
+    clip: Arc<Clip>,
+    beats: Range<f64>,
     value: f32,
-    editing: bool,
     playhead: Option<f64>,
     colors: Palette,
+    wave: Option<(WaveSpan, WeakEntity<FoilApp>)>,
 ) -> AnyElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
             let rem = window.rem_size();
             let pixel = px(1. / window.scale_factor());
+            if bounds.size.width <= Pixels::ZERO || bounds.size.height <= Pixels::ZERO {
+                return;
+            }
+            let editing = playhead.is_some();
+            let plot = Plot::new(bounds, &clip, &beats, editing, rem);
             let mut painter = Painter {
                 window,
                 cx,
@@ -164,11 +213,69 @@ fn clip_material(
                 rem,
                 pixel,
             };
-            painter.clip(bounds, &clip, value, editing, playhead);
+            painter.clip(&plot, &clip, &beats, value, editing);
+            if let Some((span, view)) = &wave
+                && let Some(view) = view.upgrade()
+                && let Some(waves) = view.read(cx).waveforms.as_ref()
+                && waves.status(span).is_none()
+            {
+                let detail = colors.track(clip.channel()).0;
+                paint_wav(
+                    window,
+                    plot.notes,
+                    pixel,
+                    colors.secondary,
+                    detail,
+                    value,
+                    |ix, len| span.peak(ix, len, waves).map(|peak| (peak.min, peak.max)),
+                );
+            }
+            if let Some(beat) = playhead.filter(|beat| beats.contains(beat)) {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(plot.x(beat), bounds.top()),
+                        size(pixel, bounds.size.height),
+                    ),
+                    colors.text,
+                ));
+            }
         },
     )
     .size_full()
     .into_any_element()
+}
+
+fn paint_wav(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    pixel: Pixels,
+    center_color: Hsla,
+    detail: Hsla,
+    db: f32,
+    mut peak: impl FnMut(usize, usize) -> Option<(f32, f32)>,
+) {
+    let center = bounds.center().y;
+    let radius = bounds.size.height / 2.;
+    window.paint_quad(fill(
+        Bounds::new(point(bounds.left(), center), size(bounds.size.width, pixel)),
+        center_color.opacity(0.28),
+    ));
+    let columns = (bounds.size.width / pixel).ceil() as usize;
+    let step = bounds.size.width / columns as f32;
+    let gain = gain_amplitude(db);
+    for ix in 0..columns {
+        let Some(peak) = peak(ix, columns) else {
+            continue;
+        };
+        let (min, max) = scaled_peaks(peak, gain);
+        if min != max {
+            let origin = point(bounds.left() + step * ix as f32, center - radius * max);
+            window.paint_quad(fill(
+                Bounds::new(origin, size(step, radius * (max - min))),
+                detail,
+            ));
+        }
+    }
 }
 
 struct Plot {
@@ -181,7 +288,13 @@ struct Plot {
 }
 
 impl Plot {
-    fn new(bounds: Bounds<Pixels>, clip: &Clip, editing: bool, rem: Pixels) -> Self {
+    fn new(
+        bounds: Bounds<Pixels>,
+        clip: &Clip,
+        beats: &Range<f64>,
+        editing: bool,
+        rem: Pixels,
+    ) -> Self {
         let (ruler, gutter, velocity, volume) = if editing {
             let row = unit(32.).to_pixels(rem);
             let ruler = unit(24.).to_pixels(rem).min(bounds.size.height / 4.);
@@ -191,7 +304,11 @@ impl Plot {
                 ruler,
                 gutter,
                 if clip.is_audio() { px(0.) } else { lane },
-                if clip.volume.is_empty() { px(0.) } else { lane },
+                if clip.volume().is_empty() {
+                    px(0.)
+                } else {
+                    lane
+                },
             )
         } else {
             (px(0.), px(0.), px(0.), px(0.))
@@ -217,8 +334,8 @@ impl Plot {
                 )
             }),
             axis: TimeAxis::new(
-                clip.start,
-                clip.end - clip.start,
+                beats.start,
+                beats.end - beats.start,
                 f32::from(grid.size.width),
             ),
         }
@@ -239,19 +356,9 @@ struct Painter<'a> {
 }
 
 impl Painter<'_> {
-    fn clip(
-        &mut self,
-        bounds: Bounds<Pixels>,
-        clip: &Clip,
-        value: f32,
-        editing: bool,
-        playhead: Option<f64>,
-    ) {
-        if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
-            return;
-        }
-        let plot = Plot::new(bounds, clip, editing, self.rem);
-        let (detail, bed) = self.colors.track(clip.channel);
+    fn clip(&mut self, plot: &Plot, clip: &Clip, beats: &Range<f64>, value: f32, editing: bool) {
+        let bounds = plot.bounds;
+        let (detail, bed) = self.colors.track(clip.channel());
         if editing {
             self.window.paint_quad(fill(bounds, self.colors.panel));
             self.window.paint_quad(fill(plot.notes, bed));
@@ -270,35 +377,34 @@ impl Painter<'_> {
                     );
                 }
             }
-            self.ruler(&plot, clip);
+            self.ruler(plot, beats);
         }
-        match &clip.material {
+        match clip.material() {
             Material::Audio(peaks) => self.waveform(plot.notes, peaks, value, detail),
-            Material::Midi(notes) => self.midi(&plot, notes, value, detail, editing),
+            Material::Midi(notes) => self.midi(plot, notes, value, detail, editing),
+            Material::Wav(_) => {}
         }
-        if !clip.volume.is_empty() {
-            self.automation(&plot, &clip.volume);
-        }
-        if let Some(beat) = playhead.filter(|beat| (clip.start..clip.end).contains(beat)) {
-            self.rect(
-                point(plot.x(beat), bounds.top()),
-                size(self.pixel, bounds.size.height),
-                self.colors.text,
-            );
+        if !clip.volume().is_empty() {
+            self.automation(plot, clip.volume());
         }
     }
 
-    fn ruler(&mut self, plot: &Plot, clip: &Clip) {
-        let unit_width = plot.axis.x(clip.start + 1.);
-        let step = if unit_width >= f32::from(unit(8.).to_pixels(self.rem)) {
+    fn ruler(&mut self, plot: &Plot, beats: &Range<f64>) {
+        let unit_width = plot.axis.x(beats.start + 1.);
+        let min_spacing = f32::from(unit(8.).to_pixels(self.rem));
+        let step = if unit_width >= min_spacing {
             1
         } else {
-            4
+            // Use bar multiples, growing by powers of two as the clip gets longer.
+            ((min_spacing / (unit_width * 4.)).ceil() as u64)
+                .max(1)
+                .next_power_of_two()
+                * 4
         };
         let ruler = plot.grid.top() - plot.bounds.top();
         let label_space = f32::from(unit(24.).to_pixels(self.rem));
-        let first = (clip.start as usize).next_multiple_of(step);
-        for beat in (first..clip.end.ceil() as usize).step_by(step) {
+        let first = (beats.start.ceil() as u64).next_multiple_of(step);
+        for beat in (first..beats.end.ceil() as u64).step_by(step as usize) {
             let bar = beat % 4 == 0;
             let x = plot.x(beat as f64);
             self.rect(
@@ -310,7 +416,7 @@ impl Painter<'_> {
                     self.colors.outline.opacity(0.38)
                 },
             );
-            if bar && unit_width * 4. >= label_space {
+            if bar && unit_width * (step.max(4) as f32) >= label_space {
                 self.label(
                     format!("{}", beat / 4 + 1),
                     point(x + unit(4.).to_pixels(self.rem), plot.bounds.top()),
@@ -516,8 +622,9 @@ mod tests {
     use super::{
         Plot, gain_amplitude, peak_columns, scaled_peaks, velocity_height, velocity_level,
     };
-    use crate::session::{ClipId, Command, Material, Session};
+    use foil_project::session::{ClipId, Command, Material, Session};
     use gpui_kit::{Bounds, point, px, size};
+    use std::sync::Arc;
 
     #[test]
     fn waveform_downsampling_keeps_transients_and_breaths() {
@@ -550,14 +657,15 @@ mod tests {
     #[test]
     fn piano_uses_song_positions_and_scales_original_velocity_not_volume() {
         let mut session = Session::demo();
-        let clip = session.clip(ClipId::Piano).clone();
+        let clip = Arc::clone(session.clip(ClipId::Piano).expect("demo Piano clip"));
         let plot = Plot::new(
             Bounds::new(point(px(16.), px(40.)), size(px(716.), px(200.))),
             &clip,
+            &clip.beat_range(session.tempo()),
             true,
             px(16.),
         );
-        let Material::Midi(notes) = &clip.material else {
+        let Material::Midi(notes) = clip.material() else {
             panic!("Piano has MIDI notes")
         };
         let d4 = notes
@@ -567,7 +675,7 @@ mod tests {
         assert_eq!(plot.x(d4.start), px(252.));
         assert_eq!(plot.x(d4.start + d4.duration), px(262.));
         let volume = clip
-            .volume
+            .volume()
             .iter()
             .find(|&&(beat, _)| plot.x(beat) == px(252.))
             .unwrap();
@@ -576,20 +684,32 @@ mod tests {
 
         let param = clip.param();
         session.execute(Command::Set(param, 50.)).unwrap();
-        let level = velocity_level(d4.velocity, session.value(param));
+        let level = velocity_level(d4.velocity, session.value(param).expect("demo velocity"));
         assert_eq!(level, 44);
         assert_eq!(velocity_height(px(127.), level), px(44.));
         session.execute(Command::Set(param, 200.)).unwrap();
-        assert_eq!(velocity_level(d4.velocity, session.value(param)), 127);
+        assert_eq!(
+            velocity_level(d4.velocity, session.value(param).expect("demo velocity")),
+            127
+        );
         session.execute(Command::Undo).unwrap();
-        assert_eq!(velocity_level(d4.velocity, session.value(param)), 44);
+        assert_eq!(
+            velocity_level(d4.velocity, session.value(param).expect("demo velocity")),
+            44
+        );
         assert_eq!(velocity_level(d4.velocity, 1.), 1);
-        assert_eq!(session.clip(ClipId::Piano).volume[3], *volume);
+        assert_eq!(
+            session
+                .clip(ClipId::Piano)
+                .expect("demo Piano clip")
+                .volume()[3],
+            *volume
+        );
     }
 
     #[gpui_kit::test]
     async fn edit_step_controls_keep_other_takes_unchanged(cx: &mut gpui_kit::TestAppContext) {
-        use crate::session::Param;
+        use foil_project::session::Param;
         use gpui_kit::{AppContext, WindowBounds, WindowOptions, test::TestWindowExt};
 
         cx.update(crate::initialize).unwrap();
@@ -600,7 +720,10 @@ mod tests {
             ))),
             ..Default::default()
         };
-        let (handle, view) = cx.update(|cx| crate::open_app(options, cx)).await.unwrap();
+        let (handle, view) = cx
+            .update(|cx| crate::open_app(options, crate::SessionMode::Demo, cx))
+            .await
+            .unwrap();
         cx.update_window(handle, |_, window, cx| {
             window.click("edit", cx);
             assert_eq!(window.find("edit-value").label(), Some("0.0 dB"));
@@ -612,8 +735,14 @@ mod tests {
             assert!(window.try_find("edit-value").is_none());
             window.click("edit", cx);
             assert_eq!(window.find("edit-value").label(), Some("−1.0 dB"));
-            assert_eq!(view.read(cx).value(Param::ClipGain(ClipId::Take4)), 0.);
-            assert_eq!(view.read(cx).value(Param::ClipGain(ClipId::Take3)), -1.);
+            assert_eq!(
+                view.read(cx).value(Param::ClipGain(ClipId::Take4)),
+                Some(0.)
+            );
+            assert_eq!(
+                view.read(cx).value(Param::ClipGain(ClipId::Take3)),
+                Some(-1.)
+            );
         })
         .unwrap();
     }

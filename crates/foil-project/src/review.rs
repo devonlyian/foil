@@ -1,7 +1,7 @@
 use crate::session::{Automation, ChangeId, ChannelId, DeviceId, RANGE, Session};
 
-pub(crate) const REQUEST: &str = "보컬이 반주에 묻혀. 고음은 덜 쏘게 해 줘.";
-pub(crate) const PROPOSAL_BRANCH: &str = "ai/vocal-mix";
+pub const REQUEST: &str = "보컬이 반주에 묻혀. 고음은 덜 쏘게 해 줘.";
+pub const PROPOSAL_BRANCH: &str = "ai/vocal-mix";
 
 const CHANGES: [ChangeId; 2] = [ChangeId::VocalEq, ChangeId::PianoEq];
 const DEFAULT_DB: f32 = 0.;
@@ -22,14 +22,14 @@ pub(crate) struct Decision {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Status {
+pub enum Status {
     Pending,
     Applied,
     Discarded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Block {
+pub enum Block {
     EqBypassed,
     ChannelMuted,
     MasterMuted,
@@ -38,7 +38,7 @@ pub(crate) enum Block {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Preview {
+pub enum Preview {
     Before,
     NoSelection,
     Blocked,
@@ -48,7 +48,8 @@ pub(crate) enum Preview {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Row {
+#[non_exhaustive]
+pub struct Row {
     pub id: ChangeId,
     pub proposed: Automation,
     pub expected_db: f32,
@@ -69,7 +70,8 @@ pub(crate) struct Row {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ReviewState {
+#[non_exhaustive]
+pub struct ReviewState {
     pub rows: [Row; 2],
     pub selected: usize,
     pub pending: usize,
@@ -113,7 +115,8 @@ fn same_target(left: Automation, right: Automation) -> bool {
 }
 
 impl Session {
-    pub(crate) fn review(&self, beat: f64) -> ReviewState {
+    pub fn review(&self, beat: f64) -> Option<ReviewState> {
+        let proposals = self.proposals.as_ref()?;
         let has_solo = self.has_solo();
         let rows = std::array::from_fn(|i| {
             let id = CHANGES[i];
@@ -123,7 +126,7 @@ impl Session {
                 proposed,
                 expected_db,
                 decision: Decision { status, checked },
-            } = self.proposals[i];
+            } = proposals[i];
             let target = target(id);
             let working = self.automation(id);
             let working_db = working.map_or(DEFAULT_DB, |automation| automation.db);
@@ -197,46 +200,43 @@ impl Session {
         } else {
             Preview::OutsideRange
         };
-        ReviewState {
+        Some(ReviewState {
             rows,
             selected,
             pending,
             can_apply: selected > 0 && selected == eligible,
             preview: self.preview,
             phase,
+        })
+    }
+
+    pub(crate) fn proposal_mut(&mut self, id: ChangeId) -> Option<&mut Proposal> {
+        let slot = match id {
+            ChangeId::VocalEq => 0,
+            ChangeId::PianoEq => 1,
+        };
+        Some(&mut self.proposals.as_mut()?[slot])
+    }
+
+    pub fn set_checked(&mut self, id: ChangeId, checked: bool) {
+        if let Some(proposal) = self.proposal_mut(id)
+            && proposal.decision.status == Status::Pending
+        {
+            proposal.decision.checked = checked;
         }
     }
 
-    pub(crate) fn proposal_mut(&mut self, id: ChangeId) -> &mut Proposal {
-        let slot = CHANGES
-            .iter()
-            .position(|&change| change == id)
-            .expect("each change has a review slot");
-        &mut self.proposals[slot]
-    }
-
-    pub(crate) fn set_checked(&mut self, id: ChangeId, checked: bool) {
-        let decision = &mut self.proposal_mut(id).decision;
-        if decision.status == Status::Pending {
-            decision.checked = checked;
+    pub fn set_preview(&mut self, preview: bool) {
+        if self.is_demo() {
+            self.preview = preview;
         }
-    }
-
-    pub(crate) fn set_preview(&mut self, preview: bool) {
-        self.preview = preview;
     }
 
     fn route_block(&self, channel: ChannelId, has_solo: bool) -> Option<Block> {
         if self.bypassed(channel, DeviceId::Eq) {
             Some(Block::EqBypassed)
-        } else if self.muted(channel) {
-            Some(Block::ChannelMuted)
-        } else if self.muted(ChannelId::Master) {
-            Some(Block::MasterMuted)
-        } else if has_solo && !self.solo(channel) {
-            Some(Block::OtherSolo)
         } else {
-            None
+            self.route_gate(channel, has_solo)
         }
     }
 }
@@ -245,6 +245,10 @@ impl Session {
 mod tests {
     use super::*;
     use crate::session::{Command, Param};
+
+    fn demo_review(session: &Session, beat: f64) -> ReviewState {
+        session.review(beat).expect("demo review")
+    }
 
     fn both_selected() -> Session {
         let mut session = Session::demo();
@@ -257,7 +261,7 @@ mod tests {
         let mut session = both_selected();
         let bypass = Command::Bypass(ChannelId::Vocal, DeviceId::Eq);
         session.execute(bypass).unwrap();
-        let review = session.review(17.);
+        let review = demo_review(&session, 17.);
         let [vocal, piano] = review.rows;
         assert_eq!(review.selected, 2);
         assert_eq!(review.phase, Preview::Active);
@@ -273,8 +277,7 @@ mod tests {
         assert!(!review.can_apply);
         assert!(session.execute(Command::ApplySelected).is_err());
         assert!(
-            session
-                .review(17.)
+            demo_review(&session, 17.)
                 .rows
                 .iter()
                 .all(|row| { row.status == Status::Pending && row.working.is_none() })
@@ -282,7 +285,7 @@ mod tests {
 
         // Rejected approval must not take the place of the last real edit in history.
         session.execute(Command::Undo).unwrap();
-        let review = session.review(17.);
+        let review = demo_review(&session, 17.);
         assert!(review.can_apply);
         assert!(review.rows.iter().all(|row| row.checked && row.active));
         session.execute(Command::Redo).unwrap();
@@ -290,7 +293,7 @@ mod tests {
         session
             .execute(Command::Bypass(ChannelId::Vocal, DeviceId::Comp))
             .unwrap();
-        let review = session.review(17.);
+        let review = demo_review(&session, 17.);
         assert!(review.can_apply);
         assert!(review.rows.iter().all(|row| row.active));
     }
@@ -299,11 +302,11 @@ mod tests {
     fn mute_outweighs_solo_and_master_mute_blocks_both_routes() {
         let mut session = both_selected();
         session.execute(Command::Solo(ChannelId::Vocal)).unwrap();
-        let [vocal, piano] = session.review(17.).rows;
+        let [vocal, piano] = demo_review(&session, 17.).rows;
         assert!(vocal.active);
         assert_eq!(piano.block, Some(Block::OtherSolo));
         session.execute(Command::Mute(ChannelId::Vocal)).unwrap();
-        let review = session.review(17.);
+        let review = demo_review(&session, 17.);
         assert_eq!(review.rows[0].block, Some(Block::ChannelMuted));
         assert_eq!(review.rows[1].block, Some(Block::OtherSolo));
         assert_eq!(review.phase, Preview::Blocked);
@@ -312,7 +315,7 @@ mod tests {
 
         session.execute(Command::Mute(ChannelId::Vocal)).unwrap();
         session.execute(Command::Mute(ChannelId::Master)).unwrap();
-        let review = session.review(17.);
+        let review = demo_review(&session, 17.);
         assert_eq!(review.phase, Preview::Blocked);
         assert!(review.rows.iter().all(|row| {
             row.checked && row.block == Some(Block::MasterMuted) && row.curve.is_none()
@@ -321,7 +324,7 @@ mod tests {
 
         session.execute(Command::Mute(ChannelId::Master)).unwrap();
         session.execute(Command::Solo(ChannelId::Piano)).unwrap();
-        let review = session.review(17.);
+        let review = demo_review(&session, 17.);
         assert!(review.can_apply);
         assert!(review.rows.iter().all(|row| row.active));
     }
@@ -330,7 +333,7 @@ mod tests {
     fn before_and_mixer_history_preserve_checks_without_editing_mix() {
         let mut session = Session::demo();
         session.set_checked(ChangeId::VocalEq, false);
-        let review = session.review(17.);
+        let review = demo_review(&session, 17.);
         assert_eq!(review.phase, Preview::NoSelection);
         assert!(!review.can_apply);
         assert!(session.execute(Command::ApplySelected).is_err());
@@ -341,7 +344,7 @@ mod tests {
             .unwrap();
         session.set_checked(ChangeId::PianoEq, true);
         session.set_preview(false);
-        let review = session.review(17.);
+        let review = demo_review(&session, 17.);
         assert_eq!(review.phase, Preview::Before);
         assert_eq!(review.selected, 1);
         assert!(review.can_apply);
@@ -353,12 +356,12 @@ mod tests {
         );
         session.execute(Command::Undo).unwrap();
         assert!(!session.dirty());
-        assert_eq!(session.review(17.).phase, Preview::Before);
-        assert!(session.review(17.).rows[1].checked);
+        assert_eq!(demo_review(&session, 17.).phase, Preview::Before);
+        assert!(demo_review(&session, 17.).rows[1].checked);
         session.execute(Command::Redo).unwrap();
 
         session.set_preview(true);
-        let [vocal, piano] = session.review(17.).rows;
+        let [vocal, piano] = demo_review(&session, 17.).rows;
         assert!(!vocal.checked && !vocal.active);
         assert!(piano.checked && piano.active);
     }
@@ -371,12 +374,12 @@ mod tests {
         session.set_preview(false);
 
         session.execute(Command::Undo).unwrap();
-        let review = session.review(17.);
+        let review = demo_review(&session, 17.);
         assert_eq!(review.phase, Preview::Before);
         assert_eq!(review.selected, 2);
         assert!(review.rows.iter().all(|row| row.status == Status::Pending));
         session.execute(Command::Redo).unwrap();
-        let review = session.review(17.);
+        let review = demo_review(&session, 17.);
         assert_eq!(review.phase, Preview::Before);
         assert_eq!(review.rows[0].status, Status::Applied);
         assert!(review.rows[1].checked);
@@ -384,11 +387,11 @@ mod tests {
         session.execute(Command::Discard).unwrap();
         session.set_checked(ChangeId::VocalEq, true);
         session.set_checked(ChangeId::PianoEq, true);
-        let review = session.review(17.);
+        let review = demo_review(&session, 17.);
         assert!(!review.can_apply);
         assert!(review.rows.iter().all(|row| !row.checked));
         session.execute(Command::Undo).unwrap();
-        let [vocal, piano] = session.review(17.).rows;
+        let [vocal, piano] = demo_review(&session, 17.).rows;
         assert_eq!(vocal.status, Status::Applied);
         assert_eq!(piano.status, Status::Pending);
         assert!(piano.checked);
@@ -404,7 +407,7 @@ mod tests {
             (32., Preview::OutsideRange, 0.),
         ];
         for (beat, phase, db) in boundaries {
-            let review = session.review(beat);
+            let review = demo_review(&session, beat);
             let vocal = review.rows[0];
             assert_eq!(review.phase, phase);
             assert!(review.can_apply);
@@ -415,12 +418,12 @@ mod tests {
         }
 
         session.set_preview(false);
-        assert!(session.review(32.).can_apply);
+        assert!(demo_review(&session, 32.).can_apply);
         session.execute(Command::ApplySelected).unwrap();
         for preview in [false, true] {
             session.set_preview(preview);
             for (beat, _, db) in boundaries {
-                let vocal = session.review(beat).rows[0];
+                let vocal = demo_review(&session, beat).rows[0];
                 assert_eq!(vocal.status, Status::Applied);
                 assert_eq!(vocal.working_db, -1.5);
                 assert_eq!(vocal.current_db, db);
@@ -431,7 +434,7 @@ mod tests {
         session
             .execute(Command::Bypass(ChannelId::Vocal, DeviceId::Eq))
             .unwrap();
-        let vocal = session.review(16.).rows[0];
+        let vocal = demo_review(&session, 16.).rows[0];
         assert_eq!(vocal.block, Some(Block::EqBypassed));
         assert_eq!(vocal.curve, None);
         assert_eq!(vocal.working_db, -1.5);
@@ -449,8 +452,8 @@ mod tests {
         ];
         for edit in edits {
             let mut session = both_selected();
-            edit(&mut session.proposals[0]);
-            let review = session.review(17.);
+            edit(&mut session.proposals.as_mut().expect("demo proposals")[0]);
+            let review = demo_review(&session, 17.);
             let [vocal, piano] = review.rows;
             assert_eq!(vocal.block, Some(Block::Conflict));
             assert_eq!(vocal.working_db, 0.);
@@ -461,17 +464,16 @@ mod tests {
             assert!(session.execute(Command::ApplySelected).is_err());
             assert!(!session.dirty());
             assert!(
-                session
-                    .review(17.)
+                demo_review(&session, 17.)
                     .rows
                     .iter()
                     .all(|row| { row.status == Status::Pending && row.working.is_none() })
             );
 
             session.set_checked(ChangeId::VocalEq, false);
-            assert!(session.review(17.).can_apply);
+            assert!(demo_review(&session, 17.).can_apply);
             session.execute(Command::ApplySelected).unwrap();
-            let [vocal, piano] = session.review(17.).rows;
+            let [vocal, piano] = demo_review(&session, 17.).rows;
             assert_eq!(vocal.status, Status::Pending);
             assert!(vocal.working.is_none());
             assert_eq!(piano.status, Status::Applied);

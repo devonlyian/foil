@@ -7,7 +7,7 @@ use gpui_kit::{
     font, px, rems, rgb,
 };
 
-use crate::session::ChannelId;
+use foil_project::session::ChannelId;
 
 const BASE_SIZE: f32 = 16.;
 pub(crate) const BODY: &str = "Geist";
@@ -106,6 +106,7 @@ impl Palette {
             ChannelId::Guitar => 5,
             ChannelId::Pad => 6,
             ChannelId::Harmony => 7,
+            ChannelId::Audio(id) => (id % 8) as usize,
             ChannelId::Reverb | ChannelId::Delay | ChannelId::Master => {
                 return (self.secondary, self.panel);
             }

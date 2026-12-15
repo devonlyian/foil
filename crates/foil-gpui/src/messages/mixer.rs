@@ -1,7 +1,7 @@
-use crate::{
-    messages::timeline::db,
+use crate::messages::timeline::db;
+use foil_project::{
     review::{Row, Status},
-    session::{ChannelId, DeviceId},
+    session::{Channel, ChannelId, DeviceId},
 };
 
 pub(crate) const INSERTS: &str = "Inserts";
@@ -39,22 +39,23 @@ pub(crate) const BARS: &str = "Bars";
 pub(crate) const REVIEW_BARS: &str = "5–8";
 pub(crate) const LIMITER_SHORT: &str = "Lim";
 pub(crate) const LIMITER_BYPASSED: &str = "Lim×";
+const OUTPUT: &str = "Output 1/2";
 
-pub(crate) fn panel_title(channel: ChannelId, section: &str) -> String {
-    format!("{} · {section}", channel.name())
+pub(crate) fn panel_title(channel: &str, section: &str) -> String {
+    format!("{channel} · {section}")
 }
 
-pub(crate) fn device_name(channel: ChannelId, device: DeviceId) -> String {
+pub(crate) fn device_name(channel: &str, device: DeviceId) -> String {
     panel_title(channel, device.name())
 }
 
-pub(crate) fn open_device(channel: ChannelId, device: DeviceId) -> String {
-    format!("Open {} {}…", channel.name(), device.name())
+pub(crate) fn open_device(channel: &str, device: DeviceId) -> String {
+    format!("Open {channel} {}…", device.name())
 }
 
-pub(crate) fn device_action(channel: ChannelId, device: DeviceId, bypassed: bool) -> String {
+pub(crate) fn device_action(channel: &str, device: DeviceId, bypassed: bool) -> String {
     let verb = if bypassed { ENABLE } else { BYPASS };
-    format!("{verb} {} {}", channel.name(), device.name())
+    format!("{verb} {channel} {}", device.name())
 }
 
 pub(crate) fn device_status(bypassed: bool) -> &'static str {
@@ -68,16 +69,16 @@ pub(crate) fn device_short(device: DeviceId) -> &'static str {
     }
 }
 
-pub(crate) fn destination(source: ChannelId) -> &'static str {
+pub(crate) fn destination(source: ChannelId, master_name: &str) -> &str {
     if source == ChannelId::Master {
         OUTPUT_BUS
     } else {
-        ChannelId::Master.name()
+        master_name
     }
 }
 
-pub(crate) fn send_short(destination: ChannelId) -> &'static str {
-    match destination {
+pub(crate) fn send_short(destination: &Channel) -> &str {
+    match destination.id() {
         ChannelId::Reverb => "Rev",
         ChannelId::Delay => "Dly",
         _ => destination.name(),
@@ -89,26 +90,80 @@ pub(crate) fn peak(dbfs: f32) -> String {
     format!("{sign}{:.1}", dbfs.abs())
 }
 
-pub(crate) fn meter_description(channel: ChannelId, levels: [Option<f32>; 2]) -> String {
+pub(crate) fn meter_description(channel: &str, levels: [Option<f32>; 2]) -> String {
     let [left, right] = levels;
     match (left, right) {
         (Some(left), Some(right)) => format!(
-            "{} captured stereo peak: left {} dBFS, right {} dBFS. Not clipped.",
-            channel.name(),
+            "{channel} captured stereo peak: left {} dBFS, right {} dBFS. Not clipped.",
             peak(left),
             peak(right)
         ),
-        _ => format!("{} captured stereo peak: no signal.", channel.name()),
+        _ => format!("{channel} captured stereo peak: no signal."),
     }
 }
 
-pub(crate) fn slot_list_name(channel: ChannelId, inserts: bool, count: usize) -> String {
+pub(crate) fn finite_db(db: f32) -> Option<f32> {
+    db.is_finite().then_some(db)
+}
+
+pub(crate) fn sample_peak(connected: bool, db: f32) -> String {
+    if connected {
+        finite_db(db).map_or_else(|| SILENCE.into(), peak)
+    } else {
+        EMPTY.into()
+    }
+}
+
+pub(crate) fn sample_meter_description(
+    channel: &str,
+    hold: [Option<f32>; 2],
+    connected: bool,
+    clipped: bool,
+) -> String {
+    if !connected {
+        return format!("{channel} sample peak: output unconnected.");
+    }
+    if hold == [None, None] {
+        return format!("{channel} sample peak: no signal.");
+    }
+    let [left, right] = hold.map(|db| db.map_or_else(|| SILENCE.into(), peak));
+    let clip = if clipped { " Clip latched." } else { "" };
+    format!("{channel} sample peak: left {left} dBFS, right {right} dBFS.{clip}")
+}
+
+pub(crate) fn clip_latch(channel: &str, clipped: bool) -> String {
+    let status = if clipped { "clipped" } else { "not clipped" };
+    format!("Reset {channel} clip latch ({status})")
+}
+
+pub(crate) fn master_route(master: &str) -> String {
+    format!("{master} → {OUTPUT}")
+}
+
+pub(crate) fn track_route(file: Option<&str>, track: &str) -> String {
+    match file {
+        Some(file) => format!("{file} → {track} → Master → {OUTPUT}"),
+        None => format!("{track} → Master → {OUTPUT}"),
+    }
+}
+
+pub(crate) fn source_info(rate_hz: u32, channels: u16, seconds: f64) -> String {
+    let layout = if channels == 1 { "Mono" } else { "Stereo" };
+    let elapsed = super::transport::elapsed_time(std::time::Duration::from_secs_f64(seconds));
+    format!("{} · {layout} · {elapsed}", super::output::rate(rate_hz))
+}
+
+pub(crate) fn overview_source(metadata: &str, gain: f32) -> String {
+    format!("{metadata} · Clip gain {}", db(gain))
+}
+
+pub(crate) fn slot_list_name(channel: &str, inserts: bool, count: usize) -> String {
     if inserts {
         let noun = if count == 1 { "insert" } else { "inserts" };
-        format!("{}: {count} {noun}…", channel.name())
+        format!("{channel}: {count} {noun}…")
     } else {
         let noun = if count == 1 { "send" } else { "sends" };
-        format!("{}: {count} {noun}…", channel.name())
+        format!("{channel}: {count} {noun}…")
     }
 }
 

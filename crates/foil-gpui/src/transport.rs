@@ -1,25 +1,31 @@
 use std::{
+    ops::Range,
     sync::LazyLock,
     time::{Duration, Instant},
 };
 
 use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement, Role, SharedString, Styled, TestSupportExt,
+    AnyElement, App, Context, IntoElement, KeyBinding, ParentElement, Role, SharedString, Styled,
+    TestSupportExt, Window, actions,
     base::TestTextExt as _,
     component::{
         Disableable as _, IconName, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         label::Label,
     },
-    prelude::{InteractiveElement as _, StatefulInteractiveElement as _},
+    prelude::{FluentBuilder as _, InteractiveElement as _, StatefulInteractiveElement as _},
 };
 
 use crate::{
     arrange::{FoilApp, button, column, row},
     layout::Layout,
     messages::transport as m,
-    session::{BPM, RANGE},
     theme::{MONO, palette, unit},
+};
+
+use foil_project::{
+    session::{BPM, RANGE},
+    time::Time,
 };
 
 const TICK: Duration = Duration::from_millis(33);
@@ -27,10 +33,30 @@ const BEATS_PER_BAR: usize = 4;
 const SIXTEENTHS_PER_BEAT: usize = 4;
 const DETAIL_END: f64 = (16 * BEATS_PER_BAR) as f64;
 
+actions!(foil_loop, [SetLoopStart, SetLoopEnd, LoopWholeSong]);
+
+pub(crate) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("[", SetLoopStart, Some("FoilRuler")),
+        KeyBinding::new("]", SetLoopEnd, Some("FoilRuler")),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "}"
+            } else {
+                "shift-]"
+            },
+            LoopWholeSong,
+            Some("FoilRuler"),
+        ),
+    ]);
+}
+
 pub(crate) struct Transport {
     pub(crate) beat: f64,
     pub(crate) playing: bool,
     pub(crate) looping: bool,
+    pub(crate) buffering: bool,
+    loop_range: Option<Range<Time>>,
     last_tick: Option<Instant>,
 }
 
@@ -40,12 +66,25 @@ impl Default for Transport {
             beat: RANGE.start + 2.,
             playing: false,
             looping: true,
+            buffering: false,
+            loop_range: None,
             last_tick: None,
         }
     }
 }
 
 impl Transport {
+    pub(crate) fn audio() -> Self {
+        Self {
+            beat: 0.,
+            playing: false,
+            looping: false,
+            buffering: false,
+            loop_range: None,
+            last_tick: None,
+        }
+    }
+
     pub(crate) fn advance(&mut self, elapsed: Duration) {
         if !self.playing {
             return;
@@ -76,13 +115,31 @@ impl Transport {
         )
     }
 
-    fn elapsed_time(&self) -> String {
-        m::elapsed_time(Duration::from_secs_f64(self.beat * 60. / BPM))
+    fn elapsed_time(&self, bpm: f64) -> String {
+        m::elapsed_time(Duration::from_secs_f64(self.beat * 60. / bpm))
     }
 }
 
 impl FoilApp {
     pub(crate) fn seek(&mut self, beat: f64, cx: &mut Context<Self>) {
+        if !self.session.is_demo() {
+            let beat = self.cursor_beat(beat);
+            if let Some(engine) = self
+                .audio
+                .as_mut()
+                .filter(|audio| audio.project_ready)
+                .and_then(|audio| audio.engine.as_mut())
+                && let Ok(at) = self.session.tempo().time_at(beat)
+            {
+                engine.seek(at);
+                self.sync_audio_status(cx);
+                self.ensure_audio_clock(cx);
+            } else {
+                self.transport.beat = beat;
+            }
+            cx.notify();
+            return;
+        }
         self.transport.seek(beat);
         if self.clock.is_some() {
             if self.transport.playing {
@@ -97,6 +154,21 @@ impl FoilApp {
     pub(crate) fn toggle_play(&mut self, cx: &mut Context<Self>) {
         if self.transport.playing {
             self.stop_playback(cx);
+            return;
+        }
+        if let Some(audio) = &mut self.audio {
+            if self.session.end_time() != Time::ZERO
+                && audio.project_ready
+                && !audio.status.panic_latched
+                && let Some(engine) = &mut audio.engine
+            {
+                let result = engine.play();
+                audio.follow = result.is_ok();
+                audio.record(result);
+                self.sync_audio_status(cx);
+                self.ensure_audio_clock(cx);
+                cx.notify();
+            }
             return;
         }
         if self.transport.beat == DETAIL_END {
@@ -134,6 +206,15 @@ impl FoilApp {
     }
 
     pub(crate) fn stop_playback(&mut self, cx: &mut Context<Self>) {
+        if let Some(engine) = self.audio.as_mut().and_then(|audio| audio.engine.as_mut()) {
+            if self.transport.playing {
+                engine.stop();
+                self.sync_audio_status(cx);
+                self.ensure_audio_clock(cx);
+                cx.notify();
+            }
+            return;
+        }
         if self.transport.playing {
             self.release_clock();
             cx.notify();
@@ -146,13 +227,200 @@ impl FoilApp {
         self.clock = None;
     }
 
+    fn audio_clock_active(&self) -> bool {
+        self.audio.as_ref().is_some_and(|audio| {
+            self.transport.playing || audio.decay_pending() || audio.task_pending()
+        })
+    }
+
+    pub(crate) fn ensure_audio_clock(&mut self, cx: &mut Context<Self>) {
+        if self.clock.is_some() || !self.audio_clock_active() {
+            return;
+        }
+        let Some(window) = self.audio.as_ref().map(|audio| audio.window) else {
+            return;
+        };
+        let executor = cx.background_executor().clone();
+        self.clock = Some(cx.spawn(async move |view, cx| {
+            loop {
+                executor.timer(TICK).await;
+                let updated = window.update(cx, |_, window, cx| {
+                    view.update(cx, |app, cx| {
+                        app.audio_update(window, cx);
+                        let active = app.audio_clock_active();
+                        if !active {
+                            app.clock = None;
+                        }
+                        active
+                    })
+                });
+                if !matches!(updated, Ok(Ok(true))) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn effective_audio_loop(&self) -> Range<Time> {
+        self.transport
+            .loop_range
+            .clone()
+            .unwrap_or(Time::ZERO..self.session.end_time())
+    }
+
+    pub(crate) fn audio_loop(&self) -> Option<Range<Time>> {
+        if self.transport.looping && self.session.end_time() != Time::ZERO {
+            Some(self.effective_audio_loop())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn audio_loop_beats(&self) -> Range<f64> {
+        let range = self.effective_audio_loop();
+        let tempo = self.session.tempo();
+        tempo.beat_at(range.start)..tempo.beat_at(range.end)
+    }
+
+    fn publish_audio_loop(&mut self, cx: &mut Context<Self>) {
+        let range = self.audio_loop();
+        if let Some(audio) = &mut self.audio
+            && audio.project_ready
+            && let Some(engine) = &mut audio.engine
+        {
+            let result = engine.set_loop(range);
+            if result.is_err() {
+                audio.record(result);
+            }
+            self.sync_audio_status(cx);
+            self.ensure_audio_clock(cx);
+        }
+    }
+
+    pub(crate) fn reconcile_audio_loop(&mut self, cx: &mut Context<Self>) {
+        let end = self.session.end_time();
+        if self
+            .transport
+            .loop_range
+            .as_ref()
+            .is_some_and(|range| range.end > end)
+        {
+            self.transport.loop_range = None;
+        }
+        self.publish_audio_loop(cx);
+    }
+
+    fn toggle_loop(&mut self, cx: &mut Context<Self>) {
+        if self.session.is_demo() || self.session.end_time() != Time::ZERO {
+            self.transport.looping = !self.transport.looping;
+            if !self.session.is_demo() {
+                self.publish_audio_loop(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn snapped_loop_time(&self, beat: f64) -> Option<Time> {
+        let end = self.session.end_time();
+        let tempo = self.session.tempo();
+        if beat >= tempo.beat_at(end) {
+            Some(end)
+        } else {
+            tempo
+                .time_at((beat.max(0.) * 4.).round() / 4.)
+                .ok()
+                .map(|time| time.min(end))
+        }
+    }
+
+    pub(crate) fn set_audio_loop_beats(&mut self, start: f64, end: f64, cx: &mut Context<Self>) {
+        if let (Some(start), Some(end)) =
+            (self.snapped_loop_time(start), self.snapped_loop_time(end))
+        {
+            self.set_audio_loop_range(start, end, cx);
+        }
+    }
+
+    fn set_audio_loop_range(&mut self, start: Time, end: Time, cx: &mut Context<Self>) {
+        if self.session.is_demo() || self.session.end_time() == Time::ZERO {
+            return;
+        }
+        let Ok(minimum) = self.session.tempo().time_at(1.) else {
+            return;
+        };
+        if end <= start || end.ticks() - start.ticks() < minimum.ticks() {
+            self.error = Some(m::LOOP_MINIMUM.into());
+        } else {
+            self.error = None;
+            self.transport.loop_range = Some(start..end);
+            self.publish_audio_loop(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_loop_edge(&mut self, end: bool, window: &Window, cx: &mut Context<Self>) {
+        if self.typing(window, cx)
+            || self.composing(cx)
+            || self.audio_modal()
+            || self.import.modal()
+            || self.mixer.overlay_open()
+        {
+            return;
+        }
+        let range = self.effective_audio_loop();
+        if let Some(at) = self.snapped_loop_time(self.transport.beat) {
+            let (start, end) = if end {
+                (range.start, at)
+            } else {
+                (at, range.end)
+            };
+            self.set_audio_loop_range(start, end, cx);
+        }
+    }
+
+    pub(crate) fn set_whole_loop(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.session.is_demo()
+            || self.typing(window, cx)
+            || self.composing(cx)
+            || self.audio_modal()
+            || self.import.modal()
+            || self.mixer.overlay_open()
+            || self.session.end_time() == Time::ZERO
+        {
+            return;
+        }
+        self.error = None;
+        self.transport.loop_range = None;
+        self.publish_audio_loop(cx);
+        cx.notify();
+    }
+
     pub(crate) fn transport_controls(&self, l: Layout, cx: &mut Context<Self>) -> AnyElement {
-        static TEMPO: LazyLock<String> = LazyLock::new(|| m::tempo(BPM));
+        static DEMO_TEMPO: LazyLock<String> = LazyLock::new(|| m::tempo(BPM));
+        static AUDIO_TEMPO: LazyLock<String> = LazyLock::new(|| m::tempo(120.));
+        let demo = self.session.is_demo();
+        let empty = !demo && self.play_end_beat() == 0.;
         let p = palette(cx);
         let playing = self.transport.playing;
         let looping = self.transport.looping;
-        let at_end = self.transport.beat == DETAIL_END;
+        let at_end = demo && self.transport.beat == DETAIL_END;
+        let audio_unavailable = self
+            .audio
+            .as_ref()
+            .is_some_and(|audio| !audio.project_ready || audio.status.panic_latched);
+        let loop_tooltip = if empty {
+            m::EMPTY_PLAY.into()
+        } else if demo {
+            m::LOOP_RANGE.into()
+        } else {
+            let range = self.audio_loop_beats();
+            m::loop_bounds(range.start, range.end)
+        };
         let position = SharedString::from(self.transport.position());
+        let elapsed = SharedString::from(
+            self.transport
+                .elapsed_time(f64::from(self.session.tempo().bpm())),
+        );
         let (play_icon, play_label) = if playing {
             (IconName::Pause, m::PAUSE)
         } else {
@@ -161,7 +429,11 @@ impl FoilApp {
 
         row()
             .flex_none()
-            .gap(if l.width < 768. { unit(8.) } else { unit(12.) })
+            .gap(if l.compact_transport() {
+                unit(8.)
+            } else {
+                unit(12.)
+            })
             .child(
                 column()
                     .id("position")
@@ -178,10 +450,14 @@ impl FoilApp {
                     .line_height(unit(16.))
                     .child(position.clone().test_text(position))
                     .child(
-                        Label::new(self.transport.elapsed_time())
+                        gpui_kit::div()
                             .id("elapsed-time")
+                            .test_support()
+                            .role(Role::Label)
+                            .aria_label(elapsed.clone())
                             .line_height(unit(16.))
-                            .text_color(p.secondary),
+                            .text_color(p.secondary)
+                            .child(elapsed),
                     ),
             )
             .child(
@@ -203,45 +479,62 @@ impl FoilApp {
                     .child(
                         transport_icon("play", play_icon, play_label)
                             .selected(playing)
-                            .tooltip(if at_end && !playing {
+                            .tooltip(if empty {
+                                m::EMPTY_PLAY
+                            } else if audio_unavailable {
+                                m::AUDIO_UNAVAILABLE
+                            } else if at_end && !playing {
                                 m::PLAY_AT_END
                             } else {
                                 play_label
                             })
-                            .disabled(at_end && !playing)
+                            .disabled(empty || audio_unavailable || at_end && !playing)
                             .on_click(cx.listener(|app, _, _, cx| app.toggle_play(cx))),
                     )
-                    .child(
-                        button("record", m::RECORD)
-                            .disabled(true)
-                            .tooltip(m::RECORD_UNAVAILABLE),
-                    )
+                    .when(!l.compact_transport(), |d| {
+                        d.child(button("record", m::RECORD).disabled(true).tooltip(if demo {
+                            m::RECORD_UNAVAILABLE
+                        } else {
+                            m::RECORD_UNIMPLEMENTED
+                        }))
+                    })
                     .child(
                         button("loop", if looping { m::LOOP_ON } else { m::LOOP_OFF })
                             .accessibility_label(m::LOOP)
                             .tab_stop(true)
                             .selected(looping)
                             .toggled(looping)
-                            .tooltip(m::LOOP_RANGE)
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.transport.looping = !app.transport.looping;
-                                cx.notify();
-                            })),
+                            .disabled(empty)
+                            .tooltip(loop_tooltip)
+                            .on_click(cx.listener(|app, _, _, cx| app.toggle_loop(cx))),
                     )
-                    .child(
-                        button("click", m::CLICK)
-                            .disabled(true)
-                            .tooltip(m::CLICK_UNAVAILABLE),
-                    ),
+                    .when(!l.compact_transport(), |d| {
+                        d.child(button("click", m::CLICK).disabled(true).tooltip(if demo {
+                            m::CLICK_UNAVAILABLE
+                        } else {
+                            m::CLICK_UNIMPLEMENTED
+                        }))
+                    }),
             )
-            .child(
-                row()
-                    .gap_2()
-                    .font_family(MONO)
-                    .child(Label::new(TEMPO.as_str()).text_color(p.secondary))
-                    .child(Label::new(m::METER).text_color(p.secondary))
-                    .child(Label::new(m::KEY).text_color(p.secondary)),
-            )
+            .when(!l.compact_transport(), |d| {
+                d.child(
+                    row()
+                        .gap_2()
+                        .font_family(MONO)
+                        .child(
+                            Label::new(if demo {
+                                DEMO_TEMPO.as_str()
+                            } else {
+                                AUDIO_TEMPO.as_str()
+                            })
+                            .text_color(p.secondary),
+                        )
+                        .child(Label::new(m::METER).text_color(p.secondary))
+                        .when(demo, |r| {
+                            r.child(Label::new(m::KEY).text_color(p.secondary))
+                        }),
+                )
+            })
             .into_any_element()
     }
 }
@@ -259,7 +552,7 @@ fn transport_icon(id: &'static str, icon: IconName, label: &'static str) -> Butt
 
 #[cfg(test)]
 mod tests {
-    use super::Transport;
+    use super::{BPM, Transport};
     use std::time::Duration;
 
     #[test]
@@ -267,7 +560,7 @@ mod tests {
         let mut transport = Transport::default();
         transport.advance(Duration::from_secs(3));
         assert_eq!(transport.position(), "005.03.01");
-        assert_eq!(transport.elapsed_time(), "00:11.739");
+        assert_eq!(transport.elapsed_time(BPM), "00:11.739");
         transport.playing = true;
         transport.advance(Duration::from_secs(3));
         assert!((transport.beat - 22.6).abs() < 1e-9);

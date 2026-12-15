@@ -1,4 +1,4 @@
-use crate::review::{Block, Row};
+use foil_project::review::{Block, Row, Status};
 
 pub(crate) const TRACKS: &str = "Tracks";
 pub(crate) const OVERVIEW: &str = "Arrangement Overview";
@@ -14,6 +14,7 @@ pub(crate) const ARM: &str = "Record arm";
 pub(crate) const MONITOR: &str = "Input monitoring";
 pub(crate) const RECORD_UNAVAILABLE: &str = "Record arm requires an audio engine";
 pub(crate) const MONITOR_UNAVAILABLE: &str = "Input monitoring requires an audio engine";
+pub(crate) const MONITOR_UNIMPLEMENTED: &str = "Input monitoring is not implemented yet";
 pub(crate) const MUTE: &str = "Mute";
 pub(crate) const SOLO: &str = "Solo";
 pub(crate) const GAIN: &str = "Track gain";
@@ -25,10 +26,7 @@ pub(crate) fn db(value: f32) -> String {
 }
 
 pub(crate) fn review_value(row: Row, compact: bool) -> String {
-    if let Some(work) = row
-        .working
-        .filter(|_| row.status == crate::review::Status::Applied)
-    {
+    if let Some(work) = row.working.filter(|_| row.status == Status::Applied) {
         if compact {
             "Applied".into()
         } else {

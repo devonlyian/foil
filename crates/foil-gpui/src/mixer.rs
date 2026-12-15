@@ -3,9 +3,12 @@ use crate::{
     arrange::{FoilApp, button, column, row},
     layout::Layout,
     messages::{self, editor, mixer as m, timeline as track_copy},
-    review::{Block, ReviewState, Row, Status},
-    session::{Channel, ChannelId, Command, DeviceId, Param},
     theme::{MONO, Palette, TITLE, palette, unit},
+};
+use foil_project::{
+    review::{Block, ReviewState, Row, Status},
+    session::{Channel, ChannelId, Command, DeviceId, Material, Param},
+    time::Time,
 };
 use gpui_kit::{
     assets::IconName,
@@ -14,6 +17,7 @@ use gpui_kit::{
         Disableable, Selectable, Sizable,
         button::{Button, ButtonVariants},
         scroll::ScrollableElement,
+        tooltip::Tooltip,
     },
     prelude::*,
     *,
@@ -146,9 +150,9 @@ enum SlotList {
     Sends,
 }
 
-struct DeviceSlot {
+struct DeviceSlot<'a> {
     site: DeviceSite,
-    channel: ChannelId,
+    channel: &'a Channel,
     device: DeviceId,
     eq: Option<Row>,
     room_for_value: bool,
@@ -198,7 +202,7 @@ impl FoilApp {
         }
         for channel in channels
             .iter()
-            .filter(|channel| channel.id != ChannelId::Master)
+            .filter(|channel| channel.id() != ChannelId::Master)
             .skip(bank.first)
             .take(bank.visible)
         {
@@ -209,14 +213,10 @@ impl FoilApp {
         if bank.last != 0 {
             strips = strips.child(self.bank_button(&bank, true, cx));
         }
-        strips = strips.child(self.channel_strip(
-            self.session.channel(ChannelId::Master),
-            density,
-            strip_size,
-            review,
-            window,
-            cx,
-        ));
+        if let Some(master) = self.session.channel(ChannelId::Master) {
+            strips =
+                strips.child(self.channel_strip(master, density, strip_size, review, window, cx));
+        }
         column()
             .id("mixer-bank")
             .test_support()
@@ -265,11 +265,11 @@ impl FoilApp {
         channel: &Channel,
         density: Density,
         strip_size: Size<f32>,
-        review: ReviewState,
+        review: Option<ReviewState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let id = channel.id;
+        let id = channel.id();
         let colors = palette(cx);
         let selected = self.selected == id;
         let eq = eq_row(review, id);
@@ -278,6 +278,7 @@ impl FoilApp {
         let master = id == ChannelId::Master;
         let name_id = channel_id("mix-channel", id);
         let owner = keyed_focus(name_id.clone(), true, window, cx);
+        let label = SharedString::from(channel.shared_name());
         let name = Button::new(name_id)
             .ghost()
             .xsmall()
@@ -285,8 +286,8 @@ impl FoilApp {
             .h_6()
             .w_full()
             .px_1()
-            .accessibility_label(id.name())
-            .tooltip(id.name())
+            .accessibility_label(label.clone())
+            .tooltip(label.clone())
             .track_focus(&owner)
             .selected(selected)
             .when(selected || master, |b| b.font_weight(FontWeight::SEMIBOLD))
@@ -307,12 +308,13 @@ impl FoilApp {
                     .when(!id.is_source() && !master, |r| {
                         r.child(div().text_color(colors.secondary).child(m::FX))
                     })
-                    .child(div().text_ellipsis().child(id.name())),
+                    .child(div().text_ellipsis().child(label)),
             )
             .on_click(cx.listener(move |app, _, window, cx| {
                 app.cancel_adjustment(window, cx);
-                app.select_channel(id);
-                app.reveal_timeline_channel(id);
+                app.select_channel(id, window, cx);
+                app.reveal_timeline_channel(id, window);
+                app.refresh_waveforms(window);
                 cx.notify();
             }));
         let mut strip = column()
@@ -330,7 +332,10 @@ impl FoilApp {
             .when(master, |v| v.border_r_0())
             .child(name);
 
-        if density == Density::Compact {
+        let demo = self.session.is_demo();
+        if !demo {
+            strip = strip.child(self.parameter_row(Site::Strip, pan, m::PAN, cx));
+        } else if density == Density::Compact {
             strip = strip.child(
                 insert_row(colors, true)
                     .child(self.slot_button(
@@ -342,20 +347,24 @@ impl FoilApp {
                         cx,
                     ))
                     .child(self.slot_button(channel, SlotList::Sends, None, &owner, window, cx))
-                    .child(self.readout(Site::Strip, pan, cx).px_0().flex_1()),
+                    .children(
+                        self.value(pan)
+                            .and_then(|value| self.readout(Site::Strip, pan, value, cx))
+                            .map(|button| button.px_0().flex_1()),
+                    ),
             );
         } else {
             let slots = density.inline_slots();
             for ix in 0..slots {
-                let more = (ix + 1 == slots && channel.inserts.len() > slots)
-                    .then(|| channel.inserts.len() - slots);
+                let more = (ix + 1 == slots && channel.inserts().len() > slots)
+                    .then(|| channel.inserts().len() - slots);
                 strip = strip.child(insert_row(colors, ix == 0).when_some(
-                    channel.inserts.get(ix).copied(),
+                    channel.inserts().get(ix).copied(),
                     |r, device| {
                         r.child(self.device_button(
                             DeviceSlot {
                                 site: DeviceSite::Strip,
-                                channel: id,
+                                channel,
                                 device,
                                 eq: eq.filter(|_| device == DeviceId::Eq),
                                 room_for_value: more.is_none(),
@@ -364,7 +373,7 @@ impl FoilApp {
                             window,
                             cx,
                         ))
-                        .child(self.bypass_button(DeviceSite::Strip, id, device, cx))
+                        .child(self.bypass_button(DeviceSite::Strip, channel, device, cx))
                         .when_some(more, |r, count| {
                             r.child(self.slot_button(
                                 channel,
@@ -379,77 +388,141 @@ impl FoilApp {
                 ));
             }
             for ix in 0..slots {
-                let more = (ix + 1 == slots && channel.sends.len() > slots)
-                    .then(|| channel.sends.len() - slots);
-                strip = strip.child(row().h_6().flex_none().when_some(
-                    channel.sends.get(ix).copied(),
-                    |r, (destination, _)| {
-                        let send = Param::Send(id, destination);
-                        r.child(
-                            div()
-                                .text_color(colors.secondary)
-                                .child(m::send_short(destination)),
-                        )
-                        .child(if more.is_some() {
-                            div().flex_1().into_any_element()
-                        } else {
-                            self.inline_slider(Site::Strip, send, cx).into_any_element()
-                        })
-                        .child(self.readout(Site::Strip, send, cx).px_0())
-                        .when_some(more, |r, count| {
-                            r.child(self.slot_button(
-                                channel,
-                                SlotList::Sends,
-                                Some(count),
-                                &owner,
-                                window,
-                                cx,
-                            ))
-                        })
-                    },
-                ));
+                let more = (ix + 1 == slots && channel.sends().len() > slots)
+                    .then(|| channel.sends().len() - slots);
+                strip = strip.child(
+                    row().h_6().flex_none().when_some(
+                        channel
+                            .sends()
+                            .get(ix)
+                            .and_then(|&(id, _)| self.session.channel(id)),
+                        |r, destination| {
+                            let send = Param::Send(id, destination.id());
+                            r.child(
+                                div()
+                                    .text_color(colors.secondary)
+                                    .child(SharedString::from(m::send_short(destination))),
+                            )
+                            .child(if more.is_some() {
+                                div().flex_1().into_any_element()
+                            } else {
+                                self.inline_slider(Site::Strip, send, cx).into_any_element()
+                            })
+                            .children(
+                                self.value(send)
+                                    .and_then(|value| self.readout(Site::Strip, send, value, cx))
+                                    .map(|button| button.px_0()),
+                            )
+                            .when_some(more, |r, count| {
+                                r.child(self.slot_button(
+                                    channel,
+                                    SlotList::Sends,
+                                    Some(count),
+                                    &owner,
+                                    window,
+                                    cx,
+                                ))
+                            })
+                        },
+                    ),
+                );
             }
             strip = strip.child(self.parameter_row(Site::Strip, pan, m::PAN, cx));
         }
-        let levels = channel.levels();
-        let peak = channel
-            .peak_dbfs
-            .map_or_else(|| SharedString::from(m::SILENCE), |db| m::peak(db).into());
-        let limiter_bypassed = master && self.session.bypassed(id, DeviceId::Limiter);
+        let (levels, holds, peak, description, connected, clipped) =
+            if let Some(audio) = &self.audio {
+                let meter = audio.meter(id);
+                let levels = meter.sides.map(|side| m::finite_db(side.level_db));
+                let holds = meter.sides.map(|side| m::finite_db(side.hold_db));
+                let connected = audio.status.actual.is_some();
+                (
+                    levels,
+                    holds,
+                    m::sample_peak(connected, meter.number_db()),
+                    m::sample_meter_description(channel.name(), holds, connected, meter.clipped),
+                    connected,
+                    meter.clipped,
+                )
+            } else {
+                let levels = channel.levels();
+                (
+                    levels,
+                    levels,
+                    channel
+                        .peak_dbfs()
+                        .map_or_else(|| m::SILENCE.into(), m::peak),
+                    m::meter_description(channel.name(), levels),
+                    true,
+                    false,
+                )
+            };
+        let limiter_bypassed = demo && master && self.session.bypassed(id, DeviceId::Limiter);
         let peak_row = row()
             .id(channel_id("mix-peak", id))
             .test_support()
-            .role(Role::Image)
-            .aria_label(m::meter_description(id, levels))
+            .role(Role::Group)
+            .aria_label(description)
             .h_6()
             .flex_none()
             .justify_end()
             .gap_1()
             .child(div().font_family(MONO).text_color(colors.text).child(peak))
-            .child(div().text_color(colors.secondary).child(if master {
-                if limiter_bypassed {
-                    m::LIMITER_BYPASSED
+            .when(connected, |d| {
+                d.child(div().text_color(colors.secondary).child(if demo && master {
+                    if limiter_bypassed {
+                        m::LIMITER_BYPASSED
+                    } else {
+                        m::LIMITER_SHORT
+                    }
                 } else {
-                    m::LIMITER_SHORT
-                }
-            } else {
-                m::LEVEL_UNIT
-            }))
-            // The captured session has no clip latches, even when peak enters red.
-            .child(
-                div()
-                    .size_2()
-                    .flex_none()
-                    .border_1()
-                    .border_color(colors.outline)
-                    .bg(colors.well),
-            );
+                    m::LEVEL_UNIT
+                }))
+            })
+            .when(demo, |d| {
+                d.child(
+                    div()
+                        .size_2()
+                        .flex_none()
+                        .border_1()
+                        .border_color(colors.outline)
+                        .bg(colors.well),
+                )
+            })
+            .when(!demo, |d| {
+                let label = m::clip_latch(channel.name(), clipped);
+                let latch_id = channel_id("mix-clip-latch", id);
+                let focus = keyed_focus(latch_id.clone(), true, window, cx);
+                d.child(
+                    button(latch_id, if clipped { "!" } else { " " })
+                        .outline()
+                        .track_focus(&focus)
+                        .w_6()
+                        .flex_none()
+                        .accessibility_label(label.clone())
+                        .tooltip(label)
+                        .toggled(clipped)
+                        .bg(if clipped { colors.danger } else { colors.well })
+                        .text_color(if clipped {
+                            colors.on_danger
+                        } else {
+                            colors.secondary
+                        })
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            focus.focus(window, cx);
+                            app.reset_meter(id, cx);
+                        })),
+                )
+            });
         strip
             .child(peak_row)
             .child(
                 row()
                     .items_stretch()
-                    .h(unit(density.fader_height(strip_size.height)))
+                    .h(unit(if demo {
+                        density.fader_height(strip_size.height)
+                    } else {
+                        strip_size.height - 5. * SLOT
+                    }))
                     .flex_none()
                     .child(div().w(unit(28.)).flex_none().child(self.slider(
                         Site::Strip,
@@ -458,16 +531,21 @@ impl FoilApp {
                         cx,
                     )))
                     .child(scale_labels(density, colors))
-                    .child(meter(levels, colors)),
+                    .child(meter(levels, holds, colors)),
             )
             .child(
                 row()
                     .h_6()
                     .flex_none()
                     .justify_center()
-                    .child(
-                        self.readout(Site::Strip, gain, cx)
-                            .when(selected || master, |b| b.font_weight(FontWeight::SEMIBOLD)),
+                    .children(
+                        self.value(gain)
+                            .and_then(|value| self.readout(Site::Strip, gain, value, cx))
+                            .map(|button| {
+                                button.when(selected || master, |b| {
+                                    b.font_weight(FontWeight::SEMIBOLD)
+                                })
+                            }),
                     )
                     .child(div().text_color(colors.secondary).child(m::GAIN_UNIT)),
             )
@@ -477,9 +555,9 @@ impl FoilApp {
                     .flex_none()
                     .justify_center()
                     .gap_1()
-                    .child(self.channel_toggle("mix", id, false, cx).xsmall())
+                    .child(self.channel_toggle("mix", channel, false, cx).xsmall())
                     .when(id.is_source(), |r| {
-                        r.child(self.channel_toggle("mix", id, true, cx).xsmall())
+                        r.child(self.channel_toggle("mix", channel, true, cx).xsmall())
                     }),
             )
             .into_any_element()
@@ -488,18 +566,18 @@ impl FoilApp {
     pub(crate) fn channel_toggle(
         &self,
         region: &'static str,
-        id: ChannelId,
+        channel: &Channel,
         solo: bool,
         cx: &mut Context<Self>,
     ) -> Button {
         let colors = palette(cx);
-        let (key, label, name, active, command, fill, ink) = if solo {
+        let id = channel.id();
+        let (key, label, name, active, fill, ink) = if solo {
             (
                 "solo",
                 "S",
                 track_copy::SOLO,
                 self.session.solo(id),
-                Command::Solo(id),
                 colors.solo,
                 colors.on_signal,
             )
@@ -509,12 +587,11 @@ impl FoilApp {
                 "M",
                 track_copy::MUTE,
                 self.session.muted(id),
-                Command::Mute(id),
                 colors.danger,
                 colors.on_danger,
             )
         };
-        let desc = m::panel_title(id, name);
+        let desc = m::panel_title(channel.name(), name);
         button(SharedString::from(format!("{region}-{key}-{id:?}")), label)
             .accessibility_label(desc.clone())
             .tooltip(desc)
@@ -523,18 +600,65 @@ impl FoilApp {
             .when(active, |b| {
                 b.bg(fill).text_color(ink).font_weight(FontWeight::SEMIBOLD)
             })
-            .on_click(cx.listener(move |app, _, _, cx| app.execute(command, cx)))
+            .on_click(cx.listener(move |app, _, window, cx| {
+                let command = if solo {
+                    Command::Solo(id)
+                } else {
+                    Command::Mute(id)
+                };
+                app.execute(command, window, cx);
+            }))
     }
 
     fn channel_overview(
         &self,
-        review: ReviewState,
+        review: Option<ReviewState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let colors = palette(cx);
         let id = self.selected;
-        let channel = self.session.channel(id);
+        let Some(channel) = self.session.channel(id) else {
+            return div();
+        };
+        if !self.session.is_demo() {
+            let route = self.audio_route(channel);
+            let label = if let Some((metadata, gain)) = self.audio_source_detail() {
+                format!("{route} · {}", m::overview_source(&metadata, gain))
+            } else {
+                route
+            };
+            return row()
+                .h(unit(OVERVIEW))
+                .flex_none()
+                .px_2()
+                .gap_2()
+                .border_b_1()
+                .border_color(colors.hairline)
+                .child(
+                    icon_button(
+                        "channel-overview",
+                        IconName::ChevronDown,
+                        messages::CHANNEL_OVERVIEW,
+                    )
+                    .aria_expanded(true)
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.toggle_channel_overview(window, cx);
+                        app.focus.focus(window, cx);
+                    })),
+                )
+                .child(
+                    div()
+                        .id("audio-channel-route")
+                        .test_support()
+                        .role(Role::Label)
+                        .aria_label(label.clone())
+                        .min_w_0()
+                        .truncate()
+                        .text_color(colors.secondary)
+                        .child(label),
+                );
+        }
         let owner_id = channel_id("overview-channel", id);
         let owner = keyed_focus(owner_id.clone(), false, window, cx);
         let eq = eq_row(review, id);
@@ -545,14 +669,14 @@ impl FoilApp {
                 .text_ellipsis()
                 .child(channel.input()),
         );
-        for device in channel.inserts.iter().copied() {
+        for device in channel.inserts().iter().copied() {
             route = route.child(route_arrow(colors)).child(
                 row()
                     .flex_none()
                     .child(self.device_button(
                         DeviceSlot {
                             site: DeviceSite::Overview,
-                            channel: id,
+                            channel,
                             device,
                             eq: eq.filter(|_| device == DeviceId::Eq),
                             room_for_value: true,
@@ -561,7 +685,7 @@ impl FoilApp {
                         window,
                         cx,
                     ))
-                    .child(self.bypass_button(DeviceSite::Overview, id, device, cx)),
+                    .child(self.bypass_button(DeviceSite::Overview, channel, device, cx)),
             );
         }
         let tag = eq.and_then(track_copy::review_block);
@@ -591,16 +715,50 @@ impl FoilApp {
                     .track_focus(&owner)
                     .focus_visible(|d| d.bg(colors.selected).text_color(colors.ink))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(id.name()),
+                    .child(SharedString::from(channel.shared_name())),
             )
             .child(
-                route
-                    .child(route_arrow(colors))
-                    .child(div().whitespace_nowrap().child(m::destination(id))),
+                route.child(route_arrow(colors)).children(
+                    self.route_destination(id)
+                        .map(|label| div().whitespace_nowrap().child(label)),
+                ),
             )
             .when_some(tag, |r, reason| {
                 r.child(div().text_color(colors.secondary).child(reason))
             })
+    }
+
+    fn audio_route(&self, channel: &Channel) -> String {
+        if channel.id() == ChannelId::Master {
+            m::master_route(channel.name())
+        } else {
+            let file = self.selected_clip().and_then(|clip| {
+                let Material::Wav(media) = clip.material() else {
+                    return None;
+                };
+                self.session
+                    .media(*media)?
+                    .fingerprint()
+                    .path()
+                    .file_name()?
+                    .to_str()
+            });
+            m::track_route(file, channel.name())
+        }
+    }
+
+    fn audio_source_detail(&self) -> Option<(String, f32)> {
+        let clip = self.selected_clip()?;
+        let Material::Wav(id) = clip.material() else {
+            return None;
+        };
+        let media = self.session.media(*id)?.fingerprint();
+        let time = Time::from_frames(media.total_frames(), media.rate_hz()).ok()?;
+        let gain = self.value(clip.param())?;
+        Some((
+            m::source_info(media.rate_hz(), media.channels(), time.seconds()),
+            gain,
+        ))
     }
 
     pub(crate) fn inspector(
@@ -611,12 +769,15 @@ impl FoilApp {
     ) -> AnyElement {
         let colors = palette(cx);
         let id = self.selected;
-        let channel = self.session.channel(id);
+        let Some(channel) = self.session.channel(id) else {
+            return div().into_any_element();
+        };
         let eq = eq_row(self.session.review(self.transport.beat), id);
         let name_id = channel_id("inspector-channel", id);
         let owner = keyed_focus(name_id.clone(), false, window, cx);
+        let name = SharedString::from(channel.shared_name());
         let mut routing = section(m::INSERTS, colors);
-        for (ix, device) in channel.inserts.iter().copied().enumerate() {
+        for (ix, device) in channel.inserts().iter().copied().enumerate() {
             routing = routing.child(
                 row()
                     .h_6()
@@ -625,7 +786,7 @@ impl FoilApp {
                     .child(self.device_button(
                         DeviceSlot {
                             site: DeviceSite::Inspector,
-                            channel: id,
+                            channel,
                             device,
                             eq: None,
                             room_for_value: true,
@@ -634,36 +795,46 @@ impl FoilApp {
                         window,
                         cx,
                     ))
-                    .child(self.bypass_button(DeviceSite::Inspector, id, device, cx)),
+                    .child(self.bypass_button(DeviceSite::Inspector, channel, device, cx)),
             );
             if let Some(change) = eq.filter(|_| device == DeviceId::Eq) {
                 routing = routing.child(self.eq_summary(change, colors));
             }
         }
         let mut sends = section(m::SENDS, colors);
-        for &(destination, _) in channel.sends {
-            sends = sends.child(self.parameter_row(
-                Site::Inspector,
-                Param::Send(id, destination),
-                destination.name(),
-                cx,
-            ));
+        for &(destination, _) in channel.sends() {
+            if let Some(destination) = self.session.channel(destination) {
+                sends = sends.child(self.parameter_row(
+                    Site::Inspector,
+                    Param::Send(id, destination.id()),
+                    destination.name(),
+                    cx,
+                ));
+            }
         }
-        let mut content = column()
-            .gap_2()
-            .px_3()
-            .py_1()
-            .child(
-                row()
-                    .justify_between()
-                    .child(div().text_color(colors.secondary).child(channel.input()))
-                    .child(route_arrow(colors))
-                    .child(m::destination(id)),
-            )
-            .child(routing.when(channel.inserts.is_empty(), |v| v.child(empty_slot(colors))))
-            .child(sends.when(channel.sends.is_empty(), |v| v.child(empty_slot(colors))));
-        if let Some(clip_id) = self.clip_id() {
-            let clip = self.session.clip(clip_id);
+        let mut content = column().gap_2().px_3().py_1();
+        if self.session.is_demo() {
+            content = content
+                .child(
+                    row()
+                        .justify_between()
+                        .child(div().text_color(colors.secondary).child(channel.input()))
+                        .child(route_arrow(colors))
+                        .children(self.route_destination(id)),
+                )
+                .child(routing.when(channel.inserts().is_empty(), |v| {
+                    v.child(empty_slot(colors))
+                }))
+                .child(sends.when(channel.sends().is_empty(), |v| v.child(empty_slot(colors))));
+        } else {
+            content = content.child(
+                div()
+                    .text_color(colors.secondary)
+                    .child(self.audio_route(channel)),
+            );
+        }
+        if let Some(clip) = self.selected_clip() {
+            let beats = clip.beat_range(self.session.tempo());
             let value = if clip.is_audio() {
                 editor::CLIP_GAIN
             } else {
@@ -672,10 +843,13 @@ impl FoilApp {
             content = content.child(
                 section(m::CLIP, colors)
                     .child(key_value(
-                        clip.name,
-                        format!("{} {}", m::BARS, m::clip_bars(clip.start, clip.end)),
+                        clip.shared_name(),
+                        format!("{} {}", m::BARS, m::clip_bars(beats.start, beats.end)),
                         colors,
                     ))
+                    .when_some(self.audio_source_detail(), |d, (metadata, _)| {
+                        d.child(div().text_color(colors.secondary).child(metadata))
+                    })
                     .child(self.parameter_row(Site::Inspector, clip.param(), value, cx)),
             );
         } else {
@@ -695,23 +869,38 @@ impl FoilApp {
                     .flex_none()
                     .h_8()
                     .px_3()
+                    .gap_2()
+                    .justify_between()
                     .border_b_1()
                     .border_color(colors.hairline)
                     .child(
                         div()
+                            .id("inspector-heading")
+                            .test_support()
+                            .role(Role::Heading)
+                            .aria_label(messages::INSPECTOR)
+                            .flex_none()
                             .font_family(TITLE)
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(messages::INSPECTOR),
                     )
-                    .child(div().flex_1())
                     .child(
                         div()
                             .id(name_id)
+                            .test_support()
                             .track_focus(&owner)
                             .focus_visible(|d| d.bg(colors.selected).text_color(colors.ink))
+                            .role(Role::Label)
+                            .aria_label(name.clone())
+                            .min_w_0()
+                            .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_sm()
-                            .child(id.name()),
+                            .tooltip({
+                                let name = name.clone();
+                                move |window, cx| Tooltip::new(name.clone()).build(window, cx)
+                            })
+                            .child(name),
                     ),
             )
             .child(
@@ -734,13 +923,10 @@ impl FoilApp {
             .into_any_element()
     }
 
-    fn parameter_row(
-        &self,
-        site: Site,
-        param: Param,
-        label: &'static str,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn parameter_row(&self, site: Site, param: Param, label: &str, cx: &mut Context<Self>) -> Div {
+        let Some(value) = self.value(param) else {
+            return div();
+        };
         let colors = palette(cx);
         row()
             .h_6()
@@ -750,10 +936,13 @@ impl FoilApp {
                 div()
                     .text_color(colors.secondary)
                     .text_ellipsis()
-                    .child(label),
+                    .child(SharedString::from(label)),
             )
             .child(self.inline_slider(site, param, cx))
-            .child(self.readout(site, param, cx).px_0())
+            .children(
+                self.readout(site, param, value, cx)
+                    .map(|button| button.px_0()),
+            )
     }
 
     fn inline_slider(&self, site: Site, param: Param, cx: &mut Context<Self>) -> Div {
@@ -762,6 +951,12 @@ impl FoilApp {
             .h_6()
             .min_w_0()
             .child(self.slider(site, param, false, cx))
+    }
+
+    fn route_destination(&self, id: ChannelId) -> Option<SharedString> {
+        self.session
+            .channel(ChannelId::Master)
+            .map(|master| m::destination(id, master.name()).into())
     }
 
     fn slot_button(
@@ -773,16 +968,16 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Button {
-        let id = channel.id;
+        let id = channel.id();
         let inserts = matches!(list, SlotList::Inserts(_));
         let (key, kind, count, eq) = match list {
             SlotList::Inserts(eq) => (
                 "mix-inserts",
                 OverlayKind::Inserts,
-                channel.inserts.len(),
+                channel.inserts().len(),
                 eq,
             ),
-            SlotList::Sends => ("mix-sends", OverlayKind::Sends, channel.sends.len(), None),
+            SlotList::Sends => ("mix-sends", OverlayKind::Sends, channel.sends().len(), None),
         };
         let button_id = channel_id(key, id);
         let trigger = keyed_focus(button_id.clone(), true, window, cx);
@@ -805,7 +1000,7 @@ impl FoilApp {
         } else {
             format!("S{count}")
         };
-        let accessible = m::slot_list_name(id, inserts, count);
+        let accessible = m::slot_list_name(channel.name(), inserts, count);
         let tooltip = eq.map_or_else(|| accessible.clone(), track_copy::review_description);
         let fallback = fallback.clone();
         let b = button(button_id, label)
@@ -832,18 +1027,19 @@ impl FoilApp {
 
     fn device_button(
         &self,
-        slot: DeviceSlot,
+        slot: DeviceSlot<'_>,
         fallback: Option<&FocusHandle>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Button {
         let DeviceSlot {
             site,
-            channel: id,
+            channel,
             device,
             eq,
             room_for_value,
         } = slot;
+        let id = channel.id();
         let button_id = device_id(site, "device", id, device);
         let kind = OverlayKind::Device(device);
         let restore = self
@@ -859,7 +1055,7 @@ impl FoilApp {
             keyed_focus(button_id.clone(), true, window, cx)
         };
         let opened = self.mixer.shows(id, kind);
-        let accessible = m::open_device(id, device);
+        let accessible = m::open_device(channel.name(), device);
         let label = if let Some(change) = eq {
             m::eq_short(change, room_for_value)
         } else if site == DeviceSite::Strip {
@@ -901,13 +1097,14 @@ impl FoilApp {
     fn bypass_button(
         &self,
         site: DeviceSite,
-        id: ChannelId,
+        channel: &Channel,
         device: DeviceId,
         cx: &mut Context<Self>,
     ) -> Button {
+        let id = channel.id();
         let bypassed = self.session.bypassed(id, device);
         let colors = palette(cx);
-        let accessible = m::device_action(id, device, bypassed);
+        let accessible = m::device_action(channel.name(), device, bypassed);
         let icon = if bypassed {
             IconName::PowerOff
         } else {
@@ -943,9 +1140,9 @@ impl FoilApp {
             .toggled(bypassed)
             .selected(bypassed)
             .when(bypassed, |b| b.bg(colors.warn).text_color(colors.on_signal))
-            .on_click(
-                cx.listener(move |app, _, _, cx| app.execute(Command::Bypass(id, device), cx)),
-            )
+            .on_click(cx.listener(move |app, _, window, cx| {
+                app.execute(Command::Bypass(id, device), window, cx)
+            }))
     }
 
     fn eq_summary(&self, change: Row, colors: Palette) -> Div {
@@ -1006,6 +1203,19 @@ impl FoilApp {
             })
     }
 
+    pub(crate) fn reconcile_mixer(&mut self) {
+        let bank_len = self.session.channels().len().saturating_sub(1);
+        self.mixer.first = self.mixer.first.min(bank_len.saturating_sub(1));
+        if self
+            .mixer
+            .overlay
+            .as_ref()
+            .is_some_and(|overlay| self.session.channel(overlay.channel).is_none())
+        {
+            self.mixer.overlay = None;
+        }
+    }
+
     fn open_mixer(
         &mut self,
         channel: ChannelId,
@@ -1016,6 +1226,7 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) {
         self.cancel_adjustment(window, cx);
+        self.time.clear_drop_preview();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         self.mixer.overlay = Some(Overlay {
@@ -1062,13 +1273,13 @@ impl FoilApp {
         let overlay = self.mixer.overlay.as_ref()?;
         let colors = palette(cx);
         let id = overlay.channel;
-        let channel = self.session.channel(id);
+        let channel = self.session.channel(id)?;
         let review = self.session.review(self.transport.beat);
         let eq = eq_row(review, id);
         let mut body = column().gap_1();
         let title = match overlay.kind {
             OverlayKind::Inserts => {
-                for (ix, device) in channel.inserts.iter().copied().enumerate() {
+                for (ix, device) in channel.inserts().iter().copied().enumerate() {
                     body = body.child(
                         row()
                             .h_8()
@@ -1077,7 +1288,7 @@ impl FoilApp {
                             .child(self.device_button(
                                 DeviceSlot {
                                     site: DeviceSite::Slots,
-                                    channel: id,
+                                    channel,
                                     device,
                                     eq: eq.filter(|_| device == DeviceId::Eq),
                                     room_for_value: true,
@@ -1091,21 +1302,23 @@ impl FoilApp {
                                     .text_color(colors.secondary)
                                     .child(m::device_status(self.session.bypassed(id, device))),
                             )
-                            .child(self.bypass_button(DeviceSite::Slots, id, device, cx)),
+                            .child(self.bypass_button(DeviceSite::Slots, channel, device, cx)),
                     );
                 }
-                m::panel_title(id, m::INSERTS)
+                m::panel_title(channel.name(), m::INSERTS)
             }
             OverlayKind::Sends => {
-                for &(destination, _) in channel.sends {
-                    body = body.child(self.parameter_row(
-                        Site::Slots,
-                        Param::Send(id, destination),
-                        destination.name(),
-                        cx,
-                    ));
+                for &(destination, _) in channel.sends() {
+                    if let Some(destination) = self.session.channel(destination) {
+                        body = body.child(self.parameter_row(
+                            Site::Slots,
+                            Param::Send(id, destination.id()),
+                            destination.name(),
+                            cx,
+                        ));
+                    }
                 }
-                m::panel_title(id, m::SENDS)
+                m::panel_title(channel.name(), m::SENDS)
             }
             OverlayKind::Device(device) => {
                 let bypassed = self.session.bypassed(id, device);
@@ -1119,18 +1332,20 @@ impl FoilApp {
                         .h_8()
                         .justify_between()
                         .child(div().child(status))
-                        .child(self.bypass_button(DeviceSite::Dialog, id, device, cx)),
+                        .child(self.bypass_button(DeviceSite::Dialog, channel, device, cx)),
                 );
                 if device == DeviceId::Eq
-                    && let Some(change) = review
-                        .rows
-                        .into_iter()
-                        .find(|change| change.proposed.channel == id)
+                    && let Some(change) = review.and_then(|review| {
+                        review
+                            .rows
+                            .into_iter()
+                            .find(|change| change.proposed.channel == id)
+                    })
                 {
                     body = body.child(self.eq_details(change, colors));
                 }
                 body = body.child(div().text_color(colors.secondary).child(m::VISUAL_DEVICE));
-                m::device_name(id, device)
+                m::device_name(channel.name(), device)
             }
         };
         let back = matches!(overlay.kind, OverlayKind::Device(_)) && overlay.return_slot.is_some();
@@ -1228,8 +1443,8 @@ impl FoilApp {
     }
 }
 
-fn eq_row(review: ReviewState, id: ChannelId) -> Option<Row> {
-    review
+fn eq_row(review: Option<ReviewState>, id: ChannelId) -> Option<Row> {
+    review?
         .rows
         .into_iter()
         .find(|change| change.proposed.channel == id && change.status != Status::Discarded)
@@ -1400,18 +1615,18 @@ fn meter_bands(db: f32) -> [f32; 3] {
     [ratio(db.min(-12.)), ratio(db.min(-3.)), ratio(db)]
 }
 
-fn meter(levels: [Option<f32>; 2], colors: Palette) -> Div {
+fn meter(levels: [Option<f32>; 2], holds: [Option<f32>; 2], colors: Palette) -> Div {
     row()
         .items_stretch()
         .flex_none()
         .w(unit(16.))
         .justify_end()
         .gap(unit(2.))
-        .child(meter_rail(levels[0], colors))
-        .child(meter_rail(levels[1], colors))
+        .child(meter_rail(levels[0], holds[0], colors))
+        .child(meter_rail(levels[1], holds[1], colors))
 }
 
-fn meter_rail(level: Option<f32>, colors: Palette) -> Div {
+fn meter_rail(level: Option<f32>, hold: Option<f32>, colors: Palette) -> Div {
     div()
         .relative()
         .w_1()
@@ -1427,15 +1642,17 @@ fn meter_rail(level: Option<f32>, colors: Palette) -> Div {
                 .when(red > amber, |rail| {
                     rail.child(meter_fill(amber, red, colors.danger))
                 })
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom(relative(red))
-                        .h(unit(1.))
-                        .bg(colors.text),
-                )
+        })
+        .when_some(hold.filter(|db| *db > -48.), |rail, db| {
+            rail.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(relative(ratio(db)))
+                    .h(unit(1.))
+                    .bg(colors.text),
+            )
         })
 }
 
@@ -1474,8 +1691,11 @@ mod tests {
 
     #[test]
     fn stereo_meter_keeps_lower_bands_when_only_the_left_peak_enters_red() {
-        let session = crate::session::Session::demo();
-        let [left, right] = session.channel(ChannelId::Drums).levels();
+        let session = foil_project::session::Session::demo();
+        let [left, right] = session
+            .channel(ChannelId::Drums)
+            .expect("demo Drums")
+            .levels();
         let [green, amber, red] = meter_bands(left.unwrap());
         assert_eq!(green, ratio(-12.));
         assert_eq!(amber, ratio(-3.));

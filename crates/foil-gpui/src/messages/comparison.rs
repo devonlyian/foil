@@ -1,9 +1,10 @@
-use crate::{
+use foil_project::{
     review::{Block, Preview, Row, Status},
     session::{BRANCH, ChangeId},
 };
 
 pub(crate) const PROPOSAL: &str = "EQ proposal";
+pub(crate) const NO_PROPOSAL: &str = "No proposal for this project";
 pub(crate) const SCOPE: &str = "Bars 5–8 · Range automation";
 pub(crate) const PARAMETER: &str = "Parameter";
 pub(crate) const BEFORE_VALUE: &str = "Before";

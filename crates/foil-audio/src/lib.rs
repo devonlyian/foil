@@ -1,1 +1,166 @@
-//! Audio I/O drivers, multi-bus DAG mixer, metronome, VST3/CLAP hosting, parameter probe.
+//! Disk-streamed stereo playback, mixing, and output device control.
+
+mod device;
+mod engine;
+mod project;
+mod render;
+mod streaming;
+
+use std::{error::Error, ops::Range};
+
+pub use cpal::DeviceId;
+
+pub use device::{
+    BufferChoice, BufferSupport, DeviceCatalog, DeviceConfig, DeviceRecord, OutputChoice,
+    OutputConfig, OutputSelectionError, SampleFormat, default_output, resolve_output,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use engine::ManualOutput;
+pub use engine::{AudioEngine, EngineStatus, PlaybackState};
+pub use render::{MeterBallistics, MeterFrame, MeterReading, MeterSide, peak_db};
+
+pub use foil_project::time::TICKS_PER_SECOND;
+pub const MAX_TRACKS: usize = foil_project::session::MAX_SOURCE_TRACKS;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StructureKey {
+    pub origin: u64,
+    pub structure_revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct MediaKey {
+    pub id: u64,
+    pub fingerprint: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SourceChannels {
+    Mono,
+    Stereo,
+}
+
+/// A clip's range is absolute and half-open. Its source offset is relative to the original WAV.
+#[derive(Clone, Debug)]
+pub(crate) struct ClipPlan {
+    pub id: u64,
+    pub media: MediaKey,
+    pub channels: SourceChannels,
+    pub range_ticks: Range<u64>,
+    pub source_start_ticks: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TrackPlan {
+    pub id: u64,
+    /// Sorted by start time, without overlap. Order determines dense clip slots.
+    pub clips: Vec<ClipPlan>,
+}
+
+/// Immutable arrangement input. Track and clip IDs label status; neither is an array index.
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectPlan {
+    pub structure: StructureKey,
+    pub tracks: Vec<TrackPlan>,
+    pub mix: MixState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TrackMix {
+    pub gain_db: f32,
+    pub pan_percent: f32,
+    pub audible: bool,
+}
+
+impl Default for TrackMix {
+    fn default() -> Self {
+        Self {
+            gain_db: 0.0,
+            pan_percent: 0.0,
+            audible: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct MasterMix {
+    pub gain_db: f32,
+    pub balance_percent: f32,
+    pub mute: bool,
+}
+
+/// Mix for exactly one structure. Use plan track order and flattened (track, clip) order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct MixState {
+    pub structure: StructureKey,
+    pub tracks: Vec<TrackMix>,
+    pub clip_gains_db: Vec<f32>,
+    pub master: MasterMix,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MixSlot {
+    TrackGain(usize),
+    TrackPan(usize),
+    ClipGain(usize),
+    MasterGain,
+    MasterBalance,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LoopRange {
+    pub range_ticks: Range<u64>,
+    pub minimum_ticks: u64,
+}
+
+pub type SourceError = Box<dyn Error + Send + Sync>;
+
+/// Implementations should report the source name/path in errors. Called only by the disk worker.
+/// `validate` checks the original fingerprint even on converted cache hits; `open` must also
+/// check that the actual opened file matches it, so a path replacement cannot race validation.
+pub trait SourceOpener: Send + Sync + 'static {
+    fn validate(&self, media: MediaKey) -> Result<(), SourceError>;
+    fn open(&self, media: MediaKey, output_hz: u32) -> Result<Box<dyn SourceReader>, SourceError>;
+}
+
+pub trait SourceReader: Send {
+    /// Output-rate coordinates relative to the original source. Mono is duplicated to both sides.
+    /// A short read is valid only at the original's EOF. Corrupt/truncated inputs must error.
+    fn read_at(
+        &mut self,
+        first_output_frame: u64,
+        out: &mut [[f32; 2]],
+    ) -> Result<usize, SourceError>;
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AudioError {
+    #[error("{0}")]
+    Plan(&'static str),
+    #[error(transparent)]
+    Time(#[from] foil_project::time::TimeError),
+    #[error("{count} source tracks are required; Foil supports up to {MAX_TRACKS}")]
+    TrackLimit { count: usize },
+    #[error("Import a WAV file to play.")]
+    Empty,
+    #[error("Output is muted. Resume output, then press Play.")]
+    PanicLatched,
+    #[error(transparent)]
+    Output(#[from] OutputSelectionError),
+    #[error("Could not start the audio thread: {0}")]
+    Thread(#[from] std::io::Error),
+    #[error("{0} audio thread stopped unexpectedly")]
+    ThreadFailed(&'static str),
+}
+
+fn frame_at(ticks: u64, rate_hz: u32) -> u64 {
+    let frames = (u128::from(ticks) * u128::from(rate_hz) + u128::from(TICKS_PER_SECOND / 2))
+        / u128::from(TICKS_PER_SECOND);
+    frames.min(u128::from(u64::MAX)) as u64
+}
+
+fn ticks_at(frame: u64, rate_hz: u32) -> u64 {
+    let ticks = (u128::from(frame) * u128::from(TICKS_PER_SECOND) + u128::from(rate_hz / 2))
+        / u128::from(rate_hz);
+    ticks.min(u128::from(u64::MAX)) as u64
+}

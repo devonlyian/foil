@@ -103,6 +103,21 @@ fn channel(
 ) -> Channel {
     Channel {
         id,
+        name: match id {
+            ChannelId::Vocal => "Vocal",
+            ChannelId::Piano => "Piano",
+            ChannelId::Strings => "Strings",
+            ChannelId::Bass => "Bass",
+            ChannelId::Drums => "Drums",
+            ChannelId::Guitar => "Guitar",
+            ChannelId::Pad => "Pad",
+            ChannelId::Harmony => "Harmony",
+            ChannelId::Reverb => "Reverb",
+            ChannelId::Delay => "Delay",
+            ChannelId::Master => "Master",
+            ChannelId::Audio(_) => unreachable!("demo tracks use fixed IDs"),
+        }
+        .into(),
         inserts,
         sends,
         pan,
@@ -229,9 +244,8 @@ fn midi(
     Clip {
         id,
         channel,
-        name,
-        start: bar_beat(bars.start),
-        end: bar_beat(bars.end),
+        name: name.into(),
+        span: ClipSpan::Demo(bar_beat(bars.start)..bar_beat(bars.end)),
         material: Material::Midi(notes),
         volume: Vec::new(),
     }
@@ -254,9 +268,8 @@ fn audio(
     Clip {
         id,
         channel,
-        name,
-        start,
-        end,
+        name: name.into(),
+        span: ClipSpan::Demo(start..end),
         material: Material::Audio(waveform.peaks),
         volume: Vec::new(),
     }
@@ -700,8 +713,9 @@ mod tests {
         let Material::Audio(peaks) = &clip.material else {
             panic!("expected an audio clip")
         };
-        let first = ((start - clip.start) * BINS_PER_BEAT) as usize;
-        let last = ((end - clip.start) * BINS_PER_BEAT) as usize;
+        let beats = clip.beat_range(&crate::time::TempoMap::demo());
+        let first = ((start - beats.start) * BINS_PER_BEAT) as usize;
+        let last = ((end - beats.start) * BINS_PER_BEAT) as usize;
         &peaks[first..last]
     }
 
@@ -713,7 +727,7 @@ mod tests {
             clips
                 .iter()
                 .find(|clip| clip.channel == id)
-                .map(|clip| clip.start)
+                .map(|clip| clip.beat_range(&crate::time::TempoMap::demo()).start)
         };
         assert_eq!(detailed_entry(ChannelId::Vocal), Some(16.0));
         assert_eq!(detailed_entry(ChannelId::Bass), Some(16.0));
@@ -794,10 +808,11 @@ mod tests {
         );
         for clip in &clips {
             if let Material::Midi(notes) = &clip.material {
+                let beats = clip.beat_range(&crate::time::TempoMap::demo());
                 assert!(notes.iter().all(|note| {
-                    note.start >= clip.start
+                    note.start >= beats.start
                         && note.duration > 0.0
-                        && note.start + note.duration <= clip.end
+                        && note.start + note.duration <= beats.end
                 }));
             }
         }

@@ -1,9 +1,9 @@
 use crate::{
     arrange::{FoilApp, button, column, row},
     messages::adjustment as m,
-    session::{ChannelId, ClipId, Command, Param, Session},
     theme::{MONO, palette, unit},
 };
+use foil_project::session::{ChannelId, ClipId, Command, Param, Session};
 use gpui_kit::{
     base::{FocusTrapElement as _, Slider, SliderIndicator, SliderThumb, SliderTrack},
     component::{
@@ -15,7 +15,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 const GAIN_MARKS: [(f32, f32); 6] = [
     (-48., 0.),
@@ -86,8 +86,8 @@ struct ControlId(Param, Site);
 
 impl ControlId {
     fn id(self, kind: &str) -> SharedString {
-        fn channel(c: ChannelId) -> &'static str {
-            match c {
+        fn channel(c: ChannelId) -> Cow<'static, str> {
+            Cow::Borrowed(match c {
                 ChannelId::Vocal => "vocal",
                 ChannelId::Piano => "piano",
                 ChannelId::Strings => "strings",
@@ -99,7 +99,8 @@ impl ControlId {
                 ChannelId::Reverb => "reverb",
                 ChannelId::Delay => "delay",
                 ChannelId::Master => "master",
-            }
+                ChannelId::Audio(id) => return Cow::Owned(format!("audio-{id}")),
+            })
         }
         let site = self.1.key();
         let id = match self.0 {
@@ -108,15 +109,16 @@ impl ControlId {
             Param::Pan(c) => format!("{kind}-{site}-{}-pan", channel(c)),
             Param::ClipGain(c) | Param::Velocity(c) => {
                 let clip = match c {
-                    ClipId::Take3 => "take3",
-                    ClipId::Take4 => "take4",
-                    ClipId::Piano => "piano",
-                    ClipId::Strings => "strings",
-                    ClipId::Bass => "bass",
-                    ClipId::Drums => "drums",
-                    ClipId::Guitar => "guitar",
-                    ClipId::Pad => "pad",
-                    ClipId::Harmony => "harmony",
+                    ClipId::Take3 => Cow::Borrowed("take3"),
+                    ClipId::Take4 => Cow::Borrowed("take4"),
+                    ClipId::Piano => Cow::Borrowed("piano"),
+                    ClipId::Strings => Cow::Borrowed("strings"),
+                    ClipId::Bass => Cow::Borrowed("bass"),
+                    ClipId::Drums => Cow::Borrowed("drums"),
+                    ClipId::Guitar => Cow::Borrowed("guitar"),
+                    ClipId::Pad => Cow::Borrowed("pad"),
+                    ClipId::Harmony => Cow::Borrowed("harmony"),
+                    ClipId::Audio(id) => Cow::Owned(format!("clip-{id}")),
                 };
                 let kind_of_value = if matches!(self.0, Param::ClipGain(_)) {
                     "clip-gain"
@@ -130,14 +132,17 @@ impl ControlId {
     }
 }
 
-fn name(session: &Session, param: Param) -> String {
-    match param {
-        Param::Gain(c) => m::parameter(c.name(), m::GAIN),
-        Param::Send(c, to) => m::parameter(c.name(), &m::send(to.name())),
-        Param::Pan(c) => m::parameter(c.name(), m::PAN),
-        Param::ClipGain(c) => m::parameter(session.clip(c).name, m::CLIP_GAIN),
-        Param::Velocity(c) => m::parameter(session.clip(c).name, m::VELOCITY),
-    }
+fn name(session: &Session, param: Param) -> Option<String> {
+    Some(match param {
+        Param::Gain(c) => m::parameter(session.channel(c)?.name(), m::GAIN),
+        Param::Send(c, to) => m::parameter(
+            session.channel(c)?.name(),
+            &m::send(session.channel(to)?.name()),
+        ),
+        Param::Pan(c) => m::parameter(session.channel(c)?.name(), m::PAN),
+        Param::ClipGain(c) => m::parameter(session.clip(c)?.name(), m::CLIP_GAIN),
+        Param::Velocity(c) => m::parameter(session.clip(c)?.name(), m::VELOCITY),
+    })
 }
 
 fn suffix(param: Param) -> &'static str {
@@ -208,6 +213,7 @@ fn keyboard_value(param: Param, current: f32, key: &str, fine: bool) -> Option<f
 
 struct Control {
     state: Entity<SliderState>,
+    _subscription: Subscription,
     focus: FocusHandle,
     name: SharedString,
     slider_id: SharedString,
@@ -284,8 +290,9 @@ struct NumericEdit {
 
 pub(crate) struct Adjustments {
     controls: BTreeMap<ControlId, Control>,
-    _subscriptions: Vec<Subscription>,
+    _input_subscription: Subscription,
     pointer: Option<PointerDrag>,
+    releasing: Option<ControlId>,
     live: Option<LiveValue>,
     input: Entity<InputState>,
     entry: Option<NumericEdit>,
@@ -294,14 +301,60 @@ pub(crate) struct Adjustments {
 
 impl Adjustments {
     pub(crate) fn new(session: &Session, window: &mut Window, cx: &mut Context<FoilApp>) -> Self {
-        let mut controls = BTreeMap::new();
-        let mut subscriptions = Vec::new();
+        let input = cx.new(|cx| InputState::new(window, cx));
+        let subscription = cx.subscribe_in(&input, window, |app, _, event, w, cx| {
+            if matches!(
+                event,
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false
+                }
+            ) {
+                app.confirm_numeric(w, cx);
+            }
+        });
+        let mut adjustments = Self {
+            controls: BTreeMap::new(),
+            _input_subscription: subscription,
+            pointer: None,
+            releasing: None,
+            live: None,
+            input,
+            entry: None,
+            trap: cx.focus_handle(),
+        };
+        adjustments.reconcile(session, window, cx);
+        adjustments
+    }
+
+    pub(crate) fn reconcile(
+        &mut self,
+        session: &Session,
+        window: &mut Window,
+        cx: &mut Context<FoilApp>,
+    ) {
+        self.controls.retain(|id, _| session.value(id.0).is_some());
         let mut add = |param: Param, sites: &[Site]| {
             let (min, max) = param.bounds();
-            let initial = session.value(param);
-            let name = SharedString::from(name(session, param));
+            let Some(initial) = session.value(param) else {
+                return;
+            };
+            let mut caption: Option<SharedString> = None;
             for &site in sites {
                 let id = ControlId(param, site);
+                let std::collections::btree_map::Entry::Vacant(entry) = self.controls.entry(id)
+                else {
+                    continue;
+                };
+                let caption = match &caption {
+                    Some(caption) => caption.clone(),
+                    None => {
+                        let Some(name) = name(session, param) else {
+                            return;
+                        };
+                        caption.insert(name.into()).clone()
+                    }
+                };
                 let state = cx.new(|_| {
                     let state = SliderState::new()
                         .min(min)
@@ -314,61 +367,51 @@ impl Adjustments {
                         state
                     }
                 });
-                subscriptions.push(cx.subscribe_in(
-                    &state,
-                    window,
-                    move |app, _, event, window, cx| {
-                        app.slider_event(id, event, window, cx);
-                    },
-                ));
-                controls.insert(
-                    id,
-                    Control {
-                        state,
-                        focus: cx.focus_handle().tab_stop(true),
-                        name: name.clone(),
-                        slider_id: id.id("slider"),
-                        readout_id: id.id("readout"),
-                    },
-                );
+                let subscription =
+                    cx.subscribe_in(&state, window, move |app, sender, event, window, cx| {
+                        if app
+                            .adjustments
+                            .controls
+                            .get(&id)
+                            .is_some_and(|control| control.state == *sender)
+                        {
+                            app.slider_event(id, event, window, cx);
+                        }
+                    });
+                entry.insert(Control {
+                    state,
+                    _subscription: subscription,
+                    focus: cx.focus_handle().tab_stop(true),
+                    name: caption,
+                    slider_id: id.id("slider"),
+                    readout_id: id.id("readout"),
+                });
             }
         };
         use Site::*;
         for c in session.channels() {
-            add(Param::Gain(c.id), &[Strip, Inspector, Header]);
-            add(Param::Pan(c.id), &[Strip, Inspector]);
-            for &(to, _) in c.sends {
-                add(Param::Send(c.id, to), &[Strip, Inspector, Slots]);
+            add(Param::Gain(c.id()), &[Strip, Inspector, Header]);
+            add(Param::Pan(c.id()), &[Strip, Inspector]);
+            for &(to, _) in c.sends() {
+                add(Param::Send(c.id(), to), &[Strip, Inspector, Slots]);
             }
         }
         for clip in session.clips() {
             add(clip.param(), &[Inspector, Editor]);
         }
-        let input = cx.new(|cx| InputState::new(window, cx));
-        subscriptions.push(cx.subscribe_in(&input, window, |app, _, event, w, cx| {
-            if matches!(
-                event,
-                InputEvent::PressEnter {
-                    secondary: false,
-                    shift: false
-                }
-            ) {
-                app.confirm_numeric(w, cx);
-            }
-        }));
-        Self {
-            controls,
-            _subscriptions: subscriptions,
-            pointer: None,
-            live: None,
-            input,
-            entry: None,
-            trap: cx.focus_handle(),
-        }
     }
 
     pub(crate) fn editing(&self) -> bool {
         self.entry.is_some()
+    }
+
+    pub(crate) fn composing(&self, cx: &App) -> bool {
+        self.editing() && self.input.read(cx).is_composing()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn numeric_input(&self) -> Entity<InputState> {
+        self.input.clone()
     }
 
     fn set_control_value(control: &Control, value: f32, window: &mut Window, cx: &mut App) {
@@ -390,12 +433,35 @@ impl Adjustments {
 }
 
 impl FoilApp {
-    pub(crate) fn value(&self, param: Param) -> f32 {
+    pub(crate) fn live_audio_adjustment(&self) -> Option<(Param, f32)> {
         self.adjustments
             .live
             .as_ref()
-            .filter(|live| live.control.0 == param)
-            .map_or_else(|| self.session.value(param), |live| live.value)
+            .map(|live| (live.control.0, live.value))
+    }
+
+    pub(crate) fn value(&self, param: Param) -> Option<f32> {
+        let committed = self.session.value(param)?;
+        Some(
+            self.adjustments
+                .live
+                .as_ref()
+                .filter(|live| live.control.0 == param)
+                .map_or(committed, |live| live.value),
+        )
+    }
+
+    pub(crate) fn reconcile_adjustment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_adjustment_drag(window, cx);
+        if self
+            .adjustments
+            .entry
+            .as_ref()
+            .is_some_and(|entry| !self.adjustments.controls.contains_key(&entry.control))
+        {
+            self.adjustments.entry = None;
+            self.focus.focus(window, cx);
+        }
     }
 
     pub(crate) fn sync_adjustments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -403,12 +469,14 @@ impl FoilApp {
             .adjustments
             .live
             .as_ref()
-            .is_some_and(|live| self.session.value(live.control.0) != live.original);
+            .is_some_and(|live| self.session.value(live.control.0) != Some(live.original));
         if adjusted_param_changed {
             self.end_adjustment_drag(window, cx);
         }
         for (id, control) in &self.adjustments.controls {
-            Adjustments::set_control_value(control, self.value(id.0), window, cx);
+            if let Some(value) = self.value(id.0) {
+                Adjustments::set_control_value(control, value, window, cx);
+            }
         }
     }
 
@@ -421,6 +489,15 @@ impl FoilApp {
     ) {
         match event {
             SliderEvent::Change(value) => {
+                if self.adjustments.releasing != Some(id)
+                    && !self
+                        .adjustments
+                        .pointer
+                        .as_ref()
+                        .is_some_and(|drag| drag.control == id)
+                {
+                    return;
+                }
                 // Base snaps from the minimum; quantize decimal dB here so returning
                 // to the original tenth really is a no-op in the project history.
                 let value = value.end();
@@ -429,7 +506,9 @@ impl FoilApp {
                 } else {
                     (value * 10.).round() / 10.
                 };
-                let original = self.session.value(id.0);
+                let Some(original) = self.session.value(id.0) else {
+                    return;
+                };
                 let previous = self.value(id.0);
                 self.adjustments.live = Some(LiveValue {
                     control: id,
@@ -437,32 +516,52 @@ impl FoilApp {
                     value,
                 });
                 self.adjustments.sync_param(id.0, value, window, cx);
-                if previous != value {
+                if previous != Some(value) {
+                    self.sync_audio_mix(Some((id.0, value)));
                     cx.notify();
                 }
             }
             SliderEvent::Release(_) => {
-                if let Some(live) = self.adjustments.live.take_if(|live| live.control == id) {
-                    self.execute(Command::Set(id.0, live.value), cx);
+                if self
+                    .adjustments
+                    .releasing
+                    .take_if(|control| *control == id)
+                    .is_some()
+                    && let Some(live) = self.adjustments.live.take_if(|live| live.control == id)
+                {
+                    self.execute(Command::Set(id.0, live.value), window, cx);
                 }
             }
         }
     }
 
-    fn end_adjustment_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let pointer = self.adjustments.pointer.take();
-        let live = self.adjustments.live.take();
-        if let Some(live) = live {
-            self.adjustments.sync_param(
-                live.control.0,
-                self.session.value(live.control.0),
-                window,
-                cx,
-            );
-            true
-        } else {
-            pointer.is_some()
+    pub(crate) fn end_adjustment_drag(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let pointer = self.adjustments.pointer.take().map(|drag| drag.control);
+        let releasing = self.adjustments.releasing.take();
+        let live = self.adjustments.live.take().map(|live| live.control);
+        let Some(control) = live.or(releasing).or(pointer) else {
+            return false;
+        };
+        if pointer.is_some() {
+            cx.stop_active_drag(window);
         }
+        if let Some(slider) = self.adjustments.controls.get(&control) {
+            slider
+                .state
+                .update(cx, |state, cx| state.handle_release(cx));
+        }
+        if let Some(committed) = self.session.value(control.0) {
+            self.adjustments
+                .sync_param(control.0, committed, window, cx);
+        }
+        if live.is_some() {
+            self.sync_audio_mix(None);
+        }
+        true
     }
 
     fn press_slider(
@@ -474,10 +573,14 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) {
         self.end_adjustment_drag(window, cx);
-        let control = &self.adjustments.controls[&id];
+        let Some(control) = self.adjustments.controls.get(&id) else {
+            return;
+        };
         control.focus.focus(window, cx);
         if event.click_count == 2 {
-            self.execute(Command::Set(id.0, self.session.reset_value(id.0)), cx);
+            if let Some(value) = self.session.reset_value(id.0) {
+                self.execute(Command::Set(id.0, value), window, cx);
+            }
             return;
         }
         let state = control.state.read(cx);
@@ -553,6 +656,7 @@ impl FoilApp {
             self.move_slider(id, event.position, event.modifiers.shift, window, cx);
         }
         self.adjustments.pointer = None;
+        self.adjustments.releasing = Some(id);
         self.adjustments.controls[&id]
             .state
             .update(cx, |state, cx| state.handle_release(cx));
@@ -566,7 +670,9 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = ControlId(param, site);
-        let control = &self.adjustments.controls[&id];
+        let Some(control) = self.adjustments.controls.get(&id) else {
+            return div().into_any_element();
+        };
         let state = &control.state;
         let p = palette(cx);
         let axis = if vertical {
@@ -691,14 +797,13 @@ impl FoilApp {
                 if m.modified() {
                     return;
                 }
-                if let Some(next) = keyboard_value(
-                    param,
-                    app.session.value(param),
-                    &keys.key,
-                    keys.modifiers.shift,
-                ) {
+                if let Some(next) = app
+                    .session
+                    .value(param)
+                    .and_then(|value| keyboard_value(param, value, &keys.key, keys.modifiers.shift))
+                {
                     app.end_adjustment_drag(w, cx);
-                    app.execute(Command::Set(param, next), cx);
+                    app.execute(Command::Set(param, next), w, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -748,29 +853,39 @@ impl FoilApp {
         .into_any_element()
     }
 
-    pub(crate) fn readout(&self, site: Site, param: Param, cx: &mut Context<Self>) -> Button {
+    pub(crate) fn readout(
+        &self,
+        site: Site,
+        param: Param,
+        value: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<Button> {
         let id = ControlId(param, site);
-        let value = self.value(param);
-        let control = &self.adjustments.controls[&id];
+        let control = self.adjustments.controls.get(&id)?;
         let label = SharedString::from(m::edit(&control.name, &readout_text(param, value, true)));
-        button(
-            control.readout_id.clone(),
-            readout_text(
-                param,
-                value,
-                matches!(site, Site::Inspector | Site::Editor | Site::Slots),
-            ),
+        Some(
+            button(
+                control.readout_id.clone(),
+                readout_text(
+                    param,
+                    value,
+                    matches!(site, Site::Inspector | Site::Editor | Site::Slots),
+                ),
+            )
+            .when(site == Site::Strip, |b| b.xsmall())
+            .font_family(MONO)
+            .accessibility_label(label.clone())
+            .tooltip(label)
+            .on_click(cx.listener(move |app, _, w, cx| app.open_numeric(id, w, cx))),
         )
-        .when(site == Site::Strip, |b| b.xsmall())
-        .font_family(MONO)
-        .accessibility_label(label.clone())
-        .tooltip(label)
-        .on_click(cx.listener(move |app, _, w, cx| app.open_numeric(id, w, cx)))
     }
 
     fn open_numeric(&mut self, control: ControlId, window: &mut Window, cx: &mut Context<Self>) {
         self.end_adjustment_drag(window, cx);
-        let value = self.session.value(control.0);
+        let Some(value) = self.session.value(control.0) else {
+            return;
+        };
+        self.time.clear_drop_preview();
         self.adjustments.entry = Some(NumericEdit {
             control,
             restore: window.focused(cx),
@@ -814,7 +929,11 @@ impl FoilApp {
         };
         let param = entry.control.0;
         self.close_numeric(window, cx);
-        self.execute(Command::Set(param, value), cx);
+        if self.session.value(param) == Some(value) {
+            cx.notify();
+        } else {
+            self.execute(Command::Set(param, value), window, cx);
+        }
     }
 
     pub(crate) fn cancel_adjustment(

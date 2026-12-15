@@ -8,7 +8,7 @@ use gpui_kit::{
 use super::open;
 use crate::{initialize, theme};
 
-async fn choose_view(cx: &mut TestAppContext, handle: AnyWindowHandle, label: &str) {
+pub(super) async fn choose_view(cx: &mut TestAppContext, handle: AnyWindowHandle, label: &str) {
     cx.update_window(handle, |_, window, cx| {
         window.click("view", cx);
         let mut menu = window.within("popup-menu");

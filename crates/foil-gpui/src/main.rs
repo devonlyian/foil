@@ -3,28 +3,68 @@ mod app_assets;
 mod arrange;
 mod browser;
 mod comparison;
-mod demo;
 mod editor;
-mod history;
+mod import;
 mod layout;
 mod messages;
 mod mixer;
-mod review;
-mod session;
+mod output;
 mod theme;
 mod timeline;
 mod transport;
+mod waveforms;
 
 use arrange::FoilApp;
 use gpui_kit::{component::TitleBar, *};
 
+enum SessionMode {
+    Audio,
+    Demo,
+    #[cfg(test)]
+    ManualAudio(Box<foil_audio::AudioEngine>),
+    #[cfg(test)]
+    ManualAudioRecovery {
+        initial: foil_audio::AudioError,
+        retry: Box<foil_audio::AudioEngine>,
+    },
+}
+
+struct AudioWindowLease(std::rc::Weak<()>);
+impl Global for AudioWindowLease {}
+
 fn open_app(
     options: WindowOptions,
+    mode: SessionMode,
     cx: &mut App,
 ) -> Task<anyhow::Result<(AnyWindowHandle, Entity<FoilApp>)>> {
-    gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| FoilApp::new(window, cx))
+    let lease = if matches!(mode, SessionMode::Demo) {
+        None
+    } else {
+        if cx
+            .try_global::<AudioWindowLease>()
+            .is_some_and(|lease| lease.0.strong_count() != 0)
+        {
+            return cx.spawn(async |_| Err(anyhow::anyhow!(messages::output::ALREADY_OPEN)));
+        }
+        let lease = std::rc::Rc::new(());
+        cx.set_global(AudioWindowLease(std::rc::Rc::downgrade(&lease)));
+        Some(lease)
+    };
+    gpui_kit::open_window(options, cx, move |window, cx| {
+        cx.new(|cx| FoilApp::new(mode, lease, window, cx))
     })
+}
+
+fn arrange_options(cx: &App) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1280.), px(800.)),
+            cx,
+        ))),
+        window_min_size: Some(size(px(640.), px(480.))),
+        ..TitleBar::window_options()
+    }
 }
 fn initialize(cx: &mut App) -> anyhow::Result<()> {
     gpui_kit::init(cx);
@@ -42,23 +82,15 @@ fn main() {
                 cx.quit();
                 return;
             }
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1280.), px(800.)),
-                    cx,
-                ))),
-                window_min_size: Some(size(px(640.), px(480.))),
-                ..TitleBar::window_options()
-            };
-            open_app(options, cx).detach_and_log_err(cx);
+            open_app(arrange_options(cx), SessionMode::Audio, cx).detach_and_log_err(cx);
         });
 }
 
 #[cfg(test)]
 mod tests {
+    mod audio;
     mod responsive;
-    use super::FoilApp;
+    use super::{FoilApp, SessionMode};
     use gpui_kit::{
         AnyWindowHandle, AppContext, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions,
         px, size, test::TestWindowExt,
@@ -68,12 +100,21 @@ mod tests {
         width: f32,
         height: f32,
     ) -> (AnyWindowHandle, Entity<FoilApp>) {
+        open_mode(cx, width, height, SessionMode::Demo).await
+    }
+
+    async fn open_mode(
+        cx: &mut TestAppContext,
+        width: f32,
+        height: f32,
+        mode: SessionMode,
+    ) -> (AnyWindowHandle, Entity<FoilApp>) {
         let bounds = Bounds::new(Default::default(), size(px(width), px(height)));
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..Default::default()
         };
-        cx.update(|cx| super::open_app(options, cx))
+        cx.update(|cx| super::open_app(options, mode, cx))
             .await
             .expect("open Foil window")
     }
@@ -107,7 +148,8 @@ mod tests {
 
     #[gpui_kit::test]
     async fn timeline_geometry_and_direct_edit(cx: &mut TestAppContext) {
-        use crate::{layout::Dock, session::ClipId};
+        use crate::layout::Dock;
+        use foil_project::session::ClipId;
         use gpui_kit::point;
         cx.update(super::initialize).unwrap();
         for (width, height, axis, x1, x2, playhead, lane) in [
@@ -148,7 +190,7 @@ mod tests {
 
     #[gpui_kit::test]
     async fn mixer_bank_and_device_focus(cx: &mut TestAppContext) {
-        use crate::session::{ChannelId, DeviceId};
+        use foil_project::session::{ChannelId, DeviceId};
         cx.update(super::initialize).unwrap();
         let (h, view) = open(cx, 1280., 800.).await;
         cx.update_window(h, |_, w, cx| {
@@ -193,7 +235,7 @@ mod tests {
 
     #[gpui_kit::test]
     async fn send_keys_reset_and_numeric_validation(cx: &mut TestAppContext) {
-        use crate::session::{
+        use foil_project::session::{
             ChannelId::{Reverb, Vocal},
             Param,
         };
@@ -212,12 +254,12 @@ mod tests {
             ] {
                 w.press(key, cx);
                 assert!(
-                    (view.read(cx).session.value(send) - value).abs() < 0.001,
+                    (view.read(cx).session.value(send).expect("demo send") - value).abs() < 0.001,
                     "{key}"
                 );
             }
             w.double_click(slider, cx);
-            assert_eq!(view.read(cx).session.value(send), -12.);
+            assert_eq!(view.read(cx).session.value(send), Some(-12.));
             assert_eq!(view.read(cx).session.history().past().len(), 5);
             w.click("readout-strip-vocal-gain", cx);
             for invalid in ["", "abc", "inf", "7"] {
@@ -227,7 +269,7 @@ mod tests {
                 w.press("enter", cx);
                 assert_eq!(w.find("adjustment-input").value(), Some(invalid));
                 assert!(w.find("adjustment-range").visible());
-                assert_eq!(view.read(cx).session.value(Param::Gain(Vocal)), -2.4);
+                assert_eq!(view.read(cx).session.value(Param::Gain(Vocal)), Some(-2.4));
             }
             w.press("secondary-a", cx);
             w.input("-4", cx);
@@ -237,14 +279,14 @@ mod tests {
         cx.run_until_parked();
         cx.update(|cx| {
             let app = view.read(cx);
-            assert_eq!(app.session.value(Param::Gain(Vocal)), -4.);
+            assert_eq!(app.session.value(Param::Gain(Vocal)), Some(-4.));
             assert_eq!(app.session.history().past().len(), 6);
         });
     }
 
     #[gpui_kit::test]
     async fn clip_gestures_are_live_local_and_cancellable(cx: &mut TestAppContext) {
-        use crate::session::{ChannelId, ClipId, Param};
+        use foil_project::session::{ChannelId, ClipId, Param};
         use gpui_kit::{MouseButton::Left, point, test::TestEventExt};
         cx.update(super::initialize).unwrap();
         let (h, view) = open(cx, 1280., 800.).await;
@@ -288,11 +330,11 @@ mod tests {
                 .unwrap();
             cx.run_until_parked();
             cx.update_window(h, |_, w, cx| {
-                assert_eq!(view.read(cx).value(param), after);
-                assert_eq!(view.read(cx).session.value(param), before);
+                assert_eq!(view.read(cx).value(param), Some(after));
+                assert_eq!(view.read(cx).session.value(param), Some(before));
                 w.press("escape", cx);
                 w.pointer_up(end, Left, cx);
-                assert_eq!(view.read(cx).value(param), before);
+                assert_eq!(view.read(cx).value(param), Some(before));
             })
             .unwrap();
             let history = cx.update(|cx| view.read(cx).session.history().past().len());
@@ -302,19 +344,22 @@ mod tests {
             .unwrap();
             cx.run_until_parked();
             cx.update_window(h, |_, w, cx| {
-                assert_eq!(view.read(cx).session.value(param), after);
+                assert_eq!(view.read(cx).session.value(param), Some(after));
                 assert_eq!(view.read(cx).session.history().past().len(), history + 1);
                 w.click("edit", cx);
                 w.click("edit", cx);
-                assert_eq!(view.read(cx).value(param), after);
+                assert_eq!(view.read(cx).value(param), Some(after));
                 w.click("undo", cx);
-                assert_eq!(view.read(cx).value(param), before);
+                assert_eq!(view.read(cx).value(param), Some(before));
                 w.click("redo", cx);
-                assert_eq!(view.read(cx).value(param), after);
+                assert_eq!(view.read(cx).value(param), Some(after));
                 let s = &view.read(cx).session;
-                assert_eq!(s.value(Param::ClipGain(ClipId::Take4)), 0.);
-                assert_eq!(s.value(Param::Gain(ChannelId::Vocal)), -2.4);
-                assert_eq!(s.channel(ChannelId::Vocal).peak_dbfs, Some(-6.2));
+                assert_eq!(s.value(Param::ClipGain(ClipId::Take4)), Some(0.));
+                assert_eq!(s.value(Param::Gain(ChannelId::Vocal)), Some(-2.4));
+                assert_eq!(
+                    s.channel(ChannelId::Vocal).expect("demo Vocal").peak_dbfs(),
+                    Some(-6.2)
+                );
             })
             .unwrap();
         }
@@ -322,7 +367,7 @@ mod tests {
 
     #[gpui_kit::test]
     async fn mix_approval_and_discard_use_one_history(cx: &mut TestAppContext) {
-        use crate::session::{ChangeId, ChannelId, Param};
+        use foil_project::session::{ChangeId, ChannelId, Param};
         use gpui_kit::point;
         let gain = Param::Gain(ChannelId::Vocal);
         cx.update(super::initialize).unwrap();
@@ -348,7 +393,7 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         cx.update_window(h, |_, w, cx| {
-            assert_eq!(view.read(cx).session.value(gain), -4.);
+            assert_eq!(view.read(cx).session.value(gain), Some(-4.));
             assert_eq!(view.read(cx).session.history().past().len(), 1);
             w.click("apply-selected", cx);
             assert_eq!(w.find("selection-count").label(), Some("0 of 1 selected"));
@@ -371,14 +416,28 @@ mod tests {
                     .is_none()
             );
             w.click("undo", cx);
-            assert_eq!(view.read(cx).session.review(18.).pending, 1);
+            assert_eq!(
+                view.read(cx)
+                    .session
+                    .review(18.)
+                    .expect("demo review")
+                    .pending,
+                1
+            );
             w.click("undo", cx);
-            assert_eq!(view.read(cx).session.review(18.).pending, 2);
-            assert_eq!(view.read(cx).session.value(gain), -4.);
+            assert_eq!(
+                view.read(cx)
+                    .session
+                    .review(18.)
+                    .expect("demo review")
+                    .pending,
+                2
+            );
+            assert_eq!(view.read(cx).session.value(gain), Some(-4.));
             w.click("undo", cx);
             assert!(!view.read(cx).session.dirty());
             w.click("redo", cx);
-            assert_eq!(view.read(cx).session.value(gain), -4.);
+            assert_eq!(view.read(cx).session.value(gain), Some(-4.));
             w.click("header-mute-Piano", cx);
             assert!(view.read(cx).session.history().future().is_empty());
         })
@@ -387,20 +446,27 @@ mod tests {
 
     #[gpui_kit::test]
     async fn blocked_batch_and_location_return(cx: &mut TestAppContext) {
-        use crate::session::{ChannelId, ClipId};
+        use foil_project::session::{ChannelId, ClipId};
         cx.update(super::initialize).unwrap();
         let (h, view) = open(cx, 1280., 800.).await;
         cx.update_window(h, |_, w, cx| {
             w.render_frame(cx);
             w.click("check-PianoEq", cx);
             w.click("inspector-bypass-Vocal-Eq", cx);
-            let review = view.read(cx).session.review(18.);
+            let review = view.read(cx).session.review(18.).expect("demo review");
             assert_eq!(review.selected, 2);
             assert!(!review.can_apply);
             assert_eq!(review.rows.map(|r| r.active), [false, true]);
             assert_eq!(w.find("apply-selected").disabled(), Some(true));
             w.click("apply-selected", cx);
-            assert_eq!(view.read(cx).session.review(18.).pending, 2);
+            assert_eq!(
+                view.read(cx)
+                    .session
+                    .review(18.)
+                    .expect("demo review")
+                    .pending,
+                2
+            );
             w.click("inspector-bypass-Vocal-Eq", cx);
             w.double_click("timeline-clip-Take4", cx);
             w.click("timeline-overview", cx);
@@ -418,7 +484,7 @@ mod tests {
             assert_eq!(app.time.viewport(), prior);
             assert_eq!(app.panels.dock, Some(crate::layout::Dock::Edit));
             assert_eq!(app.transport.beat, 18.);
-            assert_eq!(app.session.review(18.).selected, 2);
+            assert_eq!(app.session.review(18.).expect("demo review").selected, 2);
             assert!(!app.session.dirty());
         })
         .unwrap();
@@ -426,7 +492,7 @@ mod tests {
 
     #[gpui_kit::test]
     async fn keyboard_review_and_text_undo_do_not_cross_scopes(cx: &mut TestAppContext) {
-        use crate::session::{ChangeId, ChannelId};
+        use foil_project::session::{ChangeId, ChannelId};
         cx.update(super::initialize).unwrap();
         let (h, view) = open(cx, 1280., 800.).await;
         cx.update_window(h, |_, w, cx| {
@@ -484,10 +550,8 @@ mod tests {
 
     #[gpui_kit::test]
     async fn function_keys_and_browser_preserve_the_session(cx: &mut TestAppContext) {
-        use crate::{
-            layout::{Dock, Side},
-            session::ChannelId,
-        };
+        use crate::layout::{Dock, Side};
+        use foil_project::session::ChannelId;
         cx.update(super::initialize).unwrap();
         let (h, view) = open(cx, 1280., 800.).await;
         cx.update_window(h, |_, w, cx| {
@@ -533,7 +597,7 @@ mod tests {
 
     #[gpui_kit::test]
     async fn approve_and_restore_from_keyboard_only(cx: &mut TestAppContext) {
-        use crate::session::ChangeId;
+        use foil_project::session::ChangeId;
         cx.update(super::initialize).unwrap();
         let (h, view) = open(cx, 1280., 800.).await;
         cx.update_window(h, |_, w, cx| {

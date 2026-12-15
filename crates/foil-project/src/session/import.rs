@@ -1,0 +1,248 @@
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
+
+use super::*;
+
+impl SourceInfo {
+    fn duration(&self) -> Result<Time, EditError> {
+        let invalid = || EditError::InvalidSource(self.canonical_path.clone());
+        if !self.path().is_absolute() || !matches!(self.channels, 1 | 2) || self.total_frames == 0 {
+            return Err(invalid());
+        }
+        let duration =
+            Time::from_frames(self.total_frames, self.rate_hz).map_err(|err| match err {
+                crate::time::TimeError::Overflow => {
+                    EditError::TimeOverflow(self.canonical_path.clone())
+                }
+                _ => invalid(),
+            })?;
+        let data_bytes = u128::from(self.total_frames)
+            * u128::from(self.channels)
+            * u128::from(self.format.bits_per_sample() / 8);
+        if 44 + data_bytes + data_bytes % 2 > u128::from(self.byte_len) {
+            return Err(invalid());
+        }
+        Ok(duration)
+    }
+
+    fn display_stem(&self, id: u64) -> Cow<'_, str> {
+        self.path().file_stem().map_or_else(
+            || Cow::Owned(format!("Audio {id}")),
+            |stem| stem.to_string_lossy(),
+        )
+    }
+}
+
+#[derive(Default)]
+struct Names {
+    used: HashSet<Arc<str>>,
+    next_suffix: HashMap<Arc<str>, usize>,
+}
+
+impl Names {
+    fn new(names: impl Iterator<Item = Arc<str>>) -> Self {
+        Self {
+            used: names.collect(),
+            next_suffix: HashMap::new(),
+        }
+    }
+
+    fn reserve(&mut self, base: Arc<str>) -> Arc<str> {
+        if self.used.insert(Arc::clone(&base)) {
+            return base;
+        }
+        let suffix = self.next_suffix.entry(Arc::clone(&base)).or_insert(2);
+        loop {
+            let name: Arc<str> = format!("{base} ({suffix})").into();
+            *suffix += 1;
+            if self.used.insert(Arc::clone(&name)) {
+                return name;
+            }
+        }
+    }
+}
+
+fn next_id(next: &mut u64) -> Result<u64, EditError> {
+    let id = *next;
+    *next = id.checked_add(1).ok_or(EditError::Exhausted)?;
+    Ok(id)
+}
+
+impl Session {
+    pub(super) fn prepare_import(&self, batch: ImportBatch) -> Result<ImportDelta, EditError> {
+        if self.is_demo() {
+            return Err(EditError::Unavailable);
+        }
+        let ImportBatch {
+            origin,
+            base_revision,
+            sources,
+            at,
+            placement,
+        } = batch;
+        if origin != self.origin || base_revision != self.revision {
+            return Err(EditError::StaleImport);
+        }
+        if sources.is_empty() {
+            return Err(EditError::EmptyImport);
+        }
+        let new_channels = match placement {
+            Placement::SeparateTracks => sources.len(),
+            Placement::Sequence { target: None } => 1,
+            Placement::Sequence { target: Some(id) } => {
+                if !id.is_source() || self.channel(id).is_none() {
+                    return Err(EditError::InvalidTarget(id));
+                }
+                0
+            }
+        };
+        let channel_ix = self.channels.len() - 1;
+        let required = channel_ix.saturating_add(new_channels);
+        if required > MAX_SOURCE_TRACKS {
+            return Err(EditError::TrackLimit {
+                required,
+                limit: MAX_SOURCE_TRACKS,
+            });
+        }
+        let (mut target, limit) = match placement {
+            Placement::SeparateTracks | Placement::Sequence { target: None } => (None, None),
+            Placement::Sequence { target: Some(id) } => {
+                // A sequence is contiguous, so only the first existing interval at or after
+                // the insertion point can be the first collision in the new batch.
+                let limit = self
+                    .clips
+                    .iter()
+                    .filter(|clip| clip.channel == id)
+                    .filter_map(|clip| clip.time_range())
+                    .filter(|time| time.end > at)
+                    .map(|time| time.start)
+                    .min();
+                (Some(id), limit)
+            }
+        };
+        let mut delta = ImportDelta {
+            channel_ix,
+            clip_ix: self.clips.len(),
+            media_ix: self.media.len(),
+            channels: Vec::with_capacity(new_channels),
+            clips: Vec::with_capacity(sources.len()),
+            media: Vec::new(),
+            before_end: self.end_time,
+            after_end: self.end_time,
+        };
+        let mut channel_names = if new_channels == 0 {
+            Names::default()
+        } else {
+            Names::new(self.channels.iter().map(Channel::shared_name))
+        };
+        let mut clip_names = Names::new(self.clips.iter().map(|clip| clip.shared_name()));
+        let mut media_ids: HashMap<_, _> = self
+            .media
+            .iter()
+            .map(|media| (Arc::clone(&media.fingerprint), media.id))
+            .collect();
+        let (mut next_channel, mut next_clip, mut next_media) =
+            (self.next_channel, self.next_clip, self.next_media);
+        let mut start = at;
+        for source in sources {
+            let end = start
+                .checked_add(source.duration()?)
+                .map_err(|_| EditError::TimeOverflow(source.canonical_path.clone()))?;
+            if limit.is_some_and(|limit| end > limit) {
+                return Err(EditError::Overlap(source.canonical_path));
+            }
+            let clip_number = next_id(&mut next_clip)?;
+            let base_name: Arc<str> = Arc::from(source.display_stem(clip_number).as_ref());
+            let channel = if let Some(id) = target {
+                id
+            } else {
+                let track_number = next_id(&mut next_channel)?;
+                let id = ChannelId::Audio(track_number);
+                let name = if source.path().file_stem().is_some() {
+                    Arc::clone(&base_name)
+                } else {
+                    Arc::from(format!("Audio {track_number}"))
+                };
+                delta
+                    .channels
+                    .push(Channel::plain(id, channel_names.reserve(name)));
+                id
+            };
+            let source_frames = 0..source.total_frames;
+            let media_id = if let Some(&id) = media_ids.get(&source) {
+                id
+            } else {
+                let id = MediaId(next_id(&mut next_media)?);
+                let fingerprint = Arc::new(source);
+                media_ids.insert(Arc::clone(&fingerprint), id);
+                delta.media.push(MediaSource { id, fingerprint });
+                id
+            };
+            delta.clips.push(Arc::new(Clip {
+                id: ClipId::Audio(clip_number),
+                channel,
+                name: clip_names.reserve(base_name),
+                span: ClipSpan::Wav {
+                    time: start..end,
+                    source_frames,
+                },
+                material: Material::Wav(media_id),
+                volume: Vec::new(),
+            }));
+            delta.after_end = delta.after_end.max(end);
+            if matches!(placement, Placement::Sequence { .. }) {
+                target = Some(channel);
+                start = end;
+            }
+        }
+        Ok(delta)
+    }
+
+    pub(super) fn write_import(&mut self, delta: &ImportDelta, forward: bool) {
+        if forward {
+            self.channels.splice(
+                delta.channel_ix..delta.channel_ix,
+                delta.channels.iter().cloned(),
+            );
+            self.clips.extend(delta.clips.iter().cloned());
+            self.media.extend(delta.media.iter().cloned());
+            for channel in &delta.channels {
+                self.mix.values.insert(Param::Gain(channel.id), 0.);
+                self.mix.values.insert(Param::Pan(channel.id), 0.);
+                if let ChannelId::Audio(id) = channel.id {
+                    self.next_channel = self.next_channel.max(id + 1);
+                }
+            }
+            for clip in &delta.clips {
+                self.mix.values.insert(clip.param(), 0.);
+                if let ClipId::Audio(id) = clip.id {
+                    self.next_clip = self.next_clip.max(id + 1);
+                }
+            }
+            if let Some(media) = delta.media.last() {
+                self.next_media = self.next_media.max(media.id.get() + 1);
+            }
+            self.end_time = delta.after_end;
+        } else {
+            // Undo is LIFO: later users of any newly created MediaId were undone first.
+            // Sources borrowed from older imports are not part of this delta.
+            self.channels
+                .drain(delta.channel_ix..delta.channel_ix + delta.channels.len());
+            self.clips.truncate(delta.clip_ix);
+            self.media.truncate(delta.media_ix);
+            for channel in &delta.channels {
+                self.mix.values.remove(&Param::Gain(channel.id));
+                self.mix.values.remove(&Param::Pan(channel.id));
+            }
+            for clip in &delta.clips {
+                self.mix.values.remove(&clip.param());
+            }
+            self.end_time = delta.before_end;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

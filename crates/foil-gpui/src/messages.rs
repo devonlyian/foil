@@ -1,7 +1,10 @@
 pub(crate) mod adjustment;
 pub(crate) mod comparison;
 pub(crate) mod editor;
+pub(crate) mod history;
+pub(crate) mod import;
 pub(crate) mod mixer;
+pub(crate) mod output;
 pub(crate) mod timeline;
 pub(crate) mod transport;
 pub const VISUAL: &str = "Visual only · No audio or disk save";

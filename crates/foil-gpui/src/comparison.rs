@@ -13,10 +13,13 @@ use crate::{
     arrange::{FoilApp, button, column, row},
     layout::{Layout, Side},
     messages::{self, comparison as m},
-    review::{PROPOSAL_BRANCH, Preview, REQUEST, ReviewState, Row, Status},
-    session::{Automation, ChangeId, Command, RANGE},
     theme::{BODY_SIZE, KOREAN, MONO, Palette, palette, unit},
     timeline::TimeAxis,
+};
+
+use foil_project::{
+    review::{PROPOSAL_BRANCH, Preview, REQUEST, ReviewState, Row, Status},
+    session::{Automation, ChangeId, Command, RANGE},
 };
 
 const CONTEXT: &str = "FoilComparison";
@@ -85,61 +88,69 @@ impl FoilApp {
             .py_2()
             .gap_1()
             .when(history, |d| d.child(self.project_history(p, cx)))
-            .child(
-                column()
-                    .gap_1()
+            .when(review.is_none() && !history, |d| {
+                d.child(status_label("no-proposal", m::NO_PROPOSAL, p.secondary))
+            })
+            .when_some(review, |content, review| {
+                content
                     .child(
-                        row()
-                            .justify_between()
-                            .child(heading(m::PROPOSAL))
-                            .child(muted(m::SCOPE, p)),
+                        column()
+                            .gap_1()
+                            .child(
+                                row()
+                                    .justify_between()
+                                    .child(heading(m::PROPOSAL))
+                                    .child(muted(m::SCOPE, p)),
+                            )
+                            .child(
+                                div()
+                                    .font_family(KOREAN)
+                                    .text_size(BODY_SIZE)
+                                    .child(REQUEST),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO)
+                                    .text_color(p.secondary)
+                                    .child(m::branch(PROPOSAL_BRANCH)),
+                            ),
                     )
+                    .child(self.audition(review, p, cx))
                     .child(
-                        div()
-                            .font_family(KOREAN)
-                            .text_size(BODY_SIZE)
-                            .child(REQUEST),
+                        column()
+                            .child(diff_header(p))
+                            .children(review.rows.map(|row| self.diff_row(row, p, cx))),
                     )
-                    .child(
-                        div()
-                            .font_family(MONO)
-                            .text_color(p.secondary)
-                            .child(m::branch(PROPOSAL_BRANCH)),
-                    ),
-            )
-            .child(self.audition(review, p, cx))
-            .child(
-                column()
-                    .child(diff_header(p))
-                    .children(review.rows.map(|row| self.diff_row(row, p, cx))),
-            )
-            .when(
-                review
-                    .rows
-                    .iter()
-                    .any(|row| row.status != Status::Discarded),
-                |d| {
-                    let [vocal, piano] = self.session.review(RANGE.end).rows;
-                    d.child(plot(
-                        review,
-                        [vocal.current_db, piano.current_db],
-                        self.transport.beat,
-                        p,
-                    ))
-                },
-            )
-            .child(self.proposal_details(p, cx))
-            .when(!history, |d| {
-                d.child(
-                    column().gap_1().child(
-                        Input::new(&self.draft)
-                            .small()
-                            .id("draft")
-                            .bg(p.control)
-                            .accessibility_id("draft")
-                            .aria_label(m::FOLLOW_UP),
-                    ),
-                )
+                    .when(
+                        review
+                            .rows
+                            .iter()
+                            .any(|row| row.status != Status::Discarded),
+                        |d| {
+                            d.when_some(self.session.review(RANGE.end), |d, at_end| {
+                                let [vocal, piano] = at_end.rows;
+                                d.child(plot(
+                                    review,
+                                    [vocal.current_db, piano.current_db],
+                                    self.transport.beat,
+                                    p,
+                                ))
+                            })
+                        },
+                    )
+                    .child(self.proposal_details(p, cx))
+                    .when(!history, |d| {
+                        d.child(
+                            column().gap_1().child(
+                                Input::new(&self.draft)
+                                    .small()
+                                    .id("draft")
+                                    .bg(p.control)
+                                    .accessibility_id("draft")
+                                    .aria_label(m::FOLLOW_UP),
+                            ),
+                        )
+                    })
             });
 
         column()
@@ -175,7 +186,9 @@ impl FoilApp {
                     )
                     .vertical_scrollbar(scroll),
             )
-            .child(self.review_decisions(review, p, cx).px(inset))
+            .when_some(review, |d, review| {
+                d.child(self.review_decisions(review, p, cx).px(inset))
+            })
             .into_any_element()
     }
 
@@ -192,7 +205,11 @@ impl FoilApp {
                             .px_2()
                             .selected(!review.preview)
                             .on_click(cx.listener(|app, _, _, cx| {
-                                if app.session.preview {
+                                if app
+                                    .session
+                                    .review(app.transport.beat)
+                                    .is_some_and(|review| review.preview)
+                                {
                                     app.session.set_preview(false);
                                     cx.notify();
                                 }
@@ -204,7 +221,11 @@ impl FoilApp {
                             .px_2()
                             .selected(review.preview)
                             .on_click(cx.listener(|app, _, _, cx| {
-                                if !app.session.preview {
+                                if app
+                                    .session
+                                    .review(app.transport.beat)
+                                    .is_some_and(|review| !review.preview)
+                                {
                                     app.session.set_preview(true);
                                     cx.notify();
                                 }
@@ -384,20 +405,18 @@ impl FoilApp {
                             .primary()
                             .px_2()
                             .disabled(!review.can_apply)
-                            .on_click(
-                                cx.listener(|app, _, _, cx| {
-                                    app.execute(Command::ApplySelected, cx)
-                                }),
-                            ),
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.execute(Command::ApplySelected, window, cx)
+                            })),
                     )
                     .child(
                         button("discard", m::DISCARD)
                             .outline()
                             .px_2()
                             .tooltip(m::DISCARD_HINT)
-                            .on_click(
-                                cx.listener(|app, _, _, cx| app.execute(Command::Discard, cx)),
-                            ),
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.execute(Command::Discard, window, cx)
+                            })),
                     )
                 })
                 .when(!pending, |d| {
@@ -464,13 +483,17 @@ impl FoilApp {
                         button("history-undo", messages::UNDO)
                             .outline()
                             .disabled(past.is_empty())
-                            .on_click(cx.listener(|app, _, _, cx| app.execute(Command::Undo, cx))),
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.execute(Command::Undo, window, cx)
+                            })),
                     )
                     .child(
                         button("history-redo", messages::REDO)
                             .outline()
                             .disabled(future.is_empty())
-                            .on_click(cx.listener(|app, _, _, cx| app.execute(Command::Redo, cx))),
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.execute(Command::Redo, window, cx)
+                            })),
                     ),
             )
             .when(past.is_empty() && future.is_empty(), |d| {
@@ -478,14 +501,14 @@ impl FoilApp {
             })
             .children(past.iter().enumerate().map(|(ix, edit)| {
                 history_entry(
-                    edit.description(),
+                    messages::history::description(&self.session, edit),
                     (ix + 1 == past.len()).then_some(m::NEXT_UNDO),
                     p,
                 )
             }))
             .children(future.iter().enumerate().map(|(ix, edit)| {
                 history_entry(
-                    edit.description(),
+                    messages::history::description(&self.session, edit),
                     Some(if ix == 0 { m::NEXT_REDO } else { m::UNDONE }),
                     p,
                 )
@@ -853,13 +876,13 @@ fn plot_rect(
 #[cfg(test)]
 mod tests {
     use super::{ChangeId, PLOT_FIRST_BEAT, PLOT_SPAN, TimeAxis, plot_points, plot_y, point};
-    use crate::session::Session;
+    use foil_project::session::Session;
 
     #[test]
     fn plot_gains_share_one_linear_axis_with_the_grid() {
         let mut session = Session::demo();
         session.set_checked(ChangeId::PianoEq, true);
-        let rows = session.review(18.).rows;
+        let rows = session.review(18.).expect("demo review").rows;
         let axis = TimeAxis::new(PLOT_FIRST_BEAT, PLOT_SPAN, 240.);
         for (row, offset) in rows.into_iter().zip([48., 64.]) {
             let points = plot_points(axis, row.curve.unwrap(), 0.);
@@ -880,7 +903,9 @@ mod tests {
     #[test]
     fn plot_uses_the_return_value_at_the_end_boundary() {
         let session = Session::demo();
-        let curve = session.review(18.).rows[0].curve.unwrap();
+        let curve = session.review(18.).expect("demo review").rows[0]
+            .curve
+            .unwrap();
         let axis = TimeAxis::new(PLOT_FIRST_BEAT, PLOT_SPAN, 300.);
         let points = plot_points(axis, curve, -0.5);
         assert_eq!(points[3], point(250., 56.));

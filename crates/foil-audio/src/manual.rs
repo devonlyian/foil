@@ -213,7 +213,7 @@ impl ManualOutput {
     }
 
     #[cfg(test)]
-    pub(super) fn cache_counts(&self) -> (usize, usize) {
-        self.disk.cache_counts()
+    pub(super) fn cache_usage(&self) -> (usize, usize) {
+        self.disk.cache_usage()
     }
 }

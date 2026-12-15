@@ -1549,8 +1549,8 @@ mod tests {
             self.output.render(out, channels);
         }
 
-        fn cache_counts(&self) -> (usize, usize) {
-            self.output.cache_counts()
+        fn cache_usage(&self) -> (usize, usize) {
+            self.output.cache_usage()
         }
     }
 
@@ -1982,21 +1982,62 @@ mod tests {
     }
 
     #[test]
-    fn starvation_saturation_and_rate_changes_preserve_the_right_position() {
-        let plan = session(1, 96_000, SourceChannels::Stereo);
-        let waveform = |_: u64, frame: u64, hz: u32| [0.25 + frame as f32 / (4. * hz as f32), 0.];
-        let (mut driver, _) = driver(plan, waveform, 2);
+    fn seek_preroll_counts_only_pages_from_the_current_epoch() {
+        let plan = session(1, 48_000, SourceChannels::Stereo);
+        let waveform = |_: u64, frame: u64, _: u32| [0.125 + frame as f32 / 48_000., 0.];
+        let (mut driver, reads) = driver(plan, waveform, 1);
         driver.play().unwrap();
+        for _ in 0..4 {
+            assert!(driver.pump());
+        }
+        let mut out = [0.; 2];
+        driver.render(&mut out, 2);
+        pair(&out, waveform(1, 0, HZ));
+
+        let target = 8 * 2048;
+        driver.seek(target * FRAME);
+        // The callback still holds a partially consumed page and the ready
+        // queue has three old pages ahead of the three new ones.
         for _ in 0..3 {
             assert!(driver.pump());
         }
-        let mut out = vec![10.; (PAGE_COUNT * PAGE_FRAMES + 7) * 2];
-        driver.render(&mut out[..2], 2);
-        assert_eq!(out[..2], [0., 0.]);
-        assert_eq!(driver.poll().state, PlaybackState::Buffering);
-        assert_eq!(pump(&mut driver), 5);
+        assert_eq!(reads.calls.load(Relaxed), 7);
         driver.render(&mut out, 2);
+        assert_eq!(out, [0.; 2]);
+        let status = driver.poll();
+        assert_eq!(status.state, PlaybackState::Buffering);
+        assert_eq!(status.position_frames, Some(target));
+        assert_eq!(status.dropouts, 0);
+
+        assert!(driver.pump());
+        driver.render(&mut out, 2);
+        pair(&out, waveform(1, target, HZ));
+        assert_eq!(driver.poll().position_frames, Some(target + 1));
+    }
+
+    #[test]
+    fn starvation_saturation_and_rate_changes_preserve_the_right_position() {
+        let plan = session(1, 96_000, SourceChannels::Stereo);
+        let waveform = |_: u64, frame: u64, hz: u32| [0.25 + frame as f32 / (4. * hz as f32), 0.];
+        let (mut driver, reads) = driver(plan, waveform, 2);
+        driver.play().unwrap();
+        let mut out = vec![10.; (PAGE_COUNT * PAGE_FRAMES + 7) * 2];
+        for ready in 1..=3 {
+            assert!(driver.pump());
+            assert_eq!(reads.calls.load(Relaxed), ready);
+            driver.render(&mut out[..2], 2);
+            assert_eq!(out[..2], [0., 0.]);
+            let status = driver.poll();
+            assert_eq!(status.state, PlaybackState::Buffering);
+            assert_eq!(status.position_frames, Some(0));
+            assert_eq!(status.dropouts, 0);
+        }
+        assert!(driver.pump());
+        driver.render(&mut out[..2], 2);
         pair(&out, waveform(1, 0, HZ));
+        assert_eq!(driver.poll().state, PlaybackState::Playing);
+        assert_eq!(pump(&mut driver), 4);
+        driver.render(&mut out[2..], 2);
         pair(
             &out[(PAGE_COUNT * PAGE_FRAMES - 1) * 2..],
             waveform(1, (PAGE_COUNT * PAGE_FRAMES - 1) as u64, HZ),
@@ -2011,11 +2052,24 @@ mod tests {
         assert_eq!(status.position_frames, Some(ready_at));
         assert_eq!(status.dropouts, 1);
         assert_eq!(status.state, PlaybackState::Buffering);
-        driver.render(&mut out[..2], 2);
-        assert_eq!(driver.poll().dropouts, 1);
-        pump(&mut driver);
+        let before_refill = reads.calls.load(Relaxed);
+        for ready in 1..=3 {
+            assert!(driver.pump());
+            assert_eq!(reads.calls.load(Relaxed), before_refill + ready);
+            driver.render(&mut out[..2], 2);
+            assert_eq!(out[..2], [0., 0.]);
+            let status = driver.poll();
+            assert_eq!(status.state, PlaybackState::Buffering);
+            assert_eq!(status.position_frames, Some(ready_at));
+            assert_eq!(status.dropouts, 1);
+        }
+        assert!(driver.pump());
+        // The priority signal can release waveform work as soon as the
+        // rebuffer threshold is met, even before the next callback.
+        assert_eq!(driver.poll().state, PlaybackState::Playing);
         driver.render(&mut out[..2], 2);
         pair(&out, waveform(1, ready_at, HZ));
+        assert_eq!(driver.poll().dropouts, 1);
         pump(&mut driver);
         driver.seek(FRAME * 1900);
         driver.seek(FRAME * 32_000);
@@ -2043,6 +2097,9 @@ mod tests {
         assert_eq!(changed.position_frames, Some(frame_at(elapsed, 44_100)));
         assert!(changed.actual.is_none());
         assert!(changed.last_error.is_none());
+        assert!(!driver.pump());
+        assert_eq!(driver.cache_usage(), (0, 0));
+        assert_eq!(reads.open.load(Relaxed), 0);
         driver.play().unwrap();
         pump(&mut driver);
         driver.render(&mut out[..2], 2);
@@ -2082,7 +2139,7 @@ mod tests {
         assert_eq!(installed.track_ids.as_ref(), &[801]);
         assert!(installed.last_error.is_none());
         assert_eq!(pump(&mut driver), 0);
-        assert_eq!(driver.cache_counts().0, 1);
+        assert_eq!(driver.cache_usage().0, 1);
         assert!(matches!(driver.play(), Err(AudioError::PanicLatched)));
         driver.select_rate(44_100).unwrap();
         driver.resume_output();
@@ -2132,17 +2189,26 @@ mod tests {
         assert_eq!(reads.calls.load(Relaxed), 32 * (PAGE_COUNT + 1));
 
         let mut block = [0.; PAGE_FRAMES * 2];
-        for _ in 0..130 {
+        for _ in 0..121 {
             driver.render(&mut block, 2);
-            pump(&mut driver);
+            assert_eq!(pump(&mut driver), 1);
         }
-        assert_eq!(
-            driver.cache_counts(),
-            (32, (64 * 1024 * 1024) / (PAGE_FRAMES * 8))
-        );
+        assert_eq!(driver.cache_usage(), (32, 64 * 1024 * 1024));
         assert!(reads.frames.load(Relaxed) < 10_000_000);
+
+        let before_seek = reads.calls.load(Relaxed);
+        driver.seek(128 * PAGE_FRAMES as u64 * FRAME);
+        driver.render(&mut out, 2);
+        assert!(driver.pump());
+        assert_eq!(reads.calls.load(Relaxed), before_seek);
+        driver.seek(0);
+        driver.render(&mut out, 2);
+        assert!(driver.pump());
+        assert_eq!(reads.calls.load(Relaxed), before_seek + 32);
+
         driver.shutdown();
         assert_eq!(pump(&mut driver), 0);
+        assert_eq!(driver.cache_usage(), (0, 0));
         assert_eq!(reads.open.load(Relaxed), 0);
     }
 
@@ -2163,8 +2229,9 @@ mod tests {
         pair(&out, [0.64, 0.0]);
         pair(&out[2..], [0.005, 0.0]);
         assert_eq!(reads.calls.load(Relaxed), 129);
-        assert_eq!(reads.max_open.load(Relaxed), MAX_TRACKS);
-        assert_eq!(driver.cache_counts(), (MAX_TRACKS, 129));
+        assert_eq!(reads.max_open.load(Relaxed), 128);
+        assert_eq!(reads.open.load(Relaxed), 128);
+        assert_eq!(driver.cache_usage(), (128, 129 * 2048 * 8));
     }
 
     #[test]

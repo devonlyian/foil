@@ -604,22 +604,120 @@ impl DiskPump {
                 }
             }
         }
-        let ready = (PAGE_COUNT - pipe.ready.slots()).min(cursor.produced);
-        if ready >= PREROLL || (ready != 0 && cursor.at_end && pipe.held.is_none()) {
-            self.signals.open(epoch);
+        // While running, the callback could drain the queue and mark it starved
+        // after we count the ready pages. Only count once consumption is gated.
+        if matches!(self.signals.state(), (current, Gate::Waiting | Gate::Starved) if current == epoch)
+        {
+            let ready = (PAGE_COUNT - pipe.ready.slots()).min(cursor.produced);
+            if ready >= PREROLL || (ready != 0 && cursor.at_end && pipe.held.is_none()) {
+                self.signals.open(epoch);
+            }
         }
         Ok(wrote)
     }
 
     #[cfg(test)]
-    pub fn cache_counts(&self) -> (usize, usize) {
-        (
-            self.cache.readers.values.len(),
-            self.cache.pages.values.len(),
-        )
+    pub fn cache_usage(&self) -> (usize, usize) {
+        let pcm_bytes = self
+            .cache
+            .pages
+            .values
+            .values()
+            .map(|(_, page)| size_of_val(page.frames.as_ref()))
+            .sum();
+        (self.cache.readers.values.len(), pcm_bytes)
     }
 }
 
 pub(crate) fn is_prereading(gate: Gate) -> bool {
     matches!(gate, Gate::Waiting | Gate::Running | Gate::Starved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ClipPlan, MixState, SourceError, TICKS_PER_SECOND, TrackMix};
+
+    struct Silence;
+
+    impl SourceOpener for Silence {
+        fn validate(&self, _: MediaKey) -> Result<(), SourceError> {
+            Ok(())
+        }
+
+        fn open(&self, _: MediaKey, _: u32) -> Result<Box<dyn SourceReader>, SourceError> {
+            Ok(Box::new(Self))
+        }
+    }
+
+    impl SourceReader for Silence {
+        fn read_at(&mut self, _: u64, out: &mut [[f32; 2]]) -> Result<usize, SourceError> {
+            out.fill([0.0; 2]);
+            Ok(out.len())
+        }
+    }
+
+    #[test]
+    fn full_track_page_pool_caps_pcm_at_sixteen_mib_and_reuses_buffers() {
+        let tracks: Vec<_> = (0..128)
+            .map(|id| TrackPlan {
+                id,
+                clips: vec![ClipPlan {
+                    id,
+                    media: MediaKey {
+                        id: 1,
+                        fingerprint: 1,
+                    },
+                    channels: SourceChannels::Stereo,
+                    range_ticks: 0..TICKS_PER_SECOND,
+                    source_start_ticks: 0,
+                }],
+            })
+            .collect();
+        let mix = MixState {
+            tracks: vec![TrackMix::default(); tracks.len()],
+            clip_gains_db: vec![0.0; tracks.len()],
+            ..MixState::default()
+        };
+        let plan = Prepared::new(&tracks, 48_000, Arc::new(Coefficients::new(&mix)));
+        let signals = Arc::new(Signals::default());
+        let mut disk = DiskPump::new(Arc::clone(&signals));
+        let (pipe, mut render) = pipes();
+        assert_eq!(pipe.ready.slots(), 8);
+        assert_eq!(render.recycle.slots(), 8);
+        disk.set_pipe(Some(pipe));
+        disk.set_request(Some(ReadRequest {
+            epoch: 1,
+            plan: Arc::new(plan),
+            opener: Arc::new(Silence),
+            at: 0,
+            loop_range: None,
+            repeat_short: false,
+        }));
+        signals.request(1, Gate::Waiting);
+
+        let mut buffers = HashSet::new();
+        for pass in 0..2 {
+            for _ in 0..8 {
+                assert!(disk.pump().unwrap());
+            }
+            assert!(!disk.pump().unwrap());
+            let mut pcm_bytes = 0;
+            for _ in 0..8 {
+                let page = render.ready.pop().unwrap();
+                assert_eq!(page.len, 2048);
+                assert_eq!(page.samples.len(), 128 * 2048);
+                pcm_bytes += page.samples.capacity() * size_of::<[f32; 2]>();
+                let buffer = page.samples.as_ptr();
+                if pass == 0 {
+                    assert!(buffers.insert(buffer));
+                } else {
+                    assert!(buffers.remove(&buffer));
+                }
+                assert!(render.recycle.push(page).is_ok());
+            }
+            assert_eq!(render.recycle.slots(), 0);
+            assert_eq!(pcm_bytes, 16 * 1024 * 1024);
+        }
+    }
 }

@@ -749,7 +749,7 @@ impl FoilApp {
             ));
         }
         if let Some(waves) = &mut self.waveforms {
-            waves.demand(views, self.transport.buffering);
+            waves.demand(views);
         }
     }
 

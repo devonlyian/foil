@@ -48,7 +48,6 @@ pub(crate) struct AudioWindow {
     pub(crate) follow: bool,
     pub(crate) project_ready: bool,
     pub(crate) window: AnyWindowHandle,
-    waveform_buffering: bool,
     error: Option<SharedString>,
     meters: BTreeMap<ChannelId, MeterBallistics>,
     last_poll: Instant,
@@ -98,7 +97,6 @@ impl AudioWindow {
             follow: false,
             project_ready: false,
             window: window.window_handle(),
-            waveform_buffering: false,
             error: None,
             meters: BTreeMap::new(),
             last_poll: cx.background_executor().now(),
@@ -324,19 +322,17 @@ impl FoilApp {
             audio.status.state,
             PlaybackState::Opening | PlaybackState::Buffering | PlaybackState::Playing
         );
-        self.transport.buffering = matches!(
-            audio.status.state,
-            PlaybackState::Opening | PlaybackState::Buffering
-        );
+        if let Some(waves) = &mut self.waveforms {
+            waves.set_buffering(matches!(
+                audio.status.state,
+                PlaybackState::Opening | PlaybackState::Buffering
+            ));
+        }
         changed
     }
 
     pub(crate) fn audio_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = self.sync_audio_status(cx);
-        let buffering_changed = self.audio.as_mut().is_some_and(|audio| {
-            std::mem::replace(&mut audio.waveform_buffering, self.transport.buffering)
-                != self.transport.buffering
-        });
         let mut finish_apply = false;
         if let Some(audio) = &mut self.audio {
             let finished = audio
@@ -372,7 +368,7 @@ impl FoilApp {
                 )
         });
         let paged = follows && self.time.follow(self.transport.beat);
-        if paged || buffering_changed {
+        if paged {
             self.refresh_waveforms(window);
         }
         if changed || paged {
@@ -389,7 +385,9 @@ impl FoilApp {
             audio.status.panic_latched = true;
             audio.status.state = PlaybackState::Stopped;
             self.transport.playing = false;
-            self.transport.buffering = false;
+            if let Some(waves) = &mut self.waveforms {
+                waves.set_buffering(false);
+            }
             cx.notify();
         }
     }

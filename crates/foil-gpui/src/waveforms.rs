@@ -40,6 +40,8 @@ struct Source {
     key: SourceKey,
     fingerprint: u64,
     media: MediaSource,
+    #[cfg(test)]
+    build_steps: std::sync::atomic::AtomicUsize,
 }
 
 impl Source {
@@ -180,6 +182,8 @@ impl Waveforms {
                     },
                     fingerprint: hash.finish(),
                     media: media.clone(),
+                    #[cfg(test)]
+                    build_steps: Default::default(),
                 }
             })
             .collect();
@@ -202,24 +206,45 @@ impl Waveforms {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn build_steps(&self) -> usize {
+        self.sources
+            .iter()
+            .map(|source| source.build_steps.load(Ordering::Relaxed))
+            .sum()
+    }
+
     fn publish(&mut self) {
         self.sent_version = self.version;
-        if let Err(error) = self.work.force_send(Work {
-            version: self.version,
-            sources: self.sources.clone(),
-            demand: self
-                .demand
+        let demand = if self.buffering {
+            Vec::new()
+        } else {
+            self.demand
                 .iter()
                 .copied()
                 .filter(|key| !self.ready.contains_key(key))
-                .collect(),
+                .collect()
+        };
+        if let Err(error) = self.work.force_send(Work {
+            version: self.version,
+            sources: self.sources.clone(),
+            demand,
             buffering: self.buffering,
         }) {
             eprintln!("Could not refresh Foil waveforms: {error}");
         }
     }
 
-    pub(crate) fn demand(&mut self, views: Vec<WaveSpan>, buffering: bool) {
+    // A seek and Stop can both happen before the next engine notification.
+    // Publish each transition using the latest viewport, independent of layout.
+    pub(crate) fn set_buffering(&mut self, buffering: bool) {
+        if self.buffering != buffering {
+            self.buffering = buffering;
+            self.publish();
+        }
+    }
+
+    pub(crate) fn demand(&mut self, views: Vec<WaveSpan>) {
         let mut keys = Vec::new();
         let mut unique = HashSet::new();
         for view in views {
@@ -232,10 +257,9 @@ impl Waveforms {
                 }
             }
         }
-        if self.demand == keys && self.version == self.sent_version && self.buffering == buffering {
+        if self.demand == keys && self.version == self.sent_version {
             return;
         }
-        self.buffering = buffering;
         // Publish even if the geometry did not change after a structure update.
         self.ready.retain(|key, _| unique.contains(key));
         self.requested = unique;
@@ -439,7 +463,7 @@ async fn run(work: Receiver<Work>, updates: Sender<Update>, cancelled: Arc<Atomi
         {
             return;
         }
-        // Real-time read-ahead controls this at page boundaries, independently of UI frames.
+        // Check for read-ahead pressure between base tiles, before any more disk work.
         if current.buffering {
             let Ok(message) = work.recv().await else {
                 return;
@@ -609,6 +633,8 @@ fn step(
     cache: &mut PeakCache<SourceKey>,
     cancelled: &AtomicBool,
 ) -> Result<foil_dsp::peaks::BuildStep, (bool, anyhow::Error)> {
+    #[cfg(test)]
+    source.build_steps.fetch_add(1, Ordering::Relaxed);
     validate(source.media.fingerprint()).map_err(|error| (true, error))?;
     job.builder
         .step(cache, cancelled)

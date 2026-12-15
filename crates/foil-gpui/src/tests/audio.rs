@@ -197,6 +197,7 @@ async fn picker_cancellation_and_invalid_batch_leave_the_empty_project_unchanged
         assert!(!app.transport.looping && !app.transport.playing);
         assert!(app.panels.side.is_none());
         assert_eq!(w.find("play").disabled(), Some(true));
+        assert_eq!(w.find("loop").disabled(), Some(true));
         w.press(
             if cfg!(target_os = "macos") {
                 "cmd-i"
@@ -213,8 +214,11 @@ async fn picker_cancellation_and_invalid_batch_leave_the_empty_project_unchanged
     });
     cx.run_until_parked();
     act(cx, h, |w, cx| {
-        assert_eq!(view.read(cx).session.channels()[0].id(), ChannelId::Master);
-        assert!(!view.read(cx).session.dirty());
+        let project = &view.read(cx).session;
+        assert_eq!(project.channels().len(), 1);
+        assert_eq!(project.channels()[0].id(), ChannelId::Master);
+        assert!(project.clips().is_empty() && project.history().past().is_empty());
+        assert!(!project.dirty());
         assert!(w.try_find("import-status").is_none());
         w.click("empty-import-wav", cx);
     });
@@ -224,6 +228,7 @@ async fn picker_cancellation_and_invalid_batch_leave_the_empty_project_unchanged
     cx.update(|cx| {
         let project = &view.read(cx).session;
         assert_eq!(project.channels().len(), 1);
+        assert_eq!(project.channels()[0].id(), ChannelId::Master);
         assert!(project.clips().is_empty() && project.history().past().is_empty());
     });
 }
@@ -505,13 +510,31 @@ async fn undo_last_import_reconciles_views_and_redo_reports_missing_source(
             .any(|b| b.label() == Some("Media unavailable"))
     })
     .await;
-    cx.update(|cx| assert_eq!(view.read(cx).session.clips()[0].id(), clip));
+    cx.update(|cx| {
+        let restored = &view.read(cx).session.clips()[0];
+        assert_eq!(restored.id(), clip);
+        assert_eq!(restored.channel(), track);
+        assert_eq!(restored.time_range().unwrap().start.seconds(), 0.);
+    });
     act(cx, h, |w, cx| w.click("play", cx));
     assert_eq!(render(&mut output, 1024), 0.);
     cx.wait_for(h, TIMEOUT, |_, cx| {
         view.read(cx).audio.as_ref().unwrap().status.state == PlaybackState::Fault
     })
     .await;
+    cx.update(|cx| {
+        let app = view.read(cx);
+        let status = &app.audio.as_ref().unwrap().status;
+        assert!(!app.transport.playing);
+        assert_eq!(app.transport.beat, 0.);
+        assert!(
+            status
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains("original.wav")
+        );
+    });
     std::fs::rename(hidden, first).unwrap();
     act(cx, h, |w, cx| w.click("toolbar-audio-output", cx));
     pump(&mut output);
@@ -520,9 +543,12 @@ async fn undo_last_import_reconciles_views_and_redo_reports_missing_source(
     })
     .await;
     act(cx, h, |w, cx| w.click("output-retry", cx));
-    assert!(render(&mut output, 1024) > 0.);
+    assert!((render(&mut output, 1024) - 0.25 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
     cx.wait_for(h, TIMEOUT, |w, cx| {
-        w.try_find("output-retry").is_none() && view.read(cx).transport.playing
+        let status = &view.read(cx).audio.as_ref().unwrap().status;
+        w.try_find("output-retry").is_none()
+            && status.state == PlaybackState::Playing
+            && status.last_error.is_none()
     })
     .await;
     act(cx, h, |w, cx| w.press("escape", cx));
@@ -811,6 +837,22 @@ async fn panic_beats_ime_and_requires_resume_then_play(cx: &mut TestAppContext) 
     let dir = tempfile::tempdir().unwrap();
     let (h, view, mut output) = open_manual(cx).await;
     import_at_start(cx, h, &view, wav(dir.path(), "Safety.wav", 48_000, 96_000)).await;
+    act(cx, h, |w, cx| w.click("play", cx));
+    assert!(render(&mut output, 4096) > 0.);
+    act(cx, h, |w, cx| {
+        w.click("readout-strip-master-gain", cx);
+        w.input("-12", cx);
+        w.press("ctrl-shift-.", cx);
+        assert_eq!(w.find("adjustment-input").value(), Some("-12"));
+        assert!(view.read(cx).audio.as_ref().unwrap().status.panic_latched);
+        assert_eq!(
+            view.read(cx).session.value(Param::Gain(ChannelId::Master)),
+            Some(0.)
+        );
+        w.press("escape", cx);
+        w.click("resume-output", cx);
+    });
+    assert_eq!(render(&mut output, 1024), 0.);
     act(cx, h, |w, cx| w.click("play", cx));
     assert!(render(&mut output, 4096) > 0.);
     act(cx, h, |w, cx| {
@@ -1136,7 +1178,7 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
     cx: &mut TestAppContext,
 ) {
     let dir = tempfile::tempdir().unwrap();
-    let (h, view, _output) = open_manual(cx).await;
+    let (h, view) = open(cx).await;
     let track = import_at_start(
         cx,
         h,
@@ -1149,7 +1191,6 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
         ),
     )
     .await;
-    act(cx, h, |w, cx| w.press("ctrl->", cx));
     for dark in [true, false] {
         cx.update(|cx| crate::theme::change(dark, cx));
         for (width, height) in [
@@ -1163,7 +1204,25 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
             (1080., 1920.),
         ] {
             cx.simulate_window_resize(h, size(px(width), px(height)));
-            act(cx, h, |w, _| {
+            act(cx, h, |w, cx| {
+                assert_eq!(crate::theme::dark(cx), dark);
+                assert!(w.find(format!("header-name-{track:?}")).visible());
+                seek_ruler(w, cx, 1. / 32.);
+                assert!(view.read(cx).transport.beat > 0.);
+                w.click("return", cx);
+                assert_eq!(view.read(cx).transport.beat, 0.);
+                w.click("loop", cx);
+                assert!(view.read(cx).transport.looping);
+                w.click("play", cx);
+                assert!(view.read(cx).transport.playing);
+                w.click("stop", cx);
+                assert!(!view.read(cx).transport.playing);
+                w.click("loop", cx);
+                assert!(!view.read(cx).transport.looping);
+                w.click("play", cx);
+                w.click("panic", cx);
+                assert!(view.read(cx).audio.as_ref().unwrap().status.panic_latched);
+                assert!(!view.read(cx).transport.playing);
                 for id in [
                     "import-wav",
                     "position",
@@ -1185,6 +1244,15 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
                 assert_eq!(w.find("loop").disabled(), None);
                 assert_eq!(w.try_find("toolbar-audio-output").is_some(), width >= 1120.);
                 assert_eq!(w.try_find("output-summary").is_some(), width >= 1120.);
+                assert_eq!(w.try_find("footer-audio-output").is_some(), width >= 1120.);
+                assert_eq!(w.try_find("timeline-overview").is_some(), width >= 1120.);
+                assert_eq!(
+                    w.elements()
+                        .iter()
+                        .any(|e| e.visible() && e.value() == Some("120.00 BPM")),
+                    width >= 768.
+                );
+                assert!(w.try_find("tools").is_none());
                 assert_eq!(w.try_find("record").is_some(), width >= 768.);
                 assert_eq!(w.try_find("click").is_some(), width >= 768.);
                 assert_eq!(w.try_find("inspector-heading").is_some(), width >= 1120.);
@@ -1199,8 +1267,17 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
                     assert!(name.bounds().right() < w.find("timeline").bounds().left());
                 }
                 if height >= 800. {
-                    assert!(w.find("mix-strip-Master").visible());
-                    assert!(w.try_find("mix-inserts-Master").is_none());
+                    for id in [track, ChannelId::Master] {
+                        assert!(w.find(format!("mix-strip-{id:?}")).visible());
+                        assert!(w.try_find(format!("mix-inserts-{id:?}")).is_none());
+                        assert!(w.try_find(format!("mix-sends-{id:?}")).is_none());
+                        assert!(
+                            w.find(format!("mix-peak-{id:?}"))
+                                .label()
+                                .unwrap()
+                                .contains("output unconnected")
+                        );
+                    }
                 }
                 assert!(w.elements().iter().all(|element| {
                     element.path().iter().all(|id| {
@@ -1210,7 +1287,14 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
                             && !id.starts_with("inspector-eq-")
                     })
                 }));
+                w.click("resume-output", cx);
+                assert!(!view.read(cx).transport.playing);
+                assert!(w.try_find("resume-output").is_none());
+                w.click("import-wav", cx);
             });
+            assert!(cx.did_prompt_for_paths());
+            cx.simulate_path_prompt_response(|_| None);
+            cx.run_until_parked();
             if width >= 1120. {
                 act(cx, h, |w, cx| w.click("toolbar-audio-output", cx));
             } else {
@@ -1526,6 +1610,42 @@ async fn loop_keys_and_structure_preserve_or_restore_the_range(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+async fn loop_menu_sets_edges_without_seeking_and_rejects_a_short_range(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, mut output) = open_manual(cx).await;
+    import_at_start(cx, h, &view, wav(dir.path(), "Loop.wav", 48_000, 96_000)).await;
+    act(cx, h, |w, cx| seek_ruler(w, cx, 1.25 / 32.));
+    choose_view(cx, h, "Set loop start").await;
+    act(cx, h, |w, cx| {
+        assert_eq!(view.read(cx).audio_loop_beats(), 1.25..4.);
+        assert_eq!(view.read(cx).transport.beat, 1.25);
+        seek_ruler(w, cx, 2. / 32.);
+    });
+    choose_view(cx, h, "Set loop end").await;
+    act(cx, h, |w, cx| {
+        assert_eq!(view.read(cx).audio_loop_beats(), 1.25..4.);
+        assert_eq!(
+            w.find("arrange-status").label(),
+            Some(crate::messages::transport::LOOP_MINIMUM)
+        );
+        seek_ruler(w, cx, 2.25 / 32.);
+    });
+    choose_view(cx, h, "Set loop end").await;
+    act(cx, h, |w, cx| {
+        let app = view.read(cx);
+        assert_eq!(app.audio_loop_beats(), 1.25..2.25);
+        assert_eq!(app.transport.beat, 2.25);
+        assert!(!app.transport.looping && !app.transport.playing);
+        assert!(w.try_find("arrange-status").is_none());
+        seek_ruler(w, cx, 2. / 32.);
+        w.click("loop", cx);
+        w.click("play", cx);
+    });
+    assert!(render(&mut output, 12_000) > 0.);
+    awaiting_playback(cx, h, &view, 1.5).await;
+}
+
+#[gpui_kit::test]
 async fn whole_loop_repeats_a_song_shorter_than_one_beat(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (h, view, mut output) = open_manual(cx).await;
@@ -1587,6 +1707,7 @@ async fn paging_past_a_focused_clip_keeps_shortcuts_and_manual_pan_suspends_foll
     });
     act(cx, h, |w, cx| {
         assert!(w.try_find(clip.clone()).is_none());
+        assert_eq!(w.find("timeline-overview").value(), Some("9–16"));
         w.press("f3", cx);
         assert!(w.try_find("mixer-bank").is_none());
         tab_to(w, cx, "timeline-ruler");
@@ -1597,6 +1718,7 @@ async fn paging_past_a_focused_clip_keeps_shortcuts_and_manual_pan_suspends_foll
     awaiting_playback(cx, h, &view, 32.5).await;
     act(cx, h, |w, cx| {
         assert!(w.find(clip.clone()).visible());
+        assert_eq!(w.find("timeline-overview").value(), Some("1–8"));
         w.press("space", cx);
         assert!(!view.read(cx).transport.playing);
     });
@@ -1604,13 +1726,16 @@ async fn paging_past_a_focused_clip_keeps_shortcuts_and_manual_pan_suspends_foll
     act(cx, h, |w, cx| w.press("space", cx));
     render(&mut output, 6_000);
     awaiting_playback(cx, h, &view, 32.75).await;
-    act(cx, h, |w, _| assert!(w.try_find(clip).is_none()));
+    act(cx, h, |w, _| {
+        assert!(w.try_find(clip).is_none());
+        assert_eq!(w.find("timeline-overview").value(), Some("9–16"));
+    });
 }
 
 #[gpui_kit::test]
 async fn seeking_a_sparse_long_wav_shows_hours_without_consuming_frames(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let path = signal_wav(dir.path(), "Long.wav", 8_000, 8_000 * 3660, None);
+    let path = signal_wav(dir.path(), "Long.wav", 8_000, 8_000 * 3604, None);
     let (h, view) = open(cx).await;
     import_at_start(cx, h, &view, path).await;
     act(cx, h, |w, cx| {
@@ -1618,18 +1743,21 @@ async fn seeking_a_sparse_long_wav_shows_hours_without_consuming_frames(cx: &mut
         let overview = w.find("timeline-overview").bounds();
         w.click_at(
             "timeline-overview",
-            point(overview.size.width * 0.99, overview.size.height / 2.),
+            point(overview.size.width - px(1.), overview.size.height / 2.),
             cx,
         );
-        seek_ruler(w, cx, 0.5);
-        let app = view.read(cx);
-        assert!(app.transport.beat > 7200. && !app.transport.playing);
-        assert!(
-            w.find("elapsed-time")
-                .label()
-                .unwrap()
-                .starts_with("01:00:")
-        );
+        assert_eq!(view.read(cx).transport.beat, 0.);
+        // One page back from the end (7208 beats) starts at beat 7176.
+        w.press("pageup", cx);
+        for (offset, elapsed) in [
+            (23.75, "59:59.875"),
+            (24., "01:00:00.000"),
+            (24.25, "01:00:00.125"),
+        ] {
+            seek_ruler(w, cx, offset / 32.);
+            assert_eq!(w.find("elapsed-time").label(), Some(elapsed));
+            assert!(!view.read(cx).transport.playing);
+        }
     });
 }
 
@@ -1721,6 +1849,55 @@ async fn undo_clamps_the_mixer_bank_to_the_last_surviving_page(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+async fn waveform_work_yields_to_preroll_and_resumes_after_a_fast_stop(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, mut output) = open_manual(cx).await;
+    let files =
+        ["A.wav", "B.wav"].map(|name| signal_wav(dir.path(), name, 48_000, 48_000 * 36, None));
+    act(cx, h, |w, cx| {
+        drop_files(w, cx, ruler_at(w, 0.), files.into())
+    });
+    wait_for_placement(cx, h).await;
+    act(cx, h, |w, cx| {
+        w.press("enter", cx);
+        w.click("play", cx);
+    });
+    for prepared in 0..4 {
+        cx.run_until_parked();
+        act(cx, h, |w, cx| {
+            assert_eq!(view.read(cx).waveforms.as_ref().unwrap().build_steps(), 0);
+            let loading = w.find_all("waveform-state");
+            assert_eq!(loading.len(), 2, "{prepared} pre-read pages");
+            assert!(
+                loading
+                    .iter()
+                    .all(|s| s.label() == Some("Building waveform…"))
+            );
+        });
+        assert!(output.pump());
+    }
+    let mut samples = [0.; 256];
+    output.render(&mut samples, 2);
+    awaiting_playback(cx, h, &view, 128. / 24_000.).await;
+    cx.wait_for(h, TIMEOUT, |w, _| w.find_all("waveform-state").is_empty())
+        .await;
+
+    assert!(cx.update(|cx| view.read(cx).waveforms.as_ref().unwrap().build_steps()) >= 2);
+
+    // The new viewport requests different tiles. Stop before the next engine
+    // notification: a coalesced Playing → Stopped must still wake the worker.
+    act(cx, h, |w, cx| {
+        seek_ruler(w, cx, 0.25);
+        w.press("pagedown", cx);
+        assert_eq!(w.find_all("waveform-state").len(), 2);
+        w.click("stop", cx);
+        assert!(!view.read(cx).transport.playing);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.find_all("waveform-state").is_empty())
+        .await;
+}
+
+#[gpui_kit::test]
 async fn waveform_waiting_clears_when_peaks_arrive_and_silence_is_not_disconnected(
     cx: &mut TestAppContext,
 ) {
@@ -1805,6 +1982,9 @@ async fn startup_engine_failure_keeps_the_session_and_retry_installs_output(
     let id = import_at_start(cx, h, &view, wav(dir.path(), "Startup.wav", 48_000, 48_000)).await;
     act(cx, h, |w, cx| {
         assert_eq!(w.find("play").disabled(), Some(true));
+        seek_ruler(w, cx, 1. / 32.);
+        w.click("loop", cx);
+        w.click("mix-mute-Master", cx);
         w.click("output-summary", cx);
         assert!(w.find("output-retry").visible());
         assert_eq!(w.find("output-refresh").disabled(), Some(true));
@@ -1817,10 +1997,15 @@ async fn startup_engine_failure_keeps_the_session_and_retry_installs_output(
     .await;
     act(cx, h, |w, cx| {
         w.press("escape", cx);
-        assert_eq!(view.read(cx).selected, id);
-        assert_eq!(view.read(cx).session.history().past().len(), 1);
-        assert!(!view.read(cx).transport.playing);
+        let app = view.read(cx);
+        assert_eq!(app.selected, id);
+        assert_eq!(app.session.history().past().len(), 2);
+        assert!(app.transport.looping && !app.transport.playing);
+        assert_eq!(app.transport.beat, 1.);
         w.click("play", cx);
     });
+    assert_eq!(render(&mut output, 25_024), 0.);
+    awaiting_playback(cx, h, &view, 1024. / 24_000.).await;
+    act(cx, h, |w, cx| w.click("undo", cx));
     assert!(render(&mut output, 4096) > 0.);
 }

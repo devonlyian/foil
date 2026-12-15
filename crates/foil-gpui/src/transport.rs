@@ -55,7 +55,6 @@ pub(crate) struct Transport {
     pub(crate) beat: f64,
     pub(crate) playing: bool,
     pub(crate) looping: bool,
-    pub(crate) buffering: bool,
     loop_range: Option<Range<Time>>,
     last_tick: Option<Instant>,
 }
@@ -66,7 +65,6 @@ impl Default for Transport {
             beat: RANGE.start + 2.,
             playing: false,
             looping: true,
-            buffering: false,
             loop_range: None,
             last_tick: None,
         }
@@ -79,7 +77,6 @@ impl Transport {
             beat: 0.,
             playing: false,
             looping: false,
-            buffering: false,
             loop_range: None,
             last_tick: None,
         }

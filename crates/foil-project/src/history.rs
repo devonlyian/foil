@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use crate::{
     review::{Decision, Status},
-    session::{Automation, ChangeId, ChannelId, DeviceId, ImportDelta, Param, editing::ClipDelta},
+    session::{
+        Automation, ChangeId, ChannelId, DeviceId, ImportDelta, Param, editing::ClipDelta,
+        media::RelinkDelta,
+    },
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -43,14 +46,47 @@ pub enum Edit {
     },
     Import(Arc<ImportDelta>),
     Clips(Arc<ClipDelta>),
+    Relink(Arc<RelinkDelta>),
 }
-#[derive(Default)]
+
 #[non_exhaustive]
 pub struct History {
     entries: Vec<Edit>,
+    serials: Vec<u64>,
     cursor: usize,
+    next_serial: u64,
+    saved: Option<u64>,
 }
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            serials: Vec::new(),
+            cursor: 0,
+            next_serial: 1,
+            saved: Some(0),
+        }
+    }
+}
+
 impl History {
+    pub(crate) fn head(&self) -> u64 {
+        if self.cursor == 0 {
+            0
+        } else {
+            self.serials[self.cursor - 1]
+        }
+    }
+
+    pub fn is_saved(&self) -> bool {
+        self.saved == Some(self.head())
+    }
+
+    pub(crate) fn set_saved(&mut self, serial: Option<u64>) {
+        self.saved = serial;
+    }
+
     pub fn past(&self) -> &[Edit] {
         &self.entries[..self.cursor]
     }
@@ -59,7 +95,10 @@ impl History {
     }
     pub(crate) fn push(&mut self, edit: Edit) {
         self.entries.truncate(self.cursor);
+        self.serials.truncate(self.cursor);
         self.entries.push(edit);
+        self.serials.push(self.next_serial);
+        self.next_serial += 1;
         self.cursor += 1;
     }
     pub(crate) fn step(&mut self, forward: bool) -> Option<Edit> {
@@ -72,5 +111,59 @@ impl History {
             self.cursor -= 1;
             Some(edit)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::session::{ChannelId, Command, Param, Session};
+
+    #[test]
+    fn undo_and_redo_cross_the_save_point_without_reusing_a_discarded_point() {
+        let mut session = Session::empty();
+        let gain = Param::Gain(ChannelId::Master);
+
+        session.execute(Command::Set(gain, -6.)).unwrap();
+        session.mark_saved(session.save_point());
+        assert!(!session.dirty());
+
+        session.execute(Command::Undo).unwrap();
+        assert!(session.dirty());
+        session.execute(Command::Redo).unwrap();
+        assert!(!session.dirty());
+
+        session.execute(Command::Undo).unwrap();
+        session.execute(Command::Set(gain, -12.)).unwrap();
+        assert!(session.dirty());
+        assert!(session.history().future().is_empty());
+        session.execute(Command::Undo).unwrap();
+        assert!(session.dirty());
+    }
+
+    #[test]
+    fn saving_a_snapshot_does_not_mark_later_edits_saved() {
+        let mut session = Session::empty();
+        session.execute(Command::Mute(ChannelId::Master)).unwrap();
+        let snapshot = session.save_point();
+        session.execute(Command::Mute(ChannelId::Master)).unwrap();
+        session.mark_saved(snapshot);
+        assert!(session.dirty());
+
+        session.execute(Command::Undo).unwrap();
+        assert!(session.muted(ChannelId::Master));
+        assert!(!session.dirty());
+    }
+
+    #[test]
+    fn a_recovered_session_has_no_save_point_and_ignores_foreign_points() {
+        let mut session = Session::empty();
+        session.mark_unsaved();
+        session.mark_saved(Session::empty().save_point());
+        session.execute(Command::Mute(ChannelId::Master)).unwrap();
+        session.execute(Command::Undo).unwrap();
+        assert!(session.dirty());
+
+        session.mark_saved(session.save_point());
+        assert!(!session.dirty());
     }
 }

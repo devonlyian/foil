@@ -116,6 +116,20 @@ pub(crate) fn description(session: &Session, edit: &Edit) -> String {
             }
             label
         }
+        Edit::Relink(delta) => {
+            use foil_project::session::media::RelinkAction;
+            let verb = match delta.action() {
+                RelinkAction::Locate => "Locate",
+                RelinkAction::Collect => "Collect",
+            };
+            match delta.changes() {
+                [(before, _)] => format!(
+                    "{verb} {}",
+                    crate::messages::import::file_name(before.fingerprint().path())
+                ),
+                changes => format!("{verb} {} files", changes.len()),
+            }
+        }
         Edit::Import(delta) => {
             let clips = delta.clips();
             let Some(first) = clips.first() else {

@@ -15,6 +15,7 @@ use gpui_kit::{
 
 use super::{FoilApp, SessionMode, open_mode, responsive::choose_view};
 
+mod document;
 mod editing;
 
 const TIMEOUT: Duration = Duration::from_secs(1);
@@ -565,15 +566,9 @@ async fn undo_last_import_reconciles_views_and_redo_reports_missing_source(
 async fn dirty_close_keeps_the_project_until_explicitly_confirmed(cx: &mut TestAppContext) {
     let (h, view) = open(cx).await;
     let mut visual = VisualTestContext::from_window(h, cx);
-    assert_eq!(
-        visual.window_title().as_deref(),
-        Some("Untitled · In memory")
-    );
+    assert_eq!(visual.window_title().as_deref(), Some("Untitled"));
     act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
-    assert_eq!(
-        visual.window_title().as_deref(),
-        Some("Unsaved · In memory")
-    );
+    assert_eq!(visual.window_title().as_deref(), Some("Untitled · Unsaved"));
     assert!(!visual.simulate_close());
     assert!(!visual.simulate_close());
     cx.simulate_prompt_answer("Cancel");
@@ -584,7 +579,7 @@ async fn dirty_close_keeps_the_project_until_explicitly_confirmed(cx: &mut TestA
         w.click("slider-strip-master-gain", cx);
         w.press("end", cx);
     });
-    cx.simulate_prompt_answer("Close");
+    cx.simulate_prompt_answer(crate::messages::project::DONT_SAVE);
     cx.run_until_parked();
     assert!(!cx.has_pending_prompt());
     assert!(cx.update(|cx| view.read(cx).session.dirty()));
@@ -592,7 +587,7 @@ async fn dirty_close_keeps_the_project_until_explicitly_confirmed(cx: &mut TestA
         !visual.simulate_close(),
         "the revised project must be confirmed again"
     );
-    cx.simulate_prompt_answer("Close");
+    cx.simulate_prompt_answer(crate::messages::project::DONT_SAVE);
     cx.run_until_parked();
     assert!(cx.update_window(h, |_, _, _| ()).is_err());
 }
@@ -624,7 +619,7 @@ async fn dirty_close_does_not_commit_when_the_prompt_is_replaced_without_an_answ
     cx.update(App::reset_prompt_builder);
     assert!(!visual.simulate_close());
     assert!(cx.has_pending_prompt());
-    cx.simulate_prompt_answer("Close");
+    cx.simulate_prompt_answer(crate::messages::project::DONT_SAVE);
     cx.run_until_parked();
     assert!(cx.update_window(h, |_, _, _| ()).is_err());
 }
@@ -945,7 +940,7 @@ async fn closing_the_audio_window_releases_its_engine_and_panic_works_from_demo(
     assert!(render(&mut output, 1024) > 0.);
     let mut visual = VisualTestContext::from_window(h, cx);
     assert!(!visual.simulate_close());
-    cx.simulate_prompt_answer("Close");
+    cx.simulate_prompt_answer(crate::messages::project::DONT_SAVE);
     cx.run_until_parked();
     output.render(&mut samples, 2);
     assert!(samples.into_iter().all(|sample| sample == 0.));

@@ -74,6 +74,8 @@ impl SessionMix {
             let fingerprint = source.fingerprint();
             let mut hash = DefaultHasher::new();
             fingerprint.hash(&mut hash);
+            // Relinking can restore the same fingerprint, but cached silence must not survive it.
+            source.is_offline().hash(&mut hash);
             let key = MediaKey {
                 id: source.id().get(),
                 fingerprint: hash.finish(),
@@ -211,11 +213,13 @@ impl SessionMix {
 struct WavSources(HashMap<MediaKey, MediaSource>);
 
 impl WavSources {
-    fn checked(&self, media: MediaKey) -> Result<(WavReader, &MediaSource), SourceError> {
-        let source = self
-            .0
+    fn source(&self, media: MediaKey) -> Result<&MediaSource, SourceError> {
+        self.0
             .get(&media)
-            .ok_or("The source is not in this playback plan")?;
+            .ok_or_else(|| "The source is not in this playback plan".into())
+    }
+
+    fn checked(source: &MediaSource) -> Result<WavReader, SourceError> {
         let fingerprint = source.fingerprint();
         let path = fingerprint.path();
         let changed = || io::Error::other("The WAV no longer matches the imported original");
@@ -257,9 +261,7 @@ impl WavSources {
             verify(fs::metadata(path)?)?;
             Ok(wav)
         };
-        open()
-            .map(|wav| (wav, source))
-            .map_err(|reason| media_error(source, &reason))
+        open().map_err(|reason| media_error(source, &reason))
     }
 }
 
@@ -269,17 +271,48 @@ fn media_error(source: &MediaSource, reason: &dyn std::fmt::Display) -> SourceEr
 
 impl SourceOpener for WavSources {
     fn validate(&self, media: MediaKey) -> Result<(), SourceError> {
-        self.checked(media).map(|_| ())
+        let source = self.source(media)?;
+        if !source.is_offline() {
+            Self::checked(source)?;
+        }
+        Ok(())
     }
 
     fn open(&self, media: MediaKey, output_hz: u32) -> Result<Box<dyn SourceReader>, SourceError> {
-        let (wav, source) = self.checked(media)?;
+        let source = self.source(media)?;
+        if source.is_offline() {
+            let info = source.fingerprint();
+            let frames = Time::from_frames(info.total_frames(), info.rate_hz())
+                .and_then(|duration| duration.frame_at(output_hz))
+                .map_err(|reason| media_error(source, &reason))?;
+            return Ok(Box::new(SilentReader { frames }));
+        }
+        let wav = Self::checked(source)?;
         let reader =
             RateReader::new(wav, output_hz).map_err(|reason| media_error(source, &reason))?;
         Ok(Box::new(WavRateReader {
             reader,
             source: source.clone(),
         }))
+    }
+}
+
+struct SilentReader {
+    frames: u64,
+}
+
+impl SourceReader for SilentReader {
+    fn read_at(
+        &mut self,
+        first_output_frame: u64,
+        out: &mut [[f32; 2]],
+    ) -> Result<usize, SourceError> {
+        let remaining = self.frames.saturating_sub(first_output_frame);
+        let count = out
+            .len()
+            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        out[..count].fill([0.; 2]);
+        Ok(count)
     }
 }
 

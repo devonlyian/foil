@@ -4,6 +4,10 @@ use crate::{
     browser::BrowserState,
     clip_edit::ClipEditing,
     comparison::Comparison,
+    document::{
+        CollectMedia, DocumentState, LocateMissingMedia, NewProject, Next, OpenProject,
+        SaveProject, SaveProjectAs,
+    },
     import::{AddToTrack, ImportState, ImportWav},
     layout::{Dock, Layout, Panels, Side, Split},
     messages as m,
@@ -31,7 +35,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use std::{collections::BTreeMap, rc::Rc, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, rc::Rc, sync::Arc};
 
 actions!(
     foil,
@@ -60,6 +64,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     crate::adjustment::bind_keys(cx);
     crate::comparison::bind_keys(cx);
     crate::import::bind_keys(cx);
+    crate::document::bind_keys(cx);
     crate::transport::bind_keys(cx);
     cx.bind_keys([KeyBinding::new("enter", ApplyOutput, Some("FoilOutput"))]);
     let (undo, redo) = if cfg!(target_os = "macos") {
@@ -118,7 +123,7 @@ pub(crate) struct FoilApp {
     pub(crate) clip_edit: Option<ClipEditing>,
     _activation: Option<Subscription>,
     pub(crate) waveforms: Option<Waveforms>,
-    close_prompt: Option<Task<()>>,
+    pub(crate) document: DocumentState,
     _closed: Option<Subscription>,
     demo_window: Option<Task<()>>,
     pub selected: ChannelId,
@@ -155,7 +160,7 @@ impl FoilApp {
             None
         } else {
             panels.set_side(None);
-            window.set_window_title(m::import::UNTITLED);
+            window.set_window_title(m::project::UNTITLED);
             let view = cx.weak_entity();
             window.on_window_should_close(cx, move |window, cx| {
                 view.update(cx, |app, cx| app.should_close(window, cx))
@@ -167,6 +172,8 @@ impl FoilApp {
                 if closed == id {
                     view.update(cx, |app, cx| {
                         app.import.cancel();
+                        app.document.clear_request();
+                        app.document.prompt = None;
                         app.waveforms = None;
                         app.release_audio(cx);
                     })
@@ -234,7 +241,7 @@ impl FoilApp {
             clip_edit: (!demo).then(|| ClipEditing::new(window, cx)),
             _activation: activation,
             waveforms: (!demo).then(|| Waveforms::new(window, cx)),
-            close_prompt: None,
+            document: DocumentState::new(cx),
             _closed: closed,
             demo_window: None,
             session,
@@ -264,40 +271,108 @@ impl FoilApp {
     fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.cancel_clip_gesture(cx);
         self.cancel_replace(window, cx);
-        if !self.session.dirty() {
+        if !self.session.dirty() && self.document.autosave.is_none() {
             self.import.cancel();
             return true;
         }
-        if self.close_prompt.is_none() {
+        if self.document.prompt.is_none() && self.document.busy.is_none() {
             self.time.clear_drop_preview();
-            let revision = self.session.revision();
-            let response = window.prompt(
-                PromptLevel::Warning,
-                m::import::CLOSE_TITLE,
-                Some(m::import::CLOSE_DETAIL),
-                &[
-                    PromptButton::cancel(m::import::CANCEL),
-                    PromptButton::new(m::import::CLOSE),
-                ],
-                cx,
-            );
-            self.close_prompt = Some(cx.spawn_in(window, async move |view, cx| {
-                let answer = response.await;
-                cx.update(|window, cx| {
-                    view.update(cx, |app, _| {
-                        app.close_prompt = None;
-                        if answer == Ok(1) && app.session.revision() == revision {
-                            app.import.cancel();
-                            window.remove_window();
-                        }
-                    })
-                    .ok();
-                })
-                .ok();
-            }));
-            cx.notify();
+            self.request(Next::Close, window, cx);
         }
         false
+    }
+
+    pub(crate) fn replace_session(
+        &mut self,
+        session: Session,
+        path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.document.cancel_collection();
+        self.cancel_clip_gesture(cx);
+        self.cancel_replace(window, cx);
+        self.cancel_adjustment(window, cx);
+        self.stop_playback(cx);
+
+        let wide = self.layout(window).wide_axis;
+        let Self {
+            session: current,
+            mixer,
+            comparison,
+            located,
+            previous_location,
+            adjustments,
+            import,
+            clip_edit,
+            _activation: _,
+            waveforms,
+            document,
+            _closed: _,
+            demo_window: _,
+            selected,
+            last_clips,
+            panels: _,
+            lanes,
+            transport,
+            audio,
+            clock: _,
+            time,
+            _bounds: _,
+            _focus_lost: _,
+            draft: _,
+            browser,
+            focus: _,
+            error,
+            previous_side: _,
+        } = self;
+        *current = session;
+        *mixer = Mixer::default();
+        *comparison = Comparison::default();
+        *located = None;
+        *previous_location = None;
+        *adjustments = Adjustments::new(current, window, cx);
+        import.reset();
+        *clip_edit = Some(ClipEditing::new(window, cx));
+        *selected = current
+            .channels()
+            .iter()
+            .map(|channel| channel.id())
+            .find(|channel| channel.is_source())
+            .unwrap_or(ChannelId::Master);
+        last_clips.clear();
+        for clip in current.clips() {
+            last_clips.entry(clip.channel()).or_insert(clip.id());
+        }
+        *lanes = ScrollHandle::new();
+        *transport = Transport::audio();
+        *time = Timeline::new(wide, false, cx);
+        time.connect(current, window, cx);
+        browser.reconcile(current);
+        if let Some(waveforms) = waveforms {
+            waveforms.reconcile(current);
+        }
+        if let Some(audio) = audio {
+            audio.set_project(current);
+            audio.reset_transport();
+        }
+        *error = None;
+        document.path = path;
+        document.status = None;
+        document.reset_transients();
+
+        self.sync_audio_status(cx);
+        self.reconcile_audio_loop(cx);
+        self.ensure_audio_clock(cx);
+        self.sync_adjustments(window, cx);
+        self.resize_timeline(window);
+        self.refresh_waveforms(window);
+        self.focus.focus(window, cx);
+        self.sync_title(window);
+        if self.session.dirty() {
+            self.schedule_autosave(window, cx);
+        }
+        cx.notify();
     }
 
     fn open_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -358,6 +433,7 @@ impl FoilApp {
             && !self.adjustments.dragging()
             && !self.audio_modal()
             && !self.import.modal()
+            && !self.document.modal()
             && !self.mixer.overlay_open()
             && !self.time.input_busy()
             && !cx.has_active_drag()
@@ -415,6 +491,7 @@ impl FoilApp {
         }
         let undo = matches!(command, Command::Undo);
         let import = matches!(command, Command::Import(_));
+        let relink = matches!(command, Command::RelinkMedia(_));
         let history = self.session.history();
         let clip_edit = match command {
             Command::EditClips(_) => true,
@@ -438,6 +515,8 @@ impl FoilApp {
             self.sync_adjustments(window, cx);
             if import {
                 self.import_failed(&error);
+            } else if relink {
+                self.relink_error(m::project::edit_error(&error).to_string().into());
             } else {
                 self.error = Some(m::FAILED.into());
             }
@@ -490,9 +569,11 @@ impl FoilApp {
         } else {
             self.mix_changed(window, cx);
         }
-        if !self.session.is_demo() {
-            window.set_window_title(self.audio_title());
+        if self.document.modal() && self.missing_media_count() == 0 {
+            self.close_missing_media(window, cx);
         }
+        self.sync_title(window);
+        self.schedule_autosave(window, cx);
         cx.notify();
     }
 
@@ -547,14 +628,6 @@ impl FoilApp {
     fn mix_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_adjustments(window, cx);
         self.sync_audio_mix(self.live_audio_adjustment());
-    }
-
-    fn audio_title(&self) -> &'static str {
-        if self.session.dirty() {
-            m::import::UNSAVED
-        } else {
-            m::import::UNTITLED
-        }
     }
 
     pub fn show_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -710,6 +783,27 @@ impl FoilApp {
             .gap_2()
             .border_b_1()
             .border_color(p.hairline)
+            .when(!demo, |bar| {
+                let enabled = self.allows_document();
+                let locate = enabled && self.missing_media_count() > 0;
+                let collect = enabled && self.document.path.is_some();
+                bar.child(button("project-menu", m::project::MENU).dropdown_menu(
+                    move |menu, _, _| {
+                        menu.menu_with_enable(m::project::NEW, Box::new(NewProject), enabled)
+                            .menu_with_enable(m::project::OPEN, Box::new(OpenProject), enabled)
+                            .separator()
+                            .menu_with_enable(m::project::SAVE, Box::new(SaveProject), enabled)
+                            .menu_with_enable(m::project::SAVE_AS, Box::new(SaveProjectAs), enabled)
+                            .separator()
+                            .menu_with_enable(
+                                m::project::LOCATE_MISSING,
+                                Box::new(LocateMissingMedia),
+                                locate,
+                            )
+                            .menu_with_enable(m::project::COLLECT, Box::new(CollectMedia), collect)
+                    },
+                ))
+            })
             .child(view)
             .when(!demo, |bar| {
                 bar.child(self.import_button("import-wav", m::import::IMPORT_WAV, false))
@@ -753,6 +847,7 @@ impl FoilApp {
             .child(div().flex_1())
             .children(self.output_summary(l.output_summary(), cx))
             .children(self.import_feedback(cx))
+            .children(self.project_feedback(cx))
             .children(
                 self.waveforms
                     .as_ref()
@@ -1040,7 +1135,14 @@ impl Render for FoilApp {
                                 ))
                         })
                         .when(!self.session.is_demo(), |r| {
-                            r.child(div().font_family(TITLE).text_sm().child(self.audio_title()))
+                            r.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(TITLE)
+                                    .text_sm()
+                                    .child(self.project_title()),
+                            )
                         })
                         .child(div().flex_1())
                         .child(m::ARRANGE)
@@ -1067,6 +1169,7 @@ impl Render for FoilApp {
                     || self.adjustments.editing()
                     || self.import.modal()
                     || self.audio_modal()
+                    || self.document.modal()
                     || self.replacing()
                 {
                     "FoilModal"
@@ -1086,6 +1189,7 @@ impl Render for FoilApp {
                     return;
                 }
                 if !a.cancel_replace(w, cx)
+                    && !a.close_missing_media(w, cx)
                     && !a.close_audio_output(w, cx)
                     && !(a.import.modal() && a.cancel_import(w, cx))
                     && !a.cancel_adjustment(w, cx)
@@ -1115,6 +1219,36 @@ impl Render for FoilApp {
             .on_action(cx.listener(|app, _: &AddToTrack, w, cx| {
                 if !app.composing(cx) && !(w.last_input_was_keyboard() && app.typing(w, cx)) {
                     app.import_picker(true, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|app, _: &NewProject, w, cx| {
+                if !app.composing(cx) && app.allows_document() {
+                    app.request(Next::New, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|app, _: &OpenProject, w, cx| {
+                if !app.composing(cx) && app.allows_document() {
+                    app.request(Next::Open, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|app, _: &SaveProject, w, cx| {
+                if !app.composing(cx) && app.allows_document() {
+                    app.save_project(false, None, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|app, _: &SaveProjectAs, w, cx| {
+                if !app.composing(cx) && app.allows_document() {
+                    app.save_project(true, None, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|app, _: &LocateMissingMedia, w, cx| {
+                if !app.composing(cx) && app.allows_document() {
+                    app.open_missing_media(w, cx);
+                }
+            }))
+            .on_action(cx.listener(|app, _: &CollectMedia, w, cx| {
+                if !app.composing(cx) {
+                    app.collect_media(w, cx);
                 }
             }))
             .on_action(cx.listener(|app, _: &OpenDemo, w, cx| app.open_demo(w, cx)))
@@ -1183,6 +1317,7 @@ impl Render for FoilApp {
             .children(self.import_overlay(cx))
             .children(self.output_overlay(cx))
             .children(self.replace_overlay(cx))
+            .children(self.missing_overlay(cx))
     }
 }
 impl Render for Split {

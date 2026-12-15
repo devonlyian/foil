@@ -76,11 +76,15 @@ impl TempoMap {
     pub const BEATS_PER_BAR: u8 = 4;
 
     pub const fn audio() -> Self {
-        Self { bpm: 120 }
+        Self::with_bpm(120)
     }
 
     pub const fn demo() -> Self {
-        Self { bpm: 92 }
+        Self::with_bpm(92)
+    }
+
+    pub(crate) const fn with_bpm(bpm: u16) -> Self {
+        Self { bpm }
     }
 
     pub const fn bpm(&self) -> u16 {

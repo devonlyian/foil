@@ -79,6 +79,11 @@ impl BrowserState {
                     &m::import::file_name(source.fingerprint().path()),
                     track.name(),
                 );
+                let label = if source.is_offline() {
+                    m::project::missing_label(&label)
+                } else {
+                    label
+                };
                 let start = m::transport::elapsed_time(Duration::from_secs_f64(
                     clip.time_range().unwrap().start.seconds(),
                 ));

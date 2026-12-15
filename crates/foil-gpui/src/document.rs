@@ -1,0 +1,524 @@
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use foil_project::session::{
+    Session,
+    storage::{self, SaveTarget, StorageError},
+};
+use gpui_kit::{prelude::*, *};
+
+use crate::{arrange::FoilApp, import::check_file, messages::project as m, theme::palette};
+
+mod collect;
+mod missing;
+mod recovery;
+
+use missing::MissingDialog;
+pub(crate) use recovery::RecoveryDir;
+use recovery::RecoveryFailure;
+
+actions!(
+    foil_project,
+    [
+        NewProject,
+        OpenProject,
+        SaveProject,
+        SaveProjectAs,
+        LocateMissingMedia,
+        CollectMedia
+    ]
+);
+
+pub(crate) fn bind_keys(cx: &mut App) {
+    let (new, open, save, save_as) = if cfg!(target_os = "macos") {
+        ("cmd-n", "cmd-o", "cmd-s", "cmd-shift-s")
+    } else {
+        ("ctrl-n", "ctrl-o", "ctrl-s", "ctrl-shift-s")
+    };
+    cx.bind_keys([
+        KeyBinding::new(new, NewProject, Some("Foil")),
+        KeyBinding::new(open, OpenProject, Some("Foil")),
+        KeyBinding::new(save, SaveProject, Some("Foil")),
+        KeyBinding::new(save_as, SaveProjectAs, Some("Foil")),
+    ]);
+}
+
+pub(crate) struct DocumentState {
+    pub(crate) path: Option<PathBuf>,
+    next_request: u64,
+    pub(crate) busy: Option<Busy>,
+    // A native picker or prompt for the current request is waiting on the user. The request
+    // still blocks other document commands, but no progress is shown until the user answers.
+    awaiting_user: bool,
+    task: Option<Task<()>>,
+    pub(crate) prompt: Option<Task<()>>,
+    pub(crate) status: Option<SharedString>,
+    missing: Option<MissingDialog>,
+    trap: FocusHandle,
+    pub(crate) autosave: Option<Task<()>>,
+    autosave_failed: bool,
+    recovery_io: Option<async_channel::Receiver<()>>,
+    protected_recovery: HashSet<PathBuf>,
+    canceled: Arc<AtomicBool>,
+}
+
+impl DocumentState {
+    pub(crate) fn new(cx: &mut App) -> Self {
+        Self {
+            path: None,
+            next_request: 0,
+            busy: None,
+            awaiting_user: false,
+            task: None,
+            prompt: None,
+            status: None,
+            missing: None,
+            trap: cx.focus_handle(),
+            autosave: None,
+            autosave_failed: false,
+            recovery_io: None,
+            protected_recovery: HashSet::new(),
+            canceled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn clear_request(&mut self) {
+        self.busy = None;
+        self.awaiting_user = false;
+        self.task = None;
+    }
+
+    pub(crate) fn modal(&self) -> bool {
+        self.missing.is_some()
+    }
+
+    pub(crate) fn cancel_collection(&mut self) {
+        self.canceled.store(true, Ordering::Relaxed);
+        self.canceled = Arc::new(AtomicBool::new(false));
+    }
+
+    pub(crate) fn reset_transients(&mut self) {
+        self.clear_request();
+        self.missing = None;
+        self.autosave = None;
+        self.autosave_failed = false;
+    }
+}
+
+impl Drop for DocumentState {
+    fn drop(&mut self) {
+        self.canceled.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(crate) enum Busy {
+    Saving,
+    Opening,
+    Locating,
+    Collecting { done: usize, total: usize },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Next {
+    Close,
+    New,
+    Open,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RequestId {
+    number: u64,
+    origin: u64,
+    revision: u64,
+}
+
+fn project_stem(path: Option<&Path>) -> Cow<'_, str> {
+    path.and_then(Path::file_stem)
+        .map_or(Cow::Borrowed(m::UNTITLED), |name| name.to_string_lossy())
+}
+
+impl FoilApp {
+    fn begin(&mut self, busy: Busy) -> RequestId {
+        self.document.next_request += 1;
+        self.document.busy = Some(busy);
+        RequestId {
+            number: self.document.next_request,
+            origin: self.session.origin(),
+            revision: self.session.revision(),
+        }
+    }
+
+    fn current(&self, id: RequestId) -> bool {
+        self.document.busy.is_some()
+            && self.document.next_request == id.number
+            && self.session.origin() == id.origin
+    }
+
+    pub(crate) fn allows_document(&self) -> bool {
+        !self.session.is_demo()
+            && !self.replacing()
+            && !self.import.busy()
+            && !self.import.modal()
+            && !self.adjustments.editing()
+            && !self.mixer.overlay_open()
+            && !self.audio_modal()
+            && self.document.busy.is_none()
+            && self.document.prompt.is_none()
+            && !self.document.modal()
+    }
+
+    pub(crate) fn project_name(&self) -> Cow<'_, str> {
+        project_stem(self.document.path.as_deref())
+    }
+
+    pub(crate) fn project_title(&self) -> String {
+        m::title(&self.project_name(), self.session.dirty())
+    }
+
+    pub(crate) fn sync_title(&self, window: &mut Window) {
+        if !self.session.is_demo() {
+            window.set_window_title(&self.project_title());
+            window.set_window_edited(self.session.dirty());
+        }
+    }
+
+    pub(crate) fn project_feedback(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let busy = self
+            .document
+            .busy
+            .as_ref()
+            .filter(|_| !self.document.awaiting_user);
+        let (id, role, label) = match busy {
+            Some(busy) => {
+                let label = match busy {
+                    Busy::Saving => m::SAVING.into(),
+                    Busy::Opening => m::OPENING.into(),
+                    Busy::Locating => m::LOCATING.into(),
+                    Busy::Collecting { done, total } => m::collecting(*done, *total).into(),
+                };
+                ("project-progress", Role::Status, label)
+            }
+            None => ("project-status", Role::Alert, self.document.status.clone()?),
+        };
+        Some(
+            div()
+                .id(id)
+                .role(role)
+                .test_support()
+                .aria_label(label.clone())
+                .min_w_0()
+                .truncate()
+                .text_color(palette(cx).secondary)
+                .child(label),
+        )
+    }
+
+    pub(crate) fn save_project(
+        &mut self,
+        as_new: bool,
+        next: Option<Next>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.allows_document() {
+            self.document.status = Some(m::SAVE_BLOCKED.into());
+            cx.notify();
+            return;
+        }
+        self.start_save(as_new, next, window, cx);
+    }
+
+    fn start_save(
+        &mut self,
+        as_new: bool,
+        next: Option<Next>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.begin(Busy::Saving);
+        if !as_new && let Some(path) = self.document.path.clone() {
+            self.write_project(id, SaveTarget::Existing(path), next, window, cx);
+            return;
+        }
+
+        let fallback;
+        let dir = match self
+            .document
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+        {
+            Some(dir) => dir,
+            None => {
+                fallback = dirs::document_dir()
+                    .or_else(dirs::home_dir)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                &fallback
+            }
+        };
+        let selection = cx.prompt_for_new_path(dir, Some(&self.project_name()));
+        self.document.awaiting_user = true;
+        self.document.task = Some(cx.spawn_in(window, async move |view, cx| {
+            let selected = selection.await;
+            view.update_in(cx, |app, window, cx| {
+                if !app.current(id) {
+                    return;
+                }
+                app.document.awaiting_user = false;
+                match selected {
+                    Ok(Ok(Some(path))) => {
+                        app.write_project(id, SaveTarget::New(path), next, window, cx);
+                        return;
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => app.document.status = Some(m::picker_error(&e).into()),
+                    Err(_) => app.document.status = Some(m::PICKER_LOST.into()),
+                }
+                app.document.clear_request();
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn write_project(
+        &mut self,
+        id: RequestId,
+        target: SaveTarget,
+        next: Option<Next>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let point = self.session.save_point();
+        let file = match self.session.to_project_file() {
+            Ok(file) => file,
+            Err(e) => {
+                self.document.clear_request();
+                self.document.status = Some(m::save_error(&self.project_name(), &e).into());
+                cx.notify();
+                return;
+            }
+        };
+        let as_new = matches!(target, SaveTarget::New(_));
+        let write = cx.background_spawn(async move { storage::save_project(file, target) });
+        self.document.task = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = write.await;
+            let Ok(cleanup) = view.update_in(cx, |app, window, cx| {
+                if !app.current(id) {
+                    return None;
+                }
+                match result {
+                    Ok(path) => {
+                        let cleanup = app.clean_saved_recovery(&path, as_new, cx);
+                        app.session.mark_saved(point);
+                        app.document.path = Some(path);
+                        app.document.status = None;
+                        app.document.autosave_failed = false;
+                        app.sync_title(window);
+                        if app.session.dirty() {
+                            app.schedule_autosave(window, cx);
+                        }
+                        cx.notify();
+                        Some(cleanup)
+                    }
+                    Err(e) => {
+                        app.document.clear_request();
+                        app.document.status = Some(m::save_error(&app.project_name(), &e).into());
+                        cx.notify();
+                        None
+                    }
+                }
+            }) else {
+                return;
+            };
+            let Some(cleanup) = cleanup else {
+                return;
+            };
+            let error = cleanup.recv().await.ok().and_then(Result::err);
+            view.update_in(cx, |app, window, cx| {
+                if !app.current(id) {
+                    return;
+                }
+                app.document.clear_request();
+                if let Some(next) = next
+                    && !app.session.dirty()
+                {
+                    app.proceed(next, window, cx);
+                }
+                if let Some(error) = error {
+                    app.document.status = Some(m::discard_error(&error).into());
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn request(&mut self, next: Next, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.session.dirty() {
+            if self.document.autosave.is_some() {
+                self.discard_then(next, window, cx);
+            } else {
+                self.proceed(next, window, cx);
+            }
+            return;
+        }
+        let origin = self.session.origin();
+        let revision = self.session.revision();
+        let response = window.prompt(
+            PromptLevel::Warning,
+            &m::save_changes_title(&self.project_name()),
+            Some(m::SAVE_CHANGES_DETAIL),
+            &[
+                PromptButton::new(m::SAVE),
+                PromptButton::new(m::DONT_SAVE),
+                PromptButton::cancel(m::CANCEL),
+            ],
+            cx,
+        );
+        self.document.prompt = Some(cx.spawn_in(window, async move |view, cx| {
+            let answer = response.await;
+            view.update_in(cx, |app, window, cx| {
+                app.document.prompt = None;
+                if app.session.origin() == origin {
+                    match answer {
+                        Ok(0) => {
+                            app.close_missing_media(window, cx);
+                            app.save_project(false, Some(next), window, cx);
+                        }
+                        Ok(1) if app.session.revision() == revision => {
+                            app.close_missing_media(window, cx);
+                            app.discard_then(next, window, cx);
+                        }
+                        _ => {}
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn proceed(&mut self, next: Next, window: &mut Window, cx: &mut Context<Self>) {
+        match next {
+            Next::Close => {
+                self.import.cancel();
+                window.remove_window();
+            }
+            Next::New => self.replace_session(Session::empty(), None, window, cx),
+            Next::Open => self.open_picker(window, cx),
+        }
+    }
+
+    fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.begin(Busy::Opening);
+        let response = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(m::OPEN_PICKER.into()),
+        });
+        self.document.awaiting_user = true;
+        self.document.task = Some(cx.spawn_in(window, async move |view, cx| {
+            let selected = response.await;
+            view.update_in(cx, |app, window, cx| {
+                if !app.current(id) {
+                    return;
+                }
+                app.document.awaiting_user = false;
+                match selected {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            if path
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case(storage::EXTENSION))
+                            {
+                                app.check_project_recovery(id, path, window, cx);
+                                return;
+                            }
+                            app.document.status = Some(m::NOT_PROJECT.into());
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => app.document.status = Some(m::picker_error(&e).into()),
+                    Err(_) => app.document.status = Some(m::PICKER_LOST.into()),
+                }
+                app.document.clear_request();
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn load_project(
+        &mut self,
+        id: RequestId,
+        path: PathBuf,
+        recovery: Option<PathBuf>,
+        notice: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let load = cx.background_spawn(async move {
+            let canonical = match path.canonicalize() {
+                Ok(canonical) => canonical,
+                Err(error) => return (path, None, Err(error.into())),
+            };
+            let result =
+                storage::read_project(recovery.as_deref().unwrap_or(&canonical)).map(|file| {
+                    let sources = file.resolve_media(canonical.parent(), |p| check_file(p).ok());
+                    (canonical, file, sources)
+                });
+            (path, recovery, result)
+        });
+        self.document.task = Some(cx.spawn_in(window, async move |view, cx| {
+            let (chosen, recovery, result) = load.await;
+            view.update_in(cx, |app, window, cx| {
+                if !app.open_request_current(id, cx) {
+                    return;
+                }
+                let result = result.and_then(|(path, file, sources)| {
+                    let session = Session::from_project_file(file, path.parent(), sources)?;
+                    Ok((path, session))
+                });
+                match (result, recovery) {
+                    (Ok((path, mut session)), recovery) => {
+                        if recovery.is_some() {
+                            session.mark_unsaved();
+                        }
+                        app.finish_project_open(session, path, notice, window, cx);
+                    }
+                    (Err(_), Some(recovery)) => {
+                        app.quarantine_recovery(
+                            id,
+                            recovery,
+                            RecoveryFailure::Project(chosen),
+                            window,
+                            cx,
+                        );
+                    }
+                    (Err(e), None) => {
+                        app.document.clear_request();
+                        let name = crate::messages::import::file_name(&chosen);
+                        let status = m::with_notice(m::open_error(&name, &e), notice.as_deref());
+                        app.document.status = Some(status.into());
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        }));
+    }
+}

@@ -4,6 +4,7 @@ mod arrange;
 mod browser;
 mod clip_edit;
 mod comparison;
+mod document;
 mod editor;
 mod import;
 mod layout;
@@ -83,7 +84,18 @@ fn main() {
                 cx.quit();
                 return;
             }
-            open_app(arrange_options(cx), SessionMode::Audio, cx).detach_and_log_err(cx);
+            cx.set_global(document::RecoveryDir(
+                dirs::data_local_dir().map(|dir| dir.join("Foil").join("recovery")),
+            ));
+            let open = open_app(arrange_options(cx), SessionMode::Audio, cx);
+            cx.spawn(async move |cx| {
+                let (handle, view) = open.await?;
+                handle.update(cx, |_, window, cx| {
+                    view.update(cx, |app, cx| app.offer_untitled_recovery(window, cx));
+                })?;
+                anyhow::Ok(())
+            })
+            .detach_and_log_err(cx);
         });
 }
 

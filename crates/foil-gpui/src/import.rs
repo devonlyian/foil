@@ -133,6 +133,12 @@ impl ImportState {
             || matches!(&self.pending, Some((request, ImportStage::Placing(_))) if request.restore.is_some())
     }
 
+    pub(crate) fn reset(&mut self) {
+        self.cancel();
+        self.status.clear();
+        self.details = None;
+    }
+
     pub(crate) fn cancel(&mut self) -> Option<RequestFocus> {
         let (request, stage) = self.pending.take()?;
         request.cancel.store(true, Ordering::Relaxed);
@@ -151,10 +157,10 @@ impl Drop for ImportState {
     }
 }
 
-pub(crate) struct RequestFocus(Option<FocusHandle>);
+pub(crate) struct RequestFocus(pub(crate) Option<FocusHandle>);
 
 impl RequestFocus {
-    fn restore(self, fallback: &FocusHandle, window: &mut Window, cx: &mut App) {
+    pub(crate) fn restore(self, fallback: &FocusHandle, window: &mut Window, cx: &mut App) {
         self.0
             .filter(|focus| focus.is_rendered(window))
             .as_ref()
@@ -173,7 +179,7 @@ pub(crate) fn pcm_format(info: WavInfo) -> PcmFormat {
     }
 }
 
-fn import_backdrop(p: Palette) -> Div {
+pub(crate) fn import_backdrop(p: Palette) -> Div {
     div()
         .absolute()
         .inset_0()
@@ -184,7 +190,7 @@ fn import_backdrop(p: Palette) -> Div {
         .bg(p.bg.opacity(0.72))
 }
 
-fn import_card(p: Palette) -> Div {
+pub(crate) fn import_card(p: Palette) -> Div {
     column()
         .w(unit(460.))
         .max_w_full()
@@ -196,7 +202,7 @@ fn import_card(p: Palette) -> Div {
         .bg(p.panel)
 }
 
-fn check_file(path: &Path) -> anyhow::Result<SourceInfo> {
+pub(crate) fn check_file(path: &Path) -> anyhow::Result<SourceInfo> {
     let path = path.canonicalize()?;
     let before = path.metadata()?;
     let modified = before.modified()?;
@@ -253,6 +259,9 @@ impl FoilApp {
             && !self.adjustments.editing()
             && !self.mixer.overlay_open()
             && !self.audio_modal()
+            && self.document.busy.is_none()
+            && self.document.prompt.is_none()
+            && !self.document.modal()
     }
 
     pub(crate) fn import_button(

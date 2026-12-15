@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use foil_project::{
     history::{Edit, Switch},
     review::Status,
-    session::{Channel, ChannelId, ClipId, Param, Session},
+    session::{Channel, ChannelId, ClipId, Param, Session, editing::ClipAction},
 };
 
 fn channel_name(session: &Session, id: ChannelId) -> Cow<'_, str> {
@@ -31,11 +31,18 @@ fn clip_name(session: &Session, id: ClipId) -> Cow<'_, str> {
     session
         .clip(id)
         .or_else(|| {
-            session
-                .history()
-                .future()
+            let history = session.history();
+            history
+                .past()
                 .iter()
+                .rev()
+                .chain(history.future())
                 .find_map(|edit| match edit {
+                    Edit::Clips(delta) => delta
+                        .before()
+                        .iter()
+                        .chain(delta.after())
+                        .find_map(|(clip, _)| (clip.id() == id).then_some(clip)),
                     Edit::Import(delta) => delta.clips().iter().find(|clip| clip.id() == id),
                     _ => None,
                 })
@@ -81,6 +88,34 @@ pub(crate) fn description(session: &Session, edit: &Edit) -> String {
                 .collect();
             format!("{verb} {} EQ", names.join(" + "))
         }
+        Edit::Clips(delta) => {
+            use std::fmt::Write;
+            let verb = match delta.action() {
+                ClipAction::Move => "Move",
+                ClipAction::Trim => "Trim",
+                ClipAction::Split => "Split",
+                ClipAction::SplitRange => "Split range",
+                ClipAction::Duplicate => "Duplicate",
+                ClipAction::Paste => "Paste",
+                ClipAction::Delete => "Delete",
+            };
+            let ids = if matches!(delta.action(), ClipAction::Paste) {
+                delta.result_ids()
+            } else {
+                delta.input_ids()
+            };
+            let mut label = verb.to_owned();
+            if let Some((id, others)) = ids.split_first() {
+                write!(label, " {}", clip_name(session, *id)).unwrap();
+                if !others.is_empty() {
+                    write!(label, " + {} more", others.len()).unwrap();
+                }
+            }
+            if delta.replacement_count() > 0 {
+                write!(label, " · Replaced {}", delta.replacement_count()).unwrap();
+            }
+            label
+        }
         Edit::Import(delta) => {
             let clips = delta.clips();
             let Some(first) = clips.first() else {
@@ -109,8 +144,7 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn undone_import_and_its_edits_keep_their_display_name() {
+    fn imported() -> Session {
         let mut session = Session::empty();
         let root = Path::new(if cfg!(windows) { "C:\\" } else { "/" });
         let source = SourceInfo::new(
@@ -131,6 +165,47 @@ mod tests {
                 Placement::Sequence { target: None },
             )))
             .unwrap();
+        session
+    }
+
+    #[test]
+    fn replacement_and_deleted_clip_history_keep_names() {
+        use foil_project::session::editing::{ClipEdit, Operation, Selection};
+        let mut session = imported();
+        let clip = &session.clips()[0];
+        let track = clip.channel();
+        let selection = Selection::Clips(vec![clip.id()]);
+        let content = session.copy_clips(&selection).unwrap();
+        session.execute(Command::Set(clip.param(), -3.)).unwrap();
+        let paste = ClipEdit::new(
+            &session,
+            Operation::Paste {
+                content: content.into(),
+                at: Time::ZERO,
+                track,
+            },
+        );
+        session.execute(Command::EditClips(paste)).unwrap();
+        let delete = ClipEdit::new(
+            &session,
+            Operation::Delete(Selection::Clips(vec![session.clips()[0].id()])),
+        );
+        session.execute(Command::EditClips(delete)).unwrap();
+        let past = session.history().past();
+        assert_eq!(
+            description(&session, &past[1]),
+            "밤의 편지 clip gain · -3.0 dB"
+        );
+        assert_eq!(
+            description(&session, &past[2]),
+            "Paste 밤의 편지 (2) · Replaced 1"
+        );
+        assert_eq!(description(&session, &past[3]), "Delete 밤의 편지 (2)");
+    }
+
+    #[test]
+    fn undone_import_and_its_edits_keep_their_display_name() {
+        let mut session = imported();
         let clip = &session.clips()[0];
         let clip_gain = clip.param();
         let track_gain = Param::Gain(clip.channel());

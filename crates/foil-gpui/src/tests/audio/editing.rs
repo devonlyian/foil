@@ -1,0 +1,480 @@
+mod gestures;
+mod peaks;
+mod surface;
+
+use std::ops::Range;
+
+use foil_project::{
+    history::Edit,
+    session::{
+        ClipId,
+        editing::{ClipAction, ClipDelta},
+    },
+};
+use gpui_kit::Modifiers;
+
+use super::*;
+
+const COPY: &str = if cfg!(target_os = "macos") {
+    "cmd-c"
+} else {
+    "ctrl-c"
+};
+const PASTE: &str = if cfg!(target_os = "macos") {
+    "cmd-v"
+} else {
+    "ctrl-v"
+};
+
+fn clip_target(id: ClipId) -> String {
+    format!("timeline-clip-{id:?}")
+}
+
+fn media_target(id: ClipId) -> String {
+    format!("media-clip-{id:?}")
+}
+
+fn header_target(id: ChannelId) -> String {
+    format!("header-name-{id:?}")
+}
+
+fn assert_clip(app: &FoilApp, id: ClipId, track: ChannelId, time: Range<f64>, source: Range<f64>) {
+    let clip = app
+        .session
+        .clip(id)
+        .unwrap_or_else(|| panic!("missing {id:?}"));
+    let bounds = clip.time_range().unwrap();
+    let source_bounds = clip.source_time_range().unwrap();
+    assert_eq!(clip.channel(), track);
+    assert_eq!(bounds.start.seconds()..bounds.end.seconds(), time);
+    assert_eq!(
+        source_bounds.start.seconds()..source_bounds.end.seconds(),
+        source
+    );
+}
+
+fn latest_edit(app: &FoilApp, count: usize, action: ClipAction) -> &ClipDelta {
+    let past = app.session.history().past();
+    assert_eq!(past.len(), count);
+    let Some(Edit::Clips(edit)) = past.last() else {
+        panic!("expected {action:?} after {past:?}");
+    };
+    assert_eq!(edit.action(), action);
+    edit
+}
+
+fn next_frame(w: &mut Window, cx: &mut App) {
+    w.simulate_next_frame(cx);
+    w.render_frame(cx);
+}
+
+#[gpui_kit::test]
+async fn selection_split_duplicate_and_move_keep_arrange_inspector_browser_and_focus_in_sync(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let files = vec![
+        wav(dir.path(), "Lead.wav", 44_100, 88_200),
+        wav(dir.path(), "Double.wav", 48_000, 96_000),
+    ];
+    let (h, view) = open(cx).await;
+    act(cx, h, |w, cx| drop_files(w, cx, ruler_at(w, 0.), files));
+    wait_for_placement(cx, h).await;
+    act(cx, h, |w, cx| w.press("enter", cx));
+    wait_for_clips(cx, h, &view, 2).await;
+    let (lead, double, lead_track, double_track) = cx.update(|cx| {
+        let clips = view.read(cx).session.clips();
+        (
+            clips[0].id(),
+            clips[1].id(),
+            clips[0].channel(),
+            clips[1].channel(),
+        )
+    });
+
+    act(cx, h, |w, cx| {
+        w.click(clip_target(lead), cx);
+        w.click_with_modifiers(clip_target(double), Modifiers::shift(), cx);
+        assert_eq!(w.find(clip_target(lead)).selected(), Some(true));
+        assert_eq!(w.find(clip_target(double)).selected(), Some(true));
+        assert_eq!(view.read(cx).clip_id(), Some(double));
+        assert_eq!(
+            w.find("inspector-clip-selection").label(),
+            Some("Primary clip · 2 selected")
+        );
+        w.press("shift-enter", cx);
+        next_frame(w, cx);
+        assert_eq!(view.read(cx).clip_id(), Some(lead));
+        assert_ne!(w.find(clip_target(double)).selected(), Some(true));
+        assert!(w.try_find("inspector-clip-selection").is_none());
+        w.click_with_modifiers(clip_target(double), Modifiers::shift(), cx);
+        seek_ruler(w, cx, 1. / 16.);
+        assert_eq!(view.read(cx).session.history().past().len(), 1);
+        assert_eq!(w.find(clip_target(lead)).selected(), Some(true));
+        assert_eq!(w.find(clip_target(double)).selected(), Some(true));
+        w.click("clip-actions", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_some())
+        .await;
+    act(cx, h, |w, cx| {
+        let mut menu = w.within("popup-menu");
+        let split = menu.find_by_label("Split at cursor");
+        menu.click(split.path().last().unwrap().clone(), cx);
+    });
+    wait_for_clips(cx, h, &view, 4).await;
+    let (right, other_right) = act(cx, h, |w, cx| {
+        next_frame(w, cx);
+        let app = view.read(cx);
+        let edit = latest_edit(app, 2, ClipAction::Split);
+        let [right, other_right] = edit.result_ids() else {
+            panic!("expected two split results")
+        };
+        for (left, right, track) in [
+            (lead, *right, lead_track),
+            (double, *other_right, double_track),
+        ] {
+            assert_clip(app, left, track, 0. ..1., 0. ..1.);
+            assert_clip(app, right, track, 1. ..2., 1. ..2.);
+            assert_ne!(w.find(clip_target(left)).selected(), Some(true));
+            assert_eq!(w.find(clip_target(right)).selected(), Some(true));
+            let left_end = w.find(clip_target(left)).bounds().right();
+            let right_start = w.find(clip_target(right)).bounds().left();
+            assert!((left_end - right_start).abs() <= px(1.));
+        }
+        assert_eq!(w.find(clip_target(*right)).focused(), Some(true));
+        assert_eq!(app.transport.beat, 2.);
+        assert!(w.find("timeline-overview").visible());
+        (*right, *other_right)
+    });
+    act(cx, h, |w, cx| {
+        w.press("f5", cx);
+        let original = w.find(media_target(lead));
+        let piece = w.find(media_target(right));
+        assert_eq!(original.checked(), Some(false));
+        assert_eq!(piece.checked(), Some(true));
+        assert_eq!(w.find(media_target(other_right)).checked(), Some(true));
+        assert!(piece.label().unwrap().contains("Lead.wav"));
+        assert!(
+            piece
+                .label()
+                .unwrap()
+                .contains(view.read(cx).session.clip(right).unwrap().name())
+        );
+        assert_ne!(piece.label(), original.label());
+        w.click(media_target(right), cx);
+        assert_eq!(view.read(cx).clip_id(), Some(right));
+        assert_eq!(w.find(media_target(other_right)).checked(), Some(false));
+        assert_eq!(view.read(cx).transport.beat, 2.);
+        w.press("f5", cx);
+        w.click(clip_target(right), cx);
+        w.press("enter", cx);
+        assert_eq!(view.read(cx).panels.dock, Some(crate::layout::Dock::Edit));
+        assert!(w.find("edit-value").visible());
+        assert_eq!(
+            w.find("inspector-clip-source").label(),
+            Some("Clip 00:01.000 · Source 00:01.000–00:02.000")
+        );
+        w.press("f2", cx);
+        w.click(clip_target(right), cx);
+        w.press("d", cx);
+    });
+    let first_copy = act(cx, h, |w, cx| {
+        next_frame(w, cx);
+        let app = view.read(cx);
+        let copy = latest_edit(app, 3, ClipAction::Duplicate).result_ids()[0];
+        assert_clip(app, copy, lead_track, 2. ..3., 1. ..2.);
+        assert_eq!(w.find(clip_target(copy)).focused(), Some(true));
+        copy
+    });
+    let moved = act(cx, h, |w, cx| {
+        w.press("d", cx);
+        next_frame(w, cx);
+        let app = view.read(cx);
+        let next = latest_edit(app, 4, ClipAction::Duplicate).result_ids()[0];
+        assert_ne!(next, first_copy);
+        assert_clip(app, next, lead_track, 3. ..4., 1. ..2.);
+        w.press("alt-down", cx);
+        next_frame(w, cx);
+        let app = view.read(cx);
+        assert_eq!(latest_edit(app, 5, ClipAction::Move).result_ids(), &[next]);
+        assert_clip(app, next, double_track, 3. ..4., 1. ..2.);
+        let lane = w.find(format!("timeline-lane-{double_track:?}")).bounds();
+        assert!(lane.contains(&w.find(clip_target(next)).bounds().center()));
+        assert_eq!(w.find(clip_target(next)).focused(), Some(true));
+        w.click(header_target(lead_track), cx);
+        assert_eq!(view.read(cx).clip_id(), Some(lead));
+        assert_ne!(w.find(clip_target(next)).selected(), Some(true));
+        w.click(clip_target(next), cx);
+        w.press("delete", cx);
+        assert!(w.try_find(clip_target(next)).is_none());
+        assert!(view.read(cx).clip_id().is_none());
+        latest_edit(view.read(cx), 6, ClipAction::Delete);
+        next
+    });
+    act(cx, h, |w, cx| {
+        w.press(UNDO, cx);
+        next_frame(w, cx);
+        let app = view.read(cx);
+        assert_clip(app, moved, double_track, 3. ..4., 1. ..2.);
+        assert_eq!(app.clip_id(), Some(moved));
+        w.click("redo", cx);
+        let app = view.read(cx);
+        latest_edit(app, 6, ClipAction::Delete);
+        assert!(app.session.clip(moved).is_none());
+        assert_eq!(app.selected, double_track);
+        assert_eq!(
+            app.session.channels().last().unwrap().id(),
+            ChannelId::Master
+        );
+        assert!(!app.session.muted(ChannelId::Master));
+        assert_eq!(app.transport.beat, 2.);
+    });
+}
+
+#[gpui_kit::test]
+async fn collapsed_range_restarts_at_the_new_ruler_position(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    import_at_start(cx, h, &view, wav(dir.path(), "Range.wav", 48_000, 192_000)).await;
+    act(cx, h, |w, cx| {
+        let revision = view.read(cx).session.revision();
+        seek_ruler(w, cx, 1. / 16.);
+        w.press("shift-right", cx);
+        w.press("shift-left", cx);
+        assert!(w.try_find("inspector-time-range").is_none());
+        for _ in 0..4 {
+            w.press("right", cx);
+        }
+        w.press("shift-right", cx);
+        assert_eq!(
+            w.find("inspector-time-range").label(),
+            Some("Time range · 1 track · 00:01.500–00:01.625")
+        );
+        // Seeking with a real selection keeps it. Reversing through zero
+        // still uses its fixed edge, not the independently moved cursor.
+        seek_ruler(w, cx, 3. / 16.);
+        w.press("shift-left", cx);
+        w.press("shift-left", cx);
+        assert_eq!(
+            w.find("inspector-time-range").label(),
+            Some("Time range · 1 track · 00:01.375–00:01.500")
+        );
+        w.press("shift-right", cx);
+        seek_ruler(w, cx, 2. / 16.);
+        w.press("shift-left", cx);
+        assert_eq!(
+            w.find("inspector-time-range").label(),
+            Some("Time range · 1 track · 00:01.875–00:02.000")
+        );
+        assert_eq!(view.read(cx).session.revision(), revision);
+    });
+}
+
+#[gpui_kit::test]
+async fn keyboard_range_copy_split_and_confirm_paste_preserve_gaps_and_undo_in_one_step(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    // A and C contain source audio; the copied region's middle row is empty.
+    // At the destination only that empty row covers existing audio.
+    for (ix, (name, hz, frames, at)) in [
+        ("A.wav", 44_100, 22_050, 0.5),
+        ("B.wav", 48_000, 96_000, 1.5),
+        ("C.wav", 48_000, 72_000, 0.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let file = wav(dir.path(), name, hz, frames);
+        act(cx, h, |w, cx| {
+            drop_files(w, cx, ruler_at(w, at / 16.), vec![file])
+        });
+        wait_for_clips(cx, h, &view, ix + 1).await;
+    }
+    let ([a, b, c], [top, middle, bottom], revision) = cx.update(|cx| {
+        let app = view.read(cx);
+        let [a, b, c] = app.session.clips() else {
+            panic!("expected three imports")
+        };
+        (
+            [a.id(), b.id(), c.id()],
+            [a.channel(), b.channel(), c.channel()],
+            app.session.revision(),
+        )
+    });
+    act(cx, h, |w, cx| {
+        w.click(header_target(top), cx);
+        seek_ruler(w, cx, 0.25 / 16.);
+        w.press("2", cx);
+        for _ in 0..8 {
+            w.press("shift-right", cx);
+        }
+        w.press("shift-down", cx);
+        w.press("shift-down", cx);
+        assert_eq!(
+            w.find("inspector-time-range").label(),
+            Some("Time range · 3 tracks · 00:00.250–00:01.250")
+        );
+        assert!(w.try_find("inspector-clip-source").is_none());
+        assert!(view.read(cx).clip_id().is_none());
+        assert_eq!(view.read(cx).transport.beat, 0.5);
+        w.press(COPY, cx);
+        assert_eq!(view.read(cx).session.revision(), revision);
+        w.press("alt-x", cx);
+        next_frame(w, cx);
+        let app = view.read(cx);
+        let edit = latest_edit(app, 4, ClipAction::SplitRange);
+        let [fully_contained, inside] = *edit.result_ids() else {
+            panic!("expected both clips inside the range")
+        };
+        assert_eq!(fully_contained, a);
+        assert_clip(app, a, top, 0.5..1., 0. ..0.5);
+        assert_clip(app, c, bottom, 0. ..0.25, 0. ..0.25);
+        assert_clip(app, inside, bottom, 0.25..1.25, 0.25..1.25);
+        let tail = app.session.clips().last().unwrap().id();
+        assert_clip(app, tail, bottom, 1.25..1.5, 1.25..1.5);
+        assert_ne!(w.find(clip_target(c)).selected(), Some(true));
+        assert_eq!(w.find(clip_target(inside)).selected(), Some(true));
+        assert_ne!(w.find(clip_target(tail)).selected(), Some(true));
+        assert_eq!(w.find(clip_target(a)).focused(), Some(true));
+        w.press(UNDO, cx);
+        assert!(view.read(cx).session.clip(inside).is_none());
+        assert!(view.read(cx).session.clip(tail).is_none());
+        assert_clip(view.read(cx), c, bottom, 0. ..1.5, 0. ..1.5);
+        // Selecting a track and seeking does not retarget the copied rectangle.
+        w.click(header_target(top), cx);
+        seek_ruler(w, cx, 2. / 16.);
+    });
+    let revision = cx.update(|cx| view.read(cx).session.revision());
+    act(cx, h, |w, cx| {
+        w.press(PASTE, cx);
+        next_frame(w, cx);
+        assert!(w.find("confirm-replace").visible());
+        assert_eq!(w.find("cancel-replace").focused(), Some(true));
+        w.key_down(PASTE, true, cx);
+        w.key_up(PASTE, cx);
+        w.press(UNDO, cx);
+        assert_eq!(view.read(cx).session.revision(), revision);
+        assert_clip(view.read(cx), b, middle, 1.5..3.5, 0. ..2.);
+        w.press("enter", cx);
+        next_frame(w, cx);
+        assert!(w.try_find("confirm-replace").is_none());
+        assert_eq!(w.find("timeline-ruler").focused(), Some(true));
+        assert_eq!(view.read(cx).session.revision(), revision);
+        assert_eq!(view.read(cx).session.history().future().len(), 1);
+        w.press(PASTE, cx);
+        next_frame(w, cx);
+        assert_eq!(w.find("cancel-replace").focused(), Some(true));
+        w.press("tab", cx);
+        assert_eq!(w.find("confirm-replace").focused(), Some(true));
+        w.press("enter", cx);
+    });
+    let (copy_a, copy_c, tail) = act(cx, h, |w, cx| {
+        next_frame(w, cx);
+        let app = view.read(cx);
+        let edit = latest_edit(app, 4, ClipAction::Paste);
+        let [copy_a, copy_c] = edit.result_ids() else {
+            panic!("expected two pasted clips")
+        };
+        assert_eq!(edit.replacement_count(), 1);
+        assert!(app.session.history().future().is_empty());
+        assert_eq!(app.session.revision(), revision + 1);
+        assert_clip(app, *copy_a, top, 2.25..2.75, 0. ..0.5);
+        assert_clip(app, *copy_c, bottom, 2. ..3., 0.25..1.25);
+        assert_clip(app, b, middle, 1.5..2., 0. ..0.5);
+        let tail = app
+            .session
+            .clips()
+            .iter()
+            .find(|clip| clip.channel() == middle && clip.id() != b)
+            .unwrap()
+            .id();
+        assert_clip(app, tail, middle, 3. ..3.5, 1.5..2.);
+        assert_eq!(w.find("timeline-ruler").focused(), Some(true));
+        assert_eq!(
+            w.find("inspector-time-range").label(),
+            Some("Time range · 3 tracks · 00:02.000–00:03.000")
+        );
+        assert_eq!(app.transport.beat, 4.);
+        (*copy_a, *copy_c, tail)
+    });
+    act(cx, h, |w, cx| {
+        w.press(UNDO, cx);
+        let app = view.read(cx);
+        assert_eq!(app.session.history().past().len(), 3);
+        assert_clip(app, b, middle, 1.5..3.5, 0. ..2.);
+        assert!(
+            app.session.clip(copy_a).is_none()
+                && app.session.clip(copy_c).is_none()
+                && app.session.clip(tail).is_none()
+        );
+        w.press(REDO, cx);
+        next_frame(w, cx);
+        let app = view.read(cx);
+        assert_eq!(
+            latest_edit(app, 4, ClipAction::Paste).result_ids(),
+            &[copy_a, copy_c]
+        );
+        assert_clip(app, tail, middle, 3. ..3.5, 1.5..2.);
+        assert_eq!(w.find("timeline-ruler").focused(), Some(true));
+        assert_eq!(app.transport.beat, 4.);
+    });
+}
+
+#[gpui_kit::test]
+async fn confirming_paste_during_playback_uses_the_invocation_cursor_and_resumes_new_audio(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, mut output) = open_manual(cx).await;
+    let track = import_at_start(cx, h, &view, wav(dir.path(), "Copy.wav", 48_000, 24_000)).await;
+    let destination = signal_wav(dir.path(), "Bed.wav", 48_000, 144_000, Some(-8192));
+    act(cx, h, |w, cx| {
+        let y = w
+            .find(format!("timeline-lane-{track:?}"))
+            .bounds()
+            .center()
+            .y;
+        drop_files(w, cx, point(ruler_at(w, 1. / 16.).x, y), vec![destination]);
+    });
+    wait_for_clips(cx, h, &view, 2).await;
+    let copied = cx.update(|cx| view.read(cx).session.clips()[0].id());
+    act(cx, h, |w, cx| {
+        w.click(clip_target(copied), cx);
+        w.press(COPY, cx);
+        seek_ruler(w, cx, 1.25 / 16.);
+        w.press("space", cx);
+    });
+    assert!(render(&mut output, 6_000) < -0.1);
+    awaiting_playback(cx, h, &view, 2.75).await;
+    act(cx, h, |w, cx| {
+        w.press(PASTE, cx);
+        assert!(w.find("confirm-replace").visible());
+    });
+    assert!(render(&mut output, 6_000) < -0.1);
+    awaiting_playback(cx, h, &view, 3.).await;
+    act(cx, h, |w, cx| {
+        assert_eq!(view.read(cx).session.history().past().len(), 2);
+        w.click("confirm-replace", cx);
+        let app = view.read(cx);
+        let pasted = latest_edit(app, 3, ClipAction::Paste).result_ids()[0];
+        assert_clip(app, pasted, track, 1.375..1.875, 0. ..0.5);
+        assert_eq!(app.transport.beat, 3.);
+    });
+    let mut stale = [1.; 256];
+    output.render(&mut stale, 2);
+    assert!(stale.iter().all(|&sample| sample == 0.));
+    assert!(render(&mut output, 128) > 0.1);
+    awaiting_playback(cx, h, &view, 3. + 128. / 24_000.).await;
+    act(cx, h, |w, cx| w.press(UNDO, cx));
+    output.render(&mut stale, 2);
+    assert!(stale.iter().all(|&sample| sample == 0.));
+    assert!(render(&mut output, 128) < -0.1);
+    awaiting_playback(cx, h, &view, 3. + 256. / 24_000.).await;
+    act(cx, h, |w, cx| w.press(REDO, cx));
+    output.render(&mut stale, 2);
+    assert!(stale.iter().all(|&sample| sample == 0.));
+    assert!(render(&mut output, 128) > 0.1);
+    awaiting_playback(cx, h, &view, 3. + 384. / 24_000.).await;
+}

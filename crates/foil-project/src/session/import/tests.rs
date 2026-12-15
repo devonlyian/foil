@@ -1,49 +1,9 @@
+use crate::session::fixtures::{NEW_TRACK, add, at, batch, media, source};
+
 use super::*;
-
-const NEW_TRACK: Placement = Placement::Sequence { target: None };
-
-fn at(seconds: u64) -> Time {
-    Time::from_ticks(seconds * TICKS_PER_SECOND)
-}
-
-fn source(path: &str, rate_hz: u32, frames: u64) -> SourceInfo {
-    let root = Path::new(if cfg!(windows) { "C:\\" } else { "/" });
-    SourceInfo::new(
-        root.join(path),
-        44 + frames * 4,
-        SystemTime::UNIX_EPOCH,
-        rate_hz,
-        2,
-        frames,
-        PcmFormat::I16,
-    )
-}
 
 fn wav(path: &str) -> SourceInfo {
     source(path, 48_000, 48_000)
-}
-
-fn batch(session: &Session, sources: Vec<SourceInfo>, at: Time, placement: Placement) -> Command {
-    Command::Import(ImportBatch::new(
-        session.origin(),
-        session.revision(),
-        sources,
-        at,
-        placement,
-    ))
-}
-
-fn add(session: &mut Session, sources: Vec<SourceInfo>, at: Time, placement: Placement) {
-    session
-        .execute(batch(session, sources, at, placement))
-        .unwrap();
-}
-
-fn media(clip: &Clip) -> MediaId {
-    let Material::Wav(id) = clip.material() else {
-        panic!("expected imported WAV")
-    };
-    *id
 }
 
 #[test]

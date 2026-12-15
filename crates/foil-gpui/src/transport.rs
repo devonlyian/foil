@@ -120,19 +120,27 @@ impl Transport {
 impl FoilApp {
     pub(crate) fn seek(&mut self, beat: f64, cx: &mut Context<Self>) {
         if !self.session.is_demo() {
-            let beat = self.cursor_beat(beat);
+            let tempo = self.session.tempo();
+            let Ok(at) = tempo.time_at(self.cursor_beat(beat)) else {
+                return;
+            };
+            // A collapsed anchor only supports reversing direction without a seek.
+            if let Some(editing) = &mut self.clip_edit
+                && editing.selection.is_none()
+            {
+                editing.range = None;
+            }
             if let Some(engine) = self
                 .audio
                 .as_mut()
                 .filter(|audio| audio.project_ready)
                 .and_then(|audio| audio.engine.as_mut())
-                && let Ok(at) = self.session.tempo().time_at(beat)
             {
                 engine.seek(at);
                 self.sync_audio_status(cx);
                 self.ensure_audio_clock(cx);
             } else {
-                self.transport.beat = beat;
+                self.transport.beat = tempo.beat_at(at);
             }
             cx.notify();
             return;
@@ -295,16 +303,28 @@ impl FoilApp {
     }
 
     pub(crate) fn reconcile_audio_loop(&mut self, cx: &mut Context<Self>) {
-        let end = self.session.end_time();
-        if self
-            .transport
-            .loop_range
-            .as_ref()
-            .is_some_and(|range| range.end > end)
-        {
-            self.transport.loop_range = None;
-        }
+        self.normalize_audio_loop();
         self.publish_audio_loop(cx);
+    }
+
+    pub(crate) fn normalize_audio_loop(&mut self) {
+        let end = self.session.end_time();
+        if end == Time::ZERO {
+            self.transport.looping = false;
+        }
+        if let Some(range) = &self.transport.loop_range {
+            let whole = range.start == Time::ZERO && range.end == end;
+            let valid =
+                !range.is_empty()
+                    && range.end <= end
+                    && (whole
+                        || self.session.tempo().time_at(1.).is_ok_and(|beat| {
+                            range.end.ticks() - range.start.ticks() >= beat.ticks()
+                        }));
+            if !valid {
+                self.transport.loop_range = None;
+            }
+        }
     }
 
     fn toggle_loop(&mut self, cx: &mut Context<Self>) {
@@ -317,14 +337,14 @@ impl FoilApp {
         }
     }
 
-    fn snapped_loop_time(&self, beat: f64) -> Option<Time> {
+    pub(crate) fn snapped_loop_time(&self, beat: f64) -> Option<Time> {
         let end = self.session.end_time();
         let tempo = self.session.tempo();
         if beat >= tempo.beat_at(end) {
             Some(end)
         } else {
             tempo
-                .time_at((beat.max(0.) * 4.).round() / 4.)
+                .time_at(self.time.viewport().snap_beat(beat, false).max(0.))
                 .ok()
                 .map(|time| time.min(end))
         }
@@ -358,6 +378,7 @@ impl FoilApp {
     pub(crate) fn set_loop_edge(&mut self, end: bool, window: &Window, cx: &mut Context<Self>) {
         if self.typing(window, cx)
             || self.composing(cx)
+            || self.replacing()
             || self.audio_modal()
             || self.import.modal()
             || self.mixer.overlay_open()
@@ -379,6 +400,7 @@ impl FoilApp {
         if self.session.is_demo()
             || self.typing(window, cx)
             || self.composing(cx)
+            || self.replacing()
             || self.audio_modal()
             || self.import.modal()
             || self.mixer.overlay_open()
@@ -411,7 +433,7 @@ impl FoilApp {
             m::LOOP_RANGE.into()
         } else {
             let range = self.audio_loop_beats();
-            m::loop_bounds(range.start, range.end)
+            m::loop_bounds(*self.session.tempo(), range.start, range.end)
         };
         let position = SharedString::from(self.transport.position());
         let elapsed = SharedString::from(

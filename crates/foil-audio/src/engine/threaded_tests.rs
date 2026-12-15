@@ -4,7 +4,7 @@ use std::{
 };
 
 use super::{tests::session, *};
-use crate::{SourceChannels, SourceError, SourceReader, device::Telemetry};
+use crate::{BufferChoice, SourceChannels, SourceError, SourceReader, device::Telemetry};
 use cpal::ErrorKind;
 
 const HZ: u32 = 48_000;
@@ -18,6 +18,7 @@ struct Fake {
     clock_reads: AtomicU64,
     output: Mutex<Output>,
     catalogs: AtomicU64,
+    secondary_connected: AtomicBool,
 }
 
 #[derive(Default)]
@@ -49,7 +50,11 @@ impl OutputBackend for Backend {
 
     fn catalog(&mut self) -> DeviceCatalog {
         self.0.catalogs.fetch_add(1, Relaxed);
-        manual::catalog(HZ)
+        let mut catalog = manual::catalog(HZ);
+        if !self.0.secondary_connected.load(Relaxed) {
+            catalog.devices.truncate(1);
+        }
+        catalog
     }
 
     fn start(
@@ -165,6 +170,7 @@ fn setup() -> (AudioEngine, Arc<Fake>, Arc<Source>) {
         clock_reads: AtomicU64::new(0),
         output: Mutex::default(),
         catalogs: AtomicU64::new(0),
+        secondary_connected: AtomicBool::new(true),
     });
     let mut engine = AudioEngine::with_backend(Backend(Arc::clone(&fake))).unwrap();
     let source = Arc::new(Source {
@@ -175,10 +181,32 @@ fn setup() -> (AudioEngine, Arc<Fake>, Arc<Source>) {
     let plan = session(1, 4 * u64::from(HZ), SourceChannels::Stereo);
     engine
         .client
-        .set_plan(plan, Arc::clone(&source) as Arc<dyn SourceOpener>)
+        .set_plan(
+            plan,
+            Arc::clone(&source) as Arc<dyn SourceOpener>,
+            InstallMode::Stop,
+        )
         .unwrap();
     engine.publish();
     (engine, fake, source)
+}
+
+fn prepare_clip_edit(engine: &mut AudioEngine, source: &Arc<Source>, source_offset_frames: u64) {
+    let old = engine.client.request.plan.as_ref().unwrap();
+    let mut plan = session(1, 4 * u64::from(HZ), SourceChannels::Stereo);
+    plan.structure.structure_revision = old.structure.structure_revision + 1;
+    plan.mix.structure = plan.structure;
+    let clip = &mut plan.tracks[0].clips[0];
+    clip.source_start_ticks = ticks_at(source_offset_frames, HZ);
+    clip.range_ticks.end -= clip.source_start_ticks;
+    engine
+        .client
+        .set_plan(
+            plan,
+            Arc::clone(source) as Arc<dyn SourceOpener>,
+            InstallMode::Edit(None),
+        )
+        .unwrap();
 }
 
 #[track_caller]
@@ -202,6 +230,29 @@ fn status(engine: &mut AudioEngine, wanted: PlaybackState) -> EngineStatus {
         let status = engine.poll();
         (status.state == wanted).then_some(status)
     })
+}
+
+#[track_caller]
+fn applied(engine: &AudioEngine, wanted: PlaybackState) -> EngineStatus {
+    until(|| {
+        let latest = engine.client.latest.lock().unwrap();
+        (latest.epoch == engine.client.request.epoch && latest.state == wanted)
+            .then(|| latest.clone())
+    })
+}
+
+fn select_secondary(engine: &mut AudioEngine) -> OutputChoice {
+    let catalog = until(|| {
+        let catalog = engine.poll().catalog;
+        (catalog.devices.len() == 2).then_some(catalog)
+    });
+    let choice = OutputChoice {
+        id: catalog.devices[1].id.clone(),
+        rate_hz: HZ,
+        buffer: BufferChoice::Fixed(64),
+    };
+    engine.select_output(choice.clone()).unwrap();
+    choice
 }
 
 #[track_caller]
@@ -303,16 +354,12 @@ fn failed_start_does_not_fall_back_and_retry_opens_only_the_selected_device() {
 
 #[test]
 fn telemetry_fault_closes_idle_output_and_retry_refreshes_without_playing() {
-    let (mut engine, fake, _) = setup();
+    let (mut engine, fake, source) = setup();
     engine.play().unwrap();
     ready(&mut engine);
     let telemetry = fake.telemetry();
     engine.stop();
-    let stop_epoch = engine.client.request.epoch;
-    until(|| {
-        let latest = engine.latest.lock().unwrap();
-        (latest.epoch == stop_epoch && latest.state == PlaybackState::Stopped).then_some(())
-    });
+    applied(&engine, PlaybackState::Stopped);
     telemetry.error(ErrorKind::Xrun);
     telemetry.error(ErrorKind::RealtimeDenied);
     until(|| {
@@ -323,12 +370,26 @@ fn telemetry_fault_closes_idle_output_and_retry_refreshes_without_playing() {
     let fault = status(&mut engine, PlaybackState::Fault);
     assert_eq!(fault.xruns, 1);
     assert!(fault.actual.is_none());
-    assert!(fault.last_error.unwrap().contains("disconnected"));
+    assert!(
+        fault
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("disconnected")
+    );
+    prepare_clip_edit(&mut engine, &source, 12_000);
+    assert_eq!(engine.poll().last_error, fault.last_error);
+    engine.publish();
+    assert_eq!(
+        applied(&engine, PlaybackState::Fault).last_error,
+        fault.last_error
+    );
+
     let catalogs = fake.catalogs.load(Relaxed);
     engine.retry().unwrap();
     let epoch = engine.client.request.epoch;
     until(|| {
-        let latest = engine.latest.lock().unwrap();
+        let latest = engine.client.latest.lock().unwrap();
         (fake.catalogs.load(Relaxed) > catalogs
             && latest.epoch == epoch
             && latest.state == PlaybackState::Stopped)
@@ -385,6 +446,179 @@ fn late_disk_error_after_seek_and_late_error_from_replaced_device_are_isolated()
 }
 
 #[test]
+fn clip_edits_wait_for_the_final_consumer_position_and_reuse_the_stream() {
+    let (mut engine, fake, source) = setup();
+    let choice = select_secondary(&mut engine);
+    engine.play().unwrap();
+    ready(&mut engine);
+    fake.render(&mut [[0.; 2]; 64]);
+    let playing = status(&mut engine, PlaybackState::Playing);
+    let actual = playing.actual.unwrap();
+    let old_epoch = playing.epoch;
+    let telemetry = fake.telemetry();
+    let signals = Arc::clone(&engine.client.signals);
+
+    // Stage a callback after its final gate check but before it publishes
+    // the rest of the block. The callback itself need not wait on a test hook.
+    signals.committing_epoch.store(old_epoch, SeqCst);
+    assert_eq!(signals.committing_state(), (old_epoch, Gate::Running));
+    for offset in [12_000, 24_000] {
+        prepare_clip_edit(&mut engine, &source, offset);
+        engine.publish();
+        // Two mailbox reads ensure at least one pass has completed with
+        // this request. The control thread must not apply it yet.
+        for _ in 0..2 {
+            engine.mailbox.wake();
+            until(|| (!engine.mailbox.value.lock().unwrap().1).then_some(()));
+        }
+        assert_eq!(engine.client.latest.lock().unwrap().epoch, old_epoch);
+        assert_eq!(engine.poll().position(), Time::from_frames(64, HZ).unwrap());
+    }
+
+    signals.set_position(old_epoch, 256, HZ);
+    signals.committing_epoch.store(0, SeqCst);
+    engine.mailbox.wake();
+    fake.render(&mut []); // recycle old-generation pages without consuming new audio
+    ready(&mut engine);
+    let mut out = [[0.; 2]];
+    fake.render(&mut out);
+    assert_eq!(out, [[0.125 + 24_256.0 / HZ as f32 * 0.25, -0.25]]);
+    let resumed = status(&mut engine, PlaybackState::Playing);
+    assert_eq!(resumed.position_frames, Some(257));
+    assert_eq!(resumed.actual.as_ref(), Some(&actual));
+    assert_eq!(resumed.dropouts, 0);
+
+    engine.stop();
+    applied(&engine, PlaybackState::Stopped);
+    prepare_clip_edit(&mut engine, &source, 36_000);
+    engine.publish();
+    let stopped = applied(&engine, PlaybackState::Stopped);
+    assert_eq!(stopped.position_frames, Some(257));
+    assert_eq!(stopped.actual.as_ref(), Some(&actual));
+    fake.render(&mut out);
+    assert_eq!(out, [[0.; 2]]);
+
+    engine.play().unwrap();
+    fake.render(&mut []);
+    ready(&mut engine);
+    fake.render(&mut out);
+    assert_eq!(out, [[0.125 + 36_257.0 / HZ as f32 * 0.25, -0.25]]);
+    let playing = status(&mut engine, PlaybackState::Playing);
+    assert_eq!(playing.actual.as_ref(), Some(&actual));
+    assert!(Arc::ptr_eq(&telemetry, &fake.telemetry()));
+    assert_eq!(fake.output.lock().unwrap().starts, [choice]);
+    finish(engine);
+}
+
+#[test]
+fn clip_edits_discard_superseded_disk_errors_but_report_current_failures() {
+    let (mut engine, fake, source) = setup();
+    let (entered, at_read) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *source.pause.lock().unwrap() = Some((entered, resume));
+    engine.play().unwrap();
+    at_read.recv_timeout(DEADLINE).unwrap();
+    let telemetry = fake.telemetry();
+
+    prepare_clip_edit(&mut engine, &source, 12_000);
+    engine.publish();
+    applied(&engine, PlaybackState::Buffering);
+    release.send(()).unwrap();
+    ready(&mut engine);
+    fake.render(&mut [[0.; 2]; 4]);
+    let playing = status(&mut engine, PlaybackState::Playing);
+    assert_eq!(playing.position_frames, Some(4));
+    assert!(playing.last_error.is_none());
+
+    source.unavailable.store(true, Relaxed);
+    prepare_clip_edit(&mut engine, &source, 24_000);
+    engine.publish();
+    fake.render(&mut []);
+    let fault = applied(&engine, PlaybackState::Fault);
+    assert_eq!(fault.position(), Time::from_frames(4, HZ).unwrap());
+    assert!(fault.last_error.unwrap().contains("current disk error"));
+    let mut out = [[1.; 2]];
+    fake.render(&mut out);
+    assert_eq!(out, [[0.; 2]]);
+
+    source.unavailable.store(false, Relaxed);
+    engine.retry().unwrap();
+    ready(&mut engine);
+    fake.render(&mut out);
+    assert_eq!(out, [[0.125 + 24_004.0 / HZ as f32 * 0.25, -0.25]]);
+    assert!(
+        status(&mut engine, PlaybackState::Playing)
+            .last_error
+            .is_none()
+    );
+    assert!(Arc::ptr_eq(&telemetry, &fake.telemetry()));
+    assert_eq!(fake.output.lock().unwrap().starts.len(), 1);
+    finish(engine);
+}
+
+#[test]
+fn editing_a_disconnected_output_does_not_play_on_reconnect() {
+    let (mut engine, fake, source) = setup();
+    let choice = select_secondary(&mut engine);
+    engine.play().unwrap();
+    ready(&mut engine);
+    let retired = fake.telemetry();
+    fake.render(&mut [[0.; 2]; 64]);
+    status(&mut engine, PlaybackState::Playing);
+    fake.secondary_connected.store(false, Relaxed);
+    retired.error(ErrorKind::DeviceNotAvailable);
+    let fault = status(&mut engine, PlaybackState::Fault);
+    assert!(
+        fault
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("disconnected")
+    );
+    assert!(fault.actual.is_none());
+
+    prepare_clip_edit(&mut engine, &source, 12_000);
+    let pending = engine.poll();
+    assert_eq!(pending.state, PlaybackState::Fault);
+    assert_eq!(pending.last_error, fault.last_error);
+    engine.publish();
+    let edited = applied(&engine, PlaybackState::Fault);
+    assert_eq!(edited.last_error, fault.last_error);
+    assert_eq!(edited.position(), Time::from_frames(64, HZ).unwrap());
+
+    engine.refresh_outputs();
+    until(|| {
+        let catalog = engine.poll().catalog;
+        (catalog.devices.len() == 1).then_some(())
+    });
+    fake.secondary_connected.store(true, Relaxed);
+    engine.refresh_outputs();
+    let reconnected = until(|| {
+        let status = engine.poll();
+        (status.catalog.devices.len() == 2).then_some(status)
+    });
+    assert_eq!(reconnected.state, PlaybackState::Fault);
+    assert_eq!(reconnected.last_error, fault.last_error);
+    assert_eq!(reconnected.selected.as_ref(), Some(&choice));
+    assert!(reconnected.actual.is_none());
+    assert_eq!(
+        fake.output.lock().unwrap().starts,
+        std::slice::from_ref(&choice)
+    );
+
+    engine.retry().unwrap();
+    ready(&mut engine);
+    let mut out = [[0.; 2]];
+    fake.render(&mut out);
+    assert_eq!(out, [[0.125 + 12_064.0 / HZ as f32 * 0.25, -0.25]]);
+    let resumed = status(&mut engine, PlaybackState::Playing);
+    assert_eq!(resumed.actual.unwrap().choice, choice);
+    assert!(resumed.last_error.is_none());
+    assert_eq!(fake.output.lock().unwrap().starts, [choice.clone(), choice]);
+    finish(engine);
+}
+
+#[test]
 fn notifications_coalesce_and_meter_only_updates_are_throttled() {
     let (mut engine, fake, _) = setup();
     let notifications = engine.notifications();
@@ -400,7 +634,16 @@ fn notifications_coalesce_and_meter_only_updates_are_throttled() {
     );
 
     fake.render(&mut [[0.0; 2]; 1_599]);
-    until(|| engine.latest.lock().unwrap().meters.is_some().then_some(()));
+    until(|| {
+        engine
+            .client
+            .latest
+            .lock()
+            .unwrap()
+            .meters
+            .is_some()
+            .then_some(())
+    });
     assert_eq!(
         notifications.try_recv(),
         Err(async_channel::TryRecvError::Empty)

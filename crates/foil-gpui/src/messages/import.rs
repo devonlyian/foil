@@ -1,5 +1,9 @@
 use std::path::Path;
 
+use foil_project::time::TempoMap;
+
+use super::transport::subgrid_time;
+
 pub(crate) const IMPORT_WAV: &str = "Import WAV…";
 pub(crate) const ADD_TO_TRACK: &str = "Add to selected track…";
 pub(crate) const OPEN_DEMO: &str = "Open demo";
@@ -45,6 +49,9 @@ pub(crate) fn file_name(path: &Path) -> String {
         .to_string_lossy()
         .into_owned()
 }
+pub(crate) fn media_clip(file_and_track: &str, clip: &str, start: &str) -> String {
+    format!("{file_and_track} · {clip} · Starts at {start}")
+}
 pub(crate) fn probe_error(path: &Path, error: &dyn std::fmt::Display) -> String {
     format!(
         "{}: {error}. Check access and select a readable mono or stereo PCM or float32 WAV.",
@@ -55,9 +62,14 @@ pub(crate) fn project_position(beat: f64) -> String {
     let step = (beat * 4.).round() as u64;
     format!("{}.{}.{}", step / 16 + 1, step / 4 % 4 + 1, step % 4 + 1)
 }
-pub(crate) fn drop_preview(beat: f64, count: usize, target: &str) -> String {
+pub(crate) fn drop_preview(tempo: TempoMap, beat: f64, count: usize, target: &str) -> String {
     let files = if count == 1 { "file" } else { "files" };
-    format!("{count} {files} · {target} · {}", project_position(beat))
+    let mut text = format!("{count} {files} · {target} · {}", project_position(beat));
+    if let Some(time) = subgrid_time(tempo, beat) {
+        text.push_str(" · ");
+        text.push_str(&time);
+    }
+    text
 }
 pub(crate) fn placement(target: &str, at: f64, added: usize, total: usize) -> String {
     format!(
@@ -88,4 +100,24 @@ pub(crate) fn waveform_error(path: &Path, error: &dyn std::fmt::Display) -> Stri
 }
 pub(crate) fn cache_warning(error: &std::io::Error) -> String {
     format!("Waveform disk cache unavailable; using memory only: {error}")
+}
+
+#[cfg(test)]
+mod tests {
+    use foil_project::time::TempoMap;
+
+    use super::drop_preview;
+
+    #[test]
+    fn unsnapped_drop_names_the_exact_time_without_changing_grid_labels() {
+        let tempo = TempoMap::audio();
+        assert_eq!(
+            drop_preview(tempo, 1.25, 1, "New track"),
+            "1 file · New track · 1.2.2"
+        );
+        assert_eq!(
+            drop_preview(tempo, 1.26, 1, "New track"),
+            "1 file · New track · 1.2.2 · 00:00.630"
+        );
+    }
 }

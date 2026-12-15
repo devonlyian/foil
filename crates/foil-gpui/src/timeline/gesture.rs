@@ -1,0 +1,1119 @@
+use super::*;
+use crate::clip_edit::{RangeEnds, Tool};
+use foil_project::{
+    session::{
+        Command, EditError,
+        editing::{ClipEdit, ClipPreview, Edge, EditBasis, Operation, Selection},
+    },
+    time::TempoMap,
+};
+
+const DRAG_THRESHOLD: f32 = 4.;
+const EDGE_LIMIT: f32 = 6.;
+
+#[derive(Clone, Copy, PartialEq)]
+struct Geometry {
+    ruler: Bounds<Pixels>,
+    lanes: Bounds<Pixels>,
+    right: Pixels,
+    row_height: Pixels,
+    scroll: Pixels,
+    rem: Pixels,
+    viewport: Viewport,
+}
+
+impl Geometry {
+    fn axis(self) -> TimeAxis {
+        self.viewport.axis(1.).for_bounds(self.ruler)
+    }
+
+    fn hit(self, position: Point<Pixels>, rows: usize) -> Option<(usize, f64)> {
+        if !self.lanes.contains(&position)
+            || position.x < self.ruler.left()
+            || position.x >= self.right
+            || self.row_height <= Pixels::ZERO
+        {
+            return None;
+        }
+        let y = position.y - self.lanes.top() - self.scroll;
+        let row = (y / self.row_height).floor();
+        if row < 0. || row >= rows as f32 {
+            return None;
+        }
+        let beat = self.axis().beat_at((position.x - self.ruler.left()).into());
+        Some((row as usize, beat))
+    }
+
+    fn edge_at(self, time: &Range<Time>, tempo: &TempoMap, x: Pixels) -> Option<Edge> {
+        let bounds = tempo.beat_at(time.start)..tempo.beat_at(time.end);
+        let axis = self.axis();
+        let local = f32::from(x - self.ruler.left());
+        let zone = edge_zone(
+            axis,
+            &bounds,
+            f32::from(unit(EDGE_LIMIT).to_pixels(self.rem)),
+        );
+        let from = axis.x(bounds.start);
+        let to = axis.x(bounds.end);
+        if bounds.start >= axis.first && (from..from + zone).contains(&local) {
+            Some(Edge::Start)
+        } else if bounds.end <= axis.last() && (to - zone..=to).contains(&local) {
+            Some(Edge::End)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Endpoint {
+    row: usize,
+    at: Time,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Rectangle {
+    anchor: Endpoint,
+    active: Endpoint,
+}
+
+impl Rectangle {
+    fn rows(self) -> Range<usize> {
+        self.anchor.row.min(self.active.row)..self.anchor.row.max(self.active.row) + 1
+    }
+
+    fn time(self) -> Range<Time> {
+        self.anchor.at.min(self.active.at)..self.anchor.at.max(self.active.at)
+    }
+}
+
+struct MoveFrom {
+    selection: Selection,
+    at: Time,
+    row: usize,
+}
+
+enum Kind {
+    Click,
+    Box {
+        kept: Vec<ClipId>,
+        primary: Option<ClipId>,
+    },
+    Range,
+    RangeEdge {
+        fixed: Endpoint,
+        dragged: Endpoint,
+    },
+    Move(MoveFrom),
+    Trim {
+        clip: ClipId,
+        edge: Edge,
+        from: Time,
+    },
+    Split(Vec<ClipId>),
+}
+
+impl Kind {
+    fn action(&self) -> &'static str {
+        match self {
+            Self::Click => unreachable!("a click has no preview"),
+            Self::Box { .. } => m::BOX_SELECT,
+            Self::Range | Self::RangeEdge { .. } => m::SELECT_RANGE,
+            Self::Move(_) => m::MOVE_CLIPS,
+            Self::Trim { .. } => m::TRIM_CLIP,
+            Self::Split(_) => m::SPLIT_CLIPS,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Select(Rectangle),
+    Move { at: Time, track: ChannelId },
+    At(Time),
+}
+
+struct Candidate {
+    target: Result<Target, EditError>,
+    snapped: bool,
+    edit: Option<(ClipEdit, ClipPreview)>,
+    label: SharedString,
+    version: u64,
+    invalid: bool,
+}
+
+pub(super) struct Gesture {
+    kind: Kind,
+    tool: Tool,
+    clip: Option<ClipId>,
+    track: ChannelId,
+    row: usize,
+    at: Point<Pixels>,
+    beat: f64,
+    click_count: usize,
+    shift: bool,
+    focus: Option<FocusHandle>,
+    origin: u64,
+    revision: u64,
+    geometry: Geometry,
+    dragged: bool,
+    basis: Option<EditBasis>,
+    candidate: Option<Candidate>,
+    displayed: Option<(u64, ClipPreview)>,
+    painted: Rc<Cell<u64>>,
+    version: u64,
+}
+
+impl Gesture {
+    fn still_current(&self, app: &FoilApp, window: &Window, cx: &App) -> bool {
+        self.origin == app.session.origin()
+            && self.revision == app.session.revision()
+            && self.geometry == app.clip_geometry(window)
+            && self.focus == window.focused(cx)
+            && app.clip_pointer_allowed(window, cx)
+            && app
+                .clip_edit
+                .as_ref()
+                .is_some_and(|edit| edit.tool == self.tool)
+    }
+
+    fn target(
+        &self,
+        app: &FoilApp,
+        row: usize,
+        beat: f64,
+        horizontal: bool,
+        shift: bool,
+    ) -> Result<Target, EditError> {
+        let tempo = app.session.tempo();
+        let time = |beat: f64, bypass| {
+            tempo
+                .time_at(self.geometry.viewport.snap_beat(beat, bypass))
+                .map_err(|_| EditError::ClipBounds)
+        };
+        let offset = |at: Time, range_edge| {
+            if !horizontal {
+                return Ok(at);
+            }
+            let raw = tempo.beat_at(at) + (beat - self.beat);
+            if range_edge {
+                time(raw.clamp(0., self.geometry.viewport.pan_end()), shift)
+            } else if raw < 0. {
+                Err(EditError::ClipBounds)
+            } else {
+                time(raw, shift)
+            }
+        };
+        let rectangle = |bypass| -> Result<Target, EditError> {
+            Ok(Target::Select(Rectangle {
+                anchor: Endpoint {
+                    row: self.row,
+                    at: time(self.beat, bypass)?,
+                },
+                active: Endpoint {
+                    row,
+                    at: time(beat, bypass)?,
+                },
+            }))
+        };
+        match &self.kind {
+            Kind::Box { .. } => rectangle(true),
+            Kind::Range => rectangle(shift),
+            Kind::RangeEdge { fixed, dragged } => Ok(Target::Select(Rectangle {
+                anchor: *fixed,
+                active: Endpoint {
+                    row: dragged.row,
+                    at: offset(dragged.at, true)?,
+                },
+            })),
+            Kind::Move(from) => {
+                let delta = row as isize - self.row as isize;
+                let track = from
+                    .row
+                    .checked_add_signed(delta)
+                    .and_then(|ix| app.time.order.get(ix).copied())
+                    .ok_or(EditError::TrackBounds)?;
+                Ok(Target::Move {
+                    at: offset(from.at, false)?,
+                    track,
+                })
+            }
+            Kind::Trim { from, .. } => Ok(Target::At(offset(*from, false)?)),
+            Kind::Split(_) => Ok(Target::At(time(beat, shift)?)),
+            Kind::Click => unreachable!("a click has no drag target"),
+        }
+    }
+
+    fn retain_displayed(&mut self, previous: Option<Candidate>) {
+        // Pointer events can be coalesced before paint. Keep the last actually
+        // displayed replacement, rather than authorizing the last calculated one.
+        if let Some(candidate) = previous
+            && candidate.version == self.painted.get()
+        {
+            self.displayed = candidate
+                .edit
+                .map(|(_, preview)| (candidate.version, preview));
+        }
+    }
+
+    fn update(&mut self, app: &FoilApp, position: Point<Pixels>, shift: bool) -> bool {
+        let delta = position - self.at;
+        let threshold = unit(DRAG_THRESHOLD).to_pixels(self.geometry.rem);
+        let horizontal = delta.x.abs() >= threshold;
+        self.dragged |= horizontal || delta.y.abs() >= threshold;
+        let active = match self.kind {
+            Kind::Click => false,
+            Kind::Split(_) => !self.dragged && self.click_count == 1,
+            _ => self.dragged,
+        };
+        if !active {
+            let previous = self.candidate.take();
+            let changed = previous.is_some();
+            self.retain_displayed(previous);
+            return changed;
+        }
+        let hit = self.geometry.hit(position, app.time.order.len());
+        let target = hit.map_or(Err(EditError::TrackBounds), |(row, beat)| {
+            self.target(app, row, beat, horizontal, shift)
+        });
+        let snapped =
+            self.geometry.viewport.snap_enabled && !shift && !matches!(self.kind, Kind::Box { .. });
+        if self
+            .candidate
+            .as_ref()
+            .is_some_and(|c| c.target == target && c.snapped == snapped)
+        {
+            return false;
+        }
+        let operation = match (&self.kind, &target) {
+            (Kind::Move(from), Ok(Target::Move { at, track })) => Some(Operation::Move {
+                selection: from.selection.clone(),
+                at: *at,
+                track: *track,
+            }),
+            (Kind::Trim { clip, edge, .. }, Ok(Target::At(at))) => Some(Operation::Trim {
+                clip: *clip,
+                edge: *edge,
+                at: *at,
+            }),
+            (Kind::Split(clips), Ok(Target::At(at))) => Some(Operation::Split {
+                clips: clips.clone(),
+                at: *at,
+            }),
+            _ => None,
+        };
+        let action = self.kind.action();
+        let (edit, label, invalid) = match (operation, &target) {
+            (Some(operation), _) => {
+                let request = ClipEdit::new(&app.session, operation);
+                match self
+                    .basis
+                    .get_or_insert_with(|| app.session.edit_basis())
+                    .preview(&app.session, &request)
+                {
+                    Ok(preview) => {
+                        let label = if preview.is_empty() {
+                            m::preview_unchanged(action, snapped)
+                        } else {
+                            app.preview_edit_caption(action, &preview, snapped)
+                        };
+                        (Some((request, preview)), label, false)
+                    }
+                    Err(error) => (None, m::preview_invalid(action, &error, snapped), true),
+                }
+            }
+            (None, Ok(Target::Select(rect))) => {
+                let time = rect.time();
+                let rows = rect.rows();
+                let label = if time.is_empty() {
+                    m::preview_unchanged(action, snapped)
+                } else {
+                    app.preview_caption(
+                        action,
+                        app.time.order[rows.start],
+                        rows.len(),
+                        &time,
+                        snapped,
+                        0,
+                    )
+                };
+                (None, label, false)
+            }
+            (None, Err(error)) => (None, m::preview_invalid(action, error, snapped), true),
+            _ => unreachable!("the drag target must match its operation"),
+        };
+        self.version += 1;
+        let previous = self.candidate.replace(Candidate {
+            target,
+            snapped,
+            edit,
+            label: label.into(),
+            version: self.version,
+            invalid,
+        });
+        self.retain_displayed(previous);
+        true
+    }
+}
+
+impl FoilApp {
+    fn clip_geometry(&self, window: &Window) -> Geometry {
+        let l = self.layout(window);
+        let rem = window.rem_size();
+        let lanes = self.lanes.bounds();
+        let ruler = self.time.ruler_bounds.get();
+        let scrollable = (self.time.order.len() + usize::from(!self.session.is_demo())) as f32
+            * l.lane
+            > l.upper - l.overview - RULER_HEIGHT;
+        let right = if scrollable {
+            lanes.right() - Scrollbar::width()
+        } else {
+            lanes.right()
+        };
+        Geometry {
+            ruler,
+            lanes,
+            right: right.min(ruler.right()),
+            row_height: unit(l.lane).to_pixels(rem),
+            scroll: self.lanes.offset().y,
+            rem,
+            viewport: self.time.viewport,
+        }
+    }
+
+    pub(crate) fn lane_hit(
+        &self,
+        position: Point<Pixels>,
+        window: &Window,
+    ) -> Option<(ChannelId, f64)> {
+        let (ix, beat) = self
+            .clip_geometry(window)
+            .hit(position, self.time.order.len())?;
+        Some((self.time.order[ix], beat))
+    }
+
+    pub(super) fn begin_clip_gesture(
+        &mut self,
+        track: ChannelId,
+        clip: Option<ClipId>,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let geometry = self.clip_geometry(window);
+        let Some((row, beat)) = geometry.hit(event.position, self.time.order.len()) else {
+            return;
+        };
+        if self.time.order[row] != track || !self.clip_pointer_allowed(window, cx) {
+            return;
+        }
+        let Some(edit) = &self.clip_edit else { return };
+        let tool = edit.tool;
+        let shift = event.modifiers.shift;
+        let tempo = self.session.tempo();
+        let selected_range = match edit.selection.as_ref() {
+            Some(Selection::Range { tracks, time }) if tracks.contains(&track) => {
+                Some((tracks, time))
+            }
+            _ => None,
+        };
+        let range_edge =
+            selected_range.and_then(|(_, time)| geometry.edge_at(time, tempo, event.position.x));
+        let in_range = selected_range.is_some_and(|(_, time)| {
+            (tempo.beat_at(time.start)..tempo.beat_at(time.end)).contains(&beat)
+        });
+        let kind = if tool != Tool::Split
+            && let Some(edge) = range_edge
+        {
+            let Some(ends) = edit.range else { return };
+            let (_, time) = selected_range.unwrap();
+            let at = if edge == Edge::Start {
+                time.start
+            } else {
+                time.end
+            };
+            let (fixed, dragged) = if ends.active.1 == at {
+                (ends.anchor, ends.active)
+            } else {
+                (ends.active, ends.anchor)
+            };
+            let endpoint = |(track, at)| Endpoint {
+                row: self.time.track_index(track).unwrap(),
+                at,
+            };
+            Kind::RangeEdge {
+                fixed: endpoint(fixed),
+                dragged: endpoint(dragged),
+            }
+        } else if tool != Tool::Split && in_range {
+            let (tracks, time) = selected_range.unwrap();
+            Kind::Move(MoveFrom {
+                selection: edit.selection.as_ref().unwrap().clone(),
+                at: time.start,
+                row: self.time.track_index(tracks[0]).unwrap(),
+            })
+        } else {
+            match (tool, clip) {
+                (Tool::Range, _) => Kind::Range,
+                (Tool::Split, None) => Kind::Click,
+                (Tool::Split, Some(id)) => {
+                    let clips = match &edit.selection {
+                        Some(Selection::Clips(ids)) if ids.binary_search(&id).is_ok() => {
+                            ids.clone()
+                        }
+                        Some(Selection::Range { tracks, time }) if in_range => tracks
+                            .iter()
+                            .flat_map(|track| self.time.clips_in_time(*track, time.clone()))
+                            .collect(),
+                        _ => vec![id],
+                    };
+                    Kind::Split(clips)
+                }
+                (Tool::Pointer, Some(id)) => {
+                    let Some(time) = self.time.clip(id).and_then(|clip| clip.time_range()) else {
+                        return;
+                    };
+                    if let Some(edge) = geometry.edge_at(&time, tempo, event.position.x) {
+                        let from = if edge == Edge::Start {
+                            time.start
+                        } else {
+                            time.end
+                        };
+                        Kind::Trim {
+                            clip: id,
+                            edge,
+                            from,
+                        }
+                    } else {
+                        let ids = match &edit.selection {
+                            Some(Selection::Clips(ids)) if ids.binary_search(&id).is_ok() => {
+                                Some(ids)
+                            }
+                            _ => None,
+                        };
+                        let (mut at, mut top_row) = (time.start, row);
+                        if let Some(ids) = ids {
+                            for selected in ids {
+                                let Some(clip) = self.time.clip(*selected) else {
+                                    return;
+                                };
+                                at = at.min(clip.time_range().unwrap().start);
+                                top_row =
+                                    top_row.min(self.time.track_index(clip.channel()).unwrap());
+                            }
+                        }
+                        Kind::Move(MoveFrom {
+                            selection: Selection::Clips(ids.cloned().unwrap_or_else(|| vec![id])),
+                            at,
+                            row: top_row,
+                        })
+                    }
+                }
+                (Tool::Pointer, None) => {
+                    let kept = match (&edit.selection, shift) {
+                        (Some(Selection::Clips(ids)), true) => ids.clone(),
+                        _ => Vec::new(),
+                    };
+                    Kind::Box {
+                        primary: edit.primary.filter(|id| kept.binary_search(id).is_ok()),
+                        kept,
+                    }
+                }
+            }
+        };
+        let mut gesture = Gesture {
+            kind,
+            tool,
+            clip,
+            track,
+            row,
+            at: event.position,
+            beat,
+            click_count: event.click_count,
+            shift,
+            focus: window.focused(cx),
+            origin: self.session.origin(),
+            revision: self.session.revision(),
+            geometry,
+            dragged: false,
+            basis: None,
+            candidate: None,
+            displayed: None,
+            painted: Rc::default(),
+            version: 0,
+        };
+        let repaint = gesture.update(self, event.position, shift);
+        self.time.gesture = Some(gesture);
+        if repaint {
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
+    pub(super) fn monitor_clip_gesture(window: &mut Window, app: WeakEntity<Self>) {
+        let moving = app.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture
+                && let Some(view) = moving.upgrade()
+                && view.read(cx).time.gesturing()
+            {
+                view.update(cx, |app, cx| app.move_clip_gesture(event, window, cx));
+            }
+        });
+        let release = app.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture
+                && event.button == MouseButton::Left
+                && let Some(view) = release.upgrade()
+                && view.read(cx).time.gesturing()
+            {
+                view.update(cx, |app, cx| app.finish_clip_gesture(event, window, cx));
+            }
+        });
+        window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture
+                && let Some(view) = app.upgrade()
+                && view.read(cx).time.gesturing()
+                && view.read(cx).lanes.bounds().contains(&event.position)
+            {
+                view.update(cx, |app, cx| app.cancel_clip_gesture(cx));
+            }
+        });
+    }
+
+    fn move_clip_gesture(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut gesture) = self.time.gesture.take() else {
+            return;
+        };
+        if !event.dragging() || !gesture.still_current(self, window, cx) {
+            if gesture.candidate.is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        if gesture.update(self, event.position, event.modifiers.shift) {
+            cx.notify();
+        }
+        self.time.gesture = Some(gesture);
+    }
+
+    fn finish_clip_gesture(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut gesture) = self.time.gesture.take() else {
+            return;
+        };
+        if gesture.candidate.is_some() {
+            cx.notify();
+        }
+        if cx.has_active_drag() {
+            return;
+        }
+        cx.stop_propagation();
+        if !gesture.still_current(self, window, cx) {
+            return;
+        }
+        let Some((row, _)) = gesture.geometry.hit(event.position, self.time.order.len()) else {
+            return;
+        };
+        gesture.update(self, event.position, event.modifiers.shift);
+        if let Some(candidate) = gesture.candidate.take() {
+            if let Some((edit, preview)) = candidate.edit {
+                if !preview.is_empty() {
+                    let painted = gesture.painted.get();
+                    let already_shown = candidate.version == painted
+                        || gesture.displayed.is_some_and(|(version, before)| {
+                            version == painted && before == preview
+                        });
+                    if preview.replacement_count() == 0 || already_shown {
+                        self.execute(Command::EditClips(edit), window, cx);
+                    } else {
+                        self.request_clip_edit(edit, window, cx);
+                    }
+                }
+            } else if let Ok(Target::Select(rect)) = candidate.target {
+                self.finish_clip_selection(gesture.kind, rect, window, cx);
+            } else if candidate.invalid {
+                self.error = Some(candidate.label);
+                cx.notify();
+            }
+            return;
+        }
+        if gesture.dragged || row != gesture.row {
+            return;
+        }
+        match (&gesture.kind, gesture.tool, gesture.clip) {
+            (
+                Kind::Move(MoveFrom {
+                    selection: Selection::Range { .. },
+                    ..
+                })
+                | Kind::RangeEdge { .. },
+                _,
+                _,
+            ) => {
+                self.time.focus_ruler(window, cx);
+                cx.notify();
+            }
+            (_, Tool::Pointer, Some(id)) if gesture.shift => {
+                self.toggle_clip_selection(id, window, cx)
+            }
+            (_, Tool::Pointer, Some(id)) if gesture.click_count == 2 => {
+                self.focus_timeline_clip(id, window, cx);
+                self.open_timeline_clip(id, window, cx);
+            }
+            (_, Tool::Pointer, Some(id)) => {
+                self.select_clip(id, window, cx);
+                self.focus_timeline_clip(id, window, cx);
+                self.refresh_waveforms(window);
+                cx.notify();
+            }
+            (_, _, None) => {
+                self.selected = gesture.track;
+                self.set_clip_selection(None, None, window, cx);
+                self.seek_in_lanes(event.position, window, cx);
+                if self.time.first_clip(gesture.track).is_none() {
+                    self.focus_timeline_channel(gesture.track, window, cx);
+                }
+                self.refresh_waveforms(window);
+            }
+            _ => (),
+        }
+    }
+
+    fn finish_clip_selection(
+        &mut self,
+        kind: Kind,
+        rect: Rectangle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let time = rect.time();
+        let tracks = &self.time.order[rect.rows()];
+        match kind {
+            Kind::Box { mut kept, primary } => {
+                if !time.is_empty() {
+                    for &track in tracks {
+                        kept.extend(self.time.clips_in_time(track, time.clone()));
+                    }
+                }
+                self.set_clip_selection(Some(Selection::Clips(kept)), primary, window, cx);
+                self.focus_visible_clip_selection(None, window, cx);
+            }
+            Kind::Range | Kind::RangeEdge { .. } if !time.is_empty() => {
+                let ends = RangeEnds {
+                    anchor: (self.time.order[rect.anchor.row], rect.anchor.at),
+                    active: (self.time.order[rect.active.row], rect.active.at),
+                };
+                self.set_clip_selection(
+                    Some(Selection::Range {
+                        tracks: tracks.to_vec(),
+                        time,
+                    }),
+                    None,
+                    window,
+                    cx,
+                );
+                self.clip_edit.as_mut().unwrap().range = Some(ends);
+                self.time.focus_ruler(window, cx);
+            }
+            _ => return,
+        }
+        self.refresh_waveforms(window);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_clip_gesture(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.time.gesture.take().is_none() {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn cancel_changed_clip_geometry(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self
+            .time
+            .gesture
+            .as_ref()
+            .is_some_and(|g| g.geometry != self.clip_geometry(window))
+        {
+            self.cancel_clip_gesture(cx);
+        }
+    }
+
+    pub(crate) fn timeline_tracks_visible(
+        &self,
+        first: ChannelId,
+        last: ChannelId,
+        window: &Window,
+    ) -> bool {
+        let layout = self.layout(window);
+        let Some(top) = self.time.track_index(first) else {
+            return false;
+        };
+        let bottom = if first == last {
+            top
+        } else if let Some(ix) = self.time.track_index(last) {
+            ix
+        } else {
+            return false;
+        };
+        let rem = window.rem_size();
+        let lane = unit(layout.lane).to_pixels(rem);
+        let height = unit(layout.upper - layout.overview - RULER_HEIGHT).to_pixels(rem);
+        let scroll = -self.lanes.offset().y;
+        layout.show_arrange
+            && (lane * top as f32) < scroll + height
+            && (lane * (bottom + 1) as f32) > scroll
+    }
+
+    fn clip_in_view(&self, clip: &Clip, window: &Window) -> bool {
+        let beats = clip.beat_range(self.session.tempo());
+        self.time
+            .viewport
+            .axis(1.)
+            .intersects(beats.start, beats.end)
+            && self.timeline_tracks_visible(clip.channel(), clip.channel(), window)
+    }
+
+    pub(crate) fn focus_visible_clip_selection(
+        &self,
+        fallback: Option<ClipId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Selection gestures may keep a primary outside the area the user is editing.
+        let visible = self.clip_id().and_then(|primary| {
+            [Some(primary), fallback]
+                .into_iter()
+                .flatten()
+                .filter_map(|id| self.time.clips.get(&id))
+                .find(|view| self.clip_in_view(&view.clip, window))
+        });
+        if let Some(view) = visible {
+            self.time.pending_header_focus.set(None);
+            self.time.pending_clip_focus.set(None);
+            view.focus.focus(window, cx);
+        } else {
+            self.time.focus_ruler(window, cx);
+        }
+    }
+
+    pub(crate) fn focus_timeline_clip(
+        &self,
+        id: ClipId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.time.pending_header_focus.set(None);
+        self.time.pending_clip_focus.set(None);
+        if !self.layout(window).show_arrange {
+            self.focus.focus(window, cx);
+            return;
+        }
+        let Some(view) = self.time.clips.get(&id) else {
+            self.focus_timeline_channel(self.selected, window, cx);
+            return;
+        };
+        if view.focus.is_rendered(window) && self.clip_in_view(&view.clip, window) {
+            view.focus.focus(window, cx);
+            return;
+        }
+        let channel = view.clip.channel();
+        let previous = window.focused(cx);
+        self.time.pending_clip_focus.set(Some(id));
+        cx.on_next_frame(window, move |app, window, cx| {
+            if app.time.pending_clip_focus.get() != Some(id) {
+                return;
+            }
+            app.time.pending_clip_focus.set(None);
+            if window.focused(cx) != previous
+                || app.replacing()
+                || app.audio_modal()
+                || app.import.modal()
+                || app.adjustments.editing()
+                || app.mixer.overlay_open()
+            {
+                return;
+            }
+            if !app.layout(window).show_arrange {
+                app.focus.focus(window, cx);
+            } else if let Some(clip) = app
+                .time
+                .clips
+                .get(&id)
+                .filter(|c| app.clip_in_view(&c.clip, window))
+            {
+                // This callback runs before GPUI draws. The current geometry, not the
+                // last rendered tree, decides whether the stable handle will be present.
+                clip.focus.focus(window, cx);
+            } else {
+                app.focus_timeline_channel(channel, window, cx);
+            }
+        });
+    }
+}
+
+fn edge_zone(axis: TimeAxis, beats: &Range<f64>, limit: f32) -> f32 {
+    let width = axis.x(beats.end.min(axis.last())) - axis.x(beats.start.max(axis.first));
+    (width / 4.).clamp(0., limit)
+}
+
+impl FoilApp {
+    pub(super) fn clip_trim_handles(
+        &self,
+        time: &Range<f64>,
+        axis: TimeAxis,
+        selected: bool,
+        p: Palette,
+    ) -> impl Iterator<Item = Div> + use<> {
+        let pointer = self
+            .clip_edit
+            .as_ref()
+            .is_some_and(|edit| edit.tool == Tool::Pointer);
+        let time = time.clone();
+        [Edge::Start, Edge::End]
+            .into_iter()
+            .filter_map(move |edge| {
+                let show = match edge {
+                    Edge::Start => time.start >= axis.first,
+                    Edge::End => time.end <= axis.last(),
+                };
+                (pointer && show)
+                    .then(|| resize_handle(edge, edge_zone(axis, &time, EDGE_LIMIT), selected, p))
+            })
+    }
+
+    pub(super) fn clip_lane_highlights(
+        &self,
+        id: ChannelId,
+        axis: TimeAxis,
+        p: Palette,
+    ) -> Vec<Div> {
+        let mut layers = Vec::new();
+        let Some(edit) = &self.clip_edit else {
+            return layers;
+        };
+        let tempo = self.session.tempo();
+        let candidate = self
+            .time
+            .gesture
+            .as_ref()
+            .and_then(|g| g.candidate.as_ref());
+        let selection = match candidate.map(|c| &c.target) {
+            Some(Ok(Target::Select(rect)))
+                if !rect.time().is_empty() && self.time.order[rect.rows()].contains(&id) =>
+            {
+                Some((rect.time(), true))
+            }
+            Some(Ok(Target::Select(_))) => None,
+            _ => match &edit.selection {
+                Some(Selection::Range { tracks, time }) if tracks.contains(&id) => {
+                    Some((time.clone(), false))
+                }
+                _ => None,
+            },
+        };
+        if let Some((time, drawing)) = selection {
+            let beats = tempo.beat_at(time.start)..tempo.beat_at(time.end);
+            if let Some(mut band) = highlight(axis, &beats) {
+                band = band.bg(p.selected.opacity(0.40));
+                for edge in [Edge::Start, Edge::End] {
+                    let visible = if edge == Edge::Start {
+                        beats.start >= axis.first
+                    } else {
+                        beats.end <= axis.last()
+                    };
+                    if visible {
+                        let width = edge_zone(axis, &beats, EDGE_LIMIT);
+                        band = if drawing || edit.tool == Tool::Split {
+                            edge_border(band, edge).border_color(p.secondary)
+                        } else {
+                            band.child(resize_handle(edge, width, true, p))
+                        };
+                    }
+                }
+                layers.push(band);
+            }
+        }
+        if let Some((_, preview)) = candidate
+            .and_then(|c| c.edit.as_ref())
+            .filter(|(_, p)| !p.is_empty())
+        {
+            let destination = preview
+                .destination_range()
+                .and_then(|selection| match selection {
+                    Selection::Range { tracks, time } if tracks.contains(&id) => Some(time),
+                    _ => None,
+                });
+            let ghost = |time: &Range<Time>| {
+                highlight(axis, &(tempo.beat_at(time.start)..tempo.beat_at(time.end)))
+            };
+            if let Some(outline) = destination.and_then(ghost) {
+                layers.push(outline.border_1().border_color(p.text));
+            } else if preview.destination_range().is_none() {
+                layers.extend(preview.destinations().iter().filter_map(|(track, time)| {
+                    (*track == id)
+                        .then(|| ghost(time).map(|d| d.border_1().border_color(p.text)))
+                        .flatten()
+                }));
+            }
+            layers.extend(preview.replaced().iter().filter_map(|(track, time)| {
+                (*track == id)
+                    .then(|| {
+                        ghost(time).map(|d| {
+                            d.top_2()
+                                .bottom_2()
+                                .bg(p.well.opacity(0.30))
+                                .border_1()
+                                .border_dashed()
+                                .border_color(p.text)
+                        })
+                    })
+                    .flatten()
+            }));
+        }
+        layers
+    }
+
+    fn preview_caption(
+        &self,
+        action: &'static str,
+        track: ChannelId,
+        rows: usize,
+        time: &Range<Time>,
+        snapped: bool,
+        replace: usize,
+    ) -> String {
+        let channel = self.session.channel(track).unwrap();
+        m::clip_preview(
+            action,
+            channel.name(),
+            rows,
+            self.session.tempo(),
+            time,
+            snapped,
+            replace,
+        )
+    }
+
+    fn preview_edit_caption(
+        &self,
+        action: &'static str,
+        preview: &ClipPreview,
+        snapped: bool,
+    ) -> String {
+        if let Some(Selection::Range { tracks, time }) = preview.destination_range() {
+            return self.preview_caption(
+                action,
+                tracks[0],
+                tracks.len(),
+                time,
+                snapped,
+                preview.replacement_count(),
+            );
+        }
+        let Some((first, time)) = preview.destinations().first() else {
+            return m::preview_unchanged(action, snapped);
+        };
+        let mut last_track = *first;
+        let mut rows = 1;
+        let mut bounds = time.clone();
+        for (track, time) in &preview.destinations()[1..] {
+            if *track != last_track {
+                last_track = *track;
+                rows += 1;
+            }
+            bounds.start = bounds.start.min(time.start);
+            bounds.end = bounds.end.max(time.end);
+        }
+        self.preview_caption(
+            action,
+            *first,
+            rows,
+            &bounds,
+            snapped,
+            preview.replacement_count(),
+        )
+    }
+
+    pub(super) fn clip_gesture_status(&self, l: Layout, p: Palette) -> Option<AnyElement> {
+        let gesture = self.time.gesture.as_ref()?;
+        let candidate = gesture.candidate.as_ref()?;
+        let painted = gesture.painted.clone();
+        let version = candidate.version;
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .left(unit(l.header))
+                .when(candidate.invalid, |d| {
+                    d.cursor(CursorStyle::OperationNotAllowed)
+                })
+                .child(
+                    div()
+                        .id("clip-edit-preview")
+                        .test_support()
+                        .absolute()
+                        .top_1()
+                        .left_1()
+                        .right_1()
+                        .px_2()
+                        .bg(p.panel)
+                        .text_color(p.text)
+                        .text_xs()
+                        .role(Role::Status)
+                        .aria_label(candidate.label.clone())
+                        .child(candidate.label.clone())
+                        .child(
+                            canvas(|_, _, _| {}, move |_, _, _, _| painted.set(version))
+                                .absolute()
+                                .inset_0(),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+fn highlight(axis: TimeAxis, beats: &Range<f64>) -> Option<Div> {
+    (beats.start < beats.end && axis.intersects(beats.start, beats.end)).then(|| {
+        let (left, width) = axis.interval(beats.start.max(axis.first), beats.end.min(axis.last()));
+        div().absolute().left(left).w(width).top_1().bottom_1()
+    })
+}
+
+fn edge_border(div: Div, edge: Edge) -> Div {
+    match edge {
+        Edge::Start => div.border_l_1(),
+        Edge::End => div.border_r_1(),
+    }
+}
+
+fn resize_handle(edge: Edge, width: f32, selected: bool, p: Palette) -> Div {
+    let d = div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .w(unit(width))
+        .cursor(CursorStyle::ResizeLeftRight);
+    let d = match edge {
+        Edge::Start => d.left_0(),
+        Edge::End => d.right_0(),
+    };
+    let d = d.hover(move |d| d.bg(p.selected.opacity(0.75)));
+    if selected {
+        edge_border(d, edge).border_color(p.secondary)
+    } else {
+        d
+    }
+}

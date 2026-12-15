@@ -44,6 +44,7 @@ impl Gate {
 #[derive(Default)]
 pub(crate) struct Signals {
     gate: AtomicU64,
+    pub(crate) committing_epoch: AtomicU64,
     pub panic: AtomicBool,
     pub shutdown: AtomicBool,
     pub dropouts: AtomicU64,
@@ -65,6 +66,11 @@ impl Signals {
         (word >> 3, Gate::unpack(word))
     }
 
+    pub(crate) fn committing_state(&self) -> (u64, Gate) {
+        let word = self.gate.load(SeqCst);
+        (word >> 3, Gate::unpack(word))
+    }
+
     pub fn request(&self, epoch: u64, mode: Gate) {
         self.gate.store(Self::word(epoch, mode), Release);
     }
@@ -81,7 +87,7 @@ impl Signals {
     }
 
     pub fn close(&self) -> (u64, Gate) {
-        let word = self.gate.fetch_and(!7, AcqRel);
+        let word = self.gate.fetch_and(!7, SeqCst);
         (word >> 3, Gate::unpack(word))
     }
 
@@ -123,7 +129,7 @@ impl Signals {
         }
     }
 
-    fn set_position(&self, epoch: u64, frame: u64, rate_hz: u32) {
+    pub(crate) fn set_position(&self, epoch: u64, frame: u64, rate_hz: u32) {
         self.position_seq.fetch_add(1, SeqCst);
         self.position_epoch.store(epoch, SeqCst);
         self.position_frame.store(frame, SeqCst);
@@ -876,10 +882,17 @@ impl Renderer {
                     .map_or(0, |controls| controls.tracks.len());
                 let samples = &mut self.scratch[..n];
                 self.peaks.serial = self.signals.meter_serial.fetch_add(1, Relaxed) + 1;
-                if !self.mixing.mix(page, self.offset, samples, &mut self.peaks)
-                    || self.signals.state() != (epoch, Gate::Running)
+                if !self.mixing.mix(page, self.offset, samples, &mut self.peaks) {
+                    break;
+                }
+                // A block that passes the final gate check must be visible to
+                // the control thread after close until its position is published.
+                self.signals.committing_epoch.store(epoch, SeqCst);
+                if self.signals.committing_state() != (epoch, Gate::Running)
                     || self.signals.panic.load(Acquire)
+                    || self.signals.shutdown.load(Acquire)
                 {
+                    self.signals.committing_epoch.store(0, SeqCst);
                     break;
                 }
                 self.overloads.record(&self.peaks);
@@ -899,11 +912,12 @@ impl Renderer {
                     self.signals.non_finite.fetch_add(non_finite, Relaxed);
                 }
                 self.offset += n;
+                self.signals
+                    .set_position(epoch, page.position(self.offset), self.rate_hz);
+                self.signals.committing_epoch.store(0, SeqCst);
                 written += n;
                 self.meter_frames += n as u32;
             }
-            self.signals
-                .set_position(epoch, page.position(self.offset), self.rate_hz);
             let finished = self.offset == page.len;
             let eof = finished && page.eof;
             if self.meter_frames == self.meter_period || eof {

@@ -1,4 +1,12 @@
-use foil_project::review::{Block, Row, Status};
+use std::ops::Range;
+
+use foil_project::{
+    review::{Block, Row, Status},
+    session::EditError,
+    time::{TempoMap, Time},
+};
+
+use super::clip_edit::{REPLACE, SNAP, time_bounds};
 
 pub(crate) const TRACKS: &str = "Tracks";
 pub(crate) const OVERVIEW: &str = "Arrangement Overview";
@@ -19,6 +27,46 @@ pub(crate) const MUTE: &str = "Mute";
 pub(crate) const SOLO: &str = "Solo";
 pub(crate) const GAIN: &str = "Track gain";
 pub(crate) const CLIP_EDIT: &str = "Double-click or press Enter to open Edit";
+pub(crate) const AUDIO_CLIP_EDIT: &str = "Drag to move or trim with Pointer. Press Enter to open Edit or Shift+Enter to toggle selection.";
+pub(crate) const BOX_SELECT: &str = "Select clips";
+pub(crate) const SELECT_RANGE: &str = "Select range";
+pub(crate) const MOVE_CLIPS: &str = "Move";
+pub(crate) const TRIM_CLIP: &str = "Trim";
+pub(crate) const SPLIT_CLIPS: &str = "Split";
+
+fn snap_label(snapped: bool) -> &'static str {
+    if snapped { SNAP } else { "Free" }
+}
+
+pub(crate) fn clip_preview(
+    action: &str,
+    track: &str,
+    rows: usize,
+    tempo: &TempoMap,
+    time: &Range<Time>,
+    snapped: bool,
+    replace: usize,
+) -> String {
+    use std::fmt::Write as _;
+    let time = time_bounds(time, tempo);
+    let mut label = format!("{action} · {track}");
+    if rows > 1 {
+        let _ = write!(label, " · {rows} tracks");
+    }
+    let _ = write!(label, " · {time} · {}", snap_label(snapped));
+    if replace != 0 {
+        let _ = write!(label, " · {REPLACE} {replace}");
+    }
+    label
+}
+
+pub(crate) fn preview_unchanged(action: &str, snapped: bool) -> String {
+    format!("{action} · No change · {}", snap_label(snapped))
+}
+
+pub(crate) fn preview_invalid(action: &str, error: &EditError, snapped: bool) -> String {
+    format!("{action} · {error} · {}", snap_label(snapped))
+}
 
 pub(crate) fn db(value: f32) -> String {
     let sign = if value.is_sign_negative() { "−" } else { "" };

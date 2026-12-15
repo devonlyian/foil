@@ -102,13 +102,12 @@ impl AudioEngine {
         client.request.output = Some(Arc::new(choice));
         let mailbox = Arc::new(Mailbox::default());
         mailbox.publish(|request: &mut Request| request.clone_from(&client.request));
-        let latest = Arc::new(Mutex::default());
         let (notify, notifications) = async_channel::bounded(1);
         let disk = DiskPump::new(Arc::clone(&client.signals));
         let mut control = Control::new(
             ManualBackend(catalog),
             Arc::clone(&client.signals),
-            Arc::clone(&latest),
+            Arc::clone(&client.latest),
             notify,
             Arc::new(Mailbox::default()),
         );
@@ -127,7 +126,6 @@ impl AudioEngine {
             tempo: TempoMap::audio(),
             manual: Some(Boundary { opener, control }),
             mailbox,
-            latest,
             notifications,
             control: None,
         };

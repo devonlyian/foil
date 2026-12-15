@@ -48,7 +48,10 @@ pub(crate) struct ClipPlan {
     pub channels: SourceChannels,
     pub range_ticks: Range<u64>,
     pub source_start_ticks: u64,
+    pub source_duration_ticks: u64,
 }
+
+const INVALID_SOURCE_RANGE: &str = "A WAV clip exceeds its source range.";
 
 #[derive(Clone, Debug)]
 pub(crate) struct TrackPlan {
@@ -153,10 +156,13 @@ pub enum AudioError {
     ThreadFailed(&'static str),
 }
 
+fn signed_frame_at(ticks: i128, rate_hz: u32) -> i128 {
+    (ticks * i128::from(rate_hz) + i128::from(TICKS_PER_SECOND / 2))
+        .div_euclid(i128::from(TICKS_PER_SECOND))
+}
+
 fn frame_at(ticks: u64, rate_hz: u32) -> u64 {
-    let frames = (u128::from(ticks) * u128::from(rate_hz) + u128::from(TICKS_PER_SECOND / 2))
-        / u128::from(TICKS_PER_SECOND);
-    frames.min(u128::from(u64::MAX)) as u64
+    signed_frame_at(i128::from(ticks), rate_hz).min(i128::from(u64::MAX)) as u64
 }
 
 fn ticks_at(frame: u64, rate_hz: u32) -> u64 {

@@ -13,7 +13,10 @@ use foil_audio::{
     SourceReader, TICKS_PER_SECOND,
 };
 use foil_project::{
-    session::{Command, ImportBatch, PcmFormat, Placement, Session, SourceInfo},
+    session::{
+        Command, ImportBatch, PcmFormat, Placement, Session, SourceInfo,
+        editing::{ClipEdit, Operation, Selection},
+    },
     time::Time,
 };
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
@@ -104,6 +107,39 @@ fn production_callback_does_not_allocate_reallocate_or_free() {
         );
     }
     while device.pump() {}
+    let clip = session.clips()[0].id();
+    let track = session.clips()[0].channel();
+    let at = engine.poll().position_frames.unwrap();
+    let frame = |at| Time::from_frames(at, 48_000).unwrap();
+    let edit = ClipEdit::new(
+        &session,
+        Operation::Move {
+            selection: Selection::Clips(vec![clip]),
+            at: frame(at + 1),
+            track,
+        },
+    );
+    session.execute(Command::EditClips(edit)).unwrap();
+    for undo in [false, true] {
+        if undo {
+            session.execute(Command::Undo).unwrap();
+        }
+        engine.apply_clip_edit(&session, None).unwrap();
+        out.fill(f32::NAN);
+        // The callback returns the partially consumed old page and the full ready
+        // queue without dropping their allocations on the audio thread.
+        callback(&mut device, &mut out, 4);
+        assert!(out.iter().all(|&sample| sample == 0.0));
+        while device.pump() {}
+        let resume = &mut out[..16];
+        callback(&mut device, resume, 4);
+        let sound = [0.25, 0.25, 0.0, 0.0];
+        assert_eq!(&resume[..4], &if undo { sound } else { [0.; 4] });
+        assert!(resume[4..].as_chunks::<4>().0.iter().all(|&f| f == sound));
+    }
+    assert_eq!(engine.poll().position_frames, Some(at + 8));
+    assert_eq!(engine.poll().dropouts, 0);
+
     engine.seek(Time::from_ticks(TICKS_PER_SECOND / 2));
     callback(&mut device, &mut out, 4);
     assert!(out.iter().all(|&sample| sample == 0.0));
@@ -153,7 +189,6 @@ fn production_callback_does_not_allocate_reallocate_or_free() {
             .all(|frame| *frame == [-0.5, -0.5, 0.0, 0.0])
     );
 
-    let frame = |at| Time::from_frames(at, 48_000).unwrap();
     engine.set_loop(Some(Time::ZERO..frame(24_000))).unwrap();
     engine.seek(frame(23_999));
     callback(&mut device, &mut out[..4], 4);

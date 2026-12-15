@@ -121,6 +121,45 @@ fn project_round_trip_restores_edits_mix_and_id_counters() {
 }
 
 #[test]
+fn saving_drops_media_that_no_clip_uses_but_undo_keeps_it() {
+    let mut session = song();
+    let [guitar, voice] = [&session.clips()[0], &session.clips()[1]].map(|clip| media(clip));
+    let voice_clip = session.clips()[1].id();
+    session
+        .execute(Command::EditClips(ClipEdit::new(
+            &session,
+            Operation::Delete(Selection::Clips(vec![voice_clip])),
+        )))
+        .unwrap();
+    let in_use = |session: &Session| {
+        session
+            .media_in_use()
+            .map(MediaSource::id)
+            .collect::<Vec<_>>()
+    };
+    assert!(session.media(voice).is_some());
+    assert_eq!(in_use(&session), [guitar]);
+
+    let file = session.to_project_file().unwrap();
+    assert_eq!(
+        file.media.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+        [guitar.get()]
+    );
+    let [guitar_source, voice_source] = song_sources();
+    let mut reopened =
+        Session::from_project_file(file.clone(), None, vec![Some(guitar_source)]).unwrap();
+    assert_eq!(reopened.media_sources().len(), 1);
+    add(&mut reopened, vec![voice_source], Time::ZERO, NEW_TRACK);
+    assert_eq!(
+        media(reopened.clips().last().unwrap()).get(),
+        file.next_media_id
+    );
+
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(in_use(&session), [guitar, voice]);
+}
+
+#[test]
 fn relative_media_follows_a_moved_project_and_checks_all_metadata() {
     let root = tempdir().unwrap();
     let root = fs::canonicalize(root.path()).unwrap();

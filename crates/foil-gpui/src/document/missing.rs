@@ -26,8 +26,7 @@ type Located = Vec<(MediaId, SourceInfo)>;
 impl FoilApp {
     fn missing_media(&self) -> impl Iterator<Item = &MediaSource> + Clone {
         self.session
-            .media_sources()
-            .iter()
+            .media_in_use()
             .filter(|media| media.is_offline())
     }
 

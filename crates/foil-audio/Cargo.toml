@@ -7,8 +7,22 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
+foil-project.workspace = true
 foil-dsp.workspace = true
+rtrb.workspace = true
+async-channel.workspace = true
 cpal.workspace = true
 clack-host.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+stats_alloc.workspace = true
+
+[[test]]
+name = "realtime"
+required-features = ["test-support"]

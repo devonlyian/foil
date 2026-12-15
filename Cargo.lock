@@ -2230,9 +2230,14 @@ dependencies = [
 name = "foil-audio"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "clack-host",
  "cpal",
  "foil-dsp",
+ "foil-project",
+ "rtrb",
+ "stats_alloc",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
@@ -2257,6 +2262,7 @@ dependencies = [
  "rubato",
  "rustfft",
  "symphonia",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
@@ -2265,11 +2271,21 @@ name = "foil-gpui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "foil-ai",
  "foil-audio",
  "foil-dsp",
+ "foil-project",
  "foil-registry",
  "gpui-kit",
+ "tempfile",
+]
+
+[[package]]
+name = "foil-project"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6823,6 +6839,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rtrb"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5974e397833d890f2f74963408e0d4a6cd8eda2f6a445ae06750291b5d7a997e"
+
+[[package]]
 name = "rubato"
 version = "5.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7594,6 +7616,12 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "stats_alloc"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c0e04424e733e69714ca1bbb9204c1a57f09f5493439520f9f68c132ad25eec"
 
 [[package]]
 name = "str_indices"

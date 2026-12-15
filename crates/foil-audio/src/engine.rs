@@ -1,0 +1,2280 @@
+use std::{
+    collections::HashSet,
+    ops::Range,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering::*},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use foil_project::{
+    session::{Param, Session},
+    time::{TempoMap, Time},
+};
+use rtrb::{Consumer, RingBuffer};
+
+use crate::{
+    AudioError, DeviceCatalog, LoopRange, MAX_TRACKS, MediaKey, MeterFrame, MixSlot, MixState,
+    OutputChoice, OutputConfig, ProjectPlan, SourceOpener, StructureKey, TrackPlan, default_output,
+    device::{self, DeviceStream, Heartbeat},
+    frame_at,
+    project::{self, SessionMix},
+    render::{Coefficients, Gate, Overloads, Renderer, Signals},
+    resolve_output,
+    streaming::{DiskPipe, DiskPump, Prepared, ReadRequest, is_prereading, pipes},
+    ticks_at,
+};
+
+#[cfg(any(test, feature = "test-support"))]
+#[path = "manual.rs"]
+mod manual;
+#[cfg(any(test, feature = "test-support"))]
+pub use manual::ManualOutput;
+
+const CONTROL_INTERVAL: Duration = Duration::from_millis(2);
+const METER_CAPACITY: usize = 8;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PlaybackState {
+    #[default]
+    Stopped,
+    Opening,
+    Buffering,
+    Playing,
+    Ended,
+    Fault,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EngineStatus {
+    pub state: PlaybackState,
+    pub epoch: u64,
+    pub panic_latched: bool,
+    pub structure: Option<StructureKey>,
+    pub track_ids: Arc<[u64]>,
+    pub position_ticks: u64,
+    pub position_frames: Option<u64>,
+    pub catalog: Arc<DeviceCatalog>,
+    pub selected: Option<OutputChoice>,
+    pub actual: Option<OutputConfig>,
+    pub estimated_block_frames: Option<u32>,
+    pub observed_block_frames: Option<u32>,
+    pub estimated_latency: Option<Duration>,
+    pub xruns: u64,
+    pub dropouts: u64,
+    pub non_finite_samples: u64,
+    pub realtime_denied: bool,
+    /// Fresh sample peaks and clip events since the previous poll. A clip event can
+    /// arrive without levels, and no frame does not imply disconnection.
+    pub meters: Option<MeterFrame>,
+    pub last_error: Option<Arc<str>>,
+}
+
+impl EngineStatus {
+    /// Last consumed output position, or the requested cursor before any frames are rendered.
+    pub const fn position(&self) -> Time {
+        Time::from_ticks(self.position_ticks)
+    }
+}
+
+fn state_for_gate(gate: Gate, panic: bool, consumed: bool) -> PlaybackState {
+    if panic {
+        return PlaybackState::Stopped;
+    }
+    match gate {
+        Gate::Stopped => PlaybackState::Stopped,
+        Gate::Waiting | Gate::Starved => PlaybackState::Buffering,
+        Gate::Running if consumed => PlaybackState::Playing,
+        Gate::Running => PlaybackState::Buffering,
+        Gate::Ended => PlaybackState::Ended,
+        Gate::Fault => PlaybackState::Fault,
+    }
+}
+
+struct Arrangement {
+    opener: Arc<dyn SourceOpener>,
+    structure: StructureKey,
+    tracks: Vec<TrackPlan>,
+    track_ids: Arc<[u64]>,
+    media: Arc<HashSet<MediaKey>>,
+    end_ticks: u64,
+    controls: Arc<Coefficients>,
+}
+
+#[derive(Clone, Default)]
+struct Request {
+    epoch: u64,
+    playing: bool,
+    anchor: Anchor,
+    plan: Option<Arc<Arrangement>>,
+    loop_range: Option<LoopRange>,
+    output: Option<Arc<OutputChoice>>,
+    refresh: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Anchor {
+    ticks: u64,
+    // A callback already committing a block when Stop closes the gate can finish publishing it.
+    consumed: Option<(u64, u64)>,
+}
+
+impl Anchor {
+    fn at(ticks: u64) -> Self {
+        Self {
+            ticks,
+            consumed: None,
+        }
+    }
+
+    fn resolve(self, signals: &Signals) -> u64 {
+        self.consumed
+            .and_then(|(epoch, limit)| {
+                signals
+                    .position(epoch)
+                    .map(|(frame, hz)| ticks_at(frame, hz).min(limit))
+            })
+            .unwrap_or(self.ticks)
+    }
+
+    fn at_end(self, signals: &Signals, end_ticks: u64) -> bool {
+        if let Some((epoch, limit)) = self.consumed
+            && let Some((frame, hz)) = signals.position(epoch)
+        {
+            return limit >= end_ticks && frame >= frame_at(end_ticks, hz);
+        }
+        self.ticks >= end_ticks
+    }
+
+    fn clamp(mut self, end_ticks: u64) -> Self {
+        self.ticks = self.ticks.min(end_ticks);
+        if let Some((_, limit)) = &mut self.consumed {
+            *limit = (*limit).min(end_ticks);
+        }
+        self
+    }
+}
+
+struct Client {
+    signals: Arc<Signals>,
+    request: Request,
+    mix: MixState,
+    live: Option<(MixSlot, f32)>,
+}
+
+impl Client {
+    fn new() -> Self {
+        Self {
+            signals: Arc::new(Signals::default()),
+            request: Request::default(),
+            mix: MixState::default(),
+            live: None,
+        }
+    }
+
+    fn position(&self) -> u64 {
+        self.signals.position(self.request.epoch).map_or_else(
+            || self.request.anchor.resolve(&self.signals),
+            |(frame, hz)| ticks_at(frame, hz),
+        )
+    }
+
+    fn close_at_position(&self) -> Anchor {
+        let (epoch, mode) = self.signals.close();
+        if mode == Gate::Ended {
+            // EOF is a rounded output frame. Keep the exact project time across
+            // subsequent Stop, loop, structure, and output changes.
+            Anchor::at(self.end_ticks())
+        } else if let Some((frame, hz)) = self.signals.position(epoch) {
+            Anchor {
+                ticks: ticks_at(frame, hz),
+                consumed: Some((epoch, u64::MAX)),
+            }
+        } else if mode == Gate::Running {
+            Anchor {
+                ticks: self.request.anchor.resolve(&self.signals),
+                consumed: Some((epoch, u64::MAX)),
+            }
+        } else {
+            self.request.anchor
+        }
+    }
+
+    fn change(&mut self, anchor: Anchor, playing: bool) {
+        self.request.epoch += 1;
+        self.request.anchor = anchor;
+        self.request.playing = playing && !self.signals.panic.load(Acquire);
+        self.signals.request(
+            self.request.epoch,
+            if self.request.playing {
+                Gate::Waiting
+            } else {
+                Gate::Stopped
+            },
+        );
+    }
+
+    fn end_ticks(&self) -> u64 {
+        self.request.plan.as_ref().map_or(0, |plan| plan.end_ticks)
+    }
+
+    fn is_playing(&self) -> bool {
+        self.request.playing
+            && is_prereading(self.signals.state().1)
+            && !self.signals.panic.load(Acquire)
+    }
+
+    fn set_plan(
+        &mut self,
+        plan: ProjectPlan,
+        opener: Arc<dyn SourceOpener>,
+    ) -> Result<(), AudioError> {
+        if self
+            .request
+            .plan
+            .as_ref()
+            .is_some_and(|old| old.structure == plan.structure)
+        {
+            return self.sync_mix(&plan.mix, None);
+        }
+        let (end_ticks, media) = validate_plan(&plan)?;
+        let at = self.close_at_position().clamp(end_ticks);
+        let controls = Arc::new(Coefficients::new(&plan.mix));
+        let track_ids = plan.tracks.iter().map(|track| track.id).collect();
+        self.request.plan = Some(Arc::new(Arrangement {
+            opener,
+            structure: plan.structure,
+            tracks: plan.tracks,
+            track_ids,
+            media: Arc::new(media),
+            end_ticks,
+            controls,
+        }));
+        self.mix = plan.mix;
+        self.live = None;
+        if end_ticks == 0 {
+            self.request.loop_range = None;
+        } else if let Some(range) = &mut self.request.loop_range
+            && !valid_loop(range, end_ticks)
+        {
+            range.range_ticks = 0..end_ticks;
+        }
+        self.change(at, false);
+        Ok(())
+    }
+
+    fn sync_mix(&mut self, mix: &MixState, live: Option<(MixSlot, f32)>) -> Result<(), AudioError> {
+        let plan = self.request.plan.as_ref().ok_or(AudioError::Empty)?;
+        validate_mix(
+            mix,
+            plan.structure,
+            self.mix.tracks.len(),
+            self.mix.clip_gains_db.len(),
+            live,
+        )?;
+        plan.controls.publish(&self.mix, self.live, mix, live);
+        if self.mix.tracks != mix.tracks {
+            self.mix.tracks.copy_from_slice(&mix.tracks);
+        }
+        if self.mix.clip_gains_db != mix.clip_gains_db {
+            self.mix.clip_gains_db.copy_from_slice(&mix.clip_gains_db);
+        }
+        self.mix.master = mix.master;
+        self.live = live;
+        Ok(())
+    }
+
+    fn sync_preview(&mut self, live: Option<(MixSlot, f32)>) -> Result<(), AudioError> {
+        let plan = self.request.plan.as_ref().ok_or(AudioError::Empty)?;
+        if !live_valid(live, self.mix.tracks.len(), self.mix.clip_gains_db.len()) {
+            return Err(AudioError::Plan(
+                "The live adjustment is outside its supported range.",
+            ));
+        }
+        plan.controls.publish_preview(&self.mix, self.live, live);
+        self.live = live;
+        Ok(())
+    }
+
+    fn play(&mut self) -> Result<(), AudioError> {
+        if self.signals.panic.load(Acquire) {
+            return Err(AudioError::PanicLatched);
+        }
+        let end = self.end_ticks();
+        if end == 0 {
+            return Err(AudioError::Empty);
+        }
+        if !self.is_playing() {
+            let position = self.close_at_position();
+            let at = if position.at_end(&self.signals, end) {
+                Anchor::at(0)
+            } else {
+                position
+            };
+            self.change(at, true);
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        let at = self.close_at_position();
+        self.change(at, false);
+    }
+
+    fn seek(&mut self, at_ticks: u64) {
+        let playing = self.is_playing();
+        self.change(Anchor::at(at_ticks), playing);
+    }
+
+    fn set_loop(&mut self, range: Option<LoopRange>) -> Result<(), AudioError> {
+        if range
+            .as_ref()
+            .is_some_and(|range| !valid_loop(range, self.end_ticks()))
+        {
+            return Err(AudioError::Plan(
+                "Loop at least one beat inside the song, or loop the whole song if it is shorter.",
+            ));
+        }
+        if range != self.request.loop_range {
+            let playing = self.is_playing();
+            let at = self.close_at_position();
+            self.request.loop_range = range;
+            self.change(at, playing);
+        }
+        Ok(())
+    }
+
+    fn panic_output(&self) {
+        self.signals.panic.store(true, Release);
+        self.signals.close();
+    }
+
+    fn resume_output(&mut self) {
+        if self.signals.panic.load(Acquire) {
+            self.stop();
+            self.signals.panic.store(false, Release);
+        }
+    }
+}
+
+fn valid_loop(range: &LoopRange, end_ticks: u64) -> bool {
+    let duration = range
+        .range_ticks
+        .end
+        .saturating_sub(range.range_ticks.start);
+    let whole_song = range.range_ticks.start == 0 && range.range_ticks.end == end_ticks;
+    duration != 0
+        && range.range_ticks.end <= end_ticks
+        && (whole_song || duration >= range.minimum_ticks)
+}
+
+fn gain_valid(db: f32) -> bool {
+    (-48.0..=6.0).contains(&db)
+}
+fn pan_valid(pan: f32) -> bool {
+    (-100.0..=100.0).contains(&pan)
+}
+
+fn live_valid(live: Option<(MixSlot, f32)>, tracks: usize, clips: usize) -> bool {
+    live.is_none_or(|(slot, value)| match slot {
+        MixSlot::TrackGain(i) => i < tracks && gain_valid(value),
+        MixSlot::TrackPan(i) => i < tracks && pan_valid(value),
+        MixSlot::ClipGain(i) => i < clips && gain_valid(value),
+        MixSlot::MasterGain => gain_valid(value),
+        MixSlot::MasterBalance => pan_valid(value),
+    })
+}
+
+fn validate_mix(
+    mix: &MixState,
+    structure: StructureKey,
+    tracks: usize,
+    clips: usize,
+    live: Option<(MixSlot, f32)>,
+) -> Result<(), AudioError> {
+    if mix.structure != structure || mix.tracks.len() != tracks || mix.clip_gains_db.len() != clips
+    {
+        return Err(AudioError::Plan(
+            "Mix slots do not match the current project structure.",
+        ));
+    }
+    if !live_valid(live, tracks, clips)
+        || !gain_valid(mix.master.gain_db)
+        || !pan_valid(mix.master.balance_percent)
+        || mix
+            .tracks
+            .iter()
+            .any(|track| !gain_valid(track.gain_db) || !pan_valid(track.pan_percent))
+        || mix.clip_gains_db.iter().any(|&db| !gain_valid(db))
+    {
+        return Err(AudioError::Plan(
+            "Mix contains an invalid gain, pan, or live slot.",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_plan(plan: &ProjectPlan) -> Result<(u64, HashSet<MediaKey>), AudioError> {
+    if plan.tracks.len() > MAX_TRACKS {
+        return Err(AudioError::TrackLimit {
+            count: plan.tracks.len(),
+        });
+    }
+    let mut end_ticks = 0;
+    let mut tracks = HashSet::new();
+    let mut clips = HashSet::new();
+    let mut sources = HashSet::new();
+    for track in &plan.tracks {
+        if !tracks.insert(track.id) {
+            return Err(AudioError::Plan("Duplicate source track ID."));
+        }
+        let mut previous_end = 0;
+        for clip in &track.clips {
+            if !clips.insert(clip.id) {
+                return Err(AudioError::Plan("Duplicate audio clip ID."));
+            }
+            let start = clip.range_ticks.start;
+            let end = clip.range_ticks.end;
+            if start >= end
+                || start < previous_end
+                || clip.source_start_ticks.checked_add(end - start).is_none()
+            {
+                return Err(AudioError::Plan(
+                    "Clips must have valid ordered, non-overlapping ranges.",
+                ));
+            }
+            previous_end = end;
+            sources.insert(clip.media);
+        }
+        end_ticks = end_ticks.max(previous_end);
+    }
+    validate_mix(
+        &plan.mix,
+        plan.structure,
+        plan.tracks.len(),
+        clips.len(),
+        None,
+    )?;
+    Ok((end_ticks, sources))
+}
+
+fn read_request(
+    request: &Request,
+    arrangement: &Arrangement,
+    plan: Arc<Prepared>,
+    signals: &Signals,
+) -> ReadRequest {
+    let rate_hz = plan.rate_hz;
+    let at = frame_at(request.anchor.resolve(signals), rate_hz).min(plan.end);
+    let mut repeat_short = false;
+    let loop_range = request.loop_range.as_ref().and_then(|range| {
+        let a = frame_at(range.range_ticks.start, rate_hz);
+        let b = frame_at(range.range_ticks.end, rate_hz).min(plan.end);
+        repeat_short = a == 0 && b == plan.end && b < crate::streaming::PAGE_FRAMES as u64;
+        (a < b).then_some(a..b)
+    });
+    ReadRequest {
+        epoch: request.epoch,
+        plan,
+        opener: Arc::clone(&arrangement.opener),
+        at,
+        loop_range,
+        repeat_short,
+    }
+}
+
+struct Mailbox<T> {
+    value: Mutex<(T, bool)>,
+    changed: Condvar,
+}
+
+impl<T: Default> Default for Mailbox<T> {
+    fn default() -> Self {
+        Self {
+            value: Mutex::default(),
+            changed: Condvar::new(),
+        }
+    }
+}
+
+impl<T> Mailbox<T> {
+    fn publish(&self, write: impl FnOnce(&mut T)) {
+        let mut state = self.value.lock().unwrap_or_else(|err| err.into_inner());
+        write(&mut state.0);
+        state.1 = true;
+        self.changed.notify_one();
+    }
+
+    fn wake(&self) {
+        self.publish(|_| {});
+    }
+
+    fn read<R>(&self, read: impl FnOnce(&mut T) -> R) -> R {
+        let mut state = self.value.lock().unwrap_or_else(|err| err.into_inner());
+        state.1 = false;
+        read(&mut state.0)
+    }
+
+    fn wait(&self, interval: Option<Duration>) {
+        let state = self.value.lock().unwrap_or_else(|err| err.into_inner());
+        let clean = |state: &mut (T, bool)| !state.1;
+        if let Some(interval) = interval {
+            drop(self.changed.wait_timeout_while(state, interval, clean));
+        } else {
+            drop(self.changed.wait_while(state, clean));
+        }
+    }
+}
+
+#[derive(Default)]
+struct DiskUpdate {
+    pipe: Option<Option<DiskPipe>>,
+    request: Option<Option<ReadRequest>>,
+    retain: Option<Retain>,
+    shutdown: bool,
+}
+
+struct Retain {
+    origin: u64,
+    media: Arc<HashSet<MediaKey>>,
+    rate_hz: Option<u32>,
+}
+
+type DiskError = Mutex<Option<(u64, String)>>;
+
+impl DiskUpdate {
+    fn apply(self, disk: &mut DiskPump) {
+        if let Some(pipe) = self.pipe {
+            disk.set_pipe(pipe);
+        }
+        if let Some(retain) = self.retain {
+            disk.reconcile(retain.origin, Some(&retain.media), retain.rate_hz);
+        }
+        if let Some(request) = self.request {
+            disk.set_request(request);
+        }
+    }
+}
+
+fn disk_main(
+    signals: Arc<Signals>,
+    mailbox: &Mailbox<DiskUpdate>,
+    requests: &Mailbox<Request>,
+    errors: &DiskError,
+) {
+    let mut disk = DiskPump::new(Arc::clone(&signals));
+    loop {
+        let update = mailbox.read(std::mem::take);
+        if update.shutdown {
+            break;
+        }
+        update.apply(&mut disk);
+        match disk.pump() {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err((epoch, error)) => {
+                if signals.fault(epoch) {
+                    *errors.lock().unwrap_or_else(|err| err.into_inner()) = Some((epoch, error));
+                    requests.wake();
+                }
+            }
+        }
+        // While stopped, only a request can make disk progress. While prereading,
+        // the callback recycles pages without issuing a wakeup or taking a lock.
+        mailbox.wait(disk.has_read_work().then_some(CONTROL_INTERVAL));
+    }
+}
+
+/// One engine per audio project. All device operations and disk work run on its own threads.
+/// Call `shutdown` on release, then `join` on a background executor to collect cleanup errors.
+pub struct AudioEngine {
+    client: Client,
+    session_mix: Option<SessionMix>,
+    tempo: TempoMap,
+    #[cfg(any(test, feature = "test-support"))]
+    manual: Option<manual::Boundary>,
+    mailbox: Arc<Mailbox<Request>>,
+    latest: Arc<Mutex<EngineStatus>>,
+    notifications: async_channel::Receiver<()>,
+    control: Option<JoinHandle<Result<(), AudioError>>>,
+}
+
+impl AudioEngine {
+    pub fn new() -> Result<Self, AudioError> {
+        Self::with_backend(CpalBackend)
+    }
+
+    fn with_backend(backend: impl OutputBackend + Send + 'static) -> Result<Self, AudioError> {
+        let client = Client::new();
+        let mailbox = Arc::new(Mailbox::default());
+        let latest = Arc::new(Mutex::new(EngineStatus::default()));
+        let (notify, notifications) = async_channel::bounded(1);
+        let signals = Arc::clone(&client.signals);
+        let requests = Arc::clone(&mailbox);
+        let status = Arc::clone(&latest);
+        let control = thread::Builder::new()
+            .name("foil-audio-control".into())
+            .spawn(move || control_main(backend, signals, requests, status, notify))?;
+        Ok(Self {
+            client,
+            session_mix: None,
+            tempo: TempoMap::audio(),
+            #[cfg(any(test, feature = "test-support"))]
+            manual: None,
+            mailbox,
+            latest,
+            notifications,
+            control: Some(control),
+        })
+    }
+
+    fn publish(&self) {
+        self.mailbox
+            .publish(|request| request.clone_from(&self.client.request));
+    }
+
+    pub fn set_project(&mut self, session: &Session) -> Result<(), AudioError> {
+        if self
+            .session_mix
+            .as_ref()
+            .is_some_and(|binding| binding.mix.structure == project::structure(session))
+        {
+            return self.sync_mix(session, None);
+        }
+        let (binding, plan, opener) = SessionMix::prepare(session)?;
+        #[cfg(any(test, feature = "test-support"))]
+        let opener = self
+            .manual
+            .as_ref()
+            .and_then(|manual| manual.opener.clone())
+            .unwrap_or(opener);
+        self.client.set_plan(plan, opener)?;
+        self.session_mix = Some(binding);
+        self.tempo = *session.tempo();
+        self.publish();
+        Ok(())
+    }
+
+    pub fn play(&mut self) -> Result<(), AudioError> {
+        self.client.play()?;
+        self.publish();
+        Ok(())
+    }
+
+    pub fn stop(&mut self) {
+        self.client.stop();
+        self.publish();
+    }
+
+    pub fn seek(&mut self, at: Time) {
+        self.client.seek(at.ticks());
+        self.publish();
+    }
+
+    pub fn set_loop(&mut self, range: Option<Range<Time>>) -> Result<(), AudioError> {
+        let minimum = self.tempo.time_at(1.)?;
+        self.client.set_loop(range.map(|range| LoopRange {
+            range_ticks: range.start.ticks()..range.end.ticks(),
+            minimum_ticks: minimum.ticks(),
+        }))?;
+        self.publish();
+        Ok(())
+    }
+
+    /// Publishes committed controls and an optional uncommitted drag value for one parameter.
+    pub fn sync_mix(
+        &mut self,
+        session: &Session,
+        live: Option<(Param, f32)>,
+    ) -> Result<(), AudioError> {
+        let binding = self.session_mix.as_mut().ok_or(AudioError::Empty)?;
+        let live = binding.preview(session, live)?;
+        if binding.revision == session.revision() {
+            return self.client.sync_preview(live);
+        }
+        binding.read_values(session);
+        self.client.sync_mix(&binding.mix, live)?;
+        binding.revision = session.revision();
+        Ok(())
+    }
+
+    /// Revalidates a failed playback attempt from the stopped frame without changing the selection.
+    /// If an idle output failed, refreshes it without starting playback.
+    pub fn retry(&mut self) -> Result<(), AudioError> {
+        if self.client.signals.state().1 == Gate::Fault {
+            self.client.play()?;
+        } else {
+            let latest = self.latest.lock().unwrap_or_else(|err| err.into_inner());
+            let idle_fault =
+                latest.epoch == self.client.request.epoch && latest.state == PlaybackState::Fault;
+            drop(latest);
+            if idle_fault {
+                self.client.stop();
+            }
+        }
+        self.refresh_outputs();
+        Ok(())
+    }
+
+    pub fn refresh_outputs(&mut self) {
+        self.client.request.refresh += 1;
+        self.publish();
+    }
+
+    /// Commits an exact device/rate/buffer. Rejected choices leave the previous stream unchanged.
+    /// Changing it stops playback without opening a stream until the next Play.
+    pub fn select_output(&mut self, choice: OutputChoice) -> Result<(), AudioError> {
+        let latest = self.latest.lock().unwrap_or_else(|err| err.into_inner());
+        resolve_output(&latest.catalog, &choice)?;
+        let selected = self
+            .client
+            .request
+            .output
+            .as_deref()
+            .or(latest.selected.as_ref());
+        if selected == Some(&choice) {
+            return Ok(());
+        }
+        drop(latest);
+        self.client.stop();
+        self.client.request.output = Some(Arc::new(choice));
+        self.publish();
+        Ok(())
+    }
+
+    pub fn panic_output(&self) {
+        self.client.panic_output();
+        self.mailbox.wake();
+    }
+
+    pub fn resume_output(&mut self) {
+        self.client.resume_output();
+        self.publish();
+    }
+
+    pub fn meter_serial(&self) -> u64 {
+        self.client.signals.meter_serial.load(Acquire)
+    }
+
+    /// A capacity-one wakeup receiver. Clone once for the UI task, then call `poll` on wakeup.
+    pub fn notifications(&self) -> async_channel::Receiver<()> {
+        self.notifications.clone()
+    }
+
+    pub fn poll(&mut self) -> EngineStatus {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(manual) = &self.manual {
+            manual.observe(&self.client.request);
+        }
+        let mut latest = self.latest.lock().unwrap_or_else(|err| err.into_inner());
+        let meters = latest.meters.take();
+        let mut result = latest.clone();
+        drop(latest);
+        let request = &self.client.request;
+        let latest_structure = result.structure;
+        let mut latest_ids = None;
+        if result.epoch != request.epoch {
+            result.epoch = request.epoch;
+            result.structure = request.plan.as_ref().map(|plan| plan.structure);
+            latest_ids = Some(std::mem::replace(
+                &mut result.track_ids,
+                request
+                    .plan
+                    .as_ref()
+                    .map_or_else(Arc::default, |plan| Arc::clone(&plan.track_ids)),
+            ));
+            result.state = if request.playing {
+                PlaybackState::Opening
+            } else {
+                PlaybackState::Stopped
+            };
+            result.position_frames = None;
+            result.last_error = None;
+            let requested_output_changed = request
+                .output
+                .as_deref()
+                .is_some_and(|choice| result.selected.as_ref() != Some(choice));
+            if requested_output_changed
+                || result.actual.is_some() && latest_structure != result.structure
+            {
+                result.actual = None;
+                result.estimated_block_frames = None;
+                result.observed_block_frames = None;
+                result.estimated_latency = None;
+                result.realtime_denied = false;
+            }
+            if let Some(choice) = request.output.as_deref() {
+                result.selected = Some(choice.clone());
+            }
+        }
+        result.panic_latched = self.client.signals.panic.load(Acquire);
+        result.meters = meters.and_then(|frame| {
+            rebase_meter(
+                frame,
+                latest_structure,
+                latest_ids.as_deref().unwrap_or(&result.track_ids),
+                &result,
+            )
+        });
+        result.position_ticks = self.client.position();
+        if let Some(actual) = &result.actual {
+            result.position_frames = Some(frame_at(result.position_ticks, actual.choice.rate_hz));
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if self.manual.is_some() && result.position_frames.is_none() {
+            result.position_frames = result
+                .selected
+                .as_ref()
+                .map(|choice| frame_at(result.position_ticks, choice.rate_hz));
+        }
+        if result.panic_latched {
+            result.state = PlaybackState::Stopped;
+        }
+        if self
+            .control
+            .as_ref()
+            .is_some_and(|thread| thread.is_finished())
+            && !self.client.signals.shutdown.load(Acquire)
+        {
+            result.state = PlaybackState::Fault;
+            if result.last_error.is_none() {
+                result.last_error = Some("The audio control thread stopped unexpectedly.".into());
+            }
+        }
+        result
+    }
+
+    pub fn shutdown(&self) {
+        self.client.signals.shutdown.store(true, Release);
+        self.client.signals.close();
+        self.mailbox.wake();
+    }
+
+    pub fn join(mut self) -> Result<(), AudioError> {
+        self.shutdown();
+        if let Some(control) = self.control.take() {
+            control
+                .join()
+                .map_err(|_| AudioError::ThreadFailed("Control"))?
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for AudioEngine {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn merge_meter(aggregate: &mut Option<MeterFrame>, frame: MeterFrame) {
+    if let Some(aggregate) = aggregate {
+        aggregate.merge(frame);
+    } else {
+        *aggregate = Some(frame);
+    }
+}
+
+fn rebase_meter(
+    frame: MeterFrame,
+    structure: Option<StructureKey>,
+    ids: &[u64],
+    status: &EngineStatus,
+) -> Option<MeterFrame> {
+    if frame.epoch == status.epoch && structure == status.structure && !status.panic_latched {
+        return Some(frame);
+    }
+    if !structure
+        .zip(status.structure)
+        .is_some_and(|(old, new)| old.origin == new.origin)
+    {
+        return None;
+    }
+    let mut rebased = MeterFrame {
+        epoch: status.epoch,
+        track_count: status.track_ids.len(),
+        ..MeterFrame::default()
+    };
+    for (slot, id) in status.track_ids.iter().enumerate() {
+        let old = if structure == status.structure {
+            Some(slot)
+        } else {
+            ids.iter().position(|old| old == id)
+        };
+        if let Some(reading) = old.and_then(|index| frame.tracks().get(index)) {
+            rebased.readings[slot].overload_serial = reading.overload_serial;
+            rebased.serial = rebased.serial.max(reading.overload_serial);
+        }
+    }
+    let master = frame.master().overload_serial;
+    rebased.readings[rebased.track_count].overload_serial = master;
+    rebased.serial = rebased.serial.max(master);
+    (rebased.serial != 0).then_some(rebased)
+}
+
+trait OutputBackend {
+    type Stream;
+
+    fn catalog(&mut self) -> DeviceCatalog;
+    fn start(
+        &mut self,
+        output: &OutputConfig,
+        renderer: Renderer,
+    ) -> Result<DeviceStream<Self::Stream>, cpal::Error>;
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn watches_heartbeat(&self) -> bool {
+        true
+    }
+}
+
+struct CpalBackend;
+
+impl OutputBackend for CpalBackend {
+    type Stream = cpal::Stream;
+
+    fn catalog(&mut self) -> DeviceCatalog {
+        device::catalog()
+    }
+
+    fn start(
+        &mut self,
+        output: &OutputConfig,
+        renderer: Renderer,
+    ) -> Result<DeviceStream<Self::Stream>, cpal::Error> {
+        DeviceStream::start(output, renderer)
+    }
+}
+
+struct ActiveStream<S> {
+    device: DeviceStream<S>,
+    plan: Arc<Prepared>,
+    structure: StructureKey,
+    ids: Arc<[u64]>,
+    config: OutputConfig,
+    meters: Consumer<MeterFrame>,
+    overloads: Arc<Overloads>,
+    heartbeat: Heartbeat,
+}
+
+struct Control<B: OutputBackend> {
+    backend: B,
+    signals: Arc<Signals>,
+    latest: Arc<Mutex<EngineStatus>>,
+    notify: async_channel::Sender<()>,
+    disk: Arc<Mailbox<DiskUpdate>>,
+    status: EngineStatus,
+    active: Option<ActiveStream<B::Stream>>,
+    closing_meter: Option<MeterFrame>,
+    meter_notice_pending: bool,
+    xruns_closed: u64,
+    epoch: Option<u64>,
+    last_refresh: Option<u64>,
+    cache_scope: Option<(StructureKey, Option<u32>)>,
+    last_notice: Instant,
+}
+
+impl<B: OutputBackend> Control<B> {
+    fn new(
+        backend: B,
+        signals: Arc<Signals>,
+        latest: Arc<Mutex<EngineStatus>>,
+        notify: async_channel::Sender<()>,
+        disk: Arc<Mailbox<DiskUpdate>>,
+    ) -> Self {
+        Self {
+            last_notice: backend.now(),
+            backend,
+            signals,
+            latest,
+            notify,
+            disk,
+            status: EngineStatus::default(),
+            active: None,
+            closing_meter: None,
+            meter_notice_pending: false,
+            xruns_closed: 0,
+            epoch: None,
+            last_refresh: None,
+            cache_scope: None,
+        }
+    }
+
+    fn close_stream(&mut self) {
+        if let Some(active) = self.active.take() {
+            self.xruns_closed += active.device.telemetry.xruns.load(Relaxed);
+            // Keep the consumer and disk side alive until the final callback has finished.
+            drop(active.device);
+            if let Some(frame) = active
+                .overloads
+                .take(self.status.epoch, active.ids.len())
+                .and_then(|frame| {
+                    rebase_meter(frame, Some(active.structure), &active.ids, &self.status)
+                })
+            {
+                merge_meter(&mut self.closing_meter, frame);
+            }
+            self.disk.publish(|update| {
+                update.pipe = Some(None);
+                update.request = Some(None);
+            });
+        }
+    }
+
+    fn emit(&mut self, meter: Option<MeterFrame>) {
+        let mut latest = self.latest.lock().unwrap_or_else(|err| err.into_inner());
+        let pending = latest.meters.take().and_then(|frame| {
+            rebase_meter(frame, latest.structure, &latest.track_ids, &self.status)
+        });
+        let immediate = latest.epoch != self.status.epoch
+            || latest.state != self.status.state
+            || latest.panic_latched != self.status.panic_latched
+            || !Arc::ptr_eq(&latest.catalog, &self.status.catalog)
+            || latest.selected != self.status.selected
+            || latest.actual != self.status.actual
+            || latest.last_error != self.status.last_error
+            || latest.xruns != self.status.xruns
+            || latest.dropouts != self.status.dropouts
+            || latest.realtime_denied != self.status.realtime_denied;
+        self.meter_notice_pending |= meter.is_some();
+        let now = self.backend.now();
+        let changed = immediate
+            || (now.duration_since(self.last_notice) >= Duration::from_millis(33)
+                && (*latest != self.status || self.meter_notice_pending));
+        if changed {
+            self.last_notice = now;
+            self.meter_notice_pending = false;
+            latest.clone_from(&self.status);
+        }
+        latest.meters = match (pending, meter) {
+            (Some(mut previous), Some(next)) => {
+                previous.merge(next);
+                Some(previous)
+            }
+            (previous, next) => next.or(previous),
+        };
+        drop(latest);
+        if changed {
+            match self.notify.try_send(()) {
+                Ok(())
+                | Err(
+                    async_channel::TrySendError::Full(_) | async_channel::TrySendError::Closed(_),
+                ) => {}
+            }
+        }
+    }
+
+    fn refresh(&mut self, sequence: u64) {
+        if self.last_refresh != Some(sequence) {
+            let catalog = self.backend.catalog();
+            if self.status.selected.is_none() {
+                self.status.selected = default_output(&catalog).ok();
+            }
+            self.status.catalog = Arc::new(catalog);
+            self.last_refresh = Some(sequence);
+        }
+    }
+
+    fn start(
+        &mut self,
+        request: &Request,
+        plan: &Arrangement,
+        config: OutputConfig,
+    ) -> Result<(), String> {
+        let rate_hz = config.choice.rate_hz;
+        let (pipe, render_pipe) = pipes();
+        let (meter_tx, meters) = RingBuffer::new(METER_CAPACITY);
+        let overloads = Arc::new(Overloads::default());
+        let renderer = Renderer::new(
+            render_pipe,
+            meter_tx,
+            Arc::clone(&overloads),
+            Arc::clone(&self.signals),
+            rate_hz,
+        );
+        self.status.state = PlaybackState::Opening;
+        self.emit(None);
+        let device = self.backend.start(&config, renderer).map_err(|error| format!("Could not start the selected audio output: {error}. Retry or select another output."))?;
+        if !self.signals.can_read(request.epoch) {
+            return Ok(());
+        }
+        let prepared = Arc::new(Prepared::new(
+            &plan.tracks,
+            rate_hz,
+            Arc::clone(&plan.controls),
+        ));
+        let read = read_request(request, plan, Arc::clone(&prepared), &self.signals);
+        self.active = Some(ActiveStream {
+            device,
+            plan: prepared,
+            structure: plan.structure,
+            ids: Arc::clone(&plan.track_ids),
+            config,
+            meters,
+            overloads,
+            heartbeat: Heartbeat::new(self.backend.now()),
+        });
+        self.disk.publish(|update| {
+            update.pipe = Some(Some(pipe));
+            update.request = Some(Some(read));
+        });
+        Ok(())
+    }
+
+    fn apply(&mut self, request: &Request) {
+        if self.epoch == Some(request.epoch) {
+            return;
+        }
+        self.epoch = Some(request.epoch);
+        self.status.epoch = request.epoch;
+        self.status.last_error = None;
+        self.status.state = PlaybackState::Stopped;
+        let old_structure = self.status.structure;
+        self.status.structure = request.plan.as_ref().map(|plan| plan.structure);
+        let old_ids = std::mem::replace(
+            &mut self.status.track_ids,
+            request
+                .plan
+                .as_ref()
+                .map_or_else(Arc::default, |plan| Arc::clone(&plan.track_ids)),
+        );
+        self.closing_meter = self
+            .closing_meter
+            .take()
+            .and_then(|frame| rebase_meter(frame, old_structure, &old_ids, &self.status));
+        self.status.position_ticks = request.anchor.resolve(&self.signals);
+        self.status.position_frames = None;
+        if let Some(choice) = request.output.as_deref() {
+            self.status.selected = Some(choice.clone());
+        }
+        let incompatible = self.active.as_ref().is_some_and(|active| {
+            self.status.structure != Some(active.structure)
+                || self.status.selected.as_ref() != Some(&active.config.choice)
+        });
+        if incompatible {
+            self.close_stream();
+        }
+        self.retain_media(request);
+        if !request.playing || !self.signals.can_read(request.epoch) {
+            self.disk.publish(|update| update.request = Some(None));
+            return;
+        }
+        if let (Some(active), Some(plan)) = (&self.active, &request.plan) {
+            let read = read_request(request, plan, Arc::clone(&active.plan), &self.signals);
+            self.disk
+                .publish(|update| update.request = Some(Some(read)));
+        } else if let Some(plan) = &request.plan {
+            let output = self
+                .status
+                .selected
+                .as_ref()
+                .map_or_else(
+                    || default_output(&self.status.catalog),
+                    |choice| Ok(choice.clone()),
+                )
+                .and_then(|choice| resolve_output(&self.status.catalog, &choice));
+            match output {
+                Ok(output) => {
+                    self.status.selected = Some(output.choice.clone());
+                    if let Err(error) = self.start(request, plan, output) {
+                        self.fault(request.epoch, error.into());
+                    }
+                }
+                Err(error) => {
+                    let error = self
+                        .status
+                        .catalog
+                        .enumeration_error
+                        .clone()
+                        .unwrap_or_else(|| error.to_string());
+                    self.fault(request.epoch, error.into());
+                }
+            }
+        }
+    }
+
+    fn retain_media(&mut self, request: &Request) {
+        if let Some(plan) = &request.plan {
+            let rate_hz = self.status.selected.as_ref().map(|choice| choice.rate_hz);
+            let key = (plan.structure, rate_hz);
+            if self.cache_scope != Some(key) {
+                self.cache_scope = Some(key);
+                let retain = Retain {
+                    origin: plan.structure.origin,
+                    media: Arc::clone(&plan.media),
+                    rate_hz,
+                };
+                self.disk.publish(|update| update.retain = Some(retain));
+            }
+        }
+    }
+
+    fn fault(&mut self, epoch: u64, error: Arc<str>) -> bool {
+        if self.signals.state().0 != epoch {
+            return false;
+        }
+        self.signals.fault(epoch);
+        self.status.last_error = Some(error);
+        self.status.state = PlaybackState::Fault;
+        true
+    }
+
+    fn take_meters(&mut self) -> Option<MeterFrame> {
+        let mut aggregate = self.closing_meter.take();
+        if let Some(active) = &mut self.active {
+            while let Ok(frame) = active.meters.pop() {
+                if frame.epoch == self.status.epoch && !self.status.panic_latched {
+                    merge_meter(&mut aggregate, frame);
+                }
+            }
+            if let Some(frame) = active.overloads.take(self.status.epoch, active.ids.len()) {
+                merge_meter(&mut aggregate, frame);
+            }
+        }
+        aggregate
+    }
+
+    fn observe(&mut self, request: &Request, error: Option<(u64, String)>) {
+        let epoch = request.epoch;
+        if let Some((source_epoch, error)) = error
+            && source_epoch == epoch
+        {
+            self.fault(epoch, error.into());
+        }
+        let (current, gate) = self.signals.state();
+        if current != epoch {
+            return;
+        }
+        let position = self.signals.position(epoch);
+        self.status.panic_latched = self.signals.panic.load(Acquire);
+        if self.status.panic_latched || self.status.last_error.is_none() {
+            self.status.state = state_for_gate(gate, self.status.panic_latched, position.is_some());
+        }
+        if let Some((frame, rate_hz)) = position {
+            self.status.position_frames = Some(frame);
+            self.status.position_ticks = ticks_at(frame, rate_hz);
+        }
+        if let Some(active) = &mut self.active {
+            let telemetry = &active.device.telemetry;
+            let timeout = self.backend.watches_heartbeat()
+                && active
+                    .heartbeat
+                    .timed_out(self.backend.now(), telemetry, is_prereading(gate));
+            let fault = telemetry.fault().or(if timeout {
+                Some("The audio output stopped responding. Retry or select another output.")
+            } else {
+                None
+            });
+            if let Some(fault) = fault {
+                if self.fault(epoch, fault.into()) {
+                    self.close_stream();
+                }
+            } else {
+                self.status.position_frames.get_or_insert_with(|| {
+                    frame_at(
+                        request.anchor.resolve(&self.signals),
+                        active.config.choice.rate_hz,
+                    )
+                });
+                self.status.estimated_block_frames = active.device.estimated_frames;
+                self.status.observed_block_frames = telemetry.frames();
+                self.status.estimated_latency = telemetry.latency();
+                self.status.realtime_denied = telemetry.realtime_denied.load(Relaxed);
+                self.status.xruns = self.xruns_closed + telemetry.xruns.load(Relaxed);
+                if self.status.actual.as_ref() != Some(&active.config) {
+                    self.status.actual = Some(active.config.clone());
+                }
+            }
+        }
+        if self.active.is_none() {
+            self.status.actual = None;
+            self.status.estimated_block_frames = None;
+            self.status.observed_block_frames = None;
+            self.status.estimated_latency = None;
+            self.status.realtime_denied = false;
+            self.status.xruns = self.xruns_closed;
+        }
+        self.status.dropouts = self.signals.dropouts.load(Relaxed);
+        self.status.non_finite_samples = self.signals.non_finite.load(Relaxed);
+        let meter = self.take_meters();
+        self.emit(meter);
+    }
+}
+
+fn control_main(
+    backend: impl OutputBackend,
+    signals: Arc<Signals>,
+    requests: Arc<Mailbox<Request>>,
+    latest: Arc<Mutex<EngineStatus>>,
+    notify: async_channel::Sender<()>,
+) -> Result<(), AudioError> {
+    let disk = Arc::new(Mailbox::default());
+    let errors = Arc::new(DiskError::default());
+    let disk_signals = Arc::clone(&signals);
+    let disk_requests = Arc::clone(&requests);
+    let disk_mailbox = Arc::clone(&disk);
+    let disk_errors = Arc::clone(&errors);
+    let finished = Arc::new(AtomicBool::new(false));
+    let disk_finished = Arc::clone(&finished);
+    let worker = thread::Builder::new()
+        .name("foil-audio-disk".into())
+        .spawn(move || {
+            struct WakeOnExit<'a>(&'a AtomicBool, &'a Mailbox<Request>);
+            impl Drop for WakeOnExit<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Release);
+                    self.1.wake();
+                }
+            }
+            let _wake = WakeOnExit(&disk_finished, &disk_requests);
+            disk_main(disk_signals, &disk_mailbox, &disk_requests, &disk_errors);
+        });
+    let mut control = Control::new(backend, Arc::clone(&signals), latest, notify, disk);
+    let worker = match worker {
+        Ok(worker) => worker,
+        Err(error) => {
+            let error = AudioError::Thread(error);
+            let epoch = signals.state().0;
+            control.status.epoch = epoch;
+            control.fault(epoch, error.to_string().into());
+            control.emit(None);
+            return Err(error);
+        }
+    };
+    loop {
+        let request = requests.read(|request| request.clone());
+        if signals.shutdown.load(Acquire) || finished.load(Acquire) {
+            break;
+        }
+        control.refresh(request.refresh);
+        control.apply(&request);
+        let error = errors.lock().unwrap_or_else(|err| err.into_inner()).take();
+        control.observe(&request, error);
+        requests.wait(control.active.is_some().then_some(CONTROL_INTERVAL));
+    }
+    signals.close();
+    control.close_stream();
+    control.disk.publish(|update| update.shutdown = true);
+    worker
+        .join()
+        .map_err(|_| AudioError::ThreadFailed("Disk"))
+        .inspect_err(|error| {
+            let epoch = signals.state().0;
+            control.status.epoch = epoch;
+            control.fault(epoch, error.to_string().into());
+            control.emit(None);
+        })
+}
+
+#[cfg(test)]
+mod threaded_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TICKS_PER_SECOND;
+    use crate::streaming::{PAGE_COUNT, PAGE_FRAMES};
+    use crate::{
+        ClipPlan, MasterMix, MeterBallistics, SourceChannels, SourceError, SourceReader, TrackMix,
+        peak_db,
+    };
+    use std::{
+        io,
+        sync::atomic::{AtomicBool, AtomicUsize},
+    };
+
+    const HZ: u32 = 48_000;
+    const FRAME: u64 = TICKS_PER_SECOND / HZ as u64;
+
+    #[derive(Default)]
+    struct Reads {
+        calls: AtomicUsize,
+        frames: AtomicUsize,
+        open: AtomicUsize,
+        max_open: AtomicUsize,
+        bad: AtomicBool,
+    }
+
+    struct Virtual {
+        samples: fn(u64, u64, u32) -> [f32; 2],
+        duration_ticks: u64,
+        reads: Arc<Reads>,
+    }
+
+    struct Reader {
+        media: MediaKey,
+        samples: fn(u64, u64, u32) -> [f32; 2],
+        frames: u64,
+        hz: u32,
+        reads: Arc<Reads>,
+    }
+
+    impl SourceOpener for Virtual {
+        fn validate(&self, media: MediaKey) -> Result<(), SourceError> {
+            if media.id == 1 && self.reads.bad.load(Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "Original.wav changed").into());
+            }
+            Ok(())
+        }
+
+        fn open(&self, media: MediaKey, hz: u32) -> Result<Box<dyn SourceReader>, SourceError> {
+            let open = self.reads.open.fetch_add(1, Relaxed) + 1;
+            self.reads.max_open.fetch_max(open, Relaxed);
+            Ok(Box::new(Reader {
+                media,
+                samples: self.samples,
+                frames: frame_at(self.duration_ticks, hz),
+                hz,
+                reads: Arc::clone(&self.reads),
+            }))
+        }
+    }
+
+    impl SourceReader for Reader {
+        fn read_at(&mut self, first: u64, out: &mut [[f32; 2]]) -> Result<usize, SourceError> {
+            self.reads.calls.fetch_add(1, Relaxed);
+            let count = out.len().min(self.frames.saturating_sub(first) as usize);
+            self.reads.frames.fetch_add(count, Relaxed);
+            for (i, frame) in out[..count].iter_mut().enumerate() {
+                *frame = (self.samples)(self.media.id, first + i as u64, self.hz);
+            }
+            Ok(count)
+        }
+    }
+
+    impl Drop for Reader {
+        fn drop(&mut self) {
+            self.reads.open.fetch_sub(1, Relaxed);
+        }
+    }
+
+    pub(super) fn session(count: usize, end_frames: u64, channels: SourceChannels) -> ProjectPlan {
+        let structure = StructureKey {
+            origin: 55,
+            structure_revision: 1,
+        };
+        let tracks = (0..count as u64)
+            .map(|i| TrackPlan {
+                id: 800 + i,
+                clips: vec![ClipPlan {
+                    id: 20_000 + i,
+                    media: MediaKey {
+                        id: i + 1,
+                        fingerprint: 3,
+                    },
+                    channels,
+                    range_ticks: 0..end_frames * FRAME,
+                    source_start_ticks: 0,
+                }],
+            })
+            .collect();
+        ProjectPlan {
+            tracks,
+            structure,
+            mix: MixState {
+                structure,
+                tracks: vec![TrackMix::default(); count],
+                clip_gains_db: vec![0.0; count],
+                master: MasterMix::default(),
+            },
+        }
+    }
+
+    // Internal plans let the lower-level tests exercise frame boundaries and unsupported
+    // structure independently of what Session's import command permits.
+    struct Harness {
+        engine: AudioEngine,
+        output: ManualOutput,
+        opener: Arc<dyn SourceOpener>,
+    }
+
+    impl std::ops::Deref for Harness {
+        type Target = AudioEngine;
+
+        fn deref(&self) -> &AudioEngine {
+            &self.engine
+        }
+    }
+
+    impl std::ops::DerefMut for Harness {
+        fn deref_mut(&mut self) -> &mut AudioEngine {
+            &mut self.engine
+        }
+    }
+
+    impl Harness {
+        fn set_plan(&mut self, plan: ProjectPlan) -> Result<(), AudioError> {
+            self.engine
+                .client
+                .set_plan(plan, Arc::clone(&self.opener))?;
+            self.engine.publish();
+            Ok(())
+        }
+
+        fn sync_mix(
+            &mut self,
+            mix: &MixState,
+            live: Option<(MixSlot, f32)>,
+        ) -> Result<(), AudioError> {
+            self.engine.client.sync_mix(mix, live)
+        }
+
+        fn seek(&mut self, ticks: u64) {
+            self.engine.seek(Time::from_ticks(ticks));
+        }
+
+        fn set_loop(&mut self, range: Range<u64>) -> Result<(), AudioError> {
+            self.engine.set_loop(Some(
+                Time::from_ticks(range.start)..Time::from_ticks(range.end),
+            ))
+        }
+
+        fn select_rate(&mut self, rate_hz: u32) -> Result<(), AudioError> {
+            let mut choice = self.engine.poll().selected.unwrap();
+            choice.rate_hz = rate_hz;
+            self.engine.select_output(choice)
+        }
+
+        fn pump(&mut self) -> bool {
+            self.output.pump()
+        }
+
+        fn render(&mut self, out: &mut [f32], channels: usize) {
+            self.output.render(out, channels);
+        }
+
+        fn cache_usage(&self) -> (usize, usize) {
+            self.output.cache_usage()
+        }
+    }
+
+    fn driver(
+        plan: ProjectPlan,
+        samples: fn(u64, u64, u32) -> [f32; 2],
+        seconds: u64,
+    ) -> (Harness, Arc<Reads>) {
+        let reads = Arc::new(Reads::default());
+        let opener: Arc<dyn SourceOpener> = Arc::new(Virtual {
+            samples,
+            duration_ticks: seconds * TICKS_PER_SECOND,
+            reads: Arc::clone(&reads),
+        });
+        let (engine, output) = AudioEngine::with_manual_source(HZ, Arc::clone(&opener)).unwrap();
+        let mut playback = Harness {
+            engine,
+            output,
+            opener,
+        };
+        playback.set_plan(plan).unwrap();
+        (playback, reads)
+    }
+
+    fn pump(driver: &mut Harness) -> usize {
+        let mut pages = 0;
+        while driver.pump() {
+            pages += 1;
+        }
+        pages
+    }
+
+    fn near(actual: f32, expected: f32) {
+        assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+    }
+
+    fn pair(actual: &[f32], expected: [f32; 2]) {
+        near(actual[0], expected[0]);
+        near(actual[1], expected[1]);
+    }
+
+    #[test]
+    fn mixer_applies_live_and_committed_gains_and_balances_on_real_samples() {
+        let plan = session(2, 24_000, SourceChannels::Mono);
+        let mut mix = plan.mix.clone();
+        let mut plan = plan;
+        plan.tracks[1].clips[0].channels = SourceChannels::Stereo;
+        let (mut driver, _) = driver(
+            plan,
+            |media, _, _| if media == 1 { [0.5, 0.5] } else { [0.25, -0.5] },
+            1,
+        );
+        mix.tracks[1].audible = false;
+        driver.sync_mix(&mix, None).unwrap();
+        driver.play().unwrap();
+        assert_eq!(pump(&mut driver), PAGE_COUNT);
+        let mut out = [0.; 240 * 4];
+        driver.render(&mut out[..4], 4);
+        pair(&out, [0.353553, 0.353553]);
+        driver
+            .sync_mix(&mix, Some((MixSlot::TrackPan(0), -100.0)))
+            .unwrap();
+        driver.render(&mut out, 4);
+        assert!(out[0] > 0.353553 && out[0] < 0.5);
+        pair(&out[956..], [0.5, 0.0]);
+        assert!(out.as_chunks::<4>().0.iter().all(|f| f[2..] == [0., 0.]));
+        mix.tracks[0].gain_db = -6.;
+        mix.tracks[0].pan_percent = -100.;
+        driver.sync_mix(&mix, None).unwrap();
+        driver.render(&mut out, 4);
+        pair(&out[956..], [0.5 * 0.501187, 0.]);
+        mix.clip_gains_db[0] = -6.;
+        mix.master.gain_db = -6.;
+        mix.master.balance_percent = 50.;
+        mix.tracks[1].audible = true;
+        driver.sync_mix(&mix, None).unwrap();
+        driver.render(&mut out, 4);
+        pair(
+            &out[956..],
+            [
+                (0.5 * 0.501187 * 0.501187 + 0.25) * 0.501187 * 0.5,
+                -0.5 * 0.501187,
+            ],
+        );
+        mix.tracks[0].audible = false;
+        mix.master = MasterMix::default();
+        driver.sync_mix(&mix, None).unwrap();
+        driver.render(&mut out, 4);
+        pair(&out[956..], [0.25, -0.5]);
+        mix.master.mute = true;
+        driver.sync_mix(&mix, None).unwrap();
+        driver.render(&mut out, 4);
+        pair(&out[956..], [0.0, 0.0]);
+    }
+
+    #[test]
+    fn pans_mono_and_stereo_in_both_directions_and_balances_master_left() {
+        for (channels, pan, balance, expected) in [
+            (SourceChannels::Mono, 100., 0., [0., 0.5]),
+            (SourceChannels::Mono, 50., 0., [0.1913417, 0.4619398]),
+            (SourceChannels::Mono, -50., 0., [0.4619398, 0.1913417]),
+            (SourceChannels::Stereo, 50., 0., [0.25, -0.25]),
+            (SourceChannels::Stereo, -50., 0., [0.5, -0.125]),
+            (SourceChannels::Stereo, 0., -25., [0.5, -0.1875]),
+        ] {
+            let mut plan = session(1, 512, channels);
+            plan.mix.tracks[0].pan_percent = pan;
+            plan.mix.master.balance_percent = balance;
+            let samples: fn(u64, u64, u32) -> [f32; 2] = match channels {
+                SourceChannels::Mono => |_, _, _| [0.5; 2],
+                SourceChannels::Stereo => |_, _, _| [0.5, -0.25],
+            };
+            let (mut driver, _) = driver(plan, samples, 1);
+            let mut out = [0.0; 2];
+            driver.play().unwrap();
+            pump(&mut driver);
+            driver.render(&mut out, 2);
+            pair(&out, expected);
+        }
+    }
+
+    #[test]
+    fn ramps_linearly_for_221_frames_and_retargets_only_changed_coefficients() {
+        let plan = session(1, 4_096, SourceChannels::Stereo);
+        let mut mix = plan.mix.clone();
+        let (mut driver, _) = driver(plan, |_, _, _| [0.5; 2], 1);
+        driver.select_rate(44_100).unwrap();
+        driver.play().unwrap();
+        pump(&mut driver);
+        let mut out = [0.0; 222 * 2];
+        driver.render(&mut out[..2], 2);
+        pair(&out, [0.5; 2]);
+
+        let target = 0.5 * 10_f32.powf(-6.0 / 20.0);
+        mix.tracks[0].gain_db = -6.0;
+        driver.sync_mix(&mix, None).unwrap();
+        driver.render(&mut out[..73 * 2], 2);
+        // Publish a different coefficient snapshot without changing the track target.
+        mix.master.balance_percent = 25.0;
+        driver.sync_mix(&mix, None).unwrap();
+        driver.render(&mut out[73 * 2..], 2);
+        for (i, frame) in out.as_chunks::<2>().0.iter().enumerate() {
+            near(
+                frame[1],
+                0.5 + (target - 0.5) * (i + 1).min(221) as f32 / 221.0,
+            );
+        }
+
+        mix.tracks[0].gain_db = 0.0;
+        driver.sync_mix(&mix, None).unwrap();
+        driver.render(&mut out[..55 * 2], 2);
+        let midpoint = target + (0.5 - target) * 55.0 / 221.0;
+        near(out[55 * 2 - 1], midpoint);
+        mix.tracks[0].gain_db = -12.0;
+        driver.sync_mix(&mix, None).unwrap();
+        driver.render(&mut out, 2);
+        let target = 0.5 * 10_f32.powf(-12.0 / 20.0);
+        for (i, frame) in out.as_chunks::<2>().0.iter().enumerate() {
+            near(
+                frame[1],
+                midpoint + (target - midpoint) * (i + 1).min(221) as f32 / 221.0,
+            );
+        }
+    }
+
+    #[test]
+    fn integer_callbacks_convert_stereo_and_fill_spare_channels_and_tail_with_equilibrium() {
+        fn check<T: cpal::SizedSample + cpal::FromSample<f32> + PartialEq + std::fmt::Debug>(
+            positive: T,
+            negative: T,
+            silence: T,
+        ) {
+            let plan = session(1, 1, SourceChannels::Stereo);
+            let (mut driver, _) = driver(plan, |_, _, _| [0.5, -0.5], 1);
+            let mut out = [positive; 12];
+            driver.play().unwrap();
+            pump(&mut driver);
+            driver.output.render_converted(&mut out, 4);
+            assert_eq!(out[..4], [positive, negative, silence, silence]);
+            assert_eq!(out[4..], [silence; 8]);
+            driver.stop();
+            out.fill(positive);
+            driver.output.render_converted(&mut out, 4);
+            assert_eq!(out, [silence; 12]);
+        }
+        check::<i32>(1 << 30, -(1 << 30), 0);
+        check::<i16>(16_384, -16_384, 0);
+        check::<u16>(49_152, 16_384, 32_768);
+    }
+
+    #[test]
+    fn clipping_in_a_partial_window_survives_stop_without_a_further_callback() {
+        let plan = session(1, 8_000, SourceChannels::Stereo);
+        let (mut driver, _) = driver(plan, |_, _, _| [1.5, 0.], 1);
+        driver.play().unwrap();
+        pump(&mut driver);
+        driver.render(&mut [0.0; 256 * 2], 2);
+        driver.stop();
+        let status = driver.poll();
+        assert_eq!(status.state, PlaybackState::Stopped);
+        let frame = status.meters.unwrap();
+        assert_eq!(frame.epoch, status.epoch);
+        let reading = frame.master();
+        assert_eq!(reading.peak, [0.; 2]);
+        let mut meter = MeterBallistics::default();
+        meter.advance(Some(reading), Duration::ZERO);
+        assert!(meter.clipped);
+        assert!(
+            meter
+                .sides
+                .iter()
+                .all(|side| side.level_db == f32::NEG_INFINITY)
+        );
+    }
+
+    #[test]
+    fn seek_discards_queued_and_partial_levels_but_preserves_clip_events() {
+        let plan = session(1, 20_000, SourceChannels::Stereo);
+        let (mut driver, _) = driver(
+            plan,
+            |_, frame, _| {
+                if frame < 2_000 {
+                    [1.5, 0.75]
+                } else {
+                    [0.125, -0.25]
+                }
+            },
+            1,
+        );
+        driver.play().unwrap();
+        pump(&mut driver);
+        let mut out = [0.0; 1_856 * 2];
+        driver.render(&mut out, 2); // one queued window and one partial window
+        driver.seek(3_000 * FRAME);
+        driver.render(&mut out, 2); // recycle and flush without consuming the new epoch
+        let status = driver.poll();
+        let stale = status.meters.unwrap();
+        assert_eq!(stale.epoch, status.epoch);
+        assert_eq!(stale.master().peak, [0.; 2]);
+        assert_ne!(stale.master().overload_serial, 0);
+        pump(&mut driver);
+        assert!(driver.poll().meters.is_none());
+        driver.render(&mut out, 2);
+        let fresh = driver.poll().meters.unwrap();
+        assert_eq!(fresh.epoch, status.epoch);
+        assert_eq!(fresh.master().peak, [0.125, 0.25]);
+        assert_eq!(fresh.master().overload_serial, 0);
+    }
+
+    #[test]
+    fn structure_change_preserves_only_surviving_track_latches_by_id() {
+        let plan = session(2, 8_000, SourceChannels::Stereo);
+        let (mut driver, _) = driver(
+            plan.clone(),
+            |media, _, _| if media == 2 { [1.5, 0.] } else { [0.25, 0.] },
+            1,
+        );
+        driver.play().unwrap();
+        pump(&mut driver);
+        driver.render(&mut [0.0; 256 * 2], 2);
+
+        let mut next = plan;
+        next.structure.structure_revision += 1;
+        next.mix.structure = next.structure;
+        next.tracks.remove(0);
+        next.mix.tracks.remove(0);
+        next.mix.clip_gains_db.remove(0);
+        driver.set_plan(next).unwrap();
+        assert!(!driver.pump()); // closes the old stream without one more callback
+        let status = driver.poll();
+        assert_eq!(&*status.track_ids, &[801]);
+        let reading = status.meters.unwrap().tracks()[0];
+        assert_eq!(reading.peak, [0.; 2]);
+        assert_ne!(reading.overload_serial, 0);
+    }
+
+    #[test]
+    fn post_fader_overload_hold_and_reset() {
+        let mut plan = session(3, 20_000, SourceChannels::Stereo);
+        plan.mix.tracks[2].audible = false;
+        let mut mix = plan.mix.clone();
+        let (mut driver, _) = driver(plan, |_, _, _| [0.75, -0.25], 1);
+        driver.play().unwrap();
+        pump(&mut driver);
+        let mut out = [0.; 1600 * 2];
+        driver.render(&mut out, 2);
+        pair(&out, [1., -0.5]);
+        let frame = driver.poll().meters.unwrap();
+        assert_eq!(frame.tracks()[0].peak, [0.75, 0.25]);
+        assert_eq!(frame.tracks()[2].peak, [0., 0.]);
+        assert_eq!(frame.master().peak, [1.5, 0.5]);
+        near(peak_db(frame.master().peak[0]), 3.521825);
+
+        let mut ballistics = MeterBallistics::default();
+        ballistics.advance(Some(frame.master()), Duration::ZERO);
+        assert!(ballistics.clipped);
+        ballistics.reset_clip(driver.meter_serial());
+        ballistics.advance(Some(frame.master()), Duration::ZERO);
+        assert!(!ballistics.clipped);
+        ballistics.advance(None, Duration::from_millis(500));
+        near(ballistics.number_db(), 3.521825);
+        near(ballistics.sides[0].level_db, 3.521825 - 12.);
+        ballistics.advance(None, Duration::from_millis(750));
+        near(ballistics.number_db(), 3.521825 - 6.);
+        near(ballistics.sides[0].level_db, 3.521825 - 30.);
+
+        driver.render(&mut out, 2);
+        let fresh = driver.poll().meters.unwrap();
+        ballistics.advance(Some(fresh.master()), Duration::ZERO);
+        assert!(ballistics.clipped);
+        mix.tracks[1].audible = false;
+        driver.sync_mix(&mix, None).unwrap();
+        driver.render(&mut out, 2);
+        pair(&out[out.len() - 2..], [0.75, -0.25]);
+    }
+
+    #[test]
+    fn meter_queue_merges_overload_on_full_and_flushes_short_eof() {
+        let plan = session(1, 1600 * 10 + 1, SourceChannels::Stereo);
+        let (mut driver, _) = driver(
+            plan,
+            |_, frame, _| {
+                if frame == 1600 * 9 + 5 {
+                    [1.25, 0.]
+                } else {
+                    [0., 0.5]
+                }
+            },
+            1,
+        );
+        driver.play().unwrap();
+        let mut out = [0.; 1600 * 2];
+        pump(&mut driver);
+        for _ in 0..10 {
+            driver.render(&mut out, 2);
+        }
+        assert_eq!(driver.poll().meters.unwrap().master().peak, [0., 0.5]);
+        driver.render(&mut out[..2], 2);
+        let status = driver.poll();
+        assert_eq!(status.state, PlaybackState::Ended);
+        let combined = status.meters.unwrap().master();
+        assert_eq!(combined.peak, [1.25, 0.5]);
+        assert_ne!(combined.overload_serial, 0);
+    }
+
+    #[test]
+    fn clips_skip_gaps_zero_length_intervals_and_isolate_clip_ramps() {
+        let mut plan = session(1, 2, SourceChannels::Stereo);
+        let mut next = plan.tracks[0].clips[0].clone();
+        next.id += 1;
+        next.range_ticks = 6 * FRAME..8 * FRAME;
+        let mut zero = next.clone();
+        zero.id += 1;
+        zero.range_ticks = FRAME * 4..FRAME * 4 + 1;
+        plan.tracks[0].clips.extend([zero, next]);
+        plan.mix.clip_gains_db = vec![0., 0., -6.];
+        let (mut driver, _) = driver(plan, |_, _, _| [0.5, -0.5], 1);
+        driver.play().unwrap();
+        assert_eq!(pump(&mut driver), 1);
+        let mut out = [0.; 32];
+        driver.render(&mut out[..2], 2);
+        pair(&out, [0.5, -0.5]);
+        driver.render(&mut out, 2);
+        pair(&out[..2], [0.5, -0.5]);
+        assert_eq!(out[2..10], [0.; 8]);
+        pair(&out[10..], [0.5 * 0.501187, -0.5 * 0.501187]);
+        pair(&out[12..], [0.5 * 0.501187, -0.5 * 0.501187]);
+        assert_eq!(out[14..], [0.; 18]);
+        let status = driver.poll();
+        assert_eq!(status.state, PlaybackState::Ended);
+        assert_eq!(status.position_frames, Some(8));
+        assert_eq!(status.dropouts, 0);
+    }
+
+    #[test]
+    fn exact_loop_wrap_lead_in_and_explicit_seek_after_out() {
+        let plan = session(1, 96_000, SourceChannels::Stereo);
+        let waveform = |_: u64, frame: u64, _: u32| [frame as f32 / 96_000., 0.];
+        let (mut driver, _) = driver(plan, waveform, 3);
+        assert!(driver.set_loop(FRAME..FRAME * 24_000).is_err());
+        driver.set_loop(FRAME * 10_000..FRAME * 34_000).unwrap();
+        driver.seek(FRAME * 33_999);
+        driver.play().unwrap();
+        pump(&mut driver);
+        let mut out = [0.; 8];
+        driver.render(&mut out, 2);
+        for (sample, frame) in out
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip([33_999, 10_000, 10_001, 10_002])
+        {
+            pair(sample, waveform(1, frame, HZ));
+        }
+        assert_eq!(driver.poll().position_frames, Some(10_003));
+        driver.seek(FRAME * 9_999);
+        driver.render(&mut out, 2);
+        pump(&mut driver);
+        driver.render(&mut out, 2);
+        for (sample, frame) in out.as_chunks::<2>().0.iter().zip(9_999..10_003) {
+            pair(sample, waveform(1, frame, HZ));
+        }
+        driver.seek(FRAME * 95_998);
+        driver.render(&mut out, 2);
+        pump(&mut driver);
+        driver.render(&mut out, 2);
+        pair(&out, waveform(1, 95_998, HZ));
+        assert_eq!(out[4..], [0.; 4]);
+        assert_eq!(driver.poll().state, PlaybackState::Ended);
+    }
+
+    #[test]
+    fn very_short_song_repeats_inside_a_page_without_drift() {
+        for period in [1, 3] {
+            let plan = session(1, period, SourceChannels::Stereo);
+            let (mut driver, reads) =
+                driver(plan, |_, frame, _| [0.5 + frame as f32 * 0.125, 0.], 1);
+            driver.set_loop(0..period * FRAME).unwrap();
+            driver.play().unwrap();
+            assert_eq!(pump(&mut driver), PAGE_COUNT);
+            let mut out = [0.; 4097 * 2];
+            driver.render(&mut out, 2);
+            for (index, stereo) in out.as_chunks::<2>().0.iter().enumerate() {
+                pair(stereo, [0.5 + (index as u64 % period) as f32 * 0.125, 0.]);
+            }
+            assert_eq!(driver.poll().position_frames, Some(4097 % period));
+            assert_eq!(reads.calls.load(Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn seek_preroll_counts_only_pages_from_the_current_epoch() {
+        let plan = session(1, 48_000, SourceChannels::Stereo);
+        let waveform = |_: u64, frame: u64, _: u32| [0.125 + frame as f32 / 48_000., 0.];
+        let (mut driver, reads) = driver(plan, waveform, 1);
+        driver.play().unwrap();
+        for _ in 0..4 {
+            assert!(driver.pump());
+        }
+        let mut out = [0.; 2];
+        driver.render(&mut out, 2);
+        pair(&out, waveform(1, 0, HZ));
+
+        let target = 8 * 2048;
+        driver.seek(target * FRAME);
+        // The callback still holds a partially consumed page and the ready
+        // queue has three old pages ahead of the three new ones.
+        for _ in 0..3 {
+            assert!(driver.pump());
+        }
+        assert_eq!(reads.calls.load(Relaxed), 7);
+        driver.render(&mut out, 2);
+        assert_eq!(out, [0.; 2]);
+        let status = driver.poll();
+        assert_eq!(status.state, PlaybackState::Buffering);
+        assert_eq!(status.position_frames, Some(target));
+        assert_eq!(status.dropouts, 0);
+
+        assert!(driver.pump());
+        driver.render(&mut out, 2);
+        pair(&out, waveform(1, target, HZ));
+        assert_eq!(driver.poll().position_frames, Some(target + 1));
+    }
+
+    #[test]
+    fn starvation_saturation_and_rate_changes_preserve_the_right_position() {
+        let plan = session(1, 96_000, SourceChannels::Stereo);
+        let waveform = |_: u64, frame: u64, hz: u32| [0.25 + frame as f32 / (4. * hz as f32), 0.];
+        let (mut driver, reads) = driver(plan, waveform, 2);
+        driver.play().unwrap();
+        let mut out = vec![10.; (PAGE_COUNT * PAGE_FRAMES + 7) * 2];
+        for ready in 1..=3 {
+            assert!(driver.pump());
+            assert_eq!(reads.calls.load(Relaxed), ready);
+            driver.render(&mut out[..2], 2);
+            assert_eq!(out[..2], [0., 0.]);
+            let status = driver.poll();
+            assert_eq!(status.state, PlaybackState::Buffering);
+            assert_eq!(status.position_frames, Some(0));
+            assert_eq!(status.dropouts, 0);
+        }
+        assert!(driver.pump());
+        driver.render(&mut out[..2], 2);
+        pair(&out, waveform(1, 0, HZ));
+        assert_eq!(driver.poll().state, PlaybackState::Playing);
+        assert_eq!(pump(&mut driver), 4);
+        driver.render(&mut out[2..], 2);
+        pair(
+            &out[(PAGE_COUNT * PAGE_FRAMES - 1) * 2..],
+            waveform(1, (PAGE_COUNT * PAGE_FRAMES - 1) as u64, HZ),
+        );
+        assert!(
+            out[PAGE_COUNT * PAGE_FRAMES * 2..]
+                .iter()
+                .all(|&sample| sample == 0.)
+        );
+        let ready_at = (PAGE_COUNT * PAGE_FRAMES) as u64;
+        let status = driver.poll();
+        assert_eq!(status.position_frames, Some(ready_at));
+        assert_eq!(status.dropouts, 1);
+        assert_eq!(status.state, PlaybackState::Buffering);
+        let before_refill = reads.calls.load(Relaxed);
+        for ready in 1..=3 {
+            assert!(driver.pump());
+            assert_eq!(reads.calls.load(Relaxed), before_refill + ready);
+            driver.render(&mut out[..2], 2);
+            assert_eq!(out[..2], [0., 0.]);
+            let status = driver.poll();
+            assert_eq!(status.state, PlaybackState::Buffering);
+            assert_eq!(status.position_frames, Some(ready_at));
+            assert_eq!(status.dropouts, 1);
+        }
+        assert!(driver.pump());
+        // The priority signal can release waveform work as soon as the
+        // rebuffer threshold is met, even before the next callback.
+        assert_eq!(driver.poll().state, PlaybackState::Playing);
+        driver.render(&mut out[..2], 2);
+        pair(&out, waveform(1, ready_at, HZ));
+        assert_eq!(driver.poll().dropouts, 1);
+        pump(&mut driver);
+        driver.seek(FRAME * 1900);
+        driver.seek(FRAME * 32_000);
+        driver.stop();
+        driver.play().unwrap();
+        driver.render(&mut out[..2], 2);
+        assert_eq!(out[..2], [0., 0.]);
+        pump(&mut driver);
+        driver.render(&mut out[..2], 2);
+        pair(&out, waveform(1, 32_000, HZ));
+        let previous = driver.poll();
+        let elapsed = previous.position_ticks;
+        let id = previous.catalog.devices[1].id.clone();
+        let choice = OutputChoice {
+            id,
+            rate_hz: 44_100,
+            ..previous.selected.unwrap()
+        };
+        driver.select_output(choice.clone()).unwrap();
+        driver.render(&mut out[..2], 2);
+        assert_eq!(out[..2], [0., 0.]);
+        let changed = driver.poll();
+        assert_eq!(changed.state, PlaybackState::Stopped);
+        assert_eq!(changed.position_ticks, elapsed);
+        assert_eq!(changed.position_frames, Some(frame_at(elapsed, 44_100)));
+        assert!(changed.actual.is_none());
+        assert!(changed.last_error.is_none());
+        assert!(!driver.pump());
+        assert_eq!(driver.cache_usage(), (0, 0));
+        assert_eq!(reads.open.load(Relaxed), 0);
+        driver.play().unwrap();
+        pump(&mut driver);
+        driver.render(&mut out[..2], 2);
+        pair(&out, waveform(1, changed.position_frames.unwrap(), 44_100));
+        assert_eq!(driver.poll().actual.unwrap().choice, choice);
+    }
+
+    #[test]
+    fn changed_cached_source_faults_atomically_and_panic_survives_structure_change() {
+        let plan = session(2, 100_000, SourceChannels::Stereo);
+        let (mut driver, reads) = driver(plan.clone(), |_, _, _| [0.1, 0.], 3);
+        driver.play().unwrap();
+        pump(&mut driver);
+        let mut out = [0.; 2];
+        driver.render(&mut out, 2);
+        pair(&out, [0.2, 0.]);
+        driver.seek(0);
+        driver.render(&mut out, 2);
+        reads.bad.store(true, Relaxed);
+        assert_eq!(pump(&mut driver), 0);
+        driver.render(&mut out, 2);
+        assert_eq!(out, [0., 0.]);
+        let fault = driver.poll();
+        assert_eq!(fault.state, PlaybackState::Fault);
+        assert!(fault.last_error.unwrap().contains("Original.wav"));
+        assert_eq!(fault.dropouts, 0);
+        driver.panic_output();
+        let mut next = plan;
+        next.structure.structure_revision += 1;
+        next.mix.structure = next.structure;
+        next.tracks.remove(0);
+        next.mix.tracks.remove(0);
+        next.mix.clip_gains_db.remove(0);
+        driver.set_plan(next).unwrap();
+        assert!(driver.poll().panic_latched);
+        let installed = driver.poll();
+        assert_eq!(installed.track_ids.as_ref(), &[801]);
+        assert!(installed.last_error.is_none());
+        assert_eq!(pump(&mut driver), 0);
+        assert_eq!(driver.cache_usage().0, 1);
+        assert!(matches!(driver.play(), Err(AudioError::PanicLatched)));
+        driver.select_rate(44_100).unwrap();
+        driver.resume_output();
+        assert_eq!(pump(&mut driver), 0);
+        driver.render(&mut out, 2);
+        assert_eq!(out, [0., 0.]);
+        driver.play().unwrap();
+        pump(&mut driver);
+        driver.render(&mut out, 2);
+        pair(&out, [0.1, 0.]);
+    }
+
+    #[test]
+    fn long_sources_seek_without_scanning_and_reuse_bounded_cached_pages() {
+        let end = u64::from(HZ) * 7200;
+        let plan = session(32, end, SourceChannels::Stereo);
+        let (mut driver, reads) = driver(
+            plan,
+            |_, frame, _| {
+                [
+                    if frame.is_multiple_of(2) {
+                        0.003
+                    } else {
+                        -0.003
+                    },
+                    0.,
+                ]
+            },
+            7200,
+        );
+        driver.play().unwrap();
+        assert_eq!(pump(&mut driver), PAGE_COUNT);
+        assert_eq!(reads.frames.load(Relaxed), 32 * PAGE_COUNT * PAGE_FRAMES);
+        let mut out = [0.; 2];
+        driver.render(&mut out, 2);
+        pair(&out, [0.096, 0.]);
+        driver.seek((end - 17) * FRAME);
+        driver.render(&mut out, 2);
+        assert_eq!(pump(&mut driver), 1);
+        driver.render(&mut out, 2);
+        pair(&out, [-0.096, 0.]);
+        assert_eq!(driver.poll().position_frames, Some(end - 16));
+        assert_eq!(reads.calls.load(Relaxed), 32 * (PAGE_COUNT + 1));
+        driver.seek(0);
+        driver.render(&mut out, 2);
+        assert_eq!(pump(&mut driver), PAGE_COUNT);
+        assert_eq!(reads.calls.load(Relaxed), 32 * (PAGE_COUNT + 1));
+
+        let mut block = [0.; PAGE_FRAMES * 2];
+        for _ in 0..121 {
+            driver.render(&mut block, 2);
+            assert_eq!(pump(&mut driver), 1);
+        }
+        assert_eq!(driver.cache_usage(), (32, 64 * 1024 * 1024));
+        assert!(reads.frames.load(Relaxed) < 10_000_000);
+
+        let before_seek = reads.calls.load(Relaxed);
+        driver.seek(128 * PAGE_FRAMES as u64 * FRAME);
+        driver.render(&mut out, 2);
+        assert!(driver.pump());
+        assert_eq!(reads.calls.load(Relaxed), before_seek);
+        driver.seek(0);
+        driver.render(&mut out, 2);
+        assert!(driver.pump());
+        assert_eq!(reads.calls.load(Relaxed), before_seek + 32);
+
+        driver.shutdown();
+        assert_eq!(pump(&mut driver), 0);
+        assert_eq!(driver.cache_usage(), (0, 0));
+        assert_eq!(reads.open.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn open_readers_never_exceed_the_limit_even_with_more_media_than_tracks() {
+        let mut plan = session(MAX_TRACKS, 1, SourceChannels::Stereo);
+        let mut second = plan.tracks[0].clips[0].clone();
+        second.id += MAX_TRACKS as u64;
+        second.media.id += MAX_TRACKS as u64;
+        second.range_ticks = FRAME..FRAME * 2;
+        plan.tracks[0].clips.push(second);
+        plan.mix.clip_gains_db.push(0.0);
+        let (mut driver, reads) = driver(plan, |_, _, _| [0.005, 0.], 1);
+        driver.play().unwrap();
+        assert_eq!(pump(&mut driver), 1);
+        let mut out = [0.0; 4];
+        driver.render(&mut out, 2);
+        pair(&out, [0.64, 0.0]);
+        pair(&out[2..], [0.005, 0.0]);
+        assert_eq!(reads.calls.load(Relaxed), 129);
+        assert_eq!(reads.max_open.load(Relaxed), 128);
+        assert_eq!(reads.open.load(Relaxed), 128);
+        assert_eq!(driver.cache_usage(), (128, 129 * 2048 * 8));
+    }
+
+    #[test]
+    fn fractional_clip_boundaries_pad_or_truncate_without_shifting_adjacent_audio() {
+        let mut plan = session(1, 2, SourceChannels::Stereo);
+        plan.tracks[0].clips[0].range_ticks = FRAME / 2 - 1..FRAME * 3 / 2 + 1;
+        let mut second = plan.tracks[0].clips[0].clone();
+        second.id += 1;
+        second.media.id += 1;
+        second.range_ticks = FRAME * 3 / 2 + 1..FRAME * 3 + 1;
+        plan.tracks[0].clips.push(second);
+        plan.mix.clip_gains_db.push(0.0);
+        let (mut driver, _) = driver(
+            plan,
+            |media, frame, _| [media as f32 * 0.125 + frame as f32 * 0.125, 0.],
+            1,
+        );
+        driver.play().unwrap();
+        assert_eq!(pump(&mut driver), 1);
+        let mut out = [0.0; 8];
+        driver.render(&mut out, 2);
+        assert_eq!(out, [0.125, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.0]);
+        let status = driver.poll();
+        assert_eq!(status.state, PlaybackState::Ended);
+        assert_eq!(status.position_frames, Some(3));
+    }
+
+    #[test]
+    fn non_finite_output_becomes_silence_and_track_limit_is_atomic() {
+        let plan = session(1, 2, SourceChannels::Stereo);
+        let (mut driver, _) = driver(plan, |_, _, _| [f32::NAN, -2.], 1);
+        let mut too_many = session(129, 100, SourceChannels::Stereo);
+        too_many.structure.structure_revision += 1;
+        too_many.mix.structure = too_many.structure;
+        assert!(matches!(
+            driver.set_plan(too_many),
+            Err(AudioError::TrackLimit { count: 129 })
+        ));
+        driver.play().unwrap();
+        pump(&mut driver);
+        let mut out = [f32::NAN; 4];
+        driver.render(&mut out, 2);
+        assert_eq!(out, [0., -1., 0., -1.]);
+        assert_eq!(driver.poll().non_finite_samples, 2);
+    }
+}

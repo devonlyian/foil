@@ -1,0 +1,292 @@
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    hash::{DefaultHasher, Hash, Hasher},
+    io,
+    sync::Arc,
+};
+
+use foil_dsp::{
+    resample::RateReader,
+    wav::{SampleFormat, WavReader},
+};
+use foil_project::{
+    session::{ChannelId, ClipId, Material, MediaSource, Param, PcmFormat, Session},
+    time::Time,
+};
+
+use crate::{
+    AudioError, ClipPlan, MAX_TRACKS, MasterMix, MediaKey, MixSlot, MixState, ProjectPlan,
+    SourceChannels, SourceError, SourceOpener, SourceReader, StructureKey, TrackMix, TrackPlan,
+};
+
+pub(crate) fn structure(session: &Session) -> StructureKey {
+    StructureKey {
+        origin: session.origin(),
+        structure_revision: session.structure_revision(),
+    }
+}
+
+pub(crate) struct SessionMix {
+    tracks: Vec<ChannelId>,
+    clips: Vec<ClipId>,
+    clip_slots: HashMap<ClipId, usize>,
+    pub(crate) mix: MixState,
+    pub(crate) revision: u64,
+}
+
+impl SessionMix {
+    pub(crate) fn prepare(
+        session: &Session,
+    ) -> Result<(Self, ProjectPlan, Arc<dyn SourceOpener>), AudioError> {
+        if session.is_demo() {
+            return Err(AudioError::Plan("The demo has no audio output."));
+        }
+        let tracks: Vec<_> = session
+            .channels()
+            .iter()
+            .map(|channel| channel.id())
+            .filter(|id| id.is_source())
+            .collect();
+        if tracks.len() > MAX_TRACKS {
+            return Err(AudioError::TrackLimit {
+                count: tracks.len(),
+            });
+        }
+        let mut slots = HashMap::with_capacity(tracks.len());
+        let mut plans = Vec::with_capacity(tracks.len());
+        for (slot, &channel) in tracks.iter().enumerate() {
+            let ChannelId::Audio(id) = channel else {
+                return Err(AudioError::Plan(
+                    "The project contains a non-WAV source track.",
+                ));
+            };
+            slots.insert(channel, slot);
+            plans.push(TrackPlan {
+                id,
+                clips: Vec::new(),
+            });
+        }
+        let mut sources = WavSources::default();
+        let mut keys = HashMap::with_capacity(session.media_sources().len());
+        for source in session.media_sources() {
+            let mut hash = DefaultHasher::new();
+            source.fingerprint().hash(&mut hash);
+            let key = MediaKey {
+                id: source.id().get(),
+                fingerprint: hash.finish(),
+            };
+            keys.insert(source.id(), key);
+            sources.0.insert(key, source.clone());
+        }
+        for clip in session.clips() {
+            let Material::Wav(media) = *clip.material() else {
+                continue;
+            };
+            let (ClipId::Audio(id), Some(time), Some(frames)) =
+                (clip.id(), clip.time_range(), clip.source_frames())
+            else {
+                return Err(AudioError::Plan(
+                    "A WAV clip is missing its playback range.",
+                ));
+            };
+            let key = keys[&media];
+            let source = sources.0[&key].fingerprint();
+            let offset = Time::from_frames(frames.start, source.rate_hz())?;
+            plans[slots[&clip.channel()]].clips.push(ClipPlan {
+                id,
+                media: key,
+                channels: if source.channels() == 1 {
+                    SourceChannels::Mono
+                } else {
+                    SourceChannels::Stereo
+                },
+                range_ticks: time.start.ticks()..time.end.ticks(),
+                source_start_ticks: offset.ticks(),
+            });
+        }
+        for track in &mut plans {
+            track
+                .clips
+                .sort_unstable_by_key(|clip| clip.range_ticks.start);
+        }
+        let clips = plans
+            .iter()
+            .flat_map(|track| track.clips.iter().map(|clip| ClipId::Audio(clip.id)))
+            .collect::<Vec<_>>();
+        let structure = structure(session);
+        let mut binding = Self {
+            mix: MixState {
+                structure,
+                tracks: vec![TrackMix::default(); tracks.len()],
+                clip_gains_db: vec![0.; clips.len()],
+                master: MasterMix::default(),
+            },
+            tracks,
+            clip_slots: clips
+                .iter()
+                .enumerate()
+                .map(|(slot, &id)| (id, slot))
+                .collect(),
+            clips,
+            revision: session.revision(),
+        };
+        binding.read_values(session);
+        let plan = ProjectPlan {
+            structure,
+            tracks: plans,
+            mix: binding.mix.clone(),
+        };
+        Ok((binding, plan, Arc::new(sources)))
+    }
+
+    pub(crate) fn preview(
+        &self,
+        session: &Session,
+        live: Option<(Param, f32)>,
+    ) -> Result<Option<(MixSlot, f32)>, AudioError> {
+        if self.mix.structure != structure(session) {
+            return Err(AudioError::Plan(
+                "The mix belongs to a different project structure.",
+            ));
+        }
+        live.map(|(param, value)| {
+            let slot = match param {
+                Param::Gain(ChannelId::Master) => Some(MixSlot::MasterGain),
+                Param::Pan(ChannelId::Master) => Some(MixSlot::MasterBalance),
+                Param::Gain(channel) => self
+                    .tracks
+                    .iter()
+                    .position(|id| *id == channel)
+                    .map(MixSlot::TrackGain),
+                Param::Pan(channel) => self
+                    .tracks
+                    .iter()
+                    .position(|id| *id == channel)
+                    .map(MixSlot::TrackPan),
+                Param::ClipGain(clip) => self.clip_slots.get(&clip).copied().map(MixSlot::ClipGain),
+                _ => None,
+            };
+            slot.map(|slot| (slot, value)).ok_or(AudioError::Plan(
+                "The live adjustment is not an audio parameter in this project.",
+            ))
+        })
+        .transpose()
+    }
+
+    pub(crate) fn read_values(&mut self, session: &Session) {
+        let master = ChannelId::Master;
+        let value = |param| session.value(param).unwrap_or_default();
+        for (&id, track) in self.tracks.iter().zip(&mut self.mix.tracks) {
+            *track = TrackMix {
+                gain_db: value(Param::Gain(id)),
+                pan_percent: value(Param::Pan(id)),
+                audible: session.source_audible(id),
+            };
+        }
+        for (&id, db) in self.clips.iter().zip(&mut self.mix.clip_gains_db) {
+            *db = value(Param::ClipGain(id));
+        }
+        self.mix.master = MasterMix {
+            gain_db: value(Param::Gain(master)),
+            balance_percent: value(Param::Pan(master)),
+            mute: session.muted(master),
+        };
+    }
+}
+
+#[derive(Default)]
+struct WavSources(HashMap<MediaKey, MediaSource>);
+
+impl WavSources {
+    fn checked(&self, media: MediaKey) -> Result<(WavReader, &MediaSource), SourceError> {
+        let source = self
+            .0
+            .get(&media)
+            .ok_or("The source is not in this playback plan")?;
+        let fingerprint = source.fingerprint();
+        let path = fingerprint.path();
+        let changed = || io::Error::other("The WAV no longer matches the imported original");
+        let verify = |meta: fs::Metadata| -> io::Result<()> {
+            if !meta.is_file()
+                || meta.len() != fingerprint.byte_len()
+                || meta.modified()? != fingerprint.modified()
+            {
+                return Err(changed());
+            }
+            Ok(())
+        };
+        let open = || -> Result<WavReader, SourceError> {
+            if fs::canonicalize(path)? != path {
+                return Err(changed().into());
+            }
+            // Inspect both the path and the open handle; replacement must not make the
+            // reader, the cached samples and the requested fingerprint disagree.
+            verify(fs::metadata(path)?)?;
+            let file = File::open(path)?;
+            verify(file.metadata()?)?;
+            let wav = WavReader::from_reader(file)?;
+            let info = wav.info();
+            let format = match info.sample_format {
+                SampleFormat::PcmU8 => PcmFormat::U8,
+                SampleFormat::PcmI16 => PcmFormat::I16,
+                SampleFormat::PcmI24 => PcmFormat::I24,
+                SampleFormat::PcmI32 => PcmFormat::I32,
+                SampleFormat::Float32 => PcmFormat::F32,
+            };
+            if info.file_len_bytes != fingerprint.byte_len()
+                || info.sample_rate_hz != fingerprint.rate_hz()
+                || info.channels != fingerprint.channels()
+                || info.frame_count != fingerprint.total_frames()
+                || format != fingerprint.format()
+            {
+                return Err(changed().into());
+            }
+            verify(fs::metadata(path)?)?;
+            Ok(wav)
+        };
+        open()
+            .map(|wav| (wav, source))
+            .map_err(|reason| media_error(source, &reason))
+    }
+}
+
+fn media_error(source: &MediaSource, reason: &dyn std::fmt::Display) -> SourceError {
+    format!("{}: {reason}", source.fingerprint().path().display()).into()
+}
+
+impl SourceOpener for WavSources {
+    fn validate(&self, media: MediaKey) -> Result<(), SourceError> {
+        self.checked(media).map(|_| ())
+    }
+
+    fn open(&self, media: MediaKey, output_hz: u32) -> Result<Box<dyn SourceReader>, SourceError> {
+        let (wav, source) = self.checked(media)?;
+        let reader =
+            RateReader::new(wav, output_hz).map_err(|reason| media_error(source, &reason))?;
+        Ok(Box::new(WavRateReader {
+            reader,
+            source: source.clone(),
+        }))
+    }
+}
+
+struct WavRateReader {
+    reader: RateReader,
+    source: MediaSource,
+}
+
+impl SourceReader for WavRateReader {
+    fn read_at(
+        &mut self,
+        first_output_frame: u64,
+        out: &mut [[f32; 2]],
+    ) -> Result<usize, SourceError> {
+        self.reader
+            .read_at(first_output_frame, out)
+            .map_err(|reason| media_error(&self.source, &reason))
+    }
+}
+
+#[cfg(test)]
+mod tests;

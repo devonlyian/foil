@@ -1,0 +1,921 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::SystemTime,
+};
+
+use thiserror::Error;
+
+use crate::{
+    demo,
+    history::{DecisionEdit, Edit, History, Switch},
+    review::{self, Block, Decision, Proposal, Status},
+    time::{TICKS_PER_SECOND, TempoMap, Time},
+};
+
+mod import;
+
+pub const SONG: &str = "밤의 편지";
+pub const BRANCH: &str = "main";
+pub const BPM: f64 = TempoMap::demo().bpm() as f64;
+pub const BARS: usize = 64;
+pub const RANGE: Range<f64> = 16.0..32.0;
+pub const MAX_SOURCE_TRACKS: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ChannelId {
+    Vocal,
+    Piano,
+    Strings,
+    Bass,
+    Drums,
+    Guitar,
+    Pad,
+    Harmony,
+    Reverb,
+    Delay,
+    Master,
+    Audio(u64),
+}
+impl ChannelId {
+    pub fn is_source(self) -> bool {
+        !matches!(self, Self::Reverb | Self::Delay | Self::Master)
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ClipId {
+    Take3,
+    Take4,
+    Piano,
+    Strings,
+    Bass,
+    Drums,
+    Guitar,
+    Pad,
+    Harmony,
+    Audio(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub struct MediaId(u64);
+
+impl MediaId {
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum DeviceId {
+    Eq,
+    Comp,
+    Glue,
+    Plate,
+    Tape,
+    Limiter,
+}
+impl DeviceId {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Eq => "EQ",
+            Self::Comp => "Compressor",
+            Self::Glue => "Glue",
+            Self::Plate => "Plate",
+            Self::Tape => "Tape",
+            Self::Limiter => "Limiter",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ChangeId {
+    VocalEq,
+    PianoEq,
+}
+
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Channel {
+    pub(crate) id: ChannelId,
+    pub(crate) name: Arc<str>,
+    pub(crate) inserts: &'static [DeviceId],
+    pub(crate) gain_db: f32,
+    pub(crate) pan: f32,
+    pub(crate) sends: &'static [(ChannelId, f32)],
+    pub(crate) peak_dbfs: Option<f32>,
+    pub(crate) instrument: Option<&'static str>,
+    pub(crate) overview: Vec<(f64, f64)>,
+}
+impl Channel {
+    fn plain(id: ChannelId, name: Arc<str>) -> Self {
+        Self {
+            id,
+            name,
+            inserts: &[],
+            gain_db: 0.,
+            pan: 0.,
+            sends: &[],
+            peak_dbfs: None,
+            instrument: None,
+            overview: Vec::new(),
+        }
+    }
+
+    pub const fn id(&self) -> ChannelId {
+        self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn shared_name(&self) -> Arc<str> {
+        Arc::clone(&self.name)
+    }
+
+    pub const fn inserts(&self) -> &[DeviceId] {
+        self.inserts
+    }
+
+    pub const fn sends(&self) -> &[(ChannelId, f32)] {
+        self.sends
+    }
+
+    pub const fn peak_dbfs(&self) -> Option<f32> {
+        self.peak_dbfs
+    }
+
+    pub const fn instrument(&self) -> Option<&'static str> {
+        self.instrument
+    }
+
+    pub fn overview(&self) -> &[(f64, f64)] {
+        &self.overview
+    }
+
+    pub fn levels(&self) -> [Option<f32>; 2] {
+        [self.peak_dbfs, self.peak_dbfs.map(|db| db - 2.)]
+    }
+    pub fn input(&self) -> &'static str {
+        self.instrument.unwrap_or(match self.id {
+            ChannelId::Master => "Mix bus",
+            ChannelId::Delay | ChannelId::Reverb => "FX return",
+            ChannelId::Vocal => "In 1",
+            ChannelId::Harmony => "In 2",
+            ChannelId::Guitar => "In 3",
+            ChannelId::Audio(_) => "WAV",
+            _ => "MIDI",
+        })
+    }
+}
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Clip {
+    pub(crate) id: ClipId,
+    pub(crate) channel: ChannelId,
+    pub(crate) name: Arc<str>,
+    pub(crate) span: ClipSpan,
+    pub(crate) material: Material,
+    pub(crate) volume: Vec<(f64, f32)>,
+}
+
+#[derive(Debug)]
+pub(crate) enum ClipSpan {
+    Demo(Range<f64>),
+    Wav {
+        time: Range<Time>,
+        source_frames: Range<u64>,
+    },
+}
+
+#[derive(Debug)]
+pub enum Material {
+    Audio(Vec<(f32, f32)>),
+    Midi(Vec<Note>),
+    Wav(MediaId),
+}
+
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Note {
+    pub pitch: u8,
+    pub start: f64,
+    pub duration: f64,
+    pub velocity: u8,
+}
+impl Clip {
+    pub const fn id(&self) -> ClipId {
+        self.id
+    }
+
+    pub const fn channel(&self) -> ChannelId {
+        self.channel
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn shared_name(&self) -> Arc<str> {
+        Arc::clone(&self.name)
+    }
+
+    pub const fn material(&self) -> &Material {
+        &self.material
+    }
+
+    pub fn volume(&self) -> &[(f64, f32)] {
+        &self.volume
+    }
+
+    pub fn beat_range(&self, tempo: &TempoMap) -> Range<f64> {
+        match &self.span {
+            ClipSpan::Demo(beats) => beats.clone(),
+            ClipSpan::Wav { time, .. } => tempo.beat_at(time.start)..tempo.beat_at(time.end),
+        }
+    }
+
+    /// The absolute, half-open project span of an imported clip.
+    pub fn time_range(&self) -> Option<Range<Time>> {
+        match &self.span {
+            ClipSpan::Demo(_) => None,
+            ClipSpan::Wav { time, .. } => Some(time.clone()),
+        }
+    }
+
+    pub fn source_frames(&self) -> Option<Range<u64>> {
+        match &self.span {
+            ClipSpan::Demo(_) => None,
+            ClipSpan::Wav { source_frames, .. } => Some(source_frames.clone()),
+        }
+    }
+
+    pub fn is_audio(&self) -> bool {
+        matches!(self.material, Material::Audio(_) | Material::Wav(_))
+    }
+    pub fn param(&self) -> Param {
+        if self.is_audio() {
+            Param::ClipGain(self.id)
+        } else {
+            Param::Velocity(self.id)
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Param {
+    Gain(ChannelId),
+    Send(ChannelId, ChannelId),
+    Pan(ChannelId),
+    ClipGain(ClipId),
+    Velocity(ClipId),
+}
+impl Param {
+    pub fn bounds(self) -> (f32, f32) {
+        match self {
+            Self::Gain(_) | Self::ClipGain(_) => (-48., 6.),
+            Self::Send(..) => (-48., 0.),
+            Self::Pan(_) => (-100., 100.),
+            Self::Velocity(_) => (1., 200.),
+        }
+    }
+    pub fn integral(self) -> bool {
+        matches!(self, Self::Pan(_) | Self::Velocity(_))
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Automation {
+    pub channel: ChannelId,
+    pub hz: u16,
+    pub start: f64,
+    pub end: f64,
+    pub db: f32,
+}
+#[derive(Default, Clone, PartialEq)]
+struct Mix {
+    values: BTreeMap<Param, f32>,
+    muted: BTreeSet<ChannelId>,
+    solo: BTreeSet<ChannelId>,
+    bypassed: BTreeSet<(ChannelId, DeviceId)>,
+    eq: BTreeMap<ChangeId, Automation>,
+}
+
+#[non_exhaustive]
+pub struct Session {
+    origin: u64,
+    revision: u64,
+    structure_revision: u64,
+    pub(crate) proposals: Option<[Proposal; 2]>,
+    pub(crate) preview: bool,
+    history: History,
+    channels: Vec<Channel>,
+    clips: Vec<Arc<Clip>>,
+    media: Vec<MediaSource>,
+    tempo: TempoMap,
+    end_time: Time,
+    saved: Mix,
+    mix: Mix,
+    next_channel: u64,
+    next_clip: u64,
+    next_media: u64,
+}
+impl Session {
+    pub fn demo() -> Self {
+        Self::new(true)
+    }
+
+    pub fn empty() -> Self {
+        Self::new(false)
+    }
+
+    fn new(is_demo: bool) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let origin = NEXT.fetch_add(1, Ordering::Relaxed);
+        let (channels, clips, tempo, end_time) = if is_demo {
+            let tempo = TempoMap::demo();
+            let bpm = u64::from(tempo.bpm());
+            let ticks = BARS as u64 * u64::from(TempoMap::BEATS_PER_BAR) * 60 * TICKS_PER_SECOND;
+            (
+                demo::channels(),
+                demo::clips(),
+                tempo,
+                Time::from_ticks((ticks + bpm / 2) / bpm),
+            )
+        } else {
+            (
+                vec![Channel::plain(ChannelId::Master, Arc::from("Master"))],
+                Vec::new(),
+                TempoMap::audio(),
+                Time::ZERO,
+            )
+        };
+        let mut saved = Mix::default();
+        for c in &channels {
+            saved.values.insert(Param::Gain(c.id), c.gain_db);
+            saved.values.insert(Param::Pan(c.id), c.pan);
+            for &(target, db) in c.sends {
+                saved.values.insert(Param::Send(c.id, target), db);
+            }
+        }
+        for clip in &clips {
+            saved
+                .values
+                .insert(clip.param(), if clip.is_audio() { 0. } else { 100. });
+        }
+        Self {
+            channels,
+            clips: clips.into_iter().map(Arc::new).collect(),
+            media: Vec::new(),
+            tempo,
+            end_time,
+            mix: saved.clone(),
+            origin,
+            revision: 0,
+            structure_revision: 0,
+            proposals: is_demo.then(|| review::proposals(origin)),
+            preview: is_demo,
+            history: History::default(),
+            saved,
+            next_channel: 0,
+            next_clip: 0,
+            next_media: 0,
+        }
+    }
+
+    pub fn is_demo(&self) -> bool {
+        self.proposals.is_some()
+    }
+
+    pub const fn tempo(&self) -> &TempoMap {
+        &self.tempo
+    }
+
+    pub const fn end_time(&self) -> Time {
+        self.end_time
+    }
+
+    pub fn channels(&self) -> &[Channel] {
+        &self.channels
+    }
+
+    pub fn channel(&self, id: ChannelId) -> Option<&Channel> {
+        self.channels.iter().find(|c| c.id == id)
+    }
+
+    pub fn clips(&self) -> &[Arc<Clip>] {
+        &self.clips
+    }
+
+    pub fn clip(&self, id: ClipId) -> Option<&Arc<Clip>> {
+        self.clips.iter().find(|c| c.id == id)
+    }
+
+    pub fn media_sources(&self) -> &[MediaSource] {
+        &self.media
+    }
+
+    pub fn media(&self, id: MediaId) -> Option<&MediaSource> {
+        self.media
+            .binary_search_by_key(&id, MediaSource::id)
+            .ok()
+            .map(|ix| &self.media[ix])
+    }
+
+    pub fn value(&self, p: Param) -> Option<f32> {
+        self.mix.values.get(&p).copied()
+    }
+
+    pub fn reset_value(&self, p: Param) -> Option<f32> {
+        match p {
+            Param::Send(..) | Param::Velocity(_) => self.saved.values.get(&p).copied(),
+            _ => self.mix.values.contains_key(&p).then_some(0.),
+        }
+    }
+    pub fn muted(&self, id: ChannelId) -> bool {
+        self.mix.muted.contains(&id)
+    }
+    pub fn solo(&self, id: ChannelId) -> bool {
+        self.mix.solo.contains(&id)
+    }
+    pub fn bypassed(&self, id: ChannelId, d: DeviceId) -> bool {
+        self.mix.bypassed.contains(&(id, d))
+    }
+    pub fn dirty(&self) -> bool {
+        !self.media.is_empty() || self.mix != self.saved
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PcmFormat {
+    U8,
+    I16,
+    I24,
+    I32,
+    F32,
+}
+
+impl PcmFormat {
+    pub const fn bits_per_sample(self) -> u16 {
+        match self {
+            Self::U8 => 8,
+            Self::I16 => 16,
+            Self::I24 => 24,
+            Self::I32 | Self::F32 => 32,
+        }
+    }
+}
+
+/// Metadata collected by the caller's WAV probe. Its equality and hash are the media fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct SourceInfo {
+    canonical_path: PathBuf,
+    byte_len: u64,
+    modified: SystemTime,
+    rate_hz: u32,
+    channels: u16,
+    total_frames: u64,
+    format: PcmFormat,
+}
+
+impl SourceInfo {
+    pub fn new(
+        canonical_path: PathBuf,
+        byte_len: u64,
+        modified: SystemTime,
+        rate_hz: u32,
+        channels: u16,
+        total_frames: u64,
+        format: PcmFormat,
+    ) -> Self {
+        Self {
+            canonical_path,
+            byte_len,
+            modified,
+            rate_hz,
+            channels,
+            total_frames,
+            format,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.canonical_path
+    }
+
+    pub const fn byte_len(&self) -> u64 {
+        self.byte_len
+    }
+
+    pub const fn modified(&self) -> SystemTime {
+        self.modified
+    }
+
+    pub const fn rate_hz(&self) -> u32 {
+        self.rate_hz
+    }
+
+    pub const fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    pub const fn total_frames(&self) -> u64 {
+        self.total_frames
+    }
+
+    pub const fn format(&self) -> PcmFormat {
+        self.format
+    }
+}
+
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct MediaSource {
+    id: MediaId,
+    fingerprint: Arc<SourceInfo>,
+}
+
+impl MediaSource {
+    pub const fn id(&self) -> MediaId {
+        self.id
+    }
+
+    pub fn fingerprint(&self) -> &SourceInfo {
+        &self.fingerprint
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    SeparateTracks,
+    Sequence { target: Option<ChannelId> },
+}
+
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ImportBatch {
+    origin: u64,
+    base_revision: u64,
+    sources: Vec<SourceInfo>,
+    at: Time,
+    placement: Placement,
+}
+
+impl ImportBatch {
+    pub fn new(
+        origin: u64,
+        base_revision: u64,
+        sources: Vec<SourceInfo>,
+        at: Time,
+        placement: Placement,
+    ) -> Self {
+        Self {
+            origin,
+            base_revision,
+            sources,
+            at,
+            placement,
+        }
+    }
+}
+
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct ImportDelta {
+    channel_ix: usize,
+    clip_ix: usize,
+    media_ix: usize,
+    channels: Vec<Channel>,
+    clips: Vec<Arc<Clip>>,
+    media: Vec<MediaSource>,
+    before_end: Time,
+    after_end: Time,
+}
+
+impl ImportDelta {
+    pub fn channels(&self) -> &[Channel] {
+        &self.channels
+    }
+
+    pub fn clips(&self) -> &[Arc<Clip>] {
+        &self.clips
+    }
+
+    pub fn media_sources(&self) -> &[MediaSource] {
+        &self.media
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Command {
+    Set(Param, f32),
+    Mute(ChannelId),
+    Solo(ChannelId),
+    Bypass(ChannelId, DeviceId),
+    ApplySelected,
+    Discard,
+    Import(ImportBatch),
+    Undo,
+    Redo,
+}
+
+#[derive(Debug, PartialEq, Eq, Error)]
+pub enum EditError {
+    #[error("Invalid edit target or value")]
+    Invalid,
+    #[error("This edit is unavailable")]
+    Unavailable,
+    #[error("The active mix blocks {0:?}")]
+    Blocked(ChangeId),
+    #[error("Select at least one WAV file")]
+    EmptyImport,
+    #[error("The project changed while files were being checked")]
+    StaleImport,
+    #[error("The selected import track {0:?} is unavailable")]
+    InvalidTarget(ChannelId),
+    #[error("The import would require {required} source tracks; the limit is {limit}")]
+    TrackLimit { required: usize, limit: usize },
+    #[error("Unsupported or invalid WAV metadata: {}", .0.display())]
+    InvalidSource(std::path::PathBuf),
+    #[error("The WAV would extend beyond the supported project length: {}", .0.display())]
+    TimeOverflow(std::path::PathBuf),
+    #[error("{} overlaps a clip on the target track; import to a new track instead", .0.display())]
+    Overlap(std::path::PathBuf),
+    #[error("The project has exhausted its edit identifiers")]
+    Exhausted,
+}
+impl Session {
+    pub const fn origin(&self) -> u64 {
+        self.origin
+    }
+
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub const fn structure_revision(&self) -> u64 {
+        self.structure_revision
+    }
+    pub fn automation(&self, id: ChangeId) -> Option<Automation> {
+        self.mix.eq.get(&id).copied()
+    }
+    pub fn has_solo(&self) -> bool {
+        !self.mix.solo.is_empty()
+    }
+    /// Whether the channel is open in the current mix, independent of demo inserts.
+    pub fn is_audible(&self, id: ChannelId) -> bool {
+        self.channel(id).is_some() && self.route_gate(id, self.has_solo()).is_none()
+    }
+    /// The channel's own mute/solo gate, excluding Master mute, so source meters stay
+    /// pre-Master while sharing the solo rules used by route explanations.
+    pub fn source_audible(&self, id: ChannelId) -> bool {
+        self.channel(id).is_some() && self.source_gate(id, self.has_solo()).is_none()
+    }
+
+    fn source_gate(&self, channel: ChannelId, has_solo: bool) -> Option<Block> {
+        if self.muted(channel) {
+            Some(Block::ChannelMuted)
+        } else if channel.is_source() && has_solo && !self.solo(channel) {
+            Some(Block::OtherSolo)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn route_gate(&self, channel: ChannelId, has_solo: bool) -> Option<Block> {
+        match self.source_gate(channel, has_solo) {
+            Some(Block::ChannelMuted) => Some(Block::ChannelMuted),
+            _ if self.muted(ChannelId::Master) => Some(Block::MasterMuted),
+            gate => gate,
+        }
+    }
+
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+    pub fn execute(&mut self, command: Command) -> Result<(), EditError> {
+        use Command::*;
+        let edit = match command {
+            Set(param, after) => {
+                let (min, max) = param.bounds();
+                if !(min..=max).contains(&after) || (param.integral() && after.fract() != 0.) {
+                    return Err(EditError::Invalid);
+                }
+                let before = self.value(param).ok_or(EditError::Invalid)?;
+                if before == after {
+                    return Ok(());
+                }
+                Edit::Value {
+                    param,
+                    before,
+                    after,
+                }
+            }
+            Mute(c) if self.channel(c).is_some() => Edit::Toggle {
+                switch: Switch::Mute(c),
+                before: self.muted(c),
+            },
+            Solo(c) if c.is_source() && self.channel(c).is_some() => Edit::Toggle {
+                switch: Switch::Solo(c),
+                before: self.solo(c),
+            },
+            Bypass(c, d) if self.channel(c).is_some_and(|c| c.inserts.contains(&d)) => {
+                Edit::Toggle {
+                    switch: Switch::Bypass(c, d),
+                    before: self.bypassed(c, d),
+                }
+            }
+            Mute(_) | Solo(_) | Bypass(..) => return Err(EditError::Invalid),
+            Import(batch) => Edit::Import(Arc::new(self.prepare_import(batch)?)),
+            Undo | Redo => {
+                let revision = self.revision.checked_add(1).ok_or(EditError::Exhausted)?;
+                let forward = matches!(command, Redo);
+                let edit = self.history.step(forward).ok_or(EditError::Unavailable)?;
+                self.write(&edit, forward);
+                self.revision = revision;
+                return Ok(());
+            }
+            ApplySelected | Discard => {
+                // Eligibility depends on the path and the base revision, never the playhead.
+                let review = self.review(RANGE.start).ok_or(EditError::Unavailable)?;
+                let apply = matches!(command, ApplySelected);
+                if apply && !review.can_apply {
+                    return Err(review
+                        .rows
+                        .iter()
+                        .find(|r| r.status == Status::Pending && r.checked && r.block.is_some())
+                        .map_or(EditError::Unavailable, |r| EditError::Blocked(r.id)));
+                }
+                if review.pending == 0 {
+                    return Err(EditError::Unavailable);
+                }
+                let changes = review.rows.map(|r| {
+                    (r.status == Status::Pending && (!apply || r.checked)).then(|| DecisionEdit {
+                        id: r.id,
+                        before: Decision {
+                            status: r.status,
+                            checked: r.checked,
+                        },
+                        original: self.automation(r.id),
+                        proposal: r.proposed,
+                    })
+                });
+                Edit::Batch {
+                    status: if apply {
+                        Status::Applied
+                    } else {
+                        Status::Discarded
+                    },
+                    changes,
+                }
+            }
+        };
+        let revision = self.revision.checked_add(1).ok_or(EditError::Exhausted)?;
+        self.write(&edit, true);
+        self.history.push(edit);
+        self.revision = revision;
+        Ok(())
+    }
+    fn write(&mut self, edit: &Edit, forward: bool) {
+        fn set<T: Ord>(set: &mut BTreeSet<T>, key: T, on: bool) {
+            if on {
+                set.insert(key);
+            } else {
+                set.remove(&key);
+            }
+        }
+        match edit {
+            Edit::Value {
+                param,
+                before,
+                after,
+            } => {
+                self.mix
+                    .values
+                    .insert(*param, if forward { *after } else { *before });
+            }
+            Edit::Toggle { switch, before } => {
+                let on = forward != *before;
+                match *switch {
+                    Switch::Mute(c) => set(&mut self.mix.muted, c, on),
+                    Switch::Solo(c) => set(&mut self.mix.solo, c, on),
+                    Switch::Bypass(c, d) => set(&mut self.mix.bypassed, (c, d), on),
+                }
+            }
+            Edit::Batch { status, changes } => {
+                for e in changes.iter().flatten() {
+                    if let Some(proposal) = self.proposal_mut(e.id) {
+                        proposal.decision = if forward {
+                            Decision {
+                                status: *status,
+                                checked: false,
+                            }
+                        } else {
+                            e.before
+                        };
+                    }
+                    if *status == Status::Applied {
+                        if let Some(value) = if forward {
+                            Some(e.proposal)
+                        } else {
+                            e.original
+                        } {
+                            self.mix.eq.insert(e.id, value);
+                        } else {
+                            self.mix.eq.remove(&e.id);
+                        }
+                    }
+                }
+            }
+            Edit::Import(delta) => {
+                self.write_import(delta, forward);
+                self.structure_revision += 1;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn review(session: &Session) -> review::ReviewState {
+        session.review(18.).expect("demo review")
+    }
+
+    #[test]
+    fn partial_approval_and_discard_share_history() {
+        use Command::*;
+        let mut s = Session::demo();
+        let gain = Param::Gain(ChannelId::Vocal);
+        s.set_preview(false);
+        assert_eq!(review(&s).selected, 1);
+        assert!(!s.dirty());
+        s.execute(Set(gain, -4.)).unwrap();
+        s.execute(ApplySelected).unwrap();
+        let r = review(&s);
+        assert_eq!((r.selected, r.pending), (0, 1));
+        assert_eq!(s.automation(ChangeId::VocalEq).unwrap().db, -1.5);
+        assert!(s.automation(ChangeId::PianoEq).is_none());
+        s.execute(Discard).unwrap();
+        assert_eq!(review(&s).pending, 0);
+        s.execute(Undo).unwrap();
+        assert_eq!(review(&s).pending, 1);
+        s.set_checked(ChangeId::PianoEq, true);
+        s.execute(Undo).unwrap();
+        assert_eq!(review(&s).selected, 2);
+        assert_eq!(s.value(gain), Some(-4.));
+        s.execute(Undo).unwrap();
+        assert!(!s.dirty());
+        assert!(!review(&s).preview);
+        s.execute(Redo).unwrap();
+        for value in [f32::NAN, 7., f32::INFINITY] {
+            assert!(s.execute(Set(gain, value)).is_err());
+        }
+        s.execute(Set(gain, -4.)).unwrap();
+        assert_eq!(s.history().future().len(), 2);
+        s.execute(Set(gain, -3.)).unwrap();
+        assert!(s.execute(Redo).is_err());
+    }
+    #[test]
+    fn batch_is_atomic_and_discard_is_not_dirty() {
+        use Command::*;
+        let mut s = Session::demo();
+        s.execute(Discard).unwrap();
+        assert!(!s.dirty());
+        s.execute(Undo).unwrap();
+        s.set_checked(ChangeId::PianoEq, true);
+        s.execute(ApplySelected).unwrap();
+        assert_eq!(s.mix.eq.len(), 2);
+        s.execute(Undo).unwrap();
+        assert!(!s.dirty());
+        assert_eq!(review(&s).selected, 2);
+        s.execute(Redo).unwrap();
+        assert_eq!(review(&s).pending, 0);
+    }
+    #[test]
+    fn captured_mix_and_clip_defaults() {
+        let s = Session::demo();
+        assert!(!s.dirty());
+        assert_eq!(
+            s.channel(ChannelId::Vocal).expect("demo Vocal").levels(),
+            [Some(-6.2), Some(-8.2)]
+        );
+        for id in [ChannelId::Harmony, ChannelId::Strings] {
+            assert_eq!(s.channel(id).expect("demo channel").levels(), [None, None]);
+        }
+        assert_eq!(s.value(Param::Gain(ChannelId::Vocal)), Some(-2.4));
+        assert_eq!(
+            s.value(Param::Send(ChannelId::Vocal, ChannelId::Delay)),
+            Some(-18.)
+        );
+        assert_eq!(s.value(Param::Velocity(ClipId::Piano)), Some(100.));
+        let take = s.clip(ClipId::Take3).expect("demo take");
+        assert_eq!(take.beat_range(s.tempo()), RANGE);
+        assert_eq!(s.value(take.param()), Some(0.));
+    }
+}

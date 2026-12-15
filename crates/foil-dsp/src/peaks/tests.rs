@@ -1,10 +1,11 @@
 use std::{
     cell::Cell,
     io::{Cursor, SeekFrom},
+    rc::Rc,
 };
 
 use super::*;
-use crate::test_wav::float_wave;
+use crate::test_wav::{VirtualRf64, float_wave};
 
 fn address(level: u8, tile_index: u64) -> TileAddress {
     TileAddress { level, tile_index }
@@ -43,24 +44,10 @@ fn limits(tiles: usize) -> usize {
 }
 
 #[test]
-fn visible_upper_tiles_precede_the_sequential_pass() {
+fn aggregates_signed_peaks_across_tile_boundaries() {
     let mut builder = builder();
     let mut cache = PeakCache::new(None);
     let flag = AtomicBool::new(false);
-    builder.prioritize([address(1, 1)]);
-    assert_eq!(
-        builder.step(&mut cache, &flag).unwrap(),
-        BuildStep::Progress
-    );
-    assert!(cache.memory_tile(key(0, 0)).is_none());
-    let tail = cache.memory_tile(key(1, 1)).unwrap();
-    assert_eq!(
-        tail.peaks(),
-        &[Peak {
-            min: 0.2,
-            max: 0.75
-        }]
-    );
     for _ in 0..3 {
         assert_eq!(
             builder.step(&mut cache, &flag).unwrap(),
@@ -102,6 +89,70 @@ fn visible_upper_tiles_precede_the_sequential_pass() {
 
 fn frames_beyond_source() -> Range<u64> {
     BASE_TILE_FRAMES * 3..BASE_TILE_FRAMES * 4
+}
+
+#[test]
+fn visible_upper_tile_preempts_background_build_with_bounded_reads_and_scratch() {
+    const TAIL_FRAMES: usize = 9;
+    const FRAME_BYTES: usize = mem::size_of::<[i32; 2]>();
+    let sample_rate_hz = 96_000;
+    let tile_index = (7_200 * u64::from(sample_rate_hz)).div_ceil(2 * BASE_TILE_FRAMES);
+    let frames = (2 * tile_index + 1) * BASE_TILE_FRAMES + TAIL_FRAMES as u64;
+    let patch = [1_i32 << 30, -(1_i32 << 30)]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
+    let source = VirtualRf64::pcm(sample_rate_hz, 2, 32, frames, frames - 1, patch);
+    let read_bytes = Rc::clone(&source.read_bytes);
+    let wav = WavReader::from_reader(source).unwrap();
+    let header_bytes = wav.info().data_offset_bytes;
+    let mut builder = PeakBuilder::new(5, 76, wav);
+    assert!(read_bytes.replace(0) as u64 <= header_bytes);
+
+    let mut cache = PeakCache::new(None);
+    let flag = AtomicBool::new(false);
+    let base_tile_bytes = BASE_TILE_FRAMES as usize * FRAME_BYTES;
+    assert_eq!(
+        builder.step(&mut cache, &flag).unwrap(),
+        BuildStep::Progress
+    );
+    assert_eq!(read_bytes.replace(0), base_tile_bytes);
+    assert!(cache.memory_tile(key(0, 0)).is_some());
+
+    builder.prioritize([address(1, tile_index)]);
+    assert_eq!(
+        builder.step(&mut cache, &flag).unwrap(),
+        BuildStep::Progress
+    );
+    assert_eq!(read_bytes.replace(0), base_tile_bytes);
+    assert!(cache.memory_tile(key(1, tile_index)).is_none());
+
+    assert_eq!(
+        builder.step(&mut cache, &flag).unwrap(),
+        BuildStep::Progress
+    );
+    assert_eq!(read_bytes.replace(0), TAIL_FRAMES * FRAME_BYTES);
+    assert!(cache.memory_tile(key(0, 1)).is_none());
+    let visible = cache.memory_tile(key(1, tile_index)).unwrap().peaks();
+    assert_eq!(visible.len(), TILE_BUCKETS / 2 + 1);
+    assert_eq!(
+        visible.last(),
+        Some(&Peak {
+            min: -0.5,
+            max: 0.5,
+        })
+    );
+
+    assert_eq!(
+        builder.step(&mut cache, &flag).unwrap(),
+        BuildStep::Progress
+    );
+    assert_eq!(read_bytes.get(), base_tile_bytes);
+    assert!(cache.memory_tile(key(0, 1)).is_some());
+
+    // Bound the decoded batch and the allocated pyramid accumulators on a multi-hour source.
+    assert!(mem::size_of_val(&builder.samples[..]) <= 16 * 1024);
+    assert!(builder.levels.capacity() * mem::size_of::<Level>() <= 512 * 1024);
 }
 
 #[test]
@@ -210,9 +261,29 @@ fn one_peak(value: f32) -> PeakTile {
 }
 
 #[test]
+fn memory_cache_stays_within_its_byte_budget_under_churn() {
+    let mut cache = PeakCache::with_limits(None, limits(3) - 1, 0);
+    let hot = key(1, 0);
+    cache.insert(hot, one_peak(0.1));
+    cache.insert(key(0, 0), one_peak(0.2));
+
+    for tile_index in 1..=8 {
+        assert!(cache.get(hot).is_some());
+        let incoming = key(0, tile_index);
+        cache.insert(incoming, one_peak(0.3));
+
+        assert_eq!(cache.memory.entries.len(), 2);
+        assert_eq!(cache.memory.ages.len(), 2);
+        assert!(cache.memory_tile(hot).is_some());
+        assert!(cache.memory_tile(incoming).is_some());
+        assert!(cache.memory_tile(key(0, tile_index - 1)).is_none());
+    }
+}
+
+#[test]
 fn cache_promotes_hits_and_reuses_the_oldest_lower_level_slot() {
     let dir = tempfile::tempdir().unwrap();
-    let mut cache = PeakCache::with_limits(Some(dir.path()), limits(1), 3 * RECORD_BYTES);
+    let mut cache = PeakCache::with_limits(Some(dir.path()), limits(1), 4 * RECORD_BYTES - 1);
     cache.insert(key(0, 0), one_peak(0.1));
     cache.insert(key(1, 0), one_peak(0.2));
     cache.insert(key(0, 1), one_peak(0.3));
@@ -221,19 +292,25 @@ fn cache_promotes_hits_and_reuses_the_oldest_lower_level_slot() {
     assert!(cache.memory_tile(key(0, 0)).is_some());
     cache.insert(key(1, 1), one_peak(0.4));
     assert!(cache.get(key(0, 1)).is_none());
-    assert!(cache.get(key(1, 0)).is_some());
     assert!(cache.get(key(0, 0)).is_some());
-    assert!(cache.get(key(1, 1)).is_some());
+
     let root = dir.path().join("peaks");
-    let records = [0, 1]
-        .into_iter()
-        .flat_map(|level| fs::read_dir(root.join(level.to_string())).unwrap());
-    assert_eq!(
-        records
-            .map(|file| file.unwrap().metadata().unwrap().len())
-            .sum::<u64>(),
-        3 * RECORD_BYTES as u64
-    );
+    for tile_index in 1..=8 {
+        cache.insert(key(0, tile_index), one_peak(0.5));
+        assert!(cache.get(key(0, tile_index - 1)).is_none());
+        let records = [0, 1]
+            .into_iter()
+            .flat_map(|level| fs::read_dir(root.join(level.to_string())).unwrap());
+        assert_eq!(
+            records
+                .map(|file| file.unwrap().metadata().unwrap().len())
+                .sum::<u64>(),
+            3 * RECORD_BYTES as u64
+        );
+    }
+    assert_eq!(cache.get(key(1, 0)).unwrap().peaks()[0].max, 0.2);
+    assert_eq!(cache.get(key(1, 1)).unwrap().peaks()[0].max, 0.4);
+    assert_eq!(cache.get(key(0, 8)).unwrap().peaks()[0].max, 0.5);
     assert!(cache.take_warning().is_none());
 }
 

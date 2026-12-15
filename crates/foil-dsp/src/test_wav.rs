@@ -341,18 +341,18 @@ fn rejects_malformed_rf64_and_validates_sample_count() {
     }
 }
 
-struct VirtualRf64 {
+pub(crate) struct VirtualRf64 {
     header: Vec<u8>,
     len: u64,
     cursor: u64,
-    read_bytes: Rc<Cell<usize>>,
+    pub(crate) read_bytes: Rc<Cell<usize>>,
     last_seek: Rc<Cell<u64>>,
     patch_at: u64,
     patch: Vec<u8>,
 }
 
 impl VirtualRf64 {
-    fn pcm(
+    pub(crate) fn pcm(
         rate_hz: u32,
         channels: u16,
         bits: u16,

@@ -1,8 +1,14 @@
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    time::{Duration, SystemTime},
+};
 
 use foil_project::session::{
     Command, ImportBatch, Placement, SourceInfo,
     editing::{ClipEdit, Edge, Operation, Selection},
+    media::{MediaRelink, RelinkAction},
+    storage::{SaveTarget, read_project, save_project},
 };
 
 use super::*;
@@ -38,6 +44,10 @@ fn write_wav(
         bytes.extend(sample(frame).into_iter().flat_map(i16::to_le_bytes));
     }
     fs::write(path, bytes).unwrap();
+    source_info(path, rate_hz, frames)
+}
+
+fn source_info(path: &Path, rate_hz: u32, frames: u32) -> SourceInfo {
     let path = path.canonicalize().unwrap();
     let meta = fs::metadata(&path).unwrap();
     SourceInfo::new(
@@ -69,6 +79,16 @@ fn pump(output: &mut ManualOutput) {
 
 fn render_from(session: &Session, hz: u32, start: u64) -> Vec<[f32; 2]> {
     let (mut engine, mut output) = AudioEngine::with_manual_output(hz).unwrap();
+    render_project(&mut engine, &mut output, session, hz, start)
+}
+
+fn render_project(
+    engine: &mut AudioEngine,
+    output: &mut ManualOutput,
+    session: &Session,
+    hz: u32,
+    start: u64,
+) -> Vec<[f32; 2]> {
     engine.set_project(session).unwrap();
     engine.seek(Time::from_frames(start, hz).unwrap());
     engine.play().unwrap();
@@ -76,7 +96,7 @@ fn render_from(session: &Session, hz: u32, start: u64) -> Vec<[f32; 2]> {
     let mut pcm = vec![[0.; 2]; frames as usize + 1];
     let mut remaining = pcm.as_mut_slice();
     for count in [1, 63, 128, 257, 4097].into_iter().cycle() {
-        pump(&mut output);
+        pump(output);
         let (block, tail) = remaining.split_at_mut(count.min(remaining.len()));
         output.render(block.as_flattened_mut(), 2);
         remaining = tail;
@@ -85,9 +105,15 @@ fn render_from(session: &Session, hz: u32, start: u64) -> Vec<[f32; 2]> {
         }
     }
     let status = engine.poll();
-    assert_eq!(status.state, PlaybackState::Ended);
+    assert_eq!(
+        status.state,
+        PlaybackState::Ended,
+        "{:?}",
+        status.last_error
+    );
     assert_eq!(status.position_frames, Some(start + frames));
     assert_eq!(status.dropouts, 0);
+    assert!(status.last_error.is_none());
     assert_eq!(pcm.pop(), Some([0.; 2]));
     pcm
 }
@@ -874,6 +900,119 @@ fn a_changed_or_deleted_wav_closes_the_whole_mix_and_retry_revalidates_it() {
     assert_eq!(fault.state, PlaybackState::Fault);
     assert!(fault.last_error.unwrap().contains("원본 kick.wav"));
     assert_eq!(fault.dropouts, 0);
+}
+
+#[test]
+fn missing_project_media_stays_silent_until_relinked() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_wav(&dir.path().join("a.wav"), 44_100, 4_410, ramp);
+    let b_path = dir.path().join("b.wav");
+    let hidden = dir.path().join("hidden.wav");
+    let b_frames = 7_701;
+    write_wav(&b_path, RATE_HZ, b_frames, |_| [0, 8_192]);
+    // Offline entries use the epoch. Match it on disk to exercise relinking without a
+    // fingerprint change, so cached silence cannot stand in for the restored WAV.
+    File::options()
+        .write(true)
+        .open(&b_path)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let b = source_info(&b_path, RATE_HZ, b_frames);
+    let mut a_only = Session::empty();
+    import(
+        &mut a_only,
+        vec![a.clone()],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let mut both = Session::empty();
+    import(
+        &mut both,
+        vec![a.clone(), b.clone()],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let file = both.to_project_file().unwrap();
+    let duration = time(u64::from(b_frames));
+
+    for hz in [44_100, RATE_HZ] {
+        fs::rename(&b_path, &hidden).unwrap();
+        let mut loaded =
+            Session::from_project_file(file.clone(), None, vec![Some(a.clone()), None]).unwrap();
+        let (mut engine, mut output) = AudioEngine::with_manual_output(hz).unwrap();
+        let missing = render_project(&mut engine, &mut output, &loaded, hz, 0);
+        let available = render_from(&a_only, hz, 0);
+        assert_eq!(missing.len(), duration.frame_at(hz).unwrap() as usize);
+        assert_audio(&missing[..available.len()], &available);
+        assert!(
+            missing[available.len()..]
+                .iter()
+                .all(|frame| *frame == [0.; 2])
+        );
+
+        fs::rename(&hidden, &b_path).unwrap();
+        let relink = MediaRelink::new(
+            &loaded,
+            RelinkAction::Locate,
+            vec![(both.media_sources()[1].id(), b.clone())],
+        );
+        loaded.execute(Command::RelinkMedia(relink)).unwrap();
+        let restored = render_project(&mut engine, &mut output, &loaded, hz, 0);
+        assert_audio(&restored, &render_from(&both, hz, 0));
+    }
+}
+
+#[test]
+fn edited_project_round_trip_preserves_pcm_at_both_device_rates() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = write_wav(&dir.path().join("original.wav"), 44_100, 8_192, ramp);
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        vec![source.clone()],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let clip = session.clips()[0].id();
+    edit(
+        &mut session,
+        Operation::Split {
+            clips: vec![clip],
+            at: time(2_400),
+        },
+    );
+    let right = session.clips()[1].id();
+    edit(
+        &mut session,
+        Operation::Trim {
+            clip: right,
+            edge: Edge::Start,
+            at: Time::from_ticks(time(3_201).ticks() + 319),
+        },
+    );
+    session
+        .execute(Command::Set(Param::ClipGain(right), -9.))
+        .unwrap();
+    let path = save_project(
+        session.to_project_file().unwrap(),
+        SaveTarget::Existing(dir.path().join("mix.foil")),
+    )
+    .unwrap();
+    let file = read_project(&path).unwrap();
+    let sources = file.resolve_media(path.parent(), |path| {
+        (path == source.path()).then(|| source.clone())
+    });
+    let restored = Session::from_project_file(file, path.parent(), sources).unwrap();
+
+    for hz in [44_100, RATE_HZ] {
+        for start in [0, 4097] {
+            assert_audio(
+                &render_from(&restored, hz, start),
+                &render_from(&session, hz, start),
+            );
+        }
+    }
 }
 
 #[test]

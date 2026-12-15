@@ -19,12 +19,16 @@ use foil_dsp::{
     wav::{WavError, WavReader},
 };
 use foil_project::session::{Clip, Material, MediaId, MediaSource, Session, SourceInfo};
-use gpui_kit::{component::button::Button, prelude::*, *};
+use gpui_kit::{
+    component::{Disableable, button::Button},
+    prelude::*,
+    *,
+};
 
 use crate::{
     arrange::{FoilApp, button, row},
     import::pcm_format,
-    messages::import as m,
+    messages::{import as m, project},
     theme::palette,
 };
 
@@ -203,9 +207,10 @@ impl Waveforms {
             && self.sources.iter().all(|source| {
                 source.key.origin == session.origin()
                     && used.contains(&source.key.media)
-                    && session
-                        .media(source.key.media)
-                        .is_some_and(|media| media.fingerprint() == source.media.fingerprint())
+                    && session.media(source.key.media).is_some_and(|media| {
+                        media.fingerprint() == source.media.fingerprint()
+                            && media.is_offline() == source.media.is_offline()
+                    })
             })
         {
             return;
@@ -309,7 +314,9 @@ impl Waveforms {
         let mut unique = HashSet::new();
         let mut edges = HashSet::new();
         for view in views {
-            if let Some(source) = self.source(view.media) {
+            if let Some(source) = self.source(view.media)
+                && !source.media.is_offline()
+            {
                 let (interior, partial) = view.buckets(source, view.frames.clone());
                 edges.extend(partial.into_iter().flatten());
                 for address in view.addresses(interior) {
@@ -341,13 +348,19 @@ impl Waveforms {
     }
 
     pub(crate) fn status(&self, span: &WaveSpan) -> Option<&'static str> {
+        let Some(source) = self
+            .source(span.media)
+            .filter(|source| !source.media.is_offline())
+        else {
+            return Some(m::UNAVAILABLE);
+        };
         if let Some(failed) = self.failed.get(&span.media) {
             Some(if failed.unavailable {
                 m::UNAVAILABLE
             } else {
                 m::WAVEFORM_FAILED
             })
-        } else if let Some(source) = self.source(span.media) {
+        } else {
             let (interior, edges) = span.buckets(source, span.frames.clone());
             let ready = edges
                 .into_iter()
@@ -357,8 +370,6 @@ impl Waveforms {
                     .addresses(interior)
                     .all(|address| self.ready.contains_key(&source.tile(address)));
             (!ready).then_some(m::BUILDING)
-        } else {
-            Some(m::UNAVAILABLE)
         }
     }
 }
@@ -918,8 +929,26 @@ impl FoilApp {
     ) -> Option<AnyElement> {
         let waves = self.waveforms.as_ref()?;
         let status = waves.status(span)?;
-        let failed = waves.failed.get(&span.media);
         let media = span.media;
+        let action = if self
+            .session
+            .media(media)
+            .is_some_and(MediaSource::is_offline)
+        {
+            Some(
+                button(format!("media-locate-{media:?}"), project::LOCATE)
+                    .disabled(!self.allows_locate_media())
+                    .on_click(cx.listener(move |app, _, w, cx| {
+                        app.locate_media(media, w, cx);
+                        cx.stop_propagation();
+                    })),
+            )
+        } else {
+            waves
+                .failed
+                .get(&media)
+                .map(|failure| self.waveform_retry(media, failure.detail.clone(), cx))
+        };
         let p = palette(cx);
         Some(
             row()
@@ -935,11 +964,11 @@ impl FoilApp {
                         .aria_label(status)
                         .child(status),
                 )
-                .when_some(failed, |d, failure| {
+                .when_some(action, |d, action| {
                     d.child(
                         div()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(self.waveform_retry(media, failure.detail.clone(), cx)),
+                            .child(action),
                     )
                 })
                 .into_any_element(),

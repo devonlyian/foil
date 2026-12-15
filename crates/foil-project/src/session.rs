@@ -22,8 +22,11 @@ pub mod editing;
 #[cfg(test)]
 mod fixtures;
 mod import;
+pub mod media;
+pub mod storage;
 
 use editing::ClipEdit;
+use media::MediaRelink;
 
 pub const SONG: &str = "밤의 편지";
 pub const BRANCH: &str = "main";
@@ -337,6 +340,12 @@ struct Mix {
     eq: BTreeMap<ChangeId, Automation>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavePoint {
+    origin: u64,
+    serial: u64,
+}
+
 #[non_exhaustive]
 pub struct Session {
     origin: u64,
@@ -484,7 +493,28 @@ impl Session {
         self.mix.bypassed.contains(&(id, d))
     }
     pub fn dirty(&self) -> bool {
-        !self.media.is_empty() || self.mix != self.saved
+        if self.is_demo() {
+            self.mix != self.saved
+        } else {
+            !self.history.is_saved()
+        }
+    }
+
+    pub fn save_point(&self) -> SavePoint {
+        SavePoint {
+            origin: self.origin,
+            serial: self.history.head(),
+        }
+    }
+
+    pub fn mark_saved(&mut self, point: SavePoint) {
+        if self.origin == point.origin {
+            self.history.set_saved(Some(point.serial));
+        }
+    }
+
+    pub fn mark_unsaved(&mut self) {
+        self.history.set_saved(None);
     }
 }
 
@@ -576,6 +606,7 @@ impl SourceInfo {
 pub struct MediaSource {
     id: MediaId,
     fingerprint: Arc<SourceInfo>,
+    offline: bool,
 }
 
 impl MediaSource {
@@ -585,6 +616,10 @@ impl MediaSource {
 
     pub fn fingerprint(&self) -> &SourceInfo {
         &self.fingerprint
+    }
+
+    pub const fn is_offline(&self) -> bool {
+        self.offline
     }
 }
 
@@ -659,6 +694,7 @@ pub enum Command {
     Discard,
     Import(ImportBatch),
     EditClips(ClipEdit),
+    RelinkMedia(MediaRelink),
     Undo,
     Redo,
 }
@@ -687,6 +723,10 @@ pub enum EditError {
     Overlap(std::path::PathBuf),
     #[error("The project changed. Select the clips again.")]
     StaleClipEdit,
+    #[error("The project changed. Locate the files again.")]
+    StaleRelink,
+    #[error("{} has a different length, sample rate or channel count than the original", .0.display())]
+    MediaMismatch(PathBuf),
     #[error("Copied audio is unavailable. Restore the import or copy again.")]
     ClipboardUnavailable,
     #[error("Select audio clips or a range containing audio.")]
@@ -786,6 +826,12 @@ impl Session {
                     return Ok(());
                 };
                 Edit::Clips(Arc::new(delta))
+            }
+            RelinkMedia(relink) => {
+                let Some(delta) = self.prepare_relink(relink)? else {
+                    return Ok(());
+                };
+                Edit::Relink(Arc::new(delta))
             }
             Undo | Redo => {
                 let revision = self.revision.checked_add(1).ok_or(EditError::Exhausted)?;
@@ -893,6 +939,10 @@ impl Session {
             }
             Edit::Clips(delta) => {
                 self.write_clips(delta, forward);
+                self.structure_revision += 1;
+            }
+            Edit::Relink(delta) => {
+                self.write_relink(delta, forward);
                 self.structure_revision += 1;
             }
         }

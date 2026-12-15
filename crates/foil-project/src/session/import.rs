@@ -6,7 +6,7 @@ use std::{
 use super::*;
 
 impl SourceInfo {
-    fn duration(&self) -> Result<Time, EditError> {
+    pub(super) fn duration(&self) -> Result<Time, EditError> {
         let invalid = || EditError::InvalidSource(self.canonical_path.clone());
         if !self.path().is_absolute() || !matches!(self.channels, 1 | 2) || self.total_frames == 0 {
             return Err(invalid());
@@ -141,6 +141,7 @@ impl Session {
         let mut media_ids: HashMap<_, _> = self
             .media
             .iter()
+            .filter(|media| !media.offline)
             .map(|media| (Arc::clone(&media.fingerprint), media.id))
             .collect();
         let (mut next_channel, mut next_clip, mut next_media) =
@@ -177,7 +178,11 @@ impl Session {
                 let id = MediaId(next_id(&mut next_media)?);
                 let fingerprint = Arc::new(source);
                 media_ids.insert(Arc::clone(&fingerprint), id);
-                delta.media.push(MediaSource { id, fingerprint });
+                delta.media.push(MediaSource {
+                    id,
+                    fingerprint,
+                    offline: false,
+                });
                 id
             };
             delta.clips.push(Arc::new(Clip {

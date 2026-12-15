@@ -9,7 +9,10 @@ use foil_audio::{
     AudioEngine, AudioError, DeviceCatalog, EngineStatus, MeterBallistics, OutputChoice,
     PlaybackState,
 };
-use foil_project::session::{ChannelId, Param, Session};
+use foil_project::{
+    session::{ChannelId, Param, Session},
+    time::Time,
+};
 use gpui_kit::{
     base::FocusTrapElement as _,
     component::{
@@ -253,6 +256,16 @@ impl AudioWindow {
         self.install_plan(session, |engine| engine.set_project(session));
     }
 
+    pub(crate) fn reset_transport(&mut self) {
+        if let Some(engine) = &mut self.engine {
+            engine.seek(Time::ZERO);
+            let result = engine.set_loop(None);
+            if result.is_err() {
+                self.record(result);
+            }
+        }
+    }
+
     pub(crate) fn apply_clip_edit(
         &mut self,
         session: &Session,
@@ -444,6 +457,7 @@ impl FoilApp {
         self.audio.is_some()
             && !self.replacing()
             && !self.audio_modal()
+            && !self.document.modal()
             && !self.import.busy()
             && !self.import.modal()
             && !self.mixer.overlay_open()

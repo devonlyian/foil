@@ -247,6 +247,7 @@ fn check_files(
 impl FoilApp {
     pub(crate) fn allows_import(&self) -> bool {
         !self.session.is_demo()
+            && !self.replacing()
             && !self.import.busy()
             && !self.import.modal()
             && !self.adjustments.editing()
@@ -321,6 +322,7 @@ impl FoilApp {
             channel: selected_track.then_some(self.selected),
             sequence_only: selected_track,
         };
+        self.cancel_clip_gesture(cx);
         let id = self.start_request(target, ImportStage::Picking, window.focused(cx));
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,

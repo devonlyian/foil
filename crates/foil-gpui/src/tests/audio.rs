@@ -15,6 +15,8 @@ use gpui_kit::{
 
 use super::{FoilApp, SessionMode, open_mode, responsive::choose_view};
 
+mod editing;
+
 const TIMEOUT: Duration = Duration::from_secs(1);
 const UNDO: &str = if cfg!(target_os = "macos") {
     "cmd-z"

@@ -18,7 +18,12 @@ use crate::{
     time::{TICKS_PER_SECOND, TempoMap, Time},
 };
 
+pub mod editing;
+#[cfg(test)]
+mod fixtures;
 mod import;
+
+use editing::ClipEdit;
 
 pub const SONG: &str = "밤의 편지";
 pub const BRANCH: &str = "main";
@@ -188,7 +193,8 @@ pub(crate) enum ClipSpan {
     Demo(Range<f64>),
     Wav {
         time: Range<Time>,
-        source_frames: Range<u64>,
+        source_start: Time,
+        rate_hz: u32,
     },
 }
 
@@ -247,11 +253,38 @@ impl Clip {
         }
     }
 
+    /// The exact half-open source span, in source-relative ticks.
+    pub fn source_time_range(&self) -> Option<Range<Time>> {
+        let ClipSpan::Wav {
+            time, source_start, ..
+        } = &self.span
+        else {
+            return None;
+        };
+        let duration = time.end.ticks().checked_sub(time.start.ticks())?;
+        let end = source_start.checked_add(Time::from_ticks(duration)).ok()?;
+        Some(*source_start..end)
+    }
+
+    /// The half-open range of native frames intersecting the exact source span.
     pub fn source_frames(&self) -> Option<Range<u64>> {
-        match &self.span {
-            ClipSpan::Demo(_) => None,
-            ClipSpan::Wav { source_frames, .. } => Some(source_frames.clone()),
-        }
+        let (source, frame_ticks) = self.source_frame_scale()?;
+        Some(source.start.ticks() / frame_ticks..source.end.ticks().div_ceil(frame_ticks))
+    }
+
+    /// Exact source boundaries expressed in native frames, without frame rounding.
+    pub fn source_frame_bounds(&self) -> Option<Range<f64>> {
+        let (source, frame_ticks) = self.source_frame_scale()?;
+        let frame_ticks = frame_ticks as f64;
+        Some(source.start.ticks() as f64 / frame_ticks..source.end.ticks() as f64 / frame_ticks)
+    }
+
+    fn source_frame_scale(&self) -> Option<(Range<Time>, u64)> {
+        let ClipSpan::Wav { rate_hz, .. } = self.span else {
+            return None;
+        };
+        let frame_ticks = Time::from_frames(1, rate_hz).ok()?.ticks();
+        Some((self.source_time_range()?, frame_ticks))
     }
 
     pub fn is_audio(&self) -> bool {
@@ -411,7 +444,13 @@ impl Session {
     }
 
     pub fn clip(&self, id: ClipId) -> Option<&Arc<Clip>> {
-        self.clips.iter().find(|c| c.id == id)
+        if self.is_demo() {
+            return self.clips.iter().find(|c| c.id == id);
+        }
+        self.clips
+            .binary_search_by_key(&id, |c| c.id)
+            .ok()
+            .map(|ix| &self.clips[ix])
     }
 
     pub fn media_sources(&self) -> &[MediaSource] {
@@ -619,6 +658,7 @@ pub enum Command {
     ApplySelected,
     Discard,
     Import(ImportBatch),
+    EditClips(ClipEdit),
     Undo,
     Redo,
 }
@@ -645,6 +685,16 @@ pub enum EditError {
     TimeOverflow(std::path::PathBuf),
     #[error("{} overlaps a clip on the target track; import to a new track instead", .0.display())]
     Overlap(std::path::PathBuf),
+    #[error("The project changed. Select the clips again.")]
+    StaleClipEdit,
+    #[error("Copied audio is unavailable. Restore the import or copy again.")]
+    ClipboardUnavailable,
+    #[error("Select audio clips or a range containing audio.")]
+    EmptySelection,
+    #[error("Choose existing audio tracks with room for the selection.")]
+    TrackBounds,
+    #[error("Keep the clip inside the source and after project start.")]
+    ClipBounds,
     #[error("The project has exhausted its edit identifiers")]
     Exhausted,
 }
@@ -731,6 +781,12 @@ impl Session {
             }
             Mute(_) | Solo(_) | Bypass(..) => return Err(EditError::Invalid),
             Import(batch) => Edit::Import(Arc::new(self.prepare_import(batch)?)),
+            EditClips(edit) => {
+                let Some(delta) = self.prepare_clip_edit(edit)? else {
+                    return Ok(());
+                };
+                Edit::Clips(Arc::new(delta))
+            }
             Undo | Redo => {
                 let revision = self.revision.checked_add(1).ok_or(EditError::Exhausted)?;
                 let forward = matches!(command, Redo);
@@ -835,6 +891,10 @@ impl Session {
                 self.write_import(delta, forward);
                 self.structure_revision += 1;
             }
+            Edit::Clips(delta) => {
+                self.write_clips(delta, forward);
+                self.structure_revision += 1;
+            }
         }
     }
 }
@@ -845,6 +905,42 @@ mod tests {
 
     fn review(session: &Session) -> review::ReviewState {
         session.review(18.).expect("demo review")
+    }
+
+    #[test]
+    fn wav_source_bounds_preserve_partial_native_frames() {
+        for (rate_hz, frame_ticks) in [(44_100, 640), (48_000, 588)] {
+            let half_frame = Time::from_ticks(frame_ticks / 2);
+            let one_frame = Time::from_ticks(frame_ticks);
+            let one_and_a_half_frames = Time::from_ticks(frame_ticks * 3 / 2);
+            let mut clip = Clip {
+                id: ClipId::Audio(1),
+                channel: ChannelId::Audio(1),
+                name: Arc::from("WAV"),
+                span: ClipSpan::Wav {
+                    time: Time::ZERO..one_frame,
+                    source_start: half_frame,
+                    rate_hz,
+                },
+                material: Material::Wav(MediaId(1)),
+                volume: Vec::new(),
+            };
+            assert_eq!(
+                clip.source_time_range(),
+                Some(half_frame..one_and_a_half_frames)
+            );
+            assert_eq!(clip.source_frame_bounds(), Some(0.5..1.5));
+            assert_eq!(clip.source_frames(), Some(0..2));
+
+            clip.span = ClipSpan::Wav {
+                time: Time::from_ticks(319)..Time::from_ticks(319 + frame_ticks / 2),
+                source_start: half_frame,
+                rate_hz,
+            };
+            assert_eq!(clip.source_time_range(), Some(half_frame..one_frame));
+            assert_eq!(clip.source_frame_bounds(), Some(0.5..1.0));
+            assert_eq!(clip.source_frames(), Some(0..1));
+        }
     }
 
     #[test]

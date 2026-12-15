@@ -1,6 +1,9 @@
 use std::{fs, path::Path, time::Duration};
 
-use foil_project::session::{Command, ImportBatch, Placement, SourceInfo};
+use foil_project::session::{
+    Command, ImportBatch, Placement, SourceInfo,
+    editing::{ClipEdit, Edge, Operation, Selection},
+};
 
 use super::*;
 use crate::{AudioEngine, BufferChoice, ManualOutput, OutputSelectionError, PlaybackState};
@@ -62,6 +65,744 @@ fn import(session: &mut Session, sources: Vec<SourceInfo>, at: Time, placement: 
 
 fn pump(output: &mut ManualOutput) {
     while output.pump() {}
+}
+
+fn render_from(session: &Session, hz: u32, start: u64) -> Vec<[f32; 2]> {
+    let (mut engine, mut output) = AudioEngine::with_manual_output(hz).unwrap();
+    engine.set_project(session).unwrap();
+    engine.seek(Time::from_frames(start, hz).unwrap());
+    engine.play().unwrap();
+    let frames = session.end_time().frame_at(hz).unwrap() - start;
+    let mut pcm = vec![[0.; 2]; frames as usize + 1];
+    let mut remaining = pcm.as_mut_slice();
+    for count in [1, 63, 128, 257, 4097].into_iter().cycle() {
+        pump(&mut output);
+        let (block, tail) = remaining.split_at_mut(count.min(remaining.len()));
+        output.render(block.as_flattened_mut(), 2);
+        remaining = tail;
+        if remaining.is_empty() {
+            break;
+        }
+    }
+    let status = engine.poll();
+    assert_eq!(status.state, PlaybackState::Ended);
+    assert_eq!(status.position_frames, Some(start + frames));
+    assert_eq!(status.dropouts, 0);
+    assert_eq!(pcm.pop(), Some([0.; 2]));
+    pcm
+}
+
+fn assert_audio(actual: &[[f32; 2]], expected: &[[f32; 2]]) {
+    assert_eq!(actual.len(), expected.len());
+    for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+        assert!(
+            (a[0] - b[0]).abs() <= 1e-5 && (a[1] - b[1]).abs() <= 1e-5,
+            "frame {i}: {a:?} != {b:?}"
+        );
+    }
+}
+
+fn edit(session: &mut Session, operation: Operation) {
+    let command = ClipEdit::new(session, operation);
+    session.execute(Command::EditClips(command)).unwrap();
+}
+
+fn assert_silent(output: &mut ManualOutput, samples: &mut [[f32; 2]]) {
+    samples.fill([f32::NAN; 2]);
+    output.render(samples.as_flattened_mut(), 2);
+    assert!(samples.iter().all(|&frame| frame == [0.; 2]));
+}
+
+fn ramp(frame: u32) -> [i16; 2] {
+    [4096 + (frame / 4) as i16, -8192 + (frame / 2) as i16]
+}
+
+fn pcm(samples: [i16; 2]) -> [f32; 2] {
+    samples.map(|sample| f32::from(sample) / 32768.)
+}
+
+#[test]
+fn move_trim_paste_delete_and_history_resume_from_the_consumed_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_sample = |frame| ramp(frame)[0];
+    let right_sample = |frame| -4096 - (frame / 2) as i16;
+    let left = write_wav(&dir.path().join("left.wav"), RATE_HZ, 48_000, |i| {
+        [left_sample(i), 0]
+    });
+    let right = write_wav(&dir.path().join("right.wav"), RATE_HZ, 48_000, |i| {
+        [0, right_sample(i)]
+    });
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        vec![left, right],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let a = session.clips()[0].id();
+    let b = session.clips()[1].id();
+    let track = session.clips()[0].channel();
+    session
+        .execute(Command::Set(Param::ClipGain(b), -6.))
+        .unwrap();
+    let content = Arc::new(session.copy_clips(&Selection::Clips(vec![b])).unwrap());
+    let gain = 10_f32.powf(-6. / 20.);
+    let mixed = |left_frame: Option<u32>, right_frame, paste_frame: Option<u32>| {
+        let [left, right] = pcm([left_frame.map_or(0, left_sample), right_sample(right_frame)]);
+        [
+            left,
+            right * gain + pcm([0, paste_frame.map_or(0, right_sample)])[1] * gain,
+        ]
+    };
+
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE_HZ).unwrap();
+    engine.set_project(&session).unwrap();
+    engine.play().unwrap();
+    assert_eq!(
+        (0..).take_while(|_| output.pump()).count(),
+        crate::streaming::PAGE_COUNT
+    );
+    let mut initial = [[0.; 2]; 6000];
+    for _ in 0..4 {
+        output.render(initial.as_flattened_mut(), 2);
+        pump(&mut output);
+    }
+    assert_audio(&initial[..1], &[mixed(Some(18_000), 18_000, None)]);
+    assert_eq!(engine.poll().position(), time(24_000));
+    // The replacement mix must not inherit this uncommitted preview.
+    engine
+        .sync_mix(&session, Some((Param::ClipGain(a), -24.)))
+        .unwrap();
+
+    let mut cursor = 24_000;
+    let mut replace = |session: &Session, left: Option<u32>, pasted: bool| {
+        let old = engine.poll();
+        assert_eq!(old.state, PlaybackState::Playing);
+        assert_eq!(old.position(), time(cursor));
+        engine.apply_clip_edit(session, None).unwrap();
+        let mut block = [[0.; 2]; 257];
+        assert_silent(&mut output, &mut block);
+        let pending = engine.poll();
+        assert_eq!(pending.epoch, old.epoch + 1);
+        assert_eq!(pending.position(), old.position());
+        assert!(pending.meters.is_none());
+        assert_eq!(pending.dropouts, 0);
+
+        for _ in 0..3 {
+            assert!(output.pump());
+        }
+        assert_silent(&mut output, &mut block);
+        assert_eq!(engine.poll().position(), old.position());
+
+        assert!(output.pump());
+        let ready = engine.poll();
+        assert_eq!(ready.state, PlaybackState::Buffering);
+        assert_eq!(ready.position(), old.position());
+        output.render(block.as_flattened_mut(), 2);
+        let expected = std::array::from_fn::<_, 257, _>(|i| {
+            let frame = cursor as u32 + i as u32;
+            mixed(
+                left.map(|start| frame - start),
+                frame,
+                pasted.then_some(frame - 24_000),
+            )
+        });
+        assert_audio(&block, &expected);
+        cursor += block.len() as u64;
+        let resumed = engine.poll();
+        assert_eq!(resumed.state, PlaybackState::Playing);
+        assert_eq!(resumed.position(), time(cursor));
+        assert_eq!(resumed.actual, old.actual);
+        assert_eq!(resumed.track_ids, old.track_ids);
+        assert_eq!(resumed.dropouts, 0);
+        pump(&mut output);
+    };
+
+    edit(
+        &mut session,
+        Operation::Move {
+            selection: Selection::Clips(vec![a]),
+            at: time(12_000),
+            track,
+        },
+    );
+    replace(&session, Some(12_000), false);
+    edit(
+        &mut session,
+        Operation::Trim {
+            clip: a,
+            edge: Edge::Start,
+            at: time(28_000),
+        },
+    );
+    replace(&session, None, false);
+    edit(
+        &mut session,
+        Operation::Paste {
+            content,
+            at: time(24_000),
+            track,
+        },
+    );
+    replace(&session, None, true);
+    let pasted = session
+        .clips()
+        .iter()
+        .find(|clip| clip.channel() == track)
+        .unwrap()
+        .id();
+    edit(
+        &mut session,
+        Operation::Delete(Selection::Clips(vec![pasted])),
+    );
+    replace(&session, None, false);
+
+    for (left, pasted) in [
+        (None, true),
+        (None, false),
+        (Some(12_000), false),
+        (Some(0), false),
+    ] {
+        session.execute(Command::Undo).unwrap();
+        replace(&session, left, pasted);
+    }
+    for (left, pasted) in [
+        (Some(12_000), false),
+        (None, false),
+        (None, true),
+        (None, false),
+    ] {
+        session.execute(Command::Redo).unwrap();
+        replace(&session, left, pasted);
+    }
+}
+
+#[test]
+fn only_the_latest_edit_seek_stop_panic_or_output_choice_reaches_playback() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = write_wav(&dir.path().join("ramp.wav"), RATE_HZ, 48_000, ramp);
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        vec![wav],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let clip = session.clips()[0].id();
+    let track = session.clips()[0].channel();
+    let install_move = |session: &mut Session, engine: &mut AudioEngine, start| {
+        edit(
+            session,
+            Operation::Move {
+                selection: Selection::Clips(vec![clip]),
+                at: time(start),
+                track,
+            },
+        );
+        engine.apply_clip_edit(session, None).unwrap();
+    };
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE_HZ).unwrap();
+    let mut samples = [[0.; 2]; 3];
+    engine.set_project(&session).unwrap();
+    engine.seek(time(13_000));
+    engine.play().unwrap();
+    assert_eq!(engine.poll().state, PlaybackState::Opening);
+    install_move(&mut session, &mut engine, 2_000);
+    assert!(output.pump());
+    assert_eq!(engine.poll().state, PlaybackState::Buffering);
+    install_move(&mut session, &mut engine, 4_000);
+    install_move(&mut session, &mut engine, 8_000);
+    assert_silent(&mut output, &mut samples);
+    assert_eq!(engine.poll().position(), time(13_000));
+    pump(&mut output);
+    output.render(samples.as_flattened_mut(), 2);
+    assert_eq!(samples, [5000, 5001, 5002].map(|frame| pcm(ramp(frame))));
+    assert_eq!(engine.poll().position(), time(13_003));
+
+    install_move(&mut session, &mut engine, 10_000);
+    engine.seek(time(23_000));
+    assert_silent(&mut output, &mut samples);
+    pump(&mut output);
+    output.render(samples.as_flattened_mut(), 2);
+    assert_eq!(
+        samples,
+        [13_000, 13_001, 13_002].map(|frame| pcm(ramp(frame)))
+    );
+    assert_eq!(engine.poll().position(), time(23_003));
+
+    install_move(&mut session, &mut engine, 12_000);
+    engine.stop();
+    assert_silent(&mut output, &mut samples);
+    assert!(!output.pump());
+    assert_silent(&mut output, &mut samples);
+    let stopped = engine.poll();
+    assert_eq!(stopped.state, PlaybackState::Stopped);
+    assert_eq!(stopped.position(), time(23_003));
+    engine.play().unwrap();
+    pump(&mut output);
+    output.render(samples.as_flattened_mut(), 2);
+    assert_eq!(samples[0], pcm(ramp(11_003)));
+
+    install_move(&mut session, &mut engine, 14_000);
+    engine.panic_output();
+    install_move(&mut session, &mut engine, 16_000);
+    assert_silent(&mut output, &mut samples);
+    assert!(!output.pump());
+    let panic = engine.poll();
+    assert_eq!(panic.state, PlaybackState::Stopped);
+    assert_eq!(panic.position(), time(23_006));
+    assert!(panic.panic_latched);
+    assert!(matches!(engine.play(), Err(AudioError::PanicLatched)));
+    engine.resume_output();
+    assert!(!output.pump());
+    assert_silent(&mut output, &mut samples);
+    engine.play().unwrap();
+    pump(&mut output);
+    output.render(samples.as_flattened_mut(), 2);
+    assert_eq!(samples[0], pcm(ramp(7_006)));
+
+    install_move(&mut session, &mut engine, 18_000);
+    let status = engine.poll();
+    let mut choice = status.selected.unwrap();
+    choice.id = status.catalog.devices[1].id.clone();
+    choice.buffer = BufferChoice::Fixed(128);
+    engine.select_output(choice.clone()).unwrap();
+    assert_silent(&mut output, &mut samples);
+    assert!(!output.pump());
+    let changed = engine.poll();
+    assert_eq!(changed.state, PlaybackState::Stopped);
+    assert_eq!(changed.position(), time(23_009));
+    assert_eq!(changed.selected, Some(choice.clone()));
+    assert!(changed.actual.is_none());
+    engine.play().unwrap();
+    pump(&mut output);
+    output.render(samples.as_flattened_mut(), 2);
+    assert_eq!(samples[0], pcm(ramp(5_009)));
+    let resumed = engine.poll();
+    assert_eq!(resumed.actual.unwrap().choice, choice);
+    assert_eq!(resumed.dropouts, 0);
+}
+
+#[test]
+fn stopped_and_ended_edits_wait_for_play_and_shorter_or_empty_plans_clamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = write_wav(&dir.path().join("ramp.wav"), RATE_HZ, 48_000, ramp);
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        vec![wav],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let clip = session.clips()[0].id();
+    let trim = |session: &mut Session, at| {
+        edit(
+            session,
+            Operation::Trim {
+                clip,
+                edge: Edge::End,
+                at,
+            },
+        )
+    };
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE_HZ).unwrap();
+    let mut samples = [[0.; 2]; 2];
+    engine.set_project(&session).unwrap();
+    engine.seek(time(12_000));
+    trim(&mut session, time(24_000));
+    engine.apply_clip_edit(&session, None).unwrap();
+    assert!(!output.pump());
+    assert_silent(&mut output, &mut samples);
+    let stopped = engine.poll();
+    assert_eq!(stopped.state, PlaybackState::Stopped);
+    assert_eq!(stopped.position(), time(12_000));
+    engine.play().unwrap();
+    pump(&mut output);
+    output.render(samples.as_flattened_mut(), 2);
+    assert_eq!(samples[0], pcm(ramp(12_000)));
+
+    trim(&mut session, time(10_000));
+    engine.apply_clip_edit(&session, None).unwrap();
+    assert_silent(&mut output, &mut samples);
+    assert!(!output.pump());
+    let clamped = engine.poll();
+    assert_eq!(clamped.state, PlaybackState::Stopped);
+    assert_eq!(clamped.position(), time(10_000));
+
+    engine.play().unwrap();
+    pump(&mut output);
+    let mut to_end = vec![[f32::NAN; 2]; 10_001];
+    output.render(to_end.as_flattened_mut(), 2);
+    assert_eq!(to_end[0], pcm(ramp(0)));
+    assert_eq!(to_end[9999], pcm(ramp(9999)));
+    assert_eq!(to_end[10_000], [0.; 2]);
+    assert_eq!(engine.poll().state, PlaybackState::Ended);
+    session.execute(Command::Undo).unwrap();
+    engine.apply_clip_edit(&session, None).unwrap();
+    assert_silent(&mut output, &mut samples);
+    assert!(!output.pump());
+    let extended = engine.poll();
+    assert_eq!(extended.state, PlaybackState::Stopped);
+    assert_eq!(extended.position(), time(10_000));
+
+    let whole = Time::ZERO..time(24_000);
+    engine.set_loop(Some(whole.clone())).unwrap();
+    engine.play().unwrap();
+    pump(&mut output);
+    output.render(samples.as_flattened_mut(), 2);
+    assert_eq!(samples[0], pcm(ramp(10_000)));
+    edit(
+        &mut session,
+        Operation::Delete(Selection::Clips(vec![clip])),
+    );
+    engine.apply_clip_edit(&session, Some(whole)).unwrap();
+    assert_silent(&mut output, &mut samples);
+    assert!(!output.pump());
+    let empty = engine.poll();
+    assert_eq!(empty.state, PlaybackState::Stopped);
+    assert_eq!(empty.position(), Time::ZERO);
+    assert_eq!(empty.track_ids, stopped.track_ids);
+    assert!(matches!(engine.play(), Err(AudioError::Empty)));
+
+    session.execute(Command::Undo).unwrap();
+    engine.apply_clip_edit(&session, None).unwrap();
+    assert!(!output.pump());
+    assert_silent(&mut output, &mut samples);
+    engine.play().unwrap();
+    pump(&mut output);
+    output.render(samples.as_flattened_mut(), 2);
+    assert_eq!(samples[0], pcm(ramp(0)));
+    assert_eq!(engine.poll().dropouts, 0);
+}
+
+#[test]
+fn trim_can_reach_output_eof_before_the_exact_tick_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = write_wav(&dir.path().join("ramp.wav"), RATE_HZ, 4096, ramp);
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        vec![wav],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let clip = session.clips()[0].id();
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE_HZ).unwrap();
+    engine.set_project(&session).unwrap();
+    engine.seek(time(119));
+    engine.play().unwrap();
+    pump(&mut output);
+    let mut samples = [[0.; 2]; 1];
+    output.render(samples.as_flattened_mut(), 2);
+    assert_eq!(engine.poll().position(), time(120));
+
+    edit(
+        &mut session,
+        Operation::Trim {
+            clip,
+            edge: Edge::End,
+            at: Time::from_ticks(time(120).ticks() + 1),
+        },
+    );
+    engine.apply_clip_edit(&session, None).unwrap();
+    assert_silent(&mut output, &mut samples);
+    assert!(!output.pump());
+    assert_silent(&mut output, &mut samples);
+    let ended = engine.poll();
+    assert_eq!(ended.state, PlaybackState::Ended);
+    assert_eq!(ended.position_frames, Some(120));
+    assert_eq!(ended.dropouts, 0);
+    engine.play().unwrap();
+    pump(&mut output);
+    output.render(samples.as_flattened_mut(), 2);
+    assert_eq!(samples[0], pcm(ramp(0)));
+}
+
+#[test]
+fn clip_edit_installs_the_new_loop_and_plan_in_one_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = write_wav(&dir.path().join("loop.wav"), RATE_HZ, 48_000, ramp);
+    for (old, requested, end, last, next) in [
+        (0..48_000, Some(0..30_000), 30_000, 29_999, Some(0)),
+        (
+            5_000..29_000,
+            Some(5_000..29_000),
+            30_000,
+            28_999,
+            Some(5_000),
+        ),
+        (
+            10_000..34_000,
+            Some(10_000..34_000),
+            30_000,
+            29_999,
+            Some(0),
+        ),
+        (0..48_000, Some(0..100), 100, 99, Some(0)),
+        (0..48_000, None, 30_000, 29_999, None),
+    ] {
+        let as_time = |range: std::ops::Range<u64>| time(range.start)..time(range.end);
+        let mut session = Session::empty();
+        import(
+            &mut session,
+            vec![wav.clone()],
+            Time::ZERO,
+            Placement::SeparateTracks,
+        );
+        let clip = session.clips()[0].id();
+        let (mut engine, mut output) = AudioEngine::with_manual_output(RATE_HZ).unwrap();
+        engine.set_project(&session).unwrap();
+        engine.set_loop(Some(as_time(old))).unwrap();
+        engine.seek(time(last));
+        engine.play().unwrap();
+        assert!(output.pump());
+        let before = engine.poll();
+        edit(
+            &mut session,
+            Operation::Trim {
+                clip,
+                edge: Edge::End,
+                at: time(end),
+            },
+        );
+        engine
+            .apply_clip_edit(&session, requested.map(as_time))
+            .unwrap();
+        let mut samples = [[0.; 2]; 2];
+        assert_silent(&mut output, &mut samples);
+        pump(&mut output);
+        assert_eq!(engine.poll().position(), time(last));
+        output.render(samples.as_flattened_mut(), 2);
+        let after = engine.poll();
+        assert_eq!(after.epoch, before.epoch + 1);
+        assert_eq!(samples[0], pcm(ramp(last as u32)));
+        if let Some(next) = next {
+            assert_eq!(samples[1], pcm(ramp(next)));
+            assert_eq!(after.position(), time(u64::from(next) + 1));
+            assert_eq!(after.state, PlaybackState::Playing);
+        } else {
+            assert_eq!(samples[1], [0.; 2]);
+            assert_eq!(after.position(), time(end));
+            assert_eq!(after.state, PlaybackState::Ended);
+        }
+        assert_eq!(after.dropouts, 0);
+    }
+}
+
+#[test]
+fn faulted_clip_edits_keep_the_source_error_until_explicit_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("missing.wav");
+    let hidden = dir.path().join("original.wav");
+    let wav = write_wav(&source, RATE_HZ, 48_000, ramp);
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        vec![wav],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let clip = session.clips()[0].id();
+    let track = session.clips()[0].channel();
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE_HZ).unwrap();
+    engine.set_project(&session).unwrap();
+    engine.play().unwrap();
+    pump(&mut output);
+    let mut samples = [[0.; 2]; 64];
+    output.render(samples.as_flattened_mut(), 2);
+    assert_eq!(samples[0], pcm(ramp(0)));
+    fs::rename(&source, &hidden).unwrap();
+    edit(
+        &mut session,
+        Operation::Move {
+            selection: Selection::Clips(vec![clip]),
+            at: time(64),
+            track,
+        },
+    );
+    engine.apply_clip_edit(&session, None).unwrap();
+    assert_silent(&mut output, &mut samples);
+    assert!(!output.pump());
+    let failure = engine.poll();
+    assert_eq!(failure.state, PlaybackState::Fault);
+    assert_eq!(failure.position(), time(64));
+    assert!(failure.last_error.as_ref().unwrap().contains("missing.wav"));
+    assert_silent(&mut output, &mut samples);
+
+    fs::rename(&hidden, &source).unwrap();
+    session.execute(Command::Undo).unwrap();
+    engine.apply_clip_edit(&session, None).unwrap();
+    // Redo arrives before control applies Undo; neither request can erase the fault.
+    session.execute(Command::Redo).unwrap();
+    engine.apply_clip_edit(&session, None).unwrap();
+    for poll_control in [false, true] {
+        if poll_control {
+            assert!(!output.pump());
+        }
+        assert_silent(&mut output, &mut samples);
+        let retained = engine.poll();
+        assert_eq!(retained.epoch, failure.epoch + 2);
+        assert_eq!(retained.state, PlaybackState::Fault);
+        assert_eq!(retained.position(), failure.position());
+        assert_eq!(retained.last_error, failure.last_error);
+    }
+
+    engine.retry().unwrap();
+    pump(&mut output);
+    output.render(samples.as_flattened_mut(), 2);
+    assert_eq!(samples[0], pcm(ramp(0)));
+    let recovered = engine.poll();
+    assert_eq!(recovered.position(), time(128));
+    assert_eq!(recovered.state, PlaybackState::Playing);
+    assert!(recovered.last_error.is_none());
+    assert_eq!(recovered.dropouts, 0);
+}
+
+#[test]
+fn edit_install_rejects_a_different_project_or_track_list_without_interrupting() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = write_wav(&dir.path().join("ramp.wav"), RATE_HZ, 48_000, ramp);
+    let mut session = Session::empty();
+    let mut other = Session::empty();
+    for project in [&mut session, &mut other] {
+        import(
+            project,
+            vec![wav.clone()],
+            Time::ZERO,
+            Placement::SeparateTracks,
+        );
+    }
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE_HZ).unwrap();
+    engine.set_project(&session).unwrap();
+    engine.play().unwrap();
+    pump(&mut output);
+    let mut samples = [[0.; 2]; 1];
+    output.render(samples.as_flattened_mut(), 2);
+    let before = engine.poll();
+    import(
+        &mut session,
+        vec![wav],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    for incompatible in [&other, &session] {
+        assert!(matches!(
+            engine.apply_clip_edit(incompatible, None),
+            Err(AudioError::Plan(
+                "Clip edits require the same project and tracks."
+            ))
+        ));
+    }
+    output.render(samples.as_flattened_mut(), 2);
+    assert_eq!(samples[0], pcm(ramp(1)));
+    let after = engine.poll();
+    assert_eq!(after.epoch, before.epoch);
+    assert_eq!(after.position(), time(2));
+    assert_eq!(after.state, PlaybackState::Playing);
+}
+
+#[test]
+fn fractional_imports_and_splits_keep_both_channels_aligned_across_page_seeks() {
+    let dir = tempfile::tempdir().unwrap();
+    for rate in [44_100, RATE_HZ] {
+        let source = write_wav(&dir.path().join("ramp.wav"), rate, rate / 2, |i| match i {
+            2047 => [16384, -8192],
+            2048 => [-16384, 8192],
+            _ => [i as i16 - 12000, 7000 - (i * 3 / 4) as i16],
+        });
+        for ticks in [319, 641] {
+            let mut session = Session::empty();
+            import(
+                &mut session,
+                vec![source.clone()],
+                Time::from_ticks(ticks),
+                Placement::SeparateTracks,
+            );
+            for hz in [44_100, RATE_HZ] {
+                let original = render_from(&session, hz, 0);
+                assert!(original.iter().any(|s| s[0] > 0.2 && s[1] < 0.));
+                assert_audio(&render_from(&session, hz, 2046), &original[2046..]);
+                let page = Time::from_frames(2048, hz).unwrap().ticks();
+                let last = session.end_time().ticks() - Time::from_frames(1, rate).unwrap().ticks();
+                let cuts = [page - 1, page + 1, 3_528_000, 9_398_592, last];
+                for cut in cuts {
+                    let clips = session.clips().iter().map(|c| c.id()).collect();
+                    edit(
+                        &mut session,
+                        Operation::Split {
+                            clips,
+                            at: Time::from_ticks(cut),
+                        },
+                    );
+                }
+                assert_eq!(session.clips().len(), cuts.len() + 1);
+                assert_audio(&render_from(&session, hz, 0), &original);
+                assert_audio(&render_from(&session, hz, 2046), &original[2046..]);
+                for _ in cuts {
+                    session.execute(Command::Undo).unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn left_trim_preserves_negative_origin_ties_gain_slots_and_original_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("trim.wav");
+    let wav = write_wav(&path, RATE_HZ, 8192, |i| [i as i16, -(i as i16)]);
+    let bytes = fs::read(&path).unwrap();
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        vec![wav],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let original = render_from(&session, RATE_HZ, 0);
+    let clip = session.clips()[0].id();
+    let track = session.clips()[0].channel();
+    for (start, offset) in [(294, 0), (295, 1), (882, 1), (883, 2)] {
+        edit(
+            &mut session,
+            Operation::Trim {
+                clip,
+                edge: Edge::Start,
+                at: Time::from_ticks(start),
+            },
+        );
+        edit(
+            &mut session,
+            Operation::Move {
+                selection: Selection::Clips(vec![clip]),
+                at: Time::ZERO,
+                track,
+            },
+        );
+        assert_audio(&render_from(&session, RATE_HZ, 0), &original[offset..]);
+        session.execute(Command::Undo).unwrap();
+        edit(
+            &mut session,
+            Operation::Trim {
+                clip,
+                edge: Edge::Start,
+                at: Time::ZERO,
+            },
+        );
+        assert_audio(&render_from(&session, RATE_HZ, 0), &original);
+    }
+    edit(
+        &mut session,
+        Operation::Split {
+            clips: vec![clip],
+            at: Time::from_ticks(1),
+        },
+    );
+    session
+        .execute(Command::Set(Param::ClipGain(clip), -24.))
+        .unwrap();
+    assert_audio(&render_from(&session, RATE_HZ, 0), &original);
+    assert_eq!(fs::read(path).unwrap(), bytes);
 }
 
 #[test]

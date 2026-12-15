@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::{
     review::{Decision, Status},
-    session::{Automation, ChangeId, ChannelId, DeviceId, ImportDelta, Param},
+    session::{Automation, ChangeId, ChannelId, DeviceId, ImportDelta, Param, editing::ClipDelta},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -42,6 +42,7 @@ pub enum Edit {
         changes: [Option<DecisionEdit>; 2],
     },
     Import(Arc<ImportDelta>),
+    Clips(Arc<ClipDelta>),
 }
 #[derive(Default)]
 #[non_exhaustive]

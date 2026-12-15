@@ -2,6 +2,7 @@ mod adjustment;
 mod app_assets;
 mod arrange;
 mod browser;
+mod clip_edit;
 mod comparison;
 mod editor;
 mod import;

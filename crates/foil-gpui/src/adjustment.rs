@@ -405,6 +405,10 @@ impl Adjustments {
         self.entry.is_some()
     }
 
+    pub(crate) fn dragging(&self) -> bool {
+        self.pointer.is_some() || self.releasing.is_some() || self.live.is_some()
+    }
+
     pub(crate) fn composing(&self, cx: &App) -> bool {
         self.editing() && self.input.read(cx).is_composing()
     }

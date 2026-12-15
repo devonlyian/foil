@@ -36,20 +36,20 @@ impl SourceInfo {
 }
 
 #[derive(Default)]
-struct Names {
+pub(super) struct Names {
     used: HashSet<Arc<str>>,
     next_suffix: HashMap<Arc<str>, usize>,
 }
 
 impl Names {
-    fn new(names: impl Iterator<Item = Arc<str>>) -> Self {
+    pub(super) fn new(names: impl Iterator<Item = Arc<str>>) -> Self {
         Self {
             used: names.collect(),
             next_suffix: HashMap::new(),
         }
     }
 
-    fn reserve(&mut self, base: Arc<str>) -> Arc<str> {
+    pub(super) fn reserve(&mut self, base: Arc<str>) -> Arc<str> {
         if self.used.insert(Arc::clone(&base)) {
             return base;
         }
@@ -64,7 +64,7 @@ impl Names {
     }
 }
 
-fn next_id(next: &mut u64) -> Result<u64, EditError> {
+pub(super) fn next_id(next: &mut u64) -> Result<u64, EditError> {
     let id = *next;
     *next = id.checked_add(1).ok_or(EditError::Exhausted)?;
     Ok(id)
@@ -170,7 +170,7 @@ impl Session {
                     .push(Channel::plain(id, channel_names.reserve(name)));
                 id
             };
-            let source_frames = 0..source.total_frames;
+            let rate_hz = source.rate_hz();
             let media_id = if let Some(&id) = media_ids.get(&source) {
                 id
             } else {
@@ -186,7 +186,8 @@ impl Session {
                 name: clip_names.reserve(base_name),
                 span: ClipSpan::Wav {
                     time: start..end,
-                    source_frames,
+                    source_start: Time::ZERO,
+                    rate_hz,
                 },
                 material: Material::Wav(media_id),
                 volume: Vec::new(),

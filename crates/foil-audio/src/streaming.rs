@@ -11,6 +11,7 @@ use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use crate::{
     MAX_TRACKS, MediaKey, SourceChannels, SourceOpener, SourceReader, TrackPlan, frame_at,
     render::{Coefficients, Gate, RenderPipe, Signals},
+    signed_frame_at,
 };
 
 pub(crate) const PAGE_FRAMES: usize = 2048;
@@ -95,6 +96,7 @@ pub(crate) fn pipes() -> (DiskPipe, RenderPipe) {
 struct Clip {
     output: Range<u64>,
     source: Range<u64>,
+    source_duration: u64,
     media: MediaKey,
     slot: usize,
     mono: bool,
@@ -127,14 +129,22 @@ impl Prepared {
                         slot += 1;
                         let start = frame_at(clip.range_ticks.start, rate_hz);
                         let end = frame_at(clip.range_ticks.end, rate_hz);
-                        (start < end).then(|| Clip {
+                        if start == end {
+                            return None;
+                        }
+                        // Adjacent slices round the same source origin, so their output
+                        // boundary also selects the same source frame on either side.
+                        let origin = i128::from(clip.range_ticks.start)
+                            - i128::from(clip.source_start_ticks);
+                        let origin = signed_frame_at(origin, rate_hz);
+                        let source_duration = frame_at(clip.source_duration_ticks, rate_hz);
+                        let source_bound = |frame| {
+                            (i128::from(frame) - origin).min(i128::from(source_duration)) as u64
+                        };
+                        Some(Clip {
                             output: start..end,
-                            source: frame_at(clip.source_start_ticks, rate_hz)
-                                ..frame_at(
-                                    clip.source_start_ticks
-                                        + (clip.range_ticks.end - clip.range_ticks.start),
-                                    rate_hz,
-                                ),
+                            source: source_bound(start)..source_bound(end),
+                            source_duration,
                             media: clip.media,
                             slot: clip_slot,
                             mono: clip.channels == SourceChannels::Mono,
@@ -319,11 +329,12 @@ impl TrackPage<'_> {
                 let start = offset + (a - first) as usize;
                 let end = offset + (b - first) as usize;
                 let source_at = clip.source.start + (a - clip.output.start);
-                let valid = (end - start).min(clip.source.end.saturating_sub(source_at) as usize);
+                let valid =
+                    ((end - start) as u64).min(clip.source.end.saturating_sub(source_at)) as usize;
                 self.cache.copy(
                     self.opener,
                     ReaderKey(clip.media, self.rate_hz),
-                    source_at,
+                    source_at..clip.source_duration,
                     &mut self.samples[start..start + valid],
                     self.signals,
                     self.epoch,
@@ -458,12 +469,13 @@ impl Cache {
         &mut self,
         opener: &dyn SourceOpener,
         reader_key: ReaderKey,
-        mut at: u64,
+        source: Range<u64>,
         mut out: &mut [[f32; 2]],
         signals: &Signals,
         epoch: u64,
     ) -> Result<(), ReadFailure> {
         let ReaderKey(media, rate_hz) = reader_key;
+        let mut at = source.start;
         while !out.is_empty() {
             if !signals.can_read(epoch) {
                 return Err(ReadFailure::Superseded);
@@ -486,10 +498,12 @@ impl Cache {
                     .pages
                     .evict_if_full()
                     .map_or_else(|| Box::new([[0.0; 2]; PAGE_FRAMES]), |old| old.frames);
+                let first = page_index * PAGE_FRAMES as u64;
+                let capacity = (source.end - first).min(PAGE_FRAMES as u64) as usize;
                 let len = reader
-                    .read_at(page_index * PAGE_FRAMES as u64, &mut frames[..])
+                    .read_at(first, &mut frames[..capacity])
                     .map_err(|error| read_failure(media, error))?;
-                if len > PAGE_FRAMES {
+                if len > capacity {
                     return Err(read_failure(media, "invalid source frame count"));
                 }
                 self.pages.insert(key, Cached { frames, len })
@@ -538,6 +552,11 @@ impl DiskPump {
     }
 
     pub fn set_request(&mut self, request: Option<ReadRequest>) {
+        if let Some(pipe) = &mut self.pipe
+            && let Some(page) = pipe.held.take()
+        {
+            pipe.free.push_back(page);
+        }
         self.cursor = request.map(Cursor::new);
     }
 
@@ -671,6 +690,7 @@ mod tests {
                     channels: SourceChannels::Stereo,
                     range_ticks: 0..TICKS_PER_SECOND,
                     source_start_ticks: 0,
+                    source_duration_ticks: TICKS_PER_SECOND,
                 }],
             })
             .collect();

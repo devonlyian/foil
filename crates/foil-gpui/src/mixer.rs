@@ -7,7 +7,7 @@ use crate::{
 };
 use foil_project::{
     review::{Block, ReviewState, Row, Status},
-    session::{Channel, ChannelId, Command, DeviceId, Material, Param},
+    session::{Channel, ChannelId, Clip, Command, DeviceId, Material, Param, editing::Selection},
     time::Time,
 };
 use gpui_kit::{
@@ -623,8 +623,11 @@ impl FoilApp {
         };
         if !self.session.is_demo() {
             let route = self.audio_route(channel);
-            let label = if let Some((metadata, gain)) = self.audio_source_detail() {
-                format!("{route} · {}", m::overview_source(&metadata, gain))
+            let label = if let Some(clip) = self.selected_clip()
+                && let Some(gain) = self.value(clip.param())
+                && let Some((metadata, bounds)) = self.audio_source_detail(clip)
+            {
+                m::overview_source(&route, &metadata, &bounds, gain)
             } else {
                 route
             };
@@ -747,17 +750,15 @@ impl FoilApp {
         }
     }
 
-    fn audio_source_detail(&self) -> Option<(String, f32)> {
-        let clip = self.selected_clip()?;
+    fn audio_source_detail(&self, clip: &Clip) -> Option<(String, String)> {
         let Material::Wav(id) = clip.material() else {
             return None;
         };
         let media = self.session.media(*id)?.fingerprint();
         let time = Time::from_frames(media.total_frames(), media.rate_hz()).ok()?;
-        let gain = self.value(clip.param())?;
         Some((
-            m::source_info(media.rate_hz(), media.channels(), time.seconds()),
-            gain,
+            m::source_info(media.rate_hz(), media.channels(), time),
+            m::clip_source(clip.source_time_range()?),
         ))
     }
 
@@ -833,7 +834,25 @@ impl FoilApp {
                     .child(self.audio_route(channel)),
             );
         }
-        if let Some(clip) = self.selected_clip() {
+        let clip_selection = self
+            .clip_edit
+            .as_ref()
+            .and_then(|editing| editing.selection.as_ref());
+        if let Some(Selection::Range { tracks, time }) = clip_selection {
+            let (count, bounds) = m::time_range(tracks.len(), time);
+            content = content.child(
+                section(m::TIME_RANGE, colors).child(
+                    column()
+                        .id("inspector-time-range")
+                        .test_support()
+                        .role(Role::Label)
+                        .aria_label(format!("{} · {count} · {bounds}", m::TIME_RANGE))
+                        .text_color(colors.secondary)
+                        .child(count)
+                        .child(div().font_family(MONO).child(bounds)),
+                ),
+            );
+        } else if let Some(clip) = self.selected_clip() {
             let beats = clip.beat_range(self.session.tempo());
             let value = if clip.is_audio() {
                 editor::CLIP_GAIN
@@ -847,15 +866,47 @@ impl FoilApp {
                         format!("{} {}", m::BARS, m::clip_bars(beats.start, beats.end)),
                         colors,
                     ))
-                    .when_some(self.audio_source_detail(), |d, (metadata, _)| {
+                    .when_some(
+                        match clip_selection {
+                            Some(Selection::Clips(ids)) if ids.len() > 1 => {
+                                Some(m::primary_clip(ids.len()))
+                            }
+                            _ => None,
+                        },
+                        |d, label| {
+                            d.child(
+                                div()
+                                    .id("inspector-clip-selection")
+                                    .test_support()
+                                    .role(Role::Label)
+                                    .aria_label(label.clone())
+                                    .text_color(colors.secondary)
+                                    .child(label),
+                            )
+                        },
+                    )
+                    .when_some(self.audio_source_detail(clip), |d, (metadata, bounds)| {
                         d.child(div().text_color(colors.secondary).child(metadata))
+                            .child(
+                                div()
+                                    .id("inspector-clip-source")
+                                    .test_support()
+                                    .role(Role::Label)
+                                    .aria_label(bounds.clone())
+                                    .text_color(colors.secondary)
+                                    .child(bounds),
+                            )
                     })
                     .child(self.parameter_row(Site::Inspector, clip.param(), value, cx)),
             );
         } else {
+            let label = if self.time.first_clip(id).is_some() {
+                m::NO_CLIP_SELECTED
+            } else {
+                m::NO_CLIP
+            };
             content = content.child(
-                section(m::CLIP, colors)
-                    .child(div().text_color(colors.secondary).child(m::NO_CLIP)),
+                section(m::CLIP, colors).child(div().text_color(colors.secondary).child(label)),
             );
         }
         column()

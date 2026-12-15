@@ -73,7 +73,7 @@ impl AudioWindow {
         cx: &mut Context<FoilApp>,
     ) -> Self {
         let view = cx.weak_entity();
-        let panic_key = cx.intercept_keystrokes(move |event, _, cx| {
+        let panic_key = cx.intercept_keystrokes(move |event, window, cx| {
             let stroke = &event.keystroke;
             let mods = stroke.modifiers;
             // macOS folds Shift into punctuation before delivering the keystroke.
@@ -85,7 +85,9 @@ impl AudioWindow {
                     (stroke.key.as_str(), mods.shift),
                     (".", true) | (">", false)
                 )
-                && view.update(cx, |app, cx| app.panic_audio(cx)).is_ok()
+                && view
+                    .update(cx, |app, cx| app.panic_audio(window, cx))
+                    .is_ok()
             {
                 cx.stop_propagation();
             }
@@ -248,10 +250,26 @@ impl AudioWindow {
     }
 
     pub(crate) fn set_project(&mut self, session: &Session) {
+        self.install_plan(session, |engine| engine.set_project(session));
+    }
+
+    pub(crate) fn apply_clip_edit(
+        &mut self,
+        session: &Session,
+        range: Option<std::ops::Range<foil_project::time::Time>>,
+    ) {
+        self.install_plan(session, |engine| engine.apply_clip_edit(session, range));
+    }
+
+    fn install_plan(
+        &mut self,
+        session: &Session,
+        install: impl FnOnce(&mut AudioEngine) -> Result<(), AudioError>,
+    ) {
         self.meters.retain(|id, _| session.channel(*id).is_some());
         self.follow = false;
         if let Some(engine) = &mut self.engine {
-            let result = engine.set_project(session);
+            let result = install(engine);
             self.project_ready = result.is_ok();
             if !self.project_ready {
                 engine.stop();
@@ -367,7 +385,7 @@ impl FoilApp {
                     PlaybackState::Playing | PlaybackState::Ended
                 )
         });
-        let paged = follows && self.time.follow(self.transport.beat);
+        let paged = follows && !self.time.gesturing() && self.time.follow(self.transport.beat);
         if paged {
             self.refresh_waveforms(window);
         }
@@ -377,7 +395,7 @@ impl FoilApp {
         self.ensure_audio_clock(cx);
     }
 
-    pub(crate) fn panic_audio(&mut self, cx: &mut Context<Self>) {
+    fn panic_audio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(audio) = &mut self.audio {
             if let Some(engine) = &audio.engine {
                 engine.panic_output();
@@ -388,6 +406,12 @@ impl FoilApp {
             if let Some(waves) = &mut self.waveforms {
                 waves.set_buffering(false);
             }
+            if audio.window.window_id() == window.window_handle().window_id() {
+                self.cancel_replace(window, cx);
+            } else if let Some(edit) = &mut self.clip_edit {
+                edit.pending = None;
+            }
+            self.cancel_clip_gesture(cx);
             cx.notify();
         }
     }
@@ -418,6 +442,7 @@ impl FoilApp {
 
     pub(crate) fn allows_audio_output(&self) -> bool {
         self.audio.is_some()
+            && !self.replacing()
             && !self.audio_modal()
             && !self.import.busy()
             && !self.import.modal()
@@ -429,6 +454,7 @@ impl FoilApp {
         if !self.allows_audio_output() {
             return;
         }
+        self.cancel_clip_gesture(cx);
         self.cancel_adjustment(window, cx);
         self.time.clear_drop_preview();
         self.sync_audio_status(cx);
@@ -597,7 +623,7 @@ impl FoilApp {
                         .outline()
                         .border_color(p.danger)
                         .tooltip(m::PANIC_SHORTCUT)
-                        .on_click(cx.listener(|app, _, _, cx| app.panic_audio(cx))),
+                        .on_click(cx.listener(|app, _, window, cx| app.panic_audio(window, cx))),
                 )
                 .when(audio.status.panic_latched, |d| {
                     d.child(

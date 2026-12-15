@@ -1,26 +1,35 @@
 use crate::{
-    arrange::{FoilApp, button, column},
+    arrange::{FoilApp, button, column, row},
     layout::Side,
     messages as m,
-    theme::{palette, unit},
+    theme::{MONO, palette, unit},
 };
 use foil_project::session::{ChannelId, ClipId, Material, Session};
 use gpui_kit::{
     component::{
         Selectable, Sizable,
+        button::{Button, ButtonVariants},
         input::{Input, InputEvent, InputState},
         scroll::ScrollableElement,
     },
     prelude::*,
     *,
 };
+use std::time::Duration;
+
+struct MediaItem {
+    clip: ClipId,
+    name: SharedString,
+    start: SharedString,
+    accessible: SharedString,
+}
 
 struct Item {
     id: SharedString,
     channel: ChannelId,
-    clip: Option<ClipId>,
     label: SharedString,
     search: String,
+    media: Option<MediaItem>,
 }
 
 pub(crate) struct BrowserState {
@@ -70,12 +79,21 @@ impl BrowserState {
                     &m::import::file_name(source.fingerprint().path()),
                     track.name(),
                 );
+                let start = m::transport::elapsed_time(Duration::from_secs_f64(
+                    clip.time_range().unwrap().start.seconds(),
+                ));
+                let accessible = m::import::media_clip(&label, clip.name(), &start);
                 self.items.push(Item {
                     id: format!("media-clip-{:?}", clip.id()).into(),
                     channel: track.id(),
-                    clip: Some(clip.id()),
-                    search: label.to_lowercase(),
+                    search: accessible.to_lowercase(),
                     label: label.into(),
+                    media: Some(MediaItem {
+                        clip: clip.id(),
+                        name: clip.shared_name().into(),
+                        start: start.into(),
+                        accessible: accessible.into(),
+                    }),
                 });
             }
             return;
@@ -86,9 +104,9 @@ impl BrowserState {
                 self.items.push(Item {
                     id: key.into(),
                     channel: channel.id(),
-                    clip: None,
                     search: label.to_lowercase(),
                     label: label.into(),
+                    media: None,
                 });
             };
             if let Some(name) = channel.instrument() {
@@ -111,7 +129,13 @@ impl FoilApp {
         }
         self.panels.arrange();
         self.resize_timeline(window);
-        self.focus_timeline_channel(self.selected, window, cx);
+        if self.session.is_demo() {
+            self.focus_timeline_channel(self.selected, window, cx);
+        } else if let Some(id) = self.clip_id() {
+            self.focus_timeline_clip(id, window, cx);
+        } else {
+            self.time.focus_ruler(window, cx);
+        }
         self.refresh_waveforms(window);
         cx.notify();
     }
@@ -127,23 +151,67 @@ impl FoilApp {
         {
             empty = false;
             let channel = item.channel;
-            let clip = item.clip;
-            results = results.child(
+            let clip = item.media.as_ref().map(|media| media.clip);
+            let row_button = if let Some(media) = &item.media {
+                let selected = self.clip_selected(media.clip);
+                Button::new(item.id.clone())
+                    .ghost()
+                    .small()
+                    .justify_start()
+                    .h_10()
+                    .w_full()
+                    .min_w_0()
+                    .px_2()
+                    .text_xs()
+                    .accessibility_label(media.accessible.clone())
+                    .tooltip(media.accessible.clone())
+                    .selected(selected)
+                    .toggled(selected)
+                    .child(
+                        column()
+                            .min_w_0()
+                            .flex_1()
+                            .text_left()
+                            .child(div().truncate().child(item.label.clone()))
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .text_color(p.secondary)
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .child(media.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .font_family(MONO)
+                                            .child(media.start.clone()),
+                                    ),
+                            ),
+                    )
+            } else {
                 button(item.id.clone(), item.label.clone())
                     .justify_start()
                     .h_8()
                     .selected(channel == self.selected)
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        if let Some(clip) = clip {
-                            app.select_clip(clip, window, cx);
-                        } else {
-                            app.select_channel(channel, window, cx);
-                        }
-                        app.reveal_timeline_channel(channel, window);
-                        app.refresh_waveforms(window);
-                        cx.notify();
-                    })),
-            );
+            };
+            results = results.child(row_button.on_click(cx.listener(move |app, _, window, cx| {
+                if let Some(clip) = clip {
+                    app.select_clip(clip, window, cx);
+                    if let Some(clip) = app.selected_clip() {
+                        let start = clip.beat_range(app.session.tempo()).start;
+                        app.reveal_beat(start);
+                    }
+                } else {
+                    app.select_channel(channel, window, cx);
+                }
+                app.reveal_timeline_channel(channel, window);
+                app.refresh_waveforms(window);
+                cx.notify();
+            })));
         }
         if empty {
             let message = if self.session.is_demo() {

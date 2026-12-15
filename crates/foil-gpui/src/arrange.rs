@@ -2,6 +2,7 @@ use crate::{
     SessionMode,
     adjustment::Adjustments,
     browser::BrowserState,
+    clip_edit::ClipEditing,
     comparison::Comparison,
     import::{AddToTrack, ImportState, ImportWav},
     layout::{Dock, Layout, Panels, Side, Split},
@@ -14,6 +15,8 @@ use crate::{
     waveforms::Waveforms,
 };
 use foil_project::{
+    history::Edit as ProjectEdit,
+    session::editing::Selection,
     session::{BRANCH, ChangeId, ChannelId, Clip, ClipId, Command, SONG, Session},
     time::TempoMap,
 };
@@ -53,6 +56,7 @@ actions!(
 
 pub(crate) fn bind_keys(cx: &mut App) {
     crate::timeline::bind_keys(cx);
+    crate::clip_edit::bind_keys(cx);
     crate::adjustment::bind_keys(cx);
     crate::comparison::bind_keys(cx);
     crate::import::bind_keys(cx);
@@ -111,6 +115,8 @@ pub(crate) struct FoilApp {
     previous_location: Option<EditLocation>,
     pub adjustments: Adjustments,
     pub(crate) import: ImportState,
+    pub(crate) clip_edit: Option<ClipEditing>,
+    _activation: Option<Subscription>,
     pub(crate) waveforms: Option<Waveforms>,
     close_prompt: Option<Task<()>>,
     _closed: Option<Subscription>,
@@ -172,7 +178,15 @@ impl FoilApp {
         let wide = panels
             .layout(size.width.into(), size.height.into())
             .wide_axis;
+        let activation = (!demo).then(|| {
+            cx.observe_window_activation(window, |app, w, cx| {
+                if !w.is_window_active() {
+                    app.cancel_clip_gesture(cx);
+                }
+            })
+        });
         let bounds = cx.observe_window_bounds(window, |app, w, cx| {
+            app.cancel_clip_gesture(cx);
             app.resize_timeline(w);
             app.refresh_waveforms(w);
             cx.notify();
@@ -217,6 +231,8 @@ impl FoilApp {
             located: None,
             previous_location: None,
             import: ImportState::new(cx),
+            clip_edit: (!demo).then(|| ClipEditing::new(window, cx)),
+            _activation: activation,
             waveforms: (!demo).then(|| Waveforms::new(window, cx)),
             close_prompt: None,
             _closed: closed,
@@ -246,6 +262,8 @@ impl FoilApp {
         }
     }
     fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.cancel_clip_gesture(cx);
+        self.cancel_replace(window, cx);
         if !self.session.dirty() {
             self.import.cancel();
             return true;
@@ -312,8 +330,39 @@ impl FoilApp {
     }
 
     pub(crate) fn selected_clip(&self) -> Option<&Arc<Clip>> {
-        self.time.clip(*self.last_clips.get(&self.selected)?)
+        let id = match &self.clip_edit {
+            Some(edit) => edit.primary?,
+            None => *self.last_clips.get(&self.selected)?,
+        };
+        self.time
+            .clip(id)
+            .filter(|clip| clip.channel() == self.selected)
     }
+
+    pub(crate) fn replacing(&self) -> bool {
+        self.clip_edit
+            .as_ref()
+            .is_some_and(|edit| edit.pending.is_some())
+    }
+
+    pub(crate) fn clip_input_allowed(&self, window: &Window, cx: &App) -> bool {
+        self.clip_pointer_allowed(window, cx) && !self.typing(window, cx)
+    }
+
+    pub(crate) fn clip_pointer_allowed(&self, window: &Window, cx: &App) -> bool {
+        self.clip_edit.is_some()
+            && self.layout(window).show_arrange
+            && !self.replacing()
+            && !self.adjustments.editing()
+            && !self.composing(cx)
+            && !self.adjustments.dragging()
+            && !self.audio_modal()
+            && !self.import.modal()
+            && !self.mixer.overlay_open()
+            && !self.time.input_busy()
+            && !cx.has_active_drag()
+    }
+
     pub fn select_channel(&mut self, id: ChannelId, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.channel(id).is_none() {
             return;
@@ -322,6 +371,21 @@ impl FoilApp {
             self.end_adjustment_drag(window, cx);
         }
         self.selected = id;
+        if self.clip_edit.is_some() {
+            let primary = self
+                .last_clips
+                .get(&id)
+                .copied()
+                .filter(|clip| self.time.clip(*clip).is_some_and(|c| c.channel() == id))
+                .or_else(|| self.time.first_clip(id));
+            self.set_clip_selection(
+                primary.map(|clip| Selection::Clips(vec![clip])),
+                primary,
+                window,
+                cx,
+            );
+            return;
+        }
         if !self.last_clips.contains_key(&id)
             && let Some(clip) = self.time.first_clip(id)
         {
@@ -335,6 +399,10 @@ impl FoilApp {
         let Some(clip) = self.time.clip(id) else {
             return;
         };
+        if self.clip_edit.is_some() {
+            self.set_clip_selection(Some(Selection::Clips(vec![id])), Some(id), window, cx);
+            return;
+        }
         let channel = clip.channel();
         if self.last_clips.insert(channel, id) != Some(id) {
             self.end_adjustment_drag(window, cx);
@@ -342,13 +410,29 @@ impl FoilApp {
         self.select_channel(channel, window, cx);
     }
     pub fn execute(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if self.replacing() {
+            return;
+        }
+        let undo = matches!(command, Command::Undo);
         let import = matches!(command, Command::Import(_));
+        let history = self.session.history();
+        let clip_edit = match command {
+            Command::EditClips(_) => true,
+            Command::Undo => matches!(history.past().last(), Some(ProjectEdit::Clips(_))),
+            Command::Redo => matches!(history.future().first(), Some(ProjectEdit::Clips(_))),
+            _ => false,
+        };
         let revision = self.session.revision();
         let structure = self.session.structure_revision();
         let old_selected_row = self.time.track_index(self.selected);
         let old_clip_count = self.session.clips().len();
         let had_error = self.error.take().is_some();
         if let Err(error) = self.session.execute(command) {
+            if clip_edit {
+                self.error = Some(error.to_string().into());
+                cx.notify();
+                return;
+            }
             self.cancel_adjustment(window, cx);
             self.sync_audio_mix(None);
             self.sync_adjustments(window, cx);
@@ -361,16 +445,29 @@ impl FoilApp {
             return;
         }
         if revision == self.session.revision() {
-            self.sync_audio_mix(self.live_audio_adjustment());
+            if !clip_edit {
+                self.sync_audio_mix(self.live_audio_adjustment());
+            }
             if had_error {
                 cx.notify();
             }
             return;
         }
 
+        self.cancel_clip_gesture(cx);
         self.cancel_import_for_edit(window, cx);
         if structure != self.session.structure_revision() {
-            self.structure_changed(old_selected_row, window, cx);
+            let history = self.session.history();
+            let applied = if undo {
+                history.future().first()
+            } else {
+                history.past().last()
+            };
+            let delta = match applied {
+                Some(ProjectEdit::Clips(delta)) => Some(Arc::clone(delta)),
+                _ => None,
+            };
+            let lost_channel = self.structure_changed(old_selected_row, clip_edit, window, cx);
             if import && let Some(clip) = self.session.clips().get(old_clip_count) {
                 let id = clip.id();
                 let channel = clip.channel();
@@ -385,7 +482,10 @@ impl FoilApp {
                 } else {
                     self.focus_timeline_channel(channel, window, cx);
                 }
+            } else {
+                self.reconcile_clip_selection(delta.as_deref(), undo, lost_channel, window, cx);
             }
+            self.sync_adjustments(window, cx);
             self.refresh_waveforms(window);
         } else {
             self.mix_changed(window, cx);
@@ -399,32 +499,38 @@ impl FoilApp {
     fn structure_changed(
         &mut self,
         old_selected_row: Option<usize>,
+        clip_edit: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         self.time.clear_drop_preview();
         self.time.cancel_loop_drag();
-        if let Some(audio) = &mut self.audio {
-            audio.set_project(&self.session);
-            self.sync_audio_status(cx);
+        if clip_edit && self.audio.as_ref().is_some_and(|audio| audio.project_ready) {
+            self.normalize_audio_loop();
+            let range = self.audio_loop();
+            if let Some(audio) = &mut self.audio {
+                audio.apply_clip_edit(&self.session, range);
+            }
+        } else {
+            if let Some(audio) = &mut self.audio {
+                audio.set_project(&self.session);
+            }
+            self.reconcile_audio_loop(cx);
         }
+        self.sync_audio_status(cx);
+        self.ensure_audio_clock(cx);
         let end = self.session.end_time();
         self.transport.beat = self.transport.beat.min(self.session.tempo().beat_at(end));
-        if end == foil_project::time::Time::ZERO {
-            self.transport.looping = false;
-        }
-        self.reconcile_audio_loop(cx);
         self.time.connect(&self.session, window, cx);
         self.adjustments.reconcile(&self.session, window, cx);
         self.reconcile_adjustment(window, cx);
         self.reconcile_mixer();
         self.browser.reconcile(&self.session);
-        let lost_clip = self
-            .last_clips
-            .get(&self.selected)
-            .is_some_and(|id| self.time.clip(*id).is_none());
-        self.last_clips
-            .retain(|_, clip| self.time.clip(*clip).is_some());
+        self.last_clips.retain(|channel, clip| {
+            self.time
+                .clip(*clip)
+                .is_some_and(|c| c.channel() == *channel)
+        });
         let lost_channel = self.session.channel(self.selected).is_none();
         if lost_channel {
             self.selected = self
@@ -432,21 +538,10 @@ impl FoilApp {
                 .track_near(old_selected_row.unwrap_or_default())
                 .unwrap_or(ChannelId::Master);
         }
-        if !self.last_clips.contains_key(&self.selected)
-            && let Some(clip) = self.time.first_clip(self.selected)
-        {
-            self.last_clips.insert(self.selected, clip);
-        }
-        if self.clip_id().is_none() && self.panels.dock == Some(Dock::Edit) {
-            self.panels.set_dock(None);
-        }
-        if lost_channel || lost_clip {
-            self.focus_timeline_channel(self.selected, window, cx);
-        }
         if let Some(waveforms) = &mut self.waveforms {
             waveforms.reconcile(&self.session);
         }
-        self.sync_adjustments(window, cx);
+        lost_channel
     }
 
     fn mix_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -464,6 +559,7 @@ impl FoilApp {
 
     pub fn show_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.clip_id().is_some() {
+            self.cancel_clip_gesture(cx);
             self.end_adjustment_drag(window, cx);
             self.panels.set_dock(Some(Dock::Edit));
             self.refresh_waveforms(window);
@@ -482,7 +578,7 @@ impl FoilApp {
             || self.draft.read(cx).is_composing()
     }
     fn navigate_history(&mut self, cmd: Command, w: &mut Window, cx: &mut Context<Self>) {
-        if self.typing(w, cx) || self.composing(cx) || self.audio_modal() {
+        if self.typing(w, cx) || self.composing(cx) || self.audio_modal() || self.replacing() {
             cx.propagate();
             return;
         }
@@ -496,6 +592,7 @@ impl FoilApp {
         self.execute(cmd, w, cx);
     }
     pub fn toggle_dock(&mut self, dock: Dock, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_clip_gesture(cx);
         self.cancel_adjustment(window, cx);
         if self.panels.dock == Some(dock) && self.layout(window).show_dock {
             self.panels.set_dock(None);
@@ -509,6 +606,7 @@ impl FoilApp {
         cx.notify();
     }
     pub fn side(&mut self, side: Option<Side>, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_clip_gesture(cx);
         self.cancel_adjustment(window, cx);
         if side == Some(Side::Browser) && self.panels.side != side {
             self.previous_side = self.panels.side;
@@ -532,6 +630,7 @@ impl FoilApp {
         self.side(side, window, cx);
     }
     fn toggle_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_clip_gesture(cx);
         self.end_adjustment_drag(window, cx);
         self.panels.toggle_inspector(self.layout(window).width);
         self.resize_timeline(window);
@@ -540,6 +639,7 @@ impl FoilApp {
     }
 
     fn toggle_overview(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.cancel_clip_gesture(cx);
         self.panels.overview = Some(self.layout(window).overview == 0.);
         self.refresh_waveforms(window);
         cx.notify();
@@ -613,6 +713,7 @@ impl FoilApp {
             .child(view)
             .when(!demo, |bar| {
                 bar.child(self.import_button("import-wav", m::import::IMPORT_WAV, false))
+                    .children(self.clip_toolbar(l, cx))
                     .when(l.output_summary(), |bar| {
                         bar.children(self.output_button(false, cx))
                     })
@@ -642,11 +743,13 @@ impl FoilApp {
                     })
                     .on_click(cx.listener(|app, _, w, cx| app.execute(Command::Redo, w, cx))),
             )
-            .child(
-                button("overview-toggle", m::OVERVIEW)
-                    .selected(l.overview > 0.)
-                    .on_click(cx.listener(|app, _, w, cx| app.toggle_overview(w, cx))),
-            )
+            .when(demo || l.width >= 768., |bar| {
+                bar.child(
+                    button("overview-toggle", m::OVERVIEW)
+                        .selected(l.overview > 0.)
+                        .on_click(cx.listener(|app, _, w, cx| app.toggle_overview(w, cx))),
+                )
+            })
             .child(div().flex_1())
             .children(self.output_summary(l.output_summary(), cx))
             .children(self.import_feedback(cx))
@@ -958,11 +1061,13 @@ impl Render for FoilApp {
             .text_size(theme::LABEL_SIZE)
             .relative()
             .track_focus(&self.focus)
+            .map(|root| self.clip_handlers(root, cx))
             .key_context(
                 if self.mixer.overlay_open()
                     || self.adjustments.editing()
                     || self.import.modal()
                     || self.audio_modal()
+                    || self.replacing()
                 {
                     "FoilModal"
                 } else {
@@ -980,13 +1085,16 @@ impl Render for FoilApp {
                     cx.propagate();
                     return;
                 }
-                if !a.close_audio_output(w, cx)
+                if !a.cancel_replace(w, cx)
+                    && !a.close_audio_output(w, cx)
                     && !(a.import.modal() && a.cancel_import(w, cx))
                     && !a.cancel_adjustment(w, cx)
                     && !a.dismiss_mixer(w, cx)
                     && !a.cancel_import(w, cx)
                     && !a.clear_drop_preview(cx)
                     && !a.cancel_loop_drag(cx)
+                    && !a.cancel_clip_gesture(cx)
+                    && !a.clear_clip_selection(w, cx)
                 {
                     cx.propagate();
                 }
@@ -1018,6 +1126,7 @@ impl Render for FoilApp {
                 }
             }))
             .on_action(cx.listener(|a, _: &Arrange, w, cx| {
+                a.cancel_clip_gesture(cx);
                 a.end_adjustment_drag(w, cx);
                 a.panels.arrange();
                 a.focus.focus(w, cx);
@@ -1051,6 +1160,7 @@ impl Render for FoilApp {
             .on_action(cx.listener(|a, _: &History, w, cx| a.side(Some(Side::History), w, cx)))
             .on_action(cx.listener(|_, _: &SwitchTheme, _, cx| theme::change(!theme::dark(cx), cx)))
             .on_drag_move(cx.listener(|a, e: &DragMoveEvent<Split>, w, cx| {
+                a.cancel_clip_gesture(cx);
                 let split = *e.drag(cx);
                 let at = e.event.position;
                 let l = a.layout(w);
@@ -1072,6 +1182,7 @@ impl Render for FoilApp {
             .children(self.numeric_overlay(window, cx))
             .children(self.import_overlay(cx))
             .children(self.output_overlay(cx))
+            .children(self.replace_overlay(cx))
     }
 }
 impl Render for Split {

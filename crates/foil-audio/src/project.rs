@@ -16,8 +16,9 @@ use foil_project::{
 };
 
 use crate::{
-    AudioError, ClipPlan, MAX_TRACKS, MasterMix, MediaKey, MixSlot, MixState, ProjectPlan,
-    SourceChannels, SourceError, SourceOpener, SourceReader, StructureKey, TrackMix, TrackPlan,
+    AudioError, ClipPlan, INVALID_SOURCE_RANGE, MAX_TRACKS, MasterMix, MediaKey, MixSlot, MixState,
+    ProjectPlan, SourceChannels, SourceError, SourceOpener, SourceReader, StructureKey, TrackMix,
+    TrackPlan,
 };
 
 pub(crate) fn structure(session: &Session) -> StructureKey {
@@ -68,41 +69,52 @@ impl SessionMix {
             });
         }
         let mut sources = WavSources::default();
-        let mut keys = HashMap::with_capacity(session.media_sources().len());
+        let mut media_plans = HashMap::with_capacity(session.media_sources().len());
         for source in session.media_sources() {
+            let fingerprint = source.fingerprint();
             let mut hash = DefaultHasher::new();
-            source.fingerprint().hash(&mut hash);
+            fingerprint.hash(&mut hash);
             let key = MediaKey {
                 id: source.id().get(),
                 fingerprint: hash.finish(),
             };
-            keys.insert(source.id(), key);
+            let duration = Time::from_frames(fingerprint.total_frames(), fingerprint.rate_hz())
+                .map_err(|_| AudioError::Plan(INVALID_SOURCE_RANGE))?;
+            let channels = if fingerprint.channels() == 1 {
+                SourceChannels::Mono
+            } else {
+                SourceChannels::Stereo
+            };
+            media_plans.insert(source.id(), (key, duration, channels));
             sources.0.insert(key, source.clone());
         }
         for clip in session.clips() {
             let Material::Wav(media) = *clip.material() else {
                 continue;
             };
-            let (ClipId::Audio(id), Some(time), Some(frames)) =
-                (clip.id(), clip.time_range(), clip.source_frames())
-            else {
+            let (ClipId::Audio(id), Some(time)) = (clip.id(), clip.time_range()) else {
                 return Err(AudioError::Plan(
                     "A WAV clip is missing its playback range.",
                 ));
             };
-            let key = keys[&media];
-            let source = sources.0[&key].fingerprint();
-            let offset = Time::from_frames(frames.start, source.rate_hz())?;
-            plans[slots[&clip.channel()]].clips.push(ClipPlan {
+            let &(key, duration, channels) = media_plans
+                .get(&media)
+                .ok_or(AudioError::Plan("A WAV clip refers to missing media."))?;
+            let track = slots
+                .get(&clip.channel())
+                .and_then(|&slot| plans.get_mut(slot))
+                .ok_or(AudioError::Plan("A WAV clip has no source track."))?;
+            let source = clip
+                .source_time_range()
+                .filter(|source| source.start < source.end && source.end <= duration)
+                .ok_or(AudioError::Plan(INVALID_SOURCE_RANGE))?;
+            track.clips.push(ClipPlan {
                 id,
                 media: key,
-                channels: if source.channels() == 1 {
-                    SourceChannels::Mono
-                } else {
-                    SourceChannels::Stereo
-                },
+                channels,
                 range_ticks: time.start.ticks()..time.end.ticks(),
-                source_start_ticks: offset.ticks(),
+                source_start_ticks: source.start.ticks(),
+                source_duration_ticks: duration.ticks(),
             });
         }
         for track in &mut plans {

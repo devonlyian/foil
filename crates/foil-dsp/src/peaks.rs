@@ -33,7 +33,7 @@ pub struct Peak {
 }
 
 impl Peak {
-    fn merge(self, other: Self) -> Self {
+    pub fn merge(self, other: Self) -> Self {
         Self {
             min: self.min.min(other.min),
             max: self.max.max(other.max),

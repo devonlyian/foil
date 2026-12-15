@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use foil_project::time::{TICKS_PER_SECOND, TempoMap};
+
 pub(crate) const PLAY: &str = "Play";
 pub(crate) const PAUSE: &str = "Pause";
 pub(crate) const PLAY_AT_END: &str = "Return to song start or seek before playing";
@@ -32,10 +34,25 @@ pub(crate) fn bar_position(bar: usize, beat: usize, subdivision: usize) -> Strin
     format!("{bar:03}.{beat:02}.{subdivision:02}")
 }
 
-pub(crate) fn loop_bounds(start: f64, end: f64) -> String {
+pub(crate) fn subgrid_time(tempo: TempoMap, beat: f64) -> Option<String> {
+    let time = tempo.time_at(beat).ok()?;
+    let snapped = tempo.time_at((beat * 4.).round() / 4.);
+    (snapped != Ok(time)).then(|| {
+        elapsed_time(Duration::from_millis(
+            time.ticks() / (TICKS_PER_SECOND / 1000),
+        ))
+    })
+}
+
+pub(crate) fn loop_bounds(tempo: TempoMap, start: f64, end: f64) -> String {
     let position = |beat: f64| {
         let steps = (beat * 4.).round() as usize;
-        bar_position(steps / 16 + 1, steps / 4 % 4 + 1, steps % 4 + 1)
+        let base = bar_position(steps / 16 + 1, steps / 4 % 4 + 1, steps % 4 + 1);
+        if let Some(time) = subgrid_time(tempo, beat) {
+            format!("{base} ({time})")
+        } else {
+            base
+        }
     };
     format!("Loop {} – {}", position(start), position(end))
 }
@@ -61,4 +78,21 @@ pub(crate) fn elapsed_time(elapsed: Duration) -> String {
 
 pub(crate) fn tempo(bpm: f64) -> String {
     format!("{bpm:.2} BPM")
+}
+
+#[cfg(test)]
+mod tests {
+    use foil_project::time::TempoMap;
+
+    use super::loop_bounds;
+
+    #[test]
+    fn unsnapped_loop_names_each_free_boundary_without_changing_grid_labels() {
+        let tempo = TempoMap::audio();
+        assert_eq!(loop_bounds(tempo, 1., 3.), "Loop 001.02.01 – 001.04.01");
+        assert_eq!(
+            loop_bounds(tempo, 1.125, 3.),
+            "Loop 001.02.02 (00:00.562) – 001.04.01"
+        );
+    }
 }

@@ -2,12 +2,15 @@ use crate::messages::timeline::db;
 use foil_project::{
     review::{Row, Status},
     session::{Channel, ChannelId, DeviceId},
+    time::Time,
 };
+use std::{ops::Range, time::Duration};
 
 pub(crate) const INSERTS: &str = "Inserts";
 pub(crate) const SENDS: &str = "Sends";
 pub(crate) const OUTPUT_BUS: &str = "Stereo out";
 pub(crate) const CLIP: &str = "Clip";
+pub(crate) const TIME_RANGE: &str = "Time range";
 pub(crate) const GAIN: &str = "Gain";
 pub(crate) const PAN: &str = "Pan";
 pub(crate) const CLOSE: &str = "Close";
@@ -28,6 +31,7 @@ pub(crate) const EQ_WRITE_SCOPE: &str =
 pub(crate) const VISUAL_DEVICE: &str =
     "Visual settings only. No plug-in or signal processing is running.";
 pub(crate) const NO_CLIP: &str = "This channel has no clip.";
+pub(crate) const NO_CLIP_SELECTED: &str = "No clip selected";
 pub(crate) const SILENCE: &str = "−∞";
 pub(crate) const LEVEL_UNIT: &str = "dBFS";
 pub(crate) const GAIN_UNIT: &str = "dB";
@@ -147,14 +151,43 @@ pub(crate) fn track_route(file: Option<&str>, track: &str) -> String {
     }
 }
 
-pub(crate) fn source_info(rate_hz: u32, channels: u16, seconds: f64) -> String {
-    let layout = if channels == 1 { "Mono" } else { "Stereo" };
-    let elapsed = super::transport::elapsed_time(std::time::Duration::from_secs_f64(seconds));
-    format!("{} · {layout} · {elapsed}", super::output::rate(rate_hz))
+fn elapsed(time: Time) -> String {
+    super::transport::elapsed_time(Duration::from_secs_f64(time.seconds()))
 }
 
-pub(crate) fn overview_source(metadata: &str, gain: f32) -> String {
-    format!("{metadata} · Clip gain {}", db(gain))
+pub(crate) fn source_info(rate_hz: u32, channels: u16, duration: Time) -> String {
+    let layout = if channels == 1 { "Mono" } else { "Stereo" };
+    format!(
+        "{} · {layout} · File {}",
+        super::output::rate(rate_hz),
+        elapsed(duration)
+    )
+}
+
+pub(crate) fn clip_source(source: Range<Time>) -> String {
+    let duration = Time::from_ticks(source.end.ticks() - source.start.ticks());
+    format!(
+        "Clip {} · Source {}–{}",
+        elapsed(duration),
+        elapsed(source.start),
+        elapsed(source.end)
+    )
+}
+
+pub(crate) fn primary_clip(count: usize) -> String {
+    format!("Primary clip · {count} selected")
+}
+
+pub(crate) fn time_range(count: usize, time: &Range<Time>) -> (String, String) {
+    let noun = if count == 1 { "track" } else { "tracks" };
+    (
+        format!("{count} {noun}"),
+        format!("{}–{}", elapsed(time.start), elapsed(time.end)),
+    )
+}
+
+pub(crate) fn overview_source(route: &str, metadata: &str, bounds: &str, gain: f32) -> String {
+    format!("{bounds} · {route} · {metadata} · Clip gain {}", db(gain))
 }
 
 pub(crate) fn slot_list_name(channel: &str, inserts: bool, count: usize) -> String {

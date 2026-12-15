@@ -16,8 +16,7 @@ impl FoilApp {
         };
         let pending: Vec<_> = self
             .session
-            .media_sources()
-            .iter()
+            .media_in_use()
             .filter_map(|source| {
                 let path = source.fingerprint().path();
                 (!source.is_offline() && !storage::is_collected(project_dir, path))

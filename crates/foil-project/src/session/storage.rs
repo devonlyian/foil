@@ -152,8 +152,7 @@ impl Session {
         }
         let value = |param| self.value(param).expect("stored mixer parameter");
         let media = self
-            .media_sources()
-            .iter()
+            .media_in_use()
             .map(|media| {
                 let source = media.fingerprint();
                 let path = source.path();

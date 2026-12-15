@@ -473,6 +473,25 @@ impl Session {
             .map(|ix| &self.media[ix])
     }
 
+    /// Media referenced by at least one clip, in ID order. The session keeps media whose
+    /// clips were deleted so Undo can restore them, but saving, relinking and collecting
+    /// skip it because nothing plays it.
+    pub fn media_in_use(&self) -> impl Iterator<Item = &MediaSource> + Clone {
+        let mut used: Vec<MediaId> = self
+            .clips
+            .iter()
+            .filter_map(|clip| match clip.material() {
+                Material::Wav(media) => Some(*media),
+                Material::Audio(_) | Material::Midi(_) => None,
+            })
+            .collect();
+        used.sort_unstable();
+        used.dedup();
+        self.media
+            .iter()
+            .filter(move |media| used.binary_search(&media.id()).is_ok())
+    }
+
     pub fn value(&self, p: Param) -> Option<f32> {
         self.mix.values.get(&p).copied()
     }

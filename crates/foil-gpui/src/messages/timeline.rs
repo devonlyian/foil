@@ -1,0 +1,67 @@
+use crate::review::{Block, Row};
+
+pub(crate) const TRACKS: &str = "Tracks";
+pub(crate) const OVERVIEW: &str = "Arrangement Overview";
+pub(crate) const OVERVIEW_PAN: &str =
+    "Drag or use Left and Right to pan without moving the playhead";
+pub(crate) const RULER: &str = "Time ruler";
+pub(crate) const RULER_SEEK: &str =
+    "Click to seek or use Left and Right to move by a sixteenth note";
+pub(crate) const INTRO: &str = "Intro";
+pub(crate) const VERSE: &str = "Verse";
+pub(crate) const CHORUS: &str = "Chorus";
+pub(crate) const ARM: &str = "Record arm";
+pub(crate) const MONITOR: &str = "Input monitoring";
+pub(crate) const RECORD_UNAVAILABLE: &str = "Record arm requires an audio engine";
+pub(crate) const MONITOR_UNAVAILABLE: &str = "Input monitoring requires an audio engine";
+pub(crate) const MUTE: &str = "Mute";
+pub(crate) const SOLO: &str = "Solo";
+pub(crate) const GAIN: &str = "Track gain";
+pub(crate) const CLIP_EDIT: &str = "Double-click or press Enter to open Edit";
+
+pub(crate) fn db(value: f32) -> String {
+    let sign = if value.is_sign_negative() { "−" } else { "" };
+    format!("{sign}{:.1} dB", value.abs())
+}
+
+pub(crate) fn review_value(row: Row, compact: bool) -> String {
+    if let Some(work) = row
+        .working
+        .filter(|_| row.status == crate::review::Status::Applied)
+    {
+        if compact {
+            "Applied".into()
+        } else {
+            format!("Applied {}", db(work.db))
+        }
+    } else if compact {
+        format!("Δ {}", db(row.proposed.db).trim_end_matches(" dB"))
+    } else {
+        format!("Δ EQ {}", db(row.proposed.db))
+    }
+}
+
+pub(crate) fn review_description(row: Row) -> String {
+    let value = review_value(row, false);
+    let reason = match row.block {
+        Some(Block::EqBypassed) => "EQ bypassed. Enable EQ to restore the path.",
+        Some(Block::ChannelMuted) => "Track muted. Unmute the track to restore the path.",
+        Some(Block::MasterMuted) => "Master muted. Unmute Master to restore the path.",
+        Some(Block::OtherSolo) => {
+            "Another track is soloed. Solo this track too or clear the other solos."
+        }
+        Some(Block::Conflict) => "The working EQ changed. Review or uncheck this proposal.",
+        None => return value,
+    };
+    format!("{value} · {reason}")
+}
+
+pub(crate) fn review_block(row: Row) -> Option<&'static str> {
+    Some(match row.block? {
+        Block::EqBypassed => "EQ bypassed",
+        Block::ChannelMuted => "Track muted",
+        Block::MasterMuted => "Master muted",
+        Block::OtherSolo => "Other track soloed",
+        Block::Conflict => "EQ changed",
+    })
+}

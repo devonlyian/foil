@@ -189,6 +189,15 @@ impl AssistantState {
         self.generation
     }
 
+    pub(crate) fn sync_default_tempo(
+        &self,
+        bpm: u16,
+        window: &mut Window,
+        cx: &mut Context<FoilApp>,
+    ) {
+        self.scope.sync_default_tempo(bpm, window, cx);
+    }
+
     pub(crate) fn branch_changed(&mut self) {
         self.revoke();
         self.coordinator = Coordinator::default();

@@ -9,7 +9,10 @@ use foil_project::{
     session::{ChannelId, Clip, ClipId, Session, editing::Selection, midi::EventId},
     time::{MIDI_PPQ, Time},
 };
-use gpui_kit::{component::input::InputState, *};
+use gpui_kit::{
+    component::input::{InputEvent, InputState},
+    *,
+};
 
 use crate::{
     arrange::FoilApp,
@@ -31,6 +34,8 @@ pub(super) struct ScopeForm {
     pub(super) start: Entity<InputState>,
     pub(super) end: Entity<InputState>,
     pub(super) tempo: Entity<InputState>,
+    tempo_explicit: bool,
+    _tempo_events: Subscription,
     pub(super) key: Entity<InputState>,
     pub(super) budget: Entity<InputState>,
     pub(super) branch: Entity<InputState>,
@@ -114,6 +119,13 @@ impl ScopeForm {
         let input = |value: String, window: &mut Window, cx: &mut Context<FoilApp>| {
             cx.new(|cx| InputState::new(window, cx).default_value(value))
         };
+        let tempo = input(session.tempo().bpm().to_string(), window, cx);
+        let tempo_events = cx.subscribe(&tempo, |app, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                app.assistant.scope.tempo_explicit = true;
+                cx.notify();
+            }
+        });
         Self {
             target: if empty_project(session) {
                 Target::New
@@ -122,7 +134,9 @@ impl ScopeForm {
             },
             start: input("1".into(), window, cx),
             end: input("8".into(), window, cx),
-            tempo: input(session.tempo().bpm().to_string(), window, cx),
+            tempo,
+            tempo_explicit: false,
+            _tempo_events: tempo_events,
             key: input(String::new(), window, cx),
             budget: input(String::new(), window, cx),
             branch: input(String::new(), window, cx),
@@ -148,11 +162,26 @@ impl ScopeForm {
         .into_iter()
     }
 
-    pub(super) fn set(
+    pub(super) fn sync_default_tempo(
+        &self,
+        bpm: u16,
+        window: &mut Window,
+        cx: &mut Context<FoilApp>,
+    ) {
+        if !self.tempo_explicit {
+            let value = bpm.to_string();
+            if self.tempo.read(cx).value().as_ref() != value {
+                // A project-driven value update does not emit InputEvent::Change.
+                self.tempo
+                    .update(cx, |input, cx| input.set_value(value, window, cx));
+            }
+        }
+    }
+
+    fn set(
         &mut self,
         target: Target,
         range: Range<u64>,
-        session: &Session,
         window: &mut Window,
         cx: &mut Context<FoilApp>,
     ) {
@@ -168,11 +197,7 @@ impl ScopeForm {
         } else {
             (range.start, range.end)
         };
-        for (input, value) in [
-            (&self.start, start_value),
-            (&self.end, end_value),
-            (&self.tempo, u64::from(session.tempo().bpm())),
-        ] {
+        for (input, value) in [(&self.start, start_value), (&self.end, end_value)] {
             input.update(cx, |input, cx| {
                 input.set_value(value.to_string(), window, cx)
             });
@@ -244,7 +269,10 @@ impl ScopeForm {
                     .map(|(_, note, _)| note.id),
             );
         }
-        let tempo = if matches!(self.target, Target::New) && empty_project(session) {
+        let tempo = if self.tempo_explicit
+            && matches!(self.target, Target::New)
+            && empty_project(session)
+        {
             let bpm: u16 = self
                 .tempo
                 .read(cx)
@@ -371,7 +399,7 @@ impl FoilApp {
         } else if let Some(range) = range {
             self.assistant
                 .scope
-                .set(Target::Tracks(tracks), range, &self.session, window, cx);
+                .set(Target::Tracks(tracks), range, window, cx);
             self.assistant.scope.clips = clips;
             self.assistant.scope.notes = notes;
             self.assistant.notice = None;
@@ -403,7 +431,6 @@ impl FoilApp {
         self.assistant.scope.set(
             target,
             range.unwrap_or(cursor..cursor.saturating_add(BAR)),
-            &self.session,
             window,
             cx,
         );

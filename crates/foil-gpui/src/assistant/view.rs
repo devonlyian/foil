@@ -569,7 +569,8 @@ impl FoilApp {
                 p,
             ))
             .child(caption(m::permissions(disclosure.mode).text(cx), p))
-            .child(caption(
+            .child(status(
+                "assistant-disclosure-scope",
                 m::scope(
                     locale,
                     &target,

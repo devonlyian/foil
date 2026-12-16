@@ -461,6 +461,8 @@ impl FoilApp {
         // Keep the document, chat and output engine (including the Panic latch).
         // Only the arrangement and its per-branch controls are now different.
         self.assistant.branch_changed();
+        self.assistant
+            .sync_default_tempo(self.session.tempo().bpm(), window, cx);
         self.stop_playback(cx);
         self.clear_music_comparison(cx);
         self.reset_recording(cx);
@@ -821,11 +823,12 @@ impl FoilApp {
                 } else {
                     (before, after)
                 };
-                // When output is unavailable, the UI cursor still keeps its absolute time.
-                if old != new
-                    && let Ok(time) = old.time_at(self.transport.beat)
-                {
-                    self.transport.beat = new.beat_at(time);
+                if old != new {
+                    self.assistant.sync_default_tempo(new.bpm(), window, cx);
+                    // When output is unavailable, the UI cursor still keeps its absolute time.
+                    if let Ok(time) = old.time_at(self.transport.beat) {
+                        self.transport.beat = new.beat_at(time);
+                    }
                 }
             }
             let delta = match &applied {

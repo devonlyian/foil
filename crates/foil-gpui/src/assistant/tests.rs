@@ -350,6 +350,154 @@ async fn wait_for_status(cx: &mut TestAppContext, handle: AnyWindowHandle, statu
 }
 
 #[gpui_kit::test]
+async fn assistant_default_tempo_follows_the_song_until_the_user_edits_it(cx: &mut TestAppContext) {
+    use foil_ai::coordinator::Targets;
+    use foil_project::session::versions::{VersionFrom, VersionOp};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::start();
+    fixture.configure(dir.path(), cx);
+    cx.update(crate::initialize).unwrap();
+    let (engine, _output) = AudioEngine::with_manual_output(48_000).unwrap();
+    let (handle, view) =
+        open_mode(cx, 1440., 900., SessionMode::ManualAudio(Box::new(engine))).await;
+    let main = cx.update(|cx| view.read(cx).session.versions().active_branch());
+    act(cx, handle, |w, cx| {
+        view.update(cx, |app, cx| {
+            app.request_version(
+                VersionOp::CreateBranch {
+                    name: "Original tempo".into(),
+                    from: VersionFrom::Working,
+                    switch: false,
+                },
+                w,
+                cx,
+            )
+            .unwrap_or_else(|notice| panic!("{}", notice.render(cx)));
+        });
+    });
+    cx.run_until_parked();
+    let original = cx.update(|cx| {
+        view.read(cx)
+            .session
+            .versions()
+            .branches()
+            .find(|branch| branch.name() == "Original tempo")
+            .unwrap()
+            .id()
+    });
+    act(cx, handle, |w, cx| {
+        w.click("tempo", cx);
+        w.input("92", cx);
+        w.press("enter", cx);
+    });
+    cx.run_until_parked();
+    act(cx, handle, |w, cx| {
+        assert_eq!(view.read(cx).session.tempo().bpm(), 92);
+        w.click("view", cx);
+        let mut menu = w.within("popup-menu");
+        let item = menu
+            .find_by_label("Assistant")
+            .path()
+            .last()
+            .unwrap()
+            .clone();
+        menu.click(item, cx);
+    });
+    cx.run_until_parked();
+    act(cx, handle, |w, _| {
+        assert_eq!(w.find("assistant-tempo").value(), Some("92"));
+    });
+    disclose(cx, handle, &view, AGENT, "Compose eight bars.");
+    act(cx, handle, |w, cx| {
+        assert_eq!(
+            w.find("assistant-disclosure-scope").label(),
+            Some("New Foil Piano · Pulses [0, 30720) · 4/4 · 92 BPM"),
+        );
+        let app = view.read(cx);
+        let music = app.assistant.coordinator.disclosure().unwrap().music;
+        assert!(matches!(
+            music.targets,
+            Targets::NewInstrument { tempo_bpm: None }
+        ));
+        w.click("assistant-edit-request", cx);
+        w.click("undo", cx);
+        assert_eq!(w.find("assistant-tempo").value(), Some("120"));
+        w.click("redo", cx);
+        assert_eq!(w.find("assistant-tempo").value(), Some("92"));
+    });
+
+    let change_branch = |cx: &mut TestAppContext, id| {
+        act(cx, handle, |w, cx| {
+            view.update(cx, |app, cx| {
+                app.request_version(VersionOp::Switch(id), w, cx)
+                    .unwrap_or_else(|notice| panic!("{}", notice.render(cx)));
+            });
+        });
+        cx.run_until_parked();
+        act(cx, handle, |w, cx| {
+            assert_eq!(view.read(cx).session.versions().active_branch(), id);
+            reveal(w, "assistant-target", cx);
+            w.click("assistant-target", cx);
+            let mut menu = w.within("popup-menu");
+            let item = menu
+                .find_by_label("New Foil Piano")
+                .path()
+                .last()
+                .unwrap()
+                .clone();
+            menu.click(item, cx);
+        });
+        cx.run_until_parked();
+    };
+    change_branch(cx, original);
+    act(cx, handle, |w, cx| {
+        reveal(w, "assistant-tempo", cx);
+        assert_eq!(w.find("assistant-tempo").value(), Some("120"));
+        w.click("assistant-tempo", cx);
+        w.press("secondary-a", cx);
+        // Re-enter the same number; it is now an explicit override, not a default.
+        w.input("120", cx);
+    });
+    change_branch(cx, main);
+    act(cx, handle, |w, cx| {
+        assert_eq!(view.read(cx).session.tempo().bpm(), 92);
+        assert_eq!(w.find("assistant-tempo").value(), Some("120"));
+    });
+    disclose(
+        cx,
+        handle,
+        &view,
+        AGENT,
+        "Compose eight bars at the requested tempo.",
+    );
+    act(cx, handle, |w, cx| {
+        assert_eq!(
+            w.find("assistant-disclosure-scope").label(),
+            Some("New Foil Piano · Pulses [0, 30720) · 4/4 · 120 BPM"),
+        );
+        let app = view.read(cx);
+        let music = app.assistant.coordinator.disclosure().unwrap().music;
+        assert!(matches!(
+            music.targets,
+            Targets::NewInstrument {
+                tempo_bpm: Some(120)
+            }
+        ));
+    });
+    send(cx, handle);
+    fixture.receive(cx, handle).await.reply(proposal(note()));
+    wait_for_status(cx, handle, "Proposal ready for review").await;
+    cx.update(|cx| {
+        let app = view.read(cx);
+        let review = app.assistant.review.as_ref().unwrap();
+        let candidate = review.proposal().candidate_with(review.checked()).unwrap();
+        assert_eq!(candidate.tempo().bpm(), 120);
+        assert_eq!(app.session.tempo().bpm(), 92);
+    });
+}
+
+#[gpui_kit::test]
 async fn assistant_applies_only_the_auditioned_eight_bar_piano_as_one_edit(
     cx: &mut TestAppContext,
 ) {

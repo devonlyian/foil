@@ -1,11 +1,13 @@
 //! Disk-streamed stereo playback, mixing, offline WAV export, and output device control.
 
+mod audition;
 mod device;
 mod engine;
 mod export;
 mod midi;
 mod piano;
 mod project;
+mod range_render;
 pub mod recording;
 mod render;
 mod streaming;
@@ -13,6 +15,11 @@ mod streaming;
 use std::{error::Error, ops::Range, sync::Arc};
 
 pub use cpal::DeviceId;
+
+pub use audition::{
+    AuditionCache, AuditionError, AuditionJob, AuditionPair, AuditionRate, AuditionReport,
+    AuditionSide, AuditionState, AuditionStatus,
+};
 
 pub use device::{
     BufferChoice, BufferSupport, DeviceCatalog, DeviceConfig, DeviceRecord, OutputChoice,
@@ -56,7 +63,7 @@ pub(crate) enum SourceChannels {
 }
 
 /// A clip's range is absolute and half-open.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClipPlan {
     pub id: u64,
     pub range_ticks: Range<u64>,
@@ -64,7 +71,7 @@ pub(crate) struct ClipPlan {
     pub fades: FadePlan,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct FadePlan {
     pub in_ticks: u64,
     pub out_ticks: u64,
@@ -72,7 +79,7 @@ pub(crate) struct FadePlan {
     pub crossfade: Option<[u64; 2]>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ClipSource {
     Wav {
         media: MediaKey,
@@ -91,7 +98,7 @@ pub(crate) enum TrackKind {
     Instrument,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TrackPlan {
     pub id: u64,
     pub kind: TrackKind,

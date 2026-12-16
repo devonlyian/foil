@@ -1937,9 +1937,11 @@ impl Session {
             let mut merged = Vec::with_capacity(self.clips.len() - removed.len() + added.len());
             let mut removed = removed.iter().peekable();
             let mut added = added.iter().peekable();
-            for clip in std::mem::take(&mut self.clips) {
+            let clips = Arc::make_mut(&mut self.clips);
+            let values = &mut Arc::make_mut(&mut self.mix).values;
+            for clip in std::mem::take(clips) {
                 while let Some((added, gain)) = added.next_if(|(item, _)| item.id() <= clip.id()) {
-                    self.mix.values.insert(added.param(), *gain);
+                    values.insert(added.param(), *gain);
                     merged.push(Arc::clone(added));
                 }
                 if removed
@@ -1948,14 +1950,14 @@ impl Session {
                 {
                     merged.push(clip);
                 } else if merged.last().is_none_or(|item| item.id() != clip.id()) {
-                    self.mix.values.remove(&clip.param());
+                    values.remove(&clip.param());
                 }
             }
             merged.extend(added.map(|(clip, gain)| {
-                self.mix.values.insert(clip.param(), *gain);
+                values.insert(clip.param(), *gain);
                 Arc::clone(clip)
             }));
-            self.clips = merged;
+            *clips = merged;
         }
         if let Some((before, after)) = &delta.fades.crossfades {
             self.crossfades = Arc::clone(if forward { after } else { before });

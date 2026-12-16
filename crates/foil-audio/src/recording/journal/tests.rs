@@ -6,6 +6,7 @@ use std::{
 use foil_project::session::{
     ChannelId, Command as Edit, Param,
     storage::{SaveTarget, save_project},
+    versions::{VersionFrom, VersionOp, VersionReason},
 };
 use serde_json::{Value, json};
 
@@ -59,11 +60,60 @@ fn discovers_saved_project_runs_and_retains_the_exact_base_snapshot() {
             .unwrap()
             .ends_with("guide-1.wav")
     );
-    let base = entry.read_base().unwrap();
-    let sources = base.resolve_media(Some(entry.directory()), |_| None);
-    let restored = Session::from_project_file(base, Some(entry.directory()), sources).unwrap();
+    let restored = entry
+        .read_base()
+        .unwrap()
+        .open(Some(entry.directory()), |_| None)
+        .unwrap();
     assert_eq!(restored.value(Param::Gain(ChannelId::Master)), Some(-6.));
     assert_eq!(restored.to_project_file().unwrap(), snapshot);
+}
+
+#[test]
+fn journal_base_preserves_the_inactive_working_copy_and_uses_its_media_table() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (mut session, layout) = fixture(root);
+    let main = session.versions().active_branch();
+    let media_id = session.media_sources()[0].id();
+    let original_source = session.media_sources()[0].fingerprint().path().to_owned();
+    let transition = session
+        .prepare_version(VersionOp::Checkpoint {
+            label: "Guide".into(),
+            reason: VersionReason::Manual,
+        })
+        .unwrap();
+    session.commit_version(transition).unwrap();
+    let transition = session
+        .prepare_version(VersionOp::CreateBranch {
+            name: "Quiet".into(),
+            from: VersionFrom::Working,
+            switch: true,
+        })
+        .unwrap();
+    session.commit_version(transition).unwrap();
+    session
+        .execute(Edit::Set(Param::Gain(ChannelId::Master), -12.))
+        .unwrap();
+    let journal = RecordingJournal::new(root.join("recovery"));
+    let mut store =
+        TakeStore::new(&journal, None, session.to_project_file().unwrap(), layout).unwrap();
+    store.write_block(&[&[0.25; 2], &[-0.5; 4]]).unwrap();
+    drop(store);
+    let run = journal.leftovers().pop().unwrap().unwrap();
+    let mut restored = run
+        .read_base()
+        .unwrap()
+        .open(Some(run.directory()), |_| None)
+        .unwrap();
+    assert_eq!(restored.value(Param::Gain(ChannelId::Master)), Some(-12.));
+    let transition = restored.prepare_version(VersionOp::Switch(main)).unwrap();
+    restored.commit_version(transition).unwrap();
+    assert_eq!(restored.value(Param::Gain(ChannelId::Master)), Some(0.));
+    assert_eq!(
+        restored.media(media_id).unwrap().fingerprint().path(),
+        original_source
+    );
 }
 
 #[test]

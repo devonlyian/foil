@@ -1,7 +1,4 @@
-use foil_project::session::{
-    Command, EditError,
-    media::{MediaRelink, RelinkAction},
-};
+use foil_project::session::{Command, EditError, media::MediaRelink};
 
 use super::*;
 use crate::messages::import::file_name;
@@ -16,11 +13,11 @@ impl FoilApp {
         };
         let pending: Vec<_> = self
             .session
-            .media_in_use()
+            .version_media()
             .filter_map(|source| {
                 let path = source.fingerprint().path();
                 (!source.is_offline() && !storage::is_collected(project_dir, path))
-                    .then(|| (source.id(), path.to_owned()))
+                    .then(|| (source.id(), source.fingerprint().clone()))
             })
             .collect();
         if pending.is_empty() {
@@ -35,20 +32,32 @@ impl FoilApp {
         self.document.status = None;
         self.document.task = Some(cx.spawn_in(window, async move |view, cx| {
             let mut sources = Vec::with_capacity(total);
-            for (media, path) in pending {
+            let mut copies = std::collections::HashMap::new();
+            for (media, before) in pending {
                 let media_dir = Arc::clone(&media_dir);
                 let canceled = Arc::clone(&canceled);
-                let result = cx
-                    .background_spawn(async move {
+                let result = if let Some(after) = copies.get(&before) {
+                    Ok(foil_project::session::SourceInfo::clone(after))
+                } else {
+                    let original = before.clone();
+                    cx.background_spawn(async move {
+                        let path = original.path();
                         let collect = || -> anyhow::Result<_> {
-                            let copied = storage::collect_media(&path, &media_dir, &canceled)?;
+                            let copied = storage::collect_media(path, &media_dir, &canceled)?;
+                            if check_file(path)? != original {
+                                return Err(StorageError::RecordingChanged(path.to_owned()).into());
+                            }
                             check_file(&copied)
                         };
-                        collect().map_err(|error| notice!(m::collect_error, file = file_name(&path) => ref, error = error => detail))
+                        collect().map_err(|error| notice!(m::collect_error, file = file_name(path) => ref, error = error => detail))
                     })
-                    .await;
+                    .await
+                };
                 match result {
-                    Ok(source) => sources.push((media, source)),
+                    Ok(after) => {
+                        copies.entry(before.clone()).or_insert_with(|| after.clone());
+                        sources.push((media, before, after));
+                    }
                     Err(error) => {
                         view.update_in(cx, |app, _, cx| {
                             if app.current(id) {
@@ -85,11 +94,7 @@ impl FoilApp {
                     app.relink_error(Notice::detail(crate::messages::FAILED, EditError::StaleRelink));
                 } else {
                     app.execute(
-                        Command::RelinkMedia(MediaRelink::new(
-                            &app.session,
-                            RelinkAction::Collect,
-                            sources,
-                        )),
+                        Command::RelinkMedia(MediaRelink::collect(&app.session, sources)),
                         window,
                         cx,
                     );

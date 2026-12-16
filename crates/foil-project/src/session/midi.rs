@@ -702,12 +702,12 @@ impl Session {
         let mut delta = MidiDelta::new(self);
         delta.after_tempo = tempo(bpm)?;
         if delta.before_tempo != delta.after_tempo {
-            for take in &self.midi_takes {
+            for take in self.midi_takes.iter() {
                 let range = take.pulse_range();
                 span(delta.after_tempo, range.start, range.end - range.start)?;
             }
             delta.after_end = Time::ZERO;
-            for clip in &self.clips {
+            for clip in self.clips.iter() {
                 let end = if let Some(pulses) = clip.pulse_range() {
                     let after = span(delta.after_tempo, pulses.start, pulses.end - pulses.start)?;
                     let ClipSpan::Midi { time, .. } = &after else {
@@ -753,19 +753,29 @@ impl Session {
             for channel in &delta.channels {
                 self.init_track_values(channel);
             }
-            let ix = self.channels.len() - 1;
-            self.channels.splice(ix..ix, delta.channels.iter().cloned());
+            if !delta.channels.is_empty() {
+                let channels = Arc::make_mut(&mut self.channels);
+                let ix = channels.len() - 1;
+                channels.splice(ix..ix, delta.channels.iter().cloned());
+            }
             self.next_clip = self.next_clip.max(delta.next_clip);
             self.next_event = self.next_event.max(delta.next_event);
             if let Some(take) = delta.takes.last() {
                 self.next_take = self.next_take.max(take.id().get() + 1);
             }
-            self.midi_takes.extend(delta.takes.iter().cloned());
+            if !delta.takes.is_empty() {
+                Arc::make_mut(&mut self.midi_takes).extend(delta.takes.iter().cloned());
+            }
         } else {
-            self.midi_takes
-                .truncate(self.midi_takes.len() - delta.takes.len());
-            let end = self.channels.len() - 1;
-            self.channels.drain(end - delta.channels.len()..end);
+            if !delta.takes.is_empty() {
+                let takes = Arc::make_mut(&mut self.midi_takes);
+                takes.truncate(takes.len() - delta.takes.len());
+            }
+            if !delta.channels.is_empty() {
+                let channels = Arc::make_mut(&mut self.channels);
+                let end = channels.len() - 1;
+                channels.drain(end - delta.channels.len()..end);
+            }
             for channel in &delta.channels {
                 self.remove_track_values(channel.id);
             }
@@ -777,11 +787,12 @@ impl Session {
         {
             let mut removed = remove.iter().peekable();
             let mut inserted = insert.iter().peekable();
-            self.clips.retain(|clip| {
+            let values = &mut Arc::make_mut(&mut self.mix).values;
+            Arc::make_mut(&mut self.clips).retain(|clip| {
                 while inserted.next_if(|other| other.id < clip.id).is_some() {}
                 let replacing = inserted.next_if(|other| other.id == clip.id).is_some();
                 if removed.next_if(|other| other.id == clip.id).is_some() && !replacing {
-                    self.mix.values.remove(&clip.param());
+                    values.remove(&clip.param());
                     false
                 } else {
                     true
@@ -795,14 +806,16 @@ impl Session {
                 .map(|&(before, after)| f32::from(if forward { after } else { before }));
             match self.clips.binary_search_by_key(&clip.id, |old| old.id) {
                 Ok(ix) => {
-                    self.clips[ix] = Arc::clone(clip);
+                    Arc::make_mut(&mut self.clips)[ix] = Arc::clone(clip);
                     if let Some(percent) = percent {
-                        self.mix.values.insert(clip.param(), percent);
+                        Arc::make_mut(&mut self.mix)
+                            .values
+                            .insert(clip.param(), percent);
                     }
                 }
                 Err(ix) => {
-                    self.clips.insert(ix, Arc::clone(clip));
-                    self.mix
+                    Arc::make_mut(&mut self.clips).insert(ix, Arc::clone(clip));
+                    Arc::make_mut(&mut self.mix)
                         .values
                         .insert(clip.param(), percent.unwrap_or(100.));
                 }

@@ -8,7 +8,7 @@ use foil_project::{
 
 use crate::frame_at;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct PianoScore {
     pub phrase: Arc<MidiPhrase>,
     pub start_pulse: u64,

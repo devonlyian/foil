@@ -17,6 +17,7 @@ use super::{FoilApp, SessionMode, open_mode, responsive::choose_view};
 
 mod document;
 mod editing;
+mod history;
 mod recording;
 
 const TIMEOUT: Duration = Duration::from_secs(1);

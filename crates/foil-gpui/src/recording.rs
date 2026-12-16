@@ -31,10 +31,9 @@ fn midi_kept_range(passes: &[RecordedMidiPass]) -> Option<(Range<u64>, usize)> {
 fn base_session(registration: &RecordingRegistration, probe: bool) -> anyhow::Result<Session> {
     let file = registration.read_base()?;
     let directory = Some(registration.directory());
-    let sources = file.resolve_media(directory, |path| {
+    Ok(file.open(directory, |path| {
         probe.then(|| check_file(path).ok()).flatten()
-    });
-    Ok(Session::from_project_file(file, directory, sources)?)
+    })?)
 }
 
 pub(crate) fn inspect(

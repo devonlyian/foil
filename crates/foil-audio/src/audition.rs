@@ -1,0 +1,545 @@
+use std::{
+    collections::HashSet,
+    fs::File,
+    io::{self, Read, Seek, SeekFrom, Write},
+    ops::Range,
+    sync::{Arc, Mutex},
+};
+
+use foil_dsp::loudness::{LoudnessError, LoudnessMeasurement, LoudnessMeter, listening_gains};
+use foil_project::{
+    session::{ChannelId, Session},
+    time::Time,
+};
+
+use crate::{
+    AudioError, ClipSource, MediaKey, ProjectPlan, SourceOpener, frame_at,
+    project::{SessionMix, WavSources},
+    range_render::{RangeError, RangeRender},
+    streaming::{PAGE_FRAMES, Page},
+};
+
+const FRAME_BYTES: usize = 2 * size_of::<f32>();
+type PcmBytes = [u8; PAGE_FRAMES * FRAME_BYTES];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AuditionSide {
+    #[default]
+    A,
+    B,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuditionState {
+    Buffering,
+    Playing,
+    Ended,
+    Stopped,
+    Fault,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditionStatus {
+    pub generation: u64,
+    pub state: AuditionState,
+    /// Position of the next frame relative to the start of the comparison range.
+    pub offset_frames: u64,
+    /// The requested side; the output moves to it over five milliseconds.
+    pub side: AuditionSide,
+    /// Whether an output block containing any contribution from B was committed.
+    pub heard_b: bool,
+    pub failure: Option<Arc<str>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuditionRate {
+    pub rate_hz: u32,
+    pub analysis_only: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AuditionError {
+    #[error(transparent)]
+    Audio(#[from] AudioError),
+    #[error("The comparison range has no output frames.")]
+    EmptyRange,
+    #[error("Neither version contains clips in the comparison range.")]
+    Empty,
+    #[error("Unsupported comparison sample rate: {0} Hz.")]
+    Rate(u32),
+    #[error("The comparison is too long to store.")]
+    TooLong,
+    #[error("The comparison was cancelled.")]
+    Cancelled,
+    #[error("{0}")]
+    Media(String),
+    #[error("The comparison mix is not finite at {seconds:.3} s.")]
+    NonFinite { seconds: f64 },
+    #[error("Could not measure the comparison: {0}")]
+    Loudness(#[from] LoudnessError),
+    #[error("Could not access temporary comparison audio: {0}")]
+    Io(#[from] io::Error),
+}
+
+impl From<RangeError> for AuditionError {
+    fn from(error: RangeError) -> Self {
+        match error {
+            RangeError::Media(message) => Self::Media(message),
+            RangeError::NonFinite { seconds } => Self::NonFinite { seconds },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AuditionReport {
+    pub original: [LoudnessMeasurement; 2],
+    pub adjusted: [LoudnessMeasurement; 2],
+    pub gains: [f32; 2],
+    pub matched: bool,
+}
+
+/// Immutable audition files. Clone to retain a prepared result for another Listen.
+#[derive(Clone)]
+pub struct AuditionPair {
+    audio: [Arc<SideAudio>; 2],
+    rate_hz: u32,
+    frames: u64,
+    report: AuditionReport,
+}
+
+impl AuditionPair {
+    pub const fn report(&self) -> AuditionReport {
+        self.report
+    }
+
+    pub const fn rate_hz(&self) -> u32 {
+        self.rate_hz
+    }
+
+    pub const fn frame_count(&self) -> u64 {
+        self.frames
+    }
+}
+
+struct SideAudio {
+    // The cache and independent playback cursors can read the same unnamed file.
+    // Seek/read are serialized only on disk workers, never on the output thread.
+    file: Mutex<File>,
+    measurement: LoudnessMeasurement,
+}
+
+impl SideAudio {
+    fn read(&self, first: u64, bytes: &mut [u8]) -> io::Result<()> {
+        let mut file = self.file.lock().unwrap_or_else(|err| err.into_inner());
+        file.seek(SeekFrom::Start(first * FRAME_BYTES as u64))?;
+        file.read_exact(bytes)
+    }
+
+    fn remeasure(
+        &self,
+        gain: f32,
+        rate_hz: u32,
+        frames: u64,
+        bytes: &mut PcmBytes,
+        cancelled: &impl Fn() -> bool,
+        mut advance: impl FnMut(u64),
+    ) -> Result<LoudnessMeasurement, AuditionError> {
+        if gain == 1.0 {
+            advance(frames);
+            return Ok(self.measurement);
+        }
+        let mut meter = LoudnessMeter::new(rate_hz)?;
+        let mut samples = Box::new([[0.; 2]; PAGE_FRAMES]);
+        let mut first = 0;
+        while first < frames {
+            check_cancelled(cancelled)?;
+            let count = (frames - first).min(PAGE_FRAMES as u64) as usize;
+            read_samples(self, first, &mut samples[..count], gain, bytes)?;
+            meter.add_frames(samples[..count].as_flattened())?;
+            first += count as u64;
+            advance(count as u64);
+        }
+        Ok(meter.finish()?)
+    }
+}
+
+fn read_samples(
+    audio: &SideAudio,
+    first: u64,
+    samples: &mut [[f32; 2]],
+    gain: f32,
+    bytes: &mut PcmBytes,
+) -> io::Result<()> {
+    let bytes = &mut bytes[..samples.len() * FRAME_BYTES];
+    audio.read(first, bytes)?;
+    for (sample, &encoded) in samples
+        .as_flattened_mut()
+        .iter_mut()
+        .zip(bytes.as_chunks::<4>().0)
+    {
+        let value = f32::from_le_bytes(encoded) * gain;
+        if !value.is_finite() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Non-finite audition sample",
+            ));
+        }
+        *sample = value;
+    }
+    Ok(())
+}
+
+struct SidePlan {
+    plan: ProjectPlan,
+    sources: Arc<WavSources>,
+    relevant_media: HashSet<MediaKey>,
+}
+
+impl SidePlan {
+    fn prepare(
+        session: &Session,
+        frames: &Range<u64>,
+        rate_hz: u32,
+        solo: Option<ChannelId>,
+    ) -> Result<(Self, bool), AudioError> {
+        let (mut plan, sources) = SessionMix::prepare_offline(session)?;
+        let overlaps = |start, end| {
+            let start = frame_at(start, rate_hz);
+            let end = frame_at(end, rate_hz);
+            start.max(frames.start) < end.min(frames.end)
+        };
+        let has_clips = plan.tracks.iter().any(|track| {
+            solo.is_none_or(|id| id == ChannelId::Track(track.id))
+                && track
+                    .clips
+                    .iter()
+                    .any(|clip| overlaps(clip.range_ticks.start, clip.range_ticks.end))
+        });
+        // Restrict, never override the session's mute/solo or Master. Removing silent
+        // tracks also prevents their unavailable WAVs from being opened by PageReader.
+        let (mut track_slot, mut clip_slot) = (0, 0);
+        let (mut kept_tracks, mut kept_clips) = (0, 0);
+        plan.tracks.retain(|track| {
+            let mix = plan.mix.tracks[track_slot];
+            let end = clip_slot + track.clips.len();
+            let audible = mix.audible
+                && !plan.mix.master.mute
+                && solo.is_none_or(|id| id == ChannelId::Track(track.id));
+            if audible {
+                if track_slot != kept_tracks {
+                    plan.mix.tracks[kept_tracks] = mix;
+                }
+                if clip_slot != kept_clips {
+                    plan.mix
+                        .clip_gains_db
+                        .copy_within(clip_slot..end, kept_clips);
+                }
+                kept_tracks += 1;
+                kept_clips += end - clip_slot;
+            }
+            track_slot += 1;
+            clip_slot = end;
+            audible
+        });
+        plan.mix.tracks.truncate(kept_tracks);
+        plan.mix.clip_gains_db.truncate(kept_clips);
+        let mut relevant_media = HashSet::new();
+        for track in &plan.tracks {
+            let mut incoming = 0;
+            for clip in &track.clips {
+                let [before, after] = clip.fades.crossfade.unwrap_or_default();
+                if let ClipSource::Wav { media, .. } = clip.source
+                    && overlaps(
+                        clip.range_ticks.start - incoming,
+                        clip.range_ticks.end + after,
+                    )
+                {
+                    relevant_media.insert(media);
+                }
+                incoming = before;
+            }
+        }
+        Ok((
+            Self {
+                plan,
+                sources: Arc::new(sources.require_online()),
+                relevant_media,
+            },
+            has_clips,
+        ))
+    }
+
+    fn same_mix(&self, other: &Self) -> bool {
+        self.plan.mix.master == other.plan.mix.master
+            && self.plan.mix.tracks == other.plan.mix.tracks
+            && self.plan.mix.clip_gains_db == other.plan.mix.clip_gains_db
+            && self.plan.tracks == other.plan.tracks
+            && self.relevant_media == other.relevant_media
+            && self
+                .relevant_media
+                .iter()
+                .all(|&key| self.sources.same_source(&other.sources, key))
+    }
+
+    fn render(
+        &self,
+        frames: Range<u64>,
+        rate_hz: u32,
+        bytes: &mut PcmBytes,
+        cancelled: &impl Fn() -> bool,
+        mut advance: impl FnMut(u64),
+    ) -> Result<Arc<SideAudio>, AuditionError> {
+        let opener: Arc<dyn SourceOpener> = self.sources.clone();
+        let mut render = RangeRender::prepare(&self.plan, opener, frames, rate_hz, || !cancelled())
+            .ok_or(AuditionError::Cancelled)?;
+        let mut file = tempfile::tempfile()?;
+        let mut meter = LoudnessMeter::new(rate_hz)?;
+        loop {
+            check_cancelled(cancelled)?;
+            let Some(block) = render.next()? else { break };
+            let samples = block.as_flattened();
+            meter.add_frames(samples)?;
+            let buf = &mut bytes[..block.len() * FRAME_BYTES];
+            for (encoded, &sample) in buf.as_chunks_mut::<4>().0.iter_mut().zip(samples) {
+                *encoded = sample.to_le_bytes();
+            }
+            file.write_all(buf)?;
+            advance(block.len() as u64);
+        }
+        Ok(Arc::new(SideAudio {
+            file: Mutex::new(file),
+            measurement: meter.finish()?,
+        }))
+    }
+}
+
+/// Holds the last successful A render. Keep this with the background comparison worker;
+/// replacing or dropping it can close the underlying temporary file.
+#[derive(Default)]
+pub struct AuditionCache(Option<CachedSide>);
+
+struct CachedSide {
+    plan: SidePlan,
+    frames: Range<u64>,
+    rate_hz: u32,
+    audio: Arc<SideAudio>,
+}
+
+/// Captured, immutable comparison input; preparation does not open source audio.
+pub struct AuditionJob {
+    a: SidePlan,
+    b: SidePlan,
+    frames: Range<u64>,
+    rate_hz: u32,
+}
+
+impl AuditionJob {
+    pub fn prepare(
+        a: &Session,
+        b: &Session,
+        range: Range<Time>,
+        rate_hz: u32,
+        solo: Option<ChannelId>,
+    ) -> Result<Self, AuditionError> {
+        if !crate::EXPORT_RATES_HZ.contains(&rate_hz) {
+            return Err(AuditionError::Rate(rate_hz));
+        }
+        let frames = frame_at(range.start.ticks(), rate_hz)..frame_at(range.end.ticks(), rate_hz);
+        if frames.is_empty() {
+            return Err(AuditionError::EmptyRange);
+        }
+        if (frames.end - frames.start)
+            .checked_mul(FRAME_BYTES as u64)
+            .is_none()
+        {
+            return Err(AuditionError::TooLong);
+        }
+        let (a, a_has_clips) = SidePlan::prepare(a, &frames, rate_hz, solo)?;
+        let (b, b_has_clips) = SidePlan::prepare(b, &frames, rate_hz, solo)?;
+        if !a_has_clips && !b_has_clips {
+            return Err(AuditionError::Empty);
+        }
+        Ok(Self {
+            a,
+            b,
+            frames,
+            rate_hz,
+        })
+    }
+
+    /// Run on a background worker. Use a cancellation predicate tied to the UI request
+    /// generation, and check that generation again before presenting a result.
+    /// `progress(done, total)` counts rendering and loudness verification in frames.
+    pub fn render(
+        self,
+        cache: &mut AuditionCache,
+        cancelled: impl Fn() -> bool,
+        mut progress: impl FnMut(u64, u64),
+    ) -> Result<AuditionPair, AuditionError> {
+        check_cancelled(&cancelled)?;
+        let frames = self.frames.end - self.frames.start;
+        let total = frames * 4;
+        let mut done = 0;
+        let mut advance = |frames| {
+            done += frames;
+            progress(done, total);
+        };
+        let mut bytes = Box::new([0; PAGE_FRAMES * FRAME_BYTES]);
+        let cached = cache.0.as_ref().filter(|cached| {
+            cached.rate_hz == self.rate_hz
+                && cached.frames == self.frames
+                && self.a.same_mix(&cached.plan)
+        });
+        let a = if let Some(cached) = cached {
+            for &key in &self.a.relevant_media {
+                check_cancelled(&cancelled)?;
+                self.a
+                    .sources
+                    .validate(key)
+                    .map_err(|error| AuditionError::Media(error.to_string()))?;
+            }
+            advance(frames);
+            Arc::clone(&cached.audio)
+        } else {
+            self.a.render(
+                self.frames.clone(),
+                self.rate_hz,
+                &mut bytes,
+                &cancelled,
+                &mut advance,
+            )?
+        };
+        let b = self.b.render(
+            self.frames.clone(),
+            self.rate_hz,
+            &mut bytes,
+            &cancelled,
+            &mut advance,
+        )?;
+        let original = [a.measurement, b.measurement];
+        let listening = listening_gains(original);
+        let gains = listening.linear();
+        let adjusted = [
+            a.remeasure(
+                gains[0],
+                self.rate_hz,
+                frames,
+                &mut bytes,
+                &cancelled,
+                &mut advance,
+            )?,
+            b.remeasure(
+                gains[1],
+                self.rate_hz,
+                frames,
+                &mut bytes,
+                &cancelled,
+                advance,
+            )?,
+        ];
+        check_cancelled(&cancelled)?;
+        if cached.is_none() {
+            cache.0 = Some(CachedSide {
+                plan: self.a,
+                frames: self.frames,
+                rate_hz: self.rate_hz,
+                audio: Arc::clone(&a),
+            });
+        }
+        Ok(AuditionPair {
+            audio: [a, b],
+            frames,
+            rate_hz: self.rate_hz,
+            report: AuditionReport {
+                original,
+                adjusted,
+                gains,
+                matched: listening.verify(adjusted),
+            },
+        })
+    }
+}
+
+fn check_cancelled(cancelled: &impl Fn() -> bool) -> Result<(), AuditionError> {
+    if cancelled() {
+        Err(AuditionError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+/// The audition cursor runs on the same worker and produces pages into the same
+/// SPSC queue as song playback. Both sides share page boundaries and loop offsets.
+pub(crate) struct AuditionRead {
+    pub epoch: u64,
+    pub produced: usize,
+    pub at_end: bool,
+    pair: AuditionPair,
+    looping: bool,
+    at: u64,
+    bytes: Box<PcmBytes>,
+}
+
+#[cfg(test)]
+mod tests;
+
+impl AuditionRead {
+    pub fn new(epoch: u64, pair: AuditionPair, looping: bool) -> Self {
+        Self {
+            epoch,
+            produced: 0,
+            at_end: false,
+            pair,
+            looping,
+            at: 0,
+            bytes: Box::new([0; PAGE_FRAMES * FRAME_BYTES]),
+        }
+    }
+
+    pub fn fill(&mut self, page: &mut Page) -> io::Result<()> {
+        let frames = self.pair.frames;
+        let len = if self.looping {
+            PAGE_FRAMES
+        } else {
+            (frames - self.at).min(PAGE_FRAMES as u64) as usize
+        };
+        let tail = (frames - self.at).min(len as u64) as usize;
+        let period = frames.min(len as u64) as usize;
+        for ((samples, audio), gain) in [&mut page.samples, &mut page.auxiliary_samples]
+            .into_iter()
+            .zip(&self.pair.audio)
+            .zip(self.pair.report.gains)
+        {
+            samples.resize(len, [0.; 2]);
+            read_samples(audio, self.at, &mut samples[..tail], gain, &mut self.bytes)?;
+            if tail < period {
+                read_samples(audio, 0, &mut samples[tail..period], gain, &mut self.bytes)?;
+            }
+            // For short loops duplicate one period starting at entry phase, not
+            // at zero: successive page starts need not align to the loop start.
+            let mut written = period;
+            while written < len {
+                let count = written.min(len - written);
+                samples.copy_within(..count, written);
+                written += count;
+            }
+        }
+        page.epoch = self.epoch;
+        page.audition = true;
+        page.first = self.at;
+        page.len = len;
+        page.loop_range = self.looping.then_some(0..frames);
+        self.at += len as u64;
+        if self.looping {
+            self.at %= frames;
+        }
+        self.at_end = !self.looping && self.at == frames;
+        page.next = self.at;
+        page.eof = self.at_end;
+        page.controls = None;
+        page.retired_controls = None;
+        page.layout_change = None;
+        page.tempo_bpm = None;
+        Ok(())
+    }
+}

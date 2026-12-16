@@ -9,9 +9,10 @@ use std::{
 };
 
 use foil_audio::{
-    AudioEngine, AudioError, BufferChoice, InputChoice, InputRoute, InputSetup, ManualOutput,
-    MediaKey, PlaybackState, RecordSchedule, RecordingDestination, RecordingEnd, RecordingPlan,
-    SourceError, SourceOpener, SourceReader, TICKS_PER_SECOND, TrackInput,
+    AudioEngine, AudioError, AuditionCache, AuditionJob, AuditionSide, BufferChoice, InputChoice,
+    InputRoute, InputSetup, ManualOutput, MediaKey, PlaybackState, RecordSchedule,
+    RecordingDestination, RecordingEnd, RecordingPlan, SourceError, SourceOpener, SourceReader,
+    TICKS_PER_SECOND, TrackInput,
 };
 use foil_project::{
     session::{
@@ -238,11 +239,97 @@ fn production_callback_does_not_allocate_reallocate_or_free() {
     assert_eq!(status.position_frames, Some(16_384 % 3));
     assert_eq!(status.meters.unwrap().master().peak, [0.25; 2]);
 
+    audition_callbacks(&directory, &mut engine, &mut device, &mut out);
     midi_callbacks(&directory, &mut engine, &mut device, &mut out);
     fade_callbacks(&directory, &mut engine, &mut device, &mut out);
     live_midi_callbacks(&mut engine, &mut device, &mut out);
     midi_recording_callbacks(&directory, &mut engine, &mut device, &mut out);
     recording_callbacks(&directory, &mut engine, &mut device, &mut out);
+}
+
+fn audition_callbacks(
+    directory: &tempfile::TempDir,
+    engine: &mut AudioEngine,
+    device: &mut ManualOutput,
+    out: &mut [f32],
+) {
+    use foil_dsp::wav::{SampleFormat, WavSpec, WavWriter};
+    let tone = |name, polarity: f32| {
+        let path = directory.path().join(name);
+        let mut writer = WavWriter::new(
+            std::fs::File::create(&path).unwrap(),
+            WavSpec {
+                sample_rate_hz: 48_000,
+                sample_format: SampleFormat::Float32,
+                frame_count: 3,
+            },
+        )
+        .unwrap();
+        writer
+            .write_frames(&[
+                [0.125 * polarity; 2],
+                [0.25 * polarity; 2],
+                [0.375 * polarity; 2],
+            ])
+            .unwrap();
+        drop(writer.finish().unwrap());
+        let metadata = path.metadata().unwrap();
+        let mut session = Session::empty();
+        session
+            .execute(Command::Import(ImportBatch::new(
+                session.origin(),
+                session.revision(),
+                vec![SourceInfo::new(
+                    path.canonicalize().unwrap(),
+                    metadata.len(),
+                    metadata.modified().unwrap(),
+                    48_000,
+                    2,
+                    3,
+                    PcmFormat::F32,
+                )],
+                Time::ZERO,
+                Placement::SeparateTracks,
+            )))
+            .unwrap();
+        session
+    };
+    let a = tone("audition-a.wav", 1.);
+    let b = tone("audition-b.wav", -1.);
+    let pair = AuditionJob::prepare(
+        &a,
+        &b,
+        Time::ZERO..Time::from_frames(3, 48_000).unwrap(),
+        48_000,
+        None,
+    )
+    .unwrap()
+    .render(&mut AuditionCache::default(), || false, |_, _| {})
+    .unwrap();
+    engine.start_audition(pair, true).unwrap();
+    callback(device, &mut out[..4], 4); // Recycle the former arrangement before preroll.
+    while device.pump() {}
+    let mut position = 0;
+    for (i, frames) in [1, 63, 128, 257, 4097].into_iter().enumerate() {
+        engine.select_audition(if i % 2 == 0 {
+            AuditionSide::B
+        } else {
+            AuditionSide::A
+        });
+        callback(device, &mut out[..frames * 4], 4);
+        position += frames as u64;
+        assert_eq!(engine.poll().audition.unwrap().offset_frames, position % 3);
+        while device.pump() {}
+    }
+    assert!(engine.poll().audition.unwrap().heard_b);
+    assert!(out[4096 * 4] < 0.);
+    engine.panic_output();
+    callback(device, out, 4);
+    assert!(out.iter().all(|&sample| sample == 0.));
+    engine.resume_output();
+    callback(device, out, 4);
+    assert!(out.iter().all(|&sample| sample == 0.));
+    while device.pump() {}
 }
 
 fn fade_callbacks(

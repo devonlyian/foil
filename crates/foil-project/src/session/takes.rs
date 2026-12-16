@@ -463,8 +463,12 @@ impl Session {
 
     pub(super) fn write_record_delta(&mut self, delta: &RecordDelta, forward: bool) {
         if forward {
-            self.media.extend(delta.media.iter().cloned());
-            self.takes.extend(delta.takes.iter().cloned());
+            if !delta.media.is_empty() {
+                Arc::make_mut(&mut self.media).extend(delta.media.iter().cloned());
+            }
+            if !delta.takes.is_empty() {
+                Arc::make_mut(&mut self.takes).extend(delta.takes.iter().cloned());
+            }
             if let Some(media) = delta.media.last() {
                 self.next_media = self.next_media.max(media.id.get() + 1);
             }
@@ -479,8 +483,14 @@ impl Session {
                 self.write_clips(clips, false);
             }
             // Later references have already been undone; only remove this edit's additions.
-            self.takes.truncate(self.takes.len() - delta.takes.len());
-            self.media.truncate(self.media.len() - delta.media.len());
+            if !delta.takes.is_empty() {
+                let takes = Arc::make_mut(&mut self.takes);
+                takes.truncate(takes.len() - delta.takes.len());
+            }
+            if !delta.media.is_empty() {
+                let media = Arc::make_mut(&mut self.media);
+                media.truncate(media.len() - delta.media.len());
+            }
         }
     }
 }

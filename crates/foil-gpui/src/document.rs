@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     io,
     path::{Path, PathBuf},
     sync::{
@@ -10,8 +10,8 @@ use std::{
 };
 
 use foil_project::session::{
-    MediaId, Session, SourceInfo, TakeKind,
-    storage::{self, SaveTarget, StorageError},
+    Session,
+    storage::{self, MediaRelocation, SaveTarget, StorageError},
 };
 use gpui_kit::{prelude::*, *};
 
@@ -81,6 +81,7 @@ pub(crate) struct DocumentState {
     pub(crate) autosave: Option<Task<()>>,
     autosave_failed: bool,
     recovery_io: Option<async_channel::Receiver<()>>,
+    recovery_generation: u64,
     protected_recovery: HashSet<PathBuf>,
     recording_recovery: RecordingRecovery,
     canceled: Arc<AtomicBool>,
@@ -102,6 +103,7 @@ impl DocumentState {
             autosave: None,
             autosave_failed: false,
             recovery_io: None,
+            recovery_generation: 0,
             protected_recovery: HashSet::new(),
             recording_recovery: RecordingRecovery::default(),
             canceled: Arc::new(AtomicBool::new(false)),
@@ -154,6 +156,7 @@ impl RecordingSnapshotFailure {
 pub(crate) enum Busy {
     Saving,
     Opening,
+    Version,
     RecoveringRecording,
     Locating,
     Collecting { done: usize, total: usize },
@@ -204,8 +207,13 @@ impl FoilApp {
             && self.session.origin() == id.origin
     }
 
+    pub(crate) fn version_pending(&self) -> bool {
+        matches!(self.document.busy, Some(Busy::Version))
+    }
+
     pub(crate) fn allows_document(&self) -> bool {
         !self.session.is_demo()
+            && !self.version_dialog_open()
             && !self.recording_busy()
             && !self.recording_modal()
             && !self.replacing()
@@ -253,6 +261,7 @@ impl FoilApp {
                 let label = match busy {
                     Busy::Saving => m::SAVING.text(cx).into(),
                     Busy::Opening => m::OPENING.text(cx).into(),
+                    Busy::Version => crate::messages::history::WRITING_RECOVERY.text(cx).into(),
                     Busy::RecoveringRecording => {
                         crate::messages::recording::RECOVERING.text(cx).into()
                     }
@@ -381,9 +390,8 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) {
         let point = self.session.save_point();
-        let revision = self.session.revision();
         let file = match self.session.to_project_file() {
-            Ok(file) => file,
+            Ok(file) => file.with_media_home(self.document.path.as_deref().and_then(Path::parent)),
             Err(e) => {
                 self.document.clear_request();
                 self.document.status = Some(
@@ -394,21 +402,6 @@ impl FoilApp {
                 return;
             }
         };
-        let mut fingerprints = BTreeMap::new();
-        for take in self
-            .session
-            .takes()
-            .iter()
-            .filter(|take| take.kind() == TakeKind::Recorded)
-        {
-            fingerprints.entry(take.media()).or_insert_with(|| {
-                self.session
-                    .media(take.media())
-                    .expect("recorded take has media")
-                    .fingerprint()
-                    .clone()
-            });
-        }
         let as_new = matches!(target, SaveTarget::New(_));
         let write = cx.background_spawn(async move {
             storage::save_with_recordings(file, target, |path| {
@@ -424,8 +417,8 @@ impl FoilApp {
                 match result {
                     Ok((path, relocated)) => {
                         let cleanup = app.clean_saved_recovery(&path, as_new, cx);
-                        if revision == app.session.revision() && !relocated.is_empty() {
-                            app.rebase_saved_recordings(fingerprints, relocated, window, cx);
+                        if !relocated.is_empty() {
+                            app.rebase_saved_recordings(&relocated, window, cx);
                         }
                         app.session.mark_saved(point);
                         app.document.path = Some(path);
@@ -475,22 +468,12 @@ impl FoilApp {
 
     fn rebase_saved_recordings(
         &mut self,
-        mut fingerprints: BTreeMap<MediaId, SourceInfo>,
-        relocated: Vec<(MediaId, SourceInfo)>,
+        relocated: &[MediaRelocation],
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let changes: Vec<_> = relocated
-            .into_iter()
-            .map(|(id, verified)| {
-                let before = fingerprints
-                    .remove(&id)
-                    .expect("saved recording was snapshotted");
-                (id, before, verified)
-            })
-            .collect();
         let structure = self.session.structure_revision();
-        self.session.rebase_recordings(&changes);
+        self.session.rebase_recordings(relocated);
         if self.session.structure_revision() != structure {
             let range = self.audio_loop();
             if let Some(audio) = &mut self.audio {
@@ -506,7 +489,10 @@ impl FoilApp {
     }
 
     pub(crate) fn request(&mut self, next: Next, window: &mut Window, cx: &mut Context<Self>) {
-        if self.refuse_during_recording(cx) || self.refuse_during_export(cx) {
+        if self.version_pending()
+            || self.refuse_during_recording(cx)
+            || self.refuse_during_export(cx)
+        {
             return;
         }
         if !self.session.dirty() {
@@ -659,9 +645,9 @@ impl FoilApp {
                 Err(error) => return (path, None, Err(error.into())),
             };
             let result =
-                storage::read_project(recovery.as_deref().unwrap_or(&canonical)).map(|file| {
-                    let sources = file.resolve_media(canonical.parent(), |p| check_file(p).ok());
-                    (canonical, file, sources)
+                storage::read_project(recovery.as_deref().unwrap_or(&canonical)).and_then(|file| {
+                    let session = file.open(canonical.parent(), |p| check_file(p).ok())?;
+                    Ok((canonical, session))
                 });
             (path, recovery, result)
         });
@@ -671,10 +657,6 @@ impl FoilApp {
                 if !app.open_request_current(id, cx) {
                     return;
                 }
-                let result = result.and_then(|(path, file, sources)| {
-                    let session = Session::from_project_file(file, path.parent(), sources)?;
-                    Ok((path, session))
-                });
                 match (result, recovery) {
                     (Ok((path, mut session)), recovery) => {
                         if recovery.is_some() {

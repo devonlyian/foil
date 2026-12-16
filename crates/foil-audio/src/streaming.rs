@@ -12,6 +12,7 @@ use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
 use crate::{
     ClipSource, MAX_TRACKS, MediaKey, SourceChannels, SourceOpener, SourceReader, TrackPlan,
+    audition::AuditionRead,
     frame_at,
     piano::PreparedScore,
     render::{Coefficients, Gate, RenderPipe, Signals},
@@ -42,6 +43,7 @@ pub(crate) struct Auxiliary {
 
 pub(crate) struct Page {
     pub epoch: u64,
+    pub audition: bool,
     pub first: u64,
     pub next: u64,
     pub len: usize,
@@ -61,6 +63,7 @@ impl Page {
     fn new() -> Self {
         Self {
             epoch: 0,
+            audition: false,
             first: 0,
             next: 0,
             len: 0,
@@ -114,6 +117,18 @@ pub(crate) struct DiskPipe {
     recycle: Consumer<Box<Page>>,
     free: VecDeque<Box<Page>>,
     held: Option<Box<Page>>,
+}
+
+impl DiskPipe {
+    fn preroll(&self, signals: &Signals, epoch: u64, produced: usize, at_end: bool) {
+        // Only count once consumption is gated; the callback may have just starved.
+        if matches!(signals.state(), (current, Gate::Waiting | Gate::Starved) if current == epoch) {
+            let ready = (PAGE_COUNT - self.ready.slots()).min(produced);
+            if ready >= PREROLL || (ready != 0 && at_end) {
+                signals.open(epoch);
+            }
+        }
+    }
 }
 
 pub(crate) fn pipes() -> (DiskPipe, RenderPipe) {
@@ -187,6 +202,7 @@ impl Prepared {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
     pub fn new(tracks: &[TrackPlan], rate_hz: u32, controls: Arc<Coefficients>) -> Self {
         Self::prepare(tracks, rate_hz, controls, || true).expect("this preparation cannot cancel")
     }
@@ -386,6 +402,7 @@ impl Cursor {
             (length, 0, length)
         };
         page.epoch = req.epoch;
+        page.audition = false;
         page.first = self.at;
         page.len = len;
         page.tempo_bpm = req.tempo_bpm;
@@ -855,6 +872,7 @@ pub(crate) struct DiskPump {
     cache: Cache,
     pipe: Option<DiskPipe>,
     cursor: Option<Cursor>,
+    audition: Option<AuditionRead>,
     reserved: Option<ReadRequest>,
     signals: Arc<Signals>,
 }
@@ -865,6 +883,7 @@ impl DiskPump {
             cache: Cache::new(),
             pipe: None,
             cursor: None,
+            audition: None,
             reserved: None,
             signals,
         }
@@ -872,8 +891,7 @@ impl DiskPump {
 
     pub fn set_pipe(&mut self, pipe: Option<DiskPipe>) {
         self.pipe = pipe;
-        self.cursor = None;
-        self.reserved = None;
+        self.set_request(None);
     }
 
     pub fn set_request(&mut self, request: Option<ReadRequest>) {
@@ -884,6 +902,12 @@ impl DiskPump {
         }
         self.cursor = request.map(Cursor::new);
         self.reserved = None;
+        self.audition = None;
+    }
+
+    pub fn set_audition(&mut self, audition: AuditionRead) {
+        self.set_request(None);
+        self.audition = Some(audition);
     }
 
     pub fn reserve(&mut self, request: ReadRequest) {
@@ -909,18 +933,53 @@ impl DiskPump {
     }
 
     pub fn has_read_work(&self) -> bool {
-        self.cursor
-            .as_ref()
-            .is_some_and(|cursor| self.signals.can_read(cursor.request.epoch))
+        self.audition.is_some()
+            || self
+                .cursor
+                .as_ref()
+                .is_some_and(|cursor| self.signals.can_read(cursor.request.epoch))
     }
 
     pub fn pump(&mut self) -> Result<bool, (u64, String)> {
-        let (Some(pipe), Some(cursor)) = (&mut self.pipe, &mut self.cursor) else {
+        let Some(pipe) = &mut self.pipe else {
             return Ok(false);
         };
         while let Ok(page) = pipe.recycle.pop() {
             pipe.free.push_back(page);
         }
+        if let Some(read) = &mut self.audition {
+            let epoch = read.epoch;
+            if !self.signals.can_read(epoch) {
+                self.audition = None;
+                return Ok(false);
+            }
+            let mut wrote = false;
+            if pipe.ready.slots() != 0
+                && !read.at_end
+                && let Some(mut page) = pipe.free.pop_front()
+            {
+                let result = read.fill(&mut page);
+                if result.is_err() || !self.signals.can_read(epoch) {
+                    pipe.free.push_back(page);
+                    self.audition = None;
+                    return result.map(|()| false).map_err(|error| {
+                        (epoch, format!("Could not read comparison audio: {error}"))
+                    });
+                }
+                // The callback is the only consumer, so it cannot take the checked slot.
+                if let Err(PushError::Full(page)) = pipe.ready.push(page) {
+                    pipe.free.push_back(page);
+                    unreachable!("ready queue lost the producer's slot");
+                }
+                read.produced = read.produced.saturating_add(1);
+                wrote = true;
+            }
+            pipe.preroll(&self.signals, epoch, read.produced, read.at_end);
+            return Ok(wrote);
+        }
+        let Some(cursor) = &mut self.cursor else {
+            return Ok(false);
+        };
         let epoch = cursor.request.epoch;
         if !self.signals.can_read(epoch) {
             self.reserved = None;
@@ -1008,15 +1067,12 @@ impl DiskPump {
                 }
             }
         }
-        // While running, the callback could drain the queue and mark it starved
-        // after we count the ready pages. Only count once consumption is gated.
-        if matches!(self.signals.state(), (current, Gate::Waiting | Gate::Starved) if current == epoch)
-        {
-            let ready = (PAGE_COUNT - pipe.ready.slots()).min(cursor.produced);
-            if ready >= PREROLL || (ready != 0 && cursor.at_end && pipe.held.is_none()) {
-                self.signals.open(epoch);
-            }
-        }
+        pipe.preroll(
+            &self.signals,
+            epoch,
+            cursor.produced,
+            cursor.at_end && pipe.held.is_none(),
+        );
         Ok(wrote)
     }
 
@@ -1042,17 +1098,17 @@ pub(crate) struct PageReader {
 }
 
 impl PageReader {
-    pub fn new(plan: Arc<Prepared>, opener: Arc<dyn SourceOpener>, at: u64) -> Self {
+    pub fn range(plan: Arc<Prepared>, opener: Arc<dyn SourceOpener>, frames: Range<u64>) -> Self {
         // This reader owns its gate, so nothing else can supersede or stop the epoch.
         let signals = Signals::default();
         signals.request(1, Gate::Running);
         Self {
             cursor: Cursor::new(ReadRequest {
                 epoch: 1,
-                end: ReadEnd::Song,
+                end: ReadEnd::Until(frames.end.min(plan.end)),
                 plan,
                 opener,
-                at,
+                at: frames.start,
                 loop_range: None,
                 repeat_short: false,
                 tempo_bpm: None,
@@ -1063,10 +1119,12 @@ impl PageReader {
         }
     }
 
-    /// Returns `None` once the cursor reaches the end of the last clip.
+    /// Returns `None` once the cursor reaches the end of the requested range or song.
     pub fn next_page(&mut self) -> Result<Option<&Page>, String> {
-        // `fill` would keep producing empty pages from a start at or past the end.
-        if self.cursor.at >= self.cursor.request.plan.end {
+        let ReadEnd::Until(end) = self.cursor.request.end else {
+            unreachable!()
+        };
+        if self.cursor.at >= end {
             return Ok(None);
         }
         match self
@@ -1076,7 +1134,7 @@ impl PageReader {
             Ok(()) => Ok(Some(&self.page)),
             Err(ReadFailure::Media(_, message)) => Err(message),
             Err(ReadFailure::Superseded) => {
-                Err("The export was interrupted while reading media.".into())
+                Err("Offline rendering was interrupted while reading media.".into())
             }
         }
     }

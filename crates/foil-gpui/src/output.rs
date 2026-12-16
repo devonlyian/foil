@@ -526,6 +526,8 @@ impl FoilApp {
 
     pub(crate) fn allows_audio_output(&self) -> bool {
         self.audio.is_some()
+            && !self.version_pending()
+            && !self.version_dialog_open()
             && !self.recording_busy()
             && !self.recording_modal()
             && !self.replacing()

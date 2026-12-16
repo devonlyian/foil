@@ -318,7 +318,8 @@ fn midi_live_reuses_the_output_and_never_enters_offline_mix() {
         RATE,
         Arc::new(Coefficients::new(&plan.mix)),
     ));
-    let mut reader = PageReader::new(prepared, opener, 0);
+    let end = prepared.end;
+    let mut reader = PageReader::range(prepared, opener, 0..end);
     let page = reader.next_page().unwrap().unwrap();
     let mut mix = OfflineMix::new(RATE);
     assert!(mix.mix(page, 0, &mut pcm));

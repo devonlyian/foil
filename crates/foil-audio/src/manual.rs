@@ -276,6 +276,18 @@ impl ManualOutput {
             .input_open_fails = fails;
     }
 
+    #[cfg(test)]
+    pub(crate) fn disconnect_output(&mut self) {
+        let control = self.control.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(active) = &control.active {
+            active
+                .device
+                .telemetry
+                .error(cpal::ErrorKind::DeviceNotAvailable);
+            active.device._stream.output_fault(false);
+        }
+    }
+
     /// Number of synthetic input streams started over this engine's lifetime.
     pub fn input_starts(&self) -> usize {
         self.control

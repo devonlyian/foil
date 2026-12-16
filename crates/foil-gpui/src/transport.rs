@@ -79,6 +79,11 @@ impl Transport {
         }
     }
 
+    pub(crate) fn restore_loop(&mut self, looping: bool, range: Option<Range<Time>>) {
+        self.looping = looping;
+        self.loop_range = range;
+    }
+
     fn advance(&mut self, elapsed: Duration, bpm: u16) {
         if !self.playing {
             return;

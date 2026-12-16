@@ -22,11 +22,14 @@ use foil_project::{
     session::{Automation, ChangeId, Command, RANGE},
 };
 
+mod versions;
+
 const CONTEXT: &str = "FoilComparison";
 
 actions!(foil_comparison, [PageUp, PageDown]);
 
 pub(crate) fn bind_keys(cx: &mut App) {
+    versions::bind_keys(cx);
     cx.bind_keys([
         // Keep native press/release activation for focused checkboxes and buttons.
         KeyBinding::new("space", NoAction, Some(CONTEXT)),
@@ -35,14 +38,23 @@ pub(crate) fn bind_keys(cx: &mut App) {
     ]);
 }
 
-#[derive(Default)]
 pub(crate) struct Comparison {
     assistant_scroll: ScrollHandle,
     history_scroll: ScrollHandle,
     details: bool,
+    versions: versions::VersionHistory,
 }
 
 impl Comparison {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<FoilApp>) -> Self {
+        Self {
+            assistant_scroll: ScrollHandle::new(),
+            history_scroll: ScrollHandle::new(),
+            details: false,
+            versions: versions::VersionHistory::new(window, cx),
+        }
+    }
+
     fn scroll(&self, history: bool) -> &ScrollHandle {
         if history {
             &self.history_scroll
@@ -74,6 +86,9 @@ impl FoilApp {
         let p = palette(cx);
         let review = self.session.review(self.transport.beat);
         let history = self.panels.side == Some(Side::History);
+        if history && !self.session.is_demo() {
+            return self.version_history(p, cx).into_any_element();
+        }
         let scroll = self.comparison.scroll(history);
         let inset = unit(if l.right > 0. && l.right < 320. {
             8.
@@ -519,7 +534,7 @@ impl FoilApp {
                     .child(
                         button("history-undo", messages::UNDO.text(cx))
                             .outline()
-                            .disabled(past.is_empty())
+                            .disabled(past.is_empty() || self.version_pending())
                             .on_click(cx.listener(|app, _, window, cx| {
                                 app.execute(Command::Undo, window, cx)
                             })),
@@ -527,7 +542,7 @@ impl FoilApp {
                     .child(
                         button("history-redo", messages::REDO.text(cx))
                             .outline()
-                            .disabled(future.is_empty())
+                            .disabled(future.is_empty() || self.version_pending())
                             .on_click(cx.listener(|app, _, window, cx| {
                                 app.execute(Command::Redo, window, cx)
                             })),

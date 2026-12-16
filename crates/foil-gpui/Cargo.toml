@@ -18,6 +18,7 @@ foil-audio.workspace = true
 foil-ai.workspace = true
 foil-registry.workspace = true
 gpui-kit.workspace = true
+jiff.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
 dirs.workspace = true

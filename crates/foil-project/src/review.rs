@@ -1,5 +1,7 @@
 use crate::session::{Automation, ChangeId, ChannelId, DeviceId, RANGE, Session};
 
+pub mod music;
+
 pub const REQUEST: &str = "보컬이 반주에 묻혀. 고음은 덜 쏘게 해 줘.";
 pub const PROPOSAL_BRANCH: &str = "ai/vocal-mix";
 

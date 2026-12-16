@@ -1,12 +1,158 @@
-use super::{Locale, Message, sentence};
+use super::{Locale, Message, Notice, sentence};
 
 use std::borrow::Cow;
 
 use foil_project::{
     history::{Edit, Switch},
     review::Status,
-    session::{Channel, ChannelId, ClipId, Param, Session, editing::ClipAction},
+    session::{
+        Channel, ChannelId, ClipId, Param, Session,
+        editing::ClipAction,
+        versions::{Checkpoint, VersionError, VersionReason},
+    },
 };
+
+pub(crate) const BRANCH: Message = Message::new("Branch", "브랜치");
+pub(crate) const SWITCH: Message = Message::new("Switch", "전환");
+pub(crate) const ACTIVE: Message = Message::new("Active branch", "현재 브랜치");
+pub(crate) const NEW_BRANCH: Message = Message::new("New branch…", "새 브랜치…");
+pub(crate) const NEW_BRANCH_TITLE: Message = Message::new("New branch", "새 브랜치");
+pub(crate) const NEW_CHECKPOINT: Message = Message::new("Checkpoint…", "체크포인트…");
+pub(crate) const CHECKPOINT_TITLE: Message = Message::new("Checkpoint", "체크포인트");
+pub(crate) const CHECKPOINTS: Message = Message::new("Checkpoints", "체크포인트");
+pub(crate) const CHECKPOINTS_EMPTY: Message =
+    Message::new("No checkpoints yet.", "아직 체크포인트가 없습니다.");
+pub(crate) const BRANCH_NAME: Message = Message::new("Branch name", "브랜치 이름");
+pub(crate) const CHECKPOINT_NAME: Message = Message::new("Checkpoint name", "체크포인트 이름");
+pub(crate) const WORKING: Message = Message::new("Current working copy", "현재 작업본");
+pub(crate) const START_FROM: Message = Message::new("Start from", "시작 기준");
+pub(crate) const SWITCH_AFTER_CREATE: Message =
+    Message::new("Switch to the new branch", "새 브랜치로 전환");
+pub(crate) const CREATE_BRANCH: Message = Message::new("Create branch", "브랜치 만들기");
+pub(crate) const CREATE_CHECKPOINT: Message =
+    Message::new("Create checkpoint", "체크포인트 만들기");
+pub(crate) const RESTORE: Message = Message::new("Restore", "복원");
+pub(crate) const RESTORE_MENU: Message = Message::new("Restore…", "복원…");
+pub(crate) const RESTORE_TITLE: Message =
+    Message::new("Restore the whole song?", "곡 전체를 복원할까요?");
+pub(crate) const CHANGED: Message =
+    Message::new("Changed since checkpoint", "체크포인트 이후 변경됨");
+pub(crate) const UNCHANGED: Message = Message::new("Matches checkpoint", "체크포인트와 일치");
+pub(crate) const UNSAVED: Message = Message::new("Unsaved", "미저장");
+pub(crate) const WRITING_RECOVERY: Message =
+    Message::new("Writing recovery copy…", "복구본 저장 중…");
+pub(crate) const STALE: Message = Message::new(
+    "The project changed. Start the version operation again.",
+    "프로젝트가 변경되었습니다. 버전 작업을 다시 시작하세요.",
+);
+pub(crate) const NO_RECOVERY_FOLDER: Message = Message::new(
+    "No recovery folder is available. Save the project and try again.",
+    "복구 폴더를 사용할 수 없습니다. 프로젝트를 저장한 뒤 다시 시도하세요.",
+);
+pub(crate) const RECOVERY_PROTECTED: Message = Message::new(
+    "The existing recovery file is protected. Save As to a new folder and try again.",
+    "기존 복구 파일이 보호되어 있습니다. 새 폴더에 다른 이름으로 저장한 뒤 다시 시도하세요.",
+);
+pub(crate) const RECORDING_BLOCKED: Message = Message::new(
+    "Finish recording and saving the take before changing versions.",
+    "버전을 변경하려면 녹음과 테이크 저장을 마치세요.",
+);
+pub(crate) const EXPORT_BLOCKED: Message = Message::new(
+    "Finish or cancel the export before changing versions.",
+    "버전을 변경하려면 내보내기를 마치거나 취소하세요.",
+);
+pub(crate) const DOCUMENT_BLOCKED: Message = Message::new(
+    "Finish the current project operation before changing versions.",
+    "버전을 변경하려면 진행 중인 프로젝트 작업을 마치세요.",
+);
+
+pub(crate) fn version_error(error: VersionError) -> Notice {
+    match error {
+        VersionError::InvalidName => Message::new(
+            "Enter a name without control characters.",
+            "제어 문자가 없는 이름을 입력하세요.",
+        ),
+        VersionError::DuplicateBranch => Message::new(
+            "A branch with that name already exists.",
+            "같은 이름의 브랜치가 이미 있습니다.",
+        ),
+        VersionError::MissingBranch => Message::new(
+            "That branch no longer exists.",
+            "해당 브랜치가 더 이상 존재하지 않습니다.",
+        ),
+        VersionError::MissingCheckpoint => Message::new(
+            "That checkpoint no longer exists.",
+            "해당 체크포인트가 더 이상 존재하지 않습니다.",
+        ),
+        VersionError::Stale => STALE,
+        VersionError::Demo => Message::new(
+            "The demo does not have project versions.",
+            "데모에는 프로젝트 버전이 없습니다.",
+        ),
+        VersionError::Exhausted => Message::new(
+            "This project has reached its version limit.",
+            "이 프로젝트의 버전 한도에 도달했습니다.",
+        ),
+    }
+    .into()
+}
+
+pub(crate) fn checkpoint_label(locale: Locale, checkpoint: &Checkpoint) -> &str {
+    match checkpoint.reason() {
+        VersionReason::Manual => checkpoint.label(),
+        VersionReason::BranchBase => Message::new("Branch base", "브랜치 기준").in_locale(locale),
+        VersionReason::BeforeSwitch => Message::new("Before switch", "전환 전").in_locale(locale),
+        VersionReason::BeforeRestore => Message::new("Before restore", "복원 전").in_locale(locale),
+        VersionReason::BeforeAgent => {
+            Message::new("Before Agent", "Agent 실행 전").in_locale(locale)
+        }
+    }
+}
+
+pub(crate) fn checkpoint_parent(locale: Locale, parent: Option<&Checkpoint>) -> String {
+    if let Some(parent) = parent {
+        let label = checkpoint_label(locale, parent);
+        sentence!(locale, "Parent: {label}", "상위 체크포인트: {label}")
+    } else {
+        Message::new("No parent", "상위 체크포인트 없음")
+            .in_locale(locale)
+            .into()
+    }
+}
+
+pub(crate) fn checkpoint_author(locale: Locale, author: &str) -> &str {
+    if author == "Local" {
+        Message::new("Local", "로컬").in_locale(locale)
+    } else {
+        author
+    }
+}
+
+pub(crate) fn restore_scope(locale: Locale, label: &str, branch: &str) -> String {
+    sentence!(
+        locale,
+        "Replace all music on “{branch}” with “{label}”. You can undo this; other branches and checkpoints stay intact.",
+        "‘{branch}’ 브랜치의 곡 전체를 ‘{label}’로 바꿉니다. 실행 취소할 수 있으며 다른 브랜치와 체크포인트는 유지됩니다."
+    )
+}
+
+pub(crate) fn recovery_error(locale: Locale, path: &std::path::Path, error: &str) -> String {
+    let path = path.display();
+    sentence!(
+        locale,
+        "Couldn’t write the version recovery copy at {path}. The current version is unchanged.\n{error}",
+        "{path}에 버전 복구본을 저장하지 못했습니다. 현재 버전은 그대로 유지됩니다.\n{error}"
+    )
+}
+
+pub(crate) fn repair_error(locale: Locale, path: &std::path::Path, error: &str) -> String {
+    let path = path.display();
+    sentence!(
+        locale,
+        "Couldn’t replace the outdated recovery copy at {path}. Save the current project before closing.\n{error}",
+        "{path}에 있는 이전 복구본을 교체하지 못했습니다. 닫기 전에 현재 프로젝트를 저장하세요.\n{error}"
+    )
+}
 
 fn channel_name(session: &Session, id: ChannelId) -> Cow<'_, str> {
     session
@@ -148,6 +294,16 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 .collect();
             sentence!(locale, "{verb} {} EQ", "{} EQ {verb}", names.join(" + "))
         }
+        Edit::Restore(delta) => {
+            let label = session
+                .versions()
+                .checkpoint(delta.checkpoint())
+                .map_or_else(
+                    || Cow::Owned(format!("#{}", delta.checkpoint().get())),
+                    |checkpoint| Cow::Borrowed(checkpoint_label(locale, checkpoint)),
+                );
+            sentence!(locale, "Restore {label}", "{label} 복원")
+        }
         Edit::Tempo(delta) => {
             let (before, after) = delta.tempo();
             sentence!(
@@ -259,7 +415,7 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                     "{} {verb}",
                     crate::messages::import::file_name(before.fingerprint().path())
                 ),
-                changes => sentence!(locale, "{verb} {} files", "파일 {}개 {verb}", changes.len()),
+                _ => sentence!(locale, "{verb} {} files", "파일 {}개 {verb}", delta.count()),
             }
         }
         Edit::Import(delta) => {

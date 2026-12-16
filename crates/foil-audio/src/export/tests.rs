@@ -8,7 +8,7 @@ use foil_project::session::{
 };
 
 use super::*;
-use crate::project::tests::*;
+use crate::{project::tests::*, streaming::PAGE_FRAMES};
 
 fn settings(range: Option<Range<Time>>, rate_hz: u32, depth: ExportDepth) -> ExportSettings {
     ExportSettings {

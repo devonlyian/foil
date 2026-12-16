@@ -267,9 +267,7 @@ async fn recording_save_failure_keeps_the_document_and_recovery_until_retry(
 }
 
 #[gpui_kit::test]
-async fn recording_save_does_not_rebase_later_edits_and_reschedules_autosave(
-    cx: &mut TestAppContext,
-) {
+async fn recording_save_rebases_matching_media_but_autosaves_later_edits(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let source = recorded_wav(dir.path(), "app-recovery.wav", 0.25);
     let (h, view) = open(cx).await;
@@ -286,20 +284,18 @@ async fn recording_save_does_not_rebase_later_edits_and_reschedules_autosave(
     finish_save(cx, h).await;
     let snapshot = reopen(&saved);
     assert!(!snapshot.muted(ChannelId::Master));
-    assert_ne!(
-        snapshot.media(ids[0]).unwrap().fingerprint().path(),
-        source.path()
-    );
+    let portable = snapshot.media(ids[0]).unwrap().fingerprint();
+    assert_ne!(portable.path(), source.path());
     cx.update(|cx| {
         let session = &view.read(cx).session;
         assert!(session.dirty() && session.muted(ChannelId::Master));
-        assert_eq!(session.media(ids[0]).unwrap().fingerprint(), &source);
+        assert_eq!(session.media(ids[0]).unwrap().fingerprint(), portable);
     });
     cx.executor().advance_clock(Duration::from_secs(1));
     cx.run_until_parked();
     let recovered = reopen(&storage::recovery_path(&saved));
     assert!(recovered.muted(ChannelId::Master));
-    assert_eq!(recovered.media(ids[0]).unwrap().fingerprint(), &source);
+    assert_eq!(recovered.media(ids[0]).unwrap().fingerprint(), portable);
     act(cx, h, |w, cx| w.press(UNDO, cx));
     cx.update(|cx| assert!(!view.read(cx).session.dirty()));
 }

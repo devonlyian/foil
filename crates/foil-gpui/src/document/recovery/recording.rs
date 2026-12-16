@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
 use foil_audio::recording::{RecordingJournal, RecordingRegistration, RecordingStorageError};
+use foil_project::session::TakeKind;
 use gpui_kit::component::{
     WindowExt,
     dialog::{DialogButtonProps, DialogEntrance},

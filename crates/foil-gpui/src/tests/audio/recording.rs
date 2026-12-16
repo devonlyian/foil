@@ -243,6 +243,66 @@ fn active_take(app: &FoilApp) -> foil_project::session::TakeId {
 }
 
 #[gpui_kit::test]
+async fn history_blocks_branch_switch_from_recording_permission_through_result(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, mut output) = open_recording(cx, dir.path()).await;
+    let track = add_track(cx, h, &view);
+    act(cx, h, |w, cx| w.press("r", cx));
+    choose_input(cx, h, false);
+    arm(cx, h, track);
+    choose_view(cx, h, "History").await;
+    act(cx, h, |w, cx| {
+        w.click("history-new-branch", cx);
+        w.click("history-name", cx);
+        w.input("Alternate", cx);
+        w.click("history-dialog-confirm", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("history-dialog").is_none())
+        .await;
+    act(cx, h, |w, cx| {
+        super::history::pick_branch(w, cx, "Alternate")
+    });
+    cx.run_until_parked();
+
+    let (answer, receiver) = async_channel::bounded(1);
+    cx.update(|cx| {
+        view.update(cx, |app, _| {
+            app.recording.access = Some(Box::new(move || receiver.clone()));
+        });
+    });
+    act(cx, h, |w, cx| {
+        w.click("record", cx);
+        assert!(view.read(cx).recording_permission_pending());
+        assert_eq!(w.find("history-switch").disabled(), Some(true));
+        w.click("history-switch", cx);
+        assert_eq!(w.find("active-branch").label(), Some("main"));
+    });
+    answer.try_send(Ok(InputAccess::Ready)).unwrap();
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert!(view.read(cx).recording_busy());
+        assert_eq!(w.find("history-switch").disabled(), Some(true));
+        w.click("history-switch", cx);
+        assert_eq!(w.find("active-branch").label(), Some("main"));
+    });
+    drive(&mut output, 128);
+    act(cx, h, |w, cx| {
+        w.click("stop", cx);
+        assert!(view.read(cx).recording_busy());
+        assert_eq!(w.find("history-switch").disabled(), Some(true));
+    });
+    pump_record(&mut output);
+    wait_finished(cx, h, &view).await;
+    act(cx, h, |w, cx| w.click("history-switch", cx));
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.find("active-branch").label() == Some("Alternate")
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn records_loop_passes_and_comps_a_selected_take_through_save_and_export(
     cx: &mut TestAppContext,
 ) {

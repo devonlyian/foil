@@ -104,27 +104,28 @@ impl Session {
     pub(super) fn write_audio_track(&mut self, channel: &Channel, forward: bool) {
         if forward {
             self.init_track_values(channel);
-            self.channels
-                .insert(self.channels.len() - 1, channel.clone());
+            let channels = Arc::make_mut(&mut self.channels);
+            channels.insert(channels.len() - 1, channel.clone());
         } else {
-            self.channels.remove(self.channels.len() - 2);
+            let channels = Arc::make_mut(&mut self.channels);
+            channels.remove(channels.len() - 2);
             self.remove_track_values(channel.id);
         }
     }
 
     pub(super) fn init_track_values(&mut self, channel: &Channel) {
-        self.mix
-            .values
-            .insert(Param::Gain(channel.id), channel.gain_db);
-        self.mix.values.insert(Param::Pan(channel.id), channel.pan);
+        let values = &mut Arc::make_mut(&mut self.mix).values;
+        values.insert(Param::Gain(channel.id), channel.gain_db);
+        values.insert(Param::Pan(channel.id), channel.pan);
         if let ChannelId::Track(id) = channel.id {
             self.next_channel = self.next_channel.max(id + 1);
         }
     }
 
     pub(super) fn remove_track_values(&mut self, id: ChannelId) {
-        self.mix.values.remove(&Param::Gain(id));
-        self.mix.values.remove(&Param::Pan(id));
+        let values = &mut Arc::make_mut(&mut self.mix).values;
+        values.remove(&Param::Gain(id));
+        values.remove(&Param::Pan(id));
     }
 
     pub(super) fn prepare_import(&self, batch: ImportBatch) -> Result<ImportDelta, EditError> {
@@ -261,17 +262,22 @@ impl Session {
 
     pub(super) fn write_import(&mut self, delta: &ImportDelta, forward: bool) {
         if forward {
-            self.channels.splice(
-                delta.channel_ix..delta.channel_ix,
-                delta.channels.iter().cloned(),
-            );
-            self.clips.extend(delta.clips.iter().cloned());
-            self.media.extend(delta.media.iter().cloned());
+            if !delta.channels.is_empty() {
+                Arc::make_mut(&mut self.channels).splice(
+                    delta.channel_ix..delta.channel_ix,
+                    delta.channels.iter().cloned(),
+                );
+            }
+            Arc::make_mut(&mut self.clips).extend(delta.clips.iter().cloned());
+            if !delta.media.is_empty() {
+                Arc::make_mut(&mut self.media).extend(delta.media.iter().cloned());
+            }
             for channel in &delta.channels {
                 self.init_track_values(channel);
             }
+            let values = &mut Arc::make_mut(&mut self.mix).values;
             for clip in &delta.clips {
-                self.mix.values.insert(clip.param(), 0.);
+                values.insert(clip.param(), 0.);
                 if let ClipId::Project(id) = clip.id {
                     self.next_clip = self.next_clip.max(id + 1);
                 }
@@ -283,15 +289,20 @@ impl Session {
         } else {
             // Undo is LIFO: later users of any newly created MediaId were undone first.
             // Sources borrowed from older imports are not part of this delta.
-            self.channels
-                .drain(delta.channel_ix..delta.channel_ix + delta.channels.len());
-            self.clips.truncate(delta.clip_ix);
-            self.media.truncate(delta.media_ix);
+            if !delta.channels.is_empty() {
+                Arc::make_mut(&mut self.channels)
+                    .drain(delta.channel_ix..delta.channel_ix + delta.channels.len());
+            }
+            Arc::make_mut(&mut self.clips).truncate(delta.clip_ix);
+            if !delta.media.is_empty() {
+                Arc::make_mut(&mut self.media).truncate(delta.media_ix);
+            }
             for channel in &delta.channels {
                 self.remove_track_values(channel.id);
             }
+            let values = &mut Arc::make_mut(&mut self.mix).values;
             for clip in &delta.clips {
-                self.mix.values.remove(&clip.param());
+                values.remove(&clip.param());
             }
             self.end_time = delta.before_end;
         }

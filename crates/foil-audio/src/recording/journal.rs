@@ -7,7 +7,7 @@ use std::{
 };
 
 use foil_project::session::{
-    Channel, Session,
+    Channel,
     storage::{self, ProjectFile},
 };
 use serde::{Deserialize, Serialize};
@@ -294,13 +294,12 @@ pub(super) fn validate_base(
     directory: &Path,
     layout: &RecordingLayout,
 ) -> Result<(), RecordingStorageError> {
-    let sources = file.resolve_media(Some(directory), |_| None);
-    let session = Session::from_project_file(file, Some(directory), sources).map_err(|source| {
-        RecordingStorageError::Base {
-            path: base_path(directory),
-            source,
-        }
-    })?;
+    let session =
+        file.open(Some(directory), |_| None)
+            .map_err(|source| RecordingStorageError::Base {
+                path: base_path(directory),
+                source,
+            })?;
     if layout.tracks().iter().any(|track| {
         !session
             .channel(track.track())

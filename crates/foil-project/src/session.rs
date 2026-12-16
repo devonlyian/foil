@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -27,6 +27,7 @@ pub mod media;
 pub mod midi;
 pub mod storage;
 mod takes;
+pub mod versions;
 
 use editing::ClipEdit;
 pub use fades::Crossfade;
@@ -111,7 +112,7 @@ pub enum ChangeId {
     PianoEq,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Channel {
     pub(crate) id: ChannelId,
@@ -194,7 +195,7 @@ impl Channel {
         })
     }
 }
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Clip {
     pub(crate) id: ClipId,
@@ -205,7 +206,7 @@ pub struct Clip {
     pub(crate) volume: Vec<(f64, f32)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ClipSpan {
     Demo(Range<f64>),
     Wav {
@@ -223,7 +224,7 @@ pub(crate) enum ClipSpan {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum Material {
     Audio(Vec<(f32, f32)>),
     DemoMidi(Vec<Note>),
@@ -231,7 +232,7 @@ pub enum Material {
     Wav(MediaId),
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Note {
     pub pitch: u8,
@@ -395,7 +396,7 @@ pub struct Automation {
     pub end: f64,
     pub db: f32,
 }
-#[derive(Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 struct Mix {
     values: BTreeMap<Param, f32>,
     muted: BTreeSet<ChannelId>,
@@ -404,10 +405,12 @@ struct Mix {
     eq: BTreeMap<ChangeId, Automation>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavePoint {
-    origin: u64,
-    serial: u64,
+    instance: u64,
+    generation: u64,
+    next_checkpoint: u64,
+    serials: Vec<(versions::BranchId, u64)>,
 }
 
 #[non_exhaustive]
@@ -418,16 +421,18 @@ pub struct Session {
     pub(crate) proposals: Option<[Proposal; 2]>,
     pub(crate) preview: bool,
     history: History,
-    channels: Vec<Channel>,
-    clips: Vec<Arc<Clip>>,
-    media: Vec<MediaSource>,
-    takes: Vec<Take>,
-    midi_takes: Vec<midi::MidiTake>,
+    versions: versions::VersionBook,
+    media_home: Option<PathBuf>,
+    channels: Arc<Vec<Channel>>,
+    clips: Arc<Vec<Arc<Clip>>>,
+    media: Arc<Vec<MediaSource>>,
+    takes: Arc<Vec<Take>>,
+    midi_takes: Arc<Vec<midi::MidiTake>>,
     crossfades: Arc<[Crossfade]>,
     tempo: TempoMap,
     end_time: Time,
-    saved: Mix,
-    mix: Mix,
+    saved: Arc<Mix>,
+    mix: Arc<Mix>,
     next_channel: u64,
     next_clip: u64,
     next_media: u64,
@@ -443,9 +448,13 @@ impl Session {
         Self::new(false)
     }
 
-    fn new(is_demo: bool) -> Self {
+    fn next_origin() -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let origin = NEXT.fetch_add(1, Ordering::Relaxed);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn new(is_demo: bool) -> Self {
+        let origin = Self::next_origin();
         let (channels, clips, tempo, end_time) = if is_demo {
             let tempo = TempoMap::demo();
             let bpm = u64::from(tempo.bpm());
@@ -477,22 +486,25 @@ impl Session {
                 .values
                 .insert(clip.param(), if clip.is_audio() { 0. } else { 100. });
         }
+        let saved = Arc::new(saved);
         Self {
-            channels,
-            clips: clips.into_iter().map(Arc::new).collect(),
-            media: Vec::new(),
-            takes: Vec::new(),
-            midi_takes: Vec::new(),
+            channels: Arc::new(channels),
+            clips: Arc::new(clips.into_iter().map(Arc::new).collect()),
+            media: Arc::default(),
+            takes: Arc::default(),
+            midi_takes: Arc::default(),
             crossfades: Arc::default(),
             tempo,
             end_time,
-            mix: saved.clone(),
+            mix: Arc::clone(&saved),
             origin,
             revision: 0,
             structure_revision: 0,
             proposals: is_demo.then(|| review::proposals(origin)),
             preview: is_demo,
             history: History::default(),
+            versions: versions::VersionBook::new(origin),
+            media_home: None,
             saved,
             next_channel: 0,
             next_clip: 0,
@@ -565,8 +577,15 @@ impl Session {
         &self,
         additional: impl Iterator<Item = MediaId>,
     ) -> impl Iterator<Item = &MediaSource> + Clone {
-        let mut used: Vec<MediaId> = self
-            .clips
+        Self::referenced(&self.clips, &self.media, additional)
+    }
+
+    fn referenced<'a>(
+        clips: &'a [Arc<Clip>],
+        media: &'a [MediaSource],
+        additional: impl Iterator<Item = MediaId>,
+    ) -> impl Iterator<Item = &'a MediaSource> + Clone {
+        let mut used: Vec<MediaId> = clips
             .iter()
             .filter_map(|clip| match clip.material() {
                 Material::Wav(media) => Some(*media),
@@ -576,7 +595,7 @@ impl Session {
             .collect();
         used.sort_unstable();
         used.dedup();
-        self.media
+        media
             .iter()
             .filter(move |media| used.binary_search(&media.id()).is_ok())
     }
@@ -605,25 +624,8 @@ impl Session {
         if self.is_demo() {
             self.mix != self.saved
         } else {
-            !self.history.is_saved()
+            !self.history.is_saved() || self.versions.is_dirty()
         }
-    }
-
-    pub fn save_point(&self) -> SavePoint {
-        SavePoint {
-            origin: self.origin,
-            serial: self.history.head(),
-        }
-    }
-
-    pub fn mark_saved(&mut self, point: SavePoint) {
-        if self.origin == point.origin {
-            self.history.set_saved(Some(point.serial));
-        }
-    }
-
-    pub fn mark_unsaved(&mut self) {
-        self.history.set_saved(None);
     }
 }
 
@@ -710,7 +712,7 @@ impl SourceInfo {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MediaSource {
     id: MediaId,
@@ -718,14 +720,11 @@ pub struct MediaSource {
     offline: bool,
 }
 
-pub(crate) struct RecordingRebases<'a>(BTreeMap<MediaId, (&'a SourceInfo, Arc<SourceInfo>)>);
+pub(crate) struct RecordingRebases<'a>(HashMap<MediaId, HashMap<&'a SourceInfo, Arc<SourceInfo>>>);
 
 impl RecordingRebases<'_> {
     pub(crate) fn replacement(&self, media: &MediaSource) -> Option<&Arc<SourceInfo>> {
-        self.0
-            .get(&media.id)
-            .filter(|(previous, _)| *previous == media.fingerprint())
-            .map(|(_, verified)| verified)
+        self.0.get(&media.id)?.get(media.fingerprint())
     }
 
     pub(crate) fn apply(&self, media: &mut MediaSource) -> bool {
@@ -936,26 +935,23 @@ impl Session {
 
     /// Moves verified recording references without creating a musical edit or changing the save point.
     pub fn rebase_recordings(&mut self, changes: &[(MediaId, SourceInfo, SourceInfo)]) {
-        let changes = RecordingRebases(
-            changes
-                .iter()
-                .filter(|(_, before, after)| before != after)
-                .map(|(id, before, after)| (*id, (before, Arc::new(after.clone()))))
-                .collect(),
-        );
+        let changes = RecordingRebases::new(changes);
         if changes.0.is_empty() {
             return;
         }
         let mut changed = false;
         for &id in changes.0.keys() {
-            if let Ok(ix) = self.media.binary_search_by_key(&id, MediaSource::id) {
-                changed |= changes.apply(&mut self.media[ix]);
+            if let Ok(ix) = self.media.binary_search_by_key(&id, MediaSource::id)
+                && changes.replacement(&self.media[ix]).is_some()
+            {
+                changed |= changes.apply(&mut Arc::make_mut(&mut self.media)[ix]);
             }
         }
         if changed {
             self.structure_revision += 1;
         }
         self.history.rebase_recordings(&changes);
+        self.versions.rebase_recordings(&changes);
     }
 
     pub fn automation(&self, id: ChangeId) -> Option<Automation> {
@@ -1139,7 +1135,7 @@ impl Session {
                 before,
                 after,
             } => {
-                self.mix
+                Arc::make_mut(&mut self.mix)
                     .values
                     .insert(*param, if forward { *after } else { *before });
                 if let Param::Velocity(id) = *param
@@ -1150,10 +1146,11 @@ impl Session {
             }
             Edit::Toggle { switch, before } => {
                 let on = forward != *before;
+                let mix = Arc::make_mut(&mut self.mix);
                 match *switch {
-                    Switch::Mute(c) => set(&mut self.mix.muted, c, on),
-                    Switch::Solo(c) => set(&mut self.mix.solo, c, on),
-                    Switch::Bypass(c, d) => set(&mut self.mix.bypassed, (c, d), on),
+                    Switch::Mute(c) => set(&mut mix.muted, c, on),
+                    Switch::Solo(c) => set(&mut mix.solo, c, on),
+                    Switch::Bypass(c, d) => set(&mut mix.bypassed, (c, d), on),
                 }
             }
             Edit::Batch { status, changes } => {
@@ -1174,9 +1171,9 @@ impl Session {
                         } else {
                             e.original
                         } {
-                            self.mix.eq.insert(e.id, value);
+                            Arc::make_mut(&mut self.mix).eq.insert(e.id, value);
                         } else {
-                            self.mix.eq.remove(&e.id);
+                            Arc::make_mut(&mut self.mix).eq.remove(&e.id);
                         }
                     }
                 }
@@ -1216,6 +1213,10 @@ impl Session {
             }
             Edit::Relink(delta) => {
                 self.write_relink(delta, forward);
+                self.structure_revision += 1;
+            }
+            Edit::Restore(delta) => {
+                self.install_song(delta.song(forward));
                 self.structure_revision += 1;
             }
         }

@@ -1,3 +1,4 @@
+use super::versions::VersionMediaDelta;
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,6 +14,7 @@ pub struct MediaRelink {
     base_revision: u64,
     action: RelinkAction,
     sources: Vec<(MediaId, SourceInfo)>,
+    collected: Vec<storage::MediaRelocation>,
 }
 
 impl MediaRelink {
@@ -26,6 +28,17 @@ impl MediaRelink {
             base_revision: session.revision,
             action,
             sources,
+            collected: Vec::new(),
+        }
+    }
+
+    pub fn collect(session: &Session, sources: Vec<storage::MediaRelocation>) -> Self {
+        Self {
+            origin: session.origin,
+            base_revision: session.revision,
+            action: RelinkAction::Collect,
+            sources: Vec::new(),
+            collected: sources,
         }
     }
 }
@@ -34,18 +47,82 @@ impl MediaRelink {
 #[non_exhaustive]
 pub struct RelinkDelta {
     action: RelinkAction,
-    changes: Vec<(MediaSource, MediaSource)>,
+    changes: MediaChanges,
+    versions: VersionMediaDelta,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct MediaChanges(pub(super) Vec<(MediaSource, MediaSource)>);
+
+impl MediaChanges {
+    pub(super) fn prepare(
+        media: &[MediaSource],
+        collected: &RecordingRebases<'_>,
+    ) -> Result<Self, EditError> {
+        let mut changes = Vec::new();
+        for before in media {
+            if let Some(replacement) = collected.replacement(before) {
+                replacement.duration()?;
+                if replacement.rate_hz() != before.fingerprint().rate_hz()
+                    || replacement.channels() != before.fingerprint().channels()
+                    || replacement.total_frames() != before.fingerprint().total_frames()
+                    || replacement.format() != before.fingerprint().format()
+                    || replacement.byte_len() != before.fingerprint().byte_len()
+                {
+                    return Err(EditError::MediaMismatch(replacement.path().to_owned()));
+                }
+                let mut after = before.clone();
+                collected.apply(&mut after);
+                changes.push((before.clone(), after));
+            }
+        }
+        Ok(Self(changes))
+    }
+
+    pub(super) fn applies_to(&self, source: &[MediaSource], forward: bool) -> bool {
+        self.0.iter().any(|(before, after)| {
+            let previous = if forward { before } else { after };
+            source
+                .binary_search_by_key(&previous.id(), MediaSource::id)
+                .is_ok_and(|ix| &source[ix] == previous)
+        })
+    }
+
+    pub(super) fn write(&self, source: &mut [MediaSource], forward: bool) {
+        for (before, after) in &self.0 {
+            let (before, after) = if forward {
+                (before, after)
+            } else {
+                (after, before)
+            };
+            if let Ok(ix) = source.binary_search_by_key(&before.id(), MediaSource::id)
+                && &source[ix] == before
+            {
+                source[ix] = after.clone();
+            }
+        }
+    }
+
+    pub(super) fn references(&self, changes: &RecordingRebases<'_>) -> bool {
+        self.0.iter().any(|(before, after)| {
+            changes.replacement(before).is_some() || changes.replacement(after).is_some()
+        })
+    }
+
+    pub(super) fn rebase_recordings(&mut self, changes: &RecordingRebases<'_>) {
+        for (before, after) in &mut self.0 {
+            changes.apply(before);
+            changes.apply(after);
+        }
+    }
 }
 
 impl RelinkDelta {
     pub(crate) fn rebase_recordings(delta: &mut Arc<Self>, changes: &RecordingRebases<'_>) {
-        if delta.changes.iter().any(|(before, after)| {
-            changes.replacement(before).is_some() || changes.replacement(after).is_some()
-        }) {
-            for (before, after) in &mut Arc::make_mut(delta).changes {
-                changes.apply(before);
-                changes.apply(after);
-            }
+        if delta.changes.references(changes) || delta.versions.references(changes) {
+            let delta = Arc::make_mut(delta);
+            delta.changes.rebase_recordings(changes);
+            delta.versions.rebase_recordings(changes);
         }
     }
 
@@ -54,7 +131,11 @@ impl RelinkDelta {
     }
 
     pub fn changes(&self) -> &[(MediaSource, MediaSource)] {
-        &self.changes
+        &self.changes.0
+    }
+
+    pub fn count(&self) -> usize {
+        self.changes.0.len() + self.versions.count()
     }
 }
 
@@ -71,9 +152,21 @@ impl Session {
             base_revision,
             action,
             mut sources,
+            collected,
         } = relink;
         if origin != self.origin || base_revision != self.revision {
             return Err(EditError::StaleRelink);
+        }
+        if !collected.is_empty() {
+            let relocations = RecordingRebases::new(&collected);
+            let changes = MediaChanges::prepare(&self.media, &relocations)?;
+            let versions = self.versions.prepare_collection(&relocations)?;
+            let delta = RelinkDelta {
+                action,
+                changes,
+                versions,
+            };
+            return Ok((delta.count() > 0).then_some(delta));
         }
         sources.sort_unstable_by_key(|(id, _)| *id);
         if sources.windows(2).any(|pair| pair[0].0 == pair[1].0)
@@ -111,17 +204,20 @@ impl Session {
             };
             changes.push((before.clone(), after));
         }
-        Ok((!changes.is_empty()).then_some(RelinkDelta { action, changes }))
+        Ok((!changes.is_empty()).then_some(RelinkDelta {
+            action,
+            changes: MediaChanges(changes),
+            versions: VersionMediaDelta::default(),
+        }))
     }
 
     pub(super) fn write_relink(&mut self, delta: &RelinkDelta, forward: bool) {
-        for (before, after) in &delta.changes {
-            let ix = self
-                .media
-                .binary_search_by_key(&before.id, MediaSource::id)
-                .expect("relink media exists at this history position");
-            self.media[ix] = if forward { after } else { before }.clone();
+        if delta.changes.applies_to(&self.media, forward) {
+            delta
+                .changes
+                .write(Arc::make_mut(&mut self.media).as_mut_slice(), forward);
         }
+        self.versions.write_collection(&delta.versions, forward);
     }
 }
 
@@ -259,7 +355,7 @@ mod tests {
             .unwrap();
         assert_eq!(session.history().past().len(), history_len);
 
-        session.media[0].offline = true;
+        Arc::make_mut(&mut session.media)[0].offline = true;
         session
             .execute(Command::RelinkMedia(relink(&session)))
             .unwrap();

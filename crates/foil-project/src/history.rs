@@ -5,6 +5,7 @@ use crate::{
     session::{
         Automation, ChangeId, Channel, ChannelId, DeviceId, ImportDelta, Param, RecordDelta,
         RecordingRebases, editing::ClipDelta, media::RelinkDelta, midi::MidiDelta,
+        versions::RestoreDelta,
     },
 };
 
@@ -53,12 +54,14 @@ pub enum Edit {
     Comp(Arc<RecordDelta>),
     Clips(Arc<ClipDelta>),
     Relink(Arc<RelinkDelta>),
+    Restore(Arc<RestoreDelta>),
 }
 
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct History {
-    entries: Vec<Edit>,
-    serials: Vec<u64>,
+    entries: Arc<Vec<Edit>>,
+    serials: Arc<Vec<u64>>,
     cursor: usize,
     next_serial: u64,
     saved: Option<u64>,
@@ -67,8 +70,8 @@ pub struct History {
 impl Default for History {
     fn default() -> Self {
         Self {
-            entries: Vec::new(),
-            serials: Vec::new(),
+            entries: Arc::default(),
+            serials: Arc::default(),
             cursor: 0,
             next_serial: 1,
             saved: Some(0),
@@ -89,6 +92,10 @@ impl History {
         self.saved == Some(self.head())
     }
 
+    pub(crate) const fn saved_serial(&self) -> Option<u64> {
+        self.saved
+    }
+
     pub(crate) fn set_saved(&mut self, serial: Option<u64>) {
         self.saved = serial;
     }
@@ -100,23 +107,26 @@ impl History {
         &self.entries[self.cursor..]
     }
     pub(crate) fn rebase_recordings(&mut self, changes: &RecordingRebases<'_>) {
-        for edit in &mut self.entries {
+        for edit in Arc::make_mut(&mut self.entries) {
             match edit {
                 Edit::Import(delta) => ImportDelta::rebase_recordings(delta, changes),
                 Edit::RecordPass(delta) | Edit::RecordCombined(delta, _) | Edit::Comp(delta) => {
                     RecordDelta::rebase_recordings(delta, changes);
                 }
                 Edit::Relink(delta) => RelinkDelta::rebase_recordings(delta, changes),
+                Edit::Restore(delta) => RestoreDelta::rebase_recordings(delta, changes),
                 _ => {}
             }
         }
     }
 
     pub(crate) fn push(&mut self, edit: Edit) {
-        self.entries.truncate(self.cursor);
-        self.serials.truncate(self.cursor);
-        self.entries.push(edit);
-        self.serials.push(self.next_serial);
+        let entries = Arc::make_mut(&mut self.entries);
+        let serials = Arc::make_mut(&mut self.serials);
+        entries.truncate(self.cursor);
+        serials.truncate(self.cursor);
+        entries.push(edit);
+        serials.push(self.next_serial);
         self.next_serial += 1;
         self.cursor += 1;
     }

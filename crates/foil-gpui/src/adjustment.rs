@@ -654,7 +654,8 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.refuse_during_recording(cx) {
+        if self.version_pending() || self.version_dialog_open() || self.refuse_during_recording(cx)
+        {
             return;
         }
         self.end_adjustment_drag(window, cx);
@@ -971,7 +972,8 @@ impl FoilApp {
     }
 
     fn open_numeric(&mut self, control: ControlId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.refuse_during_recording(cx) {
+        if self.version_pending() || self.version_dialog_open() || self.refuse_during_recording(cx)
+        {
             return;
         }
         self.end_adjustment_drag(window, cx);
@@ -993,7 +995,12 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.refuse_during_recording(cx) || self.replacing() || self.adjustments.editing() {
+        if self.version_pending()
+            || self.version_dialog_open()
+            || self.refuse_during_recording(cx)
+            || self.replacing()
+            || self.adjustments.editing()
+        {
             return;
         }
         self.end_adjustment_drag(window, cx);
@@ -1006,7 +1013,12 @@ impl FoilApp {
     }
 
     fn open_tempo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.is_demo() || self.refuse_during_recording(cx) || self.replacing() {
+        if self.session.is_demo()
+            || self.version_pending()
+            || self.version_dialog_open()
+            || self.refuse_during_recording(cx)
+            || self.replacing()
+        {
             return;
         }
         self.end_adjustment_drag(window, cx);

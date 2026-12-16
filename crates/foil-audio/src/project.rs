@@ -39,6 +39,32 @@ impl SessionMix {
     pub(crate) fn prepare(
         session: &Session,
     ) -> Result<(Self, ProjectPlan, Arc<dyn SourceOpener>), AudioError> {
+        let (binding, tracks, sources) = Self::prepare_sources(session)?;
+        let plan = ProjectPlan {
+            structure: binding.mix.structure,
+            tracks,
+            mix: binding.mix.clone(),
+        };
+        Ok((binding, plan, Arc::new(sources)))
+    }
+
+    pub(crate) fn prepare_offline(
+        session: &Session,
+    ) -> Result<(ProjectPlan, WavSources), AudioError> {
+        let (binding, tracks, sources) = Self::prepare_sources(session)?;
+        Ok((
+            ProjectPlan {
+                structure: binding.mix.structure,
+                tracks,
+                mix: binding.mix,
+            },
+            sources,
+        ))
+    }
+
+    fn prepare_sources(
+        session: &Session,
+    ) -> Result<(Self, Vec<TrackPlan>, WavSources), AudioError> {
         if session.is_demo() {
             return Err(AudioError::Plan("The demo has no audio output."));
         }
@@ -92,7 +118,7 @@ impl SessionMix {
                 SourceChannels::Stereo
             };
             media_plans.insert(source.id(), (key, duration, channels));
-            sources.0.insert(key, source.clone());
+            sources.media.insert(key, source.clone());
         }
         for clip in session.clips() {
             let source = match clip.material() {
@@ -177,12 +203,7 @@ impl SessionMix {
             revision: session.revision(),
         };
         binding.read_values(session);
-        let plan = ProjectPlan {
-            structure,
-            tracks: plans,
-            mix: binding.mix.clone(),
-        };
-        Ok((binding, plan, Arc::new(sources)))
+        Ok((binding, plans, sources))
     }
 
     pub(crate) fn preview(
@@ -245,13 +266,38 @@ impl SessionMix {
 }
 
 #[derive(Default)]
-struct WavSources(HashMap<MediaKey, MediaSource>);
+pub(crate) struct WavSources {
+    media: HashMap<MediaKey, MediaSource>,
+    require_online: bool,
+}
 
 impl WavSources {
+    pub(crate) fn require_online(mut self) -> Self {
+        self.require_online = true;
+        self
+    }
+
     fn source(&self, media: MediaKey) -> Result<&MediaSource, SourceError> {
-        self.0
+        let source = self
+            .media
             .get(&media)
-            .ok_or_else(|| "The source is not in this playback plan".into())
+            .ok_or("The source is not in this playback plan")?;
+        if self.require_online && source.is_offline() {
+            return Err(media_error(
+                source,
+                &"Offline media must be located before comparing.",
+            ));
+        }
+        Ok(source)
+    }
+
+    pub(crate) fn same_source(&self, other: &Self, key: MediaKey) -> bool {
+        self.media
+            .get(&key)
+            .zip(other.media.get(&key))
+            .is_some_and(|(a, b)| {
+                a.fingerprint() == b.fingerprint() && a.is_offline() == b.is_offline()
+            })
     }
 
     fn checked(source: &MediaSource) -> Result<WavReader, SourceError> {

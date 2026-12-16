@@ -3,6 +3,8 @@ use crate::session::{
     editing::{ClipEdit, Operation, Selection},
     fixtures::{NEW_TRACK, add, at, media, recording_source, source},
     media::{MediaRelink, RelinkAction},
+    midi::{MidiClipInput, NoteInput},
+    versions::{BranchId, CheckpointId, VersionFrom, VersionOp, VersionReason},
 };
 use tempfile::tempdir;
 
@@ -67,7 +69,7 @@ fn project_round_trip_restores_edits_mix_and_id_counters() {
     ] {
         session.execute(command).unwrap();
     }
-    session.channels.swap(0, 1);
+    Arc::make_mut(&mut session.channels).swap(0, 1);
 
     let dir = tempdir().unwrap();
     let snapshot = session.to_project_file().unwrap();
@@ -115,6 +117,7 @@ fn project_round_trip_restores_edits_mix_and_id_counters() {
         Time::ZERO,
         NEW_TRACK,
     );
+    let snapshot = snapshot.into_wire().unwrap();
     let next = restored.clips().last().unwrap();
     assert_eq!(next.id(), ClipId::Project(snapshot.next_clip_id));
     assert_eq!(next.channel(), ChannelId::Track(snapshot.next_track_id));
@@ -141,14 +144,18 @@ fn saving_drops_media_that_no_clip_uses_but_undo_keeps_it() {
     assert!(session.media(voice).is_some());
     assert_eq!(in_use(&session), [guitar]);
 
-    let file = session.to_project_file().unwrap();
+    let file = session.to_project_file().unwrap().into_wire().unwrap();
     assert_eq!(
         file.media.iter().map(|entry| entry.id).collect::<Vec<_>>(),
         [guitar.get()]
     );
     let [guitar_source, voice_source] = song_sources();
-    let mut reopened =
-        Session::from_project_file(file.clone(), None, vec![Some(guitar_source)]).unwrap();
+    let mut reopened = Session::from_project_file(
+        ProjectFile::wire(file.clone()),
+        None,
+        vec![Some(guitar_source)],
+    )
+    .unwrap();
     assert_eq!(reopened.media_sources().len(), 1);
     add(&mut reopened, vec![voice_source], Time::ZERO, NEW_TRACK);
     assert_eq!(
@@ -181,7 +188,9 @@ fn relative_media_follows_a_moved_project_and_checks_all_metadata() {
     fs::rename(&original_dir, &moved).unwrap();
     let file = read_project(&moved.join(path.file_name().unwrap())).unwrap();
     assert_eq!(
-        file.media[0].relative_path.as_deref(),
+        file.clone().into_wire().unwrap().media[0]
+            .relative_path
+            .as_deref(),
         Some("media/Take.wav")
     );
     let mut relocated = original.clone();
@@ -228,7 +237,7 @@ fn relative_media_follows_a_moved_project_and_checks_all_metadata() {
 
 #[test]
 fn unsafe_relative_pieces_use_only_the_absolute_path() {
-    let mut file = song().to_project_file().unwrap();
+    let mut file = song().to_project_file().unwrap().into_wire().unwrap();
     file.media.truncate(1);
     let [original, _] = song_sources();
     let base = original.path().parent().unwrap();
@@ -243,7 +252,7 @@ fn unsafe_relative_pieces_use_only_the_absolute_path() {
     ] {
         file.media[0].relative_path = Some(relative.into());
         let mut paths = Vec::new();
-        let resolved = file.resolve_media(Some(base), |path| {
+        let resolved = ProjectFile::wire(file.clone()).resolve_media(Some(base), |path| {
             paths.push(path.to_owned());
             Some(original.clone())
         });
@@ -298,8 +307,8 @@ fn read_classifies_bad_headers_unknown_fields_and_oversized_files() {
 
 #[test]
 fn rejects_invalid_arrangement_in_validation_order() {
-    let original = song().to_project_file().unwrap();
-    let cases: [(_, fn(&mut ProjectFile)); 19] = [
+    let original = song().to_project_file().unwrap().into_wire().unwrap();
+    let cases: [(_, fn(&mut ProjectWire)); 19] = [
         ("unsupported time base", |f| {
             f.ticks_per_second = 1;
             f.tempo_bpm = 0;
@@ -348,13 +357,13 @@ fn rejects_invalid_arrangement_in_validation_order() {
         let mut file = original.clone();
         change(&mut file);
         assert!(
-            matches!(Session::from_project_file(file, None, vec![None, None]),
+            matches!(Session::from_project_file(ProjectFile::wire(file), None, vec![None, None]),
             Err(StorageError::Invalid(reason)) if reason == expected),
             "expected {expected}"
         );
     }
     assert!(matches!(
-        Session::from_project_file(original, None, vec![None]),
+        Session::from_project_file(ProjectFile::wire(original), None, vec![None]),
         Err(StorageError::Invalid("media list does not match"))
     ));
 }
@@ -587,7 +596,7 @@ fn v2_rejects_missing_take_fields_corrupt_lanes_and_invalid_provenance() {
         assert!(matches!(read_project(&path), Err(StorageError::Syntax(_))));
     }
 
-    type Corrupt = fn(&mut ProjectFile);
+    type Corrupt = fn(&mut ProjectWire);
     let cases: [(Corrupt, &str); 10] = [
         (
             |file| {
@@ -634,11 +643,11 @@ fn v2_rejects_missing_take_fields_corrupt_lanes_and_invalid_provenance() {
         ),
     ];
     for (change, expected) in cases {
-        let mut file = snapshot.clone();
+        let mut file = snapshot.clone().into_wire().unwrap();
         change(&mut file);
         assert!(
             matches!(
-                Session::from_project_file(file, None, vec![None, None]),
+                Session::from_project_file(ProjectFile::wire(file), None, vec![None, None]),
                 Err(StorageError::Invalid(reason)) if reason == expected
             ),
             "{expected}"
@@ -771,17 +780,18 @@ fn recording_save_deduplicates_by_content_and_leaves_ordinary_imports_external()
     assert_eq!(first.0, session.takes()[0].media());
     assert_eq!(second.0, session.takes()[1].media());
     assert_ne!(first.0, second.0);
-    assert_eq!(first.1, second.1);
-    assert_eq!(first.1.path().parent(), Some(copies.as_path()));
+    assert_eq!((&first.1, &second.1), (&a, &b));
+    assert_eq!(first.2, second.2);
+    assert_eq!(first.2.path().parent(), Some(copies.as_path()));
     assert_eq!(fs::read_dir(&copies).unwrap().count(), 1);
     for source in [&a, &b] {
         assert_eq!(
             fs::read(source.path()).unwrap(),
-            fs::read(first.1.path()).unwrap()
+            fs::read(first.2.path()).unwrap()
         );
     }
 
-    let saved = read_project(&path).unwrap();
+    let saved = read_project(&path).unwrap().into_wire().unwrap();
     for id in ordinary {
         let expected = session.media(id).unwrap().fingerprint().path();
         let entry = saved
@@ -791,11 +801,7 @@ fn recording_save_deduplicates_by_content_and_leaves_ordinary_imports_external()
             .unwrap();
         assert_eq!(Path::new(&entry.absolute_path), expected);
     }
-    let original = session.media(first.0).unwrap().fingerprint().clone();
-    session.rebase_recordings(&[
-        (first.0, original, first.1.clone()),
-        (second.0, b, second.1.clone()),
-    ]);
+    session.rebase_recordings(&relocated);
     let (_, copies_again) = save_with_recordings(
         session.to_project_file().unwrap(),
         SaveTarget::Existing(path),
@@ -956,22 +962,12 @@ fn recording_save_rebases_both_history_stacks_without_rewriting_explicit_relinks
     session.mark_saved(session.save_point());
     let revision = session.revision();
     let structure = session.structure_revision();
-    let (_, relocated) = save_with_recordings(
+    let (_, changes) = save_with_recordings(
         session.to_project_file().unwrap(),
         SaveTarget::New(root.path().join("Portable")),
         probe_recording,
     )
     .unwrap();
-    let changes: Vec<_> = relocated
-        .into_iter()
-        .map(|(id, verified)| {
-            (
-                id,
-                session.media(id).unwrap().fingerprint().clone(),
-                verified,
-            )
-        })
-        .collect();
     let [(_, _, verified_a), (_, _, verified_b)] = changes.as_slice() else {
         panic!("both recordings must move");
     };
@@ -1008,12 +1004,12 @@ fn recording_save_rebases_both_history_stacks_without_rewriting_explicit_relinks
         probe_recording,
     )
     .unwrap();
-    let verified_alt = relocated.into_iter().find(|(id, _)| *id == b).unwrap().1;
-    session.rebase_recordings(&[(b, alternate, verified_alt.clone())]);
+    let verified_alt = &relocated.iter().find(|(id, _, _)| *id == b).unwrap().2;
+    session.rebase_recordings(&relocated);
     session.execute(Command::Undo).unwrap();
     assert_eq!(session.media(b).unwrap().fingerprint(), verified_b);
     session.execute(Command::Redo).unwrap();
-    assert_eq!(session.media(b).unwrap().fingerprint(), &verified_alt);
+    assert_eq!(session.media(b).unwrap().fingerprint(), verified_alt);
 }
 
 #[test]
@@ -1032,7 +1028,14 @@ fn recovery_is_a_separate_atomic_file_and_failed_replacement_cleans_up() {
     for _ in 0..2 {
         write_recovery(session.to_project_file().unwrap(), &recovery, path.parent()).unwrap();
     }
-    assert!(read_project(&recovery).unwrap().master.muted);
+    assert!(
+        read_project(&recovery)
+            .unwrap()
+            .into_wire()
+            .unwrap()
+            .master
+            .muted
+    );
     assert_eq!(fs::read(&path).unwrap(), original);
     assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
     remove_recovery(&recovery).unwrap();
@@ -1045,6 +1048,395 @@ fn recovery_is_a_separate_atomic_file_and_failed_replacement_cleans_up() {
     ));
     assert_eq!(fs::read(recovery.join("keep")).unwrap(), b"untouched");
     assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
+}
+
+fn version(session: &mut Session, op: VersionOp) {
+    let transition = session.prepare_version(op).unwrap();
+    session.commit_version(transition).unwrap();
+}
+
+fn checkpoint(session: &mut Session, label: &str) -> CheckpointId {
+    version(
+        session,
+        VersionOp::Checkpoint {
+            label: label.into(),
+            reason: VersionReason::Manual,
+        },
+    );
+    session.versions().current().head().unwrap()
+}
+
+fn fork(session: &mut Session, name: &str, base: CheckpointId) -> BranchId {
+    version(
+        session,
+        VersionOp::CreateBranch {
+            name: name.into(),
+            from: VersionFrom::Checkpoint(base),
+            switch: true,
+        },
+    );
+    session.versions().active_branch()
+}
+
+fn instrument(session: &mut Session, pitch: u8) -> (ChannelId, ClipId, midi::EventId) {
+    let clip = MidiClipInput::new(
+        "Piano",
+        0,
+        960,
+        vec![NoteInput::new(0, pitch, 0, 960, 90)],
+        vec![],
+    );
+    session
+        .execute(Command::Midi(MidiEdit::new(
+            session,
+            vec![midi::MidiOp::AddTrack {
+                name: Arc::from("Piano"),
+                clips: vec![clip],
+            }],
+        )))
+        .unwrap();
+    let clip = session.clips().last().unwrap();
+    let Material::Midi(phrase) = clip.material() else {
+        panic!("MIDI clip");
+    };
+    (clip.channel(), clip.id(), phrase.notes()[0].id)
+}
+
+fn midi_pitch(session: &Session, id: ClipId) -> u8 {
+    let Material::Midi(phrase) = session.clip(id).unwrap().material() else {
+        panic!("MIDI clip");
+    };
+    phrase.notes()[0].pitch
+}
+
+#[test]
+fn versions_save_as_moves_all_branch_workings_and_deduplicates_recording_bytes() {
+    let root = tempdir().unwrap();
+    let raw = root.path().join("raw");
+    fs::create_dir(&raw).unwrap();
+    let recordings: Vec<_> = (0..4)
+        .map(|i| small_recording(&raw, &format!("{i}.wav"), 0.25))
+        .collect();
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    let project_id = session.versions().project_id();
+    let base = checkpoint(&mut session, "Original");
+    let a = fork(&mut session, "A", base);
+    let (a_track, a_clip, a_note) = instrument(&mut session, 60);
+    add_recordings(&mut session, track, &recordings[..2]);
+    let a_saved = checkpoint(&mut session, "A recorded");
+    let b = fork(&mut session, "B", base);
+    let (b_track, b_clip, b_note) = instrument(&mut session, 67);
+    add_recordings(&mut session, track, &recordings[2..]);
+    assert!(b_track > a_track && b_clip > a_clip && b_note > a_note);
+    let b_lanes = session.takes().to_vec();
+    version(&mut session, VersionOp::Switch(a));
+    assert_eq!(midi_pitch(&session, a_clip), 60);
+    assert!(
+        session
+            .takes()
+            .iter()
+            .all(|lane| lane.id() < b_lanes[0].id())
+    );
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.takes().len(), 1);
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(session.takes().len(), 2);
+
+    let (original, changes) = save_with_recordings(
+        session.to_project_file().unwrap(),
+        SaveTarget::New(root.path().join("Original")),
+        probe_recording,
+    )
+    .unwrap();
+    assert_eq!(changes.len(), 4);
+    session.rebase_recordings(&changes);
+    for (_, previous, next) in &changes {
+        assert_eq!(
+            fs::read(previous.path()).unwrap(),
+            fs::read(next.path()).unwrap()
+        );
+    }
+    let (portable, changes) = save_with_recordings(
+        session
+            .to_project_file()
+            .unwrap()
+            .with_media_home(original.parent()),
+        SaveTarget::New(root.path().join("Portable")),
+        probe_recording,
+    )
+    .unwrap();
+    assert_eq!(changes.len(), 4);
+    let relocated = root.path().join("Moved");
+    fs::rename(portable.parent().unwrap(), &relocated).unwrap();
+    let relocated = fs::canonicalize(relocated).unwrap();
+    fs::remove_dir_all(original.parent().unwrap()).unwrap();
+    fs::remove_dir_all(raw).unwrap();
+    assert_eq!(
+        fs::read_dir(relocated.join(MEDIA_DIR).join(RECORDINGS_DIR))
+            .unwrap()
+            .count(),
+        1
+    );
+    let mut reopened = read_project(&relocated.join(portable.file_name().unwrap()))
+        .unwrap()
+        .open(Some(&relocated), |path| probe_recording(path).ok())
+        .unwrap();
+    assert_eq!(reopened.versions().project_id(), project_id);
+    assert_eq!(reopened.versions().current().head(), Some(a_saved));
+    assert!(
+        reopened
+            .version_media()
+            .all(|source| !source.is_offline()
+                && source.fingerprint().path().starts_with(&relocated))
+    );
+    assert_eq!(midi_pitch(&reopened, a_clip), 60);
+    assert_eq!(reopened.takes().len(), 2);
+    assert!(matches!(
+        reopened.execute(Command::Undo),
+        Err(EditError::Unavailable)
+    ));
+    version(&mut reopened, VersionOp::Switch(b));
+    assert_eq!(midi_pitch(&reopened, b_clip), 67);
+    assert_eq!(reopened.takes(), b_lanes);
+    let (track, clip, note) = instrument(&mut reopened, 72);
+    assert!(track > b_track && clip > b_clip && note > b_note);
+}
+
+#[test]
+fn versions_rebase_media_by_id_and_previous_fingerprint_including_restore_history() {
+    let root = tempdir().unwrap();
+    let original = small_recording(root.path(), "original.wav", 0.25);
+    let alternate = small_recording(root.path(), "alternate.wav", -0.25);
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    add_recordings(&mut session, track, std::slice::from_ref(&original));
+    let id = session.takes()[0].media();
+    let base = checkpoint(&mut session, "Original");
+    fork(&mut session, "Alternate", base);
+    session
+        .execute(Command::RelinkMedia(MediaRelink::new(
+            &session,
+            RelinkAction::Locate,
+            vec![(id, alternate.clone())],
+        )))
+        .unwrap();
+    version(&mut session, VersionOp::Restore(base));
+    let mut probes = 0;
+    let (path, changes) = save_with_recordings(
+        session.to_project_file().unwrap(),
+        SaveTarget::New(root.path().join("Song")),
+        |path| {
+            probes += 1;
+            probe_recording(path)
+        },
+    )
+    .unwrap();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(probes, 2);
+    assert!(changes.iter().all(|change| change.0 == id));
+    let original_copy = &changes
+        .iter()
+        .find(|change| change.1 == original)
+        .unwrap()
+        .2;
+    let alternate_copy = &changes
+        .iter()
+        .find(|change| change.1 == alternate)
+        .unwrap()
+        .2;
+    session.rebase_recordings(&changes);
+    assert_eq!(session.media(id).unwrap().fingerprint(), original_copy);
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.media(id).unwrap().fingerprint(), alternate_copy);
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(session.media(id).unwrap().fingerprint(), original_copy);
+
+    let reopened = read_project(&path)
+        .unwrap()
+        .open(path.parent(), |path| probe_recording(path).ok())
+        .unwrap();
+    assert_eq!(reopened.media(id).unwrap().fingerprint(), original_copy);
+    let safety = reopened.versions().checkpoints().next_back().unwrap();
+    assert_eq!(safety.reason(), VersionReason::BeforeRestore);
+    let alternate_source = &safety.song().media_sources()[0];
+    assert!(!alternate_source.is_offline());
+    assert_eq!(alternate_source.fingerprint(), alternate_copy);
+}
+
+#[test]
+fn versions_collect_can_relocate_media_that_exists_only_in_history() {
+    let root = tempdir().unwrap();
+    let original = small_recording(root.path(), "original.wav", 0.25);
+    let mut session = Session::empty();
+    let base = checkpoint(&mut session, "Empty");
+    let main = session.versions().active_branch();
+    let second = fork(&mut session, "Music", base);
+    add(&mut session, vec![original.clone()], Time::ZERO, NEW_TRACK);
+    let id = media(&session.clips()[0]);
+    version(&mut session, VersionOp::Switch(main));
+    let file_dir = root.path().join("Files");
+    let media_dir = file_dir.join(MEDIA_DIR);
+    let collected = probe_recording(
+        &collect_media(original.path(), &media_dir, &AtomicBool::new(false)).unwrap(),
+    )
+    .unwrap();
+    session
+        .execute(Command::RelinkMedia(MediaRelink::collect(
+            &session,
+            vec![(id, original.clone(), collected.clone())],
+        )))
+        .unwrap();
+    assert!(session.media_sources().is_empty());
+    assert_eq!(
+        session
+            .versions()
+            .branch(second)
+            .unwrap()
+            .working()
+            .unwrap()
+            .media_sources()[0]
+            .fingerprint(),
+        &collected
+    );
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(
+        session.version_media().next().unwrap().fingerprint(),
+        &original
+    );
+    session.execute(Command::Redo).unwrap();
+    let (path, changes) = save_with_recordings(
+        session
+            .to_project_file()
+            .unwrap()
+            .with_media_home(Some(&file_dir)),
+        SaveTarget::New(root.path().join("Portable")),
+        probe_recording,
+    )
+    .unwrap();
+    assert_eq!(changes.len(), 1);
+    fs::remove_dir_all(file_dir).unwrap();
+    fs::remove_file(original.path()).unwrap();
+    let mut reopened = read_project(&path)
+        .unwrap()
+        .open(path.parent(), |path| probe_recording(path).ok())
+        .unwrap();
+    version(&mut reopened, VersionOp::Switch(second));
+    assert!(!reopened.media(id).unwrap().is_offline());
+}
+
+#[test]
+fn versions_rejects_a_parent_cycle_and_a_missing_content_object() {
+    let temp = tempdir().unwrap();
+    let mut session = song();
+    checkpoint(&mut session, "Original");
+    let good = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
+    let path = temp.path().join("corrupt.foil");
+    let mut cycle = good.clone();
+    cycle["versions"]["checkpoints"][0]["parent"] =
+        cycle["versions"]["checkpoints"][0]["id"].clone();
+    fs::write(&path, serde_json::to_vec(&cycle).unwrap()).unwrap();
+    assert!(matches!(read_project(&path), Err(StorageError::Invalid(_))));
+    let mut missing = good.clone();
+    let objects = missing["versions"]["objects"].as_object_mut().unwrap();
+    let key = objects.keys().next().unwrap().clone();
+    objects.remove(&key);
+    fs::write(&path, serde_json::to_vec(&missing).unwrap()).unwrap();
+    assert!(matches!(read_project(&path), Err(StorageError::Invalid(_))));
+    let mut tampered = good;
+    tampered["versions"]["objects"][&key]["record"]["injected"] = 1.into();
+    fs::write(&path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+    assert!(read_project(&path).is_err());
+}
+
+#[test]
+fn versions_failed_recovery_publication_does_not_move_the_current_branch() {
+    let temp = tempdir().unwrap();
+    let mut session = song();
+    let main = session.versions().active_branch();
+    let draft = session
+        .prepare_version(VersionOp::CreateBranch {
+            name: "Next".into(),
+            from: VersionFrom::Working,
+            switch: true,
+        })
+        .unwrap();
+    let invalid_target = temp.path().join("occupied");
+    fs::create_dir(&invalid_target).unwrap();
+    fs::write(invalid_target.join("existing"), b"keep this").unwrap();
+    assert!(write_recovery(draft.project_file().unwrap(), &invalid_target, None).is_err());
+    assert_eq!(session.versions().active_branch(), main);
+    assert_eq!(session.versions().branches().len(), 1);
+    assert_eq!(
+        fs::read(invalid_target.join("existing")).unwrap(),
+        b"keep this"
+    );
+    session.execute(Command::Mute(ChannelId::Master)).unwrap();
+    assert_eq!(
+        session.commit_version(draft),
+        Err(crate::session::versions::VersionError::Stale)
+    );
+}
+
+#[test]
+fn versions_recovery_keeps_the_old_branch_if_a_writer_dies_before_publication() {
+    use std::{
+        io::BufRead,
+        process::{Command as Process, Stdio},
+    };
+
+    let temp = tempdir().unwrap();
+    let mut session = song();
+    let path = temp.path().join("project.foil-recovery");
+    let base = checkpoint(&mut session, "Original");
+    write_recovery(session.to_project_file().unwrap(), &path, None).unwrap();
+    let original = fs::read(&path).unwrap();
+    let mut child = Process::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "session::storage::tests::versions_stage_worker",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("FOIL_VERSION_STAGE_PATH", &path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let written = reader
+        .by_ref()
+        .lines()
+        .any(|line| line.unwrap() == "version candidate staged");
+    let killed = child.kill();
+    child.wait().unwrap();
+    assert!(written);
+    killed.unwrap();
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let reopened = read_project(&path).unwrap().open(None, |_| None).unwrap();
+    assert_eq!(reopened.versions().current().head(), Some(base));
+    assert_eq!(reopened.versions().branches().len(), 1);
+}
+
+#[test]
+#[ignore = "child process for the version recovery publication test"]
+fn versions_stage_worker() {
+    let path = PathBuf::from(std::env::var_os("FOIL_VERSION_STAGE_PATH").unwrap());
+    let mut session = read_project(&path).unwrap().open(None, |_| None).unwrap();
+    let base = session.versions().current().head().unwrap();
+    fork(&mut session, "Next", base);
+    let (_, stage) = create_stage(&path).unwrap();
+    project_bytes(
+        &session.to_project_file().unwrap().into_wire().unwrap(),
+        stage,
+    )
+    .unwrap();
+    println!("version candidate staged");
+    std::io::stdout().flush().unwrap();
+    let mut message = String::new();
+    std::io::stdin().read_line(&mut message).unwrap();
 }
 
 #[test]

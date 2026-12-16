@@ -58,6 +58,11 @@ pub(crate) struct Signals {
     pub meter_serial: AtomicU64,
     pub arrangement: AtomicU64,
     pub rendered_layout: AtomicU64,
+    pub audition_epoch: AtomicU64,
+    pub audition_b: AtomicBool,
+    pub audition_heard_b: AtomicU64,
+    pub audition_fault: AtomicU64,
+    pub output_generation: AtomicU64,
     pub click: AtomicBool,
     pub(crate) midi: MidiSignals,
     pub monitor_mask: Arc<MonitorMask>,
@@ -1066,6 +1071,7 @@ pub(crate) struct Renderer {
     expected: Option<u64>,
     epoch: u64,
     mixing: Mixing,
+    audition_blend: Ramp<1>,
     scratch: [[f32; 2]; BLOCK_FRAMES],
     peaks: MeterFrame,
     meter_frames: u32,
@@ -1098,6 +1104,7 @@ impl Renderer {
             expected: None,
             epoch: 0,
             mixing: Mixing::new(rate_hz),
+            audition_blend: Ramp::default(),
             scratch: [[0.0; 2]; BLOCK_FRAMES],
             peaks: MeterFrame::default(),
             meter_frames: 0,
@@ -1133,6 +1140,11 @@ impl Renderer {
     }
 
     pub(crate) fn output_fault(&self, xrun: bool) {
+        let (epoch, _) = self.signals.state();
+        if !xrun && epoch != 0 && self.signals.audition_epoch.load(Acquire) == epoch {
+            self.signals.audition_fault.store(epoch, Release);
+            self.signals.fault(epoch);
+        }
         if let Some(recording) = self
             .setup
             .as_ref()
@@ -1184,6 +1196,7 @@ impl Renderer {
             self.epoch = epoch;
             self.offset = 0;
             self.expected = None;
+            self.audition_blend = Ramp::default();
             self.mixing.sequence = None;
             self.click.tail = None;
             self.click.expected = None;
@@ -1230,6 +1243,101 @@ impl Renderer {
         }
     }
 
+    fn render_audition<T: Copy>(
+        &mut self,
+        out: &mut [T],
+        channels: usize,
+        convert: impl Fn(f32) -> T,
+        epoch: u64,
+    ) {
+        let ramp_frames = (self.rate_hz * 5).div_ceil(1000);
+        let mut written = 0;
+        let frames = out.len() / channels;
+        while written < frames
+            && self.signals.state() == (epoch, Gate::Running)
+            && !self.signals.panic.load(Acquire)
+            && !self.signals.shutdown.load(Acquire)
+        {
+            if self.current.is_none() {
+                if !self.pipe.ready.peek().is_ok_and(|page| page.epoch <= epoch) {
+                    self.starve(epoch);
+                    break;
+                }
+                let Ok(page) = self.pipe.ready.pop() else {
+                    break;
+                };
+                if page.epoch != epoch
+                    || !page.audition
+                    || self.expected.is_some_and(|offset| offset != page.first)
+                {
+                    self.recycle(page);
+                    self.starve(epoch);
+                    break;
+                }
+                self.current = Some(page);
+                self.offset = 0;
+            }
+            let page = self.current.as_ref().expect("a comparison page is ready");
+            let n = (frames - written)
+                .min(BLOCK_FRAMES)
+                .min(page.len - self.offset);
+            let range = self.offset..self.offset + n;
+            let target = if self.signals.audition_b.load(Acquire) {
+                1.
+            } else {
+                0.
+            };
+            self.audition_blend.retarget([target], ramp_frames);
+            let mut heard_b = false;
+            for ((sample, &[al, ar]), &[bl, br]) in self.scratch[..n]
+                .iter_mut()
+                .zip(&page.samples[range.clone()])
+                .zip(&page.auxiliary_samples[range])
+            {
+                let [b] = self.audition_blend.next();
+                heard_b |= b > 0.;
+                let a = 1. - b;
+                *sample = [al * a + bl * b, ar * a + br * b];
+            }
+            // The audition mix is already through Master. Only the same final
+            // safety/commit boundary as song playback may touch these samples.
+            self.signals.committing_epoch.store(epoch, SeqCst);
+            if self.signals.committing_state() != (epoch, Gate::Running)
+                || self.signals.panic.load(Acquire)
+                || self.signals.shutdown.load(Acquire)
+            {
+                self.signals.committing_epoch.store(0, SeqCst);
+                break;
+            }
+            for (dst, [l, r]) in out[written * channels..(written + n) * channels]
+                .chunks_exact_mut(channels)
+                .zip(self.scratch[..n].iter().copied())
+            {
+                dst[0] = convert(l.clamp(-1., 1.));
+                dst[1] = convert(r.clamp(-1., 1.));
+            }
+            self.offset += n;
+            self.signals
+                .set_position(epoch, page.position(self.offset), self.rate_hz);
+            if heard_b && self.signals.audition_heard_b.load(Relaxed) != epoch {
+                self.signals.audition_heard_b.store(epoch, Release);
+            }
+            self.signals.committing_epoch.store(0, SeqCst);
+            written += n;
+            if self.offset == page.len {
+                let eof = page.eof;
+                self.expected = Some(page.next);
+                if eof {
+                    self.signals.transition(epoch, Gate::Running, Gate::Ended);
+                }
+                let page = self.current.take().expect("finished comparison page");
+                if !self.recycle(page) || eof {
+                    break;
+                }
+            }
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn render(&mut self, out: &mut [f32], channels: usize) {
         self.render_into(out, channels, 0.0, |sample| sample, None);
@@ -1249,6 +1357,13 @@ impl Renderer {
             return;
         }
         let frames = out.len() / channels;
+        let (epoch, mode) = self.signals.state();
+        if epoch != 0 && self.signals.audition_epoch.load(Acquire) == epoch {
+            if self.prepare(epoch) && mode == Gate::Running {
+                self.render_audition(out, channels, convert, epoch);
+            }
+            return;
+        }
         let midi_signals = &self.signals.midi;
         let callback_frame = self.fallback_frame;
         self.fallback_frame += frames as u64;
@@ -1282,7 +1397,6 @@ impl Renderer {
         } else {
             self.previous_playback_ns = None;
         }
-        let (epoch, mode) = self.signals.state();
         if !self.prepare(epoch) {
             self.pause_monitor();
             return;
@@ -1363,6 +1477,7 @@ impl Renderer {
                     break;
                 };
                 if next.epoch != epoch
+                    || next.audition
                     || self.expected.is_some_and(|expected| expected != next.first)
                 {
                     self.recycle(next);

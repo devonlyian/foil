@@ -265,6 +265,10 @@ impl FoilApp {
         self.recording.run.is_some()
     }
 
+    pub(crate) fn recording_permission_pending(&self) -> bool {
+        self.recording.permission.is_some()
+    }
+
     pub(crate) fn recording_modal(&self) -> bool {
         self.recording.draft.is_some()
             || self.recording.monitor.is_some()

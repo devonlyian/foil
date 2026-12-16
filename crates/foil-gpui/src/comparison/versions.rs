@@ -1,0 +1,761 @@
+use std::cell::Cell;
+
+use foil_project::session::versions::{
+    BranchId, Checkpoint, CheckpointId, VersionFrom, VersionOp, VersionReason,
+};
+use gpui_kit::{
+    base::FocusTrapElement as _,
+    component::{
+        button::Button,
+        input::{InputEvent, InputState},
+        menu::{DropdownMenu as _, PopupMenuItem},
+    },
+};
+
+use super::*;
+use crate::{
+    import::{import_backdrop, import_card},
+    messages::{Locale, Message, Notice, history as h},
+};
+
+const LIST: &str = "FoilCheckpointList";
+actions!(foil_versions, [Previous, Next, First, Last, Restore, Leave]);
+
+pub(super) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("up", Previous, Some(LIST)),
+        KeyBinding::new("down", Next, Some(LIST)),
+        KeyBinding::new("home", First, Some(LIST)),
+        KeyBinding::new("end", Last, Some(LIST)),
+        KeyBinding::new("enter", Restore, Some(LIST)),
+        KeyBinding::new("escape", Leave, Some(LIST)),
+    ]);
+}
+
+pub(super) struct VersionHistory {
+    branch: Option<BranchId>,
+    checkpoint: Option<CheckpointId>,
+    scroll: UniformListScrollHandle,
+    list_focus: FocusHandle,
+    branch_focus: FocusHandle,
+    checkpoint_focus: FocusHandle,
+    new_branch_focus: FocusHandle,
+    restore_focus: FocusHandle,
+    switch_focus: FocusHandle,
+    trap: FocusHandle,
+    input: Entity<InputState>,
+    dialog: Option<VersionDialog>,
+    checkpoint_state: Cell<Option<CheckpointState>>,
+    _input_events: Subscription,
+}
+
+#[derive(Clone, Copy)]
+struct CheckpointState {
+    key: (u64, u64, u64),
+    changed: bool,
+}
+
+struct VersionDialog {
+    kind: DialogKind,
+    restore: FocusHandle,
+    error: Option<Notice>,
+}
+
+#[derive(Clone, Copy)]
+enum DialogKind {
+    Checkpoint,
+    Branch {
+        checkpoint: Option<CheckpointId>,
+        from: VersionFrom,
+        switch: bool,
+    },
+    Restore(CheckpointId),
+}
+
+impl VersionHistory {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<FoilApp>) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx));
+        let input_events =
+            cx.subscribe_in(&input, window, |app, _, event, window, cx| match event {
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                } => {
+                    app.submit_version_dialog(window, cx);
+                }
+                InputEvent::Change => {
+                    if let Some(dialog) = &mut app.comparison.versions.dialog
+                        && dialog.error.take().is_some()
+                    {
+                        cx.notify();
+                    }
+                }
+                _ => (),
+            });
+        Self {
+            branch: None,
+            checkpoint: None,
+            scroll: UniformListScrollHandle::new(),
+            list_focus: cx.focus_handle().tab_stop(true),
+            branch_focus: cx.focus_handle().tab_stop(true),
+            checkpoint_focus: cx.focus_handle().tab_stop(true),
+            new_branch_focus: cx.focus_handle().tab_stop(true),
+            restore_focus: cx.focus_handle().tab_stop(true),
+            switch_focus: cx.focus_handle().tab_stop(true),
+            trap: cx.focus_handle(),
+            input,
+            dialog: None,
+            checkpoint_state: Cell::new(None),
+            _input_events: input_events,
+        }
+    }
+}
+
+impl FoilApp {
+    pub(crate) fn version_branch_name(&self) -> SharedString {
+        self.session.versions().current().name().to_owned().into()
+    }
+
+    pub(crate) fn version_dialog_open(&self) -> bool {
+        self.comparison.versions.dialog.is_some()
+    }
+
+    pub(crate) fn version_composing(&self, cx: &App) -> bool {
+        self.version_dialog_open() && self.comparison.versions.input.read(cx).is_composing()
+    }
+
+    pub(crate) fn version_blocked(&self, cx: &App) -> Option<Message> {
+        if self.version_pending() {
+            return Some(h::WRITING_RECOVERY);
+        }
+        if self.recording_busy() || self.recording_permission_pending() || self.recording_modal() {
+            return Some(h::RECORDING_BLOCKED);
+        }
+        if self.exporting() {
+            return Some(h::EXPORT_BLOCKED);
+        }
+        (!self.allows_document()
+            || self.settings.is_open()
+            || self.piano.form_open()
+            || self.composing(cx)
+            || self.adjustments.dragging()
+            || self.time.gesturing()
+            || self.time.input_busy()
+            || self.takes.link_open()
+            || self.takes.swiping()
+            || cx.has_active_drag())
+        .then_some(h::DOCUMENT_BLOCKED)
+    }
+
+    pub(crate) fn version_failed(&mut self, error: Notice, cx: &mut Context<Self>) {
+        if let Some(dialog) = &mut self.comparison.versions.dialog {
+            dialog.error = Some(error);
+        } else {
+            self.document.status = Some(error);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn version_succeeded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ui = &mut self.comparison.versions;
+        ui.branch = None;
+        if ui.switch_focus.is_focused(window) {
+            ui.branch_focus.focus(window, cx);
+        }
+        self.dismiss_version_dialog(window, cx);
+    }
+
+    pub(crate) fn dismiss_version_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.version_dialog_open() {
+            return false;
+        }
+        if !self.version_pending()
+            && !self.version_composing(cx)
+            && let Some(dialog) = self.comparison.versions.dialog.take()
+        {
+            // The trigger is disabled in the preceding frame and therefore
+            // absent from that frame's focus tree. Use the current panel layout.
+            if self.panels.side == Some(Side::History) && self.layout(window).show_side {
+                dialog.restore.focus(window, cx);
+            } else {
+                self.focus.focus(window, cx);
+            }
+            cx.notify();
+        }
+        true
+    }
+
+    fn open_version_dialog(
+        &mut self,
+        kind: DialogKind,
+        restore: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.version_blocked(cx).is_some() {
+            return;
+        }
+        let ui = &mut self.comparison.versions;
+        ui.dialog = Some(VersionDialog {
+            kind,
+            restore,
+            error: None,
+        });
+        match kind {
+            DialogKind::Restore(_) => ui.trap.focus(window, cx),
+            _ => ui.input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+                input.focus(window, cx);
+            }),
+        }
+        cx.notify();
+    }
+
+    fn submit_version_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.version_pending() || self.version_composing(cx) {
+            return;
+        }
+        let Some(mut dialog) = self.comparison.versions.dialog.take() else {
+            return;
+        };
+        let op = match dialog.kind {
+            DialogKind::Checkpoint => VersionOp::Checkpoint {
+                label: self.comparison.versions.input.read(cx).value().to_string(),
+                reason: VersionReason::Manual,
+            },
+            DialogKind::Branch { from, switch, .. } => VersionOp::CreateBranch {
+                name: self.comparison.versions.input.read(cx).value().to_string(),
+                from,
+                switch,
+            },
+            DialogKind::Restore(id) => VersionOp::Restore(id),
+        };
+        let result = self.request_version(op, window, cx);
+        let unchanged = matches!(result, Ok(false));
+        dialog.error = result.err();
+        self.comparison.versions.dialog = Some(dialog);
+        if unchanged {
+            self.dismiss_version_dialog(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn select_checkpoint(&mut self, id: CheckpointId, window: &mut Window, cx: &mut Context<Self>) {
+        self.comparison.versions.checkpoint = Some(id);
+        self.comparison.versions.list_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn move_checkpoint(
+        &mut self,
+        move_to: impl FnOnce(Option<usize>, usize) -> usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let book = self.session.versions();
+        let count = book.checkpoints().len();
+        // The model supplies a stable ascending ID order; show newest first.
+        let ix = self
+            .comparison
+            .versions
+            .checkpoint
+            .and_then(|id| {
+                book.checkpoints()
+                    .as_slice()
+                    .binary_search_by_key(&id, Checkpoint::id)
+                    .ok()
+            })
+            .map(|ix| count - ix - 1);
+        let next = move_to(ix, count.saturating_sub(1));
+        let Some(id) = count
+            .checked_sub(next + 1)
+            .and_then(|ix| book.checkpoint_at(ix))
+            .map(Checkpoint::id)
+        else {
+            return;
+        };
+        self.comparison
+            .versions
+            .scroll
+            .scroll_to_item(next, ScrollStrategy::Nearest);
+        self.select_checkpoint(id, window, cx);
+    }
+
+    fn restore_checkpoint(&mut self, from_list: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let ui = &self.comparison.versions;
+        if let Some(id) = ui.checkpoint {
+            let restore = if from_list {
+                &ui.list_focus
+            } else {
+                &ui.restore_focus
+            }
+            .clone();
+            self.open_version_dialog(DialogKind::Restore(id), restore, window, cx);
+        }
+    }
+
+    fn switch_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self
+            .comparison
+            .versions
+            .branch
+            .filter(|id| *id != self.session.versions().active_branch())
+        else {
+            return;
+        };
+        if let Err(error) = self.request_version(VersionOp::Switch(id), window, cx) {
+            self.version_failed(error, cx);
+        }
+    }
+
+    pub(super) fn version_history(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let ui = &self.comparison.versions;
+        let book = self.session.versions();
+        let active = book.current();
+        let branch = ui.branch.and_then(|id| book.branch(id)).unwrap_or(active);
+        let blocked = self.version_blocked(cx);
+        let selected_branch = branch.id();
+        let label = SharedString::from(branch.name().to_owned());
+        let branches_enabled = book.branches().len() > 1;
+        let view = cx.weak_entity();
+        let selector = button("history-branch", label.clone())
+            .outline()
+            .track_focus(&ui.branch_focus)
+            .flex_1()
+            .min_w_0()
+            .justify_start()
+            .accessibility_label(format!(
+                "{}: {label}",
+                if active.id() == selected_branch {
+                    h::ACTIVE
+                } else {
+                    h::BRANCH
+                }
+                .text(cx)
+            ))
+            .tooltip(label)
+            .disabled(!branches_enabled || blocked.is_some())
+            .dropdown_menu(move |mut menu, _, cx| {
+                let Some(app) = view.upgrade() else {
+                    return menu;
+                };
+                for branch in app.read(cx).session.versions().branches() {
+                    let id = branch.id();
+                    let view = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(branch.name().to_owned())
+                            .checked(id == selected_branch)
+                            .on_click(move |_, _, cx| {
+                                view.update(cx, |app, cx| {
+                                    app.comparison.versions.branch = Some(id);
+                                    cx.notify();
+                                })
+                                .ok();
+                            }),
+                    );
+                }
+                menu
+            });
+        let checkpoint = ui.checkpoint;
+        let state_key = (
+            self.session.origin(),
+            self.session.revision(),
+            book.generation(),
+        );
+        let changed = match ui.checkpoint_state.get() {
+            Some(state) if state.key == state_key => state.changed,
+            _ => {
+                let changed = self.session.changed_since_checkpoint();
+                ui.checkpoint_state.set(Some(CheckpointState {
+                    key: state_key,
+                    changed,
+                }));
+                changed
+            }
+        };
+        column()
+            .id("version-history")
+            .min_h_0()
+            .min_w_0()
+            .flex_1()
+            .key_context(CONTEXT)
+            .gap_1()
+            .px_2()
+            .py_2()
+            .child(
+                row()
+                    .gap_1()
+                    .child(heading(h::BRANCH.text(cx)).flex_none())
+                    .child(selector)
+                    .child(
+                        button("history-switch", h::SWITCH.text(cx))
+                            .outline()
+                            .track_focus(&ui.switch_focus)
+                            .disabled(blocked.is_some() || active.id() == branch.id())
+                            .on_click(cx.listener(|app, _, w, cx| app.switch_branch(w, cx))),
+                    ),
+            )
+            .child(
+                row()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(
+                        button("history-new-branch", h::NEW_BRANCH.text(cx))
+                            .outline()
+                            .track_focus(&ui.new_branch_focus)
+                            .disabled(blocked.is_some())
+                            .on_click(cx.listener(move |app, _, w, cx| {
+                                app.open_version_dialog(
+                                    DialogKind::Branch {
+                                        checkpoint,
+                                        from: VersionFrom::Working,
+                                        switch: false,
+                                    },
+                                    app.comparison.versions.new_branch_focus.clone(),
+                                    w,
+                                    cx,
+                                )
+                            })),
+                    )
+                    .child(
+                        button("history-new-checkpoint", h::NEW_CHECKPOINT.text(cx))
+                            .outline()
+                            .track_focus(&ui.checkpoint_focus)
+                            .disabled(blocked.is_some())
+                            .on_click(cx.listener(|app, _, w, cx| {
+                                app.open_version_dialog(
+                                    DialogKind::Checkpoint,
+                                    app.comparison.versions.checkpoint_focus.clone(),
+                                    w,
+                                    cx,
+                                )
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .truncate()
+                    .text_color(p.secondary)
+                    .child(blocked.map_or_else(
+                        || {
+                            if changed {
+                                h::CHANGED.text(cx)
+                            } else if active.head().is_some() {
+                                h::UNCHANGED.text(cx)
+                            } else {
+                                h::CHECKPOINTS_EMPTY.text(cx)
+                            }
+                        },
+                        |blocked| blocked.text(cx),
+                    )),
+            )
+            .child(
+                row()
+                    .gap_1()
+                    .child(heading(h::CHECKPOINTS.text(cx)).flex_1())
+                    .child(
+                        button("history-restore", h::RESTORE_MENU.text(cx))
+                            .outline()
+                            .track_focus(&ui.restore_focus)
+                            .disabled(blocked.is_some() || checkpoint.is_none())
+                            .on_click(
+                                cx.listener(|app, _, w, cx| app.restore_checkpoint(false, w, cx)),
+                            ),
+                    ),
+            )
+            .child(self.checkpoint_list(p, cx))
+            .child(
+                self.project_history(p, cx)
+                    .id("history-edits")
+                    .max_h_24()
+                    .overflow_y_scrollbar(),
+            )
+    }
+
+    fn checkpoint_list(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let ui = &self.comparison.versions;
+        let count = self.session.versions().checkpoints().len();
+        let view = cx.weak_entity();
+        let items = uniform_list("checkpoint-rows", count, move |range, _, cx| {
+            let Some(app) = view.upgrade() else {
+                return Vec::new();
+            };
+            let app = app.read(cx);
+            let book = app.session.versions();
+            range
+                .filter_map(|ix| {
+                    count
+                        .checked_sub(ix + 1)
+                        .and_then(|ix| book.checkpoint_at(ix))
+                })
+                .map(|item| app.checkpoint_row(item, p, &view, cx))
+                .collect()
+        })
+        .track_scroll(&ui.scroll)
+        .size_full();
+        let scroll = ui.scroll.0.borrow().base_handle.clone();
+        column()
+            .id("history-checkpoints")
+            .role(Role::ListBox)
+            .aria_label(h::CHECKPOINTS.text(cx))
+            .test_support()
+            .track_focus(&ui.list_focus)
+            .min_h_0()
+            .flex_1()
+            .relative()
+            .border_1()
+            .border_color(p.hairline)
+            .focus_visible(|d| d.border_color(p.accent))
+            .key_context(LIST)
+            .on_action(cx.listener(|app, _: &Previous, w, cx| {
+                app.move_checkpoint(|ix, _| ix.unwrap_or_default().saturating_sub(1), w, cx)
+            }))
+            .on_action(cx.listener(|app, _: &Next, w, cx| {
+                app.move_checkpoint(|ix, last| ix.map_or(0, |ix| (ix + 1).min(last)), w, cx)
+            }))
+            .on_action(cx.listener(|app, _: &First, w, cx| app.move_checkpoint(|_, _| 0, w, cx)))
+            .on_action(
+                cx.listener(|app, _: &Last, w, cx| app.move_checkpoint(|_, last| last, w, cx)),
+            )
+            .on_action(cx.listener(|app, _: &Restore, w, cx| app.restore_checkpoint(true, w, cx)))
+            .on_action(cx.listener(|app, _: &Leave, w, cx| {
+                app.comparison.versions.checkpoint = None;
+                app.focus.focus(w, cx);
+                cx.notify();
+            }))
+            .child(items)
+            .vertical_scrollbar(&scroll)
+    }
+
+    fn checkpoint_row(
+        &self,
+        item: &Checkpoint,
+        p: Palette,
+        view: &WeakEntity<Self>,
+        cx: &App,
+    ) -> Button {
+        let locale = Locale::get(cx);
+        let book = self.session.versions();
+        let id = item.id();
+        let label = h::checkpoint_label(locale, item);
+        let author = h::checkpoint_author(locale, item.author());
+        let branch = book
+            .branch(item.branch())
+            .map_or("", |branch| branch.name());
+        let parent = h::checkpoint_parent(locale, item.parent().and_then(|id| book.checkpoint(id)));
+        let time = i64::try_from(item.created_at_ms())
+            .ok()
+            .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+            .map(|time| {
+                time.to_zoned(jiff::tz::TimeZone::UTC)
+                    .strftime("%Y-%m-%d %H:%M UTC")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "—".into());
+        let unsaved = !self.session.checkpoint_is_saved(id);
+        let summary =
+            SharedString::from(format!("{label} · {branch} · {parent} · {author} · {time}"));
+        let view = view.clone();
+        Button::new(("history-checkpoint-row", id.get()))
+            .ghost()
+            .small()
+            .tab_stop(false)
+            .role(Role::ListBoxOption)
+            .selected(self.comparison.versions.checkpoint == Some(id))
+            .w_full()
+            .h_16()
+            .px_2()
+            .justify_start()
+            .accessibility_label(summary.clone())
+            .tooltip(summary)
+            .child(
+                column()
+                    .w_full()
+                    .min_w_0()
+                    .items_start()
+                    .text_xs()
+                    .child(
+                        row()
+                            .w_full()
+                            .gap_1()
+                            .child(div().flex_1().min_w_0().truncate().child(label.to_owned()))
+                            .when(unsaved, |d| {
+                                d.child(muted(h::UNSAVED.text(cx), p).flex_none())
+                            }),
+                    )
+                    .child(muted(format!("{branch} · {parent}"), p).w_full().truncate())
+                    .child(muted(format!("{author} · {time}"), p).w_full().truncate()),
+            )
+            .on_click(move |_, window, cx| {
+                view.update(cx, |app, cx| app.select_checkpoint(id, window, cx))
+                    .ok();
+            })
+    }
+
+    pub(crate) fn version_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let ui = &self.comparison.versions;
+        let dialog = ui.dialog.as_ref()?;
+        let p = palette(cx);
+        let pending = self.version_pending();
+        let title = match dialog.kind {
+            DialogKind::Checkpoint => h::CHECKPOINT_TITLE,
+            DialogKind::Branch { .. } => h::NEW_BRANCH_TITLE,
+            DialogKind::Restore(_) => h::RESTORE_TITLE,
+        };
+        let (form, submit) = match dialog.kind {
+            DialogKind::Checkpoint => (
+                self.version_name_field(h::CHECKPOINT_NAME, cx),
+                h::CREATE_CHECKPOINT,
+            ),
+            DialogKind::Branch {
+                checkpoint,
+                from,
+                switch,
+            } => {
+                let source = |id: &'static str, label: SharedString, choice| {
+                    button(id, label.clone())
+                        .outline()
+                        .selected(from == choice)
+                        .disabled(pending)
+                        .min_w_0()
+                        .max_w_full()
+                        .tooltip(label)
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            if let Some(dialog) = &mut app.comparison.versions.dialog
+                                && let DialogKind::Branch { from, .. } = &mut dialog.kind
+                            {
+                                *from = choice;
+                                dialog.error = None;
+                                cx.notify();
+                            }
+                        }))
+                };
+                let checkpoint = checkpoint.and_then(|id| self.session.versions().checkpoint(id));
+                let form = self
+                    .version_name_field(h::BRANCH_NAME, cx)
+                    .child(heading(h::START_FROM.text(cx)))
+                    .child(
+                        row()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(source(
+                                "history-from-working",
+                                h::WORKING.text(cx).into(),
+                                VersionFrom::Working,
+                            ))
+                            .when_some(checkpoint, |d, item| {
+                                d.child(source(
+                                    "history-from-checkpoint",
+                                    SharedString::from(
+                                        h::checkpoint_label(Locale::get(cx), item).to_owned(),
+                                    ),
+                                    VersionFrom::Checkpoint(item.id()),
+                                ))
+                            }),
+                    )
+                    .child(
+                        Checkbox::new("history-switch-after-create")
+                            .label(h::SWITCH_AFTER_CREATE.text(cx))
+                            .checked(switch)
+                            .disabled(pending)
+                            .on_click(cx.listener(|app, checked, _, cx| {
+                                if let Some(dialog) = &mut app.comparison.versions.dialog
+                                    && let DialogKind::Branch { switch, .. } = &mut dialog.kind
+                                {
+                                    *switch = *checked;
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                (form, h::CREATE_BRANCH)
+            }
+            DialogKind::Restore(id) => {
+                let locale = Locale::get(cx);
+                let label = self
+                    .session
+                    .versions()
+                    .checkpoint(id)
+                    .map(|item| h::checkpoint_label(locale, item))
+                    .unwrap_or("—");
+                (
+                    column().child(h::restore_scope(
+                        locale,
+                        label,
+                        self.session.versions().current().name(),
+                    )),
+                    h::RESTORE,
+                )
+            }
+        };
+        Some(
+            import_backdrop(p)
+                .id("history-dialog")
+                .role(Role::Dialog)
+                .aria_label(title.text(cx))
+                .test_support()
+                .px_4()
+                .child(
+                    import_card(p)
+                        .focus_trap("history-dialog-trap", &ui.trap)
+                        .child(heading(title.text(cx)))
+                        .child(form)
+                        .when(pending, |d| d.child(muted(h::WRITING_RECOVERY.text(cx), p)))
+                        .when_some(dialog.error.as_ref(), |d, error| {
+                            let label = error.render(cx);
+                            d.child(
+                                div()
+                                    .id("history-dialog-error")
+                                    .role(Role::Alert)
+                                    .test_support()
+                                    .aria_label(label.clone())
+                                    .max_h_24()
+                                    .overflow_y_scrollbar()
+                                    .child(label),
+                            )
+                        })
+                        .child(
+                            row()
+                                .gap_2()
+                                .justify_end()
+                                .child(
+                                    button(
+                                        "history-dialog-cancel",
+                                        messages::project::CANCEL.text(cx),
+                                    )
+                                    .disabled(pending)
+                                    .on_click(cx.listener(
+                                        |app, _, w, cx| {
+                                            app.dismiss_version_dialog(w, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    button("history-dialog-confirm", submit.text(cx))
+                                        .primary()
+                                        .disabled(pending)
+                                        .on_click(cx.listener(|app, _, w, cx| {
+                                            app.submit_version_dialog(w, cx)
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn version_name_field(&self, label: Message, cx: &App) -> Div {
+        column().gap_1().child(label.text(cx)).child(
+            text_input(&self.comparison.versions.input, cx)
+                .id("history-name")
+                .accessibility_id("history-name")
+                .aria_label(label.text(cx))
+                .disabled(self.version_pending()),
+        )
+    }
+}

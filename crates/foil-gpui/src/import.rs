@@ -281,18 +281,7 @@ fn check_files(
 
 impl FoilApp {
     pub(crate) fn allows_import(&self) -> bool {
-        !self.session.is_demo()
-            && !self.recording_busy()
-            && !self.recording_modal()
-            && !self.replacing()
-            && !self.import.busy()
-            && !self.import.modal()
-            && !self.adjustments.editing()
-            && !self.mixer.overlay_open()
-            && !self.audio_modal()
-            && self.document.busy.is_none()
-            && self.document.prompt.is_none()
-            && !self.document.modal()
+        self.allows_document()
     }
 
     pub(crate) fn import_button(

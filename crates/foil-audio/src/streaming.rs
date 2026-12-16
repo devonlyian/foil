@@ -2,14 +2,18 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     hash::Hash,
     mem::size_of,
+    num::NonZeroU32,
     ops::Range,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering::Acquire},
 };
 
+use foil_dsp::piano::Piano;
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
 use crate::{
-    MAX_TRACKS, MediaKey, SourceChannels, SourceOpener, SourceReader, TrackPlan, frame_at,
+    ClipSource, MAX_TRACKS, MediaKey, SourceChannels, SourceOpener, SourceReader, TrackPlan,
+    frame_at,
+    piano::PreparedScore,
     render::{Coefficients, Gate, RenderPipe, Signals},
     signed_frame_at,
 };
@@ -35,7 +39,10 @@ pub(crate) struct Page {
     pub len: usize,
     pub eof: bool,
     pub loop_range: Option<Range<u64>>,
+    pub tempo_bpm: Option<u16>,
     pub controls: Option<Arc<Coefficients>>,
+    pub retired_controls: Option<Arc<Coefficients>>,
+    pub layout_change: Option<LayoutChange>,
     pub samples: Vec<[f32; 2]>,
     pub spans: Vec<Span>,
     pub span_starts: [usize; MAX_TRACKS + 1],
@@ -50,7 +57,10 @@ impl Page {
             len: 0,
             eof: false,
             loop_range: None,
+            tempo_bpm: None,
             controls: None,
+            retired_controls: None,
+            layout_change: None,
             samples: Vec::new(),
             spans: Vec::new(),
             span_starts: [0; MAX_TRACKS + 1],
@@ -66,6 +76,26 @@ impl Page {
                 + (self.first - range.start + offset as u64) % (range.end - range.start);
         }
         self.first + offset as u64
+    }
+}
+
+pub(crate) struct LayoutChange {
+    pub from: u64,
+    pub slots: [u8; MAX_TRACKS],
+}
+
+impl LayoutChange {
+    fn new(before: &Coefficients, after: &Coefficients) -> Self {
+        let mut slots = [u8::MAX; MAX_TRACKS];
+        for (ix, id) in after.layout.tracks.iter().enumerate() {
+            if let Some(old_ix) = before.layout.tracks.iter().position(|old| old == id) {
+                slots[ix] = old_ix as u8;
+            }
+        }
+        Self {
+            from: before.layout.id,
+            slots,
+        }
     }
 }
 
@@ -95,70 +125,116 @@ pub(crate) fn pipes() -> (DiskPipe, RenderPipe) {
 
 struct Clip {
     output: Range<u64>,
-    source: Range<u64>,
-    source_duration: u64,
-    media: MediaKey,
+    source: PreparedSource,
     slot: usize,
-    mono: bool,
+}
+
+enum PreparedSource {
+    Wav {
+        range: Range<u64>,
+        duration: u64,
+        media: MediaKey,
+        mono: bool,
+    },
+    Piano(Box<PreparedScore>),
 }
 
 pub(crate) struct Prepared {
     tracks: Vec<Vec<Clip>>,
+    piano: Option<Piano>,
     pub end: u64,
     pub rate_hz: u32,
     pub controls: Arc<Coefficients>,
 }
 
 impl Prepared {
-    pub fn new(tracks: &[TrackPlan], rate_hz: u32, controls: Arc<Coefficients>) -> Self {
-        let mut slot = 0;
-        let end = tracks
+    pub fn end_frame(tracks: &[TrackPlan], rate_hz: u32) -> u64 {
+        tracks
             .iter()
             .filter_map(|track| track.clips.last())
             .map(|clip| frame_at(clip.range_ticks.end, rate_hz))
             .max()
-            .unwrap_or_default();
-        let tracks = tracks
-            .iter()
-            .map(|track| {
-                track
-                    .clips
-                    .iter()
-                    .filter_map(|clip| {
-                        let clip_slot = slot;
-                        slot += 1;
-                        let start = frame_at(clip.range_ticks.start, rate_hz);
-                        let end = frame_at(clip.range_ticks.end, rate_hz);
-                        if start == end {
-                            return None;
+            .unwrap_or_default()
+    }
+
+    pub fn new(tracks: &[TrackPlan], rate_hz: u32, controls: Arc<Coefficients>) -> Self {
+        Self::prepare(tracks, rate_hz, controls, || true).expect("this preparation cannot cancel")
+    }
+
+    pub fn prepare(
+        tracks: &[TrackPlan],
+        rate_hz: u32,
+        controls: Arc<Coefficients>,
+        wanted: impl Fn() -> bool,
+    ) -> Option<Self> {
+        let mut slot = 0;
+        let mut piano = None;
+        let mut prepared = Vec::with_capacity(tracks.len());
+        for track in tracks {
+            let mut clips = Vec::with_capacity(track.clips.len());
+            for clip in &track.clips {
+                if !wanted() {
+                    return None;
+                }
+                let clip_slot = slot;
+                slot += 1;
+                let start = frame_at(clip.range_ticks.start, rate_hz);
+                let end = frame_at(clip.range_ticks.end, rate_hz);
+                if start == end {
+                    continue;
+                }
+                let source = match &clip.source {
+                    ClipSource::Wav {
+                        media,
+                        channels,
+                        source_start_ticks,
+                        source_duration_ticks,
+                    } => {
+                        // Adjacent slices round the same source origin, so their
+                        // boundary selects the same source frame on either side.
+                        let origin = signed_frame_at(
+                            i128::from(clip.range_ticks.start) - i128::from(*source_start_ticks),
+                            rate_hz,
+                        );
+                        let duration = frame_at(*source_duration_ticks, rate_hz);
+                        let source_bound =
+                            |frame| (i128::from(frame) - origin).min(i128::from(duration)) as u64;
+                        PreparedSource::Wav {
+                            range: source_bound(start)..source_bound(end),
+                            duration,
+                            media: *media,
+                            mono: *channels == SourceChannels::Mono,
                         }
-                        // Adjacent slices round the same source origin, so their output
-                        // boundary also selects the same source frame on either side.
-                        let origin = i128::from(clip.range_ticks.start)
-                            - i128::from(clip.source_start_ticks);
-                        let origin = signed_frame_at(origin, rate_hz);
-                        let source_duration = frame_at(clip.source_duration_ticks, rate_hz);
-                        let source_bound = |frame| {
-                            (i128::from(frame) - origin).min(i128::from(source_duration)) as u64
-                        };
-                        Some(Clip {
-                            output: start..end,
-                            source: source_bound(start)..source_bound(end),
-                            source_duration,
-                            media: clip.media,
-                            slot: clip_slot,
-                            mono: clip.channels == SourceChannels::Mono,
-                        })
-                    })
-                    .collect()
-            })
-            .collect();
-        Self {
-            tracks,
-            end,
+                    }
+                    ClipSource::Piano(score) => {
+                        if score.phrase.notes().is_empty() {
+                            continue;
+                        }
+                        let piano = piano.get_or_insert_with(|| {
+                            Piano::new(
+                                NonZeroU32::new(rate_hz).expect("the output rate is positive"),
+                            )
+                        });
+                        PreparedSource::Piano(Box::new(PreparedScore::prepare(
+                            score, piano, rate_hz, end, &wanted,
+                        )?))
+                    }
+                };
+                clips.push(Clip {
+                    output: start..end,
+                    source,
+                    slot: clip_slot,
+                });
+            }
+            prepared.push(clips);
+        }
+        Some(Self {
+            tracks: prepared,
+            piano,
+            end: Self::end_frame(tracks, rate_hz),
             rate_hz,
             controls,
-        }
+        })
     }
 }
 
@@ -176,6 +252,7 @@ pub(crate) struct ReadRequest {
     pub at: u64,
     pub loop_range: Option<Range<u64>>,
     pub repeat_short: bool,
+    pub tempo_bpm: Option<u16>,
     pub end: ReadEnd,
 }
 
@@ -234,7 +311,10 @@ impl Cursor {
         page.epoch = req.epoch;
         page.first = self.at;
         page.len = len;
+        page.tempo_bpm = req.tempo_bpm;
         page.controls = Some(Arc::clone(&req.plan.controls));
+        page.retired_controls = None;
+        page.layout_change = None;
         page.loop_range = repeating.cloned();
         page.next = if let Some(range) = repeating {
             range.start + (self.at - range.start + len as u64) % (range.end - range.start)
@@ -245,7 +325,7 @@ impl Cursor {
                 _ => next,
             }
         };
-        page.eof = looping.is_none() && page.next == end;
+        page.eof = looping.is_none() && page.next >= end;
         page.samples
             .resize(req.plan.tracks.len() * PAGE_FRAMES, [0.0; 2]);
         page.samples.fill([0.0; 2]);
@@ -257,6 +337,7 @@ impl Cursor {
             let samples = &mut page.samples[track * PAGE_FRAMES..][..PAGE_FRAMES];
             let mut read = TrackPage {
                 clips: &req.plan.tracks[track],
+                piano: req.plan.piano.as_ref(),
                 samples,
                 spans: &mut page.spans,
                 index: &mut self.indices[track],
@@ -311,6 +392,7 @@ impl Cursor {
 
 struct TrackPage<'a> {
     clips: &'a [Clip],
+    piano: Option<&'a Piano>,
     samples: &'a mut [[f32; 2]],
     spans: &'a mut Vec<Span>,
     index: &'a mut usize,
@@ -339,26 +421,50 @@ impl TrackPage<'_> {
             let a = clip.output.start.max(first);
             let b = clip.output.end.min(end);
             if a < b {
-                self.cache
-                    .check(self.opener, clip.media, self.signals, self.epoch)?;
                 let start = offset + (a - first) as usize;
                 let end = offset + (b - first) as usize;
-                let source_at = clip.source.start + (a - clip.output.start);
-                let valid =
-                    ((end - start) as u64).min(clip.source.end.saturating_sub(source_at)) as usize;
-                self.cache.copy(
-                    self.opener,
-                    ReaderKey(clip.media, self.rate_hz),
-                    source_at..clip.source_duration,
-                    &mut self.samples[start..start + valid],
-                    self.signals,
-                    self.epoch,
-                )?;
+                let dest = &mut self.samples[start..end];
+                let mono = match &clip.source {
+                    PreparedSource::Wav {
+                        range,
+                        duration,
+                        media,
+                        mono,
+                    } => {
+                        self.cache
+                            .check(self.opener, *media, self.signals, self.epoch)?;
+                        let source_at = range.start + (a - clip.output.start);
+                        let valid =
+                            (dest.len() as u64).min(range.end.saturating_sub(source_at)) as usize;
+                        self.cache.copy(
+                            self.opener,
+                            ReaderKey(*media, self.rate_hz),
+                            source_at..*duration,
+                            &mut dest[..valid],
+                            self.signals,
+                            self.epoch,
+                        )?;
+                        *mono
+                    }
+                    PreparedSource::Piano(score) => {
+                        self.cache.mono.clear();
+                        self.cache.mono.resize(dest.len(), 0.0);
+                        score.render(
+                            self.piano.expect("a prepared score has a piano"),
+                            a,
+                            &mut self.cache.mono,
+                        );
+                        for (stereo, &value) in dest.iter_mut().zip(&self.cache.mono) {
+                            *stereo = [value; 2];
+                        }
+                        true
+                    }
+                };
                 self.spans.push(Span {
                     start,
                     end,
                     clip_slot: clip.slot,
-                    mono: clip.mono,
+                    mono,
                 });
             }
             if clip.output.end > end {
@@ -453,6 +559,7 @@ struct Cache {
     readers: Lru<ReaderKey, Box<dyn SourceReader>>,
     pages: Lru<PageKey, Cached>,
     origin: Option<u64>,
+    mono: Vec<f32>,
 }
 
 impl Cache {
@@ -462,6 +569,7 @@ impl Cache {
             readers: Lru::new(READER_LIMIT),
             pages: Lru::new(CACHE_PAGES),
             origin: None,
+            mono: Vec::new(),
         }
     }
 
@@ -552,6 +660,7 @@ pub(crate) struct DiskPump {
     cache: Cache,
     pipe: Option<DiskPipe>,
     cursor: Option<Cursor>,
+    reserved: Option<ReadRequest>,
     signals: Arc<Signals>,
 }
 
@@ -561,6 +670,7 @@ impl DiskPump {
             cache: Cache::new(),
             pipe: None,
             cursor: None,
+            reserved: None,
             signals,
         }
     }
@@ -568,6 +678,7 @@ impl DiskPump {
     pub fn set_pipe(&mut self, pipe: Option<DiskPipe>) {
         self.pipe = pipe;
         self.cursor = None;
+        self.reserved = None;
     }
 
     pub fn set_request(&mut self, request: Option<ReadRequest>) {
@@ -577,6 +688,18 @@ impl DiskPump {
             pipe.free.push_back(page);
         }
         self.cursor = request.map(Cursor::new);
+        self.reserved = None;
+    }
+
+    pub fn reserve(&mut self, request: ReadRequest) {
+        if self
+            .cursor
+            .as_ref()
+            .is_some_and(|cursor| cursor.request.epoch == request.epoch)
+            && self.signals.arrangement.load(Acquire) == request.plan.controls.layout.id
+        {
+            self.reserved = Some(request);
+        }
     }
 
     pub fn reconcile(&mut self, origin: u64, active: Option<&HashSet<MediaKey>>, hz: Option<u32>) {
@@ -605,6 +728,7 @@ impl DiskPump {
         }
         let epoch = cursor.request.epoch;
         if !self.signals.can_read(epoch) {
+            self.reserved = None;
             if let Some(page) = pipe.held.take() {
                 pipe.free.push_back(page);
             }
@@ -612,6 +736,53 @@ impl DiskPump {
         }
         let mut wrote = false;
         if pipe.ready.slots() != 0 {
+            // A candidate cannot replace an already published page. When a queue is
+            // running low, restore the lead with the old cursor before rendering it.
+            if pipe.held.is_none()
+                && (cursor.at_end || pipe.ready.slots() <= PAGE_COUNT - PREROLL + 1)
+                && !pipe.free.is_empty()
+                && let Some(mut request) = self.reserved.take()
+            {
+                let generation = request.plan.controls.layout.id;
+                if self.signals.arrangement.load(Acquire) == generation {
+                    request.at = cursor.at;
+                    let mut candidate = Cursor::new(request);
+                    let mut page = pipe.free.pop_front().expect("the pool has a free page");
+                    match candidate.fill(&mut page, &mut self.cache, &self.signals) {
+                        Ok(())
+                            if self.signals.can_read(epoch)
+                                && self.signals.arrangement.load(Acquire) == generation =>
+                        {
+                            page.layout_change = Some(LayoutChange::new(
+                                &cursor.request.plan.controls,
+                                &candidate.request.plan.controls,
+                            ));
+                            // It is SPSC: the checked slot can't disappear while filling.
+                            match pipe.ready.push(page) {
+                                Ok(()) => {
+                                    candidate.produced = cursor.produced + 1;
+                                    *cursor = candidate;
+                                    wrote = true;
+                                }
+                                Err(PushError::Full(page)) => {
+                                    pipe.free.push_back(page);
+                                    unreachable!("ready queue lost the producer's slot");
+                                }
+                            }
+                        }
+                        Ok(()) | Err(ReadFailure::Superseded) => pipe.free.push_back(page),
+                        Err(ReadFailure::Media(media, error)) => {
+                            self.cache.invalidate(media);
+                            pipe.free.push_back(page);
+                            if self.signals.arrangement.load(Acquire) == generation {
+                                return Err((epoch, error));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !wrote && pipe.ready.slots() != 0 {
             let page = if let Some(page) = pipe.held.take() {
                 Some(page)
             } else if !cursor.at_end
@@ -689,6 +860,7 @@ impl PageReader {
                 at,
                 loop_range: None,
                 repeat_short: false,
+                tempo_bpm: None,
             }),
             cache: Cache::new(),
             signals,
@@ -751,14 +923,16 @@ mod tests {
                 kind: crate::TrackKind::Audio,
                 clips: vec![ClipPlan {
                     id,
-                    media: MediaKey {
-                        id: 1,
-                        fingerprint: 1,
-                    },
-                    channels: SourceChannels::Stereo,
                     range_ticks: 0..TICKS_PER_SECOND,
-                    source_start_ticks: 0,
-                    source_duration_ticks: TICKS_PER_SECOND,
+                    source: ClipSource::Wav {
+                        media: MediaKey {
+                            id: 1,
+                            fingerprint: 1,
+                        },
+                        channels: SourceChannels::Stereo,
+                        source_start_ticks: 0,
+                        source_duration_ticks: TICKS_PER_SECOND,
+                    },
                 }],
             })
             .collect();
@@ -782,6 +956,7 @@ mod tests {
             at: 0,
             loop_range: None,
             repeat_short: false,
+            tempo_bpm: None,
         }));
         signals.request(1, Gate::Waiting);
 

@@ -16,9 +16,9 @@ use foil_project::{
 };
 
 use crate::{
-    AudioError, ClipPlan, INVALID_SOURCE_RANGE, MAX_TRACKS, MasterMix, MediaKey, MixSlot, MixState,
-    ProjectPlan, SourceChannels, SourceError, SourceOpener, SourceReader, StructureKey, TrackKind,
-    TrackMix, TrackPlan,
+    AudioError, ClipPlan, ClipSource, INVALID_SOURCE_RANGE, MAX_TRACKS, MasterMix, MediaKey,
+    MixSlot, MixState, ProjectPlan, SourceChannels, SourceError, SourceOpener, SourceReader,
+    StructureKey, TrackKind, TrackMix, TrackPlan, piano::PianoScore,
 };
 
 pub(crate) fn structure(session: &Session) -> StructureKey {
@@ -30,8 +30,7 @@ pub(crate) fn structure(session: &Session) -> StructureKey {
 
 pub(crate) struct SessionMix {
     tracks: Vec<ChannelId>,
-    clips: Vec<ClipId>,
-    clip_slots: HashMap<ClipId, usize>,
+    wav_slots: HashMap<ClipId, usize>,
     pub(crate) mix: MixState,
     pub(crate) revision: u64,
 }
@@ -96,35 +95,47 @@ impl SessionMix {
             sources.0.insert(key, source.clone());
         }
         for clip in session.clips() {
-            let media = match clip.material() {
-                Material::Wav(media) => media,
-                Material::Midi(_) => return Err(AudioError::MidiPlaybackUnsupported),
+            let source = match clip.material() {
+                Material::Wav(media) => {
+                    let &(media, duration, channels) = media_plans
+                        .get(media)
+                        .ok_or(AudioError::Plan("A WAV clip refers to missing media."))?;
+                    let range = clip
+                        .source_time_range()
+                        .filter(|range| range.start < range.end && range.end <= duration)
+                        .ok_or(AudioError::Plan(INVALID_SOURCE_RANGE))?;
+                    ClipSource::Wav {
+                        media,
+                        channels,
+                        source_start_ticks: range.start.ticks(),
+                        source_duration_ticks: duration.ticks(),
+                    }
+                }
+                Material::Midi(phrase) => {
+                    let pulses = clip
+                        .pulse_range()
+                        .ok_or(AudioError::Plan("A MIDI clip has no musical range."))?;
+                    ClipSource::Piano(Arc::new(PianoScore {
+                        phrase: Arc::clone(phrase),
+                        start_pulse: pulses.start,
+                        tempo: *session.tempo(),
+                        velocity_percent: session.value(clip.param()).unwrap_or(100.0).round()
+                            as u16,
+                    }))
+                }
                 Material::Audio(_) | Material::DemoMidi(_) => continue,
             };
             let (ClipId::Project(id), Some(time)) = (clip.id(), clip.time_range()) else {
-                return Err(AudioError::Plan(
-                    "A WAV clip is missing its playback range.",
-                ));
+                return Err(AudioError::Plan("A clip is missing its playback range."));
             };
-            let &(key, duration, channels) = media_plans
-                .get(media)
-                .ok_or(AudioError::Plan("A WAV clip refers to missing media."))?;
             let track = slots
                 .get(&clip.channel())
                 .and_then(|&slot| plans.get_mut(slot))
-                .filter(|track| track.kind == TrackKind::Audio)
-                .ok_or(AudioError::Plan("A WAV clip has no audio track."))?;
-            let source = clip
-                .source_time_range()
-                .filter(|source| source.start < source.end && source.end <= duration)
-                .ok_or(AudioError::Plan(INVALID_SOURCE_RANGE))?;
+                .ok_or(AudioError::Plan("A clip has no source track."))?;
             track.clips.push(ClipPlan {
                 id,
-                media: key,
-                channels,
                 range_ticks: time.start.ticks()..time.end.ticks(),
-                source_start_ticks: source.start.ticks(),
-                source_duration_ticks: duration.ticks(),
+                source,
             });
         }
         for track in &mut plans {
@@ -132,25 +143,26 @@ impl SessionMix {
                 .clips
                 .sort_unstable_by_key(|clip| clip.range_ticks.start);
         }
-        let clips = plans
+        let clip_count = plans.iter().map(|track| track.clips.len()).sum();
+        let wav_slots = plans
             .iter()
-            .flat_map(|track| track.clips.iter().map(|clip| ClipId::Project(clip.id)))
-            .collect::<Vec<_>>();
+            .flat_map(|track| &track.clips)
+            .enumerate()
+            .filter_map(|(slot, clip)| {
+                matches!(clip.source, ClipSource::Wav { .. })
+                    .then_some((ClipId::Project(clip.id), slot))
+            })
+            .collect();
         let structure = structure(session);
         let mut binding = Self {
             mix: MixState {
                 structure,
                 tracks: vec![TrackMix::default(); tracks.len()],
-                clip_gains_db: vec![0.; clips.len()],
+                clip_gains_db: vec![0.; clip_count],
                 master: MasterMix::default(),
             },
             tracks,
-            clip_slots: clips
-                .iter()
-                .enumerate()
-                .map(|(slot, &id)| (id, slot))
-                .collect(),
-            clips,
+            wav_slots,
             revision: session.revision(),
         };
         binding.read_values(session);
@@ -172,28 +184,31 @@ impl SessionMix {
                 "The mix belongs to a different project structure.",
             ));
         }
-        live.map(|(param, value)| {
-            let slot = match param {
-                Param::Gain(ChannelId::Master) => Some(MixSlot::MasterGain),
-                Param::Pan(ChannelId::Master) => Some(MixSlot::MasterBalance),
-                Param::Gain(channel) => self
-                    .tracks
-                    .iter()
-                    .position(|id| *id == channel)
-                    .map(MixSlot::TrackGain),
-                Param::Pan(channel) => self
-                    .tracks
-                    .iter()
-                    .position(|id| *id == channel)
-                    .map(MixSlot::TrackPan),
-                Param::ClipGain(clip) => self.clip_slots.get(&clip).copied().map(MixSlot::ClipGain),
-                _ => None,
-            };
-            slot.map(|slot| (slot, value)).ok_or(AudioError::Plan(
-                "The live adjustment is not an audio parameter in this project.",
-            ))
-        })
-        .transpose()
+        live.filter(|(param, _)| !matches!(param, Param::Velocity(_)))
+            .map(|(param, value)| {
+                let slot = match param {
+                    Param::Gain(ChannelId::Master) => Some(MixSlot::MasterGain),
+                    Param::Pan(ChannelId::Master) => Some(MixSlot::MasterBalance),
+                    Param::Gain(channel) => self
+                        .tracks
+                        .iter()
+                        .position(|id| *id == channel)
+                        .map(MixSlot::TrackGain),
+                    Param::Pan(channel) => self
+                        .tracks
+                        .iter()
+                        .position(|id| *id == channel)
+                        .map(MixSlot::TrackPan),
+                    Param::ClipGain(clip) => {
+                        self.wav_slots.get(&clip).copied().map(MixSlot::ClipGain)
+                    }
+                    _ => None,
+                };
+                slot.map(|slot| (slot, value)).ok_or(AudioError::Plan(
+                    "The live adjustment is not an audio parameter in this project.",
+                ))
+            })
+            .transpose()
     }
 
     pub(crate) fn read_values(&mut self, session: &Session) {
@@ -206,8 +221,9 @@ impl SessionMix {
                 audible: session.source_audible(id),
             };
         }
-        for (&id, db) in self.clips.iter().zip(&mut self.mix.clip_gains_db) {
-            *db = value(Param::ClipGain(id));
+        // Piano clip slots stay at unity; velocity is compiled into their score.
+        for (&id, &slot) in &self.wav_slots {
+            self.mix.clip_gains_db[slot] = value(Param::ClipGain(id));
         }
         self.mix.master = MasterMix {
             gain_db: value(Param::Gain(master)),

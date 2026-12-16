@@ -481,7 +481,7 @@ impl Timeline {
             .take_while(move |id| self.clips[id].clip.time_range().unwrap().start < time.end)
     }
 
-    pub(crate) fn range_contains_audio(&self, tracks: &[ChannelId], time: &Range<Time>) -> bool {
+    pub(crate) fn range_contains_clips(&self, tracks: &[ChannelId], time: &Range<Time>) -> bool {
         !time.is_empty()
             && tracks
                 .iter()
@@ -1010,7 +1010,7 @@ impl FoilApp {
         axis: TimeAxis,
     ) -> impl Iterator<Item = &'a Arc<Clip>> {
         let tempo = self.session.tempo();
-        // WAV clips in a lane do not overlap; end coordinates are sorted too.
+        // Project clips in a lane do not overlap; end coordinates are sorted too.
         let first = if self.session.is_demo() {
             0
         } else {

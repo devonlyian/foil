@@ -7,6 +7,7 @@ use crate::messages::project as m;
 
 mod collect;
 mod export;
+mod midi_file;
 mod missing;
 mod recording_recovery;
 mod recordings;

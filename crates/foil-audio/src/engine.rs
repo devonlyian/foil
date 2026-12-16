@@ -16,9 +16,9 @@ use foil_project::{
 use rtrb::{Consumer, RingBuffer};
 
 use crate::{
-    AudioError, DeviceCatalog, InputConfig, LoopRange, MAX_TRACKS, MediaKey, MeterFrame, MixSlot,
-    MixState, OutputChoice, OutputConfig, ProjectPlan, SourceOpener, StructureKey, TrackPlan,
-    default_output,
+    AudioError, ClipSource, DeviceCatalog, InputConfig, LoopRange, MAX_TRACKS, MediaKey,
+    MeterFrame, MixSlot, MixState, OutputChoice, OutputConfig, ProjectPlan, SourceOpener,
+    StructureKey, TrackPlan, default_output,
     device::{self, DeviceStream, Heartbeat},
     frame_at,
     project::{self, SessionMix},
@@ -26,7 +26,7 @@ use crate::{
         BeatGrid, Capture, InputChoice, InputMeter, InputSetup, RecordingId, RecordingPlan,
         RecordingResult, RecordingRun, RecordingStatus, StopCause,
     },
-    render::{Coefficients, Gate, Overloads, RenderRecording, RenderSetup, Renderer, Signals},
+    render::{Coefficients, Gate, RenderLayout, RenderRecording, RenderSetup, Renderer, Signals},
     resolve_output,
     streaming::{DiskPipe, DiskPump, Prepared, ReadEnd, ReadRequest, is_prereading, pipes},
     ticks_at,
@@ -122,6 +122,7 @@ fn state_for_gate(gate: Gate, panic: bool, consumed: bool) -> PlaybackState {
 enum InstallMode {
     Stop,
     Edit(Option<LoopRange>),
+    Arrangement(Option<LoopRange>),
 }
 
 struct Arrangement {
@@ -132,6 +133,30 @@ struct Arrangement {
     media: Arc<HashSet<MediaKey>>,
     end_ticks: u64,
     controls: Arc<Coefficients>,
+    prepared: Mutex<Option<Arc<Prepared>>>,
+}
+
+impl Arrangement {
+    fn prepare(&self, rate_hz: u32, wanted: impl Fn() -> bool) -> Option<Arc<Prepared>> {
+        if let Some(plan) = self
+            .prepared
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .filter(|plan| plan.rate_hz == rate_hz)
+            .cloned()
+        {
+            return Some(plan);
+        }
+        let plan = Arc::new(Prepared::prepare(
+            &self.tracks,
+            rate_hz,
+            Arc::clone(&self.controls),
+            wanted,
+        )?);
+        *self.prepared.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::clone(&plan));
+        Some(plan)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -151,6 +176,8 @@ struct Request {
     // This plan can replace the clip layout in a compatible stream, even if a
     // later transport request reaches the control thread before the edit does.
     clip_edit: bool,
+    reuse_layout_change: bool,
+    seamless: bool,
     edit_fault: Option<Arc<str>>,
 }
 
@@ -158,9 +185,9 @@ impl Request {
     fn reuses_structure(&self, old: StructureKey, ids: &[u64]) -> bool {
         self.plan.as_ref().is_some_and(|plan| {
             plan.structure == old
-                || self.clip_edit
-                    && plan.structure.origin == old.origin
-                    && plan.track_ids.as_ref() == ids
+                || plan.structure.origin == old.origin
+                    && (self.reuse_layout_change
+                        || self.clip_edit && plan.track_ids.as_ref() == ids)
         })
     }
 }
@@ -219,6 +246,7 @@ struct Client {
     request: Request,
     mix: MixState,
     live: Option<(MixSlot, f32)>,
+    layout_generation: u64,
 }
 
 impl Client {
@@ -229,6 +257,7 @@ impl Client {
             request: Request::default(),
             mix: MixState::default(),
             live: None,
+            layout_generation: 0,
         }
     }
 
@@ -277,6 +306,8 @@ impl Client {
     }
 
     fn change(&mut self, anchor: Anchor, playing: bool) {
+        self.signals.arrangement.store(0, Release);
+        self.request.seamless = false;
         self.request.epoch += 1;
         self.request.anchor = anchor;
         self.request.playing = playing && !self.signals.panic.load(Acquire);
@@ -308,7 +339,20 @@ impl Client {
         mode: InstallMode,
     ) -> Result<(), AudioError> {
         let clip_edit = matches!(mode, InstallMode::Edit(_));
+        let arrangement_edit = matches!(mode, InstallMode::Arrangement(_));
         let old = self.request.plan.as_ref();
+        if arrangement_edit && !old.is_some_and(|old| old.structure.origin == plan.structure.origin)
+        {
+            return Err(AudioError::Plan(
+                "Arrangement edits require the same project.",
+            ));
+        }
+        if arrangement_edit
+            && self.signals.monitor_mask.load() != [0; 2]
+            && old.is_some_and(|old| !TrackPlan::preserves_audio_slots(&old.tracks, &plan.tracks))
+        {
+            return Err(AudioError::ArrangementMonitoring);
+        }
         if clip_edit
             && !old.is_some_and(|old| {
                 old.structure.origin == plan.structure.origin
@@ -325,7 +369,7 @@ impl Client {
         let (end_ticks, media) = validate_plan(&plan)?;
         let mut loop_range = match mode {
             InstallMode::Stop => self.request.loop_range.clone(),
-            InstallMode::Edit(range) => range,
+            InstallMode::Edit(range) | InstallMode::Arrangement(range) => range,
         };
         if end_ticks == 0 {
             loop_range = None;
@@ -334,23 +378,59 @@ impl Client {
         {
             range.range_ticks = 0..end_ticks;
         }
-        let (at, old_gate) = self.close_for_change();
+        let seamless = arrangement_edit
+            && self.request.playing
+            && self.signals.state() == (self.request.epoch, Gate::Running)
+            && !self.signals.panic.load(Acquire)
+            && !self.signals.shutdown.load(Acquire);
+        let stopped = (!seamless).then(|| self.close_for_change());
+        let track_ids: Arc<[u64]> = plan.tracks.iter().map(|track| track.id).collect();
         let controls = match old.filter(|_| clip_edit) {
             Some(old) => old.controls.for_clip_edit(&self.mix, self.live, &plan.mix),
-            None => Coefficients::new(&plan.mix),
+            None => {
+                self.layout_generation += 1;
+                Coefficients::for_layout(
+                    &plan.mix,
+                    Arc::new(RenderLayout {
+                        id: self.layout_generation,
+                        tracks: Arc::clone(&track_ids),
+                        ..RenderLayout::default()
+                    }),
+                )
+            }
         };
         let arrangement = Arc::new(Arrangement {
             opener,
             structure: plan.structure,
-            track_ids: plan.tracks.iter().map(|track| track.id).collect(),
+            track_ids,
             tracks: plan.tracks,
             media: Arc::new(media),
             end_ticks,
             controls: Arc::new(controls),
+            prepared: Mutex::default(),
         });
 
+        if seamless {
+            self.signals
+                .arrangement
+                .store(arrangement.controls.layout.id, Release);
+            // The old final page may have completed while the new plan was built.
+            self.signals
+                .transition(self.request.epoch, Gate::Ended, Gate::Waiting);
+            self.request.seamless = true;
+            self.request.reuse_layout_change = true;
+            self.request.plan = Some(arrangement);
+            self.request.loop_range = loop_range;
+            self.request.clip_edit = false;
+            self.mix = plan.mix;
+            self.live = None;
+            return Ok(());
+        }
+
+        let (at, old_gate) = stopped.expect("a non-seamless install closes the gate");
         let at = at.clamp(end_ticks);
-        let edit_fault = if clip_edit {
+        let preserves_transport = clip_edit || arrangement_edit;
+        let edit_fault = if preserves_transport {
             let latest = self.latest.lock().unwrap_or_else(|err| err.into_inner());
             let error =
                 if latest.epoch == self.request.epoch && latest.state == PlaybackState::Fault {
@@ -367,7 +447,7 @@ impl Client {
         } else {
             None
         };
-        let keep_playing = clip_edit
+        let keep_playing = preserves_transport
             && self.request.playing
             && is_prereading(old_gate)
             && edit_fault.is_none()
@@ -379,11 +459,14 @@ impl Client {
         self.request.plan = Some(arrangement);
         self.request.loop_range = loop_range;
         self.request.clip_edit = clip_edit;
+        self.request.reuse_layout_change = (clip_edit || arrangement_edit)
+            && self.request.reuse_layout_change
+            || arrangement_edit && keep_playing;
         self.mix = plan.mix;
         self.live = None;
         self.change(at, keep_playing);
         self.request.edit_fault = edit_fault;
-        if clip_edit && old_gate == Gate::Fault {
+        if preserves_transport && old_gate == Gate::Fault {
             self.signals
                 .transition(self.request.epoch, Gate::Stopped, Gate::Fault);
         }
@@ -571,7 +654,7 @@ fn validate_plan(plan: &ProjectPlan) -> Result<(u64, HashSet<MediaKey>), AudioEr
         let mut previous_end = 0;
         for clip in &track.clips {
             if !clips.insert(clip.id) {
-                return Err(AudioError::Plan("Duplicate audio clip ID."));
+                return Err(AudioError::Plan("Duplicate clip ID."));
             }
             let start = clip.range_ticks.start;
             let end = clip.range_ticks.end;
@@ -580,15 +663,28 @@ fn validate_plan(plan: &ProjectPlan) -> Result<(u64, HashSet<MediaKey>), AudioEr
                     "Clips must have valid ordered, non-overlapping ranges.",
                 ));
             }
-            if clip
-                .source_start_ticks
-                .checked_add(end - start)
-                .is_none_or(|source_end| source_end > clip.source_duration_ticks)
-            {
-                return Err(AudioError::Plan(crate::INVALID_SOURCE_RANGE));
+            match (&clip.source, track.kind) {
+                (
+                    ClipSource::Wav {
+                        media,
+                        source_start_ticks,
+                        source_duration_ticks,
+                        ..
+                    },
+                    crate::TrackKind::Audio,
+                ) => {
+                    if source_start_ticks
+                        .checked_add(end - start)
+                        .is_none_or(|at| at > *source_duration_ticks)
+                    {
+                        return Err(AudioError::Plan(crate::INVALID_SOURCE_RANGE));
+                    }
+                    sources.insert(*media);
+                }
+                (ClipSource::Piano(_), crate::TrackKind::Instrument) => {}
+                _ => return Err(AudioError::Plan("A clip does not match its source track.")),
             }
             previous_end = end;
-            sources.insert(clip.media);
         }
         end_ticks = end_ticks.max(previous_end);
     }
@@ -618,6 +714,7 @@ fn read_request(
             at: schedule.start_frame(),
             loop_range: schedule.loop_range(),
             repeat_short: false,
+            tempo_bpm: request.tempo_bpm,
             end: schedule
                 .stop_frame()
                 .map_or(ReadEnd::OpenEnded, ReadEnd::Until),
@@ -628,7 +725,7 @@ fn read_request(
     let loop_range = request.loop_range.as_ref().and_then(|range| {
         let a = frame_at(range.range_ticks.start, rate_hz);
         let b = frame_at(range.range_ticks.end, rate_hz).min(plan.end);
-        repeat_short = a == 0 && b == plan.end && b < crate::streaming::PAGE_FRAMES as u64;
+        repeat_short = b.saturating_sub(a) < crate::streaming::PAGE_FRAMES as u64;
         (a < b).then_some(a..b)
     });
     ReadRequest {
@@ -638,6 +735,7 @@ fn read_request(
         at,
         loop_range,
         repeat_short,
+        tempo_bpm: request.tempo_bpm,
         end: ReadEnd::Song,
     }
 }
@@ -689,8 +787,36 @@ impl<T> Mailbox<T> {
 struct DiskUpdate {
     pipe: Option<Option<DiskPipe>>,
     request: Option<Option<ReadRequest>>,
+    swap: Option<PrepareSwap>,
+    ready_swap: Option<ReadRequest>,
     retain: Option<Retain>,
     shutdown: bool,
+}
+
+struct PrepareSwap {
+    request: Request,
+    arrangement: Arc<Arrangement>,
+    rate_hz: u32,
+}
+
+impl PrepareSwap {
+    fn prepare(self, signals: &Signals) -> Option<ReadRequest> {
+        let wanted = || {
+            signals.can_read(self.request.epoch)
+                && signals.arrangement.load(Acquire) == self.arrangement.controls.layout.id
+        };
+        if !wanted() {
+            return None;
+        }
+        let plan = self.arrangement.prepare(self.rate_hz, wanted)?;
+        wanted().then(|| read_request(&self.request, &self.arrangement, plan, 0))
+    }
+}
+
+#[derive(Default)]
+struct PrepUpdate {
+    swap: Option<PrepareSwap>,
+    stop: bool,
 }
 
 struct Retain {
@@ -712,6 +838,9 @@ impl DiskUpdate {
         if let Some(request) = self.request {
             disk.set_request(request);
         }
+        if let Some(read) = self.ready_swap {
+            disk.reserve(read);
+        }
     }
 }
 
@@ -720,12 +849,16 @@ fn disk_main(
     mailbox: &Mailbox<DiskUpdate>,
     requests: &Mailbox<Request>,
     errors: &DiskError,
+    preparation: &Mailbox<PrepUpdate>,
 ) {
     let mut disk = DiskPump::new(Arc::clone(&signals));
     loop {
-        let update = mailbox.read(std::mem::take);
+        let mut update = mailbox.read(std::mem::take);
         if update.shutdown {
             break;
+        }
+        if let Some(swap) = update.swap.take() {
+            preparation.publish(|update| update.swap = Some(swap));
         }
         update.apply(&mut disk);
         match disk.pump() {
@@ -806,6 +939,17 @@ impl AudioEngine {
     ) -> Result<(), AudioError> {
         let loop_range = loop_at_tempo(session.tempo(), loop_range)?;
         self.install_project(session, InstallMode::Edit(loop_range))
+    }
+
+    /// Replaces the arrangement of this project without interrupting a running output stream.
+    /// Audible changes take effect together at the next available queued page boundary.
+    pub fn apply_arrangement(
+        &mut self,
+        session: &Session,
+        loop_range: Option<Range<Time>>,
+    ) -> Result<(), AudioError> {
+        let loop_range = loop_at_tempo(session.tempo(), loop_range)?;
+        self.install_project(session, InstallMode::Arrangement(loop_range))
     }
 
     fn install_project(&mut self, session: &Session, mode: InstallMode) -> Result<(), AudioError> {
@@ -1225,7 +1369,7 @@ struct ActiveStream<S> {
     ids: Arc<[u64]>,
     config: OutputConfig,
     meters: Consumer<MeterFrame>,
-    overloads: Arc<Overloads>,
+    layout: Arc<RenderLayout>,
     heartbeat: Heartbeat,
 }
 
@@ -1249,6 +1393,7 @@ struct Control<B: OutputBackend + InputBackend> {
     meter_notice_pending: bool,
     xruns_closed: u64,
     epoch: Option<u64>,
+    scheduled: Option<u64>,
     last_refresh: Option<u64>,
     last_input_refresh: Option<u64>,
     cache_scope: Option<(StructureKey, Option<u32>)>,
@@ -1284,6 +1429,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             meter_notice_pending: false,
             xruns_closed: 0,
             epoch: None,
+            scheduled: None,
             last_refresh: None,
             last_input_refresh: None,
             cache_scope: None,
@@ -1297,8 +1443,9 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             drop(active.device);
             self.signals.committing_epoch.store(0, SeqCst);
             if let Some(frame) = active
+                .layout
                 .overloads
-                .take(self.status.epoch, active.ids.len())
+                .take(self.status.epoch, active.layout.id, active.ids.len())
                 .and_then(|frame| {
                     rebase_meter(frame, Some(active.structure), &active.ids, &self.status)
                 })
@@ -1378,6 +1525,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         });
         let immediate = latest.epoch != self.status.epoch
             || latest.state != self.status.state
+            || latest.structure != self.status.structure
             || latest.panic_latched != self.status.panic_latched
             || !Arc::ptr_eq(&latest.catalog, &self.status.catalog)
             || !Arc::ptr_eq(&latest.input_catalog, &self.status.input_catalog)
@@ -1464,11 +1612,9 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         recording: Option<RenderRecording>,
     ) -> Result<(), String> {
         let rate_hz = config.choice.rate_hz;
-        let prepared = Arc::new(Prepared::new(
-            &plan.tracks,
-            rate_hz,
-            Arc::clone(&plan.controls),
-        ));
+        let prepared = plan
+            .prepare(rate_hz, || true)
+            .expect("this preparation cannot cancel");
         let reading = request.playing && self.signals.can_read(request.epoch);
         let read = if reading {
             let Some(read) = self.read(request, plan, Arc::clone(&prepared)) else {
@@ -1482,14 +1628,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         };
         let (pipe, render_pipe) = pipes();
         let (meter_tx, meters) = RingBuffer::new(METER_CAPACITY);
-        let overloads = Arc::new(Overloads::default());
-        let mut renderer = Renderer::new(
-            render_pipe,
-            meter_tx,
-            Arc::clone(&overloads),
-            Arc::clone(&self.signals),
-            rate_hz,
-        );
+        let mut renderer = Renderer::new(render_pipe, meter_tx, Arc::clone(&self.signals), rate_hz);
         let (clock_origin, monitor) = self
             .input_connection
             .as_mut()
@@ -1524,7 +1663,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             ids: Arc::clone(&plan.track_ids),
             config,
             meters,
-            overloads,
+            layout: Arc::clone(&plan.controls.layout),
             heartbeat: Heartbeat::new(self.backend.now()),
         });
         self.disk.publish(|update| {
@@ -1548,13 +1687,27 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 self.input_fault(&error.to_string(), StopCause::CaptureLost);
             }
         }
-        if self.epoch == Some(request.epoch)
-            || self.signals.state().0 != request.epoch
-            || request.anchor.is_committing(&self.signals)
-        {
+        if self.epoch == Some(request.epoch) {
+            if request.seamless
+                && let (Some(active), Some(plan)) = (&self.active, &request.plan)
+                && self.scheduled != Some(plan.controls.layout.id)
+            {
+                self.scheduled = Some(plan.controls.layout.id);
+                self.disk.publish(|update| {
+                    update.swap = Some(PrepareSwap {
+                        request: request.clone(),
+                        arrangement: Arc::clone(plan),
+                        rate_hz: active.config.choice.rate_hz,
+                    })
+                });
+            }
+            return;
+        }
+        if self.signals.state().0 != request.epoch || request.anchor.is_committing(&self.signals) {
             return;
         }
         self.epoch = Some(request.epoch);
+        self.scheduled = None;
         self.status.epoch = request.epoch;
         self.status.last_error = request.edit_fault.clone();
         self.status.state = if self.status.last_error.is_some() {
@@ -1584,18 +1737,27 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             !request.reuses_structure(active.structure, &active.ids)
                 || self.status.selected.as_ref() != Some(&active.config.choice)
         });
-        if incompatible {
+        let monitor_needs_layout = !request.playing
+            && self.input_connection.is_some()
+            && self
+                .active
+                .as_ref()
+                .zip(request.plan.as_ref())
+                .is_some_and(|(active, plan)| active.layout.id != plan.controls.layout.id);
+        if incompatible || monitor_needs_layout {
             self.close_stream();
+            if self.input_connection.is_some() {
+                self.last_input_generation = None;
+            }
         } else if let (Some(active), Some(plan)) = (&mut self.active, &request.plan)
-            && active.structure != plan.structure
+            && !Arc::ptr_eq(&active.plan.controls, &plan.controls)
         {
-            active.plan = Arc::new(Prepared::new(
-                &plan.tracks,
-                active.config.choice.rate_hz,
-                Arc::clone(&plan.controls),
-            ));
+            active.plan = plan
+                .prepare(active.config.choice.rate_hz, || true)
+                .expect("this preparation cannot cancel");
             active.structure = plan.structure;
             active.ids = Arc::clone(&plan.track_ids);
+            active.layout = Arc::clone(&plan.controls.layout);
         }
         self.retain_media(request);
         if self.apply_recording(request) {
@@ -1672,11 +1834,19 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         let mut aggregate = self.closing_meter.take();
         if let Some(active) = &mut self.active {
             while let Ok(frame) = active.meters.pop() {
-                if frame.epoch == self.status.epoch && !self.status.panic_latched {
+                if frame.epoch == self.status.epoch
+                    && frame.layout == active.layout.id
+                    && !self.status.panic_latched
+                {
                     merge_meter(&mut aggregate, frame);
                 }
             }
-            if let Some(frame) = active.overloads.take(self.status.epoch, active.ids.len()) {
+            if let Some(frame) =
+                active
+                    .layout
+                    .overloads
+                    .take(self.status.epoch, active.layout.id, active.ids.len())
+            {
                 merge_meter(&mut aggregate, frame);
             }
         }
@@ -1698,6 +1868,22 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             return;
         }
         let position = self.signals.position(epoch);
+        if request.seamless
+            && let (Some(active), Some(plan)) = (&mut self.active, &request.plan)
+            && active.layout.id != plan.controls.layout.id
+            && self.signals.rendered_layout.load(Acquire) == plan.controls.layout.id
+        {
+            active.plan = plan
+                .prepare(active.config.choice.rate_hz, || true)
+                .expect("a consumed swap already prepared the plan at this rate");
+            active.structure = plan.structure;
+            active.ids = Arc::clone(&plan.track_ids);
+            active.layout = Arc::clone(&plan.controls.layout);
+            self.status.structure = Some(plan.structure);
+            self.status.track_ids = Arc::clone(&plan.track_ids);
+            self.closing_meter = None;
+            self.retain_media(request);
+        }
         self.status.panic_latched = self.signals.panic.load(Acquire);
         if self.status.panic_latched || self.status.last_error.is_none() {
             self.status.state = state_for_gate(gate, self.status.panic_latched, position.is_some());
@@ -1769,12 +1955,31 @@ fn control_main(
 ) -> Result<Option<JoinHandle<()>>, AudioError> {
     let disk = Arc::new(Mailbox::default());
     let errors = Arc::new(DiskError::default());
+    let preparation = Arc::new(Mailbox::<PrepUpdate>::default());
+    let prep_mailbox = Arc::clone(&preparation);
+    let prep_signals = Arc::clone(&signals);
+    let prep_disk = Arc::clone(&disk);
+    let preparer = thread::Builder::new()
+        .name("foil-audio-disk-prepare".into())
+        .spawn(move || {
+            loop {
+                let update = prep_mailbox.read(std::mem::take);
+                if update.stop {
+                    break;
+                }
+                if let Some(read) = update.swap.and_then(|swap| swap.prepare(&prep_signals)) {
+                    prep_disk.publish(|update: &mut DiskUpdate| update.ready_swap = Some(read));
+                }
+                prep_mailbox.wait(None);
+            }
+        })?;
     let disk_signals = Arc::clone(&signals);
     let disk_requests = Arc::clone(&requests);
     let disk_mailbox = Arc::clone(&disk);
     let disk_errors = Arc::clone(&errors);
     let finished = Arc::new(AtomicBool::new(false));
     let disk_finished = Arc::clone(&finished);
+    let disk_preparation = Arc::clone(&preparation);
     let worker = thread::Builder::new()
         .name("foil-audio-disk".into())
         .spawn(move || {
@@ -1786,12 +1991,22 @@ fn control_main(
                 }
             }
             let _wake = WakeOnExit(&disk_finished, &disk_requests);
-            disk_main(disk_signals, &disk_mailbox, &disk_requests, &disk_errors);
+            disk_main(
+                disk_signals,
+                &disk_mailbox,
+                &disk_requests,
+                &disk_errors,
+                &disk_preparation,
+            );
         });
     let mut control = Control::new(backend, Arc::clone(&signals), latest, notify, disk);
     let worker = match worker {
         Ok(worker) => worker,
         Err(error) => {
+            preparation.publish(|update| update.stop = true);
+            preparer
+                .join()
+                .map_err(|_| AudioError::ThreadFailed("Disk preparation"))?;
             let error = AudioError::Thread(error);
             let epoch = signals.state().0;
             control.status.epoch = epoch;
@@ -1824,6 +2039,10 @@ fn control_main(
     control.close_stream();
     let record = control.shutdown_recording();
     control.disk.publish(|update| update.shutdown = true);
+    preparation.publish(|update| update.stop = true);
+    let preparation = preparer
+        .join()
+        .map_err(|_| AudioError::ThreadFailed("Disk preparation"));
     worker
         .join()
         .map_err(|_| AudioError::ThreadFailed("Disk"))
@@ -1833,6 +2052,7 @@ fn control_main(
             control.fault(epoch, error.to_string().into());
             control.emit(None);
         })
+        .and(preparation)
         .map(|()| record)
 }
 
@@ -1934,14 +2154,16 @@ mod tests {
                 kind: crate::TrackKind::Audio,
                 clips: vec![ClipPlan {
                     id: 20_000 + i,
-                    media: MediaKey {
-                        id: i + 1,
-                        fingerprint: 3,
-                    },
-                    channels,
                     range_ticks: 0..end_frames * FRAME,
-                    source_start_ticks: 0,
-                    source_duration_ticks: end_frames * FRAME,
+                    source: ClipSource::Wav {
+                        media: MediaKey {
+                            id: i + 1,
+                            fingerprint: 3,
+                        },
+                        channels,
+                        source_start_ticks: 0,
+                        source_duration_ticks: end_frames * FRAME,
+                    },
                 }],
             })
             .collect();
@@ -2068,7 +2290,10 @@ mod tests {
         let plan = session(2, 24_000, SourceChannels::Mono);
         let mut mix = plan.mix.clone();
         let mut plan = plan;
-        plan.tracks[1].clips[0].channels = SourceChannels::Stereo;
+        let ClipSource::Wav { channels, .. } = &mut plan.tracks[1].clips[0].source else {
+            unreachable!()
+        };
+        *channels = SourceChannels::Stereo;
         let (mut driver, _) = driver(
             plan,
             |media, _, _| if media == 1 { [0.5, 0.5] } else { [0.25, -0.5] },
@@ -2688,7 +2913,10 @@ mod tests {
         let mut plan = session(MAX_TRACKS, 1, SourceChannels::Stereo);
         let mut second = plan.tracks[0].clips[0].clone();
         second.id += MAX_TRACKS as u64;
-        second.media.id += MAX_TRACKS as u64;
+        let ClipSource::Wav { media, .. } = &mut second.source else {
+            unreachable!()
+        };
+        media.id += MAX_TRACKS as u64;
         second.range_ticks = FRAME..FRAME * 2;
         plan.tracks[0].clips.push(second);
         plan.mix.clip_gains_db.push(0.0);
@@ -2710,12 +2938,27 @@ mod tests {
         let mut plan = session(1, 2, SourceChannels::Stereo);
         let first = &mut plan.tracks[0].clips[0];
         first.range_ticks = FRAME / 2 - 1..FRAME * 3 / 2 + 1;
-        first.source_duration_ticks = first.range_ticks.end - first.range_ticks.start;
+        let ClipSource::Wav {
+            source_duration_ticks,
+            ..
+        } = &mut first.source
+        else {
+            unreachable!()
+        };
+        *source_duration_ticks = first.range_ticks.end - first.range_ticks.start;
         let mut second = first.clone();
         second.id += 1;
-        second.media.id += 1;
         second.range_ticks = FRAME * 3 / 2 + 1..FRAME * 3 + 1;
-        second.source_duration_ticks = second.range_ticks.end - second.range_ticks.start;
+        let ClipSource::Wav {
+            media,
+            source_duration_ticks,
+            ..
+        } = &mut second.source
+        else {
+            unreachable!()
+        };
+        media.id += 1;
+        *source_duration_ticks = second.range_ticks.end - second.range_ticks.start;
         plan.tracks[0].clips.push(second);
         plan.mix.clip_gains_db.push(0.0);
         let (mut driver, reads) = driver(
@@ -2747,7 +2990,13 @@ mod tests {
             let mut plan = session(1, 8, SourceChannels::Stereo);
             let clip = &mut plan.tracks[0].clips[0];
             clip.range_ticks = 0..3 * FRAME;
-            clip.source_start_ticks = trim;
+            let ClipSource::Wav {
+                source_start_ticks, ..
+            } = &mut clip.source
+            else {
+                unreachable!()
+            };
+            *source_start_ticks = trim;
             let waveform = |_, frame, _| [frame as f32 / 8.0, -(frame as f32) / 16.0];
             let (mut driver, _) = driver(plan, waveform, 1);
             driver.play().unwrap();
@@ -2811,8 +3060,16 @@ mod tests {
             invalid.structure.structure_revision += 1;
             invalid.mix.structure = invalid.structure;
             let clip = &mut invalid.tracks[0].clips[0];
-            clip.source_start_ticks = start;
-            clip.source_duration_ticks = duration;
+            let ClipSource::Wav {
+                source_start_ticks,
+                source_duration_ticks,
+                ..
+            } = &mut clip.source
+            else {
+                unreachable!()
+            };
+            *source_start_ticks = start;
+            *source_duration_ticks = duration;
             assert!(matches!(
                 driver.set_plan(invalid),
                 Err(AudioError::Plan("A WAV clip exceeds its source range."))

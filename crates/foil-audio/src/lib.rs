@@ -3,12 +3,13 @@
 mod device;
 mod engine;
 mod export;
+mod piano;
 mod project;
 pub mod recording;
 mod render;
 mod streaming;
 
-use std::{error::Error, ops::Range};
+use std::{error::Error, ops::Range, sync::Arc};
 
 pub use cpal::DeviceId;
 
@@ -52,15 +53,23 @@ pub(crate) enum SourceChannels {
     Stereo,
 }
 
-/// A clip's range is absolute and half-open. Its source offset is relative to the original WAV.
+/// A clip's range is absolute and half-open.
 #[derive(Clone, Debug)]
 pub(crate) struct ClipPlan {
     pub id: u64,
-    pub media: MediaKey,
-    pub channels: SourceChannels,
     pub range_ticks: Range<u64>,
-    pub source_start_ticks: u64,
-    pub source_duration_ticks: u64,
+    pub source: ClipSource,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ClipSource {
+    Wav {
+        media: MediaKey,
+        channels: SourceChannels,
+        source_start_ticks: u64,
+        source_duration_ticks: u64,
+    },
+    Piano(Arc<piano::PianoScore>),
 }
 
 const INVALID_SOURCE_RANGE: &str = "A WAV clip exceeds its source range.";
@@ -83,6 +92,16 @@ impl TrackPlan {
     fn same_layout(old: &[Self], new: &[Self]) -> bool {
         let identity = |track: &Self| (track.id, track.kind);
         old.iter().map(identity).eq(new.iter().map(identity))
+    }
+
+    fn preserves_audio_slots(old: &[Self], new: &[Self]) -> bool {
+        old.iter()
+            .enumerate()
+            .filter(|(_, track)| track.kind == TrackKind::Audio)
+            .all(|(slot, old)| {
+                new.get(slot)
+                    .is_some_and(|new| new.kind == old.kind && new.id == old.id)
+            })
     }
 }
 
@@ -170,10 +189,10 @@ pub enum AudioError {
     Time(#[from] foil_project::time::TimeError),
     #[error("{count} source tracks are required; Foil supports up to {MAX_TRACKS}")]
     TrackLimit { count: usize },
-    #[error("Import a WAV file or record a take to play.")]
+    #[error("Add a clip to play the project.")]
     Empty,
-    #[error("Playback and WAV export are unavailable in projects with MIDI clips.")]
-    MidiPlaybackUnsupported,
+    #[error("Turn off input monitoring before changing audio track slots.")]
+    ArrangementMonitoring,
     #[error("Output is muted. Resume output, then press Play.")]
     PanicLatched,
     #[error(transparent)]

@@ -17,6 +17,7 @@ use foil_project::{
     session::{
         Command, ImportBatch, PcmFormat, Placement, Session, SourceInfo,
         editing::{ClipEdit, Operation, Selection},
+        midi::{MidiClipInput, MidiEdit, MidiOp, NoteInput},
     },
     time::Time,
 };
@@ -237,7 +238,79 @@ fn production_callback_does_not_allocate_reallocate_or_free() {
     assert_eq!(status.position_frames, Some(16_384 % 3));
     assert_eq!(status.meters.unwrap().master().peak, [0.25; 2]);
 
+    midi_callbacks(&directory, &mut engine, &mut device, &mut out);
     recording_callbacks(&directory, &mut engine, &mut device, &mut out);
+}
+
+fn midi_callbacks(
+    directory: &tempfile::TempDir,
+    engine: &mut AudioEngine,
+    device: &mut ManualOutput,
+    out: &mut [f32],
+) {
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        directory.path().join("midi-guide.wav"),
+        48_000,
+    );
+    engine.set_project(&session).unwrap();
+    let range = Time::ZERO..session.end_time();
+    engine.set_loop(Some(range.clone())).unwrap();
+    engine.seek(Time::ZERO);
+    engine.play().unwrap();
+    while device.pump() {}
+    callback(device, &mut out[..4], 4);
+    assert_eq!(&out[..4], &[0.25, 0.25, 0., 0.]);
+    let before = engine.poll();
+
+    let command = MidiEdit::new(
+        &session,
+        vec![MidiOp::AddTrack {
+            name: "Piano".into(),
+            clips: vec![MidiClipInput::new(
+                "A4",
+                0,
+                1920,
+                vec![NoteInput::new(0, 69, 0, 1800, 100)],
+                vec![],
+            )],
+        }],
+    );
+    session.execute(Command::Midi(command)).unwrap();
+    engine
+        .apply_arrangement(&session, Some(range.clone()))
+        .unwrap();
+    let mut heard_piano = false;
+    for frames in [1, 63, 128, 257, 4097].into_iter().cycle().take(35) {
+        while device.pump() {}
+        let block = &mut out[..frames * 4];
+        callback(device, block, 4);
+        for [left, right, third, fourth] in block.as_chunks::<4>().0 {
+            assert_eq!([*third, *fourth], [0.; 2]);
+            assert_eq!(left, right);
+            assert!(*left > 0.15);
+            heard_piano |= *left != 0.25;
+        }
+    }
+    assert!(heard_piano);
+    let status = engine.poll();
+    assert_eq!(status.epoch, before.epoch);
+    assert_eq!(status.dropouts, before.dropouts);
+    assert_eq!(status.track_ids.len(), 2);
+
+    session.execute(Command::Undo).unwrap();
+    engine.apply_arrangement(&session, Some(range)).unwrap();
+    for frames in [1, 63, 128, 257, 4097].into_iter().cycle().take(35) {
+        while device.pump() {}
+        callback(device, &mut out[..frames * 4], 4);
+    }
+    let status = engine.poll();
+    assert_eq!(status.epoch, before.epoch);
+    assert_eq!(status.dropouts, before.dropouts);
+    assert_eq!(status.track_ids.len(), 1);
+    callback(device, &mut out[..4], 4);
+    assert_eq!(&out[..4], &[0.25, 0.25, 0., 0.]);
 }
 
 fn recording_callbacks(

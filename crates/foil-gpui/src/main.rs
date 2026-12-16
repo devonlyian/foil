@@ -4,6 +4,7 @@ mod arrange;
 mod browser;
 mod clip_edit;
 mod comparison;
+mod connections;
 mod document;
 mod editor;
 mod import;

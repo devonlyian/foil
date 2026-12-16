@@ -3,6 +3,7 @@ use std::{fs, path::Path};
 use foil_dsp::wav::{SampleFormat, WavInfo, WavReader};
 use foil_project::session::{
     ChannelId, Command, CompSelection, Param, PcmFormat, Placement, RecordedPass, RecordedTrack,
+    midi::{MidiClipInput, NoteInput},
     storage::{read_project, write_recovery},
 };
 
@@ -106,6 +107,57 @@ fn float_export_matches_playback_at_44_1_and_48_khz() {
         assert_eq!(summary.frame_count, frames);
         assert!(!summary.clipped());
         assert_audio(&exported, &render_from(&session, hz, 0));
+    }
+}
+
+#[test]
+fn midi_wav_export_uses_the_same_partial_render_and_mix() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = write_wav(&dir.path().join("guide.wav"), RATE_HZ, RATE_HZ, |_| {
+        [4096, -8192]
+    });
+    let guide = session_with(vec![wav.clone()]);
+    let mut session = session_with(vec![wav]);
+    add_piano(
+        &mut session,
+        MidiClipInput::new(
+            "Piano",
+            0,
+            1920,
+            vec![NoteInput::new(0, 69, 0, 1440, 127)],
+            vec![],
+        ),
+    );
+    let tracks = sources(&session);
+    for hz in [44_100, 48_000] {
+        let first = 4097;
+        let last = 20_000;
+        let at = |frame| Time::from_frames(frame, hz).unwrap();
+        let settings = settings(Some(at(first)..at(last)), hz, ExportDepth::Float32);
+        let path = dir.path().join(format!("piano {hz}.wav"));
+        let baseline = render_from(&session, hz, 0);
+        run(job(&session, &settings), &path).unwrap();
+        assert_audio(&read_wav(&path).1, &baseline[first as usize..last as usize]);
+        assert!(baseline.iter().any(|frame| (*frame)[0] != 0.125));
+
+        session.execute(Command::Mute(tracks[1])).unwrap();
+        run(job(&session, &settings), &path).unwrap();
+        let guide_pcm = render_from(&guide, hz, first);
+        assert_audio(&read_wav(&path).1, &guide_pcm[..(last - first) as usize]);
+        session.execute(Command::Mute(tracks[1])).unwrap();
+
+        session.execute(Command::Solo(tracks[1])).unwrap();
+        run(job(&session, &settings), &path).unwrap();
+        for ((solo, mixed), guide) in read_wav(&path)
+            .1
+            .into_iter()
+            .zip(&baseline[first as usize..last as usize])
+            .zip(guide_pcm)
+        {
+            assert!((solo[0] + guide[0] - mixed[0]).abs() <= 1e-6);
+            assert!((solo[1] + guide[1] - mixed[1]).abs() <= 1e-6);
+        }
+        session.execute(Command::Solo(tracks[1])).unwrap();
     }
 }
 

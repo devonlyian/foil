@@ -1,9 +1,11 @@
 pub(crate) mod adjustment;
 pub(crate) mod clip_edit;
 pub(crate) mod comparison;
+pub(crate) mod connections;
 pub(crate) mod editor;
 pub(crate) mod history;
 pub(crate) mod import;
+pub(crate) mod midi_file;
 pub(crate) mod mixer;
 pub(crate) mod output;
 pub(crate) mod preferences;

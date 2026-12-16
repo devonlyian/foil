@@ -524,8 +524,14 @@ fn prepare_clip_edit(engine: &mut AudioEngine, source: &Arc<Source>, source_offs
     plan.structure.structure_revision = old.structure.structure_revision + 1;
     plan.mix.structure = plan.structure;
     let clip = &mut plan.tracks[0].clips[0];
-    clip.source_start_ticks = ticks_at(source_offset_frames, HZ);
-    clip.range_ticks.end -= clip.source_start_ticks;
+    let ClipSource::Wav {
+        source_start_ticks, ..
+    } = &mut clip.source
+    else {
+        unreachable!()
+    };
+    *source_start_ticks = ticks_at(source_offset_frames, HZ);
+    clip.range_ticks.end -= *source_start_ticks;
     engine
         .client
         .set_plan(

@@ -5,6 +5,8 @@ use super::{
     *,
 };
 
+pub mod smf;
+
 pub const PIANO_ID: &str = "foil.piano";
 pub const PIANO_NAME: &str = "Foil Piano";
 

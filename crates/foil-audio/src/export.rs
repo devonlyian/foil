@@ -17,7 +17,7 @@ use foil_project::{
 };
 
 use crate::{
-    AudioError, SourceOpener, frame_at,
+    AudioError, ProjectPlan, SourceOpener, frame_at,
     project::SessionMix,
     render::{Coefficients, OfflineMix},
     streaming::{PAGE_FRAMES, PageReader, Prepared},
@@ -59,7 +59,7 @@ pub struct ExportSettings {
 pub enum ExportError {
     #[error(transparent)]
     Audio(#[from] AudioError),
-    #[error("There is no audio to export")]
+    #[error("There are no clips to export")]
     Empty,
     #[error("The export range is empty")]
     EmptyRange,
@@ -87,7 +87,7 @@ pub enum ExportError {
 
 /// One revision of the mix, prepared without I/O so later edits cannot reach the file.
 pub struct ExportJob {
-    plan: Arc<Prepared>,
+    plan: ProjectPlan,
     opener: Arc<dyn SourceOpener>,
     frames: Range<u64>,
     rate_hz: u32,
@@ -114,15 +114,11 @@ impl ExportJob {
         if missing != 0 {
             return Err(ExportError::MissingMedia { count: missing });
         }
-        let prepared = Prepared::new(
-            &plan.tracks,
-            rate_hz,
-            Arc::new(Coefficients::new(&plan.mix)),
-        );
-        if prepared.end == 0 {
+        let end = Prepared::end_frame(&plan.tracks, rate_hz);
+        if end == 0 {
             return Err(ExportError::Empty);
         }
-        let frames = settings.range.as_ref().map_or(0..prepared.end, |range| {
+        let frames = settings.range.as_ref().map_or(0..end, |range| {
             frame_at(range.start.ticks(), rate_hz)..frame_at(range.end.ticks(), rate_hz)
         });
         if frames.start >= frames.end {
@@ -139,7 +135,7 @@ impl ExportJob {
             error => ExportError::Wav(error),
         })?;
         Ok(Self {
-            plan: Arc::new(prepared),
+            plan,
             opener,
             frames,
             rate_hz,
@@ -218,10 +214,15 @@ impl ExportJob {
             Ok(writer) => writer,
             Err(error) => return Err(temp.remove(error.into())),
         };
+        let prepared = Arc::new(Prepared::new(
+            &self.plan.tracks,
+            self.rate_hz,
+            Arc::new(Coefficients::new(&self.plan.mix)),
+        ));
         Ok(ExportRun {
             writer,
             temp,
-            reader: PageReader::new(self.plan, self.opener, self.frames.start),
+            reader: PageReader::new(prepared, self.opener, self.frames.start),
             mix: OfflineMix::new(self.rate_hz),
             block: Box::new([[0.0; 2]; PAGE_FRAMES]),
             destination: destination.to_owned(),

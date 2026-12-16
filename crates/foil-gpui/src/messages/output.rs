@@ -177,7 +177,7 @@ pub(crate) fn audio_error(error: foil_audio::AudioError) -> super::Notice {
     use foil_audio::AudioError;
     match error {
         AudioError::Empty => transport::EMPTY_PLAY.into(),
-        AudioError::MidiPlaybackUnsupported => transport::MIDI_PLAYBACK_UNSUPPORTED.into(),
+        AudioError::ArrangementMonitoring => transport::ARRANGEMENT_MONITORING.into(),
         AudioError::PanicLatched => Message::new(
             "Output is muted. Resume output, then press Play.",
             "출력이 음소거되었습니다. 출력을 재개한 뒤 재생하세요.",

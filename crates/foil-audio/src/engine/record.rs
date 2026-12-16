@@ -202,7 +202,7 @@ impl AudioEngine {
             .zip(request.plan.as_ref())
             .is_some_and(|(old, new)| {
                 old.structure.origin == new.structure.origin
-                    && TrackPlan::same_layout(&old.tracks, &new.tracks)
+                    && TrackPlan::preserves_audio_slots(&old.tracks, &new.tracks)
             })
         {
             return;

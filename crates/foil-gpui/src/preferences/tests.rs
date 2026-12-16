@@ -8,9 +8,18 @@ use gpui_kit::{
 };
 
 use super::{
-    Language, Locale, Preferences, Problem, Settings, ThemeMode, read_settings, write_settings,
+    Language, Locale, Preferences, Problem, Settings, SettingsWriter, ThemeMode, VERSION,
+    read_settings,
 };
 use crate::{SessionMode, initialize, tests::open_mode, theme};
+
+fn write_settings(path: &std::path::Path, settings: Settings) -> Result<(), Problem> {
+    SettingsWriter {
+        path: Some(path.into()),
+        ..SettingsWriter::default()
+    }
+    .appearance(settings)
+}
 
 #[test]
 fn preferences_system_languages() {
@@ -27,7 +36,11 @@ fn preferences_corrupt_and_newer_files_are_not_overwritten() {
     let path = dir.path().join("settings.json");
     for bytes in [
         b"{".as_slice(),
-        br#"{"version":2,"language":"ko","theme":"light","light":"light","dark":"dark"}"#,
+        format!(
+            r#"{{"version":{},"language":"ko","theme":"light","light":"light","dark":"dark"}}"#,
+            VERSION + 1
+        )
+        .as_bytes(),
     ] {
         std::fs::write(&path, bytes).unwrap();
         let loaded = Preferences::load(Some(path.clone()), Some("ko-KR"));
@@ -35,7 +48,7 @@ fn preferences_corrupt_and_newer_files_are_not_overwritten() {
         assert_eq!(loaded.saved, Settings::default());
         assert!(matches!(
             write_settings(
-                Some(&path),
+                &path,
                 Settings {
                     language: Language::En,
                     theme: ThemeMode::Light
@@ -66,6 +79,12 @@ fn menu(cx: &mut TestAppContext, handle: AnyWindowHandle, trigger: &'static str,
 async fn preferences_preview_cancel_apply_and_reload(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Foil/settings.json");
+    std::fs::create_dir(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        br#"{"version":1,"language":"system","theme":"dark","light":"light","dark":"dark"}"#,
+    )
+    .unwrap();
     cx.update(|cx| {
         cx.set_global(Preferences::load(Some(path.clone()), Some("en-US")));
         initialize(cx).unwrap();
@@ -96,7 +115,7 @@ async fn preferences_preview_cancel_apply_and_reload(cx: &mut TestAppContext) {
         assert_eq!(window.find("view").label(), Some("View"));
         assert_eq!(window.find("view").focused(), Some(true));
         assert!(theme::dark(cx));
-        assert!(!path.exists());
+        assert_eq!(read_settings(&path).unwrap().version, 1);
     })
     .unwrap();
     menu(cx, handle, "view", "Settings…");
@@ -116,17 +135,14 @@ async fn preferences_preview_cancel_apply_and_reload(cx: &mut TestAppContext) {
             theme: ThemeMode::Light
         }
     );
-    assert_eq!(
-        std::fs::read_to_string(&path).unwrap(),
-        r#"{"version":1,"language":"ko","theme":"light","light":"light","dark":"dark"}"#
-    );
+    assert_eq!(read_settings(&path).unwrap().version, VERSION);
 }
 
 #[gpui_kit::test]
 async fn preferences_save_failure_preserves_draft_and_saved_settings(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings.json");
-    write_settings(Some(&path), Settings::default()).unwrap();
+    write_settings(&path, Settings::default()).unwrap();
     cx.update(|cx| {
         cx.set_global(Preferences::load(Some(path.clone()), Some("en-US")));
         initialize(cx).unwrap();
@@ -209,7 +225,7 @@ async fn preferences_system_appearance_keeps_input_and_panic(cx: &mut TestAppCon
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings.json");
     write_settings(
-        Some(&path),
+        &path,
         Settings {
             language: Language::System,
             theme: ThemeMode::System,

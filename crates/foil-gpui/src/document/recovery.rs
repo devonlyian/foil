@@ -29,7 +29,7 @@ fn untitled_recovery(cx: &App) -> Option<PathBuf> {
 }
 
 impl DocumentState {
-    fn recovery_path(&self, cx: &App) -> Option<PathBuf> {
+    pub(super) fn recovery_path(&self, cx: &App) -> Option<PathBuf> {
         self.path
             .as_deref()
             .map(storage::recovery_path)

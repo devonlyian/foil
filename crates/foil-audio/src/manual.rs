@@ -256,7 +256,12 @@ impl ManualOutput {
         let request = self.mailbox.read(|request| request.clone());
         control.refresh(request.refresh);
         control.apply(&request);
-        control.disk.read(std::mem::take).apply(&mut self.disk);
+        let mut update = control.disk.read(std::mem::take);
+        update.ready_swap = update
+            .swap
+            .take()
+            .and_then(|swap| swap.prepare(&control.signals));
+        update.apply(&mut self.disk);
         let (wrote, error) = match self.disk.pump() {
             Ok(wrote) => (wrote, None),
             Err(error) => (false, Some(error)),

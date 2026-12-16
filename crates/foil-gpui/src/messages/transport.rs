@@ -31,8 +31,8 @@ pub(crate) const LOOP_DRAG: Message = Message::new(
     "핸들을 드래그해 루프 범위를 변경하세요.",
 );
 pub(crate) const EMPTY_PLAY: Message = Message::new(
-    "Import a WAV file or record a take to play.",
-    "재생하려면 WAV 파일을 가져오거나 테이크를 녹음하세요.",
+    "Add a clip to play the project.",
+    "프로젝트를 재생하려면 클립을 추가하세요.",
 );
 pub(crate) const AUDIO_UNAVAILABLE: Message =
     Message::new("Audio output unavailable", "오디오 출력을 사용할 수 없음");
@@ -46,13 +46,9 @@ pub(crate) const CLICK_UNAVAILABLE: Message = Message::new(
     "The metronome requires an audio engine",
     "메트로놈에는 오디오 엔진이 필요합니다",
 );
-pub(crate) const MIDI_PLAYBACK_UNSUPPORTED: Message = Message::new(
-    "MIDI playback is not supported in this version of Foil.",
-    "이 버전의 Foil에서는 MIDI를 재생할 수 없습니다.",
-);
-pub(crate) const MIDI_EXPORT_UNSUPPORTED: Message = Message::new(
-    "Projects containing MIDI cannot be exported as WAV in this version of Foil.",
-    "이 버전의 Foil에서는 MIDI가 포함된 프로젝트를 WAV로 내보낼 수 없습니다.",
+pub(crate) const ARRANGEMENT_MONITORING: Message = Message::new(
+    "Turn off input monitoring before changing audio track slots.",
+    "오디오 트랙 위치를 바꾸려면 먼저 입력 모니터링을 끄세요.",
 );
 pub(crate) const TEMPO: Message = Message::new("Tempo (BPM)", "템포(BPM)");
 pub(crate) const INVALID_TEMPO: Message = Message::new(

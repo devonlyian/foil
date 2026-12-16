@@ -28,7 +28,19 @@ use crate::{
     theme::{Palette, palette, unit},
 };
 
-actions!(foil_import, [ImportWav, AddToTrack, ConfirmImport]);
+mod midi_file;
+use midi_file::MidiPlacement;
+
+actions!(
+    foil_import,
+    [ImportWav, ImportMidi, AddToTrack, ConfirmImport]
+);
+
+#[derive(Clone, Copy)]
+enum Picker {
+    Wav { selected_track: bool },
+    Midi,
+}
 
 pub(crate) fn bind_keys(cx: &mut App) {
     let import = if cfg!(target_os = "macos") {
@@ -104,7 +116,15 @@ struct PlacementDialog {
 enum ImportStage {
     Picking,
     Checking,
+    CheckingMidi,
     Placing(PlacementDialog),
+    PlacingMidi(MidiPlacement),
+}
+
+impl ImportStage {
+    fn placing(&self) -> bool {
+        matches!(self, Self::Placing(_) | Self::PlacingMidi(_))
+    }
 }
 
 pub(crate) struct ImportState {
@@ -134,7 +154,10 @@ impl ImportState {
 
     pub(crate) fn modal(&self) -> bool {
         self.details.is_some()
-            || matches!(&self.pending, Some((request, ImportStage::Placing(_))) if request.restore.is_some())
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|(request, stage)| stage.placing() && request.restore.is_some())
     }
 
     pub(crate) fn reset(&mut self) {
@@ -147,7 +170,7 @@ impl ImportState {
         let (request, stage) = self.pending.take()?;
         request.cancel.store(true, Ordering::Relaxed);
         self.task = None;
-        Some(RequestFocus(if matches!(stage, ImportStage::Placing(_)) {
+        Some(RequestFocus(if stage.placing() {
             request.restore
         } else {
             None
@@ -331,6 +354,20 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_import_picker(Picker::Wav { selected_track }, window, cx);
+    }
+
+    pub(crate) fn midi_import_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_import_picker(Picker::Midi, window, cx);
+    }
+
+    fn open_import_picker(&mut self, picker: Picker, window: &mut Window, cx: &mut Context<Self>) {
+        let selected_track = matches!(
+            picker,
+            Picker::Wav {
+                selected_track: true
+            }
+        );
         if self.refuse_during_recording(cx)
             || !self.allows_import()
             || selected_track && !self.selected.is_source()
@@ -348,7 +385,14 @@ impl FoilApp {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some(m::PICKER.text(cx).into()),
+            prompt: Some(
+                match picker {
+                    Picker::Wav { .. } => m::PICKER,
+                    Picker::Midi => crate::messages::midi_file::IMPORT_PICKER,
+                }
+                .text(cx)
+                .into(),
+            ),
         });
         self.import.task = Some(cx.spawn_in(window, async move |view, cx| {
             let result = paths.await;
@@ -358,9 +402,10 @@ impl FoilApp {
                         return;
                     }
                     match result {
-                        Ok(Ok(Some(paths))) if !paths.is_empty() => {
-                            app.check_import(paths, window, cx);
-                        }
+                        Ok(Ok(Some(paths))) if !paths.is_empty() => match picker {
+                            Picker::Wav { .. } => app.check_import(paths, window, cx),
+                            Picker::Midi => app.check_midi_import(paths, window, cx),
+                        },
                         result => {
                             app.import.cancel();
                             match result {
@@ -392,8 +437,25 @@ impl FoilApp {
         if paths.is_empty() || self.refuse_during_recording(cx) || !self.allows_import() {
             return;
         }
-        self.start_request(target, ImportStage::Checking, window.focused(cx));
-        self.check_import(paths, window, cx);
+        let midi_files = paths
+            .iter()
+            .filter(|path| foil_project::session::midi::smf::is_midi_path(path))
+            .count();
+        if midi_files == 0 {
+            self.start_request(target, ImportStage::Checking, window.focused(cx));
+            self.check_import(paths, window, cx);
+        } else if midi_files == paths.len() {
+            // SMF tracks are appended as new instruments, never onto the row under the drop.
+            self.start_request(
+                ImportTarget::drop_at(target.beat, None),
+                ImportStage::CheckingMidi,
+                window.focused(cx),
+            );
+            self.check_midi_import(paths, window, cx);
+        } else {
+            self.import.status = vec![crate::messages::midi_file::MIXED_DROP.into()];
+            cx.notify();
+        }
     }
 
     fn check_import(&mut self, paths: Vec<PathBuf>, window: &Window, cx: &mut Context<Self>) {
@@ -458,6 +520,10 @@ impl FoilApp {
     }
 
     pub(crate) fn confirm_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(&self.import.pending, Some((_, ImportStage::PlacingMidi(_)))) {
+            self.confirm_midi_import(window, cx);
+            return;
+        }
         let Some((request, ImportStage::Placing(_))) = &self.import.pending else {
             return;
         };
@@ -535,7 +601,12 @@ impl FoilApp {
     pub(crate) fn import_feedback(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = palette(cx);
         let stage = self.import.pending.as_ref().map(|(_, stage)| stage);
-        if matches!(stage, Some(ImportStage::Checking)) {
+        if let Some(ImportStage::Checking | ImportStage::CheckingMidi) = stage {
+            let label = if matches!(stage, Some(ImportStage::CheckingMidi)) {
+                crate::messages::midi_file::CHECKING
+            } else {
+                m::CHECKING
+            };
             return Some(
                 row()
                     .gap_2()
@@ -544,7 +615,7 @@ impl FoilApp {
                             .id("import-checking")
                             .test_support()
                             .role(Role::Status)
-                            .child(m::CHECKING.text(cx)),
+                            .child(label.text(cx)),
                     )
                     .child(
                         button("cancel-import-check", m::CANCEL.text(cx)).on_click(cx.listener(
@@ -626,6 +697,10 @@ impl FoilApp {
                     )
                     .into_any_element(),
             );
+        }
+        if let Some((request, ImportStage::PlacingMidi(dialog))) = self.import.pending.as_ref() {
+            request.restore.as_ref()?;
+            return Some(self.midi_import_overlay(dialog, cx));
         }
         let (request, ImportStage::Placing(dialog)) = self.import.pending.as_ref()? else {
             return None;

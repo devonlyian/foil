@@ -43,6 +43,7 @@ actions!(
         LocateMissingMedia,
         CollectMedia,
         ExportWav,
+        ExportMidi,
         CancelExport,
         StartExport
     ]
@@ -156,6 +157,14 @@ pub(crate) enum Busy {
     RecoveringRecording,
     Locating,
     Collecting { done: usize, total: usize },
+    ExportingMidi(MidiExportStage),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MidiExportStage {
+    Checking,
+    Writing,
+    Publishing,
 }
 
 #[derive(Clone, Copy)]
@@ -248,6 +257,7 @@ impl FoilApp {
                         crate::messages::recording::RECOVERING.text(cx).into()
                     }
                     Busy::Locating => m::LOCATING.text(cx).into(),
+                    Busy::ExportingMidi(_) => return None, // Rendered beside the export cancel action.
                     Busy::Collecting { done, total } => {
                         m::collecting(crate::messages::Locale::get(cx), *done, *total).into()
                     }

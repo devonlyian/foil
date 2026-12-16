@@ -31,6 +31,7 @@ symphonia = { version = "0.6.1", features = ["mp3"] }
 rustfft = "6.4.1"
 ebur128 = "0.1.11"
 rubato = "5.1.1"
+midly = { version = "0.5.3", default-features = false, features = ["std", "strict"] }
 
 # Plugin hosting
 clack-host = "0.2.0"
@@ -40,13 +41,20 @@ reqwest = { version = "0.13.5", features = ["json"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 schemars = "1.2.3"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time", "net"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+url = "2.5.9"
 
 # Storage & security
 dirs = "6.0.0"
 keyring = "4.2.0"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 sha2 = "0.11.3"
+same-file = "1.0.6"
+base64 = "0.22.1"
+getrandom = "0.4.4"
+zeroize = "1.9.2"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
 toml = "1.2.3"
 
 # Real-time streaming

@@ -5,11 +5,11 @@ use crate::{
     clip_edit::ClipEditing,
     comparison::Comparison,
     document::{
-        CancelExport, CollectMedia, DocumentState, ExportWav, LocateMissingMedia, NewProject, Next,
-        OpenProject, SaveProject, SaveProjectAs,
+        CancelExport, CollectMedia, DocumentState, ExportMidi, ExportWav, LocateMissingMedia,
+        NewProject, Next, OpenProject, SaveProject, SaveProjectAs,
     },
     editor::takes::{ShowTakes, TakesState},
-    import::{AddToTrack, ImportState, ImportWav},
+    import::{AddToTrack, ImportMidi, ImportState, ImportWav},
     layout::{Dock, Layout, Panels, Side, Split},
     messages as m,
     mixer::Mixer,
@@ -157,6 +157,12 @@ struct EditLocation {
     dock: Option<Dock>,
     beat: f64,
     focus: Option<FocusHandle>,
+}
+
+enum AudioStructureChange {
+    Clips,
+    Instruments,
+    Replace,
 }
 
 struct EditBasis {
@@ -687,17 +693,19 @@ impl FoilApp {
                 Some(ProjectEdit::RecordPass(delta) | ProjectEdit::Comp(delta)) => delta.clips(),
                 _ => None,
             };
-            // Only changes that preserve channel slots can use the running plan's clip-edit path.
-            let same_tracks = match &applied {
+            let audio_change = match &applied {
                 Some(
                     ProjectEdit::Clips(_)
                     | ProjectEdit::RecordPass(_)
                     | ProjectEdit::Comp(_)
                     | ProjectEdit::Tempo(_)
                     | ProjectEdit::Value { .. },
-                ) => true,
-                Some(ProjectEdit::Midi(delta)) => delta.channels().is_empty(),
-                _ => false,
+                ) => AudioStructureChange::Clips,
+                Some(ProjectEdit::Midi(delta)) if delta.channels().is_empty() => {
+                    AudioStructureChange::Clips
+                }
+                Some(ProjectEdit::Midi(_)) => AudioStructureChange::Instruments,
+                _ => AudioStructureChange::Replace,
             };
             let added_track = if basis.undo {
                 None
@@ -710,7 +718,7 @@ impl FoilApp {
                     _ => None,
                 }
             };
-            let lost_channel = self.structure_changed(basis.selected_row, same_tracks, window, cx);
+            let lost_channel = self.structure_changed(basis.selected_row, audio_change, window, cx);
             if let Some(clip) = basis
                 .import_clip_index
                 .and_then(|ix| self.session.clips().get(ix))
@@ -750,18 +758,24 @@ impl FoilApp {
     fn structure_changed(
         &mut self,
         old_selected_row: Option<usize>,
-        same_tracks: bool,
+        audio_change: AudioStructureChange,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         self.time.clear_drop_preview();
         self.time.cancel_loop_drag();
         self.reconcile_recording_tracks();
-        if same_tracks && self.audio.as_ref().is_some_and(|audio| audio.project_ready) {
+        if !matches!(audio_change, AudioStructureChange::Replace)
+            && self.audio.as_ref().is_some_and(|audio| audio.project_ready)
+        {
             self.normalize_audio_loop();
             let range = self.audio_loop();
             if let Some(audio) = &mut self.audio {
-                audio.apply_clip_edit(&self.session, range);
+                if matches!(audio_change, AudioStructureChange::Instruments) {
+                    audio.apply_arrangement(&self.session, range);
+                } else {
+                    audio.apply_clip_edit(&self.session, range);
+                }
             }
         } else {
             if let Some(audio) = &mut self.audio {
@@ -820,12 +834,14 @@ impl FoilApp {
                 .iter()
                 .any(|i| i.focus_handle(cx).is_focused(w))
             || self.recording_typing(w, cx)
+            || self.settings.typing(w, cx)
     }
     pub(crate) fn composing(&self, cx: &App) -> bool {
         self.adjustments.composing(cx)
             || self.browser.input.read(cx).is_composing()
             || self.draft.read(cx).is_composing()
             || self.recording_composing(cx)
+            || self.settings.composing(cx)
     }
     fn navigate_history(&mut self, cmd: Command, w: &mut Window, cx: &mut Context<Self>) {
         if self.typing(w, cx) || self.composing(cx) || self.audio_modal() || self.replacing() {
@@ -1010,6 +1026,9 @@ impl FoilApp {
                 let enabled = self.allows_document();
                 let exporting = self.exporting();
                 let export = self.allows_export();
+                let import_midi = self.allows_import();
+                let export_midi = self.allows_midi_export();
+                let cancel_export = self.can_cancel_export();
                 let replaceable = enabled && !exporting;
                 let locate = enabled && self.missing_media_count() > 0;
                 let collect = enabled && self.document.path.is_some();
@@ -1038,12 +1057,22 @@ impl FoilApp {
                                 enabled,
                             )
                             .separator()
+                            .menu_with_enable(
+                                m::midi_file::IMPORT_MENU.text(cx),
+                                Box::new(ImportMidi),
+                                import_midi,
+                            )
+                            .menu_with_enable(
+                                m::midi_file::EXPORT_MENU.text(cx),
+                                Box::new(ExportMidi),
+                                export_midi,
+                            )
                             .map(|menu| {
                                 if exporting {
                                     menu.menu_with_enable(
                                         m::project::EXPORT_CANCEL.text(cx),
                                         Box::new(CancelExport),
-                                        true,
+                                        cancel_export,
                                     )
                                 } else {
                                     menu.menu_with_enable(
@@ -1520,7 +1549,7 @@ impl Render for FoilApp {
                     cx.propagate();
                     return;
                 }
-                if !a.close_preferences(w, cx)
+                if !a.dismiss_preferences(w, cx)
                     && !a.cancel_replace(w, cx)
                     && !a.close_missing_media(w, cx)
                     && !a.close_link_tracks(w, cx)
@@ -1585,6 +1614,16 @@ impl Render for FoilApp {
             .on_action(cx.listener(|app, _: &CollectMedia, w, cx| {
                 if !app.composing(cx) {
                     app.collect_media(w, cx);
+                }
+            }))
+            .on_action(cx.listener(|app, _: &ImportMidi, w, cx| {
+                if !app.composing(cx) {
+                    app.midi_import_picker(w, cx);
+                }
+            }))
+            .on_action(cx.listener(|app, _: &ExportMidi, w, cx| {
+                if !app.composing(cx) {
+                    app.open_midi_export(w, cx);
                 }
             }))
             .on_action(cx.listener(|app, _: &ExportWav, w, cx| {

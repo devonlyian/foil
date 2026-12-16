@@ -2,9 +2,10 @@ use std::{
     fs::{self, File},
     io::{self, BufReader, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
+use foil_ai::provider::{ConnectionId, ConnectionProfile, PublishProfiles, SettingsPublishError};
 use gpui_kit::{
     base::FocusTrapElement as _,
     component::{Disableable as _, button::ButtonVariants as _},
@@ -15,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     arrange::{FoilApp, button, column, row},
+    connections::{ConnectionSelector, ConnectionService},
     import::{RequestFocus, import_backdrop, import_card},
     messages::{self, Locale, Message, preferences as m},
     output::choice_row,
@@ -66,6 +68,28 @@ struct SettingsFile {
     theme: ThemeMode,
     light: LightSlot,
     dark: DarkSlot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    connections: Option<ConnectionSettings>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ConnectionSettings {
+    profiles: Vec<ConnectionProfile>,
+    selected: Option<ConnectionId>,
+}
+
+impl Default for SettingsFile {
+    fn default() -> Self {
+        Self {
+            version: VERSION,
+            language: Language::default(),
+            theme: ThemeMode::default(),
+            light: LightSlot::Light,
+            dark: DarkSlot::Dark,
+            connections: None,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -80,7 +104,7 @@ enum DarkSlot {
     Dark,
 }
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 #[derive(Debug)]
 enum Problem {
@@ -105,9 +129,9 @@ impl Problem {
     }
 }
 
-fn read_settings(path: &Path) -> Result<Settings, Problem> {
+fn read_settings(path: &Path) -> Result<SettingsFile, Problem> {
     match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(SettingsFile::default()),
         Err(error) => return Err(Problem::Unreadable(error)),
         Ok(meta) if !meta.is_file() => return Err(Problem::Invalid),
         Ok(_) => {}
@@ -120,20 +144,79 @@ fn read_settings(path: &Path) -> Result<Settings, Problem> {
             Problem::Invalid
         }
     })?;
-    if wire.version != VERSION {
-        return Err(Problem::Invalid);
+    match wire.version {
+        1 if wire.connections.is_none() => Ok(wire),
+        VERSION => Ok(wire),
+        _ => Err(Problem::Invalid),
     }
-    Ok(Settings {
-        language: wire.language,
-        theme: wire.theme,
-    })
 }
 
-fn write_settings(path: Option<&Path>, settings: Settings) -> Result<(), Problem> {
-    let path = path.ok_or(Problem::NoPath)?;
-    // Re-read before publishing: recovery may have moved the bad file aside, or
-    // an external editor may have replaced a previously valid file.
-    read_settings(path)?;
+#[derive(Clone, Default)]
+pub(crate) struct SettingsWriter {
+    path: Option<Arc<Path>>,
+    gate: Arc<Mutex<()>>,
+}
+
+impl SettingsWriter {
+    fn appearance(&self, settings: Settings) -> Result<(), Problem> {
+        self.write(|file| {
+            file.language = settings.language;
+            file.theme = settings.theme;
+        })
+    }
+
+    pub(crate) fn connections(
+        &self,
+        selected: Arc<Mutex<Option<ConnectionId>>>,
+        select: Option<ConnectionId>,
+        replace: Option<ConnectionId>,
+    ) -> PublishProfiles {
+        let writer = self.clone();
+        Box::new(move |profiles| {
+            let mut next = None;
+            writer
+                .write(|file| {
+                    let old = file.connections.take().unwrap_or_default();
+                    let selection = select.or(old.selected);
+                    next = selection.and_then(|id| {
+                        if replace == Some(id) {
+                            // The registry preserves order when replacing a credential.
+                            old.profiles
+                                .iter()
+                                .position(|profile| profile.id == id)
+                                .and_then(|ix| profiles.get(ix))
+                                .map(|profile| profile.id)
+                        } else {
+                            profiles
+                                .iter()
+                                .any(|profile| profile.id == id)
+                                .then_some(id)
+                        }
+                    });
+                    file.connections = Some(ConnectionSettings {
+                        profiles: profiles.to_vec(),
+                        selected: next,
+                    });
+                })
+                .map_err(|_| SettingsPublishError)?;
+            *selected.lock().unwrap_or_else(|error| error.into_inner()) = next;
+            Ok(())
+        })
+    }
+
+    fn write(&self, update: impl FnOnce(&mut SettingsFile)) -> Result<(), Problem> {
+        let path = self.path.as_deref().ok_or(Problem::NoPath)?;
+        let _guard = self.gate.lock().unwrap_or_else(|error| error.into_inner());
+        // Re-read before publishing: preserve the other settings section and
+        // don't overwrite a file that was damaged or replaced externally.
+        let mut file = read_settings(path)?;
+        file.version = VERSION;
+        update(&mut file);
+        publish_settings(path, &file)
+    }
+}
+
+fn publish_settings(path: &Path, settings: &SettingsFile) -> Result<(), Problem> {
     if path
         .metadata()
         .is_ok_and(|meta| meta.permissions().readonly())
@@ -148,17 +231,8 @@ fn write_settings(path: Option<&Path>, settings: Settings) -> Result<(), Problem
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent).map_err(Problem::Unwritable)?;
     let mut file = tempfile::NamedTempFile::new_in(parent).map_err(Problem::Unwritable)?;
-    serde_json::to_writer(
-        &mut file,
-        &SettingsFile {
-            version: VERSION,
-            language: settings.language,
-            theme: settings.theme,
-            light: LightSlot::Light,
-            dark: DarkSlot::Dark,
-        },
-    )
-    .map_err(|error| Problem::Unwritable(error.into()))?;
+    serde_json::to_writer(&mut file, settings)
+        .map_err(|error| Problem::Unwritable(error.into()))?;
     file.flush().map_err(Problem::Unwritable)?;
     file.as_file().sync_all().map_err(Problem::Unwritable)?;
     file.persist(path)
@@ -174,7 +248,8 @@ struct Save {
 
 #[derive(Default)]
 pub(crate) struct Preferences {
-    path: Option<Arc<Path>>,
+    writer: SettingsWriter,
+    connections: ConnectionService,
     system_locale: Locale,
     locale: Locale,
     appearance: WindowAppearance,
@@ -197,14 +272,28 @@ impl Preferences {
             .as_deref()
             .ok_or(Problem::NoPath)
             .and_then(read_settings);
-        let (saved, problem) = match result {
+        let (file, problem) = match result {
             Ok(settings) => (settings, None),
-            Err(problem) => (Settings::default(), Some(problem)),
+            Err(problem) => (SettingsFile::default(), Some(problem)),
         };
-        Self {
+        let connection_settings = file.connections.unwrap_or_default();
+        let writer = SettingsWriter {
             path,
+            ..SettingsWriter::default()
+        };
+        let connections = ConnectionService::new(
+            connection_settings.profiles,
+            connection_settings.selected,
+            writer.clone(),
+        );
+        Self {
+            writer,
+            connections,
             system_locale: Locale::system(system_tag),
-            saved,
+            saved: Settings {
+                language: file.language,
+                theme: file.theme,
+            },
             problem,
             ..Self::default()
         }
@@ -294,9 +383,8 @@ impl Preferences {
             return;
         };
         preferences.writing = Some(save);
-        let path = preferences.path.clone();
-        let result =
-            cx.background_spawn(async move { write_settings(path.as_deref(), save.settings) });
+        let writer = preferences.writer.clone();
+        let result = cx.background_spawn(async move { writer.appearance(save.settings) });
         cx.spawn(async move |cx| {
             let result = result.await;
             cx.update(move |cx| {
@@ -318,12 +406,21 @@ impl Preferences {
         .detach();
     }
 
+    pub(crate) fn connections(cx: &App) -> ConnectionService {
+        cx.global::<Self>().connections.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn override_connections(&mut self, configure: impl FnOnce(&mut ConnectionService)) {
+        configure(&mut self.connections);
+    }
+
     pub(crate) fn problem_label(cx: &App) -> Option<String> {
         let prefs = cx.global::<Self>();
         prefs
             .problem
             .as_ref()
-            .map(|error| error.label(prefs.path.as_deref(), Self::locale(cx)))
+            .map(|error| error.label(prefs.writer.path.as_deref(), Self::locale(cx)))
     }
 }
 
@@ -335,6 +432,8 @@ struct Draft {
 
 pub(crate) struct SettingsWindow {
     draft: Option<Draft>,
+    connections: Option<Entity<ConnectionSelector>>,
+    connections_trigger: FocusHandle,
     pub(crate) trap: FocusHandle,
     pub(crate) trigger: FocusHandle,
     locale: Locale,
@@ -348,6 +447,8 @@ impl SettingsWindow {
         let id = window.window_handle().window_id();
         Self {
             draft: None,
+            connections: None,
+            connections_trigger: cx.focus_handle().tab_stop(true),
             trap: cx.focus_handle(),
             trigger: cx.focus_handle().tab_stop(true),
             locale: Locale::get(cx),
@@ -372,6 +473,18 @@ impl SettingsWindow {
 
     pub(crate) fn is_open(&self) -> bool {
         self.draft.is_some()
+    }
+
+    pub(crate) fn composing(&self, cx: &App) -> bool {
+        self.connections
+            .as_ref()
+            .is_some_and(|view| view.read(cx).composing(cx))
+    }
+
+    pub(crate) fn typing(&self, window: &Window, cx: &App) -> bool {
+        self.connections
+            .as_ref()
+            .is_some_and(|view| view.read(cx).typing(window, cx))
     }
 }
 
@@ -493,6 +606,7 @@ impl FoilApp {
         let Some(draft) = self.settings.draft.take() else {
             return false;
         };
+        self.settings.connections = None;
         let preferences = cx.global_mut::<Preferences>();
         preferences.owner = None;
         if preferences.preview.take().is_some() {
@@ -501,6 +615,35 @@ impl FoilApp {
         draft.restore.restore(&self.settings.trigger, window, cx);
         cx.notify();
         true
+    }
+
+    fn open_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let service = Preferences::connections(cx);
+        let selector = cx.new(|cx| ConnectionSelector::new(service, cx));
+        selector.update(cx, |selector, cx| selector.focus(window, cx));
+        self.settings.connections = Some(selector);
+        cx.notify();
+    }
+
+    fn back_from_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.connections = None;
+        self.settings.connections_trigger.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_preferences(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(view) = self.settings.connections.clone() {
+            if !view.update(cx, |selector, cx| selector.dismiss(window, cx)) {
+                self.back_from_connections(window, cx);
+            }
+            true
+        } else {
+            self.close_preferences(window, cx)
+        }
     }
 
     fn preview_preferences(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Settings)) {
@@ -519,6 +662,10 @@ impl FoilApp {
     }
 
     pub(crate) fn apply_preferences(&mut self, cx: &mut Context<Self>) {
+        if self.settings.connections.is_some() {
+            cx.propagate();
+            return;
+        }
         if let Some(draft) = self
             .settings
             .draft
@@ -552,7 +699,56 @@ impl FoilApp {
         let problem = preferences
             .problem
             .as_ref()
-            .map(|error| error.label(preferences.path.as_deref(), Locale::get(cx)));
+            .map(|error| error.label(preferences.writer.path.as_deref(), Locale::get(cx)));
+        let connections = self.settings.connections.as_ref();
+        if let Some(selector) = connections {
+            let title = messages::connections::TITLE.text(cx);
+            return Some(
+                import_backdrop(p)
+                    .id("settings-dialog")
+                    .role(Role::Dialog)
+                    .test_support()
+                    .aria_label(title)
+                    .child(
+                        import_card(p)
+                            .max_h_full()
+                            .focus_trap("settings-dialog", &self.settings.trap)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            )
+                            .child(selector.clone())
+                            .child(
+                                row()
+                                    .flex_none()
+                                    .gap_2()
+                                    .justify_end()
+                                    .child(
+                                        button(
+                                            "connections-back",
+                                            messages::connections::BACK.text(cx),
+                                        )
+                                        .tab_stop(true)
+                                        .on_click(
+                                            cx.listener(|app, _, window, cx| {
+                                                app.back_from_connections(window, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        button("settings-cancel", messages::import::CLOSE.text(cx))
+                                            .tab_stop(true)
+                                            .on_click(cx.listener(|app, _, window, cx| {
+                                                app.close_preferences(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
         let (language, languages) = choices(
             [
                 (Language::System, m::SYSTEM),
@@ -614,6 +810,17 @@ impl FoilApp {
                                     choose_theme,
                                     cx,
                                 ))
+                                .child(
+                                    button(
+                                        "settings-connections",
+                                        messages::connections::OPEN.text(cx),
+                                    )
+                                    .track_focus(&self.settings.connections_trigger)
+                                    .disabled(saving)
+                                    .on_click(cx.listener(
+                                        |app, _, window, cx| app.open_connections(window, cx),
+                                    )),
+                                )
                                 .when_some(problem, |body, text| {
                                     body.child(
                                         div()

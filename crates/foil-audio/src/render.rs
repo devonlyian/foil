@@ -55,6 +55,8 @@ pub(crate) struct Signals {
     pub dropouts: AtomicU64,
     pub non_finite: AtomicU64,
     pub meter_serial: AtomicU64,
+    pub arrangement: AtomicU64,
+    pub rendered_layout: AtomicU64,
     pub click: AtomicBool,
     pub monitor_mask: Arc<MonitorMask>,
     pub monitor_underruns: Arc<AtomicU64>,
@@ -189,6 +191,7 @@ impl MeterReading {
 pub struct MeterFrame {
     pub epoch: u64,
     pub serial: u64,
+    pub(crate) layout: u64,
     /// Entries in project track order; use `tracks()` to exclude the unused capacity and Master.
     pub(crate) readings: [MeterReading; METER_SLOTS],
     pub(crate) track_count: usize,
@@ -199,6 +202,7 @@ impl Default for MeterFrame {
         Self {
             epoch: 0,
             serial: 0,
+            layout: 0,
             readings: [MeterReading::default(); METER_SLOTS],
             track_count: 0,
         }
@@ -215,7 +219,10 @@ impl MeterFrame {
     }
 
     pub(crate) fn merge(&mut self, other: Self) {
-        if self.epoch == other.epoch && self.track_count == other.track_count {
+        if self.epoch == other.epoch
+            && self.layout == other.layout
+            && self.track_count == other.track_count
+        {
             for (a, b) in self
                 .readings
                 .iter_mut()
@@ -357,13 +364,25 @@ struct ChannelCoefficients {
     master: [AtomicU32; 2],
 }
 
+#[derive(Default)]
+pub(crate) struct RenderLayout {
+    pub id: u64,
+    pub tracks: Arc<[u64]>,
+    pub overloads: Overloads,
+}
+
 pub(crate) struct Coefficients {
     channels: Arc<ChannelCoefficients>,
     clips: Box<[AtomicU32]>,
+    pub layout: Arc<RenderLayout>,
 }
 
 impl Coefficients {
     pub fn new(mix: &MixState) -> Self {
+        Self::for_layout(mix, Arc::default())
+    }
+
+    pub fn for_layout(mix: &MixState, layout: Arc<RenderLayout>) -> Self {
         let channels = Arc::new(ChannelCoefficients {
             sequence: AtomicU64::new(0),
             tracks: mix
@@ -373,12 +392,17 @@ impl Coefficients {
                 .collect(),
             master: master_coeffs(mix.master).map(|v| AtomicU32::new(v.to_bits())),
         });
-        Self::with_channels(channels, mix)
+        Self::with_channels(channels, mix, layout)
     }
 
-    fn with_channels(channels: Arc<ChannelCoefficients>, mix: &MixState) -> Self {
+    fn with_channels(
+        channels: Arc<ChannelCoefficients>,
+        mix: &MixState,
+        layout: Arc<RenderLayout>,
+    ) -> Self {
         Self {
             channels,
+            layout,
             clips: mix
                 .clip_gains_db
                 .iter()
@@ -396,7 +420,7 @@ impl Coefficients {
         mix: &MixState,
     ) -> Self {
         self.publish_channels(previous, previous_live, mix, None);
-        Self::with_channels(Arc::clone(&self.channels), mix)
+        Self::with_channels(Arc::clone(&self.channels), mix, Arc::clone(&self.layout))
     }
 
     pub fn publish(
@@ -622,6 +646,7 @@ struct Mixing {
     master: Ramp<2>,
     snapshot: TrackSnapshot,
     sequence: Option<u64>,
+    force_snapshot: bool,
     ramp_frames: u32,
 }
 
@@ -632,12 +657,30 @@ impl Mixing {
             master: Ramp::default(),
             snapshot: TrackSnapshot::default(),
             sequence: None,
+            force_snapshot: false,
             ramp_frames: ((rate_hz + 100) / 200).max(1),
         }
     }
 
+    fn rearrange(&mut self, slots: Option<&[u8]>) {
+        if let Some(slots) = slots {
+            let previous = self.tracks;
+            for (track, &old_ix) in self.tracks.iter_mut().zip(slots) {
+                *track = previous
+                    .get(usize::from(old_ix))
+                    .copied()
+                    .unwrap_or_default();
+                track.clip_slot = None;
+            }
+            self.force_snapshot = true;
+        } else {
+            // A seek can move straight to the latest layout without consuming its swap page.
+            self.sequence = None;
+        }
+    }
+
     fn sync(&mut self, controls: &Coefficients) {
-        if self.sequence == Some(controls.channels.sequence.load(SeqCst)) {
+        if !self.force_snapshot && self.sequence == Some(controls.channels.sequence.load(SeqCst)) {
             return;
         }
         let Some(sequence) = controls.snapshot(&mut self.snapshot) else {
@@ -658,6 +701,7 @@ impl Mixing {
         }
         self.master.retarget(self.snapshot.master, frames);
         self.sequence = Some(sequence);
+        self.force_snapshot = false;
     }
 
     fn mix(&mut self, block: MixBlock<'_>, mixed: &mut [[f32; 2]], meter: &mut MeterFrame) -> bool {
@@ -812,9 +856,10 @@ impl Overloads {
         }
     }
 
-    pub fn take(&self, epoch: u64, track_count: usize) -> Option<MeterFrame> {
+    pub fn take(&self, epoch: u64, layout: u64, track_count: usize) -> Option<MeterFrame> {
         let mut frame = MeterFrame {
             epoch,
+            layout,
             track_count,
             ..MeterFrame::default()
         };
@@ -912,7 +957,6 @@ impl Click {
 pub(crate) struct Renderer {
     pipe: RenderPipe,
     meters: Producer<MeterFrame>,
-    overloads: Arc<Overloads>,
     signals: Arc<Signals>,
     current: Option<Box<Page>>,
     held: Option<Box<Page>>,
@@ -935,14 +979,12 @@ impl Renderer {
     pub fn new(
         pipe: RenderPipe,
         meters: Producer<MeterFrame>,
-        overloads: Arc<Overloads>,
         signals: Arc<Signals>,
         rate_hz: u32,
     ) -> Self {
         Self {
             pipe,
             meters,
-            overloads,
             signals,
             current: None,
             held: None,
@@ -1035,6 +1077,10 @@ impl Renderer {
             }
             self.peaks = MeterFrame {
                 epoch,
+                layout: self
+                    .setup
+                    .as_ref()
+                    .map_or(0, |setup| setup.controls.layout.id),
                 ..MeterFrame::default()
             };
             self.meter_frames = 0;
@@ -1149,7 +1195,7 @@ impl Renderer {
                         break;
                     }
                 }
-                let Ok(next) = self.pipe.ready.pop() else {
+                let Ok(mut next) = self.pipe.ready.pop() else {
                     break;
                 };
                 if next.epoch != epoch
@@ -1159,9 +1205,42 @@ impl Renderer {
                     self.starve(epoch);
                     break;
                 }
+                if let Some(setup) = &mut self.setup
+                    && let Some(bpm) = next.tempo_bpm
+                    && setup.grid.bpm != bpm
+                {
+                    setup.grid.bpm = bpm;
+                    self.click.tail = None;
+                    self.click.expected = None;
+                }
+                if let Some(setup) = &mut self.setup
+                    && let Some(controls) = &next.controls
+                    && setup.controls.layout.id != controls.layout.id
+                {
+                    let slots = next
+                        .layout_change
+                        .as_ref()
+                        .filter(|change| change.from == setup.controls.layout.id)
+                        .map(|change| &change.slots[..controls.layout.tracks.len()]);
+                    self.mixing.rearrange(slots);
+                    // Recycle the last reference with the page, never release it in the callback.
+                    next.retired_controls =
+                        Some(std::mem::replace(&mut setup.controls, Arc::clone(controls)));
+                    self.peaks = MeterFrame {
+                        epoch,
+                        layout: controls.layout.id,
+                        ..MeterFrame::default()
+                    };
+                    self.meter_frames = 0;
+                    self.meter_due = false;
+                }
                 self.current = Some(next);
                 self.offset = 0;
             }
+            let recording = self
+                .setup
+                .as_ref()
+                .and_then(|setup| setup.recording.as_ref());
             let page = if playing && !count_in {
                 self.current.as_deref()
             } else {
@@ -1282,7 +1361,7 @@ impl Renderer {
                         }
                     }
                 }
-                self.overloads.record(&self.peaks);
+                controls.layout.overloads.record(&self.peaks);
                 let mut non_finite = 0;
                 let out = &mut out[written * channels..(written + n) * channels];
                 for (dst, &src) in out.chunks_exact_mut(channels).zip(samples.iter()) {
@@ -1302,13 +1381,24 @@ impl Renderer {
                     self.offset += n;
                     self.signals
                         .set_position(epoch, page.position(self.offset), self.rate_hz);
+                    if self.offset == n {
+                        self.signals
+                            .rendered_layout
+                            .store(self.peaks.layout, Release);
+                    }
                 }
                 self.signals.committing_epoch.store(0, SeqCst);
                 written += n;
                 self.meter_frames += n as u32;
             }
             let finished = page.is_some_and(|page| self.offset == page.len);
-            let eof = finished && page.is_some_and(|page| page.eof);
+            let eof = finished
+                && page.is_some_and(|page| {
+                    page.eof
+                        && !self.pipe.ready.peek().is_ok_and(|next| {
+                            next.epoch == epoch && next.first == page.next && next.len != 0
+                        })
+                });
             if self.meter_frames == self.meter_period || eof {
                 self.meter_frames = 0;
                 self.meter_due = true;
@@ -1324,7 +1414,25 @@ impl Renderer {
                     {
                         recording.run.stop(StopCause::ScheduleEnd);
                     }
-                    self.signals.transition(epoch, Gate::Running, Gate::Ended);
+                    self.signals
+                        .rendered_layout
+                        .store(self.peaks.layout, Release);
+                    let waiting_for_layout = || {
+                        let pending = self.signals.arrangement.load(Acquire);
+                        pending != 0 && pending != self.peaks.layout
+                    };
+                    let next = if waiting_for_layout() {
+                        Gate::Waiting
+                    } else {
+                        Gate::Ended
+                    };
+                    if self.signals.transition(epoch, Gate::Running, next)
+                        && next == Gate::Ended
+                        && waiting_for_layout()
+                    {
+                        // The client can reserve a new layout concurrently with the last block.
+                        self.signals.transition(epoch, Gate::Ended, Gate::Waiting);
+                    }
                 }
                 if !self.recycle(page) || eof {
                     break;

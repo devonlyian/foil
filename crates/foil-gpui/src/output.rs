@@ -274,6 +274,7 @@ impl AudioWindow {
     }
 
     pub(crate) fn set_project(&mut self, session: &Session) {
+        self.follow = false;
         self.install_plan(session, |engine| engine.set_project(session));
     }
 
@@ -292,7 +293,16 @@ impl AudioWindow {
         session: &Session,
         range: Option<std::ops::Range<foil_project::time::Time>>,
     ) {
+        self.follow = false;
         self.install_plan(session, |engine| engine.apply_clip_edit(session, range));
+    }
+
+    pub(crate) fn apply_arrangement(
+        &mut self,
+        session: &Session,
+        range: Option<std::ops::Range<Time>>,
+    ) {
+        self.install_plan(session, |engine| engine.apply_arrangement(session, range));
     }
 
     fn install_plan(
@@ -301,11 +311,11 @@ impl AudioWindow {
         install: impl FnOnce(&mut AudioEngine) -> Result<(), AudioError>,
     ) {
         self.meters.retain(|id, _| session.channel(*id).is_some());
-        self.follow = false;
         if let Some(engine) = &mut self.engine {
             let result = install(engine);
             self.project_ready = result.is_ok();
             if !self.project_ready {
+                self.follow = false;
                 engine.stop();
             }
             self.record(result);

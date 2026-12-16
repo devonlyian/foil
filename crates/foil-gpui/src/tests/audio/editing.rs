@@ -10,6 +10,7 @@ use foil_project::{
     session::{
         ClipId,
         editing::{ClipAction, ClipDelta},
+        midi::{MidiClipInput, MidiEdit, MidiOp, NoteInput},
     },
 };
 use gpui_kit::Modifiers;
@@ -154,6 +155,59 @@ async fn transport_tempo_commits_once_and_undo_redo_preserve_wav_time(cx: &mut T
         assert_eq!(w.find("tempo").label(), Some("Edit tempo · 92 BPM"));
         assert_clip(app, clip, track, 0. ..2., 0. ..2.);
     });
+}
+
+#[gpui_kit::test]
+async fn adding_a_piano_and_undo_leave_the_playing_transport_running(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, mut output) = open_manual(cx).await;
+    import_at_start(cx, h, &view, wav(dir.path(), "Guide.wav", 48_000, 144_000)).await;
+
+    act(cx, h, |w, cx| w.click("play", cx));
+    let guide = render(&mut output, 257);
+    assert!(guide > 0.1);
+    advance_meter(cx);
+    act(cx, h, |window, cx| {
+        view.update(cx, |app, cx| {
+            let edit = MidiEdit::new(
+                &app.session,
+                vec![MidiOp::AddTrack {
+                    name: "Foil Piano".into(),
+                    clips: vec![MidiClipInput::new(
+                        "Melody",
+                        0,
+                        5760,
+                        vec![NoteInput::new(0, 69, 0, 4800, 100)],
+                        vec![],
+                    )],
+                }],
+            );
+            app.execute(Command::Midi(edit), window, cx);
+        });
+    });
+
+    let mut heard_piano = false;
+    for _ in 0..5 {
+        let sample = render(&mut output, 4097);
+        assert!(
+            sample > 0.08,
+            "the guide lost output during the arrangement change"
+        );
+        heard_piano |= (sample - guide).abs() > 0.01;
+    }
+    assert!(heard_piano);
+    advance_meter(cx);
+    act(cx, h, |w, cx| {
+        assert!(view.read(cx).transport.playing);
+        w.press(UNDO, cx);
+        assert_eq!(view.read(cx).session.clips().len(), 1);
+    });
+    for _ in 0..5 {
+        assert!(render(&mut output, 4097) > 0.08);
+    }
+    assert_eq!(render(&mut output, 257), guide);
+    advance_meter(cx);
+    act(cx, h, |_, cx| assert!(view.read(cx).transport.playing));
 }
 
 #[gpui_kit::test]

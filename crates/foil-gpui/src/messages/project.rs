@@ -138,6 +138,11 @@ fn clause(e: &impl Display) -> String {
     text
 }
 
+pub(crate) const EXPORT_EMPTY: Message = Message::new(
+    "Add a clip before exporting.",
+    "내보내려면 먼저 클립을 추가하세요.",
+);
+
 pub(crate) fn export_error(locale: Locale, e: &impl Display) -> String {
     sentence!(
         locale,

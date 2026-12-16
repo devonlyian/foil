@@ -18,6 +18,8 @@ use crate::{
     theme::{MONO, unit},
 };
 
+mod midi_file;
+
 const DEPTHS: [ExportDepth; 3] = [ExportDepth::Pcm16, ExportDepth::Pcm24, ExportDepth::Float32];
 const DEFAULT_RATE_HZ: u32 = 48_000;
 /// Audio per background step; progress and cancellation are checked between steps.
@@ -92,7 +94,7 @@ fn pick_depth(app: &mut FoilApp, depth: ExportDepth, _: &mut Window, cx: &mut Co
 
 impl FoilApp {
     pub(crate) fn exporting(&self) -> bool {
-        self.document.export.running.is_some()
+        self.document.export.running.is_some() || self.midi_export_stage().is_some()
     }
 
     pub(crate) fn allows_export(&self) -> bool {
@@ -125,7 +127,7 @@ impl FoilApp {
 
     pub(crate) fn close_export(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(dialog) = self.document.export.dialog.take() else {
-            return false;
+            return self.cancel_midi_export(cx);
         };
         if dialog.picking {
             self.document.export.task = None;
@@ -176,9 +178,7 @@ impl FoilApp {
             Ok(job) => job,
             Err(error) => {
                 dialog.error = Some(match error {
-                    foil_audio::ExportError::Audio(
-                        foil_audio::AudioError::MidiPlaybackUnsupported,
-                    ) => crate::messages::transport::MIDI_EXPORT_UNSUPPORTED.into(),
+                    foil_audio::ExportError::Empty => m::EXPORT_EMPTY.into(),
                     error => notice!(m::export_error, error = error => detail),
                 });
                 cx.notify();
@@ -364,6 +364,10 @@ impl FoilApp {
     /// Refuses a command that would replace or close the project while an export runs.
     /// The refusal sits in the export status beside Cancel, where the way out is.
     pub(crate) fn refuse_during_export(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.midi_export_stage() == Some(MidiExportStage::Publishing) {
+            return true;
+        }
+        self.cancel_midi_export(cx);
         let Some(running) = &mut self.document.export.running else {
             return false;
         };
@@ -374,6 +378,9 @@ impl FoilApp {
 
     /// Stops at the next step boundary and removes the unfinished file.
     pub(crate) fn cancel_export(&mut self, cx: &mut Context<Self>) {
+        if self.cancel_midi_export(cx) {
+            return;
+        }
         if let Some(running) = &mut self.document.export.running
             && !running.canceling
         {
@@ -388,6 +395,9 @@ impl FoilApp {
     pub(crate) fn export_feedback(&self, compact: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let export = &self.document.export;
         let p = palette(cx);
+        if let Some(stage) = self.midi_export_stage() {
+            return self.midi_export_feedback(stage, compact, cx);
+        }
         if let Some(running) = &export.running {
             let label: SharedString = if running.canceling {
                 m::EXPORT_CANCELING.text(cx).into()
@@ -482,6 +492,10 @@ impl FoilApp {
                 .min_w_0()
                 .truncate()
                 .text_color(p.secondary)
+                .tooltip({
+                    let label = label.clone();
+                    move |window, cx| Tooltip::new(label.clone()).build(window, cx)
+                })
                 .child(label)
                 .into_any_element(),
         ]

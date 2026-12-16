@@ -288,8 +288,12 @@ impl FoilApp {
             .selection
             .as_ref()
             .filter(|selection| match selection {
-                Selection::Clips(ids) => !ids.is_empty(),
-                Selection::Range { tracks, time } => self.time.range_contains_audio(tracks, time),
+                Selection::Clips(ids) => ids.iter().any(|&id| {
+                    self.time
+                        .clip(id)
+                        .is_some_and(|clip| clip.time_range().is_some())
+                }),
+                Selection::Range { tracks, time } => self.time.range_contains_clips(tracks, time),
             })
     }
 

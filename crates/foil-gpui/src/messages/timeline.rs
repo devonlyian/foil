@@ -22,7 +22,6 @@ pub(crate) const ARM: &str = "Record arm";
 pub(crate) const MONITOR: &str = "Input monitoring";
 pub(crate) const RECORD_UNAVAILABLE: &str = "Record arm requires an audio engine";
 pub(crate) const MONITOR_UNAVAILABLE: &str = "Input monitoring requires an audio engine";
-pub(crate) const MONITOR_UNIMPLEMENTED: &str = "Input monitoring is not implemented yet";
 pub(crate) const MUTE: &str = "Mute";
 pub(crate) const SOLO: &str = "Solo";
 pub(crate) const GAIN: &str = "Track gain";

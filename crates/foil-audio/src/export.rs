@@ -108,7 +108,7 @@ impl ExportJob {
         // Playback renders offline media as silence; an export must not do that silently,
         // even when the clip lies outside the requested range.
         let missing = session
-            .media_in_use()
+            .media_for_playback()
             .filter(|media| media.is_offline())
             .count();
         if missing != 0 {

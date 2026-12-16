@@ -8,7 +8,7 @@ use crate::messages::import::file_name;
 
 impl FoilApp {
     pub(crate) fn collect_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.allows_document() {
+        if self.refuse_during_recording(cx) || !self.allows_document() {
             return;
         }
         let Some(project_dir) = self.document.path.as_deref().and_then(Path::parent) else {

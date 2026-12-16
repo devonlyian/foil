@@ -4,7 +4,11 @@ use std::{
     ops::Range,
 };
 
-use rubato::{Fft, FixedSync, Resampler, audioadapter_buffers::direct::InterleavedSlice};
+use rubato::{
+    Adjustable, Async, Fft, FixedAsync, FixedSync, Indexing, Resampler,
+    SincInterpolationParameters, WindowFunction,
+    audioadapter_buffers::{SizeError, direct::InterleavedSlice},
+};
 
 use crate::wav::{SAMPLE_RATES_HZ, WavError, WavReader};
 
@@ -211,5 +215,171 @@ fn rounded_frame_count(input_frames: u64, input_hz: u32, output_hz: u32) -> Resu
         .map_err(|_| WavError::Overflow("Resampled length"))
 }
 
+const CLOCK_CHUNK_FRAMES: usize = 256;
+const CLOCK_SINC_FRAMES: usize = 128;
+const CLOCK_MAX_RELATIVE_RATIO: f64 = 1.002;
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ResampleError {
+    #[error("Invalid input clock channel count: {0}.")]
+    ChannelCount(usize),
+    #[error("Input clock samples must contain whole interleaved frames.")]
+    PartialFrame,
+    #[error("The input clock resampler has already finished.")]
+    Finished,
+    #[error("Could not initialize input clock resampling: {0}")]
+    Construction(#[from] rubato::ResamplerConstructionError),
+    #[error("Invalid input clock resampling buffer: {0}")]
+    Buffer(#[from] SizeError),
+    #[error("Input clock resampling failed: {0}")]
+    Resampling(#[from] rubato::ResampleError),
+}
+
+/// Rate correction for channels sharing an input clock. Use on a worker, not an audio callback.
+/// Output excludes the startup filter delay; call [`Self::finish`] to receive the final frames.
+pub struct InputClockResampler {
+    sinc: Async<f32>,
+    pending: Vec<f32>,
+    scratch: Vec<f32>,
+    target_ratio: f64,
+    startup_frames: usize,
+    // Real input duration, in output frames, not yet emitted. Keep the fractional part
+    // between chunks so rounding doesn't introduce drift.
+    frames_due: f64,
+    finished: bool,
+}
+
+impl InputClockResampler {
+    pub fn new(channels: usize) -> Result<Self, ResampleError> {
+        let max_channels =
+            isize::MAX as usize / size_of::<f32>() / (CLOCK_CHUNK_FRAMES + 2 * CLOCK_SINC_FRAMES);
+        if channels == 0 || channels > max_channels {
+            return Err(ResampleError::ChannelCount(channels));
+        }
+        let sinc = Async::<f32>::new_sinc(
+            1.0,
+            CLOCK_MAX_RELATIVE_RATIO,
+            &SincInterpolationParameters::new(CLOCK_SINC_FRAMES, WindowFunction::Blackman2),
+            CLOCK_CHUNK_FRAMES,
+            channels,
+            FixedAsync::Input,
+        )?;
+        Ok(Self {
+            pending: Vec::with_capacity(sinc.input_frames_max() * channels),
+            scratch: vec![0.0; sinc.output_frames_max() * channels],
+            target_ratio: 1.0,
+            // In rubato 5.1.1's fixed-input sinc, the sampling index advances before
+            // writing the first frame. The impulse center is one frame before output_delay().
+            startup_frames: sinc.output_delay() - 1,
+            frames_due: 0.0,
+            finished: false,
+            sinc,
+        })
+    }
+
+    /// Changes the output/input rate ratio with a ramp over the next internal chunk.
+    /// The supported range is `1.0 / 1.002 ..= 1.002`.
+    pub fn set_ratio(&mut self, ratio: f64) -> Result<(), ResampleError> {
+        if self.finished {
+            return Err(ResampleError::Finished);
+        }
+        self.sinc.set_resample_ratio(ratio, true)?;
+        self.target_ratio = ratio;
+        Ok(())
+    }
+
+    /// Buffers and resamples any number of whole input frames, appending available output.
+    pub fn process(
+        &mut self,
+        interleaved_in: &[f32],
+        interleaved_out: &mut Vec<f32>,
+    ) -> Result<(), ResampleError> {
+        if self.finished {
+            return Err(ResampleError::Finished);
+        }
+        let channels = self.sinc.nbr_channels();
+        if !interleaved_in.len().is_multiple_of(channels) {
+            return Err(ResampleError::PartialFrame);
+        }
+
+        let chunk_samples = CLOCK_CHUNK_FRAMES * channels;
+        let mut input = interleaved_in;
+        if !self.pending.is_empty() {
+            let take = input.len().min(chunk_samples - self.pending.len());
+            let (head, tail) = input.split_at(take);
+            self.pending.extend_from_slice(head);
+            if self.pending.len() < chunk_samples {
+                return Ok(());
+            }
+            self.process_chunk(None, interleaved_out, false)?;
+            self.pending.clear();
+            input = tail;
+        }
+
+        let mut chunks = input.chunks_exact(chunk_samples);
+        for chunk in &mut chunks {
+            self.process_chunk(Some(chunk), interleaved_out, false)?;
+        }
+        self.pending.extend_from_slice(chunks.remainder());
+        Ok(())
+    }
+
+    /// Appends the remaining resampled frames without extending the input duration with silence.
+    /// After finishing, no more input or ratio changes are accepted.
+    pub fn finish(&mut self, interleaved_out: &mut Vec<f32>) -> Result<(), ResampleError> {
+        if !self.pending.is_empty() {
+            self.process_chunk(None, interleaved_out, true)?;
+            self.pending.clear();
+        }
+        while self.frames_due >= 0.5 {
+            self.process_chunk(None, interleaved_out, true)?;
+        }
+        self.finished = true;
+        Ok(())
+    }
+
+    fn process_chunk(
+        &mut self,
+        direct_input: Option<&[f32]>,
+        out: &mut Vec<f32>,
+        draining: bool,
+    ) -> Result<(), ResampleError> {
+        let channels = self.sinc.nbr_channels();
+        let samples = direct_input.unwrap_or(&self.pending);
+        let input_frames = samples.len() / channels;
+        let indexing = (input_frames < CLOCK_CHUNK_FRAMES).then_some(Indexing {
+            partial_len: Some(input_frames),
+            ..Indexing::default()
+        });
+        let input = InterleavedSlice::new(samples, channels, input_frames)?;
+        let mut output =
+            InterleavedSlice::new_mut(&mut self.scratch, channels, self.sinc.output_frames_next())?;
+
+        let initial_ratio = self.sinc.resample_ratio();
+        let (_, produced_frames) =
+            self.sinc
+                .process_into_buffer(&input, &mut output, indexing.as_ref())?;
+        // Rubato ramps the input step (the reciprocal of the ratio) over the chunk.
+        let mean_ratio = 2.0 / (initial_ratio.recip() + self.target_ratio.recip());
+        self.frames_due += input_frames as f64 * mean_ratio;
+        let trim_frames = self.startup_frames.min(produced_frames);
+        self.startup_frames -= trim_frames;
+        let available_frames = produced_frames - trim_frames;
+        let emit_frames = if draining {
+            available_frames.min(self.frames_due.round() as usize)
+        } else {
+            available_frames
+        };
+        out.extend_from_slice(
+            &self.scratch[trim_frames * channels..(trim_frames + emit_frames) * channels],
+        );
+        self.frames_due -= emit_frames as f64;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod clock_tests;
 #[cfg(test)]
 mod tests;

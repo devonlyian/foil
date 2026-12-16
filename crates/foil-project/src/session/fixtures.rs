@@ -25,6 +25,14 @@ pub(super) fn source(path: &str, rate_hz: u32, frames: u64) -> SourceInfo {
     )
 }
 
+pub(super) fn recording_source(path: &str, frames: u64) -> SourceInfo {
+    let mut info = source(path, 48_000, frames);
+    info.channels = 1;
+    info.format = PcmFormat::F32;
+    info.byte_len = 58 + frames * 4;
+    info
+}
+
 pub(super) fn batch(
     session: &Session,
     sources: Vec<SourceInfo>,

@@ -1,7 +1,8 @@
 use super::*;
 use crate::session::{
     editing::{ClipEdit, Operation, Selection},
-    fixtures::{NEW_TRACK, add, at, media, source},
+    fixtures::{NEW_TRACK, add, at, media, recording_source, source},
+    media::{MediaRelink, RelinkAction},
 };
 use tempfile::tempdir;
 
@@ -261,12 +262,12 @@ fn read_classifies_bad_headers_unknown_fields_and_oversized_files() {
     assert!(matches!(read_project(&path), Err(StorageError::NotProject)));
     fs::write(
         &path,
-        br#"{"format":"foil-project","format_version":2,"future_field":true}"#,
+        br#"{"format":"foil-project","format_version":3,"future_field":true}"#,
     )
     .unwrap();
     assert!(matches!(
         read_project(&path),
-        Err(StorageError::NewerFormat(2))
+        Err(StorageError::NewerFormat(3))
     ));
     for body in [
         r#"{"format":"foil-project"}"#,
@@ -356,6 +357,239 @@ fn rejects_invalid_arrangement_in_validation_order() {
 }
 
 #[test]
+fn v1_project_and_recovery_load_without_lanes_and_write_v2() {
+    const V1: &str = r#"{
+        "format": "foil-project",
+        "format_version": 1,
+        "saved_with": "0.1.0",
+        "ticks_per_second": 28224000,
+        "tempo_bpm": 120,
+        "next_track_id": 1,
+        "next_clip_id": 1,
+        "next_media_id": 1,
+        "media": [{
+            "id": 0, "relative_path": "a.wav", "absolute_path": "/a.wav",
+            "byte_len": 48, "sample_rate_hz": 48000, "channels": 2,
+            "frames": 1, "sample_format": "pcm_i16"
+        }],
+        "tracks": [{"id": 0, "name": "A", "gain_db": 0, "pan": 0, "muted": false, "solo": false}],
+        "master": {"gain_db": 0, "pan": 0, "muted": false},
+        "clips": [{
+            "id": 0, "track": 0, "media": 0, "name": "A", "start_ticks": 0,
+            "end_ticks": 588, "source_start_ticks": 0, "gain_db": -2
+        }]
+    }"#;
+    let dir = tempdir().unwrap();
+    let value = serde_json::from_str::<serde_json::Value>(V1).unwrap();
+    for has_clip in [false, true] {
+        for ext in [EXTENSION, RECOVERY_EXTENSION] {
+            let path = dir.path().join(format!("legacy.{ext}"));
+            let mut legacy = value.clone();
+            if !has_clip {
+                for field in ["media", "tracks", "clips"] {
+                    legacy[field] = serde_json::json!([]);
+                }
+            }
+            fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            let file = read_project(&path).unwrap();
+            let original = file.resolve_media(None, |_| None);
+            let session = Session::from_project_file(file, None, original).unwrap();
+            assert_eq!(session.clips().len(), usize::from(has_clip));
+            if has_clip {
+                assert_eq!(session.value(session.clips()[0].param()), Some(-2.));
+            }
+            assert!(session.takes().is_empty());
+            let snapshot = session.to_project_file().unwrap();
+            write_recovery(snapshot, &path, None).unwrap();
+            let written: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(written["format_version"], 2);
+            assert_eq!(written["next_take_id"], 1);
+            assert_eq!(written["takes"], serde_json::json!([]));
+            if has_clip {
+                assert_eq!(written["clips"][0]["take_id"], serde_json::Value::Null);
+            }
+        }
+    }
+
+    let path = dir.path().join("invalid.foil");
+    for field in ["takes", "next_take_id", "take_id"] {
+        let mut legacy = value.clone();
+        match field {
+            "take_id" => legacy["clips"][0][field] = serde_json::Value::Null,
+            "takes" => legacy[field] = serde_json::json!([]),
+            _ => legacy[field] = 1.into(),
+        }
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(matches!(
+            read_project(&path),
+            Err(StorageError::Invalid("version 1 contains take data"))
+        ));
+    }
+}
+
+fn recorded_project() -> (Session, [SourceInfo; 2]) {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    let sources = [
+        recording_source("main.wav", 192_000),
+        recording_source("alternate.wav", 192_000),
+    ];
+    for (ix, source) in sources.iter().enumerate() {
+        let pass = RecordedPass::new(
+            session.origin(),
+            session.revision(),
+            at(2)..at(4),
+            vec![RecordedTrack::new(track, source.clone(), at(1))],
+        )
+        .with_activation(ix == 0);
+        session.execute(Command::RecordPass(pass)).unwrap();
+    }
+    (session, sources)
+}
+
+#[test]
+fn recovery_keeps_overlapping_offline_lanes_when_no_clips_reference_them() {
+    let (mut session, sources) = recorded_project();
+    let clip = session.clips()[0].id();
+    session
+        .execute(Command::EditClips(ClipEdit::new(
+            &session,
+            Operation::Delete(Selection::Clips(vec![clip])),
+        )))
+        .unwrap();
+    let lanes = session.takes();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("song.foil-recovery");
+    write_recovery(session.to_project_file().unwrap(), &path, None).unwrap();
+    let file = read_project(&path).unwrap();
+    let mut restored = Session::from_project_file(file, None, vec![None, None]).unwrap();
+    assert_eq!(restored.takes(), lanes);
+    assert_eq!(restored.end_time(), Time::ZERO);
+    assert_eq!(restored.media_for_playback().count(), 0);
+    assert_eq!(
+        restored
+            .media_in_use()
+            .map(MediaSource::id)
+            .collect::<Vec<_>>(),
+        [lanes[0].media(), lanes[1].media()]
+    );
+    let take = lanes[1].id();
+    let select = |session: &Session| CompSelection::new(session, take, at(2)..at(4));
+    assert_eq!(
+        restored.preview_comp(&select(&restored)),
+        Err(EditError::OfflineTake)
+    );
+    restored
+        .execute(Command::RelinkMedia(MediaRelink::new(
+            &restored,
+            RelinkAction::Locate,
+            vec![(lanes[1].media(), sources[1].clone())],
+        )))
+        .unwrap();
+    restored.execute(Command::Comp(select(&restored))).unwrap();
+    assert_eq!(restored.clips()[0].take_id(), Some(take));
+    assert_eq!(restored.clips()[0].source_time_range(), Some(at(1)..at(3)));
+    assert!(!restored.media_for_playback().any(MediaSource::is_offline));
+    let revision = restored.revision();
+    restored
+        .execute(Command::RecordPass(
+            RecordedPass::new(
+                restored.origin(),
+                revision,
+                at(2)..at(4),
+                vec![RecordedTrack::new(
+                    lanes[0].track(),
+                    sources[1].clone(),
+                    Time::ZERO,
+                )],
+            )
+            .with_activation(false),
+        ))
+        .unwrap();
+    assert!(restored.takes().last().unwrap().id() > take);
+}
+
+#[test]
+fn v2_rejects_missing_take_fields_corrupt_lanes_and_invalid_provenance() {
+    let (session, _) = recorded_project();
+    let snapshot = session.to_project_file().unwrap();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("invalid.foil");
+    for missing in ["takes", "next_take_id"] {
+        let mut value = serde_json::to_value(&snapshot).unwrap();
+        value.as_object_mut().unwrap().remove(missing);
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(matches!(read_project(&path), Err(StorageError::Invalid(_))));
+    }
+    for (field, value) in [("kind", serde_json::json!("muted")), ("ordinal", 1.into())] {
+        let mut corrupted = serde_json::to_value(&snapshot).unwrap();
+        corrupted["takes"][0][field] = value;
+        fs::write(&path, serde_json::to_vec(&corrupted).unwrap()).unwrap();
+        assert!(matches!(read_project(&path), Err(StorageError::Syntax(_))));
+    }
+
+    type Corrupt = fn(&mut ProjectFile);
+    let cases: [(Corrupt, &str); 10] = [
+        (
+            |file| {
+                let takes = file.takes.as_mut().unwrap();
+                takes[1].id = takes[0].id;
+            },
+            "duplicate ID",
+        ),
+        (
+            |file| file.next_take_id = Some(2),
+            "ID counter is behind an existing ID",
+        ),
+        (
+            |file| file.takes.as_mut().unwrap()[0].track = 999,
+            "take refers to a missing track or media",
+        ),
+        (
+            |file| file.takes.as_mut().unwrap()[1].media = 999,
+            "take refers to a missing track or media",
+        ),
+        (
+            |file| file.media[0].sample_format = SampleFormatEntry::PcmI32,
+            "recorded take is not Float32",
+        ),
+        (
+            |file| file.takes.as_mut().unwrap()[0].gain_db = f32::NAN,
+            "take gain out of range",
+        ),
+        (
+            |file| file.takes.as_mut().unwrap()[1].source_start_ticks = u64::MAX,
+            "take exceeds its source",
+        ),
+        (
+            |file| file.clips[0].take_id = Some(Some(999)),
+            "clip refers to a missing take",
+        ),
+        (
+            |file| file.clips[0].take_id = Some(Some(2)),
+            "clip does not fit its take",
+        ),
+        (
+            |file| file.clips[0].source_start_ticks = 0,
+            "clip does not fit its take",
+        ),
+    ];
+    for (change, expected) in cases {
+        let mut file = snapshot.clone();
+        change(&mut file);
+        assert!(
+            matches!(
+                Session::from_project_file(file, None, vec![None, None]),
+                Err(StorageError::Invalid(reason)) if reason == expected
+            ),
+            "{expected}"
+        );
+    }
+}
+
+#[test]
 fn missing_and_mismatched_sources_keep_the_saved_metadata() {
     let file = song().to_project_file().unwrap();
     let mut wrong = song_sources()[1].clone();
@@ -406,6 +640,323 @@ fn save_as_accepts_empty_and_project_folders_but_protects_unrelated_folders() {
     assert_eq!(path, another);
     assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
     assert!(fs::read(&path).unwrap().ends_with(b"\n"));
+}
+
+const FLOAT_HEADER: &[u8] = b"RIFF\x42\0\0\0WAVEfmt \x12\0\0\0\x03\0\x01\0\
+    \x80\xbb\0\0\0\xee\x02\0\x04\0\x20\0\0\0fact\x04\0\0\0\x04\0\0\0data\x10\0\0\0";
+
+fn probe_recording(path: &Path) -> Result<SourceInfo, StorageError> {
+    let path = path.canonicalize()?;
+    let bytes = fs::read(&path)?;
+    if bytes.len() != 74 || !bytes.starts_with(FLOAT_HEADER) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not the fixture WAV").into());
+    }
+    let modified = path.metadata()?.modified()?;
+    Ok(SourceInfo::new(
+        path,
+        74,
+        modified,
+        48_000,
+        1,
+        4,
+        PcmFormat::F32,
+    ))
+}
+
+fn small_recording(root: &Path, name: &str, sample: f32) -> SourceInfo {
+    let path = root.join(name);
+    let mut bytes = FLOAT_HEADER.to_vec();
+    bytes.extend(sample.to_le_bytes().repeat(4));
+    fs::write(&path, bytes).unwrap();
+    probe_recording(&path).unwrap()
+}
+
+fn add_recordings(session: &mut Session, track: ChannelId, sources: &[SourceInfo]) {
+    let length = Time::from_frames(4, 48_000).unwrap();
+    for (ix, source) in sources.iter().enumerate() {
+        let pass = RecordedPass::new(
+            session.origin(),
+            session.revision(),
+            Time::ZERO..length,
+            vec![RecordedTrack::new(track, source.clone(), Time::ZERO)],
+        )
+        .with_activation(ix == 0);
+        session.execute(Command::RecordPass(pass)).unwrap();
+    }
+}
+
+#[test]
+fn recording_save_deduplicates_by_content_and_leaves_ordinary_imports_external() {
+    let root = tempdir().unwrap();
+    let recovery = root.path().join("recovery/recordings/run");
+    fs::create_dir_all(&recovery).unwrap();
+    let a = small_recording(&recovery, "a.wav", 0.25);
+    let b = small_recording(&recovery, "renamed.wav", 0.25);
+    let mut session = song();
+    let ordinary: Vec<_> = session.media_in_use().map(MediaSource::id).collect();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[2].id();
+    add_recordings(&mut session, track, &[a.clone(), b.clone()]);
+
+    let chosen = root.path().join("Portable");
+    let snapshot = session.to_project_file().unwrap();
+    assert!(matches!(
+        save_project(snapshot.clone(), SaveTarget::New(chosen.clone())),
+        Err(StorageError::RecordingsRequireVerification)
+    ));
+    let (path, relocated) =
+        save_with_recordings(snapshot, SaveTarget::New(chosen), probe_recording).unwrap();
+    let dir = path.parent().unwrap();
+    let copies = dir.join(MEDIA_DIR).join(RECORDINGS_DIR);
+    let [first, second] = relocated.as_slice() else {
+        panic!("both media IDs must be returned");
+    };
+    assert_eq!(first.0, session.takes()[0].media());
+    assert_eq!(second.0, session.takes()[1].media());
+    assert_ne!(first.0, second.0);
+    assert_eq!(first.1, second.1);
+    assert_eq!(first.1.path().parent(), Some(copies.as_path()));
+    assert_eq!(fs::read_dir(&copies).unwrap().count(), 1);
+    for source in [&a, &b] {
+        assert_eq!(
+            fs::read(source.path()).unwrap(),
+            fs::read(first.1.path()).unwrap()
+        );
+    }
+
+    let saved = read_project(&path).unwrap();
+    for id in ordinary {
+        let expected = session.media(id).unwrap().fingerprint().path();
+        let entry = saved
+            .media
+            .iter()
+            .find(|entry| entry.id == id.get())
+            .unwrap();
+        assert_eq!(Path::new(&entry.absolute_path), expected);
+    }
+    let original = session.media(first.0).unwrap().fingerprint().clone();
+    session.rebase_recordings(&[
+        (first.0, original, first.1.clone()),
+        (second.0, b, second.1.clone()),
+    ]);
+    let (_, copies_again) = save_with_recordings(
+        session.to_project_file().unwrap(),
+        SaveTarget::Existing(path),
+        probe_recording,
+    )
+    .unwrap();
+    assert!(copies_again.is_empty());
+    assert_eq!(fs::read_dir(&copies).unwrap().count(), 1);
+}
+
+#[test]
+fn recording_save_rolls_back_owned_copies_and_never_replaces_a_hash_collision() {
+    let root = tempdir().unwrap();
+    let a = small_recording(root.path(), "a.wav", 0.25);
+    let b = small_recording(root.path(), "b.wav", -0.25);
+    let originals = [&a, &b].map(|source| fs::read(source.path()).unwrap());
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let path = save_project(
+        session.to_project_file().unwrap(),
+        SaveTarget::New(root.path().join("Song")),
+    )
+    .unwrap();
+    let previous = fs::read(&path).unwrap();
+    let track = session.channels()[0].id();
+    add_recordings(&mut session, track, &[a.clone(), b.clone()]);
+    let snapshot = session.to_project_file().unwrap();
+
+    let dir = path.parent().unwrap();
+    let copies = dir.join(MEDIA_DIR).join(RECORDINGS_DIR);
+    fs::create_dir_all(&copies).unwrap();
+    let target = copies.join(recording_name(Sha256::digest(&originals[1]).into()));
+    let conflicting_bytes = [0; 74];
+    fs::write(&target, conflicting_bytes).unwrap();
+    assert!(matches!(
+        save_with_recordings(snapshot.clone(), SaveTarget::Existing(path.clone()), probe_recording),
+        Err(StorageError::RecordingConflict(conflict)) if conflict == target
+    ));
+    assert_eq!(fs::read(&target).unwrap(), conflicting_bytes);
+    assert_eq!(fs::read_dir(&copies).unwrap().count(), 1);
+    assert_eq!(fs::read(&path).unwrap(), previous);
+    assert_eq!(
+        [&a, &b].map(|source| fs::read(source.path()).unwrap()),
+        originals
+    );
+
+    fs::remove_file(&target).unwrap();
+    let (_, changes) = save_with_recordings(
+        snapshot,
+        SaveTarget::Existing(path.clone()),
+        probe_recording,
+    )
+    .unwrap();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(fs::read(&target).unwrap(), originals[1]);
+    assert_ne!(fs::read(path).unwrap(), previous);
+}
+
+#[test]
+fn failed_recording_probe_or_project_publish_leaves_the_target_retryable() {
+    let root = tempdir().unwrap();
+    let source = small_recording(root.path(), "original.wav", 0.25);
+    let original = fs::read(source.path()).unwrap();
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    add_recordings(&mut session, track, std::slice::from_ref(&source));
+    let snapshot = session.to_project_file().unwrap();
+    let folder = root.path().join("Retry");
+    let path = folder.join("Retry.foil");
+
+    assert!(
+        save_with_recordings(snapshot.clone(), SaveTarget::New(folder.clone()), |p| {
+            assert_eq!(fs::read(p).unwrap(), original);
+            Err(io::Error::new(io::ErrorKind::InvalidData, "unreadable WAV").into())
+        })
+        .is_err()
+    );
+    assert!(folder.read_dir().unwrap().next().is_none());
+
+    fs::create_dir(&path).unwrap();
+    let marker = path.join("keep");
+    fs::write(&marker, b"keep me").unwrap();
+    assert!(
+        save_with_recordings(
+            snapshot.clone(),
+            SaveTarget::Existing(path.clone()),
+            probe_recording
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(marker).unwrap(), b"keep me");
+    assert!(!folder.join(MEDIA_DIR).exists());
+    fs::remove_dir_all(&path).unwrap();
+    save_with_recordings(snapshot, SaveTarget::New(folder), probe_recording).unwrap();
+    assert!(path.is_file());
+    assert_eq!(fs::read(source.path()).unwrap(), original);
+}
+
+#[test]
+fn recording_that_changes_during_copy_is_not_published() {
+    let root = tempdir().unwrap();
+    let source = small_recording(root.path(), "changing.wav", 0.25);
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    add_recordings(&mut session, track, std::slice::from_ref(&source));
+    let target = root.path().join("Retry");
+    assert!(matches!(
+        save_with_recordings(
+            session.to_project_file().unwrap(),
+            SaveTarget::New(target.clone()),
+            |path| {
+                assert_ne!(path, source.path());
+                File::options().write(true).open(source.path())?.set_times(
+                    fs::FileTimes::new().set_modified(source.modified() + std::time::Duration::from_secs(10))
+                )?;
+                probe_recording(path)
+            },
+        ),
+        Err(StorageError::RecordingChanged(path)) if path == source.path()
+    ));
+    assert!(target.read_dir().unwrap().next().is_none());
+    assert!(matches!(
+        save_with_recordings(
+            session.to_project_file().unwrap(),
+            SaveTarget::New(target),
+            probe_recording,
+        ),
+        Err(StorageError::RecordingChanged(path)) if path == source.path()
+    ));
+}
+
+#[test]
+fn recording_save_rebases_both_history_stacks_without_rewriting_explicit_relinks() {
+    let root = tempdir().unwrap();
+    let imported = small_recording(root.path(), "used-twice.wav", 0.25);
+    let recorded = small_recording(root.path(), "new-take.wav", -0.25);
+    let alternate = small_recording(root.path(), "other-file.wav", 0.5);
+    let mut session = Session::empty();
+    add(&mut session, vec![imported.clone()], Time::ZERO, NEW_TRACK);
+    let track = session.channels()[0].id();
+    add_recordings(&mut session, track, &[imported.clone(), recorded.clone()]);
+    let mut recorded_lanes = session
+        .takes()
+        .iter()
+        .filter(|take| take.kind() == TakeKind::Recorded);
+    let a = recorded_lanes.next().unwrap().media();
+    let b = recorded_lanes.next().unwrap().media();
+    session
+        .execute(Command::RelinkMedia(MediaRelink::new(
+            &session,
+            RelinkAction::Locate,
+            vec![(b, alternate.clone())],
+        )))
+        .unwrap();
+    session.execute(Command::Undo).unwrap();
+    session.mark_saved(session.save_point());
+    let revision = session.revision();
+    let structure = session.structure_revision();
+    let (_, relocated) = save_with_recordings(
+        session.to_project_file().unwrap(),
+        SaveTarget::New(root.path().join("Portable")),
+        probe_recording,
+    )
+    .unwrap();
+    let changes: Vec<_> = relocated
+        .into_iter()
+        .map(|(id, verified)| {
+            (
+                id,
+                session.media(id).unwrap().fingerprint().clone(),
+                verified,
+            )
+        })
+        .collect();
+    let [(_, _, verified_a), (_, _, verified_b)] = changes.as_slice() else {
+        panic!("both recordings must move");
+    };
+    session.rebase_recordings(&changes);
+    assert_eq!(
+        (session.revision(), session.structure_revision()),
+        (revision, structure + 1)
+    );
+    assert!(!session.dirty());
+    assert_eq!(session.media(a).unwrap().fingerprint(), verified_a);
+    assert_eq!(session.media(b).unwrap().fingerprint(), verified_b);
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(session.media(b).unwrap().fingerprint(), &alternate);
+    session.execute(Command::Undo).unwrap();
+    assert!(!session.dirty());
+    assert_eq!(session.media(b).unwrap().fingerprint(), verified_b);
+    session.execute(Command::Undo).unwrap(); // Remove the second recording.
+    assert!(session.media(b).is_none());
+    session.execute(Command::Undo).unwrap(); // Remove the recording sharing an import's media.
+    session.execute(Command::Undo).unwrap(); // Remove the import.
+    assert!(session.media(a).is_none());
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(session.media(a).unwrap().fingerprint(), verified_a);
+    session.execute(Command::Redo).unwrap();
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(session.media(b).unwrap().fingerprint(), verified_b);
+    assert!(!session.dirty());
+
+    // A later Save As can move the explicitly relinked source once it's the active binding.
+    session.execute(Command::Redo).unwrap();
+    let (_, relocated) = save_with_recordings(
+        session.to_project_file().unwrap(),
+        SaveTarget::New(root.path().join("Save As")),
+        probe_recording,
+    )
+    .unwrap();
+    let verified_alt = relocated.into_iter().find(|(id, _)| *id == b).unwrap().1;
+    session.rebase_recordings(&[(b, alternate, verified_alt.clone())]);
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.media(b).unwrap().fingerprint(), verified_b);
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(session.media(b).unwrap().fingerprint(), &verified_alt);
 }
 
 #[test]

@@ -5,7 +5,8 @@ use std::{
 };
 
 use super::{
-    ChannelId, Clip, ClipId, ClipSpan, EditError, Material, MediaId, Param, Session,
+    ChannelId, Clip, ClipId, ClipSpan, EditError, Material, MediaId, MediaSource, Param, Session,
+    Take, TakeId, TakeKind,
     import::{Names, next_id},
 };
 use crate::time::Time;
@@ -93,7 +94,6 @@ pub struct ClipClipboard {
     height: usize,
     rectangular: bool,
     pieces: Vec<CopiedPiece>,
-    media: Vec<MediaId>,
 }
 
 impl ClipClipboard {
@@ -109,7 +109,11 @@ impl ClipClipboard {
     }
 
     fn available_in(&self, session: &Session) -> bool {
-        self.origin == session.origin() && self.media.iter().all(|&id| session.media(id).is_some())
+        self.origin == session.origin()
+            && self.pieces.iter().all(|piece| {
+                session.media(piece.sound.media).is_some()
+                    && piece.sound.take.is_none_or(|id| session.take(id).is_some())
+            })
     }
 }
 
@@ -126,6 +130,7 @@ struct Sound<N> {
     id: ClipId,
     name: N,
     media: MediaId,
+    take: Option<TakeId>,
     gain: f32,
     source_start: Time,
 }
@@ -136,6 +141,7 @@ impl<N> Sound<N> {
             id: self.id,
             name,
             media: self.media,
+            take: self.take,
             gain: self.gain,
             source_start: self.source_start,
         }
@@ -185,6 +191,40 @@ fn offset(time: Time, ticks: i128) -> Result<Time, EditError> {
         .map_err(|_| EditError::ClipBounds)
 }
 
+struct EditSources<'a> {
+    session: &'a Session,
+    added_media: &'a [MediaSource],
+    added_takes: &'a [Take],
+}
+
+impl<'a> EditSources<'a> {
+    fn existing(session: &'a Session) -> Self {
+        Self {
+            session,
+            added_media: &[],
+            added_takes: &[],
+        }
+    }
+
+    fn media(&self, id: MediaId) -> Option<&MediaSource> {
+        self.session.media(id).or_else(|| {
+            self.added_media
+                .binary_search_by_key(&id, MediaSource::id)
+                .ok()
+                .map(|ix| &self.added_media[ix])
+        })
+    }
+
+    fn take(&self, id: TakeId) -> Option<&Take> {
+        self.session.take(id).or_else(|| {
+            self.added_takes
+                .binary_search_by_key(&id, Take::id)
+                .ok()
+                .map(|ix| &self.added_takes[ix])
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Piece<'a> {
     sound: Sound<&'a Arc<str>>,
@@ -202,14 +242,25 @@ impl Piece<'_> {
         Ok(self)
     }
 
-    fn rate(self, session: &Session) -> Result<u32, EditError> {
-        let media = session.media(self.sound.media).ok_or(EditError::Invalid)?;
+    fn rate(self, sources: &EditSources<'_>) -> Result<u32, EditError> {
+        let media = sources.media(self.sound.media).ok_or(EditError::Invalid)?;
         let source = media.fingerprint();
         let rate = source.rate_hz();
         let duration =
             Time::from_frames(source.total_frames(), rate).map_err(|_| EditError::Invalid)?;
-        if offset(self.sound.source_start, i128::from(self.time.len()))? > duration {
+        let source_end = offset(self.sound.source_start, i128::from(self.time.len()))?;
+        if source_end > duration {
             return Err(EditError::ClipBounds);
+        }
+        if let Some(id) = self.sound.take {
+            let take = sources.take(id).ok_or(EditError::Invalid)?;
+            if take.media() != self.sound.media {
+                return Err(EditError::Invalid);
+            }
+            let span = take.source_time_range();
+            if self.sound.source_start < span.start || source_end > span.end {
+                return Err(EditError::ClipBounds);
+            }
         }
         let (min, max) = Param::ClipGain(self.sound.id).bounds();
         if !(min..=max).contains(&self.sound.gain) {
@@ -325,11 +376,10 @@ impl Session {
         let basis = self.edit_basis();
         let Picking { layout, hits } = basis.pick(selection)?.with_audio()?;
         let mut pieces = Vec::with_capacity(hits.len());
-        let mut media = HashSet::new();
+        let sources = EditSources::existing(self);
         for hit in hits {
             let piece = basis.piece(self, hit.position)?.slice(hit.time)?;
-            piece.rate(self)?;
-            media.insert(piece.sound.media);
+            piece.rate(&sources)?;
             pieces.push(CopiedPiece {
                 sound: piece.sound.with_name(Arc::clone(piece.sound.name)),
                 row: piece.row - layout.top,
@@ -337,15 +387,12 @@ impl Session {
                 length: piece.time.len(),
             });
         }
-        let mut media: Vec<_> = media.into_iter().collect();
-        media.sort_unstable();
         Ok(ClipClipboard {
             origin: self.origin(),
             width: layout.time.len(),
             height: layout.height,
             rectangular: layout.rectangular,
             pieces,
-            media,
         })
     }
 }
@@ -371,8 +418,12 @@ impl EditBasis {
     fn piece<'a>(&self, session: &'a Session, position: Position) -> Result<Piece<'a>, EditError> {
         let entry = self.entry(position);
         let clip = &session.clips()[entry.clip_index];
-        let (Material::Wav(media), ClipSpan::Wav { source_start, .. }) =
-            (&clip.material, &clip.span)
+        let (
+            Material::Wav(media),
+            ClipSpan::Wav {
+                source_start, take, ..
+            },
+        ) = (&clip.material, &clip.span)
         else {
             return Err(EditError::Invalid);
         };
@@ -381,6 +432,7 @@ impl EditBasis {
                 id: clip.id(),
                 name: &clip.name,
                 media: *media,
+                take: *take,
                 gain: session.value(clip.param()).ok_or(EditError::Invalid)?,
                 source_start: *source_start,
             },
@@ -518,9 +570,11 @@ pub enum ClipAction {
     Duplicate,
     Paste,
     Delete,
+    Record,
+    Comp,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ClipDelta {
     action: ClipAction,
@@ -618,15 +672,15 @@ impl<'a> Plan<'a> {
         });
     }
 
-    fn place(&mut self, basis: &EditBasis, layout: Layout, source: &[Hit]) {
-        self.result_range = layout.rectangular.then_some(layout);
+    fn place(&mut self, basis: &EditBasis, layout: Option<Layout>, source: &[Hit]) {
+        self.result_range = layout.filter(|layout| layout.rectangular);
         let rectangle = self.result_range.into_iter().flat_map(|layout| {
             (layout.top..layout.top + layout.height).map(move |row| (row, layout.time))
         });
         let pieces = self
             .outputs
             .iter()
-            .filter(|_| !layout.rectangular)
+            .filter(|_| self.result_range.is_none())
             .map(|output| (output.piece.row, output.piece.time));
         self.replaced = basis.replacements(rectangle.chain(pieces), source, None);
     }
@@ -698,7 +752,7 @@ impl<'a> Plan<'a> {
         Ok(())
     }
 
-    fn validate(&mut self, basis: &EditBasis, session: &Session) -> Result<(), EditError> {
+    fn validate(&mut self, basis: &EditBasis, sources: &EditSources<'_>) -> Result<(), EditError> {
         self.outputs.sort_unstable_by_key(|output| {
             (
                 output.piece.row,
@@ -714,7 +768,7 @@ impl<'a> Plan<'a> {
             {
                 return Err(EditError::Invalid);
             }
-            piece.rate(session)?;
+            piece.rate(sources)?;
             previous = Some(piece);
         }
         // Clips outside the delta stay put; none may intersect an output interval.
@@ -760,7 +814,12 @@ impl<'a> Plan<'a> {
         }
     }
 
-    fn into_delta(self, basis: &EditBasis, session: &Session) -> Result<ClipDelta, EditError> {
+    fn into_delta(
+        self,
+        basis: &EditBasis,
+        sources: &EditSources<'_>,
+    ) -> Result<ClipDelta, EditError> {
+        let session = sources.session;
         let replacement_count = self.replacement_count();
         let mut before = self
             .originals
@@ -789,7 +848,7 @@ impl<'a> Plan<'a> {
                 });
                 (id, names.reserve(Arc::clone(sound.name)))
             };
-            let rate_hz = session
+            let rate_hz = sources
                 .media(sound.media)
                 .ok_or(EditError::Invalid)?
                 .fingerprint()
@@ -803,6 +862,7 @@ impl<'a> Plan<'a> {
                         time: time.range(),
                         source_start: sound.source_start,
                         rate_hz,
+                        take: sound.take,
                     },
                     material: Material::Wav(sound.media),
                     volume: Vec::new(),
@@ -981,7 +1041,7 @@ impl EditBasis {
             plan.add(piece, moving, true);
         }
         let source = if moving { &hits[..] } else { &[] };
-        plan.place(self, to, source);
+        plan.place(self, Some(to), source);
         plan.retain_survivors(self, session, source)?;
         Ok(plan)
     }
@@ -1043,7 +1103,7 @@ impl EditBasis {
                         true,
                     );
                 }
-                plan.place(self, layout, &[]);
+                plan.place(self, Some(layout), &[]);
                 plan.retain_survivors(self, session, &[])?;
                 plan
             }
@@ -1160,7 +1220,7 @@ impl EditBasis {
                 plan
             }
         };
-        plan.validate(self, session)?;
+        plan.validate(self, &EditSources::existing(session))?;
         Ok(plan)
     }
 }
@@ -1176,7 +1236,118 @@ impl Session {
         if plan.is_empty() {
             return Ok(None);
         }
-        plan.into_delta(&basis, self).map(Some)
+        plan.into_delta(&basis, &EditSources::existing(self))
+            .map(Some)
+    }
+
+    pub(super) fn prepare_take_clips<'a>(
+        &'a self,
+        action: ClipAction,
+        targets: impl IntoIterator<Item = (&'a Take, &'a Range<Time>)>,
+        added_media: &[MediaSource],
+        added_takes: &[Take],
+        next_take: &mut u64,
+    ) -> Result<Option<(ClipDelta, Vec<Take>)>, EditError> {
+        let basis = self.edit_basis();
+        let mut plan = Plan::new(action);
+        for (take, range) in targets {
+            let row = basis.track(take.track(), 1)?;
+            let time = Span::new(range.start, range.end)?;
+            let channel = self.channel(take.track()).ok_or(EditError::Invalid)?;
+            let piece = Piece {
+                sound: Sound {
+                    id: ClipId::Audio(self.next_clip),
+                    name: &channel.name,
+                    media: take.media(),
+                    take: Some(take.id()),
+                    gain: take.gain_db(),
+                    source_start: take
+                        .source_start_at(time.start)
+                        .ok_or(EditError::ClipBounds)?,
+                },
+                row,
+                time,
+            };
+            let mut start = time.start;
+            if action == ClipAction::Comp {
+                // Keep already matching pieces (and their IDs) even when the swipe also
+                // covers gaps or different takes.
+                let clips = &basis.rows[row].clips;
+                for entry in &clips[clips.partition_point(|clip| clip.time.end <= time.start)..] {
+                    let Some(overlap) = time.intersection(entry.time) else {
+                        break;
+                    };
+                    let clip = &self.clips[entry.clip_index];
+                    if self.value(clip.param()) != Some(take.gain_db())
+                        || take.active_range(clip).as_ref() != Some(&entry.time.range())
+                    {
+                        continue;
+                    }
+                    if start < overlap.start {
+                        plan.add(
+                            piece.slice(Span {
+                                start,
+                                end: overlap.start,
+                            })?,
+                            false,
+                            true,
+                        );
+                    }
+                    start = overlap.end;
+                }
+            }
+            if start < time.end {
+                plan.add(
+                    piece.slice(Span {
+                        start,
+                        end: time.end,
+                    })?,
+                    false,
+                    true,
+                );
+            }
+        }
+        if plan.is_empty() {
+            return Ok(None);
+        }
+        plan.outputs
+            .sort_unstable_by_key(|out| (out.piece.row, out.piece.time.start));
+        plan.place(&basis, None, &[]);
+        let mut originals = Vec::new();
+        for &(position, time) in &plan.replaced {
+            let clip = &self.clips[basis.entry(position).clip_index];
+            let piece = basis.piece(self, position)?.slice(time)?;
+            let active = clip
+                .take_id()
+                .and_then(|id| self.take(id))
+                .filter(|take| take.gain_db() == piece.sound.gain)
+                .and_then(|take| take.active_range(clip));
+            if active.is_some_and(|active| active.start <= time.start && active.end >= time.end) {
+                continue;
+            }
+            originals.push(Take {
+                id: TakeId(next_id(next_take)?),
+                track: clip.channel(),
+                media: piece.sound.media,
+                time: time.range(),
+                source_start: piece.sound.source_start,
+                gain_db: piece.sound.gain,
+                kind: TakeKind::Original,
+            });
+        }
+        plan.retain_survivors(&basis, self, &[])?;
+        plan.input_ids.extend(
+            plan.originals
+                .iter()
+                .map(|&position| self.clips[basis.entry(position).clip_index].id()),
+        );
+        let sources = EditSources {
+            session: self,
+            added_media,
+            added_takes,
+        };
+        plan.validate(&basis, &sources)?;
+        Ok(Some((plan.into_delta(&basis, &sources)?, originals)))
     }
 
     pub(super) fn write_clips(&mut self, delta: &ClipDelta, forward: bool) {

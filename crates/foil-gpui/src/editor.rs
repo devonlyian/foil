@@ -13,6 +13,8 @@ use crate::{
     waveforms::WaveSpan,
 };
 
+pub(crate) mod takes;
+
 impl FoilApp {
     pub(crate) fn editor(
         &self,
@@ -28,12 +30,25 @@ impl FoilApp {
             .flex_none()
             .overflow_hidden()
             .bg(colors.panel);
+        let dock = if self.has_selected_takes() {
+            dock.child(self.editor_tabs(cx))
+        } else {
+            dock
+        };
+        if self.showing_takes() {
+            return dock
+                .child(self.takes_editor(l, window, cx))
+                .into_any_element();
+        }
         let Some(clip) = self.selected_clip() else {
             return dock
-                .justify_center()
-                .items_center()
-                .text_color(colors.secondary)
-                .child(m::SELECT_CLIP)
+                .child(
+                    row()
+                        .flex_1()
+                        .justify_center()
+                        .text_color(colors.secondary)
+                        .child(m::SELECT_CLIP),
+                )
                 .into_any_element();
         };
 
@@ -268,10 +283,10 @@ fn paint_wav(
             continue;
         };
         let (min, max) = scaled_peaks(peak, gain);
-        if min != max {
+        if min != 0. || max != 0. {
             let origin = point(bounds.left() + step * ix as f32, center - radius * max);
             window.paint_quad(fill(
-                Bounds::new(origin, size(step, radius * (max - min))),
+                Bounds::new(origin, size(step, (radius * (max - min)).max(pixel))),
                 detail,
             ));
         }

@@ -18,6 +18,7 @@ fn channel_name(session: &Session, id: ChannelId) -> Cow<'_, str> {
                     Edit::Import(delta) => {
                         delta.channels().iter().find(|channel| channel.id() == id)
                     }
+                    Edit::AddAudioTrack(channel) if channel.id() == id => Some(channel.as_ref()),
                     _ => None,
                 })
         })
@@ -38,13 +39,19 @@ fn clip_name(session: &Session, id: ClipId) -> Cow<'_, str> {
                 .rev()
                 .chain(history.future())
                 .find_map(|edit| match edit {
-                    Edit::Clips(delta) => delta
-                        .before()
-                        .iter()
-                        .chain(delta.after())
-                        .find_map(|(clip, _)| (clip.id() == id).then_some(clip)),
                     Edit::Import(delta) => delta.clips().iter().find(|clip| clip.id() == id),
-                    _ => None,
+                    edit => {
+                        let delta = match edit {
+                            Edit::Clips(delta) => delta.as_ref(),
+                            Edit::RecordPass(delta) | Edit::Comp(delta) => delta.clips()?,
+                            _ => return None,
+                        };
+                        delta
+                            .before()
+                            .iter()
+                            .chain(delta.after())
+                            .find_map(|(clip, _)| (clip.id() == id).then_some(clip))
+                    }
                 })
         })
         .map_or_else(
@@ -88,17 +95,23 @@ pub(crate) fn description(session: &Session, edit: &Edit) -> String {
                 .collect();
             format!("{verb} {} EQ", names.join(" + "))
         }
+        Edit::AddAudioTrack(channel) => format!("Add audio track · {}", channel.name()),
+        Edit::RecordPass(delta) | Edit::Comp(delta) => {
+            let verb = if matches!(edit, Edit::RecordPass(_)) {
+                clip_action(ClipAction::Record)
+            } else {
+                clip_action(ClipAction::Comp)
+            };
+            let tracks = delta
+                .tracks()
+                .iter()
+                .map(|&id| name(id))
+                .collect::<Vec<_>>();
+            format!("{verb} · {}", tracks.join(" + "))
+        }
         Edit::Clips(delta) => {
             use std::fmt::Write;
-            let verb = match delta.action() {
-                ClipAction::Move => "Move",
-                ClipAction::Trim => "Trim",
-                ClipAction::Split => "Split",
-                ClipAction::SplitRange => "Split range",
-                ClipAction::Duplicate => "Duplicate",
-                ClipAction::Paste => "Paste",
-                ClipAction::Delete => "Delete",
-            };
+            let verb = clip_action(delta.action());
             let ids = if matches!(delta.action(), ClipAction::Paste) {
                 delta.result_ids()
             } else {
@@ -147,12 +160,29 @@ pub(crate) fn description(session: &Session, edit: &Edit) -> String {
     }
 }
 
+fn clip_action(action: ClipAction) -> &'static str {
+    match action {
+        ClipAction::Move => "Move",
+        ClipAction::Trim => "Trim",
+        ClipAction::Split => "Split",
+        ClipAction::SplitRange => "Split range",
+        ClipAction::Duplicate => "Duplicate",
+        ClipAction::Paste => "Paste",
+        ClipAction::Delete => "Delete",
+        ClipAction::Record => "Record take",
+        ClipAction::Comp => "Comp take",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{path::Path, time::SystemTime};
 
     use foil_project::{
-        session::{Command, ImportBatch, PcmFormat, Placement, SourceInfo},
+        session::{
+            Command, CompSelection, ImportBatch, PcmFormat, Placement, RecordedPass, RecordedTrack,
+            SourceInfo,
+        },
         time::Time,
     };
 
@@ -215,6 +245,61 @@ mod tests {
             "Paste 밤의 편지 (2) · Replaced 1"
         );
         assert_eq!(description(&session, &past[3]), "Delete 밤의 편지 (2)");
+    }
+
+    #[test]
+    fn undone_recording_and_comp_keep_track_and_clip_names() {
+        let mut session = Session::empty();
+        session.execute(Command::AddAudioTrack).unwrap();
+        let track = session.channels()[0].id();
+        let root = Path::new(if cfg!(windows) { "C:\\" } else { "/" });
+        let end = Time::from_frames(1, 48_000).unwrap();
+        for (name, active) in [("a.wav", true), ("b.wav", false)] {
+            let sample = SourceInfo::new(
+                root.join(name),
+                62,
+                SystemTime::UNIX_EPOCH,
+                48_000,
+                1,
+                1,
+                PcmFormat::F32,
+            );
+            session
+                .execute(Command::RecordPass(
+                    RecordedPass::new(
+                        session.origin(),
+                        session.revision(),
+                        Time::ZERO..end,
+                        vec![RecordedTrack::new(track, sample, Time::ZERO)],
+                    )
+                    .with_activation(active),
+                ))
+                .unwrap();
+        }
+        let select = CompSelection::new(&session, session.takes()[1].id(), Time::ZERO..end);
+        session.execute(Command::Comp(select)).unwrap();
+        let clip = &session.clips()[0];
+        let name = clip.name().to_owned();
+        session.execute(Command::Set(clip.param(), -3.)).unwrap();
+        for _ in 0..5 {
+            session.execute(Command::Undo).unwrap();
+        }
+        let labels: Vec<_> = session
+            .history()
+            .future()
+            .iter()
+            .map(|edit| description(&session, edit))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "Add audio track · Audio 1",
+                "Record take · Audio 1",
+                "Record take · Audio 1",
+                "Comp take · Audio 1",
+                &format!("{name} clip gain · -3.0 dB"),
+            ]
+        );
     }
 
     #[test]

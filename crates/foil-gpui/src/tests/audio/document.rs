@@ -8,6 +8,8 @@ use crate::messages::project as m;
 mod collect;
 mod export;
 mod missing;
+mod recording_recovery;
+mod recordings;
 mod recovery;
 
 const NEW: &str = if cfg!(target_os = "macos") {
@@ -282,8 +284,8 @@ async fn bad_project_files_leave_the_current_project_open(cx: &mut TestAppContex
         ("broken.foil", "{", "The project file is damaged"),
         (
             "future.foil",
-            r#"{"format":"foil-project","format_version":2}"#,
-            "This project needs a newer version of Foil (project format 2)",
+            r#"{"format":"foil-project","format_version":3}"#,
+            "This project needs a newer version of Foil (project format 3)",
         ),
     ] {
         let path = dir.path().join(name);

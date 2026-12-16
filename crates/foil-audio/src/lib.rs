@@ -4,6 +4,7 @@ mod device;
 mod engine;
 mod export;
 mod project;
+pub mod recording;
 mod render;
 mod streaming;
 
@@ -21,6 +22,12 @@ pub use engine::{AudioEngine, EngineStatus, PlaybackState};
 pub use export::{
     EXPORT_RATES_HZ, ExportDepth, ExportError, ExportJob, ExportJournal, ExportRun, ExportSettings,
     ExportSummary, LeftoverExport,
+};
+pub use recording::{
+    FrameSchedule, InputAccess, InputAccessError, InputChoice, InputConfig, InputMeter, InputRoute,
+    InputSelectionError, InputSetup, RecordSchedule, RecordingDestination, RecordingEnd,
+    RecordingId, RecordingPhase, RecordingPlan, RecordingResult, RecordingStatus, TrackInput,
+    request_input_access, resolve_input,
 };
 pub use render::{MeterBallistics, MeterFrame, MeterReading, MeterSide, peak_db};
 
@@ -149,12 +156,24 @@ pub enum AudioError {
     Time(#[from] foil_project::time::TimeError),
     #[error("{count} source tracks are required; Foil supports up to {MAX_TRACKS}")]
     TrackLimit { count: usize },
-    #[error("Import a WAV file to play.")]
+    #[error("Import a WAV file or record a take to play.")]
     Empty,
     #[error("Output is muted. Resume output, then press Play.")]
     PanicLatched,
     #[error(transparent)]
     Output(#[from] OutputSelectionError),
+    #[error(transparent)]
+    Input(#[from] InputSelectionError),
+    #[error("{0}")]
+    InputStream(String),
+    #[error("Stop recording first.")]
+    RecordingBusy,
+    #[error("Finish applying the previous recording before starting another.")]
+    RecordingResultPending,
+    #[error(transparent)]
+    RecordingStorage(#[from] recording::RecordingStorageError),
+    #[error("Could not snapshot the project before recording: {0}")]
+    RecordingSnapshot(foil_project::session::storage::StorageError),
     #[error("Could not start the audio thread: {0}")]
     Thread(#[from] std::io::Error),
     #[error("{0} audio thread stopped unexpectedly")]

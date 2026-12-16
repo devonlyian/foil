@@ -1,0 +1,923 @@
+use std::{collections::BTreeMap, ops::Range, path::PathBuf, rc::Rc, time::Duration};
+
+use anyhow::{Context as _, ensure};
+use foil_audio::{
+    FrameSchedule, InputAccess, InputAccessError, InputChoice, InputSetup, OutputChoice,
+    RecordSchedule, RecordingDestination, RecordingEnd, RecordingId, RecordingPhase, RecordingPlan,
+    RecordingResult, TrackInput, recording::RecordingJournal,
+};
+use foil_project::{
+    session::{ChannelId, Command, PcmFormat, SourceInfo},
+    time::Time,
+};
+use gpui_kit::{
+    Action, App, AppContext, Context, FocusHandle, SharedString, Task, Window, WindowId, actions,
+};
+
+use crate::{
+    arrange::FoilApp,
+    document::RecoveryDir,
+    messages::{recording as m, transport},
+};
+
+use super::{passes, probe, setup::SetupDraft};
+
+actions!(
+    foil_record,
+    [
+        AddAudioTrack,
+        RecordingSetup,
+        ToggleClick,
+        ApplyRecordingSetup,
+        CancelRecordingSetup
+    ]
+);
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = foil_record, no_json)]
+pub(crate) struct StartRecording {
+    pub(crate) keyboard: bool,
+}
+
+type AccessReceiver = async_channel::Receiver<Result<InputAccess, InputAccessError>>;
+
+#[derive(Clone, Default)]
+pub(super) struct Settings {
+    pub(super) device: Option<InputChoice>,
+    pub(super) tracks: BTreeMap<ChannelId, TrackInput>,
+    pub(super) correction_frames: i32,
+    pub(super) count_in: u8,
+    pub(super) loop_range: Option<Range<Time>>,
+    pub(super) punch: Option<Range<Time>>,
+    pub(super) click: bool,
+}
+
+impl Settings {
+    pub(super) fn input(&self) -> Option<InputSetup> {
+        Some(InputSetup::new(
+            self.device.clone()?,
+            self.tracks.values().copied().collect(),
+            self.correction_frames,
+        ))
+    }
+
+    pub(super) fn schedule(&self, start: Time) -> RecordSchedule {
+        RecordSchedule::new(
+            start,
+            self.loop_range.clone(),
+            self.punch.clone(),
+            self.count_in,
+            self.click,
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Intent {
+    Record,
+    Monitor(ChannelId),
+}
+
+#[derive(PartialEq, Eq)]
+struct AccessScope {
+    window: WindowId,
+    origin: u64,
+    revision: u64,
+    input: InputChoice,
+    output: OutputChoice,
+    project: Option<PathBuf>,
+}
+
+struct PermissionRequest {
+    token: Rc<()>,
+    _task: Task<()>,
+}
+
+struct Run {
+    id: RecordingId,
+    window: WindowId,
+    origin: u64,
+    revision: u64,
+    tracks: Vec<ChannelId>,
+    schedule: FrameSchedule,
+    rate_hz: u32,
+    elapsed_frames: u64,
+    finishing: bool,
+    stop_requested: bool,
+}
+
+pub(super) struct StoppedReport {
+    pub(super) detail: SharedString,
+    pub(super) recovery: Option<PathBuf>,
+}
+
+pub(crate) struct RecordingState {
+    pub(super) settings: Settings,
+    pub(super) draft: Option<SetupDraft>,
+    pub(super) monitor: Option<ChannelId>,
+    pub(super) restore: Option<FocusHandle>,
+    pub(super) trap: FocusHandle,
+    pub(super) report: Option<StoppedReport>,
+    pub(super) report_open: bool,
+    configured: bool,
+    confirmed_parent: Option<PathBuf>,
+    permission: Option<PermissionRequest>,
+    run: Option<Run>,
+    result_task: Option<Task<()>>,
+    save_pending: bool,
+    #[cfg(test)]
+    pub(crate) access: Option<Box<dyn Fn() -> AccessReceiver>>,
+}
+
+impl RecordingState {
+    pub(crate) fn new(cx: &App) -> Self {
+        Self {
+            settings: Settings::default(),
+            draft: None,
+            monitor: None,
+            restore: None,
+            trap: cx.focus_handle(),
+            report: None,
+            report_open: false,
+            configured: false,
+            confirmed_parent: None,
+            permission: None,
+            run: None,
+            result_task: None,
+            save_pending: false,
+            #[cfg(test)]
+            access: None,
+        }
+    }
+
+    pub(crate) fn click(&self) -> bool {
+        self.settings.click
+    }
+
+    pub(crate) fn track(&self, id: ChannelId) -> Option<TrackInput> {
+        self.settings.tracks.get(&id).copied()
+    }
+
+    pub(super) fn apply(&mut self, settings: Settings, parent: Option<PathBuf>) {
+        self.settings = settings;
+        self.configured = true;
+        self.confirmed_parent = parent;
+    }
+
+    pub(super) fn draft_settings(&self, playback_loop: Option<Range<Time>>) -> Settings {
+        let mut settings = self.settings.clone();
+        if !self.configured {
+            settings.loop_range = playback_loop;
+        }
+        settings
+    }
+
+    fn request_access(&self) -> AccessReceiver {
+        #[cfg(not(test))]
+        return foil_audio::request_input_access();
+        #[cfg(test)]
+        {
+            if let Some(access) = &self.access {
+                return access();
+            }
+            let (tx, rx) = async_channel::bounded(1);
+            tx.try_send(Err(InputAccessError::Denied))
+                .expect("permission test channel is open");
+            rx
+        }
+    }
+}
+
+impl FoilApp {
+    pub(crate) fn add_audio_track(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.session.is_demo() && !self.composing(cx) {
+            self.execute(Command::AddAudioTrack, window, cx);
+        }
+    }
+
+    pub(crate) fn recording_busy(&self) -> bool {
+        self.recording.run.is_some()
+    }
+
+    pub(crate) fn recording_modal(&self) -> bool {
+        self.recording.draft.is_some()
+            || self.recording.monitor.is_some()
+            || self.recording.report_open
+    }
+
+    pub(crate) fn refuse_during_recording(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.recording_busy() {
+            self.recording_error(m::STOP_FIRST, cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn recording_error(
+        &mut self,
+        message: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.error = Some(message.into());
+        cx.notify();
+    }
+
+    pub(crate) fn defer_recording_save(&mut self, cx: &mut Context<Self>) {
+        self.recording.save_pending = true;
+        cx.notify();
+    }
+
+    pub(super) fn cancel_recording_permission(&mut self) {
+        self.recording.permission = None;
+    }
+
+    pub(crate) fn recording_save_pending(&self) -> bool {
+        self.recording.save_pending
+    }
+
+    pub(crate) fn recording_report_available(&self) -> bool {
+        self.recording.report.is_some()
+    }
+
+    pub(crate) fn reset_recording(&mut self, cx: &App) {
+        self.clear_input_monitors();
+        let busy = self.recording_busy();
+        if let Some(audio) = &mut self.audio
+            && let Some(engine) = &mut audio.engine
+        {
+            engine.set_click(false);
+            if !busy {
+                let result = engine.set_input(None);
+                if result.is_err() {
+                    audio.record(result);
+                }
+            }
+        }
+        self.recording = RecordingState::new(cx);
+    }
+
+    pub(crate) fn reconcile_recording_tracks(&mut self) {
+        let removed = self.recording.settings.tracks.len();
+        self.recording
+            .settings
+            .tracks
+            .retain(|id, _| self.session.channel(*id).is_some());
+        if self.recording.settings.tracks.len() != removed {
+            self.recording.permission = None;
+        }
+    }
+
+    pub(crate) fn clear_input_monitors(&mut self) {
+        self.recording.permission = None;
+        self.recording.monitor = None;
+        let engine = self.audio.as_ref().and_then(|audio| audio.engine.as_ref());
+        for (&id, mapping) in &mut self.recording.settings.tracks {
+            if mapping.is_monitored() {
+                if let Some(engine) = engine {
+                    engine.disable_monitor(id);
+                }
+                *mapping = TrackInput::new(id, mapping.route(), mapping.is_armed(), false);
+            }
+        }
+        if let Some(draft) = &mut self.recording.draft {
+            for (&id, mapping) in &mut draft.settings.tracks {
+                *mapping = TrackInput::new(id, mapping.route(), mapping.is_armed(), false);
+            }
+        }
+    }
+
+    pub(crate) fn update_recording_elapsed(&mut self) {
+        if let (Some(run), Some(audio)) = (&mut self.recording.run, &self.audio)
+            && audio.status.recording.id == Some(run.id)
+        {
+            run.elapsed_frames = audio.status.recording.elapsed_frames;
+        }
+    }
+
+    pub(crate) fn recording_status(&self) -> Option<(String, String)> {
+        let audio = self.audio.as_ref()?;
+        let run = self.recording.run.as_ref();
+        let status = &audio.status.recording;
+        let (title, frames, rate) = if let Some(run) = run {
+            let current = status.id == Some(run.id);
+            let title = if run.finishing || run.stop_requested {
+                m::FINISHING.to_owned()
+            } else {
+                match current.then_some(status.phase) {
+                    Some(RecordingPhase::CountingIn(beats)) => m::count_in_remaining(beats),
+                    Some(RecordingPhase::Preroll | RecordingPhase::WaitingForPunch) => {
+                        m::WAITING_FOR_PUNCH.to_owned()
+                    }
+                    Some(RecordingPhase::Recording(pass)) => m::recording_take(pass),
+                    Some(RecordingPhase::Finalizing) => m::FINISHING.to_owned(),
+                    _ => m::PREPARING.to_owned(),
+                }
+            };
+            (title, run.elapsed_frames, run.rate_hz)
+        } else if audio.status.monitoring {
+            return Some((m::MONITORING.to_owned(), String::new()));
+        } else if self.recording.permission.is_some() {
+            return Some((m::MICROPHONE_ACCESS.to_owned(), String::new()));
+        } else {
+            return None;
+        };
+        let elapsed = Duration::from_millis(frames.saturating_mul(1000) / u64::from(rate));
+        let time = transport::elapsed_time(elapsed);
+        Some((title, time))
+    }
+
+    pub(crate) fn recording_ranges(&self) -> (Option<Range<Time>>, Option<Range<Time>>) {
+        if let Some(run) = &self.recording.run {
+            let time = |range: Range<u64>| {
+                Some(
+                    Time::from_frames(range.start, run.rate_hz).ok()?
+                        ..Time::from_frames(range.end, run.rate_hz).ok()?,
+                )
+            };
+            (
+                run.schedule.loop_range().and_then(time),
+                run.schedule.punch().and_then(time),
+            )
+        } else {
+            (
+                self.recording.settings.loop_range.clone(),
+                self.recording.settings.punch.clone(),
+            )
+        }
+    }
+
+    pub(crate) fn recorded_range(&self, track: ChannelId) -> Option<Range<Time>> {
+        let run = self.recording.run.as_ref()?;
+        let status = &self.audio.as_ref()?.status.recording;
+        if status.id != Some(run.id) || !run.tracks.contains(&track) || status.recorded_frames == 0
+        {
+            return None;
+        }
+        let rate = run.rate_hz;
+        let first = run.schedule.first_record_frame();
+        let frames = run
+            .schedule
+            .pass_frames()
+            .map_or(status.recorded_frames, |pass| {
+                status.recorded_frames.min(pass)
+            });
+        Some(
+            Time::from_frames(first, rate).ok()?
+                ..Time::from_frames(first.checked_add(frames)?, rate).ok()?,
+        )
+    }
+
+    pub(super) fn recording_destination(&self, cx: &App) -> Option<RecordingDestination> {
+        Some(RecordingDestination::new(
+            cx.try_global::<RecoveryDir>()?.0.clone()?,
+            self.document.path.clone(),
+        ))
+    }
+
+    pub(super) fn recording_parent(&self, cx: &App) -> Option<PathBuf> {
+        let destination = self.recording_destination(cx)?;
+        Some(
+            RecordingJournal::new(destination.recovery_dir().to_owned())
+                .destination_parent(destination.project()),
+        )
+    }
+
+    pub(super) fn recording_output(&self) -> Option<OutputChoice> {
+        let status = &self.audio.as_ref()?.status;
+        status
+            .actual
+            .as_ref()
+            .map(|config| config.choice.clone())
+            .or_else(|| status.selected.clone())
+            .or_else(|| foil_audio::default_output(&status.catalog).ok())
+    }
+
+    pub(super) fn recording_conflict(&self, cx: &App) -> bool {
+        !self.allows_document()
+            || self.exporting()
+            || self.adjustments.dragging()
+            || self.time.input_busy()
+            || self.time.gesturing()
+            || self.takes.link_open()
+            || self.takes.swiping()
+            || cx.has_active_drag()
+    }
+
+    pub(crate) fn toggle_click(&mut self, cx: &mut Context<Self>) {
+        if self.session.is_demo() || self.composing(cx) || self.refuse_during_recording(cx) {
+            return;
+        }
+        let Some(engine) = self.audio.as_mut().and_then(|audio| audio.engine.as_mut()) else {
+            return;
+        };
+        self.recording.settings.click = !self.recording.settings.click;
+        engine.set_click(self.recording.settings.click);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_track_arm(
+        &mut self,
+        track: ChannelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.is_demo() || self.refuse_during_recording(cx) || self.recording_modal() {
+            return;
+        }
+        if self.transport.playing {
+            self.recording_error(m::STOP_SETUP, cx);
+            return;
+        }
+        let Some(mapping) = self.recording.settings.tracks.get_mut(&track) else {
+            self.open_recording_setup(Some(track), window, cx);
+            return;
+        };
+        self.recording.permission = None;
+        *mapping = TrackInput::new(
+            track,
+            mapping.route(),
+            !mapping.is_armed(),
+            mapping.is_monitored(),
+        );
+        self.error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_track_monitor(
+        &mut self,
+        track: ChannelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mapping) = self.recording.settings.tracks.get_mut(&track)
+            && mapping.is_monitored()
+        {
+            if let Some(engine) = self.audio.as_ref().and_then(|audio| audio.engine.as_ref()) {
+                engine.disable_monitor(track);
+            }
+            self.recording.permission = None;
+            *mapping = TrackInput::new(track, mapping.route(), mapping.is_armed(), false);
+            cx.notify();
+            return;
+        }
+        if self.session.is_demo()
+            || self.refuse_during_recording(cx)
+            || self.recording.permission.is_some()
+            || self.recording_modal()
+        {
+            return;
+        }
+        if self.transport.playing {
+            self.recording_error(m::STOP_SETUP, cx);
+        } else if self.recording_conflict(cx) {
+            self.recording_error(m::BUSY, cx);
+        } else if self.recording.track(track).is_none() {
+            self.open_recording_setup(Some(track), window, cx);
+        } else {
+            self.recording.restore = window.focused(cx);
+            self.recording.monitor = Some(track);
+            self.recording.trap.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn confirm_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(track) = self.recording.monitor {
+            self.close_recording_overlay(window, cx);
+            self.check_recording_permission(Intent::Monitor(track), window, cx);
+        }
+    }
+
+    pub(crate) fn request_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_demo()
+            || self.refuse_during_recording(cx)
+            || self.recording.permission.is_some()
+        {
+            return;
+        }
+        if self.transport.playing {
+            self.recording_error(m::STOP_PLAYBACK, cx);
+        } else if self.recording_conflict(cx) {
+            self.recording_error(m::BUSY, cx);
+        } else if self.recording.settings.device.is_none() {
+            self.open_recording_setup(None, window, cx);
+        } else if !self
+            .recording
+            .settings
+            .tracks
+            .values()
+            .any(TrackInput::is_armed)
+        {
+            self.recording_error(m::ARM_FIRST, cx);
+        } else {
+            match self.recording_parent(cx) {
+                None => self.recording_error(m::NO_RECOVERY_FOLDER, cx),
+                Some(parent) if Some(&parent) != self.recording.confirmed_parent.as_ref() => {
+                    self.open_recording_setup(None, window, cx);
+                }
+                Some(_) => self.check_recording_permission(Intent::Record, window, cx),
+            }
+        }
+    }
+
+    fn access_scope(&self, window: &Window) -> Option<AccessScope> {
+        Some(AccessScope {
+            window: window.window_handle().window_id(),
+            origin: self.session.origin(),
+            revision: self.session.revision(),
+            input: self.recording.settings.device.clone()?,
+            output: self.recording_output()?,
+            project: self.document.path.clone(),
+        })
+    }
+
+    fn check_recording_permission(
+        &mut self,
+        intent: Intent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scope) = self.access_scope(window) else {
+            self.recording_error(m::OUTPUT_FIRST, cx);
+            return;
+        };
+        if self.transport.playing || self.recording_conflict(cx) {
+            self.recording_error(m::BUSY, cx);
+            return;
+        }
+        let Some(audio) = self.audio.as_ref().filter(|audio| audio.project_ready) else {
+            self.recording_error(transport::AUDIO_UNAVAILABLE, cx);
+            return;
+        };
+        if audio.status.panic_latched {
+            self.recording_error(crate::messages::output::MUTED, cx);
+            return;
+        }
+        if let Err(error) = foil_audio::resolve_input(
+            &audio.status.input_catalog,
+            &scope.input,
+            scope.output.rate_hz,
+        ) {
+            self.recording_error(error.to_string(), cx);
+            return;
+        }
+        let answer = self.recording.request_access();
+        let token = Rc::new(());
+        let task_token = Rc::clone(&token);
+        self.error = None;
+        let task = cx.spawn_in(window, async move |view, cx| {
+            let result = answer.recv().await;
+            view.update_in(cx, |app, window, cx| {
+                if !app
+                    .recording
+                    .permission
+                    .as_ref()
+                    .is_some_and(|pending| Rc::ptr_eq(&pending.token, &task_token))
+                {
+                    return;
+                }
+                app.recording.permission = None;
+                if app.access_scope(window).as_ref() != Some(&scope)
+                    || app.transport.playing
+                    || app.recording_conflict(cx)
+                {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(Ok(InputAccess::Ready)) => match intent {
+                        Intent::Record => app.begin_recording(scope.output.rate_hz, window, cx),
+                        Intent::Monitor(track) => app.enable_input_monitor(track, cx),
+                    },
+                    Ok(Ok(InputAccess::PromptGranted)) => {
+                        app.recording_error(m::PERMISSION_READY, cx)
+                    }
+                    Ok(Err(error)) => app.recording_error(error.to_string(), cx),
+                    Err(_) => app.recording_error(m::ACCESS_INTERRUPTED, cx),
+                }
+            })
+            .ok();
+        });
+        self.recording.permission = Some(PermissionRequest { token, _task: task });
+        cx.notify();
+    }
+
+    fn enable_input_monitor(&mut self, track: ChannelId, cx: &mut Context<Self>) {
+        let settings = &self.recording.settings;
+        let Some(device) = settings.device.clone() else {
+            return;
+        };
+        let Some(mapping) = self.recording.track(track) else {
+            return;
+        };
+        let enabled = TrackInput::new(track, mapping.route(), mapping.is_armed(), true);
+        let setup = InputSetup::new(
+            device,
+            settings
+                .tracks
+                .values()
+                .map(|item| {
+                    if item.track() == track {
+                        enabled
+                    } else {
+                        *item
+                    }
+                })
+                .collect(),
+            settings.correction_frames,
+        );
+        let Some(engine) = self.audio.as_mut().and_then(|audio| audio.engine.as_mut()) else {
+            return;
+        };
+        match engine.set_input(Some(setup)) {
+            Ok(()) => {
+                self.recording.settings.tracks.insert(track, enabled);
+                self.sync_audio_status(cx);
+                self.ensure_audio_clock(cx);
+                cx.notify();
+            }
+            Err(error) => self.recording_error(error.to_string(), cx),
+        }
+    }
+
+    fn begin_recording(&mut self, rate_hz: u32, window: &Window, cx: &mut Context<Self>) {
+        let Some(destination) = self.recording_destination(cx) else {
+            self.recording_error(m::NO_RECOVERY_FOLDER, cx);
+            return;
+        };
+        let Some(input) = self.recording.settings.input() else {
+            return;
+        };
+        let Some(audio) = self.audio.as_mut() else {
+            return;
+        };
+        let Some(engine) = &mut audio.engine else {
+            return;
+        };
+        let tracks = input
+            .tracks()
+            .iter()
+            .filter(|track| track.is_armed())
+            .map(TrackInput::track)
+            .collect();
+        let schedule = self.recording.settings.schedule(audio.status.position());
+        let started = schedule
+            .compile(self.session.tempo(), rate_hz)
+            .and_then(|frames| {
+                let plan = RecordingPlan::new(&self.session, input, schedule, destination)?;
+                let id = engine.start_recording(plan)?;
+                Ok((id, frames))
+            });
+        match started {
+            Ok((id, schedule)) => {
+                self.recording.run = Some(Run {
+                    id,
+                    window: window.window_handle().window_id(),
+                    origin: self.session.origin(),
+                    revision: self.session.revision(),
+                    tracks,
+                    schedule,
+                    rate_hz,
+                    elapsed_frames: 0,
+                    finishing: false,
+                    stop_requested: false,
+                });
+                audio.follow = true;
+                self.sync_audio_status(cx);
+                self.ensure_audio_clock(cx);
+                cx.notify();
+            }
+            Err(error) => self.recording_error(error.to_string(), cx),
+        }
+    }
+
+    pub(crate) fn stop_live_recording(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(run) = &mut self.recording.run {
+            if !run.stop_requested && !run.finishing {
+                run.stop_requested = true;
+                if let Some(engine) = self.audio.as_mut().and_then(|audio| audio.engine.as_mut()) {
+                    engine.stop_recording();
+                }
+                cx.notify();
+            }
+            true
+        } else if self.recording.permission.take().is_some() {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn receive_recording_result(
+        &mut self,
+        result: RecordingResult,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(run) = self
+            .recording
+            .run
+            .as_mut()
+            .filter(|run| run.id == result.id)
+        else {
+            return;
+        };
+        run.finishing = true;
+        let normal = matches!(
+            result.end,
+            RecordingEnd::Stopped | RecordingEnd::ScheduleEnded | RecordingEnd::SizeLimitReached
+        );
+        if !normal {
+            self.clear_input_monitors();
+            self.report_stopped(&result, &result.end.to_string(), cx);
+            self.finish_recording(window, cx);
+            return;
+        }
+        if result.common_frames == 0 {
+            // The engine's normal completion removes only an empty run's own files and journal.
+            self.finish_recording(window, cx);
+            return;
+        }
+        if !self.result_matches(&result, window) {
+            self.report_stopped(&result, m::RESULT_CHANGED, cx);
+            self.finish_recording(window, cx);
+            return;
+        }
+        let checked = cx.background_spawn(async move {
+            let sources = probe_live(&result);
+            (result, sources)
+        });
+        self.recording.result_task = Some(cx.spawn_in(window, async move |view, cx| {
+            let (mut result, sources) = checked.await;
+            let Ok(persist) = view.update_in(cx, |app, window, cx| {
+                if !app
+                    .recording
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| run.id == result.id)
+                {
+                    return None;
+                }
+                if !app.result_matches(&result, window) {
+                    app.report_stopped(&result, m::RESULT_CHANGED, cx);
+                    app.finish_recording(window, cx);
+                    return None;
+                }
+                let recoverable = result.registration.is_some();
+                let persist = (|| {
+                    let sources = sources?;
+                    let passes = result.passes.iter().copied().enumerate().map(|(ix, pass)| {
+                        let revision = result
+                            .revision
+                            .checked_add(ix as u64)
+                            .context("Recording revision overflowed")?;
+                        passes::command(result.origin, revision, result.rate_hz, pass, &sources)
+                    });
+                    app.apply_recording_passes(passes, window, cx)?;
+                    let registration = result
+                        .registration
+                        .take()
+                        .context("Missing recording registration")?;
+                    let snapshot = app.session.to_project_file()?;
+                    let project = app.document.path.clone();
+                    app.document
+                        .persist_recording_snapshot(snapshot, project.as_deref(), registration, cx)
+                        .map_err(|error| anyhow::anyhow!("{error}"))
+                })();
+                match persist {
+                    Ok(persist) => Some(persist),
+                    Err(error) => {
+                        app.show_stopped(&result, &format!("{error:#}"), recoverable, cx);
+                        if app.session.revision() != result.revision {
+                            app.schedule_autosave(window, cx);
+                        }
+                        app.finish_recording(window, cx);
+                        None
+                    }
+                }
+            }) else {
+                return;
+            };
+            let Some(persist) = persist else {
+                return;
+            };
+            let persisted = persist.recv().await;
+            view.update_in(cx, |app, window, cx| {
+                if !app
+                    .recording
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| run.id == result.id)
+                {
+                    return;
+                }
+                match persisted {
+                    Ok(Ok(())) if result.end == RecordingEnd::SizeLimitReached => {
+                        app.show_stopped(&result, &result.end.to_string(), false, cx);
+                    }
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => app.show_stopped(&result, &error.to_string(), true, cx),
+                    Err(_) => app.show_stopped(
+                        &result,
+                        "Could not confirm the recording recovery snapshot.",
+                        true,
+                        cx,
+                    ),
+                }
+                app.finish_recording(window, cx);
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn result_matches(&self, result: &RecordingResult, window: &Window) -> bool {
+        self.recording.run.as_ref().is_some_and(|run| {
+            run.id == result.id
+                && run.window == window.window_handle().window_id()
+                && run.origin == result.origin
+                && self.session.origin() == run.origin
+                && run.revision == result.revision
+                && self.session.revision() == run.revision
+                && result.files.len() == run.tracks.len()
+                && run.tracks.iter().all(|&track| {
+                    self.session.channel(track).is_some()
+                        && result.files.iter().any(|file| file.track.track() == track)
+                })
+        })
+    }
+
+    fn finish_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.recording.run = None;
+        self.recording.result_task = None;
+        if self.error.as_deref() == Some(m::STOP_FIRST) {
+            self.error = None;
+        }
+        self.sync_audio_status(cx);
+        self.reconcile_audio_loop(cx);
+        self.refresh_waveforms(window);
+        if std::mem::take(&mut self.recording.save_pending) {
+            self.save_project(false, None, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn report_stopped(&mut self, result: &RecordingResult, cause: &str, cx: &mut Context<Self>) {
+        self.show_stopped(result, cause, result.registration.is_some(), cx);
+    }
+
+    fn show_stopped(
+        &mut self,
+        result: &RecordingResult,
+        cause: &str,
+        recoverable: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut detail = format!("{cause}\n\n{}", m::original_location(&result.directory));
+        for file in &result.files {
+            let name = self.session.channel(file.track.track()).map_or_else(
+                || m::track_id(file.track.track()),
+                |channel| channel.name().to_owned(),
+            );
+            use std::fmt::Write as _;
+            write!(
+                detail,
+                "\n\n{name} · {}\n{}",
+                m::preserved(file.frames, result.rate_hz),
+                file.path.display()
+            )
+            .expect("writing to a string cannot fail");
+        }
+        self.recording.report = Some(StoppedReport {
+            detail: detail.into(),
+            recovery: recoverable.then(|| result.directory.clone()),
+        });
+        cx.notify();
+    }
+}
+
+fn probe_live(result: &RecordingResult) -> anyhow::Result<Vec<(ChannelId, SourceInfo)>> {
+    ensure!(
+        !result.passes.is_empty(),
+        "The recording contains no complete frames to apply."
+    );
+    result
+        .files
+        .iter()
+        .map(|file| {
+            let (id, source) = probe(file)?;
+            ensure!(
+                file.finalized
+                    && source.total_frames() >= result.common_frames
+                    && source.channels() == file.track.channels()
+                    && source.rate_hz() == result.rate_hz
+                    && source.format() == PcmFormat::F32,
+                "The preserved file does not match the recording format: {}",
+                file.path.display()
+            );
+            Ok((id, source))
+        })
+        .collect()
+}

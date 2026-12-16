@@ -240,7 +240,7 @@ async fn untitled_recovery_restores_an_unsaved_project_and_save_as_cleans_it(
     assert!(!recovery.exists());
     fs::write(&recovery, backup).unwrap();
     act(cx, h, |w, cx| {
-        view.update(cx, |app, cx| app.offer_untitled_recovery(w, cx))
+        view.update(cx, |app, cx| app.offer_startup_recovery(w, cx))
     });
     cx.run_until_parked();
     assert!(cx.has_pending_prompt());

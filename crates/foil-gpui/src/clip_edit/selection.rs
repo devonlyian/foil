@@ -56,13 +56,12 @@ impl FoilApp {
         editing.primary = next_primary;
         editing.range = range;
         self.selected = channel;
-        if next_primary.is_none() {
-            self.close_clip_editor(window);
-        }
+        self.sync_take_track();
+        self.close_clip_editor(window);
     }
 
     fn close_clip_editor(&mut self, window: &Window) {
-        if self.panels.dock == Some(Dock::Edit) {
+        if self.panels.dock == Some(Dock::Edit) && !self.edit_available() {
             self.panels.set_dock(None);
             self.resize_timeline(window);
         }
@@ -212,6 +211,24 @@ impl FoilApp {
         let prior_selection = editing.selection.as_ref();
         let lost_primary = prior_primary.is_some_and(|id| self.time.clip(id).is_none());
         let (selection, focus_header, should_focus) = match delta {
+            Some(delta) if !undo && delta.action() == ClipAction::Comp => {
+                let ids: Vec<_> = delta
+                    .result_ids()
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        self.time
+                            .clip(id)
+                            .is_some_and(|clip| clip.channel() == self.selected)
+                    })
+                    .collect();
+                let selection = if ids.is_empty() {
+                    prior_selection.cloned()
+                } else {
+                    Some(Selection::Clips(ids))
+                };
+                (selection, false, false)
+            }
             Some(delta) if !undo => {
                 if delta.action() == ClipAction::Delete {
                     (None, true, true)
@@ -255,9 +272,6 @@ impl FoilApp {
             .focused(cx)
             .is_some_and(|focus| editing.timeline_focus.contains(&focus, window));
         self.set_clip_selection(selection, prior_primary, window, cx);
-        if lost_primary {
-            self.close_clip_editor(window);
-        }
         if !should_focus {
             return;
         }
@@ -302,7 +316,14 @@ fn undo_affects_selection(
                 }
                 let source =
                     clip.source_time_range()?.start.ticks() + (start.ticks() - span.start.ticks());
-                Some((clip.id(), clip.channel(), start, end, source))
+                Some((
+                    clip.id(),
+                    clip.channel(),
+                    clip.take_id(),
+                    start,
+                    end,
+                    source,
+                ))
             };
             delta
                 .before()

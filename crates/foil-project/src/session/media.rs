@@ -30,7 +30,7 @@ impl MediaRelink {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RelinkDelta {
     action: RelinkAction,
@@ -38,6 +38,17 @@ pub struct RelinkDelta {
 }
 
 impl RelinkDelta {
+    pub(crate) fn rebase_recordings(delta: &mut Arc<Self>, changes: &RecordingRebases<'_>) {
+        if delta.changes.iter().any(|(before, after)| {
+            changes.replacement(before).is_some() || changes.replacement(after).is_some()
+        }) {
+            for (before, after) in &mut Arc::make_mut(delta).changes {
+                changes.apply(before);
+                changes.apply(after);
+            }
+        }
+    }
+
     pub const fn action(&self) -> RelinkAction {
         self.action
     }
@@ -82,6 +93,14 @@ impl Session {
             {
                 return Err(EditError::MediaMismatch(source.canonical_path));
             }
+            if source.format() != PcmFormat::F32
+                && self
+                    .takes
+                    .iter()
+                    .any(|take| take.media() == id && take.kind() == TakeKind::Recorded)
+            {
+                return Err(EditError::InvalidSource(source.canonical_path));
+            }
             if !before.offline && *original == source {
                 continue;
             }
@@ -109,7 +128,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::fixtures::{NEW_TRACK, add, batch, media, source},
+        super::fixtures::{NEW_TRACK, add, at, batch, media, recording_source, source},
         *,
     };
 
@@ -177,6 +196,52 @@ mod tests {
             Session::demo().execute(Command::RelinkMedia(stale)),
             Err(EditError::Unavailable)
         );
+    }
+
+    #[test]
+    fn locating_an_inactive_recording_requires_a_float_source() {
+        let mut session = Session::empty();
+        session.execute(Command::AddAudioTrack).unwrap();
+        let track = session.channels()[0].id();
+        let original = recording_source("missing.wav", 48_000);
+        session
+            .execute(Command::RecordPass(
+                RecordedPass::new(
+                    session.origin(),
+                    session.revision(),
+                    Time::ZERO..at(1),
+                    vec![RecordedTrack::new(track, original.clone(), Time::ZERO)],
+                )
+                .with_activation(false),
+            ))
+            .unwrap();
+        let id = session.takes()[0].media();
+        let mut restored =
+            Session::from_project_file(session.to_project_file().unwrap(), None, vec![None])
+                .unwrap();
+        let mut wrong = original.clone();
+        wrong.format = PcmFormat::I32;
+        let relink = |session: &Session, source| {
+            Command::RelinkMedia(MediaRelink::new(
+                session,
+                RelinkAction::Locate,
+                vec![(id, source)],
+            ))
+        };
+        assert!(matches!(
+            restored.execute(relink(&restored, wrong)),
+            Err(EditError::InvalidSource(_))
+        ));
+        assert!(restored.media(id).unwrap().is_offline());
+        let right = recording_source("located.wav", 48_000);
+        restored.execute(relink(&restored, right.clone())).unwrap();
+        assert_eq!(
+            restored.media_in_use().next().unwrap().fingerprint(),
+            &right
+        );
+        assert_eq!(restored.media_for_playback().count(), 0);
+        restored.execute(Command::Undo).unwrap();
+        assert!(restored.media(id).unwrap().is_offline());
     }
 
     #[test]

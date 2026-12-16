@@ -17,8 +17,12 @@ struct Fake {
     millis: AtomicU64,
     clock_reads: AtomicU64,
     output: Mutex<Output>,
+    input: Mutex<Option<Capture>>,
     catalogs: AtomicU64,
     secondary_connected: AtomicBool,
+    input_connected: AtomicBool,
+    input_denied: AtomicBool,
+    input_starts: AtomicU64,
 }
 
 #[derive(Default)]
@@ -80,6 +84,54 @@ impl OutputBackend for Backend {
     fn now(&self) -> Instant {
         self.0.clock_reads.fetch_add(1, Relaxed);
         self.0.start_time + Duration::from_millis(self.0.millis.load(Relaxed))
+    }
+}
+
+struct InputStream(Arc<Fake>);
+
+impl Drop for InputStream {
+    fn drop(&mut self) {
+        drop(self.0.input.lock().unwrap().take());
+    }
+}
+
+impl InputBackend for Backend {
+    type InputStream = InputStream;
+
+    fn input_catalog(&mut self) -> DeviceCatalog {
+        let mut catalog = manual::input_catalog(HZ);
+        if !self.0.input_connected.load(Relaxed) {
+            catalog.devices.clear();
+        }
+        catalog
+    }
+
+    fn start_input(
+        &mut self,
+        config: &InputConfig,
+        capture: Capture,
+    ) -> Result<DeviceStream<Self::InputStream>, cpal::Error> {
+        if self.0.input_denied.load(Relaxed) {
+            return Err(cpal::Error::new(ErrorKind::PermissionDenied));
+        }
+        if !self
+            .input_catalog()
+            .devices
+            .iter()
+            .any(|record| &record.id == config.choice().id())
+        {
+            return Err(cpal::Error::new(ErrorKind::DeviceNotAvailable));
+        }
+        self.0.input_starts.fetch_add(1, Relaxed);
+        let telemetry = Arc::clone(capture.telemetry());
+        let mut input = self.0.input.lock().unwrap();
+        assert!(input.is_none());
+        *input = Some(capture);
+        Ok(DeviceStream {
+            telemetry,
+            _stream: InputStream(Arc::clone(&self.0)),
+            estimated_frames: Some(128),
+        })
     }
 }
 
@@ -169,8 +221,12 @@ fn setup() -> (AudioEngine, Arc<Fake>, Arc<Source>) {
         millis: AtomicU64::new(0),
         clock_reads: AtomicU64::new(0),
         output: Mutex::default(),
+        input: Mutex::default(),
         catalogs: AtomicU64::new(0),
         secondary_connected: AtomicBool::new(true),
+        input_connected: AtomicBool::new(true),
+        input_denied: AtomicBool::new(false),
+        input_starts: AtomicU64::new(0),
     });
     let mut engine = AudioEngine::with_backend(Backend(Arc::clone(&fake))).unwrap();
     let source = Arc::new(Source {
@@ -189,6 +245,277 @@ fn setup() -> (AudioEngine, Arc<Fake>, Arc<Source>) {
         .unwrap();
     engine.publish();
     (engine, fake, source)
+}
+
+#[test]
+fn input_refresh_is_independent_of_output_refresh_and_does_not_open_input() {
+    let (mut engine, fake, _) = setup();
+    let initial = until(|| {
+        let status = engine.poll();
+        (!status.catalog.devices.is_empty() && !status.input_catalog.devices.is_empty())
+            .then_some(status)
+    });
+    let epoch = initial.epoch;
+    let output_refreshes = fake.catalogs.load(Relaxed);
+    fake.input_connected.store(false, Relaxed);
+    engine.refresh_inputs();
+    let refreshed = until(|| {
+        let status = engine.poll();
+        status.input_catalog.devices.is_empty().then_some(status)
+    });
+    assert_eq!(refreshed.epoch, epoch);
+    assert!(Arc::ptr_eq(&refreshed.catalog, &initial.catalog));
+    assert_eq!(fake.catalogs.load(Relaxed), output_refreshes);
+    assert_eq!(fake.input_starts.load(Relaxed), 0);
+    engine.shutdown();
+    engine.join().unwrap();
+}
+
+#[test]
+fn input_start_rejects_denial_and_device_removal_without_an_output_fault() {
+    use crate::{InputChoice, InputRoute, InputSetup, TrackInput, resolve_input};
+    use foil_project::session::ChannelId;
+
+    let (engine, fake, _) = setup();
+    let catalog = manual::input_catalog(HZ);
+    let id = catalog.devices[0].id.clone();
+    let choice = InputChoice::new(id, 1, BufferChoice::Default);
+    let config = resolve_input(&catalog, &choice, HZ).unwrap();
+    let setup = InputSetup::new(
+        choice,
+        vec![TrackInput::new(
+            ChannelId::Audio(0),
+            InputRoute::Mono(0),
+            false,
+            true,
+        )],
+        0,
+    );
+    let (notify, _) = async_channel::bounded(1);
+    let mut control = Control::new(
+        Backend(Arc::clone(&fake)),
+        Arc::default(),
+        Arc::default(),
+        notify,
+        Arc::default(),
+    );
+    let open = |control: &mut Control<Backend>| {
+        let (capture, pipes) = Capture::new(&config, &setup, false, fake.start_time).unwrap();
+        control.start_input(&config, capture).map(|()| pipes)
+    };
+    fake.input_denied.store(true, Relaxed);
+    assert!(matches!(
+        open(&mut control),
+        Err(AudioError::InputStream(message)) if message.contains("System Settings")
+    ));
+    assert_eq!(control.status.last_error, None);
+    assert!(control.active_input.is_none());
+
+    fake.input_denied.store(false, Relaxed);
+    fake.input_connected.store(false, Relaxed);
+    assert!(matches!(
+        open(&mut control),
+        Err(AudioError::InputStream(message)) if message.contains("Refresh inputs")
+    ));
+    assert_eq!(control.status.last_error, None);
+    assert_eq!(fake.input_starts.load(Relaxed), 0);
+
+    fake.input_connected.store(true, Relaxed);
+    let _pipes = open(&mut control).unwrap();
+    let telemetry = Arc::clone(&control.active_input.as_ref().unwrap().telemetry);
+    telemetry.error(ErrorKind::Xrun);
+    telemetry.error(ErrorKind::DeviceNotAvailable);
+    control.observe_input();
+    assert!(control.active_input.is_none());
+    assert_eq!(control.status.input_xruns, 1);
+    assert_eq!(control.status.xruns, 0);
+    assert_eq!(control.status.last_error, None);
+    engine.shutdown();
+    engine.join().unwrap();
+}
+
+#[test]
+fn recording_device_heartbeat_finalizes_once_without_restarting() {
+    use crate::{
+        InputChoice, InputRoute, RecordSchedule, RecordingDestination, RecordingEnd, TrackInput,
+    };
+    use foil_project::session::Command;
+
+    let (mut engine, fake, _) = setup();
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    engine.set_project(&session).unwrap();
+    let id = until(|| {
+        engine
+            .poll()
+            .input_catalog
+            .devices
+            .first()
+            .map(|device| device.id.clone())
+    });
+    let input = InputSetup::new(
+        InputChoice::new(id, 1, BufferChoice::Default),
+        vec![TrackInput::new(track, InputRoute::Mono(0), true, false)],
+        0,
+    );
+    let request = engine
+        .start_recording(
+            RecordingPlan::new(
+                &session,
+                input,
+                RecordSchedule::new(Time::ZERO, None, None, 0, false),
+                RecordingDestination::new(directory.path().join("recovery"), None),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    until(|| engine.poll().actual_input.is_some().then_some(()));
+    assert!(fake.output.lock().unwrap().callback.is_none());
+    fake.input
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .capture_manual(&[0.5; 256], 1, 0);
+    ready(&mut engine);
+    fake.render(&mut [[0.; 2]; 128]);
+    fake.settle(&engine);
+    fake.advance(&engine, 1_500);
+    fake.input.lock().unwrap().as_mut().unwrap().capture_manual(
+        &[0.5; 128],
+        1,
+        256 * 1_000_000_000 / u64::from(HZ),
+    );
+    fake.settle(&engine);
+    fake.advance(&engine, 501);
+
+    let result = until(|| engine.take_recording_result());
+    assert_eq!(result.id, request);
+    assert_eq!(result.common_frames, 128);
+    assert!(
+        matches!(&result.end, RecordingEnd::Failed(message) if message.contains("audio output stopped responding"))
+    );
+    assert!(result.registration.is_some());
+    applied(&engine, PlaybackState::Stopped);
+    assert!(engine.take_recording_result().is_none());
+    assert_eq!(fake.input_starts.load(Relaxed), 1);
+    let status = engine.poll();
+    assert!(status.actual.is_none() && status.actual_input.is_none());
+    assert_eq!(status.position_frames, None);
+    assert_eq!(status.position(), Time::from_frames(128, HZ).unwrap());
+    finish(engine);
+}
+
+#[test]
+fn recording_denied_after_storage_preparation_discards_the_empty_run() {
+    use crate::{
+        InputChoice, InputRoute, RecordSchedule, RecordingDestination, RecordingEnd, TrackInput,
+    };
+    use foil_project::session::Command;
+
+    let (mut engine, fake, _) = setup();
+    let directory = tempfile::tempdir().unwrap();
+    let recovery = directory.path().join("recovery");
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    engine.set_project(&session).unwrap();
+    let input = until(|| {
+        engine
+            .poll()
+            .input_catalog
+            .devices
+            .first()
+            .map(|device| device.id.clone())
+    });
+    fake.input_denied.store(true, Relaxed);
+    let setup = InputSetup::new(
+        InputChoice::new(input, 1, BufferChoice::Default),
+        vec![TrackInput::new(
+            session.channels()[0].id(),
+            InputRoute::Mono(0),
+            true,
+            false,
+        )],
+        0,
+    );
+    let plan = RecordingPlan::new(
+        &session,
+        setup,
+        RecordSchedule::new(Time::ZERO, None, None, 0, false),
+        RecordingDestination::new(recovery.clone(), None),
+    )
+    .unwrap();
+    engine.start_recording(plan).unwrap();
+    let result = until(|| engine.take_recording_result());
+    assert!(
+        matches!(&result.end, RecordingEnd::Failed(message) if message.contains("System Settings"))
+    );
+    assert!(result.registration.is_none() && !result.directory.exists());
+    assert!(
+        crate::recording::RecordingJournal::new(recovery)
+            .leftovers()
+            .is_empty()
+    );
+    finish(engine);
+}
+
+#[test]
+fn recording_monitor_reuses_both_streams_across_a_playing_clip_edit() {
+    use crate::{InputChoice, InputRoute, TrackInput};
+    use foil_project::session::ChannelId;
+
+    let (mut engine, fake, source) = setup();
+    let input = until(|| {
+        engine
+            .poll()
+            .input_catalog
+            .devices
+            .first()
+            .map(|device| device.id.clone())
+    });
+    let track = ChannelId::Audio(800);
+    engine
+        .set_input(Some(InputSetup::new(
+            InputChoice::new(input, 1, BufferChoice::Default),
+            vec![TrackInput::new(track, InputRoute::Mono(0), false, true)],
+            0,
+        )))
+        .unwrap();
+    until(|| engine.poll().monitoring.then_some(()));
+    engine.play().unwrap();
+    ready(&mut engine);
+    fake.render(&mut [[0.; 2]; 64]);
+
+    let previous = engine.client.request.plan.clone();
+    prepare_clip_edit(&mut engine, &source, 32);
+    engine.reconcile_input(previous.as_deref());
+    engine.publish();
+    fake.render(&mut []); // Return queued pages from the previous epoch.
+    ready(&mut engine);
+    assert_eq!(fake.input_starts.load(Relaxed), 1);
+    assert_eq!(fake.output.lock().unwrap().starts.len(), 1);
+
+    // After the transport stops, the same renderer must use the edited graph's live controls.
+    engine.stop();
+    let plan = engine.client.request.plan.as_ref().unwrap();
+    let mut mix = engine.client.mix.clone();
+    mix.structure = plan.structure;
+    mix.tracks[0].pan_percent = -100.;
+    engine.client.sync_mix(&mix, None).unwrap();
+    applied(&engine, PlaybackState::Stopped);
+    {
+        let mut input = fake.input.lock().unwrap();
+        let input = input.as_mut().unwrap();
+        input.capture_manual(&[0.5; 128], 1, 0);
+        input.capture_manual(&[0.5; 128], 1, 128 * 1_000_000_000 / u64::from(HZ));
+    }
+    let mut rendered = [[0.; 2]; 64];
+    fake.render(&mut rendered);
+    assert_eq!(rendered, [[0.5, 0.]; 64]);
+    finish(engine);
 }
 
 fn prepare_clip_edit(engine: &mut AudioEngine, source: &Arc<Source>, source_offset_frames: u64) {

@@ -491,6 +491,9 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.recording_busy() {
+            return;
+        }
         match event {
             SliderEvent::Change(value) => {
                 if self.adjustments.releasing != Some(id)
@@ -576,6 +579,9 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.refuse_during_recording(cx) {
+            return;
+        }
         self.end_adjustment_drag(window, cx);
         let Some(control) = self.adjustments.controls.get(&id) else {
             return;
@@ -783,6 +789,7 @@ impl FoilApp {
             );
         let body = Slider::new(state)
             .axis(axis)
+            .disabled(self.recording_busy())
             .track_focus(&control.focus)
             .accessibility_label(control.name.clone())
             .size_full()
@@ -885,6 +892,9 @@ impl FoilApp {
     }
 
     fn open_numeric(&mut self, control: ControlId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_during_recording(cx) {
+            return;
+        }
         self.end_adjustment_drag(window, cx);
         let Some(value) = self.session.value(control.0) else {
             return;

@@ -84,14 +84,21 @@ fn main() {
                 cx.quit();
                 return;
             }
+            let data = dirs::data_local_dir().map(|dir| dir.join("Foil"));
             cx.set_global(document::RecoveryDir(
-                dirs::data_local_dir().map(|dir| dir.join("Foil").join("recovery")),
+                data.as_ref().map(|dir| dir.join("recovery")),
+            ));
+            cx.set_global(document::ExportRecords(
+                data.map(|dir| foil_audio::ExportJournal::new(dir.join("exports"))),
             ));
             let open = open_app(arrange_options(cx), SessionMode::Audio, cx);
             cx.spawn(async move |cx| {
                 let (handle, view) = open.await?;
                 handle.update(cx, |_, window, cx| {
-                    view.update(cx, |app, cx| app.offer_untitled_recovery(window, cx));
+                    view.update(cx, |app, cx| {
+                        app.sweep_exports(cx);
+                        app.offer_untitled_recovery(window, cx);
+                    });
                 })?;
                 anyhow::Ok(())
             })

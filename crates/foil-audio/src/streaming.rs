@@ -441,6 +441,15 @@ struct Cache {
 }
 
 impl Cache {
+    fn new() -> Self {
+        Self {
+            checked: HashSet::new(),
+            readers: Lru::new(READER_LIMIT),
+            pages: Lru::new(CACHE_PAGES),
+            origin: None,
+        }
+    }
+
     fn invalidate(&mut self, failed: MediaKey) {
         self.readers.retain(|ReaderKey(media, _)| media != failed);
         self.pages
@@ -534,12 +543,7 @@ pub(crate) struct DiskPump {
 impl DiskPump {
     pub fn new(signals: Arc<Signals>) -> Self {
         Self {
-            cache: Cache {
-                checked: HashSet::new(),
-                readers: Lru::new(READER_LIMIT),
-                pages: Lru::new(CACHE_PAGES),
-                origin: None,
-            },
+            cache: Cache::new(),
             pipe: None,
             cursor: None,
             signals,
@@ -645,6 +649,53 @@ impl DiskPump {
             .map(|(_, page)| size_of_val(page.frames.as_ref()))
             .sum();
         (self.cache.readers.values.len(), pcm_bytes)
+    }
+}
+
+/// Reads the pages playback would read, on the calling thread.
+pub(crate) struct PageReader {
+    cursor: Cursor,
+    cache: Cache,
+    signals: Signals,
+    page: Box<Page>,
+}
+
+impl PageReader {
+    pub fn new(plan: Arc<Prepared>, opener: Arc<dyn SourceOpener>, at: u64) -> Self {
+        // This reader owns its gate, so nothing else can supersede or stop the epoch.
+        let signals = Signals::default();
+        signals.request(1, Gate::Running);
+        Self {
+            cursor: Cursor::new(ReadRequest {
+                epoch: 1,
+                plan,
+                opener,
+                at,
+                loop_range: None,
+                repeat_short: false,
+            }),
+            cache: Cache::new(),
+            signals,
+            page: Box::new(Page::new()),
+        }
+    }
+
+    /// Returns `None` once the cursor reaches the end of the last clip.
+    pub fn next_page(&mut self) -> Result<Option<&Page>, String> {
+        // `fill` would keep producing empty pages from a start at or past the end.
+        if self.cursor.at >= self.cursor.request.plan.end {
+            return Ok(None);
+        }
+        match self
+            .cursor
+            .fill(&mut self.page, &mut self.cache, &self.signals)
+        {
+            Ok(()) => Ok(Some(&self.page)),
+            Err(ReadFailure::Media(_, message)) => Err(message),
+            Err(ReadFailure::Superseded) => {
+                Err("The export was interrupted while reading media.".into())
+            }
+        }
     }
 }
 

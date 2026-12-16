@@ -1,5 +1,7 @@
 use std::fmt::{self, Display};
 
+use foil_audio::{ExportDepth, LeftoverExport};
+
 pub(crate) const MENU: &str = "Project";
 pub(crate) const NEW: &str = "New project";
 pub(crate) const OPEN: &str = "Open…";
@@ -31,6 +33,97 @@ pub(crate) const COLLECT_NONE: &str = "All media is already in the project folde
 pub(crate) const RECOVER_UNTITLED: &str = "Recover the unsaved project?";
 pub(crate) const RECOVER_DETAIL: &str =
     "Foil found changes from the last session that were not saved.";
+pub(crate) const EXPORT: &str = "Export WAV…";
+pub(crate) const EXPORT_CANCEL: &str = "Cancel export";
+pub(crate) const EXPORT_TITLE: &str = "Export WAV";
+pub(crate) const EXPORT_RANGE: &str = "Range";
+pub(crate) const EXPORT_WHOLE: &str = "Whole song";
+pub(crate) const EXPORT_NO_LOOP: &str = "Loop range (none set)";
+pub(crate) const EXPORT_DEPTH: &str = "Bit depth";
+pub(crate) const EXPORT_START: &str = "Export…";
+pub(crate) const EXPORT_CANCELING: &str = "Canceling export…";
+pub(crate) const EXPORTING: &str = "Exporting…";
+pub(crate) const EXPORT_CANCELED: &str = "Export canceled. No file was written.";
+pub(crate) const EXPORT_BLOCKS: &str = "Finish or cancel the export first.";
+
+pub(crate) const fn depth(depth: ExportDepth) -> &'static str {
+    match depth {
+        ExportDepth::Pcm16 => "16-bit",
+        ExportDepth::Pcm24 => "24-bit",
+        ExportDepth::Float32 => "32-bit float",
+    }
+}
+
+pub(crate) fn export_file(project: &str) -> String {
+    format!("{project}.wav")
+}
+
+pub(crate) fn export_length(length: &str) -> String {
+    format!("Length {length}")
+}
+
+pub(crate) fn exporting_file(file: &str) -> String {
+    format!("Exporting “{file}”…")
+}
+
+pub(crate) fn export_percent(done: u64, total: u64) -> String {
+    let percent = u128::from(done) * 100 / u128::from(total.max(1));
+    format!("{percent}%")
+}
+
+pub(crate) fn exporting(file: &str, done: u64, total: u64) -> String {
+    format!("{} {}", exporting_file(file), export_percent(done, total))
+}
+
+pub(crate) fn exported(file: &str) -> String {
+    format!("Exported “{file}”.")
+}
+
+pub(crate) fn exported_clipped(file: &str, peak_db: f32) -> String {
+    format!(
+        "Exported “{file}”, but the mix peaked at +{peak_db:.1} dBFS and was clipped. Lower the Master gain and export again."
+    )
+}
+
+/// Error sources disagree on a final period; strip it so each message adds exactly one.
+fn clause(e: &impl Display) -> String {
+    let mut text = e.to_string();
+    if text.ends_with('.') {
+        text.pop();
+    }
+    text
+}
+
+pub(crate) fn export_error(e: &impl Display) -> String {
+    format!("Could not export: {}.", clause(e))
+}
+
+pub(crate) fn export_file_error(file: &str, e: &impl Display) -> String {
+    format!("Could not export “{file}”: {}.", clause(e))
+}
+
+pub(crate) fn export_exists(file: &str) -> String {
+    format!("“{file}” already exists. Choose it in the file dialog to replace it.")
+}
+
+pub(crate) fn leftover_exports(first: &LeftoverExport, count: usize) -> String {
+    let path = first.path.display();
+    let reason = clause(&first.error);
+    if count == 1 {
+        format!("Could not remove the unfinished export “{path}”: {reason}. Delete it manually.")
+    } else {
+        format!(
+            "Could not remove {count} unfinished exports, including “{path}”: {reason}. Delete them manually."
+        )
+    }
+}
+
+pub(crate) fn export_cancel_error(file: &str, e: &impl Display) -> String {
+    format!(
+        "Export canceled, but the unfinished file for “{file}” could not be removed: {}.",
+        clause(e)
+    )
+}
 
 pub(crate) fn collecting(done: usize, total: usize) -> String {
     format!("Collecting media… {done} of {total}")

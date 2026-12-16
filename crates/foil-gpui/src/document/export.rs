@@ -1,0 +1,616 @@
+use std::{ops::Range, time::Duration};
+
+use foil_audio::{EXPORT_RATES_HZ, ExportDepth, ExportJob, ExportJournal, ExportSettings, peak_db};
+use foil_project::time::{TICKS_PER_SECOND, Time};
+use gpui_kit::{
+    assets::IconName,
+    base::FocusTrapElement as _,
+    component::{Disableable as _, button::ButtonVariants as _, tooltip::Tooltip},
+};
+
+use super::*;
+use crate::{
+    arrange::{button, row},
+    import::{RequestFocus, import_backdrop, import_card},
+    messages::{import::file_name, output, transport},
+    mixer::icon_button,
+    output::choice_row,
+    theme::{MONO, unit},
+};
+
+const DEPTHS: [ExportDepth; 3] = [ExportDepth::Pcm16, ExportDepth::Pcm24, ExportDepth::Float32];
+const DEFAULT_RATE_HZ: u32 = 48_000;
+/// Audio per background step; progress and cancellation are checked between steps.
+const STEP_SECONDS: u64 = 10;
+/// Room for the progress action and file name before the name is shortened.
+const EXPORT_NAME_WIDTH: f32 = 200.;
+/// Flex shrink weight of the export text against the other toolbar statuses (weight 1).
+/// Shrinking is proportional, so the weight must be small enough that the text loses no
+/// visible width while any neighbour can still give some; a single lost pixel cuts a letter.
+const EXPORT_TEXT_SHRINK: f32 = 0.001;
+
+/// Where running exports are recorded, so the next launch can remove what a killed one left.
+/// `None` keeps no records, as in tests.
+pub(crate) struct ExportRecords(pub(crate) Option<ExportJournal>);
+impl Global for ExportRecords {}
+
+#[derive(Default)]
+pub(crate) struct ExportState {
+    dialog: Option<ExportDialog>,
+    running: Option<Running>,
+    /// The file dialog wait, then the render loop. Dropping it abandons either.
+    task: Option<Task<()>>,
+    outcome: Option<Outcome>,
+}
+
+struct ExportDialog {
+    restore: Option<FocusHandle>,
+    loop_only: bool,
+    rate_hz: u32,
+    depth: ExportDepth,
+    error: Option<SharedString>,
+    picking: bool,
+}
+
+struct Running {
+    file: SharedString,
+    done_frames: u64,
+    total_frames: u64,
+    canceling: bool,
+    /// New, Open or Close was refused; the status says so in place of the file name.
+    refused: bool,
+}
+
+enum Outcome {
+    Finished(SharedString),
+    Failed(SharedString),
+}
+
+enum Step {
+    Continue,
+    Cancel,
+    Stale,
+}
+
+impl ExportState {
+    pub(crate) fn modal(&self) -> bool {
+        self.dialog.is_some()
+    }
+}
+
+fn pick_range(app: &mut FoilApp, loop_only: bool, cx: &mut Context<FoilApp>) {
+    app.edit_export_dialog(cx, |dialog| dialog.loop_only = loop_only);
+}
+
+fn pick_rate(app: &mut FoilApp, rate_hz: u32, cx: &mut Context<FoilApp>) {
+    app.edit_export_dialog(cx, |dialog| dialog.rate_hz = rate_hz);
+}
+
+fn pick_depth(app: &mut FoilApp, depth: ExportDepth, cx: &mut Context<FoilApp>) {
+    app.edit_export_dialog(cx, |dialog| dialog.depth = depth);
+}
+
+impl FoilApp {
+    pub(crate) fn exporting(&self) -> bool {
+        self.document.export.running.is_some()
+    }
+
+    pub(crate) fn allows_export(&self) -> bool {
+        self.allows_document() && !self.exporting() && self.session.end_time() != Time::ZERO
+    }
+
+    pub(crate) fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.allows_export() {
+            return;
+        }
+        let rate_hz = self
+            .audio
+            .as_ref()
+            .and_then(|audio| audio.status.actual.as_ref())
+            .map(|config| config.choice.rate_hz)
+            .filter(|rate_hz| EXPORT_RATES_HZ.contains(rate_hz))
+            .unwrap_or(DEFAULT_RATE_HZ);
+        self.document.export.dialog = Some(ExportDialog {
+            restore: window.focused(cx),
+            loop_only: false,
+            rate_hz,
+            depth: ExportDepth::Pcm24,
+            error: None,
+            picking: false,
+        });
+        self.document.export.outcome = None;
+        self.document.trap.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_export(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(dialog) = self.document.export.dialog.take() else {
+            return false;
+        };
+        if dialog.picking {
+            self.document.export.task = None;
+        }
+        RequestFocus(dialog.restore).restore(&self.focus, window, cx);
+        cx.notify();
+        true
+    }
+
+    fn edit_export_dialog(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut ExportDialog)) {
+        if let Some(dialog) = &mut self.document.export.dialog {
+            edit(dialog);
+            dialog.error = None;
+            cx.notify();
+        }
+    }
+
+    /// The range the dialog exports. A loop range that has disappeared falls back to the song.
+    fn export_range(&self, dialog: &ExportDialog) -> Option<Range<Time>> {
+        self.loop_region().filter(|_| dialog.loop_only)
+    }
+
+    fn confirm_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.document.export.dialog.as_ref().filter(|d| !d.picking) else {
+            return;
+        };
+        let settings = ExportSettings {
+            range: self.export_range(dialog),
+            rate_hz: dialog.rate_hz,
+            depth: dialog.depth,
+        };
+        // The job pins this revision; edits made while the file dialog is open are not exported.
+        let job = ExportJob::prepare(&self.session, &settings);
+        let suggested = m::export_file(&self.project_name());
+        let dir = self
+            .document
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(dirs::document_dir)
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let Some(dialog) = &mut self.document.export.dialog else {
+            return;
+        };
+        let job = match job {
+            Ok(job) => job,
+            Err(error) => {
+                dialog.error = Some(m::export_error(&error).into());
+                cx.notify();
+                return;
+            }
+        };
+        dialog.error = None;
+        dialog.picking = true;
+        let selection = cx.prompt_for_new_path(&dir, Some(&suggested));
+        self.document.export.task = Some(cx.spawn_in(window, async move |view, cx| {
+            let selected = selection.await;
+            view.update_in(cx, move |app, window, cx| {
+                let Some(dialog) = &mut app.document.export.dialog else {
+                    return;
+                };
+                dialog.picking = false;
+                match selected {
+                    Ok(Ok(Some(path))) => {
+                        app.close_export(window, cx);
+                        app.render_export(job, path, window, cx);
+                        return;
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => dialog.error = Some(m::picker_error(&e).into()),
+                    Err(_) => dialog.error = Some(m::PICKER_LOST.into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Renders `job` to `path` in background steps while editing and playback continue.
+    pub(crate) fn render_export(
+        &mut self,
+        job: ExportJob,
+        mut path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let has_extension = path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("wav"));
+        if !has_extension {
+            path.as_mut_os_string().push(".wav");
+        }
+        let file: SharedString = file_name(&path).into();
+        // The file dialog confirmed replacing the chosen name, not the one with `.wav` added.
+        if !has_extension && path.symlink_metadata().is_ok() {
+            self.document.export.outcome = Some(Outcome::Failed(m::export_exists(&file).into()));
+            cx.notify();
+            return;
+        }
+        let origin = self.session.origin();
+        let step_frames = u64::from(job.rate_hz()) * STEP_SECONDS;
+        self.document.export.running = Some(Running {
+            file: file.clone(),
+            done_frames: 0,
+            total_frames: job.frame_count(),
+            canceling: false,
+            refused: false,
+        });
+        self.document.export.outcome = None;
+        let journal = cx
+            .try_global::<ExportRecords>()
+            .and_then(|records| records.0.clone());
+        self.document.export.task = Some(cx.spawn_in(window, async move |view, cx| {
+            let start = cx.background_spawn(async move { job.start(&path, journal.as_ref()) });
+            let outcome = match start.await {
+                Err(error) => Outcome::Failed(m::export_file_error(&file, &error).into()),
+                Ok(mut run) => loop {
+                    let done = run.done_frames();
+                    let step = view
+                        .update_in(cx, |app, _, cx| app.export_step(origin, done, cx))
+                        .unwrap_or(Step::Stale);
+                    match step {
+                        Step::Stale => {
+                            // Nobody shows the result; remove the unfinished file off the
+                            // foreground thread.
+                            cx.background_spawn(async move { drop(run) }).detach();
+                            return;
+                        }
+                        Step::Cancel => {
+                            break match cx.background_spawn(async move { run.discard() }).await {
+                                Ok(()) => Outcome::Finished(m::EXPORT_CANCELED.into()),
+                                Err(error) => {
+                                    Outcome::Failed(m::export_cancel_error(&file, &error).into())
+                                }
+                            };
+                        }
+                        Step::Continue if run.is_complete() => {
+                            break match cx.background_spawn(async move { run.finish() }).await {
+                                Ok(summary) if summary.clipped() => Outcome::Finished(
+                                    m::exported_clipped(&file, peak_db(summary.peak)).into(),
+                                ),
+                                Ok(_) => Outcome::Finished(m::exported(&file).into()),
+                                Err(error) => {
+                                    Outcome::Failed(m::export_file_error(&file, &error).into())
+                                }
+                            };
+                        }
+                        Step::Continue => {
+                            match cx
+                                .background_spawn(async move { run.advance(step_frames) })
+                                .await
+                            {
+                                Ok(next) => run = next,
+                                Err(error) => {
+                                    break Outcome::Failed(
+                                        m::export_file_error(&file, &error).into(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                },
+            };
+            view.update_in(cx, |app, _, cx| {
+                if app.session.origin() != origin {
+                    return;
+                }
+                let export = &mut app.document.export;
+                export.running = None;
+                export.task = None;
+                export.outcome = Some(outcome);
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn export_step(&mut self, origin: u64, done_frames: u64, cx: &mut Context<Self>) -> Step {
+        if self.session.origin() != origin {
+            return Step::Stale;
+        }
+        let Some(running) = &mut self.document.export.running else {
+            return Step::Stale;
+        };
+        if running.canceling {
+            return Step::Cancel;
+        }
+        running.done_frames = done_frames;
+        cx.notify();
+        Step::Continue
+    }
+
+    /// Removes unfinished exports that a killed launch left beside their destinations. Files
+    /// that remain are reported in the toolbar and tried again at the next launch.
+    pub(crate) fn sweep_exports(&mut self, cx: &mut Context<Self>) {
+        let Some(journal) = cx
+            .try_global::<ExportRecords>()
+            .and_then(|records| records.0.clone())
+        else {
+            return;
+        };
+        let sweep = cx.background_spawn(async move { journal.sweep() });
+        // The sweep is per launch, not per project: it continues if the project is replaced.
+        cx.spawn(async move |view, cx| {
+            let leftovers = sweep.await;
+            let Some(first) = leftovers.first() else {
+                return;
+            };
+            let message = m::leftover_exports(first, leftovers.len());
+            view.update(cx, |app, cx| {
+                let export = &mut app.document.export;
+                if export.running.is_none() {
+                    export.outcome = Some(Outcome::Failed(message.into()));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Refuses a command that would replace or close the project while an export runs.
+    /// The refusal sits in the export status beside Cancel, where the way out is.
+    pub(crate) fn refuse_during_export(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(running) = &mut self.document.export.running else {
+            return false;
+        };
+        running.refused = true;
+        cx.notify();
+        true
+    }
+
+    /// Stops at the next step boundary and removes the unfinished file.
+    pub(crate) fn cancel_export(&mut self, cx: &mut Context<Self>) {
+        if let Some(running) = &mut self.document.export.running
+            && !running.canceling
+        {
+            running.canceling = true;
+            cx.notify();
+        }
+    }
+
+    /// Toolbar items for the export. They are direct toolbar children: a nested row would keep
+    /// its unwrapped text width as its minimum and push the percentage and Cancel out of a
+    /// narrow window. `compact` drops the file name.
+    pub(crate) fn export_feedback(&self, compact: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let export = &self.document.export;
+        let p = palette(cx);
+        if let Some(running) = &export.running {
+            let label: SharedString = if running.canceling {
+                m::EXPORT_CANCELING.into()
+            } else {
+                let progress =
+                    m::exporting(&running.file, running.done_frames, running.total_frames);
+                if running.refused {
+                    format!("{progress} {}", m::EXPORT_BLOCKS).into()
+                } else {
+                    progress.into()
+                }
+            };
+            let action: SharedString = if running.canceling {
+                m::EXPORT_CANCELING.into()
+            } else if running.refused {
+                m::EXPORT_BLOCKS.into()
+            } else if compact {
+                m::EXPORTING.into()
+            } else {
+                m::exporting_file(&running.file).into()
+            };
+            // Neighbouring statuses shrink first; this text gives way only once they are gone.
+            // The percentage and Cancel never shrink. Narrow windows cut the text, so hovering
+            // shows it whole.
+            let tip: SharedString = if running.canceling || running.refused {
+                action.clone()
+            } else {
+                m::exporting_file(&running.file).into()
+            };
+            let mut items = vec![
+                div()
+                    .id("export-progress")
+                    .role(Role::Status)
+                    .test_support()
+                    .aria_label(label)
+                    .min_w_0()
+                    .flex_shrink(EXPORT_TEXT_SHRINK)
+                    .when(!running.refused, |action| {
+                        action.max_w(unit(EXPORT_NAME_WIDTH))
+                    })
+                    .truncate()
+                    .text_color(p.secondary)
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .child(action)
+                    .into_any_element(),
+            ];
+            if !running.canceling {
+                items.push(
+                    div()
+                        .id("export-percent")
+                        .test_support()
+                        .flex_none()
+                        .font_family(MONO)
+                        .text_color(p.secondary)
+                        .child(m::export_percent(running.done_frames, running.total_frames))
+                        .into_any_element(),
+                );
+            }
+            items.push(
+                // A labelled button does not fit beside the percentage at 640 wide.
+                if compact {
+                    icon_button("export-cancel", IconName::Close, m::EXPORT_CANCEL)
+                } else {
+                    button("export-cancel", m::CANCEL).accessibility_label(m::EXPORT_CANCEL)
+                }
+                .flex_none()
+                .tab_stop(true)
+                .disabled(running.canceling)
+                .on_click(cx.listener(|app, _, _, cx| app.cancel_export(cx)))
+                .into_any_element(),
+            );
+            return items;
+        }
+        let Some(outcome) = export.outcome.as_ref() else {
+            return Vec::new();
+        };
+        let (role, label) = match outcome {
+            Outcome::Finished(label) => (Role::Status, label.clone()),
+            Outcome::Failed(label) => (Role::Alert, label.clone()),
+        };
+        vec![
+            div()
+                .id("export-status")
+                .role(role)
+                .test_support()
+                .aria_label(label.clone())
+                .min_w_0()
+                .truncate()
+                .text_color(p.secondary)
+                .child(label)
+                .into_any_element(),
+        ]
+    }
+
+    pub(crate) fn export_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let dialog = self.document.export.dialog.as_ref()?;
+        let p = palette(cx);
+        let tempo = *self.session.tempo();
+        let loop_region = self.loop_region();
+        let range = self.export_range(dialog);
+        let loop_item = match &loop_region {
+            Some(region) => (
+                transport::loop_bounds(
+                    tempo,
+                    tempo.beat_at(region.start),
+                    tempo.beat_at(region.end),
+                ),
+                range.is_some(),
+                Some(true),
+            ),
+            None => (m::EXPORT_NO_LOOP.to_owned(), false, None),
+        };
+        let range_label = if range.is_some() {
+            loop_item.0.clone()
+        } else {
+            m::EXPORT_WHOLE.to_owned()
+        };
+        let range_items = vec![
+            (m::EXPORT_WHOLE.to_owned(), range.is_none(), Some(false)),
+            loop_item,
+        ];
+        let rate_items = EXPORT_RATES_HZ
+            .iter()
+            .map(|&rate_hz| {
+                (
+                    output::rate(rate_hz),
+                    rate_hz == dialog.rate_hz,
+                    Some(rate_hz),
+                )
+            })
+            .collect();
+        let depth_items = DEPTHS
+            .iter()
+            .map(|&depth| {
+                (
+                    m::depth(depth).to_owned(),
+                    depth == dialog.depth,
+                    Some(depth),
+                )
+            })
+            .collect();
+        let span = range.unwrap_or(Time::ZERO..self.session.end_time());
+        let length_ticks = span.end.ticks().saturating_sub(span.start.ticks());
+        let length = transport::elapsed_time(Duration::from_millis(
+            length_ticks / (TICKS_PER_SECOND / 1000),
+        ));
+        let picking = dialog.picking;
+        Some(
+            import_backdrop(p)
+                .id("export-dialog")
+                .role(Role::Dialog)
+                .test_support()
+                .aria_label(m::EXPORT_TITLE)
+                .child(
+                    import_card(p)
+                        .key_context("FoilExport")
+                        .focus_trap("export-dialog", &self.document.trap)
+                        .on_action(cx.listener(|app, _: &StartExport, window, cx| {
+                            if app.document.trap.is_focused(window) {
+                                app.confirm_export(window, cx);
+                            } else {
+                                cx.propagate();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(m::EXPORT_TITLE),
+                        )
+                        .child(choice_row(
+                            "export-range",
+                            m::EXPORT_RANGE,
+                            range_label,
+                            range_items,
+                            picking,
+                            pick_range,
+                            cx,
+                        ))
+                        .child(choice_row(
+                            "export-rate",
+                            output::RATE,
+                            output::rate(dialog.rate_hz),
+                            rate_items,
+                            picking,
+                            pick_rate,
+                            cx,
+                        ))
+                        .child(choice_row(
+                            "export-depth",
+                            m::EXPORT_DEPTH,
+                            m::depth(dialog.depth).to_owned(),
+                            depth_items,
+                            picking,
+                            pick_depth,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .text_color(p.secondary)
+                                .child(m::export_length(&length)),
+                        )
+                        .when_some(dialog.error.clone(), |card, error| {
+                            card.child(
+                                div()
+                                    .id("export-error")
+                                    .role(Role::Alert)
+                                    .test_support()
+                                    .aria_label(error.clone())
+                                    .child(error),
+                            )
+                        })
+                        .child(
+                            row()
+                                .gap_2()
+                                .justify_end()
+                                .child(button("export-close", m::CANCEL).tab_stop(true).on_click(
+                                    cx.listener(|app, _, window, cx| {
+                                        app.close_export(window, cx);
+                                    }),
+                                ))
+                                .child(
+                                    button("export-start", m::EXPORT_START)
+                                        .tab_stop(true)
+                                        .primary()
+                                        .disabled(picking)
+                                        .on_click(cx.listener(|app, _, window, cx| {
+                                            app.confirm_export(window, cx)
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}

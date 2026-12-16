@@ -611,6 +611,9 @@ impl FoilApp {
         Some(
             button("output-summary", label.clone())
                 .disabled(!self.audio_modal() && !self.allows_audio_output())
+                // Buttons do not shrink by default; this summary truncates like the other
+                // toolbar statuses, and its tooltip keeps the full text.
+                .flex_shrink_1()
                 .min_w_0()
                 .max_w_72()
                 .track_focus(&focus)
@@ -782,28 +785,31 @@ impl FoilApp {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(m::TITLE),
                         )
-                        .child(output_choice(
+                        .child(choice_row(
                             "output-device",
                             m::DEVICE,
                             device_label,
                             device_items,
                             pending.is_some(),
+                            set_output_draft,
                             cx,
                         ))
-                        .child(output_choice(
+                        .child(choice_row(
                             "output-rate",
                             m::RATE,
                             rate_label,
                             rate_items,
                             pending.is_some(),
+                            set_output_draft,
                             cx,
                         ))
-                        .child(output_choice(
+                        .child(choice_row(
                             "output-buffer",
                             m::BUFFER,
                             buffer_label,
                             buffer_items,
                             pending.is_some(),
+                            set_output_draft,
                             cx,
                         ))
                         .child(
@@ -913,12 +919,22 @@ impl FoilApp {
     }
 }
 
-fn output_choice(
+fn set_output_draft(app: &mut FoilApp, choice: OutputChoice, cx: &mut Context<FoilApp>) {
+    if let Some(dialog) = app.audio.as_mut().and_then(|audio| audio.dialog.as_mut()) {
+        dialog.draft = Some(choice);
+        dialog.edited = true;
+        cx.notify();
+    }
+}
+
+/// A labeled dropdown row. Items without a value are shown disabled.
+pub(crate) fn choice_row<T: Clone + 'static>(
     id: &'static str,
     label: &'static str,
     value: String,
-    choices: Vec<(String, bool, Option<OutputChoice>)>,
-    loading: bool,
+    choices: Vec<(String, bool, Option<T>)>,
+    disabled: bool,
+    pick: fn(&mut FoilApp, T, &mut Context<FoilApp>),
     cx: &mut Context<FoilApp>,
 ) -> Div {
     let view = cx.weak_entity();
@@ -929,7 +945,7 @@ fn output_choice(
             .flex_1()
             .tab_stop(true)
             .accessibility_label(format!("{label}: {value}"))
-            .disabled(loading || choices.is_empty())
+            .disabled(disabled || choices.is_empty())
             .dropdown_menu(move |mut menu, _, _| {
                 for (name, checked, choice) in &choices {
                     let choice = choice.clone();
@@ -939,16 +955,9 @@ fn output_choice(
                             .checked(*checked)
                             .disabled(choice.is_none())
                             .on_click(move |_, _, cx| {
-                                view.update(cx, |app, cx| {
-                                    if let Some(dialog) =
-                                        app.audio.as_mut().and_then(|audio| audio.dialog.as_mut())
-                                    {
-                                        dialog.draft.clone_from(&choice);
-                                        dialog.edited = true;
-                                        cx.notify();
-                                    }
-                                })
-                                .ok();
+                                if let Some(choice) = choice.clone() {
+                                    view.update(cx, |app, cx| pick(app, choice, cx)).ok();
+                                }
                             }),
                     );
                 }

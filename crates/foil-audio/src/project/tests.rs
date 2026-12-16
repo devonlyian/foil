@@ -14,13 +14,13 @@ use foil_project::session::{
 use super::*;
 use crate::{AudioEngine, BufferChoice, ManualOutput, OutputSelectionError, PlaybackState};
 
-const RATE_HZ: u32 = 48_000;
+pub(crate) const RATE_HZ: u32 = 48_000;
 
-fn time(frames: u64) -> Time {
+pub(crate) fn time(frames: u64) -> Time {
     Time::from_frames(frames, RATE_HZ).unwrap()
 }
 
-fn write_wav(
+pub(crate) fn write_wav(
     path: &Path,
     rate_hz: u32,
     frames: u32,
@@ -47,7 +47,7 @@ fn write_wav(
     source_info(path, rate_hz, frames)
 }
 
-fn source_info(path: &Path, rate_hz: u32, frames: u32) -> SourceInfo {
+pub(crate) fn source_info(path: &Path, rate_hz: u32, frames: u32) -> SourceInfo {
     let path = path.canonicalize().unwrap();
     let meta = fs::metadata(&path).unwrap();
     SourceInfo::new(
@@ -61,7 +61,12 @@ fn source_info(path: &Path, rate_hz: u32, frames: u32) -> SourceInfo {
     )
 }
 
-fn import(session: &mut Session, sources: Vec<SourceInfo>, at: Time, placement: Placement) {
+pub(crate) fn import(
+    session: &mut Session,
+    sources: Vec<SourceInfo>,
+    at: Time,
+    placement: Placement,
+) {
     session
         .execute(Command::Import(ImportBatch::new(
             session.origin(),
@@ -77,7 +82,7 @@ fn pump(output: &mut ManualOutput) {
     while output.pump() {}
 }
 
-fn render_from(session: &Session, hz: u32, start: u64) -> Vec<[f32; 2]> {
+pub(crate) fn render_from(session: &Session, hz: u32, start: u64) -> Vec<[f32; 2]> {
     let (mut engine, mut output) = AudioEngine::with_manual_output(hz).unwrap();
     render_project(&mut engine, &mut output, session, hz, start)
 }
@@ -118,7 +123,7 @@ fn render_project(
     pcm
 }
 
-fn assert_audio(actual: &[[f32; 2]], expected: &[[f32; 2]]) {
+pub(crate) fn assert_audio(actual: &[[f32; 2]], expected: &[[f32; 2]]) {
     assert_eq!(actual.len(), expected.len());
     for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
         assert!(
@@ -139,7 +144,7 @@ fn assert_silent(output: &mut ManualOutput, samples: &mut [[f32; 2]]) {
     assert!(samples.iter().all(|&frame| frame == [0.; 2]));
 }
 
-fn ramp(frame: u32) -> [i16; 2] {
+pub(crate) fn ramp(frame: u32) -> [i16; 2] {
     [4096 + (frame / 4) as i16, -8192 + (frame / 2) as i16]
 }
 

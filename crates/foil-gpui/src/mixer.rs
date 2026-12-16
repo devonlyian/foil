@@ -1535,7 +1535,11 @@ fn device_id(site: DeviceSite, key: &str, id: ChannelId, device: DeviceId) -> Sh
     format!("{}-{key}-{id:?}-{device:?}", site.prefix()).into()
 }
 
-fn icon_button(id: impl Into<ElementId>, icon: IconName, name: impl Into<SharedString>) -> Button {
+pub(crate) fn icon_button(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    name: impl Into<SharedString>,
+) -> Button {
     let name = name.into();
     Button::new(id)
         .ghost()

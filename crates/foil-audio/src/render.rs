@@ -660,6 +660,40 @@ impl Mixing {
     }
 }
 
+/// The playback mix without a device callback.
+pub(crate) struct OfflineMix {
+    mixing: Mixing,
+    meter: MeterFrame,
+}
+
+impl OfflineMix {
+    pub fn new(rate_hz: u32) -> Self {
+        Self {
+            mixing: Mixing::new(rate_hz),
+            meter: MeterFrame {
+                serial: 1,
+                ..MeterFrame::default()
+            },
+        }
+    }
+
+    /// Mixes `out.len()` frames of `page` from `offset`. Returns false if the page has no controls.
+    pub fn mix(&mut self, page: &Page, offset: usize, out: &mut [[f32; 2]]) -> bool {
+        // `Mixing::mix` visits only `track_count` tracks, as in `Renderer::render_into`.
+        self.meter.track_count = page
+            .controls
+            .as_ref()
+            .map_or(0, |controls| controls.tracks.len());
+        self.mixing.mix(page, offset, out, &mut self.meter)
+    }
+
+    /// The largest absolute Master sample mixed so far, before any output clipping.
+    pub fn peak(&self) -> f32 {
+        let [left, right] = self.meter.master().peak;
+        left.max(right)
+    }
+}
+
 /// Clip events survive a full meter queue and even closure before the next callback.
 pub(crate) struct Overloads([AtomicU64; METER_SLOTS]);
 

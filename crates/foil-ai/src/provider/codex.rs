@@ -388,7 +388,14 @@ impl Server {
                     return Err(error(Action::CodexToolDenied));
                 }
                 if method == Some("account/updated") {
-                    self.account_changed = true;
+                    let params = &value["params"];
+                    // This notice marks initial routing discovery for the same authenticated
+                    // owner. A missing or unknown reason still invalidates the account.
+                    if params["reason"] != "workspaceRoutingReady"
+                        || params["authMode"] != "chatgpt"
+                    {
+                        self.account_changed = true;
+                    }
                 }
                 return Ok(value);
             }

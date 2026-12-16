@@ -14,6 +14,13 @@ fn fixture(
     let path = dir.path().join(mode);
     let trace = dir.path().join(format!("{mode}.trace"));
     fs::write(&path, include_bytes!("codex_fixture.py")).unwrap();
+    if mode == "live-0.172.0" {
+        fs::write(
+            dir.path().join("codex_0_172_handshake.jsonl"),
+            include_bytes!("codex_0_172_handshake.jsonl"),
+        )
+        .unwrap();
+    }
     let executable = if cfg!(windows) {
         "python.exe"
     } else {
@@ -66,6 +73,37 @@ async fn provider_codex_reuses_chatgpt_login_and_pages_catalog() {
             .count(),
         2
     );
+    assert!(!transcript.contains("account/login/start"));
+}
+
+#[tokio::test]
+async fn provider_codex_0_172_startup_routing_notice_is_not_a_credential_change() {
+    let (_dir, trace, p, registry) = fixture("live-0.172.0");
+    let generation = registry.connection_generation(p.id).unwrap();
+    assert_eq!(
+        registry
+            .check_status(p.id, CancellationToken::new())
+            .await
+            .unwrap(),
+        ConnectionStatus::Ready
+    );
+    let attempt = registry
+        .start_codex_login(p.id, CodexAccountChange::Keep)
+        .await
+        .unwrap();
+    assert!(attempt.browser().is_none());
+    attempt.wait().await.unwrap();
+    assert_eq!(registry.models(p.id).await.unwrap()[0].id, "selected-model");
+    assert!(generation.is_current());
+
+    let error = registry
+        .complete(request(&p), CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.action, Action::CodexIsolationUnavailable);
+    let transcript = fs::read_to_string(trace).unwrap();
+    assert!(transcript.contains("thread/start"));
+    assert!(!transcript.contains("turn/start"));
     assert!(!transcript.contains("account/login/start"));
 }
 

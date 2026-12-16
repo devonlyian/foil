@@ -6,6 +6,10 @@ import sys
 mode = os.path.basename(__file__)
 trace = __file__ + '.trace'
 signed_in = mode not in {'login', 'cancel-login', 'shared'}
+handshake = []
+if mode == 'live-0.172.0':
+    with open(os.path.join(os.path.dirname(__file__), 'codex_0_172_handshake.jsonl'), encoding='utf-8') as capture:
+        handshake = [json.loads(line) for line in capture]
 
 
 def emit(**fields):
@@ -29,13 +33,22 @@ for line in sys.stdin:
         assert p['capabilities']['experimentalApi'] is True
         assert sys.argv[1:] == ['app-server']
         assert not os.listdir('.')
-        emit(id=msg_id, result={'userAgent': 'fixture'})
+        if handshake:
+            assert msg_id == handshake[0]['id']
+            emit(**handshake[0])
+        else:
+            emit(id=msg_id, result={'userAgent': 'fixture'})
     elif method == 'initialized':
         assert msg_id is None
     elif method == 'account/read':
         assert p == {'refreshToken': False}
-        account = {'type': 'chatgpt'} if signed_in else {'type': 'apiKey'} if mode == 'shared' else None
-        emit(id=msg_id, result={'account': account})
+        if handshake:
+            assert msg_id == handshake[-1]['id']
+            for message in handshake[1:]:
+                emit(**message)
+        else:
+            account = {'type': 'chatgpt'} if signed_in else {'type': 'apiKey'} if mode == 'shared' else None
+            emit(id=msg_id, result={'account': account})
     elif method == 'account/login/start':
         assert p == {'type': 'chatgpt'}
         emit(id=msg_id, result={'type': 'chatgpt', 'loginId': 'login-id', 'authUrl': 'https://auth.openai.com/oauth/authorize?state=foil-fixture-key-do-not-log'})
@@ -63,7 +76,7 @@ for line in sys.stdin:
         assert 'selectedCapabilityRoots' not in p
         assert 'fixture musical request' not in json.dumps(p)
         result = {'thread': {'id': 'thread'}, 'model': p['model'], 'modelProvider': 'openai'}
-        if mode != 'missing-isolation':
+        if mode not in {'missing-isolation', 'live-0.172.0'}:
             result['isolatedDynamicTools'] = True
         emit(id=msg_id, result=result)
     elif method == 'turn/start':

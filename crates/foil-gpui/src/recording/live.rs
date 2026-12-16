@@ -10,14 +10,12 @@ use foil_project::{
     session::{ChannelId, Command, PcmFormat, SourceInfo},
     time::Time,
 };
-use gpui_kit::{
-    Action, App, AppContext, Context, FocusHandle, SharedString, Task, Window, WindowId, actions,
-};
+use gpui_kit::{Action, App, AppContext, Context, FocusHandle, Task, Window, WindowId, actions};
 
 use crate::{
     arrange::FoilApp,
     document::RecoveryDir,
-    messages::{recording as m, transport},
+    messages::{Notice, recording as m, transport},
 };
 
 use super::{passes, probe, setup::SetupDraft};
@@ -107,7 +105,7 @@ struct Run {
 }
 
 pub(super) struct StoppedReport {
-    pub(super) detail: SharedString,
+    pub(super) detail: Notice,
     pub(super) recovery: Option<PathBuf>,
 }
 
@@ -214,11 +212,7 @@ impl FoilApp {
         }
     }
 
-    pub(crate) fn recording_error(
-        &mut self,
-        message: impl Into<SharedString>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn recording_error(&mut self, message: impl Into<Notice>, cx: &mut Context<Self>) {
         self.error = Some(message.into());
         cx.notify();
     }
@@ -295,30 +289,34 @@ impl FoilApp {
         }
     }
 
-    pub(crate) fn recording_status(&self) -> Option<(String, String)> {
+    pub(crate) fn recording_status(&self, cx: &App) -> Option<(String, String)> {
         let audio = self.audio.as_ref()?;
         let run = self.recording.run.as_ref();
         let status = &audio.status.recording;
         let (title, frames, rate) = if let Some(run) = run {
             let current = status.id == Some(run.id);
             let title = if run.finishing || run.stop_requested {
-                m::FINISHING.to_owned()
+                m::FINISHING.text(cx).to_owned()
             } else {
                 match current.then_some(status.phase) {
-                    Some(RecordingPhase::CountingIn(beats)) => m::count_in_remaining(beats),
-                    Some(RecordingPhase::Preroll | RecordingPhase::WaitingForPunch) => {
-                        m::WAITING_FOR_PUNCH.to_owned()
+                    Some(RecordingPhase::CountingIn(beats)) => {
+                        m::count_in_remaining(crate::messages::Locale::get(cx), beats)
                     }
-                    Some(RecordingPhase::Recording(pass)) => m::recording_take(pass),
-                    Some(RecordingPhase::Finalizing) => m::FINISHING.to_owned(),
-                    _ => m::PREPARING.to_owned(),
+                    Some(RecordingPhase::Preroll | RecordingPhase::WaitingForPunch) => {
+                        m::WAITING_FOR_PUNCH.text(cx).to_owned()
+                    }
+                    Some(RecordingPhase::Recording(pass)) => {
+                        m::recording_take(crate::messages::Locale::get(cx), pass)
+                    }
+                    Some(RecordingPhase::Finalizing) => m::FINISHING.text(cx).to_owned(),
+                    _ => m::PREPARING.text(cx).to_owned(),
                 }
             };
             (title, run.elapsed_frames, run.rate_hz)
         } else if audio.status.monitoring {
-            return Some((m::MONITORING.to_owned(), String::new()));
+            return Some((m::MONITORING.text(cx).to_owned(), String::new()));
         } else if self.recording.permission.is_some() {
-            return Some((m::MICROPHONE_ACCESS.to_owned(), String::new()));
+            return Some((m::MICROPHONE_ACCESS.text(cx).to_owned(), String::new()));
         } else {
             return None;
         };
@@ -559,7 +557,7 @@ impl FoilApp {
             &scope.input,
             scope.output.rate_hz,
         ) {
-            self.recording_error(error.to_string(), cx);
+            self.recording_error(Notice::detail(m::INPUT_ERROR, error), cx);
             return;
         }
         let answer = self.recording.request_access();
@@ -593,7 +591,9 @@ impl FoilApp {
                     Ok(Ok(InputAccess::PromptGranted)) => {
                         app.recording_error(m::PERMISSION_READY, cx)
                     }
-                    Ok(Err(error)) => app.recording_error(error.to_string(), cx),
+                    Ok(Err(error)) => {
+                        app.recording_error(Notice::detail(m::INPUT_ERROR, error), cx)
+                    }
                     Err(_) => app.recording_error(m::ACCESS_INTERRUPTED, cx),
                 }
             })
@@ -637,7 +637,7 @@ impl FoilApp {
                 self.ensure_audio_clock(cx);
                 cx.notify();
             }
-            Err(error) => self.recording_error(error.to_string(), cx),
+            Err(error) => self.recording_error(Notice::detail(m::INPUT_ERROR, error), cx),
         }
     }
 
@@ -688,7 +688,7 @@ impl FoilApp {
                 self.ensure_audio_clock(cx);
                 cx.notify();
             }
-            Err(error) => self.recording_error(error.to_string(), cx),
+            Err(error) => self.recording_error(Notice::detail(m::INPUT_ERROR, error), cx),
         }
     }
 
@@ -731,7 +731,7 @@ impl FoilApp {
         );
         if !normal {
             self.clear_input_monitors();
-            self.report_stopped(&result, &result.end.to_string(), cx);
+            self.report_stopped(&result, m::end_reason(&result.end), cx);
             self.finish_recording(window, cx);
             return;
         }
@@ -741,7 +741,7 @@ impl FoilApp {
             return;
         }
         if !self.result_matches(&result, window) {
-            self.report_stopped(&result, m::RESULT_CHANGED, cx);
+            self.report_stopped(&result, m::RESULT_CHANGED.into(), cx);
             self.finish_recording(window, cx);
             return;
         }
@@ -761,13 +761,14 @@ impl FoilApp {
                     return None;
                 }
                 if !app.result_matches(&result, window) {
-                    app.report_stopped(&result, m::RESULT_CHANGED, cx);
+                    app.report_stopped(&result, m::RESULT_CHANGED.into(), cx);
                     app.finish_recording(window, cx);
                     return None;
                 }
                 let recoverable = result.registration.is_some();
-                let persist = (|| {
-                    let sources = sources?;
+                let persist = (|| -> Result<_, Notice> {
+                    let failure = |error: anyhow::Error| Notice::detail(m::FINISH_ERROR, error);
+                    let sources = sources.map_err(failure)?;
                     let passes = result.passes.iter().copied().enumerate().map(|(ix, pass)| {
                         let revision = result
                             .revision
@@ -779,17 +780,21 @@ impl FoilApp {
                     let registration = result
                         .registration
                         .take()
-                        .context("Missing recording registration")?;
-                    let snapshot = app.session.to_project_file()?;
+                        .context("Missing recording registration")
+                        .map_err(failure)?;
+                    let snapshot = app
+                        .session
+                        .to_project_file()
+                        .map_err(|error| failure(error.into()))?;
                     let project = app.document.path.clone();
                     app.document
                         .persist_recording_snapshot(snapshot, project.as_deref(), registration, cx)
-                        .map_err(|error| anyhow::anyhow!("{error}"))
+                        .map_err(crate::document::RecordingSnapshotFailure::notice)
                 })();
                 match persist {
                     Ok(persist) => Some(persist),
                     Err(error) => {
-                        app.show_stopped(&result, &format!("{error:#}"), recoverable, cx);
+                        app.show_stopped(&result, error, recoverable, cx);
                         if app.session.revision() != result.revision {
                             app.schedule_autosave(window, cx);
                         }
@@ -815,16 +820,11 @@ impl FoilApp {
                 }
                 match persisted {
                     Ok(Ok(())) if result.end == RecordingEnd::SizeLimitReached => {
-                        app.show_stopped(&result, &result.end.to_string(), false, cx);
+                        app.show_stopped(&result, m::end_reason(&result.end), false, cx);
                     }
                     Ok(Ok(())) => {}
-                    Ok(Err(error)) => app.show_stopped(&result, &error.to_string(), true, cx),
-                    Err(_) => app.show_stopped(
-                        &result,
-                        "Could not confirm the recording recovery snapshot.",
-                        true,
-                        cx,
-                    ),
+                    Ok(Err(error)) => app.show_stopped(&result, error.notice(), true, cx),
+                    Err(_) => app.show_stopped(&result, m::SNAPSHOT_UNCONFIRMED.into(), true, cx),
                 }
                 app.finish_recording(window, cx);
             })
@@ -852,7 +852,11 @@ impl FoilApp {
     fn finish_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.recording.run = None;
         self.recording.result_task = None;
-        if self.error.as_deref() == Some(m::STOP_FIRST) {
+        if self
+            .error
+            .as_ref()
+            .is_some_and(|error| error.is(m::STOP_FIRST))
+        {
             self.error = None;
         }
         self.sync_audio_status(cx);
@@ -864,34 +868,51 @@ impl FoilApp {
         cx.notify();
     }
 
-    fn report_stopped(&mut self, result: &RecordingResult, cause: &str, cx: &mut Context<Self>) {
+    fn report_stopped(&mut self, result: &RecordingResult, cause: Notice, cx: &mut Context<Self>) {
         self.show_stopped(result, cause, result.registration.is_some(), cx);
     }
 
     fn show_stopped(
         &mut self,
         result: &RecordingResult,
-        cause: &str,
+        cause: Notice,
         recoverable: bool,
         cx: &mut Context<Self>,
     ) {
-        let mut detail = format!("{cause}\n\n{}", m::original_location(&result.directory));
-        for file in &result.files {
-            let name = self.session.channel(file.track.track()).map_or_else(
-                || m::track_id(file.track.track()),
-                |channel| channel.name().to_owned(),
-            );
-            use std::fmt::Write as _;
-            write!(
-                detail,
-                "\n\n{name} · {}\n{}",
-                m::preserved(file.frames, result.rate_hz),
-                file.path.display()
-            )
-            .expect("writing to a string cannot fail");
-        }
+        let directory = result.directory.clone();
+        let rate_hz = result.rate_hz;
+        let files: Vec<_> = result
+            .files
+            .iter()
+            .map(|file| {
+                let track = file.track.track();
+                let name = self
+                    .session
+                    .channel(track)
+                    .map(|channel| channel.name().to_owned());
+                (track, name, file.frames, file.path.clone())
+            })
+            .collect();
         self.recording.report = Some(StoppedReport {
-            detail: detail.into(),
+            detail: Notice::formatted(move |locale| {
+                use std::fmt::Write as _;
+                let cause = cause.in_locale(locale);
+                let mut detail = format!("{cause}\n\n{}", m::original_location(locale, &directory));
+                for (track, name, frames, path) in &files {
+                    let name = name.as_deref().map_or_else(
+                        || std::borrow::Cow::Owned(m::track_id(locale, *track)),
+                        std::borrow::Cow::Borrowed,
+                    );
+                    write!(
+                        detail,
+                        "\n\n{name} · {}\n{}",
+                        m::preserved(locale, *frames, rate_hz),
+                        path.display()
+                    )
+                    .expect("writing to a string cannot fail");
+                }
+                detail
+            }),
             recovery: recoverable.then(|| result.directory.clone()),
         });
         cx.notify();

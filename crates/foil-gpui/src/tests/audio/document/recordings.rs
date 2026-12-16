@@ -116,7 +116,7 @@ async fn canceled_first_save_keeps_audio_and_saved_takes_travel_without_old_path
         ));
     });
 
-    project_menu(cx, h, m::SAVE_AS);
+    project_menu(cx, h, m::SAVE_AS.in_locale(crate::messages::Locale::En));
     cx.run_until_parked();
     let copy = dir.path().join("Copy");
     choose_save_path(cx, &copy);
@@ -212,12 +212,12 @@ async fn recording_save_failure_keeps_the_document_and_recovery_until_retry(
     fs::copy(&recovery_path, &candidate_recovery).unwrap();
     let origin = cx.update(|cx| view.read(cx).session.origin());
     act(cx, h, |w, cx| w.press(OPEN, cx));
-    cx.simulate_prompt_answer(m::DONT_SAVE);
+    cx.simulate_prompt_answer(m::DONT_SAVE.in_locale(crate::messages::Locale::En));
     cx.run_until_parked();
     choose_open_path(cx, &candidate);
     cx.run_until_parked();
     assert!(cx.has_pending_prompt());
-    cx.simulate_prompt_answer(m::CANCEL);
+    cx.simulate_prompt_answer(m::CANCEL.in_locale(crate::messages::Locale::En));
     cx.run_until_parked();
     cx.update(|cx| {
         let session = &view.read(cx).session;
@@ -239,7 +239,7 @@ async fn recording_save_failure_keeps_the_document_and_recovery_until_retry(
         drop_files(w, cx, ruler_at(w, 0.), vec![external.clone()])
     });
     wait_for_clips(cx, h, &view, 2).await;
-    project_menu(cx, h, m::COLLECT);
+    project_menu(cx, h, m::COLLECT.in_locale(crate::messages::Locale::En));
     finish_save(cx, h).await;
     let collected = reopen(&file);
     let project = file.parent().unwrap().canonicalize().unwrap();
@@ -260,7 +260,7 @@ async fn recording_save_failure_keeps_the_document_and_recovery_until_retry(
     let new_bytes = fs::read(new_take.path()).unwrap();
     add_recorded_takes(cx, h, &view, std::slice::from_ref(&new_take));
     act(cx, h, |w, cx| w.press(NEW, cx));
-    cx.simulate_prompt_answer(m::DONT_SAVE);
+    cx.simulate_prompt_answer(m::DONT_SAVE.in_locale(crate::messages::Locale::En));
     cx.run_until_parked();
     assert_eq!(fs::read(source.path()).unwrap(), original);
     assert_eq!(fs::read(new_take.path()).unwrap(), new_bytes);
@@ -277,7 +277,10 @@ async fn recording_save_does_not_rebase_later_edits_and_reschedules_autosave(
     let ids = add_recorded_takes(cx, h, &view, std::slice::from_ref(&source));
     act(cx, h, |w, cx| {
         w.press(SAVE, cx);
-        assert_eq!(w.find("project-progress").label(), Some(m::SAVING));
+        assert_eq!(
+            w.find("project-progress").label(),
+            Some(m::SAVING.in_locale(crate::messages::Locale::En))
+        );
         w.click("mix-mute-Master", cx);
     });
     finish_save(cx, h).await;

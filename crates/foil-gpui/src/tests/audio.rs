@@ -580,7 +580,9 @@ async fn dirty_close_keeps_the_project_until_explicitly_confirmed(cx: &mut TestA
         w.click("slider-strip-master-gain", cx);
         w.press("end", cx);
     });
-    cx.simulate_prompt_answer(crate::messages::project::DONT_SAVE);
+    cx.simulate_prompt_answer(
+        crate::messages::project::DONT_SAVE.in_locale(crate::messages::Locale::En),
+    );
     cx.run_until_parked();
     assert!(!cx.has_pending_prompt());
     assert!(cx.update(|cx| view.read(cx).session.dirty()));
@@ -588,7 +590,9 @@ async fn dirty_close_keeps_the_project_until_explicitly_confirmed(cx: &mut TestA
         !visual.simulate_close(),
         "the revised project must be confirmed again"
     );
-    cx.simulate_prompt_answer(crate::messages::project::DONT_SAVE);
+    cx.simulate_prompt_answer(
+        crate::messages::project::DONT_SAVE.in_locale(crate::messages::Locale::En),
+    );
     cx.run_until_parked();
     assert!(cx.update_window(h, |_, _, _| ()).is_err());
 }
@@ -620,7 +624,9 @@ async fn dirty_close_does_not_commit_when_the_prompt_is_replaced_without_an_answ
     cx.update(App::reset_prompt_builder);
     assert!(!visual.simulate_close());
     assert!(cx.has_pending_prompt());
-    cx.simulate_prompt_answer(crate::messages::project::DONT_SAVE);
+    cx.simulate_prompt_answer(
+        crate::messages::project::DONT_SAVE.in_locale(crate::messages::Locale::En),
+    );
     cx.run_until_parked();
     assert!(cx.update_window(h, |_, _, _| ()).is_err());
 }
@@ -953,7 +959,9 @@ async fn closing_the_audio_window_releases_its_engine_and_panic_works_from_demo(
     assert!(render(&mut output, 1024) > 0.);
     let mut visual = VisualTestContext::from_window(h, cx);
     assert!(!visual.simulate_close());
-    cx.simulate_prompt_answer(crate::messages::project::DONT_SAVE);
+    cx.simulate_prompt_answer(
+        crate::messages::project::DONT_SAVE.in_locale(crate::messages::Locale::En),
+    );
     cx.run_until_parked();
     output.render(&mut samples, 2);
     assert!(samples.into_iter().all(|sample| sample == 0.));
@@ -1274,8 +1282,14 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
                 assert!(w.try_find("tools").is_none());
                 assert_eq!(w.try_find("click").is_some(), width >= 768.);
                 assert_eq!(w.try_find("inspector-heading").is_some(), width >= 1120.);
-                assert!(w.try_find_by_label(crate::messages::VISUAL).is_none());
-                assert!(w.try_find_by_label(crate::messages::CAPTURE).is_none());
+                assert!(
+                    w.try_find_by_label(crate::messages::VISUAL.text(cx))
+                        .is_none()
+                );
+                assert!(
+                    w.try_find_by_label(crate::messages::CAPTURE.text(cx))
+                        .is_none()
+                );
                 if width == 1280. {
                     let header = w.find("inspector-heading");
                     let name = w.find(format!("inspector-channel-{track:?}"));
@@ -1319,7 +1333,7 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
                 assert!(
                     app.recording_modal(),
                     "Record at {width}×{height}: {:?}",
-                    app.error
+                    app.error.as_ref().map(|error| error.render(cx))
                 );
             });
             cx.wait_for(h, TIMEOUT, |w, _| {
@@ -1688,7 +1702,7 @@ async fn loop_menu_sets_edges_without_seeking_and_rejects_a_short_range(cx: &mut
         assert_eq!(view.read(cx).audio_loop_beats(), 1.25..4.);
         assert_eq!(
             w.find("arrange-status").label(),
-            Some(crate::messages::transport::LOOP_MINIMUM)
+            Some(crate::messages::transport::LOOP_MINIMUM.text(cx))
         );
         seek_ruler(w, cx, 2.25 / 32.);
     });

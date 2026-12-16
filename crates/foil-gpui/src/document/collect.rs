@@ -44,7 +44,7 @@ impl FoilApp {
                             let copied = storage::collect_media(&path, &media_dir, &canceled)?;
                             check_file(&copied)
                         };
-                        collect().map_err(|error| m::collect_error(&file_name(&path), &error))
+                        collect().map_err(|error| notice!(m::collect_error, file = file_name(&path) => ref, error = error => detail))
                     })
                     .await;
                 match result {
@@ -53,7 +53,7 @@ impl FoilApp {
                         view.update_in(cx, |app, _, cx| {
                             if app.current(id) {
                                 app.document.clear_request();
-                                app.document.status = Some(error.into());
+                                app.document.status = Some(error);
                                 cx.notify();
                             }
                         })
@@ -82,7 +82,7 @@ impl FoilApp {
                 }
                 app.document.clear_request();
                 if app.session.revision() != id.revision || app.replacing() {
-                    app.relink_error(m::edit_error(&EditError::StaleRelink).to_string().into());
+                    app.relink_error(Notice::detail(crate::messages::FAILED, EditError::StaleRelink));
                 } else {
                     app.execute(
                         Command::RelinkMedia(MediaRelink::new(

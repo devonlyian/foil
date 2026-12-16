@@ -24,20 +24,23 @@ fn base_session(registration: &RecordingRegistration, probe: bool) -> anyhow::Re
 
 pub(crate) fn inspect(
     registration: &RecordingRegistration,
-) -> (Vec<String>, anyhow::Result<RecordingSummary>) {
+) -> (
+    Vec<(foil_project::session::ChannelId, Option<String>)>,
+    anyhow::Result<RecordingSummary>,
+) {
     let base = base_session(registration, false);
     let tracks = registration
         .layout()
         .tracks()
         .iter()
         .map(|track| {
-            base.as_ref()
+            let id = track.track();
+            let name = base
+                .as_ref()
                 .ok()
-                .and_then(|session| session.channel(track.track()))
-                .map_or_else(
-                    || crate::messages::recording::track_id(track.track()),
-                    |channel| channel.name().to_owned(),
-                )
+                .and_then(|session| session.channel(id))
+                .map(|channel| channel.name().to_owned());
+            (id, name)
         })
         .collect();
     (tracks, base.and_then(|_| Ok(registration.summary()?)))

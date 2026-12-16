@@ -2284,6 +2284,9 @@ dependencies = [
  "foil-project",
  "foil-registry",
  "gpui-kit",
+ "serde",
+ "serde_json",
+ "sys-locale",
  "tempfile",
 ]
 

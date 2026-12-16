@@ -18,9 +18,9 @@ pub(in crate::document) struct RecordingRecovery {
 
 struct Candidate {
     directory: Option<PathBuf>,
-    tracks: Vec<String>,
-    preserved: Option<String>,
-    error: Option<String>,
+    tracks: Vec<(foil_project::session::ChannelId, Option<String>)>,
+    preserved: Option<(u64, u32)>,
+    error: Option<Notice>,
     registration: Option<RecordingRegistration>,
 }
 
@@ -29,13 +29,10 @@ impl Candidate {
         let (tracks, summary) = recording::inspect(&registration);
         let (preserved, error) = match summary {
             Ok(summary) => (
-                Some(r::preserved(
-                    summary.common_frames,
-                    registration.layout().rate_hz(),
-                )),
+                Some((summary.common_frames, registration.layout().rate_hz())),
                 None,
             ),
-            Err(error) => (None, Some(format!("{error:#}"))),
+            Err(error) => (None, Some(Notice::detail(r::RECOVERY_FAILED, error))),
         };
         Self {
             directory: Some(registration.directory().to_owned()),
@@ -51,25 +48,33 @@ impl Candidate {
             directory: run_directory(&error).map(Path::to_owned),
             tracks: Vec::new(),
             preserved: None,
-            error: Some(error.to_string()),
+            error: Some(Notice::detail(r::RECOVERY_FAILED, error)),
             registration: None,
         }
     }
 
-    fn detail(&self) -> String {
+    fn detail(&self, cx: &App) -> String {
         let mut lines = Vec::new();
+        let locale = crate::messages::Locale::get(cx);
         if !self.tracks.is_empty() {
-            lines.push(r::tracks(&self.tracks));
-            lines.push(
-                self.preserved
-                    .clone()
-                    .unwrap_or_else(|| r::NOT_INSPECTED.to_owned()),
-            );
+            let names: Vec<_> = self
+                .tracks
+                .iter()
+                .map(|(id, name)| name.clone().unwrap_or_else(|| r::track_id(locale, *id)))
+                .collect();
+            lines.push(r::tracks(locale, &names));
+            lines.push(self.preserved.map_or_else(
+                || r::NOT_INSPECTED.text(cx).to_owned(),
+                |(frames, rate_hz)| r::preserved(locale, frames, rate_hz),
+            ));
         }
         if let Some(directory) = &self.directory {
-            lines.push(r::original_location(directory));
+            lines.push(r::original_location(locale, directory));
         }
-        lines.push(self.error.as_deref().unwrap_or(r::OPEN_COPY).to_owned());
+        lines.push(self.error.as_ref().map_or_else(
+            || r::OPEN_COPY.text(cx).to_owned(),
+            |error| error.render(cx).to_string(),
+        ));
         lines.join("\n\n")
     }
 }
@@ -90,15 +95,17 @@ fn run_directory(error: &RecordingStorageError) -> Option<&Path> {
     }
 }
 
-fn retry_registration(root: PathBuf, directory: &Path) -> anyhow::Result<RecordingRegistration> {
+fn retry_registration(root: PathBuf, directory: &Path) -> Result<RecordingRegistration, Notice> {
     for result in RecordingJournal::new(root).leftovers() {
         match result {
             Ok(registration) if registration.directory() == directory => return Ok(registration),
-            Err(error) if run_directory(&error) == Some(directory) => return Err(error.into()),
+            Err(error) if run_directory(&error) == Some(directory) => {
+                return Err(Notice::detail(r::RECOVERY_FAILED, error));
+            }
             _ => {}
         }
     }
-    Err(anyhow::anyhow!(r::NOT_FOUND))
+    Err(r::NOT_FOUND.into())
 }
 
 impl FoilApp {
@@ -171,14 +178,18 @@ impl FoilApp {
         };
         let is_error = candidate.error.is_some();
         let title = if is_error {
-            r::RECOVERY_FAILED
+            r::RECOVERY_FAILED.text(cx)
         } else {
-            r::RECOVERY_TITLE
+            r::RECOVERY_TITLE.text(cx)
         };
-        let label = if is_error { r::RETRY } else { r::RECOVER };
-        let detail = SharedString::from(candidate.detail());
+        let label = if is_error {
+            r::RETRY.text(cx)
+        } else {
+            r::RECOVER.text(cx)
+        };
+        let detail = SharedString::from(candidate.detail(cx));
         let (answer, response) = async_channel::bounded(1);
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        window.open_alert_dialog(cx, move |dialog, _, cx| {
             let accept = answer.clone();
             let later = answer.clone();
             dialog
@@ -189,7 +200,7 @@ impl FoilApp {
                 .button_props(
                     DialogButtonProps::default()
                         .ok_text(label)
-                        .cancel_text(r::LATER),
+                        .cancel_text(r::LATER.text(cx)),
                 )
                 .child(
                     div()
@@ -237,12 +248,12 @@ impl FoilApp {
 
     pub(in crate::document) fn recording_recovery_failed(
         &mut self,
-        error: impl Into<String>,
+        error: Notice,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(candidate) = &mut self.document.recording_recovery.active {
-            candidate.error = Some(error.into());
+            candidate.error = Some(error);
             self.prompt_recording_recovery(window, cx);
         }
     }
@@ -265,9 +276,9 @@ impl FoilApp {
         let protected =
             untitled_recovery(cx).filter(|path| self.document.protected_recovery.contains(path));
         let id = self.begin(Busy::RecoveringRecording);
-        let dialog = window.open_dialog(cx, |dialog, _, _| {
+        let dialog = window.open_dialog(cx, |dialog, _, cx| {
             dialog
-                .title(r::RECOVERING)
+                .title(r::RECOVERING.text(cx))
                 .centered()
                 .entrance(DialogEntrance::None)
                 .close_button(false)
@@ -276,17 +287,16 @@ impl FoilApp {
         });
         let load = cx.background_spawn(async move {
             let prepared = (|| {
-                if let Some(path) = &protected {
-                    anyhow::ensure!(
-                        matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound),
-                        "{}\n{}", r::SNAPSHOT_PROTECTED, path.display()
-                    );
+                if let Some(path) = &protected
+                    && !matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+                {
+                    return Err(Notice::detail(r::SNAPSHOT_PROTECTED, path.display()));
                 }
                 let registration = match registration {
                     Some(registration) => registration,
                     None => retry_registration(root, &directory)?,
                 };
-                recording::recover(registration)
+                recording::recover(registration).map_err(|error| Notice::detail(r::RECOVERY_FAILED, error))
             })();
             (prepared, protected)
         });
@@ -300,7 +310,7 @@ impl FoilApp {
                 let prepared = if app.session.revision() == id.revision {
                     prepared
                 } else {
-                    Err(anyhow::anyhow!(r::CHANGED))
+                    Err(r::CHANGED.into())
                 };
                 match prepared.and_then(|(session, snapshot, registration)| {
                     if let Some(path) = protected {
@@ -309,14 +319,14 @@ impl FoilApp {
                     let persist = app
                         .document
                         .persist_recording_snapshot(snapshot, None, registration, cx)
-                        .map_err(|error| anyhow::anyhow!("{error}"))?;
+                        .map_err(RecordingSnapshotFailure::notice)?;
                     Ok((session, persist))
                 }) {
                     Ok(persist) => Some(persist),
                     Err(error) => {
                         window.close_dialog_by_id(dialog, cx);
                         app.document.clear_request();
-                        app.recording_recovery_failed(format!("{error:#}"), window, cx);
+                        app.recording_recovery_failed(error, window, cx);
                         cx.notify();
                         None
                     }
@@ -340,14 +350,14 @@ impl FoilApp {
                     Ok(()) if app.session.revision() == id.revision => {
                         app.install_recording_recovery(session, window, cx);
                     }
-                    Ok(()) => app.recording_recovery_failed(r::CHANGED, window, cx),
+                    Ok(()) => app.recording_recovery_failed(r::CHANGED.into(), window, cx),
                     Err(error) => {
                         if matches!(error, RecordingSnapshotFailure::Write(_))
                             && app.session.dirty()
                         {
                             app.schedule_autosave(window, cx);
                         }
-                        app.recording_recovery_failed(error.to_string(), window, cx);
+                        app.recording_recovery_failed(error.notice(), window, cx);
                     }
                 }
                 cx.notify();
@@ -379,7 +389,8 @@ impl FoilApp {
                     if app.current(id) {
                         app.document.clear_request();
                         if let Some(error) = error {
-                            app.document.status = Some(m::discard_error(&error).into());
+                            app.document.status =
+                                Some(notice!(m::discard_error, error = error => detail));
                         }
                         app.next_recording_recovery(window, cx);
                         cx.notify();

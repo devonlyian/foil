@@ -12,7 +12,13 @@ fn refused(
     view: &Entity<FoilApp>,
     action: impl FnOnce(&mut TestAppContext),
 ) {
-    expect_refusal(cx, h, view, m::STOP_FIRST, action);
+    expect_refusal(
+        cx,
+        h,
+        view,
+        m::STOP_FIRST.in_locale(crate::messages::Locale::En),
+        action,
+    );
 }
 
 fn expect_refusal(
@@ -92,7 +98,10 @@ async fn keyboard_record_preserves_text_and_ime_and_ignores_repeat(cx: &mut Test
         w.press("r", cx);
         w.press("escape", cx);
         assert!(view.read(cx).recording_busy());
-        assert_eq!(w.find("arrange-status").label(), Some(m::STOP_FIRST));
+        assert_eq!(
+            w.find("arrange-status").label(),
+            Some(m::STOP_FIRST.in_locale(crate::messages::Locale::En))
+        );
     });
     pump_record(&mut output);
     act(cx, h, |w, cx| {
@@ -123,7 +132,11 @@ async fn recording_blocks_document_and_music_changes_but_coalesces_save(cx: &mut
     arm(cx, h, track);
     act(cx, h, |w, cx| w.click("play", cx));
     act(cx, h, |w, cx| w.click("record", cx));
-    assert_feedback(cx, h, m::STOP_PLAYBACK);
+    assert_feedback(
+        cx,
+        h,
+        m::STOP_PLAYBACK.in_locale(crate::messages::Locale::En),
+    );
     act(cx, h, |w, cx| {
         w.click("stop", cx);
         w.click("record", cx);
@@ -223,32 +236,48 @@ async fn record_refuses_setup_modal_import_picker_and_active_export(cx: &mut Tes
     let (h, view, _output) = open_recording(cx, dir.path()).await;
     let track = import_at_start(cx, h, &view, wav(dir.path(), "backing.wav", RATE, RATE)).await;
     act(cx, h, |w, cx| w.click(format!("header-arm-{track:?}"), cx));
-    expect_refusal(cx, h, &view, m::BUSY, |cx| {
-        dispatch(cx, h, StartRecording { keyboard: false })
-    });
+    expect_refusal(
+        cx,
+        h,
+        &view,
+        m::BUSY.in_locale(crate::messages::Locale::En),
+        |cx| dispatch(cx, h, StartRecording { keyboard: false }),
+    );
     choose_input(cx, h, false);
     arm(cx, h, track);
 
     act(cx, h, |w, cx| w.click("import-wav", cx));
     assert!(cx.did_prompt_for_paths());
-    expect_refusal(cx, h, &view, m::BUSY, |cx| {
-        dispatch(cx, h, StartRecording { keyboard: false })
-    });
+    expect_refusal(
+        cx,
+        h,
+        &view,
+        m::BUSY.in_locale(crate::messages::Locale::En),
+        |cx| dispatch(cx, h, StartRecording { keyboard: false }),
+    );
     cx.simulate_path_prompt_response(|_| None);
     cx.run_until_parked();
 
     dispatch(cx, h, OpenOutput);
     act(cx, h, |w, _| assert!(w.find("output-device").visible()));
-    expect_refusal(cx, h, &view, m::BUSY, |cx| {
-        dispatch(cx, h, StartRecording { keyboard: false })
-    });
+    expect_refusal(
+        cx,
+        h,
+        &view,
+        m::BUSY.in_locale(crate::messages::Locale::En),
+        |cx| dispatch(cx, h, StartRecording { keyboard: false }),
+    );
     act(cx, h, |w, cx| w.press("escape", cx));
 
     dispatch(cx, h, ExportWav);
     act(cx, h, |w, _| assert!(w.find("export-start").visible()));
-    expect_refusal(cx, h, &view, m::BUSY, |cx| {
-        dispatch(cx, h, StartRecording { keyboard: false })
-    });
+    expect_refusal(
+        cx,
+        h,
+        &view,
+        m::BUSY.in_locale(crate::messages::Locale::En),
+        |cx| dispatch(cx, h, StartRecording { keyboard: false }),
+    );
     act(cx, h, |w, cx| w.press("escape", cx));
 
     act(cx, h, |w, cx| {
@@ -264,7 +293,7 @@ async fn record_refuses_setup_modal_import_picker_and_active_export(cx: &mut Tes
             .unwrap();
             app.render_export(job, dir.path().join("export.wav"), w, cx);
             app.request_recording(w, cx);
-            assert_eq!(app.error.as_deref(), Some(m::BUSY));
+            assert!(app.error.as_ref().is_some_and(|error| error.is(m::BUSY)));
             assert!(!app.recording_busy());
         });
     });
@@ -299,7 +328,10 @@ async fn monitoring_requires_confirmation_and_recording_only_allows_disabling_it
 
     open_monitor(cx);
     act(cx, h, |w, cx| {
-        assert_eq!(w.find("monitor-confirm").label(), Some(m::PREVIEW));
+        assert_eq!(
+            w.find("monitor-confirm").label(),
+            Some(m::PREVIEW.in_locale(crate::messages::Locale::En))
+        );
         assert_eq!(
             w.find("monitor-route").label(),
             Some("Audio 1 · Mono 1 → Manual output (1, 2 ch)")
@@ -322,7 +354,12 @@ async fn monitoring_requires_confirmation_and_recording_only_allows_disabling_it
         assert!(!view.read(cx).recording.track(track).unwrap().is_monitored());
         assert_eq!(w.find(monitor.clone()).disabled(), Some(true));
         view.update(cx, |app, cx| app.toggle_track_monitor(track, w, cx));
-        assert_eq!(view.read(cx).error.as_deref(), Some(m::STOP_FIRST));
+        assert!(
+            view.read(cx)
+                .error
+                .as_ref()
+                .is_some_and(|error| error.is(m::STOP_FIRST))
+        );
         assert!(!view.read(cx).recording_modal());
         w.click("stop", cx);
     });
@@ -565,7 +602,7 @@ async fn redo_does_not_rearm_a_track_whose_add_was_undone(cx: &mut TestAppContex
         );
         w.press("r", cx);
     });
-    assert_feedback(cx, h, m::ARM_FIRST);
+    assert_feedback(cx, h, m::ARM_FIRST.in_locale(crate::messages::Locale::En));
     pump_record(&mut output);
     assert_eq!(output.input_starts(), 0);
 }

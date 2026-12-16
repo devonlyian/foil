@@ -21,7 +21,7 @@ async fn collection_keeps_originals_and_makes_the_project_portable(cx: &mut Test
     let saved = save_untitled(cx, h, dir.path()).await;
     let project_dir = saved.parent().unwrap();
     let media_dir = project_dir.join(storage::MEDIA_DIR);
-    project_menu(cx, h, m::COLLECT);
+    project_menu(cx, h, m::COLLECT.in_locale(crate::messages::Locale::En));
     cx.run_until_parked();
     assert!(act(cx, h, |w, _| w.try_find("project-progress").is_none()));
     let mut copies = fs::read_dir(&media_dir)
@@ -67,7 +67,7 @@ async fn collection_keeps_originals_and_makes_the_project_portable(cx: &mut Test
     });
     assert_eq!(fs::read_dir(&media_dir).unwrap().count(), 2);
     act(cx, h, |w, cx| w.press(NEW, cx));
-    cx.simulate_prompt_answer(m::DONT_SAVE);
+    cx.simulate_prompt_answer(m::DONT_SAVE.in_locale(crate::messages::Locale::En));
     cx.run_until_parked();
     let moved = dir.path().join("Relocated");
     fs::rename(project_dir, &moved).unwrap();
@@ -101,7 +101,7 @@ async fn failed_collection_leaves_the_links_history_and_committed_file_alone(
     let before = fs::read(&file).unwrap();
     let media = file.parent().unwrap().join(storage::MEDIA_DIR);
     fs::write(&media, b"keep me").unwrap();
-    project_menu(cx, h, m::COLLECT);
+    project_menu(cx, h, m::COLLECT.in_locale(crate::messages::Locale::En));
     cx.wait_for(h, TIMEOUT, |w, _| {
         w.try_find("project-status").is_some_and(|status| {
             status

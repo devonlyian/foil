@@ -71,10 +71,10 @@ impl DocumentState {
         let target = project
             .map(storage::recovery_path)
             .or_else(|| untitled_recovery(cx))
-            .ok_or_else(|| RecordingSnapshotFailure::Write(rm::NO_RECOVERY_FOLDER.to_owned()))?;
+            .ok_or_else(|| RecordingSnapshotFailure::Write(rm::NO_RECOVERY_FOLDER.into()))?;
         if self.protected_recovery.contains(&target) {
             return Err(RecordingSnapshotFailure::Write(
-                rm::SNAPSHOT_PROTECTED.to_owned(),
+                rm::SNAPSHOT_PROTECTED.into(),
             ));
         }
         let base = project.and_then(Path::parent).map(Path::to_owned);
@@ -82,10 +82,10 @@ impl DocumentState {
         Ok(self.recovery_io(
             move || {
                 storage::write_recovery(file, &target, base.as_deref()).map_err(|error| {
-                    RecordingSnapshotFailure::Write(rm::snapshot_error(&target, &error))
+                    RecordingSnapshotFailure::Write(notice!(rm::snapshot_error, path = target.clone() => ref, error = error => detail))
                 })?;
                 registration.release().map_err(|error| {
-                    RecordingSnapshotFailure::Release(rm::release_error(&target, &error))
+                    RecordingSnapshotFailure::Release(notice!(rm::release_error, path = target => ref, error = error => detail))
                 })
             },
             cx,
@@ -154,7 +154,7 @@ impl FoilApp {
             Ok(()) => self.document.autosave_failed = false,
             Err(error) if !self.document.autosave_failed => {
                 self.document.autosave_failed = true;
-                self.document.status = Some(m::autosave_error(&error).into());
+                self.document.status = Some(notice!(m::autosave_error, error = error => detail));
                 cx.notify();
             }
             Err(_) => {}
@@ -215,7 +215,7 @@ impl FoilApp {
                     app.proceed(next, window, cx);
                 }
                 if let Some(error) = error {
-                    app.document.status = Some(m::discard_error(&error).into());
+                    app.document.status = Some(notice!(m::discard_error, error = error => detail));
                 }
                 cx.notify();
             })
@@ -227,7 +227,7 @@ impl FoilApp {
         &mut self,
         session: Session,
         path: PathBuf,
-        notice: Option<SharedString>,
+        notice: Option<Notice>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -249,11 +249,12 @@ impl FoilApp {
                     if app.current(id) {
                         app.document.clear_request();
                         if let Some(error) = error {
-                            let status = m::with_notice(
-                                m::discard_error(&error),
-                                app.document.status.as_deref(),
-                            );
-                            app.document.status = Some(status.into());
+                            let old = app.document.status.take();
+                            let error = format!("{error:#}");
+                            app.document.status = Some(Notice::formatted(move |locale| {
+                                let old = old.as_ref().map(|status| status.in_locale(locale));
+                                m::with_notice(m::discard_error(locale, &error), old.as_deref())
+                            }));
                         }
                         cx.notify();
                     }
@@ -345,18 +346,18 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) {
         self.document.task = None;
-        let title = project
-            .as_deref()
-            .map(|path| m::recover_title(&project_stem(Some(path))));
+        let title = project.as_deref().map(|path| {
+            m::recover_title(crate::messages::Locale::get(cx), &project_stem(Some(path)))
+        });
         let buttons = [
-            PromptButton::ok(m::RECOVER),
-            PromptButton::new(m::DISCARD),
-            PromptButton::cancel(m::CANCEL),
+            PromptButton::ok(m::RECOVER.text(cx)),
+            PromptButton::new(m::DISCARD.text(cx)),
+            PromptButton::cancel(m::CANCEL.text(cx)),
         ];
         let response = window.prompt(
             PromptLevel::Info,
-            title.as_deref().unwrap_or(m::RECOVER_UNTITLED),
-            Some(m::RECOVER_DETAIL),
+            title.as_deref().unwrap_or(m::RECOVER_UNTITLED.text(cx)),
+            Some(m::RECOVER_DETAIL.text(cx)),
             &buttons[..if project.is_some() { 3 } else { 2 }],
             cx,
         );
@@ -418,7 +419,9 @@ impl FoilApp {
                 } else if project.is_none() {
                     app.document.protected_recovery.insert(recovery.clone());
                 }
-                let notice = result.err().map(|error| m::discard_error(&error).into());
+                let notice = result
+                    .err()
+                    .map(|error| notice!(m::discard_error, error = error => detail));
                 if app.open_request_current(id, cx) {
                     if let Some(project) = project {
                         app.load_project(id, project, None, notice, window, cx);
@@ -511,16 +514,20 @@ impl FoilApp {
                 if !app.current(id) {
                     return;
                 }
-                let notice = match &failure {
-                    RecoveryFailure::Project(project) => {
-                        m::recovery_damaged(&project_stem(Some(project)))
+                let failed = error.is_some();
+                let description = match &failure {
+                    RecoveryFailure::Project(project) => notice!(m::recovery_damaged, name = project_stem(Some(project)).into_owned() => ref),
+                    RecoveryFailure::Untitled(error) => {
+                        let detail = format!("{error:#}");
+                        Notice::formatted(move |locale| m::open_error(locale, m::UNTITLED.in_locale(locale), &detail))
                     }
-                    RecoveryFailure::Untitled(error) => m::open_error(m::UNTITLED, error),
                 };
-                let notice = m::recovery_move_notice(notice, error.as_ref());
+                let notice = Notice::formatted(move |locale| {
+                    m::recovery_move_notice(locale, description.in_locale(locale).to_string(), error.as_ref())
+                });
                 if !app.open_request_current(id, cx) {
-                    if error.is_some() {
-                        app.document.status = Some(notice.into());
+                    if failed {
+                        app.document.status = Some(notice);
                     } else if app.session.dirty()
                         && app.document.recovery_path(cx).as_ref() == Some(&path)
                     {
@@ -530,11 +537,11 @@ impl FoilApp {
                 }
                 match failure {
                     RecoveryFailure::Project(project) => {
-                        app.load_project(id, project, None, Some(notice.into()), window, cx);
+                        app.load_project(id, project, None, Some(notice), window, cx);
                     }
                     RecoveryFailure::Untitled(_) => {
                         app.document.clear_request();
-                        app.document.status = Some(notice.into());
+                        app.document.status = Some(notice);
                         app.scan_recording_recovery(window, cx);
                         cx.notify();
                     }

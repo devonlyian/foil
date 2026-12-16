@@ -15,7 +15,12 @@ use foil_project::session::{
 };
 use gpui_kit::{prelude::*, *};
 
-use crate::{arrange::FoilApp, import::check_file, messages::project as m, theme::palette};
+use crate::{
+    arrange::FoilApp,
+    import::check_file,
+    messages::{Notice, notice, project as m},
+    theme::palette,
+};
 
 mod collect;
 mod export;
@@ -68,7 +73,7 @@ pub(crate) struct DocumentState {
     awaiting_user: bool,
     task: Option<Task<()>>,
     pub(crate) prompt: Option<Task<()>>,
-    pub(crate) status: Option<SharedString>,
+    pub(crate) status: Option<Notice>,
     missing: Option<MissingDialog>,
     export: ExportState,
     trap: FocusHandle,
@@ -133,14 +138,14 @@ impl Drop for DocumentState {
 }
 
 pub(crate) enum RecordingSnapshotFailure {
-    Write(String),
-    Release(String),
+    Write(Notice),
+    Release(Notice),
 }
 
-impl std::fmt::Display for RecordingSnapshotFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl RecordingSnapshotFailure {
+    pub(crate) fn notice(self) -> Notice {
         match self {
-            Self::Write(message) | Self::Release(message) => formatter.write_str(message),
+            Self::Write(message) | Self::Release(message) => message,
         }
     }
 }
@@ -170,7 +175,7 @@ struct RequestId {
 
 fn project_stem(path: Option<&Path>) -> Cow<'_, str> {
     path.and_then(Path::file_stem)
-        .map_or(Cow::Borrowed(m::UNTITLED), |name| name.to_string_lossy())
+        .map_or(Cow::Borrowed("Untitled"), |name| name.to_string_lossy())
 }
 
 impl FoilApp {
@@ -209,13 +214,21 @@ impl FoilApp {
         project_stem(self.document.path.as_deref())
     }
 
-    pub(crate) fn project_title(&self) -> String {
-        m::title(&self.project_name(), self.session.dirty())
+    pub(crate) fn project_title(&self, cx: &App) -> String {
+        let name = self.document.path.as_deref().map_or_else(
+            || Cow::Borrowed(m::UNTITLED.text(cx)),
+            |path| project_stem(Some(path)),
+        );
+        m::title(
+            crate::messages::Locale::get(cx),
+            &name,
+            self.session.dirty(),
+        )
     }
 
-    pub(crate) fn sync_title(&self, window: &mut Window) {
+    pub(crate) fn sync_title(&self, window: &mut Window, cx: &App) {
         if !self.session.is_demo() {
-            window.set_window_title(&self.project_title());
+            window.set_window_title(&self.project_title(cx));
             window.set_window_edited(self.session.dirty());
         }
     }
@@ -229,20 +242,28 @@ impl FoilApp {
         let (id, role, label) = match busy {
             Some(busy) => {
                 let label = match busy {
-                    Busy::Saving => m::SAVING.into(),
-                    Busy::Opening => m::OPENING.into(),
-                    Busy::RecoveringRecording => crate::messages::recording::RECOVERING.into(),
-                    Busy::Locating => m::LOCATING.into(),
-                    Busy::Collecting { done, total } => m::collecting(*done, *total).into(),
+                    Busy::Saving => m::SAVING.text(cx).into(),
+                    Busy::Opening => m::OPENING.text(cx).into(),
+                    Busy::RecoveringRecording => {
+                        crate::messages::recording::RECOVERING.text(cx).into()
+                    }
+                    Busy::Locating => m::LOCATING.text(cx).into(),
+                    Busy::Collecting { done, total } => {
+                        m::collecting(crate::messages::Locale::get(cx), *done, *total).into()
+                    }
                 };
                 ("project-progress", Role::Status, label)
             }
             None if self.recording_save_pending() => (
                 "save-pending",
                 Role::Status,
-                crate::messages::recording::SAVE_PENDING.into(),
+                crate::messages::recording::SAVE_PENDING.text(cx).into(),
             ),
-            None => ("project-status", Role::Alert, self.document.status.clone()?),
+            None => (
+                "project-status",
+                Role::Alert,
+                self.document.status.as_ref()?.render(cx),
+            ),
         };
         Some(
             div()
@@ -327,7 +348,9 @@ impl FoilApp {
                             app.document.status = None;
                         }
                     }
-                    Ok(Err(e)) => app.document.status = Some(m::picker_error(&e).into()),
+                    Ok(Err(e)) => {
+                        app.document.status = Some(notice!(m::picker_error, error = e => detail))
+                    }
                     Err(_) => app.document.status = Some(m::PICKER_LOST.into()),
                 }
                 app.document.clear_request();
@@ -353,7 +376,9 @@ impl FoilApp {
             Ok(file) => file,
             Err(e) => {
                 self.document.clear_request();
-                self.document.status = Some(m::save_error(&self.project_name(), &e).into());
+                self.document.status = Some(
+                    notice!(m::save_error, name = self.project_name().into_owned() => ref, error = e => detail),
+                );
                 self.recording_recovery_save_aborted(next, window, cx);
                 cx.notify();
                 return;
@@ -396,7 +421,7 @@ impl FoilApp {
                         app.document.path = Some(path);
                         app.document.status = None;
                         app.document.autosave_failed = false;
-                        app.sync_title(window);
+                        app.sync_title(window, cx);
                         if app.session.dirty() {
                             app.schedule_autosave(window, cx);
                         }
@@ -405,7 +430,7 @@ impl FoilApp {
                     }
                     Err(e) => {
                         app.document.clear_request();
-                        app.document.status = Some(m::save_error(&app.project_name(), &e).into());
+                        app.document.status = Some(notice!(m::save_error, name = app.project_name().into_owned() => ref, error = e => detail));
                         app.recording_recovery_save_aborted(next, window, cx);
                         cx.notify();
                         None
@@ -429,7 +454,7 @@ impl FoilApp {
                     app.proceed(next, window, cx);
                 }
                 if let Some(error) = error {
-                    app.document.status = Some(m::discard_error(&error).into());
+                    app.document.status = Some(notice!(m::discard_error, error = error => detail));
                 }
                 cx.notify();
             })
@@ -484,22 +509,24 @@ impl FoilApp {
         }
         let origin = self.session.origin();
         let revision = self.session.revision();
-        let detail =
-            self.recording_archive(cx)
-                .map_or(Cow::Borrowed(m::SAVE_CHANGES_DETAIL), |path| {
-                    Cow::Owned(crate::messages::recording::archive_reminder(
-                        m::SAVE_CHANGES_DETAIL,
-                        &path,
-                    ))
-                });
+        let detail = self.recording_archive(cx).map_or(
+            Cow::Borrowed(m::SAVE_CHANGES_DETAIL.text(cx)),
+            |path| {
+                Cow::Owned(crate::messages::recording::archive_reminder(
+                    crate::messages::Locale::get(cx),
+                    m::SAVE_CHANGES_DETAIL.text(cx),
+                    &path,
+                ))
+            },
+        );
         let response = window.prompt(
             PromptLevel::Warning,
-            &m::save_changes_title(&self.project_name()),
+            &m::save_changes_title(crate::messages::Locale::get(cx), &self.project_name()),
             Some(&detail),
             &[
-                PromptButton::new(m::SAVE),
-                PromptButton::new(m::DONT_SAVE),
-                PromptButton::cancel(m::CANCEL),
+                PromptButton::new(m::SAVE.text(cx)),
+                PromptButton::new(m::DONT_SAVE.text(cx)),
+                PromptButton::cancel(m::CANCEL.text(cx)),
             ],
             cx,
         );
@@ -521,7 +548,7 @@ impl FoilApp {
                         }
                         _ if matches!(next, Next::RecoverRecording) => {
                             app.recording_recovery_failed(
-                                crate::messages::recording::CANCELED,
+                                crate::messages::recording::CANCELED.into(),
                                 window,
                                 cx,
                             );
@@ -546,9 +573,8 @@ impl FoilApp {
             let error = self
                 .document
                 .status
-                .as_deref()
-                .unwrap_or(crate::messages::recording::CANCELED)
-                .to_owned();
+                .clone()
+                .unwrap_or_else(|| crate::messages::recording::CANCELED.into());
             self.recording_recovery_failed(error, window, cx);
         }
     }
@@ -571,7 +597,7 @@ impl FoilApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(m::OPEN_PICKER.into()),
+            prompt: Some(m::OPEN_PICKER.text(cx).into()),
         });
         self.document.awaiting_user = true;
         self.document.task = Some(cx.spawn_in(window, async move |view, cx| {
@@ -595,7 +621,9 @@ impl FoilApp {
                         }
                     }
                     Ok(Ok(None)) => {}
-                    Ok(Err(e)) => app.document.status = Some(m::picker_error(&e).into()),
+                    Ok(Err(e)) => {
+                        app.document.status = Some(notice!(m::picker_error, error = e => detail))
+                    }
                     Err(_) => app.document.status = Some(m::PICKER_LOST.into()),
                 }
                 app.document.clear_request();
@@ -611,7 +639,7 @@ impl FoilApp {
         id: RequestId,
         path: PathBuf,
         recovery: Option<PathBuf>,
-        notice: Option<SharedString>,
+        notice: Option<Notice>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -656,8 +684,11 @@ impl FoilApp {
                     (Err(e), None) => {
                         app.document.clear_request();
                         let name = crate::messages::import::file_name(&chosen);
-                        let status = m::with_notice(m::open_error(&name, &e), notice.as_deref());
-                        app.document.status = Some(status.into());
+                        let error = format!("{e:#}");
+                        app.document.status = Some(Notice::formatted(move |locale| {
+                            let notice = notice.as_ref().map(|notice| notice.in_locale(locale));
+                            m::with_notice(m::open_error(locale, &name, &error), notice.as_deref())
+                        }));
                         cx.notify();
                     }
                 }

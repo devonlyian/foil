@@ -451,7 +451,7 @@ impl FoilApp {
         let playing = self.transport.playing;
         let recording = self.recording_busy();
         let hide_secondary = recording && l.compact_transport();
-        let recording_status = self.recording_status();
+        let recording_status = self.recording_status(cx);
         let looping = self.transport.looping;
         let at_end = demo && self.transport.beat == DETAIL_END;
         let audio_unavailable = self
@@ -459,12 +459,17 @@ impl FoilApp {
             .as_ref()
             .is_some_and(|audio| !audio.project_ready || audio.status.panic_latched);
         let loop_tooltip = if empty {
-            m::EMPTY_PLAY.into()
+            m::EMPTY_PLAY.text(cx).into()
         } else if demo {
-            m::LOOP_RANGE.into()
+            m::LOOP_RANGE.text(cx).into()
         } else {
             let range = self.audio_loop_beats();
-            m::loop_bounds(*self.session.tempo(), range.start, range.end)
+            m::loop_bounds(
+                crate::messages::Locale::get(cx),
+                *self.session.tempo(),
+                range.start,
+                range.end,
+            )
         };
         let position = SharedString::from(self.transport.position());
         let elapsed = SharedString::from(
@@ -472,9 +477,9 @@ impl FoilApp {
                 .elapsed_time(f64::from(self.session.tempo().bpm())),
         );
         let (play_icon, play_label) = if playing {
-            (IconName::Pause, m::PAUSE)
+            (IconName::Pause, m::PAUSE.text(cx))
         } else {
-            (IconName::Play, m::PLAY)
+            (IconName::Play, m::PLAY.text(cx))
         };
 
         row()
@@ -515,16 +520,16 @@ impl FoilApp {
                     .gap_1()
                     .when(!hide_secondary, |controls| {
                         controls.child(
-                            button("return", m::RETURN)
-                                .accessibility_label(m::RETURN_TO_START)
-                                .tooltip(m::RETURN_TO_START)
+                            button("return", m::RETURN.text(cx))
+                                .accessibility_label(m::RETURN_TO_START.text(cx))
+                                .tooltip(m::RETURN_TO_START.text(cx))
                                 .tab_stop(true)
                                 .on_click(cx.listener(|app, _, _, cx| app.seek(0., cx))),
                         )
                     })
                     .child(
-                        transport_icon("stop", IconName::Square, m::STOP)
-                            .tooltip(m::STOP)
+                        transport_icon("stop", IconName::Square, m::STOP.text(cx))
+                            .tooltip(m::STOP.text(cx))
                             .disabled(!playing && !recording)
                             .on_click(cx.listener(|app, _, _, cx| app.stop_playback(cx))),
                     )
@@ -532,11 +537,11 @@ impl FoilApp {
                         transport_icon("play", play_icon, play_label)
                             .selected(playing)
                             .tooltip(if empty {
-                                m::EMPTY_PLAY
+                                m::EMPTY_PLAY.text(cx)
                             } else if audio_unavailable {
-                                m::AUDIO_UNAVAILABLE
+                                m::AUDIO_UNAVAILABLE.text(cx)
                             } else if at_end && !playing {
-                                m::PLAY_AT_END
+                                m::PLAY_AT_END.text(cx)
                             } else {
                                 play_label
                             })
@@ -544,15 +549,15 @@ impl FoilApp {
                             .on_click(cx.listener(|app, _, _, cx| app.toggle_play(cx))),
                     )
                     .child(
-                        button("record", m::RECORD)
+                        button("record", m::RECORD.text(cx))
                             .tab_stop(true)
                             .toggled(recording)
                             .selected(recording)
                             .disabled(demo || recording)
                             .tooltip(if demo {
-                                m::RECORD_UNAVAILABLE
+                                m::RECORD_UNAVAILABLE.text(cx)
                             } else {
-                                rec::RECORD_SHORTCUT
+                                rec::RECORD_SHORTCUT.text(cx)
                             })
                             .on_click(
                                 cx.listener(|app, _, window, cx| app.request_recording(window, cx)),
@@ -560,24 +565,35 @@ impl FoilApp {
                     )
                     .when(!hide_secondary, |controls| {
                         controls.child(
-                            button("loop", if looping { m::LOOP_ON } else { m::LOOP_OFF })
-                                .accessibility_label(m::LOOP)
-                                .tab_stop(true)
-                                .selected(looping)
-                                .toggled(looping)
-                                .disabled(empty || recording)
-                                .tooltip(loop_tooltip)
-                                .on_click(cx.listener(|app, _, _, cx| app.toggle_loop(cx))),
+                            button(
+                                "loop",
+                                if looping {
+                                    m::LOOP_ON.text(cx)
+                                } else {
+                                    m::LOOP_OFF.text(cx)
+                                },
+                            )
+                            .accessibility_label(m::LOOP.text(cx))
+                            .tab_stop(true)
+                            .selected(looping)
+                            .toggled(looping)
+                            .disabled(empty || recording)
+                            .tooltip(loop_tooltip)
+                            .on_click(cx.listener(|app, _, _, cx| app.toggle_loop(cx))),
                         )
                     })
                     .when(!l.compact_transport(), |d| {
                         d.child(
-                            button("click", m::CLICK)
+                            button("click", m::CLICK.text(cx))
                                 .tab_stop(true)
                                 .selected(self.recording.click())
                                 .toggled(self.recording.click())
                                 .disabled(demo || recording)
-                                .tooltip(if demo { m::CLICK_UNAVAILABLE } else { m::CLICK })
+                                .tooltip(if demo {
+                                    m::CLICK_UNAVAILABLE.text(cx)
+                                } else {
+                                    m::CLICK.text(cx)
+                                })
                                 .on_click(cx.listener(|app, _, _, cx| app.toggle_click(cx))),
                         )
                     }),
@@ -618,9 +634,9 @@ impl FoilApp {
                             })
                             .text_color(p.secondary),
                         )
-                        .child(Label::new(m::METER).text_color(p.secondary))
+                        .child(Label::new(m::METER.text(cx)).text_color(p.secondary))
                         .when(demo, |r| {
-                            r.child(Label::new(m::KEY).text_color(p.secondary))
+                            r.child(Label::new(m::KEY.text(cx)).text_color(p.secondary))
                         }),
                 )
             })

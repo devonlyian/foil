@@ -1172,7 +1172,7 @@ impl FoilApp {
                     .border_color(p.hairline)
                     .text_xs()
                     .text_color(p.secondary)
-                    .child(m::TRACKS),
+                    .child(m::TRACKS.text(cx)),
             )
             .child(
                 column()
@@ -1338,7 +1338,7 @@ impl FoilApp {
                     ),
             )
             .child(monitor.absolute().inset_0())
-            .children(self.clip_gesture_status(l, p))
+            .children(self.clip_gesture_status(l, p, cx))
             .when_some(
                 self.time
                     .drop_preview
@@ -1346,11 +1346,12 @@ impl FoilApp {
                 |d, preview| {
                     let beat = preview.target.beat();
                     let target = if preview.occupied {
-                        import_copy::OCCUPIED
+                        import_copy::OCCUPIED.text(cx)
                     } else {
-                        preview.target.caption(&self.session)
+                        preview.target.caption(&self.session, cx)
                     };
                     let text = import_copy::drop_preview(
+                        crate::messages::Locale::get(cx),
                         *self.session.tempo(),
                         beat,
                         preview.count,
@@ -1419,7 +1420,7 @@ impl FoilApp {
                     .bg(p.panel)
                     .text_color(p.secondary)
                     .child(
-                        button("add-audio-track", rec::ADD_TRACK)
+                        button("add-audio-track", rec::ADD_TRACK.text(cx))
                             .tab_stop(true)
                             .disabled(self.recording_busy())
                             .on_click(cx.listener(|app, _, w, cx| app.add_audio_track(w, cx))),
@@ -1433,11 +1434,11 @@ impl FoilApp {
                     .when(self.time.order.is_empty(), |lane| {
                         lane.child(self.import_button(
                             "empty-import-wav",
-                            import_copy::IMPORT_WAV,
+                            import_copy::IMPORT_WAV.text(cx),
                             false,
                         ))
                         .child(
-                            button("empty-recording-setup", rec::SETUP)
+                            button("empty-recording-setup", rec::SETUP.text(cx))
                                 .tab_stop(true)
                                 .on_click(cx.listener(|app, _, w, cx| {
                                     app.open_recording_setup(None, w, cx)
@@ -1480,8 +1481,8 @@ impl FoilApp {
             .bg(p.well)
             .track_focus(&self.time.overview)
             .role(Role::Slider)
-            .aria_label(m::OVERVIEW)
-            .aria_description(m::OVERVIEW_PAN)
+            .aria_label(m::OVERVIEW.text(cx))
+            .aria_description(m::OVERVIEW_PAN.text(cx))
             .aria_value(format!(
                 "{}–{}",
                 (self.time.viewport.first / BEATS_PER_BAR).floor() as u32 + 1,
@@ -1568,7 +1569,7 @@ impl FoilApp {
 
     fn loop_marker(&self, axis: TimeAxis, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
-        let copy = crate::messages::transport::LOOP_MARKER;
+        let copy = crate::messages::transport::LOOP_MARKER.text(cx);
         let actual = self.audio_loop_beats();
         let preview = self.time.loop_drag.as_ref().and_then(|drag| {
             if drag.anchor == drag.cursor {
@@ -1586,9 +1587,14 @@ impl FoilApp {
             range.end.min(axis.last()).max(range.start.max(axis.first)),
         );
         let summary = if enabled {
-            crate::messages::transport::loop_bounds(*self.session.tempo(), range.start, range.end)
+            crate::messages::transport::loop_bounds(
+                crate::messages::Locale::get(cx),
+                *self.session.tempo(),
+                range.start,
+                range.end,
+            )
         } else {
-            crate::messages::transport::EMPTY_PLAY.to_owned()
+            crate::messages::transport::EMPTY_PLAY.text(cx).to_owned()
         };
         div()
             .id("loop-marker")
@@ -1603,7 +1609,7 @@ impl FoilApp {
             .role(Role::Label)
             .aria_label(copy)
             .aria_value(summary.clone())
-            .aria_description(crate::messages::transport::LOOP_DRAG)
+            .aria_description(crate::messages::transport::LOOP_DRAG.text(cx))
             .overflow_hidden()
             .when(enabled, |d| {
                 d.on_mouse_down(
@@ -1695,7 +1701,7 @@ impl FoilApp {
                     axis,
                     range,
                     p.secondary,
-                    rec::LOOP,
+                    rec::LOOP.text(cx),
                     0.12,
                 )
             }))
@@ -1705,7 +1711,7 @@ impl FoilApp {
                     axis,
                     range,
                     p.accent,
-                    rec::PUNCH,
+                    rec::PUNCH.text(cx),
                     0.18,
                 )
             }))
@@ -1748,9 +1754,9 @@ impl FoilApp {
     fn timeline_ruler(&self, axis: TimeAxis, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let markers = [
-            (0., 16., m::INTRO),
-            (16., 32., m::VERSE),
-            (32., DETAIL_END, m::CHORUS),
+            (0., 16., m::INTRO.text(cx)),
+            (16., 32., m::VERSE.text(cx)),
+            (32., DETAIL_END, m::CHORUS.text(cx)),
         ];
         let marker_labels = markers
             .into_iter()
@@ -1828,8 +1834,8 @@ impl FoilApp {
                     .track_focus(&self.time.ruler)
                     .key_context("FoilRuler")
                     .role(Role::Slider)
-                    .aria_label(m::RULER)
-                    .aria_description(m::RULER_SEEK)
+                    .aria_label(m::RULER.text(cx))
+                    .aria_description(m::RULER_SEEK.text(cx))
                     .aria_value(format!("{beat:.2}"))
                     .on_action(cx.listener(|app, _: &SeekEarlier, _, cx| {
                         app.seek(app.time.viewport.snapped(app.transport.beat - SNAP), cx)
@@ -1952,8 +1958,18 @@ impl FoilApp {
         let armed = mapping.is_some_and(|track| track.is_armed());
         let monitored = mapping.is_some_and(|track| track.is_monitored());
         let recording_disabled = self.session.is_demo() || !matches!(id, ChannelId::Audio(_));
-        let arm_label = rec::track_toggle(m::ARM, channel.name(), armed);
-        let monitor_label = rec::track_toggle(m::MONITOR, channel.name(), monitored);
+        let arm_label = rec::track_toggle(
+            crate::messages::Locale::get(cx),
+            m::ARM.text(cx),
+            channel.name(),
+            armed,
+        );
+        let monitor_label = rec::track_toggle(
+            crate::messages::Locale::get(cx),
+            m::MONITOR.text(cx),
+            channel.name(),
+            monitored,
+        );
         let controls = row()
             .h_6()
             .flex_none()
@@ -1971,7 +1987,7 @@ impl FoilApp {
                     })
                     .accessibility_label(arm_label.clone())
                     .tooltip(if recording_disabled {
-                        m::RECORD_UNAVAILABLE.into()
+                        m::RECORD_UNAVAILABLE.text(cx).into()
                     } else {
                         SharedString::from(arm_label)
                     })
@@ -1990,7 +2006,7 @@ impl FoilApp {
                     })
                     .accessibility_label(monitor_label.clone())
                     .tooltip(if recording_disabled {
-                        m::MONITOR_UNAVAILABLE.into()
+                        m::MONITOR_UNAVAILABLE.text(cx).into()
                     } else {
                         SharedString::from(monitor_label)
                     })
@@ -2007,7 +2023,7 @@ impl FoilApp {
         };
         let source_name = mapping.map_or_else(
             || SharedString::from(source_name),
-            |track| rec::route(track.route()).into(),
+            |track| rec::route(crate::messages::Locale::get(cx), track.route()).into(),
         );
         let input_peak = self.audio.as_ref().and_then(|audio| {
             let meter = audio
@@ -2016,13 +2032,14 @@ impl FoilApp {
                 .iter()
                 .find(|meter| meter.track == id)?;
             let db = foil_audio::peak_db(meter.peak[0].max(meter.peak[1]));
-            let peak = rec::input_peak(db);
+            let peak = rec::input_peak(crate::messages::Locale::get(cx), db);
             Some(
                 div()
                     .id(timeline_id("header-input-peak", id))
                     .test_support()
                     .role(Role::Label)
                     .aria_label(rec::input_peak_description(
+                        crate::messages::Locale::get(cx),
                         &peak,
                         channel.name(),
                         meter.overloads,
@@ -2073,7 +2090,7 @@ impl FoilApp {
                     "Δ".into()
                 }
             } else {
-                m::review_value(mark, true)
+                m::review_value(crate::messages::Locale::get(cx), mark, true)
             };
             let color = if mark.active { p.ink } else { p.secondary };
             r.child(
@@ -2087,7 +2104,10 @@ impl FoilApp {
                     .text_center()
                     .text_xs()
                     .role(Role::Note)
-                    .aria_label(m::review_description(mark))
+                    .aria_label(m::review_description(
+                        crate::messages::Locale::get(cx),
+                        mark,
+                    ))
                     .font_family(MONO)
                     .text_color(color)
                     .bg(p.panel)
@@ -2146,7 +2166,7 @@ impl FoilApp {
             .text_right()
             .text_color(palette(cx).secondary)
             .role(Role::Label)
-            .aria_label(m::GAIN)
+            .aria_label(m::GAIN.text(cx))
             .aria_value(gain)
             .children(
                 self.readout(crate::adjustment::Site::Header, param, value, cx)
@@ -2190,7 +2210,7 @@ impl FoilApp {
                 let value = self.value(clip.param())?;
                 self.timeline_clip(clip, beats, axis, value, device_per_unit, cx)
             }))
-            .when_some(mark, |d, mark| d.children(review_range(mark, axis, p)))
+            .when_some(mark, |d, mark| d.children(review_range(mark, axis, p, cx)))
             .children(self.clip_lane_highlights(id, axis, p))
             .children(self.recorded_range(id).and_then(|range| {
                 self.recording_span(
@@ -2198,7 +2218,7 @@ impl FoilApp {
                     axis,
                     range,
                     p.danger,
-                    rec::RECORDED_INPUT,
+                    rec::RECORDED_INPUT.text(cx),
                     0.25,
                 )
             }))
@@ -2266,9 +2286,9 @@ impl FoilApp {
                 .role(Role::Button)
                 .aria_label(name.clone())
                 .aria_description(if demo {
-                    m::CLIP_EDIT
+                    m::CLIP_EDIT.text(cx)
                 } else {
-                    m::AUDIO_CLIP_EDIT
+                    m::AUDIO_CLIP_EDIT.text(cx)
                 })
                 .aria_selected(selected)
                 .track_focus(&focus)
@@ -2378,7 +2398,7 @@ fn timeline_id(prefix: &str, id: impl std::fmt::Debug) -> SharedString {
     format!("{prefix}-{id:?}").into()
 }
 
-fn review_range(mark: Row, axis: TimeAxis, p: Palette) -> Option<AnyElement> {
+fn review_range(mark: Row, axis: TimeAxis, p: Palette, cx: &App) -> Option<AnyElement> {
     let range = if mark.status == Status::Applied {
         mark.working?
     } else {
@@ -2394,9 +2414,12 @@ fn review_range(mark: Row, axis: TimeAxis, p: Palette) -> Option<AnyElement> {
     let label_left = relative(((visible_start - range.start) / range_span) as f32);
     let label_width = relative(((visible_end - visible_start) / range_span) as f32);
     let color = if mark.active { p.ink } else { p.secondary };
-    let label = match m::review_block(mark) {
-        Some(reason) => format!("{} · {reason}", m::review_value(mark, false)),
-        None => m::review_value(mark, false),
+    let label = match m::review_block(crate::messages::Locale::get(cx), mark) {
+        Some(reason) => format!(
+            "{} · {reason}",
+            m::review_value(crate::messages::Locale::get(cx), mark, false)
+        ),
+        None => m::review_value(crate::messages::Locale::get(cx), mark, false),
     };
     Some(
         div()
@@ -2408,7 +2431,10 @@ fn review_range(mark: Row, axis: TimeAxis, p: Palette) -> Option<AnyElement> {
             .top_2()
             .bottom_2()
             .role(Role::Note)
-            .aria_label(m::review_description(mark))
+            .aria_label(m::review_description(
+                crate::messages::Locale::get(cx),
+                mark,
+            ))
             .child(
                 div()
                     .absolute()

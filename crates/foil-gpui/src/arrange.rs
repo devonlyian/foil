@@ -14,6 +14,7 @@ use crate::{
     messages as m,
     mixer::Mixer,
     output::{ApplyOutput, AudioWindow, OpenOutput},
+    preferences::{ApplyPreferences, OpenPreferences, Preferences, SettingsWindow},
     recording::{
         AddAudioTrack, ApplyRecordingSetup, CancelRecordingSetup, RecordingSetup, RecordingState,
         StartRecording, ToggleClick,
@@ -33,7 +34,7 @@ use gpui_kit::{
     component::{
         Disableable, Selectable, Sizable, TitleBar,
         button::{Button, ButtonVariants},
-        input::InputState,
+        input::{Input, InputState},
         menu::DropdownMenu,
         resizable::{HandleEdge, resize_handle},
     },
@@ -71,6 +72,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     crate::import::bind_keys(cx);
     crate::document::bind_keys(cx);
     crate::transport::bind_keys(cx);
+    crate::preferences::bind_keys(cx);
     crate::editor::takes::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("enter", ApplyOutput, Some("FoilOutput")),
@@ -119,6 +121,34 @@ pub(crate) fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -
         .text_xs()
         .label(label)
 }
+pub(crate) fn text_input(input: &Entity<InputState>, cx: &App) -> Input {
+    if m::Locale::get(cx) != m::Locale::Ko {
+        return Input::new(input);
+    }
+    let state = input.downgrade();
+    Input::new(input).context_menu(move |menu, _, cx| {
+        use gpui_kit::base::input::{Copy, Cut, Paste, SelectAll};
+        let Some(input) = state.upgrade() else {
+            return menu;
+        };
+        let capabilities = input.read(cx).context_menu_capabilities();
+        let editable = !capabilities.is_disabled() && !capabilities.is_readonly();
+        menu.menu_with_disabled(
+            m::CUT_TEXT.text(cx),
+            !(editable && capabilities.is_copyable()),
+            Box::new(Cut),
+        )
+        .menu_with_disabled(
+            m::COPY_TEXT.text(cx),
+            !capabilities.is_copyable(),
+            Box::new(Copy),
+        )
+        .menu_with_disabled(m::PASTE_TEXT.text(cx), !editable, Box::new(Paste))
+        .separator()
+        .menu(m::SELECT_ALL_TEXT.text(cx), Box::new(SelectAll))
+    })
+}
+
 struct EditLocation {
     channel: ChannelId,
     clips: BTreeMap<ChannelId, ClipId>,
@@ -163,10 +193,11 @@ pub(crate) struct FoilApp {
     pub time: Timeline,
     _bounds: Subscription,
     _focus_lost: Subscription,
+    pub(crate) settings: SettingsWindow,
     pub draft: Entity<InputState>,
     pub browser: BrowserState,
     pub focus: FocusHandle,
-    pub error: Option<SharedString>,
+    pub error: Option<m::Notice>,
     pub previous_side: Option<Side>,
 }
 impl FoilApp {
@@ -187,7 +218,7 @@ impl FoilApp {
             None
         } else {
             panels.set_side(None);
-            window.set_window_title(m::project::UNTITLED);
+            window.set_window_title(m::project::UNTITLED.text(cx));
             let view = cx.weak_entity();
             window.on_window_should_close(cx, move |window, cx| {
                 view.update(cx, |app, cx| app.should_close(window, cx))
@@ -292,10 +323,11 @@ impl FoilApp {
             time,
             _bounds: bounds,
             _focus_lost: focus_lost,
+            settings: SettingsWindow::new(window, cx),
             focus,
             error: None,
             previous_side: None,
-            draft: cx.new(|cx| InputState::new(window, cx).placeholder(m::DRAFT)),
+            draft: cx.new(|cx| InputState::new(window, cx).placeholder(m::DRAFT.text(cx))),
         }
     }
     fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -356,6 +388,7 @@ impl FoilApp {
             time,
             _bounds: _,
             _focus_lost: _,
+            settings: _,
             draft: _,
             browser,
             focus: _,
@@ -406,7 +439,7 @@ impl FoilApp {
         self.resize_timeline(window);
         self.refresh_waveforms(window);
         self.focus.focus(window, cx);
-        self.sync_title(window);
+        self.sync_title(window, cx);
         if self.session.dirty() {
             self.schedule_autosave(window, cx);
         }
@@ -423,7 +456,7 @@ impl FoilApp {
             view.update(cx, |app, cx| {
                 app.demo_window = None;
                 if let Err(error) = result {
-                    app.error = Some(m::import::window_error(&error).into());
+                    app.error = Some(m::notice!(m::import::window_error, error = error => detail));
                     cx.notify();
                 }
             })
@@ -564,7 +597,8 @@ impl FoilApp {
         let had_error = self.error.take().is_some();
         if let Err(error) = self.session.execute(command) {
             if clip_edit || add_track {
-                self.error = Some(error.to_string().into());
+                self.error =
+                    Some(m::notice!(m::clip_edit::edit_error, captured_error = error => ref));
                 cx.notify();
                 return;
             }
@@ -572,9 +606,11 @@ impl FoilApp {
             self.sync_audio_mix(None);
             self.sync_adjustments(window, cx);
             if import {
-                self.import_failed(&error);
+                self.import_failed(error);
             } else if relink {
-                self.relink_error(m::project::edit_error(&error).to_string().into());
+                self.relink_error(
+                    m::notice!(m::clip_edit::edit_error, captured_error = error => ref),
+                );
             } else {
                 self.error = Some(m::FAILED.into());
             }
@@ -601,8 +637,7 @@ impl FoilApp {
         passes: impl ExactSizeIterator<Item = anyhow::Result<RecordedPass>>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> anyhow::Result<()> {
-        use anyhow::Context as _;
+    ) -> Result<(), m::Notice> {
         let basis = EditBasis {
             structure: self.session.structure_revision(),
             selected_row: self.time.track_index(self.selected),
@@ -613,7 +648,17 @@ impl FoilApp {
         let total = passes.len();
         let result = passes.enumerate().try_for_each(|(ix, pass)| {
             pass.and_then(|pass| Ok(self.session.execute(Command::RecordPass(pass))?))
-                .with_context(|| m::recording::pass_failure(ix, total))
+                .map_err(|error| {
+                    m::Notice::formatted(move |locale| {
+                        let cause = error
+                            .downcast_ref::<foil_project::session::EditError>()
+                            .map_or_else(
+                                || format!("{error:#}"),
+                                |error| m::clip_edit::edit_error(locale, error),
+                            );
+                        format!("{}\n{cause}", m::recording::pass_failure(locale, ix, total))
+                    })
+                })
         });
         if basis.structure != self.session.structure_revision() {
             self.finish_edit(basis, window, cx);
@@ -674,7 +719,7 @@ impl FoilApp {
         if self.document.modal() && self.missing_media_count() == 0 {
             self.close_missing_media(window, cx);
         }
-        self.sync_title(window);
+        self.sync_title(window, cx);
         cx.notify();
     }
 
@@ -840,68 +885,95 @@ impl FoilApp {
         let busy = self.recording_busy();
         let click = self.recording.click();
         let loop_enabled = !demo && !busy && self.play_end_beat() > 0.;
-        let view = button("view", m::VIEW).dropdown_menu(move |mut menu, _, cx| {
-            if !demo {
-                menu = menu
-                    .menu_with_enable(m::import::IMPORT_WAV, Box::new(ImportWav), import_enabled)
-                    .menu_with_enable(m::import::ADD_TO_TRACK, Box::new(AddToTrack), add_enabled)
-                    .menu(m::import::OPEN_DEMO, Box::new(OpenDemo))
+        let view = button("view", m::VIEW.text(cx))
+            .track_focus(&self.settings.trigger)
+            .dropdown_menu(move |mut menu, _, cx| {
+                if !demo {
+                    menu = menu
+                        .menu_with_enable(
+                            m::import::IMPORT_WAV.text(cx),
+                            Box::new(ImportWav),
+                            import_enabled,
+                        )
+                        .menu_with_enable(
+                            m::import::ADD_TO_TRACK.text(cx),
+                            Box::new(AddToTrack),
+                            add_enabled,
+                        )
+                        .menu(m::import::OPEN_DEMO.text(cx), Box::new(OpenDemo))
+                        .separator()
+                        .menu_with_enable(
+                            m::recording::ADD_TRACK.text(cx),
+                            Box::new(AddAudioTrack),
+                            !busy,
+                        )
+                        .menu_with_enable(
+                            m::recording::SETUP.text(cx),
+                            Box::new(RecordingSetup),
+                            !busy,
+                        )
+                        .menu_with_enable(
+                            m::transport::RECORD.text(cx),
+                            Box::new(StartRecording { keyboard: false }),
+                            !busy,
+                        )
+                        .menu_with_check_and_disabled(
+                            m::transport::CLICK.text(cx),
+                            click,
+                            Box::new(ToggleClick),
+                            busy,
+                        )
+                        .separator()
+                        .menu_with_enable(
+                            m::output::OPEN.text(cx),
+                            Box::new(OpenOutput),
+                            output_enabled,
+                        )
+                        .menu_with_enable(
+                            m::transport::SET_LOOP_START.text(cx),
+                            Box::new(SetLoopStart),
+                            loop_enabled,
+                        )
+                        .menu_with_enable(
+                            m::transport::SET_LOOP_END.text(cx),
+                            Box::new(SetLoopEnd),
+                            loop_enabled,
+                        )
+                        .menu_with_enable(
+                            m::transport::LOOP_WHOLE.text(cx),
+                            Box::new(LoopWholeSong),
+                            loop_enabled,
+                        )
+                        .separator();
+                }
+                menu.menu(m::ARRANGE.text(cx), Box::new(Arrange))
+                    .menu(m::INSPECTOR.text(cx), Box::new(Inspector))
+                    .menu(m::OVERVIEW.text(cx), Box::new(Overview))
                     .separator()
-                    .menu_with_enable(m::recording::ADD_TRACK, Box::new(AddAudioTrack), !busy)
-                    .menu_with_enable(m::recording::SETUP, Box::new(RecordingSetup), !busy)
-                    .menu_with_enable(
-                        m::transport::RECORD,
-                        Box::new(StartRecording { keyboard: false }),
-                        !busy,
-                    )
+                    .menu_with_enable(m::EDIT.text(cx), Box::new(Edit), editable)
+                    .menu_with_enable(m::takes::SHOW.text(cx), Box::new(ShowTakes), has_takes)
+                    .menu(m::MIX.text(cx), Box::new(Mix))
                     .menu_with_check_and_disabled(
-                        m::transport::CLICK,
-                        click,
-                        Box::new(ToggleClick),
-                        busy,
+                        m::CHANNEL_OVERVIEW.text(cx),
+                        routed,
+                        Box::new(ChannelOverview),
+                        !show_mixer,
                     )
                     .separator()
-                    .menu_with_enable(m::output::OPEN, Box::new(OpenOutput), output_enabled)
-                    .menu_with_enable(
-                        m::transport::SET_LOOP_START,
-                        Box::new(SetLoopStart),
-                        loop_enabled,
+                    .menu(m::BROWSER.text(cx), Box::new(Browser))
+                    .menu(m::ASSISTANT.text(cx), Box::new(Assistant))
+                    .menu(m::HISTORY.text(cx), Box::new(History))
+                    .separator()
+                    .menu(m::preferences::OPEN.text(cx), Box::new(OpenPreferences))
+                    .menu(
+                        if theme::dark(cx) {
+                            m::LIGHT.text(cx)
+                        } else {
+                            m::DARK.text(cx)
+                        },
+                        Box::new(SwitchTheme),
                     )
-                    .menu_with_enable(
-                        m::transport::SET_LOOP_END,
-                        Box::new(SetLoopEnd),
-                        loop_enabled,
-                    )
-                    .menu_with_enable(
-                        m::transport::LOOP_WHOLE,
-                        Box::new(LoopWholeSong),
-                        loop_enabled,
-                    )
-                    .separator();
-            }
-            menu.menu(m::ARRANGE, Box::new(Arrange))
-                .menu(m::INSPECTOR, Box::new(Inspector))
-                .menu(m::OVERVIEW, Box::new(Overview))
-                .separator()
-                .menu_with_enable(m::EDIT, Box::new(Edit), editable)
-                .menu_with_enable(m::takes::SHOW, Box::new(ShowTakes), has_takes)
-                .menu(m::MIX, Box::new(Mix))
-                .menu_with_check_and_disabled(
-                    m::CHANNEL_OVERVIEW,
-                    routed,
-                    Box::new(ChannelOverview),
-                    !show_mixer,
-                )
-                .separator()
-                .menu(m::BROWSER, Box::new(Browser))
-                .menu(m::ASSISTANT, Box::new(Assistant))
-                .menu(m::HISTORY, Box::new(History))
-                .separator()
-                .menu(
-                    if theme::dark(cx) { m::LIGHT } else { m::DARK },
-                    Box::new(SwitchTheme),
-                )
-        });
+            });
         row()
             .h_10()
             .flex_none()
@@ -917,28 +989,41 @@ impl FoilApp {
                 let replaceable = enabled && !exporting;
                 let locate = enabled && self.missing_media_count() > 0;
                 let collect = enabled && self.document.path.is_some();
-                bar.child(button("project-menu", m::project::MENU).dropdown_menu(
-                    move |menu, _, _| {
-                        menu.menu_with_enable(m::project::NEW, Box::new(NewProject), replaceable)
-                            .menu_with_enable(m::project::OPEN, Box::new(OpenProject), replaceable)
+                bar.child(
+                    button("project-menu", m::project::MENU.text(cx)).dropdown_menu(
+                        move |menu, _, cx| {
+                            menu.menu_with_enable(
+                                m::project::NEW.text(cx),
+                                Box::new(NewProject),
+                                replaceable,
+                            )
+                            .menu_with_enable(
+                                m::project::OPEN.text(cx),
+                                Box::new(OpenProject),
+                                replaceable,
+                            )
                             .separator()
                             .menu_with_enable(
-                                m::project::SAVE,
+                                m::project::SAVE.text(cx),
                                 Box::new(SaveProject),
                                 enabled || busy,
                             )
-                            .menu_with_enable(m::project::SAVE_AS, Box::new(SaveProjectAs), enabled)
+                            .menu_with_enable(
+                                m::project::SAVE_AS.text(cx),
+                                Box::new(SaveProjectAs),
+                                enabled,
+                            )
                             .separator()
                             .map(|menu| {
                                 if exporting {
                                     menu.menu_with_enable(
-                                        m::project::EXPORT_CANCEL,
+                                        m::project::EXPORT_CANCEL.text(cx),
                                         Box::new(CancelExport),
                                         true,
                                     )
                                 } else {
                                     menu.menu_with_enable(
-                                        m::project::EXPORT,
+                                        m::project::EXPORT.text(cx),
                                         Box::new(ExportWav),
                                         export,
                                     )
@@ -946,57 +1031,74 @@ impl FoilApp {
                             })
                             .separator()
                             .menu_with_enable(
-                                m::project::LOCATE_MISSING,
+                                m::project::LOCATE_MISSING.text(cx),
                                 Box::new(LocateMissingMedia),
                                 locate,
                             )
-                            .menu_with_enable(m::project::COLLECT, Box::new(CollectMedia), collect)
-                    },
-                ))
+                            .menu_with_enable(
+                                m::project::COLLECT.text(cx),
+                                Box::new(CollectMedia),
+                                collect,
+                            )
+                        },
+                    ),
+                )
             })
             .child(view)
             .when(self.recording_report_available(), |bar| {
                 bar.child(
-                    button("recording-report", m::recording::STOP_DETAILS)
+                    button("recording-report", m::recording::STOP_DETAILS.text(cx))
                         .tab_stop(true)
                         .on_click(cx.listener(|app, _, w, cx| app.open_recording_report(w, cx))),
                 )
             })
             .when(!demo, |bar| {
-                bar.child(self.import_button("import-wav", m::import::IMPORT_WAV, false))
+                bar.child(self.import_button("import-wav", m::import::IMPORT_WAV.text(cx), false))
                     .children(self.clip_toolbar(l, cx))
                     .when(l.output_summary(), |bar| {
                         bar.children(self.output_button(false, cx))
                     })
             })
             .when(demo && l.width >= 950., |bar| {
-                bar.child(button("pointer", "Pointer").selected(true).disabled(true))
-                    .child(
-                        button("tools", m::TOOLS)
-                            .disabled(true)
-                            .tooltip(m::UNSUPPORTED),
-                    )
-                    .child(m::SNAP)
+                bar.child(
+                    button("pointer", m::clip_edit::POINTER.text(cx))
+                        .selected(true)
+                        .disabled(true),
+                )
+                .child(
+                    button("tools", m::TOOLS.text(cx))
+                        .disabled(true)
+                        .tooltip(m::UNSUPPORTED.text(cx)),
+                )
+                .child(m::SNAP.text(cx))
             })
             .child(
-                button("undo", m::UNDO)
+                button("undo", m::UNDO.text(cx))
                     .disabled(history.past().is_empty())
                     .when_some(history.past().last(), |b, e| {
-                        b.tooltip(m::history::description(&self.session, e))
+                        b.tooltip(m::history::description(
+                            crate::messages::Locale::get(cx),
+                            &self.session,
+                            e,
+                        ))
                     })
                     .on_click(cx.listener(|app, _, w, cx| app.execute(Command::Undo, w, cx))),
             )
             .child(
-                button("redo", m::REDO)
+                button("redo", m::REDO.text(cx))
                     .disabled(history.future().is_empty())
                     .when_some(history.future().first(), |b, e| {
-                        b.tooltip(m::history::description(&self.session, e))
+                        b.tooltip(m::history::description(
+                            crate::messages::Locale::get(cx),
+                            &self.session,
+                            e,
+                        ))
                     })
                     .on_click(cx.listener(|app, _, w, cx| app.execute(Command::Redo, w, cx))),
             )
             .when(demo || l.width >= 768., |bar| {
                 bar.child(
-                    button("overview-toggle", m::OVERVIEW)
+                    button("overview-toggle", m::OVERVIEW.text(cx))
                         .selected(l.overview > 0.)
                         .on_click(cx.listener(|app, _, w, cx| app.toggle_overview(w, cx))),
                 )
@@ -1004,13 +1106,23 @@ impl FoilApp {
             .child(div().flex_1())
             .children(self.output_summary(l.output_summary(), cx))
             .children(self.import_feedback(cx))
+            .children(Preferences::problem_label(cx).map(|detail| {
+                button("settings-attention", m::preferences::PROBLEM.text(cx))
+                    .min_w_0()
+                    .flex_shrink_1()
+                    .tab_stop(true)
+                    .tooltip(detail)
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.open_preferences(window.focused(cx), window, cx)
+                    }))
+            }))
             .children(self.project_feedback(cx))
             .children(self.export_feedback(l.width < 768., cx))
             .children(
                 self.waveforms
                     .as_ref()
                     .and_then(Waveforms::warning)
-                    .cloned()
+                    .map(|warning| warning.render(cx))
                     .map(|warning| {
                         div()
                             .id("waveform-cache-warning")
@@ -1023,8 +1135,9 @@ impl FoilApp {
             )
             .children(
                 self.error
-                    .clone()
-                    .or_else(|| demo.then(|| m::VISUAL.into()))
+                    .as_ref()
+                    .map(|notice| notice.render(cx))
+                    .or_else(|| demo.then(|| m::VISUAL.text(cx).into()))
                     .map(|status| {
                         div()
                             .id("arrange-status")
@@ -1109,9 +1222,9 @@ impl FoilApp {
             .border_b_1()
             .border_color(p.hairline);
         for (id, name, side) in [
-            ("browser", m::BROWSER, Side::Browser),
-            ("assistant", m::ASSISTANT, Side::Assistant),
-            ("history", m::HISTORY, Side::History),
+            ("browser", m::BROWSER.text(cx), Side::Browser),
+            ("assistant", m::ASSISTANT.text(cx), Side::Assistant),
+            ("history", m::HISTORY.text(cx), Side::History),
         ] {
             tabs = tabs.child(
                 button(id, name)
@@ -1121,7 +1234,7 @@ impl FoilApp {
         }
         let tabs = tabs.child(div().flex_1()).child(
             button("close-side", "×")
-                .accessibility_label(m::CLOSE_PANEL)
+                .accessibility_label(m::CLOSE_PANEL.text(cx))
                 .on_click(cx.listener(|a, _, w, cx| a.side(None, w, cx))),
         );
         column()
@@ -1212,7 +1325,7 @@ impl FoilApp {
             .border_color(p.outline)
             .when(l.width >= 1120., |d| {
                 d.child(
-                    button("inspector", m::INSPECTOR)
+                    button("inspector", m::INSPECTOR.text(cx))
                         .selected(l.show_inspector)
                         .on_click(cx.listener(|a, _, w, cx| {
                             a.toggle_inspector(w, cx);
@@ -1225,8 +1338,8 @@ impl FoilApp {
                         .id("capture-status")
                         .test_support()
                         .role(Role::Label)
-                        .aria_label(m::CAPTURE)
-                        .child(m::CAPTURE),
+                        .aria_label(m::CAPTURE.text(cx))
+                        .child(m::CAPTURE.text(cx)),
                 )
             })
             .child(div().flex_1())
@@ -1238,18 +1351,18 @@ impl FoilApp {
             })
             .when(l.width >= 1120., |d| {
                 d.child(
-                    button("edit", m::EDIT)
+                    button("edit", m::EDIT.text(cx))
                         .disabled(!self.edit_available())
                         .selected(self.panels.dock == Some(Dock::Edit))
                         .on_click(cx.listener(|a, _, w, cx| a.toggle_dock(Dock::Edit, w, cx))),
                 )
                 .child(
-                    button("mix", m::MIX)
+                    button("mix", m::MIX.text(cx))
                         .selected(self.panels.dock == Some(Dock::Mix))
                         .on_click(cx.listener(|a, _, w, cx| a.toggle_dock(Dock::Mix, w, cx))),
                 )
                 .child(
-                    button("browser-toggle", m::BROWSER)
+                    button("browser-toggle", m::BROWSER.text(cx))
                         .selected(self.panels.side == Some(Side::Browser))
                         .on_click(cx.listener(|a, _, w, cx| a.browser_toggle(w, cx))),
                 )
@@ -1286,9 +1399,9 @@ impl Render for FoilApp {
                                 .child(BRANCH)
                                 .child(div().text_color(p.secondary).child(
                                     if self.session.dirty() {
-                                        m::DIRTY
+                                        m::DIRTY.text(cx)
                                     } else {
-                                        m::SAVED
+                                        m::SAVED.text(cx)
                                     },
                                 ))
                         })
@@ -1299,16 +1412,16 @@ impl Render for FoilApp {
                                     .truncate()
                                     .font_family(TITLE)
                                     .text_sm()
-                                    .child(self.project_title()),
+                                    .child(self.project_title(cx)),
                             )
                         })
                         .child(div().flex_1())
-                        .child(m::ARRANGE)
+                        .child(m::ARRANGE.text(cx))
                         .when(l.width >= 900. && self.session.is_demo(), |r| {
                             r.child(
-                                button("workspaces", m::WORKSPACES)
+                                button("workspaces", m::WORKSPACES.text(cx))
                                     .disabled(true)
-                                    .tooltip(m::UNSUPPORTED),
+                                    .tooltip(m::UNSUPPORTED.text(cx)),
                             )
                         }),
                 );
@@ -1331,6 +1444,7 @@ impl Render for FoilApp {
                     || self.takes.link_open()
                     || self.recording_modal()
                     || self.replacing()
+                    || self.settings.is_open()
                 {
                     "FoilModal"
                 } else {
@@ -1347,6 +1461,7 @@ impl Render for FoilApp {
                     && !app.takes.link_open()
                     && !app.replacing()
                     && !app.mixer.overlay_open()
+                    && !app.settings.is_open()
                     && !app.typing(w, cx)
                     && !app.composing(cx)
                 {
@@ -1381,7 +1496,8 @@ impl Render for FoilApp {
                     cx.propagate();
                     return;
                 }
-                if !a.cancel_replace(w, cx)
+                if !a.close_preferences(w, cx)
+                    && !a.cancel_replace(w, cx)
                     && !a.close_missing_media(w, cx)
                     && !a.close_link_tracks(w, cx)
                     && !a.close_export(w, cx)
@@ -1495,7 +1611,17 @@ impl Render for FoilApp {
             }))
             .on_action(cx.listener(|a, _: &Assistant, w, cx| a.side(Some(Side::Assistant), w, cx)))
             .on_action(cx.listener(|a, _: &History, w, cx| a.side(Some(Side::History), w, cx)))
-            .on_action(cx.listener(|_, _: &SwitchTheme, _, cx| theme::change(!theme::dark(cx), cx)))
+            .on_action(cx.listener(|app, _: &SwitchTheme, _, cx| app.quick_theme(cx)))
+            .on_action(cx.listener(|app, _: &OpenPreferences, w, cx| {
+                app.open_preferences(Some(app.settings.trigger.clone()), w, cx);
+            }))
+            .on_action(cx.listener(|app, _: &ApplyPreferences, w, cx| {
+                if app.settings.trap.is_focused(w) {
+                    app.apply_preferences(cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_drag_move(cx.listener(|a, e: &DragMoveEvent<Split>, w, cx| {
                 a.cancel_clip_gesture(cx);
                 let split = *e.drag(cx);
@@ -1524,6 +1650,7 @@ impl Render for FoilApp {
             .children(self.missing_overlay(cx))
             .children(self.link_tracks_overlay(cx))
             .children(self.export_overlay(cx))
+            .children(self.preferences_overlay(cx))
     }
 }
 impl Render for Split {

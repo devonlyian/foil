@@ -1,38 +1,51 @@
+use super::{Locale, Message, sentence};
+
 use foil_audio::{BufferChoice, EngineStatus, PlaybackState};
 
-pub(crate) const OPEN: &str = "Audio output…";
-pub(crate) const TITLE: &str = "Audio output";
-pub(crate) const DEVICE: &str = "Device";
-pub(crate) const RATE: &str = "Sample rate";
-pub(crate) const BUFFER: &str = "Buffer size";
-pub(crate) const REFRESH: &str = "Refresh";
-pub(crate) const APPLY: &str = "Apply";
-pub(crate) const RETRY: &str = "Retry";
-pub(crate) const DETAILS: &str = "Show details";
-pub(crate) const HIDE_DETAILS: &str = "Hide details";
-pub(crate) const UNAVAILABLE: &str = "Unavailable";
-pub(crate) const UNCONNECTED: &str = "No output connected";
-pub(crate) const SELECT_DEVICE: &str = "Select a device";
-pub(crate) const NO_DEVICES: &str =
-    "No audio outputs found. Connect an output and refresh the device list.";
-pub(crate) const REFRESHING: &str = "Refreshing audio outputs…";
-pub(crate) const APPLYING: &str = "Applying audio output…";
-pub(crate) const APPLY_STOPS: &str =
-    "Changing the output stops playback. Press Play to start again.";
-pub(crate) const FAULT: &str = "Audio output needs attention";
-pub(crate) const PANIC: &str = "Panic";
-pub(crate) const PANIC_SHORTCUT: &str = "Mute audio output immediately (Ctrl+Shift+.)";
-pub(crate) const MUTED: &str = "Output muted";
-pub(crate) const RESUME: &str = "Resume output";
+pub(crate) const OPEN: Message = Message::new("Audio output…", "오디오 출력…");
+pub(crate) const TITLE: Message = Message::new("Audio output", "오디오 출력");
+pub(crate) const DEVICE: Message = Message::new("Device", "장치");
+pub(crate) const RATE: Message = Message::new("Sample rate", "샘플 레이트");
+pub(crate) const BUFFER: Message = Message::new("Buffer size", "버퍼 크기");
+pub(crate) const REFRESH: Message = Message::new("Refresh", "새로 고침");
+pub(crate) const APPLY: Message = Message::new("Apply", "적용");
+pub(crate) const RETRY: Message = Message::new("Retry", "다시 시도");
+pub(crate) const DETAILS: Message = Message::new("Show details", "상세 보기");
+pub(crate) const HIDE_DETAILS: Message = Message::new("Hide details", "상세 숨기기");
+pub(crate) const UNAVAILABLE: Message = Message::new("Unavailable", "사용할 수 없음");
+pub(crate) const UNCONNECTED: Message = Message::new("No output connected", "연결된 출력 없음");
+pub(crate) const SELECT_DEVICE: Message = Message::new("Select a device", "장치 선택");
+pub(crate) const NO_DEVICES: Message = Message::new(
+    "No audio outputs found. Connect an output and refresh the device list.",
+    "지원되는 스테레오 출력이 없습니다. 장치를 연결하고 새로 고침을 누르세요.",
+);
+pub(crate) const REFRESHING: Message =
+    Message::new("Refreshing audio outputs…", "오디오 출력 목록 갱신 중…");
+pub(crate) const APPLYING: Message = Message::new("Applying audio output…", "오디오 출력 적용 중…");
+pub(crate) const APPLY_STOPS: Message = Message::new(
+    "Changing the output stops playback. Press Play to start again.",
+    "새 출력을 적용하면 재생이 멈춥니다. 적용 후 다시 재생하세요.",
+);
+pub(crate) const FAULT: Message =
+    Message::new("Audio output needs attention", "오디오 출력을 확인하세요");
+pub(crate) const PANIC: Message = Message::new("Panic", "긴급 음소거");
+pub(crate) const PANIC_SHORTCUT: Message = Message::new(
+    "Mute audio output immediately (Ctrl+Shift+.)",
+    "오디오 출력 즉시 음소거 (Ctrl+Shift+.)",
+);
+pub(crate) const MUTED: Message = Message::new("Output muted", "출력 음소거됨");
+pub(crate) const RESUME: Message = Message::new("Resume output", "출력 재개");
 
-pub(crate) fn state(state: PlaybackState) -> &'static str {
+pub(crate) fn state(locale: Locale, state: PlaybackState) -> &'static str {
     match state {
-        PlaybackState::Stopped => "Stopped",
-        PlaybackState::Opening => "Opening output…",
-        PlaybackState::Buffering => "Buffering…",
-        PlaybackState::Playing => "Playing",
-        PlaybackState::Ended => "At project end",
-        PlaybackState::Fault => FAULT,
+        PlaybackState::Stopped => Message::new("Stopped", "정지").in_locale(locale),
+        PlaybackState::Opening => {
+            Message::new("Opening output…", "출력 여는 중…").in_locale(locale)
+        }
+        PlaybackState::Buffering => Message::new("Buffering…", "버퍼링 중…").in_locale(locale),
+        PlaybackState::Playing => Message::new("Playing", "재생 중").in_locale(locale),
+        PlaybackState::Ended => Message::new("At project end", "프로젝트 끝").in_locale(locale),
+        PlaybackState::Fault => FAULT.in_locale(locale),
     }
 }
 
@@ -40,75 +53,143 @@ pub(crate) fn rate(hz: u32) -> String {
     format!("{} kHz", f64::from(hz) / 1000.)
 }
 
-pub(crate) fn buffer(choice: BufferChoice) -> String {
+pub(crate) fn buffer(locale: Locale, choice: BufferChoice) -> String {
     match choice {
-        BufferChoice::Default => "Device default".into(),
-        BufferChoice::Fixed(frames) => format!("{frames} frames"),
+        BufferChoice::Default => Message::new("Device default", "장치 기본값")
+            .in_locale(locale)
+            .into(),
+        BufferChoice::Fixed(frames) => sentence!(locale, "{frames} frames", "{frames}프레임"),
     }
 }
 
-pub(crate) fn summary(status: &EngineStatus, has_error: bool) -> String {
+pub(crate) fn summary(locale: Locale, status: &EngineStatus, has_error: bool) -> String {
     if status.panic_latched {
-        return MUTED.into();
+        return MUTED.in_locale(locale).into();
     }
     if has_error {
-        return FAULT.into();
+        return FAULT.in_locale(locale).into();
     }
-    let state = state(status.state);
+    let state = state(locale, status.state);
     let Some(actual) = &status.actual else {
         return state.into();
     };
     let device = status.catalog.label(&actual.choice.id);
     let block = status.observed_block_frames.map_or_else(
-        || UNAVAILABLE.to_owned(),
-        |frames| format!("{frames} frames"),
+        || UNAVAILABLE.in_locale(locale).to_owned(),
+        |frames| sentence!(locale, "{frames} frames", "{frames}프레임"),
     );
-    format!(
+    sentence!(
+        locale,
         "{state} · {} · {} · {block} · {} dropouts",
-        device.as_deref().unwrap_or(UNAVAILABLE),
+        "{state} · {} · {} · {block} · 끊김 {}회",
+        device.as_deref().unwrap_or(UNAVAILABLE.in_locale(locale)),
         rate(actual.choice.rate_hz),
         status.dropouts
     )
 }
 
-pub(crate) fn telemetry(status: &EngineStatus) -> [String; 4] {
+pub(crate) fn telemetry(locale: Locale, status: &EngineStatus) -> [String; 4] {
     let actual = status.actual.as_ref().map_or_else(
-        || UNCONNECTED.into(),
+        || UNCONNECTED.in_locale(locale).into(),
         |output| {
             let name = status.catalog.label(&output.choice.id);
-            format!(
+            sentence!(
+                locale,
                 "{} · {} · {} channels",
-                name.as_deref().unwrap_or(UNAVAILABLE),
+                "{} · {} · {}채널",
+                name.as_deref().unwrap_or(UNAVAILABLE.in_locale(locale)),
                 rate(output.choice.rate_hz),
                 output.channels
             )
         },
     );
     let block = if let Some(frames) = status.observed_block_frames {
-        format!("Measured block: {frames} frames")
+        sentence!(
+            locale,
+            "Measured block: {frames} frames",
+            "측정 블록: {frames}프레임"
+        )
     } else if let Some(frames) = status.estimated_block_frames {
-        format!("Estimated block: {frames} frames")
+        sentence!(
+            locale,
+            "Estimated block: {frames} frames",
+            "추정 블록: {frames}프레임"
+        )
     } else {
-        format!("Measured block: {UNAVAILABLE}")
+        {
+            let unavailable = UNAVAILABLE.in_locale(locale);
+            sentence!(
+                locale,
+                "Measured block: {unavailable}",
+                "측정 블록: {unavailable}"
+            )
+        }
     };
     let latency = status.estimated_latency.map_or_else(
-        || UNAVAILABLE.to_owned(),
+        || UNAVAILABLE.in_locale(locale).to_owned(),
         |latency| format!("{:.1} ms", latency.as_secs_f64() * 1000.),
     );
     [
         actual,
         block,
-        format!("Estimated output latency: {latency}"),
-        format!("{} dropouts · {} xruns", status.dropouts, status.xruns),
+        sentence!(
+            locale,
+            "Estimated output latency: {latency}",
+            "추정 출력 지연 시간: {latency}"
+        ),
+        sentence!(
+            locale,
+            "{} dropouts · {} xruns",
+            "끊김 {}회 · 버퍼 오류 {}회",
+            status.dropouts,
+            status.xruns
+        ),
     ]
 }
 
-pub(crate) const REALTIME_DENIED: &str = "The system did not grant real-time audio scheduling.";
-pub(crate) const UNSUPPORTED_DEVICE: &str = "No supported stereo configuration";
-pub(crate) const INVALID_DRAFT: &str =
-    "This output choice is no longer available. Select a device and try again.";
-pub(crate) const ALREADY_OPEN: &str = "An audio project is already open.";
+pub(crate) const REALTIME_DENIED: Message = Message::new(
+    "The system did not grant real-time audio scheduling.",
+    "시스템에서 실시간 오디오 스케줄링을 허용하지 않았습니다.",
+);
+pub(crate) const UNSUPPORTED_DEVICE: Message = Message::new(
+    "No supported stereo configuration",
+    "지원되는 스테레오 설정 없음",
+);
+pub(crate) const INVALID_DRAFT: Message = Message::new(
+    "This output choice is no longer available. Select a device and try again.",
+    "지원되는 장치, 샘플 레이트 및 버퍼 크기를 선택하세요.",
+);
+pub(crate) const ALREADY_OPEN: Message = Message::new(
+    "An audio project is already open.",
+    "오디오 프로젝트가 이미 열려 있습니다.",
+);
 
-pub(crate) fn non_finite(count: u64) -> String {
-    format!("{count} invalid output samples were silenced")
+pub(crate) fn non_finite(locale: Locale, count: u64) -> String {
+    sentence!(
+        locale,
+        "{count} invalid output samples were silenced",
+        "유효하지 않은 출력 샘플 {count}개를 음소거했습니다."
+    )
+}
+
+pub(crate) fn audio_error(error: foil_audio::AudioError) -> super::Notice {
+    use super::{Notice, recording, transport};
+    use foil_audio::AudioError;
+    match error {
+        AudioError::Empty => transport::EMPTY_PLAY.into(),
+        AudioError::PanicLatched => Message::new(
+            "Output is muted. Resume output, then press Play.",
+            "출력이 음소거되었습니다. 출력을 재개한 뒤 재생하세요.",
+        )
+        .into(),
+        AudioError::RecordingBusy => recording::STOP_FIRST.into(),
+        AudioError::RecordingResultPending => recording::BUSY.into(),
+        AudioError::Input(_) | AudioError::InputStream(_) => {
+            Notice::detail(recording::INPUT_ERROR, error)
+        }
+        AudioError::RecordingStorage(_) | AudioError::RecordingSnapshot(_) => {
+            Notice::detail(recording::FINISH_ERROR, error)
+        }
+        _ => Notice::detail(FAULT, error),
+    }
 }

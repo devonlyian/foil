@@ -47,7 +47,7 @@ impl FoilApp {
                         .flex_1()
                         .justify_center()
                         .text_color(colors.secondary)
-                        .child(m::SELECT_CLIP),
+                        .child(m::SELECT_CLIP.text(cx)),
                 )
                 .into_any_element();
         };
@@ -60,19 +60,19 @@ impl FoilApp {
         let (min, max) = param.bounds();
         let (kind, label, formatted, lower, higher) = if clip.is_audio() {
             (
-                m::WAVEFORM,
-                m::CLIP_GAIN,
+                m::WAVEFORM.text(cx),
+                m::CLIP_GAIN.text(cx),
                 m::clip_gain(value),
-                m::LOWER_GAIN,
-                m::RAISE_GAIN,
+                m::LOWER_GAIN.text(cx),
+                m::RAISE_GAIN.text(cx),
             )
         } else {
             (
-                m::PIANO_ROLL,
-                m::VELOCITY_SCALE,
+                m::PIANO_ROLL.text(cx),
+                m::VELOCITY_SCALE.text(cx),
                 m::velocity_scale(value),
-                m::LOWER_VELOCITY,
-                m::RAISE_VELOCITY,
+                m::LOWER_VELOCITY.text(cx),
+                m::RAISE_VELOCITY.text(cx),
             )
         };
         let step = |id, glyph, name, direction: f32, disabled| {
@@ -221,6 +221,7 @@ fn clip_material(
             }
             let editing = playhead.is_some();
             let plot = Plot::new(bounds, &clip, &beats, editing, rem);
+            let locale = crate::messages::Locale::get(cx);
             let mut painter = Painter {
                 window,
                 cx,
@@ -228,7 +229,7 @@ fn clip_material(
                 rem,
                 pixel,
             };
-            painter.clip(&plot, &clip, &beats, value, editing);
+            painter.clip(&plot, &clip, &beats, value, editing, locale);
             if let Some((span, view)) = &wave
                 && let Some(view) = view.upgrade()
                 && let Some(waves) = view.read(cx).waveforms.as_ref()
@@ -371,13 +372,24 @@ struct Painter<'a> {
 }
 
 impl Painter<'_> {
-    fn clip(&mut self, plot: &Plot, clip: &Clip, beats: &Range<f64>, value: f32, editing: bool) {
+    fn clip(
+        &mut self,
+        plot: &Plot,
+        clip: &Clip,
+        beats: &Range<f64>,
+        value: f32,
+        editing: bool,
+        locale: crate::messages::Locale,
+    ) {
         let bounds = plot.bounds;
         let (detail, bed) = self.colors.track(clip.channel());
         if editing {
             self.window.paint_quad(fill(bounds, self.colors.panel));
             self.window.paint_quad(fill(plot.notes, bed));
-            for (lane, label) in [(plot.velocity, m::VELOCITY), (plot.volume, m::VOLUME)] {
+            for (lane, label) in [
+                (plot.velocity, m::VELOCITY.in_locale(locale)),
+                (plot.volume, m::VOLUME.in_locale(locale)),
+            ] {
                 if let Some(lane) = lane {
                     self.window.paint_quad(fill(lane, self.colors.well));
                     self.rect(

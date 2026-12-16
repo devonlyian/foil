@@ -45,11 +45,10 @@ async fn missing_clip_is_silent_until_located_and_relink_can_be_undone(cx: &mut 
 
     act(cx, h, |w, cx| {
         assert!(w.find("missing-media-dialog").visible());
-        assert!(
-            w.find_all("waveform-state")
-                .iter()
-                .any(|state| { state.label() == Some(import_messages::UNAVAILABLE) })
-        );
+        assert!(w.find_all("waveform-state").iter().any(|state| {
+            state.label()
+                == Some(import_messages::UNAVAILABLE.in_locale(crate::messages::Locale::En))
+        }));
         w.press("tab", cx);
         assert_eq!(w.find(locate.clone()).focused(), Some(true));
         w.press("escape", cx);
@@ -75,7 +74,11 @@ async fn missing_clip_is_silent_until_located_and_relink_can_be_undone(cx: &mut 
         assert!(w.focused(cx).is_some_and(|focus| focus == previous));
         w.click("stop", cx);
     });
-    project_menu(cx, h, m::LOCATE_MISSING);
+    project_menu(
+        cx,
+        h,
+        m::LOCATE_MISSING.in_locale(crate::messages::Locale::En),
+    );
     cx.run_until_parked();
     let wrong = wav(dir.path(), "Wrong.wav", 48_000, 48_000);
     act(cx, h, |w, cx| w.click(locate.clone(), cx));
@@ -144,8 +147,9 @@ async fn search_folder_relinks_matching_files_in_one_undo_step(cx: &mut TestAppC
     };
     search(cx, &wrong_folder);
     cx.wait_for(h, TIMEOUT, |w, _| {
-        w.try_find("missing-media-error")
-            .is_some_and(|error| error.label() == Some(m::NONE_FOUND))
+        w.try_find("missing-media-error").is_some_and(|error| {
+            error.label() == Some(m::NONE_FOUND.in_locale(crate::messages::Locale::En))
+        })
     })
     .await;
     search(cx, &folder);

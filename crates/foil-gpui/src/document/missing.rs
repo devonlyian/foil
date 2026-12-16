@@ -18,7 +18,7 @@ use crate::{
 
 pub(super) struct MissingDialog {
     restore: Option<FocusHandle>,
-    error: Option<SharedString>,
+    error: Option<Notice>,
 }
 
 type Located = Vec<(MediaId, SourceInfo)>;
@@ -86,7 +86,7 @@ impl FoilApp {
                         ),
                 )
                 .child(
-                    button(format!("missing-locate-{}", id.get()), m::LOCATE)
+                    button(format!("missing-locate-{}", id.get()), m::LOCATE.text(cx))
                         .disabled(disabled)
                         .on_click(cx.listener(move |app, _, w, cx| app.locate_media(id, w, cx))),
                 )
@@ -96,7 +96,7 @@ impl FoilApp {
                 .id("missing-media-dialog")
                 .role(Role::Dialog)
                 .test_support()
-                .aria_label(m::MISSING_TITLE)
+                .aria_label(m::MISSING_TITLE.text(cx))
                 .child(
                     import_card(p)
                         .focus_trap("missing-media-dialog", &self.document.trap)
@@ -104,13 +104,12 @@ impl FoilApp {
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(m::MISSING_TITLE),
+                                .child(m::MISSING_TITLE.text(cx)),
                         )
-                        .child(
-                            div()
-                                .text_color(p.secondary)
-                                .child(m::missing_detail(missing.count())),
-                        )
+                        .child(div().text_color(p.secondary).child(m::missing_detail(
+                            crate::messages::Locale::get(cx),
+                            missing.count(),
+                        )))
                         .child(
                             column()
                                 .max_h_48()
@@ -119,16 +118,19 @@ impl FoilApp {
                                 .overflow_y_scrollbar()
                                 .id("missing-media-list"),
                         )
-                        .when_some(dialog.error.clone(), |card, error| {
-                            card.child(
-                                div()
-                                    .id("missing-media-error")
-                                    .role(Role::Alert)
-                                    .test_support()
-                                    .aria_label(error.clone())
-                                    .child(error),
-                            )
-                        })
+                        .when_some(
+                            dialog.error.as_ref().map(|error| error.render(cx)),
+                            |card, error| {
+                                card.child(
+                                    div()
+                                        .id("missing-media-error")
+                                        .role(Role::Alert)
+                                        .test_support()
+                                        .aria_label(error.clone())
+                                        .child(error),
+                                )
+                            },
+                        )
                         .when(
                             matches!(self.document.busy, Some(Busy::Locating))
                                 && !self.document.awaiting_user,
@@ -138,8 +140,8 @@ impl FoilApp {
                                         .id("missing-media-progress")
                                         .role(Role::Status)
                                         .test_support()
-                                        .aria_label(m::LOCATING)
-                                        .child(m::LOCATING),
+                                        .aria_label(m::LOCATING.text(cx))
+                                        .child(m::LOCATING.text(cx)),
                                 )
                             },
                         )
@@ -148,18 +150,17 @@ impl FoilApp {
                                 .gap_2()
                                 .justify_end()
                                 .child(
-                                    button("missing-search-folder", m::SEARCH_FOLDER)
+                                    button("missing-search-folder", m::SEARCH_FOLDER.text(cx))
                                         .disabled(disabled)
                                         .on_click(cx.listener(|app, _, w, cx| {
                                             app.search_missing_folder(w, cx)
                                         })),
                                 )
                                 .child(
-                                    button("close-missing-media", import_messages::CLOSE).on_click(
-                                        cx.listener(|app, _, w, cx| {
+                                    button("close-missing-media", import_messages::CLOSE.text(cx))
+                                        .on_click(cx.listener(|app, _, w, cx| {
                                             app.close_missing_media(w, cx);
-                                        }),
-                                    ),
+                                        })),
                                 ),
                         ),
                 )
@@ -171,7 +172,7 @@ impl FoilApp {
         !self.session.is_demo() && self.document.busy.is_none() && self.document.prompt.is_none()
     }
 
-    pub(crate) fn relink_error(&mut self, error: SharedString) {
+    pub(crate) fn relink_error(&mut self, error: Notice) {
         if let Some(dialog) = &mut self.document.missing {
             dialog.error = Some(error);
         } else {
@@ -191,14 +192,17 @@ impl FoilApp {
         let Some(source) = self.session.media(media).filter(|media| media.is_offline()) else {
             return;
         };
-        let prompt = m::locate_picker(&import_messages::file_name(source.fingerprint().path()));
+        let prompt = m::locate_picker(
+            crate::messages::Locale::get(cx),
+            &import_messages::file_name(source.fingerprint().path()),
+        );
         self.locate_picker(
             false,
             prompt.into(),
             move |path| {
                 check_file(&path)
                     .map(|source| vec![(media, source)])
-                    .map_err(|error| import_messages::probe_error(&path, &error).into())
+                    .map_err(|error| notice!(import_messages::probe_error, captured_path = path => ref, error = error => detail))
             },
             window,
             cx,
@@ -221,7 +225,7 @@ impl FoilApp {
         }
         self.locate_picker(
             true,
-            m::SEARCH_PICKER.into(),
+            m::SEARCH_PICKER.text(cx).into(),
             move |path| {
                 let mut found = Vec::new();
                 search_folder(&path, 6, &mut 50_000, &mut targets, &mut found);
@@ -236,7 +240,7 @@ impl FoilApp {
         &mut self,
         directories: bool,
         prompt: SharedString,
-        probe: impl FnOnce(PathBuf) -> Result<Located, SharedString> + Send + 'static,
+        probe: impl FnOnce(PathBuf) -> Result<Located, Notice> + Send + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -270,7 +274,7 @@ impl FoilApp {
                         .map(Some),
                     None => Ok(None),
                 },
-                Ok(Err(e)) => Err(m::picker_error(&e).into()),
+                Ok(Err(e)) => Err(notice!(m::picker_error, error = e => detail)),
                 Err(_) => Err(m::PICKER_LOST.into()),
             };
             view.update_in(cx, |app, window, cx| {
@@ -281,7 +285,7 @@ impl FoilApp {
                 match result {
                     Err(error) => app.relink_error(error),
                     Ok(Some(_)) if app.session.revision() != id.revision => {
-                        app.relink_error(m::edit_error(&EditError::StaleRelink).to_string().into());
+                        app.relink_error(Notice::detail(crate::messages::FAILED, EditError::StaleRelink));
                     }
                     Ok(Some(sources)) if sources.is_empty() => {
                         app.relink_error(m::NONE_FOUND.into())
@@ -299,7 +303,7 @@ impl FoilApp {
                         );
                         if directories && app.session.revision() != revision && app.document.modal()
                         {
-                            app.relink_error(m::still_missing(app.missing_media_count()).into());
+                            app.relink_error(notice!(m::still_missing, count = app.missing_media_count() => copy));
                         }
                     }
                     Ok(None) => {}

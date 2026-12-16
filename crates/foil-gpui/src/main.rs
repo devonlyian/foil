@@ -11,6 +11,7 @@ mod layout;
 mod messages;
 mod mixer;
 mod output;
+mod preferences;
 mod recording;
 mod theme;
 mod timeline;
@@ -47,7 +48,8 @@ fn open_app(
             .try_global::<AudioWindowLease>()
             .is_some_and(|lease| lease.0.strong_count() != 0)
         {
-            return cx.spawn(async |_| Err(anyhow::anyhow!(messages::output::ALREADY_OPEN)));
+            let message = messages::output::ALREADY_OPEN.text(cx);
+            return cx.spawn(async move |_| Err(anyhow::anyhow!(message)));
         }
         let lease = std::rc::Rc::new(());
         cx.set_global(AudioWindowLease(std::rc::Rc::downgrade(&lease)));
@@ -71,7 +73,7 @@ fn arrange_options(cx: &App) -> WindowOptions {
 }
 fn initialize(cx: &mut App) -> anyhow::Result<()> {
     gpui_kit::init(cx);
-    theme::change(true, cx);
+    preferences::Preferences::initialize(cx);
     theme::fonts(cx)?;
     arrange::bind_keys(cx);
     Ok(())
@@ -80,20 +82,30 @@ fn main() {
     gpui_kit::application()
         .with_assets(app_assets::FoilAssets)
         .run(|cx| {
-            if let Err(error) = initialize(cx) {
-                eprintln!("Foil could not start: {error:#}");
-                cx.quit();
-                return;
-            }
-            let data = dirs::data_local_dir().map(|dir| dir.join("Foil"));
-            cx.set_global(document::RecoveryDir(
-                data.as_ref().map(|dir| dir.join("recovery")),
-            ));
-            cx.set_global(document::ExportRecords(
-                data.map(|dir| foil_audio::ExportJournal::new(dir.join("exports"))),
-            ));
-            let open = open_app(arrange_options(cx), SessionMode::Audio, cx);
+            let settings = cx.background_spawn(async {
+                preferences::Preferences::load(
+                    dirs::config_dir().map(|dir| dir.join("Foil").join("settings.json")),
+                    sys_locale::get_locale().as_deref(),
+                )
+            });
             cx.spawn(async move |cx| {
+                let preferences = settings.await;
+                let open = cx.update(|cx| {
+                    cx.set_global(preferences);
+                    if let Err(error) = initialize(cx) {
+                        eprintln!("Foil could not start: {error:#}");
+                        cx.quit();
+                        return Err(error);
+                    }
+                    let data = dirs::data_local_dir().map(|dir| dir.join("Foil"));
+                    cx.set_global(document::RecoveryDir(
+                        data.as_ref().map(|dir| dir.join("recovery")),
+                    ));
+                    cx.set_global(document::ExportRecords(
+                        data.map(|dir| foil_audio::ExportJournal::new(dir.join("exports"))),
+                    ));
+                    Ok(open_app(arrange_options(cx), SessionMode::Audio, cx))
+                })?;
                 let (handle, view) = open.await?;
                 handle.update(cx, |_, window, cx| {
                     view.update(cx, |app, cx| {
@@ -124,7 +136,7 @@ mod tests {
         open_mode(cx, width, height, SessionMode::Demo).await
     }
 
-    async fn open_mode(
+    pub(super) async fn open_mode(
         cx: &mut TestAppContext,
         width: f32,
         height: f32,

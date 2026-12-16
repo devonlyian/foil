@@ -167,7 +167,11 @@ fn source_at(app: &FoilApp, track: ChannelId, time: f64) -> (TakeId, Time) {
 
 fn reject(app: &FoilApp, count: usize, reason: &str) {
     assert_eq!(history(app), count);
-    let error = app.error.as_ref().unwrap();
+    let error = app
+        .error
+        .as_ref()
+        .unwrap()
+        .in_locale(crate::messages::Locale::En);
     assert!(error.contains(reason), "{error}");
     assert!(
         error.contains("Shorten the range or unlink the tracks."),

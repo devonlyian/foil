@@ -11,7 +11,7 @@ use gpui_kit::{
         Disableable,
         button::ButtonVariants,
         checkbox::Checkbox,
-        input::{Escape as InputEscape, Input, InputState},
+        input::{Escape as InputEscape, InputState},
         scroll::ScrollableElement as _,
     },
     prelude::*,
@@ -19,9 +19,9 @@ use gpui_kit::{
 };
 
 use crate::{
-    arrange::{FoilApp, button, column, row},
+    arrange::{FoilApp, button, column, row, text_input},
     import::{import_backdrop, import_card},
-    messages::{output as output_copy, recording as m, transport},
+    messages::{Message, Notice, output as output_copy, recording as m, transport},
     output::choice_row,
     theme::{Palette, palette},
 };
@@ -63,7 +63,7 @@ impl Boundary {
         });
     }
 
-    fn time(&self, tempo: TempoMap, cx: &App) -> Result<Time, &'static str> {
+    fn time(&self, tempo: TempoMap, cx: &App) -> Result<Time, Message> {
         let text = self.input.read(cx).value();
         if text == self.label {
             return Ok(self.exact);
@@ -99,7 +99,7 @@ impl Boundary {
             .min_w_0()
             .gap_1()
             .child(label)
-            .child(Input::new(&self.input).id(id).aria_label(label))
+            .child(text_input(&self.input, cx).id(id).aria_label(label))
             .when_some(exact, |field, exact| field.child(exact.clone()))
     }
 }
@@ -116,7 +116,7 @@ impl Boundaries {
         self.0[1].set(range.end, tempo, window, cx);
     }
 
-    fn range(&self, tempo: TempoMap, cx: &App) -> Result<Range<Time>, &'static str> {
+    fn range(&self, tempo: TempoMap, cx: &App) -> Result<Range<Time>, Message> {
         Ok(self.0[0].time(tempo, cx)?..self.0[1].time(tempo, cx)?)
     }
 
@@ -124,8 +124,8 @@ impl Boundaries {
         row()
             .items_start()
             .gap_2()
-            .child(self.0[0].field(from_id, m::FROM, cx))
-            .child(self.0[1].field(to_id, m::TO, cx))
+            .child(self.0[0].field(from_id, m::FROM.text(cx), cx))
+            .child(self.0[1].field(to_id, m::TO.text(cx), cx))
     }
 }
 
@@ -153,7 +153,7 @@ pub(super) struct SetupDraft {
     scroll: ScrollHandle,
     sections: [FocusHandle; SETUP_SECTIONS],
     visible_focus: Rc<Cell<Option<usize>>>,
-    error: Option<SharedString>,
+    error: Option<Notice>,
 }
 
 impl SetupDraft {
@@ -186,7 +186,7 @@ impl SetupDraft {
         self.error = None;
     }
 
-    fn form(&self, tempo: TempoMap, cx: &App) -> Result<Settings, SharedString> {
+    fn form(&self, tempo: TempoMap, cx: &App) -> Result<Settings, Notice> {
         let mut settings = self.settings.clone();
         settings.correction_frames = self
             .offset
@@ -194,7 +194,7 @@ impl SetupDraft {
             .value()
             .trim()
             .parse()
-            .map_err(|_| SharedString::from(m::INVALID_OFFSET))?;
+            .map_err(|_| Notice::from(m::INVALID_OFFSET))?;
         settings.loop_range = self
             .loop_enabled
             .then(|| self.loop_fields.range(tempo, cx))
@@ -434,19 +434,19 @@ impl FoilApp {
             }
             let input = settings.input().ok_or(m::NO_INPUT)?;
             resolve_input(&audio.status.input_catalog, input.device(), output.rate_hz)
-                .map_err(|error| SharedString::from(error.to_string()))?;
+                .map_err(|error| Notice::detail(m::INPUT_ERROR, error))?;
             input
                 .validate(&self.session, output.rate_hz)
-                .map_err(|error| SharedString::from(error.to_string()))?;
+                .map_err(|error| Notice::detail(m::INPUT_ERROR, error))?;
             settings
                 .schedule(audio.status.position())
                 .compile(self.session.tempo(), output.rate_hz)
-                .map_err(|error| SharedString::from(error.to_string()))?;
+                .map_err(|error| Notice::detail(m::INPUT_ERROR, error))?;
             engine
                 .set_input(Some(input))
-                .map_err(|error| SharedString::from(error.to_string()))?;
+                .map_err(|error| Notice::detail(m::INPUT_ERROR, error))?;
             engine.set_click(settings.click);
-            Ok::<_, SharedString>(settings)
+            Ok::<_, Notice>(settings)
         })();
         match applied {
             Ok(settings) => {
@@ -489,12 +489,12 @@ impl FoilApp {
             let output = self
                 .recording_output()
                 .and_then(|choice| audio.status.catalog.label(&choice.id))
-                .unwrap_or_else(|| output_copy::UNAVAILABLE.to_owned());
+                .unwrap_or_else(|| output_copy::UNAVAILABLE.text(cx).to_owned());
             let channel = self.session.channel(track)?;
             let detail = format!(
                 "{} · {} → {output}",
                 channel.name(),
-                m::route(route.route())
+                m::route(crate::messages::Locale::get(cx), route.route())
             );
             return Some(
                 import_backdrop(p)
@@ -503,15 +503,15 @@ impl FoilApp {
                             .id("monitor-confirm")
                             .test_support()
                             .role(Role::AlertDialog)
-                            .aria_label(m::PREVIEW)
+                            .aria_label(m::PREVIEW.text(cx))
                             .focus_trap("monitor-confirm", &self.recording.trap)
                             .child(
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(m::ENABLE_MONITOR),
+                                    .child(m::ENABLE_MONITOR.text(cx)),
                             )
-                            .child(m::PREVIEW)
+                            .child(m::PREVIEW.text(cx))
                             .child(
                                 div()
                                     .id("monitor-route")
@@ -523,7 +523,7 @@ impl FoilApp {
                             )
                             .child(
                                 row().justify_end().gap_2().child(cancel(cx)).child(
-                                    button("enable-monitor", m::ENABLE_MONITOR)
+                                    button("enable-monitor", m::ENABLE_MONITOR.text(cx))
                                         .primary()
                                         .tab_stop(true)
                                         .on_click(cx.listener(|app, _, window, cx| {
@@ -548,7 +548,7 @@ impl FoilApp {
                         .id("recording-stop-report")
                         .test_support()
                         .role(Role::AlertDialog)
-                        .aria_label(m::STOPPED)
+                        .aria_label(m::STOPPED.text(cx))
                         .max_h(relative(0.9))
                         .focus_trap("recording-stop-report", &self.recording.trap)
                         .child(
@@ -556,17 +556,17 @@ impl FoilApp {
                                 .flex_none()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(m::STOPPED),
+                                .child(m::STOPPED.text(cx)),
                         )
                         .child(
                             div()
                                 .id("recording-stop-detail")
                                 .test_support()
-                                .aria_label(report.detail.clone())
+                                .aria_label(report.detail.render(cx))
                                 .min_h_0()
                                 .overflow_y_scroll()
                                 .whitespace_normal()
-                                .child(report.detail.clone()),
+                                .child(report.detail.render(cx)),
                         )
                         .child(
                             row()
@@ -574,7 +574,7 @@ impl FoilApp {
                                 .justify_end()
                                 .gap_2()
                                 .child(
-                                    button("recording-stop-done", m::DONE)
+                                    button("recording-stop-done", m::DONE.text(cx))
                                         .tab_stop(true)
                                         .on_click(cx.listener(|app, _, w, cx| {
                                             app.close_recording_overlay(w, cx);
@@ -582,7 +582,7 @@ impl FoilApp {
                                 )
                                 .when_some(recovery, |row, directory| {
                                     row.child(
-                                        button("recording-stop-recover", m::RECOVER)
+                                        button("recording-stop-recover", m::RECOVER.text(cx))
                                             .tab_stop(true)
                                             .on_click(cx.listener(move |app, _, w, cx| {
                                                 app.close_recording_overlay(w, cx);
@@ -645,7 +645,7 @@ impl FoilApp {
                 let reason = record
                     .unavailable_reason
                     .as_deref()
-                    .unwrap_or(m::UNSUPPORTED_INPUT_RATE);
+                    .unwrap_or(m::UNSUPPORTED_INPUT_RATE.text(cx));
                 let label = if candidate.is_none() {
                     format!("{label} · {reason}")
                 } else {
@@ -694,7 +694,7 @@ impl FoilApp {
                     .available_buffers(catalog, rate)
                     .map(|buffer| {
                         (
-                            output_copy::buffer(buffer),
+                            output_copy::buffer(crate::messages::Locale::get(cx), buffer),
                             choice.buffer() == buffer,
                             Some(InputChoice::new(
                                 choice.id().clone(),
@@ -727,7 +727,7 @@ impl FoilApp {
         let routes = choice
             .map(|choice| {
                 let channels = choice.channels();
-                std::iter::once((m::NO_ROUTE.to_owned(), route.is_none(), Some(None)))
+                std::iter::once((m::NO_ROUTE.text(cx).to_owned(), route.is_none(), Some(None)))
                     .chain(
                         (0..channels)
                             .map(InputRoute::Mono)
@@ -737,7 +737,7 @@ impl FoilApp {
                             )
                             .map(|candidate| {
                                 (
-                                    m::route(candidate),
+                                    m::route(crate::messages::Locale::get(cx), candidate),
                                     Some(candidate) == route,
                                     Some(Some(candidate)),
                                 )
@@ -746,7 +746,7 @@ impl FoilApp {
                     .collect()
             })
             .unwrap_or_default();
-        let count_in = m::COUNT_IN_OPTIONS;
+        let count_in = m::COUNT_IN_OPTIONS.map(|label| label.text(cx));
         let count_choices = count_in
             .into_iter()
             .enumerate()
@@ -763,10 +763,10 @@ impl FoilApp {
             .section(SetupSection::Input)
             .child(choice_row(
                 "input-device",
-                m::INPUT_DEVICE,
+                m::INPUT_DEVICE.text(cx),
                 choice
                     .and_then(|choice| catalog.label(choice.id()))
-                    .unwrap_or_else(|| output_copy::SELECT_DEVICE.to_owned()),
+                    .unwrap_or_else(|| output_copy::SELECT_DEVICE.text(cx).to_owned()),
                 devices,
                 false,
                 select_input_device,
@@ -774,7 +774,7 @@ impl FoilApp {
             ))
             .child(choice_row(
                 "input-channels",
-                m::CHANNELS,
+                m::CHANNELS.text(cx),
                 choice.map_or_else(|| "—".to_owned(), |choice| choice.channels().to_string()),
                 channels,
                 false,
@@ -783,22 +783,22 @@ impl FoilApp {
             ))
             .child(choice_row(
                 "input-buffer",
-                output_copy::BUFFER,
+                output_copy::BUFFER.text(cx),
                 choice.map_or_else(
                     || "—".to_owned(),
-                    |choice| output_copy::buffer(choice.buffer()),
+                    |choice| output_copy::buffer(crate::messages::Locale::get(cx), choice.buffer()),
                 ),
                 buffers,
                 false,
                 set_input_shape,
                 cx,
             ))
-            .child(
-                div().whitespace_normal().text_color(p.secondary).child(
-                    path.as_deref()
-                        .map_or_else(|| m::NO_RECOVERY_FOLDER.to_owned(), m::destination),
+            .child(div().whitespace_normal().text_color(p.secondary).child(
+                path.as_deref().map_or_else(
+                    || m::NO_RECOVERY_FOLDER.text(cx).to_owned(),
+                    |path| m::destination(crate::messages::Locale::get(cx), path),
                 ),
-            )
+            ))
             .when_some(catalog.enumeration_error.as_ref(), |body, error| {
                 body.child(div().whitespace_normal().child(error.clone()))
             });
@@ -807,8 +807,11 @@ impl FoilApp {
             .section(SetupSection::Routing)
             .child(choice_row(
                 "input-track",
-                m::TRACK,
-                track.map_or_else(|| m::NO_TRACKS.to_owned(), |track| track.name().to_owned()),
+                m::TRACK.text(cx),
+                track.map_or_else(
+                    || m::NO_TRACKS.text(cx).to_owned(),
+                    |track| track.name().to_owned(),
+                ),
                 tracks,
                 false,
                 |app, id, _, cx| {
@@ -821,8 +824,11 @@ impl FoilApp {
             ))
             .child(choice_row(
                 "input-route",
-                m::INPUT_ROUTE,
-                route.map_or_else(|| m::NO_ROUTE.to_owned(), m::route),
+                m::INPUT_ROUTE.text(cx),
+                route.map_or_else(
+                    || m::NO_ROUTE.text(cx).to_owned(),
+                    |route| m::route(crate::messages::Locale::get(cx), route),
+                ),
                 routes,
                 draft.selected.is_none(),
                 set_route,
@@ -837,13 +843,15 @@ impl FoilApp {
                         .gap_2()
                         .child(div().flex_1().min_w_0().whitespace_normal().child(
                             rate.map_or_else(
-                                || m::OUTPUT_FIRST.to_owned(),
-                                |rate| m::input_latency(status, rate),
+                                || m::OUTPUT_FIRST.text(cx).to_owned(),
+                                |rate| {
+                                    m::input_latency(crate::messages::Locale::get(cx), status, rate)
+                                },
                             ),
                         ))
                         .when(needs_audio_output, |row| {
                             row.child(
-                                button("recording-audio-output", output_copy::OPEN)
+                                button("recording-audio-output", output_copy::OPEN.text(cx))
                                     .tab_stop(true)
                                     .on_click(cx.listener(|app, _, w, cx| {
                                         app.close_recording_overlay(w, cx);
@@ -853,21 +861,28 @@ impl FoilApp {
                         }),
                 )
                 .child(
-                    row().gap_2().child(div().w_24().child(m::OFFSET)).child(
-                        Input::new(&draft.offset)
-                            .id("recording-offset")
-                            .aria_label(m::OFFSET)
-                            .flex_1(),
-                    ),
+                    row()
+                        .gap_2()
+                        .child(div().w_24().child(m::OFFSET.text(cx)))
+                        .child(
+                            text_input(&draft.offset, cx)
+                                .id("recording-offset")
+                                .aria_label(m::OFFSET.text(cx))
+                                .flex_1(),
+                        ),
                 )
-                .child(div().text_color(p.secondary).child(m::offset_hint(rate)))
+                .child(
+                    div()
+                        .text_color(p.secondary)
+                        .child(m::offset_hint(crate::messages::Locale::get(cx), rate)),
+                )
                 .when_some(status.input_last_error.as_ref(), |body, error| {
                     body.child(div().whitespace_normal().child(error.to_string()))
                 });
 
         let count_in = draft.section(SetupSection::CountIn).child(choice_row(
             "recording-count-in",
-            m::COUNT_IN,
+            m::COUNT_IN.text(cx),
             count_in[usize::from(draft.settings.count_in)].to_owned(),
             count_choices,
             false,
@@ -881,7 +896,7 @@ impl FoilApp {
         ));
         let click = draft.section(SetupSection::Click).child(
             Checkbox::new("recording-click")
-                .label(transport::CLICK)
+                .label(transport::CLICK.text(cx))
                 .checked(draft.settings.click)
                 .on_click(cx.listener(|app, enabled, _, cx| {
                     if let Some(draft) = &mut app.recording.draft {
@@ -912,7 +927,7 @@ impl FoilApp {
                 div()
                     .whitespace_normal()
                     .text_color(p.secondary)
-                    .child(m::input_signal(status)),
+                    .child(m::input_signal(crate::messages::Locale::get(cx), status)),
             )
             .vertical_scrollbar(&draft.scroll);
 
@@ -921,7 +936,7 @@ impl FoilApp {
                 .id("recording-setup-card")
                 .test_support()
                 .role(Role::Dialog)
-                .aria_label(m::SETUP_TITLE)
+                .aria_label(m::SETUP_TITLE.text(cx))
                 .max_h(relative(0.92))
                 .key_context("FoilRecordingSetup")
                 .focus_trap("recording-setup", &self.recording.trap)
@@ -948,10 +963,10 @@ impl FoilApp {
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(m::SETUP_TITLE),
+                                .child(m::SETUP_TITLE.text(cx)),
                         )
                         .child(
-                            button("refresh-inputs", m::REFRESH)
+                            button("refresh-inputs", m::REFRESH.text(cx))
                                 .tab_stop(true)
                                 .on_click(
                                     cx.listener(|app, _, _, cx| app.refresh_input_catalog(cx)),
@@ -960,18 +975,21 @@ impl FoilApp {
                 )
                 .child(scroll)
                 .child(reveal_focused_section(draft))
-                .when_some(draft.error.as_ref(), |card, error| {
-                    card.child(
-                        div()
-                            .id("recording-setup-error")
-                            .test_support()
-                            .role(Role::Alert)
-                            .aria_label(error.clone())
-                            .flex_none()
-                            .whitespace_normal()
-                            .child(error.clone()),
-                    )
-                })
+                .when_some(
+                    draft.error.as_ref().map(|error| error.render(cx)),
+                    |card, error| {
+                        card.child(
+                            div()
+                                .id("recording-setup-error")
+                                .test_support()
+                                .role(Role::Alert)
+                                .aria_label(error.clone())
+                                .flex_none()
+                                .whitespace_normal()
+                                .child(error.clone()),
+                        )
+                    },
+                )
                 .child(
                     row()
                         .flex_none()
@@ -979,7 +997,7 @@ impl FoilApp {
                         .gap_2()
                         .child(cancel(cx))
                         .child(
-                            button("apply-recording-setup", m::APPLY)
+                            button("apply-recording-setup", m::APPLY.text(cx))
                                 .tab_stop(true)
                                 .primary()
                                 .on_click(
@@ -1018,7 +1036,7 @@ fn reveal_focused_section(draft: &SetupDraft) -> impl IntoElement {
 }
 
 fn cancel(cx: &mut Context<FoilApp>) -> gpui_kit::component::button::Button {
-    button("recording-cancel", m::CANCEL)
+    button("recording-cancel", m::CANCEL.text(cx))
         .tab_stop(true)
         .on_click(cx.listener(|app, _, w, cx| {
             app.close_recording_overlay(w, cx);
@@ -1035,7 +1053,7 @@ fn setup_range(
         (
             SetupSection::Punch,
             "punch-in-out",
-            m::PUNCH,
+            m::PUNCH.text(cx),
             draft.punch_enabled,
             &draft.punch_fields,
             "record-punch-start",
@@ -1045,7 +1063,7 @@ fn setup_range(
         (
             SetupSection::Loop,
             "loop-takes",
-            m::LOOP,
+            m::LOOP.text(cx),
             draft.loop_enabled,
             &draft.loop_fields,
             "record-loop-start",
@@ -1074,7 +1092,7 @@ fn use_selection(
         } else {
             "loop-use-selection"
         },
-        m::USE_SELECTION,
+        m::USE_SELECTION.text(cx),
     )
     .tab_stop(true)
     .disabled(!selectable)

@@ -2,7 +2,7 @@ use gpui_kit::{
     assets::IconName,
     base::{InteractiveElementExt as _, TestSupportExt},
     component::{
-        Disableable, Selectable, Sizable, button::ButtonVariants, checkbox::Checkbox, input::Input,
+        Disableable, Selectable, Sizable, button::ButtonVariants, checkbox::Checkbox,
         scroll::ScrollableElement,
     },
     prelude::*,
@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    arrange::{FoilApp, button, column, row},
+    arrange::{FoilApp, button, column, row, text_input},
     layout::{Layout, Side},
     messages::{self, comparison as m},
     theme::{BODY_SIZE, KOREAN, MONO, Palette, palette, unit},
@@ -89,7 +89,11 @@ impl FoilApp {
             .gap_1()
             .when(history, |d| d.child(self.project_history(p, cx)))
             .when(review.is_none() && !history, |d| {
-                d.child(status_label("no-proposal", m::NO_PROPOSAL, p.secondary))
+                d.child(status_label(
+                    "no-proposal",
+                    m::NO_PROPOSAL.text(cx),
+                    p.secondary,
+                ))
             })
             .when_some(review, |content, review| {
                 content
@@ -99,8 +103,8 @@ impl FoilApp {
                             .child(
                                 row()
                                     .justify_between()
-                                    .child(heading(m::PROPOSAL))
-                                    .child(muted(m::SCOPE, p)),
+                                    .child(heading(m::PROPOSAL.text(cx)))
+                                    .child(muted(m::SCOPE.text(cx), p)),
                             )
                             .child(
                                 div()
@@ -118,7 +122,7 @@ impl FoilApp {
                     .child(self.audition(review, p, cx))
                     .child(
                         column()
-                            .child(diff_header(p))
+                            .child(diff_header(p, cx))
                             .children(review.rows.map(|row| self.diff_row(row, p, cx))),
                     )
                     .when(
@@ -134,6 +138,7 @@ impl FoilApp {
                                     [vocal.current_db, piano.current_db],
                                     self.transport.beat,
                                     p,
+                                    cx,
                                 ))
                             })
                         },
@@ -142,12 +147,12 @@ impl FoilApp {
                     .when(!history, |d| {
                         d.child(
                             column().gap_1().child(
-                                Input::new(&self.draft)
+                                text_input(&self.draft, cx)
                                     .small()
                                     .id("draft")
                                     .bg(p.control)
                                     .accessibility_id("draft")
-                                    .aria_label(m::FOLLOW_UP),
+                                    .aria_label(m::FOLLOW_UP.text(cx)),
                             ),
                         )
                     })
@@ -200,7 +205,7 @@ impl FoilApp {
                 row()
                     .gap_1()
                     .child(
-                        button("before", m::A_BEFORE)
+                        button("before", m::A_BEFORE.text(cx))
                             .outline()
                             .px_2()
                             .selected(!review.preview)
@@ -216,7 +221,7 @@ impl FoilApp {
                             })),
                     )
                     .child(
-                        button("preview", m::B_PREVIEW)
+                        button("preview", m::B_PREVIEW.text(cx))
                             .outline()
                             .px_2()
                             .selected(review.preview)
@@ -232,8 +237,11 @@ impl FoilApp {
                             })),
                     )
                     .when(review.pending != 0, |d| {
-                        let count =
-                            SharedString::from(m::selection(review.selected, review.pending));
+                        let count = SharedString::from(m::selection(
+                            crate::messages::Locale::get(cx),
+                            review.selected,
+                            review.pending,
+                        ));
                         d.child(
                             div()
                                 .id("selection-count")
@@ -253,20 +261,29 @@ impl FoilApp {
                     row()
                         .flex_wrap()
                         .gap_2()
-                        .children(m::phase(review.phase).map(|phase| {
-                            status_label(
-                                "preview-status",
-                                phase,
-                                if review.phase == Preview::Active {
-                                    p.ink
-                                } else {
-                                    p.secondary
-                                },
+                        .children(
+                            m::phase(crate::messages::Locale::get(cx), review.phase).map(|phase| {
+                                status_label(
+                                    "preview-status",
+                                    phase,
+                                    if review.phase == Preview::Active {
+                                        p.ink
+                                    } else {
+                                        p.secondary
+                                    },
+                                )
+                            }),
+                        )
+                        .children(
+                            m::included(
+                                crate::messages::Locale::get(cx),
+                                vocal.included,
+                                piano.included,
                             )
-                        }))
-                        .children(m::included(vocal.included, piano.included).map(|included| {
-                            status_label("preview-included", included, p.secondary)
-                        })),
+                            .map(|included| {
+                                status_label("preview-included", included, p.secondary)
+                            }),
+                        ),
                 )
             })
     }
@@ -305,7 +322,7 @@ impl FoilApp {
                     .child(
                         Checkbox::new(row_id("check", id))
                             .accessibility_id(row_id("check", id))
-                            .accessibility_label(m::include(id))
+                            .accessibility_label(m::include(crate::messages::Locale::get(cx), id))
                             .checked(pending && r.checked)
                             .disabled(!pending)
                             .small()
@@ -348,7 +365,10 @@ impl FoilApp {
                                     .child(
                                         div()
                                             .text_color(if r.active { p.ink } else { p.secondary })
-                                            .child(m::row_state(r)),
+                                            .child(m::row_state(
+                                                crate::messages::Locale::get(cx),
+                                                r,
+                                            )),
                                     ),
                             )
                             .when(r.status != Status::Discarded && r.block.is_none(), |d| {
@@ -356,21 +376,29 @@ impl FoilApp {
                                 d.child(
                                     div()
                                         .text_color(if r.active { p.ink } else { p.secondary })
-                                        .child(m::playhead(r.current_db, delta)),
+                                        .child(m::playhead(
+                                            crate::messages::Locale::get(cx),
+                                            r.current_db,
+                                            delta,
+                                        )),
                                 )
                             }),
                     )
                     .when(r.status != Status::Discarded, |d| {
                         d.child(
-                            button(row_id("locate", id), m::LOCATE)
-                                .accessibility_label(m::locate(id))
+                            button(row_id("locate", id), m::LOCATE.text(cx))
+                                .accessibility_label(m::locate(
+                                    crate::messages::Locale::get(cx),
+                                    id,
+                                ))
                                 .selected(located)
                                 .on_click(cx.listener(move |app, _, w, cx| app.locate(id, w, cx))),
                         )
                     }),
             )
             .when_some(r.block, |d, block| {
-                let message = SharedString::from(m::block(r, block));
+                let message =
+                    SharedString::from(m::block(crate::messages::Locale::get(cx), r, block));
                 d.child(
                     status_label(row_id("blocked", id), message, p.text)
                         .ml_7()
@@ -389,9 +417,9 @@ impl FoilApp {
             .border_color(p.hairline);
         if pending && !review.can_apply {
             let hint = if review.selected == 0 {
-                m::SELECT_TO_APPLY
+                m::SELECT_TO_APPLY.text(cx)
             } else {
-                m::RESTORE_OR_UNCHECK
+                m::RESTORE_OR_UNCHECK.text(cx)
             };
             footer = footer.child(muted(hint, p));
         }
@@ -401,7 +429,7 @@ impl FoilApp {
                 .gap_1()
                 .when(pending, |d| {
                     d.child(
-                        button("apply-selected", m::APPLY_SELECTED)
+                        button("apply-selected", m::APPLY_SELECTED.text(cx))
                             .primary()
                             .px_2()
                             .disabled(!review.can_apply)
@@ -410,10 +438,10 @@ impl FoilApp {
                             })),
                     )
                     .child(
-                        button("discard", m::DISCARD)
+                        button("discard", m::DISCARD.text(cx))
                             .outline()
                             .px_2()
-                            .tooltip(m::DISCARD_HINT)
+                            .tooltip(m::DISCARD_HINT.text(cx))
                             .on_click(cx.listener(|app, _, window, cx| {
                                 app.execute(Command::Discard, window, cx)
                             })),
@@ -427,13 +455,17 @@ impl FoilApp {
                         .count();
                     d.child(status_label(
                         "comparison-result",
-                        m::result(applied, review.rows.len() - applied),
+                        m::result(
+                            crate::messages::Locale::get(cx),
+                            applied,
+                            review.rows.len() - applied,
+                        ),
                         p.text,
                     ))
                 })
                 .when(self.located.is_some(), |d| {
                     d.child(div().flex_1()).child(
-                        button("close-comparison", m::CLOSE_COMPARISON)
+                        button("close-comparison", m::CLOSE_COMPARISON.text(cx))
                             .on_click(cx.listener(|app, _, w, cx| app.close_comparison(w, cx))),
                     )
                 }),
@@ -443,7 +475,7 @@ impl FoilApp {
     fn proposal_details(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         column()
             .child(
-                button("proposal-details", m::DETAILS)
+                button("proposal-details", m::DETAILS.text(cx))
                     .icon(if self.comparison.details {
                         IconName::ChevronDown
                     } else {
@@ -459,8 +491,13 @@ impl FoilApp {
             .when(self.comparison.details, |d| {
                 d.child(
                     column().gap_1().px_1().py_1().children(
-                        [m::HYPOTHESIS, m::UNLOCKED, m::PERMISSION, m::NO_ANALYSIS]
-                            .map(|text| muted(text, p)),
+                        [
+                            m::HYPOTHESIS.text(cx),
+                            m::UNLOCKED.text(cx),
+                            m::PERMISSION.text(cx),
+                            m::NO_ANALYSIS.text(cx),
+                        ]
+                        .map(|text| muted(text, p)),
                     ),
                 )
             })
@@ -478,9 +515,9 @@ impl FoilApp {
             .child(
                 row()
                     .gap_1()
-                    .child(heading(m::EDIT_HISTORY).flex_1())
+                    .child(heading(m::EDIT_HISTORY.text(cx)).flex_1())
                     .child(
-                        button("history-undo", messages::UNDO)
+                        button("history-undo", messages::UNDO.text(cx))
                             .outline()
                             .disabled(past.is_empty())
                             .on_click(cx.listener(|app, _, window, cx| {
@@ -488,7 +525,7 @@ impl FoilApp {
                             })),
                     )
                     .child(
-                        button("history-redo", messages::REDO)
+                        button("history-redo", messages::REDO.text(cx))
                             .outline()
                             .disabled(future.is_empty())
                             .on_click(cx.listener(|app, _, window, cx| {
@@ -497,19 +534,31 @@ impl FoilApp {
                     ),
             )
             .when(past.is_empty() && future.is_empty(), |d| {
-                d.child(muted(m::HISTORY_EMPTY, p))
+                d.child(muted(m::HISTORY_EMPTY.text(cx), p))
             })
             .children(past.iter().enumerate().map(|(ix, edit)| {
                 history_entry(
-                    messages::history::description(&self.session, edit),
-                    (ix + 1 == past.len()).then_some(m::NEXT_UNDO),
+                    messages::history::description(
+                        crate::messages::Locale::get(cx),
+                        &self.session,
+                        edit,
+                    ),
+                    (ix + 1 == past.len()).then_some(m::NEXT_UNDO.text(cx)),
                     p,
                 )
             }))
             .children(future.iter().enumerate().map(|(ix, edit)| {
                 history_entry(
-                    messages::history::description(&self.session, edit),
-                    Some(if ix == 0 { m::NEXT_REDO } else { m::UNDONE }),
+                    messages::history::description(
+                        crate::messages::Locale::get(cx),
+                        &self.session,
+                        edit,
+                    ),
+                    Some(if ix == 0 {
+                        m::NEXT_REDO.text(cx)
+                    } else {
+                        m::UNDONE.text(cx)
+                    }),
                     p,
                 )
                 .text_color(p.secondary)
@@ -565,15 +614,15 @@ fn value_cell(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-fn diff_header(p: Palette) -> Div {
+fn diff_header(p: Palette, cx: &App) -> Div {
     row()
         .gap_1()
         .px_1()
         .pb_1()
         .text_color(p.secondary)
-        .child(div().pl_7().flex_1().min_w_0().child(m::PARAMETER))
-        .child(value_cell(m::BEFORE_VALUE))
-        .child(value_cell(m::PROPOSED_VALUE))
+        .child(div().pl_7().flex_1().min_w_0().child(m::PARAMETER.text(cx)))
+        .child(value_cell(m::BEFORE_VALUE.text(cx)))
+        .child(value_cell(m::PROPOSED_VALUE.text(cx)))
 }
 
 const PLOT_FIRST_BEAT: f64 = RANGE.start - 4.;
@@ -587,7 +636,13 @@ fn plot_y(db: f32) -> f32 {
     GAIN_ZERO - db * UNITS_PER_DB
 }
 
-fn plot(review: ReviewState, resume: [f32; 2], beat: f64, p: Palette) -> impl IntoElement {
+fn plot(
+    review: ReviewState,
+    resume: [f32; 2],
+    beat: f64,
+    p: Palette,
+    cx: &App,
+) -> impl IntoElement {
     let axis = TimeAxis::new(PLOT_FIRST_BEAT, PLOT_SPAN, 1.);
     let time_label = |start, label| {
         div()
@@ -614,7 +669,7 @@ fn plot(review: ReviewState, resume: [f32; 2], beat: f64, p: Palette) -> impl In
         .id("comparison-plot")
         .test_support()
         .gap_1()
-        .child(heading(m::GRAPH))
+        .child(heading(m::GRAPH.text(cx)))
         .child(
             row()
                 .h(unit(PLOT_HEIGHT))
@@ -640,8 +695,8 @@ fn plot(review: ReviewState, resume: [f32; 2], beat: f64, p: Palette) -> impl In
                 .relative()
                 .font_family(MONO)
                 .text_color(p.secondary)
-                .child(time_label(RANGE.start, m::RANGE_START))
-                .child(time_label(RANGE.end, m::RANGE_END)),
+                .child(time_label(RANGE.start, m::RANGE_START.text(cx)))
+                .child(time_label(RANGE.end, m::RANGE_END.text(cx))),
         )
         .child(
             row()
@@ -692,10 +747,13 @@ fn plot(review: ReviewState, resume: [f32; 2], beat: f64, p: Palette) -> impl In
                     review.rows.iter().any(|r| {
                         r.status != Status::Discarded && r.block.is_none() && r.curve.is_none()
                     }),
-                    |d| d.child(muted(m::WORKING_BASELINE, p)),
+                    |d| d.child(muted(m::WORKING_BASELINE.text(cx), p)),
                 ),
         )
-        .child(muted(m::resumes(resume[0], resume[1]), p))
+        .child(muted(
+            m::resumes(crate::messages::Locale::get(cx), resume[0], resume[1]),
+            p,
+        ))
 }
 
 #[derive(Clone, Copy)]

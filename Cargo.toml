@@ -20,6 +20,7 @@ foil-registry = { path = "crates/foil-registry" }
 
 # UI — gpui-kit pins and re-exports its matching GPUI; do not add `gpui` separately.
 gpui-kit = "0.13.0"
+sys-locale = "0.3.2"
 
 # DSP & MR analysis
 cpal = "0.18.2"

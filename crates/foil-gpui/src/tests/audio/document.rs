@@ -176,7 +176,7 @@ async fn new_can_cancel_or_discard_and_close_can_save(cx: &mut TestAppContext) {
         view.read(cx).session.origin()
     });
     assert!(cx.has_pending_prompt());
-    cx.simulate_prompt_answer(m::CANCEL);
+    cx.simulate_prompt_answer(m::CANCEL.in_locale(crate::messages::Locale::En));
     cx.run_until_parked();
     cx.update(|cx| {
         let session = &view.read(cx).session;
@@ -184,7 +184,7 @@ async fn new_can_cancel_or_discard_and_close_can_save(cx: &mut TestAppContext) {
         assert!(session.muted(ChannelId::Master));
     });
     act(cx, h, |w, cx| w.press(NEW, cx));
-    cx.simulate_prompt_answer(m::DONT_SAVE);
+    cx.simulate_prompt_answer(m::DONT_SAVE.in_locale(crate::messages::Locale::En));
     cx.run_until_parked();
     cx.update(|cx| {
         let session = &view.read(cx).session;
@@ -196,7 +196,7 @@ async fn new_can_cancel_or_discard_and_close_can_save(cx: &mut TestAppContext) {
     act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
     let mut visual = VisualTestContext::from_window(h, cx);
     assert!(!visual.simulate_close());
-    cx.simulate_prompt_answer(m::SAVE);
+    cx.simulate_prompt_answer(m::SAVE.in_locale(crate::messages::Locale::En));
     cx.run_until_parked();
     choose_save_path(cx, &dir.path().join("Closing"));
     cx.run_until_parked();
@@ -214,7 +214,7 @@ async fn save_as_occupied_folder_keeps_existing_document_and_edits(cx: &mut Test
     let file = save_untitled(cx, h, dir.path()).await;
     let saved = fs::read(&file).unwrap();
     act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
-    project_menu(cx, h, m::SAVE_AS);
+    project_menu(cx, h, m::SAVE_AS.in_locale(crate::messages::Locale::En));
     cx.run_until_parked();
     choose_save_path(cx, &occupied);
     cx.wait_for(h, TIMEOUT, |w, _| {
@@ -241,7 +241,10 @@ async fn edits_after_save_snapshot_stay_unsaved(cx: &mut TestAppContext) {
         w.click("slider-strip-master-gain", cx);
         w.press("down", cx);
         w.press(SAVE, cx);
-        assert_eq!(w.find("project-progress").label(), Some(m::SAVING));
+        assert_eq!(
+            w.find("project-progress").label(),
+            Some(m::SAVING.in_locale(crate::messages::Locale::En))
+        );
         // The save command snapshots synchronously. Keep this edit in the same
         // foreground update so completion cannot run before it.
         w.click("mix-mute-Master", cx);
@@ -280,7 +283,11 @@ async fn bad_project_files_leave_the_current_project_open(cx: &mut TestAppContex
         view.read(cx).session.origin()
     });
     for (name, content, message) in [
-        ("notes.txt", "", m::NOT_PROJECT),
+        (
+            "notes.txt",
+            "",
+            m::NOT_PROJECT.in_locale(crate::messages::Locale::En),
+        ),
         ("broken.foil", "{", "The project file is damaged"),
         (
             "future.foil",
@@ -291,7 +298,7 @@ async fn bad_project_files_leave_the_current_project_open(cx: &mut TestAppContex
         let path = dir.path().join(name);
         fs::write(&path, content).unwrap();
         act(cx, h, |w, cx| w.press(OPEN, cx));
-        cx.simulate_prompt_answer(m::DONT_SAVE);
+        cx.simulate_prompt_answer(m::DONT_SAVE.in_locale(crate::messages::Locale::En));
         cx.run_until_parked();
         choose_open_path(cx, &path);
         cx.wait_for(h, TIMEOUT, |w, _| {

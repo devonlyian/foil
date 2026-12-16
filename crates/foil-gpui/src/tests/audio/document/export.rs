@@ -110,7 +110,7 @@ async fn export_dialog_writes_the_chosen_format_like_playback(cx: &mut TestAppCo
         w.click("export-start", cx);
     });
     choose_save_path(cx, &dir.path().join("mix"));
-    wait_for_status(cx, h, &m::exported("mix.wav")).await;
+    wait_for_status(cx, h, &m::exported(crate::messages::Locale::En, "mix.wav")).await;
 
     let (info, exported) = read_wav(&dir.path().join("mix.wav"));
     assert_eq!(info.sample_rate_hz, 48_000);
@@ -178,7 +178,7 @@ async fn launch_sweep_removes_killed_exports_and_reports_what_remains(cx: &mut T
     act(cx, h, |w, cx| {
         view.update(cx, |app, cx| app.render_export(job, path, w, cx));
     });
-    wait_for_status(cx, h, &m::exported("mix.wav")).await;
+    wait_for_status(cx, h, &m::exported(crate::messages::Locale::En, "mix.wav")).await;
     assert_eq!(entries(records.path()).len(), 1);
 }
 
@@ -198,7 +198,7 @@ async fn background_export_pins_the_revision_while_editing_continues(cx: &mut Te
         assert!(w.try_find("export-dialog").is_none());
         assert!(w.try_find("export-progress").is_some());
     });
-    wait_for_status(cx, h, &m::exported("mix.wav")).await;
+    wait_for_status(cx, h, &m::exported(crate::messages::Locale::En, "mix.wav")).await;
     cx.update(|cx| assert!(view.read(cx).session.muted(ChannelId::Master)));
     let (_, exported) = read_wav(&path);
     assert!(exported[0].abs() > 0.1, "{}", exported[0]);
@@ -217,7 +217,12 @@ async fn canceling_removes_the_unfinished_file(cx: &mut TestAppContext) {
             app.cancel_export(cx);
         });
     });
-    wait_for_status(cx, h, m::EXPORT_CANCELED).await;
+    wait_for_status(
+        cx,
+        h,
+        m::EXPORT_CANCELED.in_locale(crate::messages::Locale::En),
+    )
+    .await;
     assert_eq!(entries(dir.path()), ["Lead.wav"]);
 }
 
@@ -252,7 +257,12 @@ async fn export_failures_keep_existing_files(cx: &mut TestAppContext) {
             app.render_export(job, dir.path().join("mix"), w, cx);
         });
     });
-    wait_for_status(cx, h, &m::export_exists("mix.wav")).await;
+    wait_for_status(
+        cx,
+        h,
+        &m::export_exists(crate::messages::Locale::En, "mix.wav"),
+    )
+    .await;
     assert_eq!(fs::read(&existing).unwrap(), b"keep me");
 
     act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
@@ -275,7 +285,11 @@ async fn loop_range_export_and_blocked_project_commands(cx: &mut TestAppContext)
     act(cx, h, |w, cx| {
         w.click("export-range", cx);
         let menu = w.within("popup-menu");
-        assert!(menu.find_by_label(m::EXPORT_NO_LOOP).disabled().is_some());
+        assert!(
+            menu.find_by_label(m::EXPORT_NO_LOOP.in_locale(crate::messages::Locale::En))
+                .disabled()
+                .is_some()
+        );
     });
     act(cx, h, |w, cx| w.press("escape", cx));
     act(cx, h, |w, cx| w.click("export-close", cx));
@@ -290,7 +304,7 @@ async fn loop_range_export_and_blocked_project_commands(cx: &mut TestAppContext)
         let end = tempo.time_at(2.).unwrap();
         assert_eq!(region, Time::ZERO..end);
         (
-            transport::loop_bounds(tempo, 0., 2.),
+            transport::loop_bounds(crate::messages::Locale::En, tempo, 0., 2.),
             end.frame_at(48_000).unwrap(),
         )
     });
@@ -301,7 +315,7 @@ async fn loop_range_export_and_blocked_project_commands(cx: &mut TestAppContext)
         w.click("export-start", cx);
     });
     choose_save_path(cx, &dir.path().join("loop.wav"));
-    wait_for_status(cx, h, &m::exported("loop.wav")).await;
+    wait_for_status(cx, h, &m::exported(crate::messages::Locale::En, "loop.wav")).await;
     let (info, _) = read_wav(&dir.path().join("loop.wav"));
     assert_eq!(info.frame_count, frames);
 
@@ -317,13 +331,17 @@ async fn loop_range_export_and_blocked_project_commands(cx: &mut TestAppContext)
         assert!(w.try_find("project-status").is_none());
         assert_eq!(
             label(w, "export-progress"),
-            format!("{} {}", m::exporting("mix.wav", 0, 1), m::EXPORT_BLOCKS)
+            format!(
+                "{} {}",
+                m::exporting(crate::messages::Locale::En, "mix.wav", 0, 1),
+                m::EXPORT_BLOCKS.in_locale(crate::messages::Locale::En)
+            )
         );
         for id in ["export-progress", "export-percent", "export-cancel"] {
             assert_inside(w, id);
         }
     });
-    wait_for_status(cx, h, &m::exported("mix.wav")).await;
+    wait_for_status(cx, h, &m::exported(crate::messages::Locale::En, "mix.wav")).await;
 }
 
 #[gpui_kit::test]
@@ -355,7 +373,10 @@ async fn export_controls_stay_inside_supported_window_widths(cx: &mut TestAppCon
             w.press(NEW, cx);
         });
         act(cx, h, |w, _| {
-            assert!(label(w, "export-progress").ends_with(m::EXPORT_BLOCKS));
+            assert!(
+                label(w, "export-progress")
+                    .ends_with(m::EXPORT_BLOCKS.in_locale(crate::messages::Locale::En))
+            );
             assert_progress_fits(w);
             let refusal = w.find("export-progress").bounds().size.width;
             match whole_refusal {

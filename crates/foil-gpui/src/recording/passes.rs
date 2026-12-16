@@ -77,7 +77,13 @@ pub(crate) fn apply(session: &mut Session, passes: Vec<RecordedPass>) -> anyhow:
     for (applied, pass) in passes.into_iter().enumerate() {
         session
             .execute(Command::RecordPass(pass))
-            .with_context(|| crate::messages::recording::pass_failure(applied, total))?;
+            .with_context(|| {
+                crate::messages::recording::pass_failure(
+                    crate::messages::Locale::En,
+                    applied,
+                    total,
+                )
+            })?;
     }
     Ok(())
 }

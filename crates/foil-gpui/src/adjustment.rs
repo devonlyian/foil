@@ -1,5 +1,5 @@
 use crate::{
-    arrange::{FoilApp, button, column, row},
+    arrange::{FoilApp, button, column, row, text_input},
     messages::adjustment as m,
     theme::{MONO, palette, unit},
 };
@@ -9,7 +9,7 @@ use gpui_kit::{
     component::{
         Sizable,
         button::{Button, ButtonVariants as _},
-        input::{Escape as InputEscape, Input, InputEvent, InputState},
+        input::{Escape as InputEscape, InputEvent, InputState},
         slider::{SliderEvent, SliderState, ValueMapping},
     },
     prelude::*,
@@ -132,16 +132,19 @@ impl ControlId {
     }
 }
 
-fn name(session: &Session, param: Param) -> Option<String> {
+fn name(session: &Session, param: Param, cx: &App) -> Option<String> {
     Some(match param {
-        Param::Gain(c) => m::parameter(session.channel(c)?.name(), m::GAIN),
+        Param::Gain(c) => m::parameter(session.channel(c)?.name(), m::GAIN.text(cx)),
         Param::Send(c, to) => m::parameter(
             session.channel(c)?.name(),
-            &m::send(session.channel(to)?.name()),
+            &m::send(
+                crate::messages::Locale::get(cx),
+                session.channel(to)?.name(),
+            ),
         ),
-        Param::Pan(c) => m::parameter(session.channel(c)?.name(), m::PAN),
-        Param::ClipGain(c) => m::parameter(session.clip(c)?.name(), m::CLIP_GAIN),
-        Param::Velocity(c) => m::parameter(session.clip(c)?.name(), m::VELOCITY),
+        Param::Pan(c) => m::parameter(session.channel(c)?.name(), m::PAN.text(cx)),
+        Param::ClipGain(c) => m::parameter(session.clip(c)?.name(), m::CLIP_GAIN.text(cx)),
+        Param::Velocity(c) => m::parameter(session.clip(c)?.name(), m::VELOCITY.text(cx)),
     })
 }
 
@@ -327,6 +330,14 @@ impl Adjustments {
         adjustments
     }
 
+    pub(crate) fn relocalize(&mut self, session: &Session, cx: &App) {
+        for (id, control) in &mut self.controls {
+            if let Some(label) = name(session, id.0, cx) {
+                control.name = label.into();
+            }
+        }
+    }
+
     pub(crate) fn reconcile(
         &mut self,
         session: &Session,
@@ -349,7 +360,7 @@ impl Adjustments {
                 let caption = match &caption {
                     Some(caption) => caption.clone(),
                     None => {
-                        let Some(name) = name(session, param) else {
+                        let Some(name) = name(session, param, cx) else {
                             return;
                         };
                         caption.insert(name.into()).clone()
@@ -873,7 +884,11 @@ impl FoilApp {
     ) -> Option<Button> {
         let id = ControlId(param, site);
         let control = self.adjustments.controls.get(&id)?;
-        let label = SharedString::from(m::edit(&control.name, &readout_text(param, value, true)));
+        let label = SharedString::from(m::edit(
+            crate::messages::Locale::get(cx),
+            &control.name,
+            &readout_text(param, value, true),
+        ));
         Some(
             button(
                 control.readout_id.clone(),
@@ -1008,7 +1023,7 @@ impl FoilApp {
                                 .child(title.clone()),
                         )
                         .child(
-                            Input::new(&self.adjustments.input)
+                            text_input(&self.adjustments.input, cx)
                                 .id("adjustment-input")
                                 .accessibility_id("adjustment-input")
                                 .aria_label(title),
@@ -1027,6 +1042,7 @@ impl FoilApp {
                                         .pl_2()
                                 })
                                 .child(m::allowed(
+                                    crate::messages::Locale::get(cx),
                                     min,
                                     max,
                                     suffix(param),
@@ -1038,15 +1054,17 @@ impl FoilApp {
                             row()
                                 .justify_end()
                                 .gap_2()
-                                .child(button("adjustment-cancel", m::CANCEL).on_click(
+                                .child(button("adjustment-cancel", m::CANCEL.text(cx)).on_click(
                                     cx.listener(|app, _, w, cx| {
                                         app.cancel_adjustment(w, cx);
                                     }),
                                 ))
                                 .child(
-                                    button("adjustment-confirm", m::CONFIRM).primary().on_click(
-                                        cx.listener(|app, _, w, cx| app.confirm_numeric(w, cx)),
-                                    ),
+                                    button("adjustment-confirm", m::CONFIRM.text(cx))
+                                        .primary()
+                                        .on_click(
+                                            cx.listener(|app, _, w, cx| app.confirm_numeric(w, cx)),
+                                        ),
                                 ),
                         ),
                 )

@@ -105,7 +105,7 @@ pub(crate) struct TakesState {
     links: Vec<ChannelId>,
     link_draft: Option<LinkDraft>,
     link_trap: FocusHandle,
-    notice: Option<&'static str>,
+    notice: Option<crate::messages::Message>,
     _blur: Subscription,
 }
 
@@ -755,15 +755,15 @@ impl FoilApp {
                         .id("link-tracks-dialog")
                         .test_support()
                         .role(Role::Dialog)
-                        .aria_label(m::LINK_TITLE)
+                        .aria_label(m::LINK_TITLE.text(cx))
                         .focus_trap("link-tracks-dialog", &self.takes.link_trap)
                         .child(
                             div()
                                 .text_base()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(m::LINK_TITLE),
+                                .child(m::LINK_TITLE.text(cx)),
                         )
-                        .child(div().text_color(p.secondary).child(m::LINK_SCOPE))
+                        .child(div().text_color(p.secondary).child(m::LINK_SCOPE.text(cx)))
                         .child(
                             column()
                                 .id("link-track-checklist")
@@ -791,13 +791,13 @@ impl FoilApp {
                             row()
                                 .justify_end()
                                 .gap_2()
-                                .child(button("link-tracks-cancel", CANCEL).on_click(cx.listener(
-                                    |app, _, w, cx| {
+                                .child(button("link-tracks-cancel", CANCEL.text(cx)).on_click(
+                                    cx.listener(|app, _, w, cx| {
                                         app.close_link_tracks(w, cx);
-                                    },
-                                )))
+                                    }),
+                                ))
                                 .child(
-                                    button("link-tracks-apply", m::LINK_TITLE)
+                                    button("link-tracks-apply", m::LINK_TITLE.text(cx))
                                         .disabled(draft.checked.len() < 2)
                                         .on_click(
                                             cx.listener(|app, _, w, cx| app.apply_links(w, cx)),
@@ -815,8 +815,8 @@ impl FoilApp {
             .small()
             .flex_none()
             .selected_index(usize::from(self.showing_takes()))
-            .child(Tab::new().label(m::CLIP))
-            .child(Tab::new().label(m::TAKES))
+            .child(Tab::new().label(m::CLIP.text(cx)))
+            .child(Tab::new().label(m::TAKES.text(cx)))
             .on_click(cx.listener(|app, ix, w, cx| {
                 app.takes.show = *ix == 1;
                 app.takes.clear_selection();
@@ -889,9 +889,9 @@ impl FoilApp {
                         take,
                         (take.kind() == TakeKind::Recorded).then_some(ix + 1),
                         axis,
-                        p,
                         &render_view,
                         window,
+                        cx,
                     ),
                     None => row()
                         .h(unit(ROW))
@@ -899,7 +899,7 @@ impl FoilApp {
                         .border_b_1()
                         .border_color(p.hairline)
                         .text_color(p.secondary)
-                        .child(m::ORIGINALS)
+                        .child(m::ORIGINALS.text(cx))
                         .into_any_element(),
                 })
                 .collect()
@@ -933,7 +933,7 @@ impl FoilApp {
                     .when(!l.show_arrange, |r| {
                         let view = axis.view;
                         r.child(
-                            button("takes-snap", clip_copy::SNAP)
+                            button("takes-snap", clip_copy::SNAP.text(cx))
                                 .selected(view.snap_enabled)
                                 .toggled(view.snap_enabled)
                                 .on_click(cx.listener(|app, _, w, cx| {
@@ -944,8 +944,8 @@ impl FoilApp {
                         )
                         .children(
                             [
-                                ("takes-zoom-out", "−", clip_copy::ZOOM_OUT, -1),
-                                ("takes-zoom-in", "+", clip_copy::ZOOM_IN, 1),
+                                ("takes-zoom-out", "−", clip_copy::ZOOM_OUT.text(cx), -1),
+                                ("takes-zoom-in", "+", clip_copy::ZOOM_IN.text(cx), 1),
                             ]
                             .map(|(id, glyph, label, direction)| {
                                 button(id, glyph)
@@ -961,33 +961,35 @@ impl FoilApp {
                         )
                     })
                     .child(
-                        button("use-whole-take", m::WHOLE).on_click(
+                        button("use-whole-take", m::WHOLE.text(cx)).on_click(
                             cx.listener(|app, _, w, cx| app.apply_take_range(true, w, cx)),
                         ),
                     )
                     .child(
-                        button("link-tracks", m::LINK)
+                        button("link-tracks", m::LINK.text(cx))
                             .on_click(cx.listener(|app, _, w, cx| app.open_link_tracks(w, cx))),
                     )
                     .when(linked, |r| {
-                        r.child(button("unlink-tracks", m::UNLINK).on_click(cx.listener(
-                            |app, _, w, cx| {
-                                app.takes.links.clear();
-                                app.takes.clear_selection();
-                                app.takes.focus.focus(w, cx);
-                                cx.notify();
-                            },
-                        )))
+                        r.child(
+                            button("unlink-tracks", m::UNLINK.text(cx)).on_click(cx.listener(
+                                |app, _, w, cx| {
+                                    app.takes.links.clear();
+                                    app.takes.clear_selection();
+                                    app.takes.focus.focus(w, cx);
+                                    cx.notify();
+                                },
+                            )),
+                        )
                     }),
             )
-            .child(self.take_status(p))
-            .child(self.comp_lane(axis, p, &view))
+            .child(self.take_status(p, cx))
+            .child(self.comp_lane(axis, p, &view, cx))
             .child(
                 div()
                     .id("take-list")
                     .test_support()
                     .role(Role::ListBox)
-                    .aria_label(m::TAKES)
+                    .aria_label(m::TAKES.text(cx))
                     .track_focus(&self.takes.focus)
                     .key_context("FoilTakes")
                     .relative()
@@ -1043,7 +1045,7 @@ impl FoilApp {
             )
     }
 
-    fn take_status(&self, p: Palette) -> impl IntoElement {
+    fn take_status(&self, p: Palette, cx: &App) -> impl IntoElement {
         let grouped = !self.takes.links.is_empty();
         let status = column()
             .id("take-status")
@@ -1062,9 +1064,13 @@ impl FoilApp {
                 .map(|channel| channel.name())
                 .collect::<Vec<_>>()
                 .join(", ");
-            Some(m::linked_tracks(self.takes.links.len(), &names))
+            Some(m::linked_tracks(
+                crate::messages::Locale::get(cx),
+                self.takes.links.len(),
+                &names,
+            ))
         } else {
-            self.takes.notice.map(str::to_owned)
+            self.takes.notice.map(|notice| notice.text(cx).to_owned())
         };
         let status = status.children(heading.map(|label| {
             div()
@@ -1075,25 +1081,26 @@ impl FoilApp {
                 .child(label)
         }));
         match self.takes.preview.as_ref().map(|preview| &preview.targets) {
-            Some(Ok(targets)) if self.takes.linked() => {
-                status
-                    .child(m::LINK_HELP)
-                    .children(targets.iter().filter_map(|(track, take, time)| {
-                        let label = m::target(
-                            self.session.channel(*track)?.name(),
-                            &m::name(self.session.take_ordinal(*take)),
-                            time.clone(),
-                        );
-                        Some(
-                            div()
-                                .id(format!("take-target-{}", take.get()))
-                                .test_support()
-                                .role(Role::Label)
-                                .aria_label(label.clone())
-                                .child(label),
-                        )
-                    }))
-            }
+            Some(Ok(targets)) if self.takes.linked() => status
+                .child(m::LINK_HELP.text(cx))
+                .children(targets.iter().filter_map(|(track, take, time)| {
+                    let label = m::target(
+                        self.session.channel(*track)?.name(),
+                        &m::name(
+                            crate::messages::Locale::get(cx),
+                            self.session.take_ordinal(*take),
+                        ),
+                        time.clone(),
+                    );
+                    Some(
+                        div()
+                            .id(format!("take-target-{}", take.get()))
+                            .test_support()
+                            .role(Role::Label)
+                            .aria_label(label.clone())
+                            .child(label),
+                    )
+                })),
             Some(Err(error)) => {
                 let label = error.to_string();
                 status.child(
@@ -1105,11 +1112,21 @@ impl FoilApp {
                         .child(label),
                 )
             }
-            _ => status.child(if grouped { m::LINK_HELP } else { m::SWIPE }),
+            _ => status.child(if grouped {
+                m::LINK_HELP.text(cx)
+            } else {
+                m::SWIPE.text(cx)
+            }),
         }
     }
 
-    fn comp_lane(&self, axis: TakeAxis, p: Palette, view: &WeakEntity<Self>) -> impl IntoElement {
+    fn comp_lane(
+        &self,
+        axis: TakeAxis,
+        p: Palette,
+        view: &WeakEntity<Self>,
+        cx: &App,
+    ) -> impl IntoElement {
         let (detail, bed) = p.track(self.selected);
         let empty = self.comp_clips().next().is_none();
         let swipe = view.clone();
@@ -1120,7 +1137,7 @@ impl FoilApp {
             .id("active-comp")
             .test_support()
             .role(Role::Label)
-            .aria_label(m::COMP)
+            .aria_label(m::COMP.text(cx))
             .h(unit(ROW))
             .flex_none()
             .border_b_1()
@@ -1130,9 +1147,9 @@ impl FoilApp {
                     .w(unit(HEADER))
                     .flex_none()
                     .px_2()
-                    .child(m::COMP)
+                    .child(m::COMP.text(cx))
                     .when(empty, |d| {
-                        d.child(div().text_color(p.secondary).child(m::EMPTY_COMP))
+                        d.child(div().text_color(p.secondary).child(m::EMPTY_COMP.text(cx)))
                     }),
             )
             .child(
@@ -1197,12 +1214,13 @@ impl FoilApp {
         take: &Take,
         ordinal: Option<usize>,
         axis: TakeAxis,
-        p: Palette,
         view: &WeakEntity<Self>,
         window: &Window,
+        cx: &App,
     ) -> AnyElement {
+        let p = palette(cx);
         let id = take.id();
-        let name = m::name(ordinal);
+        let name = m::name(crate::messages::Locale::get(cx), ordinal);
         let selected = self.takes.lane() == Some(id);
         let focused = selected && self.takes.focus.is_focused(window);
         let active = self
@@ -1216,8 +1234,8 @@ impl FoilApp {
         let duration = m::duration(Time::from_ticks(time.end.ticks() - time.start.ticks()));
         let label = [&name[..], &duration[..]]
             .into_iter()
-            .chain(active.then_some(m::ACTIVE))
-            .chain(offline.then_some(m::MISSING))
+            .chain(active.then_some(m::ACTIVE.text(cx)))
+            .chain(offline.then_some(m::MISSING.text(cx)))
             .collect::<Vec<_>>()
             .join(" · ");
         let (detail, bed) = p.track(take.track());
@@ -1276,9 +1294,9 @@ impl FoilApp {
                             column()
                                 .items_end()
                                 .text_color(p.secondary)
-                                .child(m::MISSING)
+                                .child(m::MISSING.text(cx))
                                 .child(
-                                    button(format!("locate-take-{}", id.get()), LOCATE)
+                                    button(format!("locate-take-{}", id.get()), LOCATE.text(cx))
                                         .disabled(!self.allows_locate_media())
                                         .on_click(move |_, w, cx| {
                                             locate_view
@@ -1291,7 +1309,7 @@ impl FoilApp {
                         )
                     })
                     .when(active && !offline, |r| {
-                        r.child(div().text_color(p.secondary).child(m::ACTIVE))
+                        r.child(div().text_color(p.secondary).child(m::ACTIVE.text(cx)))
                     }),
             )
             .child(

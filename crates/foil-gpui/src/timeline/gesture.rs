@@ -1,5 +1,8 @@
 use super::*;
-use crate::clip_edit::{RangeEnds, Tool};
+use crate::{
+    clip_edit::{RangeEnds, Tool},
+    messages::{Locale, Message, Notice},
+};
 use foil_project::{
     session::{
         Command, EditError,
@@ -114,7 +117,7 @@ enum Kind {
 }
 
 impl Kind {
-    fn action(&self) -> &'static str {
+    fn action(&self) -> Message {
         match self {
             Self::Click => unreachable!("a click has no preview"),
             Self::Box { .. } => m::BOX_SELECT,
@@ -133,11 +136,22 @@ enum Target {
     At(Time),
 }
 
+enum Caption {
+    Unchanged,
+    Invalid(EditError),
+    Destination {
+        track: ChannelId,
+        rows: usize,
+        time: Range<Time>,
+        replace: usize,
+    },
+}
+
 struct Candidate {
     target: Result<Target, EditError>,
     snapped: bool,
     edit: Option<(ClipEdit, ClipPreview)>,
-    label: SharedString,
+    caption: Caption,
     version: u64,
     invalid: bool,
 }
@@ -302,8 +316,7 @@ impl Gesture {
             }),
             _ => None,
         };
-        let action = self.kind.action();
-        let (edit, label, invalid) = match (operation, &target) {
+        let (edit, caption, invalid) = match (operation, &target) {
             (Some(operation), _) => {
                 let request = ClipEdit::new(&app.session, operation);
                 match self
@@ -312,34 +325,32 @@ impl Gesture {
                     .preview(&app.session, &request)
                 {
                     Ok(preview) => {
-                        let label = if preview.is_empty() {
-                            m::preview_unchanged(action, snapped)
+                        let caption = if preview.is_empty() {
+                            Caption::Unchanged
                         } else {
-                            app.preview_edit_caption(action, &preview, snapped)
+                            preview_edit_caption(&preview)
                         };
-                        (Some((request, preview)), label, false)
+                        (Some((request, preview)), caption, false)
                     }
-                    Err(error) => (None, m::preview_invalid(action, &error, snapped), true),
+                    Err(error) => (None, Caption::Invalid(error), true),
                 }
             }
             (None, Ok(Target::Select(rect))) => {
                 let time = rect.time();
                 let rows = rect.rows();
-                let label = if time.is_empty() {
-                    m::preview_unchanged(action, snapped)
+                let caption = if time.is_empty() {
+                    Caption::Unchanged
                 } else {
-                    app.preview_caption(
-                        action,
-                        app.time.order[rows.start],
-                        rows.len(),
-                        &time,
-                        snapped,
-                        0,
-                    )
+                    Caption::Destination {
+                        track: app.time.order[rows.start],
+                        rows: rows.len(),
+                        time,
+                        replace: 0,
+                    }
                 };
-                (None, label, false)
+                (None, caption, false)
             }
-            (None, Err(error)) => (None, m::preview_invalid(action, error, snapped), true),
+            (None, Err(_)) => (None, Caption::Unchanged, true),
             _ => unreachable!("the drag target must match its operation"),
         };
         self.version += 1;
@@ -347,7 +358,7 @@ impl Gesture {
             target,
             snapped,
             edit,
-            label: label.into(),
+            caption,
             version: self.version,
             invalid,
         });
@@ -645,7 +656,15 @@ impl FoilApp {
             } else if let Ok(Target::Select(rect)) = candidate.target {
                 self.finish_clip_selection(gesture.kind, rect, window, cx);
             } else if candidate.invalid {
-                self.error = Some(candidate.label);
+                let action = gesture.kind.action();
+                let error = match (candidate.caption, candidate.target) {
+                    (Caption::Invalid(error), _) | (_, Err(error)) => error,
+                    _ => unreachable!("invalid preview has an edit error"),
+                };
+                let snapped = candidate.snapped;
+                self.error = Some(Notice::formatted(move |locale| {
+                    m::preview_invalid(locale, action.in_locale(locale), &error, snapped)
+                }));
                 cx.notify();
             }
             return;
@@ -988,72 +1007,45 @@ impl FoilApp {
         layers
     }
 
-    fn preview_caption(
+    pub(super) fn clip_gesture_status(
         &self,
-        action: &'static str,
-        track: ChannelId,
-        rows: usize,
-        time: &Range<Time>,
-        snapped: bool,
-        replace: usize,
-    ) -> String {
-        let channel = self.session.channel(track).unwrap();
-        m::clip_preview(
-            action,
-            channel.name(),
-            rows,
-            self.session.tempo(),
-            time,
-            snapped,
-            replace,
-        )
-    }
-
-    fn preview_edit_caption(
-        &self,
-        action: &'static str,
-        preview: &ClipPreview,
-        snapped: bool,
-    ) -> String {
-        if let Some(Selection::Range { tracks, time }) = preview.destination_range() {
-            return self.preview_caption(
-                action,
-                tracks[0],
-                tracks.len(),
-                time,
-                snapped,
-                preview.replacement_count(),
-            );
-        }
-        let Some((first, time)) = preview.destinations().first() else {
-            return m::preview_unchanged(action, snapped);
-        };
-        let mut last_track = *first;
-        let mut rows = 1;
-        let mut bounds = time.clone();
-        for (track, time) in &preview.destinations()[1..] {
-            if *track != last_track {
-                last_track = *track;
-                rows += 1;
-            }
-            bounds.start = bounds.start.min(time.start);
-            bounds.end = bounds.end.max(time.end);
-        }
-        self.preview_caption(
-            action,
-            *first,
-            rows,
-            &bounds,
-            snapped,
-            preview.replacement_count(),
-        )
-    }
-
-    pub(super) fn clip_gesture_status(&self, l: Layout, p: Palette) -> Option<AnyElement> {
+        l: Layout,
+        p: Palette,
+        cx: &App,
+    ) -> Option<AnyElement> {
         let gesture = self.time.gesture.as_ref()?;
         let candidate = gesture.candidate.as_ref()?;
         let painted = gesture.painted.clone();
         let version = candidate.version;
+        let locale = Locale::get(cx);
+        let action = gesture.kind.action().text(cx);
+        let label: SharedString = match (&candidate.caption, &candidate.target) {
+            (Caption::Invalid(error), _) | (_, Err(error)) => {
+                m::preview_invalid(locale, action, error, candidate.snapped)
+            }
+            (Caption::Unchanged, _) => m::preview_unchanged(locale, action, candidate.snapped),
+            (
+                Caption::Destination {
+                    track,
+                    rows,
+                    time,
+                    replace,
+                },
+                _,
+            ) => {
+                let channel = self.session.channel(*track)?;
+                m::clip_preview(
+                    locale,
+                    action,
+                    channel.name(),
+                    *rows,
+                    &crate::messages::clip_edit::time_bounds(time, self.session.tempo()),
+                    candidate.snapped,
+                    *replace,
+                )
+            }
+        }
+        .into();
         Some(
             div()
                 .absolute()
@@ -1075,8 +1067,8 @@ impl FoilApp {
                         .text_color(p.text)
                         .text_xs()
                         .role(Role::Status)
-                        .aria_label(candidate.label.clone())
-                        .child(candidate.label.clone())
+                        .aria_label(label.clone())
+                        .child(label.clone())
                         .child(
                             canvas(|_, _, _| {}, move |_, _, _, _| painted.set(version))
                                 .absolute()
@@ -1118,5 +1110,37 @@ fn resize_handle(edge: Edge, width: f32, selected: bool, p: Palette) -> Div {
         edge_border(d, edge).border_color(p.secondary)
     } else {
         d
+    }
+}
+
+fn preview_edit_caption(preview: &ClipPreview) -> Caption {
+    let replace = preview.replacement_count();
+    if let Some(Selection::Range { tracks, time }) = preview.destination_range() {
+        return Caption::Destination {
+            track: tracks[0],
+            rows: tracks.len(),
+            time: time.clone(),
+            replace,
+        };
+    }
+    let Some((first, time)) = preview.destinations().first() else {
+        return Caption::Unchanged;
+    };
+    let mut last_track = *first;
+    let mut rows = 1;
+    let mut bounds = time.clone();
+    for (track, time) in &preview.destinations()[1..] {
+        if *track != last_track {
+            last_track = *track;
+            rows += 1;
+        }
+        bounds.start = bounds.start.min(time.start);
+        bounds.end = bounds.end.max(time.end);
+    }
+    Caption::Destination {
+        track: *first,
+        rows,
+        time: bounds,
+        replace,
     }
 }

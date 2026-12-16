@@ -1,3 +1,5 @@
+use super::{Locale, Message, sentence};
+
 use std::{ops::Range, time::Duration};
 
 use foil_project::time::{TempoMap, Time};
@@ -5,61 +7,79 @@ use foil_project::time::{TempoMap, Time};
 use super::transport::{bar_position, elapsed_time};
 use crate::timeline;
 
-pub(crate) const POINTER: &str = "Pointer";
-pub(crate) const RANGE: &str = "Range";
-pub(crate) const SPLIT: &str = "Split";
-pub(crate) const SPLIT_AT_CURSOR: &str = "Split at cursor";
-pub(crate) const SPLIT_RANGE: &str = "Split range";
-pub(crate) const DUPLICATE: &str = "Duplicate";
-pub(crate) const COPY: &str = "Copy";
-pub(crate) const PASTE: &str = "Paste";
-pub(crate) const DELETE: &str = "Delete";
-pub(crate) const MOVE_TRIM: &str = "Move and trim";
-pub(crate) const MOVE_EARLIER: &str = "Move earlier";
-pub(crate) const MOVE_LATER: &str = "Move later";
-pub(crate) const MOVE_ABOVE: &str = "Move to track above";
-pub(crate) const MOVE_BELOW: &str = "Move to track below";
-pub(crate) const TRIM_START: &str = "Trim start to cursor";
-pub(crate) const TRIM_END: &str = "Trim end to cursor";
-pub(crate) const SNAP: &str = "Snap 1/16";
-pub(crate) const ZOOM_IN: &str = "Zoom in";
-pub(crate) const ZOOM_OUT: &str = "Zoom out";
-pub(crate) const RESET_ZOOM: &str = "Reset zoom";
-pub(crate) const ACTIONS_TOOLTIP: &str = "Clip editing and zoom";
-pub(crate) const REPLACE_TITLE: &str = "Replace overlapping audio?";
-pub(crate) const REPLACE_RANGE: &str = "Empty parts of the range also replace audio.";
-pub(crate) const CANCEL: &str = "Cancel";
-pub(crate) const REPLACE: &str = "Replace";
+pub(crate) const POINTER: Message = Message::new("Pointer", "포인터");
+pub(crate) const RANGE: Message = Message::new("Range", "범위");
+pub(crate) const SPLIT: Message = Message::new("Split", "나누기");
+pub(crate) const SPLIT_AT_CURSOR: Message = Message::new("Split at cursor", "커서 위치에서 나누기");
+pub(crate) const SPLIT_RANGE: Message = Message::new("Split range", "범위 경계에서 나누기");
+pub(crate) const DUPLICATE: Message = Message::new("Duplicate", "복제");
+pub(crate) const COPY: Message = Message::new("Copy", "복사");
+pub(crate) const PASTE: Message = Message::new("Paste", "붙여넣기");
+pub(crate) const DELETE: Message = Message::new("Delete", "삭제");
+pub(crate) const MOVE_TRIM: Message = Message::new("Move and trim", "이동 및 트리밍");
+pub(crate) const MOVE_EARLIER: Message = Message::new("Move earlier", "앞으로 이동");
+pub(crate) const MOVE_LATER: Message = Message::new("Move later", "뒤로 이동");
+pub(crate) const MOVE_ABOVE: Message = Message::new("Move to track above", "위 트랙으로 이동");
+pub(crate) const MOVE_BELOW: Message = Message::new("Move to track below", "아래 트랙으로 이동");
+pub(crate) const TRIM_START: Message =
+    Message::new("Trim start to cursor", "시작을 커서까지 자르기");
+pub(crate) const TRIM_END: Message = Message::new("Trim end to cursor", "끝을 커서까지 자르기");
+pub(crate) const SNAP: Message = Message::new("Snap 1/16", "스냅 1/16");
+pub(crate) const ZOOM_IN: Message = Message::new("Zoom in", "확대");
+pub(crate) const ZOOM_OUT: Message = Message::new("Zoom out", "축소");
+pub(crate) const RESET_ZOOM: Message = Message::new("Reset zoom", "확대/축소 초기화");
+pub(crate) const ACTIONS_TOOLTIP: Message =
+    Message::new("Clip editing and zoom", "클립 편집 및 확대/축소");
+pub(crate) const REPLACE_TITLE: Message =
+    Message::new("Replace overlapping audio?", "겹치는 오디오를 교체할까요?");
+pub(crate) const REPLACE_RANGE: Message = Message::new(
+    "Empty parts of the range also replace audio.",
+    "범위 내의 빈 부분도 기존 오디오를 교체합니다.",
+);
+pub(crate) const CANCEL: Message = Message::new("Cancel", "취소");
+pub(crate) const REPLACE: Message = Message::new("Replace", "교체");
 
-pub(crate) fn actions(tool: &str) -> String {
-    format!("Clip actions · {tool}")
+pub(crate) fn actions(locale: Locale, tool: &str) -> String {
+    sentence!(locale, "Clip actions · {tool}", "클립 작업 · {tool}")
 }
 
-pub(crate) fn compact_tool(tool: &str, snap: bool) -> String {
+pub(crate) fn compact_tool(locale: Locale, tool: &str, snap: bool) -> String {
     if snap {
         format!("{tool} · 1/16")
     } else {
-        format!("{tool} · Free")
+        sentence!(locale, "{tool} · Free", "{tool} · 스냅 끔")
     }
 }
 
-pub(crate) fn selected_clips(count: usize) -> String {
-    format!(
-        "{count} {} selected",
-        if count == 1 { "clip" } else { "clips" }
-    )
+pub(crate) fn selected_clips(locale: Locale, count: usize) -> String {
+    match locale {
+        Locale::En if count == 1 => format!("{count} clip selected"),
+        Locale::En => format!("{count} clips selected"),
+        Locale::Ko => format!("클립 {count}개 선택"),
+    }
 }
 
-pub(crate) fn selected_range(tracks: usize, range: &Range<Time>, tempo: &TempoMap) -> String {
-    format!(
-        "{tracks} {} · {}",
-        if tracks == 1 { "track" } else { "tracks" },
+pub(crate) fn selected_range(
+    locale: Locale,
+    tracks: usize,
+    range: &Range<Time>,
+    tempo: &TempoMap,
+) -> String {
+    let time = time_bounds(range, tempo);
+    match locale {
+        Locale::En if tracks == 1 => format!("{tracks} track · {time}"),
+        Locale::En => format!("{tracks} tracks · {time}"),
+        Locale::Ko => format!("트랙 {tracks}개 · {time}"),
+    }
+}
+
+pub(crate) fn destination_time(locale: Locale, range: &Range<Time>, tempo: &TempoMap) -> String {
+    sentence!(
+        locale,
+        "Destination · {}",
+        "대상 위치 · {}",
         time_bounds(range, tempo)
     )
-}
-
-pub(crate) fn destination_time(range: &Range<Time>, tempo: &TempoMap) -> String {
-    format!("Destination · {}", time_bounds(range, tempo))
 }
 
 pub(crate) fn time_bounds(range: &Range<Time>, tempo: &TempoMap) -> String {
@@ -77,10 +97,84 @@ pub(crate) fn time_bounds(range: &Range<Time>, tempo: &TempoMap) -> String {
     format!("{}–{}", position(range.start), position(range.end))
 }
 
-pub(crate) fn replacement_impact(clips: usize, tracks: usize) -> String {
+pub(crate) fn edit_error(locale: Locale, error: &foil_project::session::EditError) -> String {
+    use foil_project::session::EditError;
+    if locale == Locale::En {
+        return error.to_string();
+    }
+    match error {
+        EditError::Invalid => "편집 대상 또는 값이 올바르지 않습니다.".into(),
+        EditError::Unavailable => "이 편집은 사용할 수 없습니다.".into(),
+        EditError::Blocked(_) => "현재 믹스의 라우팅 상태로 인해 제안을 적용할 수 없습니다.".into(),
+        EditError::EmptyImport => "가져올 WAV 파일을 하나 이상 선택하세요.".into(),
+        EditError::StaleImport => "파일을 확인하는 동안 프로젝트가 변경되었습니다.".into(),
+        EditError::InvalidTarget(_) => {
+            "지정한 트랙으로 가져올 수 없습니다. 다른 트랙을 선택하세요.".into()
+        }
+        EditError::TrackLimit { required, limit } => {
+            format!("오디오 트랙이 {required}개 필요하지만 최대 {limit}개까지 사용할 수 있습니다.")
+        }
+        EditError::InvalidSource(path) => {
+            format!("지원되는 WAV 파일을 선택하세요.\n{}", path.display())
+        }
+        EditError::TimeOverflow(path) => {
+            format!("WAV가 지원되는 곡 길이를 초과합니다.\n{}", path.display())
+        }
+        EditError::Overlap(path) => format!(
+            "이 파일은 대상 트랙의 클립과 겹칩니다. 새 트랙으로 가져오세요.\n{}",
+            path.display()
+        ),
+        EditError::StaleRecording => {
+            "녹음 중 프로젝트가 변경되었습니다. 녹음 파일을 적용하지 않았습니다.".into()
+        }
+        EditError::EmptyRecording => "녹음할 오디오 트랙을 하나 이상 선택하세요.".into(),
+        EditError::InvalidRecordingTrack(_) => {
+            "녹음 트랙을 사용할 수 없거나 중복 선택했습니다.".into()
+        }
+        EditError::StaleComp => "프로젝트가 변경되었습니다. 테이크를 다시 선택하세요.".into(),
+        EditError::LinkedOriginal => "원본 레인을 선택하기 전에 트랙 연결을 해제하세요.".into(),
+        EditError::LinkedComp {
+            track,
+            ordinal,
+            start,
+            end,
+            ..
+        } => format!(
+            "{track}의 테이크 {ordinal}을 {:.3}~{:.3}초 범위에 적용할 수 없습니다. 범위를 줄이거나 트랙 연결을 해제하세요.",
+            start.seconds(),
+            end.seconds()
+        ),
+        EditError::CompBounds => "테이크 안에서 범위를 선택하세요.".into(),
+        EditError::OfflineTake => {
+            "테이크를 찾을 수 없습니다. 컴프를 편집하기 전에 원본 파일을 지정하세요.".into()
+        }
+        EditError::StaleClipEdit => "프로젝트가 변경되었습니다. 클립을 다시 선택하세요.".into(),
+        EditError::StaleRelink => "프로젝트가 변경되었습니다. 파일을 다시 찾으세요.".into(),
+        EditError::MediaMismatch(path) => format!(
+            "원본과 길이, 샘플 레이트 또는 채널 수가 다릅니다.\n{}",
+            path.display()
+        ),
+        EditError::ClipboardUnavailable => {
+            "복사한 오디오를 사용할 수 없습니다. 가져온 파일을 복원하거나 다시 복사하세요.".into()
+        }
+        EditError::EmptySelection => "오디오 클립이나 오디오가 있는 범위를 선택하세요.".into(),
+        EditError::TrackBounds => {
+            "선택한 내용을 놓을 수 있는 기존 오디오 트랙을 선택하세요.".into()
+        }
+        EditError::ClipBounds => "클립을 소스 범위 안에서 곡 시작 이후에 배치하세요.".into(),
+        EditError::Exhausted => "프로젝트에서 더 이상 편집 ID를 발급할 수 없습니다.".into(),
+    }
+}
+
+pub(crate) fn replacement_impact(locale: Locale, clips: usize, tracks: usize) -> String {
     let clip = if clips == 1 { "clip" } else { "clips" };
     let track = if tracks == 1 { "track" } else { "tracks" };
-    format!(
-        "{clips} {clip} on {tracks} {track} will be shortened or removed. Source files stay unchanged."
-    )
+    match locale {
+        Locale::En => format!(
+            "{clips} {clip} on {tracks} {track} will be shortened or removed. Source files stay unchanged."
+        ),
+        Locale::Ko => format!(
+            "트랙 {tracks}개의 클립 {clips}개를 줄이거나 제거합니다. 원본 파일은 변경하지 않습니다."
+        ),
+    }
 }

@@ -16,8 +16,8 @@ pub(crate) struct PendingReplace {
     edit: ClipEdit,
     preview: ClipPreview,
     restore: Option<FocusHandle>,
-    impact: SharedString,
-    position: SharedString,
+    affected: usize,
+    position: Range<Time>,
     tracks: SharedString,
 }
 
@@ -46,8 +46,8 @@ impl PendingReplace {
                 (time, track_names(session, tracks))
             };
         Self {
-            impact: m::replacement_impact(preview.replacement_count(), affected).into(),
-            position: m::destination_time(&time, session.tempo()).into(),
+            affected,
+            position: time,
             tracks: tracks.into(),
             edit,
             preview,
@@ -161,7 +161,7 @@ impl FoilApp {
                         .id("replace-dialog")
                         .test_support()
                         .role(Role::AlertDialog)
-                        .aria_label(m::REPLACE_TITLE)
+                        .aria_label(m::REPLACE_TITLE.text(cx))
                         .w(unit(420.))
                         .max_w_full()
                         .p_4()
@@ -183,17 +183,25 @@ impl FoilApp {
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(m::REPLACE_TITLE),
+                                .child(m::REPLACE_TITLE.text(cx)),
                         )
-                        .child(div().text_sm().child(pending.impact.clone()))
+                        .child(div().text_sm().child(m::replacement_impact(
+                            crate::messages::Locale::get(cx),
+                            pending.preview.replacement_count(),
+                            pending.affected,
+                        )))
                         .when(pending.preview.destination_range().is_some(), |dialog| {
-                            dialog.child(div().text_sm().child(m::REPLACE_RANGE))
+                            dialog.child(div().text_sm().child(m::REPLACE_RANGE.text(cx)))
                         })
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(p.secondary)
-                                .child(pending.position.clone()),
+                                .child(m::destination_time(
+                                    crate::messages::Locale::get(cx),
+                                    &pending.position,
+                                    self.session.tempo(),
+                                )),
                         )
                         .child(
                             div()
@@ -209,15 +217,19 @@ impl FoilApp {
                                 .justify_end()
                                 .gap_2()
                                 .child(
-                                    button("cancel-replace", m::CANCEL)
+                                    button("cancel-replace", m::CANCEL.text(cx))
                                         .track_focus(&editing.replace_cancel)
                                         .on_click(cx.listener(|app, _, w, cx| {
                                             app.cancel_replace(w, cx);
                                         })),
                                 )
-                                .child(button("confirm-replace", m::REPLACE).danger().on_click(
-                                    cx.listener(|app, _, w, cx| app.confirm_replace(w, cx)),
-                                )),
+                                .child(
+                                    button("confirm-replace", m::REPLACE.text(cx))
+                                        .danger()
+                                        .on_click(
+                                            cx.listener(|app, _, w, cx| app.confirm_replace(w, cx)),
+                                        ),
+                                ),
                         ),
                 )
                 .into_any_element(),

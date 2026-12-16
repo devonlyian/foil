@@ -1,3 +1,5 @@
+use super::{Locale, Message, sentence};
+
 use std::borrow::Cow;
 
 use foil_project::{
@@ -60,47 +62,86 @@ fn clip_name(session: &Session, id: ClipId) -> Cow<'_, str> {
         )
 }
 
-pub(crate) fn description(session: &Session, edit: &Edit) -> String {
+pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> String {
     let name = |id| channel_name(session, id);
     match edit {
         Edit::Value { param, after, .. } => match *param {
-            Param::Gain(id) => format!("{} gain · {after:.1} dB", name(id)),
-            Param::Pan(id) => format!("{} pan · {after:.0}", name(id)),
+            Param::Gain(id) => sentence!(
+                locale,
+                "{} gain · {after:.1} dB",
+                "{} 게인 · {after:.1} dB",
+                name(id)
+            ),
+            Param::Pan(id) => sentence!(
+                locale,
+                "{} pan · {after:.0}",
+                "{} 팬 · {after:.0}",
+                name(id)
+            ),
             Param::Send(id, to) => format!("{} → {} · {after:.1} dB", name(id), name(to)),
-            Param::Velocity(clip) => format!("{} velocity · {after:.0}%", clip_name(session, clip)),
+            Param::Velocity(clip) => sentence!(
+                locale,
+                "{} velocity · {after:.0}%",
+                "{} 벨로시티 · {after:.0}%",
+                clip_name(session, clip)
+            ),
             Param::ClipGain(clip) => {
-                format!("{} clip gain · {after:.1} dB", clip_name(session, clip))
+                sentence!(
+                    locale,
+                    "{} clip gain · {after:.1} dB",
+                    "{} 클립 게인 · {after:.1} dB",
+                    clip_name(session, clip)
+                )
             }
         },
         Edit::Toggle { switch, before } => {
-            let state = if *before { "off" } else { "on" };
+            let state = if *before {
+                Message::new("off", "끔").in_locale(locale)
+            } else {
+                Message::new("on", "켬").in_locale(locale)
+            };
             match *switch {
-                Switch::Mute(id) => format!("{} mute {state}", name(id)),
-                Switch::Solo(id) => format!("{} solo {state}", name(id)),
+                Switch::Mute(id) => {
+                    sentence!(locale, "{} mute {state}", "{} 음소거 {state}", name(id))
+                }
+                Switch::Solo(id) => {
+                    sentence!(locale, "{} solo {state}", "{} 솔로 {state}", name(id))
+                }
                 Switch::Bypass(id, device) => {
-                    format!("{} {} bypass {state}", name(id), device.name())
+                    sentence!(
+                        locale,
+                        "{} {} bypass {state}",
+                        "{} {} 우회 {state}",
+                        name(id),
+                        device.name()
+                    )
                 }
             }
         }
         Edit::Batch { status, changes } => {
             let verb = if *status == Status::Applied {
-                "Apply"
+                Message::new("Apply", "적용").in_locale(locale)
             } else {
-                "Discard"
+                Message::new("Discard", "폐기").in_locale(locale)
             };
             let names: Vec<_> = changes
                 .iter()
                 .flatten()
                 .map(|change| name(change.proposal().channel))
                 .collect();
-            format!("{verb} {} EQ", names.join(" + "))
+            sentence!(locale, "{verb} {} EQ", "{} EQ {verb}", names.join(" + "))
         }
-        Edit::AddAudioTrack(channel) => format!("Add audio track · {}", channel.name()),
+        Edit::AddAudioTrack(channel) => sentence!(
+            locale,
+            "Add audio track · {}",
+            "오디오 트랙 추가 · {}",
+            channel.name()
+        ),
         Edit::RecordPass(delta) | Edit::Comp(delta) => {
             let verb = if matches!(edit, Edit::RecordPass(_)) {
-                clip_action(ClipAction::Record)
+                clip_action(locale, ClipAction::Record)
             } else {
-                clip_action(ClipAction::Comp)
+                clip_action(locale, ClipAction::Comp)
             };
             let tracks = delta
                 .tracks()
@@ -110,8 +151,7 @@ pub(crate) fn description(session: &Session, edit: &Edit) -> String {
             format!("{verb} · {}", tracks.join(" + "))
         }
         Edit::Clips(delta) => {
-            use std::fmt::Write;
-            let verb = clip_action(delta.action());
+            let verb = clip_action(locale, delta.action());
             let ids = if matches!(delta.action(), ClipAction::Paste) {
                 delta.result_ids()
             } else {
@@ -119,58 +159,81 @@ pub(crate) fn description(session: &Session, edit: &Edit) -> String {
             };
             let mut label = verb.to_owned();
             if let Some((id, others)) = ids.split_first() {
-                write!(label, " {}", clip_name(session, *id)).unwrap();
+                label.push(' ');
+                label.push_str(&clip_name(session, *id));
                 if !others.is_empty() {
-                    write!(label, " + {} more", others.len()).unwrap();
+                    label.push_str(&sentence!(locale, " + {} more", " 외 {}개", others.len()));
                 }
             }
             if delta.replacement_count() > 0 {
-                write!(label, " · Replaced {}", delta.replacement_count()).unwrap();
+                label.push_str(&sentence!(
+                    locale,
+                    " · Replaced {}",
+                    " · {}개 교체",
+                    delta.replacement_count()
+                ));
             }
             label
         }
         Edit::Relink(delta) => {
             use foil_project::session::media::RelinkAction;
             let verb = match delta.action() {
-                RelinkAction::Locate => "Locate",
-                RelinkAction::Collect => "Collect",
+                RelinkAction::Locate => Message::new("Locate", "찾기").in_locale(locale),
+                RelinkAction::Collect => Message::new("Collect", "모으기").in_locale(locale),
             };
             match delta.changes() {
-                [(before, _)] => format!(
+                [(before, _)] => sentence!(
+                    locale,
                     "{verb} {}",
+                    "{} {verb}",
                     crate::messages::import::file_name(before.fingerprint().path())
                 ),
-                changes => format!("{verb} {} files", changes.len()),
+                changes => sentence!(locale, "{verb} {} files", "파일 {}개 {verb}", changes.len()),
             }
         }
         Edit::Import(delta) => {
             let clips = delta.clips();
             let Some(first) = clips.first() else {
-                return "Import WAV".into();
+                return Message::new("Import WAV", "WAV 가져오기")
+                    .in_locale(locale)
+                    .into();
             };
             let destination = delta.channels().first().map(Channel::name);
             if clips.len() == 1 {
-                format!("Import {}", first.name())
+                sentence!(locale, "Import {}", "{} 가져오기", first.name())
             } else if let Some(track) = destination.filter(|_| delta.channels().len() == 1) {
-                format!("Import {} WAV files · {track}", clips.len())
+                sentence!(
+                    locale,
+                    "Import {} WAV files · {track}",
+                    "WAV 파일 {}개 가져오기 · {track}",
+                    clips.len()
+                )
             } else {
-                format!("Import {} + {} more", first.name(), clips.len() - 1)
+                sentence!(
+                    locale,
+                    "Import {} + {} more",
+                    "{} 외 {}개 가져오기",
+                    first.name(),
+                    clips.len() - 1
+                )
             }
         }
     }
 }
 
-fn clip_action(action: ClipAction) -> &'static str {
+fn clip_action(locale: Locale, action: ClipAction) -> &'static str {
     match action {
-        ClipAction::Move => "Move",
-        ClipAction::Trim => "Trim",
-        ClipAction::Split => "Split",
-        ClipAction::SplitRange => "Split range",
-        ClipAction::Duplicate => "Duplicate",
-        ClipAction::Paste => "Paste",
-        ClipAction::Delete => "Delete",
-        ClipAction::Record => "Record take",
-        ClipAction::Comp => "Comp take",
+        ClipAction::Move => Message::new("Move", "이동").in_locale(locale),
+        ClipAction::Trim => Message::new("Trim", "트리밍").in_locale(locale),
+        ClipAction::Split => Message::new("Split", "나누기").in_locale(locale),
+        ClipAction::SplitRange => {
+            Message::new("Split range", "범위 경계에서 나누기").in_locale(locale)
+        }
+        ClipAction::Duplicate => Message::new("Duplicate", "복제").in_locale(locale),
+        ClipAction::Paste => Message::new("Paste", "붙여넣기").in_locale(locale),
+        ClipAction::Delete => Message::new("Delete", "삭제").in_locale(locale),
+        ClipAction::Record => Message::new("Record take", "테이크 녹음").in_locale(locale),
+        ClipAction::Comp => Message::new("Comp take", "테이크 컴핑").in_locale(locale),
     }
 }
 
@@ -237,14 +300,17 @@ mod tests {
         session.execute(Command::EditClips(delete)).unwrap();
         let past = session.history().past();
         assert_eq!(
-            description(&session, &past[1]),
+            description(Locale::En, &session, &past[1]),
             "밤의 편지 clip gain · -3.0 dB"
         );
         assert_eq!(
-            description(&session, &past[2]),
+            description(Locale::En, &session, &past[2]),
             "Paste 밤의 편지 (2) · Replaced 1"
         );
-        assert_eq!(description(&session, &past[3]), "Delete 밤의 편지 (2)");
+        assert_eq!(
+            description(Locale::En, &session, &past[3]),
+            "Delete 밤의 편지 (2)"
+        );
     }
 
     #[test]
@@ -288,7 +354,7 @@ mod tests {
             .history()
             .future()
             .iter()
-            .map(|edit| description(&session, edit))
+            .map(|edit| description(Locale::En, &session, edit))
             .collect();
         assert_eq!(
             labels,
@@ -317,7 +383,7 @@ mod tests {
             .history()
             .future()
             .iter()
-            .map(|edit| description(&session, edit))
+            .map(|edit| description(Locale::En, &session, edit))
             .collect();
         assert_eq!(
             labels,

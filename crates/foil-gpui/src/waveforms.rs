@@ -28,7 +28,7 @@ use gpui_kit::{
 use crate::{
     arrange::{FoilApp, button, row},
     import::pcm_format,
-    messages::{import as m, project},
+    messages::{Message, Notice, import as m, notice, project},
     theme::palette,
 };
 
@@ -78,14 +78,14 @@ struct Work {
 #[derive(Clone)]
 struct Failure {
     unavailable: bool,
-    detail: SharedString,
+    detail: Notice,
 }
 
 enum Update {
     Tile(u64, TileKey, Arc<PeakTile>),
     Edge(u64, EdgeKey, Peak),
     Failure(u64, MediaId, Failure),
-    Warning(SharedString),
+    Warning(Notice),
 }
 
 pub(crate) struct Waveforms {
@@ -99,7 +99,7 @@ pub(crate) struct Waveforms {
     edges: HashSet<EdgeKey>,
     peaks: HashMap<EdgeKey, Peak>,
     failed: HashMap<MediaId, Failure>,
-    warning: Option<SharedString>,
+    warning: Option<Notice>,
     work: Sender<Work>,
     cancelled: Arc<AtomicBool>,
     // Drop the sender before the tasks; no I/O or waiting on the window thread.
@@ -191,7 +191,7 @@ impl Waveforms {
         }
     }
 
-    pub(crate) fn warning(&self) -> Option<&SharedString> {
+    pub(crate) fn warning(&self) -> Option<&Notice> {
         self.warning.as_ref()
     }
 
@@ -352,7 +352,7 @@ impl Waveforms {
         Some(&self.sources[ix])
     }
 
-    pub(crate) fn status(&self, span: &WaveSpan) -> Option<&'static str> {
+    pub(crate) fn status(&self, span: &WaveSpan) -> Option<Message> {
         let Some(source) = self
             .source(span.media)
             .filter(|source| !source.media.is_offline())
@@ -628,7 +628,9 @@ async fn run(work: Receiver<Work>, updates: Sender<Update>, cancelled: Arc<Atomi
         Ok(directory) => Some(directory),
         Err(error) => {
             if updates
-                .send(Update::Warning(m::cache_warning(&error).into()))
+                .send(Update::Warning(
+                    notice!(m::cache_warning, error = error => detail),
+                ))
                 .await
                 .is_err()
             {
@@ -682,7 +684,9 @@ async fn run(work: Receiver<Work>, updates: Sender<Update>, cancelled: Arc<Atomi
         };
         if let Some(warning) = cache.take_warning()
             && updates
-                .send(Update::Warning(warning.to_string().into()))
+                .send(Update::Warning(
+                    notice!(m::cache_warning, error = warning => detail),
+                ))
                 .await
                 .is_err()
         {
@@ -872,7 +876,9 @@ async fn run(work: Receiver<Work>, updates: Sender<Update>, cancelled: Arc<Atomi
         } else {
             if let Some(warning) = cache.take_warning()
                 && updates
-                    .send(Update::Warning(warning.to_string().into()))
+                    .send(Update::Warning(
+                        notice!(m::cache_warning, error = warning => detail),
+                    ))
                     .await
                     .is_err()
             {
@@ -919,11 +925,11 @@ async fn report_failure(
     unavailable: bool,
     error: &anyhow::Error,
 ) -> bool {
-    let path = source.media.fingerprint().path();
+    let path = source.media.fingerprint().path().to_owned();
     let detail = if unavailable {
-        m::media_error(path, error)
+        notice!(m::media_error, captured_path = path => ref, error = error => detail)
     } else {
-        m::waveform_error(path, error)
+        notice!(m::waveform_error, captured_path = path => ref, error = error => detail)
     };
     updates
         .send(Update::Failure(
@@ -931,7 +937,7 @@ async fn report_failure(
             source.key.media,
             Failure {
                 unavailable,
-                detail: detail.into(),
+                detail,
             },
         ))
         .await
@@ -945,7 +951,7 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let waves = self.waveforms.as_ref()?;
-        let status = waves.status(span)?;
+        let status = waves.status(span)?.text(cx);
         let media = span.media;
         let action = if self
             .session
@@ -953,7 +959,7 @@ impl FoilApp {
             .is_some_and(MediaSource::is_offline)
         {
             Some(
-                button(format!("media-locate-{media:?}"), project::LOCATE)
+                button(format!("media-locate-{media:?}"), project::LOCATE.text(cx))
                     .disabled(!self.allows_locate_media())
                     .on_click(cx.listener(move |app, _, w, cx| {
                         app.locate_media(media, w, cx);
@@ -964,7 +970,7 @@ impl FoilApp {
             waves
                 .failed
                 .get(&media)
-                .map(|failure| self.waveform_retry(media, failure.detail.clone(), cx))
+                .map(|failure| self.waveform_retry(media, failure.detail.render(cx), cx))
         };
         let p = palette(cx);
         Some(
@@ -1000,7 +1006,7 @@ impl FoilApp {
     ) -> Button {
         button(
             SharedString::from(format!("waveform-retry-{media:?}")),
-            m::RETRY,
+            m::RETRY.text(cx),
         )
         .tooltip(detail)
         .on_click(cx.listener(move |app, _, _, cx| {

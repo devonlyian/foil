@@ -283,9 +283,19 @@ async fn records_loop_passes_and_comps_a_selected_take_through_save_and_export(
         view.update(cx, |app, cx| app.audio_update(w, cx));
         assert!(w.find("stop").visible());
         w.press(UNDO, cx);
-        assert_eq!(view.read(cx).error.as_deref(), Some(m::STOP_FIRST));
+        assert!(
+            view.read(cx)
+                .error
+                .as_ref()
+                .is_some_and(|error| error.is(m::STOP_FIRST))
+        );
         w.press(OPEN, cx);
-        assert_eq!(view.read(cx).error.as_deref(), Some(m::STOP_FIRST));
+        assert!(
+            view.read(cx)
+                .error
+                .as_ref()
+                .is_some_and(|error| error.is(m::STOP_FIRST))
+        );
         w.click(format!("header-monitor-{track:?}"), cx);
         assert!(!view.read(cx).recording.track(track).unwrap().is_monitored());
         assert!(view.read(cx).recording_busy());
@@ -322,7 +332,7 @@ async fn records_loop_passes_and_comps_a_selected_take_through_save_and_export(
         assert_eq!(active_take(view.read(cx)), take_1);
         w.press(REDO, cx);
         assert_eq!(active_take(view.read(cx)), take_2);
-        menu_item(w, cx, "view", crate::messages::takes::SHOW);
+        menu_item(w, cx, "view", crate::messages::takes::SHOW.text(cx));
     });
     cx.run_until_parked();
     act(cx, h, |w, cx| {
@@ -412,8 +422,9 @@ async fn permission_requires_a_fresh_press_and_zero_frame_stop_cleans_the_run(
     set_access(cx, &view, Ok(InputAccess::PromptGranted));
     act(cx, h, |w, cx| w.key_down("r", false, cx));
     cx.wait_for(h, TIMEOUT, |w, _| {
-        w.try_find("arrange-status")
-            .is_some_and(|status| status.label() == Some(m::PERMISSION_READY))
+        w.try_find("arrange-status").is_some_and(|status| {
+            status.label() == Some(m::PERMISSION_READY.in_locale(crate::messages::Locale::En))
+        })
     })
     .await;
     set_access(cx, &view, Ok(InputAccess::Ready));

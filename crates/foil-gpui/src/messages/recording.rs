@@ -294,7 +294,7 @@ pub(crate) fn route(locale: Locale, route: foil_audio::InputRoute) -> String {
 
 pub(crate) fn track_id(locale: Locale, id: ChannelId) -> String {
     match id {
-        ChannelId::Audio(id) => sentence!(locale, "Audio track {id}", "오디오 트랙 {id}"),
+        ChannelId::Track(id) => sentence!(locale, "Audio track {id}", "오디오 트랙 {id}"),
         id => format!("{id:?}"),
     }
 }

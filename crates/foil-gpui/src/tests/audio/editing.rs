@@ -70,6 +70,93 @@ fn next_frame(w: &mut Window, cx: &mut App) {
 }
 
 #[gpui_kit::test]
+async fn transport_tempo_commits_once_and_undo_redo_preserve_wav_time(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    let track = import_at_start(
+        cx,
+        h,
+        &view,
+        wav(dir.path(), "Tempo bed.wav", 48_000, 96_000),
+    )
+    .await;
+    let clip = cx.update(|cx| view.read(cx).session.clips()[0].id());
+
+    act(cx, h, |w, cx| {
+        w.click(clip_target(clip), cx);
+        w.click("tempo", cx);
+        assert!(w.find("tempo-input").visible());
+        w.input("0", cx);
+        w.press("enter", cx);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert_eq!(w.find("tempo-input").value(), Some("0"));
+        assert_eq!(view.read(cx).session.tempo().bpm(), 120);
+        w.press("escape", cx);
+        assert!(w.try_find("tempo-input").is_none());
+        assert_eq!(w.find("tempo").focused(), Some(true));
+
+        w.press("enter", cx);
+        let input = view.read(cx).adjustments.numeric_input();
+        let bounds = w.find("tempo-input").bounds();
+        let mut ime = TestInput::new(ElementInputHandler::new(bounds, input), w);
+        ime.compose_text(None, "92", Some(2..2), cx);
+        w.press("enter", cx);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert_eq!(view.read(cx).session.tempo().bpm(), 120);
+        assert!(w.find("tempo-input").visible());
+        w.press("escape", cx);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert!(w.find("tempo-input").visible());
+        assert!(
+            !view
+                .read(cx)
+                .adjustments
+                .numeric_input()
+                .read(cx)
+                .is_composing()
+        );
+        w.press("escape", cx);
+        assert!(w.try_find("tempo-input").is_none());
+
+        w.press("enter", cx);
+        w.input("92", cx);
+        assert_eq!(view.read(cx).session.tempo().bpm(), 120);
+        w.press("enter", cx);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        let app = view.read(cx);
+        assert_eq!(app.session.tempo().bpm(), 92);
+        assert_eq!(app.session.history().past().len(), 2);
+        assert!(matches!(
+            app.session.history().past().last(),
+            Some(Edit::Tempo(_))
+        ));
+        assert_eq!(w.find("tempo").label(), Some("Edit tempo · 92 BPM"));
+        assert_eq!(app.clip_id(), Some(clip));
+        assert_clip(app, clip, track, 0. ..2., 0. ..2.);
+        w.press(UNDO, cx);
+
+        let app = view.read(cx);
+        assert_eq!(app.session.tempo().bpm(), 120);
+        assert_eq!(w.find("tempo").label(), Some("Edit tempo · 120 BPM"));
+        assert_clip(app, clip, track, 0. ..2., 0. ..2.);
+        w.press(REDO, cx);
+
+        let app = view.read(cx);
+        assert_eq!(app.session.tempo().bpm(), 92);
+        assert_eq!(w.find("tempo").label(), Some("Edit tempo · 92 BPM"));
+        assert_clip(app, clip, track, 0. ..2., 0. ..2.);
+    });
+}
+
+#[gpui_kit::test]
 async fn selection_split_duplicate_and_move_keep_arrange_inspector_browser_and_focus_in_sync(
     cx: &mut TestAppContext,
 ) {

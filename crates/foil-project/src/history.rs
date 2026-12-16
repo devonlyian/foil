@@ -4,7 +4,7 @@ use crate::{
     review::{Decision, Status},
     session::{
         Automation, ChangeId, Channel, ChannelId, DeviceId, ImportDelta, Param, RecordDelta,
-        RecordingRebases, editing::ClipDelta, media::RelinkDelta,
+        RecordingRebases, editing::ClipDelta, media::RelinkDelta, midi::MidiDelta,
     },
 };
 
@@ -44,6 +44,8 @@ pub enum Edit {
         status: Status,
         changes: [Option<DecisionEdit>; 2],
     },
+    Tempo(Arc<MidiDelta>),
+    Midi(Arc<MidiDelta>),
     Import(Arc<ImportDelta>),
     AddAudioTrack(Arc<Channel>),
     RecordPass(Arc<RecordDelta>),

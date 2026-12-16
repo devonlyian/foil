@@ -73,7 +73,7 @@ impl RecordingPlan {
                     .iter()
                     .find(|track| track.track() == channel.id() && track.is_armed())
                     .map(|track| {
-                        RecordingTrack::new(channel.id(), track.route().channels())
+                        RecordingTrack::new(channel, track.route().channels())
                             .map(|track| (slot, track))
                     })
             })

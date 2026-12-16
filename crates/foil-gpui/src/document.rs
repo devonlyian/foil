@@ -377,7 +377,7 @@ impl FoilApp {
             Err(e) => {
                 self.document.clear_request();
                 self.document.status = Some(
-                    notice!(m::save_error, name = self.project_name().into_owned() => ref, error = e => detail),
+                    notice!(m::save_error, name = self.project_name().into_owned() => ref, error = e => ref),
                 );
                 self.recording_recovery_save_aborted(next, window, cx);
                 cx.notify();
@@ -430,7 +430,7 @@ impl FoilApp {
                     }
                     Err(e) => {
                         app.document.clear_request();
-                        app.document.status = Some(notice!(m::save_error, name = app.project_name().into_owned() => ref, error = e => detail));
+                        app.document.status = Some(notice!(m::save_error, name = app.project_name().into_owned() => ref, error = e => ref));
                         app.recording_recovery_save_aborted(next, window, cx);
                         cx.notify();
                         None

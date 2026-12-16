@@ -697,7 +697,7 @@ async fn audio_fader_preview_escape_commit_and_history_match_the_output(cx: &mut
     let dir = tempfile::tempdir().unwrap();
     let (h, view, mut output) = open_manual(cx).await;
     let id = import_at_start(cx, h, &view, wav(dir.path(), "Fader.wav", 48_000, 240_000)).await;
-    let ChannelId::Audio(channel) = id else {
+    let ChannelId::Track(channel) = id else {
         panic!("WAV has a source track")
     };
     let param = Param::Gain(id);
@@ -981,7 +981,7 @@ async fn audio_mix_displays_measured_peaks_and_keyboard_resets_clip(cx: &mut Tes
     let (h, view, mut output) = open_manual(cx).await;
     let path = signal_wav(dir.path(), "Loud.wav", 48_000, 144_000, Some(24_576));
     let id = import_at_start(cx, h, &view, path).await;
-    let ChannelId::Audio(number) = id else {
+    let ChannelId::Track(number) = id else {
         panic!("WAV has a source track")
     };
     act(cx, h, |w, cx| {
@@ -1254,6 +1254,7 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
                     "play",
                     "record",
                     "loop",
+                    "tempo",
                     "panic",
                     "resume-output",
                 ] {
@@ -1273,12 +1274,7 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
                     w.try_find("timeline-overview").is_some(),
                     width >= 1120. && height >= 800.
                 );
-                assert_eq!(
-                    w.elements()
-                        .iter()
-                        .any(|e| e.visible() && e.value() == Some("120.00 BPM")),
-                    width >= 768.
-                );
+                assert_eq!(w.find("tempo").label(), Some("Edit tempo · 120 BPM"));
                 assert!(w.try_find("tools").is_none());
                 assert_eq!(w.try_find("click").is_some(), width >= 768.);
                 assert_eq!(w.try_find("inspector-heading").is_some(), width >= 1120.);
@@ -1848,7 +1844,7 @@ async fn undo_removes_a_numeric_editor_and_discards_a_late_drag_release(cx: &mut
         wav(dir.path(), "Editable.wav", 48_000, 48_000),
     )
     .await;
-    let ChannelId::Audio(number) = id else {
+    let ChannelId::Track(number) = id else {
         panic!("expected a source")
     };
     let readout = format!("readout-strip-audio-{number}-gain");

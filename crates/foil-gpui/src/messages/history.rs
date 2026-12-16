@@ -21,6 +21,7 @@ fn channel_name(session: &Session, id: ChannelId) -> Cow<'_, str> {
                         delta.channels().iter().find(|channel| channel.id() == id)
                     }
                     Edit::AddAudioTrack(channel) if channel.id() == id => Some(channel.as_ref()),
+                    Edit::Midi(delta) => delta.channels().iter().find(|channel| channel.id() == id),
                     _ => None,
                 })
         })
@@ -42,6 +43,11 @@ fn clip_name(session: &Session, id: ClipId) -> Cow<'_, str> {
                 .chain(history.future())
                 .find_map(|edit| match edit {
                     Edit::Import(delta) => delta.clips().iter().find(|clip| clip.id() == id),
+                    Edit::Midi(delta) | Edit::Tempo(delta) => delta
+                        .before()
+                        .iter()
+                        .chain(delta.after())
+                        .find(|clip| clip.id() == id),
                     edit => {
                         let delta = match edit {
                             Edit::Clips(delta) => delta.as_ref(),
@@ -130,6 +136,47 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 .map(|change| name(change.proposal().channel))
                 .collect();
             sentence!(locale, "{verb} {} EQ", "{} EQ {verb}", names.join(" + "))
+        }
+        Edit::Tempo(delta) => {
+            let (before, after) = delta.tempo();
+            sentence!(
+                locale,
+                "Tempo · {} → {} BPM",
+                "템포 · {} → {} BPM",
+                before.bpm(),
+                after.bpm()
+            )
+        }
+        Edit::Midi(delta) => {
+            let label = match delta.channels() {
+                [track] => sentence!(
+                    locale,
+                    "Add instrument track · {}",
+                    "악기 트랙 추가 · {}",
+                    track.name()
+                ),
+                [] => match delta.after() {
+                    [clip] => sentence!(locale, "Edit MIDI · {}", "MIDI 편집 · {}", clip.name()),
+                    clips => sentence!(
+                        locale,
+                        "Edit {} MIDI clips",
+                        "MIDI 클립 {}개 편집",
+                        clips.len()
+                    ),
+                },
+                tracks => sentence!(
+                    locale,
+                    "Add {} instrument tracks",
+                    "악기 트랙 {}개 추가",
+                    tracks.len()
+                ),
+            };
+            let (before, after) = delta.tempo();
+            if before != after {
+                format!("{label} · {} → {} BPM", before.bpm(), after.bpm())
+            } else {
+                label
+            }
         }
         Edit::AddAudioTrack(channel) => sentence!(
             locale,

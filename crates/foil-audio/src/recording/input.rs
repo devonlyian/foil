@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use foil_project::session::{ChannelId, Session};
+use foil_project::session::{Channel, ChannelId, Session};
 
 use crate::{BufferChoice, DeviceCatalog, DeviceId, SampleFormat, device::RATES_HZ};
 
@@ -167,7 +167,9 @@ impl InputSetup {
         }
         let mut seen = HashSet::with_capacity(self.tracks.len());
         for &track in &self.tracks {
-            if !matches!(track.track, ChannelId::Audio(_)) || session.channel(track.track).is_none()
+            if !session
+                .channel(track.track)
+                .is_some_and(Channel::is_audio_track)
             {
                 return Err(InputSelectionError::Track(track.track));
             }
@@ -245,7 +247,7 @@ pub enum InputSelectionError {
     Correction(u32),
     #[error("Recording and monitoring are unavailable in the demo project.")]
     Demo,
-    #[error("The recording track {0:?} is no longer available.")]
+    #[error("Track {0:?} is not an available audio track.")]
     Track(ChannelId),
     #[error("Choose only one input route for track {0:?}.")]
     DuplicateTrack(ChannelId),
@@ -960,7 +962,7 @@ mod capture {
                 .iter()
                 .enumerate()
                 .map(|(index, &(route, armed, monitor))| {
-                    TrackInput::new(ChannelId::Audio(index as u64), route, armed, monitor)
+                    TrackInput::new(ChannelId::Track(index as u64), route, armed, monitor)
                 })
                 .collect();
             let setup = InputSetup::new(config.choice.clone(), tracks, 0);

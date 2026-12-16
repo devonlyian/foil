@@ -17,7 +17,7 @@ fn take_store(root: &Path) -> TakeStore {
         session.channels()[..2]
             .iter()
             .enumerate()
-            .map(|(ix, channel)| RecordingTrack::new(channel.id(), ix as u16 + 1).unwrap())
+            .map(|(ix, channel)| RecordingTrack::new(channel, ix as u16 + 1).unwrap())
             .collect(),
         128,
         Some(PASS),

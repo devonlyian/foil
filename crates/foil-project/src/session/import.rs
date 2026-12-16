@@ -79,7 +79,7 @@ pub(super) fn next_id(next: &mut u64) -> Result<u64, EditError> {
 }
 
 impl Session {
-    fn check_track_limit(&self, new_channels: usize) -> Result<(), EditError> {
+    pub(super) fn check_track_limit(&self, new_channels: usize) -> Result<(), EditError> {
         let required = (self.channels.len() - 1).saturating_add(new_channels);
         if required > MAX_SOURCE_TRACKS {
             return Err(EditError::TrackLimit {
@@ -96,33 +96,33 @@ impl Session {
         }
         self.check_track_limit(1)?;
         let mut next_channel = self.next_channel;
-        let id = ChannelId::Audio(next_id(&mut next_channel)?);
+        let id = ChannelId::Track(next_id(&mut next_channel)?);
         let names = Names::new(self.channels.iter().map(Channel::shared_name));
         Ok(Channel::plain(id, names.next_audio()))
     }
 
     pub(super) fn write_audio_track(&mut self, channel: &Channel, forward: bool) {
         if forward {
-            self.init_audio_track(channel);
+            self.init_track_values(channel);
             self.channels
                 .insert(self.channels.len() - 1, channel.clone());
         } else {
             self.channels.remove(self.channels.len() - 2);
-            self.remove_audio_track_values(channel.id);
+            self.remove_track_values(channel.id);
         }
     }
 
-    fn init_audio_track(&mut self, channel: &Channel) {
+    pub(super) fn init_track_values(&mut self, channel: &Channel) {
         self.mix
             .values
             .insert(Param::Gain(channel.id), channel.gain_db);
         self.mix.values.insert(Param::Pan(channel.id), channel.pan);
-        if let ChannelId::Audio(id) = channel.id {
+        if let ChannelId::Track(id) = channel.id {
             self.next_channel = self.next_channel.max(id + 1);
         }
     }
 
-    fn remove_audio_track_values(&mut self, id: ChannelId) {
+    pub(super) fn remove_track_values(&mut self, id: ChannelId) {
         self.mix.values.remove(&Param::Gain(id));
         self.mix.values.remove(&Param::Pan(id));
     }
@@ -148,7 +148,7 @@ impl Session {
             Placement::SeparateTracks => sources.len(),
             Placement::Sequence { target: None } => 1,
             Placement::Sequence { target: Some(id) } => {
-                if !id.is_source() || self.channel(id).is_none() {
+                if !self.channel(id).is_some_and(Channel::is_audio_track) {
                     return Err(EditError::InvalidTarget(id));
                 }
                 0
@@ -210,7 +210,7 @@ impl Session {
                 id
             } else {
                 let track_number = next_id(&mut next_channel)?;
-                let id = ChannelId::Audio(track_number);
+                let id = ChannelId::Track(track_number);
                 let name = if source.path().file_stem().is_some() {
                     Arc::clone(&base_name)
                 } else {
@@ -236,7 +236,7 @@ impl Session {
                 id
             };
             delta.clips.push(Arc::new(Clip {
-                id: ClipId::Audio(clip_number),
+                id: ClipId::Project(clip_number),
                 channel,
                 name: clip_names.reserve(base_name),
                 span: ClipSpan::Wav {
@@ -266,11 +266,11 @@ impl Session {
             self.clips.extend(delta.clips.iter().cloned());
             self.media.extend(delta.media.iter().cloned());
             for channel in &delta.channels {
-                self.init_audio_track(channel);
+                self.init_track_values(channel);
             }
             for clip in &delta.clips {
                 self.mix.values.insert(clip.param(), 0.);
-                if let ClipId::Audio(id) = clip.id {
+                if let ClipId::Project(id) = clip.id {
                     self.next_clip = self.next_clip.max(id + 1);
                 }
             }
@@ -286,7 +286,7 @@ impl Session {
             self.clips.truncate(delta.clip_ix);
             self.media.truncate(delta.media_ix);
             for channel in &delta.channels {
-                self.remove_audio_track_values(channel.id);
+                self.remove_track_values(channel.id);
             }
             for clip in &delta.clips {
                 self.mix.values.remove(&clip.param());

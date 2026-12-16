@@ -1,6 +1,7 @@
 use thiserror::Error;
 
 pub const TICKS_PER_SECOND: u64 = 28_224_000;
+pub const MIDI_PPQ: u64 = 960;
 pub const SUPPORTED_SAMPLE_RATES_HZ: [u32; 13] = [
     8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000,
 ];
@@ -91,6 +92,17 @@ impl TempoMap {
         self.bpm
     }
 
+    pub fn time_at_pulse(&self, pulse: u64) -> Result<Time, TimeError> {
+        let numerator = u128::from(pulse) * 60 * u128::from(TICKS_PER_SECOND);
+        let denominator = u128::from(MIDI_PPQ) * u128::from(self.bpm);
+        round_ratio(numerator, denominator).map(Time::from_ticks)
+    }
+
+    pub fn pulse_at(&self, time: Time) -> Result<u64, TimeError> {
+        let numerator = u128::from(time.ticks()) * u128::from(MIDI_PPQ) * u128::from(self.bpm);
+        round_ratio(numerator, 60 * u128::from(TICKS_PER_SECOND))
+    }
+
     pub fn time_at(&self, beat: f64) -> Result<Time, TimeError> {
         if !beat.is_finite() || beat < 0. {
             return Err(TimeError::InvalidBeat);
@@ -108,9 +120,25 @@ impl TempoMap {
     }
 }
 
+fn round_ratio(numerator: u128, denominator: u128) -> Result<u64, TimeError> {
+    u64::try_from((numerator + denominator / 2) / denominator).map_err(|_| TimeError::Overflow)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn midi_time_rounds_half_up_and_reports_overflow() {
+        let tempo = TempoMap::with_bpm(128);
+        assert_eq!(tempo.time_at_pulse(2).unwrap(), Time::from_ticks(27_563));
+        assert_eq!(tempo.pulse_at(Time::from_ticks(27_563)).unwrap(), 2);
+        assert_eq!(
+            TempoMap::audio().pulse_at(Time::from_ticks(7350)).unwrap(),
+            1
+        );
+        assert_eq!(tempo.time_at_pulse(u64::MAX), Err(TimeError::Overflow));
+    }
 
     #[test]
     fn frame_rounding_is_half_up_and_preserves_native_boundaries() {

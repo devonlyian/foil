@@ -257,7 +257,7 @@ impl AudioWindow {
             {
                 for (&id, &reading) in status.track_ids.iter().zip(frame.tracks()) {
                     self.meters
-                        .entry(ChannelId::Audio(id))
+                        .entry(ChannelId::Track(id))
                         .or_default()
                         .advance(Some(reading), Duration::ZERO);
                 }

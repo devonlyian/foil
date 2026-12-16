@@ -65,11 +65,25 @@ pub(crate) struct ClipPlan {
 
 const INVALID_SOURCE_RANGE: &str = "A WAV clip exceeds its source range.";
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TrackKind {
+    Audio,
+    Instrument,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct TrackPlan {
     pub id: u64,
+    pub kind: TrackKind,
     /// Sorted by start time, without overlap. Order determines dense clip slots.
     pub clips: Vec<ClipPlan>,
+}
+
+impl TrackPlan {
+    fn same_layout(old: &[Self], new: &[Self]) -> bool {
+        let identity = |track: &Self| (track.id, track.kind);
+        old.iter().map(identity).eq(new.iter().map(identity))
+    }
 }
 
 /// Immutable arrangement input. Track and clip IDs label status; neither is an array index.
@@ -158,6 +172,8 @@ pub enum AudioError {
     TrackLimit { count: usize },
     #[error("Import a WAV file or record a take to play.")]
     Empty,
+    #[error("Playback and WAV export are unavailable in projects with MIDI clips.")]
+    MidiPlaybackUnsupported,
     #[error("Output is muted. Resume output, then press Play.")]
     PanicLatched,
     #[error(transparent)]

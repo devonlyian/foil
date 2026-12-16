@@ -1,15 +1,15 @@
 use std::{
     ops::Range,
-    sync::LazyLock,
     time::{Duration, Instant},
 };
 
 use gpui_kit::{
     AnyElement, App, Context, IntoElement, KeyBinding, ParentElement, Role, SharedString, Styled,
     TestSupportExt, Window, actions,
+    assets::IconName,
     base::TestTextExt as _,
     component::{
-        Disableable as _, IconName, Selectable as _, Sizable as _,
+        Disableable as _, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         label::Label,
     },
@@ -23,10 +23,7 @@ use crate::{
     theme::{MONO, palette, unit},
 };
 
-use foil_project::{
-    session::{BPM, RANGE},
-    time::Time,
-};
+use foil_project::{session::RANGE, time::Time};
 
 const TICK: Duration = Duration::from_millis(33);
 const BEATS_PER_BAR: usize = 4;
@@ -82,11 +79,11 @@ impl Transport {
         }
     }
 
-    pub(crate) fn advance(&mut self, elapsed: Duration) {
+    fn advance(&mut self, elapsed: Duration, bpm: u16) {
         if !self.playing {
             return;
         }
-        let next = self.beat + elapsed.as_secs_f64() * BPM / 60.;
+        let next = self.beat + elapsed.as_secs_f64() * f64::from(bpm) / 60.;
         // Only crossing the boundary wraps. Seeking to or past it explicitly
         // allows the user to inspect the rest of the detail with the loop on.
         if self.looping && self.beat < RANGE.end && next >= RANGE.end {
@@ -112,8 +109,8 @@ impl Transport {
         )
     }
 
-    fn elapsed_time(&self, bpm: f64) -> String {
-        m::elapsed_time(Duration::from_secs_f64(self.beat * 60. / bpm))
+    fn elapsed_time(&self, bpm: u16) -> String {
+        m::elapsed_time(Duration::from_secs_f64(self.beat * 60. / f64::from(bpm)))
     }
 }
 
@@ -200,7 +197,8 @@ impl FoilApp {
                             .last_tick
                             .replace(now)
                             .expect("a running transport has a clock baseline");
-                        app.transport.advance(now.duration_since(last));
+                        app.transport
+                            .advance(now.duration_since(last), app.session.tempo().bpm());
                         if !app.transport.playing {
                             app.release_clock();
                         }
@@ -443,14 +441,13 @@ impl FoilApp {
     }
 
     pub(crate) fn transport_controls(&self, l: Layout, cx: &mut Context<Self>) -> AnyElement {
-        static DEMO_TEMPO: LazyLock<String> = LazyLock::new(|| m::tempo(BPM));
-        let audio_tempo = m::tempo(f64::from(self.session.tempo().bpm()));
         let demo = self.session.is_demo();
         let empty = !demo && self.play_end_beat() == 0.;
         let p = palette(cx);
         let playing = self.transport.playing;
         let recording = self.recording_busy();
-        let hide_secondary = recording && l.compact_transport();
+        let compact = l.compact_transport();
+        let hide_secondary = recording && compact;
         let recording_status = self.recording_status(cx);
         let looping = self.transport.looping;
         let at_end = demo && self.transport.beat == DETAIL_END;
@@ -472,10 +469,7 @@ impl FoilApp {
             )
         };
         let position = SharedString::from(self.transport.position());
-        let elapsed = SharedString::from(
-            self.transport
-                .elapsed_time(f64::from(self.session.tempo().bpm())),
-        );
+        let elapsed = SharedString::from(self.transport.elapsed_time(self.session.tempo().bpm()));
         let (play_icon, play_label) = if playing {
             (IconName::Pause, m::PAUSE.text(cx))
         } else {
@@ -484,11 +478,7 @@ impl FoilApp {
 
         row()
             .flex_none()
-            .gap(if l.compact_transport() {
-                unit(8.)
-            } else {
-                unit(12.)
-            })
+            .gap(if compact { unit(8.) } else { unit(12.) })
             .child(
                 column()
                     .id("position")
@@ -520,11 +510,19 @@ impl FoilApp {
                     .gap_1()
                     .when(!hide_secondary, |controls| {
                         controls.child(
-                            button("return", m::RETURN.text(cx))
-                                .accessibility_label(m::RETURN_TO_START.text(cx))
-                                .tooltip(m::RETURN_TO_START.text(cx))
-                                .tab_stop(true)
-                                .on_click(cx.listener(|app, _, _, cx| app.seek(0., cx))),
+                            (if compact {
+                                transport_icon(
+                                    "return",
+                                    IconName::SkipBack,
+                                    m::RETURN_TO_START.text(cx),
+                                )
+                            } else {
+                                button("return", m::RETURN.text(cx))
+                                    .accessibility_label(m::RETURN_TO_START.text(cx))
+                                    .tab_stop(true)
+                            })
+                            .tooltip(m::RETURN_TO_START.text(cx))
+                            .on_click(cx.listener(|app, _, _, cx| app.seek(0., cx))),
                         )
                     })
                     .child(
@@ -549,32 +547,39 @@ impl FoilApp {
                             .on_click(cx.listener(|app, _, _, cx| app.toggle_play(cx))),
                     )
                     .child(
-                        button("record", m::RECORD.text(cx))
-                            .tab_stop(true)
-                            .toggled(recording)
-                            .selected(recording)
-                            .disabled(demo || recording)
-                            .tooltip(if demo {
-                                m::RECORD_UNAVAILABLE.text(cx)
-                            } else {
-                                rec::RECORD_SHORTCUT.text(cx)
-                            })
-                            .on_click(
-                                cx.listener(|app, _, window, cx| app.request_recording(window, cx)),
-                            ),
+                        (if compact {
+                            transport_icon("record", IconName::Circle, m::RECORD.text(cx))
+                        } else {
+                            button("record", m::RECORD.text(cx)).tab_stop(true)
+                        })
+                        .toggled(recording)
+                        .selected(recording)
+                        .disabled(demo || recording)
+                        .tooltip(if demo {
+                            m::RECORD_UNAVAILABLE.text(cx)
+                        } else {
+                            rec::RECORD_SHORTCUT.text(cx)
+                        })
+                        .on_click(
+                            cx.listener(|app, _, window, cx| app.request_recording(window, cx)),
+                        ),
                     )
                     .when(!hide_secondary, |controls| {
                         controls.child(
-                            button(
-                                "loop",
-                                if looping {
-                                    m::LOOP_ON.text(cx)
-                                } else {
-                                    m::LOOP_OFF.text(cx)
-                                },
-                            )
-                            .accessibility_label(m::LOOP.text(cx))
-                            .tab_stop(true)
+                            (if compact {
+                                transport_icon("loop", IconName::Repeat, m::LOOP.text(cx))
+                            } else {
+                                button(
+                                    "loop",
+                                    if looping {
+                                        m::LOOP_ON.text(cx)
+                                    } else {
+                                        m::LOOP_OFF.text(cx)
+                                    },
+                                )
+                                .accessibility_label(m::LOOP.text(cx))
+                                .tab_stop(true)
+                            })
                             .selected(looping)
                             .toggled(looping)
                             .disabled(empty || recording)
@@ -582,7 +587,7 @@ impl FoilApp {
                             .on_click(cx.listener(|app, _, _, cx| app.toggle_loop(cx))),
                         )
                     })
-                    .when(!l.compact_transport(), |d| {
+                    .when(!compact, |d| {
                         d.child(
                             button("click", m::CLICK.text(cx))
                                 .tab_stop(true)
@@ -621,19 +626,12 @@ impl FoilApp {
                         ),
                 )
             })
-            .when(!l.compact_transport() && !recording, |d| {
+            .when(!recording, |d| d.child(self.tempo_field(cx)))
+            .when(!compact && !recording, |d| {
                 d.child(
                     row()
                         .gap_2()
                         .font_family(MONO)
-                        .child(
-                            Label::new(if demo {
-                                DEMO_TEMPO.as_str()
-                            } else {
-                                audio_tempo.as_str()
-                            })
-                            .text_color(p.secondary),
-                        )
                         .child(Label::new(m::METER.text(cx)).text_color(p.secondary))
                         .when(demo, |r| {
                             r.child(Label::new(m::KEY.text(cx)).text_color(p.secondary))
@@ -657,17 +655,20 @@ fn transport_icon(id: &'static str, icon: IconName, label: &'static str) -> Butt
 
 #[cfg(test)]
 mod tests {
-    use super::{BPM, Transport};
+    use super::Transport;
+    use foil_project::time::TempoMap;
     use std::time::Duration;
+
+    const DEMO_BPM: u16 = TempoMap::demo().bpm();
 
     #[test]
     fn opening_position_is_frozen_until_play() {
         let mut transport = Transport::default();
-        transport.advance(Duration::from_secs(3));
+        transport.advance(Duration::from_secs(3), DEMO_BPM);
         assert_eq!(transport.position(), "005.03.01");
-        assert_eq!(transport.elapsed_time(BPM), "00:11.739");
+        assert_eq!(transport.elapsed_time(DEMO_BPM), "00:11.739");
         transport.playing = true;
-        transport.advance(Duration::from_secs(3));
+        transport.advance(Duration::from_secs(3), DEMO_BPM);
         assert!((transport.beat - 22.6).abs() < 1e-9);
     }
 
@@ -678,7 +679,7 @@ mod tests {
             ..Transport::default()
         };
         transport.seek(31.25);
-        transport.advance(Duration::from_secs(30));
+        transport.advance(Duration::from_secs(30), DEMO_BPM);
         assert!((transport.beat - 29.25).abs() < 1e-9);
         assert!(transport.playing);
     }
@@ -690,7 +691,7 @@ mod tests {
             ..Transport::default()
         };
         transport.seek(9.);
-        transport.advance(Duration::from_secs(15));
+        transport.advance(Duration::from_secs(15), DEMO_BPM);
         assert_eq!(transport.position(), "005.01.01");
         assert!(transport.playing);
     }
@@ -703,7 +704,7 @@ mod tests {
         };
         transport.seek(32.);
         assert_eq!(transport.position(), "009.01.01");
-        transport.advance(Duration::from_secs(3));
+        transport.advance(Duration::from_secs(3), DEMO_BPM);
         assert!((transport.beat - 36.6).abs() < 1e-9);
     }
 
@@ -715,13 +716,13 @@ mod tests {
             ..Transport::default()
         };
         transport.seek(31.75);
-        transport.advance(Duration::from_secs(1));
+        transport.advance(Duration::from_secs(1), DEMO_BPM);
         assert!(transport.beat > 32. && transport.playing);
         transport.seek(63.75);
-        transport.advance(Duration::from_secs(1));
+        transport.advance(Duration::from_secs(1), DEMO_BPM);
         assert_eq!(transport.position(), "017.01.01");
         assert!(!transport.playing);
-        transport.advance(Duration::from_secs(1));
+        transport.advance(Duration::from_secs(1), DEMO_BPM);
         assert_eq!(transport.beat, 64.);
     }
 }

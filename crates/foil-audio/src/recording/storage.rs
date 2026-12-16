@@ -12,7 +12,7 @@ use foil_dsp::wav::{
 };
 use foil_project::{
     session::{
-        ChannelId, MAX_SOURCE_TRACKS,
+        Channel, ChannelId, MAX_SOURCE_TRACKS,
         storage::{ProjectFile, StorageError, read_project, write_recovery},
     },
     time::Time,
@@ -96,11 +96,14 @@ pub struct RecordingTrack {
 }
 
 impl RecordingTrack {
-    pub fn new(track: ChannelId, channels: u16) -> Result<Self, RecordingStorageError> {
-        let ChannelId::Audio(track) = track else {
-            return Err(RecordingStorageError::Layout(
-                "Recordings require audio tracks",
-            ));
+    pub fn new(channel: &Channel, channels: u16) -> Result<Self, RecordingStorageError> {
+        let track = match channel.id() {
+            ChannelId::Track(id) if channel.is_audio_track() => id,
+            _ => {
+                return Err(RecordingStorageError::Layout(
+                    "Recordings require audio tracks",
+                ));
+            }
         };
         if !matches!(channels, 1 | 2) {
             return Err(RecordingStorageError::Layout(
@@ -111,7 +114,7 @@ impl RecordingTrack {
     }
 
     pub fn track(&self) -> ChannelId {
-        ChannelId::Audio(self.track)
+        ChannelId::Track(self.track)
     }
 
     pub fn channels(&self) -> u16 {

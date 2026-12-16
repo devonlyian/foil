@@ -766,8 +766,8 @@ fn split_range_returns_only_the_inside_pieces_and_does_not_split_aligned_clips_a
 fn clipboard_copy_is_read_only_and_validates_the_entire_selection() {
     let (session, rows, ids) = sparse_rows();
     let unchanged = atomic_state(&session);
-    let missing = ChannelId::Audio(99);
-    let absent = ClipId::Audio(99);
+    let missing = ChannelId::Track(99);
+    let absent = ClipId::Project(99);
     for (selection, expected) in [
         (whole(&[]), EditError::EmptySelection),
         (whole(&[ids[0], ids[0]]), EditError::Invalid),
@@ -942,7 +942,7 @@ fn rejected_edits_and_stale_previews_leave_redo_and_next_identifiers_intact() {
         (stale, EditError::StaleClipEdit),
         (foreign, EditError::StaleClipEdit),
         (
-            ClipEdit::new(&session, split(&[a, ClipId::Audio(99)], 2)),
+            ClipEdit::new(&session, split(&[a, ClipId::Project(99)], 2)),
             EditError::Invalid,
         ),
         (
@@ -966,7 +966,7 @@ fn rejected_edits_and_stale_previews_leave_redo_and_next_identifiers_intact() {
             EditError::TrackBounds,
         ),
         (
-            ClipEdit::new(&session, move_to(whole(&[a]), ChannelId::Audio(99), 2)),
+            ClipEdit::new(&session, move_to(whole(&[a]), ChannelId::Track(99), 2)),
             EditError::TrackBounds,
         ),
         (
@@ -1004,7 +1004,7 @@ fn rejected_edits_and_stale_previews_leave_redo_and_next_identifiers_intact() {
         assert_eq!(atomic_state(&session), unchanged);
     }
     let valid = commit(&mut session, split(&[a], 2), ClipAction::Split);
-    assert_eq!(valid.result_ids(), &[ClipId::Audio(2)]);
+    assert_eq!(valid.result_ids(), &[ClipId::Project(2)]);
     assert!(session.clip(b).is_some());
     assert_eq!(session.execute(Command::Redo), Err(EditError::Unavailable));
     let mut demo = Session::demo();

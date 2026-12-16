@@ -408,8 +408,8 @@ impl Painter<'_> {
         }
         match clip.material() {
             Material::Audio(peaks) => self.waveform(plot.notes, peaks, value, detail),
-            Material::Midi(notes) => self.midi(plot, notes, value, detail, editing),
-            Material::Wav(_) => {}
+            Material::DemoMidi(notes) => self.midi(plot, notes, value, detail, editing),
+            Material::Wav(_) | Material::Midi(_) => {}
         }
         if !clip.volume().is_empty() {
             self.automation(plot, clip.volume());
@@ -692,7 +692,7 @@ mod tests {
             true,
             px(16.),
         );
-        let Material::Midi(notes) = clip.material() else {
+        let Material::DemoMidi(notes) = clip.material() else {
             panic!("Piano has MIDI notes")
         };
         let d4 = notes

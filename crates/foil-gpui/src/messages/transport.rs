@@ -46,6 +46,19 @@ pub(crate) const CLICK_UNAVAILABLE: Message = Message::new(
     "The metronome requires an audio engine",
     "메트로놈에는 오디오 엔진이 필요합니다",
 );
+pub(crate) const MIDI_PLAYBACK_UNSUPPORTED: Message = Message::new(
+    "MIDI playback is not supported in this version of Foil.",
+    "이 버전의 Foil에서는 MIDI를 재생할 수 없습니다.",
+);
+pub(crate) const MIDI_EXPORT_UNSUPPORTED: Message = Message::new(
+    "Projects containing MIDI cannot be exported as WAV in this version of Foil.",
+    "이 버전의 Foil에서는 MIDI가 포함된 프로젝트를 WAV로 내보낼 수 없습니다.",
+);
+pub(crate) const TEMPO: Message = Message::new("Tempo (BPM)", "템포(BPM)");
+pub(crate) const INVALID_TEMPO: Message = Message::new(
+    "Enter a whole number from 1 to 65,535 BPM.",
+    "1~65,535 BPM 사이의 정수를 입력하세요.",
+);
 pub(crate) const METER: Message = Message::new("4/4", "4/4");
 pub(crate) const KEY: Message = Message::new("B♭ maj", "B♭ 장조");
 
@@ -101,8 +114,8 @@ pub(crate) fn elapsed_time(elapsed: Duration) -> String {
     )
 }
 
-pub(crate) fn tempo(bpm: f64) -> String {
-    format!("{bpm:.2} BPM")
+pub(crate) fn edit_tempo(locale: Locale, bpm: u16) -> String {
+    sentence!(locale, "Edit tempo · {bpm} BPM", "템포 편집 · {bpm} BPM")
 }
 
 #[cfg(test)]

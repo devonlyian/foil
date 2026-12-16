@@ -8,6 +8,7 @@ use foil_project::session::{
     Command, ImportBatch, Placement, SourceInfo,
     editing::{ClipEdit, Edge, Operation, Selection},
     media::{MediaRelink, RelinkAction},
+    midi::{MidiClipInput, MidiEdit, MidiOp, NoteInput},
     storage::{SaveTarget, read_project, save_project},
 };
 
@@ -150,6 +151,45 @@ pub(crate) fn ramp(frame: u32) -> [i16; 2] {
 
 fn pcm(samples: [i16; 2]) -> [f32; 2] {
     samples.map(|sample| f32::from(sample) / 32768.)
+}
+
+#[test]
+fn midi_clips_are_rejected_without_replacing_the_wav_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    let wav = write_wav(&dir.path().join("guide.wav"), RATE_HZ, 32, ramp);
+    import(
+        &mut session,
+        vec![wav],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE_HZ).unwrap();
+    engine.set_project(&session).unwrap();
+    pump(&mut output);
+    let before = engine.poll();
+
+    let midi = MidiEdit::new(
+        &session,
+        vec![MidiOp::AddTrack {
+            name: "Piano".into(),
+            clips: vec![MidiClipInput::new(
+                "Melody",
+                0,
+                960,
+                vec![NoteInput::new(0, 60, 0, 480, 96)],
+                vec![],
+            )],
+        }],
+    );
+    session.execute(Command::Midi(midi)).unwrap();
+
+    assert!(matches!(
+        engine.set_project(&session),
+        Err(AudioError::MidiPlaybackUnsupported),
+    ));
+    pump(&mut output);
+    assert_eq!(engine.poll().structure, before.structure);
 }
 
 #[test]

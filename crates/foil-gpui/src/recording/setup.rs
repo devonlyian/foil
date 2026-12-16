@@ -232,14 +232,12 @@ impl FoilApp {
         self.cancel_recording_permission();
         let settings = self.recording.draft_settings(self.audio_loop());
         let selected = track
-            .or_else(|| matches!(self.selected, ChannelId::Audio(_)).then_some(self.selected))
-            .or_else(|| {
-                self.session
-                    .channels()
-                    .iter()
-                    .map(|channel| channel.id())
-                    .find(|id| matches!(id, ChannelId::Audio(_)))
-            });
+            .into_iter()
+            .chain([self.selected])
+            .filter_map(|id| self.session.channel(id))
+            .chain(self.session.channels())
+            .find(|channel| channel.is_audio_track())
+            .map(foil_project::session::Channel::id);
         let offset = cx.new(|cx| {
             InputState::new(window, cx).default_value(settings.correction_frames.to_string())
         });
@@ -711,7 +709,7 @@ impl FoilApp {
             .session
             .channels()
             .iter()
-            .filter(|track| matches!(track.id(), ChannelId::Audio(_)))
+            .filter(|track| track.is_audio_track())
             .map(|track| {
                 (
                     track.name().to_owned(),

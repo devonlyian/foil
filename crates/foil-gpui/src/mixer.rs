@@ -866,7 +866,7 @@ impl FoilApp {
                     .text_color(colors.secondary)
                     .child(self.audio_route(channel)),
             );
-            if matches!(id, ChannelId::Audio(_)) {
+            if channel.is_audio_track() {
                 use crate::messages::recording as rec;
                 let route = self.recording.track(id).map_or_else(
                     || rec::NO_ROUTE.text(cx).to_owned(),

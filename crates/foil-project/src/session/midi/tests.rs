@@ -1,0 +1,472 @@
+use std::fs;
+
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+use super::*;
+use crate::session::{
+    editing::{ClipEdit, Edge, Operation, Selection},
+    fixtures::{NEW_TRACK, add, at, source},
+    storage::{SaveTarget, read_project, save_project, write_recovery},
+};
+
+fn phrase(clip: &Clip) -> &MidiPhrase {
+    let Material::Midi(phrase) = clip.material() else {
+        panic!("expected MIDI");
+    };
+    phrase
+}
+
+fn piano(clips: Vec<MidiClipInput>) -> MidiOp {
+    MidiOp::AddTrack {
+        name: Arc::from(PIANO_NAME),
+        clips,
+    }
+}
+
+fn input(start: u64, length: u64, notes: Vec<NoteInput>, cc: Vec<CcInput>) -> MidiClipInput {
+    MidiClipInput::new("Keys", start, length, notes, cc)
+}
+
+fn run(session: &mut Session, operations: Vec<MidiOp>) -> Result<(), EditError> {
+    session.execute(Command::Midi(MidiEdit::new(session, operations)))
+}
+
+fn edit(session: &mut Session, operation: Operation) -> Result<(), EditError> {
+    session.execute(Command::EditClips(ClipEdit::new(session, operation)))
+}
+
+#[test]
+fn eight_bars_at_92_bpm_round_trip_last_note_cc_and_velocity() {
+    let mut session = Session::empty();
+    let length = 8 * u64::from(TempoMap::BEATS_PER_BAR) * MIDI_PPQ;
+    assert_eq!(length, 30_720);
+    let edit = MidiEdit::new(
+        &session,
+        vec![
+            MidiOp::SetTempo(92),
+            piano(vec![input(
+                0,
+                length,
+                vec![NoteInput::new(2, 69, length - 1, 1, 94)],
+                vec![CcInput::new(2, 64, length - 1, 127)],
+            )]),
+        ],
+    );
+    let delta = session.preview_midi(&edit).unwrap();
+    assert_eq!(delta.after()[0].pulse_range(), Some(0..30_720));
+    assert!(session.clips().is_empty());
+    assert_eq!(session.tempo().bpm(), 120);
+    session.execute(Command::Midi(edit)).unwrap();
+    assert_eq!((session.revision(), session.structure_revision()), (1, 1));
+    assert_eq!(session.end_time().ticks(), 589_022_609);
+    assert_eq!(
+        session.tempo().pulse_at(session.end_time()).unwrap(),
+        30_720
+    );
+    let track = &session.channels()[0];
+    assert_eq!(track.instrument(), Some(PIANO_NAME));
+    assert!(!track.is_audio_track());
+    let id = session.clips()[0].id();
+    let param = Param::Velocity(id);
+    session.execute(Command::Set(param, 150.)).unwrap();
+    assert_eq!(session.structure_revision(), 2);
+    assert_eq!(
+        effective_velocity(phrase(&session.clips()[0]).notes()[0].velocity, 150),
+        127
+    );
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.value(param), Some(100.));
+    session.execute(Command::Redo).unwrap();
+
+    let folder = tempdir().unwrap();
+    let snapshot = session.to_project_file().unwrap();
+    let path = save_project(
+        snapshot.clone(),
+        SaveTarget::New(folder.path().join("Song")),
+    )
+    .unwrap();
+    let recovery = folder.path().join("song.foil-recovery");
+    write_recovery(snapshot, &recovery, None).unwrap();
+    let json: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(json["tracks"][0]["instrument"], PIANO_ID);
+    assert_eq!(json["clips"], json!([]));
+    assert_eq!(json["media"], json!([]));
+    for path in [path, recovery] {
+        let file = read_project(&path).unwrap();
+        let restored = Session::from_project_file(file, None, Vec::new()).unwrap();
+        let clip = restored.clip(id).unwrap();
+        assert_eq!(restored.tempo().bpm(), 92);
+        assert_eq!(clip.pulse_range(), Some(0..length));
+        assert_eq!(
+            phrase(clip).notes(),
+            &[NoteInput::new(2, 69, length - 1, 1, 94).with_id(EventId(1))]
+        );
+        assert_eq!(
+            phrase(clip).cc(),
+            &[CcInput::new(2, 64, length - 1, 127).with_id(EventId(2))]
+        );
+        assert_eq!(restored.reset_value(param), Some(100.));
+        assert_eq!(restored.value(param), Some(150.));
+    }
+}
+
+#[test]
+fn tempo_changes_only_musical_positions_cache_and_end() {
+    let mut session = Session::empty();
+    add(
+        &mut session,
+        vec![source("voice.wav", 48_000, 4800)],
+        at(1),
+        NEW_TRACK,
+    );
+    let wav = Arc::clone(&session.clips()[0]);
+    run(
+        &mut session,
+        vec![piano(vec![input(15_360, 15_360, Vec::new(), Vec::new())])],
+    )
+    .unwrap();
+    let midi = session.clips()[1].id();
+    let old_end = session.end_time();
+    assert_eq!(old_end, at(16));
+    let structure = session.structure_revision();
+    session.execute(Command::SetTempo(60)).unwrap();
+    assert_eq!(session.end_time(), at(32));
+    assert_eq!(
+        session.clip(midi).unwrap().time_range(),
+        Some(at(16)..at(32))
+    );
+    assert_eq!(
+        session.clip(midi).unwrap().beat_range(session.tempo()),
+        16.0..32.0
+    );
+    assert!(Arc::ptr_eq(&session.clips()[0], &wav));
+    assert_eq!(session.clips()[0].time_range().unwrap().start, at(1));
+    assert_eq!(session.structure_revision(), structure + 1);
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.end_time(), old_end);
+    assert_eq!(
+        session.clip(midi).unwrap().time_range(),
+        Some(at(8)..at(16))
+    );
+    session.execute(Command::SetTempo(u16::MAX)).unwrap();
+    assert_eq!(session.end_time(), wav.time_range().unwrap().end);
+    assert_eq!(
+        session.clip(midi).unwrap().pulse_range(),
+        Some(15_360..30_720)
+    );
+}
+
+#[test]
+fn invalid_batch_is_atomic_and_undo_does_not_reuse_event_or_track_ids() {
+    let mut session = Session::empty();
+    let make = || {
+        piano(vec![input(
+            0,
+            100,
+            vec![NoteInput::new(0, 60, 0, 1, 80)],
+            Vec::new(),
+        )])
+    };
+    let error = run(
+        &mut session,
+        vec![
+            make(),
+            piano(vec![input(
+                0,
+                100,
+                vec![NoteInput::new(0, 60, 99, 2, 80)],
+                Vec::new(),
+            )]),
+        ],
+    );
+    assert_eq!(error, Err(EditError::InvalidMidi));
+    assert_eq!(session.revision(), 0);
+    assert_eq!(session.channels().len(), 1);
+    assert!(session.clips().is_empty());
+
+    run(&mut session, vec![make()]).unwrap();
+    let first = Arc::clone(&session.clips()[0]);
+    let note = phrase(&first).notes()[0];
+    assert_eq!(note.id, EventId(1));
+    let patch = |changes| MidiOp::Patch {
+        clip: first.id(),
+        changes,
+    };
+    let stale = MidiEdit::new(&session, vec![make()]);
+    run(
+        &mut session,
+        vec![patch(vec![MidiChange::UpdateNote(
+            note.id,
+            NoteInput::new(0, 60, 0, 1, 80),
+        )])],
+    )
+    .unwrap();
+    assert_eq!(session.revision(), 1);
+    let collision = CcInput::new(0, 64, 1, 127);
+    assert_eq!(
+        run(
+            &mut session,
+            vec![patch(vec![
+                MidiChange::InsertCc(collision),
+                MidiChange::InsertCc(collision)
+            ])]
+        ),
+        Err(EditError::InvalidMidi)
+    );
+    assert_eq!(
+        run(
+            &mut session,
+            vec![patch(vec![MidiChange::Delete(EventId(999))])]
+        ),
+        Err(EditError::InvalidMidi)
+    );
+    let overlapping = input(99, 1, Vec::new(), Vec::new());
+    assert_eq!(
+        run(
+            &mut session,
+            vec![MidiOp::AddClip {
+                track: first.channel(),
+                clip: overlapping
+            }]
+        ),
+        Err(EditError::MidiOverlap)
+    );
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(
+        session.execute(Command::Midi(stale)),
+        Err(EditError::StaleMidiEdit)
+    );
+    run(&mut session, vec![make()]).unwrap();
+    let replacement = &session.clips()[0];
+    assert!(replacement.id() > first.id());
+    assert!(replacement.channel() > first.channel());
+    assert!(phrase(replacement).notes()[0].id > note.id);
+}
+
+#[test]
+fn split_crops_notes_and_restores_cc_then_paste_uses_new_ids_at_current_tempo() {
+    let mut session = Session::empty();
+    run(
+        &mut session,
+        vec![
+            MidiOp::SetTempo(92),
+            piano(vec![input(
+                31,
+                200,
+                vec![
+                    NoteInput::new(0, 60, 10, 150, 80),
+                    NoteInput::new(0, 60, 100, 80, 62),
+                ],
+                vec![
+                    CcInput::new(0, 64, 20, 127),
+                    CcInput::new(0, 11, 40, 30),
+                    CcInput::new(0, 11, 100, 120),
+                    CcInput::new(0, 64, 150, 0),
+                ],
+            )]),
+        ],
+    )
+    .unwrap();
+    let original = Arc::clone(&session.clips()[0]);
+    let id = original.id();
+    let track = original.channel();
+    let at = |session: &Session, pulse| session.tempo().time_at_pulse(pulse).unwrap();
+    let split = at(&session, 131).checked_add(Time::from_ticks(1)).unwrap();
+    session
+        .execute(Command::Set(Param::Velocity(id), 135.))
+        .unwrap();
+    edit(
+        &mut session,
+        Operation::Split {
+            clips: vec![id],
+            at: split,
+        },
+    )
+    .unwrap();
+    let [left, right] = session.clips() else {
+        panic!("expected two clips");
+    };
+    let right_id = right.id();
+    assert_eq!(left.pulse_range(), Some(31..131));
+    assert_eq!(right.pulse_range(), Some(131..231));
+    assert_eq!(left.id(), id);
+    let l = phrase(left);
+    let r = phrase(right);
+    assert_eq!(l.notes()[0].id, phrase(&original).notes()[0].id);
+    assert_eq!(l.notes()[0].duration_pulses, 90);
+    assert_eq!(
+        r.notes()
+            .iter()
+            .map(|note| (note.start_pulse, note.duration_pulses))
+            .collect::<Vec<_>>(),
+        [(0, 60), (0, 80)]
+    );
+    assert!(r.notes()[0].id > l.notes()[0].id);
+    let expected = |point: &MidiCc| (point.pulse, point.controller, point.value);
+    assert_eq!(
+        r.cc().iter().map(expected).collect::<Vec<_>>(),
+        [(0, 11, 120), (0, 64, 127), (50, 64, 0)]
+    );
+    assert_eq!(session.value(right.param()), Some(135.));
+    assert_eq!(session.reset_value(right.param()), Some(100.));
+    let selection = Selection::Clips(vec![right_id]);
+    let clipboard = Arc::new(session.copy_clips(&selection).unwrap());
+    session.execute(Command::SetTempo(60)).unwrap();
+    let paste = at(&session, 1000);
+    edit(
+        &mut session,
+        Operation::Paste {
+            content: clipboard,
+            at: paste,
+            track,
+        },
+    )
+    .unwrap();
+    let pasted = session.clips().last().unwrap();
+    assert_eq!(pasted.pulse_range(), Some(1000..1100));
+    assert!(phrase(pasted).notes()[0].id > phrase(session.clip(right_id).unwrap()).notes()[1].id);
+    session.execute(Command::Undo).unwrap();
+    session.execute(Command::Undo).unwrap();
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(phrase(&session.clips()[0]), phrase(&original));
+    assert_eq!(session.value(Param::Velocity(id)), Some(135.));
+}
+
+#[test]
+fn moved_midi_keeps_pulse_length_and_ids_and_incompatible_paste_is_atomic() {
+    let mut session = Session::empty();
+    run(
+        &mut session,
+        vec![
+            MidiOp::SetTempo(92),
+            piano(vec![input(
+                6,
+                41,
+                vec![NoteInput::new(0, 42, 1, 40, 90)],
+                Vec::new(),
+            )]),
+        ],
+    )
+    .unwrap();
+    add(
+        &mut session,
+        vec![source("voice.wav", 48_000, 4800)],
+        at(0),
+        NEW_TRACK,
+    );
+    run(&mut session, vec![piano(Vec::new())]).unwrap();
+    let [piano, wav, third, _] = session.channels() else {
+        panic!("expected source rows and Master");
+    };
+    let (piano, wav, third) = (piano.id(), wav.id(), third.id());
+    let initial = Arc::clone(&session.clips()[0]);
+    let at_pulse = |pulse| TempoMap::demo().time_at_pulse(pulse).unwrap();
+    edit(
+        &mut session,
+        Operation::Move {
+            selection: Selection::Clips(vec![initial.id()]),
+            at: at_pulse(71).checked_add(Time::from_ticks(1)).unwrap(),
+            track: piano,
+        },
+    )
+    .unwrap();
+    let moved = &session.clips()[0];
+    assert_eq!(moved.pulse_range(), Some(71..112));
+    assert_eq!(phrase(moved), phrase(&initial));
+    let content = Arc::new(
+        session
+            .copy_clips(&Selection::Range {
+                tracks: vec![piano, wav],
+                time: Time::ZERO..at(1),
+            })
+            .unwrap(),
+    );
+    assert!(!content.can_paste(&session, wav));
+    let revision = session.revision();
+    assert_eq!(
+        edit(
+            &mut session,
+            Operation::Paste {
+                content,
+                at: at(2),
+                track: wav
+            }
+        ),
+        Err(EditError::TrackBounds)
+    );
+    assert_eq!(session.revision(), revision);
+    assert_eq!(session.channels()[2].id(), third);
+    let end = at_pulse(116);
+    edit(
+        &mut session,
+        Operation::Trim {
+            clip: initial.id(),
+            edge: Edge::End,
+            at: end,
+        },
+    )
+    .unwrap();
+    assert_eq!(session.clips()[0].pulse_range(), Some(71..116));
+    assert_eq!(phrase(&session.clips()[0]), phrase(&initial));
+}
+
+#[test]
+fn v3_rejects_malformed_midi_and_legacy_files_reject_midi_fields() {
+    let mut session = Session::empty();
+    run(
+        &mut session,
+        vec![piano(vec![input(
+            0,
+            50,
+            vec![
+                NoteInput::new(1, 64, 0, 2, 10),
+                NoteInput::new(0, 70, 2, 2, 10),
+            ],
+            vec![CcInput::new(0, 64, 4, 100)],
+        )])],
+    )
+    .unwrap();
+    let original = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
+    let loaded = |value| {
+        let parsed = serde_json::from_value(value).map_err(storage::StorageError::from)?;
+        Session::from_project_file(parsed, None, vec![])
+    };
+    let cases: [fn(&mut Value); 10] = [
+        |v| {
+            v["midi_clips"][0]["notes"][0]["duration_pulses"] = 0.into();
+        },
+        |v| {
+            v["midi_clips"][0]["notes"][0]["id"] = 3.into();
+        },
+        |v| {
+            v["midi_clips"][0]["notes"][0]["start_pulse"] = 3.into();
+        },
+        |v| {
+            v["midi_clips"][0]["notes"][0]["velocity"] = 128.into();
+        },
+        |v| {
+            v["midi_clips"][0]["cc"][0]["pulse"] = 50.into();
+        },
+        |v| {
+            v["next_event_id"] = 3.into();
+        },
+        |v| {
+            v["midi_clips"][0]["start_pulse"] = u64::MAX.into();
+        },
+        |v| {
+            v["tracks"][0]["instrument"] = Value::Null;
+        },
+        |v| {
+            v["tracks"][0].as_object_mut().unwrap().remove("instrument");
+        },
+        |v| {
+            v["format_version"] = 2.into();
+        },
+    ];
+    for change in cases {
+        let mut malformed = original.clone();
+        change(&mut malformed);
+        assert!(loaded(malformed).is_err());
+    }
+}

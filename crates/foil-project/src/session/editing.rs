@@ -8,8 +8,9 @@ use super::{
     ChannelId, Clip, ClipId, ClipSpan, EditError, Material, MediaId, MediaSource, Param, Session,
     Take, TakeId, TakeKind,
     import::{Names, next_id},
+    midi::{self, MidiPhrase},
 };
-use crate::time::Time;
+use crate::time::{TempoMap, Time};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selection {
@@ -85,7 +86,7 @@ impl ClipEdit {
     }
 }
 
-/// An immutable snapshot of selected audio, independent of later changes to its clips.
+/// An immutable snapshot of selected material, independent of later clip changes.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct ClipClipboard {
@@ -93,57 +94,148 @@ pub struct ClipClipboard {
     width: u64,
     height: usize,
     rectangular: bool,
+    midi_width: Option<u64>,
+    instrument_rows: Vec<bool>,
     pieces: Vec<CopiedPiece>,
 }
 
 impl ClipClipboard {
     pub fn can_paste(&self, session: &Session, track: ChannelId) -> bool {
-        self.available_in(session)
-            && session
-                .channels()
+        if !self.available_in(session) {
+            return false;
+        }
+        let channels = session.channels();
+        let Some(start) = channels.iter().position(|channel| channel.id() == track) else {
+            return false;
+        };
+        let Some(destination) = channels.get(start..start.saturating_add(self.height)) else {
+            return false;
+        };
+        destination.iter().all(|channel| channel.id().is_source())
+            && self.matches_rows(|row| destination[row].is_instrument())
+    }
+
+    fn matches_rows(&self, is_instrument: impl Fn(usize) -> bool) -> bool {
+        if self.rectangular {
+            self.instrument_rows
                 .iter()
-                .filter(|channel| channel.id().is_source())
-                .skip_while(|channel| channel.id() != track)
-                .nth(self.height - 1)
-                .is_some()
+                .enumerate()
+                .all(|(row, &kind)| kind == is_instrument(row))
+        } else {
+            self.pieces
+                .iter()
+                .all(|piece| piece.sound.kind.is_midi() == is_instrument(piece.row))
+        }
     }
 
     fn available_in(&self, session: &Session) -> bool {
         self.origin == session.origin()
-            && self.pieces.iter().all(|piece| {
-                session.media(piece.sound.media).is_some()
-                    && piece.sound.take.is_none_or(|id| session.take(id).is_some())
+            && self.pieces.iter().all(|piece| match piece.sound.kind {
+                SoundKind::Wav { media, take, .. } => {
+                    session.media(media).is_some()
+                        && take.is_none_or(|id| session.take(id).is_some())
+                }
+                SoundKind::Midi { .. } => true,
             })
     }
 }
 
 #[derive(Debug)]
 struct CopiedPiece {
-    sound: Sound<Arc<str>>,
+    sound: Sound<Arc<str>, Arc<MidiPhrase>>,
     row: usize,
+    // Pulses on instrument rows; ticks on audio rows.
     offset: u64,
     length: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Sound<N> {
+struct Sound<N, P> {
     id: ClipId,
     name: N,
-    media: MediaId,
-    take: Option<TakeId>,
-    gain: f32,
-    source_start: Time,
+    kind: SoundKind<P>,
 }
 
-impl<N> Sound<N> {
-    fn with_name<M>(&self, name: M) -> Sound<M> {
+#[derive(Debug, Clone, Copy)]
+enum SoundKind<P> {
+    Wav {
+        media: MediaId,
+        take: Option<TakeId>,
+        gain: f32,
+        source_start: Time,
+    },
+    Midi {
+        phrase: P,
+        source_start: i128,
+        original_length: u64,
+        velocity: f32,
+    },
+}
+
+impl<P> SoundKind<P> {
+    fn is_midi(&self) -> bool {
+        matches!(self, Self::Midi { .. })
+    }
+
+    fn map_phrase<Q>(self, map: impl FnOnce(P) -> Q) -> SoundKind<Q> {
+        match self {
+            Self::Wav {
+                media,
+                take,
+                gain,
+                source_start,
+            } => SoundKind::Wav {
+                media,
+                take,
+                gain,
+                source_start,
+            },
+            Self::Midi {
+                phrase,
+                source_start,
+                original_length,
+                velocity,
+            } => SoundKind::Midi {
+                phrase: map(phrase),
+                source_start,
+                original_length,
+                velocity,
+            },
+        }
+    }
+}
+
+impl Sound<Arc<str>, Arc<MidiPhrase>> {
+    fn borrowed(&self) -> Sound<&Arc<str>, &Arc<MidiPhrase>> {
+        let Self { id, name, kind } = self;
+        let kind = match kind {
+            SoundKind::Wav {
+                media,
+                take,
+                gain,
+                source_start,
+            } => SoundKind::Wav {
+                media: *media,
+                take: *take,
+                gain: *gain,
+                source_start: *source_start,
+            },
+            SoundKind::Midi {
+                phrase,
+                source_start,
+                original_length,
+                velocity,
+            } => SoundKind::Midi {
+                phrase,
+                source_start: *source_start,
+                original_length: *original_length,
+                velocity: *velocity,
+            },
+        };
         Sound {
-            id: self.id,
+            id: *id,
             name,
-            media: self.media,
-            take: self.take,
-            gain: self.gain,
-            source_start: self.source_start,
+            kind,
         }
     }
 }
@@ -179,6 +271,24 @@ impl Span {
     fn range(self) -> Range<Time> {
         self.start..self.end
     }
+}
+
+fn pulse(tempo: TempoMap, time: Time) -> Result<u64, EditError> {
+    tempo.pulse_at(time).map_err(|_| EditError::ClipBounds)
+}
+
+fn pulse_time(tempo: TempoMap, pulse: u64) -> Result<Time, EditError> {
+    tempo
+        .time_at_pulse(pulse)
+        .map_err(|_| EditError::ClipBounds)
+}
+
+fn pulse_span(tempo: TempoMap, start: u64, end: u64) -> Result<Span, EditError> {
+    Span::new(pulse_time(tempo, start)?, pulse_time(tempo, end)?)
+}
+
+fn shift_pulse(pulse: u64, delta: i128) -> Result<u64, EditError> {
+    u64::try_from(i128::from(pulse) + delta).map_err(|_| EditError::ClipBounds)
 }
 
 fn difference(end: Time, start: Time) -> i128 {
@@ -227,46 +337,63 @@ impl<'a> EditSources<'a> {
 
 #[derive(Clone, Copy)]
 struct Piece<'a> {
-    sound: Sound<&'a Arc<str>>,
+    sound: Sound<&'a Arc<str>, &'a Arc<MidiPhrase>>,
     row: usize,
     time: Span,
 }
 
 impl Piece<'_> {
-    fn slice(mut self, time: Span) -> Result<Self, EditError> {
-        self.sound.source_start = offset(
-            self.sound.source_start,
-            difference(time.start, self.time.start),
-        )?;
+    fn slice(mut self, time: Span, tempo: TempoMap) -> Result<Self, EditError> {
+        match &mut self.sound.kind {
+            SoundKind::Wav { source_start, .. } => {
+                *source_start = offset(*source_start, difference(time.start, self.time.start))?;
+            }
+            SoundKind::Midi { source_start, .. } => {
+                *source_start += i128::from(pulse(tempo, time.start)?)
+                    - i128::from(pulse(tempo, self.time.start)?);
+            }
+        }
         self.time = time;
         Ok(self)
     }
 
-    fn rate(self, sources: &EditSources<'_>) -> Result<u32, EditError> {
-        let media = sources.media(self.sound.media).ok_or(EditError::Invalid)?;
-        let source = media.fingerprint();
+    fn validate(self, sources: &EditSources<'_>) -> Result<(), EditError> {
+        let SoundKind::Wav {
+            media,
+            take,
+            gain,
+            source_start,
+        } = self.sound.kind
+        else {
+            let tempo = *sources.session.tempo();
+            return (pulse(tempo, self.time.start)? < pulse(tempo, self.time.end)?)
+                .then_some(())
+                .ok_or(EditError::ClipBounds);
+        };
+        let source_media = sources.media(media).ok_or(EditError::Invalid)?;
+        let source = source_media.fingerprint();
         let rate = source.rate_hz();
         let duration =
             Time::from_frames(source.total_frames(), rate).map_err(|_| EditError::Invalid)?;
-        let source_end = offset(self.sound.source_start, i128::from(self.time.len()))?;
+        let source_end = offset(source_start, i128::from(self.time.len()))?;
         if source_end > duration {
             return Err(EditError::ClipBounds);
         }
-        if let Some(id) = self.sound.take {
+        if let Some(id) = take {
             let take = sources.take(id).ok_or(EditError::Invalid)?;
-            if take.media() != self.sound.media {
+            if take.media() != media {
                 return Err(EditError::Invalid);
             }
             let span = take.source_time_range();
-            if self.sound.source_start < span.start || source_end > span.end {
+            if source_start < span.start || source_end > span.end {
                 return Err(EditError::ClipBounds);
             }
         }
         let (min, max) = Param::ClipGain(self.sound.id).bounds();
-        if !(min..=max).contains(&self.sound.gain) {
+        if !(min..=max).contains(&gain) {
             return Err(EditError::Invalid);
         }
-        Ok(rate)
+        Ok(())
     }
 }
 
@@ -285,6 +412,7 @@ struct Entry {
 #[derive(Debug)]
 struct Row {
     track: ChannelId,
+    instrument: bool,
     clips: Vec<Entry>,
 }
 
@@ -294,6 +422,7 @@ struct Row {
 pub struct EditBasis {
     origin: u64,
     revision: u64,
+    tempo: TempoMap,
     rows: Vec<Row>,
     tracks: HashMap<ChannelId, usize>,
     ids: HashMap<ClipId, Position>,
@@ -329,15 +458,12 @@ impl Session {
             tracks.insert(channel.id(), rows.len());
             rows.push(Row {
                 track: channel.id(),
+                instrument: channel.is_instrument(),
                 clips: Vec::new(),
             });
         }
         for (clip_index, clip) in self.clips().iter().enumerate() {
-            if let (Material::Wav(_), Some(row), Some(time)) = (
-                clip.material(),
-                tracks.get(&clip.channel()),
-                clip.time_range(),
-            ) {
+            if let (Some(row), Some(time)) = (tracks.get(&clip.channel()), clip.time_range()) {
                 rows[*row].clips.push(Entry {
                     clip_index,
                     time: Span {
@@ -349,7 +475,7 @@ impl Session {
         }
         let mut ids = HashMap::with_capacity(self.clips().len());
         for (row, entries) in rows.iter_mut().enumerate() {
-            // Audio clips are stored by ID; their storage index breaks ties in the same order.
+            // Storage index breaks ties in clip ID order.
             entries
                 .clips
                 .sort_unstable_by_key(|entry| (entry.time.start, entry.clip_index));
@@ -363,6 +489,7 @@ impl Session {
         EditBasis {
             origin: self.origin(),
             revision: self.revision(),
+            tempo: self.tempo,
             rows,
             tracks,
             ids,
@@ -374,31 +501,60 @@ impl Session {
             return Err(EditError::Unavailable);
         }
         let basis = self.edit_basis();
-        let Picking { layout, hits } = basis.pick(selection)?.with_audio()?;
+        let Picking { layout, hits } = basis.pick(selection)?.nonempty()?;
         let mut pieces = Vec::with_capacity(hits.len());
         let sources = EditSources::existing(self);
         for hit in hits {
-            let piece = basis.piece(self, hit.position)?.slice(hit.time)?;
-            piece.rate(&sources)?;
+            let piece = basis
+                .piece(self, hit.position)?
+                .slice(hit.time, basis.tempo)?;
+            piece.validate(&sources)?;
+            let (offset, length) = if piece.sound.kind.is_midi() {
+                let start = pulse(basis.tempo, piece.time.start)?;
+                (
+                    start - pulse(basis.tempo, layout.time.start)?,
+                    pulse(basis.tempo, piece.time.end)? - start,
+                )
+            } else {
+                (
+                    piece.time.start.ticks() - layout.time.start.ticks(),
+                    piece.time.len(),
+                )
+            };
             pieces.push(CopiedPiece {
-                sound: piece.sound.with_name(Arc::clone(piece.sound.name)),
+                sound: Sound {
+                    id: piece.sound.id,
+                    name: Arc::clone(piece.sound.name),
+                    kind: piece.sound.kind.map_phrase(Arc::clone),
+                },
                 row: piece.row - layout.top,
-                offset: piece.time.start.ticks() - layout.time.start.ticks(),
-                length: piece.time.len(),
+                offset,
+                length,
             });
         }
+        let instrument_rows: Vec<_> = basis.rows[layout.top..layout.top + layout.height]
+            .iter()
+            .map(|row| row.instrument)
+            .collect();
+        let midi_width = if layout.rectangular && instrument_rows.contains(&true) {
+            Some(pulse(basis.tempo, layout.time.end)? - pulse(basis.tempo, layout.time.start)?)
+        } else {
+            None
+        };
         Ok(ClipClipboard {
             origin: self.origin(),
             width: layout.time.len(),
             height: layout.height,
             rectangular: layout.rectangular,
+            midi_width,
+            instrument_rows,
             pieces,
         })
     }
 }
 
 impl Picking {
-    fn with_audio(self) -> Result<Self, EditError> {
+    fn nonempty(self) -> Result<Self, EditError> {
         if self.hits.is_empty() {
             return Err(EditError::EmptySelection);
         }
@@ -418,23 +574,32 @@ impl EditBasis {
     fn piece<'a>(&self, session: &'a Session, position: Position) -> Result<Piece<'a>, EditError> {
         let entry = self.entry(position);
         let clip = &session.clips()[entry.clip_index];
-        let (
-            Material::Wav(media),
-            ClipSpan::Wav {
-                source_start, take, ..
+        let value = session.value(clip.param()).ok_or(EditError::Invalid)?;
+        let kind = match (&clip.material, &clip.span) {
+            (
+                Material::Wav(media),
+                ClipSpan::Wav {
+                    source_start, take, ..
+                },
+            ) => SoundKind::Wav {
+                media: *media,
+                take: *take,
+                gain: value,
+                source_start: *source_start,
             },
-        ) = (&clip.material, &clip.span)
-        else {
-            return Err(EditError::Invalid);
+            (Material::Midi(phrase), ClipSpan::Midi { length_pulses, .. }) => SoundKind::Midi {
+                phrase,
+                source_start: 0,
+                original_length: *length_pulses,
+                velocity: value,
+            },
+            _ => return Err(EditError::Invalid),
         };
         Ok(Piece {
             sound: Sound {
                 id: clip.id(),
                 name: &clip.name,
-                media: *media,
-                take: *take,
-                gain: session.value(clip.param()).ok_or(EditError::Invalid)?,
-                source_start: *source_start,
+                kind,
             },
             row: position.row,
             time: entry.time,
@@ -500,10 +665,28 @@ impl EditBasis {
                 EditError::Invalid
             });
         };
-        let time = Span::new(time.start, time.end)?;
+        let mut time = Span::new(time.start, time.end)?;
         let mut hits = Vec::new();
+        let rows = top..top + tracks.len();
+        let midi_time = if self.rows[rows.clone()].iter().any(|row| row.instrument) {
+            self.snap_span(time)?
+        } else {
+            time
+        };
+        if self.rows[rows.clone()].iter().all(|row| row.instrument) {
+            time = midi_time;
+        }
         self.intersections(
-            (top..top + tracks.len()).map(|row| (row, time)),
+            rows.map(|row| {
+                (
+                    row,
+                    if self.rows[row].instrument {
+                        midi_time
+                    } else {
+                        time
+                    },
+                )
+            }),
             |position, time| {
                 hits.push(Hit { position, time });
             },
@@ -517,6 +700,22 @@ impl EditBasis {
             },
             hits,
         })
+    }
+
+    fn snap_span(&self, span: Span) -> Result<Span, EditError> {
+        pulse_span(
+            self.tempo,
+            pulse(self.tempo, span.start)?,
+            pulse(self.tempo, span.end)?,
+        )
+    }
+
+    fn snap_at(&self, row: usize, time: Time) -> Result<Time, EditError> {
+        if self.rows[row].instrument {
+            pulse_time(self.tempo, pulse(self.tempo, time)?)
+        } else {
+            Ok(time)
+        }
     }
 
     fn track(&self, id: ChannelId, height: usize) -> Result<usize, EditError> {
@@ -583,6 +782,7 @@ pub struct ClipDelta {
     before_end: Time,
     after_end: Time,
     next_clip: u64,
+    next_event: u64,
     input_ids: Vec<ClipId>,
     result_ids: Vec<ClipId>,
     input_range: Option<Selection>,
@@ -672,10 +872,35 @@ impl<'a> Plan<'a> {
         });
     }
 
-    fn place(&mut self, basis: &EditBasis, layout: Option<Layout>, source: &[Hit]) {
-        self.result_range = layout.filter(|layout| layout.rectangular);
+    fn place(
+        &mut self,
+        basis: &EditBasis,
+        layout: Option<Layout>,
+        midi_time: Option<Span>,
+        source: &[Hit],
+    ) {
+        self.result_range = layout
+            .filter(|layout| layout.rectangular)
+            .map(|mut layout| {
+                if basis.rows[layout.top..layout.top + layout.height]
+                    .iter()
+                    .all(|row| row.instrument)
+                {
+                    layout.time = midi_time.expect("MIDI rectangle");
+                }
+                layout
+            });
         let rectangle = self.result_range.into_iter().flat_map(|layout| {
-            (layout.top..layout.top + layout.height).map(move |row| (row, layout.time))
+            (layout.top..layout.top + layout.height).map(move |row| {
+                (
+                    row,
+                    if basis.rows[row].instrument {
+                        midi_time.expect("MIDI rectangle")
+                    } else {
+                        layout.time
+                    },
+                )
+            })
         });
         let pieces = self
             .outputs
@@ -726,14 +951,19 @@ impl<'a> Plan<'a> {
                 .chain(from.map(|(_, hit)| hit.time))
                 .chain(masks[split..].iter().map(|&(_, span)| span));
             let mut start = piece.time.start;
-            let mut retain_id = true;
+            // Preserve the original MIDI ID on the leading source fragment,
+            // including when the leading fragment itself is being moved.
+            let moves_head = moving
+                && piece.sound.kind.is_midi()
+                && from.is_some_and(|(_, hit)| hit.time.start == piece.time.start);
+            let mut retain_id = !moves_head;
             for (left, right) in cuts
                 .map(|span| (span.start, span.end))
                 .chain([(piece.time.end, piece.time.end)])
             {
                 if start < left {
                     self.outputs.push(Output {
-                        piece: piece.slice(Span { start, end: left })?,
+                        piece: piece.slice(Span { start, end: left }, basis.tempo)?,
                         keep_id: retain_id,
                         result: false,
                     });
@@ -742,6 +972,7 @@ impl<'a> Plan<'a> {
                 start = right;
             }
             if moving
+                && !moves_head
                 && !retain_id
                 && let Some((output, _)) = from
             {
@@ -768,7 +999,10 @@ impl<'a> Plan<'a> {
             {
                 return Err(EditError::Invalid);
             }
-            piece.rate(sources)?;
+            if basis.rows[piece.row].instrument != piece.sound.kind.is_midi() {
+                return Err(EditError::TrackBounds);
+            }
+            piece.validate(sources)?;
             previous = Some(piece);
         }
         // Clips outside the delta stay put; none may intersect an output interval.
@@ -834,6 +1068,7 @@ impl<'a> Plan<'a> {
 
         let mut after = Vec::with_capacity(self.outputs.len());
         let mut next_clip = session.next_clip;
+        let mut next_event = session.next_event;
         let mut names = None;
         let mut result = self.aligned_results;
         let mut new_end = Time::ZERO;
@@ -842,32 +1077,71 @@ impl<'a> Plan<'a> {
             let (id, name) = if output.keep_id {
                 (sound.id, Arc::clone(sound.name))
             } else {
-                let id = ClipId::Audio(next_id(&mut next_clip)?);
+                let id = ClipId::Project(next_id(&mut next_clip)?);
                 let names = names.get_or_insert_with(|| {
                     Names::new(session.clips().iter().map(|clip| clip.shared_name()))
                 });
                 (id, names.reserve(Arc::clone(sound.name)))
             };
-            let rate_hz = sources
-                .media(sound.media)
-                .ok_or(EditError::Invalid)?
-                .fingerprint()
-                .rate_hz();
+            let (span, material, value) = match sound.kind {
+                SoundKind::Wav {
+                    media,
+                    take,
+                    gain,
+                    source_start,
+                } => {
+                    let rate_hz = sources
+                        .media(media)
+                        .ok_or(EditError::Invalid)?
+                        .fingerprint()
+                        .rate_hz();
+                    (
+                        ClipSpan::Wav {
+                            time: time.range(),
+                            source_start,
+                            rate_hz,
+                            take,
+                        },
+                        Material::Wav(media),
+                        gain,
+                    )
+                }
+                SoundKind::Midi {
+                    phrase,
+                    source_start,
+                    original_length,
+                    velocity,
+                } => {
+                    let start = pulse(basis.tempo, time.start)?;
+                    let length = pulse(basis.tempo, time.end)? - start;
+                    let phrase = if output.keep_id && source_start == 0 && original_length == length
+                    {
+                        Arc::clone(phrase)
+                    } else {
+                        Arc::new(phrase.slice(
+                            source_start..source_start + i128::from(length),
+                            original_length,
+                            output.keep_id,
+                            &mut next_event,
+                        )?)
+                    };
+                    (
+                        midi::span(basis.tempo, start, length)?,
+                        Material::Midi(phrase),
+                        velocity,
+                    )
+                }
+            };
             after.push((
                 Arc::new(Clip {
                     id,
                     channel: basis.rows[row].track,
                     name,
-                    span: ClipSpan::Wav {
-                        time: time.range(),
-                        source_start: sound.source_start,
-                        rate_hz,
-                        take: sound.take,
-                    },
-                    material: Material::Wav(sound.media),
+                    span,
+                    material,
                     volume: Vec::new(),
                 }),
-                sound.gain,
+                value,
             ));
             if output.result {
                 result.push((row, time.start, id));
@@ -883,6 +1157,7 @@ impl<'a> Plan<'a> {
             before,
             after,
             next_clip,
+            next_event,
             input_ids: self.input_ids,
             result_ids: result.into_iter().map(|(_, _, id)| id).collect(),
             input_range: self.input_range.map(|layout| basis.range_selection(layout)),
@@ -1030,18 +1305,61 @@ impl EditBasis {
         plan.input_range = layout.rectangular.then_some(layout);
         let moving = action == ClipAction::Move;
         let tick_delta = difference(to.time.start, layout.time.start);
+        let source_rows = &self.rows[layout.top..layout.top + layout.height];
+        if layout.rectangular
+            && source_rows
+                .iter()
+                .zip(&self.rows[to.top..])
+                .any(|(from, to)| from.instrument != to.instrument)
+        {
+            return Err(EditError::TrackBounds);
+        }
+        let pulse_delta = if source_rows.iter().any(|row| row.instrument) {
+            i128::from(pulse(self.tempo, to.time.start)?)
+                - i128::from(pulse(self.tempo, layout.time.start)?)
+        } else {
+            0
+        };
+        let shift = |time: Span| {
+            pulse_span(
+                self.tempo,
+                shift_pulse(pulse(self.tempo, time.start)?, pulse_delta)?,
+                shift_pulse(pulse(self.tempo, time.end)?, pulse_delta)?,
+            )
+        };
+        let midi_time = if layout.rectangular && source_rows.iter().any(|row| row.instrument) {
+            Some(shift(layout.time)?)
+        } else {
+            None
+        };
+        if moving
+            && layout.top == to.top
+            && pulse_delta == 0
+            && source_rows.iter().all(|row| row.instrument)
+        {
+            return Ok(plan);
+        }
         for hit in &hits {
-            let mut piece = self.piece(session, hit.position)?.slice(hit.time)?;
+            let mut piece = self
+                .piece(session, hit.position)?
+                .slice(hit.time, self.tempo)?;
             plan.input_ids.push(piece.sound.id);
             piece.row = to.top + (piece.row - layout.top);
-            piece.time = Span {
-                start: offset(piece.time.start, tick_delta)?,
-                end: offset(piece.time.end, tick_delta)?,
+            if self.rows[piece.row].instrument != piece.sound.kind.is_midi() {
+                return Err(EditError::TrackBounds);
+            }
+            piece.time = if piece.sound.kind.is_midi() {
+                shift(piece.time)?
+            } else {
+                Span {
+                    start: offset(piece.time.start, tick_delta)?,
+                    end: offset(piece.time.end, tick_delta)?,
+                }
             };
             plan.add(piece, moving, true);
         }
         let source = if moving { &hits[..] } else { &[] };
-        plan.place(self, Some(to), source);
+        plan.place(self, Some(to), midi_time, source);
         plan.retain_survivors(self, session, source)?;
         Ok(plan)
     }
@@ -1068,13 +1386,13 @@ impl EditBasis {
                 at,
                 track,
             } => {
-                let picking = self.pick(selection)?.with_audio()?;
+                let picking = self.pick(selection)?.nonempty()?;
                 let row = self.track(*track, picking.layout.height)?;
                 let to = picking.layout.at(row, *at)?;
                 self.transfer(session, ClipAction::Move, picking, to)?
             }
             Operation::Duplicate(selection) => {
-                let picking = self.pick(selection)?.with_audio()?;
+                let picking = self.pick(selection)?.nonempty()?;
                 let to = picking
                     .layout
                     .at(picking.layout.top, picking.layout.time.end)?;
@@ -1090,25 +1408,48 @@ impl EditBasis {
                     time: Span::starting(*at, content.width)?,
                     rectangular: content.rectangular,
                 };
+                if !content.matches_rows(|row| self.rows[layout.top + row].instrument) {
+                    return Err(EditError::TrackBounds);
+                }
+                let midi_at = pulse(self.tempo, *at)?;
+                let midi_time = content
+                    .midi_width
+                    .map(|width| {
+                        pulse_span(
+                            self.tempo,
+                            midi_at,
+                            shift_pulse(midi_at, i128::from(width))?,
+                        )
+                    })
+                    .transpose()?;
                 let mut plan = Plan::new(ClipAction::Paste);
                 for copied in &content.pieces {
-                    let start = offset(*at, i128::from(copied.offset))?;
+                    let time = if copied.sound.kind.is_midi() {
+                        let start = shift_pulse(midi_at, i128::from(copied.offset))?;
+                        pulse_span(
+                            self.tempo,
+                            start,
+                            shift_pulse(start, i128::from(copied.length))?,
+                        )?
+                    } else {
+                        Span::starting(offset(*at, i128::from(copied.offset))?, copied.length)?
+                    };
                     plan.add(
                         Piece {
-                            sound: copied.sound.with_name(&copied.sound.name),
+                            sound: copied.sound.borrowed(),
                             row: layout.top + copied.row,
-                            time: Span::starting(start, copied.length)?,
+                            time,
                         },
                         false,
                         true,
                     );
                 }
-                plan.place(self, Some(layout), &[]);
+                plan.place(self, Some(layout), midi_time, &[]);
                 plan.retain_survivors(self, session, &[])?;
                 plan
             }
             Operation::Delete(selection) => {
-                let Picking { layout, hits } = self.pick(selection)?.with_audio()?;
+                let Picking { layout, hits } = self.pick(selection)?.nonempty()?;
                 let mut plan = Plan::new(ClipAction::Delete);
                 plan.input_range = layout.rectangular.then_some(layout);
                 for hit in &hits {
@@ -1123,13 +1464,14 @@ impl EditBasis {
                 let position = self.position(*clip)?;
                 let piece = self.piece(session, position)?;
                 let old = piece.time;
+                let at = self.snap_at(piece.row, *at)?;
                 let time = match edge {
-                    Edge::Start => Span::new(*at, old.end)?,
-                    Edge::End => Span::new(old.start, *at)?,
+                    Edge::Start => Span::new(at, old.end)?,
+                    Edge::End => Span::new(old.start, at)?,
                 };
                 if time != old {
                     plan.input_ids.push(*clip);
-                    plan.add(piece.slice(time)?, true, true);
+                    plan.add(piece.slice(time, self.tempo)?, true, true);
                     let extension = match edge {
                         Edge::Start if time.start < old.start => Some(Span {
                             start: time.start,
@@ -1156,23 +1498,36 @@ impl EditBasis {
                 let Picking { hits, .. } = self.pick_clips(clips)?;
                 let mut plan = Plan::new(ClipAction::Split);
                 for hit in hits {
-                    if hit.time.start < *at && *at < hit.time.end {
+                    let cut = self.snap_at(hit.position.row, *at)?;
+                    if hit.time.start < *at
+                        && *at < hit.time.end
+                        && !(hit.time.start < cut && cut < hit.time.end)
+                    {
+                        return Err(EditError::ClipBounds);
+                    }
+                    if hit.time.start < cut && cut < hit.time.end {
                         let piece = self.piece(session, hit.position)?;
                         plan.originals.push(hit.position);
                         plan.input_ids.push(piece.sound.id);
                         plan.add(
-                            piece.slice(Span {
-                                start: hit.time.start,
-                                end: *at,
-                            })?,
+                            piece.slice(
+                                Span {
+                                    start: hit.time.start,
+                                    end: cut,
+                                },
+                                self.tempo,
+                            )?,
                             true,
                             false,
                         );
                         plan.add(
-                            piece.slice(Span {
-                                start: *at,
-                                end: hit.time.end,
-                            })?,
+                            piece.slice(
+                                Span {
+                                    start: cut,
+                                    end: hit.time.end,
+                                },
+                                self.tempo,
+                            )?,
                             false,
                             true,
                         );
@@ -1197,21 +1552,27 @@ impl EditBasis {
                     let left = old.start < hit.time.start;
                     if left {
                         plan.add(
-                            piece.slice(Span {
-                                start: old.start,
-                                end: hit.time.start,
-                            })?,
+                            piece.slice(
+                                Span {
+                                    start: old.start,
+                                    end: hit.time.start,
+                                },
+                                self.tempo,
+                            )?,
                             true,
                             false,
                         );
                     }
-                    plan.add(piece.slice(hit.time)?, !left, true);
+                    plan.add(piece.slice(hit.time, self.tempo)?, !left, true);
                     if hit.time.end < old.end {
                         plan.add(
-                            piece.slice(Span {
-                                start: hit.time.end,
-                                end: old.end,
-                            })?,
+                            piece.slice(
+                                Span {
+                                    start: hit.time.end,
+                                    end: old.end,
+                                },
+                                self.tempo,
+                            )?,
                             false,
                             false,
                         );
@@ -1253,17 +1614,22 @@ impl Session {
         for (take, range) in targets {
             let row = basis.track(take.track(), 1)?;
             let time = Span::new(range.start, range.end)?;
-            let channel = self.channel(take.track()).ok_or(EditError::Invalid)?;
+            let channel = self
+                .channel(take.track())
+                .filter(|channel| channel.is_audio_track())
+                .ok_or(EditError::TrackBounds)?;
             let piece = Piece {
                 sound: Sound {
-                    id: ClipId::Audio(self.next_clip),
+                    id: ClipId::Project(self.next_clip),
                     name: &channel.name,
-                    media: take.media(),
-                    take: Some(take.id()),
-                    gain: take.gain_db(),
-                    source_start: take
-                        .source_start_at(time.start)
-                        .ok_or(EditError::ClipBounds)?,
+                    kind: SoundKind::Wav {
+                        media: take.media(),
+                        take: Some(take.id()),
+                        gain: take.gain_db(),
+                        source_start: take
+                            .source_start_at(time.start)
+                            .ok_or(EditError::ClipBounds)?,
+                    },
                 },
                 row,
                 time,
@@ -1285,10 +1651,13 @@ impl Session {
                     }
                     if start < overlap.start {
                         plan.add(
-                            piece.slice(Span {
-                                start,
-                                end: overlap.start,
-                            })?,
+                            piece.slice(
+                                Span {
+                                    start,
+                                    end: overlap.start,
+                                },
+                                basis.tempo,
+                            )?,
                             false,
                             true,
                         );
@@ -1298,10 +1667,13 @@ impl Session {
             }
             if start < time.end {
                 plan.add(
-                    piece.slice(Span {
-                        start,
-                        end: time.end,
-                    })?,
+                    piece.slice(
+                        Span {
+                            start,
+                            end: time.end,
+                        },
+                        basis.tempo,
+                    )?,
                     false,
                     true,
                 );
@@ -1312,15 +1684,24 @@ impl Session {
         }
         plan.outputs
             .sort_unstable_by_key(|out| (out.piece.row, out.piece.time.start));
-        plan.place(&basis, None, &[]);
+        plan.place(&basis, None, None, &[]);
         let mut originals = Vec::new();
         for &(position, time) in &plan.replaced {
             let clip = &self.clips[basis.entry(position).clip_index];
-            let piece = basis.piece(self, position)?.slice(time)?;
+            let piece = basis.piece(self, position)?.slice(time, basis.tempo)?;
+            let SoundKind::Wav {
+                media,
+                source_start,
+                gain,
+                ..
+            } = piece.sound.kind
+            else {
+                return Err(EditError::TrackBounds);
+            };
             let active = clip
                 .take_id()
                 .and_then(|id| self.take(id))
-                .filter(|take| take.gain_db() == piece.sound.gain)
+                .filter(|take| take.gain_db() == gain)
                 .and_then(|take| take.active_range(clip));
             if active.is_some_and(|active| active.start <= time.start && active.end >= time.end) {
                 continue;
@@ -1328,10 +1709,10 @@ impl Session {
             originals.push(Take {
                 id: TakeId(next_id(next_take)?),
                 track: clip.channel(),
-                media: piece.sound.media,
+                media,
                 time: time.range(),
-                source_start: piece.sound.source_start,
-                gain_db: piece.sound.gain,
+                source_start,
+                gain_db: gain,
                 kind: TakeKind::Original,
             });
         }
@@ -1380,6 +1761,7 @@ impl Session {
         self.clips = merged;
         self.end_time = end;
         self.next_clip = self.next_clip.max(delta.next_clip);
+        self.next_event = self.next_event.max(delta.next_event);
     }
 }
 

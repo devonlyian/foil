@@ -116,8 +116,8 @@ fn project_round_trip_restores_edits_mix_and_id_counters() {
         NEW_TRACK,
     );
     let next = restored.clips().last().unwrap();
-    assert_eq!(next.id(), ClipId::Audio(snapshot.next_clip_id));
-    assert_eq!(next.channel(), ChannelId::Audio(snapshot.next_track_id));
+    assert_eq!(next.id(), ClipId::Project(snapshot.next_clip_id));
+    assert_eq!(next.channel(), ChannelId::Track(snapshot.next_track_id));
     assert_eq!(media(next).get(), snapshot.next_media_id);
 }
 
@@ -260,15 +260,18 @@ fn read_classifies_bad_headers_unknown_fields_and_oversized_files() {
     assert!(matches!(read_project(&path), Err(StorageError::Syntax(_))));
     fs::write(&path, br#"{"format":"some-other-file","format_version":2}"#).unwrap();
     assert!(matches!(read_project(&path), Err(StorageError::NotProject)));
+    let newer = FORMAT_VERSION + 1;
     fs::write(
         &path,
-        br#"{"format":"foil-project","format_version":3,"future_field":true}"#,
+        serde_json::to_vec(&serde_json::json!({
+            "format": FORMAT, "format_version": newer, "future_field": true
+        }))
+        .unwrap(),
     )
     .unwrap();
-    assert!(matches!(
-        read_project(&path),
-        Err(StorageError::NewerFormat(3))
-    ));
+    assert!(
+        matches!(read_project(&path), Err(StorageError::NewerFormat(version)) if version == newer)
+    );
     for body in [
         r#"{"format":"foil-project"}"#,
         r#"{"format":"foil-project","format_version":0}"#,
@@ -357,7 +360,7 @@ fn rejects_invalid_arrangement_in_validation_order() {
 }
 
 #[test]
-fn v1_project_and_recovery_load_without_lanes_and_write_v2() {
+fn legacy_project_and_recovery_keep_audio_and_original_bytes_on_upgrade() {
     const V1: &str = r#"{
         "format": "foil-project",
         "format_version": 1,
@@ -381,33 +384,86 @@ fn v1_project_and_recovery_load_without_lanes_and_write_v2() {
     }"#;
     let dir = tempdir().unwrap();
     let value = serde_json::from_str::<serde_json::Value>(V1).unwrap();
-    for has_clip in [false, true] {
-        for ext in [EXTENSION, RECOVERY_EXTENSION] {
-            let path = dir.path().join(format!("legacy.{ext}"));
-            let mut legacy = value.clone();
-            if !has_clip {
-                for field in ["media", "tracks", "clips"] {
-                    legacy[field] = serde_json::json!([]);
+    for version in [1, 2] {
+        for has_clip in [false, true] {
+            for ext in [EXTENSION, RECOVERY_EXTENSION] {
+                let folder = dir.path().canonicalize().unwrap();
+                let path = folder.join(format!("legacy-{version}-{has_clip}.{ext}"));
+                let backup =
+                    folder.join(format!("legacy-{version}-{has_clip}.{ext}.v{version}.bak"));
+                let mut legacy = value.clone();
+                if !has_clip {
+                    for field in ["media", "tracks", "clips"] {
+                        legacy[field] = serde_json::json!([]);
+                    }
                 }
-            }
-            fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-            let file = read_project(&path).unwrap();
-            let original = file.resolve_media(None, |_| None);
-            let session = Session::from_project_file(file, None, original).unwrap();
-            assert_eq!(session.clips().len(), usize::from(has_clip));
-            if has_clip {
-                assert_eq!(session.value(session.clips()[0].param()), Some(-2.));
-            }
-            assert!(session.takes().is_empty());
-            let snapshot = session.to_project_file().unwrap();
-            write_recovery(snapshot, &path, None).unwrap();
-            let written: serde_json::Value =
-                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-            assert_eq!(written["format_version"], 2);
-            assert_eq!(written["next_take_id"], 1);
-            assert_eq!(written["takes"], serde_json::json!([]));
-            if has_clip {
-                assert_eq!(written["clips"][0]["take_id"], serde_json::Value::Null);
+                if version == 2 {
+                    legacy["format_version"] = 2.into();
+                    legacy["takes"] = serde_json::json!([]);
+                    legacy["next_take_id"] = 3.into();
+                    if has_clip {
+                        legacy["takes"] = serde_json::json!([{
+                            "id": 2, "track": 0, "media": 0, "start_ticks": 0, "end_ticks": 588,
+                            "source_start_ticks": 0, "gain_db": -2.0, "kind": "original"
+                        }]);
+                        legacy["clips"][0]["take_id"] = 2.into();
+                    }
+                }
+                let bytes = serde_json::to_vec_pretty(&legacy).unwrap();
+                fs::write(&path, &bytes).unwrap();
+                let file = read_project(&path).unwrap();
+                let original = file.resolve_media(None, |_| None);
+                let session = Session::from_project_file(file, None, original).unwrap();
+                assert_eq!(session.clips().len(), usize::from(has_clip));
+                if has_clip {
+                    assert_eq!(session.value(session.clips()[0].param()), Some(-2.));
+                }
+                let has_take = version == 2 && has_clip;
+                assert_eq!(session.takes().len(), usize::from(has_take));
+                let snapshot = session.to_project_file().unwrap();
+                let save = || {
+                    if ext == EXTENSION {
+                        save_project(snapshot.clone(), SaveTarget::Existing(path.clone()))
+                            .map(|_| ())
+                    } else {
+                        write_recovery(snapshot.clone(), &path, None)
+                    }
+                };
+                fs::write(&backup, b"keep this backup").unwrap();
+                let result = save();
+                assert!(
+                    matches!(&result, Err(StorageError::UpgradeBackupConflict(conflict)) if conflict == &backup),
+                    "{path:?}: expected backup conflict at {backup:?}, got {result:?}"
+                );
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+                assert_eq!(fs::read(&backup).unwrap(), b"keep this backup");
+                fs::remove_file(&backup).unwrap();
+                save().unwrap();
+                assert_eq!(fs::read(&backup).unwrap(), bytes);
+                let written: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                assert_eq!(written["format_version"], FORMAT_VERSION);
+                assert_eq!(written["next_take_id"], if version == 1 { 1 } else { 3 });
+                assert_eq!(
+                    written["takes"],
+                    legacy
+                        .get("takes")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!([]))
+                );
+                assert_eq!(written["next_event_id"], 1);
+                assert_eq!(written["midi_clips"], serde_json::json!([]));
+                if has_clip {
+                    assert_eq!(
+                        written["clips"][0]["take_id"],
+                        if has_take {
+                            2.into()
+                        } else {
+                            serde_json::Value::Null
+                        }
+                    );
+                    assert_eq!(written["tracks"][0]["instrument"], serde_json::Value::Null);
+                }
             }
         }
     }

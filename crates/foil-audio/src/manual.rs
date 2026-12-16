@@ -354,9 +354,58 @@ impl ManualOutput {
 mod tests {
     use super::*;
     use crate::{
-        InputChoice, InputRoute, InputSetup, TrackInput, recording::CaptureRead, resolve_input,
+        InputChoice, InputRoute, InputSelectionError, InputSetup, TrackInput,
+        recording::CaptureRead, resolve_input,
     };
-    use foil_project::session::ChannelId;
+    use foil_project::session::{
+        Command,
+        midi::{MidiEdit, MidiOp},
+    };
+
+    #[test]
+    fn recording_input_rejects_an_instrument_route() {
+        let (mut engine, mut device) = AudioEngine::with_manual_output(48_000).unwrap();
+        let mut session = Session::empty();
+        session
+            .execute(Command::Midi(MidiEdit::new(
+                &session,
+                vec![MidiOp::AddTrack {
+                    name: "Piano".into(),
+                    clips: Vec::new(),
+                }],
+            )))
+            .unwrap();
+        session.execute(Command::AddAudioTrack).unwrap();
+        let piano = session.channels()[0].id();
+        let audio = session.channels()[1].id();
+        engine.set_project(&session).unwrap();
+
+        let catalog = engine.poll().input_catalog;
+        let choice = InputChoice::new(catalog.devices[0].id.clone(), 1, BufferChoice::Default);
+        let setup = |track| {
+            InputSetup::new(
+                choice.clone(),
+                vec![TrackInput::new(track, InputRoute::Mono(0), false, true)],
+                0,
+            )
+        };
+        assert_eq!(
+            setup(piano).validate(&session, 48_000),
+            Err(InputSelectionError::Track(piano)),
+        );
+        assert!(matches!(
+            engine.set_input(Some(setup(piano))),
+            Err(AudioError::Input(InputSelectionError::Track(track))) if track == piano
+        ));
+        device.pump();
+        assert_eq!(device.input_starts(), 0);
+
+        engine.set_input(Some(setup(audio))).unwrap();
+        device.pump();
+        let status = engine.poll();
+        assert!(status.monitoring);
+        assert_eq!(status.track_ids.as_ref(), &[0, 1]);
+    }
 
     #[test]
     fn manual_input_dispatches_at_the_supplied_capture_timestamp() {
@@ -364,14 +413,12 @@ mod tests {
         let catalog = engine.poll().input_catalog;
         let choice = InputChoice::new(catalog.devices[0].id.clone(), 1, BufferChoice::Default);
         let config = resolve_input(&catalog, &choice, 48_000).unwrap();
+        let mut session = Session::empty();
+        session.execute(Command::AddAudioTrack).unwrap();
+        let track = session.channels()[0].id();
         let setup = InputSetup::new(
             choice,
-            vec![TrackInput::new(
-                ChannelId::Audio(0),
-                InputRoute::Mono(0),
-                false,
-                true,
-            )],
+            vec![TrackInput::new(track, InputRoute::Mono(0), false, true)],
             0,
         );
         let (capture, mut pipes) = Capture::new(&config, &setup, false, Instant::now()).unwrap();

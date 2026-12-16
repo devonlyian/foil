@@ -291,8 +291,8 @@ async fn bad_project_files_leave_the_current_project_open(cx: &mut TestAppContex
         ("broken.foil", "{", "The project file is damaged"),
         (
             "future.foil",
-            r#"{"format":"foil-project","format_version":3}"#,
-            "This project needs a newer version of Foil (project format 3)",
+            r#"{"format":"foil-project","format_version":4294967295}"#,
+            "This project needs a newer version of Foil (project format 4294967295)",
         ),
     ] {
         let path = dir.path().join(name);

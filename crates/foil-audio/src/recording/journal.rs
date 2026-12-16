@@ -7,7 +7,7 @@ use std::{
 };
 
 use foil_project::session::{
-    Session,
+    Channel, Session,
     storage::{self, ProjectFile},
 };
 use serde::{Deserialize, Serialize};
@@ -288,11 +288,11 @@ pub(super) fn validate_base(
             source,
         }
     })?;
-    if layout
-        .tracks()
-        .iter()
-        .any(|track| !session.channels().iter().any(|ch| ch.id() == track.track()))
-    {
+    if layout.tracks().iter().any(|track| {
+        !session
+            .channel(track.track())
+            .is_some_and(Channel::is_audio_track)
+    }) {
         return Err(RecordingStorageError::invalid(
             &base_path(directory),
             "the tracks do not match the base project",

@@ -284,7 +284,7 @@ fn input_start_rejects_denial_and_device_removal_without_an_output_fault() {
     let setup = InputSetup::new(
         choice,
         vec![TrackInput::new(
-            ChannelId::Audio(0),
+            ChannelId::Track(0),
             InputRoute::Mono(0),
             false,
             true,
@@ -476,7 +476,7 @@ fn recording_monitor_reuses_both_streams_across_a_playing_clip_edit() {
             .first()
             .map(|device| device.id.clone())
     });
-    let track = ChannelId::Audio(800);
+    let track = ChannelId::Track(800);
     engine
         .set_input(Some(InputSetup::new(
             InputChoice::new(input, 1, BufferChoice::Default),

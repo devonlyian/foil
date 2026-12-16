@@ -1957,7 +1957,7 @@ impl FoilApp {
         let mapping = self.recording.track(id);
         let armed = mapping.is_some_and(|track| track.is_armed());
         let monitored = mapping.is_some_and(|track| track.is_monitored());
-        let recording_disabled = self.session.is_demo() || !matches!(id, ChannelId::Audio(_));
+        let recording_disabled = !channel.is_audio_track();
         let arm_label = rec::track_toggle(
             crate::messages::Locale::get(cx),
             m::ARM.text(cx),
@@ -2589,12 +2589,12 @@ fn overview_detail(session: &Session, channel: ChannelId) -> Vec<(f64, f64)> {
                     }
                 }
             }
-            Material::Midi(notes) => {
+            Material::DemoMidi(notes) => {
                 for note in notes {
                     add(note.start, note.start + note.duration);
                 }
             }
-            Material::Wav(_) => add(beats.start, beats.end),
+            Material::Wav(_) | Material::Midi(_) => {}
         }
     }
     spans

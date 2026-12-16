@@ -2,7 +2,7 @@ use foil_project::session::{ChannelId, storage::ProjectFile};
 
 use super::*;
 use crate::{
-    InputSelectionError, TrackInput,
+    InputSelectionError, TrackInput, TrackKind,
     recording::{
         CaptureSignals, DenseRoute, Monitor, MonitorMask, RecordTask, RecordingPhase, WorkerInput,
         commit_pipe,
@@ -64,7 +64,7 @@ impl AudioEngine {
             resolve_setup(&latest, setup, output.choice.rate_hz)?;
             let mut assigned = [0; 2];
             for track in setup.tracks() {
-                let slot = track_slot(&arrangement.track_ids, track.track())
+                let slot = track_slot(&arrangement.tracks, track.track())
                     .ok_or(InputSelectionError::Track(track.track()))?;
                 if MonitorMask::contains(assigned, slot) {
                     return Err(InputSelectionError::DuplicateTrack(track.track()).into());
@@ -101,7 +101,7 @@ impl AudioEngine {
             .request
             .plan
             .as_ref()
-            .and_then(|plan| track_slot(&plan.track_ids, track))
+            .and_then(|plan| track_slot(&plan.tracks, track))
         {
             self.client.signals.monitor_mask.disable(slot);
             self.mailbox.wake();
@@ -143,7 +143,7 @@ impl AudioEngine {
                 !same_monitored_routes(
                     old,
                     &plan.setup,
-                    request.plan.as_ref().map_or(&[], |plan| &plan.track_ids),
+                    request.plan.as_ref().map_or(&[], |plan| &plan.tracks),
                     self.client.signals.monitor_mask.load(),
                 )
             })
@@ -201,7 +201,8 @@ impl AudioEngine {
         if previous
             .zip(request.plan.as_ref())
             .is_some_and(|(old, new)| {
-                old.structure.origin == new.structure.origin && old.track_ids == new.track_ids
+                old.structure.origin == new.structure.origin
+                    && TrackPlan::same_layout(&old.tracks, &new.tracks)
             })
         {
             return;
@@ -220,10 +221,10 @@ impl AudioEngine {
                 .iter()
                 .copied()
                 .filter(|track| {
-                    let Some(next_slot) = track_slot(&next.track_ids, track.track()) else {
+                    let Some(next_slot) = track_slot(&next.tracks, track.track()) else {
                         return false;
                     };
-                    if track_slot(&previous.track_ids, track.track())
+                    if track_slot(&previous.tracks, track.track())
                         .is_some_and(|slot| MonitorMask::contains(mask, slot))
                     {
                         new_mask[next_slot / 64] |= 1 << (next_slot % 64);
@@ -244,17 +245,21 @@ impl AudioEngine {
     }
 }
 
-fn track_slot(ids: &[u64], track: ChannelId) -> Option<usize> {
-    let ChannelId::Audio(id) = track else {
-        return None;
-    };
-    ids.iter().position(|&value| value == id)
+fn track_slot(tracks: &[TrackPlan], track: ChannelId) -> Option<usize> {
+    tracks
+        .iter()
+        .position(|plan| plan.kind == TrackKind::Audio && ChannelId::Track(plan.id) == track)
 }
 
-fn same_monitored_routes(old: &InputSetup, new: &InputSetup, ids: &[u64], mask: [u64; 2]) -> bool {
+fn same_monitored_routes(
+    old: &InputSetup,
+    new: &InputSetup,
+    tracks: &[TrackPlan],
+    mask: [u64; 2],
+) -> bool {
     old.device() == new.device()
         && old.tracks().iter().all(|old| {
-            !track_slot(ids, old.track()).is_some_and(|slot| MonitorMask::contains(mask, slot))
+            !track_slot(tracks, old.track()).is_some_and(|slot| MonitorMask::contains(mask, slot))
                 || new
                     .tracks()
                     .iter()
@@ -360,7 +365,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             .tracks()
             .iter()
             .filter_map(|track| {
-                let slot = track_slot(&arrangement.track_ids, track.track())?;
+                let slot = track_slot(&arrangement.tracks, track.track())?;
                 let monitor = MonitorMask::contains(mask, slot);
                 let armed = running && track.is_armed();
                 (monitor || armed).then_some((

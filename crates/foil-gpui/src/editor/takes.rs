@@ -720,10 +720,12 @@ impl FoilApp {
         };
         if draft.checked.len() < 2
             || draft.track != self.selected
-            || draft
-                .checked
-                .iter()
-                .any(|&id| self.session.channel(id).is_none())
+            || draft.checked.iter().any(|&id| {
+                !self
+                    .session
+                    .channel(id)
+                    .is_some_and(|channel| channel.is_audio_track())
+            })
         {
             return;
         }
@@ -747,7 +749,7 @@ impl FoilApp {
             .session
             .channels()
             .iter()
-            .filter(|channel| matches!(channel.id(), ChannelId::Audio(_)));
+            .filter(|channel| channel.is_audio_track());
         Some(
             import_backdrop(p)
                 .child(

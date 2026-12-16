@@ -272,7 +272,7 @@ impl Session {
             .map(|&id| {
                 let track = self
                     .channel(id)
-                    .filter(|_| matches!(id, ChannelId::Audio(_)))
+                    .filter(|track| track.is_audio_track())
                     .ok_or(EditError::TrackBounds)?;
                 if !seen.insert(id) {
                     return Err(EditError::Invalid);
@@ -341,10 +341,7 @@ impl Session {
             source_start,
         } in tracks
         {
-            if !matches!(track, ChannelId::Audio(_))
-                || self.channel(track).is_none()
-                || !seen.insert(track)
-            {
+            if !self.channel(track).is_some_and(Channel::is_audio_track) || !seen.insert(track) {
                 return Err(EditError::InvalidRecordingTrack(track));
             }
             if source.format() != PcmFormat::F32 {

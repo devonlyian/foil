@@ -748,6 +748,7 @@ mod tests {
         let tracks: Vec<_> = (0..128)
             .map(|id| TrackPlan {
                 id,
+                kind: crate::TrackKind::Audio,
                 clips: vec![ClipPlan {
                     id,
                     media: MediaKey {

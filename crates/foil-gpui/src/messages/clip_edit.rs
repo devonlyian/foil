@@ -149,6 +149,11 @@ pub(crate) fn edit_error(locale: Locale, error: &foil_project::session::EditErro
             "테이크를 찾을 수 없습니다. 컴프를 편집하기 전에 원본 파일을 지정하세요.".into()
         }
         EditError::StaleClipEdit => "프로젝트가 변경되었습니다. 클립을 다시 선택하세요.".into(),
+        EditError::StaleMidiEdit => {
+            "프로젝트가 변경되었습니다. MIDI 편집을 다시 준비하세요.".into()
+        }
+        EditError::InvalidMidi => "MIDI 이벤트, 클립, 트랙 또는 템포가 올바르지 않습니다.".into(),
+        EditError::MidiOverlap => "같은 트랙의 MIDI 클립은 서로 겹칠 수 없습니다.".into(),
         EditError::StaleRelink => "프로젝트가 변경되었습니다. 파일을 다시 찾으세요.".into(),
         EditError::MediaMismatch(path) => format!(
             "원본과 길이, 샘플 레이트 또는 채널 수가 다릅니다.\n{}",

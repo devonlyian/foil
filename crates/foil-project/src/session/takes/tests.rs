@@ -216,8 +216,8 @@ fn invalid_or_stale_second_track_cannot_commit_any_part_of_a_pass() {
             EditError::InvalidRecordingTrack(ChannelId::Master),
         ),
         (
-            RecordedTrack::new(ChannelId::Audio(999), valid.clone(), at(0)),
-            EditError::InvalidRecordingTrack(ChannelId::Audio(999)),
+            RecordedTrack::new(ChannelId::Track(999), valid.clone(), at(0)),
+            EditError::InvalidRecordingTrack(ChannelId::Track(999)),
         ),
         (
             RecordedTrack::new(b, valid.clone(), at(1)),
@@ -282,7 +282,7 @@ fn malformed_link_sets_and_take_id_exhaustion_change_nothing() {
         (vec![a], true),
         (vec![a, b, a], false),
         (vec![a, ChannelId::Master], true),
-        (vec![a, ChannelId::Audio(u64::MAX)], true),
+        (vec![a, ChannelId::Track(u64::MAX)], true),
     ] {
         let expected = || {
             if invalid_link {

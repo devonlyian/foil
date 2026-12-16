@@ -17,8 +17,8 @@ use foil_project::{
 
 use crate::{
     AudioError, ClipPlan, INVALID_SOURCE_RANGE, MAX_TRACKS, MasterMix, MediaKey, MixSlot, MixState,
-    ProjectPlan, SourceChannels, SourceError, SourceOpener, SourceReader, StructureKey, TrackMix,
-    TrackPlan,
+    ProjectPlan, SourceChannels, SourceError, SourceOpener, SourceReader, StructureKey, TrackKind,
+    TrackMix, TrackPlan,
 };
 
 pub(crate) fn structure(session: &Session) -> StructureKey {
@@ -43,28 +43,33 @@ impl SessionMix {
         if session.is_demo() {
             return Err(AudioError::Plan("The demo has no audio output."));
         }
-        let tracks: Vec<_> = session
+        let sources = session
             .channels()
             .iter()
-            .map(|channel| channel.id())
-            .filter(|id| id.is_source())
-            .collect();
-        if tracks.len() > MAX_TRACKS {
-            return Err(AudioError::TrackLimit {
-                count: tracks.len(),
-            });
+            .filter(|channel| channel.id().is_source());
+        let count = sources.clone().count();
+        if count > MAX_TRACKS {
+            return Err(AudioError::TrackLimit { count });
         }
-        let mut slots = HashMap::with_capacity(tracks.len());
-        let mut plans = Vec::with_capacity(tracks.len());
-        for (slot, &channel) in tracks.iter().enumerate() {
-            let ChannelId::Audio(id) = channel else {
+        let mut tracks = Vec::with_capacity(count);
+        let mut slots = HashMap::with_capacity(count);
+        let mut plans = Vec::with_capacity(count);
+        for (slot, channel) in sources.enumerate() {
+            let ChannelId::Track(id) = channel.id() else {
                 return Err(AudioError::Plan(
-                    "The project contains a non-WAV source track.",
+                    "The project contains an invalid source track.",
                 ));
             };
-            slots.insert(channel, slot);
+            let kind = if channel.is_audio_track() {
+                TrackKind::Audio
+            } else {
+                TrackKind::Instrument
+            };
+            tracks.push(channel.id());
+            slots.insert(channel.id(), slot);
             plans.push(TrackPlan {
                 id,
+                kind,
                 clips: Vec::new(),
             });
         }
@@ -91,21 +96,24 @@ impl SessionMix {
             sources.0.insert(key, source.clone());
         }
         for clip in session.clips() {
-            let Material::Wav(media) = *clip.material() else {
-                continue;
+            let media = match clip.material() {
+                Material::Wav(media) => media,
+                Material::Midi(_) => return Err(AudioError::MidiPlaybackUnsupported),
+                Material::Audio(_) | Material::DemoMidi(_) => continue,
             };
-            let (ClipId::Audio(id), Some(time)) = (clip.id(), clip.time_range()) else {
+            let (ClipId::Project(id), Some(time)) = (clip.id(), clip.time_range()) else {
                 return Err(AudioError::Plan(
                     "A WAV clip is missing its playback range.",
                 ));
             };
             let &(key, duration, channels) = media_plans
-                .get(&media)
+                .get(media)
                 .ok_or(AudioError::Plan("A WAV clip refers to missing media."))?;
             let track = slots
                 .get(&clip.channel())
                 .and_then(|&slot| plans.get_mut(slot))
-                .ok_or(AudioError::Plan("A WAV clip has no source track."))?;
+                .filter(|track| track.kind == TrackKind::Audio)
+                .ok_or(AudioError::Plan("A WAV clip has no audio track."))?;
             let source = clip
                 .source_time_range()
                 .filter(|source| source.start < source.end && source.end <= duration)
@@ -126,7 +134,7 @@ impl SessionMix {
         }
         let clips = plans
             .iter()
-            .flat_map(|track| track.clips.iter().map(|clip| ClipId::Audio(clip.id)))
+            .flat_map(|track| track.clips.iter().map(|clip| ClipId::Project(clip.id)))
             .collect::<Vec<_>>();
         let structure = structure(session);
         let mut binding = Self {

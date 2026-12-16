@@ -162,7 +162,6 @@ struct EditLocation {
 struct EditBasis {
     structure: u64,
     selected_row: Option<usize>,
-    clip_edit: bool,
     undo: bool,
     import_clip_index: Option<usize>,
 }
@@ -570,33 +569,25 @@ impl FoilApp {
         let undo = matches!(command, Command::Undo);
         let import = matches!(command, Command::Import(_));
         let relink = matches!(command, Command::RelinkMedia(_));
-        let history = self.session.history();
-        let changes_clips = |edit: Option<&ProjectEdit>| {
-            matches!(
-                edit,
-                Some(ProjectEdit::Clips(_) | ProjectEdit::RecordPass(_) | ProjectEdit::Comp(_))
-            )
-        };
-        // Adding a track changes the engine's track slots, so it reinstalls the project like an
-        // import instead of taking the same-tracks clip edit path; its errors still stay inline.
-        let add_track = matches!(command, Command::AddAudioTrack);
-        let clip_edit = match command {
-            Command::EditClips(_) | Command::RecordPass(_) | Command::Comp(_) => true,
-            Command::Undo => changes_clips(history.past().last()),
-            Command::Redo => changes_clips(history.future().first()),
-            _ => false,
-        };
+        let inline_error = matches!(
+            command,
+            Command::AddAudioTrack
+                | Command::EditClips(_)
+                | Command::RecordPass(_)
+                | Command::Comp(_)
+                | Command::SetTempo(_)
+                | Command::Midi(_)
+        );
         let revision = self.session.revision();
         let basis = EditBasis {
             structure: self.session.structure_revision(),
             selected_row: self.time.track_index(self.selected),
-            clip_edit,
             undo,
             import_clip_index: import.then(|| self.session.clips().len()),
         };
         let had_error = self.error.take().is_some();
         if let Err(error) = self.session.execute(command) {
-            if clip_edit || add_track {
+            if inline_error {
                 self.error =
                     Some(m::notice!(m::clip_edit::edit_error, captured_error = error => ref));
                 cx.notify();
@@ -618,7 +609,7 @@ impl FoilApp {
             return;
         }
         if revision == self.session.revision() {
-            if !clip_edit {
+            if !inline_error {
                 self.sync_audio_mix(self.live_audio_adjustment());
             }
             if had_error {
@@ -641,7 +632,6 @@ impl FoilApp {
         let basis = EditBasis {
             structure: self.session.structure_revision(),
             selected_row: self.time.track_index(self.selected),
-            clip_edit: true,
             undo: false,
             import_clip_index: None,
         };
@@ -678,13 +668,49 @@ impl FoilApp {
                 history.past().last()
             };
             let applied = applied.cloned();
+            if let Some(ProjectEdit::Tempo(delta) | ProjectEdit::Midi(delta)) = &applied {
+                let (before, after) = delta.tempo();
+                let (old, new) = if basis.undo {
+                    (after, before)
+                } else {
+                    (before, after)
+                };
+                // When output is unavailable, the UI cursor still keeps its absolute time.
+                if old != new
+                    && let Ok(time) = old.time_at(self.transport.beat)
+                {
+                    self.transport.beat = new.beat_at(time);
+                }
+            }
             let delta = match &applied {
                 Some(ProjectEdit::Clips(delta)) => Some(delta.as_ref()),
                 Some(ProjectEdit::RecordPass(delta) | ProjectEdit::Comp(delta)) => delta.clips(),
                 _ => None,
             };
-            let lost_channel =
-                self.structure_changed(basis.selected_row, basis.clip_edit, window, cx);
+            // Only changes that preserve channel slots can use the running plan's clip-edit path.
+            let same_tracks = match &applied {
+                Some(
+                    ProjectEdit::Clips(_)
+                    | ProjectEdit::RecordPass(_)
+                    | ProjectEdit::Comp(_)
+                    | ProjectEdit::Tempo(_)
+                    | ProjectEdit::Value { .. },
+                ) => true,
+                Some(ProjectEdit::Midi(delta)) => delta.channels().is_empty(),
+                _ => false,
+            };
+            let added_track = if basis.undo {
+                None
+            } else {
+                match &applied {
+                    Some(ProjectEdit::AddAudioTrack(channel)) => Some(channel.id()),
+                    Some(ProjectEdit::Midi(delta)) => {
+                        delta.channels().first().map(|channel| channel.id())
+                    }
+                    _ => None,
+                }
+            };
+            let lost_channel = self.structure_changed(basis.selected_row, same_tracks, window, cx);
             if let Some(clip) = basis
                 .import_clip_index
                 .and_then(|ix| self.session.clips().get(ix))
@@ -702,10 +728,8 @@ impl FoilApp {
                 } else {
                     self.focus_timeline_channel(channel, window, cx);
                 }
-            } else if !basis.undo
-                && let Some(ProjectEdit::AddAudioTrack(channel)) = &applied
-            {
-                self.select_channel(channel.id(), window, cx);
+            } else if let Some(track) = added_track {
+                self.select_channel(track, window, cx);
             } else {
                 self.reconcile_clip_selection(delta, basis.undo, lost_channel, window, cx);
             }
@@ -726,14 +750,14 @@ impl FoilApp {
     fn structure_changed(
         &mut self,
         old_selected_row: Option<usize>,
-        clip_edit: bool,
+        same_tracks: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         self.time.clear_drop_preview();
         self.time.cancel_loop_drag();
         self.reconcile_recording_tracks();
-        if clip_edit && self.audio.as_ref().is_some_and(|audio| audio.project_ready) {
+        if same_tracks && self.audio.as_ref().is_some_and(|audio| audio.project_ready) {
             self.normalize_audio_loop();
             let range = self.audio_loop();
             if let Some(audio) = &mut self.audio {

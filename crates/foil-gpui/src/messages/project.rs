@@ -3,6 +3,7 @@ use super::{Locale, Message, sentence};
 use std::fmt::{self, Display};
 
 use foil_audio::{ExportDepth, LeftoverExport};
+use foil_project::session::storage::StorageError;
 
 pub(crate) const MENU: Message = Message::new("Project", "프로젝트");
 pub(crate) const NEW: Message = Message::new("New project", "새 프로젝트");
@@ -325,7 +326,15 @@ pub(crate) fn picker_error(locale: Locale, e: &impl Display) -> String {
     )
 }
 
-pub(crate) fn save_error(locale: Locale, name: &str, e: &impl Display) -> String {
+pub(crate) fn save_error(locale: Locale, name: &str, e: &StorageError) -> String {
+    if let StorageError::UpgradeBackupConflict(path) = e {
+        let path = path.display();
+        return sentence!(
+            locale,
+            "“{name}” was not changed because a different backup already exists. Use Save as to keep your changes in a new file.\n{path}",
+            "다른 백업이 이미 있어 “{name}” 원본을 변경하지 않았습니다. 다른 이름으로 저장을 사용해 변경을 새 파일에 보관하세요.\n{path}"
+        );
+    }
     sentence!(
         locale,
         "Could not save “{name}”: {} Check the folder and try again.",

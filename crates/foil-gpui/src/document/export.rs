@@ -175,7 +175,12 @@ impl FoilApp {
         let job = match job {
             Ok(job) => job,
             Err(error) => {
-                dialog.error = Some(notice!(m::export_error, error = error => detail));
+                dialog.error = Some(match error {
+                    foil_audio::ExportError::Audio(
+                        foil_audio::AudioError::MidiPlaybackUnsupported,
+                    ) => crate::messages::transport::MIDI_EXPORT_UNSUPPORTED.into(),
+                    error => notice!(m::export_error, error = error => detail),
+                });
                 cx.notify();
                 return;
             }

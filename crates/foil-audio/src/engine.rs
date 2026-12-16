@@ -312,11 +312,7 @@ impl Client {
         if clip_edit
             && !old.is_some_and(|old| {
                 old.structure.origin == plan.structure.origin
-                    && old
-                        .track_ids
-                        .iter()
-                        .copied()
-                        .eq(plan.tracks.iter().map(|track| track.id))
+                    && TrackPlan::same_layout(&old.tracks, &plan.tracks)
             })
         {
             return Err(AudioError::Plan(
@@ -1935,6 +1931,7 @@ mod tests {
         let tracks = (0..count as u64)
             .map(|i| TrackPlan {
                 id: 800 + i,
+                kind: crate::TrackKind::Audio,
                 clips: vec![ClipPlan {
                     id: 20_000 + i,
                     media: MediaKey {

@@ -15,7 +15,7 @@ use crate::{
     demo,
     history::{DecisionEdit, Edit, History, Switch},
     review::{self, Block, Decision, Proposal, Status},
-    time::{TICKS_PER_SECOND, TempoMap, Time},
+    time::{MIDI_PPQ, TICKS_PER_SECOND, TempoMap, Time},
 };
 
 pub mod editing;
@@ -23,11 +23,13 @@ pub mod editing;
 mod fixtures;
 mod import;
 pub mod media;
+pub mod midi;
 pub mod storage;
 mod takes;
 
 use editing::ClipEdit;
 use media::MediaRelink;
+use midi::{MidiEdit, MidiPhrase, PIANO_NAME};
 pub use takes::{CompSelection, RecordDelta, RecordedPass, RecordedTrack, Take, TakeId, TakeKind};
 
 pub const SONG: &str = "밤의 편지";
@@ -50,7 +52,7 @@ pub enum ChannelId {
     Reverb,
     Delay,
     Master,
-    Audio(u64),
+    Track(u64),
 }
 impl ChannelId {
     pub fn is_source(self) -> bool {
@@ -68,7 +70,7 @@ pub enum ClipId {
     Guitar,
     Pad,
     Harmony,
-    Audio(u64),
+    Project(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -163,6 +165,14 @@ impl Channel {
         self.instrument
     }
 
+    pub fn is_instrument(&self) -> bool {
+        matches!(self.id, ChannelId::Track(_)) && self.instrument == Some(PIANO_NAME)
+    }
+
+    pub fn is_audio_track(&self) -> bool {
+        matches!(self.id, ChannelId::Track(_)) && !self.is_instrument()
+    }
+
     pub fn overview(&self) -> &[(f64, f64)] {
         &self.overview
     }
@@ -177,7 +187,7 @@ impl Channel {
             ChannelId::Vocal => "In 1",
             ChannelId::Harmony => "In 2",
             ChannelId::Guitar => "In 3",
-            ChannelId::Audio(_) => "WAV",
+            ChannelId::Track(_) => "WAV",
             _ => "MIDI",
         })
     }
@@ -193,7 +203,7 @@ pub struct Clip {
     pub(crate) volume: Vec<(f64, f32)>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum ClipSpan {
     Demo(Range<f64>),
     Wav {
@@ -202,12 +212,18 @@ pub(crate) enum ClipSpan {
         rate_hz: u32,
         take: Option<TakeId>,
     },
+    Midi {
+        start_pulse: u64,
+        length_pulses: u64,
+        time: Range<Time>,
+    },
 }
 
 #[derive(Debug)]
 pub enum Material {
     Audio(Vec<(f32, f32)>),
-    Midi(Vec<Note>),
+    DemoMidi(Vec<Note>),
+    Midi(Arc<MidiPhrase>),
     Wav(MediaId),
 }
 
@@ -248,21 +264,40 @@ impl Clip {
         match &self.span {
             ClipSpan::Demo(beats) => beats.clone(),
             ClipSpan::Wav { time, .. } => tempo.beat_at(time.start)..tempo.beat_at(time.end),
+            ClipSpan::Midi {
+                start_pulse,
+                length_pulses,
+                ..
+            } => {
+                *start_pulse as f64 / MIDI_PPQ as f64
+                    ..(start_pulse + length_pulses) as f64 / MIDI_PPQ as f64
+            }
+        }
+    }
+
+    pub fn pulse_range(&self) -> Option<Range<u64>> {
+        match self.span {
+            ClipSpan::Midi {
+                start_pulse,
+                length_pulses,
+                ..
+            } => Some(start_pulse..start_pulse + length_pulses),
+            _ => None,
         }
     }
 
     pub const fn take_id(&self) -> Option<TakeId> {
         match self.span {
-            ClipSpan::Demo(_) => None,
+            ClipSpan::Demo(_) | ClipSpan::Midi { .. } => None,
             ClipSpan::Wav { take, .. } => take,
         }
     }
 
-    /// The absolute, half-open project span of a WAV clip.
+    /// The absolute, half-open span of a project clip.
     pub fn time_range(&self) -> Option<Range<Time>> {
         match &self.span {
             ClipSpan::Demo(_) => None,
-            ClipSpan::Wav { time, .. } => Some(time.clone()),
+            ClipSpan::Wav { time, .. } | ClipSpan::Midi { time, .. } => Some(time.clone()),
         }
     }
 
@@ -376,6 +411,7 @@ pub struct Session {
     next_clip: u64,
     next_media: u64,
     next_take: u64,
+    next_event: u64,
 }
 impl Session {
     pub fn demo() -> Self {
@@ -439,6 +475,7 @@ impl Session {
             next_clip: 0,
             next_media: 0,
             next_take: 1,
+            next_event: 1,
         }
     }
 
@@ -506,7 +543,7 @@ impl Session {
             .iter()
             .filter_map(|clip| match clip.material() {
                 Material::Wav(media) => Some(*media),
-                Material::Audio(_) | Material::Midi(_) => None,
+                Material::Audio(_) | Material::DemoMidi(_) | Material::Midi(_) => None,
             })
             .chain(additional)
             .collect();
@@ -523,6 +560,7 @@ impl Session {
 
     pub fn reset_value(&self, p: Param) -> Option<f32> {
         match p {
+            Param::Velocity(ClipId::Project(_)) => self.mix.values.contains_key(&p).then_some(100.),
             Param::Send(..) | Param::Velocity(_) => self.saved.values.get(&p).copied(),
             _ => self.mix.values.contains_key(&p).then_some(0.),
         }
@@ -765,6 +803,8 @@ impl ImportDelta {
 #[derive(Clone, Debug)]
 pub enum Command {
     Set(Param, f32),
+    SetTempo(u16),
+    Midi(MidiEdit),
     Mute(ChannelId),
     Solo(ChannelId),
     Bypass(ChannelId, DeviceId),
@@ -826,6 +866,12 @@ pub enum EditError {
     OfflineTake,
     #[error("The project changed. Select the clips again.")]
     StaleClipEdit,
+    #[error("The project changed. Prepare the MIDI edit again.")]
+    StaleMidiEdit,
+    #[error("Invalid MIDI event, clip, track, or tempo")]
+    InvalidMidi,
+    #[error("MIDI clips on the same track must not overlap")]
+    MidiOverlap,
     #[error("The project changed. Locate the files again.")]
     StaleRelink,
     #[error("{} has a different length, sample rate or channel count than the original", .0.display())]
@@ -933,6 +979,20 @@ impl Session {
                     after,
                 }
             }
+            SetTempo(bpm) => {
+                let delta = self.prepare_tempo(bpm)?;
+                if delta.is_empty() {
+                    return Ok(());
+                }
+                Edit::Tempo(Arc::new(delta))
+            }
+            Midi(batch) => {
+                let delta = self.preview_midi(&batch)?;
+                if delta.is_empty() {
+                    return Ok(());
+                }
+                Edit::Midi(Arc::new(delta))
+            }
             Mute(c) if self.channel(c).is_some() => Edit::Toggle {
                 switch: Switch::Mute(c),
                 before: self.muted(c),
@@ -1035,6 +1095,11 @@ impl Session {
                 self.mix
                     .values
                     .insert(*param, if forward { *after } else { *before });
+                if let Param::Velocity(id) = *param
+                    && matches!(id, ClipId::Project(_))
+                {
+                    self.structure_revision += 1;
+                }
             }
             Edit::Toggle { switch, before } => {
                 let on = forward != *before;
@@ -1068,6 +1133,10 @@ impl Session {
                         }
                     }
                 }
+            }
+            Edit::Tempo(delta) | Edit::Midi(delta) => {
+                self.write_midi(delta, forward);
+                self.structure_revision += 1;
             }
             Edit::Import(delta) => {
                 self.write_import(delta, forward);
@@ -1108,8 +1177,8 @@ mod tests {
             let one_frame = Time::from_ticks(frame_ticks);
             let one_and_a_half_frames = Time::from_ticks(frame_ticks * 3 / 2);
             let mut clip = Clip {
-                id: ClipId::Audio(1),
-                channel: ChannelId::Audio(1),
+                id: ClipId::Project(1),
+                channel: ChannelId::Track(1),
                 name: Arc::from("WAV"),
                 span: ClipSpan::Wav {
                     time: Time::ZERO..one_frame,

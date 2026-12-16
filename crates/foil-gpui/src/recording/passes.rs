@@ -105,7 +105,7 @@ mod tests {
         let track = session.channels()[0].id();
         let layout = RecordingLayout::new(
             RATE,
-            vec![RecordingTrack::new(track, 1).unwrap()],
+            vec![RecordingTrack::new(&session.channels()[0], 1).unwrap()],
             240,
             Some(PASS),
             true,

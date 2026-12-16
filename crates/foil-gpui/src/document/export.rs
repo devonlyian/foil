@@ -78,15 +78,15 @@ impl ExportState {
     }
 }
 
-fn pick_range(app: &mut FoilApp, loop_only: bool, cx: &mut Context<FoilApp>) {
+fn pick_range(app: &mut FoilApp, loop_only: bool, _: &mut Window, cx: &mut Context<FoilApp>) {
     app.edit_export_dialog(cx, |dialog| dialog.loop_only = loop_only);
 }
 
-fn pick_rate(app: &mut FoilApp, rate_hz: u32, cx: &mut Context<FoilApp>) {
+fn pick_rate(app: &mut FoilApp, rate_hz: u32, _: &mut Window, cx: &mut Context<FoilApp>) {
     app.edit_export_dialog(cx, |dialog| dialog.rate_hz = rate_hz);
 }
 
-fn pick_depth(app: &mut FoilApp, depth: ExportDepth, cx: &mut Context<FoilApp>) {
+fn pick_depth(app: &mut FoilApp, depth: ExportDepth, _: &mut Window, cx: &mut Context<FoilApp>) {
     app.edit_export_dialog(cx, |dialog| dialog.depth = depth);
 }
 
@@ -100,7 +100,7 @@ impl FoilApp {
     }
 
     pub(crate) fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.allows_export() {
+        if self.refuse_during_recording(cx) || !self.allows_export() {
             return;
         }
         let rate_hz = self

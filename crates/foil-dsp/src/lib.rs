@@ -1,5 +1,6 @@
-//! WAV decoding and encoding, sample-rate conversion, and waveform peaks.
+//! WAV I/O, sample-rate conversion, waveform peaks, and metronome sounds.
 
+pub mod click;
 pub mod peaks;
 pub mod resample;
 pub mod wav;

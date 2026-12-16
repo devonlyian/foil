@@ -13,7 +13,7 @@ use foil_project::{
 };
 
 use gpui_kit::{
-    component::{Disableable, scroll::Scrollbar},
+    component::{Disableable, Selectable, scroll::Scrollbar},
     prelude::*,
     *,
 };
@@ -24,7 +24,7 @@ use crate::{
     editor::material,
     import::ImportTarget,
     layout::Layout,
-    messages::{import as import_copy, timeline as m},
+    messages::{import as import_copy, recording as rec, timeline as m},
     theme::{MONO, Palette, palette, unit},
     waveforms::WaveSpan,
 };
@@ -91,7 +91,7 @@ impl TimeAxis {
         step
     }
 
-    fn bar_step(self, demo: bool) -> f64 {
+    pub(crate) fn bar_step(self, demo: bool) -> f64 {
         if demo {
             BEATS_PER_BAR
         } else {
@@ -99,7 +99,7 @@ impl TimeAxis {
         }
     }
 
-    fn grid_ticks(self, step: f64) -> impl Iterator<Item = f64> {
+    pub(crate) fn grid_ticks(self, step: f64) -> impl Iterator<Item = f64> {
         let first = (self.first / step).ceil() as u64;
         let end = (self.last() / step).ceil() as u64;
         (first..end).map(move |ix| ix as f64 * step)
@@ -115,6 +115,8 @@ pub(crate) struct Viewport {
     manual: bool,
     demo: bool,
     play_end: f64,
+    take_end: f64,
+    recording_end: f64,
 }
 
 impl Viewport {
@@ -131,6 +133,8 @@ impl Viewport {
             manual: false,
             demo,
             play_end: if demo { DETAIL_END } else { 0. },
+            take_end: 0.,
+            recording_end: 0.,
         }
     }
 
@@ -138,7 +142,9 @@ impl Viewport {
         if self.demo {
             DETAIL_END
         } else {
-            (self.play_end / BEATS_PER_BAR).ceil() * BEATS_PER_BAR + self.span
+            (self.play_end.max(self.take_end).max(self.recording_end) / BEATS_PER_BAR).ceil()
+                * BEATS_PER_BAR
+                + self.span
         }
     }
 
@@ -445,6 +451,11 @@ impl Timeline {
         }
         if !session.is_demo() {
             self.viewport.play_end = tempo.beat_at(session.end_time());
+            self.viewport.take_end = session
+                .takes()
+                .iter()
+                .map(|take| tempo.beat_at(take.time_range().end))
+                .fold(0., f64::max);
             self.viewport.first = self
                 .viewport
                 .first
@@ -634,6 +645,25 @@ impl FoilApp {
         self.time.resize(wide);
     }
 
+    pub(crate) fn sync_recording_timeline(&mut self) {
+        self.time.viewport.recording_end = if self.recording_busy() {
+            let (looping, punch) = self.recording_ranges();
+            let tempo = self.session.tempo();
+            looping.into_iter().chain(punch).fold(
+                self.time.viewport.recording_end.max(self.transport.beat),
+                |end, range| end.max(tempo.beat_at(range.end)),
+            )
+        } else {
+            0.
+        };
+        let end = self.time.viewport.pan_end();
+        self.time.viewport.first = self
+            .time
+            .viewport
+            .first
+            .min((end - self.time.viewport.span).max(0.));
+    }
+
     pub(crate) fn play_end_beat(&self) -> f64 {
         self.time.viewport.play_end
     }
@@ -655,7 +685,7 @@ impl FoilApp {
         beat.clamp(0., self.time.viewport.pan_end())
     }
 
-    fn pan_timeline(&mut self, beats: f64, window: &Window, cx: &mut Context<Self>) {
+    pub(crate) fn pan_timeline(&mut self, beats: f64, window: &Window, cx: &mut Context<Self>) {
         if let Some(audio) = &mut self.audio {
             audio.follow = false;
         }
@@ -945,6 +975,9 @@ impl FoilApp {
     }
 
     fn submit_drop(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_during_recording(cx) {
+            return;
+        }
         let target = self.drop_target(window);
         self.clear_drop_preview(cx);
         if let Some(target) = target {
@@ -958,6 +991,9 @@ impl FoilApp {
         let Some(paths) = self.time.keyboard_drop.take() else {
             return;
         };
+        if self.refuse_during_recording(cx) {
+            return;
+        }
         let target = self.drop_target(window);
         self.clear_drop_preview(cx);
         if let Some(target) = target
@@ -1010,17 +1046,18 @@ impl FoilApp {
                 }
             }
         }
-        if l.show_dock
-            && self.panels.dock == Some(crate::layout::Dock::Edit)
-            && let Some(clip) = self.selected_clip()
-        {
-            let beats = clip.beat_range(tempo);
-            views.extend(WaveSpan::new(
-                clip,
-                &beats,
-                beats.clone(),
-                to_device(l.work - crate::editor::gutter(l.work)),
-            ));
+        if l.show_dock && self.panels.dock == Some(crate::layout::Dock::Edit) {
+            if self.showing_takes() {
+                self.demand_take_waveforms(l, window, &mut views);
+            } else if let Some(clip) = self.selected_clip() {
+                let beats = clip.beat_range(tempo);
+                views.extend(WaveSpan::new(
+                    clip,
+                    &beats,
+                    beats.clone(),
+                    to_device(l.work - crate::editor::gutter(l.work)),
+                ));
+            }
         }
         if let Some(waves) = &mut self.waveforms {
             waves.demand(views);
@@ -1381,7 +1418,12 @@ impl FoilApp {
                     .px_2()
                     .bg(p.panel)
                     .text_color(p.secondary)
-                    .child(import_copy::ADD_TRACK),
+                    .child(
+                        button("add-audio-track", rec::ADD_TRACK)
+                            .tab_stop(true)
+                            .disabled(self.recording_busy())
+                            .on_click(cx.listener(|app, _, w, cx| app.add_audio_track(w, cx))),
+                    ),
             )
             .child(
                 row()
@@ -1389,12 +1431,18 @@ impl FoilApp {
                     .px_2()
                     .gap_2()
                     .when(self.time.order.is_empty(), |lane| {
-                        lane.child(div().text_color(p.secondary).child(import_copy::DROP_FILES))
-                            .child(self.import_button(
-                                "empty-import-wav",
-                                import_copy::IMPORT_WAV,
-                                false,
-                            ))
+                        lane.child(self.import_button(
+                            "empty-import-wav",
+                            import_copy::IMPORT_WAV,
+                            false,
+                        ))
+                        .child(
+                            button("empty-recording-setup", rec::SETUP)
+                                .tab_stop(true)
+                                .on_click(cx.listener(|app, _, w, cx| {
+                                    app.open_recording_setup(None, w, cx)
+                                })),
+                        )
                     })
                     .child(
                         div()
@@ -1561,6 +1609,9 @@ impl FoilApp {
                 d.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|app, event: &MouseDownEvent, window, cx| {
+                        if app.refuse_during_recording(cx) || app.recording_modal() {
+                            return;
+                        }
                         app.cancel_clip_gesture(cx);
                         let at = app.marker_beat(event.position.x);
                         app.time.loop_drag = Some(LoopDrag {
@@ -1638,7 +1689,60 @@ impl FoilApp {
                     .truncate()
                     .child(summary),
             )
+            .children(self.recording_ranges().0.and_then(|range| {
+                self.recording_span(
+                    "recording-loop-range",
+                    axis,
+                    range,
+                    p.secondary,
+                    rec::LOOP,
+                    0.12,
+                )
+            }))
+            .children(self.recording_ranges().1.and_then(|range| {
+                self.recording_span(
+                    "recording-punch-range",
+                    axis,
+                    range,
+                    p.accent,
+                    rec::PUNCH,
+                    0.18,
+                )
+            }))
             .into_any_element()
+    }
+
+    fn recording_span(
+        &self,
+        id: impl Into<ElementId>,
+        axis: TimeAxis,
+        range: Range<Time>,
+        color: Hsla,
+        label: &'static str,
+        fill_opacity: f32,
+    ) -> Option<AnyElement> {
+        let tempo = self.session.tempo();
+        let (start, end) = (tempo.beat_at(range.start), tempo.beat_at(range.end));
+        if !axis.intersects(start, end) {
+            return None;
+        }
+        let (left, width) = axis.interval(start.max(axis.first), end.min(axis.last()));
+        Some(
+            div()
+                .id(id)
+                .test_support()
+                .role(Role::Label)
+                .aria_label(label)
+                .absolute()
+                .left(left)
+                .w(width)
+                .top_0()
+                .bottom_0()
+                .border_x_1()
+                .border_color(color)
+                .bg(color.opacity(fill_opacity))
+                .into_any_element(),
+        )
     }
 
     fn timeline_ruler(&self, axis: TimeAxis, cx: &mut Context<Self>) -> AnyElement {
@@ -1844,28 +1948,55 @@ impl FoilApp {
                 app.show_edit(w, cx);
             }))
             .child(name);
+        let mapping = self.recording.track(id);
+        let armed = mapping.is_some_and(|track| track.is_armed());
+        let monitored = mapping.is_some_and(|track| track.is_monitored());
+        let recording_disabled = self.session.is_demo() || !matches!(id, ChannelId::Audio(_));
+        let arm_label = rec::track_toggle(m::ARM, channel.name(), armed);
+        let monitor_label = rec::track_toggle(m::MONITOR, channel.name(), monitored);
         let controls = row()
             .h_6()
             .flex_none()
             .child(
                 button(timeline_id("header-arm", id), "R")
-                    .disabled(true)
-                    .accessibility_label(format!("{} · {}", m::ARM, channel.name()))
-                    .tooltip(if self.session.is_demo() {
-                        m::RECORD_UNAVAILABLE
+                    .tab_stop(true)
+                    .disabled(recording_disabled || self.recording_busy())
+                    .selected(armed)
+                    .toggled(armed)
+                    // Match the M/S toggles: the selected-row background hides the default style.
+                    .when(armed, |b| {
+                        b.bg(p.danger)
+                            .text_color(p.on_danger)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .accessibility_label(arm_label.clone())
+                    .tooltip(if recording_disabled {
+                        m::RECORD_UNAVAILABLE.into()
                     } else {
-                        crate::messages::transport::RECORD_UNIMPLEMENTED
-                    }),
+                        SharedString::from(arm_label)
+                    })
+                    .on_click(cx.listener(move |app, _, w, cx| app.toggle_track_arm(id, w, cx))),
             )
             .child(
                 button(timeline_id("header-monitor", id), "I")
-                    .disabled(true)
-                    .accessibility_label(format!("{} · {}", m::MONITOR, channel.name()))
-                    .tooltip(if self.session.is_demo() {
-                        m::MONITOR_UNAVAILABLE
+                    .tab_stop(true)
+                    .disabled(recording_disabled || self.recording_busy() && !monitored)
+                    .selected(monitored)
+                    .toggled(monitored)
+                    .when(monitored, |b| {
+                        b.bg(p.accent)
+                            .text_color(p.on_accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .accessibility_label(monitor_label.clone())
+                    .tooltip(if recording_disabled {
+                        m::MONITOR_UNAVAILABLE.into()
                     } else {
-                        m::MONITOR_UNIMPLEMENTED
-                    }),
+                        SharedString::from(monitor_label)
+                    })
+                    .on_click(
+                        cx.listener(move |app, _, w, cx| app.toggle_track_monitor(id, w, cx)),
+                    ),
             )
             .child(self.channel_toggle("header", channel, false, cx))
             .child(self.channel_toggle("header", channel, true, cx));
@@ -1874,10 +2005,47 @@ impl FoilApp {
         } else {
             channel.input()
         };
+        let source_name = mapping.map_or_else(
+            || SharedString::from(source_name),
+            |track| rec::route(track.route()).into(),
+        );
+        let input_peak = self.audio.as_ref().and_then(|audio| {
+            let meter = audio
+                .status
+                .input_meters
+                .iter()
+                .find(|meter| meter.track == id)?;
+            let db = foil_audio::peak_db(meter.peak[0].max(meter.peak[1]));
+            let peak = rec::input_peak(db);
+            Some(
+                div()
+                    .id(timeline_id("header-input-peak", id))
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(rec::input_peak_description(
+                        &peak,
+                        channel.name(),
+                        meter.overloads,
+                    ))
+                    .font_family(MONO)
+                    .text_color(p.secondary)
+                    .flex_none()
+                    .child(
+                        row()
+                            .gap_1()
+                            .child(peak)
+                            .when(meter.overloads > 0, |level| {
+                                level.child(div().size_1().bg(p.danger))
+                            }),
+                    )
+                    .into_any_element(),
+            )
+        });
         let param = Param::Gain(id);
-        let gain = self
-            .value(param)
-            .map(|value| self.timeline_gain(id, param, value, cx));
+        let gain = input_peak.or_else(|| {
+            self.value(param)
+                .map(|value| self.timeline_gain(id, param, value, cx))
+        });
         let (top, bottom) = if width >= 184. {
             (
                 Some(controls.into_any_element()),
@@ -2024,6 +2192,16 @@ impl FoilApp {
             }))
             .when_some(mark, |d, mark| d.children(review_range(mark, axis, p)))
             .children(self.clip_lane_highlights(id, axis, p))
+            .children(self.recorded_range(id).and_then(|range| {
+                self.recording_span(
+                    timeline_id("recorded-range", id),
+                    axis,
+                    range,
+                    p.danger,
+                    rec::RECORDED_INPUT,
+                    0.25,
+                )
+            }))
             .into_any_element()
     }
 

@@ -404,7 +404,10 @@ impl FoilApp {
         let Some((row, beat)) = geometry.hit(event.position, self.time.order.len()) else {
             return;
         };
-        if self.time.order[row] != track || !self.clip_pointer_allowed(window, cx) {
+        if self.refuse_during_recording(cx)
+            || self.time.order[row] != track
+            || !self.clip_pointer_allowed(window, cx)
+        {
             return;
         }
         let Some(edit) = &self.clip_edit else { return };

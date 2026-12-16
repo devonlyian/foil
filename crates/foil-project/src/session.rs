@@ -24,9 +24,11 @@ mod fixtures;
 mod import;
 pub mod media;
 pub mod storage;
+mod takes;
 
 use editing::ClipEdit;
 use media::MediaRelink;
+pub use takes::{CompSelection, RecordDelta, RecordedPass, RecordedTrack, Take, TakeId, TakeKind};
 
 pub const SONG: &str = "밤의 편지";
 pub const BRANCH: &str = "main";
@@ -198,6 +200,7 @@ pub(crate) enum ClipSpan {
         time: Range<Time>,
         source_start: Time,
         rate_hz: u32,
+        take: Option<TakeId>,
     },
 }
 
@@ -248,7 +251,14 @@ impl Clip {
         }
     }
 
-    /// The absolute, half-open project span of an imported clip.
+    pub const fn take_id(&self) -> Option<TakeId> {
+        match self.span {
+            ClipSpan::Demo(_) => None,
+            ClipSpan::Wav { take, .. } => take,
+        }
+    }
+
+    /// The absolute, half-open project span of a WAV clip.
     pub fn time_range(&self) -> Option<Range<Time>> {
         match &self.span {
             ClipSpan::Demo(_) => None,
@@ -357,6 +367,7 @@ pub struct Session {
     channels: Vec<Channel>,
     clips: Vec<Arc<Clip>>,
     media: Vec<MediaSource>,
+    takes: Vec<Take>,
     tempo: TempoMap,
     end_time: Time,
     saved: Mix,
@@ -364,6 +375,7 @@ pub struct Session {
     next_channel: u64,
     next_clip: u64,
     next_media: u64,
+    next_take: u64,
 }
 impl Session {
     pub fn demo() -> Self {
@@ -412,6 +424,7 @@ impl Session {
             channels,
             clips: clips.into_iter().map(Arc::new).collect(),
             media: Vec::new(),
+            takes: Vec::new(),
             tempo,
             end_time,
             mix: saved.clone(),
@@ -425,6 +438,7 @@ impl Session {
             next_channel: 0,
             next_clip: 0,
             next_media: 0,
+            next_take: 1,
         }
     }
 
@@ -473,10 +487,20 @@ impl Session {
             .map(|ix| &self.media[ix])
     }
 
-    /// Media referenced by at least one clip, in ID order. The session keeps media whose
-    /// clips were deleted so Undo can restore them, but saving, relinking and collecting
-    /// skip it because nothing plays it.
+    /// Media referenced by active clips or original lanes, in ID order.
     pub fn media_in_use(&self) -> impl Iterator<Item = &MediaSource> + Clone {
+        self.referenced_media(self.takes.iter().map(Take::media))
+    }
+
+    /// Media referenced by active clips, in ID order. Take lanes do not play.
+    pub fn media_for_playback(&self) -> impl Iterator<Item = &MediaSource> + Clone {
+        self.referenced_media(std::iter::empty())
+    }
+
+    fn referenced_media(
+        &self,
+        additional: impl Iterator<Item = MediaId>,
+    ) -> impl Iterator<Item = &MediaSource> + Clone {
         let mut used: Vec<MediaId> = self
             .clips
             .iter()
@@ -484,6 +508,7 @@ impl Session {
                 Material::Wav(media) => Some(*media),
                 Material::Audio(_) | Material::Midi(_) => None,
             })
+            .chain(additional)
             .collect();
         used.sort_unstable();
         used.dedup();
@@ -628,6 +653,27 @@ pub struct MediaSource {
     offline: bool,
 }
 
+pub(crate) struct RecordingRebases<'a>(BTreeMap<MediaId, (&'a SourceInfo, Arc<SourceInfo>)>);
+
+impl RecordingRebases<'_> {
+    pub(crate) fn replacement(&self, media: &MediaSource) -> Option<&Arc<SourceInfo>> {
+        self.0
+            .get(&media.id)
+            .filter(|(previous, _)| *previous == media.fingerprint())
+            .map(|(_, verified)| verified)
+    }
+
+    pub(crate) fn apply(&self, media: &mut MediaSource) -> bool {
+        if let Some(verified) = self.replacement(media) {
+            media.fingerprint = Arc::clone(verified);
+            media.offline = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 impl MediaSource {
     pub const fn id(&self) -> MediaId {
         self.id
@@ -676,7 +722,7 @@ impl ImportBatch {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ImportDelta {
     channel_ix: usize,
@@ -690,6 +736,19 @@ pub struct ImportDelta {
 }
 
 impl ImportDelta {
+    pub(crate) fn rebase_recordings(delta: &mut Arc<Self>, changes: &RecordingRebases<'_>) {
+        // A RecordPass can reuse a previously imported media ID.
+        if delta
+            .media
+            .iter()
+            .any(|media| changes.replacement(media).is_some())
+        {
+            for media in &mut Arc::make_mut(delta).media {
+                changes.apply(media);
+            }
+        }
+    }
+
     pub fn channels(&self) -> &[Channel] {
         &self.channels
     }
@@ -712,6 +771,9 @@ pub enum Command {
     ApplySelected,
     Discard,
     Import(ImportBatch),
+    AddAudioTrack,
+    RecordPass(RecordedPass),
+    Comp(CompSelection),
     EditClips(ClipEdit),
     RelinkMedia(MediaRelink),
     Undo,
@@ -740,6 +802,28 @@ pub enum EditError {
     TimeOverflow(std::path::PathBuf),
     #[error("{} overlaps a clip on the target track; import to a new track instead", .0.display())]
     Overlap(std::path::PathBuf),
+    #[error("The project changed while recording. The recorded files were not applied.")]
+    StaleRecording,
+    #[error("Choose at least one audio track to record.")]
+    EmptyRecording,
+    #[error("The recording track {0:?} is unavailable or selected more than once.")]
+    InvalidRecordingTrack(ChannelId),
+    #[error("The project changed. Select the take again.")]
+    StaleComp,
+    #[error("Unlink the tracks before selecting an Original lane.")]
+    LinkedOriginal,
+    #[error("Take {ordinal} on {track} {reason} for {:.3}–{:.3} s. Shorten the range or unlink the tracks.", .start.seconds(), .end.seconds())]
+    LinkedComp {
+        track: Arc<str>,
+        ordinal: usize,
+        start: Time,
+        end: Time,
+        reason: &'static str,
+    },
+    #[error("Keep the selection inside the take.")]
+    CompBounds,
+    #[error("The take is missing. Locate its source before editing the comp.")]
+    OfflineTake,
     #[error("The project changed. Select the clips again.")]
     StaleClipEdit,
     #[error("The project changed. Locate the files again.")]
@@ -769,6 +853,31 @@ impl Session {
     pub const fn structure_revision(&self) -> u64 {
         self.structure_revision
     }
+
+    /// Moves verified recording references without creating a musical edit or changing the save point.
+    pub fn rebase_recordings(&mut self, changes: &[(MediaId, SourceInfo, SourceInfo)]) {
+        let changes = RecordingRebases(
+            changes
+                .iter()
+                .filter(|(_, before, after)| before != after)
+                .map(|(id, before, after)| (*id, (before, Arc::new(after.clone()))))
+                .collect(),
+        );
+        if changes.0.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for &id in changes.0.keys() {
+            if let Ok(ix) = self.media.binary_search_by_key(&id, MediaSource::id) {
+                changed |= changes.apply(&mut self.media[ix]);
+            }
+        }
+        if changed {
+            self.structure_revision += 1;
+        }
+        self.history.rebase_recordings(&changes);
+    }
+
     pub fn automation(&self, id: ChangeId) -> Option<Automation> {
         self.mix.eq.get(&id).copied()
     }
@@ -840,6 +949,14 @@ impl Session {
             }
             Mute(_) | Solo(_) | Bypass(..) => return Err(EditError::Invalid),
             Import(batch) => Edit::Import(Arc::new(self.prepare_import(batch)?)),
+            AddAudioTrack => Edit::AddAudioTrack(Arc::new(self.prepare_audio_track()?)),
+            RecordPass(pass) => Edit::RecordPass(Arc::new(self.prepare_record_pass(pass)?)),
+            Comp(selection) => {
+                let Some(delta) = self.prepare_comp(&selection)? else {
+                    return Ok(());
+                };
+                Edit::Comp(Arc::new(delta))
+            }
             EditClips(edit) => {
                 let Some(delta) = self.prepare_clip_edit(edit)? else {
                     return Ok(());
@@ -956,6 +1073,14 @@ impl Session {
                 self.write_import(delta, forward);
                 self.structure_revision += 1;
             }
+            Edit::AddAudioTrack(channel) => {
+                self.write_audio_track(channel, forward);
+                self.structure_revision += 1;
+            }
+            Edit::RecordPass(delta) | Edit::Comp(delta) => {
+                self.write_record_delta(delta, forward);
+                self.structure_revision += 1;
+            }
             Edit::Clips(delta) => {
                 self.write_clips(delta, forward);
                 self.structure_revision += 1;
@@ -990,6 +1115,7 @@ mod tests {
                     time: Time::ZERO..one_frame,
                     source_start: half_frame,
                     rate_hz,
+                    take: None,
                 },
                 material: Material::Wav(MediaId(1)),
                 volume: Vec::new(),
@@ -1005,6 +1131,7 @@ mod tests {
                 time: Time::from_ticks(319)..Time::from_ticks(319 + frame_ticks / 2),
                 source_start: half_frame,
                 rate_hz,
+                take: None,
             };
             assert_eq!(clip.source_time_range(), Some(half_frame..one_frame));
             assert_eq!(clip.source_frame_bounds(), Some(0.5..1.0));

@@ -17,6 +17,7 @@ use super::{FoilApp, SessionMode, open_mode, responsive::choose_view};
 
 mod document;
 mod editing;
+mod recording;
 
 const TIMEOUT: Duration = Duration::from_secs(1);
 const UNDO: &str = if cfg!(target_os = "macos") {
@@ -155,7 +156,7 @@ fn seek_ruler(w: &mut Window, cx: &mut App, fraction: f32) {
 
 fn tab_to(w: &mut Window, cx: &mut App, id: &str) {
     let id = SharedString::from(id.to_owned());
-    for _ in 0..40 {
+    for _ in 0..80 {
         if w.find(id.clone()).focused() == Some(true) {
             return;
         }
@@ -863,6 +864,18 @@ async fn panic_beats_ime_and_requires_resume_then_play(cx: &mut TestAppContext) 
             cx,
         );
         assert!(input.read(cx).is_composing());
+        w.press("r", cx);
+        assert!(!view.read(cx).recording_modal());
+        assert!(!view.read(cx).recording_busy());
+        // Headless character input can commit the preedit. Restore it so
+        // Panic is exercised with an active composition.
+        TestInput::new(ElementInputHandler::new(bounds, input.clone()), w).compose_text(
+            None,
+            "한",
+            Some(1..1),
+            cx,
+        );
+        assert!(input.read(cx).is_composing());
         w.press("ctrl-shift-.", cx);
         assert!(view.read(cx).audio.as_ref().unwrap().status.panic_latched);
         assert!(input.read(cx).is_composing());
@@ -1192,12 +1205,17 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
         cx.update(|cx| crate::theme::change(dark, cx));
         for (width, height) in [
             (640., 480.),
+            (683., 768.),
             (767., 800.),
             (768., 800.),
+            (960., 1080.),
             (1119., 800.),
             (1120., 800.),
             (1280., 800.),
+            (1366., 768.),
+            (1440., 900.),
             (1920., 1080.),
+            (2560., 1440.),
             (1080., 1920.),
         ] {
             cx.simulate_window_resize(h, size(px(width), px(height)));
@@ -1226,6 +1244,7 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
                     "return",
                     "stop",
                     "play",
+                    "record",
                     "loop",
                     "panic",
                     "resume-output",
@@ -1242,7 +1261,10 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
                 assert_eq!(w.try_find("toolbar-audio-output").is_some(), width >= 1120.);
                 assert_eq!(w.try_find("output-summary").is_some(), width >= 1120.);
                 assert_eq!(w.try_find("footer-audio-output").is_some(), width >= 1120.);
-                assert_eq!(w.try_find("timeline-overview").is_some(), width >= 1120.);
+                assert_eq!(
+                    w.try_find("timeline-overview").is_some(),
+                    width >= 1120. && height >= 800.
+                );
                 assert_eq!(
                     w.elements()
                         .iter()
@@ -1250,7 +1272,6 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
                     width >= 768.
                 );
                 assert!(w.try_find("tools").is_none());
-                assert_eq!(w.try_find("record").is_some(), width >= 768.);
                 assert_eq!(w.try_find("click").is_some(), width >= 768.);
                 assert_eq!(w.try_find("inspector-heading").is_some(), width >= 1120.);
                 assert!(w.try_find_by_label(crate::messages::VISUAL).is_none());
@@ -1292,6 +1313,50 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
             assert!(cx.did_prompt_for_paths());
             cx.simulate_path_prompt_response(|_| None);
             cx.run_until_parked();
+            act(cx, h, |w, cx| {
+                w.click("record", cx);
+                let app = view.read(cx);
+                assert!(
+                    app.recording_modal(),
+                    "Record at {width}×{height}: {:?}",
+                    app.error
+                );
+            });
+            cx.wait_for(h, TIMEOUT, |w, _| {
+                w.try_find("input-device")
+                    .is_some_and(|device| device.visible())
+            })
+            .await;
+            act(cx, h, |w, _| {
+                assert!(
+                    w.find("apply-recording-setup").visible(),
+                    "Apply clipped at {width}×{height}"
+                );
+                assert!(w.find("recording-cancel").visible());
+            });
+            if width == 640. {
+                for _ in 0..18 {
+                    if act(cx, h, |w, _| {
+                        w.try_find("recording-click")
+                            .is_some_and(|click| click.focused() == Some(true))
+                    }) {
+                        break;
+                    }
+                    act(cx, h, |w, cx| w.press("tab", cx));
+                    cx.run_until_parked();
+                }
+                act(cx, h, |w, _| {
+                    let click = w.find("recording-click");
+                    assert_eq!(click.focused(), Some(true));
+                    assert!(
+                        click.visible(),
+                        "Tab did not scroll the focused field into view"
+                    );
+                });
+            }
+            act(cx, h, |w, cx| w.press("escape", cx));
+            cx.wait_for(h, TIMEOUT, |w, _| w.try_find("input-device").is_none())
+                .await;
             if width >= 1120. {
                 act(cx, h, |w, cx| w.click("toolbar-audio-output", cx));
             } else {

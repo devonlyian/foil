@@ -1,6 +1,7 @@
 mod gestures;
 mod peaks;
 mod surface;
+mod takes;
 
 use std::ops::Range;
 

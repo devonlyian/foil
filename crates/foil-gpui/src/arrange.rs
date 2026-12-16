@@ -8,11 +8,16 @@ use crate::{
         CancelExport, CollectMedia, DocumentState, ExportWav, LocateMissingMedia, NewProject, Next,
         OpenProject, SaveProject, SaveProjectAs,
     },
+    editor::takes::{ShowTakes, TakesState},
     import::{AddToTrack, ImportState, ImportWav},
     layout::{Dock, Layout, Panels, Side, Split},
     messages as m,
     mixer::Mixer,
     output::{ApplyOutput, AudioWindow, OpenOutput},
+    recording::{
+        AddAudioTrack, ApplyRecordingSetup, CancelRecordingSetup, RecordingSetup, RecordingState,
+        StartRecording, ToggleClick,
+    },
     theme::{self, KOREAN, TITLE, palette, unit},
     timeline::Timeline,
     transport::{LoopWholeSong, SetLoopEnd, SetLoopStart, Transport},
@@ -21,7 +26,7 @@ use crate::{
 use foil_project::{
     history::Edit as ProjectEdit,
     session::editing::Selection,
-    session::{BRANCH, ChangeId, ChannelId, Clip, ClipId, Command, SONG, Session},
+    session::{BRANCH, ChangeId, ChannelId, Clip, ClipId, Command, RecordedPass, SONG, Session},
     time::TempoMap,
 };
 use gpui_kit::{
@@ -66,7 +71,19 @@ pub(crate) fn bind_keys(cx: &mut App) {
     crate::import::bind_keys(cx);
     crate::document::bind_keys(cx);
     crate::transport::bind_keys(cx);
-    cx.bind_keys([KeyBinding::new("enter", ApplyOutput, Some("FoilOutput"))]);
+    crate::editor::takes::bind_keys(cx);
+    cx.bind_keys([
+        KeyBinding::new("enter", ApplyOutput, Some("FoilOutput")),
+        KeyBinding::new("enter", ApplyRecordingSetup, Some("FoilRecordingSetup")),
+        KeyBinding::new("escape", CancelRecordingSetup, Some("FoilRecordingSetup")),
+        KeyBinding::new(
+            "escape",
+            CancelRecordingSetup,
+            Some("FoilRecordingSetup > Input"),
+        ),
+        KeyBinding::new("r", StartRecording { keyboard: true }, Some("Foil")),
+        KeyBinding::new("r", NoAction, Some("Input")),
+    ]);
     let (undo, redo) = if cfg!(target_os = "macos") {
         ("cmd-z", "cmd-shift-z")
     } else {
@@ -112,6 +129,14 @@ struct EditLocation {
     focus: Option<FocusHandle>,
 }
 
+struct EditBasis {
+    structure: u64,
+    selected_row: Option<usize>,
+    clip_edit: bool,
+    undo: bool,
+    import_clip_index: Option<usize>,
+}
+
 pub(crate) struct FoilApp {
     pub session: Session,
     pub mixer: Mixer,
@@ -121,6 +146,8 @@ pub(crate) struct FoilApp {
     pub adjustments: Adjustments,
     pub(crate) import: ImportState,
     pub(crate) clip_edit: Option<ClipEditing>,
+    pub(crate) takes: TakesState,
+    pub(crate) recording: RecordingState,
     _activation: Option<Subscription>,
     pub(crate) waveforms: Option<Waveforms>,
     pub(crate) document: DocumentState,
@@ -189,6 +216,7 @@ impl FoilApp {
             cx.observe_window_activation(window, |app, w, cx| {
                 if !w.is_window_active() {
                     app.cancel_clip_gesture(cx);
+                    app.cancel_take_selection(cx);
                 }
             })
         });
@@ -239,6 +267,8 @@ impl FoilApp {
             previous_location: None,
             import: ImportState::new(cx),
             clip_edit: (!demo).then(|| ClipEditing::new(window, cx)),
+            takes: TakesState::new(window, cx),
+            recording: RecordingState::new(cx),
             _activation: activation,
             waveforms: (!demo).then(|| Waveforms::new(window, cx)),
             document: DocumentState::new(cx),
@@ -269,7 +299,7 @@ impl FoilApp {
         }
     }
     fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.refuse_during_export(cx) {
+        if self.refuse_during_recording(cx) || self.refuse_during_export(cx) {
             return false;
         }
         self.cancel_clip_gesture(cx);
@@ -297,6 +327,7 @@ impl FoilApp {
         self.cancel_replace(window, cx);
         self.cancel_adjustment(window, cx);
         self.stop_playback(cx);
+        self.reset_recording(cx);
 
         let wide = self.layout(window).wide_axis;
         let Self {
@@ -308,6 +339,8 @@ impl FoilApp {
             adjustments,
             import,
             clip_edit,
+            takes,
+            recording: _,
             _activation: _,
             waveforms,
             document,
@@ -337,12 +370,14 @@ impl FoilApp {
         *adjustments = Adjustments::new(current, window, cx);
         import.reset();
         *clip_edit = Some(ClipEditing::new(window, cx));
+        takes.reset();
         *selected = current
             .channels()
             .iter()
             .map(|channel| channel.id())
             .find(|channel| channel.is_source())
             .unwrap_or(ChannelId::Master);
+        takes.set_track(current, *selected);
         last_clips.clear();
         for clip in current.clips() {
             last_clips.entry(clip.channel()).or_insert(clip.id());
@@ -428,8 +463,14 @@ impl FoilApp {
     }
 
     pub(crate) fn clip_pointer_allowed(&self, window: &Window, cx: &App) -> bool {
+        self.layout(window).show_arrange && self.music_pointer_allowed(cx)
+    }
+
+    pub(crate) fn music_pointer_allowed(&self, cx: &App) -> bool {
         self.clip_edit.is_some()
-            && self.layout(window).show_arrange
+            && !self.recording_busy()
+            && !self.recording_modal()
+            && !self.takes.link_open()
             && !self.replacing()
             && !self.adjustments.editing()
             && !self.composing(cx)
@@ -450,6 +491,7 @@ impl FoilApp {
             self.end_adjustment_drag(window, cx);
         }
         self.selected = id;
+        self.sync_take_track();
         if self.clip_edit.is_some() {
             let primary = self
                 .last_clips
@@ -470,7 +512,7 @@ impl FoilApp {
         {
             self.last_clips.insert(id, clip);
         }
-        if self.clip_id().is_none() && self.panels.dock == Some(Dock::Edit) {
+        if !self.edit_available() && self.panels.dock == Some(Dock::Edit) {
             self.panels.set_dock(None);
         }
     }
@@ -489,26 +531,39 @@ impl FoilApp {
         self.select_channel(channel, window, cx);
     }
     pub fn execute(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
-        if self.replacing() {
+        if self.refuse_during_recording(cx) || self.replacing() {
             return;
         }
         let undo = matches!(command, Command::Undo);
         let import = matches!(command, Command::Import(_));
         let relink = matches!(command, Command::RelinkMedia(_));
         let history = self.session.history();
+        let changes_clips = |edit: Option<&ProjectEdit>| {
+            matches!(
+                edit,
+                Some(ProjectEdit::Clips(_) | ProjectEdit::RecordPass(_) | ProjectEdit::Comp(_))
+            )
+        };
+        // Adding a track changes the engine's track slots, so it reinstalls the project like an
+        // import instead of taking the same-tracks clip edit path; its errors still stay inline.
+        let add_track = matches!(command, Command::AddAudioTrack);
         let clip_edit = match command {
-            Command::EditClips(_) => true,
-            Command::Undo => matches!(history.past().last(), Some(ProjectEdit::Clips(_))),
-            Command::Redo => matches!(history.future().first(), Some(ProjectEdit::Clips(_))),
+            Command::EditClips(_) | Command::RecordPass(_) | Command::Comp(_) => true,
+            Command::Undo => changes_clips(history.past().last()),
+            Command::Redo => changes_clips(history.future().first()),
             _ => false,
         };
         let revision = self.session.revision();
-        let structure = self.session.structure_revision();
-        let old_selected_row = self.time.track_index(self.selected);
-        let old_clip_count = self.session.clips().len();
+        let basis = EditBasis {
+            structure: self.session.structure_revision(),
+            selected_row: self.time.track_index(self.selected),
+            clip_edit,
+            undo,
+            import_clip_index: import.then(|| self.session.clips().len()),
+        };
         let had_error = self.error.take().is_some();
         if let Err(error) = self.session.execute(command) {
-            if clip_edit {
+            if clip_edit || add_track {
                 self.error = Some(error.to_string().into());
                 cx.notify();
                 return;
@@ -536,21 +591,59 @@ impl FoilApp {
             return;
         }
 
+        self.finish_edit(basis, window, cx);
+        self.schedule_autosave(window, cx);
+    }
+
+    /// Only recording results may enter while ordinary project commands are blocked.
+    pub(crate) fn apply_recording_passes(
+        &mut self,
+        passes: impl ExactSizeIterator<Item = anyhow::Result<RecordedPass>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        let basis = EditBasis {
+            structure: self.session.structure_revision(),
+            selected_row: self.time.track_index(self.selected),
+            clip_edit: true,
+            undo: false,
+            import_clip_index: None,
+        };
+        let total = passes.len();
+        let result = passes.enumerate().try_for_each(|(ix, pass)| {
+            pass.and_then(|pass| Ok(self.session.execute(Command::RecordPass(pass))?))
+                .with_context(|| m::recording::pass_failure(ix, total))
+        });
+        if basis.structure != self.session.structure_revision() {
+            self.finish_edit(basis, window, cx);
+        }
+        result
+    }
+
+    fn finish_edit(&mut self, basis: EditBasis, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_clip_gesture(cx);
+        self.takes.clear_selection();
         self.cancel_import_for_edit(window, cx);
-        if structure != self.session.structure_revision() {
+        if basis.structure != self.session.structure_revision() {
             let history = self.session.history();
-            let applied = if undo {
+            let applied = if basis.undo {
                 history.future().first()
             } else {
                 history.past().last()
             };
-            let delta = match applied {
-                Some(ProjectEdit::Clips(delta)) => Some(Arc::clone(delta)),
+            let applied = applied.cloned();
+            let delta = match &applied {
+                Some(ProjectEdit::Clips(delta)) => Some(delta.as_ref()),
+                Some(ProjectEdit::RecordPass(delta) | ProjectEdit::Comp(delta)) => delta.clips(),
                 _ => None,
             };
-            let lost_channel = self.structure_changed(old_selected_row, clip_edit, window, cx);
-            if import && let Some(clip) = self.session.clips().get(old_clip_count) {
+            let lost_channel =
+                self.structure_changed(basis.selected_row, basis.clip_edit, window, cx);
+            if let Some(clip) = basis
+                .import_clip_index
+                .and_then(|ix| self.session.clips().get(ix))
+            {
                 let id = clip.id();
                 let channel = clip.channel();
                 let beat = clip.beat_range(self.session.tempo()).start;
@@ -564,11 +657,17 @@ impl FoilApp {
                 } else {
                     self.focus_timeline_channel(channel, window, cx);
                 }
+            } else if !basis.undo
+                && let Some(ProjectEdit::AddAudioTrack(channel)) = &applied
+            {
+                self.select_channel(channel.id(), window, cx);
             } else {
-                self.reconcile_clip_selection(delta.as_deref(), undo, lost_channel, window, cx);
+                self.reconcile_clip_selection(delta, basis.undo, lost_channel, window, cx);
             }
             self.sync_adjustments(window, cx);
-            self.refresh_waveforms(window);
+            if !self.recording_busy() {
+                self.refresh_waveforms(window);
+            }
         } else {
             self.mix_changed(window, cx);
         }
@@ -576,7 +675,6 @@ impl FoilApp {
             self.close_missing_media(window, cx);
         }
         self.sync_title(window);
-        self.schedule_autosave(window, cx);
         cx.notify();
     }
 
@@ -589,6 +687,7 @@ impl FoilApp {
     ) -> bool {
         self.time.clear_drop_preview();
         self.time.cancel_loop_drag();
+        self.reconcile_recording_tracks();
         if clip_edit && self.audio.as_ref().is_some_and(|audio| audio.project_ready) {
             self.normalize_audio_loop();
             let range = self.audio_loop();
@@ -622,6 +721,7 @@ impl FoilApp {
                 .track_near(old_selected_row.unwrap_or_default())
                 .unwrap_or(ChannelId::Master);
         }
+        self.reconcile_takes(window, cx);
         if let Some(waveforms) = &mut self.waveforms {
             waveforms.reconcile(&self.session);
         }
@@ -634,9 +734,12 @@ impl FoilApp {
     }
 
     pub fn show_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.clip_id().is_some() {
+        if self.edit_available() {
             self.cancel_clip_gesture(cx);
             self.end_adjustment_drag(window, cx);
+            if self.clip_id().is_none() {
+                self.takes.show();
+            }
             self.panels.set_dock(Some(Dock::Edit));
             self.refresh_waveforms(window);
             cx.notify();
@@ -647,11 +750,13 @@ impl FoilApp {
             || [&self.browser.input, &self.draft]
                 .iter()
                 .any(|i| i.focus_handle(cx).is_focused(w))
+            || self.recording_typing(w, cx)
     }
     pub(crate) fn composing(&self, cx: &App) -> bool {
         self.adjustments.composing(cx)
             || self.browser.input.read(cx).is_composing()
             || self.draft.read(cx).is_composing()
+            || self.recording_composing(cx)
     }
     fn navigate_history(&mut self, cmd: Command, w: &mut Window, cx: &mut Context<Self>) {
         if self.typing(w, cx) || self.composing(cx) || self.audio_modal() || self.replacing() {
@@ -669,6 +774,7 @@ impl FoilApp {
     }
     pub fn toggle_dock(&mut self, dock: Dock, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_clip_gesture(cx);
+        self.takes.clear_selection();
         self.cancel_adjustment(window, cx);
         if self.panels.dock == Some(dock) && self.layout(window).show_dock {
             self.panels.set_dock(None);
@@ -722,7 +828,8 @@ impl FoilApp {
     }
     fn toolbar(&self, l: Layout, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
-        let editable = self.clip_id().is_some();
+        let editable = self.edit_available();
+        let has_takes = self.has_selected_takes();
         let routed = self.channel_overview_open(l);
         let show_mixer = l.show_dock && l.dock >= 240. && self.panels.dock == Some(Dock::Mix);
         let history = self.session.history();
@@ -730,13 +837,29 @@ impl FoilApp {
         let import_enabled = self.allows_import();
         let add_enabled = import_enabled && self.selected.is_source();
         let output_enabled = self.allows_audio_output();
-        let loop_enabled = !demo && self.play_end_beat() > 0.;
+        let busy = self.recording_busy();
+        let click = self.recording.click();
+        let loop_enabled = !demo && !busy && self.play_end_beat() > 0.;
         let view = button("view", m::VIEW).dropdown_menu(move |mut menu, _, cx| {
             if !demo {
                 menu = menu
                     .menu_with_enable(m::import::IMPORT_WAV, Box::new(ImportWav), import_enabled)
                     .menu_with_enable(m::import::ADD_TO_TRACK, Box::new(AddToTrack), add_enabled)
                     .menu(m::import::OPEN_DEMO, Box::new(OpenDemo))
+                    .separator()
+                    .menu_with_enable(m::recording::ADD_TRACK, Box::new(AddAudioTrack), !busy)
+                    .menu_with_enable(m::recording::SETUP, Box::new(RecordingSetup), !busy)
+                    .menu_with_enable(
+                        m::transport::RECORD,
+                        Box::new(StartRecording { keyboard: false }),
+                        !busy,
+                    )
+                    .menu_with_check_and_disabled(
+                        m::transport::CLICK,
+                        click,
+                        Box::new(ToggleClick),
+                        busy,
+                    )
                     .separator()
                     .menu_with_enable(m::output::OPEN, Box::new(OpenOutput), output_enabled)
                     .menu_with_enable(
@@ -761,6 +884,7 @@ impl FoilApp {
                 .menu(m::OVERVIEW, Box::new(Overview))
                 .separator()
                 .menu_with_enable(m::EDIT, Box::new(Edit), editable)
+                .menu_with_enable(m::takes::SHOW, Box::new(ShowTakes), has_takes)
                 .menu(m::MIX, Box::new(Mix))
                 .menu_with_check_and_disabled(
                     m::CHANNEL_OVERVIEW,
@@ -798,7 +922,11 @@ impl FoilApp {
                         menu.menu_with_enable(m::project::NEW, Box::new(NewProject), replaceable)
                             .menu_with_enable(m::project::OPEN, Box::new(OpenProject), replaceable)
                             .separator()
-                            .menu_with_enable(m::project::SAVE, Box::new(SaveProject), enabled)
+                            .menu_with_enable(
+                                m::project::SAVE,
+                                Box::new(SaveProject),
+                                enabled || busy,
+                            )
                             .menu_with_enable(m::project::SAVE_AS, Box::new(SaveProjectAs), enabled)
                             .separator()
                             .map(|menu| {
@@ -827,6 +955,13 @@ impl FoilApp {
                 ))
             })
             .child(view)
+            .when(self.recording_report_available(), |bar| {
+                bar.child(
+                    button("recording-report", m::recording::STOP_DETAILS)
+                        .tab_stop(true)
+                        .on_click(cx.listener(|app, _, w, cx| app.open_recording_report(w, cx))),
+                )
+            })
             .when(!demo, |bar| {
                 bar.child(self.import_button("import-wav", m::import::IMPORT_WAV, false))
                     .children(self.clip_toolbar(l, cx))
@@ -1104,7 +1239,7 @@ impl FoilApp {
             .when(l.width >= 1120., |d| {
                 d.child(
                     button("edit", m::EDIT)
-                        .disabled(self.clip_id().is_none())
+                        .disabled(!self.edit_available())
                         .selected(self.panels.dock == Some(Dock::Edit))
                         .on_click(cx.listener(|a, _, w, cx| a.toggle_dock(Dock::Edit, w, cx))),
                 )
@@ -1193,6 +1328,8 @@ impl Render for FoilApp {
                     || self.import.modal()
                     || self.audio_modal()
                     || self.document.modal()
+                    || self.takes.link_open()
+                    || self.recording_modal()
                     || self.replacing()
                 {
                     "FoilModal"
@@ -1200,6 +1337,39 @@ impl Render for FoilApp {
                     "Foil"
                 },
             )
+            .on_key_down(cx.listener(|app, event: &KeyDownEvent, w, cx| {
+                if event.keystroke.key == "r"
+                    && !event.keystroke.modifiers.modified()
+                    && !app.recording_modal()
+                    && !app.audio_modal()
+                    && !app.document.modal()
+                    && !app.import.modal()
+                    && !app.takes.link_open()
+                    && !app.replacing()
+                    && !app.mixer.overlay_open()
+                    && !app.typing(w, cx)
+                    && !app.composing(cx)
+                {
+                    if !event.is_held {
+                        app.request_recording(w, cx);
+                    }
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(|app, _: &AddAudioTrack, w, cx| app.add_audio_track(w, cx)))
+            .on_action(cx.listener(|app, _: &RecordingSetup, w, cx| {
+                app.open_recording_setup(None, w, cx);
+            }))
+            .on_action(cx.listener(|app, action: &StartRecording, w, cx| {
+                // Actions dispatch before raw key events; let the keyboard path inspect
+                // KeyDownEvent::is_held before asking for microphone access.
+                if action.keyboard {
+                    cx.propagate();
+                } else if !app.composing(cx) {
+                    app.request_recording(w, cx);
+                }
+            }))
+            .on_action(cx.listener(|app, _: &ToggleClick, _, cx| app.toggle_click(cx)))
             .on_action(
                 cx.listener(|a, _: &UndoEdit, w, cx| a.navigate_history(Command::Undo, w, cx)),
             )
@@ -1213,8 +1383,10 @@ impl Render for FoilApp {
                 }
                 if !a.cancel_replace(w, cx)
                     && !a.close_missing_media(w, cx)
+                    && !a.close_link_tracks(w, cx)
                     && !a.close_export(w, cx)
                     && !a.close_audio_output(w, cx)
+                    && !a.close_recording_overlay(w, cx)
                     && !(a.import.modal() && a.cancel_import(w, cx))
                     && !a.cancel_adjustment(w, cx)
                     && !a.dismiss_mixer(w, cx)
@@ -1246,22 +1418,22 @@ impl Render for FoilApp {
                 }
             }))
             .on_action(cx.listener(|app, _: &NewProject, w, cx| {
-                if !app.composing(cx) && app.allows_document() {
+                if !app.composing(cx) && !app.refuse_during_recording(cx) && app.allows_document() {
                     app.request(Next::New, w, cx);
                 }
             }))
             .on_action(cx.listener(|app, _: &OpenProject, w, cx| {
-                if !app.composing(cx) && app.allows_document() {
+                if !app.composing(cx) && !app.refuse_during_recording(cx) && app.allows_document() {
                     app.request(Next::Open, w, cx);
                 }
             }))
             .on_action(cx.listener(|app, _: &SaveProject, w, cx| {
-                if !app.composing(cx) && app.allows_document() {
+                if !app.composing(cx) && (app.allows_document() || app.recording_busy()) {
                     app.save_project(false, None, w, cx);
                 }
             }))
             .on_action(cx.listener(|app, _: &SaveProjectAs, w, cx| {
-                if !app.composing(cx) && app.allows_document() {
+                if !app.composing(cx) && !app.refuse_during_recording(cx) && app.allows_document() {
                     app.save_project(true, None, w, cx);
                 }
             }))
@@ -1310,6 +1482,7 @@ impl Render for FoilApp {
                     a.toggle_dock(Dock::Edit, w, cx)
                 }
             }))
+            .on_action(cx.listener(|a, _: &ShowTakes, w, cx| a.show_takes(w, cx)))
             .on_action(cx.listener(|a, _: &Mix, w, cx| {
                 if !a.composing(cx) && !a.audio_modal() {
                     a.toggle_dock(Dock::Mix, w, cx)
@@ -1346,8 +1519,10 @@ impl Render for FoilApp {
             .children(self.numeric_overlay(window, cx))
             .children(self.import_overlay(cx))
             .children(self.output_overlay(cx))
+            .children(self.recording_overlay(cx))
             .children(self.replace_overlay(cx))
             .children(self.missing_overlay(cx))
+            .children(self.link_tracks_overlay(cx))
             .children(self.export_overlay(cx))
     }
 }

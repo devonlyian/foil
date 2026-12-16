@@ -1,8 +1,14 @@
 use std::{fs, io, time::Duration};
 
 use async_channel::Receiver;
+use foil_audio::recording::RecordingRegistration;
+use foil_project::session::storage::ProjectFile;
 
 use super::*;
+use crate::messages::recording as rm;
+
+mod recording;
+pub(super) use recording::RecordingRecovery;
 
 const AUTOSAVE_DELAY: Duration = Duration::from_secs(1);
 
@@ -51,6 +57,39 @@ impl DocumentState {
         })
         .detach();
         result
+    }
+
+    /// Publish a snapshot containing all applied passes before clearing the on-disk journal.
+    /// A failed write leaves the journal available for the next recovery attempt.
+    pub(crate) fn persist_recording_snapshot(
+        &mut self,
+        file: ProjectFile,
+        project: Option<&Path>,
+        registration: RecordingRegistration,
+        cx: &App,
+    ) -> Result<Receiver<Result<(), RecordingSnapshotFailure>>, RecordingSnapshotFailure> {
+        let target = project
+            .map(storage::recovery_path)
+            .or_else(|| untitled_recovery(cx))
+            .ok_or_else(|| RecordingSnapshotFailure::Write(rm::NO_RECOVERY_FOLDER.to_owned()))?;
+        if self.protected_recovery.contains(&target) {
+            return Err(RecordingSnapshotFailure::Write(
+                rm::SNAPSHOT_PROTECTED.to_owned(),
+            ));
+        }
+        let base = project.and_then(Path::parent).map(Path::to_owned);
+        self.autosave = None;
+        Ok(self.recovery_io(
+            move || {
+                storage::write_recovery(file, &target, base.as_deref()).map_err(|error| {
+                    RecordingSnapshotFailure::Write(rm::snapshot_error(&target, &error))
+                })?;
+                registration.release().map_err(|error| {
+                    RecordingSnapshotFailure::Release(rm::release_error(&target, &error))
+                })
+            },
+            cx,
+        ))
     }
 }
 
@@ -159,7 +198,7 @@ impl FoilApp {
 
     pub(super) fn discard_then(&mut self, next: Next, window: &mut Window, cx: &mut Context<Self>) {
         // Opening can still be canceled or fail. Keep recovery until the swap.
-        if matches!(next, Next::Open) {
+        if matches!(next, Next::Open | Next::RecoverRecording) {
             self.proceed(next, window, cx);
             return;
         }
@@ -255,14 +294,19 @@ impl FoilApp {
         }));
     }
 
-    pub(crate) fn offer_untitled_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.allows_document()
-            || self.document.path.is_some()
-            || self.session.dirty()
-            || !self.session.clips().is_empty()
-        {
+    pub(crate) fn offer_startup_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.allows_document() {
             return;
         }
+        if self.document.path.is_some() || self.session.dirty() || !self.session.clips().is_empty()
+        {
+            self.scan_recording_recovery(window, cx);
+        } else {
+            self.offer_untitled_recovery(window, cx);
+        }
+    }
+
+    fn offer_untitled_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = untitled_recovery(cx) else {
             return;
         };
@@ -276,12 +320,15 @@ impl FoilApp {
                 if !app.current(id) {
                     return;
                 }
-                if let Some(path) = recovery
-                    && app.session.revision() == id.revision
-                {
-                    app.prompt_recovery(id, None, path, window, cx);
-                } else {
-                    app.document.clear_request();
+                match recovery {
+                    Some(path) if app.session.revision() == id.revision => {
+                        app.prompt_recovery(id, None, path, window, cx);
+                    }
+                    other => {
+                        app.document.protected_recovery.extend(other);
+                        app.document.clear_request();
+                        app.scan_recording_recovery(window, cx);
+                    }
                 }
                 cx.notify();
             })
@@ -319,6 +366,10 @@ impl FoilApp {
             view.update_in(cx, |app, window, cx| {
                 app.document.prompt = None;
                 if !app.open_request_current(id, cx) {
+                    if project.is_none() && app.document.busy.is_none() {
+                        app.document.protected_recovery.insert(recovery);
+                        app.scan_recording_recovery(window, cx);
+                    }
                     return;
                 }
                 // Discarding Untitled recovery only deletes the file; nothing is opening.
@@ -332,7 +383,13 @@ impl FoilApp {
                         }
                     }
                     Ok(1) => app.discard_open_recovery(id, project, recovery, window, cx),
-                    _ => app.document.clear_request(),
+                    _ => {
+                        app.document.clear_request();
+                        if project.is_none() {
+                            app.document.protected_recovery.insert(recovery);
+                            app.scan_recording_recovery(window, cx);
+                        }
+                    }
                 }
                 cx.notify();
             })
@@ -358,6 +415,8 @@ impl FoilApp {
             view.update_in(cx, |app, window, cx| {
                 if result.is_ok() {
                     app.document.protected_recovery.remove(&recovery);
+                } else if project.is_none() {
+                    app.document.protected_recovery.insert(recovery.clone());
                 }
                 let notice = result.err().map(|error| m::discard_error(&error).into());
                 if app.open_request_current(id, cx) {
@@ -367,7 +426,10 @@ impl FoilApp {
                     }
                     app.document.clear_request();
                     app.document.status = notice;
+                    app.scan_recording_recovery(window, cx);
                     cx.notify();
+                } else if project.is_none() && app.document.busy.is_none() {
+                    app.scan_recording_recovery(window, cx);
                 }
             })
             .ok();
@@ -392,6 +454,10 @@ impl FoilApp {
             let (path, result) = load.await;
             view.update_in(cx, |app, window, cx| {
                 if !app.open_request_current(id, cx) {
+                    if app.document.busy.is_none() {
+                        app.document.protected_recovery.insert(path);
+                        app.scan_recording_recovery(window, cx);
+                    }
                     return;
                 }
                 match result
@@ -400,7 +466,7 @@ impl FoilApp {
                     Ok(mut session) => {
                         session.mark_unsaved();
                         app.replace_session(session, None, window, cx);
-                        app.open_missing_media(window, cx);
+                        app.scan_recording_recovery(window, cx);
                     }
                     Err(error) => app.quarantine_recovery(
                         id,
@@ -469,6 +535,7 @@ impl FoilApp {
                     RecoveryFailure::Untitled(_) => {
                         app.document.clear_request();
                         app.document.status = Some(notice.into());
+                        app.scan_recording_recovery(window, cx);
                         cx.notify();
                     }
                 }

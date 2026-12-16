@@ -8,7 +8,10 @@ use thiserror::Error;
 
 mod write;
 
-pub use write::{WavSpec, WavWriter};
+pub use write::{
+    RECORDING_HEADER_BYTES, RecordingWriter, WavSpec, WavWriter, copy_recording_prefix,
+    recording_frames, recording_max_frames,
+};
 
 pub const SAMPLE_RATES_HZ: [u32; 13] = [
     8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 88_200, 96_000, 176_400,

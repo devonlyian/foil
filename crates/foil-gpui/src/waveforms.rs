@@ -52,6 +52,7 @@ struct Source {
     key: SourceKey,
     fingerprint: u64,
     media: MediaSource,
+    demand_only: bool,
     #[cfg(test)]
     build_steps: std::sync::atomic::AtomicUsize,
 }
@@ -195,30 +196,33 @@ impl Waveforms {
     }
 
     pub(crate) fn reconcile(&mut self, session: &Session) {
-        let used: HashSet<_> = session
-            .clips()
-            .iter()
-            .filter_map(|clip| match clip.material() {
-                Material::Wav(id) => Some(*id),
-                _ => None,
-            })
-            .collect();
-        if used.len() == self.sources.len()
-            && self.sources.iter().all(|source| {
-                source.key.origin == session.origin()
-                    && used.contains(&source.key.media)
-                    && session.media(source.key.media).is_some_and(|media| {
-                        media.fingerprint() == source.media.fingerprint()
-                            && media.is_offline() == source.media.is_offline()
-                    })
-            })
+        // A run may contain hours of source material across many takes. Build
+        // its peaks only for the regions requested by visible surfaces.
+        let take_media: HashSet<_> = session.takes().iter().map(|take| take.media()).collect();
+        fn signature(media: &MediaSource, demand_only: bool) -> (MediaId, &SourceInfo, bool, bool) {
+            (
+                media.id(),
+                media.fingerprint(),
+                media.is_offline(),
+                demand_only,
+            )
+        }
+        if self
+            .sources
+            .first()
+            .is_none_or(|source| source.key.origin == session.origin())
+            && self
+                .sources
+                .iter()
+                .map(|source| signature(&source.media, source.demand_only))
+                .eq(session
+                    .media_in_use()
+                    .map(|media| signature(media, take_media.contains(&media.id()))))
         {
             return;
         }
         self.sources = session
-            .media_sources()
-            .iter()
-            .filter(|media| used.contains(&media.id()))
+            .media_in_use()
             .map(|media| {
                 let mut hash = DefaultHasher::new();
                 media.fingerprint().hash(&mut hash);
@@ -229,6 +233,7 @@ impl Waveforms {
                     },
                     fingerprint: hash.finish(),
                     media: media.clone(),
+                    demand_only: take_media.contains(&media.id()),
                     #[cfg(test)]
                     build_steps: Default::default(),
                 }
@@ -395,7 +400,24 @@ impl WaveSpan {
         let Material::Wav(media) = clip.material() else {
             return None;
         };
-        let source = clip.source_frame_bounds()?;
+        Self::from_frames(
+            *media,
+            clip.source_frame_bounds()?,
+            clip.source_frames()?,
+            beats,
+            visible,
+            device_width,
+        )
+    }
+
+    pub(crate) fn from_frames(
+        media: MediaId,
+        source: Range<f64>,
+        clip_frames: Range<u64>,
+        beats: &Range<f64>,
+        visible: Range<f64>,
+        device_width: f64,
+    ) -> Option<Self> {
         let visible = visible.start.max(beats.start)..visible.end.min(beats.end);
         if visible.is_empty() || device_width <= 0. {
             return None;
@@ -403,7 +425,6 @@ impl WaveSpan {
         let frames_per_beat = (source.end - source.start) / (beats.end - beats.start);
         let start = source.start + (visible.start - beats.start) * frames_per_beat;
         let end = source.end - (beats.end - visible.end) * frames_per_beat;
-        let clip_frames = clip.source_frames()?;
         let frames =
             (start.floor() as u64).max(clip_frames.start)..(end.ceil() as u64).min(clip_frames.end);
         if frames.is_empty() {
@@ -413,7 +434,7 @@ impl WaveSpan {
         // the requested bucket within the levels built for the source.
         let level = level_for_frames_per_pixel((end - start) / device_width.max(1.));
         Some(Self {
-            media: *media,
+            media,
             start,
             end,
             frames,
@@ -678,19 +699,15 @@ async fn run(work: Receiver<Work>, updates: Sender<Update>, cancelled: Arc<Atomi
         // Load disk hits once for this viewport. A high-level miss can span many
         // base tiles; don't keep looking up unrelated misses as it progresses.
         if std::mem::take(&mut changed_demand) {
-            // A cache hit can't make a missing source available. Check every source
-            // on a new structure, and the requested sources before reusing tiles.
-            let validate_all = validated_version.replace(current.version) != Some(current.version);
+            // A cache hit can't make a missing source available. Validate eagerly
+            // built sources on a new structure, and any requested source before reuse.
+            let new_structure = validated_version.replace(current.version) != Some(current.version);
             demanded_media.clear();
-            if !validate_all {
-                demanded_media.extend(current.demand.iter().map(|key| key.source_id.media));
-                demanded_media.extend(current.edges.iter().map(|key| key.source_id.media));
-            }
-            for source in current
-                .sources
-                .iter()
-                .filter(|source| validate_all || demanded_media.contains(&source.key.media))
-            {
+            demanded_media.extend(current.demand.iter().map(|key| key.source_id.media));
+            demanded_media.extend(current.edges.iter().map(|key| key.source_id.media));
+            for source in current.sources.iter().filter(|source| {
+                (new_structure && !source.demand_only) || demanded_media.contains(&source.key.media)
+            }) {
                 if cancelled.load(Ordering::Relaxed) {
                     return;
                 }
@@ -819,7 +836,7 @@ async fn run(work: Receiver<Work>, updates: Sender<Update>, cancelled: Arc<Atomi
                 }
             }
         } else if let Some(source) = current.sources.get(next_source) {
-            if failed.contains(&source.key.media) {
+            if source.demand_only || failed.contains(&source.key.media) {
                 next_source += 1;
                 sequential = None;
                 continue;

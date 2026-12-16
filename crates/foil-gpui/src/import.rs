@@ -253,6 +253,8 @@ fn check_files(
 impl FoilApp {
     pub(crate) fn allows_import(&self) -> bool {
         !self.session.is_demo()
+            && !self.recording_busy()
+            && !self.recording_modal()
             && !self.replacing()
             && !self.import.busy()
             && !self.import.modal()
@@ -323,7 +325,10 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.allows_import() || selected_track && !self.selected.is_source() {
+        if self.refuse_during_recording(cx)
+            || !self.allows_import()
+            || selected_track && !self.selected.is_source()
+        {
             return;
         }
         let target = ImportTarget {
@@ -377,7 +382,7 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if paths.is_empty() || !self.allows_import() {
+        if paths.is_empty() || self.refuse_during_recording(cx) || !self.allows_import() {
             return;
         }
         self.start_request(target, ImportStage::Checking, window.focused(cx));

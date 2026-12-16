@@ -833,6 +833,25 @@ impl FoilApp {
                     .text_color(colors.secondary)
                     .child(self.audio_route(channel)),
             );
+            if matches!(id, ChannelId::Audio(_)) {
+                use crate::messages::recording as rec;
+                let route = self.recording.track(id).map_or_else(
+                    || rec::NO_ROUTE.to_owned(),
+                    |mapping| rec::route(mapping.route()),
+                );
+                content = content.child(
+                    section(rec::RECORDING_INPUT, colors)
+                        .child(div().text_color(colors.secondary).child(route))
+                        .child(
+                            button("inspector-recording-setup", rec::SETUP)
+                                .tab_stop(true)
+                                .disabled(self.recording_busy())
+                                .on_click(cx.listener(move |app, _, w, cx| {
+                                    app.open_recording_setup(Some(id), w, cx)
+                                })),
+                        ),
+                );
+            }
         }
         let clip_selection = self
             .clip_edit

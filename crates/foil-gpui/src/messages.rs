@@ -7,6 +7,8 @@ pub(crate) mod import;
 pub(crate) mod mixer;
 pub(crate) mod output;
 pub(crate) mod project;
+pub(crate) mod recording;
+pub(crate) mod takes;
 pub(crate) mod timeline;
 pub(crate) mod transport;
 pub const VISUAL: &str = "Visual only · No audio or disk save";

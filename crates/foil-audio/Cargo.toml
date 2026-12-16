@@ -18,9 +18,16 @@ async-channel.workspace = true
 cpal.workspace = true
 clack-host.workspace = true
 thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-av-foundation.workspace = true
+block2.workspace = true
+objc2.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 stats_alloc.workspace = true
 
 [[test]]

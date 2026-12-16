@@ -1,7 +1,10 @@
 use std::{fs, path::Path};
 
 use foil_dsp::wav::{SampleFormat, WavInfo, WavReader};
-use foil_project::session::{ChannelId, Command, Param, Placement};
+use foil_project::session::{
+    ChannelId, Command, CompSelection, Param, PcmFormat, Placement, RecordedPass, RecordedTrack,
+    storage::{read_project, write_recovery},
+};
 
 use super::*;
 use crate::project::tests::*;
@@ -104,6 +107,94 @@ fn float_export_matches_playback_at_44_1_and_48_khz() {
         assert!(!summary.clipped());
         assert_audio(&exported, &render_from(&session, hz, 0));
     }
+}
+
+#[test]
+fn only_the_active_comp_plays_and_exports_after_reopening() {
+    const LENGTH: u64 = 257;
+    let dir = tempfile::tempdir().unwrap();
+    let source = |name, sample: [f32; 2]| {
+        let path = dir.path().join(name);
+        let mut writer = WavWriter::new(
+            File::create(&path).unwrap(),
+            WavSpec {
+                sample_rate_hz: RATE_HZ,
+                sample_format: SampleFormat::Float32,
+                frame_count: LENGTH * 2,
+            },
+        )
+        .unwrap();
+        writer.write_frames(&[sample; LENGTH as usize]).unwrap();
+        writer
+            .write_frames(&[[-sample[1], -sample[0]]; LENGTH as usize])
+            .unwrap();
+        drop(writer.finish().unwrap());
+        let path = path.canonicalize().unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        foil_project::session::SourceInfo::new(
+            path,
+            meta.len(),
+            meta.modified().unwrap(),
+            RATE_HZ,
+            2,
+            LENGTH * 2,
+            PcmFormat::F32,
+        )
+    };
+    let first = source("a.wav", [0.25, -0.125]);
+    let other = source("b.wav", [0.25, -0.5]);
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = sources(&session)[0];
+    for (source, source_start, active) in [
+        (first.clone(), Time::ZERO, true),
+        (other.clone(), time(LENGTH), false),
+    ] {
+        let pass = RecordedPass::new(
+            session.origin(),
+            session.revision(),
+            Time::ZERO..time(LENGTH),
+            vec![RecordedTrack::new(track, source, source_start)],
+        )
+        .with_activation(active);
+        session.execute(Command::RecordPass(pass)).unwrap();
+    }
+
+    let settings = settings(None, RATE_HZ, ExportDepth::Float32);
+    let baseline = dir.path().join("baseline.wav");
+    let snapshot = session.to_project_file().unwrap();
+    let offline =
+        Session::from_project_file(snapshot, None, vec![Some(first.clone()), None]).unwrap();
+    let err = job(&offline, &settings)
+        .start(other.path(), None)
+        .err()
+        .unwrap();
+    assert!(matches!(err, ExportError::SourceMedia));
+    run(job(&offline, &settings), &baseline).unwrap();
+    assert_eq!(read_wav(&baseline).1, vec![[0.25, -0.125]; LENGTH as usize]);
+
+    let cut = 113;
+    let selection = CompSelection::new(&session, session.takes()[1].id(), time(cut)..time(LENGTH));
+    session.execute(Command::Comp(selection)).unwrap();
+    let saved = dir.path().join("song.foil-recovery");
+    write_recovery(session.to_project_file().unwrap(), &saved, saved.parent()).unwrap();
+    let file = read_project(&saved).unwrap();
+    let resolved = file.resolve_media(saved.parent(), |path| {
+        [&first, &other]
+            .into_iter()
+            .find(|source| source.path() == path)
+            .cloned()
+    });
+    let restored = Session::from_project_file(file, saved.parent(), resolved).unwrap();
+    let exported = dir.path().join("comp.wav");
+    run(job(&restored, &settings), &exported).unwrap();
+    let (_, samples) = read_wav(&exported);
+    assert_eq!(samples[..cut as usize], vec![[0.25, -0.125]; cut as usize]);
+    assert_eq!(
+        samples[cut as usize..],
+        vec![[0.5, -0.25]; (LENGTH - cut) as usize]
+    );
+    assert_audio(&samples, &render_from(&restored, RATE_HZ, 0));
 }
 
 #[test]

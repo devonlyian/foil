@@ -213,12 +213,20 @@ impl AudioWindow {
             .is_some_and(|dialog| dialog.pending.is_some())
     }
 
-    fn poll(&mut self, now: Instant) -> bool {
+    fn poll(&mut self, now: Instant) -> (bool, bool, Option<Arc<str>>) {
         let elapsed = now.saturating_duration_since(self.last_poll);
         self.last_poll = now;
         let mut changed = false;
+        let mut input_invalidated = false;
+        let mut input_error = None;
         if let Some(engine) = &mut self.engine {
             let mut status = engine.poll();
+            if self.status.input_error_serial != status.input_error_serial {
+                input_error = status.input_last_error.clone();
+            }
+            input_invalidated = input_error.is_some()
+                || (self.status.selected.is_some() && self.status.selected != status.selected)
+                || (self.status.state != status.state && status.state == PlaybackState::Fault);
             for meter in self.meters.values_mut() {
                 let before = *meter;
                 meter.advance(None, elapsed);
@@ -249,7 +257,7 @@ impl AudioWindow {
             changed |= self.status != status;
             self.status = status;
         }
-        changed
+        (changed, input_invalidated, input_error)
     }
 
     pub(crate) fn set_project(&mut self, session: &Session) {
@@ -311,6 +319,7 @@ impl FoilApp {
     }
 
     pub(crate) fn release_audio(&mut self, cx: &mut App) {
+        self.recording = crate::recording::RecordingState::new(cx);
         let Some(audio) = &mut self.audio else { return };
         audio.notifications = None;
         audio._panic_key = None;
@@ -345,7 +354,7 @@ impl FoilApp {
         let Some(audio) = &mut self.audio else {
             return false;
         };
-        let changed = audio.poll(cx.background_executor().now());
+        let (changed, clear_monitors, input_error) = audio.poll(cx.background_executor().now());
         if audio.project_ready {
             self.transport.beat = self.session.tempo().beat_at(audio.status.position());
         }
@@ -353,17 +362,35 @@ impl FoilApp {
             audio.status.state,
             PlaybackState::Opening | PlaybackState::Buffering | PlaybackState::Playing
         );
+        let buffering = matches!(
+            audio.status.state,
+            PlaybackState::Opening | PlaybackState::Buffering
+        ) || self.recording_busy();
+        if clear_monitors {
+            self.clear_input_monitors();
+        }
+        if let Some(error) = input_error {
+            self.recording_error(error.to_string(), cx);
+        }
+        self.update_recording_elapsed();
+        self.sync_recording_timeline();
         if let Some(waves) = &mut self.waveforms {
-            waves.set_buffering(matches!(
-                audio.status.state,
-                PlaybackState::Opening | PlaybackState::Buffering
-            ));
+            waves.set_buffering(buffering);
         }
         changed
     }
 
     pub(crate) fn audio_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = self.sync_audio_status(cx);
+        if let Some(result) = self
+            .audio
+            .as_mut()
+            .and_then(|audio| audio.engine.as_mut())
+            .and_then(AudioEngine::take_recording_result)
+        {
+            self.receive_recording_result(result, window, cx);
+            changed = true;
+        }
         let mut finish_apply = false;
         if let Some(audio) = &mut self.audio {
             let finished = audio
@@ -393,10 +420,11 @@ impl FoilApp {
         }
         let follows = self.audio.as_ref().is_some_and(|audio| {
             audio.follow
-                && matches!(
-                    audio.status.state,
-                    PlaybackState::Playing | PlaybackState::Ended
-                )
+                && (self.recording_busy()
+                    || matches!(
+                        audio.status.state,
+                        PlaybackState::Playing | PlaybackState::Ended
+                    ))
         });
         let paged = follows && !self.time.gesturing() && self.time.follow(self.transport.beat);
         if paged {
@@ -416,10 +444,12 @@ impl FoilApp {
             audio.status.panic_latched = true;
             audio.status.state = PlaybackState::Stopped;
             self.transport.playing = false;
-            if let Some(waves) = &mut self.waveforms {
-                waves.set_buffering(false);
+            let same_window = audio.window.window_id() == window.window_handle().window_id();
+            if same_window {
+                self.dismiss_monitor_confirmation(window, cx);
             }
-            if audio.window.window_id() == window.window_handle().window_id() {
+            self.clear_input_monitors();
+            if same_window {
                 self.cancel_replace(window, cx);
             } else if let Some(edit) = &mut self.clip_edit {
                 edit.pending = None;
@@ -455,6 +485,8 @@ impl FoilApp {
 
     pub(crate) fn allows_audio_output(&self) -> bool {
         self.audio.is_some()
+            && !self.recording_busy()
+            && !self.recording_modal()
             && !self.replacing()
             && !self.audio_modal()
             && !self.document.modal()
@@ -465,7 +497,7 @@ impl FoilApp {
     }
 
     pub(crate) fn open_audio_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.allows_audio_output() {
+        if self.refuse_during_recording(cx) || !self.allows_audio_output() {
             return;
         }
         self.cancel_clip_gesture(cx);
@@ -561,6 +593,7 @@ impl FoilApp {
         let Some(engine) = &mut audio.engine else {
             return;
         };
+        let changed = audio.status.selected.as_ref() != Some(&draft);
         let result = engine.select_output(draft);
         let accepted = result.is_ok();
         audio.record(result);
@@ -568,6 +601,9 @@ impl FoilApp {
             audio.refresh(true);
         } else if let Some(dialog) = &mut audio.dialog {
             dialog.details = true;
+        }
+        if accepted && changed {
+            self.clear_input_monitors();
         }
         self.audio_update(window, cx);
         cx.notify();
@@ -919,7 +955,12 @@ impl FoilApp {
     }
 }
 
-fn set_output_draft(app: &mut FoilApp, choice: OutputChoice, cx: &mut Context<FoilApp>) {
+fn set_output_draft(
+    app: &mut FoilApp,
+    choice: OutputChoice,
+    _: &mut Window,
+    cx: &mut Context<FoilApp>,
+) {
     if let Some(dialog) = app.audio.as_mut().and_then(|audio| audio.dialog.as_mut()) {
         dialog.draft = Some(choice);
         dialog.edited = true;
@@ -934,7 +975,7 @@ pub(crate) fn choice_row<T: Clone + 'static>(
     value: String,
     choices: Vec<(String, bool, Option<T>)>,
     disabled: bool,
-    pick: fn(&mut FoilApp, T, &mut Context<FoilApp>),
+    pick: fn(&mut FoilApp, T, &mut Window, &mut Context<FoilApp>),
     cx: &mut Context<FoilApp>,
 ) -> Div {
     let view = cx.weak_entity();
@@ -954,9 +995,10 @@ pub(crate) fn choice_row<T: Clone + 'static>(
                         PopupMenuItem::new(name.clone())
                             .checked(*checked)
                             .disabled(choice.is_none())
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 if let Some(choice) = choice.clone() {
-                                    view.update(cx, |app, cx| pick(app, choice, cx)).ok();
+                                    view.update(cx, |app, cx| pick(app, choice, window, cx))
+                                        .ok();
                                 }
                             }),
                     );

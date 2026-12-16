@@ -19,7 +19,7 @@ use gpui_kit::{
 use crate::{
     arrange::{FoilApp, button, column, row},
     layout::Layout,
-    messages::transport as m,
+    messages::{recording as rec, transport as m},
     theme::{MONO, palette, unit},
 };
 
@@ -119,6 +119,9 @@ impl Transport {
 
 impl FoilApp {
     pub(crate) fn seek(&mut self, beat: f64, cx: &mut Context<Self>) {
+        if self.refuse_during_recording(cx) || self.recording_modal() {
+            return;
+        }
         if !self.session.is_demo() {
             let tempo = self.session.tempo();
             let Ok(at) = tempo.time_at(self.cursor_beat(beat)) else {
@@ -157,6 +160,9 @@ impl FoilApp {
     }
 
     pub(crate) fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        if self.stop_live_recording(cx) {
+            return;
+        }
         if self.transport.playing {
             self.stop_playback(cx);
             return;
@@ -211,6 +217,9 @@ impl FoilApp {
     }
 
     pub(crate) fn stop_playback(&mut self, cx: &mut Context<Self>) {
+        if self.stop_live_recording(cx) {
+            return;
+        }
         if let Some(engine) = self.audio.as_mut().and_then(|audio| audio.engine.as_mut()) {
             if self.transport.playing {
                 engine.stop();
@@ -234,7 +243,11 @@ impl FoilApp {
 
     fn audio_clock_active(&self) -> bool {
         self.audio.as_ref().is_some_and(|audio| {
-            self.transport.playing || audio.decay_pending() || audio.task_pending()
+            self.transport.playing
+                || audio.decay_pending()
+                || audio.task_pending()
+                || self.recording_busy()
+                || audio.status.monitoring
         })
     }
 
@@ -333,6 +346,9 @@ impl FoilApp {
     }
 
     fn toggle_loop(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_during_recording(cx) || self.recording_modal() {
+            return;
+        }
         if self.session.is_demo() || self.session.end_time() != Time::ZERO {
             self.transport.looping = !self.transport.looping;
             if !self.session.is_demo() {
@@ -356,6 +372,9 @@ impl FoilApp {
     }
 
     pub(crate) fn set_audio_loop_beats(&mut self, start: f64, end: f64, cx: &mut Context<Self>) {
+        if self.refuse_during_recording(cx) || self.recording_modal() {
+            return;
+        }
         if let (Some(start), Some(end)) =
             (self.snapped_loop_time(start), self.snapped_loop_time(end))
         {
@@ -381,7 +400,9 @@ impl FoilApp {
     }
 
     pub(crate) fn set_loop_edge(&mut self, end: bool, window: &Window, cx: &mut Context<Self>) {
-        if self.typing(window, cx)
+        if self.refuse_during_recording(cx)
+            || self.recording_modal()
+            || self.typing(window, cx)
             || self.composing(cx)
             || self.replacing()
             || self.audio_modal()
@@ -402,7 +423,9 @@ impl FoilApp {
     }
 
     pub(crate) fn set_whole_loop(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.session.is_demo()
+        if self.refuse_during_recording(cx)
+            || self.recording_modal()
+            || self.session.is_demo()
             || self.typing(window, cx)
             || self.composing(cx)
             || self.replacing()
@@ -421,11 +444,14 @@ impl FoilApp {
 
     pub(crate) fn transport_controls(&self, l: Layout, cx: &mut Context<Self>) -> AnyElement {
         static DEMO_TEMPO: LazyLock<String> = LazyLock::new(|| m::tempo(BPM));
-        static AUDIO_TEMPO: LazyLock<String> = LazyLock::new(|| m::tempo(120.));
+        let audio_tempo = m::tempo(f64::from(self.session.tempo().bpm()));
         let demo = self.session.is_demo();
         let empty = !demo && self.play_end_beat() == 0.;
         let p = palette(cx);
         let playing = self.transport.playing;
+        let recording = self.recording_busy();
+        let hide_secondary = recording && l.compact_transport();
+        let recording_status = self.recording_status();
         let looping = self.transport.looping;
         let at_end = demo && self.transport.beat == DETAIL_END;
         let audio_unavailable = self
@@ -487,17 +513,19 @@ impl FoilApp {
             .child(
                 row()
                     .gap_1()
-                    .child(
-                        button("return", m::RETURN)
-                            .accessibility_label(m::RETURN_TO_START)
-                            .tooltip(m::RETURN_TO_START)
-                            .tab_stop(true)
-                            .on_click(cx.listener(|app, _, _, cx| app.seek(0., cx))),
-                    )
+                    .when(!hide_secondary, |controls| {
+                        controls.child(
+                            button("return", m::RETURN)
+                                .accessibility_label(m::RETURN_TO_START)
+                                .tooltip(m::RETURN_TO_START)
+                                .tab_stop(true)
+                                .on_click(cx.listener(|app, _, _, cx| app.seek(0., cx))),
+                        )
+                    })
                     .child(
                         transport_icon("stop", IconName::Square, m::STOP)
                             .tooltip(m::STOP)
-                            .disabled(!playing)
+                            .disabled(!playing && !recording)
                             .on_click(cx.listener(|app, _, _, cx| app.stop_playback(cx))),
                     )
                     .child(
@@ -512,35 +540,72 @@ impl FoilApp {
                             } else {
                                 play_label
                             })
-                            .disabled(empty || audio_unavailable || at_end && !playing)
+                            .disabled(recording || empty || audio_unavailable || at_end && !playing)
                             .on_click(cx.listener(|app, _, _, cx| app.toggle_play(cx))),
                     )
-                    .when(!l.compact_transport(), |d| {
-                        d.child(button("record", m::RECORD).disabled(true).tooltip(if demo {
-                            m::RECORD_UNAVAILABLE
-                        } else {
-                            m::RECORD_UNIMPLEMENTED
-                        }))
-                    })
                     .child(
-                        button("loop", if looping { m::LOOP_ON } else { m::LOOP_OFF })
-                            .accessibility_label(m::LOOP)
+                        button("record", m::RECORD)
                             .tab_stop(true)
-                            .selected(looping)
-                            .toggled(looping)
-                            .disabled(empty)
-                            .tooltip(loop_tooltip)
-                            .on_click(cx.listener(|app, _, _, cx| app.toggle_loop(cx))),
+                            .toggled(recording)
+                            .selected(recording)
+                            .disabled(demo || recording)
+                            .tooltip(if demo {
+                                m::RECORD_UNAVAILABLE
+                            } else {
+                                rec::RECORD_SHORTCUT
+                            })
+                            .on_click(
+                                cx.listener(|app, _, window, cx| app.request_recording(window, cx)),
+                            ),
                     )
+                    .when(!hide_secondary, |controls| {
+                        controls.child(
+                            button("loop", if looping { m::LOOP_ON } else { m::LOOP_OFF })
+                                .accessibility_label(m::LOOP)
+                                .tab_stop(true)
+                                .selected(looping)
+                                .toggled(looping)
+                                .disabled(empty || recording)
+                                .tooltip(loop_tooltip)
+                                .on_click(cx.listener(|app, _, _, cx| app.toggle_loop(cx))),
+                        )
+                    })
                     .when(!l.compact_transport(), |d| {
-                        d.child(button("click", m::CLICK).disabled(true).tooltip(if demo {
-                            m::CLICK_UNAVAILABLE
-                        } else {
-                            m::CLICK_UNIMPLEMENTED
-                        }))
+                        d.child(
+                            button("click", m::CLICK)
+                                .tab_stop(true)
+                                .selected(self.recording.click())
+                                .toggled(self.recording.click())
+                                .disabled(demo || recording)
+                                .tooltip(if demo { m::CLICK_UNAVAILABLE } else { m::CLICK })
+                                .on_click(cx.listener(|app, _, _, cx| app.toggle_click(cx))),
+                        )
                     }),
             )
-            .when(!l.compact_transport(), |d| {
+            .when_some(recording_status, |d, (status, elapsed)| {
+                let label = if elapsed.is_empty() {
+                    status.clone()
+                } else {
+                    format!("{status} · {elapsed}")
+                };
+                d.child(
+                    column()
+                        .id("recording-status")
+                        .test_support()
+                        .role(Role::Status)
+                        .aria_label(label)
+                        .w(unit(136.))
+                        .flex_none()
+                        .child(status)
+                        .child(
+                            gpui_kit::div()
+                                .font_family(MONO)
+                                .text_color(p.secondary)
+                                .child(elapsed),
+                        ),
+                )
+            })
+            .when(!l.compact_transport() && !recording, |d| {
                 d.child(
                     row()
                         .gap_2()
@@ -549,7 +614,7 @@ impl FoilApp {
                             Label::new(if demo {
                                 DEMO_TEMPO.as_str()
                             } else {
-                                AUDIO_TEMPO.as_str()
+                                audio_tempo.as_str()
                             })
                             .text_color(p.secondary),
                         )

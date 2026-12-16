@@ -9,8 +9,9 @@ use std::{
 };
 
 use foil_audio::{
-    AudioEngine, AudioError, ManualOutput, MediaKey, PlaybackState, SourceError, SourceOpener,
-    SourceReader, TICKS_PER_SECOND,
+    AudioEngine, AudioError, BufferChoice, InputChoice, InputRoute, InputSetup, ManualOutput,
+    MediaKey, PlaybackState, RecordSchedule, RecordingDestination, RecordingEnd, RecordingPlan,
+    SourceError, SourceOpener, SourceReader, TICKS_PER_SECOND, TrackInput,
 };
 use foil_project::{
     session::{
@@ -235,4 +236,136 @@ fn production_callback_does_not_allocate_reallocate_or_free() {
     let status = engine.poll();
     assert_eq!(status.position_frames, Some(16_384 % 3));
     assert_eq!(status.meters.unwrap().master().peak, [0.25; 2]);
+
+    recording_callbacks(&directory, &mut engine, &mut device, &mut out);
+}
+
+fn recording_callbacks(
+    directory: &tempfile::TempDir,
+    engine: &mut AudioEngine,
+    device: &mut ManualOutput,
+    out: &mut [f32],
+) {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    engine.set_project(&session).unwrap();
+    let catalog = engine.poll().input_catalog;
+    let choice = InputChoice::new(catalog.devices[0].id.clone(), 1, BufferChoice::Default);
+    let setup = InputSetup::new(
+        choice,
+        vec![TrackInput::new(track, InputRoute::Mono(0), true, true)],
+        0,
+    );
+    engine.set_input(Some(setup.clone())).unwrap();
+    while device.pump() {}
+    let input = [0.25_f32; 4097];
+    let ns = |frame| frame * 1_000_000_000 / 48_000;
+    let io_callbacks =
+        |device: &mut ManualOutput, input: &[f32], capture_ns, out: &mut [f32], playback_ns| {
+            let stats = {
+                let region = Region::new(ALLOCATOR);
+                device.capture_at(input, 1, capture_ns);
+                device.render_at(out, 4, playback_ns);
+                region.change()
+            };
+            assert_eq!(
+                (stats.allocations, stats.reallocations, stats.deallocations),
+                (0, 0, 0)
+            );
+        };
+
+    let mut frame = 256;
+    device.capture_at(&input[..128], 1, 0);
+    device.capture_at(&input[..128], 1, ns(128));
+    let mut heard_monitor = false;
+    let mono = 0.25 * std::f32::consts::FRAC_1_SQRT_2;
+    for frames in [1, 63, 128, 257, 4097] {
+        io_callbacks(
+            device,
+            &input[..frames],
+            ns(frame),
+            &mut out[..frames * 4],
+            ns(frame),
+        );
+        heard_monitor |= out[..frames * 4]
+            .as_chunks::<4>()
+            .0
+            .contains(&[mono, mono, 0., 0.]);
+        frame += frames as u64;
+    }
+    assert!(heard_monitor);
+    assert_eq!(engine.poll().position(), Time::ZERO);
+
+    let at = |frame| Time::from_frames(frame, 48_000).unwrap();
+    let plan = RecordingPlan::new(
+        &session,
+        setup,
+        RecordSchedule::new(
+            Time::ZERO,
+            Some(at(0)..at(24_001)),
+            Some(at(63)..at(257)),
+            1,
+            false,
+        ),
+        RecordingDestination::new(directory.path().join("recovery"), None),
+    )
+    .unwrap();
+    engine.start_recording(plan).unwrap();
+    assert!(device.pump_recording());
+    io_callbacks(device, &input[..128], 0, &mut out[..512], 0);
+    assert!(out[..512].iter().all(|&sample| sample == 0.));
+    while device.pump_recording() {}
+    while device.pump() {}
+    let mut frame = 0;
+    let end = 96_000 + 24_001 + 4097;
+    for frames in [1, 63, 128, 257, 4097].into_iter().cycle() {
+        if frame == end {
+            break;
+        }
+        let frames = frames.min((end - frame) as usize);
+        io_callbacks(
+            device,
+            &input[..frames],
+            ns(frame + 128),
+            &mut out[..frames * 4],
+            ns(frame),
+        );
+        frame += frames as u64;
+        while device.pump_recording() {}
+        while device.pump() {}
+    }
+    assert_eq!(engine.poll().recording.recorded_frames, 388);
+    assert_eq!(engine.poll().position_frames, Some(4097));
+
+    // Fill the record descriptor queue with short callbacks, without letting the
+    // worker free any slots. The callback that sees the fault must not publish sound.
+    let stats = {
+        let region = Region::new(ALLOCATOR);
+        for n in 0..=3_200 {
+            device.capture_at(&input[..1], 1, ns(frame + 128 + n));
+        }
+        device.render_at(&mut out[..256], 4, ns(frame));
+        region.change()
+    };
+    assert_eq!(
+        (stats.allocations, stats.reallocations, stats.deallocations),
+        (0, 0, 0)
+    );
+    assert!(out[..256].iter().all(|&sample| sample == 0.));
+    engine.panic_output();
+    io_callbacks(
+        device,
+        &input[..1],
+        ns(frame + 3_329),
+        &mut out[..256],
+        ns(frame + 64),
+    );
+    assert!(out[..256].iter().all(|&sample| sample == 0.));
+    while device.pump_recording() {}
+    let result = engine.take_recording_result().unwrap();
+    assert!(matches!(&result.end, RecordingEnd::Failed(message) if message.contains("queue")));
+    assert_eq!(result.common_frames, 388);
+    assert_eq!(engine.poll().recording_losses, 1);
+    assert!(engine.poll().panic_latched);
 }

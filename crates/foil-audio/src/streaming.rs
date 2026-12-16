@@ -162,6 +162,13 @@ impl Prepared {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ReadEnd {
+    Song,
+    Until(u64),
+    OpenEnded,
+}
+
 pub(crate) struct ReadRequest {
     pub epoch: u64,
     pub plan: Arc<Prepared>,
@@ -169,6 +176,7 @@ pub(crate) struct ReadRequest {
     pub at: u64,
     pub loop_range: Option<Range<u64>>,
     pub repeat_short: bool,
+    pub end: ReadEnd,
 }
 
 struct Cursor {
@@ -207,7 +215,14 @@ impl Cursor {
         let looping = req.loop_range.as_ref().filter(|range| self.at < range.end);
         // A seek before the loop plays the lead-in once; only a page starting inside may repeat.
         let repeating = looping.filter(|range| req.repeat_short && range.contains(&self.at));
-        let limit = looping.map_or(req.plan.end, |range| range.end);
+        let end = match req.end {
+            ReadEnd::Song => req.plan.end,
+            ReadEnd::Until(end) => end,
+            ReadEnd::OpenEnded => {
+                u64::MAX / (crate::TICKS_PER_SECOND / u64::from(req.plan.rate_hz))
+            }
+        };
+        let limit = looping.map_or(end, |range| range.end);
         let (first_len, second_len, len) = if let Some(range) = repeating {
             let length = (range.end - range.start) as usize;
             let tail = (range.end - self.at) as usize;
@@ -230,7 +245,7 @@ impl Cursor {
                 _ => next,
             }
         };
-        page.eof = looping.is_none() && page.next == req.plan.end;
+        page.eof = looping.is_none() && page.next == end;
         page.samples
             .resize(req.plan.tracks.len() * PAGE_FRAMES, [0.0; 2]);
         page.samples.fill([0.0; 2]);
@@ -668,6 +683,7 @@ impl PageReader {
         Self {
             cursor: Cursor::new(ReadRequest {
                 epoch: 1,
+                end: ReadEnd::Song,
                 plan,
                 opener,
                 at,
@@ -759,6 +775,7 @@ mod tests {
         disk.set_pipe(Some(pipe));
         disk.set_request(Some(ReadRequest {
             epoch: 1,
+            end: ReadEnd::Song,
             plan: Arc::new(plan),
             opener: Arc::new(Silence),
             at: 0,

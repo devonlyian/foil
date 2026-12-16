@@ -23,6 +23,9 @@ gpui-kit = "0.13.0"
 
 # DSP & MR analysis
 cpal = "0.18.2"
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat", "block2"] }
+block2 = "0.6.2"
+objc2 = "0.6.5"
 symphonia = { version = "0.6.1", features = ["mp3"] }
 rustfft = "6.4.1"
 ebur128 = "0.1.11"

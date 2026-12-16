@@ -1,10 +1,11 @@
-use std::io::Write;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use super::{SAMPLE_RATES_HZ, SCRATCH_BYTES, SampleFormat, WavError};
 
 const CHANNELS: u16 = 2;
 const PCM_HEADER_BYTES: usize = 44;
-const FLOAT_HEADER_BYTES: usize = 58;
+pub const RECORDING_HEADER_BYTES: usize = 58;
+const FLOAT_HEADER_BYTES: usize = RECORDING_HEADER_BYTES;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WavSpec {
@@ -39,47 +40,72 @@ impl WavSpec {
         }
         self.frame_count
             .checked_mul(self.frame_bytes() as u64)
-            .filter(|data_bytes| {
-                data_bytes + (self.header_bytes() as u64 - 8) <= u64::from(u32::MAX)
-            })
+            .filter(|&bytes| bytes <= riff_data_limit(self.header_bytes()))
             .map(|data_bytes| data_bytes as u32)
             .ok_or(WavError::Overflow("The WAV data"))
     }
 
     fn header(&self) -> Result<([u8; FLOAT_HEADER_BYTES], usize), WavError> {
-        let data_bytes = self.data_bytes()?;
         let header_bytes = self.header_bytes();
-        let format = self.sample_format;
-        let align_bytes = self.frame_bytes() as u16;
-        let mut header = [0; FLOAT_HEADER_BYTES];
-        let mut at = 0;
-        let mut put = |bytes: &[u8]| {
-            header[at..at + bytes.len()].copy_from_slice(bytes);
-            at += bytes.len();
-        };
-        put(b"RIFF");
-        put(&(data_bytes + header_bytes as u32 - 8).to_le_bytes());
-        put(b"WAVE");
-        put(b"fmt ");
-        let float = format == SampleFormat::Float32;
-        put(&(if float { 18u32 } else { 16 }).to_le_bytes());
-        put(&(if float { 3u16 } else { 1 }).to_le_bytes());
-        put(&CHANNELS.to_le_bytes());
-        put(&self.sample_rate_hz.to_le_bytes());
-        put(&(self.sample_rate_hz * u32::from(align_bytes)).to_le_bytes());
-        put(&align_bytes.to_le_bytes());
-        put(&(format.bytes_per_sample() as u16 * 8).to_le_bytes());
-        if float {
-            // Non-PCM formats carry a cbSize field and a fact chunk with the frame count.
-            put(&0u16.to_le_bytes());
-            put(b"fact");
-            put(&4u32.to_le_bytes());
-            put(&(self.frame_count as u32).to_le_bytes());
-        }
-        put(b"data");
-        put(&data_bytes.to_le_bytes());
-        Ok((header, header_bytes))
+        let data_bytes = self.data_bytes()?;
+        Ok((
+            header(
+                self.sample_rate_hz,
+                CHANNELS,
+                self.sample_format,
+                self.frame_count as u32,
+                data_bytes,
+            ),
+            header_bytes,
+        ))
     }
+}
+
+const fn riff_data_limit(header_bytes: usize) -> u64 {
+    u32::MAX as u64 - (header_bytes as u64 - 8)
+}
+
+fn header(
+    rate_hz: u32,
+    channels: u16,
+    format: SampleFormat,
+    frames: u32,
+    data_bytes: u32,
+) -> [u8; FLOAT_HEADER_BYTES] {
+    let float = format == SampleFormat::Float32;
+    let header_bytes = if float {
+        FLOAT_HEADER_BYTES
+    } else {
+        PCM_HEADER_BYTES
+    };
+    let align_bytes = format.bytes_per_sample() as u16 * channels;
+    let mut header = [0; FLOAT_HEADER_BYTES];
+    let mut at = 0;
+    let mut put = |bytes: &[u8]| {
+        header[at..at + bytes.len()].copy_from_slice(bytes);
+        at += bytes.len();
+    };
+    put(b"RIFF");
+    put(&(data_bytes + (header_bytes as u32 - 8)).to_le_bytes());
+    put(b"WAVE");
+    put(b"fmt ");
+    put(&(if float { 18u32 } else { 16 }).to_le_bytes());
+    put(&(if float { 3u16 } else { 1 }).to_le_bytes());
+    put(&channels.to_le_bytes());
+    put(&rate_hz.to_le_bytes());
+    put(&(rate_hz * u32::from(align_bytes)).to_le_bytes());
+    put(&align_bytes.to_le_bytes());
+    put(&(format.bytes_per_sample() as u16 * 8).to_le_bytes());
+    if float {
+        // Non-PCM formats carry a cbSize field and a fact chunk with the frame count.
+        put(&0u16.to_le_bytes());
+        put(b"fact");
+        put(&4u32.to_le_bytes());
+        put(&frames.to_le_bytes());
+    }
+    put(b"data");
+    put(&data_bytes.to_le_bytes());
+    header
 }
 
 /// Streams stereo frames into a RIFF WAVE file whose length is known up front, so the
@@ -135,6 +161,217 @@ impl<W: Write> WavWriter<W> {
         Ok(self.sink)
     }
 }
+
+const FLOAT_LENGTH_OFFSETS: [usize; 3] = [4, 46, 54];
+const FLOAT_FORMAT: SampleFormat = SampleFormat::Float32;
+
+fn recording_frame_bytes(channels: u16) -> Result<u64, WavError> {
+    match channels {
+        1 | 2 => Ok(u64::from(channels) * FLOAT_FORMAT.bytes_per_sample() as u64),
+        _ => Err(WavError::Invalid("recordings must be mono or stereo")),
+    }
+}
+
+/// Maximum whole frames in a mono or stereo 32-bit float RIFF recording.
+pub fn recording_max_frames(channels: u16) -> Result<u64, WavError> {
+    Ok(riff_data_limit(FLOAT_HEADER_BYTES) / recording_frame_bytes(channels)?)
+}
+
+fn recording_header(
+    rate_hz: u32,
+    channels: u16,
+    frames: u64,
+) -> Result<[u8; FLOAT_HEADER_BYTES], WavError> {
+    if !SAMPLE_RATES_HZ.contains(&rate_hz) {
+        return Err(WavError::UnsupportedSampleRate(rate_hz));
+    }
+    let frame_bytes = recording_frame_bytes(channels)?;
+    if frames > riff_data_limit(FLOAT_HEADER_BYTES) / frame_bytes {
+        return Err(WavError::Overflow("The WAV data"));
+    }
+    Ok(header(
+        rate_hz,
+        channels,
+        FLOAT_FORMAT,
+        frames as u32,
+        (frames * frame_bytes) as u32,
+    ))
+}
+
+/// An open-ended 32-bit float WAV. The sink starts at its current position; only
+/// `finish` writes the RIFF, fact, and data lengths.
+pub struct RecordingWriter<W: Write + Seek> {
+    sink: W,
+    header_start_bytes: u64,
+    rate_hz: u32,
+    channels: u16,
+    written_frames: u64,
+    failed_write: bool,
+    scratch: [u8; SCRATCH_BYTES],
+}
+
+impl<W: Write + Seek> RecordingWriter<W> {
+    pub fn new(mut sink: W, rate_hz: u32, channels: u16) -> Result<Self, WavError> {
+        let header = recording_header(rate_hz, channels, 0)?;
+        let header_start_bytes = sink.stream_position().map_err(WavError::Write)?;
+        sink.write_all(&header).map_err(WavError::Write)?;
+        Ok(Self {
+            sink,
+            header_start_bytes,
+            rate_hz,
+            channels,
+            written_frames: 0,
+            failed_write: false,
+            scratch: [0; SCRATCH_BYTES],
+        })
+    }
+
+    pub fn write_interleaved(&mut self, samples: &[f32]) -> Result<(), WavError> {
+        self.check_writable()?;
+        let channels = usize::from(self.channels);
+        if !samples.len().is_multiple_of(channels) {
+            return Err(WavError::UnalignedBuffer);
+        }
+        let frames = (samples.len() / channels) as u64;
+        let max_frames = recording_max_frames(self.channels)?;
+        let end_frame = self
+            .written_frames
+            .checked_add(frames)
+            .filter(|&end| end <= max_frames)
+            .ok_or(WavError::Overflow("The WAV data"))?;
+        if let Some(index) = samples.iter().position(|sample| !sample.is_finite()) {
+            return Err(WavError::NonFinite {
+                frame: self.written_frames + (index / channels) as u64,
+                channel: index % channels,
+            });
+        }
+        let sample_bytes = FLOAT_FORMAT.bytes_per_sample();
+        for batch in samples.chunks(SCRATCH_BYTES / sample_bytes) {
+            let bytes = &mut self.scratch[..batch.len() * sample_bytes];
+            for (&sample, out) in batch.iter().zip(bytes.chunks_exact_mut(sample_bytes)) {
+                FLOAT_FORMAT.encode(sample, out);
+            }
+            if let Err(error) = self.sink.write_all(bytes) {
+                self.failed_write = true;
+                return Err(WavError::Write(error));
+            }
+        }
+        self.written_frames = end_frame;
+        Ok(())
+    }
+
+    pub fn get_ref(&self) -> &W {
+        &self.sink
+    }
+
+    pub fn flush(&mut self) -> Result<(), WavError> {
+        self.check_writable()?;
+        if let Err(error) = self.sink.flush() {
+            self.failed_write = true;
+            return Err(WavError::Write(error));
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<W, WavError> {
+        self.check_writable()?;
+        if self.written_frames == 0 {
+            return Err(WavError::Invalid("a WAV file needs at least one frame"));
+        }
+        let header = recording_header(self.rate_hz, self.channels, self.written_frames)?;
+        let end_bytes = self
+            .header_start_bytes
+            .checked_add(
+                FLOAT_HEADER_BYTES as u64
+                    + self.written_frames * recording_frame_bytes(self.channels)?,
+            )
+            .ok_or(WavError::Overflow("The WAV position"))?;
+        for offset in FLOAT_LENGTH_OFFSETS {
+            self.sink
+                .seek(SeekFrom::Start(self.header_start_bytes + offset as u64))
+                .map_err(WavError::Write)?;
+            self.sink
+                .write_all(&header[offset..offset + 4])
+                .map_err(WavError::Write)?;
+        }
+        self.sink
+            .seek(SeekFrom::Start(end_bytes))
+            .map_err(WavError::Write)?;
+        self.flush()?;
+        Ok(self.sink)
+    }
+
+    fn check_writable(&self) -> Result<(), WavError> {
+        if self.failed_write {
+            return Err(WavError::Invalid("a recording write already failed"));
+        }
+        Ok(())
+    }
+}
+
+/// Validates a Foil recording header and counts whole frames actually present. An
+/// unfinished file may have stale length fields and an incomplete final frame.
+pub fn recording_frames(
+    source: &mut (impl Read + Seek),
+    rate_hz: u32,
+    channels: u16,
+    finalized: bool,
+) -> Result<u64, WavError> {
+    let frame_bytes = recording_frame_bytes(channels)?;
+    let data_bytes = source
+        .seek(SeekFrom::End(0))?
+        .checked_sub(FLOAT_HEADER_BYTES as u64)
+        .ok_or(WavError::Invalid("the recording header is incomplete"))?;
+    let frames = data_bytes / frame_bytes;
+    if frames > recording_max_frames(channels)? || (finalized && data_bytes % frame_bytes != 0) {
+        return Err(WavError::Invalid("the recording file length is invalid"));
+    }
+    let mut actual = [0; FLOAT_HEADER_BYTES];
+    source.rewind()?;
+    source.read_exact(&mut actual)?;
+    let expected = recording_header(rate_hz, channels, if finalized { frames } else { 0 })?;
+    if !finalized {
+        for offset in FLOAT_LENGTH_OFFSETS {
+            actual[offset..offset + 4].copy_from_slice(&expected[offset..offset + 4]);
+        }
+    }
+    if actual != expected || (finalized && frames == 0) {
+        return Err(WavError::Invalid(
+            "the recording header does not match its format or length",
+        ));
+    }
+    Ok(frames)
+}
+
+/// Copies a whole-frame prefix of a Foil recording into a new WAV, recomputing
+/// just the length fields. The source is never changed.
+pub fn copy_recording_prefix(
+    source: &mut (impl Read + Seek),
+    sink: &mut impl Write,
+    rate_hz: u32,
+    channels: u16,
+    frames: u64,
+) -> Result<(), WavError> {
+    if frames == 0 || frames > recording_frames(source, rate_hz, channels, false)? {
+        return Err(WavError::Invalid(
+            "the recovered frame range is empty or out of bounds",
+        ));
+    }
+    let header = recording_header(rate_hz, channels, frames)?;
+    sink.write_all(&header).map_err(WavError::Write)?;
+    let bytes = frames * recording_frame_bytes(channels)?;
+    // `recording_frames` leaves the source at the first sample.
+    let copied = io::copy(&mut source.take(bytes), sink).map_err(WavError::Write)?;
+    if copied != bytes {
+        return Err(WavError::Invalid(
+            "the recording source changed while being copied",
+        ));
+    }
+    sink.flush().map_err(WavError::Write)
+}
+
+#[cfg(test)]
+mod recording_tests;
 
 #[cfg(test)]
 mod tests {

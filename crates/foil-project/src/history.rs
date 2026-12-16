@@ -3,8 +3,8 @@ use std::sync::Arc;
 use crate::{
     review::{Decision, Status},
     session::{
-        Automation, ChangeId, ChannelId, DeviceId, ImportDelta, Param, editing::ClipDelta,
-        media::RelinkDelta,
+        Automation, ChangeId, Channel, ChannelId, DeviceId, ImportDelta, Param, RecordDelta,
+        RecordingRebases, editing::ClipDelta, media::RelinkDelta,
     },
 };
 
@@ -45,6 +45,9 @@ pub enum Edit {
         changes: [Option<DecisionEdit>; 2],
     },
     Import(Arc<ImportDelta>),
+    AddAudioTrack(Arc<Channel>),
+    RecordPass(Arc<RecordDelta>),
+    Comp(Arc<RecordDelta>),
     Clips(Arc<ClipDelta>),
     Relink(Arc<RelinkDelta>),
 }
@@ -93,6 +96,19 @@ impl History {
     pub fn future(&self) -> &[Edit] {
         &self.entries[self.cursor..]
     }
+    pub(crate) fn rebase_recordings(&mut self, changes: &RecordingRebases<'_>) {
+        for edit in &mut self.entries {
+            match edit {
+                Edit::Import(delta) => ImportDelta::rebase_recordings(delta, changes),
+                Edit::RecordPass(delta) | Edit::Comp(delta) => {
+                    RecordDelta::rebase_recordings(delta, changes);
+                }
+                Edit::Relink(delta) => RelinkDelta::rebase_recordings(delta, changes),
+                _ => {}
+            }
+        }
+    }
+
     pub(crate) fn push(&mut self, edit: Edit) {
         self.entries.truncate(self.cursor);
         self.serials.truncate(self.cursor);

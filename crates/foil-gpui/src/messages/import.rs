@@ -17,8 +17,6 @@ pub(crate) const DETAILS: &str = "Details…";
 pub(crate) const DETAILS_TITLE: &str = "WAV import details";
 pub(crate) const EDIT_CANCELLED: &str =
     "Import canceled because the project changed. Import the files again.";
-pub(crate) const DROP_FILES: &str = "Drop WAV files here";
-pub(crate) const ADD_TRACK: &str = "Add tracks at 1.1.1";
 pub(crate) const PLACE_TITLE: &str = "Place WAV files";
 pub(crate) const NEW_TRACK: &str = "New track";
 pub(crate) const OCCUPIED: &str = "Occupied · Import to a new track";

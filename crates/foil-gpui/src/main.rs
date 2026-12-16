@@ -11,6 +11,7 @@ mod layout;
 mod messages;
 mod mixer;
 mod output;
+mod recording;
 mod theme;
 mod timeline;
 mod transport;
@@ -97,7 +98,7 @@ fn main() {
                 handle.update(cx, |_, window, cx| {
                     view.update(cx, |app, cx| {
                         app.sweep_exports(cx);
-                        app.offer_untitled_recovery(window, cx);
+                        app.offer_startup_recovery(window, cx);
                     });
                 })?;
                 anyhow::Ok(())

@@ -19,14 +19,12 @@ pub(crate) const LOOP_MINIMUM: &str = "Choose at least one beat, or loop the who
 pub(crate) const LOOP_MARKER: &str = "Loop range";
 pub(crate) const LOOP_DRAG: &str =
     "Drag to set a range. Use the View menu to set a boundary at the cursor.";
-pub(crate) const EMPTY_PLAY: &str = "Import a WAV file to play.";
+pub(crate) const EMPTY_PLAY: &str = "Import a WAV file or record a take to play.";
 pub(crate) const AUDIO_UNAVAILABLE: &str = "Audio output unavailable";
 pub(crate) const RECORD: &str = "Record";
 pub(crate) const RECORD_UNAVAILABLE: &str = "Recording requires an audio engine";
 pub(crate) const CLICK: &str = "Click";
 pub(crate) const CLICK_UNAVAILABLE: &str = "The metronome requires an audio engine";
-pub(crate) const RECORD_UNIMPLEMENTED: &str = "Recording is not implemented yet";
-pub(crate) const CLICK_UNIMPLEMENTED: &str = "The metronome is not implemented yet";
 pub(crate) const METER: &str = "4/4";
 pub(crate) const KEY: &str = "B♭ maj";
 

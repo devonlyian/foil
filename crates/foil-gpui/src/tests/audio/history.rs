@@ -114,7 +114,20 @@ async fn history_checkpoint_branch_switch_restores_view_and_preserves_draft(
     let dir = tempfile::tempdir().unwrap();
     let (h, view, mut output) = open_history(cx, dir.path()).await;
     let track = import_at_start(cx, h, &view, wav(dir.path(), "Verse.wav", 48_000, 96_000)).await;
+    // An edited song with no checkpoint yet has nothing to be "changed since".
+    act(cx, h, |w, _| {
+        assert_eq!(
+            w.find("history-checkpoint-status").label(),
+            Some("No checkpoints yet.")
+        );
+    });
     let original = checkpoint(cx, h, &view, "Original").await;
+    act(cx, h, |w, _| {
+        assert_eq!(
+            w.find("history-checkpoint-status").label(),
+            Some("Matches checkpoint")
+        );
+    });
     let (main_origin, viewport, loop_region, clip) = act(cx, h, |w, cx| {
         view.update(cx, |app, cx| {
             let channel_gain = Param::Gain(track);

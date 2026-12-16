@@ -464,24 +464,29 @@ impl FoilApp {
                             })),
                     ),
             )
-            .child(
+            .child({
+                let status = blocked.map_or_else(
+                    || {
+                        if active.head().is_none() {
+                            h::CHECKPOINTS_EMPTY.text(cx)
+                        } else if changed {
+                            h::CHANGED.text(cx)
+                        } else {
+                            h::UNCHANGED.text(cx)
+                        }
+                    },
+                    |blocked| blocked.text(cx),
+                );
                 div()
+                    .id("history-checkpoint-status")
+                    .role(Role::Label)
+                    .aria_label(status)
+                    .test_support()
                     .flex_none()
                     .truncate()
                     .text_color(p.secondary)
-                    .child(blocked.map_or_else(
-                        || {
-                            if changed {
-                                h::CHANGED.text(cx)
-                            } else if active.head().is_some() {
-                                h::UNCHANGED.text(cx)
-                            } else {
-                                h::CHECKPOINTS_EMPTY.text(cx)
-                            }
-                        },
-                        |blocked| blocked.text(cx),
-                    )),
-            )
+                    .child(status)
+            })
             .child(
                 row()
                     .gap_1()

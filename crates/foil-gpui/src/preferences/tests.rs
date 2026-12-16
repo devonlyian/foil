@@ -91,7 +91,7 @@ async fn preferences_preview_cancel_apply_and_reload(cx: &mut TestAppContext) {
     });
     let (handle, _) = open_mode(cx, 640., 480., SessionMode::Demo).await;
     menu(cx, handle, "view", "Settings…");
-    menu(cx, handle, "settings-language", "Korean");
+    menu(cx, handle, "settings-language", "한국어");
     menu(cx, handle, "settings-theme", "밝게");
     cx.update_window(handle, |_, window, cx| {
         assert_eq!(window.find("settings-dialog").label(), Some("설정"));
@@ -119,7 +119,7 @@ async fn preferences_preview_cancel_apply_and_reload(cx: &mut TestAppContext) {
     })
     .unwrap();
     menu(cx, handle, "view", "Settings…");
-    menu(cx, handle, "settings-language", "Korean");
+    menu(cx, handle, "settings-language", "한국어");
     menu(cx, handle, "settings-theme", "밝게");
     cx.update_window(handle, |_, window, cx| window.click("settings-apply", cx))
         .unwrap();

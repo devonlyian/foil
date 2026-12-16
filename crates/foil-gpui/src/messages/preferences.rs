@@ -5,8 +5,9 @@ pub(crate) const TITLE: Message = Message::new("Settings", "설정");
 pub(crate) const LANGUAGE: Message = Message::new("Language", "언어");
 pub(crate) const THEME: Message = Message::new("Theme", "테마");
 pub(crate) const SYSTEM: Message = Message::new("System", "시스템 설정 따르기");
-pub(crate) const ENGLISH: Message = Message::new("English", "영어");
-pub(crate) const KOREAN: Message = Message::new("Korean", "한국어");
+// Language choices use each language's own name so a reader of either one can find it.
+pub(crate) const ENGLISH: Message = Message::new("English", "English");
+pub(crate) const KOREAN: Message = Message::new("한국어", "한국어");
 pub(crate) const DARK: Message = Message::new("Dark", "어둡게");
 pub(crate) const LIGHT: Message = Message::new("Light", "밝게");
 pub(crate) const APPLY: Message = Message::new("Apply", "적용");

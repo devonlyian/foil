@@ -1,5 +1,14 @@
+use foil_project::{
+    session::{
+        Session,
+        midi::{MidiClipInput, MidiEdit, MidiOp},
+        versions::{VersionOp, VersionReason},
+    },
+    time::MIDI_PPQ,
+};
+
 use super::*;
-use crate::document::RecoveryDir;
+use crate::{document::RecoveryDir, messages::Locale};
 
 fn advance_autosave(cx: &mut TestAppContext) {
     cx.run_until_parked();
@@ -254,6 +263,80 @@ async fn untitled_recovery_restores_an_unsaved_project_and_save_as_cleans_it(
     cx.update(|cx| assert!(view.read(cx).session.muted(ChannelId::Master)));
     save_untitled(cx, h, dir.path()).await;
     assert!(!recovery.exists());
+}
+
+#[gpui_kit::test]
+async fn untitled_recovery_repaints_the_inactive_window_without_input(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    let edit = MidiEdit::new(
+        &session,
+        vec![MidiOp::AddTrack {
+            name: "Recovered piano".into(),
+            clips: vec![MidiClipInput::new(
+                "Recovered clip",
+                0,
+                4 * MIDI_PPQ,
+                Vec::new(),
+                Vec::new(),
+            )],
+        }],
+    );
+    session.execute(Command::Midi(edit)).unwrap();
+    let checkpoint = session
+        .prepare_version(VersionOp::Checkpoint {
+            label: "Original".into(),
+            reason: VersionReason::Manual,
+        })
+        .unwrap();
+    session.commit_version(checkpoint).unwrap();
+    let clip = &session.clips()[0];
+    let header = format!("header-name-{:?}", clip.channel());
+    let clip = format!("timeline-clip-{:?}", clip.id());
+    storage::write_recovery(
+        session.to_project_file().unwrap(),
+        &dir.path().join("untitled.foil-recovery"),
+        None,
+    )
+    .unwrap();
+
+    let (h, view) = open(cx).await;
+    cx.update(|cx| cx.set_global(RecoveryDir(Some(dir.path().to_path_buf()))));
+    let mut visual = VisualTestContext::from_window(h, cx);
+    visual.deactivate_window();
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| app.offer_startup_recovery(w, cx))
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.pending_prompt()
+            .as_ref()
+            .map(|(title, _)| title.as_str()),
+        Some(m::RECOVER_UNTITLED.in_locale(Locale::En))
+    );
+    assert_eq!(visual.window_title().as_deref(), Some("Untitled"));
+    cx.update_window(h, |_, w, _| {
+        assert!(!w.is_window_active());
+        assert!(w.try_find(header.clone()).is_none());
+        assert!(w.try_find(clip.clone()).is_none());
+    })
+    .unwrap();
+
+    cx.simulate_prompt_answer(m::RECOVER.in_locale(Locale::En));
+    cx.run_until_parked();
+
+    // Inspect the frame already produced by recovery; act() would force a redraw.
+    cx.update_window(h, |_, w, _| {
+        assert!(!w.is_window_active());
+        let header = w.find(header);
+        assert!(header.visible());
+        assert_eq!(header.label(), Some("Recovered piano"));
+        let clip = w.find(clip);
+        assert!(clip.visible());
+        assert_eq!(clip.label(), Some("Recovered clip"));
+    })
+    .unwrap();
+    assert_eq!(visual.window_title().as_deref(), Some("Untitled · Unsaved"));
 }
 
 #[gpui_kit::test]

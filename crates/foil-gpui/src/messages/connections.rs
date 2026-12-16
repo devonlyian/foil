@@ -43,6 +43,19 @@ pub(crate) const CODEX_CHANGE: Message = Message::new(
     "A different credential is active in the shared Codex CLI. Changing it can affect other apps that use the CLI. Continue with ChatGPT sign-in?",
     "공유 Codex CLI에서 다른 자격 증명을 사용 중입니다. 계정을 변경하면 CLI를 사용하는 다른 앱에 영향을 줄 수 있습니다. ChatGPT 로그인을 계속할까요?",
 );
+pub(crate) const CHOOSE_CODEX: Message =
+    Message::new("Choose Codex executable…", "Codex 실행 파일 선택…");
+pub(crate) const CODEX_PICKER: Message =
+    Message::new("Choose Codex executable", "Codex 실행 파일 선택");
+pub(crate) const CODEX_PICKER_FAILED: Message = Message::new(
+    "Couldn’t choose a file. Open the file picker and try again.",
+    "파일을 선택하지 못했습니다. 파일 선택 창을 열어 다시 시도하세요.",
+);
+pub(crate) const CODEX_EXECUTABLE: Message = Message::new("Codex executable", "Codex 실행 파일");
+pub(crate) const CODEX_NATIVE_REQUIRED: Message = Message::new(
+    "Choose a native Codex executable, or install one on PATH. The npm startup script is not a native executable.",
+    "네이티브 Codex 실행 파일을 선택하거나 PATH에 설치하세요. npm 시작 스크립트는 네이티브 실행 파일이 아닙니다.",
+);
 pub(crate) const CODEX_INSTALL: Message =
     Message::new("Codex installation instructions", "Codex 설치 안내");
 pub(crate) const OPENROUTER_LOGIN: Message = Message::new(
@@ -250,10 +263,7 @@ fn error(action: Action) -> Message {
             "This endpoint doesn’t list models. Enter a model ID directly.",
             "이 주소는 모델 목록을 제공하지 않습니다. 모델 ID를 직접 입력하세요.",
         ),
-        Action::CodexUnavailable => Message::new(
-            "Codex CLI was not found. Install the native CLI on PATH, then try again.",
-            "Codex CLI를 찾지 못했습니다. 네이티브 CLI를 설치하고 PATH에 추가한 뒤 다시 시도하세요.",
-        ),
+        Action::CodexUnavailable => CODEX_NATIVE_REQUIRED,
         Action::CodexIsolationUnavailable => Message::new(
             "Codex isolation is unavailable. Update Codex or select another connection.",
             "Codex 격리 기능을 사용할 수 없습니다. Codex를 업데이트하거나 다른 연결을 선택하세요.",

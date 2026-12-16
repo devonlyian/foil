@@ -6,6 +6,8 @@ mod tests;
 
 pub(crate) use service::ConnectionService;
 
+use std::path::PathBuf;
+
 use foil_ai::{
     CancellationToken,
     credentials::ApiKey,
@@ -142,6 +144,9 @@ pub(crate) struct ConnectionSelector {
     epoch: u64,
     active: Option<Operation>,
     feedback: Option<Result<Message, ProviderError>>,
+    codex_path: Option<Result<PathBuf, ProviderError>>,
+    codex_task: Option<Task<()>>,
+    codex_picking: bool,
 }
 
 impl ConnectionSelector {
@@ -159,6 +164,9 @@ impl ConnectionSelector {
             epoch: 0,
             active: None,
             feedback: None,
+            codex_path: None,
+            codex_task: None,
+            codex_picking: false,
         }
     }
 
@@ -222,7 +230,84 @@ impl ConnectionSelector {
             .map(|p| p.value)
     }
 
-    fn inspect(&mut self, id: ConnectionId, cx: &mut Context<Self>) {
+    pub(crate) fn resolve_viewed_codex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .viewing
+            .and_then(|id| self.profile(id))
+            .is_some_and(|profile| profile.provider == ProviderId::Codex)
+        {
+            self.resolve_codex(window, cx);
+        }
+    }
+
+    fn resolve_codex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.codex_picking {
+            return;
+        }
+        let service = self.service.clone();
+        self.codex_task = Some(cx.spawn_in(window, async move |view, cx| {
+            let path = cx
+                .background_spawn(async move { service.resolve_codex() })
+                .await;
+            view.update_in(cx, |selector, _, cx| {
+                selector.codex_path = Some(path);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn choose_codex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.codex_picking || self.active.is_some() {
+            return;
+        }
+        let response = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(m::CODEX_PICKER.text(cx).into()),
+        });
+        self.codex_picking = true;
+        self.feedback = None;
+        let service = self.service.clone();
+        self.codex_task = Some(cx.spawn_in(window, async move |view, cx| {
+            let (path, feedback) = match response.await {
+                Ok(Ok(paths)) => match paths.and_then(|paths| paths.into_iter().next()) {
+                    Some(path) => match cx
+                        .background_spawn(async move { service.select_codex(path) })
+                        .await
+                    {
+                        Ok(path) => (Some(path), None),
+                        Err(error) => (None, Some(Err(error))),
+                    },
+                    None => (None, None),
+                },
+                Ok(Err(_)) | Err(_) => (None, Some(Ok(m::CODEX_PICKER_FAILED))),
+            };
+            view.update_in(cx, |selector, _, cx| {
+                selector.codex_picking = false;
+                selector.feedback = feedback;
+                if let Some(path) = path {
+                    selector.codex_path = Some(Ok(path));
+                    if selector
+                        .viewing
+                        .and_then(|id| selector.profile(id))
+                        .is_some_and(|profile| profile.provider == ProviderId::Codex)
+                    {
+                        selector.catalog = Catalog::default();
+                        selector.search = None;
+                        selector._search = None;
+                    }
+                    crate::preferences::Preferences::connection_changed(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn inspect(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
         if self.viewing != Some(id) {
             self.active = None;
             self.viewing = Some(id);
@@ -230,6 +315,7 @@ impl ConnectionSelector {
             self.search = None;
             self._search = None;
             self.feedback = None;
+            self.resolve_viewed_codex(window, cx);
             cx.notify();
         }
     }
@@ -297,6 +383,9 @@ impl ConnectionSelector {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if profile.provider == ProviderId::Codex {
+            self.resolve_codex(window, cx);
+        }
         let compatible = profile.provider == ProviderId::OpenAiCompatible;
         let has_key = profile.auth_method == AuthMethod::ApiKey;
         let mut editor = Editor {
@@ -342,7 +431,10 @@ impl ConnectionSelector {
     }
 
     fn submit(&mut self, verify: KeyVerification, window: &mut Window, cx: &mut Context<Self>) {
-        if self.composing(cx) || self.active.is_some() || !matches!(self.form, Some(Form::Edit(_)))
+        if self.composing(cx)
+            || self.codex_picking
+            || self.active.is_some()
+            || !matches!(self.form, Some(Form::Edit(_)))
         {
             return;
         }
@@ -601,7 +693,7 @@ impl ConnectionSelector {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active.is_some() {
+        if self.codex_picking || self.active.is_some() {
             return;
         }
         let backend = match self.service.backend() {
@@ -696,7 +788,7 @@ impl ConnectionSelector {
         match result {
             Ok(Reply::Saved(id)) => {
                 crate::preferences::Preferences::connection_changed(cx);
-                self.inspect(id, cx);
+                self.inspect(id, window, cx);
                 self.catalog = Catalog::default();
             }
             Ok(Reply::Removed) => {
@@ -734,15 +826,16 @@ impl ConnectionSelector {
             }
             Ok(Reply::Deleted) => {}
             Ok(Reply::Login(_)) => unreachable!("login handoff is handled before completion"),
-            Err(error) => {
-                if error.action == Action::SharedCodexAccount
-                    && let OperationKind::Login { profile, existing } = &active.kind
-                {
+            Err(error) => match (&active.kind, error.action) {
+                (OperationKind::Login { profile, existing }, Action::SharedCodexAccount) => {
                     self.show_form(Form::ChangeCodex(profile.clone(), *existing), window, cx);
-                } else {
+                }
+                (OperationKind::Login { profile, existing }, Action::CodexUnavailable) => {
+                    self.edit(profile.clone(), *existing, window, cx);
                     self.feedback = Some(Err(error));
                 }
-            }
+                _ => self.feedback = Some(Err(error)),
+            },
         }
         cx.notify();
     }

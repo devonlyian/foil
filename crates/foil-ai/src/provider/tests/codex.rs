@@ -1,4 +1,4 @@
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, io::Read as _, path::PathBuf};
 
 use super::*;
 
@@ -117,6 +117,59 @@ async fn provider_codex_login_confirms_exact_id_rechecks_account_and_can_cancel(
             .unwrap()
             .contains("account/login/start")
     );
+}
+
+#[tokio::test]
+async fn provider_codex_executable_changes_only_after_validation_and_publication() {
+    let (dir, _, p, registry) = fixture("existing");
+    let native = dir.path().join("codex-native");
+    let script = dir.path().join("codex-shim");
+    let mut magic = [0; 4];
+    fs::File::open(env::current_exe().unwrap())
+        .unwrap()
+        .read_exact(&mut magic)
+        .unwrap();
+    fs::write(&native, magic).unwrap();
+    fs::write(&script, "#!/usr/bin/env node\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for path in [&native, &script] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    let old = registry.connection_generation(p.id).unwrap();
+    assert_eq!(
+        registry
+            .set_codex_executable(script, Box::new(|_| panic!("published invalid script")))
+            .unwrap_err()
+            .action,
+        Action::CodexUnavailable,
+    );
+    assert_eq!(
+        registry
+            .set_codex_executable(native.clone(), Box::new(|_| Err(SettingsPublishError)))
+            .unwrap_err()
+            .action,
+        Action::SaveSettings,
+    );
+    assert!(old.is_current());
+    let canonical = native.canonicalize().unwrap();
+    let (publish, published) = oneshot::channel();
+    registry
+        .set_codex_executable(
+            native,
+            Box::new(move |path| {
+                publish
+                    .send(path.to_owned())
+                    .map_err(|_| SettingsPublishError)
+            }),
+        )
+        .unwrap();
+    assert_eq!(published.await.unwrap(), canonical);
+    assert_eq!(registry.codex_executable().unwrap(), canonical);
+    assert!(!old.is_current());
+    assert!(registry.connection_generation(p.id).unwrap().is_current());
 }
 
 #[tokio::test]

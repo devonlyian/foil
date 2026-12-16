@@ -1,5 +1,6 @@
 use std::{
     future::{Future, poll_fn},
+    path::PathBuf,
     pin::{Pin, pin},
     sync::{Arc, Mutex, OnceLock},
     task::Poll,
@@ -108,6 +109,7 @@ impl ConnectionService {
     pub(crate) fn new(
         profiles: Vec<ConnectionProfile>,
         selected: Option<ConnectionId>,
+        codex_executable: Option<PathBuf>,
         writer: SettingsWriter,
     ) -> Self {
         let service = Self {
@@ -115,9 +117,15 @@ impl ConnectionService {
             selected: Arc::new(Mutex::new(selected)),
             ..Self::default()
         };
-        service
-            .registry
-            .get_or_init(|| ProviderRegistry::new(profiles, RegistryOptions::default()));
+        service.registry.get_or_init(|| {
+            ProviderRegistry::new(
+                profiles,
+                RegistryOptions {
+                    codex_executable,
+                    ..RegistryOptions::default()
+                },
+            )
+        });
         service
     }
 
@@ -152,6 +160,15 @@ impl ConnectionService {
     ) -> PublishProfiles {
         self.writer
             .connections(self.selected.clone(), select, replace)
+    }
+
+    pub(super) fn resolve_codex(&self) -> Result<PathBuf, ProviderError> {
+        self.registry()?.codex_executable()
+    }
+
+    pub(super) fn select_codex(&self, path: PathBuf) -> Result<PathBuf, ProviderError> {
+        self.registry()?
+            .set_codex_executable(path, self.writer.codex_executable())
     }
 
     #[cfg(test)]

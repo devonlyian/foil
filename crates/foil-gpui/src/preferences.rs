@@ -5,7 +5,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use foil_ai::provider::{ConnectionId, ConnectionProfile, PublishProfiles, SettingsPublishError};
+use foil_ai::provider::{
+    ConnectionId, ConnectionProfile, PublishCodexExecutable, PublishProfiles, SettingsPublishError,
+};
 use gpui_kit::{
     base::FocusTrapElement as _,
     component::{Disableable as _, button::ButtonVariants as _},
@@ -70,6 +72,8 @@ struct SettingsFile {
     dark: DarkSlot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     connections: Option<ConnectionSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_executable: Option<PathBuf>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -88,6 +92,7 @@ impl Default for SettingsFile {
             light: LightSlot::Light,
             dark: DarkSlot::Dark,
             connections: None,
+            codex_executable: None,
         }
     }
 }
@@ -104,7 +109,7 @@ enum DarkSlot {
     Dark,
 }
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 #[derive(Debug)]
 enum Problem {
@@ -145,8 +150,16 @@ fn read_settings(path: &Path) -> Result<SettingsFile, Problem> {
         }
     })?;
     match wire.version {
-        1 if wire.connections.is_none() => Ok(wire),
-        VERSION => Ok(wire),
+        1 if wire.connections.is_none() && wire.codex_executable.is_none() => Ok(wire),
+        2 if wire.codex_executable.is_none() => Ok(wire),
+        VERSION
+            if wire
+                .codex_executable
+                .as_ref()
+                .is_none_or(|path| path.is_absolute()) =>
+        {
+            Ok(wire)
+        }
         _ => Err(Problem::Invalid),
     }
 }
@@ -201,6 +214,15 @@ impl SettingsWriter {
                 .map_err(|_| SettingsPublishError)?;
             *selected.lock().unwrap_or_else(|error| error.into_inner()) = next;
             Ok(())
+        })
+    }
+
+    pub(crate) fn codex_executable(&self) -> PublishCodexExecutable {
+        let writer = self.clone();
+        Box::new(move |path| {
+            writer
+                .write(|file| file.codex_executable = Some(path.to_owned()))
+                .map_err(|_| SettingsPublishError)
         })
     }
 
@@ -285,6 +307,7 @@ impl Preferences {
         let connections = ConnectionService::new(
             connection_settings.profiles,
             connection_settings.selected,
+            file.codex_executable,
             writer.clone(),
         );
         Self {
@@ -627,7 +650,10 @@ impl FoilApp {
     fn open_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let service = Preferences::connections(cx);
         let selector = cx.new(|cx| ConnectionSelector::new(service, cx));
-        selector.update(cx, |selector, cx| selector.focus(window, cx));
+        selector.update(cx, |selector, cx| {
+            selector.focus(window, cx);
+            selector.resolve_viewed_codex(window, cx);
+        });
         self.settings.connections = Some(selector);
         cx.notify();
     }

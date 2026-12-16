@@ -1,8 +1,11 @@
 use std::{
     collections::{HashMap, HashSet},
+    fs,
+    io::Read as _,
     path::Path,
     pin::Pin,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use foil_ai::{
@@ -14,7 +17,8 @@ use foil_ai::{
     },
 };
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Role, TestAppContext, Window, test::TestWindowExt as _,
+    AnyWindowHandle, App, AppContext as _, Role, TestAppContext, Window,
+    test::{TestAppContextExt as _, TestWindowExt as _},
 };
 
 use super::service::{Backend, CatalogPage, Login, PageCursor, Profile, Reply, Request};
@@ -249,9 +253,19 @@ async fn open(
     path: &Path,
     fixture: Arc<Mutex<Fixture>>,
 ) -> AnyWindowHandle {
+    open_with(cx, path, Some(fixture)).await
+}
+
+async fn open_with(
+    cx: &mut TestAppContext,
+    path: &Path,
+    fixture: Option<Arc<Mutex<Fixture>>>,
+) -> AnyWindowHandle {
     cx.update(|cx| {
         let mut prefs = Preferences::load(Some(path.to_owned()), Some("en-US"));
-        prefs.override_connections(|service| service.inject(Arc::new(fixture)));
+        if let Some(fixture) = fixture {
+            prefs.override_connections(|service| service.inject(Arc::new(fixture)));
+        }
         cx.set_global(prefs);
         initialize(cx).unwrap();
     });
@@ -517,4 +531,82 @@ async fn connections_codex_warns_before_shared_login_and_cancel_does_not_publish
         ProviderId::Codex
     );
     assert!(path.exists());
+}
+
+#[gpui_kit::test]
+async fn connections_codex_picker_validates_saves_and_restores_native_path(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("settings.json");
+    fs::write(&settings, br#"{"version":2,"language":"en","theme":"dark","light":"light","dark":"dark","connections":{"profiles":[],"selected":null}}"#).unwrap();
+    let native = dir.path().join("codex-native");
+    let script = dir.path().join("codex-shim");
+    // The existing resolver reads a platform magic number, not the whole binary.
+    // This fixture deliberately cannot be executed.
+    let mut magic = [0; 4];
+    fs::File::open(std::env::current_exe().unwrap())
+        .unwrap()
+        .read_exact(&mut magic)
+        .unwrap();
+    fs::write(&native, magic).unwrap();
+    fs::write(&script, "#!/usr/bin/env node\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for file in [&native, &script] {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    let wanted = native.canonicalize().unwrap();
+    let handle = open_with(cx, &settings, None).await;
+    click(cx, handle, "connection-add");
+    click(cx, handle, "codex");
+    let pick = |cx: &mut TestAppContext, path: &Path| {
+        click(cx, handle, "connection-choose-codex");
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.files && !options.directories && !options.multiple);
+            Some(vec![path.to_owned()])
+        });
+    };
+
+    pick(cx, &native);
+    cx.wait_for(handle, Duration::from_secs(2), |window, _| {
+        window
+            .try_find("connection-codex-path")
+            .is_some_and(|path| path.label() == wanted.to_str())
+    })
+    .await;
+    let saved = fs::read(&settings).unwrap();
+    let file: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(file["codex_executable"].as_str(), wanted.to_str());
+
+    pick(cx, &script);
+    cx.wait_for(handle, Duration::from_secs(2), |window, _| {
+        window
+            .try_find("connection-feedback")
+            .and_then(|item| item.label().map(str::to_owned))
+            .is_some_and(|label| label.contains("npm startup script"))
+    })
+    .await;
+    ui(cx, handle, |window, _| {
+        assert_eq!(
+            window.find("connection-codex-path").label(),
+            wanted.to_str()
+        );
+        assert!(window.find("connection-choose-codex").visible());
+    });
+    assert_eq!(fs::read(&settings).unwrap(), saved);
+
+    click(cx, handle, "settings-cancel");
+    let new_handle = open_with(cx, &settings, None).await;
+    click(cx, new_handle, "connection-add");
+    click(cx, new_handle, "codex");
+    cx.wait_for(new_handle, Duration::from_secs(2), |window, _| {
+        window
+            .try_find("connection-codex-path")
+            .is_some_and(|path| path.label() == wanted.to_str())
+    })
+    .await;
 }

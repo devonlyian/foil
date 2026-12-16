@@ -60,13 +60,20 @@ impl Render for ConnectionSelector {
             Ok(message) => message.text(cx).to_owned(),
             Err(error) => m::diagnostic(error, cx),
         });
+        let shows_codex_setup = match (&self.form, &profiles) {
+            (Some(Form::Edit(editor)), _) => editor.profile.provider == ProviderId::Codex,
+            (None, Ok(profiles)) => profiles.iter().any(|profile| {
+                Some(profile.value.id) == self.viewing
+                    && profile.value.provider == ProviderId::Codex
+            }),
+            _ => false,
+        };
         let scroll = column().id("connections-scroll").min_h_0().overflow_y_scroll().p_1().gap_3().child(body)
             .when_some(feedback, |body, text| {
                 body.child(div().id("connection-feedback").role(Role::Status).test_support().aria_label(text.clone()).child(caption(text, cx)))
             })
             .when(self.feedback.is_some_and(|feedback| matches!(feedback, Err(error) if error.action == Action::CodexUnavailable)), |body| {
-                body.child(command("connection-install-codex", m::CODEX_INSTALL, cx)
-                    .on_click(|_, _, cx| cx.open_url(INSTALL_CODEX)))
+                body.when(!shows_codex_setup, |body| body.child(self.render_codex_setup(cx)))
             })
             .children(pending.ok().into_iter().flatten().map(|(id, provider)| {
                 actions_row().id(id.to_string()).child(caption(m::provider(provider).text(cx), cx))
@@ -163,10 +170,10 @@ impl ConnectionSelector {
                                     menu = menu.item(
                                         PopupMenuItem::new(name.clone())
                                             .checked(*selected)
-                                            .on_click(move |_, _, cx| {
+                                            .on_click(move |_, window, cx| {
                                                 entity
                                                     .update(cx, |selector, cx| {
-                                                        selector.inspect(id, cx)
+                                                        selector.inspect(id, window, cx)
                                                     })
                                                     .ok();
                                             }),
@@ -221,6 +228,7 @@ impl ConnectionSelector {
             })
             .when(p.provider == ProviderId::Codex, |body| {
                 body.child(caption(m::CODEX_SHARED.text(cx), cx))
+                    .child(self.render_codex_setup(cx))
             })
             .when(!profile.available, |body| {
                 body.child(caption(m::NO_ACCESS.text(cx), cx))
@@ -521,6 +529,37 @@ impl ConnectionSelector {
         }
     }
 
+    fn render_codex_setup(&self, cx: &mut Context<Self>) -> Div {
+        let choose = command("connection-choose-codex", m::CHOOSE_CODEX, cx)
+            .disabled(self.active.is_some() || self.codex_picking)
+            .on_click(cx.listener(|selector, _, window, cx| selector.choose_codex(window, cx)));
+        column()
+            .gap_1()
+            .child(m::CODEX_EXECUTABLE.text(cx))
+            .when_some(self.codex_path.as_ref(), |body, result| match result {
+                Ok(path) => {
+                    let path = path.to_string_lossy().into_owned();
+                    body.child(
+                        caption(path.clone(), cx)
+                            .id("connection-codex-path")
+                            .role(Role::Status)
+                            .test_support()
+                            .aria_label(path),
+                    )
+                }
+                Err(error) if !matches!(self.feedback, Some(Err(failure)) if failure == *error) => {
+                    body.child(caption(m::diagnostic(*error, cx), cx))
+                }
+                Err(_) => body,
+            })
+            .child(
+                actions_row().child(choose).child(
+                    command("connection-install-codex", m::CODEX_INSTALL, cx)
+                        .on_click(|_, _, cx| cx.open_url(INSTALL_CODEX)),
+                ),
+            )
+    }
+
     fn render_editor(
         &self,
         body: Div,
@@ -546,6 +585,9 @@ impl ConnectionSelector {
         (
             body.child(target)
                 .when_some(note, |body, note| body.child(caption(note.text(cx), cx)))
+                .when(profile.provider == ProviderId::Codex, |body| {
+                    body.child(self.render_codex_setup(cx))
+                })
                 .when_some(editor.name.as_ref(), |body, input| {
                     body.child(field("connection-name", m::NAME, input, cx))
                 })
@@ -584,6 +626,7 @@ impl ConnectionSelector {
                 .child(
                     command("connection-submit", submit, cx)
                         .primary()
+                        .disabled(self.codex_picking)
                         .on_click(cx.listener(|selector, _, window, cx| {
                             selector.submit(KeyVerification::Catalog, window, cx);
                         })),

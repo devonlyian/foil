@@ -2,6 +2,7 @@ use std::{
     env,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Mutex,
     time::Duration,
 };
 
@@ -31,7 +32,8 @@ const LOGIN_LIMIT: Duration = Duration::from_secs(600);
 const INSTRUCTIONS: &str = "Respond to Foil's text request. When supplied an output schema, return only the matching JSON object. Do not use any tools.";
 
 pub(super) struct Codex {
-    options: RegistryOptions,
+    executable: Mutex<Option<PathBuf>>,
+    forbidden_roots: Vec<PathBuf>,
     #[cfg(test)]
     fixture: Option<(PathBuf, PathBuf)>,
     account_access: tokio::sync::RwLock<()>,
@@ -40,7 +42,8 @@ pub(super) struct Codex {
 impl Codex {
     pub fn new(options: RegistryOptions) -> Self {
         Self {
-            options,
+            executable: Mutex::new(options.codex_executable),
+            forbidden_roots: options.forbidden_codex_roots,
             #[cfg(test)]
             fixture: None,
             account_access: tokio::sync::RwLock::new(()),
@@ -52,9 +55,39 @@ impl Codex {
         self.fixture = Some((python, script));
     }
 
+    pub(super) fn lock_configuration(
+        &self,
+    ) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>, ProviderError> {
+        self.account_access
+            .try_write()
+            .map_err(|_| error(Action::Busy))
+    }
+
+    pub(super) fn set_executable(&self, path: PathBuf) {
+        *self
+            .executable
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(path);
+    }
+
+    fn configured_path(&self) -> Option<PathBuf> {
+        self.executable
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    pub(super) fn resolve_executable(
+        &self,
+        explicit: Option<PathBuf>,
+    ) -> Result<PathBuf, ProviderError> {
+        let path = explicit.or_else(|| self.configured_path());
+        resolve(path.as_deref(), self.forbidden_roots.clone())
+    }
+
     async fn open(&self) -> Result<Server, ProviderError> {
-        let path = self.options.codex_executable.clone();
-        let roots = self.options.forbidden_codex_roots.clone();
+        let path = self.configured_path();
+        let roots = self.forbidden_roots.clone();
         #[cfg(test)]
         let fixture = self.fixture.clone();
         #[cfg(test)]

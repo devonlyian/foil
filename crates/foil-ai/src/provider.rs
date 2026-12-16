@@ -11,6 +11,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     future::Future,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -31,6 +32,9 @@ use self::types::{MAX_OUTPUT_TOKENS, MAX_RESPONSE_BYTES};
 /// A failed publication must leave the previous settings intact.
 pub type PublishProfiles =
     Box<dyn FnOnce(&[ConnectionProfile]) -> Result<(), SettingsPublishError> + Send>;
+
+/// Atomically publish the validated native Codex path without changing the profile list.
+pub type PublishCodexExecutable = Box<dyn FnOnce(&Path) -> Result<(), SettingsPublishError> + Send>;
 
 #[derive(Debug, Clone, Copy, thiserror::Error)]
 #[error("could not publish connection settings")]
@@ -462,6 +466,33 @@ impl ProviderRegistry {
             .await
         })
         .await
+    }
+
+    /// Resolve the configured native executable, or search PATH, without launching
+    /// it. Call on a blocking worker: resolution reads filesystem metadata.
+    pub fn codex_executable(&self) -> Result<PathBuf, ProviderError> {
+        self.0.core.codex.resolve_executable(None)
+    }
+
+    /// On a blocking worker, validate a user-selected absolute path without launching
+    /// it. Existing Codex connections use it only after settings publication succeeds.
+    pub fn set_codex_executable(
+        &self,
+        path: PathBuf,
+        publish: PublishCodexExecutable,
+    ) -> Result<PathBuf, ProviderError> {
+        let p = ProviderId::Codex;
+        let core = &self.0.core;
+        let _mutation = core
+            .mutations
+            .try_lock()
+            .map_err(|_| ProviderError::new(p, Action::Busy))?;
+        let _configuration = core.codex.lock_configuration()?;
+        let resolved = core.codex.resolve_executable(Some(path))?;
+        publish(&resolved).map_err(|_| ProviderError::new(p, Action::SaveSettings))?;
+        core.codex.set_executable(resolved.clone());
+        core.invalidate_codex()?;
+        Ok(resolved)
     }
 
     pub async fn start_codex_login(

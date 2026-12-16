@@ -49,6 +49,7 @@ pub enum Edit {
     Import(Arc<ImportDelta>),
     AddAudioTrack(Arc<Channel>),
     RecordPass(Arc<RecordDelta>),
+    RecordCombined(Arc<RecordDelta>, Arc<MidiDelta>),
     Comp(Arc<RecordDelta>),
     Clips(Arc<ClipDelta>),
     Relink(Arc<RelinkDelta>),
@@ -102,7 +103,7 @@ impl History {
         for edit in &mut self.entries {
             match edit {
                 Edit::Import(delta) => ImportDelta::rebase_recordings(delta, changes),
-                Edit::RecordPass(delta) | Edit::Comp(delta) => {
+                Edit::RecordPass(delta) | Edit::RecordCombined(delta, _) | Edit::Comp(delta) => {
                     RecordDelta::rebase_recordings(delta, changes);
                 }
                 Edit::Relink(delta) => RelinkDelta::rebase_recordings(delta, changes),

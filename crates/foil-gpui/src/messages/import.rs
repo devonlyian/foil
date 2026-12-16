@@ -34,8 +34,10 @@ pub(crate) const OCCUPIED: Message = Message::new(
 pub(crate) const SEPARATE: Message = Message::new("Separate tracks", "각각 별도 트랙");
 pub(crate) const SEQUENCE: Message = Message::new("One track in sequence", "한 트랙에 순서대로");
 pub(crate) const IMPORT: Message = Message::new("Import", "가져오기");
-pub(crate) const MEDIA_SEARCH: Message =
-    Message::new("Search files and tracks", "파일 및 트랙 검색");
+pub(crate) const MEDIA_SEARCH: Message = Message::new(
+    "Search instruments, files and tracks",
+    "악기, 파일 및 트랙 검색",
+);
 pub(crate) const MEDIA_EMPTY: Message = Message::new(
     "No WAV files in this project",
     "이 프로젝트에는 WAV 파일이 없습니다",

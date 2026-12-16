@@ -49,9 +49,20 @@ fn clip_name(session: &Session, id: ClipId) -> Cow<'_, str> {
                         .chain(delta.after())
                         .find(|clip| clip.id() == id),
                     edit => {
+                        if let Edit::RecordCombined(_, midi) = edit
+                            && let Some(clip) = midi
+                                .before()
+                                .iter()
+                                .chain(midi.after())
+                                .find(|clip| clip.id() == id)
+                        {
+                            return Some(clip);
+                        }
                         let delta = match edit {
                             Edit::Clips(delta) => delta.as_ref(),
-                            Edit::RecordPass(delta) | Edit::Comp(delta) => delta.clips()?,
+                            Edit::RecordPass(delta)
+                            | Edit::RecordCombined(delta, _)
+                            | Edit::Comp(delta) => delta.clips()?,
                             _ => return None,
                         };
                         delta
@@ -148,6 +159,13 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
             )
         }
         Edit::Midi(delta) => {
+            if let Some(track) = delta.recording_track() {
+                return format!(
+                    "{} · {}",
+                    clip_action(locale, ClipAction::Record),
+                    name(track)
+                );
+            }
             let label = match delta.channels() {
                 [track] => sentence!(
                     locale,
@@ -184,16 +202,22 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
             "오디오 트랙 추가 · {}",
             channel.name()
         ),
-        Edit::RecordPass(delta) | Edit::Comp(delta) => {
-            let verb = if matches!(edit, Edit::RecordPass(_)) {
+        Edit::RecordPass(delta) | Edit::RecordCombined(delta, _) | Edit::Comp(delta) => {
+            let verb = if matches!(edit, Edit::RecordPass(_) | Edit::RecordCombined(..)) {
                 clip_action(locale, ClipAction::Record)
             } else {
                 clip_action(locale, ClipAction::Comp)
             };
+            let midi = match edit {
+                Edit::RecordCombined(_, midi) => midi.recording_track(),
+                _ => None,
+            };
             let tracks = delta
                 .tracks()
                 .iter()
-                .map(|&id| name(id))
+                .copied()
+                .chain(midi)
+                .map(name)
                 .collect::<Vec<_>>();
             format!("{verb} · {}", tracks.join(" + "))
         }

@@ -403,6 +403,7 @@ pub struct Session {
     clips: Vec<Arc<Clip>>,
     media: Vec<MediaSource>,
     takes: Vec<Take>,
+    midi_takes: Vec<midi::MidiTake>,
     tempo: TempoMap,
     end_time: Time,
     saved: Mix,
@@ -461,6 +462,7 @@ impl Session {
             clips: clips.into_iter().map(Arc::new).collect(),
             media: Vec::new(),
             takes: Vec::new(),
+            midi_takes: Vec::new(),
             tempo,
             end_time,
             mix: saved.clone(),
@@ -813,6 +815,7 @@ pub enum Command {
     Import(ImportBatch),
     AddAudioTrack,
     RecordPass(RecordedPass),
+    RecordCombined(RecordedPass, MidiEdit),
     Comp(CompSelection),
     EditClips(ClipEdit),
     RelinkMedia(MediaRelink),
@@ -1011,6 +1014,19 @@ impl Session {
             Import(batch) => Edit::Import(Arc::new(self.prepare_import(batch)?)),
             AddAudioTrack => Edit::AddAudioTrack(Arc::new(self.prepare_audio_track()?)),
             RecordPass(pass) => Edit::RecordPass(Arc::new(self.prepare_record_pass(pass)?)),
+            RecordCombined(wav, midi) => {
+                if !midi.is_record_pass() {
+                    return Err(EditError::InvalidMidi);
+                }
+                let wav = self.prepare_record_pass(wav)?;
+                let (next_clip, next_take) = wav.next_record_ids(self);
+                let midi = self.prepare_midi(&midi, next_clip, next_take)?;
+                if midi.is_empty() {
+                    Edit::RecordPass(Arc::new(wav))
+                } else {
+                    Edit::RecordCombined(Arc::new(wav), Arc::new(midi))
+                }
+            }
             Comp(selection) => {
                 let Some(delta) = self.prepare_comp(&selection)? else {
                     return Ok(());
@@ -1148,6 +1164,19 @@ impl Session {
             }
             Edit::RecordPass(delta) | Edit::Comp(delta) => {
                 self.write_record_delta(delta, forward);
+                self.structure_revision += 1;
+            }
+            Edit::RecordCombined(wav, midi) => {
+                self.write_record_delta(wav, forward);
+                self.write_midi(midi, forward);
+                // Each delta independently describes a change to the same base.
+                self.end_time = self
+                    .clips
+                    .iter()
+                    .filter_map(|clip| clip.time_range())
+                    .map(|time| time.end)
+                    .max()
+                    .unwrap_or(Time::ZERO);
                 self.structure_revision += 1;
             }
             Edit::Clips(delta) => {

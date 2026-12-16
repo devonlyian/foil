@@ -9,22 +9,27 @@ use std::{
 use foil_project::{
     review::{Row, Status},
     session::{BARS, Channel, ChannelId, Clip, ClipId, Material, Param, RANGE, Session},
-    time::Time,
+    time::{MIDI_PPQ, Time},
 };
 
 use gpui_kit::{
-    component::{Disableable, Selectable, scroll::Scrollbar},
+    component::{
+        Disableable, Selectable,
+        menu::{ContextMenuExt, PopupMenuItem},
+        scroll::Scrollbar,
+    },
     prelude::*,
     *,
 };
 
 use crate::{
     arrange::{FoilApp, button, column, row},
+    browser::InstrumentDrag,
     clip_edit::ToggleClipSelection,
     editor::material,
     import::ImportTarget,
     layout::Layout,
-    messages::{import as import_copy, recording as rec, timeline as m},
+    messages::{editor as piano_copy, import as import_copy, recording as rec, timeline as m},
     theme::{MONO, Palette, palette, unit},
     waveforms::WaveSpan,
 };
@@ -307,6 +312,7 @@ pub(crate) struct Timeline {
     pending_clip_focus: Cell<Option<ClipId>>,
     gesture: Option<gesture::Gesture>,
     drop_preview: Option<DropPreview>,
+    instrument_drop: Option<InstrumentDrop>,
     keyboard_drop: Option<ExternalPaths>,
     window_bounds: Rc<Cell<Bounds<Pixels>>>,
     lane_geometry: Rc<Cell<Option<LaneGeometry>>>,
@@ -315,6 +321,13 @@ pub(crate) struct Timeline {
     grab: Option<f64>,
     loop_drag: Option<LoopDrag>,
     wheel_zoom_remainder: f32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum InstrumentDrop {
+    Empty(f64),
+    Occupied,
+    Outside,
 }
 
 impl Timeline {
@@ -336,6 +349,7 @@ impl Timeline {
             pending_clip_focus: Cell::default(),
             gesture: None,
             drop_preview: None,
+            instrument_drop: None,
             keyboard_drop: None,
             window_bounds: Rc::default(),
             lane_geometry: Rc::default(),
@@ -405,11 +419,7 @@ impl Timeline {
                     TrackView {
                         row_focus,
                         name_focus: cx.focus_handle().tab_stop(true),
-                        overview_detail: if session.is_demo() {
-                            overview_detail(session, id)
-                        } else {
-                            Vec::new()
-                        },
+                        overview_detail: Vec::new(),
                         clips: Vec::new(),
                         _focus: focus,
                     }
@@ -448,6 +458,8 @@ impl Timeline {
                     .clips
                     .sort_unstable_by_key(|id| (clips[id].clip.time_range().unwrap().start, *id));
             }
+            track.overview_detail =
+                overview_detail(track.clips.iter().map(|id| clips[id].clip.as_ref()), *tempo);
         }
         if !session.is_demo() {
             self.viewport.play_end = tempo.beat_at(session.end_time());
@@ -911,6 +923,90 @@ impl FoilApp {
         Some(ImportTarget::drop_at(tempo.beat_at(at), channel))
     }
 
+    fn instrument_drop_at(&self, window: &Window) -> Option<InstrumentDrop> {
+        let layout = self.layout(window);
+        let rem = window.rem_size();
+        let at = window.mouse_position();
+        let ruler = self.time.ruler_bounds.get();
+        let scroll = self.lanes.bounds();
+        if !self.allows_midi_creation()
+            || !layout.show_arrange
+            || !scroll.contains(&at)
+            || at.x < ruler.left()
+            || at.x >= ruler.right()
+        {
+            return None;
+        }
+        let first_empty = scroll.top()
+            + self.lanes.offset().y
+            + unit(layout.lane * self.time.order.len() as f32).to_pixels(rem);
+        if at.y < first_empty {
+            return Some(InstrumentDrop::Occupied);
+        }
+        let beat = self
+            .time
+            .viewport
+            .axis(ruler.size.width.into())
+            .beat_at((at.x - ruler.left()).into());
+        Some(InstrumentDrop::Empty(self.time.viewport.snapped(beat)))
+    }
+
+    pub(crate) fn preview_instrument_drop(
+        &mut self,
+        _: &DragMoveEvent<InstrumentDrag>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self
+            .instrument_drop_at(window)
+            .unwrap_or(InstrumentDrop::Outside);
+        if Some(target) != self.time.instrument_drop {
+            self.time.instrument_drop = Some(target);
+            cx.notify();
+        }
+    }
+
+    fn finish_instrument_drop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.instrument_drop_at(window);
+        self.time.instrument_drop = None;
+        if let Some(InstrumentDrop::Empty(beat)) = target {
+            self.add_instrument_track(Some(beat), window, cx);
+        } else if target == Some(InstrumentDrop::Occupied) {
+            self.error = Some(piano_copy::DROP_INSTRUMENT.into());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_instrument_drop(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.time.instrument_drop.take().is_none() || !cx.stop_active_drag(window) {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn empty_midi_clip_at(
+        &mut self,
+        track: ChannelId,
+        beat: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self
+            .session
+            .channel(track)
+            .is_some_and(Channel::is_instrument)
+        {
+            return false;
+        }
+        self.open_new_midi_clip(track, beat, window, cx);
+        true
+    }
+
     fn visible_timeline_rows(&self, l: Layout, window: &Window) -> Range<usize> {
         let rem = window.rem_size();
         self.time.visible_rows(
@@ -1224,6 +1320,9 @@ impl FoilApp {
             .when(!demo, |d| {
                 d.on_drag_move::<ExternalPaths>(cx.listener(FoilApp::preview_drop))
                     .on_drop::<ExternalPaths>(cx.listener(FoilApp::submit_drop))
+                    .on_drop::<InstrumentDrag>(
+                        cx.listener(|app, _, window, cx| app.finish_instrument_drop(window, cx)),
+                    )
                     .on_click(cx.listener(move |app, event: &ClickEvent, w, cx| {
                         if !app.clip_pointer_allowed(w, cx) {
                             return;
@@ -1284,6 +1383,28 @@ impl FoilApp {
                         }
                     });
                 }
+                let drop_view = weak.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture
+                        && event.button == MouseButton::Left
+                        && let Some(view) = drop_view.upgrade()
+                        && view.read(cx).time.instrument_drop.is_some()
+                    {
+                        if window.last_input_was_keyboard() && cx.has_active_drag() {
+                            cx.stop_active_drag(window);
+                            view.update(cx, |app, cx| app.finish_instrument_drop(window, cx));
+                            cx.stop_propagation();
+                        } else {
+                            window.defer(cx, move |_, cx| {
+                                view.update(cx, |app, cx| {
+                                    if app.time.instrument_drop.take().is_some() {
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }
+                    }
+                });
                 let geometry = LaneGeometry {
                     bounds,
                     scroll: scroll.offset().y,
@@ -1339,6 +1460,63 @@ impl FoilApp {
             )
             .child(monitor.absolute().inset_0())
             .children(self.clip_gesture_status(l, p, cx))
+            .when_some(
+                self.time
+                    .instrument_drop
+                    .filter(|drop| *drop != InstrumentDrop::Outside && cx.has_active_drag()),
+                |timeline, drop| {
+                    let (beat, caption): (_, SharedString) = match drop {
+                        InstrumentDrop::Empty(beat) => (
+                            Some(beat),
+                            format!(
+                                "{} · {}",
+                                piano_copy::DROP_NEW_TRACK.text(cx),
+                                import_copy::project_position(beat)
+                            )
+                            .into(),
+                        ),
+                        InstrumentDrop::Occupied => {
+                            (None, piano_copy::DROP_INSTRUMENT.text(cx).into())
+                        }
+                        InstrumentDrop::Outside => unreachable!("outside the instrument drop area"),
+                    };
+                    timeline
+                        .when_some(beat, |d, beat| {
+                            let x = axis.x(beat).clamp(0., axis.width);
+                            let y = (self.lanes.offset().y / window.rem_size() * 16.
+                                + l.lane * self.time.order.len() as f32)
+                                .max(0.)
+                                + l.overview
+                                + RULER_HEIGHT;
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .left(unit(l.header + x))
+                                    .top(unit(y))
+                                    .w(unit(
+                                        (axis.x(beat + 32.) - axis.x(beat)).min(axis.width - x),
+                                    ))
+                                    .h(unit(l.lane))
+                                    .border_1()
+                                    .border_color(p.accent)
+                                    .bg(p.selected.opacity(0.5)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("instrument-drop-preview")
+                                .test_support()
+                                .role(Role::Status)
+                                .aria_label(caption.clone())
+                                .absolute()
+                                .top_1()
+                                .left(unit(l.header + 4.))
+                                .px_2()
+                                .bg(p.panel)
+                                .child(caption),
+                        )
+                },
+            )
             .when_some(
                 self.time
                     .drop_preview
@@ -1432,7 +1610,14 @@ impl FoilApp {
                     .px_2()
                     .gap_2()
                     .when(self.time.order.is_empty(), |lane| {
-                        lane.child(self.import_button(
+                        lane.child(
+                            button("empty-add-instrument", piano_copy::ADD_INSTRUMENT.text(cx))
+                                .disabled(!self.allows_midi_creation())
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.add_instrument_track(None, window, cx);
+                                })),
+                        )
+                        .child(self.import_button(
                             "empty-import-wav",
                             import_copy::IMPORT_WAV.text(cx),
                             false,
@@ -1951,6 +2136,10 @@ impl FoilApp {
             }))
             .on_action(cx.listener(move |app, _: &EditClip, w, cx| {
                 app.select_channel(id, w, cx);
+                if app.clip_id().is_none() && app.empty_midi_clip_at(id, app.transport.beat, w, cx)
+                {
+                    return;
+                }
                 app.show_edit(w, cx);
             }))
             .child(name);
@@ -2185,7 +2374,7 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = palette(cx);
-        div()
+        let lane = div()
             .id(timeline_id("timeline-lane", id))
             .test_support()
             .relative()
@@ -2203,6 +2392,7 @@ impl FoilApp {
                 )
             })
             .children(self.visible_clips(track, axis).filter_map(|clip| {
+                let clip = self.piano_projection(clip);
                 let beats = clip.beat_range(self.session.tempo());
                 if !axis.intersects(beats.start, beats.end) {
                     return None;
@@ -2221,8 +2411,42 @@ impl FoilApp {
                     rec::RECORDED_INPUT.text(cx),
                     0.25,
                 )
-            }))
+            }));
+        if self.session.channel(id).is_some_and(Channel::is_instrument) {
+            let app = cx.weak_entity();
+            let enabled = self.allows_midi_creation();
+            let ruler = Rc::clone(&self.time.ruler_bounds);
+            lane.context_menu(move |menu, window, cx| {
+                let app = app.clone();
+                let bounds = ruler.get();
+                let start = (!window.last_input_was_keyboard() && bounds.size.width > Pixels::ZERO)
+                    .then(|| {
+                        axis.for_bounds(bounds)
+                            .beat_at((window.mouse_position().x - bounds.left()).into())
+                    });
+                menu.item(
+                    PopupMenuItem::new(piano_copy::NEW_MIDI_CLIP.text(cx))
+                        .disabled(!enabled)
+                        .on_click(move |_, window, cx| {
+                            let app = app.clone();
+                            window.defer(cx, move |window, cx| {
+                                app.update(cx, |app, cx| {
+                                    app.open_new_midi_clip(
+                                        id,
+                                        start.unwrap_or(app.transport.beat),
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .ok();
+                            });
+                        }),
+                )
+            })
             .into_any_element()
+        } else {
+            lane.into_any_element()
+        }
     }
 
     fn timeline_clip(
@@ -2249,7 +2473,8 @@ impl FoilApp {
         let device_width =
             f64::from((axis.x(visible_end) - axis.x(visible_start)) * device_per_unit);
         let wav = WaveSpan::new(clip, &beats, visible_start..visible_end, device_width);
-        let (material_left, material_width) = if wav.is_some() {
+        let midi = matches!(clip.material(), Material::Midi(_));
+        let (material_left, material_width) = if wav.is_some() || midi {
             (relative(0.), relative(1.))
         } else {
             (
@@ -2263,7 +2488,12 @@ impl FoilApp {
         let material = if let Some(span) = wav {
             crate::editor::wav_material(Arc::clone(clip), beats, value, span, None, cx)
         } else {
-            material(Arc::clone(clip), beats, value, cx)
+            let shown = if midi {
+                visible_start..visible_end
+            } else {
+                beats
+            };
+            material(Arc::clone(clip), shown, value, cx)
         };
         let clip_element_id = timeline_id("timeline-clip", id);
         let name = SharedString::from(clip.shared_name());
@@ -2285,7 +2515,7 @@ impl FoilApp {
                 .bg(bed)
                 .role(Role::Button)
                 .aria_label(name.clone())
-                .aria_description(if demo {
+                .aria_description(if demo || midi {
                     m::CLIP_EDIT.text(cx)
                 } else {
                     m::AUDIO_CLIP_EDIT.text(cx)
@@ -2556,7 +2786,10 @@ fn paint_grid(
     }
 }
 
-fn overview_detail(session: &Session, channel: ChannelId) -> Vec<(f64, f64)> {
+fn overview_detail<'a>(
+    clips: impl Iterator<Item = &'a Clip>,
+    tempo: foil_project::time::TempoMap,
+) -> Vec<(f64, f64)> {
     let mut spans: Vec<(f64, f64)> = Vec::new();
     // At overview scale a sixteenth-note gap is too small to read. Preserve
     // longer breaths and entrances without drawing every individual sample.
@@ -2567,14 +2800,10 @@ fn overview_detail(session: &Session, channel: ChannelId) -> Vec<(f64, f64)> {
             spans.push((start, end));
         }
     };
-    for clip in session
-        .clips()
-        .iter()
-        .filter(|clip| clip.channel() == channel)
-    {
-        let beats = clip.beat_range(session.tempo());
+    for clip in clips {
         match clip.material() {
             Material::Audio(peaks) => {
+                let beats = clip.beat_range(&tempo);
                 let bin = (beats.end - beats.start) / peaks.len() as f64;
                 let mut onset = None;
                 let active = peaks.iter().map(|&(low, high)| low != 0. || high != 0.);
@@ -2594,7 +2823,16 @@ fn overview_detail(session: &Session, channel: ChannelId) -> Vec<(f64, f64)> {
                     add(note.start, note.start + note.duration);
                 }
             }
-            Material::Wav(_) | Material::Midi(_) => {}
+            Material::Midi(phrase) => {
+                if let Some(pulses) = clip.pulse_range() {
+                    for note in phrase.notes() {
+                        let start = pulses.start + note.start_pulse;
+                        let end = start + note.duration_pulses;
+                        add(start as f64 / MIDI_PPQ as f64, end as f64 / MIDI_PPQ as f64);
+                    }
+                }
+            }
+            Material::Wav(_) => {}
         }
     }
     spans
@@ -2631,7 +2869,7 @@ fn paint_overview(app: &FoilApp, bounds: Bounds<Pixels>, p: Palette, window: &mu
         let real = track
             .clips
             .iter()
-            .filter(|_| !app.session.is_demo())
+            .filter(|id| !app.session.is_demo() && app.time.clips[id].clip.is_audio())
             .map(|id| {
                 let beats = app.time.clips[id].clip.beat_range(app.session.tempo());
                 (beats.start, beats.end)

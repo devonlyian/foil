@@ -957,6 +957,17 @@ impl FoilApp {
                                 )
                         },
                     )
+                    .when_some(self.piano_event_summary(clip, cx), |section, summary| {
+                        section.child(
+                            div()
+                                .id("inspector-midi-event")
+                                .test_support()
+                                .role(Role::Label)
+                                .aria_label(summary.clone())
+                                .text_color(colors.secondary)
+                                .child(summary),
+                        )
+                    })
                     .child(self.parameter_row(Site::Inspector, clip.param(), value, cx)),
             );
         } else {

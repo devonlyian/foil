@@ -5,7 +5,10 @@ use super::{
     *,
 };
 
+mod record;
 pub mod smf;
+
+pub use record::{MidiRecordMode, MidiRecordedPass, MidiTake, MidiTakeClip};
 
 pub const PIANO_ID: &str = "foil.piano";
 pub const PIANO_NAME: &str = "Foil Piano";
@@ -347,6 +350,15 @@ pub enum MidiOp {
         clip: ClipId,
         changes: Vec<MidiChange>,
     },
+    Record {
+        track: ChannelId,
+        pass: MidiRecordedPass,
+        mode: MidiRecordMode,
+    },
+    UseTake {
+        take: TakeId,
+        pulses: Range<u64>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -357,6 +369,10 @@ pub struct MidiEdit {
 }
 
 impl MidiEdit {
+    pub(super) fn is_record_pass(&self) -> bool {
+        matches!(self.operations.as_slice(), [MidiOp::Record { .. }])
+    }
+
     pub fn new(session: &Session, operations: Vec<MidiOp>) -> Self {
         Self {
             origin: session.origin(),
@@ -371,6 +387,9 @@ pub struct MidiDelta {
     channels: Vec<Channel>,
     before: Vec<Arc<Clip>>,
     after: Vec<Arc<Clip>>,
+    velocity: BTreeMap<ClipId, (u16, u16)>,
+    takes: Vec<MidiTake>,
+    recording_track: Option<ChannelId>,
     before_tempo: TempoMap,
     after_tempo: TempoMap,
     before_end: Time,
@@ -385,6 +404,9 @@ impl MidiDelta {
             channels: Vec::new(),
             before: Vec::new(),
             after: Vec::new(),
+            velocity: BTreeMap::new(),
+            takes: Vec::new(),
+            recording_track: None,
             before_tempo: session.tempo,
             after_tempo: session.tempo,
             before_end: session.end_time,
@@ -395,7 +417,11 @@ impl MidiDelta {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.channels.is_empty() && self.after.is_empty() && self.before_tempo == self.after_tempo
+        self.channels.is_empty()
+            && self.before.is_empty()
+            && self.after.is_empty()
+            && self.takes.is_empty()
+            && self.before_tempo == self.after_tempo
     }
 
     pub fn channels(&self) -> &[Channel] {
@@ -408,6 +434,10 @@ impl MidiDelta {
 
     pub fn after(&self) -> &[Arc<Clip>] {
         &self.after
+    }
+
+    pub const fn recording_track(&self) -> Option<ChannelId> {
+        self.recording_track
     }
 
     pub const fn tempo(&self) -> (TempoMap, TempoMap) {
@@ -451,6 +481,8 @@ struct Preparation<'a> {
     session: &'a Session,
     delta: MidiDelta,
     changed: BTreeMap<ClipId, Arc<Clip>>,
+    removed: BTreeSet<ClipId>,
+    next_take: u64,
     occupied: BTreeMap<ChannelId, BTreeMap<u64, u64>>,
 }
 
@@ -460,15 +492,17 @@ impl Preparation<'_> {
         let start = input.start_pulse;
         let span = span(self.delta.after_tempo, start, length)?;
         let end = start + length;
-        let occupied = self.occupied.entry(track).or_insert_with(|| {
-            self.session
-                .clips
-                .iter()
-                .filter(|clip| clip.channel == track)
-                .filter_map(|clip| clip.pulse_range())
-                .map(|range| (range.start, range.end))
-                .collect()
-        });
+        if !self.occupied.contains_key(&track) {
+            let intervals = self
+                .track_clips(track)
+                .map(|clip| {
+                    let range = clip.pulse_range().expect("instrument clip");
+                    (range.start, range.end)
+                })
+                .collect();
+            self.occupied.insert(track, intervals);
+        }
+        let occupied = self.occupied.get_mut(&track).expect("clip intervals");
         if occupied
             .range(..end)
             .next_back()
@@ -509,7 +543,11 @@ impl Preparation<'_> {
     fn patch(&mut self, id: ClipId, changes: &[MidiChange]) -> Result<(), EditError> {
         // Only existing IDs are addressable by a client; IDs allocated in this batch are private.
         let original = self.session.clip(id).ok_or(EditError::InvalidMidi)?;
-        let clip = self.changed.get(&id).unwrap_or(original);
+        let clip = self
+            .changed
+            .get(&id)
+            .or_else(|| (!self.removed.contains(&id)).then_some(original))
+            .ok_or(EditError::InvalidMidi)?;
         let Material::Midi(phrase) = clip.material() else {
             return Err(EditError::InvalidMidi);
         };
@@ -525,22 +563,60 @@ impl Preparation<'_> {
         Ok(())
     }
 
+    fn track_clips(&self, track: ChannelId) -> impl Iterator<Item = &Arc<Clip>> {
+        self.session
+            .clips
+            .iter()
+            .filter(|clip| !self.removed.contains(&clip.id) && !self.changed.contains_key(&clip.id))
+            .chain(self.changed.values())
+            .filter(move |clip| clip.channel == track)
+    }
+
     fn finish(mut self) -> MidiDelta {
         for (id, clip) in self.changed {
             if let Some(before) = self.session.clip(id) {
-                let (Material::Midi(old), Material::Midi(new)) =
-                    (before.material(), clip.material())
-                else {
-                    unreachable!("MIDI patch")
-                };
-                if old == new {
+                if before.span_and_phrase_eq(&clip) && !self.delta.velocity.contains_key(&id) {
+                    self.removed.remove(&id);
                     continue;
                 }
-                self.delta.before.push(Arc::clone(before));
+                self.removed.insert(id);
             }
             self.delta.after.push(clip);
         }
+        self.delta.before.extend(
+            self.removed
+                .iter()
+                .filter_map(|&id| self.session.clip(id).cloned()),
+        );
+        if !self.removed.is_empty() {
+            self.delta.after_end = self
+                .session
+                .clips
+                .iter()
+                .filter(|clip| !self.removed.contains(&clip.id))
+                .chain(&self.delta.after)
+                .filter_map(|clip| clip.time_range())
+                .map(|time| time.end)
+                .max()
+                .unwrap_or(Time::ZERO);
+        } else {
+            self.delta.after_end = self
+                .delta
+                .after
+                .iter()
+                .filter_map(|clip| clip.time_range())
+                .fold(self.delta.after_end, |end, time| end.max(time.end));
+        }
         self.delta
+    }
+}
+
+impl Clip {
+    fn span_and_phrase_eq(&self, other: &Self) -> bool {
+        matches!(
+            (self.material(), other.material()),
+            (Material::Midi(a), Material::Midi(b)) if a == b
+        ) && self.pulse_range() == other.pulse_range()
     }
 }
 
@@ -553,6 +629,15 @@ fn tempo(bpm: u16) -> Result<TempoMap, EditError> {
 
 impl Session {
     pub fn preview_midi(&self, edit: &MidiEdit) -> Result<MidiDelta, EditError> {
+        self.prepare_midi(edit, self.next_clip, self.next_take)
+    }
+
+    pub(super) fn prepare_midi(
+        &self,
+        edit: &MidiEdit,
+        next_clip: u64,
+        next_take: u64,
+    ) -> Result<MidiDelta, EditError> {
         if self.is_demo() {
             return Err(EditError::Unavailable);
         }
@@ -561,8 +646,13 @@ impl Session {
         }
         let mut prepared = Preparation {
             session: self,
-            delta: MidiDelta::new(self),
+            delta: MidiDelta {
+                next_clip,
+                ..MidiDelta::new(self)
+            },
             changed: BTreeMap::new(),
+            removed: BTreeSet::new(),
+            next_take,
             occupied: BTreeMap::new(),
         };
         let mut names = None;
@@ -570,7 +660,10 @@ impl Session {
         for (ix, op) in edit.operations.iter().enumerate() {
             match op {
                 MidiOp::SetTempo(bpm)
-                    if ix == 0 && self.clips.is_empty() && self.takes.is_empty() =>
+                    if ix == 0
+                        && self.clips.is_empty()
+                        && self.takes.is_empty()
+                        && self.midi_takes.is_empty() =>
                 {
                     prepared.delta.after_tempo = tempo(*bpm)?
                 }
@@ -595,6 +688,8 @@ impl Session {
                     prepared.add_clip(*track, clip)?;
                 }
                 MidiOp::Patch { clip, changes } => prepared.patch(*clip, changes)?,
+                MidiOp::Record { track, pass, mode } => prepared.record(*track, pass, *mode)?,
+                MidiOp::UseTake { take, pulses } => prepared.use_take(*take, pulses.clone())?,
             }
         }
         Ok(prepared.finish())
@@ -607,6 +702,10 @@ impl Session {
         let mut delta = MidiDelta::new(self);
         delta.after_tempo = tempo(bpm)?;
         if delta.before_tempo != delta.after_tempo {
+            for take in &self.midi_takes {
+                let range = take.pulse_range();
+                span(delta.after_tempo, range.start, range.end - range.start)?;
+            }
             delta.after_end = Time::ZERO;
             for clip in &self.clips {
                 let end = if let Some(pulses) = clip.pulse_range() {
@@ -658,22 +757,30 @@ impl Session {
             self.channels.splice(ix..ix, delta.channels.iter().cloned());
             self.next_clip = self.next_clip.max(delta.next_clip);
             self.next_event = self.next_event.max(delta.next_event);
+            if let Some(take) = delta.takes.last() {
+                self.next_take = self.next_take.max(take.id().get() + 1);
+            }
+            self.midi_takes.extend(delta.takes.iter().cloned());
         } else {
+            self.midi_takes
+                .truncate(self.midi_takes.len() - delta.takes.len());
             let end = self.channels.len() - 1;
             self.channels.drain(end - delta.channels.len()..end);
             for channel in &delta.channels {
                 self.remove_track_values(channel.id);
             }
         }
-        if !forward && remove.len() != insert.len() {
+        if !remove
+            .iter()
+            .map(|clip| clip.id)
+            .eq(insert.iter().map(|clip| clip.id))
+        {
             let mut removed = remove.iter().peekable();
-            let mut restored = insert.iter().peekable();
+            let mut inserted = insert.iter().peekable();
             self.clips.retain(|clip| {
-                if removed.next_if(|removed| removed.id == clip.id).is_some()
-                    && restored
-                        .next_if(|restored| restored.id == clip.id)
-                        .is_none()
-                {
+                while inserted.next_if(|other| other.id < clip.id).is_some() {}
+                let replacing = inserted.next_if(|other| other.id == clip.id).is_some();
+                if removed.next_if(|other| other.id == clip.id).is_some() && !replacing {
                     self.mix.values.remove(&clip.param());
                     false
                 } else {
@@ -682,11 +789,22 @@ impl Session {
             });
         }
         for clip in insert {
+            let percent = delta
+                .velocity
+                .get(&clip.id)
+                .map(|&(before, after)| f32::from(if forward { after } else { before }));
             match self.clips.binary_search_by_key(&clip.id, |old| old.id) {
-                Ok(ix) => self.clips[ix] = Arc::clone(clip),
+                Ok(ix) => {
+                    self.clips[ix] = Arc::clone(clip);
+                    if let Some(percent) = percent {
+                        self.mix.values.insert(clip.param(), percent);
+                    }
+                }
                 Err(ix) => {
                     self.clips.insert(ix, Arc::clone(clip));
-                    self.mix.values.insert(clip.param(), 100.);
+                    self.mix
+                        .values
+                        .insert(clip.param(), percent.unwrap_or(100.));
                 }
             }
         }

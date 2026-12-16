@@ -4,10 +4,10 @@ use crate::{
     messages as m,
     theme::{MONO, palette, unit},
 };
-use foil_project::session::{ChannelId, ClipId, Material, Session};
+use foil_project::session::{ChannelId, ClipId, Material, Session, midi::PIANO_NAME};
 use gpui_kit::{
     component::{
-        Selectable, Sizable,
+        Disableable, Selectable, Sizable,
         button::{Button, ButtonVariants},
         input::{InputEvent, InputState},
         scroll::ScrollableElement,
@@ -32,8 +32,24 @@ struct Item {
     media: Option<MediaItem>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct InstrumentDrag;
+
+impl Render for InstrumentDrag {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        div()
+            .px_2()
+            .h_6()
+            .bg(p.control)
+            .text_color(p.text)
+            .child(PIANO_NAME)
+    }
+}
+
 pub(crate) struct BrowserState {
     pub input: Entity<InputState>,
+    instrument: Option<&'static str>,
     items: Vec<Item>,
     query: String,
     _subscription: Subscription,
@@ -55,6 +71,7 @@ impl BrowserState {
         });
         let mut browser = Self {
             input,
+            instrument: None,
             items: Vec::new(),
             query: String::new(),
             _subscription: subscription,
@@ -65,6 +82,7 @@ impl BrowserState {
 
     pub(crate) fn reconcile(&mut self, session: &Session) {
         self.items.clear();
+        self.instrument = (!session.is_demo()).then_some(PIANO_NAME);
         if !session.is_demo() {
             for clip in session.clips() {
                 let Material::Wav(source) = clip.material() else {
@@ -142,7 +160,31 @@ impl FoilApp {
     pub fn browser_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let mut results = column().flex_1().min_h_0().px_3().gap_1();
-        let mut empty = true;
+        let instrument = self
+            .browser
+            .instrument
+            .filter(|name| name.to_lowercase().contains(&self.browser.query));
+        if let Some(instrument) = instrument {
+            results = results.child(
+                div()
+                    .id("browser-piano-instrument")
+                    .when(self.allows_midi_creation(), |d| {
+                        d.on_drag(InstrumentDrag, |drag, _, _, cx| cx.new(|_| *drag))
+                    })
+                    .child(
+                        button("browser-foil-piano", instrument)
+                            .w_full()
+                            .justify_start()
+                            .h_8()
+                            .tooltip(m::editor::ADD_INSTRUMENT.text(cx))
+                            .disabled(!self.allows_midi_creation())
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.add_instrument_track(None, window, cx);
+                            })),
+                    ),
+            );
+        }
+        let mut empty = instrument.is_none();
         for item in self
             .browser
             .items
@@ -224,7 +266,7 @@ impl FoilApp {
         if empty {
             let message = if self.session.is_demo() {
                 m::NO_RESULTS.text(cx)
-            } else if self.browser.items.is_empty() {
+            } else if self.browser.items.is_empty() && self.browser.query.is_empty() {
                 m::import::MEDIA_EMPTY.text(cx)
             } else {
                 m::import::MEDIA_NO_RESULTS.text(cx)
@@ -256,6 +298,13 @@ impl FoilApp {
                         .px_3()
                         .items_start()
                         .gap_1()
+                        .child(
+                            button("browser-add-instrument", m::editor::ADD_INSTRUMENT.text(cx))
+                                .disabled(!self.allows_midi_creation())
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.add_instrument_track(None, window, cx);
+                                })),
+                        )
                         .child(self.import_button(
                             "browser-import-wav",
                             m::import::IMPORT_WAV.text(cx),

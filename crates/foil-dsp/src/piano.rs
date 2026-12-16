@@ -251,13 +251,14 @@ impl Voice {
 pub struct VoiceBank {
     voices: [Voice; MAX_VOICES],
     slots: [Slot; MAX_VOICES],
-    channels: [Channel; CHANNELS],
+    channels: [Channel; CHANNELS * 2],
     next_order: u64,
 }
 
 #[derive(Clone, Copy)]
 struct Slot {
     order: u64,
+    layer: u64,
     channel: u8,
     key_down: bool,
 }
@@ -270,21 +271,26 @@ struct Channel {
     gain: f32,
 }
 
+impl Channel {
+    const DEFAULT: Self = Self {
+        sustain: false,
+        volume: 127,
+        expression: 127,
+        gain: 1.0,
+    };
+}
+
 impl Default for VoiceBank {
     fn default() -> Self {
         Self {
             voices: [Voice::SILENT; MAX_VOICES],
             slots: [Slot {
                 order: 0,
+                layer: 0,
                 channel: 0,
                 key_down: false,
             }; MAX_VOICES],
-            channels: [Channel {
-                sustain: false,
-                volume: 127,
-                expression: 127,
-                gain: 1.0,
-            }; CHANNELS],
+            channels: [Channel::DEFAULT; CHANNELS * 2],
             next_order: 0,
         }
     }
@@ -300,11 +306,40 @@ impl VoiceBank {
         pitch: u8,
         velocity: u8,
     ) -> bool {
-        if usize::from(channel) >= CHANNELS || usize::from(pitch) >= PITCHES {
+        usize::from(channel) < CHANNELS
+            && self.note_on_lane(piano, frame, channel, 0, pitch, velocity)
+    }
+
+    /// Overdubs share the instrument's voice budget but cannot release the
+    /// performer's keys. Match overlapping notes FIFO within each recorded pass.
+    pub fn overdub(&mut self, piano: &Piano, frame: u64, layer: u64, [status, a, b]: [u8; 3]) {
+        let channel = (status & 15) + CHANNELS as u8;
+        match status & 0xf0 {
+            0x80 => self.note_off_lane(frame, channel, layer, a),
+            0x90 => {
+                self.note_on_lane(piano, frame, channel, layer, a, b);
+            }
+            0xb0 => {
+                self.control_change_lane(frame, channel, a, b);
+            }
+            _ => {}
+        }
+    }
+
+    fn note_on_lane(
+        &mut self,
+        piano: &Piano,
+        frame: u64,
+        channel: u8,
+        layer: u64,
+        pitch: u8,
+        velocity: u8,
+    ) -> bool {
+        if usize::from(pitch) >= PITCHES {
             return false;
         }
         if velocity == 0 {
-            self.note_off(frame, channel, pitch);
+            self.note_off_lane(frame, channel, layer, pitch);
             return true;
         }
         let Some(voice) = Voice::new(pitch, velocity, frame) else {
@@ -324,6 +359,7 @@ impl VoiceBank {
         self.voices[slot] = voice;
         self.slots[slot] = Slot {
             order: self.next_order,
+            layer,
             channel,
             key_down: true,
         };
@@ -333,12 +369,21 @@ impl VoiceBank {
 
     /// Lift the oldest still-held matching voice (FIFO for repeated pitches).
     pub fn note_off(&mut self, frame: u64, channel: u8, pitch: u8) {
+        if usize::from(channel) < CHANNELS {
+            self.note_off_lane(frame, channel, 0, pitch);
+        }
+    }
+
+    fn note_off_lane(&mut self, frame: u64, channel: u8, layer: u64, pitch: u8) {
         if let Some((index, _)) = self
             .slots
             .iter()
             .enumerate()
             .filter(|(index, slot)| {
-                slot.key_down && slot.channel == channel && self.voices[*index].pitch == pitch
+                slot.key_down
+                    && slot.channel == channel
+                    && slot.layer == layer
+                    && self.voices[*index].pitch == pitch
             })
             .min_by_key(|(_, slot)| slot.order)
         {
@@ -348,9 +393,12 @@ impl VoiceBank {
 
     /// Apply a supported controller to one channel; false for unsupported or invalid data.
     pub fn control_change(&mut self, frame: u64, channel: u8, controller: u8, value: u8) -> bool {
-        let Some(state) = self.channels.get_mut(usize::from(channel)) else {
-            return false;
-        };
+        usize::from(channel) < CHANNELS
+            && self.control_change_lane(frame, channel, controller, value)
+    }
+
+    fn control_change_lane(&mut self, frame: u64, channel: u8, controller: u8, value: u8) -> bool {
+        let state = &mut self.channels[usize::from(channel)];
         if value > 127 {
             return false;
         }
@@ -402,6 +450,17 @@ impl VoiceBank {
     /// Silence all notes and reset controllers and pedal state, e.g. on Panic.
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// Clear the performer without cancelling previously committed overdubs.
+    pub fn clear_live(&mut self) {
+        for (voice, slot) in self.voices.iter_mut().zip(&mut self.slots) {
+            if usize::from(slot.channel) < CHANNELS {
+                *voice = Voice::SILENT;
+                slot.key_down = false;
+            }
+        }
+        self.channels[..CHANNELS].fill(Channel::DEFAULT);
     }
 
     /// Mix the current live voices into a mono span with no intervening events.

@@ -635,7 +635,7 @@ impl FoilApp {
         if !gesture.still_current(self, window, cx) {
             return;
         }
-        let Some((row, _)) = gesture.geometry.hit(event.position, self.time.order.len()) else {
+        let Some((row, beat)) = gesture.geometry.hit(event.position, self.time.order.len()) else {
             return;
         };
         gesture.update(self, event.position, event.modifiers.shift);
@@ -698,6 +698,9 @@ impl FoilApp {
                 self.refresh_waveforms(window);
                 cx.notify();
             }
+            (_, Tool::Pointer, None)
+                if gesture.click_count == 2
+                    && self.empty_midi_clip_at(gesture.track, beat, window, cx) => {}
             (_, _, None) => {
                 self.selected = gesture.track;
                 self.set_clip_selection(None, None, window, cx);

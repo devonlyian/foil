@@ -1,8 +1,11 @@
 use std::{ops::Range, sync::Arc};
 
-use foil_project::session::{Clip, Command, Material, Note};
+use foil_project::{
+    session::{Clip, Command, Material, Note, midi::MidiPhrase},
+    time::MIDI_PPQ,
+};
 
-use gpui_kit::{component::Disableable as _, *};
+use gpui_kit::{component::Disableable as _, prelude::*, *};
 
 use crate::{
     arrange::{FoilApp, button, column, row},
@@ -13,6 +16,7 @@ use crate::{
     waveforms::WaveSpan,
 };
 
+pub(crate) mod piano;
 pub(crate) mod takes;
 
 impl FoilApp {
@@ -123,6 +127,7 @@ impl FoilApp {
             .child(increase);
 
         let beats = clip.beat_range(self.session.tempo());
+        let midi = matches!(clip.material(), Material::Midi(_));
         let device_width = f64::from(
             f32::from(unit(l.work - gutter(l.work)).to_pixels(window.rem_size()))
                 * window.scale_factor(),
@@ -132,7 +137,9 @@ impl FoilApp {
             .as_ref()
             .and_then(|span| self.waveform_feedback(span, cx));
         let playhead = Some(self.transport.beat);
-        let material = if let Some(span) = wav {
+        let material = if midi {
+            self.piano_roll(clip, value, cx)
+        } else if let Some(span) = wav {
             wav_material(Arc::clone(clip), beats, value, span, playhead, cx)
         } else {
             clip_material(Arc::clone(clip), beats, value, playhead, colors, None)
@@ -164,8 +171,12 @@ impl FoilApp {
         .child(
             div()
                 .id("edit-material")
-                .role(Role::Image)
-                .aria_label(m::material_name(&name, kind))
+                .when(!midi, |d| {
+                    d.role(Role::Image)
+                        .aria_label(m::material_name(&name, kind))
+                })
+                .flex()
+                .flex_col()
                 .flex_1()
                 .min_h_0()
                 .overflow_hidden()
@@ -408,8 +419,13 @@ impl Painter<'_> {
         }
         match clip.material() {
             Material::Audio(peaks) => self.waveform(plot.notes, peaks, value, detail),
-            Material::DemoMidi(notes) => self.midi(plot, notes, value, detail, editing),
-            Material::Wav(_) | Material::Midi(_) => {}
+            Material::DemoMidi(notes) => self.demo_midi(plot, notes, value, detail, editing),
+            Material::Midi(phrase) => {
+                if let Some(pulses) = clip.pulse_range() {
+                    self.midi(plot, phrase, pulses.start, value, detail);
+                }
+            }
+            Material::Wav(_) => {}
         }
         if !clip.volume().is_empty() {
             self.automation(plot, clip.volume());
@@ -488,7 +504,42 @@ impl Painter<'_> {
         }
     }
 
-    fn midi(&mut self, plot: &Plot, notes: &[Note], percent: f32, detail: Hsla, editing: bool) {
+    fn midi(&mut self, plot: &Plot, phrase: &MidiPhrase, start: u64, percent: f32, detail: Hsla) {
+        let to_beat = |pulse| (start + pulse) as f64 / MIDI_PPQ as f64;
+        for note in phrase.notes() {
+            let x = plot.x(to_beat(note.start_pulse)).max(plot.notes.left());
+            let end = plot
+                .x(to_beat(note.start_pulse + note.duration_pulses))
+                .min(plot.notes.right());
+            if x >= plot.notes.right() {
+                break;
+            }
+            if end <= x {
+                continue;
+            }
+            let height = (plot.notes.size.height / 128.).max(self.pixel);
+            let y = plot.notes.top()
+                + (plot.notes.size.height - height) * (f32::from(127 - note.pitch) / 127.);
+            let velocity = f32::from(velocity_level(note.velocity, percent)) / 127.;
+            self.rect(
+                point(x, y),
+                size(
+                    (end - x).max(self.pixel).min(plot.notes.right() - x),
+                    height,
+                ),
+                detail.opacity(0.38 + 0.62 * velocity),
+            );
+        }
+    }
+
+    fn demo_midi(
+        &mut self,
+        plot: &Plot,
+        notes: &[Note],
+        percent: f32,
+        detail: Hsla,
+        editing: bool,
+    ) {
         let Some(first) = notes.first() else { return };
         let (lowest, highest) = notes
             .iter()

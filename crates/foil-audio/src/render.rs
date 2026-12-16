@@ -12,6 +12,7 @@ use rtrb::{Consumer, Producer, PushError};
 
 use crate::{
     MAX_TRACKS, MasterMix, MixSlot, MixState, TrackMix,
+    midi::{MIDI_BLOCK_EVENTS, MidiBlock, MidiRenderer, MidiSignals},
     recording::{
         BeatGrid, CaptureSignals, CommitBlock, LiveTrack, Monitor, MonitorBlock, MonitorMask,
         RecordingRun, StopCause, audio_offset_ns,
@@ -58,6 +59,7 @@ pub(crate) struct Signals {
     pub arrangement: AtomicU64,
     pub rendered_layout: AtomicU64,
     pub click: AtomicBool,
+    pub(crate) midi: MidiSignals,
     pub monitor_mask: Arc<MonitorMask>,
     pub monitor_underruns: Arc<AtomicU64>,
     position_seq: AtomicU64,
@@ -617,21 +619,44 @@ struct MixBlock<'a> {
     page: Option<(&'a Page, usize)>,
     controls: &'a Coefficients,
     live: Option<MonitorBlock<'a>>,
+    midi: Option<(usize, &'a [f32])>,
     suppressed: [u64; 2],
     click: Option<&'a [f32]>,
+}
+
+#[derive(Clone, Copy)]
+struct LiveSources<'a> {
+    audio: Option<LiveTrack<'a>>,
+    midi: Option<&'a [f32]>,
+}
+
+impl LiveSources<'_> {
+    fn add(self, frame: usize, fader: TrackCoeffs, mut signal: [f32; 2]) -> [f32; 2] {
+        if let Some(live) = self.audio {
+            let [l, r] = live.mix(frame, fader);
+            signal[0] += l;
+            signal[1] += r;
+        }
+        if let Some(midi) = self.midi {
+            let mono = midi[frame];
+            signal[0] += mono * fader[2];
+            signal[1] += mono * fader[3];
+        }
+        signal
+    }
 }
 
 fn mix_gap(
     fader: &mut Ramp<4>,
     mixed: &mut [[f32; 2]],
     frames: std::ops::Range<usize>,
-    live: Option<LiveTrack<'_>>,
+    live: LiveSources<'_>,
     meter: &mut MeterReading,
     serial: u64,
 ) {
-    if let Some(live) = live {
+    if live.audio.is_some() || live.midi.is_some() {
         for frame in frames {
-            let signal = live.mix(frame, fader.next());
+            let signal = live.add(frame, fader.next(), [0.; 2]);
             meter.sample(signal, serial);
             mixed[frame][0] += signal[0];
             mixed[frame][1] += signal[1];
@@ -712,7 +737,13 @@ impl Mixing {
         }
         mixed.fill([0.0; 2]);
         for (index, track) in self.tracks.iter_mut().enumerate().take(meter.track_count) {
-            let live = block.live.as_ref().and_then(|live| live.track(index));
+            let live = LiveSources {
+                audio: block.live.as_ref().and_then(|live| live.track(index)),
+                midi: block
+                    .midi
+                    .filter(|(slot, _)| *slot == index)
+                    .map(|(_, mono)| mono),
+            };
             let reading = &mut meter.readings[index];
             let mut pos = 0;
             if let Some((page, offset)) = block.page
@@ -749,15 +780,14 @@ impl Mixing {
                     for (frame, &[in_l, in_r]) in (a - offset..b - offset).zip(&input[a..b]) {
                         let fader = track.fader.next();
                         let [clip] = track.clip.next();
-                        let mut signal = [
-                            in_l * clip * fader[pan_slot],
-                            in_r * clip * fader[pan_slot + 1],
-                        ];
-                        if let Some(live) = live {
-                            let [l, r] = live.mix(frame, fader);
-                            signal[0] += l;
-                            signal[1] += r;
-                        }
+                        let signal = live.add(
+                            frame,
+                            fader,
+                            [
+                                in_l * clip * fader[pan_slot],
+                                in_r * clip * fader[pan_slot + 1],
+                            ],
+                        );
                         reading.sample(signal, meter.serial);
                         mixed[frame][0] += signal[0];
                         mixed[frame][1] += signal[1];
@@ -818,6 +848,7 @@ impl OfflineMix {
                 page: Some((page, offset)),
                 controls,
                 live: None,
+                midi: None,
                 suppressed: [0; 2],
                 click: None,
             },
@@ -882,7 +913,9 @@ pub(crate) struct RenderRecording {
     pub(crate) run: Arc<RecordingRun>,
     pub(crate) commits: Producer<CommitBlock>,
     pub(crate) file_limit: u64,
-    pub(crate) capture: Arc<CaptureSignals>,
+    pub(crate) capture: Option<Arc<CaptureSignals>>,
+    pub(crate) midi_tap: Option<Producer<crate::midi::MidiTapEvent>>,
+    pub(crate) midi_playback: Option<Consumer<crate::midi::MidiPlaybackEvent>>,
 }
 
 pub(crate) struct RenderSetup {
@@ -891,6 +924,7 @@ pub(crate) struct RenderSetup {
     pub(crate) recording: Option<RenderRecording>,
     pub(crate) clock_origin: Instant,
     pub(crate) grid: BeatGrid,
+    pub(crate) midi: Box<MidiRenderer>,
 }
 
 struct Click {
@@ -973,6 +1007,10 @@ pub(crate) struct Renderer {
     setup: Option<RenderSetup>,
     click: Click,
     fallback_frame: u64,
+    midi_start_generation: u64,
+    midi_committed_generation: u64,
+    fallback_ns: Option<i64>,
+    previous_playback_ns: Option<i64>,
 }
 
 impl Renderer {
@@ -1001,16 +1039,25 @@ impl Renderer {
             setup: None,
             click: Click::new(rate_hz),
             fallback_frame: 0,
+            midi_start_generation: 0,
+            midi_committed_generation: 0,
+            fallback_ns: None,
+            previous_playback_ns: None,
         }
     }
 
     pub(crate) fn configure(&mut self, setup: RenderSetup) {
+        self.midi_start_generation = self.signals.midi.generation.load(Acquire);
+        self.midi_committed_generation = self.midi_start_generation;
+        if self.signals.midi.manual.load(Relaxed) && setup.recording.is_none() {
+            self.fallback_ns = Some(self.signals.midi.manual_ns.load(Relaxed));
+        }
         self.setup = Some(setup);
     }
 
     pub(crate) fn clock_origin(&self) -> Option<Instant> {
         let setup = self.setup.as_ref()?;
-        setup.recording.as_ref().map(|_| setup.clock_origin)
+        (setup.recording.is_some() || self.signals.midi.has_route()).then_some(setup.clock_origin)
     }
 
     pub(crate) fn rate_hz(&self) -> u32 {
@@ -1134,14 +1181,39 @@ impl Renderer {
             return;
         }
         let frames = out.len() / channels;
-        let (playback_ns, estimated) = if self.clock_origin().is_some() {
-            let timing = timestamp
-                .unwrap_or_else(|| (audio_offset_ns(self.fallback_frame, self.rate_hz), true));
-            self.fallback_frame += frames as u64;
-            timing
+        let midi_signals = &self.signals.midi;
+        let callback_frame = self.fallback_frame;
+        self.fallback_frame += frames as u64;
+        let (playback_ns, estimated) = timestamp.unwrap_or_else(|| {
+            (
+                self.fallback_ns
+                    .unwrap_or_else(|| audio_offset_ns(callback_frame, self.rate_hz)),
+                true,
+            )
+        });
+        if timestamp.is_some() || self.fallback_ns.is_some() {
+            self.fallback_ns =
+                Some(playback_ns.saturating_add(audio_offset_ns(frames as u64, self.rate_hz)));
+        }
+        if midi_signals.manual.load(Relaxed) {
+            midi_signals.manual_ns.store(
+                playback_ns.saturating_add(audio_offset_ns(frames as u64, self.rate_hz)),
+                Relaxed,
+            );
+        }
+        if midi_signals.has_route() && frames != 0 {
+            if estimated {
+                midi_signals.estimated.store(true, Relaxed);
+            }
+            if let Some(previous) = self.previous_playback_ns
+                && (playback_ns < previous || playback_ns.abs_diff(previous) > 2_000_000_000)
+            {
+                midi_signals.report_timing_fault();
+            }
+            self.previous_playback_ns = Some(playback_ns);
         } else {
-            (0, false)
-        };
+            self.previous_playback_ns = None;
+        }
         let (epoch, mode) = self.signals.state();
         if !self.prepare(epoch) {
             self.pause_monitor();
@@ -1159,20 +1231,44 @@ impl Renderer {
                 .as_ref()
                 .is_some_and(|setup| setup.recording.is_none() && setup.monitor.is_some())
             && self.signals.monitor_mask.load() != [0; 2];
-        if !playing && !monitor_only {
+        let midi_only = matches!(
+            mode,
+            Gate::Stopped | Gate::Ended | Gate::Waiting | Gate::Starved
+        ) && self
+            .setup
+            .as_ref()
+            .is_some_and(|setup| setup.recording.is_none())
+            && self.signals.midi.route().is_some_and(|route| route.monitor);
+        if !playing && !monitor_only && !midi_only {
+            if let Some(setup) = &mut self.setup {
+                setup.midi.clear();
+            }
             self.pause_monitor();
             return;
         }
         let mut written = 0;
+        let mut midi_budget = MIDI_BLOCK_EVENTS;
         while written < frames {
+            if written.is_multiple_of(BLOCK_FRAMES) {
+                midi_budget = MIDI_BLOCK_EVENTS;
+            }
             let recording = self
                 .setup
                 .as_ref()
                 .and_then(|setup| setup.recording.as_ref());
-            if let Some((recording, fault)) = recording
-                .and_then(|recording| recording.capture.fault().map(|fault| (recording, fault)))
-            {
+            if let Some((recording, fault)) = recording.and_then(|recording| {
+                recording
+                    .capture
+                    .as_ref()?
+                    .fault()
+                    .map(|fault| (recording, fault))
+            }) {
                 recording.run.report_input_fault(fault.stop_cause());
+            }
+            if let Some(recording) = recording.filter(|rec| rec.midi_tap.is_some())
+                && let Some(fault) = self.signals.midi.fault_since(self.midi_start_generation)
+            {
+                recording.run.stop(fault);
             }
             if self.signals.panic.load(Acquire)
                 || self.signals.shutdown.load(Acquire)
@@ -1248,47 +1344,54 @@ impl Renderer {
             };
             let click_enabled = self.signals.click.load(Acquire);
             let position = page.map_or(elapsed, |page| page.position(self.offset));
+            let limit = if self.signals.midi.has_route() {
+                BLOCK_FRAMES - written % BLOCK_FRAMES
+            } else {
+                BLOCK_FRAMES
+            };
             let mut n = (frames - written)
-                .min(BLOCK_FRAMES)
+                .min(limit)
                 .min((self.meter_period - self.meter_frames) as usize);
             if let Some(page) = page {
                 n = n.min(page.len - self.offset);
-                if click_enabled && let Some(range) = &page.loop_range {
+                if (click_enabled || recording.is_some())
+                    && let Some(range) = &page.loop_range
+                {
                     n = n.min((range.end - position) as usize);
                 }
             } else if count_in {
                 n = n.min((count_end - elapsed) as usize);
             }
             let mut file_frames = 0;
+            let mut writing = false;
             let mut suppress = [0; 2];
             if let Some(recording) = recording
                 && page.is_some()
             {
-                let (writing, chunk) = recording.run.schedule.gate(position, n);
-                n = chunk;
+                (writing, n) = recording.run.schedule.gate(position, n);
                 if writing {
                     file_frames = recording.run.recorded_frames.load(Relaxed);
                     n = n.min((recording.file_limit - file_frames) as usize);
-                    suppress = recording.run.armed;
+                    suppress = recording.run.suppressed;
                 }
             }
-            let writing = suppress != [0; 2];
             if n != 0 {
-                let (standby, recording, monitor, clock_grid) =
-                    self.setup
-                        .as_mut()
-                        .map_or((None, None, None, None), |setup| {
-                            let grid = setup
-                                .recording
-                                .as_ref()
-                                .map_or(setup.grid, |recording| recording.run.schedule.grid);
-                            (
-                                Some(setup.controls.as_ref()),
-                                setup.recording.as_mut(),
-                                setup.monitor.as_mut(),
-                                Some(grid),
-                            )
-                        });
+                let (standby, recording, monitor, clock_grid, midi_renderer) = self
+                    .setup
+                    .as_mut()
+                    .map_or((None, None, None, None, None), |setup| {
+                        let grid = setup
+                            .recording
+                            .as_ref()
+                            .map_or(setup.grid, |recording| recording.run.schedule.grid);
+                        (
+                            Some(setup.controls.as_ref()),
+                            setup.recording.as_mut(),
+                            setup.monitor.as_mut(),
+                            Some(grid),
+                            Some(setup.midi.as_mut()),
+                        )
+                    });
                 let controls = page.and_then(|page| page.controls.as_deref()).or(standby);
                 let Some(controls) = controls else { break };
                 self.peaks.track_count = controls.channels.tracks.len();
@@ -1304,11 +1407,49 @@ impl Renderer {
                     )
                 });
                 let live = monitor.and_then(|monitor| monitor.render(n, frames, written == 0));
+                let playback_ns =
+                    playback_ns.saturating_add(audio_offset_ns(written as u64, self.rate_hz));
+                let mut recording = recording;
+                let mut midi_renderer = midi_renderer;
+                let midi_route = self.signals.midi.route().and_then(|route| {
+                    let slot = controls
+                        .layout
+                        .tracks
+                        .iter()
+                        .position(|&id| id == route.track)?;
+                    Some((route, slot))
+                });
+                let midi = midi_renderer.as_deref_mut().and_then(|midi| {
+                    let Some((route, slot)) = midi_route else {
+                        midi.clear();
+                        return None;
+                    };
+                    midi.render(
+                        route,
+                        &self.signals.midi,
+                        MidiBlock {
+                            playback_ns,
+                            stream_frame: elapsed,
+                            voice_frame: callback_frame + written as u64,
+                            rate_hz: self.rate_hz,
+                            len: n,
+                            monitor: route.monitor,
+                        },
+                        &mut midi_budget,
+                        recording
+                            .as_deref_mut()
+                            .and_then(|rec| rec.midi_playback.as_mut()),
+                    )
+                    .map(|samples| (slot, samples))
+                });
+                let using_midi =
+                    midi.is_some() || recording.as_ref().is_some_and(|rec| rec.midi_tap.is_some());
                 if !self.mixing.mix(
                     MixBlock {
                         page: page.map(|page| (page, self.offset)),
                         controls,
                         live,
+                        midi,
                         suppressed: suppress,
                         click,
                     },
@@ -1324,33 +1465,70 @@ impl Renderer {
                     || self.signals.panic.load(Acquire)
                     || self.signals.shutdown.load(Acquire)
                     || recording.as_ref().is_some_and(|recording| {
-                        if let Some(fault) = recording.capture.fault() {
+                        if let Some(fault) = recording
+                            .capture
+                            .as_ref()
+                            .and_then(|capture| capture.fault())
+                        {
                             recording.run.report_input_fault(fault.stop_cause());
+                        }
+                        if recording.midi_tap.is_some()
+                            && let Some(fault) =
+                                self.signals.midi.fault_since(self.midi_start_generation)
+                        {
+                            recording.run.stop(fault);
                         }
                         recording.run.cause().is_some()
                     })
+                    || using_midi
+                        && midi_renderer
+                            .as_deref()
+                            .is_some_and(|midi| !midi.still_current(&self.signals.midi))
                 {
                     self.signals.committing_epoch.store(0, SeqCst);
                     break;
                 }
                 if let Some(recording) = recording {
-                    let block = CommitBlock {
-                        first_frame: elapsed,
-                        playback_ns: playback_ns
-                            .saturating_add(audio_offset_ns(written as u64, self.rate_hz)),
-                        frames: n,
-                        writing,
-                        callback_start: written == 0,
-                    };
-                    if recording.commits.push(block).is_err() {
+                    let Ok(commit_slot) = recording.commits.write_chunk_uninit(1) else {
                         recording.run.stop(StopCause::CommitOverflow);
                         self.signals.committing_epoch.store(0, SeqCst);
                         break;
+                    };
+                    let mut midi_events = 0;
+                    let mut midi_reset = false;
+                    if let (Some(tap), Some(midi)) = (&mut recording.midi_tap, midi_renderer) {
+                        let count = midi.tap().count();
+                        let Ok(tap_slots) = tap.write_chunk_uninit(count) else {
+                            let generation = self.signals.midi.generation.load(Acquire);
+                            self.signals.midi.overflow(generation, count);
+                            midi.clear();
+                            recording.run.stop(StopCause::MidiOverflow);
+                            self.signals.committing_epoch.store(0, SeqCst);
+                            break;
+                        };
+                        // Publish the complete batch before releasing the commit.
+                        debug_assert!(count <= MIDI_BLOCK_EVENTS);
+                        midi_events = tap_slots.fill_from_iter(midi.tap()) as u16;
+                        midi_reset = self.midi_committed_generation != midi.generation();
+                        self.midi_committed_generation = midi.generation();
                     }
+                    let block = CommitBlock {
+                        stream_frame: elapsed,
+                        playback_ns,
+                        frames: n,
+                        writing,
+                        callback_start: written == 0,
+                        midi_events,
+                        midi_reset,
+                    };
+                    commit_slot.fill_from_iter([block]);
                     let end = elapsed + n as u64;
                     recording.run.elapsed_frames.store(end, Release);
                     if estimated {
                         recording.run.output_estimated.store(true, Relaxed);
+                    }
+                    if recording.midi_tap.is_some() && self.signals.midi.estimated.load(Relaxed) {
+                        recording.run.input_estimated.store(true, Relaxed);
                     }
                     if writing {
                         file_frames += n as u64;

@@ -16,6 +16,7 @@ foil-dsp.workspace = true
 rtrb.workspace = true
 async-channel.workspace = true
 cpal.workspace = true
+midir.workspace = true
 clack-host.workspace = true
 thiserror.workspace = true
 serde.workspace = true

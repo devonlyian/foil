@@ -173,6 +173,17 @@ pub struct RecordDelta {
 }
 
 impl RecordDelta {
+    pub(super) fn next_record_ids(&self, session: &Session) -> (u64, u64) {
+        (
+            self.clips
+                .as_ref()
+                .map_or(session.next_clip, ClipDelta::next_clip_id),
+            self.takes
+                .last()
+                .map_or(session.next_take, |take| take.id.get() + 1),
+        )
+    }
+
     pub(crate) fn rebase_recordings(delta: &mut Arc<Self>, changes: &RecordingRebases<'_>) {
         if delta
             .media

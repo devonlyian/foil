@@ -3,6 +3,7 @@
 mod device;
 mod engine;
 mod export;
+mod midi;
 mod piano;
 mod project;
 pub mod recording;
@@ -24,6 +25,7 @@ pub use export::{
     EXPORT_RATES_HZ, ExportDepth, ExportError, ExportJob, ExportJournal, ExportRun, ExportSettings,
     ExportSummary, LeftoverExport,
 };
+pub use midi::{MidiInputRoute, MidiInputSource, MidiMessage, MidiPort};
 pub use recording::{
     FrameSchedule, InputAccess, InputAccessError, InputChoice, InputConfig, InputMeter, InputRoute,
     InputSelectionError, InputSetup, RecordSchedule, RecordingDestination, RecordingEnd,

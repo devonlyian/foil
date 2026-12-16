@@ -33,8 +33,9 @@ pub(crate) fn inspect(
         .layout()
         .tracks()
         .iter()
-        .map(|track| {
-            let id = track.track();
+        .map(|track| track.track())
+        .chain(registration.layout().midi_track())
+        .map(|id| {
             let name = base
                 .as_ref()
                 .ok()
@@ -82,7 +83,7 @@ fn probe_and_apply(
     registration: &RecordingRegistration,
     summary: &RecordingSummary,
 ) -> anyhow::Result<()> {
-    if summary.common_frames == 0 {
+    if summary.common_frames == 0 && summary.midi_passes.is_empty() {
         return Ok(());
     }
     let sources = summary
@@ -91,12 +92,10 @@ fn probe_and_apply(
         .map(probe)
         .collect::<anyhow::Result<Vec<_>>>()?;
     let passes = passes::build(
-        session,
-        session.origin(),
-        session.revision(),
         registration.layout(),
         summary.common_frames,
         &sources,
+        summary.midi_passes.clone(),
     )?;
     passes::apply(session, passes)
 }

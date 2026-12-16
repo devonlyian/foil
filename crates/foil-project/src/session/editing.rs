@@ -791,6 +791,10 @@ pub struct ClipDelta {
 }
 
 impl ClipDelta {
+    pub(super) const fn next_clip_id(&self) -> u64 {
+        self.next_clip
+    }
+
     pub const fn action(&self) -> ClipAction {
         self.action
     }

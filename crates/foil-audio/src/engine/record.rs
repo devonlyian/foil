@@ -1,17 +1,18 @@
 use foil_project::session::{ChannelId, storage::ProjectFile};
+use rtrb::RingBuffer;
 
 use super::*;
 use crate::{
     InputSelectionError, TrackInput, TrackKind,
     recording::{
-        CaptureSignals, DenseRoute, Monitor, MonitorMask, RecordTask, RecordingPhase, WorkerInput,
-        commit_pipe,
+        CaptureSignals, DenseRoute, Monitor, MonitorMask, RecordTask, RecordingPhase,
+        WorkerCapture, WorkerInput, WorkerMidi, commit_pipe,
     },
 };
 
 pub(super) struct RecordingRequest {
     pub(super) run: Arc<RecordingRun>,
-    setup: InputSetup,
+    setup: Option<InputSetup>,
     base: Mutex<Option<ProjectFile>>,
 }
 
@@ -136,17 +137,23 @@ impl AudioEngine {
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         let output = output_config(request, &latest)?;
-        resolve_setup(&latest, &plan.setup, output.choice.rate_hz)?;
+        if let Some(setup) = &plan.setup {
+            resolve_setup(&latest, setup, output.choice.rate_hz)?;
+        }
         drop(latest);
         if self.client.signals.monitor_mask.load() != [0; 2]
-            && request.input.as_deref().is_some_and(|old| {
-                !same_monitored_routes(
-                    old,
-                    &plan.setup,
-                    request.plan.as_ref().map_or(&[], |plan| &plan.tracks),
-                    self.client.signals.monitor_mask.load(),
-                )
-            })
+            && request
+                .input
+                .as_deref()
+                .zip(plan.setup.as_ref())
+                .is_some_and(|(old, setup)| {
+                    !same_monitored_routes(
+                        old,
+                        setup,
+                        request.plan.as_ref().map_or(&[], |plan| &plan.tracks),
+                        self.client.signals.monitor_mask.load(),
+                    )
+                })
         {
             return Err(AudioError::Plan(
                 "Confirm the changed input routes before recording while monitoring.",
@@ -158,6 +165,15 @@ impl AudioEngine {
         self.next_recording = self.next_recording.checked_add(1).ok_or(AudioError::Plan(
             "No more recording request IDs are available.",
         ))?;
+        if let Some(route) = run.midi_route()
+            && self.midi_input().is_none_or(|old| {
+                old.track != route.track
+                    || old.source != route.source
+                    || old.channel != route.channel
+            })
+        {
+            self.clear_midi_notes();
+        }
         self.client.signals.click.store(run.schedule.click, Release);
         self.client.signals.close();
         self.client.request.recording = Some(Arc::new(RecordingRequest {
@@ -173,6 +189,7 @@ impl AudioEngine {
     pub fn stop_recording(&mut self) {
         if let Some(recording) = &self.client.request.recording {
             recording.run.stop(StopCause::Stop);
+            self.clear_midi_notes();
             self.client.signals.close();
             self.mailbox.wake();
         }
@@ -190,6 +207,7 @@ impl AudioEngine {
             .unwrap_or_else(|err| err.into_inner())
             .take()?;
         let anchor = self.client.close_at_position();
+        self.clear_midi_notes();
         self.client.request.recording = None;
         self.client.change(anchor, false);
         self.publish();
@@ -304,6 +322,46 @@ pub(super) struct InFlight {
     task: RecordTask,
     render: Option<RenderRecording>,
 }
+impl InFlight {
+    fn prepare_render(&mut self, capture: Option<WorkerCapture>) {
+        let run = &self.request.run;
+        let (commits, output) = commit_pipe(run.rate_hz);
+        let capture_signals = capture.as_ref().map(|capture| Arc::clone(&capture.signals));
+        let (midi_tap, midi_playback, midi) = if run.midi_route().is_some() {
+            let (tap_out, tap) = RingBuffer::new(crate::midi::MIDI_QUEUE_CAPACITY);
+            let (playback, playback_in) = RingBuffer::new(crate::midi::MIDI_QUEUE_CAPACITY);
+            (
+                Some(tap_out),
+                Some(playback_in),
+                Some(WorkerMidi { tap, playback }),
+            )
+        } else {
+            (None, None, None)
+        };
+        let ready = capture.is_none();
+        *self
+            .task
+            .link
+            .input
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(WorkerInput {
+            capture,
+            output,
+            midi,
+        });
+        self.render = Some(RenderRecording {
+            run: Arc::clone(run),
+            commits,
+            capture: capture_signals,
+            file_limit: run.layout.max_file_frames(),
+            midi_tap,
+            midi_playback,
+        });
+        if ready {
+            self.task.link.primed.store(true, Release);
+        }
+    }
+}
 
 impl<B: OutputBackend + InputBackend> Control<B> {
     /// Installing a record request deliberately invalidates a monitor renderer before
@@ -320,7 +378,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         self.close_input();
         self.status.recording = recording.status();
         self.status.output_timing_estimated = false;
-        self.status.selected_input = Some(recording.setup.device().clone());
+        self.status.selected_input = recording.setup.as_ref().map(|setup| setup.device().clone());
         if self.signals.panic.load(Acquire) {
             recording.run.stop(StopCause::Panic);
         }
@@ -426,33 +484,19 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                         .expect("armed route is in capture layout")
                 })
                 .collect();
-            let (tx, rx) = commit_pipe(config.rate_hz());
-            let worker_input = WorkerInput {
+            record.prepare_render(Some(WorkerCapture {
                 capture: pipes
                     .record
                     .take()
                     .expect("armed routes create a recording queue"),
                 signals: Arc::clone(&pipes.signals),
-                output: rx,
                 routes: record_routes,
                 channels,
                 correction_frames: setup.correction_frames(),
                 // Two streams of the same duplex device were opened at the same rate.
                 // Driver timestamp jitter must not resample that device's dry input.
                 shared_clock: *config.choice().id() == output.choice.id,
-            };
-            *record
-                .task
-                .link
-                .input
-                .lock()
-                .unwrap_or_else(|err| err.into_inner()) = Some(worker_input);
-            record.render = Some(RenderRecording {
-                run: Arc::clone(run),
-                commits: tx,
-                file_limit: run.layout.max_file_frames(),
-                capture: Arc::clone(&pipes.signals),
-            });
+            }));
         }
         self.status.monitoring = monitor.is_some();
         self.input_connection = Some(InputConnection {
@@ -592,29 +636,40 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         if let Some(path) = ready {
             self.status.recording.directory = Some(path);
             if run.cause().is_none() {
-                let setup = record.request.setup.clone();
-                let opened = output_config(request, &self.status).and_then(|output| {
-                    if output.choice.rate_hz != run.rate_hz {
-                        return Err(AudioError::Plan(
-                            "The output sample rate changed before recording.",
-                        ));
+                if let Some(setup) = record.request.setup.clone() {
+                    let opened = output_config(request, &self.status).and_then(|output| {
+                        if output.choice.rate_hz != run.rate_hz {
+                            return Err(AudioError::Plan(
+                                "The output sample rate changed before recording.",
+                            ));
+                        }
+                        self.connect_input(request, &setup, &output, Some(&mut record))
+                    });
+                    if let Err(error) = opened {
+                        let message = error.to_string();
+                        self.report_input_error(&message);
+                        run.fail_input(StopCause::CaptureLost, &message);
                     }
-                    self.connect_input(request, &setup, &output, Some(&mut record))
-                });
-                if let Err(error) = opened {
-                    let message = error.to_string();
-                    self.report_input_error(&message);
-                    run.fail_input(StopCause::CaptureLost, &message);
+                } else {
+                    record.prepare_render(None);
                 }
             }
         }
         if run.cause().is_none()
             && record.task.link.primed.load(Acquire)
+            && run
+                .midi_route()
+                .is_none_or(|route| self.midi.active_route() == Some(route))
             && let (Some(render), Some(plan)) = (record.render.take(), &request.plan)
         {
             let opened = output_config(request, &self.status)
                 .map_err(|error| error.to_string())
-                .and_then(|output| self.start(request, plan, output, Some(render)));
+                .and_then(|output| {
+                    if output.choice.rate_hz != run.rate_hz {
+                        return Err("The output sample rate changed before recording.".into());
+                    }
+                    self.start(request, plan, output, Some(render))
+                });
             if let Err(error) = opened {
                 run.fail(StopCause::Output, error);
             }
@@ -692,10 +747,15 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         if run.cause().is_some_and(|cause| {
             matches!(
                 cause,
-                StopCause::CaptureOverflow | StopCause::CommitOverflow
+                StopCause::CaptureOverflow | StopCause::CommitOverflow | StopCause::MidiOverflow
             )
         }) {
             self.status.recording_losses += 1;
+        }
+        let midi_dropped = run.midi_dropped.load(Relaxed);
+        if midi_dropped != 0 {
+            let midi = &self.signals.midi;
+            midi.overflow(midi.generation.load(Acquire), midi_dropped as usize);
         }
         self.signals.close();
         self.open_monitor(request);

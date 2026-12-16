@@ -1,5 +1,6 @@
 mod gestures;
 mod peaks;
+mod piano;
 mod surface;
 mod takes;
 

@@ -15,14 +15,18 @@ use foil_project::{
         Channel, ChannelId, MAX_SOURCE_TRACKS,
         storage::{ProjectFile, StorageError, read_project, write_recovery},
     },
-    time::Time,
+    time::{TICKS_PER_SECOND, Time},
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::journal::{
-    RecordingJournal, RecordingRegistration, base_path, open_regular, recheck_file, sync_dir,
-    validate_base,
+use super::{
+    RecordedMidiPass,
+    journal::{
+        RecordingJournal, RecordingRegistration, base_path, open_regular, recheck_file, sync_dir,
+        validate_base,
+    },
+    midi::{MidiSchedule, MidiWriter, events_path, read_passes},
 };
 
 #[derive(Debug, Error)]
@@ -134,6 +138,7 @@ pub struct RecordingLayout {
     pub(super) first_start_frame: u64,
     pub(super) pass_frames: Option<u64>,
     pub(super) looping: bool,
+    pub(super) midi: Option<MidiSchedule>,
 }
 
 impl RecordingLayout {
@@ -144,12 +149,31 @@ impl RecordingLayout {
         pass_frames: Option<u64>,
         looping: bool,
     ) -> Result<Self, RecordingStorageError> {
+        Self::with_midi(
+            rate_hz,
+            tracks,
+            first_start_frame,
+            pass_frames,
+            looping,
+            None,
+        )
+    }
+
+    pub(super) fn with_midi(
+        rate_hz: u32,
+        tracks: Vec<RecordingTrack>,
+        first_start_frame: u64,
+        pass_frames: Option<u64>,
+        looping: bool,
+        midi: Option<MidiSchedule>,
+    ) -> Result<Self, RecordingStorageError> {
         let layout = Self {
             rate_hz,
             tracks,
             first_start_frame,
             pass_frames,
             looping,
+            midi,
         };
         layout.validate().map_err(RecordingStorageError::Layout)?;
         Ok(layout)
@@ -160,6 +184,9 @@ impl RecordingLayout {
     }
     pub fn tracks(&self) -> &[RecordingTrack] {
         &self.tracks
+    }
+    pub fn midi_track(&self) -> Option<ChannelId> {
+        self.midi.as_ref().map(MidiSchedule::track)
     }
     pub fn first_start_frame(&self) -> u64 {
         self.first_start_frame
@@ -175,7 +202,9 @@ impl RecordingLayout {
         if !matches!(self.rate_hz, 44_100 | 48_000) {
             return Err("Recording requires 44,100 or 48,000 Hz");
         }
-        if !(1..=MAX_SOURCE_TRACKS).contains(&self.tracks.len()) {
+        if self.tracks.len() + usize::from(self.midi.is_some()) > MAX_SOURCE_TRACKS
+            || (self.tracks.is_empty() && self.midi.is_none())
+        {
             return Err("Invalid number of recording tracks");
         }
         for (ix, track) in self.tracks.iter().enumerate() {
@@ -189,6 +218,9 @@ impl RecordingLayout {
         }
         if self.pass_frames == Some(0) || (self.looping && self.pass_frames.is_none()) {
             return Err("Invalid recording pass length");
+        }
+        if let Some(midi) = &self.midi {
+            midi.validate(self)?;
         }
         self.validate_project_end(self.pass_frames.unwrap_or(0))
     }
@@ -207,7 +239,15 @@ impl RecordingLayout {
             .iter()
             .filter_map(|track| recording_max_frames(track.channels).ok())
             .min()
-            .unwrap_or(0)
+            .unwrap_or_else(|| {
+                if self.looping {
+                    i64::MAX as u64
+                } else {
+                    ((u128::from(u64::MAX) * u128::from(self.rate_hz)
+                        / u128::from(TICKS_PER_SECOND)) as u64)
+                        .saturating_sub(self.first_start_frame)
+                }
+            })
     }
 
     fn common_frames(&self, files: &[RecordingFile]) -> Result<u64, RecordingStorageError> {
@@ -245,7 +285,12 @@ impl RecordingLayout {
         self.validate_project_end(self.pass_frames.unwrap_or(common_frames))
             .map_err(RecordingStorageError::Layout)?;
         let pass_frames = self.pass_frames.unwrap_or(common_frames.max(1));
-        Ok((0..common_frames.div_ceil(pass_frames)).map(move |ix| {
+        let count = if self.tracks.is_empty() {
+            0
+        } else {
+            common_frames.div_ceil(pass_frames)
+        };
+        Ok((0..count).map(move |ix| {
             let source_start_frame = ix * pass_frames;
             let frames = pass_frames.min(common_frames - source_start_frame);
             RecordingPass {
@@ -290,6 +335,9 @@ pub struct RecordingFile {
 pub struct RecordingSummary {
     pub files: Vec<RecordingFile>,
     pub common_frames: u64,
+    /// First-generation MIDI extent before clipping it to the WAV files, if armed.
+    pub midi_frames: Option<u64>,
+    pub midi_passes: Vec<RecordedMidiPass>,
 }
 
 #[derive(Debug)]
@@ -339,6 +387,7 @@ pub struct RecordingFinishError {
 /// Single-worker take writer. Only pass data for frames whose recording gate was open.
 pub struct TakeStore {
     registration: RecordingRegistration,
+    pub(super) midi: Option<MidiWriter>,
     writers: Vec<RecordingWriter<File>>,
     frames: u64,
     next_sync_frame: u64,
@@ -376,12 +425,18 @@ impl TakeStore {
             sync_writer(&part, &mut writer, File::sync_all)?;
             writers.push(writer);
         }
+        let midi = layout
+            .midi
+            .clone()
+            .map(|schedule| MidiWriter::new(&directory, schedule))
+            .transpose()?;
         sync_dir(&directory)?;
         let frame_limit = layout.max_file_frames();
         let next_sync_frame = u64::from(layout.rate_hz);
         let registration = RecordingJournal::register(&registry, directory, project_path, layout)?;
         Ok(Self {
             registration,
+            midi,
             writers,
             frames: 0,
             next_sync_frame,
@@ -516,13 +571,13 @@ impl TakeStore {
 
     /// Stop after a fault without publishing unfinished WAVs. Count preserved frames
     /// from disk, not from the last successful `write_block` call.
-    pub fn abandon(self) -> Result<StoredRecording, RecordingStorageError> {
+    pub fn abandon(mut self) -> Result<StoredRecording, RecordingStorageError> {
+        let mut sync_error = self.sync_midi().err();
         let Self {
             registration,
             writers,
             ..
         } = self;
-        let mut sync_error = None;
         for (writer, track) in writers.into_iter().zip(registration.layout().tracks()) {
             // The sink is an unbuffered File. A failed sample write can leave a valid
             // prefix in it even when the WAV writer will no longer accept a flush.
@@ -544,15 +599,24 @@ impl TakeStore {
     /// Finalize all tracks before publishing any. A normal stop with no recorded
     /// frames discards only this run's empty files and registration.
     pub fn finish(mut self) -> Result<StoredRecording, Box<RecordingFinishError>> {
-        let result = if self.failed {
-            Err(RecordingStorageError::WriteStopped)
-        } else if self.frames == 0 {
-            self.cancel_empty()
-        } else {
-            self.finalize()
-        };
+        let result = self.sync_midi().and_then(|()| {
+            if self.failed {
+                return Err(RecordingStorageError::WriteStopped);
+            }
+            if self.frames != 0 {
+                return self.finalize().map(|summary| (summary, false));
+            }
+            let summary = self.registration.summary()?;
+            if !summary.midi_passes.is_empty()
+                || (!summary.files.is_empty()
+                    && summary.midi_frames.is_some_and(|frames| frames > 0))
+            {
+                return Ok((summary, false));
+            }
+            self.cancel_empty(summary).map(|summary| (summary, true))
+        });
         match result {
-            Ok(summary) if summary.common_frames == 0 => {
+            Ok((summary, true)) => {
                 let directory = self.directory().to_owned();
                 self.registration.release().map_err(|cause| {
                     Box::new(RecordingFinishError {
@@ -569,7 +633,7 @@ impl TakeStore {
                     sync_error: None,
                 })
             }
-            Ok(summary) => Ok(stored(self.registration, summary)),
+            Ok((summary, false)) => Ok(stored(self.registration, summary)),
             Err(cause) => {
                 let directory = self.directory().to_owned();
                 let (preserved, inspection_error) = match self.abandon() {
@@ -586,8 +650,17 @@ impl TakeStore {
         }
     }
 
-    fn cancel_empty(&mut self) -> Result<RecordingSummary, RecordingStorageError> {
-        let summary = self.registration.summary()?;
+    fn sync_midi(&mut self) -> Result<(), RecordingStorageError> {
+        if let Some(mut midi) = self.midi.take() {
+            midi.flush(true)?;
+        }
+        Ok(())
+    }
+
+    fn cancel_empty(
+        &mut self,
+        summary: RecordingSummary,
+    ) -> Result<RecordingSummary, RecordingStorageError> {
         for (writer, file) in self.writers.iter().zip(&summary.files) {
             let original = writer.get_ref();
             if file.finalized {
@@ -612,6 +685,9 @@ impl TakeStore {
         for file in summary.files {
             remove_file(&file.path)?;
         }
+        if self.registration.layout().midi.is_some() {
+            remove_file(&events_path(self.directory()))?;
+        }
         remove_file(&self.registration.base_path())?;
         let directory = self.directory();
         fs::remove_dir(directory).map_err(|error| RecordingStorageError::io(directory, error))?;
@@ -621,6 +697,8 @@ impl TakeStore {
         Ok(RecordingSummary {
             files: Vec::new(),
             common_frames: 0,
+            midi_frames: None,
+            midi_passes: Vec::new(),
         })
     }
 
@@ -665,10 +743,7 @@ impl TakeStore {
                 finalized: true,
             });
         }
-        Ok(RecordingSummary {
-            files,
-            common_frames: self.frames,
-        })
+        summarize(&self.registration, files)
     }
 }
 
@@ -691,7 +766,7 @@ impl RecordingRegistration {
         let result = (|| {
             let mut sources = Vec::with_capacity(self.layout().tracks.len());
             let mut summary = inspect(&self, |file| sources.push(file))?;
-            if summary.common_frames == 0 {
+            if summary.common_frames == 0 || summary.files.is_empty() {
                 return Ok((self.directory().to_owned(), summary));
             }
             let pending = tempfile::Builder::new()
@@ -787,10 +862,23 @@ fn inspect(
         });
         keep_source(source);
     }
-    let common_frames = layout.common_frames(&files)?;
+    summarize(registration, files)
+}
+
+fn summarize(
+    registration: &RecordingRegistration,
+    files: Vec<RecordingFile>,
+) -> Result<RecordingSummary, RecordingStorageError> {
+    let layout = registration.layout();
+    let wav = (!files.is_empty())
+        .then(|| layout.common_frames(&files))
+        .transpose()?;
+    let midi = read_passes(registration.directory(), layout, wav)?;
     Ok(RecordingSummary {
         files,
-        common_frames,
+        common_frames: midi.common_frames,
+        midi_frames: midi.midi_frames,
+        midi_passes: midi.passes,
     })
 }
 

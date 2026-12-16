@@ -20,6 +20,7 @@ pub struct ManualOutput {
 struct ManualBackend {
     catalog: DeviceCatalog,
     input_starts: usize,
+    output_starts: usize,
     input_open_fails: bool,
 }
 
@@ -122,6 +123,7 @@ impl OutputBackend for ManualBackend {
         output: &OutputConfig,
         renderer: Renderer,
     ) -> Result<DeviceStream<Self::Stream>, cpal::Error> {
+        self.output_starts += 1;
         Ok(DeviceStream {
             _stream: renderer,
             telemetry: Arc::new(Telemetry::default()),
@@ -159,21 +161,25 @@ impl AudioEngine {
         };
         resolve_output(&catalog, &choice)?;
         let mut client = Client::new();
+        client.signals.midi.manual.store(true, Relaxed);
         client.request.output = Some(Arc::new(choice));
         let mailbox = Arc::new(Mailbox::default());
         mailbox.publish(|request: &mut Request| request.clone_from(&client.request));
         let (notify, notifications) = async_channel::bounded(1);
         let disk = DiskPump::new(Arc::clone(&client.signals));
+        let (midi_keys, midi_input) = RingBuffer::new(MIDI_QUEUE_CAPACITY);
         let mut control = Control::new(
             ManualBackend {
                 catalog,
                 input_starts: 0,
+                output_starts: 0,
                 input_open_fails: false,
             },
             Arc::clone(&client.signals),
             Arc::clone(&client.latest),
             notify,
             Arc::new(Mailbox::default()),
+            midi_input,
         );
         control.refresh(client.request.refresh);
         control.apply(&client.request);
@@ -189,12 +195,22 @@ impl AudioEngine {
             session_mix: None,
             tempo: TempoMap::audio(),
             next_recording: 1,
+            midi_keys,
             manual: Some(Boundary { opener, control }),
             mailbox,
             notifications,
             control: None,
         };
         Ok((engine, output))
+    }
+
+    /// For ManualOutput fixtures with a manually advanced playback clock.
+    pub fn send_midi_at(
+        &mut self,
+        message: MidiMessage,
+        monotonic_ns: u64,
+    ) -> Result<(), AudioError> {
+        self.enqueue_midi(message, monotonic_ns.min(i64::MAX as u64) as i64)
     }
 }
 
@@ -223,6 +239,34 @@ impl Drop for ManualOutput {
 }
 
 impl ManualOutput {
+    /// Number of synthetic output streams started over this engine's lifetime.
+    pub fn output_starts(&self) -> usize {
+        self.control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .backend
+            .output_starts
+    }
+
+    /// Lists or disconnects synthetic MIDI ports without accessing host MIDI devices.
+    pub fn set_midi_ports(&mut self, ports: Vec<MidiPort>) {
+        let mut control = self
+            .control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let signals = Arc::clone(&control.signals);
+        control.midi.set_manual_ports(&signals, ports);
+    }
+
+    /// Feeds the selected synthetic MIDI port with a device timestamp and a manual arrival time.
+    pub fn midi_port_at(&mut self, bytes: &[u8], device_us: u64, arrival_ns: u64) {
+        self.control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .midi
+            .manual_port_event(device_us, arrival_ns.min(i64::MAX as u64) as i64, bytes);
+    }
+
     /// Simulates a listed input becoming unavailable when the device is opened.
     pub fn set_input_open_failure(&mut self, fails: bool) {
         self.control

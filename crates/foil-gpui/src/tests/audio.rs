@@ -379,7 +379,7 @@ async fn sequence_and_browser_add_preserve_order_and_selection(cx: &mut TestAppC
         w.click("confirm-import", cx);
     });
     wait_for_clips(cx, h, &view, 2).await;
-    let track = cx.update(|cx| {
+    let (track, first_row, second_row) = cx.update(|cx| {
         let app = view.read(cx);
         let clips = app.session.clips();
         assert_eq!(app.session.channels().len(), 2);
@@ -389,7 +389,11 @@ async fn sequence_and_browser_add_preserve_order_and_selection(cx: &mut TestAppC
             clips[1].time_range().unwrap().start
         );
         assert_eq!(clips[1].time_range().unwrap().end.seconds(), 5.);
-        clips[0].channel()
+        (
+            clips[0].channel(),
+            format!("media-clip-{:?}", clips[0].id()),
+            format!("media-clip-{:?}", clips[1].id()),
+        )
     });
     act(cx, h, |w, cx| {
         let ruler = w.find("timeline-ruler").bounds();
@@ -402,8 +406,8 @@ async fn sequence_and_browser_add_preserve_order_and_selection(cx: &mut TestAppC
         w.input("둘", cx);
     });
     cx.wait_for(h, TIMEOUT, |w, _| {
-        w.try_find("media-clip-Audio(0)").is_none()
-            && w.try_find("media-clip-Audio(1)")
+        w.try_find(first_row.clone()).is_none()
+            && w.try_find(second_row.clone())
                 .is_some_and(|item| item.visible())
     })
     .await;

@@ -11,7 +11,7 @@ use std::{
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::midi::{MidiCc, MidiNote};
+use super::midi::{MidiCc, MidiNote, MidiTake, MidiTakeClip};
 use super::*;
 use crate::time::SUPPORTED_SAMPLE_RATES_HZ;
 
@@ -63,6 +63,12 @@ pub struct ProjectFile {
         skip_serializing_if = "Option::is_none"
     )]
     midi_clips: Option<Vec<MidiClipEntry>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    midi_takes: Option<Vec<MidiTakeEntry>>,
 }
 
 // Version-specific keys distinguish explicit null from absence.
@@ -168,6 +174,127 @@ struct MidiClipEntry {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct MidiTakeEntry {
+    id: u64,
+    track: u64,
+    start_pulse: u64,
+    length_pulses: u64,
+    kind: TakeKindEntry,
+    midi_clips: Vec<MidiClipEntry>,
+}
+
+impl MidiTakeEntry {
+    fn from_take(take: &MidiTake) -> Self {
+        let ChannelId::Track(track) = take.track() else {
+            unreachable!("MIDI take instrument track");
+        };
+        let pulses = take.pulse_range();
+        Self {
+            id: take.id().get(),
+            track,
+            start_pulse: pulses.start,
+            length_pulses: pulses.end - pulses.start,
+            kind: take.kind().into(),
+            midi_clips: take
+                .clips()
+                .iter()
+                .map(|clip| {
+                    let ClipId::Project(id) = clip.id() else {
+                        unreachable!("MIDI take source clip ID");
+                    };
+                    let source = clip.pulse_range();
+                    MidiClipEntry {
+                        id,
+                        track,
+                        name: clip.name().to_owned(),
+                        start_pulse: source.start - pulses.start,
+                        length_pulses: source.end - source.start,
+                        velocity_percent: clip.velocity_percent(),
+                        notes: clip.phrase().notes().to_vec(),
+                        cc: clip.phrase().cc().to_vec(),
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    fn into_take(
+        self,
+        tempo: TempoMap,
+        next_clip: u64,
+        next_event: u64,
+    ) -> Result<MidiTake, StorageError> {
+        let invalid = StorageError::Invalid("invalid MIDI take bounds");
+        midi::span(tempo, self.start_pulse, self.length_pulses).map_err(|_| invalid)?;
+        let mut clips = Vec::with_capacity(self.midi_clips.len());
+        // Source IDs can recur in the arrangement and in other lanes, but
+        // each lane preserves the unambiguous IDs of its own source clips.
+        let mut clip_ids = HashSet::new();
+        let mut event_ids = HashSet::new();
+        let mut previous_end = 0;
+        for clip in self.midi_clips {
+            if clip.track != self.track
+                || clip.id >= next_clip
+                || !clip_ids.insert(clip.id)
+                || clip
+                    .notes
+                    .iter()
+                    .map(|note| note.id)
+                    .chain(clip.cc.iter().map(|point| point.id))
+                    .any(|id| id.0 >= next_event || !event_ids.insert(id))
+            {
+                return Err(StorageError::Invalid(
+                    "invalid MIDI take source ID or track",
+                ));
+            }
+            if !valid_param(
+                Param::Velocity(ClipId::Project(clip.id)),
+                f32::from(clip.velocity_percent),
+            ) {
+                return Err(StorageError::Invalid(
+                    "MIDI take source velocity out of range",
+                ));
+            }
+            let end = clip
+                .start_pulse
+                .checked_add(clip.length_pulses)
+                .filter(|&end| end <= self.length_pulses && end > clip.start_pulse)
+                .ok_or(StorageError::Invalid("invalid MIDI take source bounds"))?;
+            if clip.start_pulse < previous_end {
+                return Err(StorageError::Invalid(
+                    "MIDI take source clips overlap or are out of order",
+                ));
+            }
+            previous_end = end;
+            let phrase = MidiPhrase::from_ordered(clip.notes, clip.cc, clip.length_pulses)
+                .map_err(|_| StorageError::Invalid("invalid MIDI take events"))?;
+            clips.push(MidiTakeClip {
+                id: ClipId::Project(clip.id),
+                name: Arc::from(clip.name),
+                pulses: self.start_pulse + clip.start_pulse..self.start_pulse + end,
+                velocity_percent: clip.velocity_percent,
+                phrase: Arc::new(phrase),
+            });
+        }
+        if self.kind == TakeKindEntry::Recorded
+            && clips
+                .iter()
+                .all(|clip| clip.phrase().notes().is_empty() && clip.phrase().cc().is_empty())
+        {
+            return Err(StorageError::Invalid("recorded MIDI take has no events"));
+        }
+        Ok(MidiTake {
+            id: TakeId(self.id),
+            track: ChannelId::Track(self.track),
+            pulses: self.start_pulse..self.start_pulse + self.length_pulses,
+            kind: self.kind.into(),
+            clips,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MasterEntry {
     gain_db: f32,
     pan: f32,
@@ -211,6 +338,24 @@ struct TakeEntry {
 enum TakeKindEntry {
     Recorded,
     Original,
+}
+
+impl From<TakeKind> for TakeKindEntry {
+    fn from(kind: TakeKind) -> Self {
+        match kind {
+            TakeKind::Recorded => Self::Recorded,
+            TakeKind::Original => Self::Original,
+        }
+    }
+}
+
+impl From<TakeKindEntry> for TakeKind {
+    fn from(kind: TakeKindEntry) -> Self {
+        match kind {
+            TakeKindEntry::Recorded => Self::Recorded,
+            TakeKindEntry::Original => Self::Original,
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -361,10 +506,7 @@ impl Session {
                     end_ticks: time.end.ticks(),
                     source_start_ticks: take.source_start().ticks(),
                     gain_db: take.gain_db(),
-                    kind: match take.kind() {
-                        TakeKind::Recorded => TakeKindEntry::Recorded,
-                        TakeKind::Original => TakeKindEntry::Original,
-                    },
+                    kind: take.kind().into(),
                 }
             })
             .collect();
@@ -389,6 +531,12 @@ impl Session {
             takes: Some(takes),
             next_event_id: Some(self.next_event),
             midi_clips: Some(midi_clips),
+            midi_takes: Some(
+                self.midi_takes
+                    .iter()
+                    .map(MidiTakeEntry::from_take)
+                    .collect(),
+            ),
         })
     }
 
@@ -520,6 +668,18 @@ impl Session {
         }
 
         let tempo = TempoMap::with_bpm(file.tempo_bpm);
+        let mut midi_takes = file.midi_takes.take().unwrap_or_default();
+        midi_takes.sort_unstable_by_key(|take| take.id);
+        if midi_takes.windows(2).any(|pair| pair[0].id == pair[1].id)
+            || midi_takes.iter().any(|take| {
+                take.id == 0
+                    || take.id >= next_take
+                    || takes.binary_search_by_key(&take.id, |take| take.id).is_ok()
+                    || tracks.get(&take.track) != Some(&Some(InstrumentEntry::Piano))
+            })
+        {
+            return Err(StorageError::Invalid("invalid MIDI take ID or track"));
+        }
         let midi_clips = file.midi_clips.take().expect("upgraded MIDI clip list");
         let mut event_ids = HashSet::new();
         let mut midi_by_time = Vec::with_capacity(midi_clips.len());
@@ -572,12 +732,13 @@ impl Session {
                 time: Time::from_ticks(take.start_ticks)..Time::from_ticks(take.end_ticks),
                 source_start: Time::from_ticks(take.source_start_ticks),
                 gain_db: take.gain_db,
-                kind: match take.kind {
-                    TakeKindEntry::Recorded => TakeKind::Recorded,
-                    TakeKindEntry::Original => TakeKind::Original,
-                },
+                kind: take.kind.into(),
             })
             .collect();
+        session.midi_takes = midi_takes
+            .into_iter()
+            .map(|take| take.into_take(tempo, file.next_clip_id, next_event))
+            .collect::<Result<_, _>>()?;
         session.channels.reserve(file.tracks.len());
         for (ix, track) in file.tracks.into_iter().enumerate() {
             let id = ChannelId::Track(track.id);
@@ -741,6 +902,7 @@ impl ProjectFile {
             2 => {
                 if self.next_event_id.is_some()
                     || self.midi_clips.is_some()
+                    || self.midi_takes.is_some()
                     || self.tracks.iter().any(|track| track.instrument.is_some())
                 {
                     return Err(StorageError::Invalid("legacy project contains MIDI data"));
@@ -767,6 +929,7 @@ impl ProjectFile {
                 "missing MIDI data or instrument field",
             ));
         }
+        self.midi_takes.get_or_insert_with(Vec::new);
         for clip in &mut self.clips {
             clip.take_id.get_or_insert(None);
         }

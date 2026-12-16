@@ -326,13 +326,13 @@ impl Alignment {
     }
 
     pub(super) fn output(&mut self, block: CommitBlock) -> Result<(), StopCause> {
-        if block.first_frame != self.output_end {
+        if block.stream_frame != self.output_end {
             return Err(StopCause::CommitOverflow);
         }
         if block.callback_start {
             self.output.observe(
                 SampleTime {
-                    frame: block.first_frame,
+                    frame: block.stream_frame,
                     ns: block.playback_ns,
                 },
                 self.hz,

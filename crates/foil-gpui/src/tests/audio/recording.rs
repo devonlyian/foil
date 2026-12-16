@@ -399,6 +399,122 @@ async fn records_loop_passes_and_comps_a_selected_take_through_save_and_export(
 }
 
 #[gpui_kit::test]
+async fn midi_record_bypasses_mic_permission_but_mixed_arm_requires_it(cx: &mut TestAppContext) {
+    use std::{cell::Cell, rc::Rc};
+
+    use foil_audio::{MidiInputRoute, MidiInputSource, MidiMessage};
+    use foil_project::session::midi::{MidiEdit, MidiOp, MidiRecordMode};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, mut output) = open_recording(cx, dir.path()).await;
+    let wav = add_track(cx, h, &view);
+    act(cx, h, |w, cx| w.click(format!("header-arm-{wav:?}"), cx));
+    choose_input(cx, h, false);
+    let requests = Rc::new(Cell::new(0));
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            assert!(!app.recording.track(wav).unwrap().is_armed());
+            let edit = MidiEdit::new(
+                &app.session,
+                vec![MidiOp::AddTrack {
+                    name: "Piano".into(),
+                    clips: Vec::new(),
+                }],
+            );
+            app.execute(Command::Midi(edit), w, cx);
+            let piano = app.session.channels()[1].id();
+            app.audio
+                .as_mut()
+                .unwrap()
+                .engine
+                .as_mut()
+                .unwrap()
+                .set_midi_input(Some(MidiInputRoute {
+                    track: piano,
+                    source: MidiInputSource::ComputerKeyboard,
+                    channel: None,
+                    monitor: false,
+                    mode: MidiRecordMode::Merge,
+                }))
+                .unwrap();
+            app.toggle_track_arm(piano, w, cx);
+            let requests = Rc::clone(&requests);
+            app.recording.access = Some(Box::new(move || {
+                requests.set(requests.get() + 1);
+                let (send, rx) = async_channel::bounded(1);
+                send.try_send(Err(InputAccessError::Denied)).unwrap();
+                rx
+            }));
+        });
+    });
+    pump_record(&mut output);
+    act(cx, h, |w, cx| w.press("r", cx));
+    cx.run_until_parked();
+    assert!(cx.update(|cx| view.read(cx).recording_busy()));
+    pump_record(&mut output);
+    assert_eq!(requests.get(), 0);
+    assert_eq!(output.input_starts(), 0);
+    cx.update(|cx| {
+        view.update(cx, |app, _| {
+            let engine = app.audio.as_mut().unwrap().engine.as_mut().unwrap();
+            for (frame, bytes) in [(100, [0x90, 60, 96]), (100 + BEAT_FRAMES, [0x80, 60, 0])] {
+                engine
+                    .send_midi_at(MidiMessage::from_bytes(&bytes).unwrap(), ns(frame))
+                    .unwrap();
+            }
+        });
+    });
+    let mut block = [0.; 256];
+    for at in (0..100 + BEAT_FRAMES + 128).step_by(128) {
+        output.render_at(&mut block, 2, ns(at));
+        pump_record(&mut output);
+    }
+    act(cx, h, |w, cx| w.click("stop", cx));
+    pump_record(&mut output);
+    wait_finished(cx, h, &view).await;
+    let pitch_and_length = |session: &Session| {
+        let [clip] = session.clips() else {
+            panic!("expected one MIDI clip")
+        };
+        let Material::Midi(phrase) = clip.material() else {
+            panic!("expected a MIDI clip")
+        };
+        let [note] = phrase.notes() else {
+            panic!("expected one recorded note")
+        };
+        (note.pitch, note.duration_pulses)
+    };
+    assert_eq!(
+        cx.update(|cx| pitch_and_length(&view.read(cx).session)),
+        (60, 960)
+    );
+    let snapshot = storage::read_project(&dir.path().join("untitled.foil-recovery")).unwrap();
+    let recovered = Session::from_project_file(snapshot, None, vec![]).unwrap();
+    assert_eq!(pitch_and_length(&recovered), (60, 960));
+    assert!(
+        RecordingJournal::new(dir.path().to_owned())
+            .leftovers()
+            .is_empty()
+    );
+    act(cx, h, |w, cx| w.press(UNDO, cx));
+    assert!(cx.update(|cx| view.read(cx).session.clips().is_empty()));
+
+    arm(cx, h, wav);
+    act(cx, h, |w, cx| w.press("r", cx));
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.try_find("arrange-status").is_some_and(|status| {
+            status
+                .label()
+                .is_some_and(|label| label.contains("System Settings"))
+        })
+    })
+    .await;
+    assert_eq!(requests.get(), 1);
+    assert_eq!(output.input_starts(), 0);
+    assert!(!cx.update(|cx| view.read(cx).recording_busy()));
+}
+
+#[gpui_kit::test]
 async fn permission_requires_a_fresh_press_and_zero_frame_stop_cleans_the_run(
     cx: &mut TestAppContext,
 ) {

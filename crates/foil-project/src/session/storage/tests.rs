@@ -453,6 +453,7 @@ fn legacy_project_and_recovery_keep_audio_and_original_bytes_on_upgrade() {
                 );
                 assert_eq!(written["next_event_id"], 1);
                 assert_eq!(written["midi_clips"], serde_json::json!([]));
+                assert_eq!(written["midi_takes"], serde_json::json!([]));
                 if has_clip {
                     assert_eq!(
                         written["clips"][0]["take_id"],

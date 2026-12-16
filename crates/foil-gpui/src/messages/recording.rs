@@ -66,10 +66,8 @@ pub(crate) const BUSY: Message = Message::new(
     "Finish the current operation before recording.",
     "현재 작업을 마친 뒤 녹음하세요.",
 );
-pub(crate) const ARM_FIRST: Message = Message::new(
-    "Arm an audio track before recording.",
-    "녹음할 오디오 트랙을 준비하세요.",
-);
+pub(crate) const ARM_FIRST: Message =
+    Message::new("Arm a track before recording.", "녹음할 트랙을 준비하세요.");
 pub(crate) const OUTPUT_FIRST: Message = Message::new(
     "Choose a supported rate in Audio output…",
     "오디오 출력에서 지원되는 샘플 레이트를 선택하세요.",
@@ -90,6 +88,14 @@ pub(crate) const ACCESS_INTERRUPTED: Message = Message::new(
 );
 pub(crate) const SAVE_PENDING: Message = Message::new("Save pending", "저장 대기 중");
 pub(crate) const STOPPED: Message = Message::new("Recording stopped", "녹음이 중지됨");
+pub(crate) const COMMON_RANGE: Message = Message::new(
+    "Only the range recorded by both inputs was applied. The full recordings are preserved.",
+    "두 입력에 모두 녹음된 구간만 적용했습니다. 전체 녹음은 보존되어 있습니다.",
+);
+pub(crate) const NO_COMMON_RANGE: Message = Message::new(
+    "The inputs did not record a common range. Their original recordings are preserved.",
+    "두 입력에 공통으로 녹음된 구간이 없습니다. 각 입력의 원본은 보존되어 있습니다.",
+);
 pub(crate) const STOP_DETAILS: Message = Message::new("Recording stopped…", "녹음이 중지됨…");
 pub(crate) const RESULT_CHANGED: Message = Message::new(
     "The project changed before the recording could be applied.",

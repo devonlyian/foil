@@ -481,6 +481,7 @@ impl FoilApp {
                 edit.pending = None;
             }
             self.cancel_clip_gesture(cx);
+            self.cancel_piano_gesture(cx);
             cx.notify();
         }
     }

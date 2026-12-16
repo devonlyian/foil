@@ -73,7 +73,7 @@ fn rejects_tampered_or_oversized_registry_entries_without_deleting_a_valid_run()
     let bytes = fs::read(&record_path).unwrap();
     let original: Value = serde_json::from_slice(&bytes).unwrap();
     for (field, replacement) in [
-        ("version", json!(2)),
+        ("version", json!(VERSION + 1)),
         ("directory", json!(directory.join(".."))),
         (
             "directory",
@@ -116,7 +116,9 @@ fn rejects_tampered_or_oversized_registry_entries_without_deleting_a_valid_run()
         .set_len(MAX_RECORD_BYTES + 1)
         .unwrap();
     assert!(journal.leftovers().pop().unwrap().is_err());
-    fs::write(&record_path, bytes).unwrap();
+    let mut v1 = original;
+    v1["version"] = json!(1);
+    fs::write(&record_path, serde_json::to_vec(&v1).unwrap()).unwrap();
     assert_eq!(
         journal
             .leftovers()

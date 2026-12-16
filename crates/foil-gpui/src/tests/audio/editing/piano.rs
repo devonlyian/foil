@@ -1,0 +1,400 @@
+use super::super::*;
+use foil_project::{session::midi::MidiPhrase, time::MIDI_PPQ};
+use gpui_kit::{Modifiers, test::ClickOptions};
+
+fn phrase(app: &FoilApp) -> &MidiPhrase {
+    let clip = app.selected_clip().expect("MIDI clip is selected");
+    let Material::Midi(phrase) = clip.material() else {
+        panic!("real MIDI clip required");
+    };
+    phrase
+}
+
+fn add_from_browser(w: &mut Window, cx: &mut App) {
+    w.press("f5", cx);
+    assert!(w.find("browser-foil-piano").visible());
+    w.click("browser-foil-piano", cx);
+}
+
+fn roll_position(w: &Window, pulse: u64, pitch: u8, span: f32) -> Point<Pixels> {
+    let grid = w.find("piano-grid").bounds();
+    let scale = w.rem_size() / px(16.);
+    let gutter = px(76. * scale);
+    let width = grid.size.width - gutter;
+    let grid_middle = (grid.top() + px(24. * scale) + grid.bottom() - px(32. * scale)) / 2.;
+    point(
+        grid.left() + gutter + width * (pulse as f32 / MIDI_PPQ as f32 / span),
+        grid_middle - px((f32::from(pitch) - 60.) * 16. * scale),
+    )
+}
+
+fn add_note(w: &mut Window, cx: &mut App, pulse: u64, pitch: u8, span: f32) {
+    let offset = roll_position(w, pulse, pitch, span) - w.find("piano-grid").bounds().origin;
+    w.click_with_options(
+        "piano-grid",
+        ClickOptions::new().with_offset(offset).with_count(2),
+        cx,
+    );
+}
+
+fn set_field(w: &mut Window, id: &'static str, number: &str, cx: &mut App) {
+    w.click(id, cx);
+    w.press("secondary-a", cx);
+    w.input(number, cx);
+}
+
+#[gpui_kit::test]
+async fn piano_browser_to_chord_cc_history_and_mix(cx: &mut TestAppContext) {
+    let (h, view) = open(cx).await;
+    let (id, chord, cc) = act(cx, h, |w, cx| {
+        add_from_browser(w, cx);
+        let app = view.read(cx);
+        let clip = app.selected_clip().unwrap();
+        assert!(app.session.channel(app.selected).unwrap().is_instrument());
+        assert_eq!(clip.pulse_range(), Some(0..30_720));
+        assert_eq!(app.session.history().past().len(), 1);
+        assert!(phrase(app).notes().is_empty());
+        let id = clip.id();
+        w.press("f2", cx);
+        assert_eq!(w.find("piano-grid").focused(), Some(true));
+        for pitch in [57, 60, 63] {
+            add_note(w, cx, 960, pitch, 8.);
+        }
+        w.press("shift-right", cx);
+        w.press("shift-up", cx);
+        let chord = phrase(view.read(cx)).notes().to_vec();
+        assert_eq!(
+            chord
+                .iter()
+                .map(|note| (
+                    note.start_pulse,
+                    note.pitch,
+                    note.duration_pulses,
+                    note.velocity
+                ))
+                .collect::<Vec<_>>(),
+            [(960, 57, 240, 96), (960, 60, 240, 96), (960, 63, 480, 97)]
+        );
+        w.click("piano-cc-lane", cx);
+        w.click("piano-add-cc", cx);
+        assert!(w.find("midi-numeric-dialog").visible());
+        set_field(w, "midi-number-2", "90", cx);
+        w.click("midi-numeric-confirm", cx);
+        let cc = phrase(view.read(cx)).cc()[0];
+        assert_eq!((cc.controller, cc.pulse, cc.value), (64, 960, 90));
+        w.click("piano-next-event", cx);
+        w.press("end", cx);
+        assert!(
+            w.find("piano-event-list")
+                .value()
+                .unwrap()
+                .contains("CC 64")
+        );
+        w.press("enter", cx);
+        set_field(w, "midi-number-0", "11", cx);
+        set_field(w, "midi-number-1", "1200", cx);
+        set_field(w, "midi-number-2", "74", cx);
+        w.press("enter", cx);
+        (id, chord, cc)
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        let edited = phrase(view.read(cx)).cc()[0];
+        assert_eq!(
+            (edited.id, edited.controller, edited.pulse, edited.value),
+            (cc.id, 11, 1200, 74)
+        );
+        w.press(UNDO, cx);
+        assert_eq!(phrase(view.read(cx)).cc(), &[cc]);
+        w.press(REDO, cx);
+        assert_eq!(phrase(view.read(cx)).cc(), &[edited]);
+        w.press("f3", cx);
+        assert!(w.try_find("piano-grid").is_none());
+        w.press("f2", cx);
+        assert_eq!(w.find("piano-grid").focused(), Some(true));
+        assert_eq!(view.read(cx).clip_id(), Some(id));
+        assert_eq!(phrase(view.read(cx)).notes(), chord);
+        assert_eq!(phrase(view.read(cx)).cc(), &[edited]);
+    });
+}
+
+#[gpui_kit::test]
+async fn piano_multidrag_cancel_and_free_snap_zoom(cx: &mut TestAppContext) {
+    let (h, view) = open(cx).await;
+    act(cx, h, |w, cx| {
+        add_from_browser(w, cx);
+        w.press("f2", cx);
+        add_note(w, cx, 480, 60, 8.);
+        add_note(w, cx, 960, 61, 8.);
+        let original = phrase(view.read(cx)).notes().to_vec();
+        let second = roll_position(w, 1080, 61, 8.);
+        let first = roll_position(w, 600, 60, 8.);
+        w.change_modifiers(Modifiers::shift(), cx);
+        w.pointer_down(first, MouseButton::Left, cx);
+        w.pointer_up(first, MouseButton::Left, cx);
+        w.change_modifiers(Modifiers::default(), cx);
+        let target = roll_position(w, 1560, 61, 8.);
+        let revision = view.read(cx).session.revision();
+        w.pointer_down(second, MouseButton::Left, cx);
+        w.pointer_move(target, Some(MouseButton::Left), cx);
+        let app = view.read(cx);
+        let projected = app.piano_projection(app.selected_clip().unwrap());
+        let Material::Midi(draft) = projected.material() else {
+            unreachable!()
+        };
+        assert_eq!(
+            draft
+                .notes()
+                .iter()
+                .map(|note| note.start_pulse)
+                .collect::<Vec<_>>(),
+            [960, 1440]
+        );
+        assert_eq!(phrase(app).notes(), original);
+        w.press("escape", cx);
+        w.pointer_up(target, MouseButton::Left, cx);
+        assert_eq!(view.read(cx).session.revision(), revision);
+        assert_eq!(phrase(view.read(cx)).notes(), original);
+        w.press("n", cx);
+        w.press("=", cx);
+        w.press("right", cx);
+        assert_eq!(
+            phrase(view.read(cx))
+                .notes()
+                .iter()
+                .map(|note| note.start_pulse)
+                .collect::<Vec<_>>(),
+            [481, 961]
+        );
+        w.click("piano-quantize", cx);
+        assert_eq!(phrase(view.read(cx)).notes(), original);
+        w.press("n", cx);
+        for _ in 0..2 {
+            w.press("left", cx);
+        }
+        assert_eq!(
+            phrase(view.read(cx))
+                .notes()
+                .iter()
+                .map(|note| note.start_pulse)
+                .collect::<Vec<_>>(),
+            [0, 480]
+        );
+        let prior = view.read(cx).session.revision();
+        w.press("left", cx);
+        assert_eq!(
+            view.read(cx).session.revision(),
+            prior,
+            "one out-of-bounds note rejects the whole multi-edit"
+        );
+        assert_eq!(
+            phrase(view.read(cx))
+                .notes()
+                .iter()
+                .map(|note| note.start_pulse)
+                .collect::<Vec<_>>(),
+            [0, 480]
+        );
+    });
+}
+
+#[gpui_kit::test]
+async fn piano_box_copy_resize_and_velocity_drag(cx: &mut TestAppContext) {
+    let (h, view) = open(cx).await;
+    act(cx, h, |w, cx| {
+        add_from_browser(w, cx);
+        w.press("f2", cx);
+        add_note(w, cx, 960, 60, 8.);
+        add_note(w, cx, 1440, 61, 8.);
+
+        let origin = roll_position(w, 720, 62, 8.);
+        let corner = roll_position(w, 1800, 59, 8.);
+        w.drag(origin, corner, cx);
+        w.press("secondary-c", cx);
+        let paste = roll_position(w, 2400, 62, 8.);
+        w.pointer_down(paste, MouseButton::Left, cx);
+        w.pointer_up(paste, MouseButton::Left, cx);
+        w.press("secondary-v", cx);
+        let notes = phrase(view.read(cx)).notes();
+        assert_eq!(
+            notes
+                .iter()
+                .map(|note| (note.start_pulse, note.pitch))
+                .collect::<Vec<_>>(),
+            [(960, 60), (1440, 61), (2400, 60), (2880, 61)]
+        );
+        assert_ne!(notes[0].id, notes[2].id);
+        assert_ne!(notes[1].id, notes[3].id);
+
+        let revision = view.read(cx).session.revision();
+        let edge = roll_position(w, 1176, 60, 8.);
+        let longer = roll_position(w, 1416, 60, 8.);
+        w.drag(edge, longer, cx);
+        assert_eq!(view.read(cx).session.revision(), revision + 1);
+        assert_eq!(phrase(view.read(cx)).notes()[0].duration_pulses, 480);
+
+        let lane_bottom = w.find("piano-grid").bounds().bottom();
+        let lane_height = w.rem_size() * 2.;
+        let stem = point(
+            roll_position(w, 960, 60, 8.).x + px(1.),
+            lane_bottom - lane_height * (96. / 127.),
+        );
+        w.drag(stem, stem - point(px(0.), lane_height * (16. / 127.)), cx);
+        assert_eq!(phrase(view.read(cx)).notes()[0].velocity, 112);
+        assert_eq!(phrase(view.read(cx)).notes()[1].velocity, 96);
+    });
+}
+
+#[gpui_kit::test]
+async fn piano_half_strength_quantize_rounds_ties_forward_without_shortening(
+    cx: &mut TestAppContext,
+) {
+    let (h, view) = open(cx).await;
+    act(cx, h, |w, cx| {
+        add_from_browser(w, cx);
+        w.press("f2", cx);
+        w.press("n", cx);
+        add_note(w, cx, 1080, 60, 8.);
+        assert_eq!(phrase(view.read(cx)).notes()[0].start_pulse, 1080);
+
+        w.click("piano-strength", cx);
+        set_field(w, "midi-number-0", "50", cx);
+        w.click("midi-numeric-confirm", cx);
+        w.click("piano-quantize", cx);
+        let note = phrase(view.read(cx)).notes()[0];
+        assert_eq!((note.start_pulse, note.duration_pulses), (1140, 240));
+
+        w.click("piano-strength", cx);
+        set_field(w, "midi-number-0", "0", cx);
+        w.click("midi-numeric-confirm", cx);
+        let revision = view.read(cx).session.revision();
+        w.click("piano-quantize", cx);
+        assert_eq!(view.read(cx).session.revision(), revision);
+        assert_eq!(phrase(view.read(cx)).notes(), &[note]);
+    });
+}
+
+#[gpui_kit::test]
+async fn piano_browser_drop_cancel_and_new_clip(cx: &mut TestAppContext) {
+    let (h, view) = open(cx).await;
+    act(cx, h, |w, cx| {
+        w.press("f5", cx);
+        let from = w.find("browser-foil-piano").bounds().center();
+        let add = w.find("add-lane").bounds();
+        let ruler = w.find("timeline-ruler").bounds();
+        let to = point(ruler.left() + ruler.size.width * 0.252, add.center().y);
+        let arm_drag = |w: &mut Window, cx: &mut App| {
+            w.pointer_down(from, MouseButton::Left, cx);
+            w.pointer_move(from + point(px(12.), px(0.)), Some(MouseButton::Left), cx);
+            w.pointer_move(to, Some(MouseButton::Left), cx);
+        };
+        arm_drag(w, cx);
+        assert!(w.find("instrument-drop-preview").visible());
+        w.press("escape", cx);
+        w.pointer_up(to, MouseButton::Left, cx);
+        assert!(view.read(cx).session.clips().is_empty());
+        arm_drag(w, cx);
+        w.pointer_up(to, MouseButton::Left, cx);
+        let clip = view.read(cx).selected_clip().unwrap();
+        let track = clip.channel();
+        assert_eq!(clip.pulse_range(), Some(7680..38_400));
+        w.click("return-timeline", cx);
+        let lane_id = format!("timeline-lane-{track:?}");
+        let ruler = w.find("timeline-ruler").bounds();
+        let left = point(
+            ruler.left() + px(8.),
+            w.find(lane_id.clone()).bounds().center().y,
+        );
+        let offset = left - w.find(lane_id.clone()).bounds().origin;
+        w.click_with_options(
+            lane_id,
+            ClickOptions::new().with_offset(offset).with_count(2),
+            cx,
+        );
+        assert!(w.find("midi-numeric-dialog").visible());
+        set_field(w, "midi-number-0", "0", cx);
+        set_field(w, "midi-number-1", "2", cx);
+        w.click("midi-numeric-confirm", cx);
+        assert_eq!(
+            view.read(cx).selected_clip().unwrap().pulse_range(),
+            Some(0..7680)
+        );
+        assert_eq!(view.read(cx).session.clips().len(), 2);
+        w.press(UNDO, cx);
+        assert_eq!(view.read(cx).session.clips().len(), 1);
+    });
+}
+
+#[gpui_kit::test]
+async fn piano_scroll_axes_and_clip_position_share_pointer_mapping(cx: &mut TestAppContext) {
+    let (h, view) = open(cx).await;
+    act(cx, h, |w, cx| {
+        let ruler = w.find("timeline-ruler").bounds();
+        seek_ruler(w, cx, 0.25);
+        let expected_start = (view.read(cx).transport.beat * MIDI_PPQ as f64) as u64;
+        assert!(expected_start > 0 && ruler.size.width > px(0.));
+        add_from_browser(w, cx);
+        let clip = view.read(cx).selected_clip().unwrap();
+        assert_eq!(clip.pulse_range().unwrap().start, expected_start);
+        w.press("f2", cx);
+        let grid = w.find("piano-grid").bounds();
+        let width = grid.size.width - w.rem_size() * (76. / 16.);
+        w.scroll(
+            "piano-grid",
+            ScrollDelta::Pixels(point(-width / 2., -w.rem_size() * 10.)),
+            cx,
+        );
+        // The screen coordinates of C4 at beat 1 now address D3 at clip beat 5.
+        add_note(w, cx, 960, 60, 8.);
+        let note = phrase(view.read(cx)).notes()[0];
+        assert_eq!((note.start_pulse, note.pitch), (4800, 50));
+        assert_eq!(
+            view.read(cx)
+                .selected_clip()
+                .unwrap()
+                .pulse_range()
+                .unwrap()
+                .start,
+            expected_start
+        );
+    });
+}
+
+#[gpui_kit::test]
+async fn piano_input_composition_space_and_panic(cx: &mut TestAppContext) {
+    let (h, view, mut output) = open_manual(cx).await;
+    let (note, cc) = act(cx, h, |w, cx| {
+        add_from_browser(w, cx);
+        w.press("f2", cx);
+        w.press("enter", cx);
+        if w.try_find("search").is_none() {
+            w.press("f5", cx);
+        }
+        w.click("search", cx);
+        let input = view.read(cx).browser.input.clone();
+        let bounds = w.find("search").bounds();
+        let preedit = |w: &mut Window, cx: &mut App| {
+            TestInput::new(ElementInputHandler::new(bounds, input.clone()), w).compose_text(
+                None,
+                "한",
+                Some(1..1),
+                cx,
+            )
+        };
+        preedit(w, cx);
+        w.press("space", cx);
+        assert!(!view.read(cx).transport.playing);
+        preedit(w, cx);
+        w.press("ctrl-shift-.", cx);
+        assert!(input.read(cx).is_composing());
+        let app = view.read(cx);
+        assert!(app.audio.as_ref().unwrap().status.panic_latched);
+        let midi = phrase(app);
+        (midi.notes()[0], midi.cc().first().copied())
+    });
+    assert_eq!((note.start_pulse, note.pitch), (0, 60));
+    assert!(cc.is_none());
+    let mut block = [f32::NAN; 128];
+    output.render(&mut block, 2);
+    assert!(block.into_iter().all(|sample| sample == 0.));
+}

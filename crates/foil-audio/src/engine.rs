@@ -10,7 +10,7 @@ use std::{
 };
 
 use foil_project::{
-    session::{Param, Session},
+    session::{ChannelId, Param, Session},
     time::{TempoMap, Time},
 };
 use rtrb::{Consumer, RingBuffer};
@@ -21,6 +21,10 @@ use crate::{
     StructureKey, TrackPlan, default_output,
     device::{self, DeviceStream, Heartbeat},
     frame_at,
+    midi::{
+        MIDI_QUEUE_CAPACITY, MidiControl, MidiInputRoute, MidiInputSource, MidiMessage, MidiPacket,
+        MidiPort, MidiRenderer, enqueue_keyboard,
+    },
     project::{self, SessionMix},
     recording::{
         BeatGrid, Capture, InputChoice, InputMeter, InputSetup, RecordingId, RecordingPlan,
@@ -83,6 +87,12 @@ pub struct EngineStatus {
     /// Advances on each reported input fault, including repeated failures with the same message.
     pub input_error_serial: u64,
     pub input_last_error: Option<Arc<str>>,
+    pub midi_ports: Arc<[MidiPort]>,
+    pub midi_input: Option<MidiInputRoute>,
+    pub midi_dropped_events: u64,
+    pub midi_overflow: bool,
+    pub midi_timing_estimated: bool,
+    pub midi_last_error: Option<Arc<str>>,
     pub selected: Option<OutputChoice>,
     pub actual: Option<OutputConfig>,
     pub estimated_block_frames: Option<u32>,
@@ -171,6 +181,9 @@ struct Request {
     input_refresh: u64,
     input_generation: u64,
     input: Option<Arc<InputSetup>>,
+    midi_input: Option<Arc<MidiInputRoute>>,
+    midi_serial: u64,
+    midi_refresh: u64,
     recording: Option<Arc<RecordingRequest>>,
     tempo_bpm: Option<u16>,
     // This plan can replace the clip layout in a compatible stream, even if a
@@ -182,6 +195,13 @@ struct Request {
 }
 
 impl Request {
+    fn effective_midi(&self) -> Option<&MidiInputRoute> {
+        self.recording
+            .as_ref()
+            .and_then(|rec| rec.run.midi_route())
+            .or(self.midi_input.as_deref())
+    }
+
     fn reuses_structure(&self, old: StructureKey, ids: &[u64]) -> bool {
         self.plan.as_ref().is_some_and(|plan| {
             plan.structure == old
@@ -884,6 +904,7 @@ pub struct AudioEngine {
     session_mix: Option<SessionMix>,
     tempo: TempoMap,
     next_recording: u64,
+    midi_keys: rtrb::Producer<MidiPacket>,
     #[cfg(any(test, feature = "test-support"))]
     manual: Option<manual::Boundary>,
     mailbox: Arc<Mailbox<Request>>,
@@ -905,14 +926,16 @@ impl AudioEngine {
         let signals = Arc::clone(&client.signals);
         let requests = Arc::clone(&mailbox);
         let status = Arc::clone(&client.latest);
+        let (midi_keys, midi_input) = RingBuffer::new(MIDI_QUEUE_CAPACITY);
         let control = thread::Builder::new()
             .name("foil-audio-control".into())
-            .spawn(move || control_main(backend, signals, requests, status, notify))?;
+            .spawn(move || control_main(backend, signals, requests, status, notify, midi_input))?;
         Ok(Self {
             client,
             session_mix: None,
             tempo: TempoMap::audio(),
             next_recording: 1,
+            midi_keys,
             #[cfg(any(test, feature = "test-support"))]
             manual: None,
             mailbox,
@@ -971,6 +994,22 @@ impl AudioEngine {
         let old = self.client.request.plan.clone();
         self.client.set_plan(plan, opener, mode)?;
         self.reconcile_input(old.as_deref());
+        if self
+            .client
+            .request
+            .midi_input
+            .as_ref()
+            .is_some_and(|route| {
+                old.as_ref()
+                    .is_none_or(|old| old.structure.origin != session.origin())
+                    || !session
+                        .channels()
+                        .iter()
+                        .any(|channel| channel.id() == route.track && channel.is_instrument())
+            })
+        {
+            self.change_midi_route(None);
+        }
         self.session_mix = Some(binding);
         self.tempo = *session.tempo();
         self.client.request.tempo_bpm = Some(self.tempo.bpm());
@@ -986,6 +1025,7 @@ impl AudioEngine {
     }
 
     pub fn stop(&mut self) {
+        self.clear_midi_notes();
         if self.client.request.recording.is_some() {
             self.stop_recording();
             return;
@@ -1061,6 +1101,86 @@ impl AudioEngine {
         self.publish();
     }
 
+    /// Returns the requested route synchronously, even while connecting a port.
+    pub fn midi_input(&self) -> Option<&MidiInputRoute> {
+        self.client.request.midi_input.as_deref()
+    }
+
+    /// Refreshes the MIDI port list without connecting to any port.
+    pub fn refresh_midi_inputs(&mut self) {
+        self.client.request.midi_refresh += 1;
+        self.publish();
+    }
+
+    /// Routes MIDI to a single instrument. Enabling monitoring can open the selected
+    /// audio output while stopped, but never opens an audio input.
+    pub fn set_midi_input(&mut self, route: Option<MidiInputRoute>) -> Result<(), AudioError> {
+        self.require_no_recording()?;
+        if let Some(route) = &route {
+            let track = self.client.request.plan.as_ref().and_then(|plan| {
+                plan.tracks
+                    .iter()
+                    .find(|track| ChannelId::Track(track.id) == route.track)
+            });
+            if track.is_none_or(|track| track.kind != crate::TrackKind::Instrument)
+                || route.channel.is_some_and(|channel| channel >= 16)
+            {
+                return Err(AudioError::Plan(
+                    "Select an instrument track and a valid MIDI channel.",
+                ));
+            }
+            if route.monitor && self.client.signals.panic.load(Acquire) {
+                return Err(AudioError::PanicLatched);
+            }
+        }
+        self.change_midi_route(route);
+        self.publish();
+        Ok(())
+    }
+
+    fn change_midi_route(&mut self, route: Option<MidiInputRoute>) {
+        self.client.signals.midi.estimated.store(false, Relaxed);
+        self.client.request.midi_input = route.map(Arc::new);
+        self.client.request.midi_serial += 1;
+        self.client
+            .signals
+            .midi
+            .request_route(self.client.request.midi_serial);
+    }
+
+    /// Sends one computer-keyboard event stamped on the common monotonic clock.
+    pub fn send_midi(&mut self, message: MidiMessage) -> Result<(), AudioError> {
+        self.enqueue_midi(message, self.client.signals.midi.now_ns())
+    }
+
+    fn enqueue_midi(&mut self, message: MidiMessage, at_ns: i64) -> Result<(), AudioError> {
+        if self.client.signals.panic.load(Acquire) {
+            return Err(AudioError::PanicLatched);
+        }
+        let route = self
+            .client
+            .request
+            .effective_midi()
+            .filter(|route| matches!(route.source, MidiInputSource::ComputerKeyboard))
+            .ok_or(AudioError::Plan(
+                "Select the computer keyboard MIDI input first.",
+            ))?;
+        let sent = enqueue_keyboard(
+            &mut self.midi_keys,
+            &self.client.signals.midi,
+            route,
+            message,
+            at_ns,
+        );
+        self.mailbox.wake();
+        sent
+    }
+
+    /// Drops queued input and silences live voices without changing the selected route.
+    pub fn clear_midi_notes(&self) {
+        self.client.signals.midi.clear();
+    }
+
     /// Commits an exact device/rate/buffer. Rejected choices leave the previous stream unchanged.
     /// Changing it stops playback without opening a stream until the next Play.
     pub fn select_output(&mut self, choice: OutputChoice) -> Result<(), AudioError> {
@@ -1081,6 +1201,7 @@ impl AudioEngine {
             return Ok(());
         }
         drop(latest);
+        self.clear_midi_notes();
         self.client.stop();
         self.client.request.output = Some(Arc::new(choice));
         self.client.signals.monitor_mask.set([0; 2]);
@@ -1091,6 +1212,7 @@ impl AudioEngine {
 
     pub fn panic_output(&self) {
         self.client.panic_output();
+        self.clear_midi_notes();
         self.client.signals.monitor_mask.set([0; 2]);
         if let Some(recording) = &self.client.request.recording {
             recording.run.stop(StopCause::Panic);
@@ -1221,6 +1343,7 @@ impl AudioEngine {
 
     pub fn shutdown(&self) {
         self.client.signals.shutdown.store(true, Release);
+        self.clear_midi_notes();
         self.client.signals.close();
         if let Some(recording) = &self.client.request.recording {
             recording.run.stop(StopCause::Shutdown);
@@ -1382,6 +1505,7 @@ struct Control<B: OutputBackend + InputBackend> {
     status: EngineStatus,
     active: Option<ActiveStream<B::Stream>>,
     active_input: Option<DeviceStream<B::InputStream>>,
+    midi: MidiControl,
     input_connection: Option<InputConnection>,
     input_xruns_closed: u64,
     monitor_drops_closed: u64,
@@ -1407,6 +1531,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         latest: Arc<Mutex<EngineStatus>>,
         notify: async_channel::Sender<()>,
         disk: Arc<Mailbox<DiskUpdate>>,
+        midi_input: Consumer<MidiPacket>,
     ) -> Self {
         Self {
             last_notice: backend.now(),
@@ -1418,6 +1543,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             status: EngineStatus::default(),
             active: None,
             active_input: None,
+            midi: MidiControl::new(midi_input),
             input_connection: None,
             input_xruns_closed: 0,
             monitor_drops_closed: 0,
@@ -1441,6 +1567,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             self.xruns_closed += active.device.telemetry.xruns.load(Relaxed);
             // Keep the consumer and disk side alive until the final callback has finished.
             drop(active.device);
+            self.midi.close_output();
             self.signals.committing_epoch.store(0, SeqCst);
             if let Some(frame) = active
                 .layout
@@ -1531,6 +1658,12 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             || !Arc::ptr_eq(&latest.input_catalog, &self.status.input_catalog)
             || latest.input_last_error != self.status.input_last_error
             || latest.input_error_serial != self.status.input_error_serial
+            || !Arc::ptr_eq(&latest.midi_ports, &self.status.midi_ports)
+            || latest.midi_input != self.status.midi_input
+            || latest.midi_last_error != self.status.midi_last_error
+            || latest.midi_overflow != self.status.midi_overflow
+            || latest.midi_dropped_events != self.status.midi_dropped_events
+            || latest.midi_timing_estimated != self.status.midi_timing_estimated
             || latest.input_xruns != self.status.input_xruns
             || latest.actual_input != self.status.actual_input
             || latest.selected_input != self.status.selected_input
@@ -1621,7 +1754,10 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 return Ok(());
             };
             Some(read)
-        } else if recording.is_none() && self.input_connection.is_some() {
+        } else if recording.is_none()
+            && (self.input_connection.is_some()
+                || self.midi.active_route().is_some_and(|route| route.monitor))
+        {
             None
         } else {
             return Ok(());
@@ -1635,8 +1771,18 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             .map_or((self.backend.now(), None), |connection| {
                 (connection.clock_origin, connection.monitor.take())
             });
+        // The same running device can gain its first instrument at a layout boundary.
+        let midi = Box::new(MidiRenderer::new(
+            self.midi.open_output(&self.signals.midi),
+            rate_hz,
+            self.signals.midi.clock_offset_ns(clock_origin),
+            recording
+                .as_ref()
+                .is_some_and(|rec| rec.midi_playback.is_some()),
+        ));
         renderer.configure(RenderSetup {
             controls: Arc::clone(&plan.controls),
+            midi,
             monitor,
             recording,
             clock_origin,
@@ -1649,11 +1795,15 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             self.status.state = PlaybackState::Opening;
             self.emit(None);
         }
-        let device = self.backend.start(&config, renderer).map_err(|error| format!("Could not start the selected audio output: {error}. Retry or select another output."))?;
+        let device = self.backend.start(&config, renderer).map_err(|error| {
+            self.midi.close_output();
+            format!("Could not start the selected audio output: {error}. Retry or select another output.")
+        })?;
         if reading && !self.signals.can_read(request.epoch)
             || self.signals.panic.load(Acquire)
             || self.signals.shutdown.load(Acquire)
         {
+            self.midi.close_output();
             return Ok(());
         }
         self.active = Some(ActiveStream {
@@ -1673,7 +1823,59 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         Ok(())
     }
 
+    fn apply_midi(&mut self, request: &Request) {
+        self.midi.update(
+            &self.signals,
+            request.effective_midi(),
+            request.midi_serial,
+            request.midi_refresh,
+        );
+        if let Some(recording) = request
+            .recording
+            .as_ref()
+            .filter(|recording| recording.run.midi_route().is_some())
+            && let Some(fault) = self.midi.fault(&self.signals.midi)
+        {
+            recording.run.stop(fault);
+        }
+    }
+
+    fn open_midi_monitor(&mut self, request: &Request) {
+        if self.active.is_some()
+            || self.status.last_error.is_some()
+            || request.recording.is_some()
+            || self.signals.panic.load(Acquire)
+            || !self.midi.active_route().is_some_and(|route| route.monitor)
+        {
+            return;
+        }
+        let Some(plan) = &request.plan else {
+            return;
+        };
+        let output = self
+            .status
+            .selected
+            .as_ref()
+            .map_or_else(
+                || default_output(&self.status.catalog),
+                |choice| Ok(choice.clone()),
+            )
+            .and_then(|choice| resolve_output(&self.status.catalog, &choice));
+        let opened = output
+            .map_err(|error| error.to_string())
+            .and_then(|output| {
+                self.status.selected = Some(output.choice.clone());
+                self.start(request, plan, output, None)
+            });
+        if let Err(error) = opened {
+            self.fault(request.epoch, error.into());
+        }
+    }
+
     fn apply(&mut self, request: &Request) {
+        if self.signals.state().0 == request.epoch {
+            self.apply_midi(request);
+        }
         if self.last_input_refresh != Some(request.input_refresh) {
             self.status.input_catalog = Arc::new(self.backend.input_catalog());
             self.last_input_refresh = Some(request.input_refresh);
@@ -1701,6 +1903,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                     })
                 });
             }
+            self.open_midi_monitor(request);
             return;
         }
         if self.signals.state().0 != request.epoch || request.anchor.is_committing(&self.signals) {
@@ -1738,7 +1941,8 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 || self.status.selected.as_ref() != Some(&active.config.choice)
         });
         let monitor_needs_layout = !request.playing
-            && self.input_connection.is_some()
+            && (self.input_connection.is_some()
+                || self.midi.active_route().is_some_and(|route| route.monitor))
             && self
                 .active
                 .as_ref()
@@ -1766,6 +1970,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         self.apply_monitor(request);
         if !request.playing || !self.signals.can_read(request.epoch) {
             self.disk.publish(|update| update.request = Some(None));
+            self.open_midi_monitor(request);
             return;
         }
         if let (Some(prepared), Some(plan)) = (
@@ -1898,7 +2103,9 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 && active.heartbeat.timed_out(
                     self.backend.now(),
                     telemetry,
-                    is_prereading(gate) || self.status.monitoring,
+                    is_prereading(gate)
+                        || self.status.monitoring
+                        || self.midi.active_route().is_some_and(|route| route.monitor),
                 );
             let fault = telemetry.fault().or(if timeout {
                 Some("The audio output stopped responding. Retry or select another output.")
@@ -1908,6 +2115,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             if let Some(fault) = fault {
                 if self.fault(epoch, fault.into()) {
                     self.close_stream();
+                    self.signals.midi.clear();
                 }
             } else {
                 self.status.position_frames.get_or_insert_with(|| {
@@ -1941,6 +2149,20 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         self.observe_input();
         self.observe_recording(request);
         self.observe_monitor(request);
+        self.midi.forward(&self.signals);
+        if self.status.midi_input.as_ref() != self.midi.active_route() {
+            self.status.midi_input = self.midi.active_route().cloned();
+        }
+        self.status.midi_ports = Arc::clone(&self.midi.ports);
+        self.status.midi_dropped_events = self.signals.midi.dropped.load(Relaxed);
+        self.status.midi_timing_estimated = self.signals.midi.estimated.load(Relaxed);
+        let midi_fault = self.midi.fault(&self.signals.midi);
+        self.status.midi_overflow = midi_fault == Some(StopCause::MidiOverflow);
+        self.status.midi_last_error = self
+            .midi
+            .error
+            .clone()
+            .or_else(|| midi_fault.map(|fault| fault.message().into()));
         let meter = self.take_meters();
         self.emit(meter);
     }
@@ -1952,6 +2174,7 @@ fn control_main(
     requests: Arc<Mailbox<Request>>,
     latest: Arc<Mutex<EngineStatus>>,
     notify: async_channel::Sender<()>,
+    midi_input: Consumer<MidiPacket>,
 ) -> Result<Option<JoinHandle<()>>, AudioError> {
     let disk = Arc::new(Mailbox::default());
     let errors = Arc::new(DiskError::default());
@@ -1999,7 +2222,14 @@ fn control_main(
                 &disk_preparation,
             );
         });
-    let mut control = Control::new(backend, Arc::clone(&signals), latest, notify, disk);
+    let mut control = Control::new(
+        backend,
+        Arc::clone(&signals),
+        latest,
+        notify,
+        disk,
+        midi_input,
+    );
     let worker = match worker {
         Ok(worker) => worker,
         Err(error) => {
@@ -2030,6 +2260,7 @@ fn control_main(
             (control.active.is_some()
                 || control.active_input.is_some()
                 || control.recording.is_some()
+                || control.midi.needs_poll()
                 || control.epoch != Some(request.epoch))
             .then_some(CONTROL_INTERVAL),
         );
@@ -2055,6 +2286,9 @@ fn control_main(
         .and(preparation)
         .map(|()| record)
 }
+
+#[cfg(test)]
+mod midi_record_tests;
 
 #[cfg(test)]
 mod record_tests;

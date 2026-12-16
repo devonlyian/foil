@@ -298,6 +298,7 @@ fn input_start_rejects_denial_and_device_removal_without_an_output_fault() {
         Arc::default(),
         notify,
         Arc::default(),
+        RingBuffer::new(MIDI_QUEUE_CAPACITY).1,
     );
     let open = |control: &mut Control<Backend>| {
         let (capture, pipes) = Capture::new(&config, &setup, false, fake.start_time).unwrap();
@@ -409,8 +410,7 @@ fn recording_device_heartbeat_finalizes_once_without_restarting() {
     finish(engine);
 }
 
-#[test]
-fn recording_denied_after_storage_preparation_discards_the_empty_run() {
+fn expect_recording_denied_after_storage_preparation(mixed: bool) {
     use crate::{
         InputChoice, InputRoute, RecordSchedule, RecordingDestination, RecordingEnd, TrackInput,
     };
@@ -421,6 +421,17 @@ fn recording_denied_after_storage_preparation_discards_the_empty_run() {
     let recovery = directory.path().join("recovery");
     let mut session = Session::empty();
     session.execute(Command::AddAudioTrack).unwrap();
+    if mixed {
+        use foil_project::session::midi::{MidiEdit, MidiOp};
+        let midi = MidiEdit::new(
+            &session,
+            vec![MidiOp::AddTrack {
+                name: "Keyboard".into(),
+                clips: Vec::new(),
+            }],
+        );
+        session.execute(Command::Midi(midi)).unwrap();
+    }
     engine.set_project(&session).unwrap();
     let input = until(|| {
         engine
@@ -448,18 +459,42 @@ fn recording_denied_after_storage_preparation_discards_the_empty_run() {
         RecordingDestination::new(recovery.clone(), None),
     )
     .unwrap();
+    let plan = if mixed {
+        plan.with_midi(MidiInputRoute {
+            track: session.channels()[1].id(),
+            source: MidiInputSource::ComputerKeyboard,
+            channel: None,
+            monitor: true,
+            mode: foil_project::session::midi::MidiRecordMode::Merge,
+        })
+        .unwrap()
+    } else {
+        plan
+    };
     engine.start_recording(plan).unwrap();
     let result = until(|| engine.take_recording_result());
     assert!(
         matches!(&result.end, RecordingEnd::Failed(message) if message.contains("System Settings"))
     );
     assert!(result.registration.is_none() && !result.directory.exists());
+    assert!(result.midi_passes.is_empty() && result.files.is_empty());
+    assert!(fake.output.lock().unwrap().starts.is_empty());
     assert!(
         crate::recording::RecordingJournal::new(recovery)
             .leftovers()
             .is_empty()
     );
     finish(engine);
+}
+
+#[test]
+fn recording_denied_after_storage_preparation_discards_the_empty_run() {
+    expect_recording_denied_after_storage_preparation(false);
+}
+
+#[test]
+fn midi_record_denied_wav_input_starts_neither_half() {
+    expect_recording_denied_after_storage_preparation(true);
 }
 
 #[test]

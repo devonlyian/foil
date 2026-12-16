@@ -239,7 +239,69 @@ fn production_callback_does_not_allocate_reallocate_or_free() {
     assert_eq!(status.meters.unwrap().master().peak, [0.25; 2]);
 
     midi_callbacks(&directory, &mut engine, &mut device, &mut out);
+    live_midi_callbacks(&mut engine, &mut device, &mut out);
+    midi_recording_callbacks(&directory, &mut engine, &mut device, &mut out);
     recording_callbacks(&directory, &mut engine, &mut device, &mut out);
+}
+
+fn live_midi_callbacks(engine: &mut AudioEngine, device: &mut ManualOutput, out: &mut [f32]) {
+    use foil_audio::{MidiInputRoute, MidiInputSource, MidiMessage};
+    use foil_project::session::midi::MidiRecordMode;
+
+    engine.stop();
+    let mut session = Session::empty();
+    session
+        .execute(Command::Midi(MidiEdit::new(
+            &session,
+            vec![MidiOp::AddTrack {
+                name: "Live Piano".into(),
+                clips: vec![],
+            }],
+        )))
+        .unwrap();
+    engine.set_project(&session).unwrap();
+    let route = MidiInputRoute {
+        track: session.channels()[0].id(),
+        source: MidiInputSource::ComputerKeyboard,
+        channel: None,
+        mode: MidiRecordMode::Merge,
+        monitor: true,
+    };
+    engine.set_midi_input(Some(route)).unwrap();
+    while device.pump() {}
+    let on = MidiMessage::from_bytes(&[0x90, 69, 96]).unwrap();
+    engine.send_midi(on).unwrap();
+    while device.pump() {}
+    let mut audible = false;
+    for frames in [1, 63, 128, 257, 4097] {
+        let block = &mut out[..frames * 4];
+        callback(device, block, 4);
+        audible |= block.iter().any(|&sample| sample != 0.0);
+    }
+    assert!(audible);
+
+    for _ in 0..257 {
+        engine.send_midi(on).unwrap();
+    }
+    while device.pump() {}
+    callback(device, &mut out[..4 * 257], 4);
+    assert!(out[..4 * 257].iter().all(|&sample| sample == 0.));
+    assert!(engine.poll().midi_overflow);
+
+    engine.clear_midi_notes();
+    let mut accepted = 0;
+    while engine.send_midi(on).is_ok() {
+        accepted += 1;
+        assert!(accepted <= 4096);
+    }
+    assert_eq!(accepted, 4096);
+    engine.panic_output();
+    callback(device, out, 4);
+    assert!(out.iter().all(|&sample| sample == 0.));
+    engine.resume_output();
+    while device.pump() {}
+    callback(device, out, 4);
+    assert!(out.iter().all(|&sample| sample == 0.));
 }
 
 fn midi_callbacks(
@@ -313,12 +375,109 @@ fn midi_callbacks(
     assert_eq!(&out[..4], &[0.25, 0.25, 0., 0.]);
 }
 
+fn midi_recording_callbacks(
+    directory: &tempfile::TempDir,
+    engine: &mut AudioEngine,
+    device: &mut ManualOutput,
+    out: &mut [f32],
+) {
+    use foil_audio::{MidiInputRoute, MidiInputSource, MidiMessage};
+    use foil_project::session::midi::MidiRecordMode;
+
+    engine.stop();
+    let mut session = Session::empty();
+    let edit = MidiEdit::new(
+        &session,
+        vec![MidiOp::AddTrack {
+            name: "Piano".into(),
+            clips: Vec::new(),
+        }],
+    );
+    session.execute(Command::Midi(edit)).unwrap();
+    engine.set_project(&session).unwrap();
+    let route = MidiInputRoute {
+        track: session.channels()[0].id(),
+        source: MidiInputSource::ComputerKeyboard,
+        channel: None,
+        monitor: true,
+        mode: MidiRecordMode::Merge,
+    };
+    let at = |frame| Time::from_frames(frame, 48_000).unwrap();
+    let plan = RecordingPlan::midi(
+        &session,
+        route,
+        RecordSchedule::new(
+            Time::ZERO,
+            Some(at(0)..at(24_000)),
+            Some(at(1)..at(512)),
+            0,
+            false,
+        ),
+        RecordingDestination::new(directory.path().join("midi-recovery"), None),
+    )
+    .unwrap();
+    engine.start_recording(plan).unwrap();
+    while device.pump_recording() {}
+    while device.pump() {}
+    let ns = |frame: u64| frame * 1_000_000_000 / 48_000;
+    let measured = |device: &mut ManualOutput, out: &mut [f32], frame| {
+        let stats = {
+            let region = Region::new(ALLOCATOR);
+            device.render_at(out, 4, ns(frame));
+            region.change()
+        };
+        assert_eq!(
+            (stats.allocations, stats.reallocations, stats.deallocations),
+            (0, 0, 0)
+        );
+    };
+    for (frame, bytes) in [
+        (0, [0x90, 60, 96]),
+        (63, [0xb0, 64, 127]),
+        (256, [0x80, 60, 0]),
+        (510, [0xb0, 64, 0]),
+    ] {
+        engine
+            .send_midi_at(MidiMessage::from_bytes(&bytes).unwrap(), ns(frame))
+            .unwrap();
+    }
+    while device.pump() {}
+    let mut at = 0;
+    for size in [1, 63, 128, 257, 4097].into_iter().cycle() {
+        let n = size.min(24_512 - at);
+        if n == 0 {
+            break;
+        }
+        measured(device, &mut out[..n as usize * 4], at);
+        while device.pump_recording() {}
+        while device.pump() {}
+        at += n;
+    }
+    assert_eq!(engine.poll().recording.recorded_frames, 1022);
+    for _ in 0..257 {
+        engine
+            .send_midi_at(MidiMessage::from_bytes(&[0x90, 64, 96]).unwrap(), ns(at))
+            .unwrap();
+    }
+    while device.pump() {}
+    measured(device, &mut out[..257 * 4], at);
+    assert!(out[..257 * 4].iter().all(|&sample| sample == 0.));
+    while device.pump() {}
+    while device.pump_recording() {}
+    let result = engine.take_recording_result().unwrap();
+    assert!(matches!(&result.end, RecordingEnd::Failed(message) if message.contains("MIDI queue")));
+    assert_eq!(result.midi_passes.len(), 1);
+    assert_eq!(result.midi_passes[0].pass.notes()[0].pitch, 60);
+    assert!(result.passes.is_empty());
+}
+
 fn recording_callbacks(
     directory: &tempfile::TempDir,
     engine: &mut AudioEngine,
     device: &mut ManualOutput,
     out: &mut [f32],
 ) {
+    let prior_losses = engine.poll().recording_losses;
     let mut session = Session::empty();
     session.execute(Command::AddAudioTrack).unwrap();
     let track = session.channels()[0].id();
@@ -439,6 +598,6 @@ fn recording_callbacks(
     let result = engine.take_recording_result().unwrap();
     assert!(matches!(&result.end, RecordingEnd::Failed(message) if message.contains("queue")));
     assert_eq!(result.common_frames, 388);
-    assert_eq!(engine.poll().recording_losses, 1);
+    assert_eq!(engine.poll().recording_losses, prior_losses + 1);
     assert!(engine.poll().panic_latched);
 }

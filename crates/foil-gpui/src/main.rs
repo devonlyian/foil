@@ -1,6 +1,7 @@
 mod adjustment;
 mod app_assets;
 mod arrange;
+mod assistant;
 mod browser;
 mod clip_edit;
 mod comparison;

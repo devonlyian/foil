@@ -25,6 +25,7 @@ mod fixtures;
 mod import;
 pub mod media;
 pub mod midi;
+pub(crate) mod proposal;
 pub mod storage;
 mod takes;
 pub mod versions;
@@ -429,6 +430,8 @@ pub struct Session {
     takes: Arc<Vec<Take>>,
     midi_takes: Arc<Vec<midi::MidiTake>>,
     crossfades: Arc<[Crossfade]>,
+    approvals: Arc<Vec<Arc<proposal::ApprovalRecord>>>,
+    proposal_permission_generation: u64,
     tempo: TempoMap,
     end_time: Time,
     saved: Arc<Mix>,
@@ -494,6 +497,8 @@ impl Session {
             takes: Arc::default(),
             midi_takes: Arc::default(),
             crossfades: Arc::default(),
+            approvals: Arc::default(),
+            proposal_permission_generation: 0,
             tempo,
             end_time,
             mix: Arc::clone(&saved),
@@ -831,6 +836,7 @@ pub enum Command {
     Set(Param, f32),
     SetTempo(u16),
     Midi(MidiEdit),
+    ApproveMidi(proposal::Approval),
     Mute(ChannelId),
     Solo(ChannelId),
     Bypass(ChannelId, DeviceId),
@@ -847,7 +853,7 @@ pub enum Command {
     Redo,
 }
 
-#[derive(Debug, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum EditError {
     #[error("Invalid edit target or value")]
     Invalid,
@@ -895,6 +901,14 @@ pub enum EditError {
     StaleClipEdit,
     #[error("The project changed. Prepare the MIDI edit again.")]
     StaleMidiEdit,
+    #[error("The project or proposal changed. Compare the changes again.")]
+    StaleProposal,
+    #[error("The current permissions or mix do not allow this proposal.")]
+    ProposalPermission,
+    #[error("A proposed change or its MIDI control effect goes outside the approved range.")]
+    ProposalBounds,
+    #[error("A proposed change would affect locked music.")]
+    ProposalLocked,
     #[error("Invalid MIDI event, clip, track, or tempo")]
     InvalidMidi,
     #[error("MIDI clips on the same track must not overlap")]
@@ -1022,6 +1036,9 @@ impl Session {
                     return Ok(());
                 }
                 Edit::Midi(Arc::new(delta))
+            }
+            ApproveMidi(approval) => {
+                Edit::ApprovedMidi(Arc::new(self.prepare_approved_midi(&approval)?))
             }
             Mute(c) if self.channel(c).is_some() => Edit::Toggle {
                 switch: Switch::Mute(c),
@@ -1180,6 +1197,10 @@ impl Session {
             }
             Edit::Tempo(delta) | Edit::Midi(delta) => {
                 self.write_midi(delta, forward);
+                self.structure_revision += 1;
+            }
+            Edit::ApprovedMidi(delta) => {
+                self.write_approved_midi(delta, forward);
                 self.structure_revision += 1;
             }
             Edit::Import(delta) => {

@@ -15,6 +15,7 @@ use gpui_kit::{
 
 use super::{FoilApp, SessionMode, open_mode, responsive::choose_view};
 
+mod comparison;
 mod document;
 mod editing;
 mod history;
@@ -1200,7 +1201,28 @@ async fn output_panel_applies_only_after_confirmation_and_does_not_resume_playba
 async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
     cx: &mut TestAppContext,
 ) {
+    use foil_ai::provider::{AuthMethod, ConnectionProfile, ProviderId};
+
     let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("settings.json");
+    let mut connection =
+        ConnectionProfile::new(ProviderId::Ollama, "Local".into(), AuthMethod::Local);
+    connection.model = Some("fixture-model".into());
+    std::fs::write(
+        &settings,
+        serde_json::json!({
+            "version": 2, "language": "en", "theme": "dark", "light": "light", "dark": "dark",
+            "connections": { "profiles": [&connection], "selected": connection.id },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    cx.update(|cx| {
+        cx.set_global(crate::preferences::Preferences::load(
+            Some(settings),
+            Some("en"),
+        ))
+    });
     let (h, view) = open(cx).await;
     let track = import_at_start(
         cx,
@@ -1383,16 +1405,76 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
                 w.press("escape", cx);
                 assert!(w.try_find("output-device").is_none());
             });
+
+            act(cx, h, |w, cx| {
+                w.click("view", cx);
+                let mut menu = w.within("popup-menu");
+                let item = menu.find_by_label("Assistant");
+                if item.visible() {
+                    menu.click(item.path().last().unwrap().clone(), cx);
+                } else {
+                    for _ in 0..menu.find_all_by_role(gpui_kit::Role::MenuItem).len() {
+                        if menu.find_by_label("Assistant").selected() == Some(true) {
+                            break;
+                        }
+                        menu.press("down", cx);
+                    }
+                    assert_eq!(menu.find_by_label("Assistant").selected(), Some(true));
+                    menu.press("enter", cx);
+                }
+            });
+            cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_none())
+                .await;
+            act(cx, h, |w, cx| {
+                let visible = |w: &Window, id: &str| {
+                    let control = w.find(id.to_owned());
+                    assert!(control.visible(), "{id} at {width}×{height}");
+                    assert!(
+                        control.bounds().right() <= px(width),
+                        "{id} clipped at {width}"
+                    );
+                };
+                assert!(
+                    w.find_by_label("Your request").visible(),
+                    "Draft at {width}×{height}"
+                );
+                visible(w, "assistant-confirm-scope");
+                let reveal = |w: &mut Window, cx: &mut App, id: &'static str| {
+                    let viewport = w.find("assistant-scroll").bounds();
+                    let target = w.find(id).bounds().center();
+                    if target.y <= viewport.top() || target.y >= viewport.bottom() {
+                        w.scroll(
+                            "assistant-scroll",
+                            ScrollDelta::Pixels(point(px(0.), viewport.center().y - target.y)),
+                            cx,
+                        );
+                    }
+                    visible(w, id);
+                };
+                reveal(w, cx, "assistant-use-selection");
+                w.click("assistant-use-selection", cx);
+                reveal(w, cx, "assistant-range-start");
+                reveal(w, cx, "assistant-range-end");
+                let draft = w.find_by_label("Your request").bounds().center();
+                w.pointer_down(draft, MouseButton::Left, cx);
+                w.pointer_up(draft, MouseButton::Left, cx);
+                assert_eq!(w.find_by_label("Your request").focused(), Some(true));
+                if w.find_by_label("Your request").value() == Some("") {
+                    w.input("Describe the selected clip", cx);
+                }
+                assert_eq!(
+                    w.find_by_label("Your request").value(),
+                    Some("Describe the selected clip"),
+                );
+                w.click("assistant-confirm-scope", cx);
+                visible(w, "assistant-send");
+                assert_eq!(w.find("assistant-send").disabled(), None);
+                assert!(view.read(cx).session.review(0.).is_none());
+                w.click("assistant-edit-request", cx);
+                w.click("close-side", cx);
+            });
         }
     }
-    choose_view(cx, h, "Assistant").await;
-    act(cx, h, |w, cx| {
-        assert_eq!(
-            w.find("no-proposal").label(),
-            Some("No proposal for this project")
-        );
-        assert!(view.read(cx).session.review(0.).is_none());
-    });
 }
 
 #[gpui_kit::test]

@@ -269,6 +269,12 @@ impl Gesture {
     }
 }
 
+struct RollMark {
+    event: Event,
+    beats: Range<f64>,
+    label: String,
+}
+
 struct RollPaint {
     focus: FocusHandle,
     pressed_keys: u128,
@@ -277,10 +283,51 @@ struct RollPaint {
     lane: Lane,
     cursor: Cursor,
     selection_box: Option<(i64, i16, Point<Pixels>)>,
+    marks: Vec<RollMark>,
     invalid: bool,
 }
 
 impl FoilApp {
+    pub(crate) fn locate_piano_change(
+        &mut self,
+        value: &foil_project::review::music::MusicValue,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((clip, event)) = comparison_event(value) else {
+            return;
+        };
+        let mut cursor = self.piano.cursor;
+        cursor.pulse = event.pulse();
+        if let Event::Note(note) = event {
+            cursor.pitch = note.pitch;
+        } else {
+            self.piano.lane = Lane::Cc;
+        }
+        self.piano.cursor = cursor;
+        if let Some(event) = self
+            .session
+            .clip(clip)
+            .and_then(|clip| phrase(clip))
+            .and_then(|phrase| events(phrase).find(|e| e.id() == event.id()))
+        {
+            self.piano.select(event, false);
+        } else {
+            self.piano.selected = Arc::default();
+            self.piano.active = None;
+        }
+        // The roll may not yet have a measured viewport on the first Locate.
+        self.piano.cursor = cursor;
+        if let Some(map) = self.piano_map(window) {
+            self.piano.view.reveal(cursor, &map);
+        } else {
+            self.piano.view.first =
+                (pulse_to_beat(cursor.pulse) - self.piano.view.span / 2.).max(0.);
+            self.piano.view.center_row = 127.5 - f32::from(cursor.pitch);
+        }
+        self.piano.focus(window, cx);
+    }
+
     pub(crate) fn piano_roll(
         &self,
         clip: &Arc<Clip>,
@@ -307,6 +354,25 @@ impl FoilApp {
             selected: Arc::clone(&self.piano.selected),
             lane,
             cursor: self.piano.cursor,
+            marks: self
+                .track_comparison_changes(clip.channel())
+                .filter_map(|change| {
+                    let side = change.after().or_else(|| change.before())?;
+                    let (target, event) = comparison_event(&side.value)?;
+                    let span = &side.range.as_ref()?.time;
+                    let tempo = self.session.tempo();
+                    (target == clip.id()).then(|| RollMark {
+                        event,
+                        beats: tempo.beat_at(span.start)..tempo.beat_at(span.end),
+                        label: crate::comparison::mark_label(
+                            change,
+                            side,
+                            self.session.tempo(),
+                            cx,
+                        ),
+                    })
+                })
+                .collect(),
             selection_box: self
                 .piano
                 .gesture
@@ -1384,6 +1450,37 @@ impl super::super::Painter<'_> {
                 );
             }
         }
+        for mark in &piano.marks {
+            let (bounds, area) = match mark.event {
+                Event::Note(note) => {
+                    let x = map.beat_x(mark.beats.start);
+                    let end = map.beat_x(mark.beats.end);
+                    (
+                        Bounds::new(
+                            point(x, map.y(note.pitch) + map.row * 0.125),
+                            size((end - x).max(map.pixel), map.row * 0.75),
+                        ),
+                        map.notes,
+                    )
+                }
+                Event::Cc(cc) => {
+                    let stem = point(
+                        map.beat_x(mark.beats.start),
+                        map.lane.bottom() - map.lane.size.height * (f32::from(cc.value) / 127.),
+                    );
+                    let width = unit(8.).to_pixels(self.rem);
+                    (
+                        Bounds::new(point(stem.x, stem.y - width / 2.), size(width, width)),
+                        map.lane,
+                    )
+                }
+            };
+            if let Some(border) = intersection(bounds, area) {
+                self.window
+                    .paint_quad(outline(border, p.ink, BorderStyle::Dashed));
+                self.label(mark.label.clone(), border.origin, map.row);
+            }
+        }
         if let Some((pulse, pitch, at)) = piano.selection_box {
             let x0 = map.notes.left()
                 + px(map
@@ -1450,6 +1547,15 @@ impl super::super::Painter<'_> {
             self.window
                 .paint_quad(fill(rect, if selected { self.colors.text } else { detail }));
         }
+    }
+}
+
+fn comparison_event(value: &foil_project::review::music::MusicValue) -> Option<(ClipId, Event)> {
+    use foil_project::review::music::MusicValue;
+    match value {
+        MusicValue::Note { clip, note } => Some((*clip, Event::Note(*note))),
+        MusicValue::Cc { clip, point } => Some((*clip, Event::Cc(*point))),
+        _ => None,
     }
 }
 

@@ -155,6 +155,14 @@ pub(crate) fn edit_error(locale: Locale, error: &foil_project::session::EditErro
         EditError::StaleMidiEdit => {
             "프로젝트가 변경되었습니다. MIDI 편집을 다시 준비하세요.".into()
         }
+        EditError::StaleProposal => {
+            "프로젝트 또는 제안이 변경되었습니다. 변경 사항을 다시 비교하세요.".into()
+        }
+        EditError::ProposalPermission => {
+            "현재 권한 또는 믹스 상태에서는 이 제안을 적용할 수 없습니다.".into()
+        }
+        EditError::ProposalBounds => "제안 또는 MIDI 제어 효과가 승인된 범위를 벗어납니다.".into(),
+        EditError::ProposalLocked => "제안이 잠긴 음악에 영향을 줍니다.".into(),
         EditError::InvalidMidi => "MIDI 이벤트, 클립, 트랙 또는 템포가 올바르지 않습니다.".into(),
         EditError::MidiOverlap => "같은 트랙의 MIDI 클립은 서로 겹칠 수 없습니다.".into(),
         EditError::StaleRelink => "프로젝트가 변경되었습니다. 파일을 다시 찾으세요.".into(),

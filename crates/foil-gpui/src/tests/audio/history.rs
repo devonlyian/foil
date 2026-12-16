@@ -124,7 +124,8 @@ async fn history_checkpoint_branch_switch_restores_view_and_preserves_draft(
             app.time.locate(0., 4.);
             app.seek(1., cx);
             app.set_audio_loop_beats(0., 2., cx);
-            app.draft
+            app.assistant
+                .draft()
                 .update(cx, |draft, cx| draft.set_value("Keep the ending", w, cx));
             (
                 app.session.origin(),
@@ -179,7 +180,10 @@ async fn history_checkpoint_branch_switch_restores_view_and_preserves_draft(
         assert_ne!(app.session.origin(), main_origin);
         assert_eq!(app.selected, track);
         assert_eq!(app.session.value(Param::Gain(track)), Some(0.));
-        assert_eq!(app.draft.read(cx).value().as_ref(), "Keep the ending");
+        assert_eq!(
+            app.assistant.draft().read(cx).value().as_ref(),
+            "Keep the ending"
+        );
         w.click("panic", cx);
         pick_branch(w, cx, "main");
     });

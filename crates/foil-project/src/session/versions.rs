@@ -134,6 +134,7 @@ pub(super) struct Song {
     pub(super) takes: Arc<Vec<Take>>,
     pub(super) midi_takes: Arc<Vec<midi::MidiTake>>,
     pub(super) crossfades: Arc<[Crossfade]>,
+    pub(super) approvals: Arc<Vec<Arc<proposal::ApprovalRecord>>>,
     pub(super) mix: Arc<Mix>,
     saved: Arc<Mix>,
 }
@@ -181,6 +182,9 @@ impl SongSnapshot {
     pub fn crossfades(&self) -> &[Crossfade] {
         &self.0.crossfades
     }
+    pub fn approvals(&self) -> &[Arc<proposal::ApprovalRecord>] {
+        &self.0.approvals
+    }
     pub fn value(&self, param: Param) -> Option<f32> {
         self.0.mix.values.get(&param).copied()
     }
@@ -191,7 +195,7 @@ impl SongSnapshot {
         self.0.mix.solo.contains(&channel)
     }
 
-    fn matches(&self, session: &Session) -> bool {
+    pub(super) fn matches(&self, session: &Session) -> bool {
         fn same<T: PartialEq + ?Sized>(before: &Arc<T>, after: &Arc<T>) -> bool {
             Arc::ptr_eq(before, after) || before == after
         }
@@ -199,6 +203,7 @@ impl SongSnapshot {
             && same(&self.0.channels, &session.channels)
             && same(&self.0.mix, &session.mix)
             && same(&self.0.crossfades, &session.crossfades)
+            && same(&self.0.approvals, &session.approvals)
             && same(&self.0.takes, &session.takes)
             && same(&self.0.midi_takes, &session.midi_takes)
             && (Arc::ptr_eq(&self.0.clips, &session.clips)
@@ -619,6 +624,7 @@ pub struct VersionTransition {
     origin: u64,
     revision: u64,
     generation: u64,
+    proposal_permission_generation: Option<u64>,
     book: VersionBook,
     song: SongSnapshot,
     kind: TransitionKind,
@@ -629,6 +635,10 @@ impl VersionTransition {
         self.origin == session.origin
             && self.revision == session.revision
             && self.generation == session.versions.generation
+            && match self.proposal_permission_generation {
+                Some(generation) => generation == session.proposal_permission_generation,
+                None => true,
+            }
     }
     pub const fn active_branch(&self) -> BranchId {
         self.book.active
@@ -676,6 +686,7 @@ impl Session {
             takes: self.takes.clone(),
             midi_takes: self.midi_takes.clone(),
             crossfades: Arc::clone(&self.crossfades),
+            approvals: self.approvals.clone(),
             mix: self.mix.clone(),
             saved: self.saved.clone(),
         }))
@@ -691,6 +702,7 @@ impl Session {
         self.takes.clone_from(&song.takes);
         self.midi_takes.clone_from(&song.midi_takes);
         self.crossfades = Arc::clone(&song.crossfades);
+        self.approvals.clone_from(&song.approvals);
         self.mix.clone_from(&song.mix);
         self.saved.clone_from(&song.saved);
         self.versions.high_water = self
@@ -924,10 +936,37 @@ impl Session {
             origin: self.origin,
             revision: self.revision,
             generation: self.versions.generation,
+            proposal_permission_generation: None,
             book,
             song,
             kind,
         })
+    }
+
+    pub(super) fn prepare_branch_from_proposal(
+        &self,
+        name: String,
+        base: CheckpointId,
+        candidate: Session,
+    ) -> Result<VersionTransition, VersionError> {
+        let mut transition = self.prepare_version(VersionOp::CreateBranch {
+            name,
+            from: VersionFrom::Checkpoint(base),
+            switch: false,
+        })?;
+        let song = candidate.song_snapshot();
+        transition.book.high_water = transition.book.high_water.max(song.0.counters);
+        transition
+            .book
+            .branches
+            .last_mut()
+            .expect("created branch")
+            .working = Some(Working {
+            song,
+            history: candidate.history,
+        });
+        transition.proposal_permission_generation = Some(self.proposal_permission_generation);
+        Ok(transition)
     }
 
     pub fn commit_version(&mut self, transition: VersionTransition) -> Result<(), VersionError> {
@@ -969,6 +1008,7 @@ impl Session {
             self.revision = 0;
             self.structure_revision += 1;
         } else {
+            book.high_water.install(self);
             self.versions = book;
             if let TransitionKind::Restore(delta) = transition.kind {
                 let edit = Edit::Restore(delta);

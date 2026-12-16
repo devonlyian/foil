@@ -27,6 +27,17 @@ use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 #[global_allocator]
 static ALLOCATOR: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 
+const FRAME_COUNTS: [usize; 5] = [1, 63, 128, 257, 4097];
+const RATE: u32 = 48_000;
+
+fn time(frame: u64) -> Time {
+    Time::from_frames(frame, RATE).unwrap()
+}
+
+fn ns(frame: u64) -> u64 {
+    frame * 1_000_000_000 / u64::from(RATE)
+}
+
 #[derive(Default)]
 struct Source {
     bad: AtomicBool,
@@ -74,16 +85,39 @@ fn import(session: &mut Session, path: std::path::PathBuf, frames: u64) {
         .unwrap();
 }
 
-fn callback(device: &mut ManualOutput, out: &mut [f32], channels: usize) {
-    let stats = {
-        let region = Region::new(ALLOCATOR);
-        device.render(out, channels);
-        region.change()
-    };
+#[track_caller]
+fn measure(label: &str, frames: usize, callback: impl FnOnce()) {
+    let region = Region::new(ALLOCATOR);
+    callback();
+    let stats = region.change();
     assert_eq!(
         (stats.allocations, stats.reallocations, stats.deallocations),
-        (0, 0, 0)
+        (0, 0, 0),
+        "{label}, {frames} frames (allocations, reallocations, deallocations)"
     );
+}
+
+#[track_caller]
+fn callback(device: &mut ManualOutput, out: &mut [f32], channels: usize) {
+    measure("output", out.len() / channels, || {
+        device.render(out, channels)
+    });
+}
+
+#[track_caller]
+fn timed_callback(device: &mut ManualOutput, out: &mut [f32], frame: u64) {
+    let playback_ns = ns(frame);
+    measure("timestamped output", out.len() / 4, || {
+        device.render_at(out, 4, playback_ns);
+    });
+}
+
+#[track_caller]
+fn capture_callback(device: &mut ManualOutput, input: &[f32], frame: u64) {
+    let capture_ns = ns(frame);
+    measure("input", input.len(), || {
+        device.capture_at(input, 1, capture_ns)
+    });
 }
 
 #[test]
@@ -99,7 +133,7 @@ fn production_callback_does_not_allocate_reallocate_or_free() {
     engine.play().unwrap();
     while device.pump() {}
     let mut out = [0.0; 4097 * 4];
-    for frames in [1, 63, 128, 257, 4097] {
+    for frames in FRAME_COUNTS {
         callback(&mut device, &mut out[..frames * 4], 4);
         assert!(
             out[..frames * 4]
@@ -240,7 +274,7 @@ fn production_callback_does_not_allocate_reallocate_or_free() {
     assert_eq!(status.meters.unwrap().master().peak, [0.25; 2]);
 
     audition_callbacks(&directory, &mut engine, &mut device, &mut out);
-    midi_callbacks(&directory, &mut engine, &mut device, &mut out);
+    arrangement_callbacks(&directory, &mut engine, &mut device, &mut out);
     fade_callbacks(&directory, &mut engine, &mut device, &mut out);
     live_midi_callbacks(&mut engine, &mut device, &mut out);
     midi_recording_callbacks(&directory, &mut engine, &mut device, &mut out);
@@ -309,20 +343,37 @@ fn audition_callbacks(
     engine.start_audition(pair, true).unwrap();
     callback(device, &mut out[..4], 4); // Recycle the former arrangement before preroll.
     while device.pump() {}
-    let mut position = 0;
-    for (i, frames) in [1, 63, 128, 257, 4097].into_iter().enumerate() {
-        engine.select_audition(if i % 2 == 0 {
-            AuditionSide::B
+    // Start the one-frame callback on the last frame, so even it crosses the wrap.
+    callback(device, &mut out[..8], 4);
+    let mut position = 2;
+    let mut blend = 0.;
+    let dropouts = engine.poll().dropouts;
+    for (i, frames) in FRAME_COUNTS.into_iter().enumerate() {
+        let (side, target) = if i % 2 == 0 {
+            (AuditionSide::B, 1.)
         } else {
-            AuditionSide::A
-        });
-        callback(device, &mut out[..frames * 4], 4);
-        position += frames as u64;
-        assert_eq!(engine.poll().audition.unwrap().offset_frames, position % 3);
+            (AuditionSide::A, 0.)
+        };
+        engine.select_audition(side);
+        let block = &mut out[..frames * 4];
+        callback(device, block, 4);
+        for (i, &[l, r, extra_l, extra_r]) in block.as_chunks::<4>().0.iter().enumerate() {
+            let amplitude = (1 + (position + i) % 3) as f32 / 8.;
+            let b = blend + (target - blend) * (i + 1).min(240) as f32 / 240.;
+            let expected = amplitude * (1. - 2. * b);
+            assert!((l - expected).abs() < 1e-6, "{frames} frames, offset {i}");
+            assert_eq!([r, extra_l, extra_r], [l, 0., 0.]);
+        }
+        blend += (target - blend) * frames.min(240) as f32 / 240.;
+        position += frames;
+        let status = engine.poll();
+        assert_eq!(status.dropouts, dropouts);
+        let audition = status.audition.unwrap();
+        assert_eq!(audition.side, side);
+        assert_eq!(audition.offset_frames, (position % 3) as u64);
+        assert!(audition.heard_b);
         while device.pump() {}
     }
-    assert!(engine.poll().audition.unwrap().heard_b);
-    assert!(out[4096 * 4] < 0.);
     engine.panic_output();
     callback(device, out, 4);
     assert!(out.iter().all(|&sample| sample == 0.));
@@ -378,11 +429,11 @@ fn fade_callbacks(
     }
     engine.set_project(&session).unwrap();
     engine.set_loop(Some(Time::ZERO..frame(1000))).unwrap();
-    engine.seek(frame(647));
+    engine.seek(frame(649));
     let dropouts = engine.poll().dropouts;
     engine.play().unwrap();
-    let mut position = 647;
-    for count in [1, 63, 128, 257, 4097] {
+    let mut position = 649;
+    for count in FRAME_COUNTS {
         while device.pump() {}
         let block = &mut out[..count * 2];
         callback(device, block, 2);
@@ -431,13 +482,13 @@ fn live_midi_callbacks(engine: &mut AudioEngine, device: &mut ManualOutput, out:
     let on = MidiMessage::from_bytes(&[0x90, 69, 96]).unwrap();
     engine.send_midi(on).unwrap();
     while device.pump() {}
-    let mut audible = false;
-    for frames in [1, 63, 128, 257, 4097] {
+    // Advance past the synth's zero-valued onset before checking even the one-frame block.
+    callback(device, &mut out[..128 * 4], 4);
+    for frames in FRAME_COUNTS {
         let block = &mut out[..frames * 4];
         callback(device, block, 4);
-        audible |= block.iter().any(|&sample| sample != 0.0);
+        assert!(block.iter().any(|&sample| sample != 0.), "{frames} frames");
     }
-    assert!(audible);
 
     for _ in 0..257 {
         engine.send_midi(on).unwrap();
@@ -447,23 +498,59 @@ fn live_midi_callbacks(engine: &mut AudioEngine, device: &mut ManualOutput, out:
     assert!(out[..4 * 257].iter().all(|&sample| sample == 0.));
     assert!(engine.poll().midi_overflow);
 
-    engine.clear_midi_notes();
-    let mut accepted = 0;
-    while engine.send_midi(on).is_ok() {
-        accepted += 1;
-        assert!(accepted <= 4096);
+    let play_key = |engine: &mut AudioEngine, device: &mut ManualOutput, out: &mut [f32]| {
+        engine.clear_midi_notes();
+        engine.send_midi(on).unwrap();
+        while device.pump() {}
+        let attack = &mut out[..128 * 4];
+        callback(device, attack, 4);
+        assert!(attack.iter().any(|&sample| sample != 0.));
+    };
+    let fill_keys = |engine: &mut AudioEngine| {
+        for _ in 0..4096 {
+            engine.send_midi(on).unwrap();
+        }
+    };
+    for frames in FRAME_COUNTS {
+        play_key(engine, device, out);
+        fill_keys(engine);
+        assert!(engine.send_midi(on).is_err());
+        let block = &mut out[..frames * 4];
+        callback(device, block, 4);
+        assert!(block.iter().all(|&sample| sample == 0.));
+        assert!(engine.poll().midi_overflow);
+        while device.pump() {}
+
+        play_key(engine, device, out);
+        // Panic must silence an already playing voice with a full keyboard queue.
+        // Don't overflow the queue (which would independently silence the voice).
+        fill_keys(engine);
+        engine.panic_output();
+        let block = &mut out[..frames * 4];
+        callback(device, block, 4);
+        assert!(block.iter().all(|&sample| sample == 0.));
+        assert!(engine.poll().panic_latched);
+        assert!(matches!(
+            engine.send_midi(on),
+            Err(AudioError::PanicLatched)
+        ));
+        engine.resume_output();
+        while device.pump() {}
+        callback(device, block, 4);
+        assert!(block.iter().all(|&sample| sample == 0.));
+        assert!(!engine.poll().panic_latched);
     }
-    assert_eq!(accepted, 4096);
-    engine.panic_output();
-    callback(device, out, 4);
-    assert!(out.iter().all(|&sample| sample == 0.));
-    engine.resume_output();
+    play_key(engine, device, out);
+    engine
+        .send_midi(MidiMessage::from_bytes(&[0x80, 69, 0]).unwrap())
+        .unwrap();
     while device.pump() {}
     callback(device, out, 4);
-    assert!(out.iter().all(|&sample| sample == 0.));
+    assert!(out[..128 * 4].iter().any(|&sample| sample != 0.));
+    assert_eq!(out[out.len() - 4..], [0.; 4]);
 }
 
-fn midi_callbacks(
+fn arrangement_callbacks(
     directory: &tempfile::TempDir,
     engine: &mut AudioEngine,
     device: &mut ManualOutput,
@@ -475,16 +562,7 @@ fn midi_callbacks(
         directory.path().join("midi-guide.wav"),
         48_000,
     );
-    engine.set_project(&session).unwrap();
     let range = Time::ZERO..session.end_time();
-    engine.set_loop(Some(range.clone())).unwrap();
-    engine.seek(Time::ZERO);
-    engine.play().unwrap();
-    while device.pump() {}
-    callback(device, &mut out[..4], 4);
-    assert_eq!(&out[..4], &[0.25, 0.25, 0., 0.]);
-    let before = engine.poll();
-
     let command = MidiEdit::new(
         &session,
         vec![MidiOp::AddTrack {
@@ -499,39 +577,61 @@ fn midi_callbacks(
         }],
     );
     session.execute(Command::Midi(command)).unwrap();
-    engine
-        .apply_arrangement(&session, Some(range.clone()))
-        .unwrap();
-    let mut heard_piano = false;
-    for frames in [1, 63, 128, 257, 4097].into_iter().cycle().take(35) {
-        while device.pump() {}
-        let block = &mut out[..frames * 4];
-        callback(device, block, 4);
-        for [left, right, third, fourth] in block.as_chunks::<4>().0 {
-            assert_eq!([*third, *fourth], [0.; 2]);
-            assert_eq!(left, right);
-            assert!(*left > 0.15);
-            heard_piano |= *left != 0.25;
+    session.execute(Command::Undo).unwrap();
+
+    let guide = [0.25, 0.25, 0., 0.];
+    let check_audio = |pcm: &[f32], piano: bool| {
+        let mut heard_piano = false;
+        for &[left, right, third, fourth] in pcm.as_chunks::<4>().0 {
+            assert_eq!([right, third, fourth], [left, 0., 0.]);
+            assert!(left > 0.15, "guide interrupted");
+            heard_piano |= [left, right, third, fourth] != guide;
+        }
+        assert_eq!(heard_piano, piano);
+    };
+    for frames in FRAME_COUNTS {
+        for undo in [false, true] {
+            engine.stop();
+            callback(device, &mut out[..4], 4);
+            engine.set_project(&session).unwrap();
+            engine.set_loop(Some(range.clone())).unwrap();
+            engine.seek(Time::ZERO);
+            engine.play().unwrap();
+            // Each successful pump publishes one full page of the old arrangement.
+            let queued = std::iter::from_fn(|| device.pump().then_some(2048)).sum::<usize>();
+            assert!(queued >= 2048);
+            let before = engine.poll();
+
+            session
+                .execute(if undo { Command::Undo } else { Command::Redo })
+                .unwrap();
+            engine
+                .apply_arrangement(&session, Some(range.clone()))
+                .unwrap();
+            let old_tail = usize::from(frames > 1);
+            let boundary = queued - old_tail;
+            let mut at = 0;
+            while at < boundary {
+                let count = (boundary - at).min(out.len() / 4);
+                let block = &mut out[..count * 4];
+                callback(device, block, 4);
+                check_audio(block, undo);
+                at += count;
+                while device.pump() {}
+            }
+            let block = &mut out[..frames * 4];
+            callback(device, block, 4);
+            if old_tail != 0 {
+                check_audio(&block[..old_tail * 4], undo);
+            }
+            check_audio(&block[old_tail * 4..], !undo);
+            let status = engine.poll();
+            assert_eq!(status.epoch, before.epoch);
+            assert_eq!(status.dropouts, before.dropouts);
+            assert_eq!(status.position_frames, Some((boundary + frames) as u64));
+            assert_eq!(status.track_ids.len(), if undo { 1 } else { 2 });
         }
     }
-    assert!(heard_piano);
-    let status = engine.poll();
-    assert_eq!(status.epoch, before.epoch);
-    assert_eq!(status.dropouts, before.dropouts);
-    assert_eq!(status.track_ids.len(), 2);
-
-    session.execute(Command::Undo).unwrap();
-    engine.apply_arrangement(&session, Some(range)).unwrap();
-    for frames in [1, 63, 128, 257, 4097].into_iter().cycle().take(35) {
-        while device.pump() {}
-        callback(device, &mut out[..frames * 4], 4);
-    }
-    let status = engine.poll();
-    assert_eq!(status.epoch, before.epoch);
-    assert_eq!(status.dropouts, before.dropouts);
-    assert_eq!(status.track_ids.len(), 1);
-    callback(device, &mut out[..4], 4);
-    assert_eq!(&out[..4], &[0.25, 0.25, 0., 0.]);
 }
 
 fn midi_recording_callbacks(
@@ -561,14 +661,13 @@ fn midi_recording_callbacks(
         monitor: true,
         mode: MidiRecordMode::Merge,
     };
-    let at = |frame| Time::from_frames(frame, 48_000).unwrap();
     let plan = RecordingPlan::midi(
         &session,
         route,
         RecordSchedule::new(
             Time::ZERO,
-            Some(at(0)..at(24_000)),
-            Some(at(1)..at(512)),
+            Some(time(0)..time(24_000)),
+            Some(time(1)..time(8_000)),
             0,
             false,
         ),
@@ -578,55 +677,54 @@ fn midi_recording_callbacks(
     engine.start_recording(plan).unwrap();
     while device.pump_recording() {}
     while device.pump() {}
-    let ns = |frame: u64| frame * 1_000_000_000 / 48_000;
-    let measured = |device: &mut ManualOutput, out: &mut [f32], frame| {
-        let stats = {
-            let region = Region::new(ALLOCATOR);
-            device.render_at(out, 4, ns(frame));
-            region.change()
-        };
-        assert_eq!(
-            (stats.allocations, stats.reallocations, stats.deallocations),
-            (0, 0, 0)
-        );
-    };
-    for (frame, bytes) in [
-        (0, [0x90, 60, 96]),
-        (63, [0xb0, 64, 127]),
-        (256, [0x80, 60, 0]),
-        (510, [0xb0, 64, 0]),
-    ] {
+    let send = |engine: &mut AudioEngine, bytes: [u8; 3], frame| {
         engine
             .send_midi_at(MidiMessage::from_bytes(&bytes).unwrap(), ns(frame))
             .unwrap();
-    }
+    };
+    send(engine, [0x90, 60, 96], 0);
     while device.pump() {}
-    let mut at = 0;
-    for size in [1, 63, 128, 257, 4097].into_iter().cycle() {
-        let n = size.min(24_512 - at);
+    timed_callback(device, &mut out[..4], 0); // Key held before the punch gate opens.
+    while device.pump_recording() {}
+
+    let mut at = 1;
+    for (controller, size) in (20..).zip(FRAME_COUNTS) {
+        send(engine, [0xb0, controller, 64], at);
+        while device.pump() {}
+        timed_callback(device, &mut out[..size * 4], at);
+        at += size as u64;
+        while device.pump_recording() {}
+        assert_eq!(engine.poll().recording.recorded_frames, at - 1);
+    }
+    send(engine, [0x80, 60, 0], at);
+    for size in FRAME_COUNTS.into_iter().cycle() {
+        let n = (size as u64).min(32_000 - at);
         if n == 0 {
             break;
         }
-        measured(device, &mut out[..n as usize * 4], at);
-        while device.pump_recording() {}
         while device.pump() {}
+        timed_callback(device, &mut out[..n as usize * 4], at);
+        while device.pump_recording() {}
         at += n;
     }
-    assert_eq!(engine.poll().recording.recorded_frames, 1022);
+    assert_eq!(engine.poll().recording.recorded_frames, 15_998);
     for _ in 0..257 {
         engine
             .send_midi_at(MidiMessage::from_bytes(&[0x90, 64, 96]).unwrap(), ns(at))
             .unwrap();
     }
     while device.pump() {}
-    measured(device, &mut out[..257 * 4], at);
+    timed_callback(device, &mut out[..257 * 4], at);
     assert!(out[..257 * 4].iter().all(|&sample| sample == 0.));
     while device.pump() {}
     while device.pump_recording() {}
     let result = engine.take_recording_result().unwrap();
     assert!(matches!(&result.end, RecordingEnd::Failed(message) if message.contains("MIDI queue")));
     assert_eq!(result.midi_passes.len(), 1);
-    assert_eq!(result.midi_passes[0].pass.notes()[0].pitch, 60);
+    let pass = &result.midi_passes[0].pass;
+    assert_eq!(pass.notes().len(), 1);
+    assert_eq!(pass.notes()[0].pitch, 60);
+    assert!(pass.cc().iter().map(|event| event.controller).eq(20..25));
     assert!(result.passes.is_empty());
 }
 
@@ -651,33 +749,24 @@ fn recording_callbacks(
     engine.set_input(Some(setup.clone())).unwrap();
     while device.pump() {}
     let input = [0.25_f32; 4097];
-    let ns = |frame| frame * 1_000_000_000 / 48_000;
     let io_callbacks =
-        |device: &mut ManualOutput, input: &[f32], capture_ns, out: &mut [f32], playback_ns| {
-            let stats = {
-                let region = Region::new(ALLOCATOR);
-                device.capture_at(input, 1, capture_ns);
-                device.render_at(out, 4, playback_ns);
-                region.change()
-            };
-            assert_eq!(
-                (stats.allocations, stats.reallocations, stats.deallocations),
-                (0, 0, 0)
-            );
+        |device: &mut ManualOutput, input: &[f32], captured, out: &mut [f32], played| {
+            capture_callback(device, input, captured);
+            timed_callback(device, out, played);
         };
 
     let mut frame = 256;
-    device.capture_at(&input[..128], 1, 0);
-    device.capture_at(&input[..128], 1, ns(128));
+    capture_callback(device, &input[..128], 0);
+    capture_callback(device, &input[..128], 128);
     let mut heard_monitor = false;
     let mono = 0.25 * std::f32::consts::FRAC_1_SQRT_2;
-    for frames in [1, 63, 128, 257, 4097] {
+    for frames in FRAME_COUNTS {
         io_callbacks(
             device,
             &input[..frames],
-            ns(frame),
+            frame,
             &mut out[..frames * 4],
-            ns(frame),
+            frame,
         );
         heard_monitor |= out[..frames * 4]
             .as_chunks::<4>()
@@ -710,7 +799,7 @@ fn recording_callbacks(
     while device.pump() {}
     let mut frame = 0;
     let end = 96_000 + 24_001 + 4097;
-    for frames in [1, 63, 128, 257, 4097].into_iter().cycle() {
+    for frames in FRAME_COUNTS.into_iter().cycle() {
         if frame == end {
             break;
         }
@@ -718,9 +807,9 @@ fn recording_callbacks(
         io_callbacks(
             device,
             &input[..frames],
-            ns(frame + 128),
+            frame + 128,
             &mut out[..frames * 4],
-            ns(frame),
+            frame,
         );
         frame += frames as u64;
         while device.pump_recording() {}
@@ -731,26 +820,18 @@ fn recording_callbacks(
 
     // Fill the record descriptor queue with short callbacks, without letting the
     // worker free any slots. The callback that sees the fault must not publish sound.
-    let stats = {
-        let region = Region::new(ALLOCATOR);
-        for n in 0..=3_200 {
-            device.capture_at(&input[..1], 1, ns(frame + 128 + n));
-        }
-        device.render_at(&mut out[..256], 4, ns(frame));
-        region.change()
-    };
-    assert_eq!(
-        (stats.allocations, stats.reallocations, stats.deallocations),
-        (0, 0, 0)
-    );
+    for n in 0..=3_200 {
+        capture_callback(device, &input[..1], frame + 128 + n);
+    }
+    timed_callback(device, &mut out[..256], frame);
     assert!(out[..256].iter().all(|&sample| sample == 0.));
     engine.panic_output();
     io_callbacks(
         device,
         &input[..1],
-        ns(frame + 3_329),
+        frame + 3_329,
         &mut out[..256],
-        ns(frame + 64),
+        frame + 64,
     );
     assert!(out[..256].iter().all(|&sample| sample == 0.));
     while device.pump_recording() {}

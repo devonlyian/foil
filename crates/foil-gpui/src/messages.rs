@@ -1,4 +1,5 @@
 pub(crate) mod adjustment;
+pub(crate) mod assistant;
 pub(crate) mod clip_edit;
 pub(crate) mod comparison;
 pub(crate) mod connections;

@@ -1,6 +1,14 @@
 use crate::session::{Automation, ChangeId, ChannelId, DeviceId, RANGE, Session};
 
 pub mod music;
+pub mod proposal {
+    pub use crate::session::proposal::{
+        Approval, ApprovalAuthor, ApprovalRecord, ApprovedChange, ApprovedMidiDelta, ApprovedValue,
+        EditScope, GroupId, GroupStatus, MidiProposal, MidiProposalBase, MidiProposalFollowUp,
+        ProposalBranchError, ProposalGroup, ProposalOperation, ProposalRow, ProposalRowId,
+        RequestScope, Revalidation, last_onset_notes,
+    };
+}
 
 pub const REQUEST: &str = "보컬이 반주에 묻혀. 고음은 덜 쏘게 해 줘.";
 pub const PROPOSAL_BRANCH: &str = "ai/vocal-mix";

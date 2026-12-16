@@ -243,6 +243,8 @@ struct SongEntry {
     takes: Vec<Key>,
     midi_takes: Vec<Key>,
     crossfades: Vec<Key>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    approvals: Vec<Key>,
     media: Vec<Key>,
 }
 
@@ -260,6 +262,7 @@ enum Object {
     Take(TakeEntry),
     MidiTake(MidiTakeEntry),
     Crossfade(CrossfadeEntry),
+    Approval(super::super::proposal::ApprovalRecord),
     Media(MediaEntry),
 }
 
@@ -271,6 +274,7 @@ enum Kind {
     Take,
     MidiTake,
     Crossfade,
+    Approval,
     Media,
 }
 
@@ -283,6 +287,7 @@ impl Object {
             Self::Take(_) => Kind::Take,
             Self::MidiTake(_) => Kind::MidiTake,
             Self::Crossfade(_) => Kind::Crossfade,
+            Self::Approval(_) => Kind::Approval,
             Self::Media(_) => Kind::Media,
         }
     }
@@ -296,7 +301,7 @@ impl Object {
 }
 
 impl SongEntry {
-    fn lists(&self) -> [(Kind, &[Key]); 7] {
+    fn lists(&self) -> [(Kind, &[Key]); 8] {
         [
             (Kind::Track, &self.tracks),
             (Kind::Clip, &self.clips),
@@ -304,6 +309,7 @@ impl SongEntry {
             (Kind::Take, &self.takes),
             (Kind::MidiTake, &self.midi_takes),
             (Kind::Crossfade, &self.crossfades),
+            (Kind::Approval, &self.approvals),
             (Kind::Media, &self.media),
         ]
     }
@@ -340,6 +346,7 @@ impl SongEntry {
             midi_clips: Some(entries!(midi_clips, MidiClip)),
             midi_takes: Some(entries!(midi_takes, MidiTake)),
             crossfades: Some(entries!(crossfades, Crossfade)),
+            approvals: Some(entries!(approvals, Approval)),
             versions: None,
         }
     }
@@ -370,6 +377,7 @@ impl Encoder {
             takes: self.intern(song.takes.unwrap_or_default(), Object::Take)?,
             midi_takes: self.intern(song.midi_takes.unwrap_or_default(), Object::MidiTake)?,
             crossfades: self.intern(song.crossfades.unwrap_or_default(), Object::Crossfade)?,
+            approvals: self.intern(song.approvals.unwrap_or_default(), Object::Approval)?,
             media: self.intern(song.media, Object::Media)?,
         };
         let (key, bytes) = digest(&entry)?;

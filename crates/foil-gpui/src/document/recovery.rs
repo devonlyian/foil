@@ -23,6 +23,9 @@ pub(super) enum RecoveryFailure {
     Untitled(StorageError),
 }
 
+pub(crate) type VersionCompletion =
+    Box<dyn FnOnce(&mut FoilApp, Result<(), Notice>, &mut Window, &mut Context<FoilApp>)>;
+
 struct VersionRecovery {
     generation: u64,
     target: PathBuf,
@@ -133,6 +136,20 @@ impl FoilApp {
         if !transition.has_changes() {
             return Ok(false);
         }
+        self.publish_version_transition(transition, None, window, cx)?;
+        Ok(true)
+    }
+
+    pub(crate) fn publish_version_transition(
+        &mut self,
+        transition: VersionTransition,
+        completion: Option<VersionCompletion>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), Notice> {
+        if let Some(blocked) = self.version_blocked(cx) {
+            return Err(blocked.into());
+        }
         let target = self
             .document
             .recovery_path(cx)
@@ -177,13 +194,16 @@ impl FoilApp {
                 .await
                 .unwrap_or_else(|error| Err(StorageError::Io(io::Error::other(error))));
             view.update_in(cx, |app, window, cx| {
-                app.finish_version(request, transition, recovery, result, window, cx);
+                let result = app.finish_version(request, transition, recovery, result, window, cx);
+                if let Some(completion) = completion {
+                    completion(app, result, window, cx);
+                }
             })
             .ok();
         })
         .detach();
         cx.notify();
-        Ok(true)
+        Ok(())
     }
 
     fn finish_version(
@@ -194,7 +214,7 @@ impl FoilApp {
         result: Result<(), StorageError>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<(), Notice> {
         let owns_request = self.version_pending() && self.document.next_request == request.number;
         if owns_request {
             self.document.clear_request();
@@ -233,13 +253,13 @@ impl FoilApp {
                         self.sync_title(window, cx);
                     }
                     cx.notify();
-                    return;
+                    return Ok(());
                 }
                 Err(error) => Some(hm::version_error(error)),
             }
         };
-        if let Some(failure) = failure {
-            self.version_failed(failure, cx);
+        if let Some(failure) = &failure {
+            self.version_failed(failure.clone(), cx);
         }
         // A later queued recovery operation already supersedes this candidate.
         // Otherwise correct only the path and generation we published.
@@ -252,6 +272,7 @@ impl FoilApp {
             self.schedule_autosave(window, cx);
         }
         cx.notify();
+        Err(failure.unwrap_or_else(|| hm::STALE.into()))
     }
 
     fn repair_version_recovery(

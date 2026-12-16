@@ -301,11 +301,11 @@ pub fn effective_velocity(velocity: u8, percent: u16) -> u8 {
 
 #[derive(Debug, Clone)]
 pub struct MidiClipInput {
-    name: Arc<str>,
-    start_pulse: u64,
-    length_pulses: u64,
-    notes: Vec<NoteInput>,
-    cc: Vec<CcInput>,
+    pub(super) name: Arc<str>,
+    pub(super) start_pulse: u64,
+    pub(super) length_pulses: u64,
+    pub(super) notes: Vec<NoteInput>,
+    pub(super) cc: Vec<CcInput>,
 }
 
 impl MidiClipInput {
@@ -365,10 +365,20 @@ pub enum MidiOp {
 pub struct MidiEdit {
     origin: u64,
     revision: u64,
-    operations: Vec<MidiOp>,
+    pub(super) operations: Vec<MidiOp>,
 }
 
 impl MidiEdit {
+    pub(super) fn into_proposal_operations(
+        self,
+        session: &Session,
+    ) -> Result<Vec<MidiOp>, EditError> {
+        if (self.origin, self.revision) != (session.origin, session.revision) {
+            return Err(EditError::StaleMidiEdit);
+        }
+        Ok(self.operations)
+    }
+
     pub(super) fn is_record_pass(&self) -> bool {
         matches!(self.operations.as_slice(), [MidiOp::Record { .. }])
     }

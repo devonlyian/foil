@@ -42,6 +42,8 @@ pub(super) struct VersionHistory {
     new_branch_focus: FocusHandle,
     restore_focus: FocusHandle,
     switch_focus: FocusHandle,
+    compare_checkpoint_focus: FocusHandle,
+    compare_branch_focus: FocusHandle,
     trap: FocusHandle,
     input: Entity<InputState>,
     dialog: Option<VersionDialog>,
@@ -73,6 +75,14 @@ enum DialogKind {
 }
 
 impl VersionHistory {
+    pub(super) fn comparison_focus(&self, source: music::HistorySource) -> FocusHandle {
+        match source {
+            music::HistorySource::Checkpoint(_) => &self.compare_checkpoint_focus,
+            music::HistorySource::Branch(_) => &self.compare_branch_focus,
+        }
+        .clone()
+    }
+
     pub(super) fn new(window: &mut Window, cx: &mut Context<FoilApp>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx));
         let input_events =
@@ -102,6 +112,8 @@ impl VersionHistory {
             new_branch_focus: cx.focus_handle().tab_stop(true),
             restore_focus: cx.focus_handle().tab_stop(true),
             switch_focus: cx.focus_handle().tab_stop(true),
+            compare_checkpoint_focus: cx.focus_handle().tab_stop(true),
+            compare_branch_focus: cx.focus_handle().tab_stop(true),
             trap: cx.focus_handle(),
             input,
             dialog: None,
@@ -398,7 +410,22 @@ impl FoilApp {
                             .track_focus(&ui.switch_focus)
                             .disabled(blocked.is_some() || active.id() == branch.id())
                             .on_click(cx.listener(|app, _, w, cx| app.switch_branch(w, cx))),
-                    ),
+                    )
+                    .when(branch.working().is_some(), |row| {
+                        row.child(
+                            button("history-compare-branch", music_copy::COMPARE.text(cx))
+                                .outline()
+                                .track_focus(&ui.compare_branch_focus)
+                                .disabled(self.version_pending())
+                                .on_click(cx.listener(move |app, _, w, cx| {
+                                    app.compare_history(
+                                        music::HistorySource::Branch(selected_branch),
+                                        w,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    }),
             )
             .child(
                 row()
@@ -459,6 +486,22 @@ impl FoilApp {
                 row()
                     .gap_1()
                     .child(heading(h::CHECKPOINTS.text(cx)).flex_1())
+                    .child(
+                        button("history-compare-checkpoint", music_copy::COMPARE.text(cx))
+                            .outline()
+                            .accessibility_label(music_copy::CHECKPOINT.text(cx))
+                            .track_focus(&ui.compare_checkpoint_focus)
+                            .disabled(self.version_pending() || checkpoint.is_none())
+                            .on_click(cx.listener(move |app, _, w, cx| {
+                                if let Some(id) = checkpoint {
+                                    app.compare_history(
+                                        music::HistorySource::Checkpoint(id),
+                                        w,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
                     .child(
                         button("history-restore", h::RESTORE_MENU.text(cx))
                             .outline()

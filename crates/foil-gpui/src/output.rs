@@ -342,6 +342,7 @@ impl FoilApp {
     }
 
     pub(crate) fn release_audio(&mut self, cx: &mut App) {
+        self.clear_music_comparison(cx);
         self.recording = crate::recording::RecordingState::new(cx);
         let Some(audio) = &mut self.audio else { return };
         audio.notifications = None;
@@ -411,6 +412,7 @@ impl FoilApp {
                 cx,
             );
         }
+        self.observe_music_comparison();
         self.update_recording_elapsed();
         self.sync_recording_timeline();
         if let Some(waves) = &mut self.waveforms {
@@ -421,6 +423,7 @@ impl FoilApp {
 
     pub(crate) fn audio_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = self.sync_audio_status(cx);
+        changed |= self.refresh_music_comparison(cx);
         if let Some(result) = self
             .audio
             .as_mut()
@@ -469,7 +472,7 @@ impl FoilApp {
         if paged {
             self.refresh_waveforms(window);
         }
-        if changed || paged {
+        if changed || paged || self.music_comparison_rendering() {
             cx.notify();
         }
         self.ensure_audio_clock(cx);
@@ -496,6 +499,7 @@ impl FoilApp {
             self.cancel_clip_gesture(cx);
             self.cancel_piano_gesture(cx);
             self.release_performance_notes(cx);
+            self.panic_music_comparison(cx);
             cx.notify();
         }
     }

@@ -575,6 +575,7 @@ impl ConnectionSelector {
             .and_then(|backend| backend.revoke(id))
         {
             Ok(()) => {
+                crate::preferences::Preferences::connection_changed(cx);
                 self.active = None;
                 self.catalog = Catalog::default();
                 self.search = None;
@@ -694,10 +695,14 @@ impl ConnectionSelector {
         }
         match result {
             Ok(Reply::Saved(id)) => {
+                crate::preferences::Preferences::connection_changed(cx);
                 self.inspect(id, cx);
                 self.catalog = Catalog::default();
             }
-            Ok(Reply::Removed) => self.viewing = self.service.selected(),
+            Ok(Reply::Removed) => {
+                crate::preferences::Preferences::connection_changed(cx);
+                self.viewing = self.service.selected();
+            }
             Ok(Reply::Models(page)) => {
                 if matches!(active.kind, OperationKind::Models { refresh: true }) {
                     self.catalog = Catalog::default();
@@ -721,6 +726,7 @@ impl ConnectionSelector {
             Ok(Reply::Status(status)) => self.feedback = Some(Ok(m::status(status))),
             Ok(Reply::ProbePassed) => self.feedback = Some(Ok(m::PROBE_PASSED)),
             Ok(Reply::Selected) => {
+                crate::preferences::Preferences::connection_changed(cx);
                 if matches!(active.kind, OperationKind::Select { same_model: false }) {
                     // A changed model creates a new connection lease; its old cursor cannot be reused.
                     self.catalog.next = None;

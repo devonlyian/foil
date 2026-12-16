@@ -168,6 +168,11 @@ fn channel_name(session: &Session, id: ChannelId) -> Cow<'_, str> {
                     }
                     Edit::AddAudioTrack(channel) if channel.id() == id => Some(channel.as_ref()),
                     Edit::Midi(delta) => delta.channels().iter().find(|channel| channel.id() == id),
+                    Edit::ApprovedMidi(delta) => delta
+                        .midi()
+                        .channels()
+                        .iter()
+                        .find(|channel| channel.id() == id),
                     _ => None,
                 })
         })
@@ -193,6 +198,12 @@ fn clip_name(session: &Session, id: ClipId) -> Cow<'_, str> {
                         .before()
                         .iter()
                         .chain(delta.after())
+                        .find(|clip| clip.id() == id),
+                    Edit::ApprovedMidi(delta) => delta
+                        .midi()
+                        .before()
+                        .iter()
+                        .chain(delta.midi().after())
                         .find(|clip| clip.id() == id),
                     edit => {
                         if let Edit::RecordCombined(_, midi) = edit
@@ -351,6 +362,9 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
             } else {
                 label
             }
+        }
+        Edit::ApprovedMidi(_) => {
+            sentence!(locale, "Apply assistant changes", "어시스턴트 변경 적용")
         }
         Edit::AddAudioTrack(channel) => sentence!(
             locale,

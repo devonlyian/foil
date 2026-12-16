@@ -208,6 +208,12 @@ struct ProjectWire {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
+    approvals: Option<Vec<super::proposal::ApprovalRecord>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     versions: Option<VersionWire>,
 }
 
@@ -729,6 +735,12 @@ impl SongSnapshot {
                     })
                     .collect()
             }),
+            approvals: (!self.approvals().is_empty()).then(|| {
+                self.approvals()
+                    .iter()
+                    .map(|record| (**record).clone())
+                    .collect()
+            }),
             versions: None,
         })
     }
@@ -1041,6 +1053,9 @@ impl ProjectWire {
                 "invalid fades or crossfade boundaries",
             ));
         }
+        let approvals = file.approvals.unwrap_or_default();
+        super::proposal::validate_approval_records(&approvals, Counters::read(&session))?;
+        session.approvals = Arc::new(approvals.into_iter().map(Arc::new).collect());
         session.saved = session.mix.clone();
         Ok(session)
     }
@@ -1115,13 +1130,16 @@ impl ProjectWire {
         }
         if self.format_version < 3
             && (self.versions.is_some()
+                || self.approvals.is_some()
                 || self.crossfades.is_some()
                 || self
                     .clips
                     .iter()
                     .any(|clip| clip.fade_in_ticks.is_some() || clip.fade_out_ticks.is_some()))
         {
-            return Err(StorageError::Invalid("legacy project contains fade data"));
+            return Err(StorageError::Invalid(
+                "legacy project contains version, approval, or fade data",
+            ));
         }
         if self.format_version == 1 {
             if self.takes.is_some()

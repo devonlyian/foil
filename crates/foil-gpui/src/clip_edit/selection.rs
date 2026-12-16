@@ -59,6 +59,7 @@ impl FoilApp {
         self.reconcile_piano();
         self.sync_take_track();
         self.close_clip_editor(window);
+        self.refresh_music_comparison(cx);
     }
 
     fn close_clip_editor(&mut self, window: &Window) {

@@ -22,7 +22,12 @@ use foil_project::{
     session::{Automation, ChangeId, Command, RANGE},
 };
 
+mod audition;
+mod music;
+mod music_copy;
 mod versions;
+
+pub(crate) use music::{ComparisonInput, change_clip, mark_label, music_id};
 
 const CONTEXT: &str = "FoilComparison";
 
@@ -43,6 +48,13 @@ pub(crate) struct Comparison {
     history_scroll: ScrollHandle,
     details: bool,
     versions: versions::VersionHistory,
+    music: Option<music::MusicComparison>,
+    audition: audition::AuditionState,
+    range: Option<std::ops::Range<foil_project::time::Time>>,
+    music_focus: FocusHandle,
+    music_scroll: ScrollHandle,
+    locating_music: bool,
+    pub(crate) music_location: Option<crate::arrange::MusicLocation>,
 }
 
 impl Comparison {
@@ -52,6 +64,13 @@ impl Comparison {
             history_scroll: ScrollHandle::new(),
             details: false,
             versions: versions::VersionHistory::new(window, cx),
+            music: None,
+            audition: audition::AuditionState::default(),
+            range: None,
+            music_focus: cx.focus_handle(),
+            music_scroll: ScrollHandle::new(),
+            locating_music: false,
+            music_location: None,
         }
     }
 
@@ -87,7 +106,11 @@ impl FoilApp {
         let review = self.session.review(self.transport.beat);
         let history = self.panels.side == Some(Side::History);
         if history && !self.session.is_demo() {
-            return self.version_history(p, cx).into_any_element();
+            return if self.music_history_open() {
+                self.music_history(p, cx).into_any_element()
+            } else {
+                self.version_history(p, cx).into_any_element()
+            };
         }
         let scroll = self.comparison.scroll(history);
         let inset = unit(if l.right > 0. && l.right < 320. {

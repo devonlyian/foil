@@ -579,6 +579,7 @@ impl FoilApp {
         match next {
             Next::Close => {
                 self.import.cancel();
+                self.assistant.close(window, cx);
                 window.remove_window();
             }
             Next::New => self.replace_session(Session::empty(), None, window, cx),

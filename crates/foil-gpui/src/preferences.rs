@@ -250,6 +250,7 @@ struct Save {
 pub(crate) struct Preferences {
     writer: SettingsWriter,
     connections: ConnectionService,
+    connection_generation: u64,
     system_locale: Locale,
     locale: Locale,
     appearance: WindowAppearance,
@@ -410,6 +411,10 @@ impl Preferences {
         cx.global::<Self>().connections.clone()
     }
 
+    pub(crate) fn connection_changed(cx: &mut App) {
+        cx.global_mut::<Self>().connection_generation += 1;
+    }
+
     #[cfg(test)]
     pub(crate) fn override_connections(&mut self, configure: impl FnOnce(&mut ConnectionService)) {
         configure(&mut self.connections);
@@ -525,6 +530,7 @@ fn choices<T: Copy + PartialEq, const N: usize>(
 
 impl FoilApp {
     fn preferences_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_assistant_authority(cx);
         let locale = Locale::get(cx);
         if self.settings.locale != locale {
             self.settings.locale = locale;
@@ -540,6 +546,7 @@ impl FoilApp {
             self.draft.update(cx, |input, cx| {
                 input.set_placeholder(messages::DRAFT.text(cx), window, cx)
             });
+            self.assistant.relocalize(window, cx);
             self.sync_title(window, cx);
         }
         if let (Some(draft), Some((id, ok))) = (

@@ -100,7 +100,7 @@ impl ConnectionGeneration {
         !self.0.is_cancelled()
     }
 
-    fn matches(&self, other: &Self) -> bool {
+    pub(crate) fn matches(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
@@ -711,6 +711,17 @@ impl ProviderRegistry {
         generation: &ConnectionGeneration,
         cancel: CancellationToken,
     ) -> Result<ModelReply, ProviderError> {
+        self.complete_before(request, generation, cancel, None)
+            .await
+    }
+
+    pub(crate) async fn complete_before(
+        &self,
+        request: ModelRequest,
+        generation: &ConnectionGeneration,
+        cancel: CancellationToken,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<ModelReply, ProviderError> {
         let lease = self.0.core.lease(request.connection)?;
         let p = lease.profile.provider;
         if !lease.generation.matches(generation) {
@@ -721,6 +732,9 @@ impl ProviderRegistry {
             lease.generation.0.child_token(),
             cancel,
             move |core, token| async move {
+                if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                    return Err(ProviderError::new(p, Action::TimedOut));
+                }
                 let profile = lease.profile;
                 if profile.model.as_deref() != Some(request.model.as_str())
                     || !valid_model_id(&request.model)
@@ -740,14 +754,32 @@ impl ProviderRegistry {
                 {
                     return Err(ProviderError::new(p, Action::SchemaUnsupported));
                 }
-                if p == ProviderId::Codex {
-                    return core.codex_result(core.codex.complete(request, &token).await);
+                let work = async {
+                    if p == ProviderId::Codex {
+                        return core.codex_result(core.codex.complete(request, &token).await);
+                    }
+                    cancellable(p, &token, async {
+                        let key = core.key(&profile).await?;
+                        core.http.complete(&profile, key.as_ref(), request).await
+                    })
+                    .await
+                };
+                let Some(deadline) = deadline else {
+                    return work.await;
+                };
+                let mut work = std::pin::pin!(work);
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline.into()) => {
+                        token.cancel();
+                        // Give the transport time to interrupt and reap Codex.
+                        match work.await {
+                            Err(error) if error.action != Action::Cancelled => Err(error),
+                            _ => Err(ProviderError::new(p, Action::TimedOut)),
+                        }
+                    }
+                    result = &mut work => result,
                 }
-                cancellable(p, &token, async {
-                    let key = core.key(&profile).await?;
-                    core.http.complete(&profile, key.as_ref(), request).await
-                })
-                .await
             },
         )
         .await

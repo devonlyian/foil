@@ -2410,6 +2410,49 @@ impl FoilApp {
                 self.timeline_clip(clip, beats, axis, value, device_per_unit, cx)
             }))
             .when_some(mark, |d, mark| d.children(review_range(mark, axis, p, cx)))
+            .children(self.track_comparison_changes(id).filter_map(|change| {
+                let side = change
+                    .after()
+                    .filter(|side| side.track == Some(id))
+                    .or_else(|| change.before().filter(|side| side.track == Some(id)))?;
+                let range = &side.range.as_ref()?.time;
+                let tempo = self.session.tempo();
+                let (start, end) = (tempo.beat_at(range.start), tempo.beat_at(range.end));
+                if !axis.intersects(start, end) {
+                    return None;
+                }
+                let (left, width) = axis.interval(start.max(axis.first), end.min(axis.last()));
+                let label = crate::comparison::mark_label(change, side, tempo, cx);
+                Some(
+                    div()
+                        .id(crate::comparison::music_id("compare-mark", change.key()))
+                        .test_support()
+                        .role(Role::Note)
+                        .aria_label(label.clone())
+                        .absolute()
+                        .left(left)
+                        .top_1()
+                        .w(width)
+                        .min_w_1()
+                        .bottom_1()
+                        .border_1()
+                        .border_dashed()
+                        .border_color(p.ink)
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .max_w_full()
+                                .truncate()
+                                .bg(p.panel)
+                                .text_color(p.ink)
+                                .font_family(MONO)
+                                .px_1()
+                                .child(label),
+                        ),
+                )
+            }))
             .children(self.clip_lane_highlights(id, axis, p))
             .children(self.recorded_range(id).and_then(|range| {
                 self.recording_span(

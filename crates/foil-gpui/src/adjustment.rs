@@ -463,6 +463,16 @@ impl Adjustments {
         }
     }
 
+    pub(crate) fn focus_comparison_value(&self, param: Param, window: &mut Window, cx: &mut App) {
+        if let Some(control) = self.controls.get(&ControlId(param, Site::Strip)) {
+            control.focus.focus(window, cx);
+        }
+    }
+
+    pub(crate) fn focus_comparison_tempo(&self, window: &mut Window, cx: &mut App) {
+        self.tempo_focus.focus(window, cx);
+    }
+
     pub(crate) fn editing(&self) -> bool {
         self.entry.is_some()
     }
@@ -954,15 +964,34 @@ impl FoilApp {
             &control.name,
             &readout_text(param, value, true),
         ));
+        use foil_project::review::music::{ChannelProperty, ClipProperty, MusicChangeKey};
+        let key = match param {
+            Param::Gain(track) | Param::Pan(track) | Param::Send(track, _) => {
+                MusicChangeKey::Channel(track, ChannelProperty::Value(param))
+            }
+            Param::ClipGain(clip) | Param::Velocity(clip) => {
+                MusicChangeKey::Clip(clip, ClipProperty::Value(param))
+            }
+        };
+        let mark = self.comparison_parameter_mark(key, cx);
+        let colors = palette(cx);
         Some(
             button(
                 control.readout_id.clone(),
-                readout_text(
-                    param,
-                    value,
-                    matches!(site, Site::Inspector | Site::Editor | Site::Slots),
-                ),
+                mark.clone().unwrap_or_else(|| {
+                    readout_text(
+                        param,
+                        value,
+                        matches!(site, Site::Inspector | Site::Editor | Site::Slots),
+                    )
+                }),
             )
+            .when(mark.is_some(), |b| {
+                b.border_1()
+                    .border_dashed()
+                    .border_color(colors.ink)
+                    .text_color(colors.ink)
+            })
             .when(site == Site::Strip, |b| b.xsmall())
             .font_family(MONO)
             .accessibility_label(label.clone())
@@ -1194,9 +1223,22 @@ impl FoilApp {
                 )
                 .into_any_element();
         }
-        let label = SharedString::from(transport::edit_tempo(Locale::get(cx), bpm));
-        button("tempo", display)
+        let mark =
+            self.comparison_parameter_mark(foil_project::review::music::MusicChangeKey::Tempo, cx);
+        let mut label = transport::edit_tempo(Locale::get(cx), bpm);
+        if let Some(mark) = &mark {
+            label.push_str(" · ");
+            label.push_str(mark);
+        }
+        let label = SharedString::from(label);
+        let marked = mark.is_some();
+        button("tempo", mark.unwrap_or(display))
             .outline()
+            .when(marked, |b| {
+                b.border_dashed()
+                    .border_color(colors.ink)
+                    .text_color(colors.ink)
+            })
             .w(width)
             .track_focus(&self.adjustments.tempo_focus)
             .font_family(MONO)

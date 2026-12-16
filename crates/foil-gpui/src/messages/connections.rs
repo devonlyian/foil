@@ -157,13 +157,22 @@ pub(crate) fn status(status: ConnectionStatus) -> Message {
 }
 
 pub(crate) fn diagnostic(error: foil_ai::provider::ProviderError, cx: &App) -> String {
-    let detail = self::error(error.action).text(cx);
+    diagnostic_in(error, super::Locale::get(cx))
+}
+
+pub(crate) fn diagnostic_in(
+    error: foil_ai::provider::ProviderError,
+    locale: super::Locale,
+) -> String {
+    let detail = self::error(error.action).in_locale(locale);
     match (error.provider, error.status) {
         (Some(provider_id), Some(status)) => format!(
             "{} · HTTP {status}\n{detail}",
-            provider(provider_id).text(cx)
+            provider(provider_id).in_locale(locale)
         ),
-        (Some(provider_id), None) => format!("{} · {detail}", provider(provider_id).text(cx)),
+        (Some(provider_id), None) => {
+            format!("{} · {detail}", provider(provider_id).in_locale(locale))
+        }
         (None, _) => detail.to_owned(),
     }
 }

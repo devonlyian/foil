@@ -165,7 +165,7 @@ impl FoilApp {
         if self.stop_live_recording(cx) {
             return;
         }
-        if self.transport.playing {
+        if self.transport.playing || self.music_audition_playing() {
             self.stop_playback(cx);
             return;
         }
@@ -224,8 +224,12 @@ impl FoilApp {
             return;
         }
         self.release_performance_notes(cx);
+        let audition = self
+            .audio
+            .as_ref()
+            .is_some_and(|audio| audio.status.audition.is_some());
         if let Some(engine) = self.audio.as_mut().and_then(|audio| audio.engine.as_mut()) {
-            if self.transport.playing {
+            if self.transport.playing || audition {
                 engine.stop();
                 self.sync_audio_status(cx);
                 self.ensure_audio_clock(cx);
@@ -248,6 +252,7 @@ impl FoilApp {
     fn audio_clock_active(&self) -> bool {
         self.audio.as_ref().is_some_and(|audio| {
             self.transport.playing
+                || self.has_music_comparison()
                 || audio.decay_pending()
                 || audio.task_pending()
                 || self.recording_busy()
@@ -310,6 +315,7 @@ impl FoilApp {
     }
 
     fn publish_audio_loop(&mut self, cx: &mut Context<Self>) {
+        self.stop_music_output(false);
         let range = self.audio_loop();
         if let Some(audio) = &mut self.audio
             && audio.project_ready
@@ -322,6 +328,7 @@ impl FoilApp {
             self.sync_audio_status(cx);
             self.ensure_audio_clock(cx);
         }
+        self.refresh_music_comparison(cx);
     }
 
     pub(crate) fn reconcile_audio_loop(&mut self, cx: &mut Context<Self>) {
@@ -450,7 +457,7 @@ impl FoilApp {
         let demo = self.session.is_demo();
         let empty = !demo && self.play_end_beat() == 0.;
         let p = palette(cx);
-        let playing = self.transport.playing;
+        let playing = self.transport.playing || self.music_audition_playing();
         let recording = self.recording_busy();
         let compact = l.compact_transport();
         let hide_secondary = recording && compact;

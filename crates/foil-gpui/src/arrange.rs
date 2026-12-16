@@ -1,6 +1,7 @@
 use crate::{
     SessionMode,
     adjustment::Adjustments,
+    assistant::AssistantState,
     browser::BrowserState,
     clip_edit::ClipEditing,
     comparison::Comparison,
@@ -75,6 +76,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     crate::clip_edit::bind_keys(cx);
     crate::adjustment::bind_keys(cx);
     crate::comparison::bind_keys(cx);
+    crate::assistant::bind_keys(cx);
     crate::import::bind_keys(cx);
     crate::document::bind_keys(cx);
     crate::transport::bind_keys(cx);
@@ -166,6 +168,14 @@ struct EditLocation {
     focus: Option<FocusHandle>,
 }
 
+pub(crate) struct MusicLocation {
+    song: BranchLocation,
+    panels: Panels,
+    piano: crate::editor::piano::PianoLocation,
+    mixer_first: usize,
+    focus: Option<FocusHandle>,
+}
+
 pub(crate) struct BranchLocation {
     selected: ChannelId,
     clips: BTreeMap<ChannelId, ClipId>,
@@ -220,6 +230,7 @@ pub(crate) struct FoilApp {
     _bounds: Subscription,
     _focus_lost: Subscription,
     pub(crate) settings: SettingsWindow,
+    pub(crate) assistant: AssistantState,
     pub draft: Entity<InputState>,
     pub browser: BrowserState,
     pub focus: FocusHandle,
@@ -256,6 +267,7 @@ impl FoilApp {
                 if closed == id {
                     view.update(cx, |app, cx| {
                         app.import.cancel();
+                        app.assistant_closed();
                         app.document.clear_request();
                         app.document.prompt = None;
                         app.waveforms = None;
@@ -327,6 +339,7 @@ impl FoilApp {
             adjustments: Adjustments::new(&session, window, cx),
             mixer: Mixer::default(),
             comparison: Comparison::new(window, cx),
+            assistant: AssistantState::new(&session, 0, window, cx),
             located: None,
             previous_location: None,
             branch_locations: BTreeMap::new(),
@@ -376,6 +389,7 @@ impl FoilApp {
         self.cancel_replace(window, cx);
         if !self.session.dirty() && self.document.autosave.is_none() {
             self.import.cancel();
+            self.assistant.close(window, cx);
             return true;
         }
         if self.document.prompt.is_none() && self.document.busy.is_none() {
@@ -394,12 +408,14 @@ impl FoilApp {
     ) {
         self.document.cancel_collection();
         self.stop_playback(cx);
+        self.clear_music_comparison(cx);
         self.reset_recording(cx);
         self.clear_song_gestures(window, cx);
         self.session = session;
         self.comparison = Comparison::new(window, cx);
         self.branch_locations.clear();
-        self.draft = cx.new(|cx| InputState::new(window, cx).placeholder(m::DRAFT.text(cx)));
+        self.assistant =
+            AssistantState::new(&self.session, self.assistant.generation() + 1, window, cx);
         self.document.path = path;
         self.document.status = None;
         self.document.reset_transients();
@@ -444,7 +460,9 @@ impl FoilApp {
     ) {
         // Keep the document, chat and output engine (including the Panic latch).
         // Only the arrangement and its per-branch controls are now different.
+        self.assistant.branch_changed();
         self.stop_playback(cx);
+        self.clear_music_comparison(cx);
         self.reset_recording(cx);
         self.clear_song_gestures(window, cx);
         self.branch_locations.insert(previous, location);
@@ -693,6 +711,7 @@ impl FoilApp {
                 | Command::Comp(_)
                 | Command::SetTempo(_)
                 | Command::Midi(_)
+                | Command::ApproveMidi(_)
         );
         let revision = self.session.revision();
         let basis = EditBasis {
@@ -772,6 +791,7 @@ impl FoilApp {
     }
 
     fn finish_edit(&mut self, basis: EditBasis, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_music_comparison(cx);
         self.cancel_clip_gesture(cx);
         self.cancel_piano_gesture(cx);
         self.close_piano_form(window, cx);
@@ -785,11 +805,16 @@ impl FoilApp {
                 history.past().last()
             };
             let applied = applied.cloned();
-            let tempo = match &applied {
-                Some(ProjectEdit::Tempo(delta) | ProjectEdit::Midi(delta)) => Some(delta.tempo()),
-                Some(ProjectEdit::Restore(delta)) => Some(delta.tempo()),
+            let midi = match &applied {
+                Some(ProjectEdit::Midi(delta)) => Some(delta.as_ref()),
+                Some(ProjectEdit::ApprovedMidi(delta)) => Some(delta.midi()),
                 _ => None,
             };
+            let tempo = midi.map(|delta| delta.tempo()).or_else(|| match &applied {
+                Some(ProjectEdit::Tempo(delta)) => Some(delta.tempo()),
+                Some(ProjectEdit::Restore(delta)) => Some(delta.tempo()),
+                _ => None,
+            });
             if let Some((before, after)) = tempo {
                 let (old, new) = if basis.undo {
                     (after, before)
@@ -821,10 +846,13 @@ impl FoilApp {
                     | ProjectEdit::Tempo(_)
                     | ProjectEdit::Value { .. },
                 ) => AudioStructureChange::Clips,
-                Some(ProjectEdit::Midi(delta)) if delta.channels().is_empty() => {
-                    AudioStructureChange::Clips
+                Some(ProjectEdit::Midi(_) | ProjectEdit::ApprovedMidi(_)) => {
+                    if midi.is_some_and(|delta| delta.channels().is_empty()) {
+                        AudioStructureChange::Clips
+                    } else {
+                        AudioStructureChange::Instruments
+                    }
                 }
-                Some(ProjectEdit::Midi(_)) => AudioStructureChange::Instruments,
                 _ => AudioStructureChange::Replace,
             };
             let added_track = if basis.undo {
@@ -832,10 +860,9 @@ impl FoilApp {
             } else {
                 match &applied {
                     Some(ProjectEdit::AddAudioTrack(channel)) => Some(channel.id()),
-                    Some(ProjectEdit::Midi(delta)) => {
-                        delta.channels().first().map(|channel| channel.id())
-                    }
-                    _ => None,
+                    _ => midi
+                        .and_then(|delta| delta.channels().first())
+                        .map(|channel| channel.id()),
                 }
             };
             let lost_channel = self.structure_changed(basis.selected_row, audio_change, window, cx);
@@ -873,6 +900,7 @@ impl FoilApp {
             self.close_missing_media(window, cx);
         }
         self.sync_title(window, cx);
+        self.refresh_music_comparison(cx);
         cx.notify();
     }
 
@@ -955,6 +983,7 @@ impl FoilApp {
             || [&self.browser.input, &self.draft]
                 .iter()
                 .any(|i| i.focus_handle(cx).is_focused(w))
+            || self.assistant.typing(w, cx)
             || self.recording_typing(w, cx)
             || self.settings.typing(w, cx)
             || self.piano.form_open()
@@ -964,6 +993,7 @@ impl FoilApp {
         self.adjustments.composing(cx)
             || self.browser.input.read(cx).is_composing()
             || self.draft.read(cx).is_composing()
+            || self.assistant.composing(cx)
             || self.recording_composing(cx)
             || self.settings.composing(cx)
             || self.piano.composing(cx)
@@ -1006,6 +1036,9 @@ impl FoilApp {
             self.previous_side = self.panels.side;
         }
         self.panels.set_side(side);
+        if side == Some(Side::Assistant) {
+            self.assistant_opened(cx);
+        }
         if side == Some(Side::Browser) {
             self.browser.input.focus_handle(cx).focus(window, cx);
         } else {
@@ -1358,6 +1391,114 @@ impl FoilApp {
                     }),
             )
     }
+    pub(crate) fn save_music_location(&mut self, window: &Window, cx: &App) {
+        if self.comparison.music_location.is_none() {
+            self.comparison.music_location = Some(MusicLocation {
+                song: self.branch_location(),
+                panels: self.panels.clone(),
+                piano: self.piano.location(),
+                mixer_first: self.mixer.bank_start(),
+                focus: window.focused(cx),
+            });
+        }
+    }
+
+    pub(crate) fn take_music_location(&mut self) -> Option<MusicLocation> {
+        self.comparison.music_location.take()
+    }
+
+    pub(crate) fn clear_music_location(&mut self) {
+        self.comparison.music_location = None;
+    }
+
+    pub(crate) fn restore_music_location(
+        &mut self,
+        prior: MusicLocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<FocusHandle> {
+        let song = prior.song;
+        self.last_clips = song.clips;
+        if self.session.channel(song.selected).is_some() {
+            self.selected = song.selected;
+        }
+        self.set_clip_selection(song.selection, song.primary, window, cx);
+        self.panels = prior.panels;
+        self.mixer.set_bank_start(prior.mixer_first);
+        self.piano.restore_location(prior.piano);
+        self.reconcile_piano();
+        self.resize_timeline(window);
+        self.time.restore(song.viewport);
+        self.lanes.set_offset(song.lane_offset);
+        if !self.transport.playing && !self.recording_busy() && !self.recording_modal() {
+            self.seek(song.beat, cx);
+        }
+        self.refresh_waveforms(window);
+        prior.focus
+    }
+
+    pub(crate) fn reveal_music_change(
+        &mut self,
+        key: foil_project::review::music::MusicChangeKey,
+        side: &foil_project::review::music::ChangeSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use foil_project::review::music::{ChannelProperty, MusicChangeKey};
+        let clip =
+            crate::comparison::change_clip(key, side).filter(|id| self.session.clip(*id).is_some());
+        let track = side.track.filter(|id| self.session.channel(*id).is_some());
+        self.panels.arrange();
+        if let Some(id) = clip {
+            self.select_clip(id, window, cx);
+        } else if let Some(track) = track {
+            self.select_channel(track, window, cx);
+        }
+        if let Some(range) = &side.range {
+            let tempo = self.session.tempo();
+            let first = tempo.beat_at(range.time.start);
+            let last = tempo.beat_at(range.time.end);
+            self.time.locate(first, first.max(last));
+            if !self.transport.playing && !self.music_audition_playing() {
+                self.seek(first, cx);
+            }
+        }
+        match key {
+            MusicChangeKey::Note(..) | MusicChangeKey::Cc(..) if clip.is_some() => {
+                self.show_edit(window, cx);
+                self.locate_piano_change(&side.value, window, cx);
+            }
+            MusicChangeKey::Take(..) if track.is_some() => self.show_takes(window, cx),
+            MusicChangeKey::Channel(
+                _,
+                property @ (ChannelProperty::Value(_)
+                | ChannelProperty::Inserts
+                | ChannelProperty::Mute
+                | ChannelProperty::Solo),
+            ) if track.is_some() => {
+                self.panels.set_dock(Some(Dock::Mix));
+                self.reveal_mix_channel(track.expect("existing target"), window);
+                if let ChannelProperty::Value(param) = property {
+                    self.adjustments.focus_comparison_value(param, window, cx);
+                }
+            }
+            MusicChangeKey::Tempo => self.adjustments.focus_comparison_tempo(window, cx),
+            _ => {
+                if let Some(id) = clip {
+                    self.focus_timeline_clip(id, window, cx);
+                } else if let Some(track) = track {
+                    self.focus_timeline_channel(track, window, cx);
+                } else {
+                    self.time.focus_ruler(window, cx);
+                }
+            }
+        }
+        if let Some(track) = track {
+            self.reveal_timeline_channel(track, window);
+        }
+        self.refresh_waveforms(window);
+    }
+
     pub fn locate(&mut self, id: ChangeId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self
             .session
@@ -1450,10 +1591,10 @@ impl FoilApp {
             .bg(p.panel)
             .overflow_hidden()
             .child(tabs)
-            .child(if self.panels.side == Some(Side::Browser) {
-                self.browser_panel(cx)
-            } else {
-                self.comparison(l, window, cx)
+            .child(match self.panels.side {
+                Some(Side::Browser) => self.browser_panel(cx),
+                Some(Side::Assistant) if !self.session.is_demo() => self.assistant_panel(cx),
+                _ => self.comparison(l, window, cx),
             })
             .when(l.right > 0., |panel| panel.child(handle(Split::Right)))
             .into_any_element()
@@ -1734,6 +1875,7 @@ impl Render for FoilApp {
                 }
                 if !a.dismiss_preferences(w, cx)
                     && !a.dismiss_version_dialog(w, cx)
+                    && !a.assistant_dismiss(w, cx)
                     && !a.cancel_replace(w, cx)
                     && !a.close_missing_media(w, cx)
                     && !a.close_link_tracks(w, cx)
@@ -1750,6 +1892,9 @@ impl Render for FoilApp {
                     && !a.cancel_loop_drag(cx)
                     && !a.cancel_piano_gesture(cx)
                     && !a.cancel_clip_gesture(cx)
+                    && !(a.layout(w).show_side
+                        && a.panels.side == Some(Side::History)
+                        && a.close_music_comparison(w, cx))
                     && !a.clear_clip_selection(w, cx)
                 {
                     cx.propagate();

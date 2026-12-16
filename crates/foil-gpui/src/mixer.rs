@@ -125,6 +125,14 @@ pub(crate) struct Mixer {
 }
 
 impl Mixer {
+    pub(crate) fn bank_start(&self) -> usize {
+        self.first
+    }
+
+    pub(crate) fn set_bank_start(&mut self, first: usize) {
+        self.first = first;
+    }
+
     pub(crate) fn overlay_open(&self) -> bool {
         self.overlay.is_some()
     }
@@ -171,6 +179,26 @@ impl DeviceSite {
 }
 
 impl FoilApp {
+    pub(crate) fn reveal_mix_channel(&mut self, id: ChannelId, window: &Window) {
+        let Some(index) = self
+            .session
+            .channels()
+            .iter()
+            .filter(|channel| channel.id() != ChannelId::Master)
+            .position(|channel| channel.id() == id)
+        else {
+            return;
+        };
+        let bank = Bank::new(
+            self.layout(window).work,
+            self.session.channels().len() - 1,
+            self.mixer.first,
+        );
+        if index < bank.first || index >= bank.first + bank.visible {
+            self.mixer.first = index.min(bank.last);
+        }
+    }
+
     pub(crate) fn channel_overview_open(&self, layout: Layout) -> bool {
         !self.mixer.overview_folded && layout.dock >= MIN_STRIP_HEIGHT + OVERVIEW
     }
@@ -610,14 +638,34 @@ impl FoilApp {
                 colors.on_danger,
             )
         };
-        let desc = m::panel_title(channel.name(), name);
-        button(SharedString::from(format!("{region}-{key}-{id:?}")), label)
+        use foil_project::review::music::{ChannelProperty, MusicChangeKey};
+        let property = if solo {
+            ChannelProperty::Solo
+        } else {
+            ChannelProperty::Mute
+        };
+        let proposed = self.comparison_parameter_mark(MusicChangeKey::Channel(id, property), cx);
+        let mut desc = m::panel_title(channel.name(), name);
+        if let Some(mark) = &proposed {
+            desc.push_str(" · ");
+            desc.push_str(mark);
+        }
+        let glyph: SharedString = match (proposed.is_some(), solo) {
+            (true, true) => "SΔ",
+            (true, false) => "MΔ",
+            (false, _) => label,
+        }
+        .into();
+        button(SharedString::from(format!("{region}-{key}-{id:?}")), glyph)
             .accessibility_label(desc.clone())
             .tooltip(desc)
             .toggled(active)
             .selected(active)
             .when(active, |b| {
                 b.bg(fill).text_color(ink).font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(proposed.is_some(), |b| {
+                b.border_1().border_dashed().border_color(colors.ink)
             })
             .on_click(cx.listener(move |app, _, window, cx| {
                 let command = if solo {

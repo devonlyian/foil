@@ -100,7 +100,7 @@ impl Event {
     }
 }
 
-fn pitch_name(pitch: u8) -> String {
+pub(crate) fn pitch_name(pitch: u8) -> String {
     const PITCHES: [&str; 12] = [
         "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
     ];
@@ -173,6 +173,16 @@ pub(crate) struct PianoState {
     _blur: Subscription,
 }
 
+pub(crate) struct PianoLocation {
+    clip: Option<ClipId>,
+    source: Option<Arc<MidiPhrase>>,
+    selected: Arc<BTreeSet<EventId>>,
+    active: Option<EventId>,
+    cursor: Cursor,
+    view: surface::Viewport,
+    lane: Lane,
+}
+
 impl PianoState {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<FoilApp>) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
@@ -198,6 +208,46 @@ impl PianoState {
             form: form::PianoForm::new(window, cx),
             performance: performance::Performance::new(window, cx),
             _blur: blur,
+        }
+    }
+
+    pub(crate) fn assistant_selection(&self) -> (Option<ClipId>, &BTreeSet<EventId>) {
+        (self.clip, &self.selected)
+    }
+
+    pub(crate) fn location(&self) -> PianoLocation {
+        PianoLocation {
+            clip: self.clip,
+            source: self.source.clone(),
+            selected: self.selected.clone(),
+            active: self.active,
+            cursor: self.cursor,
+            view: self.view.clone(),
+            lane: self.lane,
+        }
+    }
+
+    pub(crate) fn restore_location(&mut self, location: PianoLocation) {
+        if self.clip == location.clip {
+            self.selected = location.selected;
+            self.active = location.active;
+            if let Some(source) = &self.source
+                && location
+                    .source
+                    .as_ref()
+                    .is_none_or(|old| !Arc::ptr_eq(old, source))
+            {
+                self.selected = Arc::new(
+                    events(source)
+                        .map(Event::id)
+                        .filter(|id| self.selected.contains(id))
+                        .collect(),
+                );
+                self.active = self.active.filter(|id| self.selected.contains(id));
+            }
+            self.cursor = location.cursor;
+            self.view = location.view;
+            self.lane = location.lane;
         }
     }
 

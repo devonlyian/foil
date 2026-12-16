@@ -1,0 +1,372 @@
+use foil_audio::{ExportDepth, ExportJob, ExportJournal, ExportSettings};
+use foil_dsp::wav::{SampleFormat, WavInfo, WavReader};
+use foil_project::time::Time;
+
+use super::*;
+use crate::messages::transport;
+
+const EXPORT: &str = if cfg!(target_os = "macos") {
+    "cmd-e"
+} else {
+    "ctrl-e"
+};
+
+fn read_wav(path: &Path) -> (WavInfo, Vec<f32>) {
+    let mut reader = WavReader::open(path).unwrap();
+    let info = *reader.info();
+    let mut samples = vec![0.; info.frame_count as usize * usize::from(info.channels)];
+    reader.read_at(0, &mut samples).unwrap();
+    (info, samples)
+}
+
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn label(w: &Window, id: &str) -> String {
+    w.find(SharedString::from(id.to_owned()))
+        .label()
+        .unwrap()
+        .to_owned()
+}
+
+fn choose(cx: &mut TestAppContext, h: AnyWindowHandle, id: &str, item: &str) {
+    act(cx, h, |w, cx| {
+        w.click(SharedString::from(id.to_owned()), cx);
+        let mut menu = w.within("popup-menu");
+        let item = menu.find_by_label(item);
+        menu.click(item.path().last().unwrap().clone(), cx);
+    });
+}
+
+fn whole_job(cx: &mut TestAppContext, view: &Entity<FoilApp>, depth: ExportDepth) -> ExportJob {
+    let settings = ExportSettings {
+        range: None,
+        rate_hz: 48_000,
+        depth,
+    };
+    cx.update(|cx| ExportJob::prepare(&view.read(cx).session, &settings).unwrap())
+}
+
+async fn wait_for_status(cx: &mut TestAppContext, h: AnyWindowHandle, expected: &str) {
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.try_find("export-status")
+            .is_some_and(|status| status.label() == Some(expected))
+    })
+    .await;
+}
+
+fn assert_inside(w: &Window, id: &str) {
+    let size = w.viewport_size();
+    let control = w.find(SharedString::from(id.to_owned()));
+    let bounds = control.bounds();
+    assert!(control.visible(), "{id} is not visible");
+    assert!(
+        bounds.left() >= px(0.)
+            && bounds.right() <= size.width
+            && bounds.top() >= px(0.)
+            && bounds.bottom() <= size.height,
+        "{id} is outside the window: {bounds:?}"
+    );
+}
+
+/// A narrow toolbar may shorten the status text, but the percentage and Cancel stay whole,
+/// inside the window and in order.
+fn assert_progress_fits(w: &Window) {
+    assert_inside(w, "export-percent");
+    assert_inside(w, "export-cancel");
+    let progress = w.find("export-progress").bounds();
+    let percent = w.find("export-percent").bounds();
+    let cancel = w.find("export-cancel").bounds();
+    assert!(
+        progress.right() <= percent.left() && percent.right() <= cancel.left(),
+        "export controls overlap: {progress:?} {percent:?} {cancel:?}"
+    );
+}
+
+#[gpui_kit::test]
+async fn export_dialog_writes_the_chosen_format_like_playback(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, mut output) = open_manual(cx).await;
+    import_at_start(cx, h, &view, wav(dir.path(), "Lead.wav", 48_000, 96_000)).await;
+    let expected = play_from_start(cx, h, &mut output);
+    act(cx, h, |w, cx| w.click("stop", cx));
+
+    act(cx, h, |w, cx| w.press(EXPORT, cx));
+    act(cx, h, |w, _| {
+        assert!(w.try_find("export-dialog").is_some());
+        assert_eq!(label(w, "export-range"), "Range: Whole song");
+        assert_eq!(label(w, "export-rate"), "Sample rate: 48 kHz");
+        assert_eq!(label(w, "export-depth"), "Bit depth: 24-bit");
+    });
+    choose(cx, h, "export-depth", "16-bit");
+    act(cx, h, |w, cx| {
+        assert_eq!(label(w, "export-depth"), "Bit depth: 16-bit");
+        w.click("export-start", cx);
+    });
+    choose_save_path(cx, &dir.path().join("mix"));
+    wait_for_status(cx, h, &m::exported("mix.wav")).await;
+
+    let (info, exported) = read_wav(&dir.path().join("mix.wav"));
+    assert_eq!(info.sample_rate_hz, 48_000);
+    assert_eq!(info.channels, 2);
+    assert_eq!(info.sample_format, SampleFormat::PcmI16);
+    assert_eq!(info.frame_count, 96_000);
+    assert!(exported.iter().any(|sample| sample.abs() > 0.1));
+    for (index, (actual, played)) in exported.iter().zip(&expected).enumerate() {
+        assert!(
+            (actual - played).abs() <= 1. / 32_768.,
+            "sample {index}: exported {actual}, played {played}"
+        );
+    }
+    assert_eq!(entries(dir.path()), ["Lead.wav", "mix.wav"]);
+
+    act(cx, h, |w, cx| w.press(EXPORT, cx));
+    act(cx, h, |w, cx| {
+        assert!(w.try_find("export-dialog").is_some());
+        w.press("escape", cx);
+    });
+    act(cx, h, |w, cx| {
+        assert!(w.try_find("export-dialog").is_none());
+        w.press(EXPORT, cx);
+    });
+    act(cx, h, |w, _| assert!(w.try_find("export-dialog").is_some()));
+}
+
+#[gpui_kit::test]
+async fn launch_sweep_removes_killed_exports_and_reports_what_remains(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let records = tempfile::tempdir().unwrap();
+    let journal = ExportJournal::new(records.path().to_owned());
+    let killed = dir.path().join(".mix.wav.tmp-4242-1");
+    fs::write(&killed, b"partial").unwrap();
+    journal.record_killed_export(&killed).unwrap();
+    // A non-empty directory under that name cannot be removed as a file.
+    let stuck = dir.path().join(".stuck.wav.tmp-4242-2");
+    fs::create_dir(&stuck).unwrap();
+    fs::write(stuck.join("inside"), b"x").unwrap();
+    journal.record_killed_export(&stuck).unwrap();
+
+    let (h, view) = open(cx).await;
+    cx.update(|cx| cx.set_global(crate::document::ExportRecords(Some(journal))));
+    view.update(cx, |app, cx| app.sweep_exports(cx));
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.try_find("export-status").is_some_and(|status| {
+            status.label().is_some_and(|label| {
+                label.starts_with(&format!(
+                    "Could not remove the unfinished export “{}”:",
+                    stuck.display()
+                )) && label.ends_with("Delete it manually.")
+            })
+        })
+    })
+    .await;
+    assert!(!killed.exists());
+    assert!(stuck.is_dir());
+    // The record stays, so the next launch tries again.
+    assert_eq!(entries(records.path()).len(), 1);
+
+    // An export from this launch leaves no record once it finishes.
+    import_at_start(cx, h, &view, wav(dir.path(), "Lead.wav", 48_000, 48_000)).await;
+    let job = whole_job(cx, &view, ExportDepth::Pcm16);
+    let path = dir.path().join("mix.wav");
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| app.render_export(job, path, w, cx));
+    });
+    wait_for_status(cx, h, &m::exported("mix.wav")).await;
+    assert_eq!(entries(records.path()).len(), 1);
+}
+
+#[gpui_kit::test]
+async fn background_export_pins_the_revision_while_editing_continues(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    import_at_start(cx, h, &view, wav(dir.path(), "Lead.wav", 48_000, 96_000)).await;
+    let job = whole_job(cx, &view, ExportDepth::Pcm24);
+    let path = dir.path().join("mix.wav");
+    act(cx, h, |w, cx| {
+        // GPUI cannot apply a background step before this foreground update ends.
+        view.update(cx, |app, cx| app.render_export(job, path.clone(), w, cx));
+        w.click("mix-mute-Master", cx);
+    });
+    act(cx, h, |w, _| {
+        assert!(w.try_find("export-dialog").is_none());
+        assert!(w.try_find("export-progress").is_some());
+    });
+    wait_for_status(cx, h, &m::exported("mix.wav")).await;
+    cx.update(|cx| assert!(view.read(cx).session.muted(ChannelId::Master)));
+    let (_, exported) = read_wav(&path);
+    assert!(exported[0].abs() > 0.1, "{}", exported[0]);
+}
+
+#[gpui_kit::test]
+async fn canceling_removes_the_unfinished_file(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    import_at_start(cx, h, &view, wav(dir.path(), "Lead.wav", 48_000, 96_000)).await;
+    let job = whole_job(cx, &view, ExportDepth::Float32);
+    let path = dir.path().join("mix.wav");
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            app.render_export(job, path.clone(), w, cx);
+            app.cancel_export(cx);
+        });
+    });
+    wait_for_status(cx, h, m::EXPORT_CANCELED).await;
+    assert_eq!(entries(dir.path()), ["Lead.wav"]);
+}
+
+#[gpui_kit::test]
+async fn export_failures_keep_existing_files(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    import_at_start(cx, h, &view, wav(dir.path(), "Lead.wav", 48_000, 96_000)).await;
+
+    let taken = dir.path().join("taken.wav");
+    fs::create_dir(&taken).unwrap();
+    let job = whole_job(cx, &view, ExportDepth::Pcm24);
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| app.render_export(job, taken.clone(), w, cx));
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.try_find("export-status").is_some_and(|status| {
+            status
+                .label()
+                .is_some_and(|label| label.starts_with("Could not export “taken.wav”:"))
+        })
+    })
+    .await;
+    assert!(taken.is_dir());
+    assert_eq!(entries(dir.path()), ["Lead.wav", "taken.wav"]);
+
+    let existing = dir.path().join("mix.wav");
+    fs::write(&existing, b"keep me").unwrap();
+    let job = whole_job(cx, &view, ExportDepth::Pcm24);
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            app.render_export(job, dir.path().join("mix"), w, cx);
+        });
+    });
+    wait_for_status(cx, h, &m::export_exists("mix.wav")).await;
+    assert_eq!(fs::read(&existing).unwrap(), b"keep me");
+
+    act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
+    act(cx, h, |w, cx| w.press(EXPORT, cx));
+    act(cx, h, |w, cx| w.click("export-start", cx));
+    act(cx, h, |w, _| {
+        assert!(label(w, "export-error").starts_with("Could not export: Master is muted"));
+        assert!(w.try_find("export-dialog").is_some());
+    });
+    assert!(!cx.did_prompt_for_new_path());
+}
+
+#[gpui_kit::test]
+async fn loop_range_export_and_blocked_project_commands(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    import_at_start(cx, h, &view, wav(dir.path(), "Lead.wav", 48_000, 96_000)).await;
+
+    act(cx, h, |w, cx| w.press(EXPORT, cx));
+    act(cx, h, |w, cx| {
+        w.click("export-range", cx);
+        let menu = w.within("popup-menu");
+        assert!(menu.find_by_label(m::EXPORT_NO_LOOP).disabled().is_some());
+    });
+    act(cx, h, |w, cx| w.press("escape", cx));
+    act(cx, h, |w, cx| w.click("export-close", cx));
+    act(cx, h, |w, cx| {
+        assert!(w.try_find("export-dialog").is_none());
+        view.update(cx, |app, cx| app.set_audio_loop_beats(0., 2., cx));
+    });
+    let (loop_label, frames) = cx.update(|cx| {
+        let app = view.read(cx);
+        let tempo = *app.session.tempo();
+        let region = app.loop_region().unwrap();
+        let end = tempo.time_at(2.).unwrap();
+        assert_eq!(region, Time::ZERO..end);
+        (
+            transport::loop_bounds(tempo, 0., 2.),
+            end.frame_at(48_000).unwrap(),
+        )
+    });
+    act(cx, h, |w, cx| w.press(EXPORT, cx));
+    choose(cx, h, "export-range", &loop_label);
+    act(cx, h, |w, cx| {
+        assert_eq!(label(w, "export-range"), format!("Range: {loop_label}"));
+        w.click("export-start", cx);
+    });
+    choose_save_path(cx, &dir.path().join("loop.wav"));
+    wait_for_status(cx, h, &m::exported("loop.wav")).await;
+    let (info, _) = read_wav(&dir.path().join("loop.wav"));
+    assert_eq!(info.frame_count, frames);
+
+    let job = whole_job(cx, &view, ExportDepth::Pcm16);
+    let path = dir.path().join("mix.wav");
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| app.render_export(job, path.clone(), w, cx));
+        w.press(NEW, cx);
+    });
+    assert!(!cx.has_pending_prompt());
+    act(cx, h, |w, _| {
+        // The refusal replaces the file name beside Cancel instead of competing for space.
+        assert!(w.try_find("project-status").is_none());
+        assert_eq!(
+            label(w, "export-progress"),
+            format!("{} {}", m::exporting("mix.wav", 0, 1), m::EXPORT_BLOCKS)
+        );
+        for id in ["export-progress", "export-percent", "export-cancel"] {
+            assert_inside(w, id);
+        }
+    });
+    wait_for_status(cx, h, &m::exported("mix.wav")).await;
+}
+
+#[gpui_kit::test]
+async fn export_controls_stay_inside_supported_window_widths(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    cx.update(crate::initialize).unwrap();
+    let (engine, _output) = AudioEngine::with_manual_output(48_000).unwrap();
+    let (h, view) = open_mode(cx, 640., 480., SessionMode::ManualAudio(Box::new(engine))).await;
+    import_at_start(cx, h, &view, wav(dir.path(), "Lead.wav", 48_000, 48_000)).await;
+    act(cx, h, |w, cx| w.press(EXPORT, cx));
+    act(cx, h, |w, cx| {
+        assert_inside(w, "export-start");
+        w.press("escape", cx);
+    });
+    // The widest window shows the whole refusal; the default size must show it whole too.
+    let mut whole_refusal = None;
+    // Each width starts its own export: window resizes may run it to completion.
+    for width in [1920., 1280., 1120., 1119., 768., 767., 640.] {
+        cx.simulate_window_resize(h, size(px(width), px(800.)));
+        let job = whole_job(cx, &view, ExportDepth::Pcm24);
+        let path = dir
+            .path()
+            .join(format!("{width} – a long mixdown name for the toolbar.wav"));
+        act(cx, h, |w, cx| {
+            view.update(cx, |app, cx| app.render_export(job, path, w, cx));
+        });
+        act(cx, h, |w, cx| {
+            assert_progress_fits(w);
+            w.press(NEW, cx);
+        });
+        act(cx, h, |w, _| {
+            assert!(label(w, "export-progress").ends_with(m::EXPORT_BLOCKS));
+            assert_progress_fits(w);
+            let refusal = w.find("export-progress").bounds().size.width;
+            match whole_refusal {
+                None => whole_refusal = Some(refusal),
+                Some(whole) if width >= 1280. => {
+                    assert_eq!(refusal, whole, "the refusal is cut at {width} px");
+                }
+                Some(_) => {}
+            }
+        });
+        cx.wait_for(h, TIMEOUT, |w, _| w.try_find("export-status").is_some())
+            .await;
+    }
+}

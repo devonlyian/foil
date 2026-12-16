@@ -1,7 +1,8 @@
-//! Disk-streamed stereo playback, mixing, and output device control.
+//! Disk-streamed stereo playback, mixing, offline WAV export, and output device control.
 
 mod device;
 mod engine;
+mod export;
 mod project;
 mod render;
 mod streaming;
@@ -17,6 +18,10 @@ pub use device::{
 #[cfg(any(test, feature = "test-support"))]
 pub use engine::ManualOutput;
 pub use engine::{AudioEngine, EngineStatus, PlaybackState};
+pub use export::{
+    EXPORT_RATES_HZ, ExportDepth, ExportError, ExportJob, ExportJournal, ExportRun, ExportSettings,
+    ExportSummary, LeftoverExport,
+};
 pub use render::{MeterBallistics, MeterFrame, MeterReading, MeterSide, peak_db};
 
 pub use foil_project::time::TICKS_PER_SECOND;

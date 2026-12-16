@@ -6,6 +6,7 @@ use super::*;
 use crate::messages::project as m;
 
 mod collect;
+mod export;
 mod missing;
 mod recovery;
 

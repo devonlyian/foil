@@ -5,8 +5,8 @@ use crate::{
     clip_edit::ClipEditing,
     comparison::Comparison,
     document::{
-        CollectMedia, DocumentState, LocateMissingMedia, NewProject, Next, OpenProject,
-        SaveProject, SaveProjectAs,
+        CancelExport, CollectMedia, DocumentState, ExportWav, LocateMissingMedia, NewProject, Next,
+        OpenProject, SaveProject, SaveProjectAs,
     },
     import::{AddToTrack, ImportState, ImportWav},
     layout::{Dock, Layout, Panels, Side, Split},
@@ -269,6 +269,9 @@ impl FoilApp {
         }
     }
     fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.refuse_during_export(cx) {
+            return false;
+        }
         self.cancel_clip_gesture(cx);
         self.cancel_replace(window, cx);
         if !self.session.dirty() && self.document.autosave.is_none() {
@@ -785,15 +788,34 @@ impl FoilApp {
             .border_color(p.hairline)
             .when(!demo, |bar| {
                 let enabled = self.allows_document();
+                let exporting = self.exporting();
+                let export = self.allows_export();
+                let replaceable = enabled && !exporting;
                 let locate = enabled && self.missing_media_count() > 0;
                 let collect = enabled && self.document.path.is_some();
                 bar.child(button("project-menu", m::project::MENU).dropdown_menu(
                     move |menu, _, _| {
-                        menu.menu_with_enable(m::project::NEW, Box::new(NewProject), enabled)
-                            .menu_with_enable(m::project::OPEN, Box::new(OpenProject), enabled)
+                        menu.menu_with_enable(m::project::NEW, Box::new(NewProject), replaceable)
+                            .menu_with_enable(m::project::OPEN, Box::new(OpenProject), replaceable)
                             .separator()
                             .menu_with_enable(m::project::SAVE, Box::new(SaveProject), enabled)
                             .menu_with_enable(m::project::SAVE_AS, Box::new(SaveProjectAs), enabled)
+                            .separator()
+                            .map(|menu| {
+                                if exporting {
+                                    menu.menu_with_enable(
+                                        m::project::EXPORT_CANCEL,
+                                        Box::new(CancelExport),
+                                        true,
+                                    )
+                                } else {
+                                    menu.menu_with_enable(
+                                        m::project::EXPORT,
+                                        Box::new(ExportWav),
+                                        export,
+                                    )
+                                }
+                            })
                             .separator()
                             .menu_with_enable(
                                 m::project::LOCATE_MISSING,
@@ -848,6 +870,7 @@ impl FoilApp {
             .children(self.output_summary(l.output_summary(), cx))
             .children(self.import_feedback(cx))
             .children(self.project_feedback(cx))
+            .children(self.export_feedback(l.width < 768., cx))
             .children(
                 self.waveforms
                     .as_ref()
@@ -1190,6 +1213,7 @@ impl Render for FoilApp {
                 }
                 if !a.cancel_replace(w, cx)
                     && !a.close_missing_media(w, cx)
+                    && !a.close_export(w, cx)
                     && !a.close_audio_output(w, cx)
                     && !(a.import.modal() && a.cancel_import(w, cx))
                     && !a.cancel_adjustment(w, cx)
@@ -1251,6 +1275,12 @@ impl Render for FoilApp {
                     app.collect_media(w, cx);
                 }
             }))
+            .on_action(cx.listener(|app, _: &ExportWav, w, cx| {
+                if !app.composing(cx) {
+                    app.open_export(w, cx);
+                }
+            }))
+            .on_action(cx.listener(|app, _: &CancelExport, _, cx| app.cancel_export(cx)))
             .on_action(cx.listener(|app, _: &OpenDemo, w, cx| app.open_demo(w, cx)))
             .on_action(cx.listener(|a, _: &PlayPause, w, cx| {
                 if a.typing(w, cx) || a.composing(cx) || a.audio_modal() {
@@ -1318,6 +1348,7 @@ impl Render for FoilApp {
             .children(self.output_overlay(cx))
             .children(self.replace_overlay(cx))
             .children(self.missing_overlay(cx))
+            .children(self.export_overlay(cx))
     }
 }
 impl Render for Split {

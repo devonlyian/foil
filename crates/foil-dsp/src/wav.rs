@@ -6,6 +6,10 @@ use std::{
 
 use thiserror::Error;
 
+mod write;
+
+pub use write::{WavSpec, WavWriter};
+
 pub const SAMPLE_RATES_HZ: [u32; 13] = [
     8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 88_200, 96_000, 176_400,
     192_000,
@@ -20,6 +24,8 @@ const WAVE_SUBTYPE_SUFFIX: [u8; 14] = [0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0,
 pub enum WavError {
     #[error("Cannot read WAV: {0}")]
     Io(#[from] io::Error),
+    #[error("Cannot write WAV: {0}")]
+    Write(#[source] io::Error),
     #[error("Invalid WAV: {0}")]
     Invalid(&'static str),
     #[error(
@@ -79,6 +85,30 @@ impl SampleFormat {
                     / 2_147_483_648.0
             }
             Self::Float32 => f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        }
+    }
+
+    /// Rounds PCM to the nearest step without dither; values beyond full scale are clipped.
+    fn encode(self, value: f32, out: &mut [u8]) {
+        let pcm = value.clamp(-1.0, 1.0);
+        match self {
+            Self::PcmU8 => out[0] = ((pcm * 128.0).round() + 128.0).clamp(0.0, 255.0) as u8,
+            Self::PcmI16 => {
+                let sample = (pcm * 32_768.0).round().clamp(-32_768.0, 32_767.0) as i16;
+                out.copy_from_slice(&sample.to_le_bytes());
+            }
+            Self::PcmI24 => {
+                let sample = (pcm * 8_388_608.0).round().clamp(-8_388_608.0, 8_388_607.0) as i32;
+                out.copy_from_slice(&sample.to_le_bytes()[..3]);
+            }
+            Self::PcmI32 => {
+                // f64 represents the positive limit exactly; f32 would round it up to 2^31.
+                let sample = (f64::from(pcm) * 2_147_483_648.0)
+                    .round()
+                    .clamp(-2_147_483_648.0, 2_147_483_647.0) as i32;
+                out.copy_from_slice(&sample.to_le_bytes());
+            }
+            Self::Float32 => out.copy_from_slice(&value.to_le_bytes()),
         }
     }
 }

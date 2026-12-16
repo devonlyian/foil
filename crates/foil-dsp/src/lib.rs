@@ -1,4 +1,4 @@
-//! Disk-backed WAV decoding, sample-rate conversion, and waveform peaks.
+//! WAV decoding and encoding, sample-rate conversion, and waveform peaks.
 
 pub mod peaks;
 pub mod resample;

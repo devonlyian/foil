@@ -17,9 +17,12 @@ use gpui_kit::{prelude::*, *};
 use crate::{arrange::FoilApp, import::check_file, messages::project as m, theme::palette};
 
 mod collect;
+mod export;
 mod missing;
 mod recovery;
 
+pub(crate) use export::ExportRecords;
+use export::ExportState;
 use missing::MissingDialog;
 pub(crate) use recovery::RecoveryDir;
 use recovery::RecoveryFailure;
@@ -32,21 +35,26 @@ actions!(
         SaveProject,
         SaveProjectAs,
         LocateMissingMedia,
-        CollectMedia
+        CollectMedia,
+        ExportWav,
+        CancelExport,
+        StartExport
     ]
 );
 
 pub(crate) fn bind_keys(cx: &mut App) {
-    let (new, open, save, save_as) = if cfg!(target_os = "macos") {
-        ("cmd-n", "cmd-o", "cmd-s", "cmd-shift-s")
+    let (new, open, save, save_as, export) = if cfg!(target_os = "macos") {
+        ("cmd-n", "cmd-o", "cmd-s", "cmd-shift-s", "cmd-e")
     } else {
-        ("ctrl-n", "ctrl-o", "ctrl-s", "ctrl-shift-s")
+        ("ctrl-n", "ctrl-o", "ctrl-s", "ctrl-shift-s", "ctrl-e")
     };
     cx.bind_keys([
         KeyBinding::new(new, NewProject, Some("Foil")),
         KeyBinding::new(open, OpenProject, Some("Foil")),
         KeyBinding::new(save, SaveProject, Some("Foil")),
         KeyBinding::new(save_as, SaveProjectAs, Some("Foil")),
+        KeyBinding::new(export, ExportWav, Some("Foil")),
+        KeyBinding::new("enter", StartExport, Some("FoilExport")),
     ]);
 }
 
@@ -61,6 +69,7 @@ pub(crate) struct DocumentState {
     pub(crate) prompt: Option<Task<()>>,
     pub(crate) status: Option<SharedString>,
     missing: Option<MissingDialog>,
+    export: ExportState,
     trap: FocusHandle,
     pub(crate) autosave: Option<Task<()>>,
     autosave_failed: bool,
@@ -80,6 +89,7 @@ impl DocumentState {
             prompt: None,
             status: None,
             missing: None,
+            export: ExportState::default(),
             trap: cx.focus_handle(),
             autosave: None,
             autosave_failed: false,
@@ -96,7 +106,7 @@ impl DocumentState {
     }
 
     pub(crate) fn modal(&self) -> bool {
-        self.missing.is_some()
+        self.missing.is_some() || self.export.modal()
     }
 
     pub(crate) fn cancel_collection(&mut self) {
@@ -107,6 +117,7 @@ impl DocumentState {
     pub(crate) fn reset_transients(&mut self) {
         self.clear_request();
         self.missing = None;
+        self.export = ExportState::default();
         self.autosave = None;
         self.autosave_failed = false;
     }
@@ -365,6 +376,9 @@ impl FoilApp {
     }
 
     pub(crate) fn request(&mut self, next: Next, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_during_export(cx) {
+            return;
+        }
         if !self.session.dirty() {
             if self.document.autosave.is_some() {
                 self.discard_then(next, window, cx);
@@ -394,10 +408,12 @@ impl FoilApp {
                     match answer {
                         Ok(0) => {
                             app.close_missing_media(window, cx);
+                            app.close_export(window, cx);
                             app.save_project(false, Some(next), window, cx);
                         }
                         Ok(1) if app.session.revision() == revision => {
                             app.close_missing_media(window, cx);
+                            app.close_export(window, cx);
                             app.discard_then(next, window, cx);
                         }
                         _ => {}

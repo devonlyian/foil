@@ -281,6 +281,11 @@ impl FoilApp {
         }
     }
 
+    /// The set loop range, even while Loop is off.
+    pub(crate) fn loop_region(&self) -> Option<Range<Time>> {
+        self.transport.loop_range.clone()
+    }
+
     pub(crate) fn audio_loop_beats(&self) -> Range<f64> {
         let range = self.effective_audio_loop();
         let tempo = self.session.tempo();

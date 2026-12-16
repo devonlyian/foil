@@ -18,7 +18,7 @@ async fn open_history(
     (h, view, output)
 }
 
-async fn checkpoint(
+pub(super) async fn checkpoint(
     cx: &mut TestAppContext,
     h: AnyWindowHandle,
     view: &Entity<FoilApp>,

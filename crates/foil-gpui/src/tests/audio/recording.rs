@@ -29,7 +29,7 @@ const OPEN: &str = if cfg!(target_os = "macos") {
     "ctrl-o"
 };
 
-fn menu_item(w: &mut Window, cx: &mut App, owner: &'static str, label: &str) {
+pub(super) fn menu_item(w: &mut Window, cx: &mut App, owner: &'static str, label: &str) {
     w.click(owner, cx);
     let mut menu = w.within("popup-menu");
     let item = menu.find_by_label(label).path().last().unwrap().clone();
@@ -96,7 +96,7 @@ fn choose_input(cx: &mut TestAppContext, h: AnyWindowHandle, looped: bool) {
     apply_setup(cx, h);
 }
 
-fn apply_setup(cx: &mut TestAppContext, h: AnyWindowHandle) {
+pub(super) fn apply_setup(cx: &mut TestAppContext, h: AnyWindowHandle) {
     act(cx, h, |w, cx| {
         w.click("apply-recording-setup", cx);
         assert!(
@@ -134,7 +134,7 @@ fn arm(cx: &mut TestAppContext, h: AnyWindowHandle, track: ChannelId) {
     });
 }
 
-fn pump_record(output: &mut ManualOutput) {
+pub(super) fn pump_record(output: &mut ManualOutput) {
     while output.pump() {}
     while output.pump_recording() {}
     while output.pump() {}
@@ -228,7 +228,11 @@ fn expect_phase(
     });
 }
 
-async fn wait_finished(cx: &mut TestAppContext, h: AnyWindowHandle, view: &Entity<FoilApp>) {
+pub(super) async fn wait_finished(
+    cx: &mut TestAppContext,
+    h: AnyWindowHandle,
+    view: &Entity<FoilApp>,
+) {
     cx.wait_for(h, TIMEOUT, |w, cx| {
         view.update(cx, |app, cx| app.audio_update(w, cx));
         !view.read(cx).recording_busy()

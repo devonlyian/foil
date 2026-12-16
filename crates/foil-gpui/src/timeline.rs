@@ -1235,6 +1235,7 @@ impl FoilApp {
     fn open_timeline_clip(&mut self, id: ClipId, window: &mut Window, cx: &mut Context<Self>) {
         if self.time.clip(id).is_some() {
             self.select_clip(id, window, cx);
+            self.takes.set_shown(false);
             self.show_edit(window, cx);
         }
     }

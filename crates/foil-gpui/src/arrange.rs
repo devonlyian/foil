@@ -970,7 +970,7 @@ impl FoilApp {
             self.cancel_clip_gesture(cx);
             self.end_adjustment_drag(window, cx);
             if self.clip_id().is_none() {
-                self.takes.show();
+                self.takes.set_shown(true);
             }
             self.panels.set_dock(Some(Dock::Edit));
             self.piano.focus(window, cx);

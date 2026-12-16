@@ -19,9 +19,26 @@ mod comparison;
 mod document;
 mod editing;
 mod history;
+mod music_workflow;
 mod recording;
+mod surfaces;
 
 const TIMEOUT: Duration = Duration::from_secs(1);
+const SUPPORTED_SIZES: [(f32, f32); 13] = [
+    (640., 480.),
+    (683., 768.),
+    (767., 800.),
+    (768., 800.),
+    (960., 1080.),
+    (1119., 800.),
+    (1120., 800.),
+    (1280., 800.),
+    (1366., 768.),
+    (1440., 900.),
+    (1920., 1080.),
+    (2560., 1440.),
+    (1080., 1920.),
+];
 const UNDO: &str = if cfg!(target_os = "macos") {
     "cmd-z"
 } else {
@@ -1238,21 +1255,7 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
     .await;
     for dark in [true, false] {
         cx.update(|cx| crate::theme::change(dark, cx));
-        for (width, height) in [
-            (640., 480.),
-            (683., 768.),
-            (767., 800.),
-            (768., 800.),
-            (960., 1080.),
-            (1119., 800.),
-            (1120., 800.),
-            (1280., 800.),
-            (1366., 768.),
-            (1440., 900.),
-            (1920., 1080.),
-            (2560., 1440.),
-            (1080., 1920.),
-        ] {
+        for (width, height) in SUPPORTED_SIZES {
             cx.simulate_window_resize(h, size(px(width), px(height)));
             act(cx, h, |w, cx| {
                 assert_eq!(crate::theme::dark(cx), dark);

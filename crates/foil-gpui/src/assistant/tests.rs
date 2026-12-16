@@ -34,13 +34,13 @@ use crate::{
 const SHORT: Duration = Duration::from_secs(2);
 const AGENT: usize = foil_ai::tools::PermissionMode::Agent as usize;
 
-struct WireRequest {
-    payload: Value,
+pub(crate) struct WireRequest {
+    pub(crate) payload: Value,
     stream: TcpStream,
 }
 
 impl WireRequest {
-    fn reply(self, output: Value) {
+    pub(crate) fn reply(self, output: Value) {
         self.respond(output).unwrap();
     }
 
@@ -82,7 +82,7 @@ fn read_wire(stream: TcpStream) -> WireRequest {
     }
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     requests: async_channel::Receiver<WireRequest>,
     profile: ConnectionProfile,
     address: std::net::SocketAddr,
@@ -104,7 +104,7 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut profile = ConnectionProfile::new(
             ProviderId::OpenAiCompatible,
@@ -130,7 +130,7 @@ impl Fixture {
         }
     }
 
-    fn configure(&self, dir: &Path, cx: &mut TestAppContext) {
+    pub(crate) fn configure(&self, dir: &Path, cx: &mut TestAppContext) {
         // The real provider Tokio runtime wakes GPUI from its worker thread.
         // Replies are released by the test, not by wall-clock timing.
         cx.executor().allow_parking();
@@ -138,12 +138,15 @@ impl Fixture {
         std::fs::write(&settings, json!({"version":2,"language":"en","theme":"dark","light":"light","dark":"dark","connections":{"profiles":[self.profile],"selected":self.profile.id}}).to_string()).unwrap();
         cx.update(|cx| {
             cx.set_global(Preferences::load(Some(settings), Some("en")));
-            crate::initialize(cx).unwrap();
             cx.set_global(RecoveryDir(Some(dir.join("recovery"))));
         });
     }
 
-    async fn receive(&self, cx: &mut TestAppContext, handle: AnyWindowHandle) -> WireRequest {
+    pub(crate) async fn receive(
+        &self,
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+    ) -> WireRequest {
         cx.wait_for(handle, SHORT, |_, _| !self.requests.is_empty())
             .await;
         self.requests.try_recv().unwrap()
@@ -151,6 +154,7 @@ impl Fixture {
 }
 
 async fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<FoilApp>, ManualOutput) {
+    cx.update(crate::initialize).unwrap();
     let (engine, output) = AudioEngine::with_manual_output(48_000).unwrap();
     let (handle, view) =
         open_mode(cx, 1440., 900., SessionMode::ManualAudio(Box::new(engine))).await;
@@ -172,7 +176,7 @@ fn act<T>(
     .unwrap()
 }
 
-fn reveal(window: &mut Window, id: impl Into<ElementId>, cx: &mut App) {
+pub(crate) fn reveal(window: &mut Window, id: impl Into<ElementId>, cx: &mut App) {
     let viewport = window.find("assistant-scroll").bounds();
     let target = window.find(id).bounds().center();
     if target.y <= viewport.top() || target.y >= viewport.bottom() {

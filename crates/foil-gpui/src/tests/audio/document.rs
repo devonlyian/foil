@@ -13,12 +13,12 @@ mod recording_recovery;
 mod recordings;
 mod recovery;
 
-const NEW: &str = if cfg!(target_os = "macos") {
+pub(super) const NEW: &str = if cfg!(target_os = "macos") {
     "cmd-n"
 } else {
     "ctrl-n"
 };
-const OPEN: &str = if cfg!(target_os = "macos") {
+pub(super) const OPEN: &str = if cfg!(target_os = "macos") {
     "cmd-o"
 } else {
     "ctrl-o"
@@ -29,12 +29,12 @@ const SAVE: &str = if cfg!(target_os = "macos") {
     "ctrl-s"
 };
 
-fn choose_save_path(cx: &mut TestAppContext, path: &Path) {
+pub(super) fn choose_save_path(cx: &mut TestAppContext, path: &Path) {
     assert!(cx.did_prompt_for_new_path());
     cx.simulate_new_path_selection(|_| Some(path.to_path_buf()));
 }
 
-fn choose_open_path(cx: &mut TestAppContext, path: &Path) {
+pub(super) fn choose_open_path(cx: &mut TestAppContext, path: &Path) {
     assert!(cx.did_prompt_for_paths());
     cx.simulate_path_prompt_response(|options| {
         assert!(options.files && !options.directories && !options.multiple);
@@ -42,7 +42,11 @@ fn choose_open_path(cx: &mut TestAppContext, path: &Path) {
     });
 }
 
-async fn save_untitled(cx: &mut TestAppContext, h: AnyWindowHandle, dir: &Path) -> PathBuf {
+pub(super) async fn save_untitled(
+    cx: &mut TestAppContext,
+    h: AnyWindowHandle,
+    dir: &Path,
+) -> PathBuf {
     act(cx, h, |w, cx| w.press(SAVE, cx));
     assert!(act(cx, h, |w, _| w.try_find("project-progress").is_none()));
     choose_save_path(cx, &dir.join("My Song"));
@@ -54,7 +58,7 @@ async fn save_untitled(cx: &mut TestAppContext, h: AnyWindowHandle, dir: &Path) 
     file
 }
 
-fn project_menu(cx: &mut TestAppContext, h: AnyWindowHandle, label: &str) {
+pub(super) fn project_menu(cx: &mut TestAppContext, h: AnyWindowHandle, label: &str) {
     act(cx, h, |w, cx| {
         w.click("project-menu", cx);
         let mut menu = w.within("popup-menu");

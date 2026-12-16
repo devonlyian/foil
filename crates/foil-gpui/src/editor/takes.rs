@@ -158,8 +158,11 @@ impl TakesState {
         self.notice = None;
     }
 
-    pub(crate) fn show(&mut self) {
-        self.show = true;
+    pub(crate) fn set_shown(&mut self, show: bool) {
+        if self.show != show {
+            self.show = show;
+            self.clear_selection();
+        }
     }
 
     pub(crate) fn set_track(&mut self, session: &Session, track: ChannelId) {
@@ -420,7 +423,7 @@ impl FoilApp {
 
     pub(crate) fn show_takes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_selected_takes() && (self.recording_busy() || self.music_pointer_allowed(cx)) {
-            self.takes.show();
+            self.takes.set_shown(true);
             self.show_edit(window, cx);
             self.takes.focus.focus(window, cx);
         }
@@ -918,8 +921,7 @@ impl FoilApp {
             .child(Tab::new().label(m::CLIP.text(cx)))
             .child(Tab::new().label(m::TAKES.text(cx)))
             .on_click(cx.listener(|app, ix, w, cx| {
-                app.takes.show = *ix == 1;
-                app.takes.clear_selection();
+                app.takes.set_shown(*ix == 1);
                 app.refresh_waveforms(w);
                 cx.notify();
             }))

@@ -1,0 +1,261 @@
+use foil_dsp::wav::RecordingWriter;
+use foil_project::{
+    session::{RecordedPass, RecordedTrack},
+    time::{MIDI_PPQ, Time},
+};
+use gpui_kit::{ElementId, component::Theme};
+use serde_json::json;
+
+use super::{
+    music_workflow::{audition_ready, notes, proposal, send_prompt},
+    recording::menu_item,
+    *,
+};
+use crate::{
+    assistant::tests::{Fixture, reveal},
+    editor::fades::FadeTarget,
+};
+
+fn reaches(w: &Window, id: impl Into<ElementId>) {
+    let id = id.into();
+    let target = w.find(id.clone());
+    let bounds = target.bounds();
+    let window = w.viewport_size();
+    let min = w.rem_size() * 1.5;
+    assert!(
+        target.visible()
+            && bounds.size.width >= min
+            && bounds.size.height >= min
+            && bounds.left() >= px(0.)
+            && bounds.right() <= window.width
+            && bounds.top() >= px(0.)
+            && bounds.bottom() <= window.height,
+        "{id:?} at {window:?}, rem {}, visible {}, bounds {bounds:?}, min {min}",
+        w.rem_size(),
+        target.visible(),
+    );
+}
+
+fn transport_reaches(w: &Window) {
+    for id in ["return", "play", "stop", "record", "loop", "tempo", "panic"] {
+        reaches(w, id);
+    }
+}
+
+fn resize_surfaces(
+    cx: &mut TestAppContext,
+    h: AnyWindowHandle,
+    mut assert_surface: impl FnMut(&mut Window, &mut App),
+) {
+    for (width, height) in SUPPORTED_SIZES {
+        cx.simulate_window_resize(h, size(px(width), px(height)));
+        act(cx, h, &mut assert_surface);
+    }
+    cx.simulate_window_resize(h, size(px(640.), px(480.)));
+    cx.simulate_window_scale_factor_change(h, 2.);
+    act(cx, h, &mut assert_surface);
+    let default_size = cx.update(|cx| Theme::global(cx).font_size);
+    cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(18.)));
+    for (width, height) in [(640., 480.), (1280., 800.)] {
+        cx.simulate_window_resize(h, size(px(width), px(height)));
+        act(cx, h, &mut assert_surface);
+    }
+    cx.update(|cx| Theme::update(cx, |theme| theme.font_size = default_size));
+    cx.simulate_window_scale_factor_change(h, 1.);
+}
+
+#[gpui_kit::test]
+async fn responsive_piano_history_connections_and_comp_keep_commands_reachable(
+    cx: &mut TestAppContext,
+) {
+    const RATE: u32 = 48_000;
+    const TAKE_FRAMES: usize = RATE as usize;
+    let folder = tempfile::tempdir().unwrap();
+    let (h, view, _) = open_manual(cx).await;
+    act(cx, h, |w, cx| {
+        w.press("f5", cx);
+        w.click("browser-foil-piano", cx);
+        w.press("f2", cx);
+        w.press("enter", cx);
+        w.click("piano-zoom-in", cx);
+        w.click("loop", cx);
+        w.click("play", cx);
+    });
+    let (clip, loop_range) = cx.update(|cx| {
+        let app = view.read(cx);
+        (app.clip_id().unwrap(), app.loop_region())
+    });
+    let original = notes(cx, &view);
+    assert!(!original.is_empty());
+    resize_surfaces(cx, h, |w, cx| {
+        transport_reaches(w);
+        for id in ["piano-grid", "piano-zoom-in", "piano-edit-event"] {
+            reaches(w, id);
+        }
+        let app = view.read(cx);
+        assert_eq!(app.clip_id(), Some(clip));
+        assert!(app.transport.looping && app.transport.playing);
+        assert_eq!(app.loop_region(), loop_range);
+    });
+    assert_eq!(notes(cx, &view), original);
+    act(cx, h, |w, cx| {
+        w.click("stop", cx);
+        w.click("piano-edit-event", cx);
+    });
+    resize_surfaces(cx, h, |w, _| {
+        reaches(w, "midi-numeric-confirm");
+        reaches(w, "midi-numeric-cancel");
+    });
+    act(cx, h, |w, cx| w.click("midi-numeric-cancel", cx));
+    choose_view(cx, h, "History").await;
+    resize_surfaces(cx, h, |w, _| {
+        transport_reaches(w);
+        for id in [
+            "history-new-branch",
+            "history-new-checkpoint",
+            "history-branch",
+        ] {
+            reaches(w, id);
+        }
+    });
+    act(cx, h, |w, cx| w.click("history-new-checkpoint", cx));
+    resize_surfaces(cx, h, |w, _| {
+        reaches(w, "history-dialog-confirm");
+        reaches(w, "history-dialog-cancel");
+    });
+    act(cx, h, |w, cx| w.click("history-dialog-cancel", cx));
+    choose_view(cx, h, "Settings…").await;
+    act(cx, h, |w, cx| w.click("settings-connections", cx));
+    resize_surfaces(cx, h, |w, _| {
+        for id in [
+            "assistant-model-selector",
+            "connection-add",
+            "connections-back",
+            "settings-cancel",
+        ] {
+            reaches(w, id);
+        }
+    });
+    act(cx, h, |w, cx| w.click("settings-cancel", cx));
+    act(cx, h, |w, cx| menu_item(w, cx, "view", "Arrange"));
+    cx.run_until_parked();
+
+    // Seed real takes without opening hardware, then exercise the editor.
+    choose_view(cx, h, "Add audio track").await;
+    let takes = [
+        "First tracking pass.wav",
+        "Second tracking pass with a long name.wav",
+    ]
+    .map(|name| {
+        let path = folder.path().join(name);
+        let mut wav = RecordingWriter::new(std::fs::File::create(&path).unwrap(), RATE, 1).unwrap();
+        for _ in 0..TAKE_FRAMES / 4800 {
+            wav.write_interleaved(&[0.125; 4800]).unwrap();
+        }
+        wav.finish().unwrap();
+        crate::import::check_file(&path).unwrap()
+    });
+    let track_clip = act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            let track = app.selected;
+            for source in takes {
+                let pass = RecordedPass::new(
+                    app.session.origin(),
+                    app.session.revision(),
+                    Time::ZERO..Time::from_frames(TAKE_FRAMES as u64, RATE).unwrap(),
+                    vec![RecordedTrack::new(track, source, Time::ZERO)],
+                );
+                app.execute(Command::RecordPass(pass), w, cx);
+            }
+            assert_eq!(app.session.recorded_takes(track).count(), 2);
+            app.session
+                .clips()
+                .iter()
+                .find(|clip| clip.channel() == track)
+                .unwrap()
+                .id()
+        })
+    });
+    choose_view(cx, h, "Show takes").await;
+    resize_surfaces(cx, h, |w, _| {
+        transport_reaches(w);
+        for id in ["use-whole-take", "link-tracks", "active-comp"] {
+            reaches(w, id);
+        }
+    });
+    act(cx, h, |w, cx| menu_item(w, cx, "view", "Arrange"));
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        w.double_click(format!("timeline-clip-{track_clip:?}"), cx)
+    });
+    let fade = format!("fade-handle-{:?}", FadeTarget::In(track_clip));
+    resize_surfaces(cx, h, |w, _| {
+        transport_reaches(w);
+        let handle = w.within("edit-material").find(fade.clone());
+        assert!(handle.visible(), "fade handle at {:?}", w.viewport_size());
+        let min = w.rem_size() * 1.5;
+        assert!(
+            handle.bounds().size.width >= min && handle.bounds().size.height >= min,
+            "{:?}",
+            handle.bounds()
+        );
+    });
+}
+
+#[gpui_kit::test]
+async fn responsive_assistant_review_and_failure_keep_decisions_reachable(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let fixture = Fixture::start();
+    fixture.configure(folder.path(), cx);
+    let (h, view, _) = open_manual(cx).await;
+    choose_view(cx, h, "Assistant").await;
+    act(cx, h, |w, cx| {
+        w.click(
+            (
+                "assistant-mode",
+                foil_ai::tools::PermissionMode::Agent as usize,
+            ),
+            cx,
+        )
+    });
+
+    let prompt = "Compose a piano note";
+    send_prompt(cx, h, prompt);
+    fixture.receive(cx, h).await.reply(proposal("create_instrument_clip", json!({
+        "start_pulse":0, "length_pulses":MIDI_PPQ, "cc":[],
+        "notes":[{"channel":0,"pitch":62,"start_pulse":0,"duration_pulses":MIDI_PPQ,"velocity":96}],
+    })));
+    audition_ready(cx, h).await;
+    resize_surfaces(cx, h, |w, cx| {
+        transport_reaches(w);
+        for id in [
+            "assistant-apply",
+            "assistant-discard",
+            "assistant-keep",
+            "assistant-confirm-scope",
+        ] {
+            reaches(w, id);
+        }
+        reveal(w, "audition-listen", cx);
+        reaches(w, "audition-listen");
+    });
+    act(cx, h, |w, cx| w.click("assistant-discard", cx));
+
+    send_prompt(cx, h, prompt);
+    fixture
+        .receive(cx, h)
+        .await
+        .reply(proposal("unknown_tool", json!({})));
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.find("assistant-status").label() == Some("Request failed")
+    })
+    .await;
+    assert!(notes(cx, &view).is_empty());
+    resize_surfaces(cx, h, |w, cx| {
+        transport_reaches(w);
+        reaches(w, "assistant-confirm-scope");
+        assert!(w.try_find("assistant-apply").is_none());
+        reveal(w, "assistant-notice", cx);
+        assert!(w.find("assistant-notice").visible());
+    });
+}

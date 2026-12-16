@@ -6,6 +6,33 @@ pub(crate) const GAIN: Message = Message::new("Gain", "게인");
 pub(crate) const CLIP_GAIN: Message = Message::new("Clip gain", "클립 게인");
 pub(crate) const PAN: Message = Message::new("Pan", "팬");
 pub(crate) const VELOCITY: Message = Message::new("Velocity scale", "벨로시티 배율");
+pub(crate) const FADE_IN: Message = Message::new("Fade in", "페이드 인");
+pub(crate) const FADE_OUT: Message = Message::new("Fade out", "페이드 아웃");
+pub(crate) const CROSSFADE: Message = Message::new("Crossfade", "크로스페이드");
+pub(crate) const FADE_REMOVAL: Message = Message::new(
+    "This edit replaces or shortens existing fades.",
+    "기존 페이드를 교체하거나 줄이는 편집입니다.",
+);
+pub(crate) const HARD_CUT: Message = Message::new(
+    "Some comp boundaries have no shared fade room. Those cuts stay unblended.",
+    "일부 컴프 경계에는 페이드에 쓸 공통 소스 여유가 없어 전환을 적용하지 않았습니다.",
+);
+pub(crate) const MS_INPUT: Message = Message::new(
+    "Enter a duration in milliseconds.",
+    "길이를 밀리초로 입력하세요.",
+);
+
+pub(crate) fn affected_fades(locale: Locale, clips: &str) -> String {
+    sentence!(
+        locale,
+        "Existing fades will change on: {clips}.",
+        "기존 페이드가 바뀌는 클립: {clips}."
+    )
+}
+
+pub(crate) fn fade_limit(locale: Locale, ms: f64) -> String {
+    sentence!(locale, "Maximum: {ms:.3} ms", "최대 길이: {ms:.3} ms")
+}
 
 pub(crate) fn parameter(target: &str, name: &str) -> String {
     format!("{target} · {name}")

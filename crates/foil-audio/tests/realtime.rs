@@ -16,7 +16,7 @@ use foil_audio::{
 use foil_project::{
     session::{
         Command, ImportBatch, PcmFormat, Placement, Session, SourceInfo,
-        editing::{ClipEdit, Operation, Selection},
+        editing::{ClipEdit, Edge, Operation, Selection},
         midi::{MidiClipInput, MidiEdit, MidiOp, NoteInput},
     },
     time::Time,
@@ -239,9 +239,81 @@ fn production_callback_does_not_allocate_reallocate_or_free() {
     assert_eq!(status.meters.unwrap().master().peak, [0.25; 2]);
 
     midi_callbacks(&directory, &mut engine, &mut device, &mut out);
+    fade_callbacks(&directory, &mut engine, &mut device, &mut out);
     live_midi_callbacks(&mut engine, &mut device, &mut out);
     midi_recording_callbacks(&directory, &mut engine, &mut device, &mut out);
     recording_callbacks(&directory, &mut engine, &mut device, &mut out);
+}
+
+fn fade_callbacks(
+    directory: &tempfile::TempDir,
+    engine: &mut AudioEngine,
+    device: &mut ManualOutput,
+    out: &mut [f32],
+) {
+    let mut session = Session::empty();
+    import(&mut session, directory.path().join("fade-a.wav"), 4096);
+    import(&mut session, directory.path().join("fade-b.wav"), 4096);
+    let frame = |at| Time::from_frames(at, 48_000).unwrap();
+    let left = session.clips()[0].id();
+    let right = session.clips()[1].id();
+    let track = session.clips()[0].channel();
+    for op in [
+        Operation::Trim {
+            clip: left,
+            edge: Edge::End,
+            at: frame(768),
+        },
+        Operation::Trim {
+            clip: right,
+            edge: Edge::Start,
+            at: frame(1024),
+        },
+        Operation::Move {
+            selection: Selection::Clips(vec![right]),
+            at: frame(768),
+            track,
+        },
+        Operation::Trim {
+            clip: right,
+            edge: Edge::End,
+            at: frame(1000),
+        },
+        Operation::SetCrossfade {
+            left,
+            right,
+            duration: frame(240),
+        },
+    ] {
+        session
+            .execute(Command::EditClips(ClipEdit::new(&session, op)))
+            .unwrap();
+    }
+    engine.set_project(&session).unwrap();
+    engine.set_loop(Some(Time::ZERO..frame(1000))).unwrap();
+    engine.seek(frame(647));
+    let dropouts = engine.poll().dropouts;
+    engine.play().unwrap();
+    let mut position = 647;
+    for count in [1, 63, 128, 257, 4097] {
+        while device.pump() {}
+        let block = &mut out[..count * 2];
+        callback(device, block, 2);
+        for (i, &[l, r]) in block.as_chunks::<2>().0.iter().enumerate() {
+            let at = (position + i) % 1000;
+            let expected = if at < 648 {
+                0.25
+            } else if at >= 888 {
+                -0.5
+            } else {
+                let angle = std::f32::consts::FRAC_PI_2 * (at - 648) as f32 / 239.;
+                0.25 * angle.cos() - 0.5 * angle.sin()
+            };
+            assert!((l - expected).abs() < 1e-6 && (r - expected).abs() < 1e-6);
+        }
+        position += count;
+    }
+    assert_eq!(engine.poll().dropouts, dropouts);
 }
 
 fn live_midi_callbacks(engine: &mut AudioEngine, device: &mut ManualOutput, out: &mut [f32]) {

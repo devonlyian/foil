@@ -16,9 +16,9 @@ use foil_project::{
 };
 
 use crate::{
-    AudioError, ClipPlan, ClipSource, INVALID_SOURCE_RANGE, MAX_TRACKS, MasterMix, MediaKey,
-    MixSlot, MixState, ProjectPlan, SourceChannels, SourceError, SourceOpener, SourceReader,
-    StructureKey, TrackKind, TrackMix, TrackPlan, piano::PianoScore,
+    AudioError, ClipPlan, ClipSource, FadePlan, INVALID_SOURCE_RANGE, MAX_TRACKS, MasterMix,
+    MediaKey, MixSlot, MixState, ProjectPlan, SourceChannels, SourceError, SourceOpener,
+    SourceReader, StructureKey, TrackKind, TrackMix, TrackPlan, piano::PianoScore,
 };
 
 pub(crate) fn structure(session: &Session) -> StructureKey {
@@ -132,10 +132,21 @@ impl SessionMix {
                 .get(&clip.channel())
                 .and_then(|&slot| plans.get_mut(slot))
                 .ok_or(AudioError::Plan("A clip has no source track."))?;
+            let (fade_in, fade_out) = clip.fades().unwrap_or_default();
+            let crossfades = session.crossfades();
+            let crossfade = crossfades
+                .binary_search_by_key(&clip.id(), |fade| fade.left)
+                .ok()
+                .map(|ix| [crossfades[ix].before_ticks, crossfades[ix].after_ticks]);
             track.clips.push(ClipPlan {
                 id,
                 range_ticks: time.start.ticks()..time.end.ticks(),
                 source,
+                fades: FadePlan {
+                    in_ticks: fade_in.ticks(),
+                    out_ticks: fade_out.ticks(),
+                    crossfade,
+                },
             });
         }
         for track in &mut plans {

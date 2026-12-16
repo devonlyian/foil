@@ -296,6 +296,10 @@ fn clip_action(locale: Locale, action: ClipAction) -> &'static str {
     match action {
         ClipAction::Move => Message::new("Move", "이동").in_locale(locale),
         ClipAction::Trim => Message::new("Trim", "트리밍").in_locale(locale),
+        ClipAction::Fade => Message::new("Set fades", "페이드 설정").in_locale(locale),
+        ClipAction::Crossfade => {
+            Message::new("Set crossfade", "크로스페이드 설정").in_locale(locale)
+        }
         ClipAction::Split => Message::new("Split", "나누기").in_locale(locale),
         ClipAction::SplitRange => {
             Message::new("Split range", "범위 경계에서 나누기").in_locale(locale)

@@ -32,6 +32,9 @@ pub(crate) const ACTIONS_TOOLTIP: Message =
     Message::new("Clip editing and zoom", "클립 편집 및 확대/축소");
 pub(crate) const REPLACE_TITLE: Message =
     Message::new("Replace overlapping audio?", "겹치는 오디오를 교체할까요?");
+pub(crate) const FADE_IMPACT_TITLE: Message =
+    Message::new("Change existing fades?", "기존 페이드를 바꿀까요?");
+pub(crate) const APPLY_EDIT: Message = Message::new("Apply edit", "편집 적용");
 pub(crate) const REPLACE_RANGE: Message = Message::new(
     "Empty parts of the range also replace audio.",
     "범위 내의 빈 부분도 기존 오디오를 교체합니다.",
@@ -167,6 +170,14 @@ pub(crate) fn edit_error(locale: Locale, error: &foil_project::session::EditErro
             "선택한 내용을 놓을 수 있는 기존 오디오 트랙을 선택하세요.".into()
         }
         EditError::ClipBounds => "클립을 소스 범위 안에서 곡 시작 이후에 배치하세요.".into(),
+        EditError::FadeBounds => "두 페이드의 길이 합계는 WAV 클립 길이 이하여야 합니다.".into(),
+        EditError::CrossfadeBoundary => "같은 트랙에서 맞닿은 WAV 클립 두 개를 선택하세요.".into(),
+        EditError::CrossfadeLimit { maximum } => {
+            format!(
+                "이 경계에서 크로스페이드를 최대 {:.3}ms까지 설정할 수 있습니다.",
+                maximum.seconds() * 1000.0
+            )
+        }
         EditError::Exhausted => "프로젝트에서 더 이상 편집 ID를 발급할 수 없습니다.".into(),
     }
 }

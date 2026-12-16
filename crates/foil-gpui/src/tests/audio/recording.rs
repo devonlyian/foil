@@ -14,6 +14,7 @@ use super::*;
 use crate::{document::RecoveryDir, messages::recording as m};
 
 mod controls;
+mod midi;
 
 const RATE: u32 = 48_000;
 const BEAT_FRAMES: usize = 24_000;
@@ -402,8 +403,8 @@ async fn records_loop_passes_and_comps_a_selected_take_through_save_and_export(
 async fn midi_record_bypasses_mic_permission_but_mixed_arm_requires_it(cx: &mut TestAppContext) {
     use std::{cell::Cell, rc::Rc};
 
-    use foil_audio::{MidiInputRoute, MidiInputSource, MidiMessage};
-    use foil_project::session::midi::{MidiEdit, MidiOp, MidiRecordMode};
+    use foil_audio::MidiMessage;
+    use foil_project::session::midi::{MidiEdit, MidiOp};
 
     let dir = tempfile::tempdir().unwrap();
     let (h, view, mut output) = open_recording(cx, dir.path()).await;
@@ -422,22 +423,7 @@ async fn midi_record_bypasses_mic_permission_but_mixed_arm_requires_it(cx: &mut 
                 }],
             );
             app.execute(Command::Midi(edit), w, cx);
-            let piano = app.session.channels()[1].id();
-            app.audio
-                .as_mut()
-                .unwrap()
-                .engine
-                .as_mut()
-                .unwrap()
-                .set_midi_input(Some(MidiInputRoute {
-                    track: piano,
-                    source: MidiInputSource::ComputerKeyboard,
-                    channel: None,
-                    monitor: false,
-                    mode: MidiRecordMode::Merge,
-                }))
-                .unwrap();
-            app.toggle_track_arm(piano, w, cx);
+            app.select_channel(app.session.channels()[1].id(), w, cx);
             let requests = Rc::clone(&requests);
             app.recording.access = Some(Box::new(move || {
                 requests.set(requests.get() + 1);
@@ -449,6 +435,13 @@ async fn midi_record_bypasses_mic_permission_but_mixed_arm_requires_it(cx: &mut 
     });
     pump_record(&mut output);
     act(cx, h, |w, cx| w.press("r", cx));
+    act(cx, h, |w, cx| {
+        menu_item(w, cx, "midi-source", "Computer keyboard")
+    });
+    cx.run_until_parked();
+    apply_setup(cx, h);
+    act(cx, h, |w, cx| w.press("r", cx));
+    act(cx, h, |w, cx| w.click("record", cx));
     cx.run_until_parked();
     assert!(cx.update(|cx| view.read(cx).recording_busy()));
     pump_record(&mut output);
@@ -500,7 +493,7 @@ async fn midi_record_bypasses_mic_permission_but_mixed_arm_requires_it(cx: &mut 
     assert!(cx.update(|cx| view.read(cx).session.clips().is_empty()));
 
     arm(cx, h, wav);
-    act(cx, h, |w, cx| w.press("r", cx));
+    act(cx, h, |w, cx| w.click("record", cx));
     cx.wait_for(h, TIMEOUT, |w, _| {
         w.try_find("arrange-status").is_some_and(|status| {
             status

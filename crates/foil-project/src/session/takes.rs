@@ -247,6 +247,19 @@ impl Session {
             .collect())
     }
 
+    /// Counts new hard cuts and clips losing existing fades in the proposed comp.
+    pub fn preview_comp_fades(
+        &self,
+        selection: &CompSelection,
+    ) -> Result<(usize, usize), EditError> {
+        Ok(self
+            .prepare_comp(selection)?
+            .and_then(|delta| delta.clips)
+            .map_or((0, 0), |clips| {
+                (clips.hard_cut_count(), clips.fade_changes().len())
+            }))
+    }
+
     fn resolve_comp(&self, selection: &CompSelection) -> Result<Vec<&Take>, EditError> {
         if self.is_demo() {
             return Err(EditError::Unavailable);

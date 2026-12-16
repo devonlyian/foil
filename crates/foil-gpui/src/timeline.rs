@@ -2144,9 +2144,11 @@ impl FoilApp {
             }))
             .child(name);
         let mapping = self.recording.track(id);
-        let armed = mapping.is_some_and(|track| track.is_armed());
-        let monitored = mapping.is_some_and(|track| track.is_monitored());
-        let recording_disabled = !channel.is_audio_track();
+        let armed =
+            mapping.is_some_and(|track| track.is_armed()) || self.recording.midi_arm() == Some(id);
+        let monitored =
+            mapping.is_some_and(|track| track.is_monitored()) || self.midi_monitored(id);
+        let recording_disabled = !channel.is_audio_track() && !channel.is_instrument();
         let arm_label = rec::track_toggle(
             crate::messages::Locale::get(cx),
             m::ARM.text(cx),
@@ -2177,6 +2179,8 @@ impl FoilApp {
                     .accessibility_label(arm_label.clone())
                     .tooltip(if recording_disabled {
                         m::RECORD_UNAVAILABLE.text(cx).into()
+                    } else if channel.is_instrument() {
+                        rec::MIDI_ARM_COMMAND.text(cx).into()
                     } else {
                         SharedString::from(arm_label)
                     })
@@ -2185,7 +2189,10 @@ impl FoilApp {
             .child(
                 button(timeline_id("header-monitor", id), "I")
                     .tab_stop(true)
-                    .disabled(recording_disabled || self.recording_busy() && !monitored)
+                    .disabled(
+                        recording_disabled
+                            || self.recording_busy() && (!monitored || channel.is_instrument()),
+                    )
                     .selected(monitored)
                     .toggled(monitored)
                     .when(monitored, |b| {
@@ -2196,6 +2203,8 @@ impl FoilApp {
                     .accessibility_label(monitor_label.clone())
                     .tooltip(if recording_disabled {
                         m::MONITOR_UNAVAILABLE.text(cx).into()
+                    } else if channel.is_instrument() {
+                        rec::MIDI_MONITOR_COMMAND.text(cx).into()
                     } else {
                         SharedString::from(monitor_label)
                     })
@@ -2470,6 +2479,18 @@ impl FoilApp {
         let visible_end = beats.end.min(axis.last());
         let visible_span = visible_end - visible_start;
         let (left, width) = axis.interval(visible_start, visible_end);
+        let fade_handles = selected
+            .then(|| {
+                self.fade_handles(
+                    clip,
+                    visible_start..visible_end,
+                    axis.x(visible_end) - axis.x(visible_start),
+                    gesture::clip_trim_insets(&beats, axis),
+                    &cx.weak_entity(),
+                    cx,
+                )
+            })
+            .flatten();
         let device_width =
             f64::from((axis.x(visible_end) - axis.x(visible_start)) * device_per_unit);
         let wav = WaveSpan::new(clip, &beats, visible_start..visible_end, device_width);
@@ -2486,7 +2507,14 @@ impl FoilApp {
             .as_ref()
             .and_then(|span| self.waveform_feedback(span, cx));
         let material = if let Some(span) = wav {
-            crate::editor::wav_material(Arc::clone(clip), beats, value, span, None, cx)
+            crate::editor::wav_material(
+                Arc::clone(clip),
+                visible_start..visible_end,
+                value,
+                span,
+                None,
+                cx,
+            )
         } else {
             let shown = if midi {
                 visible_start..visible_end
@@ -2611,6 +2639,7 @@ impl FoilApp {
                         .children(status),
                 )
                 .children(trim_handles)
+                .children(fade_handles)
                 .child(
                     canvas(
                         |_, _, _| {},

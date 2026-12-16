@@ -611,8 +611,54 @@ impl<const N: usize> Ramp<N> {
 #[derive(Clone, Copy, Default)]
 struct TrackRamps {
     fader: Ramp<4>,
-    clip: Ramp<1>,
-    clip_slot: Option<usize>,
+    clips: [ClipRamp; 2],
+}
+
+#[derive(Clone, Copy, Default)]
+struct ClipRamp {
+    gain: Ramp<1>,
+    slot: Option<usize>,
+}
+
+impl ClipRamp {
+    fn retarget(&mut self, slot: usize, controls: &Coefficients, frames: u32) {
+        let same_clip = self.slot == Some(slot);
+        self.gain.retarget(
+            [controls.clip_gain(slot)],
+            if same_clip { frames } else { 0 },
+        );
+        self.slot = Some(slot);
+    }
+}
+
+impl TrackRamps {
+    fn clear_clips(&mut self) {
+        for clip in &mut self.clips {
+            clip.slot = None;
+        }
+    }
+
+    fn retarget_clips(
+        &mut self,
+        main: usize,
+        auxiliary: Option<usize>,
+        controls: &Coefficients,
+        frames: u32,
+    ) {
+        // At the join the foreground clip becomes the previous auxiliary.
+        // Preserve both ramps by slot as they trade places.
+        if self.clips[1].slot == Some(main)
+            || (auxiliary.is_some() && self.clips[0].slot == auxiliary)
+        {
+            self.clips.swap(0, 1);
+        }
+        self.clips[0].retarget(main, controls, frames);
+        if let Some(auxiliary) = auxiliary {
+            self.clips[1].retarget(auxiliary, controls, frames);
+        } else {
+            self.clips[1].slot = None;
+        }
+    }
 }
 
 struct MixBlock<'a> {
@@ -695,7 +741,7 @@ impl Mixing {
                     .get(usize::from(old_ix))
                     .copied()
                     .unwrap_or_default();
-                track.clip_slot = None;
+                track.clear_clips();
             }
             self.force_snapshot = true;
         } else {
@@ -765,32 +811,54 @@ impl Mixing {
                             reading,
                             meter.serial,
                         );
-                        track.clip_slot = None;
+                        track.clear_clips();
                     }
-                    track.clip.retarget(
-                        [block.controls.clip_gain(span.clip_slot)],
-                        if track.clip_slot == Some(span.clip_slot) {
-                            self.ramp_frames
-                        } else {
-                            0
-                        },
+                    track.retarget_clips(
+                        span.clip_slot,
+                        span.auxiliary.map(|aux| aux.clip_slot),
+                        block.controls,
+                        self.ramp_frames,
                     );
-                    track.clip_slot = Some(span.clip_slot);
-                    let pan_slot = if span.mono { 2 } else { 0 };
-                    for (frame, &[in_l, in_r]) in (a - offset..b - offset).zip(&input[a..b]) {
-                        let fader = track.fader.next();
-                        let [clip] = track.clip.next();
-                        let signal = live.add(
-                            frame,
-                            fader,
-                            [
-                                in_l * clip * fader[pan_slot],
-                                in_r * clip * fader[pan_slot + 1],
-                            ],
-                        );
+                    let pan = if span.mono { 2 } else { 0 };
+                    let [main, peer] = &mut track.clips;
+                    let mut add = |frame, fader, input| {
+                        let signal = live.add(frame, fader, input);
                         reading.sample(signal, meter.serial);
-                        mixed[frame][0] += signal[0];
-                        mixed[frame][1] += signal[1];
+                        let mixed: &mut [f32; 2] = &mut mixed[frame];
+                        mixed[0] += signal[0];
+                        mixed[1] += signal[1];
+                    };
+                    let frames = a - offset..b - offset;
+                    if let Some(aux) = span.auxiliary {
+                        let other_pan = if aux.mono { 2 } else { 0 };
+                        let aux_start = aux.offset + a - span.start;
+                        let auxiliary = &page.auxiliary_samples[aux_start..][..b - a];
+                        for ((frame, &[l, r]), &[other_l, other_r]) in
+                            frames.zip(&input[a..b]).zip(auxiliary)
+                        {
+                            let fader = track.fader.next();
+                            let [clip] = main.gain.next();
+                            let [other_clip] = peer.gain.next();
+                            add(
+                                frame,
+                                fader,
+                                [
+                                    l * clip * fader[pan] + other_l * other_clip * fader[other_pan],
+                                    r * clip * fader[pan + 1]
+                                        + other_r * other_clip * fader[other_pan + 1],
+                                ],
+                            );
+                        }
+                    } else {
+                        for (frame, &[l, r]) in frames.zip(&input[a..b]) {
+                            let fader = track.fader.next();
+                            let [clip] = main.gain.next();
+                            add(
+                                frame,
+                                fader,
+                                [l * clip * fader[pan], r * clip * fader[pan + 1]],
+                            );
+                        }
                     }
                     pos = b - offset;
                 }
@@ -804,7 +872,7 @@ impl Mixing {
                     reading,
                     meter.serial,
                 );
-                track.clip_slot = None;
+                track.clear_clips();
             }
         }
         let master = &mut meter.readings[meter.track_count];
@@ -1120,7 +1188,7 @@ impl Renderer {
             self.click.tail = None;
             self.click.expected = None;
             for track in &mut self.mixing.tracks {
-                track.clip_slot = None;
+                track.clear_clips();
             }
             self.peaks = MeterFrame {
                 epoch,

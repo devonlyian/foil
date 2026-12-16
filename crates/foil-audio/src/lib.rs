@@ -61,6 +61,15 @@ pub(crate) struct ClipPlan {
     pub id: u64,
     pub range_ticks: Range<u64>,
     pub source: ClipSource,
+    pub fades: FadePlan,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FadePlan {
+    pub in_ticks: u64,
+    pub out_ticks: u64,
+    /// Parts of the outgoing crossfade before/after the end of this clip.
+    pub crossfade: Option<[u64; 2]>,
 }
 
 #[derive(Clone, Debug)]

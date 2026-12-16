@@ -107,6 +107,79 @@ fn fixture(
     })
 }
 
+#[gpui_kit::test]
+async fn takes_fade_controls_validate_cancel_drag_and_undo(cx: &mut TestAppContext) {
+    use crate::editor::fades::FadeTarget;
+    let dir = tempfile::tempdir().unwrap();
+    let path = wav(dir.path(), "fade-preview.wav", RATE, 48_000);
+    let (h, view) = open(cx).await;
+    import_at_start(cx, h, &view, path).await;
+    let clip = cx.update(|cx| view.read(cx).session.clips()[0].id());
+    let revision = cx.update(|cx| view.read(cx).session.revision());
+    let field: SharedString = format!("fade-value-{:?}", FadeTarget::In(clip)).into();
+    act(cx, h, |w, _| w.activate_window());
+    cx.run_until_parked();
+
+    act(cx, h, |w, cx| {
+        if w.try_find("inspector-heading").is_none() {
+            w.click("inspector", cx);
+        }
+        w.click(field.clone(), cx);
+        assert!(w.find("adjustment-input").visible());
+        w.input("1500", cx);
+        w.press("enter", cx);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert!(w.find("adjustment-input").visible());
+        assert_eq!(view.read(cx).session.revision(), revision);
+        w.press("escape", cx);
+        assert!(w.try_find("adjustment-input").is_none());
+
+        w.click(field.clone(), cx);
+        w.input("10.5", cx);
+        w.press("enter", cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| view.read(cx).session.clip(clip).unwrap().fades()),
+        Some((at(0.0105), Time::ZERO))
+    );
+
+    act(cx, h, |w, cx| {
+        w.press("f2", cx);
+        let handle: SharedString = format!("fade-handle-{:?}", FadeTarget::In(clip)).into();
+        let start = w.within("edit-material").find(handle).bounds().center();
+        w.pointer_down(start, MouseButton::Left, cx);
+        assert!(view.read(cx).adjustments.fade_drag.is_some());
+        w.pointer_move(start + point(px(40.), px(0.)), Some(MouseButton::Left), cx);
+        assert_eq!(view.read(cx).session.revision(), revision + 1);
+        assert!(view.read(cx).adjustments.fade_drag.is_some());
+        w.press("escape", cx);
+        w.pointer_up(start + point(px(40.), px(0.)), MouseButton::Left, cx);
+        assert!(view.read(cx).adjustments.fade_drag.is_none());
+        assert_eq!(
+            view.read(cx).session.clip(clip).unwrap().fades(),
+            Some((at(0.0105), Time::ZERO))
+        );
+        w.pointer_down(start, MouseButton::Left, cx);
+        w.pointer_move(start + point(px(56.), px(0.)), Some(MouseButton::Left), cx);
+        w.pointer_up(start + point(px(56.), px(0.)), MouseButton::Left, cx);
+        let edited = view.read(cx).session.clip(clip).unwrap().fades().unwrap().0;
+        assert!(edited > at(0.0105));
+        w.press(UNDO, cx);
+        assert_eq!(
+            view.read(cx).session.clip(clip).unwrap().fades(),
+            Some((at(0.0105), Time::ZERO))
+        );
+        w.press(UNDO, cx);
+        assert_eq!(
+            view.read(cx).session.clip(clip).unwrap().fades(),
+            Some((Time::ZERO, Time::ZERO))
+        );
+    });
+}
+
 async fn show_from_menu(cx: &mut TestAppContext, h: AnyWindowHandle) {
     act(cx, h, |w, cx| w.click("view", cx));
     cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_some())
@@ -540,6 +613,22 @@ async fn a_reopened_comp_renders_and_exports_the_same_take_boundary(cx: &mut Tes
         assert_eq!(source_at(app, a, 1.999), (a1, at(1.999)));
         assert_eq!(source_at(app, a, 2.), (a3, at(3.)));
         view.update(cx, |app, cx| app.execute(Command::Mute(b), w, cx));
+        let fade = view.read(cx).session.crossfades()[0];
+        let revision = view.read(cx).session.revision();
+        w.press("f2", cx);
+        next_frame(w, cx);
+        let target = format!("timeline-clip-{:?}", fade.right);
+        w.click(target.clone(), cx);
+        assert_eq!(view.read(cx).clip_id(), Some(fade.right));
+        assert!(view.read(cx).clip_input_allowed(w, cx));
+        assert_eq!(w.find(target).focused(), Some(true));
+        w.press("alt-right", cx);
+        assert!(view.read(cx).replacing());
+        next_frame(w, cx);
+        assert!(w.find("cancel-replace").visible());
+        assert_eq!(view.read(cx).session.revision(), revision);
+        w.press("escape", cx);
+        assert_eq!(view.read(cx).session.crossfades(), &[fade]);
     });
     let path = dir.path().join("comp.foil-recovery");
     let snapshot = cx.update(|cx| view.read(cx).session.to_project_file().unwrap());
@@ -548,6 +637,15 @@ async fn a_reopened_comp_renders_and_exports_the_same_take_boundary(cx: &mut Tes
     let media = file.resolve_media(Some(dir.path()), |path| check_file(path).ok());
     let session = Session::from_project_file(file, Some(dir.path()), media).unwrap();
     let boundary = 2 * u64::from(RATE);
+    let fade = session
+        .crossfades()
+        .iter()
+        .find(|fade| {
+            session.clip(fade.left).unwrap().channel() == a
+                && session.clip(fade.left).unwrap().time_range().unwrap().end == at(2.)
+        })
+        .expect("the comp kept its crossfade after reopening");
+    assert_eq!(fade.duration().frame_at(RATE).unwrap(), 240);
     let start = Time::from_frames(boundary - 2, RATE).unwrap();
     let end = Time::from_frames(boundary + 2, RATE).unwrap();
     let (mut engine, mut output) = AudioEngine::with_manual_output(RATE).unwrap();
@@ -557,10 +655,13 @@ async fn a_reopened_comp_renders_and_exports_the_same_take_boundary(cx: &mut Tes
     pump(&mut output);
     let mut rendered = [0.; 8];
     output.render(&mut rendered, 2);
-    assert!(rendered[0] > 0.);
-    assert!((rendered[4] - 3. * rendered[0]).abs() < 1e-6);
-    assert_eq!(rendered[0], rendered[2]);
-    assert_eq!(rendered[4], rendered[6]);
+    for (frame, &[left, right]) in rendered.as_chunks::<2>().0.iter().enumerate() {
+        let angle = std::f64::consts::FRAC_PI_2 * (118 + frame) as f64 / 239.;
+        let expected =
+            (0.125 * angle.cos() + 0.375 * angle.sin()) * std::f64::consts::FRAC_1_SQRT_2;
+        assert!((f64::from(left) - expected).abs() < 1e-6);
+        assert_eq!(left, right);
+    }
     let settings = ExportSettings {
         range: Some(Range { start, end }),
         rate_hz: RATE,

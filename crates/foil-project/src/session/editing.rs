@@ -12,6 +12,10 @@ use super::{
 };
 use crate::time::{TempoMap, Time};
 
+mod fades;
+use super::Crossfade;
+use fades::{FadeChanges, FadeIntent, FadePlacement};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selection {
     Clips(Vec<ClipId>),
@@ -54,6 +58,16 @@ pub enum Operation {
         track: ChannelId,
     },
     Delete(Selection),
+    SetFades {
+        clip: ClipId,
+        fade_in: Time,
+        fade_out: Time,
+    },
+    SetCrossfade {
+        left: ClipId,
+        right: ClipId,
+        duration: Time,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +111,7 @@ pub struct ClipClipboard {
     midi_width: Option<u64>,
     instrument_rows: Vec<bool>,
     pieces: Vec<CopiedPiece>,
+    crossfades: Vec<Crossfade>,
 }
 
 impl ClipClipboard {
@@ -163,6 +178,7 @@ enum SoundKind<P> {
         take: Option<TakeId>,
         gain: f32,
         source_start: Time,
+        fades: [u64; 2],
     },
     Midi {
         phrase: P,
@@ -184,11 +200,13 @@ impl<P> SoundKind<P> {
                 take,
                 gain,
                 source_start,
+                fades,
             } => SoundKind::Wav {
                 media,
                 take,
                 gain,
                 source_start,
+                fades,
             },
             Self::Midi {
                 phrase,
@@ -214,11 +232,13 @@ impl Sound<Arc<str>, Arc<MidiPhrase>> {
                 take,
                 gain,
                 source_start,
+                fades,
             } => SoundKind::Wav {
                 media: *media,
                 take: *take,
                 gain: *gain,
                 source_start: *source_start,
+                fades: *fades,
             },
             SoundKind::Midi {
                 phrase,
@@ -345,8 +365,22 @@ struct Piece<'a> {
 impl Piece<'_> {
     fn slice(mut self, time: Span, tempo: TempoMap) -> Result<Self, EditError> {
         match &mut self.sound.kind {
-            SoundKind::Wav { source_start, .. } => {
+            SoundKind::Wav {
+                source_start,
+                fades,
+                ..
+            } => {
                 *source_start = offset(*source_start, difference(time.start, self.time.start))?;
+                fades[0] = if time.start == self.time.start {
+                    fades[0].min(time.len())
+                } else {
+                    0
+                };
+                fades[1] = if time.end == self.time.end {
+                    fades[1].min(time.len() - fades[0])
+                } else {
+                    0
+                };
             }
             SoundKind::Midi { source_start, .. } => {
                 *source_start += i128::from(pulse(tempo, time.start)?)
@@ -363,6 +397,7 @@ impl Piece<'_> {
             take,
             gain,
             source_start,
+            fades: [fade_in, fade_out],
         } = self.sound.kind
         else {
             let tempo = *sources.session.tempo();
@@ -370,6 +405,9 @@ impl Piece<'_> {
                 .then_some(())
                 .ok_or(EditError::ClipBounds);
         };
+        if fade_in > self.time.len() || fade_out > self.time.len() - fade_in {
+            return Err(EditError::FadeBounds);
+        }
         let source_media = sources.media(media).ok_or(EditError::Invalid)?;
         let source = source_media.fingerprint();
         let rate = source.rate_hz();
@@ -548,6 +586,7 @@ impl Session {
             rectangular: layout.rectangular,
             midi_width,
             instrument_rows,
+            crossfades: fades::copy_crossfades(self, &pieces),
             pieces,
         })
     }
@@ -579,13 +618,18 @@ impl EditBasis {
             (
                 Material::Wav(media),
                 ClipSpan::Wav {
-                    source_start, take, ..
+                    source_start,
+                    take,
+                    fade_in_ticks,
+                    fade_out_ticks,
+                    ..
                 },
             ) => SoundKind::Wav {
                 media: *media,
                 take: *take,
                 gain: value,
                 source_start: *source_start,
+                fades: [*fade_in_ticks, *fade_out_ticks],
             },
             (Material::Midi(phrase), ClipSpan::Midi { length_pulses, .. }) => SoundKind::Midi {
                 phrase,
@@ -735,6 +779,7 @@ pub struct ClipPreview {
     replaced: Vec<(ChannelId, Range<Time>)>,
     replacement_count: usize,
     changed: bool,
+    fade_changes: Vec<ClipId>,
 }
 
 impl ClipPreview {
@@ -758,6 +803,11 @@ impl ClipPreview {
     pub const fn is_empty(&self) -> bool {
         !self.changed
     }
+
+    /// Clips whose existing fade will be removed or shortened.
+    pub fn fade_changes(&self) -> &[ClipId] {
+        &self.fade_changes
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -771,6 +821,8 @@ pub enum ClipAction {
     Delete,
     Record,
     Comp,
+    Fade,
+    Crossfade,
 }
 
 #[derive(Debug, Clone)]
@@ -788,6 +840,7 @@ pub struct ClipDelta {
     input_range: Option<Selection>,
     result_range: Option<Selection>,
     replacement_count: usize,
+    fades: FadeChanges,
 }
 
 impl ClipDelta {
@@ -826,6 +879,14 @@ impl ClipDelta {
     pub const fn replacement_count(&self) -> usize {
         self.replacement_count
     }
+
+    pub const fn hard_cut_count(&self) -> usize {
+        self.fades.hard_cuts
+    }
+
+    pub fn fade_changes(&self) -> &[ClipId] {
+        &self.fades.affected
+    }
 }
 
 struct Output<'a> {
@@ -844,6 +905,7 @@ struct Plan<'a> {
     aligned_results: Vec<(usize, Time, ClipId)>,
     input_range: Option<Layout>,
     result_range: Option<Layout>,
+    fade_intent: FadeIntent<'a>,
 }
 
 impl<'a> Plan<'a> {
@@ -857,11 +919,14 @@ impl<'a> Plan<'a> {
             aligned_results: Vec::new(),
             input_range: None,
             result_range: None,
+            fade_intent: FadeIntent::None,
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.originals.is_empty() && self.outputs.is_empty()
+        self.originals.is_empty()
+            && self.outputs.is_empty()
+            && !matches!(self.fade_intent, FadeIntent::Set { .. })
     }
 
     fn replacement_count(&self) -> usize {
@@ -1049,6 +1114,7 @@ impl<'a> Plan<'a> {
                 .collect(),
             replacement_count: self.replacement_count(),
             changed: !self.is_empty(),
+            fade_changes: Vec::new(),
         }
     }
 
@@ -1071,6 +1137,17 @@ impl<'a> Plan<'a> {
         before.sort_unstable_by_key(|(clip, _)| clip.id());
 
         let mut after = Vec::with_capacity(self.outputs.len());
+        let track_fades = !session.crossfades().is_empty()
+            || matches!(
+                self.fade_intent,
+                FadeIntent::Comp { .. } | FadeIntent::Set { .. }
+            )
+            || matches!(self.fade_intent, FadeIntent::Paste(fades) if !fades.is_empty())
+            || before.iter().any(|(clip, _)| {
+                clip.fades()
+                    .is_some_and(|(a, b)| a != Time::ZERO || b != Time::ZERO)
+            });
+        let mut placements = Vec::with_capacity(if track_fades { self.outputs.len() } else { 0 });
         let mut next_clip = session.next_clip;
         let mut next_event = session.next_event;
         let mut names = None;
@@ -1093,6 +1170,7 @@ impl<'a> Plan<'a> {
                     take,
                     gain,
                     source_start,
+                    fades: [fade_in_ticks, fade_out_ticks],
                 } => {
                     let rate_hz = sources
                         .media(media)
@@ -1105,6 +1183,8 @@ impl<'a> Plan<'a> {
                             source_start,
                             rate_hz,
                             take,
+                            fade_in_ticks,
+                            fade_out_ticks,
                         },
                         Material::Wav(media),
                         gain,
@@ -1136,6 +1216,13 @@ impl<'a> Plan<'a> {
                     )
                 }
             };
+            if track_fades {
+                placements.push(FadePlacement {
+                    source: sound.id,
+                    id,
+                    result: output.result,
+                });
+            }
             after.push((
                 Arc::new(Clip {
                     id,
@@ -1154,6 +1241,14 @@ impl<'a> Plan<'a> {
         }
         after.sort_unstable_by_key(|(clip, _)| clip.id());
         result.sort_unstable();
+        let fades = fades::reconcile(
+            sources,
+            self.action,
+            self.fade_intent,
+            &before,
+            &after,
+            &placements,
+        )?;
         Ok(ClipDelta {
             action: self.action,
             after_end: remaining_end(session, &before, new_end),
@@ -1169,6 +1264,7 @@ impl<'a> Plan<'a> {
                 .result_range
                 .map(|layout| basis.range_selection(layout)),
             replacement_count,
+            fades,
         })
     }
 }
@@ -1210,7 +1306,24 @@ impl Layout {
 
 impl EditBasis {
     pub fn preview(&self, session: &Session, edit: &ClipEdit) -> Result<ClipPreview, EditError> {
-        Ok(self.calculate(session, edit)?.preview(self))
+        let plan = self.calculate(session, edit)?;
+        let mut preview = plan.preview(self);
+        if matches!(plan.fade_intent, FadeIntent::Set { .. })
+            || !session.crossfades().is_empty()
+            || plan.originals.iter().any(|&pos| {
+                session.clips()[self.entry(pos).clip_index]
+                    .fades()
+                    .is_some_and(|(a, b)| a != Time::ZERO || b != Time::ZERO)
+            })
+            || matches!(plan.fade_intent, FadeIntent::Paste(fades) if !fades.is_empty())
+        {
+            let delta = plan.into_delta(self, &EditSources::existing(session))?;
+            preview.changed = !delta.before.is_empty()
+                || !delta.after.is_empty()
+                || delta.fades.crossfades.is_some();
+            preview.fade_changes = delta.fades.affected;
+        }
+        Ok(preview)
     }
 
     fn range_selection(&self, layout: Layout) -> Selection {
@@ -1427,6 +1540,7 @@ impl EditBasis {
                     })
                     .transpose()?;
                 let mut plan = Plan::new(ClipAction::Paste);
+                plan.fade_intent = FadeIntent::Paste(&content.crossfades);
                 for copied in &content.pieces {
                     let time = if copied.sound.kind.is_midi() {
                         let start = shift_pulse(midi_at, i128::from(copied.offset))?;
@@ -1450,6 +1564,75 @@ impl EditBasis {
                 }
                 plan.place(self, Some(layout), midi_time, &[]);
                 plan.retain_survivors(self, session, &[])?;
+                plan
+            }
+            Operation::SetFades {
+                clip,
+                fade_in,
+                fade_out,
+            } => {
+                let mut plan = Plan::new(ClipAction::Fade);
+                let position = self.position(*clip)?;
+                let mut piece = self.piece(session, position)?;
+                let SoundKind::Wav { fades, .. } = &mut piece.sound.kind else {
+                    return Err(EditError::FadeBounds);
+                };
+                let next = [fade_in.ticks(), fade_out.ticks()];
+                if session.crossfades().iter().any(|fade| {
+                    (fade.left == *clip
+                        && *fade_out == Time::ZERO
+                        && next[0] > piece.time.len() - fade.before_ticks)
+                        || (fade.right == *clip
+                            && *fade_in == Time::ZERO
+                            && next[1] > piece.time.len() - fade.after_ticks)
+                }) {
+                    return Err(EditError::FadeBounds);
+                }
+                if *fades != next {
+                    *fades = next;
+                    plan.originals.push(position);
+                    plan.input_ids.push(*clip);
+                    plan.add(piece, true, true);
+                }
+                plan
+            }
+            Operation::SetCrossfade {
+                left,
+                right,
+                duration,
+            } => {
+                let mut plan = Plan::new(ClipAction::Crossfade);
+                session
+                    .fade_edges(*left, *right)
+                    .ok_or(EditError::CrossfadeBoundary)?;
+                let previous = session
+                    .crossfades()
+                    .binary_search_by_key(&(*left, *right), |fade| fade.pair())
+                    .ok()
+                    .map_or(Time::ZERO, |ix| session.crossfades()[ix].duration());
+                if previous == *duration {
+                    return Ok(plan);
+                }
+                plan.fade_intent = FadeIntent::Set {
+                    left: *left,
+                    right: *right,
+                    duration: duration.ticks(),
+                };
+                for (id, edge) in [(*left, 1), (*right, 0)] {
+                    plan.input_ids.push(id);
+                    let position = self.position(id)?;
+                    let mut piece = self.piece(session, position)?;
+                    plan.aligned_results.push((piece.row, piece.time.start, id));
+                    if *duration != Time::ZERO
+                        && let SoundKind::Wav { fades, .. } = &mut piece.sound.kind
+                        && fades[edge] != 0
+                    {
+                        fades[edge] = 0;
+                        plan.originals.push(position);
+                        plan.add(piece, true, false);
+                    }
+                }
+                plan.originals.sort_unstable();
                 plan
             }
             Operation::Delete(selection) => {
@@ -1601,8 +1784,11 @@ impl Session {
         if plan.is_empty() {
             return Ok(None);
         }
-        plan.into_delta(&basis, &EditSources::existing(self))
-            .map(Some)
+        let delta = plan.into_delta(&basis, &EditSources::existing(self))?;
+        Ok((!delta.before.is_empty()
+            || !delta.after.is_empty()
+            || delta.fades.crossfades.is_some())
+        .then_some(delta))
     }
 
     pub(super) fn prepare_take_clips<'a>(
@@ -1615,7 +1801,9 @@ impl Session {
     ) -> Result<Option<(ClipDelta, Vec<Take>)>, EditError> {
         let basis = self.edit_basis();
         let mut plan = Plan::new(action);
+        let mut track_count = 0;
         for (take, range) in targets {
+            track_count += 1;
             let row = basis.track(take.track(), 1)?;
             let time = Span::new(range.start, range.end)?;
             let channel = self
@@ -1630,6 +1818,7 @@ impl Session {
                         media: take.media(),
                         take: Some(take.id()),
                         gain: take.gain_db(),
+                        fades: [0; 2],
                         source_start: take
                             .source_start_at(time.start)
                             .ok_or(EditError::ClipBounds)?,
@@ -1686,6 +1875,9 @@ impl Session {
         if plan.is_empty() {
             return Ok(None);
         }
+        if action == ClipAction::Comp {
+            plan.fade_intent = FadeIntent::Comp { track_count };
+        }
         plan.outputs
             .sort_unstable_by_key(|out| (out.piece.row, out.piece.time.start));
         plan.place(&basis, None, None, &[]);
@@ -1741,28 +1933,33 @@ impl Session {
         } else {
             (&delta.after, &delta.before, delta.before_end)
         };
-        let mut merged = Vec::with_capacity(self.clips.len() - removed.len() + added.len());
-        let mut removed = removed.iter().peekable();
-        let mut added = added.iter().peekable();
-        for clip in std::mem::take(&mut self.clips) {
-            while let Some((added, gain)) = added.next_if(|(item, _)| item.id() <= clip.id()) {
-                self.mix.values.insert(added.param(), *gain);
-                merged.push(Arc::clone(added));
+        if !removed.is_empty() || !added.is_empty() {
+            let mut merged = Vec::with_capacity(self.clips.len() - removed.len() + added.len());
+            let mut removed = removed.iter().peekable();
+            let mut added = added.iter().peekable();
+            for clip in std::mem::take(&mut self.clips) {
+                while let Some((added, gain)) = added.next_if(|(item, _)| item.id() <= clip.id()) {
+                    self.mix.values.insert(added.param(), *gain);
+                    merged.push(Arc::clone(added));
+                }
+                if removed
+                    .next_if(|(item, _)| item.id() == clip.id())
+                    .is_none()
+                {
+                    merged.push(clip);
+                } else if merged.last().is_none_or(|item| item.id() != clip.id()) {
+                    self.mix.values.remove(&clip.param());
+                }
             }
-            if removed
-                .next_if(|(item, _)| item.id() == clip.id())
-                .is_none()
-            {
-                merged.push(clip);
-            } else if merged.last().is_none_or(|item| item.id() != clip.id()) {
-                self.mix.values.remove(&clip.param());
-            }
+            merged.extend(added.map(|(clip, gain)| {
+                self.mix.values.insert(clip.param(), *gain);
+                Arc::clone(clip)
+            }));
+            self.clips = merged;
         }
-        merged.extend(added.map(|(clip, gain)| {
-            self.mix.values.insert(clip.param(), *gain);
-            Arc::clone(clip)
-        }));
-        self.clips = merged;
+        if let Some((before, after)) = &delta.fades.crossfades {
+            self.crossfades = Arc::clone(if forward { after } else { before });
+        }
         self.end_time = end;
         self.next_clip = self.next_clip.max(delta.next_clip);
         self.next_event = self.next_event.max(delta.next_event);

@@ -157,6 +157,88 @@ pub(crate) const USE_SELECTION: Message = Message::new("Use selection", "선택 
 pub(crate) const RECORDING_INPUT: Message = Message::new("Recording input", "녹음 입력");
 pub(crate) const RECORDED_INPUT: Message = Message::new("Recorded input", "녹음된 입력");
 pub(crate) const RECORD_SHORTCUT: Message = Message::new("Record (R)", "녹음 (R)");
+pub(crate) const MIDI_INPUT: Message = Message::new("MIDI input", "MIDI 입력");
+pub(crate) const MIDI_KEYBOARD: Message = Message::new("Computer keyboard", "컴퓨터 키보드");
+pub(crate) const MIDI_PORT: Message = Message::new("MIDI port", "MIDI 포트");
+pub(crate) const MIDI_NO_PORTS: Message = Message::new("No MIDI ports found", "MIDI 포트 없음");
+pub(crate) const MIDI_SELECT_PORT: Message = Message::new("Select a MIDI port", "MIDI 포트 선택");
+pub(crate) const MIDI_SELECT_INPUT: Message = Message::new("Select a MIDI input", "MIDI 입력 선택");
+pub(crate) const MIDI_ALL: Message = Message::new("All", "전체");
+pub(crate) const MIDI_CHANNEL: Message = Message::new("MIDI channel", "MIDI 채널");
+pub(crate) const MIDI_NORMAL_MODE: Message = Message::new("Linear recording", "일반 녹음");
+pub(crate) const MIDI_LOOP_MODE: Message = Message::new("Loop recording", "루프 녹음");
+pub(crate) const MIDI_MERGE: Message = Message::new("Merge", "병합");
+pub(crate) const MIDI_TAKES: Message = Message::new("Takes", "테이크");
+pub(crate) const MIDI_REPLACE: Message = Message::new("Replace", "교체");
+pub(crate) const MIDI_PORT_LOST: Message = Message::new(
+    "The MIDI port is unavailable. Refresh inputs and reselect the port.",
+    "MIDI 포트를 사용할 수 없습니다. 입력 목록을 새로 고친 뒤 포트를 다시 선택하세요.",
+);
+pub(crate) const MIDI_CONNECTING: Message =
+    Message::new("Connecting to MIDI input…", "MIDI 입력 연결 중…");
+pub(crate) const MIDI_TIMING_ESTIMATED: Message =
+    Message::new("MIDI timing is estimated", "MIDI 입력 시각은 추정값입니다");
+
+pub(crate) fn midi_dropped(locale: Locale, events: u64) -> String {
+    sentence!(
+        locale,
+        "MIDI events lost: {events}",
+        "누락된 MIDI 이벤트: {events}개"
+    )
+}
+pub(crate) const MIDI_VELOCITY: Message = Message::new("Key velocity", "건반 벨로시티");
+pub(crate) const MIDI_INVALID_VELOCITY: Message = Message::new(
+    "Enter a key velocity from 1 to 127.",
+    "건반 벨로시티를 1에서 127 사이로 입력하세요.",
+);
+pub(crate) const MIDI_ARM_COMMAND: Message =
+    Message::new("Arm selected track (R)", "선택 트랙 녹음 준비 (R)");
+pub(crate) const MIDI_MONITOR_COMMAND: Message =
+    Message::new("Monitor selected track (I)", "선택 트랙 입력 듣기 (I)");
+pub(crate) const MIDI_PLAY_KEYS: Message = Message::new("Play keys", "건반 연주");
+pub(crate) const MIDI_STOP_KEYS: Message = Message::new("Stop playing keys", "건반 연주 끄기");
+pub(crate) const MIDI_KEYS_HINT: Message = Message::new(
+    "A W S E D F T G Y H U J K · Z/X change octave",
+    "A W S E D F T G Y H U J K · Z/X로 옥타브 이동",
+);
+pub(crate) const MIDI_INPUT_ERROR: Message = Message::new(
+    "Couldn’t use the MIDI input. Check Recording setup.",
+    "MIDI 입력을 사용할 수 없습니다. 녹음 설정을 확인하세요.",
+);
+
+pub(crate) const fn midi_mode(mode: foil_project::session::midi::MidiRecordMode) -> Message {
+    use foil_project::session::midi::MidiRecordMode::{Merge, Replace, Takes};
+    match mode {
+        Merge => MIDI_MERGE,
+        Takes => MIDI_TAKES,
+        Replace => MIDI_REPLACE,
+    }
+}
+
+pub(crate) fn midi_source(locale: Locale, source: &foil_audio::MidiInputSource) -> &str {
+    match source {
+        foil_audio::MidiInputSource::ComputerKeyboard => MIDI_KEYBOARD.in_locale(locale),
+        foil_audio::MidiInputSource::Port(port) => &port.name,
+    }
+}
+
+pub(crate) fn midi_summary(
+    locale: Locale,
+    source: &foil_audio::MidiInputSource,
+    mode: foil_project::session::midi::MidiRecordMode,
+) -> String {
+    let source = midi_source(locale, source);
+    let mode = midi_mode(mode).in_locale(locale);
+    sentence!(locale, "MIDI: {source} · {mode}", "MIDI: {source} · {mode}")
+}
+
+pub(crate) fn midi_preserved(locale: Locale, from: &str, to: &str, passes: usize) -> String {
+    sentence!(
+        locale,
+        "Kept range: {from}–{to} · Passes: {passes}",
+        "보존 구간: {from}–{to} · 패스 {passes}회"
+    )
+}
 
 pub(crate) fn count_in_remaining(locale: Locale, beats: u8) -> String {
     sentence!(locale, "Count-in {beats}", "카운트인 {beats}박")

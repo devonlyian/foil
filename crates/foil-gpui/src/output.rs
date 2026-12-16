@@ -377,7 +377,16 @@ impl FoilApp {
         let Some(audio) = &mut self.audio else {
             return false;
         };
+        let previous_midi_error = audio.status.midi_last_error.clone();
         let (changed, clear_monitors, input_error) = audio.poll(cx.background_executor().now());
+        let midi_error = audio.status.midi_last_error.as_ref().is_some_and(|error| {
+            previous_midi_error.as_ref().is_none_or(|previous| {
+                previous != error
+                    // A port retry can fail with the same diagnostic without publishing
+                    // an intermediate successful connection.
+                    || audio.status.midi_input.is_none() && !Arc::ptr_eq(previous, error)
+            })
+        });
         if audio.project_ready {
             self.transport.beat = self.session.tempo().beat_at(audio.status.position());
         }
@@ -389,7 +398,11 @@ impl FoilApp {
             audio.status.state,
             PlaybackState::Opening | PlaybackState::Buffering
         ) || self.recording_busy();
+        if midi_error {
+            self.observe_midi_fault(cx);
+        }
         if clear_monitors {
+            self.release_performance_notes(cx);
             self.clear_input_monitors();
         }
         if let Some(error) = input_error {
@@ -482,6 +495,7 @@ impl FoilApp {
             }
             self.cancel_clip_gesture(cx);
             self.cancel_piano_gesture(cx);
+            self.release_performance_notes(cx);
             cx.notify();
         }
     }

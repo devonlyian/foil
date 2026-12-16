@@ -20,7 +20,10 @@ use crate::{
 };
 
 mod form;
+mod performance;
 mod surface;
+
+actions!(foil_piano, [ToggleKeyboardPerformance]);
 
 const GRID: u64 = MIDI_PPQ / 4;
 const BAR: u64 = MIDI_PPQ * TempoMap::BEATS_PER_BAR as u64;
@@ -166,6 +169,7 @@ pub(crate) struct PianoState {
     focus: FocusHandle,
     list_focus: FocusHandle,
     form: form::PianoForm,
+    performance: performance::Performance,
     _blur: Subscription,
 }
 
@@ -174,6 +178,7 @@ impl PianoState {
         let focus = cx.focus_handle().tab_stop(true);
         let blur = cx.on_focus_out(&focus, window, |app, _, _, cx| {
             app.cancel_piano_gesture(cx);
+            app.release_performance_notes(cx);
         });
         Self {
             clip: None,
@@ -191,6 +196,7 @@ impl PianoState {
             focus,
             list_focus: cx.focus_handle().tab_stop(true),
             form: form::PianoForm::new(window, cx),
+            performance: performance::Performance::new(window, cx),
             _blur: blur,
         }
     }

@@ -9,7 +9,7 @@ use crate::{
         NewProject, Next, OpenProject, SaveProject, SaveProjectAs,
     },
     editor::{
-        piano::PianoState,
+        piano::{PianoState, ToggleKeyboardPerformance},
         takes::{ShowTakes, TakesState},
     },
     import::{AddToTrack, ImportMidi, ImportState, ImportWav},
@@ -89,6 +89,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         ),
         KeyBinding::new("r", StartRecording { keyboard: true }, Some("Foil")),
         KeyBinding::new("r", NoAction, Some("Input")),
+        KeyBinding::new("i", NoAction, Some("Input")),
     ]);
     let (undo, redo) = if cfg!(target_os = "macos") {
         ("cmd-z", "cmd-shift-z")
@@ -258,6 +259,10 @@ impl FoilApp {
                 if !w.is_window_active() {
                     app.cancel_clip_gesture(cx);
                     app.cancel_piano_gesture(cx);
+                    if app.adjustments.fade_drag.take().is_some() {
+                        cx.notify();
+                    }
+                    app.release_performance_notes(cx);
                     app.cancel_take_selection(cx);
                 }
             })
@@ -265,6 +270,7 @@ impl FoilApp {
         let bounds = cx.observe_window_bounds(window, |app, w, cx| {
             app.cancel_clip_gesture(cx);
             app.cancel_piano_gesture(cx);
+            app.adjustments.fade_drag = None;
             app.resize_timeline(w);
             app.refresh_waveforms(w);
             cx.notify();
@@ -538,6 +544,7 @@ impl FoilApp {
             return;
         }
         if self.selected != id {
+            self.release_performance_notes(cx);
             self.end_adjustment_drag(window, cx);
         }
         self.selected = id;
@@ -950,6 +957,8 @@ impl FoilApp {
         let click = self.recording.click();
         let loop_enabled = !demo && !busy && self.play_end_beat() > 0.;
         let add_instrument = self.allows_midi_creation();
+        let instrument = self.selected_instrument();
+        let performance = self.keyboard_performance();
         let view = button("view", m::VIEW.text(cx))
             .track_focus(&self.settings.trigger)
             .dropdown_menu(move |mut menu, _, cx| {
@@ -977,6 +986,18 @@ impl FoilApp {
                             Box::new(RecordingSetup),
                             !busy,
                         )
+                        .map(|menu| {
+                            if instrument {
+                                menu.menu_with_check_and_disabled(
+                                    m::recording::MIDI_PLAY_KEYS.text(cx),
+                                    performance,
+                                    Box::new(ToggleKeyboardPerformance),
+                                    busy,
+                                )
+                            } else {
+                                menu
+                            }
+                        })
                         .menu_with_enable(
                             m::transport::RECORD.text(cx),
                             Box::new(StartRecording { keyboard: false }),
@@ -1134,6 +1155,7 @@ impl FoilApp {
                 )
             })
             .child(view)
+            .when(instrument, |bar| bar.child(self.performance_button(cx)))
             .when(self.recording_report_available(), |bar| {
                 bar.child(
                     button("recording-report", m::recording::STOP_DETAILS.text(cx))
@@ -1542,7 +1564,7 @@ impl Render for FoilApp {
                 },
             )
             .on_key_down(cx.listener(|app, event: &KeyDownEvent, w, cx| {
-                if event.keystroke.key == "r"
+                if matches!(event.keystroke.key.as_str(), "r" | "i")
                     && !event.keystroke.modifiers.modified()
                     && !app.recording_modal()
                     && !app.audio_modal()
@@ -1556,10 +1578,22 @@ impl Render for FoilApp {
                     && !app.composing(cx)
                 {
                     if !event.is_held {
-                        app.request_recording(w, cx);
+                        match event.keystroke.key.as_str() {
+                            "i" if app.selected.is_source() => {
+                                app.toggle_track_monitor(app.selected, w, cx)
+                            }
+                            "r" if app.selected_instrument() => {
+                                app.toggle_track_arm(app.selected, w, cx)
+                            }
+                            "r" => app.request_recording(w, cx),
+                            _ => return,
+                        }
                     }
                     cx.stop_propagation();
                 }
+            }))
+            .on_action(cx.listener(|app, _: &ToggleKeyboardPerformance, w, cx| {
+                app.toggle_performance(w, cx)
             }))
             .on_action(cx.listener(|app, _: &AddAudioTrack, w, cx| app.add_audio_track(w, cx)))
             .on_action(cx.listener(|app, _: &AddInstrumentTrack, w, cx| {
@@ -1749,6 +1783,7 @@ impl Render for FoilApp {
             .child(self.body(l, window, cx))
             .child(self.footer(l, cx))
             .children(self.mixer_overlay(window, cx))
+            .children(self.fade_events(cx))
             .children(self.numeric_overlay(window, cx))
             .children(self.piano_overlay(cx))
             .children(self.import_overlay(cx))

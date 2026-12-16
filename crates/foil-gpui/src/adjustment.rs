@@ -1,9 +1,13 @@
 use crate::{
     arrange::{FoilApp, button, column, row, text_input},
+    editor::fades::{FadeDrag, FadeTarget, milliseconds},
     messages::{Locale, adjustment as m, transport},
     theme::{MONO, palette, unit},
 };
-use foil_project::session::{ChannelId, ClipId, Command, Param, Session};
+use foil_project::{
+    session::{ChannelId, ClipId, Command, EditError, Param, Session},
+    time::Time,
+};
 use gpui_kit::{
     base::{FocusTrapElement as _, Slider, SliderIndicator, SliderThumb, SliderTrack},
     component::{
@@ -290,12 +294,15 @@ impl Render for SliderDrag {
 enum NumericTarget {
     Parameter(ControlId),
     Tempo,
+    Fade(FadeTarget, u64),
 }
 
 struct NumericEdit {
     target: NumericTarget,
     restore: Option<FocusHandle>,
     invalid: bool,
+    fade_error: Option<EditError>,
+    fade_impact: Vec<ClipId>,
 }
 
 pub(crate) struct Adjustments {
@@ -304,6 +311,7 @@ pub(crate) struct Adjustments {
     pointer: Option<PointerDrag>,
     releasing: Option<ControlId>,
     live: Option<LiveValue>,
+    pub(crate) fade_drag: Option<FadeDrag>,
     input: Entity<InputState>,
     entry: Option<NumericEdit>,
     trap: FocusHandle,
@@ -326,6 +334,28 @@ impl Adjustments {
                     cx.notify();
                 }
                 InputEvent::Change => {
+                    if let Some(NumericEdit {
+                        target: NumericTarget::Fade(target, revision),
+                        ..
+                    }) = &app.adjustments.entry
+                    {
+                        let value = input.read(cx).value();
+                        let result = target.check(&app.session, *revision, &value);
+                        if let Some(entry) = &mut app.adjustments.entry {
+                            entry.invalid = result.is_err();
+                            match result {
+                                Ok((_, affected)) => {
+                                    entry.fade_error = None;
+                                    entry.fade_impact = affected;
+                                }
+                                Err(error) => {
+                                    entry.fade_error = Some(error);
+                                    entry.fade_impact.clear();
+                                }
+                            }
+                            cx.notify();
+                        }
+                    }
                     if let Some(entry) = &mut app.adjustments.entry
                         && entry.target == NumericTarget::Tempo
                         && std::mem::take(&mut entry.invalid)
@@ -341,6 +371,7 @@ impl Adjustments {
             pointer: None,
             releasing: None,
             live: None,
+            fade_drag: None,
             input,
             entry: None,
             trap: cx.focus_handle(),
@@ -443,7 +474,10 @@ impl Adjustments {
     }
 
     pub(crate) fn dragging(&self) -> bool {
-        self.pointer.is_some() || self.releasing.is_some() || self.live.is_some()
+        self.pointer.is_some()
+            || self.releasing.is_some()
+            || self.live.is_some()
+            || self.fade_drag.is_some()
     }
 
     pub(crate) fn composing(&self, cx: &App) -> bool {
@@ -500,6 +534,7 @@ impl FoilApp {
             .as_ref()
             .is_some_and(|entry| {
                 matches!(entry.target, NumericTarget::Parameter(control) if !self.adjustments.controls.contains_key(&control))
+                    || matches!(entry.target, NumericTarget::Fade(_, revision) if revision != self.session.revision())
             })
         {
             self.adjustments.entry = None;
@@ -589,8 +624,9 @@ impl FoilApp {
         let pointer = self.adjustments.pointer.take().map(|drag| drag.control);
         let releasing = self.adjustments.releasing.take();
         let live = self.adjustments.live.take().map(|live| live.control);
+        let fade_canceled = self.adjustments.fade_drag.take().is_some();
         let Some(control) = live.or(releasing).or(pointer) else {
-            return false;
+            return fade_canceled;
         };
         if pointer.is_some() {
             cx.stop_active_drag(window);
@@ -950,6 +986,25 @@ impl FoilApp {
         );
     }
 
+    pub(crate) fn open_fade_numeric(
+        &mut self,
+        target: FadeTarget,
+        value: Time,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refuse_during_recording(cx) || self.replacing() || self.adjustments.editing() {
+            return;
+        }
+        self.end_adjustment_drag(window, cx);
+        self.begin_numeric(
+            NumericTarget::Fade(target, self.session.revision()),
+            milliseconds(value).to_string(),
+            window,
+            cx,
+        );
+    }
+
     fn open_tempo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.is_demo() || self.refuse_during_recording(cx) || self.replacing() {
             return;
@@ -974,10 +1029,12 @@ impl FoilApp {
         self.adjustments.entry = Some(NumericEdit {
             target,
             restore: match target {
-                NumericTarget::Parameter(_) => window.focused(cx),
+                NumericTarget::Parameter(_) | NumericTarget::Fade(..) => window.focused(cx),
                 NumericTarget::Tempo => Some(self.adjustments.tempo_focus.clone()),
             },
             invalid: false,
+            fade_error: None,
+            fade_impact: Vec::new(),
         });
         self.adjustments.input.update(cx, |input, cx| {
             input.set_value(value, window, cx);
@@ -1017,6 +1074,15 @@ impl FoilApp {
                 .parse::<std::num::NonZeroU16>()
                 .ok()
                 .map(|bpm| Command::SetTempo(bpm.get())),
+            NumericTarget::Fade(target, revision) => {
+                match target.check(&self.session, revision, &value) {
+                    Ok((command, _)) => Some(command),
+                    Err(error) => {
+                        entry.fade_error = Some(error);
+                        None
+                    }
+                }
+            }
         };
         let Some(command) = command else {
             if !entry.invalid {
@@ -1031,6 +1097,7 @@ impl FoilApp {
         let unchanged = match command {
             Command::Set(param, value) => self.session.value(param) == Some(value),
             Command::SetTempo(bpm) => self.session.tempo().bpm() == bpm,
+            Command::EditClips(_) => false,
             _ => unreachable!("numeric editors only set parameters or tempo"),
         };
         self.close_numeric(window, cx);
@@ -1133,13 +1200,48 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let entry = self.adjustments.entry.as_ref()?;
-        let NumericTarget::Parameter(control) = entry.target else {
-            return None;
+        let locale = Locale::get(cx);
+        let (title, help) = match entry.target {
+            NumericTarget::Parameter(control) => {
+                let param = control.0;
+                let (min, max) = param.bounds();
+                (
+                    self.adjustments.controls[&control].name.clone(),
+                    m::allowed(
+                        locale,
+                        min,
+                        max,
+                        suffix(param),
+                        param.integral(),
+                        entry.invalid,
+                    ),
+                )
+            }
+            NumericTarget::Fade(target, _) => {
+                let (_, maximum) = target.value(&self.session).ok()?;
+                let help = if let Some(EditError::Invalid) = &entry.fade_error {
+                    m::MS_INPUT.text(cx).to_owned()
+                } else if let Some(error) = &entry.fade_error {
+                    crate::messages::clip_edit::edit_error(locale, error)
+                } else if entry.invalid {
+                    m::MS_INPUT.text(cx).to_owned()
+                } else if !entry.fade_impact.is_empty() {
+                    let clips = entry
+                        .fade_impact
+                        .iter()
+                        .filter_map(|&id| self.session.clip(id))
+                        .map(|clip| clip.name())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    m::affected_fades(locale, &clips)
+                } else {
+                    m::fade_limit(locale, milliseconds(maximum))
+                };
+                (target.caption(&self.session, cx)?.into(), help)
+            }
+            NumericTarget::Tempo => return None,
         };
-        let param = control.0;
-        let (min, max) = param.bounds();
         let p = palette(cx);
-        let title = self.adjustments.controls[&control].name.clone();
         Some(
             div()
                 .absolute()
@@ -1188,14 +1290,7 @@ impl FoilApp {
                                         .border_color(p.danger)
                                         .pl_2()
                                 })
-                                .child(m::allowed(
-                                    crate::messages::Locale::get(cx),
-                                    min,
-                                    max,
-                                    suffix(param),
-                                    param.integral(),
-                                    entry.invalid,
-                                )),
+                                .child(help),
                         )
                         .child(
                             row()

@@ -388,6 +388,8 @@ async fn real_clip_edges_trim_and_shift_temporarily_bypasses_snap(cx: &mut TestA
     .await;
     let (id, track) = rows[0];
     let (other, lower) = rows[1];
+    act(cx, h, |w, _| w.activate_window());
+    cx.run_until_parked();
     act(cx, h, |w, cx| {
         let edge = point(px(2.), px(0.));
         let b = clip_bounds(w, id);
@@ -443,6 +445,19 @@ async fn real_clip_edges_trim_and_shift_temporarily_bypasses_snap(cx: &mut TestA
         w.drag(from, shift_x(w, from, 0.16), cx);
         assert_span(view.read(cx), id, lower, 1.75..6.75, 0.5..5.5);
         assert_span(view.read(cx), other, lower, 0.0..0.5, 0.0..0.5);
+
+        // The fade control has its own hit zone and does not move either clip edge.
+        let from = w
+            .within(clip_key(id))
+            .find(format!("fade-handle-In({id:?})"))
+            .bounds()
+            .center();
+        w.drag(from, shift_x(w, from, 0.5), cx);
+        let app = view.read(cx);
+        assert_span(app, id, lower, 1.75..6.75, 0.5..5.5);
+        let (fade_in, fade_out) = app.session.clip(id).unwrap().fades().unwrap();
+        assert!(fade_in > Time::ZERO);
+        assert_eq!(fade_out, Time::ZERO);
     });
 }
 

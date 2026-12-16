@@ -19,6 +19,7 @@ use crate::{
 };
 
 pub mod editing;
+mod fades;
 #[cfg(test)]
 mod fixtures;
 mod import;
@@ -28,6 +29,7 @@ pub mod storage;
 mod takes;
 
 use editing::ClipEdit;
+pub use fades::Crossfade;
 use media::MediaRelink;
 use midi::{MidiEdit, MidiPhrase, PIANO_NAME};
 pub use takes::{CompSelection, RecordDelta, RecordedPass, RecordedTrack, Take, TakeId, TakeKind};
@@ -211,6 +213,8 @@ pub(crate) enum ClipSpan {
         source_start: Time,
         rate_hz: u32,
         take: Option<TakeId>,
+        fade_in_ticks: u64,
+        fade_out_ticks: u64,
     },
     Midi {
         start_pulse: u64,
@@ -298,6 +302,21 @@ impl Clip {
         match &self.span {
             ClipSpan::Demo(_) => None,
             ClipSpan::Wav { time, .. } | ClipSpan::Midi { time, .. } => Some(time.clone()),
+        }
+    }
+
+    /// The lengths of the standalone in/out fades on a WAV clip.
+    pub fn fades(&self) -> Option<(Time, Time)> {
+        match self.span {
+            ClipSpan::Wav {
+                fade_in_ticks,
+                fade_out_ticks,
+                ..
+            } => Some((
+                Time::from_ticks(fade_in_ticks),
+                Time::from_ticks(fade_out_ticks),
+            )),
+            _ => None,
         }
     }
 
@@ -404,6 +423,7 @@ pub struct Session {
     media: Vec<MediaSource>,
     takes: Vec<Take>,
     midi_takes: Vec<midi::MidiTake>,
+    crossfades: Arc<[Crossfade]>,
     tempo: TempoMap,
     end_time: Time,
     saved: Mix,
@@ -463,6 +483,7 @@ impl Session {
             media: Vec::new(),
             takes: Vec::new(),
             midi_takes: Vec::new(),
+            crossfades: Arc::default(),
             tempo,
             end_time,
             mix: saved.clone(),
@@ -503,6 +524,10 @@ impl Session {
 
     pub fn clips(&self) -> &[Arc<Clip>] {
         &self.clips
+    }
+
+    pub fn crossfades(&self) -> &[Crossfade] {
+        &self.crossfades
     }
 
     pub fn clip(&self, id: ClipId) -> Option<&Arc<Clip>> {
@@ -887,6 +912,12 @@ pub enum EditError {
     TrackBounds,
     #[error("Keep the clip inside the source and after project start.")]
     ClipBounds,
+    #[error("The two fades must fit inside the WAV clip.")]
+    FadeBounds,
+    #[error("Choose two touching WAV clips on the same track.")]
+    CrossfadeBoundary,
+    #[error("The crossfade can be at most {:.3} ms at this boundary.", .maximum.seconds() * 1000.0)]
+    CrossfadeLimit { maximum: Time },
     #[error("The project has exhausted its edit identifiers")]
     Exhausted,
 }
@@ -1214,6 +1245,8 @@ mod tests {
                     source_start: half_frame,
                     rate_hz,
                     take: None,
+                    fade_in_ticks: 0,
+                    fade_out_ticks: 0,
                 },
                 material: Material::Wav(MediaId(1)),
                 volume: Vec::new(),
@@ -1230,6 +1263,8 @@ mod tests {
                 source_start: half_frame,
                 rate_hz,
                 take: None,
+                fade_in_ticks: 0,
+                fade_out_ticks: 0,
             };
             assert_eq!(clip.source_time_range(), Some(half_frame..one_frame));
             assert_eq!(clip.source_frame_bounds(), Some(0.5..1.0));

@@ -968,7 +968,8 @@ impl FoilApp {
                                 .child(summary),
                         )
                     })
-                    .child(self.parameter_row(Site::Inspector, clip.param(), value, cx)),
+                    .child(self.parameter_row(Site::Inspector, clip.param(), value, cx))
+                    .children(self.fade_properties(clip, &cx.weak_entity(), cx)),
             );
         } else {
             let label = if self.time.first_clip(id).is_some() {

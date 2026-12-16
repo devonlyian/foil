@@ -271,6 +271,7 @@ impl Gesture {
 
 struct RollPaint {
     focus: FocusHandle,
+    pressed_keys: u128,
     index: NoteIndex,
     selected: Arc<BTreeSet<EventId>>,
     lane: Lane,
@@ -296,6 +297,7 @@ impl FoilApp {
         let lane = self.piano.lane;
         let state = RollPaint {
             focus: self.piano.focus.clone(),
+            pressed_keys: self.piano.performance.pitches(),
             index: self
                 .piano
                 .draft
@@ -342,11 +344,16 @@ impl FoilApp {
             .aria_label(m::PIANO_GRID.text(cx))
             .aria_description(m::EMPTY_PIANO.text(cx))
             .track_focus(&self.piano.focus)
-            .key_context("FoilPiano")
+            .key_context("FoilPiano FoilPerformance")
             .flex_1()
             .min_h_0()
             .overflow_hidden()
-            .on_key_down(cx.listener(Self::piano_key))
+            .on_key_down(cx.listener(|app, event, window, cx| {
+                if !app.performance_key_down(event, window, cx) {
+                    app.piano_key(event, window, cx);
+                }
+            }))
+            .on_key_up(cx.listener(Self::performance_key_up))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |app, event, window, cx| {
@@ -792,19 +799,28 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.music_pointer_allowed(cx) {
-            return;
-        }
         let Some(map) = self.piano_map(window) else {
-            return;
-        };
-        let Some(phrase) = self.piano_clip().and_then(|clip| phrase(clip)) else {
             return;
         };
         let at = event.position;
         if !map.bounds.contains(&at) {
             return;
         }
+        if at.x < map.notes.left()
+            && (map.notes.top()..map.notes.bottom()).contains(&at.y)
+            && let Ok(pitch) = u8::try_from(map.pitch_at(at.y))
+            && pitch < 128
+        {
+            self.press_performance_pointer(pitch, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if !self.music_pointer_allowed(cx) {
+            return;
+        }
+        let Some(phrase) = self.piano_clip().and_then(|clip| phrase(clip)) else {
+            return;
+        };
         let pulse = map.pulse_at(at.x);
         let pitch = map.pitch_at(at.y);
         let value = map.lane_value(at.y);
@@ -926,11 +942,21 @@ impl FoilApp {
     }
 
     fn monitor_piano(window: &mut Window, app: WeakEntity<Self>) {
+        let leaving = app.clone();
+        window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture
+                && let Some(view) = leaving.upgrade()
+                && view.read(cx).piano.performance.pointer_held()
+            {
+                view.update(cx, |app, cx| app.release_performance_notes(cx));
+            }
+        });
         let moving = app.clone();
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
             if phase == DispatchPhase::Capture
                 && let Some(view) = moving.upgrade()
-                && view.read(cx).piano.gesture.is_some()
+                && (view.read(cx).piano.gesture.is_some()
+                    || view.read(cx).piano.performance.pointer_held())
             {
                 view.update(cx, |app, cx| {
                     if event.dragging() {
@@ -938,6 +964,9 @@ impl FoilApp {
                         app.schedule_piano_scroll(window, cx);
                     } else {
                         app.cancel_piano_gesture(cx);
+                        if app.piano.performance.pointer_held() {
+                            app.release_performance_notes(cx);
+                        }
                     }
                 });
             }
@@ -946,9 +975,13 @@ impl FoilApp {
             if phase == DispatchPhase::Capture
                 && event.button == MouseButton::Left
                 && let Some(view) = app.upgrade()
-                && view.read(cx).piano.gesture.is_some()
+                && (view.read(cx).piano.gesture.is_some()
+                    || view.read(cx).piano.performance.pointer_held())
             {
-                view.update(cx, |app, cx| app.release_piano(event, window, cx));
+                view.update(cx, |app, cx| {
+                    app.release_piano(event, window, cx);
+                    app.release_performance_pointer(cx);
+                });
             }
         });
     }
@@ -1234,7 +1267,13 @@ impl super::super::Painter<'_> {
             self.rect(
                 point(map.bounds.left(), top),
                 size(gutter, bottom - top),
-                if sharp { p.well } else { p.control },
+                if piano.pressed_keys & (1 << pitch) != 0 {
+                    p.selected
+                } else if sharp {
+                    p.well
+                } else {
+                    p.control
+                },
             );
             if sharp {
                 self.rect(

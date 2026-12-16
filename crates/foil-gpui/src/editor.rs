@@ -16,6 +16,7 @@ use crate::{
     waveforms::WaveSpan,
 };
 
+pub(crate) mod fades;
 pub(crate) mod piano;
 pub(crate) mod takes;
 
@@ -128,6 +129,14 @@ impl FoilApp {
 
         let beats = clip.beat_range(self.session.tempo());
         let midi = matches!(clip.material(), Material::Midi(_));
+        let wave_handles = self.fade_handles(
+            clip,
+            beats.clone(),
+            l.work - gutter(l.work),
+            [0.; 2],
+            &cx.weak_entity(),
+            cx,
+        );
         let device_width = f64::from(
             f32::from(unit(l.work - gutter(l.work)).to_pixels(window.rem_size()))
                 * window.scale_factor(),
@@ -171,6 +180,7 @@ impl FoilApp {
         .child(
             div()
                 .id("edit-material")
+                .relative()
                 .when(!midi, |d| {
                     d.role(Role::Image)
                         .aria_label(m::material_name(&name, kind))
@@ -180,7 +190,16 @@ impl FoilApp {
                 .flex_1()
                 .min_h_0()
                 .overflow_hidden()
-                .child(material),
+                .child(material)
+                .children(wave_handles.map(|handles| {
+                    div()
+                        .absolute()
+                        .left(unit(gutter(l.work)))
+                        .right_0()
+                        .top(unit(24.))
+                        .bottom_0()
+                        .child(handles)
+                })),
         )
         .into_any_element()
     }
@@ -243,19 +262,23 @@ fn clip_material(
             painter.clip(&plot, &clip, &beats, value, editing, locale);
             if let Some((span, view)) = &wave
                 && let Some(view) = view.upgrade()
-                && let Some(waves) = view.read(cx).waveforms.as_ref()
-                && waves.status(span).is_none()
             {
-                let detail = colors.track(clip.channel()).0;
-                paint_wav(
-                    window,
-                    plot.notes,
-                    pixel,
-                    colors.secondary,
-                    detail,
-                    value,
-                    |ix, len| span.peak(ix, len, waves).map(|peak| (peak.min, peak.max)),
-                );
+                let app = view.read(cx);
+                if let Some(waves) = app.waveforms.as_ref()
+                    && waves.status(span).is_none()
+                {
+                    let detail = colors.track(clip.channel()).0;
+                    paint_wav(
+                        window,
+                        plot.notes,
+                        pixel,
+                        colors.secondary,
+                        detail,
+                        value,
+                        |ix, len| span.peak(ix, len, waves).map(|peak| (peak.min, peak.max)),
+                    );
+                }
+                app.paint_clip_fades(&clip, &beats, plot.notes, colors, window);
             }
             if let Some(beat) = playhead.filter(|beat| beats.contains(beat)) {
                 window.paint_quad(fill(

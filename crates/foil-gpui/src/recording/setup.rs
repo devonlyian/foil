@@ -1,8 +1,11 @@
 use std::{cell::Cell, collections::BTreeSet, ops::Range, rc::Rc};
 
-use foil_audio::{BufferChoice, InputChoice, InputRoute, TrackInput, resolve_input};
+use foil_audio::{
+    BufferChoice, InputChoice, InputRoute, MidiInputRoute, MidiInputSource, MidiPort, TrackInput,
+    resolve_input,
+};
 use foil_project::{
-    session::{ChannelId, editing::Selection},
+    session::{ChannelId, editing::Selection, midi::MidiRecordMode},
     time::{TempoMap, Time},
 };
 use gpui_kit::{
@@ -131,8 +134,8 @@ impl Boundaries {
 
 #[derive(Clone, Copy)]
 enum SetupSection {
-    Input,
     Routing,
+    Input,
     Timing,
     CountIn,
     Loop,
@@ -142,9 +145,31 @@ enum SetupSection {
 
 const SETUP_SECTIONS: usize = SetupSection::Click as usize + 1;
 
+#[derive(Clone, Default)]
+struct MidiDraft {
+    source: Option<MidiInputSource>,
+    choose_port: bool,
+    source_reselected: bool,
+    channel: Option<u8>,
+}
+
+impl MidiDraft {
+    fn from_route(route: Option<&MidiInputRoute>) -> Self {
+        Self {
+            source: route.map(|route| route.source.clone()),
+            choose_port: route
+                .is_some_and(|route| matches!(route.source, MidiInputSource::Port(_))),
+            channel: route.and_then(|route| route.channel),
+            source_reselected: false,
+        }
+    }
+}
+
 pub(super) struct SetupDraft {
     pub(super) settings: Settings,
     selected: Option<ChannelId>,
+    midi: MidiDraft,
+    velocity: Entity<InputState>,
     offset: Entity<InputState>,
     loop_enabled: bool,
     loop_fields: Boundaries,
@@ -165,7 +190,8 @@ impl SetupDraft {
     }
 
     fn inputs(&self) -> impl Iterator<Item = &Entity<InputState>> {
-        std::iter::once(&self.offset)
+        [&self.offset, &self.velocity]
+            .into_iter()
             .chain(self.loop_fields.0.iter().map(|field| &field.input))
             .chain(self.punch_fields.0.iter().map(|field| &field.input))
     }
@@ -236,8 +262,14 @@ impl FoilApp {
             .chain([self.selected])
             .filter_map(|id| self.session.channel(id))
             .chain(self.session.channels())
-            .find(|channel| channel.is_audio_track())
+            .find(|channel| channel.is_audio_track() || channel.is_instrument())
             .map(foil_project::session::Channel::id);
+        let midi = MidiDraft::from_route(
+            self.midi_route()
+                .filter(|route| Some(route.track) == selected),
+        );
+        let velocity = cx
+            .new(|cx| InputState::new(window, cx).default_value(settings.key_velocity.to_string()));
         let offset = cx.new(|cx| {
             InputState::new(window, cx).default_value(settings.correction_frames.to_string())
         });
@@ -258,6 +290,8 @@ impl FoilApp {
             punch_enabled: settings.punch.is_some(),
             settings,
             selected,
+            midi,
+            velocity,
             offset,
             loop_fields,
             punch_fields,
@@ -326,6 +360,7 @@ impl FoilApp {
     fn refresh_input_catalog(&mut self, cx: &mut Context<Self>) {
         if let Some(engine) = self.audio.as_mut().and_then(|audio| audio.engine.as_mut()) {
             engine.refresh_inputs();
+            engine.refresh_midi_inputs();
         }
         cx.notify();
     }
@@ -414,6 +449,23 @@ impl FoilApp {
             return;
         };
         let form = draft.form(*self.session.tempo(), cx);
+        let midi_track = draft.selected.filter(|&id| {
+            self.session
+                .channel(id)
+                .is_some_and(|channel| channel.is_instrument())
+        });
+        let midi = midi_track.map(|track| {
+            let velocity = draft
+                .velocity
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<u8>()
+                .ok()
+                .filter(|&velocity| (1..=127).contains(&velocity))
+                .ok_or(m::MIDI_INVALID_VELOCITY);
+            (track, draft.midi.clone(), velocity)
+        });
         let applied = (|| {
             let mut settings = form?;
             let output = self.recording_output().ok_or(m::OUTPUT_FIRST)?;
@@ -430,24 +482,61 @@ impl FoilApp {
                         .is_some_and(|old| old.is_monitored() && old.route() == mapping.route());
                 *mapping = TrackInput::new(track, mapping.route(), mapping.is_armed(), monitored);
             }
-            let input = settings.input().ok_or(m::NO_INPUT)?;
-            resolve_input(&audio.status.input_catalog, input.device(), output.rate_hz)
-                .map_err(|error| Notice::detail(m::INPUT_ERROR, error))?;
-            input
-                .validate(&self.session, output.rate_hz)
-                .map_err(|error| Notice::detail(m::INPUT_ERROR, error))?;
             settings
                 .schedule(audio.status.position())
                 .compile(self.session.tempo(), output.rate_hz)
                 .map_err(|error| Notice::detail(m::INPUT_ERROR, error))?;
-            engine
-                .set_input(Some(input))
-                .map_err(|error| Notice::detail(m::INPUT_ERROR, error))?;
+            if let Some((track, midi, velocity)) = midi {
+                settings.key_velocity = velocity?;
+                let source = midi.source.ok_or(if midi.choose_port {
+                    m::MIDI_SELECT_PORT
+                } else {
+                    m::MIDI_SELECT_INPUT
+                })?;
+                if let MidiInputSource::Port(port) = &source
+                    && (!audio.status.midi_ports.contains(port)
+                        || self.recording.midi_port_lost && !midi.source_reselected)
+                {
+                    return Err(m::MIDI_PORT_LOST.into());
+                }
+                let old = engine.midi_input().cloned();
+                let monitor = !self.recording.midi_port_lost
+                    && old.as_ref().is_some_and(|route| {
+                        route.monitor
+                            && route.track == track
+                            && route.source == source
+                            && route.channel == midi.channel
+                    });
+                let route = MidiInputRoute {
+                    track,
+                    source,
+                    channel: midi.channel,
+                    monitor,
+                    mode: settings.midi_modes.get(settings.loop_range.is_some()),
+                };
+                if old.as_ref() != Some(&route) || midi.source_reselected {
+                    engine
+                        .set_midi_input(Some(route.clone()))
+                        .map_err(|error| Notice::detail(m::MIDI_INPUT_ERROR, error))?;
+                }
+                self.recording.midi_reselected(old.as_ref(), &route);
+            } else {
+                let input = settings.input().ok_or(m::NO_INPUT)?;
+                resolve_input(&audio.status.input_catalog, input.device(), output.rate_hz)
+                    .map_err(|error| Notice::detail(m::INPUT_ERROR, error))?;
+                input
+                    .validate(&self.session, output.rate_hz)
+                    .map_err(|error| Notice::detail(m::INPUT_ERROR, error))?;
+                engine
+                    .set_input(Some(input))
+                    .map_err(|error| Notice::detail(m::INPUT_ERROR, error))?;
+            }
             engine.set_click(settings.click);
             Ok::<_, Notice>(settings)
         })();
         match applied {
             Ok(settings) => {
+                self.release_performance_notes(cx);
                 self.recording.apply(settings, self.recording_parent(cx));
                 self.close_recording_overlay(window, cx);
                 self.error = None;
@@ -705,11 +794,12 @@ impl FoilApp {
             })
             .unwrap_or_default();
         let track = draft.selected.and_then(|id| self.session.channel(id));
+        let instrument = track.is_some_and(|track| track.is_instrument());
         let tracks = self
             .session
             .channels()
             .iter()
-            .filter(|track| track.is_audio_track())
+            .filter(|track| track.is_audio_track() || track.is_instrument())
             .map(|track| {
                 (
                     track.name().to_owned(),
@@ -813,25 +903,33 @@ impl FoilApp {
                 tracks,
                 false,
                 |app, id, _, cx| {
-                    if let Some(draft) = &mut app.recording.draft {
+                    let midi =
+                        MidiDraft::from_route(app.midi_route().filter(|route| route.track == id));
+                    if let Some(draft) = &mut app.recording.draft
+                        && draft.selected != Some(id)
+                    {
                         draft.selected = Some(id);
+                        draft.midi = midi;
+                        draft.error = None;
                         cx.notify();
                     }
                 },
                 cx,
             ))
-            .child(choice_row(
-                "input-route",
-                m::INPUT_ROUTE.text(cx),
-                route.map_or_else(
-                    || m::NO_ROUTE.text(cx).to_owned(),
-                    |route| m::route(crate::messages::Locale::get(cx), route),
-                ),
-                routes,
-                draft.selected.is_none(),
-                set_route,
-                cx,
-            ));
+            .when(!instrument, |routing| {
+                routing.child(choice_row(
+                    "input-route",
+                    m::INPUT_ROUTE.text(cx),
+                    route.map_or_else(
+                        || m::NO_ROUTE.text(cx).to_owned(),
+                        |route| m::route(crate::messages::Locale::get(cx), route),
+                    ),
+                    routes,
+                    draft.selected.is_none(),
+                    set_route,
+                    cx,
+                ))
+            });
 
         let timing =
             draft
@@ -914,19 +1012,59 @@ impl FoilApp {
             .gap_3()
             // Leave room for the overlay scrollbar so it never covers the offset field.
             .pr_4()
-            .child(input)
             .child(routing)
-            .child(timing)
+            .child(if instrument {
+                self.midi_setup_input(draft, p, cx)
+            } else {
+                input
+            })
+            .child(if instrument {
+                draft
+                    .section(SetupSection::Timing)
+                    .child(div().whitespace_normal().text_color(p.secondary).child(
+                        path.as_deref().map_or_else(
+                            || m::NO_RECOVERY_FOLDER.text(cx).to_owned(),
+                            |path| m::destination(crate::messages::Locale::get(cx), path),
+                        ),
+                    ))
+                    .when(status.midi_timing_estimated, |section| {
+                        section.child(
+                            div()
+                                .text_color(p.secondary)
+                                .child(m::MIDI_TIMING_ESTIMATED.text(cx)),
+                        )
+                    })
+                    .when(status.midi_dropped_events > 0, |section| {
+                        section.child(div().text_color(p.secondary).child(m::midi_dropped(
+                            crate::messages::Locale::get(cx),
+                            status.midi_dropped_events,
+                        )))
+                    })
+                    .when(rate.is_none(), |section| {
+                        section.child(
+                            button("recording-audio-output", output_copy::OPEN.text(cx))
+                                .tab_stop(true)
+                                .on_click(cx.listener(|app, _, w, cx| {
+                                    app.close_recording_overlay(w, cx);
+                                    app.open_audio_output(w, cx);
+                                })),
+                        )
+                    })
+            } else {
+                timing
+            })
             .child(count_in)
             .child(setup_range(draft, false, selectable, cx))
             .child(setup_range(draft, true, selectable, cx))
             .child(click)
-            .child(
-                div()
-                    .whitespace_normal()
-                    .text_color(p.secondary)
-                    .child(m::input_signal(crate::messages::Locale::get(cx), status)),
-            )
+            .when(!instrument, |scroll| {
+                scroll.child(
+                    div()
+                        .whitespace_normal()
+                        .text_color(p.secondary)
+                        .child(m::input_signal(crate::messages::Locale::get(cx), status)),
+                )
+            })
             .vertical_scrollbar(&draft.scroll);
 
         import_backdrop(p).child(
@@ -1004,6 +1142,191 @@ impl FoilApp {
                         ),
                 ),
         )
+    }
+}
+
+impl FoilApp {
+    fn midi_setup_input(
+        &self,
+        draft: &SetupDraft,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let midi = &draft.midi;
+        let keyboard = midi.source == Some(MidiInputSource::ComputerKeyboard);
+        let ports = self
+            .audio
+            .as_ref()
+            .map_or(&[][..], |audio| &*audio.status.midi_ports);
+        let port = match &midi.source {
+            Some(MidiInputSource::Port(port)) => Some(port),
+            _ => None,
+        };
+        let channel_label = |channel: Option<u8>| {
+            channel.map_or_else(|| m::MIDI_ALL.text(cx).to_owned(), |n| (n + 1).to_string())
+        };
+        let channel = channel_label(midi.channel);
+        let channels = std::iter::once(None)
+            .chain((0..16).map(Some))
+            .map(|candidate| {
+                (
+                    channel_label(candidate),
+                    candidate == midi.channel,
+                    Some(candidate),
+                )
+            })
+            .collect();
+        let mode_row = |id, label: Message, looping, cx: &mut Context<Self>| {
+            let mode = draft.settings.midi_modes.get(looping);
+            let modes = [
+                MidiRecordMode::Merge,
+                MidiRecordMode::Takes,
+                MidiRecordMode::Replace,
+            ]
+            .map(|candidate| {
+                (
+                    m::midi_mode(candidate).text(cx).to_owned(),
+                    candidate == mode,
+                    Some((looping, candidate)),
+                )
+            });
+            choice_row(
+                id,
+                label.text(cx),
+                m::midi_mode(mode).text(cx).to_owned(),
+                Vec::from(modes),
+                false,
+                |app, (looping, mode), _, cx| {
+                    if let Some(draft) = &mut app.recording.draft {
+                        draft.settings.midi_modes.set(looping, mode);
+                        draft.error = None;
+                        cx.notify();
+                    }
+                },
+                cx,
+            )
+        };
+        draft
+            .section(SetupSection::Input)
+            .child(choice_row(
+                "midi-source",
+                m::MIDI_INPUT.text(cx),
+                if midi.choose_port {
+                    m::MIDI_PORT
+                } else if keyboard {
+                    m::MIDI_KEYBOARD
+                } else {
+                    m::MIDI_SELECT_INPUT
+                }
+                .text(cx)
+                .to_owned(),
+                vec![
+                    (m::MIDI_KEYBOARD.text(cx).to_owned(), keyboard, Some(false)),
+                    (
+                        m::MIDI_PORT.text(cx).to_owned(),
+                        midi.choose_port,
+                        Some(true),
+                    ),
+                ],
+                false,
+                |app, choose_port, _, cx| {
+                    if let Some(draft) = &mut app.recording.draft {
+                        if draft.midi.choose_port != choose_port || !choose_port {
+                            draft.midi.source =
+                                (!choose_port).then_some(MidiInputSource::ComputerKeyboard);
+                            draft.midi.source_reselected = !choose_port;
+                        }
+                        draft.midi.choose_port = choose_port;
+                        draft.error = None;
+                        cx.notify();
+                    }
+                },
+                cx,
+            ))
+            .when(midi.choose_port, |section| {
+                let label = port.map_or_else(
+                    || {
+                        if ports.is_empty() {
+                            m::MIDI_NO_PORTS
+                        } else {
+                            m::MIDI_SELECT_PORT
+                        }
+                        .text(cx)
+                        .to_owned()
+                    },
+                    |port| port.name.clone(),
+                );
+                section
+                    .child(choice_row(
+                        "midi-port",
+                        m::MIDI_PORT.text(cx),
+                        label,
+                        ports
+                            .iter()
+                            .map(|candidate| {
+                                (
+                                    format!("{} ({})", candidate.name, candidate.id),
+                                    Some(candidate) == port,
+                                    Some(candidate.clone()),
+                                )
+                            })
+                            .collect(),
+                        false,
+                        |app, port: MidiPort, _, cx| {
+                            if let Some(draft) = &mut app.recording.draft {
+                                draft.midi.source = Some(MidiInputSource::Port(port));
+                                draft.midi.source_reselected = true;
+                                draft.error = None;
+                                cx.notify();
+                            }
+                        },
+                        cx,
+                    ))
+                    .when(
+                        port.is_some_and(|port| !ports.contains(port))
+                            || self.recording.midi_port_lost
+                                && port.is_some()
+                                && !midi.source_reselected,
+                        |section| {
+                            section.child(
+                                div()
+                                    .text_color(p.secondary)
+                                    .whitespace_normal()
+                                    .child(m::MIDI_PORT_LOST.text(cx)),
+                            )
+                        },
+                    )
+            })
+            .child(choice_row(
+                "midi-channel",
+                m::MIDI_CHANNEL.text(cx),
+                channel,
+                channels,
+                false,
+                |app, channel, _, cx| {
+                    if let Some(draft) = &mut app.recording.draft {
+                        draft.midi.channel = channel;
+                        draft.error = None;
+                        cx.notify();
+                    }
+                },
+                cx,
+            ))
+            .when(keyboard, |section| {
+                section.child(
+                    row()
+                        .gap_2()
+                        .child(div().w_24().child(m::MIDI_VELOCITY.text(cx)))
+                        .child(
+                            text_input(&draft.velocity, cx)
+                                .id("midi-key-velocity")
+                                .aria_label(m::MIDI_VELOCITY.text(cx))
+                                .flex_1(),
+                        ),
+                )
+            })
+            .child(mode_row("midi-normal-mode", m::MIDI_NORMAL_MODE, false, cx))
+            .child(mode_row("midi-loop-mode", m::MIDI_LOOP_MODE, true, cx))
     }
 }
 

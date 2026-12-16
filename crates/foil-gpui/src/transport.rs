@@ -218,6 +218,7 @@ impl FoilApp {
         if self.stop_live_recording(cx) {
             return;
         }
+        self.release_performance_notes(cx);
         if let Some(engine) = self.audio.as_mut().and_then(|audio| audio.engine.as_mut()) {
             if self.transport.playing {
                 engine.stop();
@@ -448,7 +449,16 @@ impl FoilApp {
         let recording = self.recording_busy();
         let compact = l.compact_transport();
         let hide_secondary = recording && compact;
-        let recording_status = self.recording_status(cx);
+        let midi_mode = self.midi_recording_mode();
+        let midi_summary = midi_mode.zip(self.midi_route()).map(|(mode, route)| {
+            rec::midi_summary(crate::messages::Locale::get(cx), &route.source, mode)
+        });
+        let midi_monitor = self
+            .midi_route()
+            .is_some_and(|route| self.midi_monitored(route.track));
+        let recording_status = self
+            .recording_status(cx)
+            .filter(|_| recording || !compact || !midi_monitor);
         let looping = self.transport.looping;
         let at_end = demo && self.transport.beat == DETAIL_END;
         let audio_unavailable = self
@@ -528,7 +538,7 @@ impl FoilApp {
                     .child(
                         transport_icon("stop", IconName::Square, m::STOP.text(cx))
                             .tooltip(m::STOP.text(cx))
-                            .disabled(!playing && !recording)
+                            .disabled(!playing && !recording && !midi_monitor)
                             .on_click(cx.listener(|app, _, _, cx| app.stop_playback(cx))),
                     )
                     .child(
@@ -547,22 +557,43 @@ impl FoilApp {
                             .on_click(cx.listener(|app, _, _, cx| app.toggle_play(cx))),
                     )
                     .child(
-                        (if compact {
-                            transport_icon("record", IconName::Circle, m::RECORD.text(cx))
-                        } else {
-                            button("record", m::RECORD.text(cx)).tab_stop(true)
-                        })
-                        .toggled(recording)
-                        .selected(recording)
-                        .disabled(demo || recording)
-                        .tooltip(if demo {
-                            m::RECORD_UNAVAILABLE.text(cx)
-                        } else {
-                            rec::RECORD_SHORTCUT.text(cx)
-                        })
-                        .on_click(
-                            cx.listener(|app, _, window, cx| app.request_recording(window, cx)),
-                        ),
+                        column()
+                            .items_center()
+                            .child(
+                                (if compact {
+                                    transport_icon("record", IconName::Circle, m::RECORD.text(cx))
+                                } else {
+                                    button("record", m::RECORD.text(cx)).tab_stop(true)
+                                })
+                                .toggled(recording)
+                                .selected(recording)
+                                .disabled(demo || recording)
+                                .tooltip(midi_summary.clone().unwrap_or_else(|| {
+                                    if demo {
+                                        m::RECORD_UNAVAILABLE
+                                    } else if self.selected_instrument() {
+                                        m::RECORD
+                                    } else {
+                                        rec::RECORD_SHORTCUT
+                                    }
+                                    .text(cx)
+                                    .to_owned()
+                                }))
+                                .on_click(cx.listener(
+                                    |app, _, window, cx| app.request_recording(window, cx),
+                                )),
+                            )
+                            .when_some(midi_mode.zip(midi_summary), |column, (mode, summary)| {
+                                column.child(
+                                    gpui_kit::div()
+                                        .id("midi-recording-mode")
+                                        .test_support()
+                                        .role(Role::Label)
+                                        .aria_label(summary)
+                                        .text_color(p.secondary)
+                                        .child(rec::midi_mode(mode).text(cx)),
+                                )
+                            }),
                     )
                     .when(!hide_secondary, |controls| {
                         controls.child(

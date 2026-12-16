@@ -647,7 +647,9 @@ impl FoilApp {
                         || gesture.displayed.is_some_and(|(version, before)| {
                             version == painted && before == preview
                         });
-                    if preview.replacement_count() == 0 || already_shown {
+                    if (preview.replacement_count() == 0 && preview.fade_changes().is_empty())
+                        || already_shown
+                    {
                         self.execute(Command::EditClips(edit), window, cx);
                     } else {
                         self.request_clip_edit(edit, window, cx);
@@ -893,6 +895,12 @@ fn edge_zone(axis: TimeAxis, beats: &Range<f64>, limit: f32) -> f32 {
     (width / 4.).clamp(0., limit)
 }
 
+pub(super) fn clip_trim_insets(beats: &Range<f64>, axis: TimeAxis) -> [f32; 2] {
+    let zone = edge_zone(axis, beats, EDGE_LIMIT);
+    [beats.start >= axis.first, beats.end <= axis.last()]
+        .map(|visible| if visible { zone } else { 0. })
+}
+
 impl FoilApp {
     pub(super) fn clip_trim_handles(
         &self,
@@ -905,17 +913,11 @@ impl FoilApp {
             .clip_edit
             .as_ref()
             .is_some_and(|edit| edit.tool == Tool::Pointer);
-        let time = time.clone();
         [Edge::Start, Edge::End]
             .into_iter()
-            .filter_map(move |edge| {
-                let show = match edge {
-                    Edge::Start => time.start >= axis.first,
-                    Edge::End => time.end <= axis.last(),
-                };
-                (pointer && show)
-                    .then(|| resize_handle(edge, edge_zone(axis, &time, EDGE_LIMIT), selected, p))
-            })
+            .zip(clip_trim_insets(time, axis))
+            .filter(move |&(_, width)| pointer && width > 0.)
+            .map(move |(edge, width)| resize_handle(edge, width, selected, p))
     }
 
     pub(super) fn clip_lane_highlights(
@@ -1022,7 +1024,7 @@ impl FoilApp {
         let version = candidate.version;
         let locale = Locale::get(cx);
         let action = gesture.kind.action().text(cx);
-        let label: SharedString = match (&candidate.caption, &candidate.target) {
+        let mut label = match (&candidate.caption, &candidate.target) {
             (Caption::Invalid(error), _) | (_, Err(error)) => {
                 m::preview_invalid(locale, action, error, candidate.snapped)
             }
@@ -1047,8 +1049,16 @@ impl FoilApp {
                     *replace,
                 )
             }
+        };
+        if candidate
+            .edit
+            .as_ref()
+            .is_some_and(|(_, preview)| !preview.fade_changes().is_empty())
+        {
+            label.push(' ');
+            label.push_str(crate::messages::adjustment::FADE_REMOVAL.text(cx));
         }
-        .into();
+        let label = SharedString::from(label);
         Some(
             div()
                 .absolute()

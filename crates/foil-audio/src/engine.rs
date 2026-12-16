@@ -672,7 +672,8 @@ fn validate_plan(plan: &ProjectPlan) -> Result<(u64, HashSet<MediaKey>), AudioEr
             return Err(AudioError::Plan("Duplicate source track ID."));
         }
         let mut previous_end = 0;
-        for clip in &track.clips {
+        let mut incoming: Option<u64> = None;
+        for (ix, clip) in track.clips.iter().enumerate() {
             if !clips.insert(clip.id) {
                 return Err(AudioError::Plan("Duplicate clip ID."));
             }
@@ -700,8 +701,47 @@ fn validate_plan(plan: &ProjectPlan) -> Result<(u64, HashSet<MediaKey>), AudioEr
                         return Err(AudioError::Plan(crate::INVALID_SOURCE_RANGE));
                     }
                     sources.insert(*media);
+                    let range_error = AudioError::Plan("Invalid WAV fade or crossfade bounds.");
+                    let length = end - start;
+                    let fades = clip.fades;
+                    let head = incoming.take();
+                    if (head.is_some() && fades.in_ticks != 0)
+                        || (fades.crossfade.is_some() && fades.out_ticks != 0)
+                    {
+                        return Err(range_error);
+                    }
+                    let tail = fades
+                        .crossfade
+                        .map_or(fades.out_ticks, |[before, _]| before);
+                    if head
+                        .unwrap_or(fades.in_ticks)
+                        .checked_add(tail)
+                        .is_none_or(|sum| sum > length)
+                    {
+                        return Err(range_error);
+                    }
+                    if let Some([before, after]) = fades.crossfade {
+                        let has_peer = track.clips.get(ix + 1).is_some_and(|next| {
+                            next.range_ticks.start == end
+                                && matches!(next.source, ClipSource::Wav { source_start_ticks, .. }
+                                    if before <= source_start_ticks)
+                        });
+                        if !has_peer
+                            || (before == 0 && after == 0)
+                            || source_start_ticks
+                                .checked_add(length)
+                                .and_then(|end| end.checked_add(after))
+                                .is_none_or(|end| end > *source_duration_ticks)
+                        {
+                            return Err(range_error);
+                        }
+                        incoming = Some(after);
+                    }
                 }
-                (ClipSource::Piano(_), crate::TrackKind::Instrument) => {}
+                (ClipSource::Piano(_), crate::TrackKind::Instrument)
+                    if clip.fades.in_ticks == 0
+                        && clip.fades.out_ticks == 0
+                        && clip.fades.crossfade.is_none() => {}
                 _ => return Err(AudioError::Plan("A clip does not match its source track.")),
             }
             previous_end = end;
@@ -2389,6 +2429,7 @@ mod tests {
                 clips: vec![ClipPlan {
                     id: 20_000 + i,
                     range_ticks: 0..end_frames * FRAME,
+                    fades: crate::FadePlan::default(),
                     source: ClipSource::Wav {
                         media: MediaKey {
                             id: i + 1,

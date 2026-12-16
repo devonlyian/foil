@@ -77,6 +77,33 @@ fn session_with(sources: Vec<foil_project::session::SourceInfo>) -> Session {
 }
 
 #[test]
+fn fade_export_matches_seek_at_both_rates_without_mutating_wav_sources() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let dir = tempfile::tempdir().unwrap();
+    let (session, _, originals) = fade_project(dir.path());
+    let hash = |path: &Path| {
+        let mut digest = DefaultHasher::new();
+        fs::read(path).unwrap().hash(&mut digest);
+        digest.finish()
+    };
+    let before = originals.each_ref().map(|path| hash(path));
+    for hz in [44_100, 48_000] {
+        let start = Time::from_frames(1991, RATE_HZ).unwrap();
+        let stop = Time::from_frames(2157, RATE_HZ).unwrap();
+        let path = dir.path().join(format!("fade-{hz}.wav"));
+        let export = settings(Some(start..stop), hz, ExportDepth::Float32);
+        run(job(&session, &export), &path).unwrap();
+        let first = start.frame_at(hz).unwrap();
+        let frames = (stop.frame_at(hz).unwrap() - first) as usize;
+        assert_audio(
+            &read_wav(&path).1,
+            &render_from(&session, hz, first)[..frames],
+        );
+    }
+    assert_eq!(originals.each_ref().map(|path| hash(path)), before);
+}
+
+#[test]
 fn float_export_matches_playback_at_44_1_and_48_khz() {
     let dir = tempfile::tempdir().unwrap();
     let a = write_wav(&dir.path().join("a.wav"), 44_100, 22_050, ramp);
@@ -241,11 +268,30 @@ fn only_the_active_comp_plays_and_exports_after_reopening() {
     let exported = dir.path().join("comp.wav");
     run(job(&restored, &settings), &exported).unwrap();
     let (_, samples) = read_wav(&exported);
-    assert_eq!(samples[..cut as usize], vec![[0.25, -0.125]; cut as usize]);
+    let [fade] = restored.crossfades() else {
+        panic!("the comp transition must survive reload")
+    };
     assert_eq!(
-        samples[cut as usize..],
-        vec![[0.5, -0.25]; (LENGTH - cut) as usize]
+        Time::from_ticks(fade.before_ticks)
+            .frame_at(RATE_HZ)
+            .unwrap(),
+        cut
     );
+    assert_eq!(
+        Time::from_ticks(fade.after_ticks)
+            .frame_at(RATE_HZ)
+            .unwrap(),
+        240 - cut
+    );
+    // The 113-frame left body shifts the full 5 ms transition toward the right.
+    let expected: Vec<_> = (0..LENGTH)
+        .map(|frame| {
+            let phase = std::f64::consts::FRAC_PI_2 * frame.min(239) as f64 / 239.;
+            let value = (0.25 * phase.cos() + 0.5 * phase.sin()) as f32;
+            [value, -value / 2.]
+        })
+        .collect();
+    assert_audio(&samples, &expected);
     assert_audio(&samples, &render_from(&restored, RATE_HZ, 0));
 }
 

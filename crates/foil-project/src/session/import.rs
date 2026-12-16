@@ -244,6 +244,8 @@ impl Session {
                     source_start: Time::ZERO,
                     rate_hz,
                     take: None,
+                    fade_in_ticks: 0,
+                    fade_out_ticks: 0,
                 },
                 material: Material::Wav(media_id),
                 volume: Vec::new(),

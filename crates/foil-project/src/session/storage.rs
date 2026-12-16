@@ -69,6 +69,12 @@ pub struct ProjectFile {
         skip_serializing_if = "Option::is_none"
     )]
     midi_takes: Option<Vec<MidiTakeEntry>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    crossfades: Option<Vec<CrossfadeEntry>>,
 }
 
 // Version-specific keys distinguish explicit null from absence.
@@ -318,6 +324,27 @@ struct ClipEntry {
         skip_serializing_if = "Option::is_none"
     )]
     take_id: Option<Option<u64>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    fade_in_ticks: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    fade_out_ticks: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CrossfadeEntry {
+    left: u64,
+    right: u64,
+    before_ticks: u64,
+    after_ticks: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -455,7 +482,11 @@ impl Session {
                 (
                     Material::Wav(media),
                     ClipSpan::Wav {
-                        time, source_start, ..
+                        time,
+                        source_start,
+                        fade_in_ticks,
+                        fade_out_ticks,
+                        ..
                     },
                 ) => clips.push(ClipEntry {
                     id,
@@ -467,6 +498,8 @@ impl Session {
                     source_start_ticks: source_start.ticks(),
                     gain_db: value(clip.param()),
                     take_id: Some(clip.take_id().map(TakeId::get)),
+                    fade_in_ticks: (*fade_in_ticks != 0).then_some(*fade_in_ticks),
+                    fade_out_ticks: (*fade_out_ticks != 0).then_some(*fade_out_ticks),
                 }),
                 (
                     Material::Midi(phrase),
@@ -537,6 +570,24 @@ impl Session {
                     .map(MidiTakeEntry::from_take)
                     .collect(),
             ),
+            crossfades: (!self.crossfades.is_empty()).then(|| {
+                self.crossfades
+                    .iter()
+                    .map(|fade| {
+                        let (ClipId::Project(left), ClipId::Project(right)) =
+                            (fade.left, fade.right)
+                        else {
+                            unreachable!("WAV clip IDs")
+                        };
+                        CrossfadeEntry {
+                            left,
+                            right,
+                            before_ticks: fade.before_ticks,
+                            after_ticks: fade.after_ticks,
+                        }
+                    })
+                    .collect()
+            }),
         })
     }
 
@@ -775,6 +826,8 @@ impl Session {
                     source_start: Time::from_ticks(clip.source_start_ticks),
                     rate_hz: media[&clip.media].sample_rate_hz,
                     take: clip.take_id.flatten().map(TakeId),
+                    fade_in_ticks: clip.fade_in_ticks.unwrap_or(0),
+                    fade_out_ticks: clip.fade_out_ticks.unwrap_or(0),
                 },
                 material: Material::Wav(MediaId(clip.media)),
                 volume: Vec::new(),
@@ -827,6 +880,22 @@ impl Session {
             })
             .collect();
         session.media.sort_unstable_by_key(MediaSource::id);
+        session.crossfades = file
+            .crossfades
+            .unwrap_or_default()
+            .into_iter()
+            .map(|fade| Crossfade {
+                left: ClipId::Project(fade.left),
+                right: ClipId::Project(fade.right),
+                before_ticks: fade.before_ticks,
+                after_ticks: fade.after_ticks,
+            })
+            .collect();
+        if !session.valid_fades() {
+            return Err(StorageError::Invalid(
+                "invalid fades or crossfade boundaries",
+            ));
+        }
         session.saved = session.mix.clone();
         Ok(session)
     }
@@ -886,6 +955,15 @@ impl ProjectFile {
     fn upgrade(&mut self) -> Result<(), StorageError> {
         if self.format != FORMAT {
             return Err(StorageError::NotProject);
+        }
+        if self.format_version < 3
+            && (self.crossfades.is_some()
+                || self
+                    .clips
+                    .iter()
+                    .any(|clip| clip.fade_in_ticks.is_some() || clip.fade_out_ticks.is_some()))
+        {
+            return Err(StorageError::Invalid("legacy project contains fade data"));
         }
         if self.format_version == 1 {
             if self.takes.is_some()

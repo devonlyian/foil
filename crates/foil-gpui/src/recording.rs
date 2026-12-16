@@ -1,5 +1,9 @@
 use anyhow::{Context as _, ensure};
-use foil_audio::recording::{RecordingFile, RecordingRegistration, RecordingSummary};
+use std::ops::Range;
+
+use foil_audio::recording::{
+    RecordedMidiPass, RecordingFile, RecordingRegistration, RecordingSummary,
+};
 use foil_project::session::{ChannelId, Session, SourceInfo, storage::ProjectFile};
 
 use crate::import::check_file;
@@ -12,6 +16,17 @@ pub(crate) use live::{
     AddAudioTrack, ApplyRecordingSetup, CancelRecordingSetup, RecordingSetup, RecordingState,
     StartRecording, ToggleClick,
 };
+
+fn midi_kept_range(passes: &[RecordedMidiPass]) -> Option<(Range<u64>, usize)> {
+    let range = passes
+        .iter()
+        .map(|recorded| {
+            let pass = &recorded.pass;
+            pass.start_pulse()..pass.start_pulse() + pass.length_pulses()
+        })
+        .reduce(|left, right| left.start.min(right.start)..left.end.max(right.end))?;
+    Some((range, passes.len()))
+}
 
 fn base_session(registration: &RecordingRegistration, probe: bool) -> anyhow::Result<Session> {
     let file = registration.read_base()?;

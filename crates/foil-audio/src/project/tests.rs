@@ -142,6 +142,196 @@ fn edit(session: &mut Session, operation: Operation) {
     session.execute(Command::EditClips(command)).unwrap();
 }
 
+pub(crate) fn fade_project(dir: &Path) -> (Session, [ClipId; 2], [std::path::PathBuf; 2]) {
+    let left_path = dir.join("fade-left.wav");
+    let right_path = dir.join("fade-right.wav");
+    let left = write_wav(&left_path, RATE_HZ, 4096, |_| [8192, 8192]);
+    let mut writer =
+        foil_dsp::wav::RecordingWriter::new(File::create(&right_path).unwrap(), 44_100, 1).unwrap();
+    writer.write_interleaved(&[-0.5; 4096]).unwrap();
+    drop(writer.finish().unwrap());
+    let path = right_path.canonicalize().unwrap();
+    let meta = fs::metadata(&path).unwrap();
+    let right = SourceInfo::new(
+        path,
+        meta.len(),
+        meta.modified().unwrap(),
+        44_100,
+        1,
+        4096,
+        PcmFormat::F32,
+    );
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        vec![left],
+        Time::ZERO,
+        Placement::Sequence { target: None },
+    );
+    let track = session.clips()[0].channel();
+    let left = session.clips()[0].id();
+    edit(
+        &mut session,
+        Operation::Trim {
+            clip: left,
+            edge: Edge::End,
+            at: time(2048),
+        },
+    );
+    import(
+        &mut session,
+        vec![right],
+        time(2048),
+        Placement::Sequence {
+            target: Some(track),
+        },
+    );
+    let right = session.clips()[1].id();
+    edit(
+        &mut session,
+        Operation::Trim {
+            clip: right,
+            edge: Edge::Start,
+            at: time(3072),
+        },
+    );
+    edit(
+        &mut session,
+        Operation::Move {
+            selection: Selection::Clips(vec![right]),
+            at: time(2048),
+            track,
+        },
+    );
+    edit(
+        &mut session,
+        Operation::SetCrossfade {
+            left,
+            right,
+            duration: time(240),
+        },
+    );
+    (session, [left, right], [left_path, right_path])
+}
+
+#[test]
+fn fade_crosses_page_boundary_with_independent_stereo_and_mono_gain_and_pan() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, [left, right], _) = fade_project(dir.path());
+    let track = session.clips()[0].channel();
+    for (param, value) in [
+        (Param::Pan(track), 30.),
+        (Param::ClipGain(left), -3.),
+        (Param::ClipGain(right), 3.),
+    ] {
+        session.execute(Command::Set(param, value)).unwrap();
+    }
+    edit(
+        &mut session,
+        Operation::SetFades {
+            clip: left,
+            fade_in: time(3),
+            fade_out: Time::ZERO,
+        },
+    );
+    let linear = render_from(&session, RATE_HZ, 0);
+    let left = [0.25 * 0.7, 0.25].map(|sample| sample * 10_f32.powf(-3. / 20.));
+    let phase = 1.3 * std::f32::consts::FRAC_PI_4;
+    let right = [phase.cos(), phase.sin()].map(|pan| -0.5 * pan * 10_f32.powf(3. / 20.));
+    assert_audio(&linear[..4], &[[0.; 2], left.map(|x| x * 0.5), left, left]);
+    let first = 2048 - 120;
+    let end = first + 240;
+    assert_audio(&linear[first - 1..first + 1], &[left; 2]);
+    assert_audio(&linear[end - 1..end + 1], &[right; 2]);
+    for (i, actual) in linear[first..end].iter().enumerate() {
+        let angle = std::f64::consts::FRAC_PI_2 * i as f64 / 239.;
+        let expected = std::array::from_fn(|ch| {
+            left[ch] * angle.cos() as f32 + right[ch] * angle.sin() as f32
+        });
+        assert_audio(std::slice::from_ref(actual), &[expected]);
+    }
+    let seek = 2050;
+    let from_seek = render_from(&session, RATE_HZ, seek);
+    assert_audio(&from_seek, &linear[seek as usize..]);
+
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE_HZ).unwrap();
+    engine.set_project(&session).unwrap();
+    engine
+        .set_loop(Some(Time::ZERO..session.end_time()))
+        .unwrap();
+    engine.seek(time(2049));
+    engine.play().unwrap();
+    pump(&mut output);
+    let mut out = [[0.; 2]; 4097];
+    output.render(out.as_flattened_mut(), 2);
+    for (i, actual) in out.into_iter().enumerate() {
+        assert_audio(&[actual], &[linear[(2049 + i) % linear.len()]]);
+    }
+    assert_eq!(engine.poll().dropouts, 0);
+}
+
+#[test]
+fn fade_single_frame_uses_zero_or_midpoint_and_zero_duration_is_a_hard_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, [left, right], _) = fade_project(dir.path());
+    edit(
+        &mut session,
+        Operation::SetFades {
+            clip: left,
+            fade_in: time(1),
+            fade_out: Time::ZERO,
+        },
+    );
+    edit(
+        &mut session,
+        Operation::SetCrossfade {
+            left,
+            right,
+            duration: time(1),
+        },
+    );
+    let out = render_from(&session, RATE_HZ, 0);
+    let mono = std::f32::consts::FRAC_1_SQRT_2;
+    assert_audio(&out[..2], &[[0.; 2], [0.25; 2]]);
+    assert_audio(
+        &out[2047..2050],
+        &[[0.25; 2], [(0.25 - 0.5 * mono) * mono; 2], [-0.5 * mono; 2]],
+    );
+    edit(
+        &mut session,
+        Operation::SetCrossfade {
+            left,
+            right,
+            duration: Time::ZERO,
+        },
+    );
+    let cut = render_from(&session, RATE_HZ, 2047);
+    assert_audio(&cut[..2], &[[0.25; 2], [-0.5 * mono; 2]]);
+    edit(
+        &mut session,
+        Operation::SetCrossfade {
+            left,
+            right,
+            duration: Time::from_ticks(1),
+        },
+    );
+    let subframe = render_from(&session, RATE_HZ, 2047);
+    assert_audio(&subframe, &cut);
+    edit(
+        &mut session,
+        Operation::SetFades {
+            clip: left,
+            fade_in: Time::ZERO,
+            fade_out: time(3),
+        },
+    );
+    let faded = render_from(&session, RATE_HZ, 2044);
+    assert_audio(
+        &faded[..5],
+        &[[0.25; 2], [0.25; 2], [0.125; 2], [0.; 2], [-0.5 * mono; 2]],
+    );
+}
+
 fn assert_silent(output: &mut ManualOutput, samples: &mut [[f32; 2]]) {
     samples.fill([f32::NAN; 2]);
     output.render(samples.as_flattened_mut(), 2);

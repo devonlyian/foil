@@ -2,9 +2,11 @@ use std::{cell::Cell, collections::BTreeSet, ops::Range, rc::Rc, sync::Arc};
 
 use foil_project::{
     session::{
-        ChannelId, Clip, Command, CompSelection, EditError, Session, Take, TakeId, TakeKind,
+        ChannelId, Clip, Command, CompSelection, EditError, Material, Session, Take, TakeId,
+        TakeKind,
+        midi::{MidiEdit, MidiOp, MidiPhrase, MidiTake},
     },
-    time::{TempoMap, Time},
+    time::{MIDI_PPQ, TempoMap, Time},
 };
 use gpui_kit::{
     base::FocusTrapElement,
@@ -39,6 +41,7 @@ actions!(
         ExtendTakeLeft,
         ExtendTakeRight,
         ApplyTake,
+        ApplyWholeTake,
         CancelTake
     ]
 );
@@ -52,6 +55,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-left", ExtendTakeLeft, Some("FoilTakes")),
         KeyBinding::new("shift-right", ExtendTakeRight, Some("FoilTakes")),
         KeyBinding::new("enter", ApplyTake, Some("FoilTakes")),
+        KeyBinding::new("shift-enter", ApplyWholeTake, Some("FoilTakes")),
         KeyBinding::new("escape", CancelTake, Some("FoilTakes")),
     ]);
 }
@@ -64,6 +68,7 @@ type CompTarget = (ChannelId, TakeId, Range<Time>);
 struct Preview {
     proposed: CompSelection,
     targets: Result<Vec<CompTarget>, EditError>,
+    fade_impact: (usize, usize),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -92,6 +97,7 @@ pub(crate) struct TakesState {
     show: bool,
     track: ChannelId,
     revision: u64,
+    midi_pitches: Option<(u8, u8)>,
     // None is the section heading before preserved originals.
     rows: Rc<[Option<TakeId>]>,
     selected: Option<TakeId>,
@@ -119,6 +125,7 @@ impl TakesState {
             show: false,
             track: ChannelId::Master,
             revision: 0,
+            midi_pitches: None,
             rows: Rc::from([]),
             selected: None,
             focus,
@@ -140,6 +147,7 @@ impl TakesState {
         self.show = false;
         self.track = ChannelId::Master;
         self.revision = 0;
+        self.midi_pitches = None;
         self.rows = Rc::from([]);
         self.selected = None;
         self.scroll = UniformListScrollHandle::new();
@@ -181,9 +189,58 @@ impl TakesState {
             }
             rows.push(Some(take.id()));
         }
+        self.midi_pitches = None;
+        if session
+            .channel(track)
+            .is_some_and(|channel| channel.is_instrument())
+        {
+            let lanes = || {
+                session
+                    .midi_takes()
+                    .iter()
+                    .filter(move |take| take.track() == track)
+            };
+            rows.extend(
+                lanes()
+                    .filter(|take| take.kind() == TakeKind::Recorded)
+                    .map(|take| Some(take.id())),
+            );
+            let mut originals = lanes()
+                .filter(|take| take.kind() == TakeKind::Original)
+                .peekable();
+            if originals.peek().is_some() {
+                rows.push(None);
+                rows.extend(originals.map(|take| Some(take.id())));
+            }
+            let mut pitches = lanes()
+                .flat_map(|take| take.clips())
+                .map(|clip| clip.phrase())
+                .chain(
+                    session
+                        .clips()
+                        .iter()
+                        .filter_map(|clip| match clip.material() {
+                            Material::Midi(phrase) if clip.channel() == track => {
+                                Some(phrase.as_ref())
+                            }
+                            _ => None,
+                        }),
+                )
+                .flat_map(|phrase| phrase.notes().iter().map(|note| note.pitch));
+            let (low, high) = pitches.next().map_or((54, 66), |first| {
+                pitches.fold((first, first), |(low, high), pitch| {
+                    (low.min(pitch), high.max(pitch))
+                })
+            });
+            let middle = u16::midpoint(u16::from(low), u16::from(high)) as u8;
+            self.midi_pitches = Some((
+                low.min(middle.saturating_sub(6)),
+                high.max((middle + 6).min(127)),
+            ));
+        }
         if self
             .selected
-            .is_some_and(|take| session.take(take).is_none())
+            .is_some_and(|take| !rows.contains(&Some(take)))
         {
             self.selected = None;
         }
@@ -196,7 +253,7 @@ impl TakesState {
     }
 
     fn linked(&self) -> bool {
-        self.links.contains(&self.track)
+        self.midi_pitches.is_none() && self.links.contains(&self.track)
     }
 
     pub(crate) fn link_open(&self) -> bool {
@@ -395,8 +452,19 @@ impl FoilApp {
         }
     }
 
+    fn take_time_range(&self, id: TakeId) -> Option<Range<Time>> {
+        if let Some(take) = self.session.midi_take(id) {
+            let tempo = self.session.tempo();
+            let pulses = take.pulse_range();
+            Some(tempo.time_at_pulse(pulses.start).ok()?..tempo.time_at_pulse(pulses.end).ok()?)
+        } else {
+            self.session.take(id).map(Take::time_range)
+        }
+    }
+
     fn preview_take_range(&mut self) {
         self.takes.preview = self.takes.lane().and_then(|id| {
+            self.session.take(id)?;
             let time = self.takes.selected_range().or_else(|| {
                 self.takes
                     .linked()
@@ -404,8 +472,16 @@ impl FoilApp {
                     .flatten()
             })?;
             let proposed = self.comp_selection(id, time);
-            let targets = self.session.preview_comp(&proposed);
-            Some(Preview { proposed, targets })
+            let mut fade_impact = (0, 0);
+            let targets = self.session.preview_comp(&proposed).and_then(|targets| {
+                fade_impact = self.session.preview_comp_fades(&proposed)?;
+                Ok(targets)
+            });
+            Some(Preview {
+                proposed,
+                targets,
+                fade_impact,
+            })
         });
     }
 
@@ -421,20 +497,38 @@ impl FoilApp {
         if !self.take_input_allowed(window, cx) || self.takes.swipe.is_some() {
             return;
         }
-        let proposed = if whole {
-            self.takes.lane().and_then(|id| {
-                self.session
-                    .take(id)
-                    .map(|take| self.comp_selection(id, take.time_range()))
+        let Some(id) = self.takes.lane() else { return };
+        let command = if let Some(take) = self.session.midi_take(id) {
+            let pulses = if whole {
+                Some(take.pulse_range())
+            } else {
+                self.takes.selected_range().and_then(|time| {
+                    let tempo = self.session.tempo();
+                    let pulses = tempo.pulse_at(time.start).ok()?..tempo.pulse_at(time.end).ok()?;
+                    (!pulses.is_empty()).then_some(pulses)
+                })
+            };
+            pulses.map(|pulses| {
+                Command::Midi(MidiEdit::new(
+                    &self.session,
+                    vec![MidiOp::UseTake { take: id, pulses }],
+                ))
             })
+        } else if whole {
+            self.session
+                .take(id)
+                .map(|take| Command::Comp(self.comp_selection(id, take.time_range())))
         } else if self.takes.selected_range().is_some() {
-            self.takes.preview.take().map(|preview| preview.proposed)
+            self.takes
+                .preview
+                .take()
+                .map(|preview| Command::Comp(preview.proposed))
         } else {
             None
         };
-        if let Some(proposed) = proposed {
+        if let Some(command) = command {
             self.takes.clear_selection();
-            self.execute(Command::Comp(proposed), window, cx);
+            self.execute(command, window, cx);
             if whole {
                 self.takes.focus.focus(window, cx);
             }
@@ -485,12 +579,7 @@ impl FoilApp {
         if !self.take_input_allowed(window, cx) || self.takes.swipe.is_some() {
             return;
         }
-        let Some(time) = self
-            .takes
-            .lane()
-            .and_then(|id| self.session.take(id))
-            .map(Take::time_range)
-        else {
+        let Some(time) = self.takes.lane().and_then(|id| self.take_time_range(id)) else {
             return;
         };
         let here = self.takes.caret.unwrap_or(time.start);
@@ -504,6 +593,15 @@ impl FoilApp {
                 (steps - 1e-6).ceil() - 1.
             };
             tempo.time_at((step * SNAP).max(0.)).ok()
+        } else if self.takes.midi_pitches.is_some() {
+            tempo.pulse_at(here).ok().and_then(|pulse| {
+                let pulse = if right {
+                    pulse.checked_add(1)?
+                } else {
+                    pulse.saturating_sub(1)
+                };
+                tempo.time_at_pulse(pulse).ok()
+            })
         } else {
             let rate = self
                 .audio
@@ -562,7 +660,7 @@ impl FoilApp {
         position: Point<Pixels>,
         bypass: bool,
     ) -> Option<Time> {
-        let take = self.session.take(id)?.time_range();
+        let take = self.take_time_range(id)?;
         let axis = TimeAxis::new(
             geometry.view.first,
             geometry.view.span,
@@ -684,7 +782,7 @@ impl FoilApp {
     }
 
     fn open_link_tracks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.take_input_allowed(window, cx) {
+        if self.takes.midi_pitches.is_some() || !self.take_input_allowed(window, cx) {
             return;
         }
         self.takes.clear_selection();
@@ -879,30 +977,45 @@ impl FoilApp {
         let render_view = view.clone();
         let rows = self.takes.rows.clone();
         let scroll = &self.takes.scroll;
-        let linked = !self.takes.links.is_empty();
+        let midi = self.takes.midi_pitches;
+        let linked = midi.is_none() && !self.takes.links.is_empty();
         let lanes = uniform_list("takes-lanes", rows.len(), move |range, window, cx| {
             let Some(view) = render_view.upgrade() else {
                 return Vec::new();
             };
             let app = view.read(cx);
             range
-                .map(|ix| match rows[ix].and_then(|id| app.session.take(id)) {
-                    Some(take) => app.take_lane(
-                        take,
-                        (take.kind() == TakeKind::Recorded).then_some(ix + 1),
-                        axis,
-                        &render_view,
-                        window,
-                        cx,
-                    ),
-                    None => row()
+                .map(|ix| {
+                    if let Some(id) = rows[ix] {
+                        if let Some(take) = app.session.take(id) {
+                            return app.take_lane(
+                                take,
+                                (take.kind() == TakeKind::Recorded).then_some(ix + 1),
+                                axis,
+                                &render_view,
+                                window,
+                                cx,
+                            );
+                        }
+                        if let Some(take) = app.session.midi_take(id) {
+                            return app.midi_take_lane(
+                                take,
+                                (take.kind() == TakeKind::Recorded).then_some(ix + 1),
+                                axis,
+                                &render_view,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    row()
                         .h(unit(ROW))
                         .px_3()
                         .border_b_1()
                         .border_color(p.hairline)
                         .text_color(p.secondary)
                         .child(m::ORIGINALS.text(cx))
-                        .into_any_element(),
+                        .into_any_element()
                 })
                 .collect()
         })
@@ -963,14 +1076,18 @@ impl FoilApp {
                         )
                     })
                     .child(
-                        button("use-whole-take", m::WHOLE.text(cx)).on_click(
-                            cx.listener(|app, _, w, cx| app.apply_take_range(true, w, cx)),
-                        ),
+                        button("use-whole-take", m::WHOLE.text(cx))
+                            .tab_stop(true)
+                            .on_click(
+                                cx.listener(|app, _, w, cx| app.apply_take_range(true, w, cx)),
+                            ),
                     )
-                    .child(
-                        button("link-tracks", m::LINK.text(cx))
-                            .on_click(cx.listener(|app, _, w, cx| app.open_link_tracks(w, cx))),
-                    )
+                    .when(midi.is_none(), |r| {
+                        r.child(
+                            button("link-tracks", m::LINK.text(cx))
+                                .on_click(cx.listener(|app, _, w, cx| app.open_link_tracks(w, cx))),
+                        )
+                    })
                     .when(linked, |r| {
                         r.child(
                             button("unlink-tracks", m::UNLINK.text(cx)).on_click(cx.listener(
@@ -1019,6 +1136,9 @@ impl FoilApp {
                     .on_action(
                         cx.listener(|app, _: &ApplyTake, w, cx| app.apply_take_range(false, w, cx)),
                     )
+                    .on_action(cx.listener(|app, _: &ApplyWholeTake, w, cx| {
+                        app.apply_take_range(true, w, cx)
+                    }))
                     .on_action(cx.listener(|app, _: &CancelTake, _, cx| {
                         app.cancel_take_selection(cx);
                     }))
@@ -1048,7 +1168,7 @@ impl FoilApp {
     }
 
     fn take_status(&self, p: Palette, cx: &App) -> impl IntoElement {
-        let grouped = !self.takes.links.is_empty();
+        let grouped = self.takes.midi_pitches.is_none() && !self.takes.links.is_empty();
         let status = column()
             .id("take-status")
             .test_support()
@@ -1072,8 +1192,44 @@ impl FoilApp {
                 &names,
             ))
         } else {
-            self.takes.notice.map(|notice| notice.text(cx).to_owned())
+            self.takes
+                .notice
+                .filter(|_| self.takes.midi_pitches.is_none())
+                .map(|notice| notice.text(cx).to_owned())
         };
+        let (hard_cuts, shortened) = self.takes.preview.as_ref().map_or_else(
+            || {
+                if let Some(foil_project::history::Edit::Comp(delta)) =
+                    self.session.history().past().last()
+                    && delta.tracks().contains(&self.selected)
+                    && let Some(clips) = delta.clips()
+                {
+                    (clips.hard_cut_count(), 0)
+                } else {
+                    (0, 0)
+                }
+            },
+            |preview| preview.fade_impact,
+        );
+        let status = status
+            .when(hard_cuts != 0, |status| {
+                status.child(
+                    div()
+                        .id("comp-hard-cut-status")
+                        .role(Role::Status)
+                        .aria_label(crate::messages::adjustment::HARD_CUT.text(cx))
+                        .child(crate::messages::adjustment::HARD_CUT.text(cx)),
+                )
+            })
+            .when(shortened != 0, |status| {
+                status.child(
+                    div()
+                        .id("comp-fade-impact")
+                        .role(Role::Status)
+                        .aria_label(crate::messages::adjustment::FADE_REMOVAL.text(cx))
+                        .child(crate::messages::adjustment::FADE_REMOVAL.text(cx)),
+                )
+            });
         let status = status.children(heading.map(|label| {
             div()
                 .id("linked-takes-status")
@@ -1195,20 +1351,155 @@ impl FoilApp {
                                 .absolute()
                                 .size_full(),
                             )
+                            .children(self.takes.midi_pitches.into_iter().flat_map(|pitches| {
+                                self.comp_clips().filter_map(move |clip| {
+                                    let Material::Midi(phrase) = clip.material() else {
+                                        return None;
+                                    };
+                                    midi_take_preview(
+                                        axis,
+                                        clip.pulse_range()?,
+                                        phrase,
+                                        pitches,
+                                        detail,
+                                        bed,
+                                    )
+                                })
+                            }))
                             .children(self.comp_clips().filter_map(|clip| {
                                 let (visible, span) = axis.clip_span(clip)?;
                                 let gain = self.session.value(clip.param())?;
-                                Some(axis.block(visible)?.bg(bed).child(wave(
-                                    span,
-                                    gain,
-                                    detail,
-                                    p,
-                                    view.clone(),
-                                )))
+                                let width = time.x(visible.end) - time.x(visible.start);
+                                Some(
+                                    axis.block(visible.clone())?
+                                        .bg(bed)
+                                        .child(wave(span, gain, detail, p, view.clone()))
+                                        .child(self.fade_plot(clip, visible.clone(), view, p))
+                                        .children(
+                                            self.fade_handles(
+                                                clip, visible, width, [0.; 2], view, cx,
+                                            ),
+                                        ),
+                                )
                             }))
                             .children(axis.line(self.transport.beat).map(|line| line.bg(p.text))),
                     ),
             )
+    }
+
+    fn midi_take_lane(
+        &self,
+        take: &MidiTake,
+        ordinal: Option<usize>,
+        axis: TakeAxis,
+        view: &WeakEntity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let p = palette(cx);
+        let id = take.id();
+        let name = m::name(crate::messages::Locale::get(cx), ordinal);
+        let selected = self.takes.lane() == Some(id);
+        let focused = selected && self.takes.focus.is_focused(window);
+        let bounds = take.pulse_range();
+        let duration = self.take_time_range(id).map_or_else(String::new, |time| {
+            m::duration(Time::from_ticks(time.end.ticks() - time.start.ticks()))
+        });
+        let (detail, bed) = p.track(take.track());
+        let heading_view = view.clone();
+        let swipe_view = view.clone();
+        row()
+            .id(format!("take-lane-{}", id.get()))
+            .test_support()
+            .role(Role::ListBoxOption)
+            .aria_label(format!("{name} · {duration}"))
+            .aria_selected(selected)
+            .when(selected, |row| row.aria_active_descendant())
+            .w(unit(axis.width + HEADER))
+            .h(unit(ROW))
+            .relative()
+            .border_b_1()
+            .border_color(p.hairline)
+            .bg(if selected { p.selected } else { p.panel })
+            .when(!selected, |row| row.hover(|style| style.bg(p.hover)))
+            .child(
+                column()
+                    .w(unit(HEADER))
+                    .h_full()
+                    .flex_none()
+                    .px_2()
+                    .justify_center()
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        heading_view
+                            .update(cx, |app, cx| {
+                                if app.take_input_allowed(window, cx) {
+                                    app.select_take(id, window, cx);
+                                }
+                            })
+                            .ok();
+                    })
+                    .child(name)
+                    .child(
+                        div()
+                            .font_family(MONO)
+                            .text_color(p.secondary)
+                            .child(duration),
+                    ),
+            )
+            .child(
+                div()
+                    .id(format!("take-notes-{}", id.get()))
+                    .test_support()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .relative()
+                    .overflow_hidden()
+                    .bg(p.well)
+                    .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                        swipe_view
+                            .update(cx, |app, cx| app.begin_swipe(id, event, window, cx))
+                            .ok();
+                    })
+                    .children(axis.block(pulse_beats(bounds)).map(|block| block.bg(bed)))
+                    .children(self.takes.midi_pitches.into_iter().flat_map(|pitches| {
+                        take.clips().iter().filter_map(move |clip| {
+                            midi_take_preview(
+                                axis,
+                                clip.pulse_range(),
+                                clip.phrase(),
+                                pitches,
+                                detail,
+                                bed,
+                            )
+                        })
+                    }))
+                    .when(selected, |lane| {
+                        lane.children(
+                            self.takes
+                                .selected_range()
+                                .and_then(|time| axis.block(axis.beats(time)))
+                                .map(|block| block.border_1().border_dashed().border_color(p.ink)),
+                        )
+                        .children(
+                            self.takes
+                                .caret
+                                .and_then(|time| axis.line(axis.tempo.beat_at(time)))
+                                .map(|line| line.bg(p.accent)),
+                        )
+                    })
+                    .children(axis.line(self.transport.beat).map(|line| line.bg(p.text))),
+            )
+            .when(selected, |row| {
+                row.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .border_1()
+                        .border_color(if focused { p.accent } else { p.secondary }),
+                )
+            })
+            .into_any_element()
     }
 
     fn take_lane(
@@ -1373,6 +1664,43 @@ impl FoilApp {
             })
             .into_any_element()
     }
+}
+
+fn pulse_beats(pulses: Range<u64>) -> Range<f64> {
+    pulses.start as f64 / MIDI_PPQ as f64..pulses.end as f64 / MIDI_PPQ as f64
+}
+
+fn midi_take_preview(
+    axis: TakeAxis,
+    pulses: Range<u64>,
+    phrase: &MidiPhrase,
+    (low, high): (u8, u8),
+    detail: Hsla,
+    bed: Hsla,
+) -> Option<Div> {
+    let origin = pulses.start;
+    let clip = axis.block(pulse_beats(pulses))?.bg(bed);
+    let end = ((axis.view.first + axis.view.span) * MIDI_PPQ as f64).ceil() as u64;
+    let notes = phrase.notes();
+    let before_end = notes.partition_point(|note| origin + note.start_pulse < end);
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .child(clip)
+            .children(notes[..before_end].iter().filter_map(|note| {
+                let start = origin + note.start_pulse;
+                let beats = pulse_beats(start..start + note.duration_pulses);
+                let y = f32::from(high - note.pitch) / f32::from(high - low);
+                Some(
+                    axis.block(beats)?
+                        .top(relative(0.08 + 0.84 * y))
+                        .bottom_auto()
+                        .h(unit(2.))
+                        .bg(detail),
+                )
+            })),
+    )
 }
 
 fn wave(

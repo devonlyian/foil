@@ -75,10 +75,13 @@ async fn midi_file_export_cancel_and_confirm_replace(cx: &mut TestAppContext) {
     })
     .await;
     act(cx, h, |w, cx| w.click("confirm-midi-import", cx));
-    for replace in [false, true] {
+    let prompt_replace = |cx: &mut TestAppContext| {
         project_menu(cx, h, midi::EXPORT_MENU.in_locale(Locale::En));
         choose_save_path(cx, &destination);
         cx.run_until_parked();
+    };
+    for replace in [false, true] {
+        prompt_replace(cx);
         cx.simulate_prompt_answer(if replace {
             midi::REPLACE.in_locale(Locale::En)
         } else {
@@ -88,6 +91,10 @@ async fn midi_file_export_cancel_and_confirm_replace(cx: &mut TestAppContext) {
             .await;
         let bytes = fs::read(&destination).unwrap();
         if replace {
+            act(cx, h, |w, _| {
+                let expected = midi::exported(Locale::En, &destination);
+                assert_eq!(w.find("export-status").label(), Some(expected.as_str()));
+            });
             assert_eq!(&bytes[8..14], &[0, 1, 0, 2, 0x03, 0xc0]); // Format 1, conductor + track, 960 PPQ.
             let imported = read_smf_file(&destination).unwrap();
             assert_eq!(imported.summary().note_count, 1);
@@ -96,6 +103,22 @@ async fn midi_file_export_cancel_and_confirm_replace(cx: &mut TestAppContext) {
             assert_eq!(bytes, MIDI);
         }
     }
+    prompt_replace(cx);
+    fs::write(&destination, MIDI).unwrap();
+    cx.simulate_prompt_answer(midi::REPLACE.in_locale(Locale::En));
+    cx.wait_for(h, TIMEOUT, |_, cx| !view.read(cx).exporting())
+        .await;
+    act(cx, h, |w, _| {
+        let message = midi::TARGET_CHANGED.in_locale(Locale::En);
+        assert!(
+            w.find_all_by_role(gpui_kit::Role::Alert)
+                .iter()
+                .any(|status| status
+                    .label()
+                    .is_some_and(|label| label.starts_with(message)))
+        );
+    });
+    assert_eq!(fs::read(destination).unwrap(), MIDI);
     assert_eq!(fs::read(source).unwrap(), MIDI);
     cx.update(|cx| assert_eq!(view.read(cx).session.history().past().len(), 1));
 }

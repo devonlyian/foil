@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use super::*;
-use crate::messages::{Locale, midi_file as midi};
+use crate::messages::{Locale, display_path, midi_file as midi};
 
 #[derive(Default)]
 struct ProtectedPaths {
@@ -53,7 +53,7 @@ impl DestinationError {
                 Self::NotMidi => midi::NOT_MIDI,
                 Self::File(_) => unreachable!(),
             };
-            format!("{}\n{}", message.in_locale(locale), path.display())
+            format!("{}\n{}", message.in_locale(locale), display_path(&path))
         })
     }
 }
@@ -213,6 +213,9 @@ impl Staged {
             {
                 return Err(DestinationError::Changed);
             }
+            // Keep the original handle through the identity check, but close it
+            // before persisting: Windows cannot replace an open destination here.
+            drop(previous);
             self.temp.persist(&path).map_err(|error| error.error)?;
         } else {
             if canonical_leaf(&path)? != path {
@@ -401,7 +404,7 @@ impl FoilApp {
                             Some(&format!(
                                 "{}\n{}",
                                 midi::REPLACE_DETAIL.text(cx),
-                                target.path.display()
+                                display_path(&target.path)
                             )),
                             &[
                                 PromptButton::new(midi::REPLACE.text(cx)),

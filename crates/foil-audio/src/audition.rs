@@ -73,6 +73,8 @@ pub enum AuditionError {
     Cancelled,
     #[error("{0}")]
     Media(String),
+    #[error("{0}")]
+    Effects(String),
     #[error("The comparison mix is not finite at {seconds:.3} s.")]
     NonFinite { seconds: f64 },
     #[error("Could not measure the comparison: {0}")]
@@ -84,7 +86,9 @@ pub enum AuditionError {
 impl From<RangeError> for AuditionError {
     fn from(error: RangeError) -> Self {
         match error {
+            RangeError::Cancelled => Self::Cancelled,
             RangeError::Media(message) => Self::Media(message),
+            RangeError::Effects(message) => Self::Effects(message),
             RangeError::NonFinite { seconds } => Self::NonFinite { seconds },
         }
     }
@@ -219,6 +223,7 @@ impl SidePlan {
         // tracks also prevents their unavailable WAVs from being opened by PageReader.
         let (mut track_slot, mut clip_slot) = (0, 0);
         let (mut kept_tracks, mut kept_clips) = (0, 0);
+        let mut remap = [None; crate::MAX_TRACKS];
         plan.tracks.retain(|track| {
             let mix = plan.mix.tracks[track_slot];
             let end = clip_slot + track.clips.len();
@@ -234,6 +239,7 @@ impl SidePlan {
                         .clip_gains_db
                         .copy_within(clip_slot..end, kept_clips);
                 }
+                remap[track_slot] = Some(kept_tracks);
                 kept_tracks += 1;
                 kept_clips += end - clip_slot;
             }
@@ -243,16 +249,32 @@ impl SidePlan {
         });
         plan.mix.tracks.truncate(kept_tracks);
         plan.mix.clip_gains_db.truncate(kept_clips);
+        let mut slot = 0;
+        plan.mix.routing.sources.retain(|_| {
+            let keep = remap[slot].is_some();
+            slot += 1;
+            keep
+        });
+        plan.mix.routing.sends.retain_mut(|send| {
+            if let Some(slot) = remap[send.source] {
+                send.source = slot;
+                true
+            } else {
+                false
+            }
+        });
+        let needs_history = plan.mix.routing.has_active_inserts();
         let mut relevant_media = HashSet::new();
         for track in &plan.tracks {
             let mut incoming = 0;
             for clip in &track.clips {
                 let [before, after] = clip.fades.crossfade.unwrap_or_default();
                 if let ClipSource::Wav { media, .. } = clip.source
-                    && overlaps(
+                    && (overlaps(
                         clip.range_ticks.start - incoming,
                         clip.range_ticks.end + after,
-                    )
+                    ) || needs_history
+                        && frame_at(clip.range_ticks.start - incoming, rate_hz) < frames.end)
                 {
                     relevant_media.insert(media);
                 }
@@ -273,6 +295,9 @@ impl SidePlan {
         self.plan.mix.master == other.plan.mix.master
             && self.plan.mix.tracks == other.plan.mix.tracks
             && self.plan.mix.clip_gains_db == other.plan.mix.clip_gains_db
+            && self.plan.mix.routing == other.plan.mix.routing
+            && (!self.plan.mix.routing.has_active_inserts()
+                || self.plan.mix.tempo_bpm == other.plan.mix.tempo_bpm)
             && self.plan.tracks == other.plan.tracks
             && self.relevant_media == other.relevant_media
             && self
@@ -290,13 +315,16 @@ impl SidePlan {
         mut advance: impl FnMut(u64),
     ) -> Result<Arc<SideAudio>, AuditionError> {
         let opener: Arc<dyn SourceOpener> = self.sources.clone();
-        let mut render = RangeRender::prepare(&self.plan, opener, frames, rate_hz, || !cancelled())
-            .ok_or(AuditionError::Cancelled)?;
+        let mut render =
+            RangeRender::prepare(&self.plan, opener, frames, rate_hz, || !cancelled())?
+                .ok_or(AuditionError::Cancelled)?;
         let mut file = tempfile::tempfile()?;
         let mut meter = LoudnessMeter::new(rate_hz)?;
         loop {
             check_cancelled(cancelled)?;
-            let Some(block) = render.next()? else { break };
+            let Some(block) = render.next(|| !cancelled())? else {
+                break;
+            };
             let samples = block.as_flattened();
             meter.add_frames(samples)?;
             let buf = &mut bytes[..block.len() * FRAME_BYTES];

@@ -6,8 +6,8 @@ use std::{
 };
 
 use foil_audio::{
-    AudioEngine, AudioError, DeviceCatalog, EngineStatus, MeterBallistics, OutputChoice,
-    PlaybackState,
+    AudioEngine, AudioError, DeviceCatalog, EngineStatus, MeterBallistics, MonitoringMode,
+    OutputChoice, PlaybackState,
 };
 use foil_project::{
     session::{ChannelId, Param, Session},
@@ -187,6 +187,7 @@ impl AudioWindow {
         self.error.is_some()
             || self.status.last_error.is_some()
             || self.status.catalog.enumeration_error.is_some()
+            || self.status.effects_error.is_some()
     }
 
     fn error(&self, cx: &App) -> Option<SharedString> {
@@ -194,11 +195,12 @@ impl AudioWindow {
             .as_ref()
             .map(|error| error.render(cx))
             .or_else(|| {
-                let detail = self.status.last_error.as_deref().or(self
+                let detail = self
                     .status
-                    .catalog
-                    .enumeration_error
-                    .as_deref())?;
+                    .effects_error
+                    .as_deref()
+                    .or(self.status.last_error.as_deref())
+                    .or(self.status.catalog.enumeration_error.as_deref())?;
                 Some(format!("{}\n{detail}", m::FAULT.text(cx)).into())
             })
     }
@@ -261,12 +263,22 @@ impl AudioWindow {
                         .or_default()
                         .advance(Some(reading), Duration::ZERO);
                 }
+                for (&id, &reading) in status.return_ids.iter().zip(frame.returns()) {
+                    self.meters
+                        .entry(id)
+                        .or_default()
+                        .advance(Some(reading), Duration::ZERO);
+                }
                 self.meters
                     .entry(ChannelId::Master)
                     .or_default()
                     .advance(Some(frame.master()), Duration::ZERO);
                 changed = true;
             }
+            self.meters.retain(|id, _| match id {
+                ChannelId::Fx(_) => status.return_ids.contains(id),
+                _ => true,
+            });
             changed |= self.status != status;
             self.status = status;
         }
@@ -747,6 +759,155 @@ impl FoilApp {
         )
     }
 
+    pub(crate) fn set_monitor_processing(
+        &mut self,
+        mode: MonitoringMode,
+        frames: u32,
+        instruments: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.recording_busy() {
+            return;
+        }
+        if let Some(audio) = &mut self.audio
+            && let Some(engine) = &mut audio.engine
+        {
+            let result = engine.set_monitoring_mode(mode, frames, instruments);
+            audio.record(result);
+            cx.notify();
+        }
+    }
+
+    fn processing_settings(
+        &self,
+        status: &EngineStatus,
+        disabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let locale = crate::messages::Locale::get(cx);
+        let block = monitor_device_block(status);
+        let process = status.processing_block_frames;
+        let mode = status.monitoring_mode;
+        let instruments = status.low_latency_instruments;
+        let blocks = block
+            .into_iter()
+            .flat_map(|block| [1, 2, 4, 8].map(|multiple| block.saturating_mul(multiple)))
+            .filter(|&frames| frames <= 4096)
+            .map(|frames| {
+                (
+                    m::buffer(locale, foil_audio::BufferChoice::Fixed(frames)),
+                    process == Some(frames),
+                    Some(frames),
+                )
+            })
+            .collect();
+        let modes = [MonitoringMode::Standard, MonitoringMode::NativeDirect]
+            .into_iter()
+            .map(|option| {
+                let available = option == MonitoringMode::Standard
+                    || process.zip(block).is_some_and(|(p, d)| p > d);
+                (
+                    m::monitor_mode(locale, option).into(),
+                    mode == option,
+                    available.then_some(option),
+                )
+            })
+            .collect();
+        let disabled = disabled || self.recording_busy();
+        column()
+            .gap_1()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(m::PROCESSING.text(cx)),
+            )
+            .child(choice_row(
+                "output-process-block",
+                m::PROCESS_BLOCK.text(cx),
+                m::buffer(
+                    locale,
+                    process.map_or(
+                        foil_audio::BufferChoice::Default,
+                        foil_audio::BufferChoice::Fixed,
+                    ),
+                ),
+                blocks,
+                disabled,
+                set_process_block,
+                cx,
+            ))
+            .child(choice_row(
+                "output-monitor-mode",
+                m::MONITOR_MODE.text(cx),
+                m::monitor_mode(locale, mode).into(),
+                modes,
+                disabled || block.is_none(),
+                set_monitor_mode,
+                cx,
+            ))
+            .child(
+                button(
+                    "output-low-latency-instruments",
+                    m::NATIVE_INSTRUMENTS.text(cx),
+                )
+                .tab_stop(true)
+                .toggled(instruments)
+                .disabled(disabled || mode != MonitoringMode::NativeDirect || process.is_none())
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if let Some(frames) = process {
+                        app.set_monitor_processing(mode, frames, !instruments, cx);
+                    }
+                })),
+            )
+            .when_some(
+                status.hardware_monitoring_unavailable.as_deref(),
+                |d, reason| {
+                    d.child(
+                        div()
+                            .text_color(palette(cx).secondary)
+                            .child(m::HARDWARE_UNAVAILABLE.text(cx))
+                            .child(format!(": {reason}")),
+                    )
+                },
+            )
+            .when(status.effects_latency_frames != 0, |d| {
+                d.child(m::effect_delay(locale, status.effects_latency_frames))
+            })
+            .when(
+                status
+                    .effects
+                    .iter()
+                    .any(|effect| effect.error.is_some() || effect.dropouts != 0),
+                |d| {
+                    d.child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(m::EFFECTS.text(cx)),
+                    )
+                    .children(
+                        status
+                            .effects
+                            .iter()
+                            .filter(|effect| effect.error.is_some() || effect.dropouts != 0)
+                            .map(|effect| {
+                                let detail =
+                                    effect.error.as_deref().map(str::to_owned).unwrap_or_else(
+                                        || {
+                                            let count = effect.dropouts;
+                                            crate::messages::sentence!(
+                                                locale,
+                                                "{count} dropouts",
+                                                "끊김 {count}회"
+                                            )
+                                        },
+                                    );
+                                div().child(format!("{}: {detail}", effect.units))
+                            }),
+                    )
+                },
+            )
+    }
+
     pub(crate) fn output_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let audio = self.audio.as_ref()?;
         let dialog = audio.dialog.as_ref()?;
@@ -915,6 +1076,17 @@ impl FoilApp {
                                     .map(|line| div().child(line)),
                             ),
                         )
+                        .child(
+                            div()
+                                .id("audio-output-processing-scroll")
+                                .max_h_24()
+                                .child(self.processing_settings(
+                                    &audio.status,
+                                    pending.is_some() || dialog.edited,
+                                    cx,
+                                ))
+                                .overflow_y_scrollbar(),
+                        )
                         .when(audio.status.realtime_denied, |d| {
                             d.child(m::REALTIME_DENIED.text(cx))
                         })
@@ -1017,6 +1189,41 @@ impl FoilApp {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+pub(crate) fn monitor_device_block(status: &EngineStatus) -> Option<u32> {
+    status
+        .observed_block_frames
+        .or(status.estimated_block_frames)
+        .or_else(|| match status.selected.as_ref()?.buffer {
+            foil_audio::BufferChoice::Fixed(frames) => Some(frames),
+            foil_audio::BufferChoice::Default => None,
+        })
+}
+
+fn set_process_block(app: &mut FoilApp, frames: u32, _: &mut Window, cx: &mut Context<FoilApp>) {
+    if let Some(audio) = &app.audio {
+        let status = &audio.status;
+        let mode = if monitor_device_block(status).is_some_and(|device| frames <= device) {
+            MonitoringMode::Standard
+        } else {
+            status.monitoring_mode
+        };
+        app.set_monitor_processing(mode, frames, status.low_latency_instruments, cx);
+    }
+}
+
+fn set_monitor_mode(
+    app: &mut FoilApp,
+    mode: MonitoringMode,
+    _: &mut Window,
+    cx: &mut Context<FoilApp>,
+) {
+    if let Some(audio) = &app.audio
+        && let Some(frames) = audio.status.processing_block_frames
+    {
+        app.set_monitor_processing(mode, frames, audio.status.low_latency_instruments, cx);
     }
 }
 

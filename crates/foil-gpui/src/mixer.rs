@@ -897,6 +897,12 @@ impl FoilApp {
                     .justify_center()
                     .gap_1()
                     .child(self.channel_toggle("mix", channel, false, cx).xsmall())
+                    .children(
+                        (master && !demo)
+                            .then(|| self.direct_monitor_button(cx))
+                            .flatten()
+                            .map(|button| button.xsmall()),
+                    )
                     .when(id.is_source(), |r| {
                         r.child(self.channel_toggle("mix", channel, true, cx).xsmall())
                     }),

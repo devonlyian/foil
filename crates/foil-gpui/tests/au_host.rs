@@ -1,10 +1,77 @@
 #![cfg(target_os = "macos")]
 
-use std::{f32::consts::TAU, path::Path, process::Command, sync::Arc};
-
-use foil_audio::au::{
-    self, ChainConfig, ChainWorker, ComponentDescription, ComponentInfo, Error, UnitSpec,
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    f32::consts::TAU,
+    path::Path,
+    process::Command,
+    sync::Arc,
 };
+
+use foil_audio::{
+    AudioEngine, AuditionCache, AuditionJob, BufferChoice, ExportDepth, ExportError, ExportJob,
+    ExportSettings, InputChoice, InputRoute, InputSetup, ManualOutput, MonitoringMode,
+    RecordSchedule, RecordingDestination, RecordingEnd, RecordingPlan, TrackInput,
+    au::{self, ChainConfig, ChainWorker, ComponentDescription, ComponentInfo, Error, UnitSpec},
+};
+use foil_dsp::wav::{SampleFormat, WavReader, WavSpec, WavWriter};
+use foil_project::{
+    session::{
+        ChannelId, Command as Edit, ImportBatch, Param, Placement, Session,
+        routing::{AuKey, AuState, RoutingEdit, RoutingOp},
+    },
+    time::Time,
+};
+
+thread_local! {
+    static MEASURED_HEAP_OPS: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+struct CallbackAllocator;
+
+#[global_allocator]
+static ALLOCATOR: CallbackAllocator = CallbackAllocator;
+
+fn record_heap_operation() {
+    MEASURED_HEAP_OPS
+        .try_with(|counter| {
+            if let Some(count) = counter.get() {
+                counter.set(Some(count + 1));
+            }
+        })
+        .ok();
+}
+
+// Forward the allocator contract unchanged. Only the test's callback thread is measured.
+unsafe impl GlobalAlloc for CallbackAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record_heap_operation();
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        record_heap_operation();
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        record_heap_operation();
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        record_heap_operation();
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+fn callback(render: impl FnOnce()) {
+    MEASURED_HEAP_OPS.set(Some(0));
+    render();
+    let ops = MEASURED_HEAP_OPS.replace(None);
+    assert_eq!(ops, Some(0), "callback allocated, grew, or freed memory");
+}
 
 const RATE: u32 = 48_000;
 const BLOCK: usize = 256;
@@ -231,4 +298,526 @@ fn apple_units_render_restore_and_isolate_crashes() {
     restored
         .close()
         .expect("close and reap the offline filter process");
+}
+
+fn add_wav(session: &mut Session, path: &Path, frames: &[[f32; 2]]) -> ChannelId {
+    let mut writer = WavWriter::new(
+        std::fs::File::create(path).unwrap(),
+        WavSpec {
+            sample_rate_hz: RATE,
+            sample_format: SampleFormat::Float32,
+            frame_count: frames.len() as u64,
+        },
+    )
+    .unwrap();
+    writer.write_frames(frames).unwrap();
+    writer.finish().unwrap();
+    let info = foil_audio::probe_wav(path).unwrap();
+    session
+        .execute(Edit::Import(ImportBatch::new(
+            session.origin(),
+            session.revision(),
+            vec![info],
+            Time::ZERO,
+            Placement::SeparateTracks,
+        )))
+        .unwrap();
+    session
+        .channels()
+        .iter()
+        .rev()
+        .find(|channel| channel.id().is_source())
+        .unwrap()
+        .id()
+}
+
+fn au_state(component: &ComponentInfo, doc: Arc<[u8]>) -> AuState {
+    let key = component.description;
+    AuState::new(
+        AuKey::new(key.component_type, key.subtype, key.manufacturer),
+        component.name.as_str(),
+        component.version,
+        doc,
+    )
+}
+
+fn routing(session: &mut Session, operation: RoutingOp) {
+    session
+        .execute(Edit::Routing(RoutingEdit::new(session, operation)))
+        .unwrap();
+}
+
+fn export_settings(range: Option<std::ops::Range<Time>>) -> ExportSettings {
+    ExportSettings {
+        range,
+        rate_hz: RATE,
+        depth: ExportDepth::Float32,
+    }
+}
+
+fn export(session: &Session, path: &Path, settings: ExportSettings) -> Vec<[f32; 2]> {
+    let job = ExportJob::prepare(session, &settings).unwrap();
+    let frames = job.frame_count();
+    let run = job.start(path, None).unwrap().advance(frames).unwrap();
+    assert!(run.is_complete());
+    run.finish().unwrap();
+    let mut wav = WavReader::open(path).unwrap();
+    assert_eq!(wav.info().frame_count, frames);
+    let mut pcm = vec![[0.; 2]; frames as usize];
+    assert_eq!(
+        wav.read_at(0, pcm.as_flattened_mut()).unwrap(),
+        frames as usize
+    );
+    pcm
+}
+
+fn playback() -> (AudioEngine, ManualOutput) {
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE).unwrap();
+    let mut selected = engine.poll().selected.unwrap();
+    selected.buffer = BufferChoice::Fixed(128);
+    engine.select_output(selected).unwrap();
+    while output.pump() {}
+    assert!(
+        engine
+            .set_monitoring_mode(MonitoringMode::NativeDirect, 128, false)
+            .is_err()
+    );
+    assert!(
+        engine
+            .set_monitoring_mode(MonitoringMode::HardwareDirect, 256, false)
+            .is_err()
+    );
+    engine
+        .set_monitoring_mode(MonitoringMode::Standard, 256, false)
+        .unwrap();
+    (engine, output)
+}
+
+fn render(output: &mut ManualOutput, pcm: &mut [[f32; 2]], first: u64) {
+    let counts = [17, 111, 128, 63, 193];
+    let mut at = 0;
+    for count in counts.into_iter().cycle() {
+        let n = count.min(pcm.len() - at);
+        if n == 0 {
+            break;
+        }
+        while output.pump() {}
+        let ns = (first + at as u64) * 1_000_000_000 / u64::from(RATE);
+        callback(|| output.render_at(pcm[at..at + n].as_flattened_mut(), 2, ns));
+        at += n;
+    }
+    while output.pump() {}
+}
+
+#[test]
+fn playback_insert_matches_offline_range_and_explicit_bypass_is_dry() {
+    au::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
+    let components = au::enumerate().unwrap();
+    let filter = find(&components, &[*b"lpas", *b"hpas"]);
+    let mut editor = ChainWorker::prepare(&[unit(filter, Arc::from([]))], config(false)).unwrap();
+    set(&mut editor, FILTER_CUTOFF, 900.);
+    let state = editor.state(0).unwrap();
+    editor.close().unwrap();
+    let rate = if filter.description.subtype.to_be_bytes() == *b"lpas" {
+        12_000.
+    } else {
+        125.
+    };
+    let signal: Vec<_> = (0..4096)
+        .map(|frame| [0.5 * (TAU * rate * frame as f32 / RATE as f32).sin(); 2])
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    let track = add_wav(&mut session, &dir.path().join("signal.wav"), &signal);
+    routing(
+        &mut session,
+        RoutingOp::Insert {
+            channel: track,
+            index: 0,
+            unit: au_state(filter, state),
+        },
+    );
+    let slot = session.channel(track).unwrap().inserts()[0];
+    let offline = export(
+        &session,
+        &dir.path().join("filtered.wav"),
+        export_settings(None),
+    );
+    let first = Time::from_frames(203, RATE).unwrap();
+    let last = Time::from_frames(1197, RATE).unwrap();
+    let excerpt = export(
+        &session,
+        &dir.path().join("excerpt.wav"),
+        export_settings(Some(first..last)),
+    );
+    assert_eq!(excerpt, offline[203..1197]);
+    let max = |samples: &[[f32; 2]]| {
+        samples
+            .iter()
+            .map(|pair| pair[0].abs())
+            .fold(0_f32, f32::max)
+    };
+    assert!(max(&offline[1024..]) < max(&signal[1024..]) * 0.15);
+    let (mut engine, mut output) = playback();
+    engine.set_project(&session).unwrap();
+    engine.play().unwrap();
+    while output.pump() {}
+    let status = engine.poll();
+    let latency = status.effects_latency_frames as usize;
+    assert_eq!(
+        latency,
+        512 + (au::probe(&unit(filter, Arc::from([])), config(false))
+            .unwrap()
+            .latency_seconds
+            * f64::from(RATE))
+        .round() as usize
+    );
+    assert_eq!(
+        status.effect_slots[0].state,
+        foil_audio::EffectSlotState::Prepared
+    );
+    let mut live = vec![[0.; 2]; latency + signal.len()];
+    render(&mut output, &mut live, 0);
+    assert!(live[..latency].iter().all(|sample| *sample == [0.; 2]));
+    for (live, offline) in live[latency..].iter().zip(offline) {
+        assert!(
+            (live[0] - offline[0]).abs() < 0.000_01,
+            "{live:?} != {offline:?}"
+        );
+    }
+    assert_eq!(engine.poll().position_frames, Some(signal.len() as u64));
+
+    engine.seek(Time::ZERO);
+    engine.play().unwrap();
+    while output.pump() {}
+    let mut congested = [[0.; 2]; BLOCK * 6];
+    // Hold all four blocks in flight. A late effect must not be played for a later quantum.
+    callback(|| output.render(congested.as_flattened_mut(), 2));
+    assert!(engine.poll().effects[0].dropouts >= 4);
+    assert_eq!(&congested[latency..latency + BLOCK], &signal[..BLOCK]);
+    while output.pump() {}
+    engine.seek(Time::ZERO);
+    let mut recovered = vec![[0.; 2]; latency + BLOCK];
+    render(&mut output, &mut recovered, 0);
+    assert_eq!(&recovered[..latency], &vec![[0.; 2]; latency]);
+    assert!(max(&recovered[latency..]) < max(&signal[..BLOCK]) * 0.15);
+
+    let mut cache = AuditionCache::default();
+    let range = Time::ZERO..Time::from_frames(signal.len() as u64, RATE).unwrap();
+    let filtered = AuditionJob::prepare(&session, &session, range.clone(), RATE, None)
+        .unwrap()
+        .render(&mut cache, || false, |_, _| {})
+        .unwrap()
+        .report();
+    session.execute(Edit::Bypass(track, slot)).unwrap();
+    let bypassed = AuditionJob::prepare(&session, &session, range, RATE, None)
+        .unwrap()
+        .render(&mut cache, || false, |_, _| {})
+        .unwrap()
+        .report();
+    assert!(bypassed.original[0].true_peak_dbtp() > filtered.original[0].true_peak_dbtp() + 12.);
+    engine.stop();
+    engine.sync_mix(&session, None).unwrap();
+    engine.seek(Time::ZERO);
+    engine.play().unwrap();
+    let mut dry = [[0.; 2]; 256];
+    render(&mut output, &mut dry, live.len() as u64);
+    assert_eq!(dry, signal[..dry.len()]);
+    assert_eq!(
+        engine.poll().effect_slots[0].state,
+        foil_audio::EffectSlotState::Bypassed
+    );
+}
+
+#[test]
+fn return_uses_insert_and_pre_post_tap_while_missing_units_fail_export() {
+    au::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
+    let components = au::enumerate().unwrap();
+    let delay = find(&components, &[*b"dely", *b"sdly", *b"mrev"]);
+    let mut worker = ChainWorker::prepare(&[unit(delay, Arc::from([]))], config(false)).unwrap();
+    match &delay.description.subtype.to_be_bytes() {
+        b"dely" => {
+            set(&mut worker, DELAY_TIME, 0.05);
+            set(&mut worker, DELAY_FEEDBACK, 0.);
+            set(&mut worker, DELAY_MIX, 100.);
+        }
+        b"sdly" => {
+            set(&mut worker, SAMPLE_DELAY_FRAMES, 2400.);
+        }
+        _ => {}
+    }
+    let doc = worker.state(0).unwrap();
+    worker.close().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    let mut impulse = [[0.; 2]; 4096];
+    impulse[0] = [0.25, 0.125];
+    let track = add_wav(&mut session, &dir.path().join("impulse.wav"), &impulse);
+    let silent = add_wav(
+        &mut session,
+        &dir.path().join("silent.wav"),
+        &[[0.; 2]; 4096],
+    );
+    routing(
+        &mut session,
+        RoutingOp::AddReturn {
+            source: Some(track),
+            unit: au_state(delay, doc),
+        },
+    );
+    let bus = session
+        .channels()
+        .iter()
+        .find(|channel| matches!(channel.id(), ChannelId::Fx(_)))
+        .unwrap()
+        .id();
+    let set_mode = |session: &mut Session, pre_fader, pan_locked| {
+        routing(
+            session,
+            RoutingOp::SendMode {
+                source: track,
+                target: bus,
+                enabled: true,
+                pre_fader,
+                pan_locked,
+            },
+        );
+    };
+    let fx = export(&session, &dir.path().join("fx.wav"), export_settings(None));
+    let wet_peak = |signal: &[[f32; 2]]| {
+        signal[64..]
+            .iter()
+            .map(|sample| sample[0].abs())
+            .fold(0_f32, f32::max)
+    };
+    assert!(
+        wet_peak(&fx) > 0.005,
+        "the FX return did not contribute a tail"
+    );
+
+    set_mode(&mut session, true, true);
+    session
+        .execute(Edit::Set(Param::Gain(track), -20.))
+        .unwrap();
+    let pre = export(&session, &dir.path().join("pre.wav"), export_settings(None));
+    assert!((wet_peak(&pre) - wet_peak(&fx)).abs() < 0.000_01);
+    set_mode(&mut session, false, true);
+    let post = export(
+        &session,
+        &dir.path().join("post.wav"),
+        export_settings(None),
+    );
+    assert!((wet_peak(&post) - wet_peak(&fx) * 0.1).abs() < 0.000_01);
+    set_mode(&mut session, true, false);
+    session
+        .execute(Edit::Set(Param::SendPan(track, bus), -100.))
+        .unwrap();
+    let left = export(
+        &session,
+        &dir.path().join("left.wav"),
+        export_settings(None),
+    );
+    if delay.description.subtype.to_be_bytes() != *b"mrev" {
+        assert!(left[64..].iter().all(|sample| sample[1].abs() < 0.000_01));
+    }
+    assert!(wet_peak(&left) > 0.005);
+    session.execute(Edit::Solo(silent)).unwrap();
+    let solo = export(
+        &session,
+        &dir.path().join("solo.wav"),
+        export_settings(None),
+    );
+    assert!(solo.iter().all(|sample| *sample == [0.; 2]));
+    session.execute(Edit::Solo(silent)).unwrap();
+    session.execute(Edit::Mute(bus)).unwrap();
+    let muted = export(
+        &session,
+        &dir.path().join("muted.wav"),
+        export_settings(None),
+    );
+    assert!(muted[1..].iter().all(|sample| *sample == [0.; 2]));
+
+    routing(
+        &mut session,
+        RoutingOp::Insert {
+            channel: track,
+            index: 0,
+            unit: AuState::new(
+                AuKey::new(
+                    EFFECT,
+                    u32::from_be_bytes(*b"NONE"),
+                    u32::from_be_bytes(*b"Foil"),
+                ),
+                "Missing fixture unit",
+                0,
+                Arc::from([]),
+            ),
+        },
+    );
+    let destination = dir.path().join("failed.wav");
+    let job = ExportJob::prepare(&session, &export_settings(None)).unwrap();
+    assert!(
+        matches!(job.start(&destination, None), Err(ExportError::Effects(message)) if message.contains("Missing fixture unit"))
+    );
+    assert!(!destination.exists());
+    let (mut engine, mut output) = playback();
+    engine.set_project(&session).unwrap();
+    engine.play().unwrap();
+    while output.pump() {}
+    let status = engine.poll();
+    assert!(status.effect_slots.iter().any(|slot| slot.state
+        == foil_audio::EffectSlotState::AutoBypassed
+        && slot.failure == Some(foil_audio::EffectFailureKind::Missing)));
+    let mut dry = vec![[0.; 2]; status.effects_latency_frames as usize + 16];
+    render(&mut output, &mut dry, 0);
+    assert!((dry[status.effects_latency_frames as usize][0] - 0.025).abs() < 0.000_01);
+    engine.panic_output();
+    dry.fill([1.; 2]);
+    callback(|| output.render(dry.as_flattened_mut(), 2));
+    assert!(dry.iter().all(|sample| *sample == [0.; 2]));
+}
+
+#[test]
+fn native_direct_shortens_the_monitor_path_and_records_pre_fx() {
+    au::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
+    let components = au::enumerate().unwrap();
+    let filter = find(&components, &[*b"lpas", *b"hpas"]);
+    let mut worker = ChainWorker::prepare(&[unit(filter, Arc::from([]))], config(false)).unwrap();
+    set(&mut worker, FILTER_CUTOFF, 900.);
+    let state = worker.state(0).unwrap();
+    worker.close().unwrap();
+    let lowpass = filter.description.subtype.to_be_bytes() == *b"lpas";
+    let input = |frame: u64| {
+        let tone = |hz: f32| (TAU * hz * frame as f32 / RATE as f32).sin();
+        0.16 * tone(125.) + 0.24 * tone(12_000.)
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    session.execute(Edit::AddAudioTrack).unwrap();
+    let track = session
+        .channels()
+        .iter()
+        .find(|channel| channel.id().is_source())
+        .unwrap()
+        .id();
+    routing(
+        &mut session,
+        RoutingOp::Insert {
+            channel: track,
+            index: 0,
+            unit: au_state(filter, Arc::clone(&state)),
+        },
+    );
+    routing(
+        &mut session,
+        RoutingOp::AddReturn {
+            source: Some(track),
+            unit: au_state(filter, state),
+        },
+    );
+    let bus = session
+        .channels()
+        .iter()
+        .find(|channel| matches!(channel.id(), ChannelId::Fx(_)))
+        .unwrap();
+    session
+        .execute(Edit::Bypass(bus.id(), bus.inserts()[0]))
+        .unwrap();
+
+    for mode in [MonitoringMode::Standard, MonitoringMode::NativeDirect] {
+        let (mut engine, mut device) = playback();
+        engine.set_project(&session).unwrap();
+        engine.set_monitoring_mode(mode, 256, true).unwrap();
+        while device.pump() {}
+        assert!(
+            !engine.poll().monitoring,
+            "processing settings must not enable monitoring"
+        );
+        let catalog = engine.poll().input_catalog;
+        let input_id = catalog
+            .devices
+            .iter()
+            .find(|device| device.configs.iter().any(|config| config.channels == 1))
+            .unwrap()
+            .id
+            .clone();
+        let setup = InputSetup::new(
+            InputChoice::new(input_id, 1, BufferChoice::Default),
+            vec![TrackInput::new(track, InputRoute::Mono(0), true, true)],
+            0,
+        );
+        engine.set_input(Some(setup.clone())).unwrap();
+        while device.pump() {}
+        assert!(engine.poll().monitoring);
+        let last = Time::from_frames(2048, RATE).unwrap();
+        let schedule = RecordSchedule::new(Time::ZERO, None, Some(Time::ZERO..last), 0, false);
+        let plan = RecordingPlan::new(
+            &session,
+            setup,
+            schedule,
+            RecordingDestination::new(directory.path().join(format!("{mode:?}")), None),
+        )
+        .unwrap();
+        engine.start_recording(plan).unwrap();
+        assert!(device.pump_recording());
+        let ns = |frame| frame * 1_000_000_000 / u64::from(RATE);
+        let capture = |device: &mut ManualOutput, first| {
+            let samples: [f32; 128] = std::array::from_fn(|i| input(first + i as u64));
+            device.capture_at(&samples, 1, ns(first));
+        };
+        capture(&mut device, 0);
+        while device.pump_recording() {}
+        let mut heard = vec![[0.; 2]; 3072];
+        for (block, samples) in heard.chunks_exact_mut(128).enumerate() {
+            let first = block as u64 * 128;
+            capture(&mut device, first + 128);
+            while device.pump() {}
+            callback(|| device.render_at(samples.as_flattened_mut(), 2, ns(first)));
+            while device.pump_recording() {}
+        }
+        while device.pump_recording() {}
+        let result = engine.take_recording_result().unwrap();
+        assert_eq!(result.end, RecordingEnd::ScheduleEnded);
+        assert_eq!(result.common_frames, 2048);
+        let mut wav = WavReader::open(&result.files[0].path).unwrap();
+        let mut raw = [0.; 2048];
+        assert_eq!(wav.read_at(0, &mut raw).unwrap(), raw.len());
+        let playback_delay = 512;
+        for (i, actual) in raw.iter().enumerate() {
+            assert!((actual - input(playback_delay + i as u64)).abs() < 0.000_01);
+        }
+        let first_audio = heard
+            .iter()
+            .position(|sample| sample[0].abs() > 0.003)
+            .unwrap();
+        if mode == MonitoringMode::NativeDirect {
+            assert!((256..448).contains(&first_audio), "{first_audio}");
+        } else {
+            assert!((512..704).contains(&first_audio), "{first_audio}");
+        }
+        // The return has no inserts after manual bypass: it doubles the filtered dry monitor.
+        let (pass, stop) = if lowpass {
+            (125., 12_000.)
+        } else {
+            (12_000., 125.)
+        };
+        let energy = |hz: f32| {
+            heard[768..2304]
+                .iter()
+                .enumerate()
+                .map(|(index, sample)| {
+                    let angle = TAU * hz * index as f32 / RATE as f32;
+                    let (s, c) = angle.sin_cos();
+                    [sample[0] * s, sample[0] * c]
+                })
+                .fold([0_f32; 2], |[s, c], [a, b]| [s + a, c + b])
+                .iter()
+                .map(|x| x * x)
+                .sum::<f32>()
+                .sqrt()
+                * (2. / 1536.)
+        };
+        assert!(energy(pass) > if lowpass { 0.18 } else { 0.27 });
+        assert!(energy(stop) < energy(pass) * 0.15);
+    }
 }

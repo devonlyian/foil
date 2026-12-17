@@ -18,7 +18,9 @@ use foil_project::{
 use crate::{
     AudioError, ClipPlan, ClipSource, FadePlan, INVALID_SOURCE_RANGE, MAX_TRACKS, MasterMix,
     MediaKey, MixSlot, MixState, ProjectPlan, SourceChannels, SourceError, SourceOpener,
-    SourceReader, StructureKey, TrackKind, TrackMix, TrackPlan, piano::PianoScore,
+    SourceReader, StructureKey, TrackKind, TrackMix, TrackPlan,
+    piano::PianoScore,
+    routing::{Insert, Return, RoutingPlan, Send},
 };
 
 pub(crate) fn structure(session: &Session) -> StructureKey {
@@ -30,6 +32,9 @@ pub(crate) fn structure(session: &Session) -> StructureKey {
 
 pub(crate) struct SessionMix {
     tracks: Vec<ChannelId>,
+    slots: HashMap<ChannelId, usize>,
+    send_slots: HashMap<(ChannelId, ChannelId), usize>,
+    return_slots: HashMap<ChannelId, usize>,
     wav_slots: HashMap<ClipId, usize>,
     pub(crate) mix: MixState,
     pub(crate) revision: u64,
@@ -191,14 +196,68 @@ impl SessionMix {
             })
             .collect();
         let structure = structure(session);
+        let mut routing = RoutingPlan::default();
+        let mut return_slots = HashMap::new();
+        let mut send_slots = HashMap::new();
+        for channel in session.channels() {
+            let id = channel.id();
+            let chain = channel
+                .inserts()
+                .iter()
+                .filter_map(|&device| {
+                    session.au_state(device).map(|unit| Insert {
+                        device,
+                        unit: unit.clone(),
+                        bypassed: session.bypassed(id, device),
+                    })
+                })
+                .collect::<Vec<_>>();
+            match id {
+                ChannelId::Master => routing.master = chain,
+                ChannelId::Fx(_) => {
+                    return_slots.insert(id, routing.returns.len());
+                    routing.returns.push(Return {
+                        id,
+                        chain,
+                        mix: TrackMix::default(),
+                    });
+                }
+                _ if id.is_source() => routing.sources.push(chain),
+                _ => {}
+            }
+        }
+        if routing.returns.len() > MAX_TRACKS {
+            return Err(AudioError::Plan("Too many FX returns."));
+        }
+        for (source, &id) in tracks.iter().enumerate() {
+            let Some(channel) = session.channel(id) else {
+                continue;
+            };
+            for &(target, _) in channel.sends() {
+                let Some(&target_slot) = return_slots.get(&target) else {
+                    return Err(AudioError::Plan("A send refers to a missing FX return."));
+                };
+                send_slots.insert((id, target), routing.sends.len());
+                routing.sends.push(Send {
+                    source,
+                    target: target_slot,
+                    ..Send::default()
+                });
+            }
+        }
         let mut binding = Self {
             mix: MixState {
                 structure,
                 tracks: vec![TrackMix::default(); tracks.len()],
                 clip_gains_db: vec![0.; clip_count],
                 master: MasterMix::default(),
+                tempo_bpm: Some(session.tempo().bpm()),
+                routing,
             },
             tracks,
+            slots,
+            return_slots,
+            send_slots,
             wav_slots,
             revision: session.revision(),
         };
@@ -216,38 +275,45 @@ impl SessionMix {
                 "The mix belongs to a different project structure.",
             ));
         }
-        live.filter(|(param, _)| {
-            !matches!(
-                param,
-                Param::Velocity(_)
-                    | Param::Gain(ChannelId::Fx(_))
-                    | Param::Pan(ChannelId::Fx(_))
-                    | Param::Send(..)
-                    | Param::SendPan(..)
-            )
-        })
-        .map(|(param, value)| {
-            let slot = match param {
-                Param::Gain(ChannelId::Master) => Some(MixSlot::MasterGain),
-                Param::Pan(ChannelId::Master) => Some(MixSlot::MasterBalance),
-                Param::Gain(channel) => self
-                    .tracks
-                    .iter()
-                    .position(|id| *id == channel)
-                    .map(MixSlot::TrackGain),
-                Param::Pan(channel) => self
-                    .tracks
-                    .iter()
-                    .position(|id| *id == channel)
-                    .map(MixSlot::TrackPan),
-                Param::ClipGain(clip) => self.wav_slots.get(&clip).copied().map(MixSlot::ClipGain),
-                _ => None,
-            };
-            slot.map(|slot| (slot, value)).ok_or(AudioError::Plan(
-                "The live adjustment is not an audio parameter in this project.",
-            ))
-        })
-        .transpose()
+        live.filter(|(param, _)| !matches!(param, Param::Velocity(_)))
+            .map(|(param, value)| {
+                let slot = match param {
+                    Param::Gain(ChannelId::Master) => Some(MixSlot::MasterGain),
+                    Param::Pan(ChannelId::Master) => Some(MixSlot::MasterBalance),
+                    Param::Gain(channel @ ChannelId::Fx(_)) => self
+                        .return_slots
+                        .get(&channel)
+                        .copied()
+                        .map(MixSlot::ReturnGain),
+                    Param::Pan(channel @ ChannelId::Fx(_)) => self
+                        .return_slots
+                        .get(&channel)
+                        .copied()
+                        .map(MixSlot::ReturnPan),
+                    Param::Gain(channel) => {
+                        self.slots.get(&channel).copied().map(MixSlot::TrackGain)
+                    }
+                    Param::Pan(channel) => self.slots.get(&channel).copied().map(MixSlot::TrackPan),
+                    Param::Send(source, target) => self
+                        .send_slots
+                        .get(&(source, target))
+                        .copied()
+                        .map(MixSlot::SendLevel),
+                    Param::SendPan(source, target) => self
+                        .send_slots
+                        .get(&(source, target))
+                        .copied()
+                        .map(MixSlot::SendPan),
+                    Param::ClipGain(clip) => {
+                        self.wav_slots.get(&clip).copied().map(MixSlot::ClipGain)
+                    }
+                    _ => None,
+                };
+                slot.map(|slot| (slot, value)).ok_or(AudioError::Plan(
+                    "The live adjustment is not an audio parameter in this project.",
+                ))
+            })
+            .transpose()
     }
 
     pub(crate) fn read_values(&mut self, session: &Session) {
@@ -259,6 +325,39 @@ impl SessionMix {
                 pan_percent: value(Param::Pan(id)),
                 audible: session.source_audible(id),
             };
+        }
+        let refresh = |id, chain: &mut Vec<Insert>| {
+            for insert in chain {
+                insert.bypassed = session.bypassed(id, insert.device);
+                if let Some(unit) = session.au_state(insert.device)
+                    && &insert.unit != unit
+                {
+                    insert.unit = unit.clone();
+                }
+            }
+        };
+        for (&id, chain) in self.tracks.iter().zip(&mut self.mix.routing.sources) {
+            refresh(id, chain);
+        }
+        refresh(master, &mut self.mix.routing.master);
+        for entry in &mut self.mix.routing.returns {
+            let id = entry.id;
+            refresh(id, &mut entry.chain);
+            entry.mix = TrackMix {
+                gain_db: value(Param::Gain(id)),
+                pan_percent: value(Param::Pan(id)),
+                audible: !session.muted(id),
+            };
+        }
+        for (&(source, target), &slot) in &self.send_slots {
+            let send = &mut self.mix.routing.sends[slot];
+            send.level_db = value(Param::Send(source, target));
+            send.pan = value(Param::SendPan(source, target));
+            if let Some(mode) = session.send_mode(source, target) {
+                send.enabled = mode.enabled;
+                send.pre = mode.pre_fader;
+                send.locked = mode.pan_locked;
+            }
         }
         // Piano clip slots stay at unity; velocity is compiled into their score.
         for (&id, &slot) in &self.wav_slots {

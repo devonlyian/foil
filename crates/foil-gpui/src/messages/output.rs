@@ -1,12 +1,47 @@
 use super::{Locale, Message, sentence};
 
-use foil_audio::{BufferChoice, EngineStatus, PlaybackState};
+use foil_audio::{BufferChoice, EngineStatus, MonitoringMode, PlaybackState};
 
 pub(crate) const OPEN: Message = Message::new("Audio output…", "오디오 출력…");
 pub(crate) const TITLE: Message = Message::new("Audio output", "오디오 출력");
 pub(crate) const DEVICE: Message = Message::new("Device", "장치");
 pub(crate) const RATE: Message = Message::new("Sample rate", "샘플 레이트");
 pub(crate) const BUFFER: Message = Message::new("Buffer size", "버퍼 크기");
+pub(crate) const PROCESSING: Message = Message::new("Processing", "처리");
+pub(crate) const PROCESS_BLOCK: Message = Message::new("Process block", "처리 블록");
+pub(crate) const MONITOR_MODE: Message = Message::new("Monitoring", "모니터링");
+pub(crate) const NATIVE_INSTRUMENTS: Message =
+    Message::new("Low-latency instruments", "악기 저지연 모니터링");
+pub(crate) const DIRECT_NEEDS_MONITOR: Message = Message::new(
+    "Enable a track monitor before switching monitoring mode.",
+    "모니터링 방식을 전환하려면 트랙 모니터를 먼저 켜세요.",
+);
+pub(crate) const DIRECT_NEEDS_BLOCK: Message = Message::new(
+    "Native Direct needs a process block larger than the device block.",
+    "네이티브 직접 모니터링에는 장치 블록보다 큰 처리 블록이 필요합니다.",
+);
+pub(crate) const HARDWARE_UNAVAILABLE: Message = Message::new(
+    "Hardware Direct unavailable",
+    "하드웨어 직접 모니터링 사용 불가",
+);
+pub(crate) const EFFECTS: Message = Message::new("Audio Unit processing", "Audio Unit 처리");
+
+pub(crate) fn monitor_mode(locale: Locale, mode: MonitoringMode) -> &'static str {
+    match mode {
+        MonitoringMode::Standard => Message::new("Standard", "표준"),
+        MonitoringMode::NativeDirect => Message::new("Native Direct", "네이티브 직접 모니터링"),
+        MonitoringMode::HardwareDirect => Message::new("Hardware Direct", "하드웨어 직접 모니터링"),
+    }
+    .in_locale(locale)
+}
+
+pub(crate) fn effect_delay(locale: Locale, frames: u64) -> String {
+    sentence!(
+        locale,
+        "Playback effect delay: {frames} frames",
+        "재생 효과 지연: {frames}프레임"
+    )
+}
 pub(crate) const REFRESH: Message = Message::new("Refresh", "새로 고침");
 pub(crate) const APPLY: Message = Message::new("Apply", "적용");
 pub(crate) const RETRY: Message = Message::new("Retry", "다시 시도");
@@ -132,11 +167,19 @@ pub(crate) fn telemetry(locale: Locale, status: &EngineStatus) -> [String; 4] {
     [
         actual,
         block,
-        sentence!(
-            locale,
-            "Estimated output latency: {latency}",
-            "추정 출력 지연 시간: {latency}"
-        ),
+        if status.output_timing_estimated {
+            sentence!(
+                locale,
+                "Estimated output latency: {latency}",
+                "추정 출력 지연 시간: {latency}"
+            )
+        } else {
+            sentence!(
+                locale,
+                "Output latency: {latency}",
+                "출력 지연 시간: {latency}"
+            )
+        },
         sentence!(
             locale,
             "{} dropouts · {} xruns",

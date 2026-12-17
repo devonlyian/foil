@@ -322,8 +322,16 @@ impl ManualOutput {
             Ok(wrote) => (wrote, None),
             Err(error) => (false, Some(error)),
         };
+        let processed = control
+            .active
+            .as_mut()
+            .is_some_and(|active| active.device._stream.pump_effects());
+        let idle = control
+            .idle_effects
+            .as_mut()
+            .is_some_and(|idle| idle.graphs.pump());
         control.observe(&request, error);
-        wrote
+        wrote || processed || idle
     }
 
     /// Calls the same callback renderer as CPAL. Does not pump disk or apply control commands.

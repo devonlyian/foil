@@ -50,8 +50,12 @@ pub(crate) struct Page {
     pub eof: bool,
     pub loop_range: Option<Range<u64>>,
     pub tempo_bpm: Option<u16>,
+    pub song_end: u64,
+    pub transport_loop: Option<Range<u64>>,
     pub controls: Option<Arc<Coefficients>>,
     pub retired_controls: Option<Arc<Coefficients>>,
+    pub routing: Option<crate::render::EffectGraphs>,
+    pub retired_routing: Option<crate::render::EffectGraphs>,
     pub layout_change: Option<LayoutChange>,
     pub samples: Vec<[f32; 2]>,
     pub auxiliary_samples: Vec<[f32; 2]>,
@@ -70,8 +74,12 @@ impl Page {
             eof: false,
             loop_range: None,
             tempo_bpm: None,
+            song_end: 0,
+            transport_loop: None,
             controls: None,
             retired_controls: None,
+            routing: None,
+            retired_routing: None,
             layout_change: None,
             samples: Vec::new(),
             auxiliary_samples: Vec::new(),
@@ -347,6 +355,7 @@ pub(crate) struct ReadRequest {
     pub repeat_short: bool,
     pub tempo_bpm: Option<u16>,
     pub end: ReadEnd,
+    pub routing: Option<crate::render::EffectGraphs>,
 }
 
 struct Cursor {
@@ -406,8 +415,12 @@ impl Cursor {
         page.first = self.at;
         page.len = len;
         page.tempo_bpm = req.tempo_bpm;
+        page.song_end = req.plan.end;
+        page.transport_loop.clone_from(&req.loop_range);
         page.controls = Some(Arc::clone(&req.plan.controls));
         page.retired_controls = None;
+        page.routing = None;
+        page.retired_routing = None;
         page.layout_change = None;
         page.loop_range = repeating.cloned();
         page.next = if let Some(range) = repeating {
@@ -483,6 +496,7 @@ impl Cursor {
             }
         }
         page.span_starts[track_count] = page.spans.len();
+        page.routing = self.request.routing.take();
         self.at = page.next;
         self.at_end = page.eof;
         Ok(())
@@ -944,7 +958,10 @@ impl DiskPump {
         let Some(pipe) = &mut self.pipe else {
             return Ok(false);
         };
-        while let Ok(page) = pipe.recycle.pop() {
+        while let Ok(mut page) = pipe.recycle.pop() {
+            page.retired_controls = None;
+            page.retired_routing = None;
+            page.routing = None;
             pipe.free.push_back(page);
         }
         if let Some(read) = &mut self.audition {
@@ -1098,20 +1115,26 @@ pub(crate) struct PageReader {
 }
 
 impl PageReader {
-    pub fn range(plan: Arc<Prepared>, opener: Arc<dyn SourceOpener>, frames: Range<u64>) -> Self {
+    pub fn range(
+        plan: Arc<Prepared>,
+        opener: Arc<dyn SourceOpener>,
+        frames: Range<u64>,
+        tempo_bpm: Option<u16>,
+    ) -> Self {
         // This reader owns its gate, so nothing else can supersede or stop the epoch.
         let signals = Signals::default();
         signals.request(1, Gate::Running);
         Self {
             cursor: Cursor::new(ReadRequest {
                 epoch: 1,
-                end: ReadEnd::Until(frames.end.min(plan.end)),
+                end: ReadEnd::Until(frames.end),
+                routing: None,
                 plan,
                 opener,
                 at: frames.start,
                 loop_range: None,
                 repeat_short: false,
-                tempo_bpm: None,
+                tempo_bpm,
             }),
             cache: Cache::new(),
             signals,
@@ -1205,6 +1228,7 @@ mod tests {
         disk.set_request(Some(ReadRequest {
             epoch: 1,
             end: ReadEnd::Song,
+            routing: None,
             plan: Arc::new(plan),
             opener: Arc::new(Silence),
             at: 0,

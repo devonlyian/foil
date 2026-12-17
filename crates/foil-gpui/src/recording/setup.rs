@@ -609,6 +609,14 @@ impl FoilApp {
                                     .child(detail),
                             )
                             .child(
+                                div()
+                                    .text_color(p.secondary)
+                                    .child(output_copy::monitor_mode(
+                                        crate::messages::Locale::get(cx),
+                                        audio.status.monitoring_mode,
+                                    )),
+                            )
+                            .child(
                                 row().justify_end().gap_2().child(cancel(cx)).child(
                                     button("enable-monitor", m::ENABLE_MONITOR.text(cx))
                                         .primary()

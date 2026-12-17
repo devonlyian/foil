@@ -19,6 +19,7 @@ use foil_project::{
         Command, ImportBatch, PcmFormat, Placement, Session, SourceInfo,
         editing::{ClipEdit, Edge, Operation, Selection},
         midi::{MidiClipInput, MidiEdit, MidiOp, NoteInput},
+        routing::{AuKey, AuState, RoutingEdit, RoutingOp},
     },
     time::Time,
 };
@@ -311,6 +312,73 @@ fn production_callback_does_not_allocate_reallocate_or_free() {
     live_midi_callbacks(&mut engine, &mut device, &mut out);
     midi_recording_callbacks(&directory, &mut engine, &mut device, &mut out);
     recording_callbacks(&directory, &mut engine, &mut device, &mut out);
+    effect_return_callbacks(&directory, &mut out);
+}
+
+fn effect_return_callbacks(directory: &tempfile::TempDir, out: &mut [f32]) {
+    let (mut engine, mut device) =
+        AudioEngine::with_manual_source(RATE, Arc::new(Source::default())).unwrap();
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        directory.path().join("return-source.wav"),
+        32_768,
+    );
+    let source = session.clips()[0].channel();
+    session
+        .execute(Command::Routing(RoutingEdit::new(
+            &session,
+            RoutingOp::AddReturn {
+                source: Some(source),
+                unit: AuState::new(
+                    AuKey::new(u32::from_be_bytes(*b"aufx"), 1, 1),
+                    "Bypassed return",
+                    1,
+                    Arc::from([]),
+                ),
+            },
+        )))
+        .unwrap();
+    let bus = session
+        .channels()
+        .iter()
+        .find(|channel| matches!(channel.id(), foil_project::session::ChannelId::Fx(_)))
+        .unwrap();
+    session
+        .execute(Command::Bypass(bus.id(), bus.inserts()[0]))
+        .unwrap();
+    engine.set_project(&session).unwrap();
+    engine.play().unwrap();
+    while device.pump() {}
+    for frames in FRAME_COUNTS {
+        callback(&mut device, &mut out[..frames * 4], 4);
+        assert!(
+            out[..frames * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|frame| *frame == [0.5, 0.5, 0., 0.])
+        );
+    }
+    let meters = engine.poll().meters.unwrap();
+    assert_eq!(meters.tracks()[0].peak, [0.25; 2]);
+    assert_eq!(meters.returns()[0].peak, [0.25; 2]);
+    assert_eq!(meters.master().peak, [0.5; 2]);
+    let preview = foil_audio::probe_wav(&directory.path().join("preview.wav")).unwrap();
+    engine.start_preview(preview, true, 0.).unwrap();
+    while device.pump() {}
+    callback(&mut device, &mut out[..128 * 4], 4);
+    assert!(
+        out[..128 * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|frame| *frame == [0.75, 0.75, 0., 0.])
+    );
+    engine.stop();
+    engine.stop_preview();
+    callback(&mut device, out, 4);
+    assert!(out.iter().all(|&sample| sample == 0.));
 }
 
 fn audition_callbacks(

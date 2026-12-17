@@ -1240,13 +1240,17 @@ impl FoilApp {
             keyed_focus(button_id.clone(), true, window, cx)
         };
         let opened = self.mixer.shows(id, kind);
-        let accessible = m::open_device(crate::messages::Locale::get(cx), channel.name(), device);
+        let name = self
+            .session
+            .device_name(device)
+            .unwrap_or_else(|| m::MISSING_DEVICE.text(cx));
+        let accessible = m::open_device(crate::messages::Locale::get(cx), channel.name(), name);
         let label = if let Some(change) = eq {
             m::eq_short(change, room_for_value)
         } else if site == DeviceSite::Strip {
-            m::device_short(device).into()
+            m::device_short(device, name).into()
         } else {
-            format!("{}…", device.name())
+            format!("{name}…")
         };
         let tooltip = eq.map_or_else(
             || accessible.clone(),
@@ -1295,7 +1299,9 @@ impl FoilApp {
         let accessible = m::device_action(
             crate::messages::Locale::get(cx),
             channel.name(),
-            device,
+            self.session
+                .device_name(device)
+                .unwrap_or_else(|| m::MISSING_DEVICE.text(cx)),
             bypassed,
         );
         let icon = if bypassed {
@@ -1553,7 +1559,12 @@ impl FoilApp {
                         .text_color(colors.secondary)
                         .child(m::VISUAL_DEVICE.text(cx)),
                 );
-                m::device_name(channel.name(), device)
+                m::panel_title(
+                    channel.name(),
+                    self.session
+                        .device_name(device)
+                        .unwrap_or_else(|| m::MISSING_DEVICE.text(cx)),
+                )
             }
         };
         let back = matches!(overlay.kind, OverlayKind::Device(_)) && overlay.return_slot.is_some();

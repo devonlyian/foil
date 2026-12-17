@@ -216,31 +216,38 @@ impl SessionMix {
                 "The mix belongs to a different project structure.",
             ));
         }
-        live.filter(|(param, _)| !matches!(param, Param::Velocity(_)))
-            .map(|(param, value)| {
-                let slot = match param {
-                    Param::Gain(ChannelId::Master) => Some(MixSlot::MasterGain),
-                    Param::Pan(ChannelId::Master) => Some(MixSlot::MasterBalance),
-                    Param::Gain(channel) => self
-                        .tracks
-                        .iter()
-                        .position(|id| *id == channel)
-                        .map(MixSlot::TrackGain),
-                    Param::Pan(channel) => self
-                        .tracks
-                        .iter()
-                        .position(|id| *id == channel)
-                        .map(MixSlot::TrackPan),
-                    Param::ClipGain(clip) => {
-                        self.wav_slots.get(&clip).copied().map(MixSlot::ClipGain)
-                    }
-                    _ => None,
-                };
-                slot.map(|slot| (slot, value)).ok_or(AudioError::Plan(
-                    "The live adjustment is not an audio parameter in this project.",
-                ))
-            })
-            .transpose()
+        live.filter(|(param, _)| {
+            !matches!(
+                param,
+                Param::Velocity(_)
+                    | Param::Gain(ChannelId::Fx(_))
+                    | Param::Pan(ChannelId::Fx(_))
+                    | Param::Send(..)
+                    | Param::SendPan(..)
+            )
+        })
+        .map(|(param, value)| {
+            let slot = match param {
+                Param::Gain(ChannelId::Master) => Some(MixSlot::MasterGain),
+                Param::Pan(ChannelId::Master) => Some(MixSlot::MasterBalance),
+                Param::Gain(channel) => self
+                    .tracks
+                    .iter()
+                    .position(|id| *id == channel)
+                    .map(MixSlot::TrackGain),
+                Param::Pan(channel) => self
+                    .tracks
+                    .iter()
+                    .position(|id| *id == channel)
+                    .map(MixSlot::TrackPan),
+                Param::ClipGain(clip) => self.wav_slots.get(&clip).copied().map(MixSlot::ClipGain),
+                _ => None,
+            };
+            slot.map(|slot| (slot, value)).ok_or(AudioError::Plan(
+                "The live adjustment is not an audio parameter in this project.",
+            ))
+        })
+        .transpose()
     }
 
     pub(crate) fn read_values(&mut self, session: &Session) {

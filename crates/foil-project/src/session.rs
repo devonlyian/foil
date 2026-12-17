@@ -10,6 +10,7 @@ use std::{
 };
 
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::{
     demo,
@@ -26,6 +27,7 @@ mod import;
 pub mod media;
 pub mod midi;
 pub(crate) mod proposal;
+pub mod routing;
 pub mod storage;
 mod takes;
 pub mod versions;
@@ -34,6 +36,7 @@ use editing::ClipEdit;
 pub use fades::Crossfade;
 use media::MediaRelink;
 use midi::{MidiEdit, MidiPhrase, PIANO_NAME};
+use routing::{AuState, RoutingEdit, SEND_SILENCE_DB, SendMode};
 pub use takes::{CompSelection, RecordDelta, RecordedPass, RecordedTrack, Take, TakeId, TakeKind};
 
 pub const SONG: &str = "밤의 편지";
@@ -57,10 +60,14 @@ pub enum ChannelId {
     Delay,
     Master,
     Track(u64),
+    Fx(Uuid),
 }
 impl ChannelId {
     pub fn is_source(self) -> bool {
-        !matches!(self, Self::Reverb | Self::Delay | Self::Master)
+        !matches!(
+            self,
+            Self::Reverb | Self::Delay | Self::Master | Self::Fx(_)
+        )
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -94,17 +101,19 @@ pub enum DeviceId {
     Plate,
     Tape,
     Limiter,
+    AudioUnit(Uuid),
 }
 impl DeviceId {
-    pub fn name(self) -> &'static str {
-        match self {
+    fn demo_name(self) -> Option<&'static str> {
+        Some(match self {
             Self::Eq => "EQ",
             Self::Comp => "Compressor",
             Self::Glue => "Glue",
             Self::Plate => "Plate",
             Self::Tape => "Tape",
             Self::Limiter => "Limiter",
-        }
+            Self::AudioUnit(_) => return None,
+        })
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -118,10 +127,10 @@ pub enum ChangeId {
 pub struct Channel {
     pub(crate) id: ChannelId,
     pub(crate) name: Arc<str>,
-    pub(crate) inserts: &'static [DeviceId],
+    pub(crate) inserts: Arc<[DeviceId]>,
     pub(crate) gain_db: f32,
     pub(crate) pan: f32,
-    pub(crate) sends: &'static [(ChannelId, f32)],
+    pub(crate) sends: Arc<[(ChannelId, f32)]>,
     pub(crate) peak_dbfs: Option<f32>,
     pub(crate) instrument: Option<&'static str>,
     pub(crate) overview: Vec<(f64, f64)>,
@@ -131,10 +140,10 @@ impl Channel {
         Self {
             id,
             name,
-            inserts: &[],
+            inserts: Arc::default(),
             gain_db: 0.,
             pan: 0.,
-            sends: &[],
+            sends: Arc::default(),
             peak_dbfs: None,
             instrument: None,
             overview: Vec::new(),
@@ -153,12 +162,12 @@ impl Channel {
         Arc::clone(&self.name)
     }
 
-    pub const fn inserts(&self) -> &[DeviceId] {
-        self.inserts
+    pub fn inserts(&self) -> &[DeviceId] {
+        &self.inserts
     }
 
-    pub const fn sends(&self) -> &[(ChannelId, f32)] {
-        self.sends
+    pub fn sends(&self) -> &[(ChannelId, f32)] {
+        &self.sends
     }
 
     pub const fn peak_dbfs(&self) -> Option<f32> {
@@ -187,7 +196,7 @@ impl Channel {
     pub fn input(&self) -> &'static str {
         self.instrument.unwrap_or(match self.id {
             ChannelId::Master => "Mix bus",
-            ChannelId::Delay | ChannelId::Reverb => "FX return",
+            ChannelId::Delay | ChannelId::Reverb | ChannelId::Fx(_) => "FX return",
             ChannelId::Vocal => "In 1",
             ChannelId::Harmony => "In 2",
             ChannelId::Guitar => "In 3",
@@ -371,6 +380,7 @@ impl Clip {
 pub enum Param {
     Gain(ChannelId),
     Send(ChannelId, ChannelId),
+    SendPan(ChannelId, ChannelId),
     Pan(ChannelId),
     ClipGain(ClipId),
     Velocity(ClipId),
@@ -379,13 +389,17 @@ impl Param {
     pub fn bounds(self) -> (f32, f32) {
         match self {
             Self::Gain(_) | Self::ClipGain(_) => (-48., 6.),
+            Self::Send(_, ChannelId::Fx(_)) => (SEND_SILENCE_DB, 10.),
             Self::Send(..) => (-48., 0.),
-            Self::Pan(_) => (-100., 100.),
+            Self::Pan(_) | Self::SendPan(..) => (-100., 100.),
             Self::Velocity(_) => (1., 200.),
         }
     }
     pub fn integral(self) -> bool {
-        matches!(self, Self::Pan(_) | Self::Velocity(_))
+        matches!(self, Self::Pan(_) | Self::SendPan(..) | Self::Velocity(_))
+    }
+    pub fn is_silent_send(self, db: f32) -> bool {
+        matches!(self, Self::Send(_, ChannelId::Fx(_))) && db == SEND_SILENCE_DB
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -404,6 +418,8 @@ struct Mix {
     solo: BTreeSet<ChannelId>,
     bypassed: BTreeSet<(ChannelId, DeviceId)>,
     eq: BTreeMap<ChangeId, Automation>,
+    units: BTreeMap<Uuid, AuState>,
+    send_modes: BTreeMap<(ChannelId, ChannelId), SendMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -480,7 +496,7 @@ impl Session {
         for c in &channels {
             saved.values.insert(Param::Gain(c.id), c.gain_db);
             saved.values.insert(Param::Pan(c.id), c.pan);
-            for &(target, db) in c.sends {
+            for &(target, db) in c.sends() {
                 saved.values.insert(Param::Send(c.id, target), db);
             }
         }
@@ -612,7 +628,12 @@ impl Session {
     pub fn reset_value(&self, p: Param) -> Option<f32> {
         match p {
             Param::Velocity(ClipId::Project(_)) => self.mix.values.contains_key(&p).then_some(100.),
-            Param::Send(..) | Param::Velocity(_) => self.saved.values.get(&p).copied(),
+            Param::Send(source, target) => self
+                .channel(source)?
+                .sends()
+                .iter()
+                .find_map(|&(id, initial)| (id == target).then_some(initial)),
+            Param::Velocity(_) => self.saved.values.get(&p).copied(),
             _ => self.mix.values.contains_key(&p).then_some(0.),
         }
     }
@@ -840,6 +861,7 @@ pub enum Command {
     Mute(ChannelId),
     Solo(ChannelId),
     Bypass(ChannelId, DeviceId),
+    Routing(RoutingEdit),
     ApplySelected,
     Discard,
     Import(ImportBatch),
@@ -913,6 +935,26 @@ pub enum EditError {
     InvalidMidi,
     #[error("MIDI clips on the same track must not overlap")]
     MidiOverlap,
+    #[error("The project changed. Prepare the routing edit again.")]
+    StaleRouting,
+    #[error("The routing channel {0:?} is unavailable.")]
+    RoutingChannel(ChannelId),
+    #[error("The insert is no longer on the selected channel.")]
+    RoutingDevice,
+    #[error("Choose an existing insert position in this channel.")]
+    RoutingIndex,
+    #[error("Invalid Audio Unit identity or display name.")]
+    InvalidAudioUnit,
+    #[error("The Audio Unit document state exceeds the supported size.")]
+    AudioUnitStateSize,
+    #[error("The project can contain at most {0} FX returns.")]
+    ReturnLimit(usize),
+    #[error("Sends must connect an existing source track to an existing FX return.")]
+    InvalidSend,
+    #[error("These channels are already connected.")]
+    DuplicateSend,
+    #[error("The send is no longer connected.")]
+    MissingSend,
     #[error("The project changed. Locate the files again.")]
     StaleRelink,
     #[error("{} has a different length, sample rate or channel count than the original", .0.display())]
@@ -1055,6 +1097,12 @@ impl Session {
                 }
             }
             Mute(_) | Solo(_) | Bypass(..) => return Err(EditError::Invalid),
+            Routing(edit) => {
+                let Some(delta) = self.prepare_routing(edit)? else {
+                    return Ok(());
+                };
+                Edit::Routing(Arc::new(delta))
+            }
             Import(batch) => Edit::Import(Arc::new(self.prepare_import(batch)?)),
             AddAudioTrack => Edit::AddAudioTrack(Arc::new(self.prepare_audio_track()?)),
             RecordPass(pass) => Edit::RecordPass(Arc::new(self.prepare_record_pass(pass)?)),
@@ -1236,6 +1284,7 @@ impl Session {
                 self.write_relink(delta, forward);
                 self.structure_revision += 1;
             }
+            Edit::Routing(delta) => self.write_routing(delta, forward),
             Edit::Restore(delta) => {
                 self.install_song(delta.song(forward));
                 self.structure_revision += 1;

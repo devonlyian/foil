@@ -79,8 +79,15 @@ pub(super) fn next_id(next: &mut u64) -> Result<u64, EditError> {
 }
 
 impl Session {
+    pub(super) fn source_count(&self) -> usize {
+        self.channels
+            .iter()
+            .take_while(|channel| channel.id.is_source())
+            .count()
+    }
+
     pub(super) fn check_track_limit(&self, new_channels: usize) -> Result<(), EditError> {
-        let required = (self.channels.len() - 1).saturating_add(new_channels);
+        let required = self.source_count().saturating_add(new_channels);
         if required > MAX_SOURCE_TRACKS {
             return Err(EditError::TrackLimit {
                 required,
@@ -102,13 +109,12 @@ impl Session {
     }
 
     pub(super) fn write_audio_track(&mut self, channel: &Channel, forward: bool) {
+        let end = self.source_count();
         if forward {
             self.init_track_values(channel);
-            let channels = Arc::make_mut(&mut self.channels);
-            channels.insert(channels.len() - 1, channel.clone());
+            Arc::make_mut(&mut self.channels).insert(end, channel.clone());
         } else {
-            let channels = Arc::make_mut(&mut self.channels);
-            channels.remove(channels.len() - 2);
+            Arc::make_mut(&mut self.channels).remove(end - 1);
             self.remove_track_values(channel.id);
         }
     }
@@ -156,7 +162,7 @@ impl Session {
             }
         };
         self.check_track_limit(new_channels)?;
-        let channel_ix = self.channels.len() - 1;
+        let channel_ix = self.source_count();
         let (mut target, limit) = match placement {
             Placement::SeparateTracks | Placement::Sequence { target: None } => (None, None),
             Placement::Sequence { target: Some(id) } => {

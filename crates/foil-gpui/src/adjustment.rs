@@ -105,12 +105,16 @@ impl ControlId {
                 ChannelId::Delay => "delay",
                 ChannelId::Master => "master",
                 ChannelId::Track(id) => return Cow::Owned(format!("audio-{id}")),
+                ChannelId::Fx(id) => return Cow::Owned(format!("fx-{id}")),
             })
         }
         let site = self.1.key();
         let id = match self.0 {
             Param::Gain(c) => format!("{kind}-{site}-{}-gain", channel(c)),
             Param::Send(c, to) => format!("{kind}-{site}-{}-send-{}", channel(c), channel(to)),
+            Param::SendPan(c, to) => {
+                format!("{kind}-{site}-{}-send-pan-{}", channel(c), channel(to))
+            }
             Param::Pan(c) => format!("{kind}-{site}-{}-pan", channel(c)),
             Param::ClipGain(c) | Param::Velocity(c) => {
                 let clip = match c {
@@ -147,6 +151,10 @@ fn name(session: &Session, param: Param, cx: &App) -> Option<String> {
                 session.channel(to)?.name(),
             ),
         ),
+        Param::SendPan(c, to) => m::parameter(
+            session.channel(c)?.name(),
+            &m::send_pan(Locale::get(cx), session.channel(to)?.name()),
+        ),
         Param::Pan(c) => m::parameter(session.channel(c)?.name(), m::PAN.text(cx)),
         Param::ClipGain(c) => m::parameter(session.clip(c)?.name(), m::CLIP_GAIN.text(cx)),
         Param::Velocity(c) => m::parameter(session.clip(c)?.name(), m::VELOCITY.text(cx)),
@@ -155,7 +163,7 @@ fn name(session: &Session, param: Param, cx: &App) -> Option<String> {
 
 fn suffix(param: Param) -> &'static str {
     match param {
-        Param::Pan(_) => "",
+        Param::Pan(_) | Param::SendPan(..) => "",
         Param::Velocity(_) => "%",
         _ => " dB",
     }
@@ -163,9 +171,10 @@ fn suffix(param: Param) -> &'static str {
 
 fn readout_text(param: Param, value: f32, units: bool) -> String {
     match param {
-        Param::Pan(_) if value < 0. => format!("L{:.0}", -value),
-        Param::Pan(_) if value > 0. => format!("R{value:.0}"),
-        Param::Pan(_) => "C".into(),
+        Param::Pan(_) | Param::SendPan(..) if value < 0. => format!("L{:.0}", -value),
+        Param::Pan(_) | Param::SendPan(..) if value > 0. => format!("R{value:.0}"),
+        Param::Pan(_) | Param::SendPan(..) => "C".into(),
+        _ if param.is_silent_send(value) => if units { "−∞ dB" } else { "−∞" }.into(),
         Param::Velocity(_) => format!("{value:.0}%"),
         _ => {
             let sign = if value < 0. {
@@ -183,6 +192,10 @@ fn readout_text(param: Param, value: f32, units: bool) -> String {
 
 fn parse_value(param: Param, text: &str) -> Option<f32> {
     let text = text.trim();
+    let (min, max) = param.bounds();
+    if matches!(text, "−∞" | "-∞") && param.is_silent_send(min) {
+        return Some(min);
+    }
     let value: f64 = if let Some(magnitude) = text.strip_prefix('−') {
         if magnitude.starts_with(['-', '+']) {
             return None;
@@ -191,7 +204,6 @@ fn parse_value(param: Param, text: &str) -> Option<f32> {
     } else {
         text.parse().ok()?
     };
-    let (min, max) = param.bounds();
     ((f64::from(min)..=f64::from(max)).contains(&value)
         && (!param.integral() || value.fract() == 0.))
         .then_some(value as f32)
@@ -456,6 +468,9 @@ impl Adjustments {
             add(Param::Pan(c.id()), &[Strip, Inspector]);
             for &(to, _) in c.sends() {
                 add(Param::Send(c.id(), to), &[Strip, Inspector, Slots]);
+                if matches!(to, ChannelId::Fx(_)) {
+                    add(Param::SendPan(c.id(), to), &[Slots]);
+                }
             }
         }
         for clip in session.clips() {
@@ -777,7 +792,7 @@ impl FoilApp {
             Axis::Horizontal
         };
         let fraction = state.read(cx).percentage().end;
-        let pan = matches!(param, Param::Pan(_));
+        let pan = matches!(param, Param::Pan(_) | Param::SendPan(..));
         let bar_start = if pan { fraction.min(0.5) } else { 0. };
         let bar_end = if pan { fraction.max(0.5) } else { fraction };
         let rail = div()
@@ -966,7 +981,10 @@ impl FoilApp {
         ));
         use foil_project::review::music::{ChannelProperty, ClipProperty, MusicChangeKey};
         let key = match param {
-            Param::Gain(track) | Param::Pan(track) | Param::Send(track, _) => {
+            Param::Gain(track)
+            | Param::Pan(track)
+            | Param::Send(track, _)
+            | Param::SendPan(track, _) => {
                 MusicChangeKey::Channel(track, ChannelProperty::Value(param))
             }
             Param::ClipGain(clip) | Param::Velocity(clip) => {
@@ -1011,7 +1029,11 @@ impl FoilApp {
         };
         self.begin_numeric(
             NumericTarget::Parameter(control),
-            value.to_string(),
+            if control.0.is_silent_send(value) {
+                "−∞".into()
+            } else {
+                value.to_string()
+            },
             window,
             cx,
         );
@@ -1261,14 +1283,18 @@ impl FoilApp {
                 let (min, max) = param.bounds();
                 (
                     self.adjustments.controls[&control].name.clone(),
-                    m::allowed(
-                        locale,
-                        min,
-                        max,
-                        suffix(param),
-                        param.integral(),
-                        entry.invalid,
-                    ),
+                    if param.is_silent_send(min) {
+                        m::allowed_send(locale, min, max, entry.invalid)
+                    } else {
+                        m::allowed(
+                            locale,
+                            min,
+                            max,
+                            suffix(param),
+                            param.integral(),
+                            entry.invalid,
+                        )
+                    },
                 )
             }
             NumericTarget::Fade(target, _) => {

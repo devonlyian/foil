@@ -58,25 +58,17 @@ pub(crate) fn panel_title(channel: &str, section: &str) -> String {
     format!("{channel} · {section}")
 }
 
-pub(crate) fn device_name(channel: &str, device: DeviceId) -> String {
-    panel_title(channel, device.name())
-}
+pub(crate) const MISSING_DEVICE: Message = Message::new("Missing insert", "찾을 수 없는 인서트");
 
-pub(crate) fn open_device(locale: Locale, channel: &str, device: DeviceId) -> String {
+pub(crate) fn open_device(locale: Locale, channel: &str, device: &str) -> String {
     sentence!(
         locale,
-        "Open {channel} {}…",
-        "{channel}의 {} 열기…",
-        device.name()
+        "Open {channel} {device}…",
+        "{channel}의 {device} 열기…"
     )
 }
 
-pub(crate) fn device_action(
-    locale: Locale,
-    channel: &str,
-    device: DeviceId,
-    bypassed: bool,
-) -> String {
+pub(crate) fn device_action(locale: Locale, channel: &str, device: &str, bypassed: bool) -> String {
     let verb = if bypassed {
         ENABLE.in_locale(locale)
     } else {
@@ -84,9 +76,8 @@ pub(crate) fn device_action(
     };
     sentence!(
         locale,
-        "{verb} {channel} {}",
-        "{channel}의 {} {verb}",
-        device.name()
+        "{verb} {channel} {device}",
+        "{channel}의 {device} {verb}"
     )
 }
 
@@ -98,10 +89,10 @@ pub(crate) fn device_status(locale: Locale, bypassed: bool) -> &'static str {
     }
 }
 
-pub(crate) fn device_short(device: DeviceId) -> &'static str {
+pub(crate) fn device_short(device: DeviceId, name: &str) -> &str {
     match device {
         DeviceId::Comp => "Comp",
-        _ => device.name(),
+        _ => name,
     }
 }
 

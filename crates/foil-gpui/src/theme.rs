@@ -107,7 +107,7 @@ impl Palette {
             ChannelId::Pad => 6,
             ChannelId::Harmony => 7,
             ChannelId::Track(id) => (id % 8) as usize,
-            ChannelId::Reverb | ChannelId::Delay | ChannelId::Master => {
+            ChannelId::Reverb | ChannelId::Delay | ChannelId::Master | ChannelId::Fx(_) => {
                 return (self.secondary, self.panel);
             }
         };

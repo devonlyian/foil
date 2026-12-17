@@ -177,6 +177,22 @@ pub(crate) fn edit_error(locale: Locale, error: &foil_project::session::EditErro
         EditError::ProposalLocked => "제안이 잠긴 음악에 영향을 줍니다.".into(),
         EditError::InvalidMidi => "MIDI 이벤트, 클립, 트랙 또는 템포가 올바르지 않습니다.".into(),
         EditError::MidiOverlap => "같은 트랙의 MIDI 클립은 서로 겹칠 수 없습니다.".into(),
+        EditError::StaleRouting => {
+            "프로젝트가 변경되었습니다. 라우팅 편집을 다시 준비하세요.".into()
+        }
+        EditError::RoutingChannel(_) => "선택한 라우팅 채널을 사용할 수 없습니다.".into(),
+        EditError::RoutingDevice => "선택한 채널에 해당 인서트가 없습니다.".into(),
+        EditError::RoutingIndex => "채널 안에서 인서트 위치를 선택하세요.".into(),
+        EditError::InvalidAudioUnit => "Audio Unit 식별 정보나 이름이 올바르지 않습니다.".into(),
+        EditError::AudioUnitStateSize => {
+            "Audio Unit 설정이 지원되는 저장 크기를 초과합니다.".into()
+        }
+        EditError::ReturnLimit(limit) => {
+            format!("FX 리턴은 최대 {limit}개까지 추가할 수 있습니다.")
+        }
+        EditError::InvalidSend => "센드는 소스 트랙에서 FX 리턴으로만 연결할 수 있습니다.".into(),
+        EditError::DuplicateSend => "이미 연결된 센드입니다.".into(),
+        EditError::MissingSend => "해당 센드가 더 이상 연결되어 있지 않습니다.".into(),
         EditError::StaleRelink => "프로젝트가 변경되었습니다. 파일을 다시 찾으세요.".into(),
         EditError::ClipboardUnavailable => {
             "복사한 오디오를 사용할 수 없습니다. 가져온 파일을 복원하거나 다시 복사하세요.".into()

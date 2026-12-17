@@ -194,6 +194,18 @@ impl SongSnapshot {
     pub fn solo(&self, channel: ChannelId) -> bool {
         self.0.mix.solo.contains(&channel)
     }
+    pub fn bypassed(&self, channel: ChannelId, device: DeviceId) -> bool {
+        self.0.mix.bypassed.contains(&(channel, device))
+    }
+    pub fn au_state(&self, device: DeviceId) -> Option<&AuState> {
+        self.0.mix.au_state(device)
+    }
+    pub fn device_name(&self, device: DeviceId) -> Option<&str> {
+        self.0.mix.device_name(device)
+    }
+    pub fn send_mode(&self, source: ChannelId, target: ChannelId) -> Option<SendMode> {
+        self.0.mix.send_mode(source, target)
+    }
 
     pub(super) fn matches(&self, session: &Session) -> bool {
         fn same<T: PartialEq + ?Sized>(before: &Arc<T>, after: &Arc<T>) -> bool {

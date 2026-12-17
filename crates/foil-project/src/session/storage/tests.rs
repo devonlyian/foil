@@ -4,9 +4,244 @@ use crate::session::{
     fixtures::{NEW_TRACK, add, at, media, recording_source, source},
     media::{MediaRelink, RelinkAction},
     midi::{MidiClipInput, NoteInput},
+    routing::{AuKey, MAX_AU_STATE_BYTES, RoutingEdit, RoutingOp},
     versions::{BranchId, CheckpointId, VersionFrom, VersionOp, VersionReason},
 };
 use tempfile::tempdir;
+
+fn apply_route(session: &mut Session, operation: RoutingOp) {
+    session
+        .execute(Command::Routing(RoutingEdit::new(session, operation)))
+        .unwrap();
+}
+
+fn restore_fx_song() -> (Session, ChannelId, ChannelId, DeviceId) {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    let key = AuKey::new(
+        u32::from_be_bytes(*b"aufx"),
+        u32::from_be_bytes(*b"dely"),
+        u32::from_be_bytes(*b"appl"),
+    );
+    let unit = AuState::new(key, "Echo", 65_536, Arc::from([0, 1, 255]));
+    for index in 0..2 {
+        apply_route(
+            &mut session,
+            RoutingOp::Insert {
+                channel: track,
+                index,
+                unit: unit.clone(),
+            },
+        );
+    }
+    let first = session.channel(track).unwrap().inserts()[0];
+    apply_route(
+        &mut session,
+        RoutingOp::AddReturn {
+            source: Some(track),
+            unit,
+        },
+    );
+    let fx = session.channels()[1].id();
+    session.execute(Command::Bypass(track, first)).unwrap();
+    session
+        .execute(Command::Set(Param::Send(track, fx), 9.))
+        .unwrap();
+    session
+        .execute(Command::Set(Param::SendPan(track, fx), 73.))
+        .unwrap();
+    session.execute(Command::Set(Param::Gain(fx), -3.)).unwrap();
+    apply_route(
+        &mut session,
+        RoutingOp::Move {
+            channel: track,
+            device: first,
+            index: 1,
+        },
+    );
+    apply_route(
+        &mut session,
+        RoutingOp::SendMode {
+            source: track,
+            target: fx,
+            enabled: false,
+            pre_fader: true,
+            pan_locked: false,
+        },
+    );
+    (session, track, fx, first)
+}
+
+#[test]
+fn fx_round_trips_in_working_songs_checkpoints_and_recovery() {
+    let (mut session, track, fx, first) = restore_fx_song();
+    let base = checkpoint(&mut session, "Mix with Echo");
+    let main = session.versions().active_branch();
+    let original = session.song_snapshot();
+    let second = fork(&mut session, "Alternate mix", base);
+    apply_route(
+        &mut session,
+        RoutingOp::State {
+            channel: track,
+            device: first,
+            state: Arc::from([7, 3]),
+        },
+    );
+    let changed = session.song_snapshot();
+    version(&mut session, VersionOp::Switch(main));
+    apply_route(&mut session, RoutingOp::RemoveReturn(fx));
+    let without_return = session.song_snapshot();
+    let dir = tempdir().unwrap();
+    let file = session.to_project_file().unwrap();
+    let path = save_project(file.clone(), SaveTarget::New(dir.path().join("Song"))).unwrap();
+    let recovery = recovery_path(&path);
+    write_recovery(file, &recovery, path.parent()).unwrap();
+
+    for path in [path, recovery] {
+        let mut opened = read_project(&path)
+            .unwrap()
+            .open(path.parent(), |_| None)
+            .unwrap();
+        assert!(without_return.matches(&opened));
+        version(&mut opened, VersionOp::Switch(second));
+        assert!(changed.matches(&opened));
+        assert_eq!(opened.reset_value(Param::Send(track, fx)), Some(0.));
+        assert_eq!(opened.au_state(first).unwrap().state().as_ref(), &[7, 3]);
+        version(&mut opened, VersionOp::Restore(base));
+        assert!(original.matches(&opened));
+        assert_eq!(
+            opened.au_state(first).unwrap().state().as_ref(),
+            &[0, 1, 255]
+        );
+        opened.execute(Command::Undo).unwrap();
+        assert!(changed.matches(&opened));
+    }
+}
+
+#[test]
+fn legacy_v3_history_still_hashes_and_backup_preserves_original() {
+    let mut session = Session::empty();
+    let base = checkpoint(&mut session, "Empty");
+    let folder = tempdir().unwrap();
+    let path = folder.path().join("old.foil");
+    let backup = folder.path().join("old.foil.v3.bak");
+    let mut wire = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
+    wire["format_version"] = 3.into();
+    // Version 3's exact ordered encoding of this song, before the optional FX key existed.
+    let song = format!(
+        concat!(
+            r#"{{"tempo_bpm":{},"counters":{{"next_track_id":0,"next_clip_id":0,"next_media_id":0,"next_take_id":1,"next_event_id":1}},"#,
+            r#""master":{{"gain_db":0.0,"pan":0.0,"muted":false}},"tracks":[],"clips":[],"midi_clips":[],"takes":[],"midi_takes":[],"crossfades":[],"media":[]}}"#,
+        ),
+        session.tempo().bpm()
+    );
+    let digest = digest_hex(Sha256::digest(song.as_bytes()).into());
+    assert!(wire["versions"]["songs"].get(&digest).is_some());
+    let bytes = serde_json::to_vec_pretty(&wire).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let mut opened = read_project(&path)
+        .unwrap()
+        .open(path.parent(), |_| None)
+        .unwrap();
+    let snapshot = opened.versions().checkpoint(base).unwrap().song().clone();
+    opened.execute(Command::AddAudioTrack).unwrap();
+    version(&mut opened, VersionOp::Restore(base));
+    assert!(snapshot.matches(&opened));
+    let capture = opened.to_project_file().unwrap();
+    fs::write(&backup, b"keep").unwrap();
+    assert!(matches!(
+        save_project(capture.clone(), SaveTarget::Existing(path.clone())),
+        Err(StorageError::UpgradeBackupConflict(_))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::read(&backup).unwrap(), b"keep");
+    fs::remove_file(&backup).unwrap();
+    save_project(capture, SaveTarget::Existing(path.clone())).unwrap();
+    assert_eq!(fs::read(&backup).unwrap(), bytes);
+    let upgraded: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(upgraded["format_version"], 4);
+    assert!(upgraded.get("fx").is_none());
+    assert!(upgraded["versions"]["songs"].get(&digest).is_some());
+}
+
+#[test]
+fn fx_wire_refuses_invalid_links_states_ids_and_legacy_tags() {
+    use serde_json::{Value, json};
+    let (mut session, track, fx, _) = restore_fx_song();
+    let doc = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
+    assert_eq!(doc["fx"]["inserts"][0]["channel"], json!({ "track": 0 }));
+    assert_eq!(doc["fx"]["inserts"][0]["state_base64"], "AAH/");
+    let fx_id = doc["fx"]["returns"][0]["id"].clone();
+    assert_eq!(doc["fx"]["inserts"][2]["channel"], json!({ "fx": fx_id }));
+    let bad = [
+        ("/fx/sends/0/target", json!(Uuid::new_v4())),
+        ("/fx/sends/0/source", json!(999)),
+        ("/fx/sends/0/pan", json!(2.25)),
+        ("/fx/sends/0/level_db", json!(-96.5)),
+        ("/fx/inserts/0/channel", json!({ "track": 999 })),
+        ("/fx/inserts/0/id", doc["fx"]["inserts"][1]["id"].clone()),
+        ("/fx/inserts/0/id", doc["fx"]["returns"][0]["id"].clone()),
+        ("/fx/inserts/0/state_base64", json!("@")),
+        ("/format_version", json!(3)),
+    ];
+    let rejected = |doc: Value| {
+        let file = serde_json::from_value::<ProjectFile>(doc).unwrap();
+        assert!(matches!(
+            file.open(None, |_| None),
+            Err(StorageError::Invalid(_))
+        ));
+    };
+    for (path, value) in bad {
+        let mut doc = doc.clone();
+        *doc.pointer_mut(path).unwrap() = value;
+        rejected(doc);
+    }
+
+    let mut oversized = doc.clone();
+    oversized["fx"]["inserts"][0]["state_base64"] =
+        Value::String("A".repeat(MAX_AU_STATE_BYTES.div_ceil(3) * 4));
+    rejected(oversized);
+
+    let mut duplicate = doc;
+    let sends = duplicate["fx"]["sends"].as_array_mut().unwrap();
+    sends.push(sends[0].clone());
+    rejected(duplicate);
+
+    checkpoint(&mut session, "Historical routing");
+    apply_route(&mut session, RoutingOp::RemoveReturn(fx));
+    for device in session.channel(track).unwrap().inserts().to_vec() {
+        apply_route(
+            &mut session,
+            RoutingOp::Remove {
+                channel: track,
+                device,
+            },
+        );
+    }
+    let mut history_only = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
+    assert!(history_only.get("fx").is_none());
+    let mut missing = history_only.clone();
+    let songs = missing["versions"]["songs"].as_object().unwrap();
+    let key = songs
+        .values()
+        .find_map(|song| song.get("fx"))
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    missing["versions"]["objects"]
+        .as_object_mut()
+        .unwrap()
+        .remove(&key);
+    rejected(missing);
+
+    let mut wrong_hash = history_only.clone();
+    wrong_hash["versions"]["objects"][&key]["record"]["inserts"][0]["state_base64"] = json!("BQY=");
+    rejected(wrong_hash);
+    history_only["format_version"] = 3.into();
+    rejected(history_only);
+}
 
 fn song_sources() -> [SourceInfo; 2] {
     [

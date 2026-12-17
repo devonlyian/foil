@@ -20,12 +20,14 @@ pub const EXTENSION: &str = "foil";
 pub const RECOVERY_EXTENSION: &str = "foil-recovery";
 pub const MEDIA_DIR: &str = "media";
 const FORMAT: &str = "foil-project";
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const RECORDINGS_DIR: &str = "recordings";
 
+mod fx;
 mod versions;
+use fx::FxWire;
 use versions::{CapturedVersions, VersionWire};
 
 /// A cheap in-memory capture, or a decoded project file awaiting media resolution.
@@ -209,6 +211,12 @@ struct ProjectWire {
         skip_serializing_if = "Option::is_none"
     )]
     approvals: Option<Vec<super::proposal::ApprovalRecord>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    fx: Option<FxWire>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -741,6 +749,7 @@ impl SongSnapshot {
                     .map(|record| (**record).clone())
                     .collect()
             }),
+            fx: FxWire::capture(self),
             versions: None,
         })
     }
@@ -969,6 +978,9 @@ impl ProjectWire {
             file.master.pan,
             file.master.muted,
         );
+        if let Some(fx) = file.fx.take() {
+            fx.restore(channels, mix)?;
+        }
         let clips = Arc::make_mut(&mut session.clips);
         clips.reserve(file.clips.len() + midi_clips.len());
         for clip in file.clips {
@@ -1141,6 +1153,11 @@ impl ProjectWire {
                 "legacy project contains version, approval, or fade data",
             ));
         }
+        if self.format_version < 4
+            && (self.fx.is_some() || self.versions.as_ref().is_some_and(VersionWire::has_fx))
+        {
+            return Err(StorageError::Invalid("legacy project contains FX routing"));
+        }
         if self.format_version == 1 {
             if self.takes.is_some()
                 || self.next_take_id.is_some()
@@ -1161,16 +1178,22 @@ impl ProjectWire {
                 {
                     return Err(StorageError::Invalid("legacy project contains MIDI data"));
                 }
-                self.format_version = FORMAT_VERSION;
+                self.format_version = 3;
                 self.next_event_id = Some(1);
                 self.midi_clips = Some(Vec::new());
                 for track in &mut self.tracks {
                     track.instrument = Some(None);
                 }
             }
-            FORMAT_VERSION => {}
+            3 | FORMAT_VERSION => {}
             version if version > FORMAT_VERSION => return Err(StorageError::NewerFormat(version)),
             _ => return Err(StorageError::Invalid("unsupported format version")),
+        }
+        if self.format_version == 3 {
+            self.format_version = FORMAT_VERSION;
+        }
+        if self.fx.as_ref().is_some_and(FxWire::is_empty) {
+            self.fx = None;
         }
         if self.takes.is_none() || self.next_take_id.is_none() {
             return Err(StorageError::Invalid("missing take list or counter"));
@@ -1218,6 +1241,7 @@ impl ProjectWire {
                 .iter()
                 .flatten()
                 .all(|clip| (1..=200).contains(&clip.velocity_percent))
+            && self.fx.as_ref().is_none_or(FxWire::valid_values)
         {
             Ok(())
         } else {
@@ -1579,7 +1603,7 @@ fn preserve_legacy(path: &Path) -> Result<(), StorageError> {
         return Ok(());
     };
     match version {
-        1 | 2 => {}
+        1..=3 => {}
         newer if newer > FORMAT_VERSION => return Err(StorageError::NewerFormat(newer)),
         _ => return Ok(()),
     }

@@ -142,6 +142,7 @@ fn param(param: Param) -> Message {
     match param {
         Param::Gain(_) => a::GAIN,
         Param::Send(..) => Message::new("Send level", "센드 레벨"),
+        Param::SendPan(..) => Message::new("Send pan", "센드 팬"),
         Param::Pan(_) => a::PAN,
         Param::ClipGain(_) => a::CLIP_GAIN,
         Param::Velocity(_) => a::VELOCITY,
@@ -163,6 +164,10 @@ pub(super) fn property(key: MusicChangeKey) -> Message {
             ChannelProperty::Instrument => instrument,
             ChannelProperty::Order => Message::new("Track order", "트랙 순서"),
             ChannelProperty::Inserts => messages::mixer::INSERTS,
+            ChannelProperty::InsertOrder(_) => Message::new("Insert position", "인서트 위치"),
+            ChannelProperty::InsertBypass(_) => messages::mixer::BYPASS,
+            ChannelProperty::InsertState(_) => Message::new("Insert settings", "인서트 설정"),
+            ChannelProperty::SendMode(_) => Message::new("Send mode", "센드 모드"),
             ChannelProperty::Value(value) => param(value),
             ChannelProperty::Mute => messages::timeline::MUTE,
             ChannelProperty::Solo => messages::timeline::SOLO,
@@ -235,14 +240,55 @@ pub(super) fn value(
         | MusicValue::Name(name) => name.to_string(),
         MusicValue::Instrument(instrument) => instrument.unwrap_or("—").into(),
         MusicValue::Order(order) => (order + 1).to_string(),
-        MusicValue::Inserts(inserts) => inserts
-            .iter()
-            .map(|id| id.name())
-            .collect::<Vec<_>>()
-            .join(", "),
+        MusicValue::Inserts(inserts) => inserts.join(", "),
+        MusicValue::InsertOrder { name, index } => format!("{name} · {}", index + 1),
+        MusicValue::InsertBypass { name, bypassed } => {
+            format!(
+                "{name} · {}",
+                messages::mixer::device_status(locale, *bypassed)
+            )
+        }
+        MusicValue::InsertState { name, updated } => {
+            let state = if *updated {
+                Message::new("Updated settings", "변경된 설정")
+            } else {
+                Message::new("Previous settings", "이전 설정")
+            }
+            .in_locale(locale);
+            format!("{name} · {state}")
+        }
+        MusicValue::SendMode { target, mode } => {
+            let enabled = if mode.enabled {
+                messages::mixer::ON
+            } else {
+                messages::mixer::OFF
+            }
+            .in_locale(locale);
+            let tap = if mode.pre_fader {
+                Message::new("Pre-fader", "페이더 전")
+            } else {
+                Message::new("Post-fader", "페이더 후")
+            }
+            .in_locale(locale);
+            let pan = if mode.pan_locked {
+                Message::new("Pan locked", "팬 연동")
+            } else {
+                Message::new("Independent pan", "팬 개별 조정")
+            }
+            .in_locale(locale);
+            format!("{target} · {enabled} · {tap} · {pan}")
+        }
         MusicValue::Level(value) => match key {
-            MusicChangeKey::Channel(_, ChannelProperty::Value(Param::Pan(_))) => {
+            MusicChangeKey::Channel(
+                _,
+                ChannelProperty::Value(Param::Pan(_) | Param::SendPan(..)),
+            ) => {
                 format!("{value:+.0}")
+            }
+            MusicChangeKey::Channel(_, ChannelProperty::Value(param))
+                if param.is_silent_send(*value) =>
+            {
+                "−∞ dB".into()
             }
             MusicChangeKey::Clip(_, ClipProperty::Value(Param::Velocity(_))) => {
                 format!("{value:.0}%")

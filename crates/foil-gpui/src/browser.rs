@@ -130,11 +130,10 @@ impl BrowserState {
             if let Some(name) = channel.instrument() {
                 add(name, format!("instrument-{:?}", channel.id()));
             }
-            for device in channel.inserts() {
-                add(
-                    device.name(),
-                    format!("effect-{:?}-{device:?}", channel.id()),
-                );
+            for &device in channel.inserts() {
+                if let Some(name) = session.device_name(device) {
+                    add(name, format!("effect-{:?}-{device:?}", channel.id()));
+                }
             }
         }
     }

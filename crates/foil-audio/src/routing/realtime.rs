@@ -93,6 +93,10 @@ impl Fault {
         Some(EffectSlotStatus {
             device,
             state,
+            editor_open: self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.is_open(device)),
             failure: error.as_ref().map(|(kind, _)| *kind),
             reason: error.map(|(_, reason)| reason),
             dropouts: self.dropouts.load(Relaxed),

@@ -842,23 +842,32 @@ static id edit_unit(NSString *op, NSDictionary *args, FoilUnit *unit, NSDictiona
     return nil;
 }
 
-static void open_editor(FoilUnit *unit) {
+static NSDictionary *open_editor(FoilUnit *unit) {
     dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+    __block NSDictionary *error = nil;
+    void (^finish)(void) = ^{
+        if (!unit.panel.isVisible) {
+            [unit.panel close];
+            error = unit_failure(@"Audio Unit editor window could not be shown", unit.index);
+        }
+        dispatch_semaphore_signal(ready);
+    };
     dispatch_async(dispatch_get_main_queue(), ^{
         if (unit.panel) {
             [unit.panel makeKeyAndOrderFront:nil];
             [NSApp activate];
-            dispatch_semaphore_signal(ready);
+            finish();
             return;
         }
         [unit.audio requestViewControllerWithCompletionHandler:^(NSViewController *controller) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 [unit showEditor:controller];
-                dispatch_semaphore_signal(ready);
+                finish();
             });
         }];
     });
     dispatch_semaphore_wait(ready, DISPATCH_TIME_FOREVER);
+    return error;
 }
 
 static void release_units(NSMutableArray<FoilUnit *> *units) {
@@ -998,14 +1007,14 @@ static void serve(int fd) {
             } else if (uint_value(args[@"unit"], &index) && index < units.count) {
                 FoilUnit *unit = units[(NSUInteger)index];
                 if ([op isEqualToString:@"editor"]) {
-                    if ([action isEqualToString:@"open"]) open_editor(unit);
+                    if ([action isEqualToString:@"open"]) error = open_editor(unit);
                     else if ([action isEqualToString:@"close"]) {
                         dispatch_sync(dispatch_get_main_queue(), ^{
                             [unit closeEditor];
                             error = unit.snapshotError;
                         });
                     } else if ([action isEqualToString:@"status"]) {
-                        dispatch_sync(dispatch_get_main_queue(), ^{ result = @(unit.panel != nil); });
+                        dispatch_sync(dispatch_get_main_queue(), ^{ result = unit.panel ? @YES : @NO; });
                     } else error = failure(@"request", @"Unknown Audio Unit editor operation", nil);
                 } else dispatch_sync(dispatch_get_main_queue(), ^{ result = edit_unit(op, args, unit, &error); });
             } else error = failure(@"request", @"Unknown Audio Unit slot", nil);

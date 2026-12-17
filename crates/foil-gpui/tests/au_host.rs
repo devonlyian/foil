@@ -10,15 +10,15 @@ use std::{
 };
 
 use foil_audio::{
-    AudioEngine, AuditionCache, AuditionJob, BufferChoice, ExportDepth, ExportError, ExportJob,
-    ExportSettings, InputChoice, InputRoute, InputSetup, ManualOutput, MonitoringMode,
+    AudioEngine, AuditionCache, AuditionJob, BufferChoice, EngineStatus, ExportDepth, ExportError,
+    ExportJob, ExportSettings, InputChoice, InputRoute, InputSetup, ManualOutput, MonitoringMode,
     RecordSchedule, RecordingDestination, RecordingEnd, RecordingPlan, TrackInput,
     au::{self, ChainConfig, ChainWorker, ComponentDescription, ComponentInfo, Error, UnitSpec},
 };
 use foil_dsp::wav::{SampleFormat, WavReader, WavSpec, WavWriter};
 use foil_project::{
     session::{
-        ChannelId, Command as Edit, ImportBatch, Param, Placement, Session,
+        ChannelId, Command as Edit, DeviceId, ImportBatch, Param, Placement, Session,
         routing::{AuKey, AuState, RoutingEdit, RoutingOp},
     },
     time::Time,
@@ -197,6 +197,7 @@ fn apple_units_render_restore_and_isolate_crashes() {
     ));
     let mut filter_worker =
         ChainWorker::prepare(&[filter_spec], config(false)).expect("prepare stereo filter");
+    assert!(!filter_worker.editor_is_open(0).expect("read editor status"));
     assert!((set(&mut filter_worker, FILTER_CUTOFF, 900.) - 900.).abs() < 1.);
     let state = filter_worker
         .state(0)
@@ -409,6 +410,106 @@ fn render(output: &mut ManualOutput, pcm: &mut [[f32; 2]], first: u64) {
     while output.pump() {}
 }
 
+fn wait_for_audio_status(
+    mut poll: impl FnMut() -> EngineStatus,
+    ready: impl Fn(&EngineStatus) -> bool,
+) -> EngineStatus {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let status = poll();
+        if ready(&status) {
+            return status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no Audio Unit response: {status:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn wait_for_editor(
+    engine: &mut AudioEngine,
+    mut output: Option<&mut ManualOutput>,
+    device: DeviceId,
+    open: bool,
+) -> EngineStatus {
+    let status = wait_for_audio_status(
+        || {
+            if let Some(output) = output.as_deref_mut() {
+                output.pump();
+            }
+            engine.poll()
+        },
+        |status| {
+            status.effects_error.is_some()
+                || status.effect_slots.iter().any(|slot| {
+                    slot.device == device
+                        && slot.state == foil_audio::EffectSlotState::Prepared
+                        && slot.editor_open == open
+                })
+        },
+    );
+    assert_eq!(status.effects_error, None);
+    status
+}
+
+#[test]
+fn stopped_editor_opens_without_starting_audio_output() {
+    au::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
+    let components = au::enumerate().unwrap();
+    let filter = find(&components, &[*b"lpas"]);
+    let mut session = Session::empty();
+    let mut engine = AudioEngine::new().unwrap();
+    engine.set_project(&session).unwrap();
+    let initial = wait_for_audio_status(|| engine.poll(), |status| status.selected.is_some());
+    assert!(initial.actual.is_none());
+    session.execute(Edit::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    engine.apply_arrangement(&session, None).unwrap();
+    routing(
+        &mut session,
+        RoutingOp::Insert {
+            channel: track,
+            index: 0,
+            unit: au_state(filter, Arc::from([])),
+        },
+    );
+    let slot = session.channel(track).unwrap().inserts()[0];
+    engine.apply_arrangement(&session, None).unwrap();
+    engine.open_au_editor(slot, session.revision()).unwrap();
+    let status = wait_for_editor(&mut engine, None, slot, true);
+    assert!(status.actual.is_none());
+    assert_eq!(status.state, foil_audio::PlaybackState::Stopped);
+    engine.close_au_editor(slot).unwrap();
+    wait_for_editor(&mut engine, None, slot, false);
+
+    let mut mismatched = filter.clone();
+    mismatched.version ^= 1;
+    routing(
+        &mut session,
+        RoutingOp::Insert {
+            channel: track,
+            index: 1,
+            unit: au_state(&mismatched, Arc::from([])),
+        },
+    );
+    let wrong_version = session.channel(track).unwrap().inserts()[1];
+    engine.apply_arrangement(&session, None).unwrap();
+    engine
+        .open_au_editor(wrong_version, session.revision())
+        .unwrap();
+    let failed = wait_for_audio_status(|| engine.poll(), |status| status.effects_error.is_some());
+    assert!(failed.actual.is_none());
+    assert!(failed.effects_error.unwrap().contains("version mismatch"));
+    assert_eq!(
+        failed.effect_slots[1].failure,
+        Some(foil_audio::EffectFailureKind::Version)
+    );
+    assert!(!failed.effect_slots[1].editor_open);
+    engine.join().unwrap();
+}
+
 #[test]
 fn playback_insert_matches_offline_range_and_explicit_bypass_is_dry() {
     au::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
@@ -460,9 +561,20 @@ fn playback_insert_matches_offline_range_and_explicit_bypass_is_dry() {
     assert!(max(&offline[1024..]) < max(&signal[1024..]) * 0.15);
     let (mut engine, mut output) = playback();
     engine.set_project(&session).unwrap();
+    engine.open_au_editor(slot, session.revision()).unwrap();
+    let opened = wait_for_editor(&mut engine, Some(&mut output), slot, true);
+    assert!(opened.actual.is_none());
+    assert_eq!(output.output_starts(), 0);
+    engine.close_au_editor(slot).unwrap();
+    let closed = wait_for_editor(&mut engine, Some(&mut output), slot, false);
+
     engine.play().unwrap();
     while output.pump() {}
     let status = engine.poll();
+    assert_eq!(
+        status.au_editor_sequence, closed.au_editor_sequence,
+        "Play replaced the editor's worker"
+    );
     let latency = status.effects_latency_frames as usize;
     assert_eq!(
         latency,
@@ -509,6 +621,19 @@ fn playback_insert_matches_offline_range_and_explicit_bypass_is_dry() {
         .render(&mut cache, || false, |_, _| {})
         .unwrap()
         .report();
+    // Closing the output does not replace the arrangement. Its old telemetry
+    // must not prevent preparation of a new idle instance at the new block size.
+    let mut choice = engine.poll().selected.unwrap();
+    choice.buffer = BufferChoice::Fixed(256);
+    engine.select_output(choice).unwrap();
+    while output.pump() {}
+    assert!(engine.poll().actual.is_none());
+    engine.open_au_editor(slot, session.revision()).unwrap();
+    let reopened = wait_for_editor(&mut engine, Some(&mut output), slot, true);
+    assert!(reopened.actual.is_none());
+    engine.close_au_editor(slot).unwrap();
+    wait_for_editor(&mut engine, Some(&mut output), slot, false);
+
     session.execute(Edit::Bypass(track, slot)).unwrap();
     let bypassed = AuditionJob::prepare(&session, &session, range, RATE, None)
         .unwrap()

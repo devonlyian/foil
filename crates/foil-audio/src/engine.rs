@@ -2319,7 +2319,7 @@ struct Control<B: OutputBackend + InputBackend> {
     status: EngineStatus,
     active: Option<ActiveStream<B::Stream>>,
     idle_effects: Option<IdleEffects>,
-    editor_error: Option<Arc<str>>,
+    editor_error: Option<(u64, Arc<str>)>,
     active_input: Option<DeviceStream<B::InputStream>>,
     midi: MidiControl,
     input_connection: Option<InputConnection>,
@@ -3170,14 +3170,15 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             match action {
                 EditorAction::Open(device, tag) => {
                     let result = (|| {
-                        if plan.editors().is_empty()
-                            && self.active.is_none()
-                            && self.idle_effects.is_none()
-                        {
+                        // Telemetry can still reference editors after a stream closes.
+                        // Only a live stream or a retained idle graph owns the instances.
+                        if self.active.is_none() && self.idle_effects.is_none() {
                             let output =
                                 self.status.selected.clone().ok_or(
                                     "Select an output before opening an Audio Unit editor.",
                                 )?;
+                            resolve_output(&self.status.catalog, &output)
+                                .map_err(|error| error.to_string())?;
                             let frames = self.device_frames(&output);
                             let graphs = plan.prepare_fx(
                                 output.rate_hz,
@@ -3199,17 +3200,27 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                             });
                         }
                         let editors = plan.editors();
-                        let editor = editors
-                            .iter()
-                            .find(|editor| editor.contains(device))
-                            .ok_or(
-                                "The Audio Unit is not ready to open. Check its slot and retry.",
-                            )?;
+                        let editor = editors.iter().find(|editor| editor.contains(device)).ok_or_else(
+                            || {
+                                plan.fx
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .chains
+                                    .iter()
+                                    .find_map(|chain| chain.slot(device)?.reason)
+                                    .map_or_else(
+                                        || "The Audio Unit is not ready to open. Check its slot and retry.".to_owned(),
+                                        |reason| reason.to_string(),
+                                    )
+                            },
+                        )?;
                         editor
                             .submit(EditorAction::Open(device, tag))
                             .map_err(str::to_owned)
                     })();
-                    self.editor_error = result.err().map(Into::into);
+                    self.editor_error = result
+                        .err()
+                        .map(|error| (plan.controls.layout.id, error.into()));
                 }
                 EditorAction::Close(device) => {
                     let result = plan
@@ -3217,7 +3228,9 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                         .iter()
                         .find(|editor| editor.contains(device))
                         .map(|editor| editor.submit(EditorAction::Close(device)));
-                    self.editor_error = result.and_then(Result::err).map(Into::into);
+                    self.editor_error = result
+                        .and_then(Result::err)
+                        .map(|error| (plan.controls.layout.id, error.into()));
                 }
                 EditorAction::Flush(serial) => {
                     let editors = plan.editors();
@@ -3297,23 +3310,25 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             self.status.effects_latency_frames = 0;
             self.status.effects = Arc::default();
         }
-        self.status.effects_error = request
-            .plan
-            .as_ref()
-            .and_then(|plan| {
-                plan.fx
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .error
-                    .clone()
-            })
-            .or_else(|| self.editor_error.clone());
         if let Some(plan) = request.plan.as_ref() {
             let routing = plan
                 .routing
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             let telemetry = plan.fx.lock().unwrap_or_else(|error| error.into_inner());
+            self.status.effects_error = self
+                .editor_error
+                .as_ref()
+                .filter(|(layout, _)| *layout == plan.controls.layout.id)
+                .map(|(_, error)| Arc::clone(error))
+                .or_else(|| telemetry.error.clone())
+                .or_else(|| {
+                    telemetry
+                        .chains
+                        .iter()
+                        .filter(|fault| fault.primary)
+                        .find_map(|fault| fault.editor.as_ref()?.last_error())
+                });
             self.status.au_editor_sequence = telemetry
                 .chains
                 .iter()
@@ -3331,6 +3346,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 let fallback = || EffectSlotStatus {
                     device: insert.device,
                     state,
+                    editor_open: false,
                     reason: telemetry.error.clone(),
                     failure: telemetry.error.as_ref().map(|_| EffectFailureKind::Render),
                     dropouts: 0,
@@ -3351,6 +3367,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         } else {
             self.status.effect_slots = Arc::default();
             self.status.au_editor_sequence = 0;
+            self.status.effects_error = None;
         }
     }
 

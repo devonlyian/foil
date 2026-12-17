@@ -60,6 +60,8 @@ impl From<&Error> for EffectFailureKind {
 pub struct EffectSlotStatus {
     pub device: DeviceId,
     pub state: EffectSlotState,
+    /// The host has acknowledged that the editor window opened.
+    pub editor_open: bool,
     pub failure: Option<EffectFailureKind>,
     pub reason: Option<Arc<str>>,
     pub dropouts: u64,
@@ -85,6 +87,7 @@ struct EditorState {
     pending: VecDeque<EditorAction>,
     events: VecDeque<AuEditorState>,
     applied: Vec<(DeviceId, Arc<[u8]>, bool)>,
+    open: Vec<bool>,
     flush: Option<(u64, Result<(), Arc<str>>)>,
     error: Option<(Option<DeviceId>, EffectFailureKind, Arc<str>)>,
 }
@@ -99,9 +102,13 @@ pub(crate) struct EditorControl {
 
 impl EditorControl {
     pub fn new(devices: Arc<[DeviceId]>) -> Self {
+        let open = vec![false; devices.len()];
         Self {
             devices,
-            state: Mutex::default(),
+            state: Mutex::new(EditorState {
+                open,
+                ..EditorState::default()
+            }),
             revision: AtomicU64::new(0),
             sequence: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
@@ -163,6 +170,24 @@ impl EditorControl {
         })
     }
 
+    pub fn is_open(&self, device: DeviceId) -> bool {
+        !self.stopped.load(Acquire)
+            && self
+                .devices
+                .iter()
+                .position(|&id| id == device)
+                .is_some_and(|index| self.with(|state| state.open[index]))
+    }
+
+    pub fn last_error(&self) -> Option<Arc<str>> {
+        self.with(|state| {
+            state
+                .error
+                .as_ref()
+                .map(|(_, _, reason)| Arc::clone(reason))
+        })
+    }
+
     pub fn error(&self, device: DeviceId) -> Option<(EffectFailureKind, Arc<str>)> {
         self.with(|state| {
             state
@@ -184,7 +209,6 @@ impl EditorControl {
 
 pub(crate) struct EditorWorker {
     pub control: Arc<EditorControl>,
-    open: Vec<Option<EditorTag>>,
     watch: Vec<Option<EditorTag>>,
     latency: Vec<f64>,
 }
@@ -194,7 +218,6 @@ impl EditorWorker {
         let len = control.devices.len();
         Self {
             control,
-            open: vec![None; len],
             watch: vec![None; len],
             latency: worker
                 .units()
@@ -211,7 +234,7 @@ impl EditorWorker {
                     let index = self.control.devices.iter().position(|id| id == device);
                     index.map_or(Ok(()), |i| {
                         worker.open_editor(i).map(|()| {
-                            self.open[i] = Some(*tag);
+                            self.control.with(|state| state.open[i] = true);
                             self.watch[i] = Some(*tag);
                         })
                     })
@@ -220,7 +243,7 @@ impl EditorWorker {
                     let index = self.control.devices.iter().position(|id| id == device);
                     index.map_or(Ok(()), |i| {
                         worker.close_editor(i).map(|()| {
-                            self.open[i] = None;
+                            self.control.with(|state| state.open[i] = false);
                         })
                     })
                 }
@@ -254,14 +277,24 @@ impl EditorWorker {
         match self.read_event(worker) {
             Ok(true) => true,
             Ok(false) => {
-                for (i, open) in self.open.iter_mut().enumerate() {
-                    match open.map(|_| worker.editor_is_open(i)) {
-                        Some(Ok(false)) | Some(Err(_)) => *open = None,
-                        _ => {}
+                for (i, watch) in self.watch.iter_mut().enumerate() {
+                    if watch.is_none() {
+                        continue;
                     }
-                    if open.is_none() {
-                        self.watch[i] = None;
+                    let open = self.control.with(|state| state.open[i]);
+                    match open.then(|| worker.editor_is_open(i)).transpose() {
+                        Ok(Some(true)) => continue,
+                        Ok(_) => self.control.with(|state| state.open[i] = false),
+                        Err(error) => self.control.with(|state| {
+                            state.open[i] = false;
+                            state.error = Some((
+                                Some(self.control.devices[i]),
+                                (&error).into(),
+                                error.to_string().into(),
+                            ));
+                        }),
                     }
+                    *watch = None;
                 }
                 false
             }

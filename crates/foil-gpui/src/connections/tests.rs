@@ -1,31 +1,34 @@
 use std::{
     collections::{HashMap, HashSet},
-    fs,
-    io::Read as _,
     path::Path,
     pin::Pin,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
 use foil_ai::{
     CancellationToken,
     credentials::ApiKey,
     provider::{
-        Action, CodexAccountChange, ConnectionGeneration, ConnectionId, ConnectionProfile,
-        ConnectionStatus, ModelInfo, ProviderError, ProviderId, SettingsPublishError, Support,
+        Action, AuthMethod, CodexLoginMethod, CodexRiskAcknowledgement, ConnectionGeneration,
+        ConnectionId, ConnectionProfile, ConnectionStatus, LocalDiscovery, ModelInfo,
+        ProviderError, ProviderId, SettingsPublishError, Support,
     },
 };
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Role, TestAppContext, Window,
-    test::{TestAppContextExt as _, TestWindowExt as _},
+    AnyWindowHandle, App, AppContext as _, Role, TestAppContext, Window, test::TestWindowExt as _,
 };
 
-use super::service::{Backend, CatalogPage, Login, PageCursor, Profile, Reply, Request};
+use super::service::{
+    Backend, CatalogPage, Login, LoginPrompt, PageCursor, Profile, Reply, Request, until_cancelled,
+};
 use crate::{SessionMode, initialize, preferences::Preferences, tests::open_mode};
 
 const OLD_KEY: &str = "fixture-never-persist-first";
 const NEW_KEY: &str = "fixture-never-persist-replacement";
+const BROWSER_URL: &str = "https://example.test/codex-login";
+const DEVICE_URL: &str = "https://example.test/codex-device";
+const DEVICE_CODE: &str = "FIXTURE-CODE";
+const CODEX_TOKENS: &str = "fixture-token-secret";
 
 #[derive(Default)]
 struct Fixture {
@@ -42,15 +45,12 @@ struct Fixture {
     status_token: Option<CancellationToken>,
     hold_login: Option<async_channel::Receiver<()>>,
     login_token: Option<CancellationToken>,
-    shared_codex: bool,
+    login_methods: Vec<CodexLoginMethod>,
+    discovery_count: usize,
 }
 
 fn error(action: Action) -> ProviderError {
-    ProviderError {
-        provider: None,
-        status: None,
-        action,
-    }
+    ProviderError::general(action)
 }
 
 fn publish_changes(
@@ -87,6 +87,10 @@ impl Backend for Arc<Mutex<Fixture>> {
                 value,
             })
             .collect())
+    }
+
+    fn cached_models(&self, _: ConnectionId) -> Result<Vec<ModelInfo>, ProviderError> {
+        Ok(vec![])
     }
 
     fn generation(&self, _: ConnectionId) -> Result<Option<ConnectionGeneration>, ProviderError> {
@@ -211,36 +215,81 @@ impl Backend for Arc<Mutex<Fixture>> {
                     Ok(Reply::Deleted)
                 }
                 Request::Codex {
-                    profile,
-                    existing,
-                    change,
+                    mut profile,
+                    previous,
+                    method,
+                    risk,
                     publish,
                 } => {
-                    if state.shared_codex && change != CodexAccountChange::AllowReplacement {
-                        return Err(error(Action::SharedCodexAccount));
-                    }
+                    assert_eq!(risk, CodexRiskAcknowledgement::Acknowledged);
                     let hold = state.hold_login.take();
-                    state.login_token = Some(cancel);
+                    let cancel = CancellationToken::new();
+                    state.login_token = Some(cancel.clone());
+                    state.login_methods.push(method);
                     drop(state);
+                    let prompt = match method {
+                        CodexLoginMethod::Browser => LoginPrompt::Browser,
+                        CodexLoginMethod::DeviceCode => LoginPrompt::Device {
+                            url: DEVICE_URL.into(),
+                            code: DEVICE_CODE.into(),
+                        },
+                    };
                     Ok(Reply::Login(Login {
-                        has_browser: true,
+                        prompt,
+                        cancel: cancel.clone(),
                         start: Box::new(move |cx| {
-                            cx.open_url("https://example.test/codex-login");
+                            if method == CodexLoginMethod::Browser {
+                                cx.open_url(BROWSER_URL);
+                            }
                             Box::pin(async move {
                                 if let Some(hold) = hold {
-                                    hold.recv().await.unwrap();
+                                    until_cancelled(ProviderId::Codex, &cancel, async {
+                                        hold.recv().await.unwrap();
+                                        Ok(())
+                                    })
+                                    .await?;
                                 }
-                                if !existing {
-                                    let mut state = fixture.lock().unwrap();
-                                    let mut profiles = state.profiles.clone();
+                                let mut state = fixture.lock().unwrap();
+                                let mut profiles = state.profiles.clone();
+                                if let Some(previous) = previous {
+                                    profile.id = ConnectionId::new();
+                                    *profiles.iter_mut().find(|p| p.id == previous).unwrap() =
+                                        profile.clone();
+                                } else {
                                     profiles.push(profile.clone());
-                                    publish_changes(publish, &profiles)?;
-                                    state.profiles = profiles;
                                 }
+                                publish_changes(publish, &profiles)?;
+                                if let Some(previous) = previous {
+                                    state.credentials.remove(&previous);
+                                }
+                                state
+                                    .credentials
+                                    .insert(profile.id, ApiKey::new(CODEX_TOKENS.into()));
+                                state.profiles = profiles;
                                 Ok(profile.id)
                             })
                         }),
                     }))
+                }
+                Request::Account(id) => {
+                    assert!(state.credentials.contains_key(&id));
+                    Ok(Reply::AccountPlan(Some("plus".into())))
+                }
+                Request::DiscoverLocal => {
+                    state.discovery_count += 1;
+                    Ok(Reply::LocalEngines(vec![LocalDiscovery {
+                        provider: ProviderId::LmStudio,
+                        base_url: ProviderId::LmStudio.default_local_url().unwrap(),
+                        models: vec![],
+                    }]))
+                }
+                Request::AddLocal(profile, publish) => {
+                    let id = profile.id;
+                    let mut profiles = state.profiles.clone();
+                    profiles.push(profile);
+                    publish_changes(publish, &profiles)?;
+                    state.profiles = profiles;
+                    Ok(Reply::Saved(id))
                 }
                 _ => panic!("unexpected registry request"),
             }
@@ -253,19 +302,9 @@ async fn open(
     path: &Path,
     fixture: Arc<Mutex<Fixture>>,
 ) -> AnyWindowHandle {
-    open_with(cx, path, Some(fixture)).await
-}
-
-async fn open_with(
-    cx: &mut TestAppContext,
-    path: &Path,
-    fixture: Option<Arc<Mutex<Fixture>>>,
-) -> AnyWindowHandle {
     cx.update(|cx| {
         let mut prefs = Preferences::load(Some(path.to_owned()), Some("en-US"));
-        if let Some(fixture) = fixture {
-            prefs.override_connections(|service| service.inject(Arc::new(fixture)));
-        }
+        prefs.override_connections(|service| service.inject(Arc::new(fixture)));
         cx.set_global(prefs);
         initialize(cx).unwrap();
     });
@@ -476,17 +515,12 @@ async fn connections_disconnect_cancels_in_flight_and_drops_late_result(cx: &mut
 }
 
 #[gpui_kit::test]
-async fn connections_codex_warns_before_shared_login_and_cancel_does_not_publish(
+async fn connections_codex_requires_acknowledgement_signs_in_and_disconnects(
     cx: &mut TestAppContext,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings.json");
-    let (finish, hold) = async_channel::bounded(1);
-    let fixture = Arc::new(Mutex::new(Fixture {
-        shared_codex: true,
-        hold_login: Some(hold),
-        ..Default::default()
-    }));
+    let fixture = Arc::new(Mutex::new(Fixture::default()));
     let handle = open(cx, &path, fixture.clone()).await;
     ui(cx, handle, |window, cx| {
         window.click("assistant-model-selector", cx);
@@ -500,115 +534,142 @@ async fn connections_codex_warns_before_shared_login_and_cancel_does_not_publish
         menu.click(item, cx);
     });
     click(cx, handle, "codex");
-    click(cx, handle, "connection-submit");
-    assert!(fixture.lock().unwrap().login_token.is_none());
-    click(cx, handle, "connection-change-codex");
-    ui(cx, handle, |window, _| {
-        assert_eq!(
-            window.find("connection-progress").label(),
-            Some("Waiting for browser sign-in")
+    ui(cx, handle, |window, cx| {
+        assert!(
+            window
+                .find(foil_ai::provider::CODEX_LOGIN_RISK_WARNING_KEY)
+                .label()
+                .unwrap()
+                .contains("unofficial")
         );
+        assert_eq!(window.find("connection-submit").disabled(), Some(true));
+        assert_eq!(
+            window.find("connection-codex-device").disabled(),
+            Some(true)
+        );
+        window.click("connection-submit", cx);
     });
-    click(cx, handle, "connection-stop");
-    assert!(
-        fixture
-            .lock()
-            .unwrap()
-            .login_token
-            .as_ref()
-            .unwrap()
-            .is_cancelled()
-    );
-    assert!(finish.try_send(()).is_err());
+    assert!(fixture.lock().unwrap().login_methods.is_empty());
     assert!(!path.exists());
 
-    click(cx, handle, "connection-add");
-    click(cx, handle, "codex");
+    click(cx, handle, "connection-codex-risk");
     click(cx, handle, "connection-submit");
-    click(cx, handle, "connection-change-codex");
-    assert_eq!(
-        fixture.lock().unwrap().profiles[0].provider,
-        ProviderId::Codex
+    assert_eq!(cx.opened_url().as_deref(), Some(BROWSER_URL));
+    let first = fixture.lock().unwrap().profiles[0].id;
+    ui(cx, handle, |window, _| {
+        assert_eq!(
+            window.find("connection-codex-plan").label(),
+            Some("Codex plan (reported by the token): plus")
+        );
+    });
+
+    click(cx, handle, "connection-reauthenticate");
+    ui(cx, handle, |window, _| {
+        assert_eq!(window.find("connection-submit").disabled(), Some(true));
+    });
+    click(cx, handle, "connection-codex-risk");
+    click(cx, handle, "connection-submit");
+    let replacement = {
+        let state = fixture.lock().unwrap();
+        assert_eq!(state.profiles.len(), 1);
+        assert_ne!(state.profiles[0].id, first);
+        assert!(!state.credentials.contains_key(&first));
+        assert_eq!(
+            state.credentials[&state.profiles[0].id].expose(),
+            CODEX_TOKENS
+        );
+        state.profiles[0].id
+    };
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(CODEX_TOKENS)
     );
-    assert!(path.exists());
+    click(cx, handle, "connection-disconnect");
+    click(cx, handle, "connection-disconnect-confirm");
+    assert!(
+        !fixture
+            .lock()
+            .unwrap()
+            .credentials
+            .contains_key(&replacement)
+    );
+    let settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(settings["connections"]["profiles"], serde_json::json!([]));
 }
 
 #[gpui_kit::test]
-async fn connections_codex_picker_validates_saves_and_restores_native_path(
-    cx: &mut TestAppContext,
-) {
+async fn connections_codex_device_code_can_be_copied_and_cancelled(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let settings = dir.path().join("settings.json");
-    fs::write(&settings, br#"{"version":2,"language":"en","theme":"dark","light":"light","dark":"dark","connections":{"profiles":[],"selected":null}}"#).unwrap();
-    let native = dir.path().join("codex-native");
-    let script = dir.path().join("codex-shim");
-    // The existing resolver reads a platform magic number, not the whole binary.
-    // This fixture deliberately cannot be executed.
-    let mut magic = [0; 4];
-    fs::File::open(std::env::current_exe().unwrap())
-        .unwrap()
-        .read_exact(&mut magic)
-        .unwrap();
-    fs::write(&native, magic).unwrap();
-    fs::write(&script, "#!/usr/bin/env node\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        for file in [&native, &script] {
-            fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-    }
-    let wanted = native.canonicalize().unwrap();
-    let shows_native = |label: Option<&str>| {
-        label.is_some_and(|path| {
-            !path.starts_with(r"\\?\") && Path::new(path).canonicalize().is_ok_and(|p| p == wanted)
-        })
-    };
-    let handle = open_with(cx, &settings, None).await;
+    let path = dir.path().join("settings.json");
+    let (finish, hold) = async_channel::bounded(1);
+    let fixture = Arc::new(Mutex::new(Fixture {
+        hold_login: Some(hold),
+        ..Fixture::default()
+    }));
+    let handle = open(cx, &path, fixture.clone()).await;
     click(cx, handle, "connection-add");
     click(cx, handle, "codex");
-    let pick = |cx: &mut TestAppContext, path: &Path| {
-        click(cx, handle, "connection-choose-codex");
-        assert!(cx.did_prompt_for_paths());
-        cx.simulate_path_prompt_response(|options| {
-            assert!(options.files && !options.directories && !options.multiple);
-            Some(vec![path.to_owned()])
-        });
-    };
-
-    pick(cx, &native);
-    cx.wait_for(handle, Duration::from_secs(2), |window, _| {
-        window
-            .try_find("connection-codex-path")
-            .is_some_and(|path| shows_native(path.label()))
-    })
-    .await;
-    let saved = fs::read(&settings).unwrap();
-    let file: serde_json::Value = serde_json::from_slice(&saved).unwrap();
-    assert_eq!(file["codex_executable"].as_str(), wanted.to_str());
-
-    pick(cx, &script);
-    cx.wait_for(handle, Duration::from_secs(2), |window, _| {
-        window
-            .try_find("connection-feedback")
-            .and_then(|item| item.label().map(str::to_owned))
-            .is_some_and(|label| label.contains("npm startup script"))
-    })
-    .await;
-    ui(cx, handle, |window, _| {
-        assert!(shows_native(window.find("connection-codex-path").label()));
-        assert!(window.find("connection-choose-codex").visible());
+    click(cx, handle, "connection-codex-risk");
+    click(cx, handle, "connection-codex-device");
+    ui(cx, handle, |window, cx| {
+        assert_eq!(
+            window.find("connection-progress").label(),
+            Some("Waiting for device verification")
+        );
+        assert_eq!(
+            window.find("connection-device-code").label(),
+            Some(DEVICE_CODE)
+        );
+        assert_eq!(
+            window.find("connection-device-url").label(),
+            Some(DEVICE_URL)
+        );
+        window.click("connection-copy-code", cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(DEVICE_CODE)
+        );
+        window.click("connection-copy-url", cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(DEVICE_URL)
+        );
     });
-    assert_eq!(fs::read(&settings).unwrap(), saved);
+    assert_eq!(cx.opened_url(), None);
+    click(cx, handle, "connection-stop");
+    let state = fixture.lock().unwrap();
+    assert_eq!(state.login_methods, [CodexLoginMethod::DeviceCode]);
+    assert!(state.login_token.as_ref().unwrap().is_cancelled());
+    assert!(finish.try_send(()).is_err());
+    assert!(state.profiles.is_empty() && state.credentials.is_empty());
+    assert!(!path.exists());
+}
 
-    click(cx, handle, "settings-cancel");
-    let new_handle = open_with(cx, &settings, None).await;
-    click(cx, new_handle, "connection-add");
-    click(cx, new_handle, "codex");
-    cx.wait_for(new_handle, Duration::from_secs(2), |window, _| {
-        window
-            .try_find("connection-codex-path")
-            .is_some_and(|path| shows_native(path.label()))
-    })
-    .await;
+#[gpui_kit::test]
+async fn connections_discovery_only_offers_responding_keyless_engines(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let fixture = Arc::new(Mutex::new(Fixture::default()));
+    let handle = open(cx, &path, fixture.clone()).await;
+    click(cx, handle, "connection-add");
+    assert_eq!(fixture.lock().unwrap().discovery_count, 0);
+    click(cx, handle, "connection-find-local");
+    ui(cx, handle, |window, cx| {
+        assert!(window.try_find("connection-discovered-ollama").is_none());
+        assert!(window.try_find("connection-discovered-llama-cpp").is_none());
+        assert!(window.find("connection-discovered-lm-studio").visible());
+        window.click("connection-discovered-lm-studio", cx);
+    });
+    let state = fixture.lock().unwrap();
+    assert_eq!(state.discovery_count, 1);
+    assert_eq!(state.profiles.len(), 1);
+    assert_eq!(state.profiles[0].provider, ProviderId::LmStudio);
+    assert_eq!(state.profiles[0].auth_method, AuthMethod::Local);
+    assert!(state.credentials.is_empty());
 }

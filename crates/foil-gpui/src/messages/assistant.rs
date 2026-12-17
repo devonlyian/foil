@@ -1,5 +1,6 @@
 use foil_ai::{
     coordinator::{Charge, ContentCategory, Error, State, UsageSummary},
+    provider::{StreamPhase, StreamProgress},
     tools::{PermissionMode, ToolName},
 };
 
@@ -225,6 +226,8 @@ pub fn tool(value: ToolName) -> Message {
         }
         ToolName::AddMidiClip => Message::new("Propose MIDI clip", "MIDI 클립 제안"),
         ToolName::EditMidi => Message::new("Propose MIDI event changes", "MIDI 이벤트 변경 제안"),
+        ToolName::AskClarification => Message::new("Ask for clarification", "추가 설명 요청"),
+        ToolName::SubmitPlan => Message::new("Present a plan", "계획 제시"),
     }
 }
 
@@ -295,6 +298,36 @@ pub fn limits(
         |usd| sentence!(locale, "USD limit ${}", "USD 한도 ${}", usd),
     );
     format!("{time} · {output} · {usd}")
+}
+
+pub(crate) fn stream_progress(locale: Locale, progress: StreamProgress) -> String {
+    let phase = match progress.phase {
+        StreamPhase::Waiting => state(State::Running),
+        StreamPhase::WaitingForKeychain => super::connections::KEYCHAIN_WAIT,
+        StreamPhase::Reasoning => Message::new("Reasoning", "추론 중"),
+        StreamPhase::ToolArguments => Message::new("Writing tool call", "도구 호출 작성 중"),
+        StreamPhase::Text => Message::new("Writing reply", "답변 작성 중"),
+    }
+    .in_locale(locale);
+    if let Some(tokens) = progress.output_tokens {
+        sentence!(
+            locale,
+            "{} · {} output tokens",
+            "{} · 출력 {}토큰",
+            phase,
+            tokens
+        )
+    } else if progress.output_bytes > 0 {
+        sentence!(
+            locale,
+            "{} · {} bytes received",
+            "{} · {}바이트 수신",
+            phase,
+            progress.output_bytes
+        )
+    } else {
+        phase.to_owned()
+    }
 }
 
 pub fn usage(locale: Locale, usage: UsageSummary) -> String {
@@ -424,11 +457,12 @@ pub fn error(error: Error) -> super::Notice {
     use super::Notice;
     match error {
         Error::Provider(error) => {
-            Notice::formatted(move |locale| super::connections::diagnostic_in(error, locale))
+            Notice::formatted(move |locale| super::connections::diagnostic_in(&error, locale))
         }
         Error::NeedsReview => STALE.into(),
         Error::Unauthorized | Error::InvalidContinuation => AUTH_CHANGED.into(),
         Error::NoModel => NO_CONNECTION.into(),
+        Error::ToolsUnsupported => super::connections::NO_ASSISTANT_TOOLS.into(),
         Error::InvalidScope | Error::InvalidLimits | Error::ConfirmationRequired => {
             INVALID_SCOPE.into()
         }
@@ -445,11 +479,6 @@ pub fn error(error: Error) -> super::Notice {
         Error::CallLimit => Message::new(
             "The request reached its call limit.",
             "요청이 호출 한도에 도달했습니다.",
-        )
-        .into(),
-        Error::TimedOut => Message::new(
-            "The request timed out. Review the scope before retrying.",
-            "요청 시간이 초과되었습니다. 다시 시도하기 전에 범위를 확인하세요.",
         )
         .into(),
         Error::CheckpointRequired => WAIT_CHECKPOINT.into(),

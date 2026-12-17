@@ -15,7 +15,7 @@ use super::{
     *,
 };
 use crate::{
-    assistant::tests::{Fixture, reveal},
+    assistant::tests::{Fixture, reveal, tool_reply},
     comparison::music_id,
     document::RecoveryDir,
     messages::{Locale, midi_file},
@@ -54,8 +54,7 @@ fn note_json(note: MidiNote) -> Value {
 }
 
 pub(super) fn proposal(tool: &str, args: Value) -> Value {
-    json!({"kind":"proposal", "text":"B-flat piano ballad.",
-        "calls":[{"name":tool, "arguments_json":args.to_string()}]})
+    tool_reply("B-flat piano ballad.", [(tool, args)])
 }
 
 fn set_input(w: &mut Window, cx: &mut App, id: &'static str, text: &str) {
@@ -404,14 +403,17 @@ async fn music_workflow_agent_compose_branch_partial_approval_and_round_trip(
         );
         assistant_setup(w, cx);
         reveal(w, "assistant-tempo", cx);
-        set_input(w, cx, "assistant-tempo", "92");
+        assert_eq!(w.find("assistant-tempo").value(), Some("92"));
         reveal(w, "assistant-key", cx);
         set_input(w, cx, "assistant-key", "B♭ major");
     });
     send_prompt(cx, h, COMPOSE);
     let request = fixture.receive(cx, h).await;
-    let payload = request.payload["messages"][0]["content"].as_str().unwrap();
-    assert!(payload.contains(COMPOSE) && payload.contains("30720"));
+    let payload = request.user_payload();
+    let payload: Value = serde_json::from_str(payload).unwrap();
+    assert!(payload["request"].as_str().unwrap().starts_with(COMPOSE));
+    assert_eq!(payload["music"]["range"]["end"], END);
+    assert_eq!(payload["music"]["tempo_bpm"], BPM);
     request.reply(proposal(
         "create_instrument_clip",
         json!({
@@ -481,7 +483,7 @@ async fn music_workflow_agent_compose_branch_partial_approval_and_round_trip(
     for apply in [false, true] {
         send_prompt(cx, h, SOFTEN);
         let request = fixture.receive(cx, h).await;
-        let payload = request.payload["messages"][0]["content"].as_str().unwrap();
+        let payload = request.user_payload();
         assert!(payload.contains(SOFTEN));
         assert!(payload.contains("15360") && payload.contains("30720"));
         assert!(

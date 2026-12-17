@@ -60,6 +60,44 @@ fn preferences_corrupt_and_newer_files_are_not_overwritten() {
     }
 }
 
+#[test]
+fn preferences_load_legacy_codex_path_without_writing_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let profile = foil_ai::provider::ConnectionProfile::new(
+        foil_ai::provider::ProviderId::Codex,
+        "My Codex".into(),
+        foil_ai::provider::AuthMethod::CodexLogin,
+    );
+    let input = serde_json::json!({
+        "version": 2,
+        "language": "ko",
+        "theme": "light",
+        "light": "light",
+        "dark": "dark",
+        "codex_executable": "old/codex",
+        "connections": { "profiles": [profile], "selected": profile.id }
+    });
+    std::fs::write(&path, input.to_string()).unwrap();
+    let loaded = Preferences::load(Some(path.clone()), Some("en"));
+    assert!(loaded.problem.is_none());
+    assert_eq!(loaded.saved.language, Language::Ko);
+    assert_eq!(loaded.connections.selected(), Some(profile.id));
+
+    write_settings(
+        &path,
+        Settings {
+            language: Language::Ko,
+            theme: ThemeMode::Dark,
+        },
+    )
+    .unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved["connections"], input["connections"]);
+    assert_eq!(saved["theme"], "dark");
+    assert!(saved.get("codex_executable").is_none());
+}
+
 fn click_menu(window: &mut Window, cx: &mut App, trigger: &'static str, option: &str) {
     window.click(trigger, cx);
     let mut popup = window.within("popup-menu");

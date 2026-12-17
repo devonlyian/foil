@@ -14,7 +14,7 @@ use tokio::{
 
 use super::*;
 
-mod codex;
+mod native;
 
 const SECRET: &str = "foil-fixture-key-do-not-log";
 const TEXT: &str = "fixture musical request, not an authentication value";
@@ -72,11 +72,14 @@ fn request(profile: &ConnectionProfile) -> ModelRequest {
     ModelRequest {
         connection: profile.id,
         model: profile.model.clone().unwrap(),
-        text: TEXT.into(),
+        instructions: String::new(),
+        messages: vec![ModelMessage::User { text: TEXT.into() }],
+        tools: Vec::new(),
+        tool_choice: ToolChoice::None,
         output_schema: Some(
             json!({"type":"object","properties":{"answer":{"type":"integer"}},"required":["answer"],"additionalProperties":false}),
         ),
-        max_output_tokens: 256,
+        max_output_tokens: Some(256),
     }
 }
 
@@ -91,13 +94,7 @@ fn registry(
             http.endpoints.insert(provider, base.clone());
         }
     }
-    ProviderRegistry::build(
-        profiles,
-        http,
-        super::codex::Codex::new(RegistryOptions::default()),
-        store,
-    )
-    .unwrap()
+    ProviderRegistry::build(profiles, http, super::codex::Codex::new().unwrap(), store).unwrap()
 }
 
 struct Request {
@@ -171,7 +168,7 @@ async fn provider_serializes_each_http_protocol_and_normalizes_only_finished_tex
         .into_iter()
         .filter(|p| *p != ProviderId::Codex)
     {
-        let auth = if p == ProviderId::Ollama {
+        let auth = if p.default_local_url().is_some() {
             AuthMethod::Local
         } else {
             AuthMethod::ApiKey
@@ -199,7 +196,7 @@ async fn provider_serializes_each_http_protocol_and_normalizes_only_finished_tex
         serve(&listener, |r| {
             assert!(r.head.starts_with("POST /responses "));
             assert!(r.head.contains(&format!("authorization: Bearer {SECRET}")));
-            assert_eq!(r.body["input"], TEXT);
+            assert_eq!(r.body["input"][0]["content"], TEXT);
             assert_eq!(r.body["store"], false);
             assert_eq!(r.body["max_output_tokens"], 256);
             assert_eq!(r.body["text"]["format"]["strict"], true);
@@ -220,14 +217,14 @@ async fn provider_serializes_each_http_protocol_and_normalizes_only_finished_tex
             assert!(r.head.contains(&format!("x-api-key: {SECRET}")));
             assert_eq!(r.body["max_tokens"], 256);
             assert_eq!(r.body["output_config"]["format"]["schema"]["type"], "object");
-            json!({"stop_reason":"end_turn","content":[{"type":"thinking","thinking":SECRET},{"type":"text","text":text}],"usage":{"input_tokens":10,"output_tokens":4}})
+            json!({"stop_reason":"end_turn","content":[{"type":"thinking","thinking":"not visible"},{"type":"text","text":text}],"usage":{"input_tokens":10,"output_tokens":4}})
         }).await;
         serve(&listener, |r| {
             assert!(r.head.starts_with("POST /models/test:generateContent "));
             assert!(r.head.contains(&format!("x-goog-api-key: {SECRET}")));
             assert_eq!(r.body["generationConfig"]["responseMimeType"], "application/json");
             assert_eq!(r.body["generationConfig"]["responseJsonSchema"]["type"], "object");
-            json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"thought":true,"text":SECRET},{"text":text}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4}})
+            json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"thought":true,"text":"not visible"},{"text":text}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4}})
         }).await;
         serve(&listener, |r| {
             assert!(r.head.starts_with("GET /tags "));
@@ -240,6 +237,14 @@ async fn provider_serializes_each_http_protocol_and_normalizes_only_finished_tex
             assert_eq!(r.body["format"]["type"], "object");
             json!({"done":true,"done_reason":"stop","message":{"content":text},"prompt_eval_count":10,"eval_count":4})
         }).await;
+        for _ in 0..2 {
+            serve(&listener, |r| {
+                assert!(r.head.starts_with("POST /chat/completions "));
+                assert!(!r.head.contains("authorization:"));
+                assert_eq!(r.body["max_tokens"], 256);
+                json!({"choices":[{"finish_reason":"stop","message":{"content":text}}],"usage":{"prompt_tokens":10,"completion_tokens":4}})
+            }).await;
+        }
         serve(&listener, |r| {
             assert!(r.head.starts_with("POST /chat/completions "));
             assert!(r.body.get("provider").is_none());
@@ -307,6 +312,10 @@ async fn provider_models_page_without_following_provider_supplied_urls() {
     );
     assert_eq!(first.models[1].structured_output, Support::Supported);
     assert_eq!(
+        first.models[1].assistant_write_restriction(),
+        Some(ModelRestriction::NativeToolsUnsupported)
+    );
+    assert_eq!(
         registry
             .model_page(gemini.id, first.next.clone(), CancellationToken::new())
             .await
@@ -355,17 +364,17 @@ async fn provider_transport_redacts_429_malformed_truncated_and_oversized_replie
             .unwrap();
     });
     for (action, status) in [
-        (Action::RateLimited, Some(429)),
-        (Action::InvalidResponse, None),
-        (Action::Incomplete, None),
-        (Action::InvalidResponse, None),
-        (Action::ResponseTooLarge, None),
+        (Action::RateLimited, 429),
+        (Action::InvalidResponse, 200),
+        (Action::Incomplete, 200),
+        (Action::InvalidResponse, 200),
+        (Action::ResponseTooLarge, 200),
     ] {
         let error = registry
             .complete(request(&profile), CancellationToken::new())
             .await
             .unwrap_err();
-        assert_eq!((error.action, error.status), (action, status));
+        assert_eq!((error.action, error.status), (action, Some(status)));
         assert!(!format!("{error:?} {error}").contains(SECRET));
         assert!(!format!("{error:?} {error}").contains(TEXT));
     }
@@ -424,6 +433,39 @@ async fn provider_cancel_or_disconnect_wins_against_a_late_reply() {
                 Action::Disconnected
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn provider_http_failure_exposes_only_bounded_protocol_identifiers() {
+    let (listener, base) = listen().await;
+    let profile = profile(ProviderId::OpenAi, AuthMethod::ApiKey, "test");
+    let store = Arc::new(Store::default());
+    store.set(profile.id, &ApiKey::new(SECRET.into())).unwrap();
+    let registry = registry(vec![profile.clone()], store, Some(base));
+    for (response, wanted) in [
+        (
+            json!({"error":{"type":"invalid_request_error","code":"invalid_json_schema",
+            "param":"tools[0].parameters", "message":SECRET,"internal":SECRET}}),
+            "HTTP 400 · type=invalid_request_error · code=invalid_json_schema · param=tools[0].parameters",
+        ),
+        (
+            json!({"error":{"type":"private_token_can_be_ascii", "code":SECRET,
+            "param":format!("tools[0].{}", "parameters".repeat(12)), "message":SECRET}}),
+            "HTTP 400",
+        ),
+    ] {
+        let backend = async {
+            let (stream, _) = accept(&listener).await;
+            raw_reply(stream, 400, &response.to_string()).await.unwrap();
+        };
+        let ((), result) = tokio::join!(
+            backend,
+            registry.complete(request(&profile), CancellationToken::new())
+        );
+        let failure = result.unwrap_err();
+        assert_eq!(failure.detail().unwrap().to_string(), wanted);
+        assert!(!format!("{failure:?} {failure}").contains(SECRET));
     }
 }
 
@@ -586,7 +628,7 @@ async fn provider_pkce_rejects_wrong_state_and_replay_then_stores_only_the_excha
         .start_openrouter_login(p.clone(), None, keep_settings())
         .await
         .unwrap();
-    let browser = login.browser().unwrap();
+    let browser = login.browser();
     let auth = Url::parse(browser.url()).unwrap();
     let parameters: HashMap<_, _> = auth.query_pairs().into_owned().collect();
     let target = Url::parse(&parameters["callback_url"]).unwrap();
@@ -642,7 +684,7 @@ async fn provider_pkce_cancellation_closes_listener_without_issuing_key() {
         .start_openrouter_login(p, None, keep_settings())
         .await
         .unwrap();
-    let url = Url::parse(attempt.browser().unwrap().url()).unwrap();
+    let url = Url::parse(attempt.browser().url()).unwrap();
     let url = url
         .query_pairs()
         .find(|(key, _)| key == "callback_url")
@@ -708,7 +750,13 @@ async fn credentials_provider_cannot_reflect_key_into_a_catalog_or_the_conversat
     let error = registry.models(profile.id).await.unwrap_err();
     assert_eq!(error.action, Action::InvalidResponse);
     assert!(!format!("{error:?} {error}").contains(SECRET));
-    assert!(registry.cached_models(profile.id).unwrap().is_empty());
+    assert!(
+        registry
+            .cached_models(profile.id)
+            .unwrap()
+            .iter()
+            .all(|model| !model.id.contains(SECRET))
+    );
     let error = registry
         .complete(request(&profile), CancellationToken::new())
         .await

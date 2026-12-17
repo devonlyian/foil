@@ -44,8 +44,23 @@ impl WireRequest {
         self.respond(output).unwrap();
     }
 
-    fn respond(mut self, output: Value) -> std::io::Result<()> {
-        let body = json!({"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":output.to_string()}}],"usage":{"prompt_tokens":55,"completion_tokens":21}}).to_string();
+    pub(crate) fn user_payload(&self) -> &str {
+        self.payload["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "user")
+            .and_then(|message| message["content"].as_str())
+            .expect("fixture needs the approved user message")
+    }
+
+    fn respond(mut self, message: Value) -> std::io::Result<()> {
+        let finish = if message["tool_calls"].is_array() {
+            "tool_calls"
+        } else {
+            "stop"
+        };
+        let body = json!({"choices":[{"index":0,"finish_reason":finish,"message":message}],"usage":{"prompt_tokens":55,"completion_tokens":21}}).to_string();
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
@@ -134,12 +149,7 @@ impl Fixture {
         // The real provider Tokio runtime wakes GPUI from its worker thread.
         // Replies are released by the test, not by wall-clock timing.
         cx.executor().allow_parking();
-        let settings = dir.join("settings.json");
-        std::fs::write(&settings, json!({"version":2,"language":"en","theme":"dark","light":"light","dark":"dark","connections":{"profiles":[self.profile],"selected":self.profile.id}}).to_string()).unwrap();
-        cx.update(|cx| {
-            cx.set_global(Preferences::load(Some(settings), Some("en")));
-            cx.set_global(RecoveryDir(Some(dir.join("recovery"))));
-        });
+        configure_profile(dir, &self.profile, cx);
     }
 
     pub(crate) async fn receive(
@@ -151,6 +161,15 @@ impl Fixture {
             .await;
         self.requests.try_recv().unwrap()
     }
+}
+
+fn configure_profile(dir: &Path, profile: &ConnectionProfile, cx: &mut TestAppContext) {
+    let settings = dir.join("settings.json");
+    std::fs::write(&settings, json!({"version":2,"language":"en","theme":"dark","light":"light","dark":"dark","connections":{"profiles":[profile],"selected":profile.id}}).to_string()).unwrap();
+    cx.update(|cx| {
+        cx.set_global(Preferences::load(Some(settings), Some("en")));
+        cx.set_global(RecoveryDir(Some(dir.join("recovery"))));
+    });
 }
 
 async fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<FoilApp>, ManualOutput) {
@@ -232,15 +251,35 @@ fn prompt(cx: &mut TestAppContext, handle: AnyWindowHandle, view: &Entity<FoilAp
 }
 
 fn proposal(note: Value) -> Value {
-    json!({"kind":"proposal","text":"A soft opening on piano.","calls":[{"name":"create_instrument_clip","arguments_json":json!({"start_pulse":0,"length_pulses":32*MIDI_PPQ,"notes":[note],"cc":[]}).to_string()}]})
+    tool_reply(
+        "A soft opening on piano.",
+        [(
+            "create_instrument_clip",
+            json!({"start_pulse":0,"length_pulses":32*MIDI_PPQ,"notes":[note],"cc":[]}),
+        )],
+    )
 }
 
 fn note() -> Value {
     json!({"channel":0,"pitch":70,"start_pulse":0,"duration_pulses":MIDI_PPQ,"velocity":80})
 }
 
-fn call(name: &str, args: Value) -> Value {
-    json!({ "name": name, "arguments_json": args.to_string() })
+pub(crate) fn tool_reply<'a>(
+    text: &str,
+    calls: impl IntoIterator<Item = (&'a str, Value)>,
+) -> Value {
+    let tool_calls = calls
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, args))| {
+            json!({
+                "id": format!("fixture-call-{index}"),
+                "type": "function",
+                "function": { "name": name, "arguments": args.to_string() },
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({ "role": "assistant", "content": text, "tool_calls": tool_calls })
 }
 
 fn patch(
@@ -249,18 +288,18 @@ fn patch(
     insert_notes: Vec<Value>,
     insert_cc: Vec<Value>,
     delete_ids: Vec<String>,
-) -> Value {
+) -> (&'static str, Value) {
     let ClipId::Project(id) = clip else {
         panic!("fixture requires real clip");
     };
-    call(
+    (
         "edit_midi",
         json!({ "clip_id": id.to_string(), "insert_notes": insert_notes, "insert_cc": insert_cc, "update_notes": update_notes, "update_cc": [], "delete_ids": delete_ids }),
     )
 }
 
-fn answer(calls: Vec<Value>) -> Value {
-    json!({ "kind":"proposal", "text":"Review the changes.", "calls": calls })
+fn answer(calls: Vec<(&'static str, Value)>) -> Value {
+    tool_reply("Review the changes.", calls)
 }
 
 fn add_fixture_tracks(
@@ -315,6 +354,18 @@ fn notes(app: &FoilApp, clip: ClipId) -> &foil_project::session::midi::MidiPhras
         panic!("expected MIDI");
     };
     phrase
+}
+
+fn apply_has_primary_fill(window: &Window, cx: &App) -> bool {
+    let button = window
+        .find("assistant-apply")
+        .bounds()
+        .scale(window.scale_factor());
+    let accent = gpui_kit::Background::from(crate::theme::palette(cx).accent);
+    window
+        .painted_quads()
+        .iter()
+        .any(|quad| quad.bounds == button && quad.background == accent)
 }
 
 fn hear_preview(cx: &mut TestAppContext, handle: AnyWindowHandle, output: &mut ManualOutput) {
@@ -508,6 +559,14 @@ async fn assistant_applies_only_the_auditioned_eight_bar_piano_as_one_edit(
     prompt(cx, handle, &view, AGENT);
     let wire = fixture.receive(cx, handle).await;
     let sent = wire.payload.to_string();
+    assert!(wire.payload.get("response_format").is_none());
+    assert!(
+        wire.payload["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| { tool["function"]["name"] == "create_instrument_clip" })
+    );
     assert!(sent.contains("Compose eight bars in B-flat major"));
     assert!(sent.contains("30720"));
     assert!(!sent.contains(dir.path().to_str().unwrap()));
@@ -516,12 +575,22 @@ async fn assistant_applies_only_the_auditioned_eight_bar_piano_as_one_edit(
         assert!(view.read(cx).session.clips().is_empty());
         assert!(dir.path().join("recovery/untitled.foil-recovery").is_file());
     });
-    wire.reply(proposal(note()));
+    let mut tool_only = proposal(note());
+    tool_only["content"] = json!(" \n");
+    wire.reply(tool_only);
     cx.wait_for(handle, SHORT, |w, _| w.try_find("audition-match").is_some())
         .await;
+    act(cx, handle, |w, cx| {
+        assert!(w.try_find("assistant-review-explanation").is_none());
+        assert!(!apply_has_primary_fill(w, cx));
+    });
     hear_preview(cx, handle, &mut output);
     act(cx, handle, |w, cx| {
         assert!(view.read(cx).comparison_heard_b());
+        assert!(
+            apply_has_primary_fill(w, cx),
+            "auditioned Apply must paint the primary fill"
+        );
         w.click("assistant-apply", cx);
         assert_eq!(
             view.read(cx).session.clips()[0].pulse_range(),
@@ -628,19 +697,52 @@ async fn assistant_sends_only_verified_scoped_reads_back_to_the_same_model(
     );
     send(cx, handle);
     let first = fixture.receive(cx, handle).await;
-    first.reply(json!({"kind":"read","text":"Checking the scoped passage.","calls":[
-        call("session_summary", json!({})),
-        call("read_midi", json!({"clip_id":id.to_string(),"start_pulse":MIDI_PPQ,"end_pulse":2*MIDI_PPQ})),
-        call("measure_range", json!({"start_pulse":MIDI_PPQ,"end_pulse":2*MIDI_PPQ})),
-    ]}));
+    let mut reply = tool_reply(
+        "Checking the scoped passage.",
+        [
+            ("session_summary", json!({})),
+            (
+                "read_midi",
+                json!({"clip_id":id.to_string(),"start_pulse":MIDI_PPQ,"end_pulse":2*MIDI_PPQ}),
+            ),
+            (
+                "measure_range",
+                json!({"start_pulse":MIDI_PPQ,"end_pulse":2*MIDI_PPQ}),
+            ),
+        ],
+    );
+    reply["reasoning_content"] = json!("fixture reasoning");
+    first.reply(reply);
     let second = fixture.receive(cx, handle).await;
-    let payload = second.payload["messages"][0]["content"].as_str().unwrap();
-    assert!(payload.contains("\"pitch\":72"));
-    assert!(!payload.contains("\"pitch\":70"));
-    assert!(payload.contains("\"true_peak_dbtp\":"));
+    let messages = second.payload["messages"].as_array().unwrap();
+    let tool_turn = messages
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .unwrap();
+    let replayed = tool_turn["tool_calls"].as_array().unwrap();
+    assert_eq!(tool_turn["reasoning_content"], "fixture reasoning");
+    let results = messages
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 3);
+    assert_eq!(replayed.len(), results.len());
+    for (call, result) in replayed.iter().zip(&results) {
+        assert_eq!(call["id"], result["tool_call_id"]);
+    }
+    let midi = results[1]["content"].as_str().unwrap();
+    assert!(midi.contains("\"pitch\":72"));
+    assert!(!midi.contains("\"pitch\":70"));
+    assert!(
+        results[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("\"true_peak_dbtp\":")
+    );
+    let payload = second.payload.to_string();
     assert!(!payload.contains("PRIVATE-PIANO-NAME"));
     assert!(!payload.contains("PRIVATE-CLIP-NAME"));
-    second.reply(json!({"kind":"answer","text":"이 구간에는 한 음이 있어요.","calls":[]}));
+    second.reply(json!({"role":"assistant","content":"이 구간에는 한 음이 있어요."}));
     wait_for_status(cx, handle, "Ready").await;
     cx.update(|cx| {
         let app = view.read(cx);
@@ -699,7 +801,7 @@ async fn assistant_rejects_an_invalid_second_tool_and_protected_or_out_of_range_
     let ChannelId::Track(other_id) = other else {
         panic!("expected recording track");
     };
-    let add_clip = call(
+    let add_clip = (
         "add_midi_clip",
         json!({"track_id":other_id.to_string(),"start_pulse":0,"length_pulses":32*MIDI_PPQ,"notes":[note()],"cc":[]}),
     );
@@ -758,12 +860,16 @@ async fn assistant_rejects_an_invalid_second_tool_and_protected_or_out_of_range_
 }
 
 #[gpui_kit::test]
-async fn assistant_guards_budget_stop_and_replaced_document_against_late_replies(
-    cx: &mut TestAppContext,
-) {
+async fn assistant_rejects_a_hard_cap_without_a_verified_cost_bound(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::start();
-    fixture.configure(dir.path(), cx);
+    // A fresh connection with no credential; this test cannot reach any provider.
+    let mut profile = ConnectionProfile::new(
+        ProviderId::OpenAi,
+        "Billed fixture".into(),
+        AuthMethod::ApiKey,
+    );
+    profile.model = Some("fixture-piano".into());
+    configure_profile(dir.path(), &profile, cx);
     let (handle, view, _) = open(cx).await;
     act(cx, handle, |w, cx| {
         view.update(cx, |app, cx| {
@@ -783,15 +889,15 @@ async fn assistant_guards_budget_stop_and_replaced_document_against_late_replies
                 .contains("no verified cost bound")
         );
         assert_eq!(view.read(cx).session.versions().checkpoints().len(), 0);
-        w.click("assistant-edit-request", cx);
-        view.update(cx, |app, cx| {
-            app.assistant
-                .scope
-                .budget
-                .update(cx, |input, cx| input.set_value("", w, cx))
-        });
     });
-    assert!(fixture.requests.is_empty());
+}
+
+#[gpui_kit::test]
+async fn assistant_guards_stop_and_replaced_document_against_late_replies(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::start();
+    fixture.configure(dir.path(), cx);
+    let (handle, view, _) = open(cx).await;
     prompt(cx, handle, &view, AGENT);
     let late = fixture.receive(cx, handle).await;
     act(cx, handle, |w, cx| w.click("assistant-stop", cx));

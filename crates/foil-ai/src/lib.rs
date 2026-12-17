@@ -1,4 +1,4 @@
-//! Text and structured-output model connections, including local and CLI adapters.
+//! Model connections and native Assistant tools for cloud and local providers.
 
 pub mod coordinator;
 pub mod credentials;

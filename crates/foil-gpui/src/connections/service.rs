@@ -1,6 +1,5 @@
 use std::{
     future::{Future, poll_fn},
-    path::PathBuf,
     pin::{Pin, pin},
     sync::{Arc, Mutex, OnceLock},
     task::Poll,
@@ -8,22 +7,31 @@ use std::{
 
 use foil_ai::{
     CancellationToken,
-    credentials::ApiKey,
+    credentials::{ApiKey, KeychainWait},
     provider::{
-        Action, CodexAccountChange, ConnectionGeneration, ConnectionId, ConnectionProfile,
-        ConnectionStatus, KeyVerification, ModelCursor, ModelPage, ProviderError, ProviderId,
-        ProviderRegistry, PublishProfiles, RegistryOptions,
+        Action, CodexLoginMethod, CodexRiskAcknowledgement, ConnectionGeneration, ConnectionId,
+        ConnectionProfile, ConnectionStatus, KeyVerification, LocalDiscovery, ModelCursor,
+        ModelInfo, ModelPage, ProviderError, ProviderId, ProviderRegistry, PublishProfiles,
     },
 };
-use gpui_kit::App;
+use gpui_kit::{App, SharedString};
 
 use crate::preferences::SettingsWriter;
 
 type Work<T> = Pin<Box<dyn Future<Output = Result<T, ProviderError>> + 'static>>;
 type LoginHandoff = Box<dyn FnOnce(&mut App) -> Work<ConnectionId>>;
 
+pub(super) enum LoginPrompt {
+    Browser,
+    Device {
+        url: SharedString,
+        code: SharedString,
+    },
+}
+
 pub(super) struct Login {
-    pub has_browser: bool,
+    pub prompt: LoginPrompt,
+    pub cancel: CancellationToken,
     pub start: LoginHandoff,
 }
 
@@ -38,12 +46,15 @@ pub(super) enum Request {
     },
     Codex {
         profile: ConnectionProfile,
-        existing: bool,
-        change: CodexAccountChange,
+        previous: Option<ConnectionId>,
+        method: CodexLoginMethod,
+        risk: CodexRiskAcknowledgement,
         publish: PublishProfiles,
     },
     OpenRouter(ConnectionProfile, Option<ConnectionId>, PublishProfiles),
     Status(ConnectionId),
+    Account(ConnectionId),
+    DiscoverLocal,
     Probe(ConnectionId, Option<ConnectionGeneration>),
     Models(ConnectionId, Option<PageCursor>),
     Select(ConnectionProfile, PublishProfiles),
@@ -54,7 +65,9 @@ pub(super) enum Request {
 impl Request {
     pub fn read_target(&self) -> Option<ConnectionId> {
         match self {
-            Self::Status(id) | Self::Probe(id, _) | Self::Models(id, _) => Some(*id),
+            Self::Status(id) | Self::Account(id) | Self::Probe(id, _) | Self::Models(id, _) => {
+                Some(*id)
+            }
             _ => None,
         }
     }
@@ -64,6 +77,8 @@ pub(super) enum Reply {
     Saved(ConnectionId),
     Login(Login),
     Status(ConnectionStatus),
+    AccountPlan(Option<String>),
+    LocalEngines(Vec<LocalDiscovery>),
     ProbePassed,
     Models(CatalogPage),
     Selected,
@@ -79,7 +94,7 @@ pub(super) enum PageCursor {
 }
 
 pub(super) struct CatalogPage {
-    pub models: Vec<foil_ai::provider::ModelInfo>,
+    pub models: Vec<ModelInfo>,
     pub next: Option<PageCursor>,
 }
 
@@ -90,9 +105,13 @@ pub(super) struct Profile {
 
 pub(super) trait Backend: Send + Sync {
     fn profiles(&self) -> Result<Vec<Profile>, ProviderError>;
+    fn cached_models(&self, id: ConnectionId) -> Result<Vec<ModelInfo>, ProviderError>;
     fn generation(&self, id: ConnectionId) -> Result<Option<ConnectionGeneration>, ProviderError>;
     fn pending_deletions(&self) -> Result<Vec<(ConnectionId, ProviderId)>, ProviderError>;
     fn revoke(&self, id: ConnectionId) -> Result<(), ProviderError>;
+    fn keychain_wait(&self) -> Option<KeychainWait> {
+        None
+    }
     fn run(&self, request: Request, cancel: CancellationToken) -> Work<Reply>;
 }
 
@@ -109,7 +128,6 @@ impl ConnectionService {
     pub(crate) fn new(
         profiles: Vec<ConnectionProfile>,
         selected: Option<ConnectionId>,
-        codex_executable: Option<PathBuf>,
         writer: SettingsWriter,
     ) -> Self {
         let service = Self {
@@ -117,24 +135,18 @@ impl ConnectionService {
             selected: Arc::new(Mutex::new(selected)),
             ..Self::default()
         };
-        service.registry.get_or_init(|| {
-            ProviderRegistry::new(
-                profiles,
-                RegistryOptions {
-                    codex_executable,
-                    ..RegistryOptions::default()
-                },
-            )
-        });
+        service
+            .registry
+            .get_or_init(|| ProviderRegistry::new(profiles));
         service
     }
 
     /// The Assistant uses this same registry for scoped requests and generation leases.
     pub(crate) fn registry(&self) -> Result<&ProviderRegistry, ProviderError> {
         self.registry
-            .get_or_init(|| ProviderRegistry::new(Vec::new(), RegistryOptions::default()))
+            .get_or_init(|| ProviderRegistry::new(Vec::new()))
             .as_ref()
-            .map_err(|error| *error)
+            .map_err(Clone::clone)
     }
 
     pub(super) fn backend(&self) -> Result<&dyn Backend, ProviderError> {
@@ -162,15 +174,6 @@ impl ConnectionService {
             .connections(self.selected.clone(), select, replace)
     }
 
-    pub(super) fn resolve_codex(&self) -> Result<PathBuf, ProviderError> {
-        self.registry()?.codex_executable()
-    }
-
-    pub(super) fn select_codex(&self, path: PathBuf) -> Result<PathBuf, ProviderError> {
-        self.registry()?
-            .set_codex_executable(path, self.writer.codex_executable())
-    }
-
     #[cfg(test)]
     pub(super) fn inject(&mut self, backend: Arc<dyn Backend>) {
         self.backend_override = Some(backend);
@@ -178,6 +181,10 @@ impl ConnectionService {
 }
 
 impl Backend for ProviderRegistry {
+    fn keychain_wait(&self) -> Option<KeychainWait> {
+        ProviderRegistry::keychain_wait(self)
+    }
+
     fn profiles(&self) -> Result<Vec<Profile>, ProviderError> {
         Ok(self
             .connections()?
@@ -187,6 +194,10 @@ impl Backend for ProviderRegistry {
                 value,
             })
             .collect())
+    }
+
+    fn cached_models(&self, id: ConnectionId) -> Result<Vec<ModelInfo>, ProviderError> {
+        ProviderRegistry::cached_models(self, id)
     }
 
     fn generation(&self, id: ConnectionId) -> Result<Option<ConnectionGeneration>, ProviderError> {
@@ -230,19 +241,16 @@ impl Backend for ProviderRegistry {
                 }
                 Request::Codex {
                     profile,
-                    existing,
-                    change,
+                    previous,
+                    method,
+                    risk,
                     publish,
                 } => {
-                    let attempt = until_cancelled(ProviderId::Codex, &cancel, async {
-                        if existing {
-                            registry.start_codex_login(profile.id, change).await
-                        } else {
-                            registry
-                                .start_codex_connection(profile, change, publish)
-                                .await
-                        }
-                    })
+                    let attempt = until_cancelled(
+                        ProviderId::Codex,
+                        &cancel,
+                        registry.start_codex_connection(profile, previous, method, risk, publish),
+                    )
                     .await?;
                     Ok(Reply::Login(login(attempt)))
                 }
@@ -256,12 +264,16 @@ impl Backend for ProviderRegistry {
                     Ok(Reply::Login(login(attempt)))
                 }
                 Request::Status(id) => Ok(Reply::Status(registry.check_status(id, cancel).await?)),
+                Request::Account(id) => {
+                    let account = registry.codex_account(id, cancel).await?;
+                    Ok(Reply::AccountPlan(account.plan_type().map(str::to_owned)))
+                }
+                Request::DiscoverLocal => Ok(Reply::LocalEngines(
+                    registry.discover_local_with_cancel(cancel).await?,
+                )),
                 Request::Probe(id, generation) => {
-                    let generation = generation.ok_or(ProviderError {
-                        provider: None,
-                        status: None,
-                        action: Action::Cancelled,
-                    })?;
+                    let generation =
+                        generation.ok_or_else(|| ProviderError::general(Action::Cancelled))?;
                     registry
                         .probe_structured_output_in_generation(id, &generation, cancel)
                         .await?;
@@ -299,13 +311,51 @@ impl Backend for ProviderRegistry {
     }
 }
 
+pub(super) async fn track_keychain<T>(
+    work: Work<T>,
+    keychain: &mut Option<KeychainWait>,
+    mut changed: impl FnMut(),
+) -> Result<T, ProviderError> {
+    let Some(keychain) = keychain else {
+        return work.await;
+    };
+    let mut work = pin!(work);
+    loop {
+        let mut update = pin!(keychain.changed());
+        match poll_fn(|cx| {
+            if let Poll::Ready(result) = work.as_mut().poll(cx) {
+                Poll::Ready(Ok(result))
+            } else {
+                update.as_mut().poll(cx).map(Err)
+            }
+        })
+        .await
+        {
+            Ok(result) => return result,
+            Err(Some(_)) => changed(),
+            Err(None) => return work.await,
+        }
+    }
+}
+
 fn login(attempt: foil_ai::provider::LoginAttempt) -> Login {
+    let authorization = attempt.browser();
+    let prompt = match authorization.device_code() {
+        Some(code) => LoginPrompt::Device {
+            url: authorization.url().to_owned().into(),
+            code: code.to_owned().into(),
+        },
+        None => LoginPrompt::Browser,
+    };
+    let open_browser = matches!(prompt, LoginPrompt::Browser);
     Login {
-        has_browser: attempt.browser().is_some(),
+        prompt,
+        cancel: attempt.cancellation_token(),
         start: Box::new(move |cx| {
-            // Authorization URLs never enter view state, action payloads, or diagnostics.
-            if let Some(browser) = attempt.browser() {
-                cx.open_url(browser.url());
+            // Unlike the public device verification link, the browser authorization
+            // URL contains OAuth state and must not enter the view.
+            if open_browser {
+                cx.open_url(attempt.browser().url());
             }
             let id = attempt.connection_id();
             Box::pin(async move {
@@ -325,11 +375,7 @@ pub(super) async fn until_cancelled<T>(
     let mut future = pin!(future);
     poll_fn(|cx| {
         if cancel.as_mut().poll(cx).is_ready() {
-            Poll::Ready(Err(ProviderError {
-                provider: Some(provider),
-                status: None,
-                action: Action::Cancelled,
-            }))
+            Poll::Ready(Err(ProviderError::new(provider, Action::Cancelled)))
         } else {
             future.as_mut().poll(cx)
         }

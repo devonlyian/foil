@@ -31,7 +31,9 @@ use crate::{
     clip_edit::{SetLaneHeight, ToggleClipSelection, Tool, menu::tool_menu},
     editor::material,
     import::ImportTarget,
-    layout::{Layout, Panels, RULER_HEIGHT, RULER_TICKS_HEIGHT},
+    layout::{
+        Layout, Panels, RULER_HEIGHT, RULER_RULE_HEIGHT, RULER_STRIP_HEIGHT, RULER_TICKS_HEIGHT,
+    },
     messages::{
         clip_edit as edit_copy, editor as piano_copy, import as import_copy, recording as rec,
         timeline as m,
@@ -1582,20 +1584,31 @@ impl FoilApp {
             .flex_none()
             .h(unit(l.overview + RULER_HEIGHT))
             .child(
-                row()
+                column()
                     .flex_none()
                     .w(unit(l.header))
-                    .px_2()
-                    .bg(p.header)
                     .border_r_1()
-                    .border_b_1()
-                    .border_color(p.hairline)
-                    .text_xs()
-                    .text_color(p.secondary)
-                    .when(self.clip_edit.is_none(), |r| r.child(m::TRACKS.text(cx)))
-                    .when_some(self.clip_edit.as_ref(), |r, edit| {
-                        r.children(self.track_height_controls(l, edit, cx))
-                    }),
+                    .border_color(p.gutter_edge)
+                    .child(div().h(px(1.)).flex_none().bg(p.header_edge))
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_h_0()
+                            .px_2()
+                            .bg(p.header)
+                            .text_xs()
+                            .text_color(p.secondary)
+                            .when(self.clip_edit.is_none(), |r| r.child(m::TRACKS.text(cx)))
+                            .when_some(self.clip_edit.as_ref(), |r, edit| {
+                                r.children(self.track_height_controls(l, edit, cx))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .h(unit(RULER_RULE_HEIGHT))
+                            .flex_none()
+                            .bg(p.header_rule),
+                    ),
             )
             .child(
                 column()
@@ -2134,11 +2147,11 @@ impl FoilApp {
             .test_support()
             .relative()
             .w_full()
-            .h(unit(RULER_HEIGHT - RULER_TICKS_HEIGHT))
+            .h(unit(RULER_STRIP_HEIGHT))
             .flex_none()
             .bg(p.overview)
-            .border_b_1()
-            .border_color(p.hairline)
+            .border_t_1()
+            .border_color(p.overview_edge)
             .role(Role::Label)
             .aria_label(copy)
             .aria_value(summary)
@@ -2350,9 +2363,11 @@ impl FoilApp {
             .child(if demo {
                 div()
                     .w_full()
-                    .h(unit(RULER_HEIGHT - RULER_TICKS_HEIGHT))
+                    .h(unit(RULER_STRIP_HEIGHT))
                     .flex_none()
                     .bg(p.overview)
+                    .border_t_1()
+                    .border_color(p.overview_edge)
                     .into_any_element()
             } else {
                 self.loop_marker(axis, cx)
@@ -2446,6 +2461,15 @@ impl FoilApp {
                         .absolute()
                         .inset_0(),
                     ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(unit(RULER_RULE_HEIGHT))
+                    .flex_none()
+                    .bg(p.gutter)
+                    .border_t_1()
+                    .border_color(p.ruler_rule),
             )
             .into_any_element()
     }
@@ -3384,9 +3408,6 @@ fn paint_grid(
             p.grid_subdivision
         };
         rect(window, bounds, axis.x(beat), h - len, 1., len, color);
-    }
-    if ruler {
-        rect(window, bounds, 0., h - 1., axis.width, 1., p.hairline);
     }
 }
 

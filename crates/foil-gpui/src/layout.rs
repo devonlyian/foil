@@ -4,10 +4,15 @@ pub(crate) const MIN_WINDOW_WIDTH: f32 = 640.;
 pub(crate) const MIN_WINDOW_HEIGHT: f32 = 480.;
 pub(crate) const TITLE_HEIGHT: f32 = 36.;
 pub(crate) const TOOLBAR_HEIGHT: f32 = 80. - TITLE_HEIGHT;
-pub(crate) const TRANSPORT_HEIGHT: f32 = 47.;
+pub(crate) const TRANSPORT_HEIGHT: f32 = 48.;
 pub(crate) const GUTTER: f32 = 9.;
-pub(crate) const RULER_HEIGHT: f32 = 30.;
+/// Header rows of the side panel and mixer.
+pub(crate) const PANEL_HEADER_HEIGHT: f32 = 30.;
+/// Loop strip, ticks and the 2 pt rule that separates the time header from the lanes.
+pub(crate) const RULER_HEIGHT: f32 = 32.;
 pub(crate) const RULER_TICKS_HEIGHT: f32 = 24.;
+pub(crate) const RULER_RULE_HEIGHT: f32 = 2.;
+pub(crate) const RULER_STRIP_HEIGHT: f32 = RULER_HEIGHT - RULER_TICKS_HEIGHT - RULER_RULE_HEIGHT;
 pub(crate) const MIN_MIX_STRIPS: f32 = 208.;
 pub(crate) const MIX_STRIP_WIDTH: f32 = 88.;
 pub(crate) const MIX_OVERVIEW_HEIGHT: f32 = 32.;

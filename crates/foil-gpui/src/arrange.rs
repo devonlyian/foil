@@ -15,8 +15,8 @@ use crate::{
     },
     import::{AddToTrack, ImportMidi, ImportState, ImportWav},
     layout::{
-        Dock, GUTTER, Layout, Panels, RULER_HEIGHT, Side, Split, TITLE_HEIGHT, TOOLBAR_HEIGHT,
-        TRANSPORT_HEIGHT,
+        Dock, GUTTER, Layout, PANEL_HEADER_HEIGHT, Panels, RULER_HEIGHT, Side, Split, TITLE_HEIGHT,
+        TOOLBAR_HEIGHT, TRANSPORT_HEIGHT,
     },
     messages as m,
     mixer::{Mixer, icon_button},
@@ -1673,7 +1673,7 @@ impl FoilApp {
         let p = palette(cx);
         let mut tabs = row()
             .flex_none()
-            .h(unit(RULER_HEIGHT))
+            .h(unit(PANEL_HEADER_HEIGHT))
             .px_2()
             .gap_1()
             .border_b_1()
@@ -1794,23 +1794,38 @@ impl FoilApp {
         } else {
             row().flex_none().child(work)
         };
-        row()
-            .items_stretch()
+        // Studio Pro frames the content with an outer edge at the top and bottom of the gutter band
+        // and a separate 1 pt edge around the content itself, all inside the 9 pt margins.
+        let rem = window.rem_size();
+        let edge = px(1.);
+        let gutter = unit(GUTTER).to_pixels(rem);
+        div()
             .w_full()
             .flex_none()
-            .px(unit(GUTTER))
-            .h(unit(l.body))
             .bg(p.gutter)
-            .child(work)
-            .when(l.right > 0., |d| {
-                d.child(panel_gutter(Axis::Horizontal, Some(Split::Right), p))
-                    .child(
-                        div()
-                            .w(unit(l.right))
-                            .flex_none()
-                            .child(self.side_panel(l, window, cx)),
-                    )
-            })
+            .border_t_1()
+            .border_b_1()
+            .border_color(p.gutter_edge)
+            .px(gutter - edge)
+            .py(gutter - edge - edge)
+            .child(
+                row()
+                    .items_stretch()
+                    .w_full()
+                    .h(unit(l.body).to_pixels(rem) + edge + edge)
+                    .border_1()
+                    .border_color(p.gutter_edge)
+                    .child(work)
+                    .when(l.right > 0., |d| {
+                        d.child(panel_gutter(Axis::Horizontal, Some(Split::Right), p))
+                            .child(
+                                div()
+                                    .w(unit(l.right))
+                                    .flex_none()
+                                    .child(self.side_panel(l, window, cx)),
+                            )
+                    }),
+            )
     }
 
     fn title_identity(&self, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -1910,6 +1925,7 @@ impl FoilApp {
             .when(l.inline_views(), |d| {
                 d.children(self.master_transport(cx)).child(
                     chrome_group(p)
+                        .bg(p.footer_group)
                         .child(
                             view_button(
                                 "edit",
@@ -2258,9 +2274,7 @@ impl Render for FoilApp {
             }))
             .child(title)
             .child(self.toolbar(l, cx))
-            .child(panel_gutter(Axis::Vertical, None, p))
             .child(self.body(l, window, cx))
-            .child(panel_gutter(Axis::Vertical, None, p))
             .child(self.footer(l, cx))
             .children(self.mixer_overlay(window, cx))
             .children(self.fade_events(cx))

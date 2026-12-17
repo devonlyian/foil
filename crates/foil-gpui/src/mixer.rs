@@ -1,7 +1,9 @@
 use crate::{
     adjustment::{Site, ratio},
     arrange::{FoilApp, button, column, row},
-    layout::{Dock, Layout, MIN_MIX_STRIPS, MIX_OVERVIEW_HEIGHT, MIX_STRIP_WIDTH, RULER_HEIGHT},
+    layout::{
+        Dock, Layout, MIN_MIX_STRIPS, MIX_OVERVIEW_HEIGHT, MIX_STRIP_WIDTH, PANEL_HEADER_HEIGHT,
+    },
     messages::{self, editor, mixer as m, timeline as track_copy},
     theme::{MONO, Palette, TITLE, palette, unit},
 };
@@ -603,7 +605,7 @@ impl FoilApp {
             .child(content)
             .child(
                 row()
-                    .h(unit(RULER_HEIGHT))
+                    .h(unit(PANEL_HEADER_HEIGHT))
                     .px_2()
                     .flex_none()
                     .bg(colors.main_strip)
@@ -1587,7 +1589,7 @@ impl FoilApp {
             .child(
                 row()
                     .flex_none()
-                    .h(unit(RULER_HEIGHT))
+                    .h(unit(PANEL_HEADER_HEIGHT))
                     .px_3()
                     .gap_2()
                     .justify_between()

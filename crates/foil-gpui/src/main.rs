@@ -211,7 +211,11 @@ mod tests {
                 assert_eq!(ruler.left(), track.left());
                 assert_eq!(ruler.right(), track.right());
                 assert_eq!(header.right(), track.left());
-                assert_eq!(ruler.bottom(), track.top());
+                // The 2 pt rule under the ticks separates the time header from the first lane.
+                assert_eq!(
+                    track.top() - ruler.bottom(),
+                    crate::theme::unit(crate::layout::RULER_RULE_HEIGHT).to_pixels(w.rem_size())
+                );
                 assert_eq!(track.top(), header.top());
                 let next_header = w.find("timeline-header-Piano").bounds();
                 let next = w.find("timeline-lane-Piano").bounds();

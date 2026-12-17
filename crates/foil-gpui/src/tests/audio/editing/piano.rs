@@ -1,4 +1,5 @@
 use super::super::*;
+use super::ruler_at_beat;
 use foil_project::{session::midi::MidiPhrase, time::MIDI_PPQ};
 use gpui_kit::{Modifiers, test::ClickOptions};
 
@@ -440,8 +441,7 @@ async fn piano_browser_drop_cancel_and_new_clip(cx: &mut TestAppContext) {
         show_browser(w, cx);
         let from = w.find("browser-foil-piano").bounds().center();
         let add = w.find("add-lane").bounds();
-        let ruler = w.find("timeline-ruler").bounds();
-        let to = point(ruler.left() + ruler.size.width * 0.252, add.center().y);
+        let to = point(ruler_at_beat(w, view.read(cx), 8.0625).x, add.center().y);
         let arm_drag = |w: &mut Window, cx: &mut App| {
             w.pointer_down(from, MouseButton::Left, cx);
             w.pointer_move(from + point(px(12.), px(0.)), Some(MouseButton::Left), cx);

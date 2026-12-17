@@ -186,7 +186,7 @@ impl FoilApp {
                         d.child(
                             column().gap_1().child(
                                 text_input(&self.draft, cx)
-                                    .small()
+                                    .xsmall()
                                     .id("draft")
                                     .bg(p.control)
                                     .accessibility_id("draft")
@@ -363,7 +363,7 @@ impl FoilApp {
                             .accessibility_label(m::include(crate::messages::Locale::get(cx), id))
                             .checked(pending && r.checked)
                             .disabled(!pending)
-                            .small()
+                            .xsmall()
                             .size_6()
                             .items_center()
                             .justify_center()

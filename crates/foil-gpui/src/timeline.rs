@@ -38,7 +38,7 @@ use crate::{
         clip_edit as edit_copy, editor as piano_copy, import as import_copy, recording as rec,
         timeline as m,
     },
-    theme::{MONO, Palette, palette, unit},
+    theme::{CAPTION_SIZE, MONO, Palette, RULER_TEXT_SIZE, palette, unit},
     waveforms::WaveSpan,
 };
 
@@ -117,6 +117,12 @@ impl Grid {
 }
 const ZOOM_MIN: f64 = 1.;
 const ZOOM_MAX: f64 = 512.;
+/// Studio Pro's default zoom: a beat is 50 pt wide (a 4/4 bar is 200 pt) at every window size.
+const DEFAULT_BEAT_WIDTH: f32 = 50.;
+/// Studio Pro's ruler numbers sit 2.5 pt lower than a top-aligned 12 pt line.
+const RULER_TEXT_TOP: f32 = 2.5;
+/// Narrowest beat (pt) that gets a `bar.beat` ruler label.
+const RULER_BEAT_LABEL_MIN: f64 = 36.;
 const WHEEL_ZOOM_STEP: f32 = 40.;
 
 #[derive(Clone, Copy, Debug)]
@@ -201,13 +207,18 @@ pub(crate) struct Viewport {
 
 impl Viewport {
     fn new(wide: bool) -> Self {
-        Self::for_mode(wide, true)
+        Self::for_mode(wide, true, 0.)
     }
 
-    fn for_mode(wide: bool, demo: bool) -> Self {
+    /// `width` is the visible timeline width in pt; the demo keeps its fixed comparison spans.
+    fn for_mode(wide: bool, demo: bool, width: f32) -> Self {
         Self {
             first: if demo && !wide { 8. } else { 0. },
-            span: if wide { 64. } else { 32. },
+            span: if demo {
+                if wide { 64. } else { 32. }
+            } else {
+                (f64::from(width) / f64::from(DEFAULT_BEAT_WIDTH)).clamp(BEATS_PER_BAR, ZOOM_MAX)
+            },
             snap_enabled: true,
             grid: Grid::default(),
             zoomed: false,
@@ -259,9 +270,9 @@ impl Viewport {
         TimeAxis::new(self.first, self.span, width)
     }
 
-    fn resize(&mut self, wide: bool) {
+    fn resize(&mut self, wide: bool, width: f32) {
         if !self.manual && !self.zoomed {
-            let default = Self::for_mode(wide, self.demo);
+            let default = Self::for_mode(wide, self.demo, width);
             self.first = default.first;
             self.span = default.span;
         }
@@ -288,10 +299,10 @@ impl Viewport {
         true
     }
 
-    fn reset_zoom(&mut self, wide: bool) {
+    fn reset_zoom(&mut self, wide: bool, width: f32) {
         self.zoomed = false;
         self.manual = false;
-        self.resize(wide);
+        self.resize(wide, width);
     }
 
     fn pan(&mut self, first: f64) -> bool {
@@ -450,12 +461,12 @@ enum InstrumentDrop {
 }
 
 impl Timeline {
-    pub(crate) fn new(wide: bool, demo: bool, cx: &mut App) -> Self {
+    pub(crate) fn new(wide: bool, width: f32, demo: bool, cx: &mut App) -> Self {
         Self {
             viewport: if demo {
                 Viewport::new(wide)
             } else {
-                Viewport::for_mode(wide, false)
+                Viewport::for_mode(wide, false, width)
             },
             ruler: cx.focus_handle().tab_stop(true),
             overview: cx.focus_handle().tab_stop(true),
@@ -672,8 +683,8 @@ impl Timeline {
         first..end.max(first)
     }
 
-    pub(crate) fn resize(&mut self, wide: bool) {
-        self.viewport.resize(wide);
+    pub(crate) fn resize(&mut self, wide: bool, width: f32) {
+        self.viewport.resize(wide, width);
     }
 
     pub(crate) fn viewport(&self) -> Viewport {
@@ -769,7 +780,7 @@ impl FoilApp {
     pub(crate) fn resize_timeline(&mut self, window: &Window) {
         let layout = self.layout(window);
         if layout.show_arrange {
-            self.time.resize(layout.wide_axis);
+            self.time.resize(layout.wide_axis, layout.timeline);
         }
     }
 
@@ -865,7 +876,10 @@ impl FoilApp {
         }
         self.time.wheel_zoom_remainder = 0.;
         if direction == 0 {
-            self.time.viewport.reset_zoom(self.layout(window).wide_axis);
+            let layout = self.layout(window);
+            self.time
+                .viewport
+                .reset_zoom(layout.wide_axis, layout.timeline);
         } else {
             let ruler = self.time.ruler_bounds.get();
             let x = window.mouse_position().x;
@@ -2347,9 +2361,37 @@ impl FoilApp {
                     .w(width)
                     .h_full()
                     .pl_1()
+                    .pt(unit(RULER_TEXT_TOP))
                     .overflow_hidden()
+                    .text_size(RULER_TEXT_SIZE)
+                    .text_color(p.text)
                     .child((bar + 1).to_string())
             });
+        // Studio Pro labels every beat as `bar.beat` once a beat is wide enough to hold it.
+        let beat_width = f64::from(axis.width) / axis.span;
+        let beat_labels = (!demo && step == BEATS_PER_BAR && beat_width >= RULER_BEAT_LABEL_MIN)
+            .then(|| {
+                axis.grid_ticks(1.)
+                    .filter(|beat| beat % BEATS_PER_BAR != 0.)
+                    .map(|beat| {
+                        let (left, width) = axis.interval(beat, (beat + 1.).min(axis.last()));
+                        let bar = (beat / BEATS_PER_BAR) as u64 + 1;
+                        let in_bar = (beat % BEATS_PER_BAR) as u64 + 1;
+                        div()
+                            .absolute()
+                            .left(left)
+                            .w(width)
+                            .h_full()
+                            .pl_1()
+                            .pt(unit(RULER_TEXT_TOP))
+                            .overflow_hidden()
+                            .text_size(CAPTION_SIZE)
+                            .text_color(p.caption)
+                            .child(format!("{bar}.{in_bar}"))
+                    })
+            })
+            .into_iter()
+            .flatten();
         let measured = self.time.ruler_bounds.clone();
         let focus = self.time.ruler.clone();
         let loop_beats = self.loop_beats();
@@ -2448,9 +2490,9 @@ impl FoilApp {
                         div()
                             .absolute()
                             .inset_0()
-                            .font_family(MONO)
                             .line_height(unit(12.))
                             .children(numbers)
+                            .children(beat_labels)
                             .children(marker_labels),
                     )
                     .child(
@@ -3571,12 +3613,12 @@ mod tests {
     #[test]
     fn manual_pan_is_bounded_and_not_reset_by_resize() {
         let mut view = Viewport::new(false);
-        view.resize(true);
+        view.resize(true, 0.);
         assert_eq!(view, Viewport::new(true));
-        view.resize(false);
+        view.resize(false, 0.);
         view.pan(250.);
         assert_eq!(view.first + view.span, DETAIL_END);
-        view.resize(true);
+        view.resize(true, 0.);
         assert_eq!(view.span, 32.);
         assert_eq!(view.first, 32.);
         view.locate(16., 32.);
@@ -3587,32 +3629,32 @@ mod tests {
 
     #[test]
     fn audio_zoom_keeps_the_anchor_and_snap_across_resize_and_reset() {
-        let mut view = Viewport::for_mode(false, false);
+        let mut view = Viewport::for_mode(false, false, 1600.);
         view.play_end = 100.125;
         view.snap_enabled = false;
-        view.resize(false);
+        view.resize(false, 1600.);
         let width = 560.;
         let x = width / 4.;
         let beat = view.axis(width).beat_at(x);
         assert_eq!(beat, 8.);
         assert!(view.zoom_at(beat, 16.));
         assert_eq!(view.axis(width).x(beat), x);
-        view.resize(true);
+        view.resize(true, 3200.);
         assert_eq!(view.axis(width).x(beat), x);
         assert_eq!((view.first, view.span), (4., 16.));
         assert_eq!(view.snapped(4.126), 4.126);
 
-        view.reset_zoom(true);
+        view.reset_zoom(true, 3200.);
         assert_eq!((view.first, view.span), (0., 64.));
         assert_eq!(view.snapped(4.126), 4.126);
         assert!(!view.zoom_available(0));
-        view.resize(false);
+        view.resize(false, 1600.);
         assert_eq!(view.span, 32.);
     }
 
     #[test]
     fn audio_zoom_limits_and_locating_long_clips_respect_the_song_edges() {
-        let mut view = Viewport::for_mode(false, false);
+        let mut view = Viewport::for_mode(false, false, 1600.);
         view.play_end = 123.5;
         view.pan(400.);
         assert!(view.zoom_at(153., 0.25));
@@ -3635,7 +3677,7 @@ mod tests {
 
     #[test]
     fn revealing_the_right_boundary_brings_it_inside_the_viewport() {
-        let mut view = Viewport::for_mode(false, false);
+        let mut view = Viewport::for_mode(false, false, 1600.);
         view.play_end = 80.;
         assert!(view.reveal_beat(32.));
         assert!(view.axis(560.).contains(32.));
@@ -3646,7 +3688,7 @@ mod tests {
 
     #[test]
     fn adaptive_grid_stays_on_song_origin_without_changing_snap() {
-        let mut view = Viewport::for_mode(false, false);
+        let mut view = Viewport::for_mode(false, false, 1600.);
         view.play_end = 1000.;
         view.zoom_at(0., 512.);
         view.pan(7.375);

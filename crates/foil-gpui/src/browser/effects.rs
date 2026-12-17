@@ -1,7 +1,8 @@
 use super::{BrowserTab, FoilApp, Side, button, column, row};
 use crate::{
+    layout::{BROWSER_EFFECT_ROW_HEIGHT, BROWSER_INSET, BROWSER_ROW_HEIGHT},
     messages::{Notice, mixer as m},
-    theme::{palette, unit},
+    theme::{BAR_CAPTION_SIZE, palette, unit},
 };
 use foil_audio::{
     EffectFailureKind,
@@ -526,16 +527,21 @@ impl FoilApp {
         column()
             .flex_1()
             .min_h_0()
-            .gap_2()
+            .gap_1()
             .child(
-                row().px_3().gap_2().child(
+                row().px(unit(BROWSER_INSET)).child(
                     button("effects-rescan", m::RESCAN.text(cx))
                         .disabled(effects.scan.is_some())
                         .on_click(cx.listener(|app, _, window, cx| app.scan_effects(window, cx))),
                 ),
             )
             .when_some(status, |panel, status| {
-                panel.child(div().px_3().text_color(colors.secondary).child(status))
+                panel.child(
+                    div()
+                        .px(unit(BROWSER_INSET))
+                        .text_color(colors.caption)
+                        .child(status),
+                )
             })
             .child(
                 column()
@@ -599,6 +605,7 @@ impl FoilApp {
         let action = button((id.clone(), 0), entry.name.clone())
             .justify_start()
             .w_full()
+            .h(unit(BROWSER_ROW_HEIGHT))
             .tab_stop(true)
             .toggled(selected)
             .tooltip(entry.name.clone())
@@ -669,8 +676,8 @@ impl FoilApp {
             .test_support()
             .role(Role::Group)
             .aria_label(entry.name.clone())
-            .h(unit(64.))
-            .px_3()
+            .h(unit(BROWSER_EFFECT_ROW_HEIGHT))
+            .px(unit(BROWSER_INSET))
             .min_w_0()
             .when(
                 !failure.is_some_and(|failure| failure.skipped)
@@ -689,17 +696,21 @@ impl FoilApp {
             .child(action)
             .child(
                 div()
-                    .text_xs()
+                    .px_1()
+                    .text_size(BAR_CAPTION_SIZE)
                     .truncate()
-                    .text_color(colors.secondary)
+                    .text_color(colors.caption)
                     .child(metadata),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .truncate()
-                    .text_color(colors.secondary)
-                    .child(status),
-            )
+            .when(!status.is_empty(), |entry| {
+                entry.child(
+                    div()
+                        .px_1()
+                        .text_size(BAR_CAPTION_SIZE)
+                        .truncate()
+                        .text_color(colors.caption)
+                        .child(status),
+                )
+            })
     }
 }

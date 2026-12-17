@@ -914,7 +914,7 @@ impl FoilApp {
     pub(super) fn editor_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         TabBar::new("editor-tabs")
             .segmented()
-            .small()
+            .xsmall()
             .flex_none()
             .selected_index(usize::from(self.showing_takes()))
             .child(Tab::new().label(m::CLIP.text(cx)))

@@ -1,5 +1,6 @@
 use super::super::*;
-use foil_project::session::editing::Selection;
+use super::{beat_fraction, seek_beat};
+use foil_project::{session::editing::Selection, time::TempoMap};
 use gpui_kit::Modifiers;
 
 const COPY: &str = if cfg!(target_os = "macos") {
@@ -33,33 +34,41 @@ async fn zoom_keeps_its_input_anchor_and_survives_relayout(cx: &mut TestAppConte
     )
     .await;
     let clip = cx.update(|cx| view.read(cx).clip_id());
-    act(cx, h, |w, cx| {
-        seek_ruler(w, cx, 0.25);
+    let (before, anchor_fraction) = act(cx, h, |w, cx| {
+        let anchor_fraction = beat_fraction(view.read(cx), 8.);
+        seek_ruler(w, cx, anchor_fraction);
         assert_eq!(view.read(cx).transport.beat, 8.);
-        assert_eq!(view.read(cx).time.viewport().span, 32.);
+        let before = view.read(cx).time.viewport();
+        let width = f64::from(f32::from(w.find("timeline-ruler").bounds().size.width));
+        assert_eq!(before.span, width / 50.);
         w.click("zoom-in", cx);
+        (before, anchor_fraction)
     });
     cx.run_until_parked();
     let vp = act(cx, h, |w, cx| {
         let zoomed = view.read(cx).time.viewport();
-        assert_eq!((zoomed.first, zoomed.span), (4., 16.));
+        assert_eq!(
+            (zoomed.first, zoomed.span),
+            ((before.first + 8.) / 2., before.span / 2.)
+        );
         assert_eq!(view.read(cx).transport.beat, 8.);
-        seek_ruler(w, cx, 0.25);
+        seek_ruler(w, cx, anchor_fraction);
         assert_eq!(view.read(cx).transport.beat, 8.);
         w.press("n", cx);
-        assert!(!view.read(cx).time.viewport().snap_enabled);
+        let zoomed = view.read(cx).time.viewport();
+        assert!(!zoomed.snap_enabled);
 
         let delta = |y| ScrollDelta::Pixels(point(px(0.), px(y)));
         w.scroll(format!("header-name-{track:?}"), delta(48.), cx);
-        assert_eq!(view.read(cx).time.viewport().span, 16.);
+        assert_eq!(view.read(cx).time.viewport(), zoomed);
         w.scroll("timeline-ruler", delta(24.), cx);
-        assert_eq!(view.read(cx).time.viewport().span, 16.);
+        assert_eq!(view.read(cx).time.viewport(), zoomed);
         w.scroll("timeline-ruler", delta(16.), cx);
         let vp = view.read(cx).time.viewport();
-        assert_eq!(vp.span, 8.);
+        assert_eq!(vp.span, zoomed.span / 2.);
         assert_near_beat(
-            vp.first,
-            8.,
+            vp.first + vp.span / 2.,
+            zoomed.first + zoomed.span / 2.,
             vp.span,
             w.find("timeline-ruler").bounds().size.width,
         );
@@ -92,7 +101,8 @@ async fn zoom_keeps_its_input_anchor_and_survives_relayout(cx: &mut TestAppConte
         w.press("0", cx);
         let app = view.read(cx);
         let reset = app.time.viewport();
-        assert_eq!((reset.first, reset.span), (0., 64.));
+        let width = f64::from(f32::from(w.find("timeline-ruler").bounds().size.width));
+        assert_eq!((reset.first, reset.span), (0., width / 50.));
         assert!(!reset.snap_enabled);
         assert_eq!(app.session.history().past().len(), 1);
     });
@@ -153,18 +163,30 @@ async fn free_grid_aligns_the_ruler_range_loop_and_wav_drop_after_zoom(cx: &mut 
     )
     .await;
     let added = wav(dir.path(), "Off grid.wav", 44_100, 4_410);
-    // The 16-beat viewport starts at beat 4 after zooming around beat 8.
     let (start, end) = (9.0625, 11.0625);
-    let fraction = |beat: f64| ((beat - 4.) / 16.) as f32;
     let lane = format!("timeline-lane-{track:?}");
-    let (ruler_width, target_x) = act(cx, h, |w, cx| {
-        seek_ruler(w, cx, 0.25);
+    let (span, ruler_width, target_x) = act(cx, h, |w, cx| {
+        // Keep the imported clip's reveal bar visible after zoom so the drop and result
+        // share a viewport and can be compared at the original pointer position.
+        let reveal_end = start + f64::from(TempoMap::BEATS_PER_BAR);
+        seek_beat(w, cx, &view, 0.);
+        while {
+            let vp = view.read(cx).time.viewport();
+            (vp.first + vp.span + end) / 2. <= reveal_end
+        } {
+            w.press("w", cx);
+        }
+        seek_beat(w, cx, &view, end);
         w.press("=", cx);
-        seek_ruler(w, cx, fraction(start));
+        let vp = view.read(cx).time.viewport();
+        assert!(vp.first + vp.span > reveal_end);
+        let span = vp.span;
+        seek_beat(w, cx, &view, start);
         assert_eq!(view.read(cx).transport.beat, 9.);
         w.press("2", cx);
-        let left = ruler_at(w, fraction(start)).x;
-        let right = ruler_at(w, fraction(end)).x;
+        let app = view.read(cx);
+        let left = ruler_at(w, beat_fraction(app, start)).x;
+        let right = ruler_at(w, beat_fraction(app, end)).x;
         let lane_y = w.find(lane.clone()).bounds().center().y;
         let ruler_width = w.find("timeline-ruler").bounds().size.width;
         w.change_modifiers(Modifiers::shift(), cx);
@@ -179,20 +201,25 @@ async fn free_grid_aligns_the_ruler_range_loop_and_wav_drop_after_zoom(cx: &mut 
         assert_near_beat(
             app.session.tempo().beat_at(time.start),
             start,
-            16.,
+            span,
             ruler_width,
         );
-        assert_near_beat(app.session.tempo().beat_at(time.end), end, 16., ruler_width);
+        assert_near_beat(
+            app.session.tempo().beat_at(time.end),
+            end,
+            span,
+            ruler_width,
+        );
         assert!(app.time.viewport().snap_enabled);
         assert_eq!(app.transport.beat, 9.);
 
         w.press("escape", cx);
-        seek_ruler(w, cx, fraction(start));
+        seek_beat(w, cx, &view, start);
         w.press("1", cx);
         w.press("n", cx);
-        seek_ruler(w, cx, fraction(start));
+        seek_beat(w, cx, &view, start);
         let at = view.read(cx).transport.beat;
-        assert_near_beat(at, start, 16., ruler_width);
+        assert_near_beat(at, start, span, ruler_width);
         w.press("right", cx);
         let stepped = at + 1. / foil_project::time::MIDI_PPQ as f64;
         assert!((view.read(cx).transport.beat - stepped).abs() < 1e-6);
@@ -200,16 +227,16 @@ async fn free_grid_aligns_the_ruler_range_loop_and_wav_drop_after_zoom(cx: &mut 
         w.drag(point(left, marker_y), point(right, marker_y), cx);
         let app = view.read(cx);
         let loop_beats = app.audio_loop_beats();
-        assert_near_beat(loop_beats.start, start, 16., ruler_width);
-        assert_near_beat(loop_beats.end, end, 16., ruler_width);
+        assert_near_beat(loop_beats.start, start, span, ruler_width);
+        assert_near_beat(loop_beats.end, end, span, ruler_width);
         assert!((app.transport.beat - stepped).abs() < 1e-6);
         assert!(!app.transport.looping);
         let marker = w.find("loop-marker");
         let summary = marker.value().unwrap();
         assert!(summary.contains("00:04.531") && summary.contains("00:05.531"));
-        let p = ruler_at(w, fraction(start));
+        let p = ruler_at(w, beat_fraction(app, start));
         drop_files(w, cx, p, vec![added.clone()]);
-        (ruler_width, p.x)
+        (span, ruler_width, p.x)
     });
     wait_for_clips(cx, h, &view, 2).await;
     let revision = act(cx, h, |w, cx| {
@@ -219,7 +246,7 @@ async fn free_grid_aligns_the_ruler_range_loop_and_wav_drop_after_zoom(cx: &mut 
         assert_near_beat(
             clip.beat_range(app.session.tempo()).start,
             start,
-            16.,
+            span,
             ruler_width,
         );
         let bounds = w.find(format!("timeline-clip-{:?}", clip.id())).bounds();
@@ -596,7 +623,7 @@ async fn clip_shortcuts_stay_outside_text_and_modal_scopes(cx: &mut TestAppConte
     assert!(render(&mut output, 1024) > 0.);
     act(cx, h, |w, cx| {
         w.click("stop", cx);
-        seek_ruler(w, cx, 6. / 32.);
+        seek_beat(w, cx, &view, 6.);
         let cursor = view.read(cx).transport.beat;
         w.press(PASTE, cx);
         let app = view.read(cx);

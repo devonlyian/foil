@@ -38,7 +38,7 @@ use crate::{
 fn caption(text: impl Into<SharedString>, p: Palette) -> Div {
     div()
         .min_w_0()
-        .text_sm()
+        .text_xs()
         .text_color(p.secondary)
         .child(text.into())
 }
@@ -73,7 +73,7 @@ fn field(
         .child(caption(label.text(cx), p))
         .child(
             text_input(state, cx)
-                .small()
+                .xsmall()
                 .id(id)
                 .aria_label(label.text(cx)),
         )
@@ -958,7 +958,7 @@ impl FoilApp {
             }))
             .child(
                 Textarea::new(input)
-                    .small()
+                    .xsmall()
                     .readonly(readonly)
                     .accessibility_id("assistant-draft")
                     .aria_label(m::QUESTION.text(cx)),

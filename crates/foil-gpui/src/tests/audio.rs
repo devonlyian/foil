@@ -210,6 +210,32 @@ fn seek_ruler(w: &mut Window, cx: &mut App, fraction: f32) {
     w.click_at("timeline-ruler", ruler_at(w, fraction) - start, cx);
 }
 
+fn beat_fraction(view: &Entity<FoilApp>, cx: &App, beat: f64) -> f32 {
+    let viewport = view.read(cx).time.viewport();
+    let fraction = (beat - viewport.first) / viewport.span;
+    assert!(
+        (0. ..1.).contains(&fraction),
+        "beat {beat} must be visible in {viewport:?}"
+    );
+    fraction as f32
+}
+
+fn seek_ruler_beat(w: &mut Window, cx: &mut App, view: &Entity<FoilApp>, beat: f64) {
+    seek_ruler(w, cx, beat_fraction(view, cx, beat));
+}
+
+fn zoom_out_from_start(w: &mut Window, cx: &mut App, view: &Entity<FoilApp>, last_beat: f64) {
+    if view.read(cx).time.viewport().span > last_beat {
+        return;
+    }
+    seek_ruler(w, cx, 0.);
+    while view.read(cx).time.viewport().span <= last_beat {
+        let span = view.read(cx).time.viewport().span;
+        w.press("w", cx);
+        assert!(view.read(cx).time.viewport().span > span);
+    }
+}
+
 fn tab_to(w: &mut Window, cx: &mut App, id: &str) {
     let id = SharedString::from(id.to_owned());
     for _ in 0..80 {
@@ -300,7 +326,8 @@ async fn external_drop_uses_ruler_add_and_existing_lane_coordinates(cx: &mut Tes
     let second = wav(dir.path(), "Stem B.wav", 48_000, 96_000);
     let (h, view) = open(cx).await;
     act(cx, h, |w, cx| {
-        let p = ruler_at(w, 0.5);
+        zoom_out_from_start(w, cx, &view, 24.);
+        let p = ruler_at(w, beat_fraction(&view, cx, 16.));
         drop_files(w, cx, p, vec![first.clone(), second.clone()]);
     });
     wait_for_placement(cx, h).await;
@@ -337,7 +364,10 @@ async fn external_drop_uses_ruler_add_and_existing_lane_coordinates(cx: &mut Tes
     });
     act(cx, h, |w, cx| {
         let lane = w.find(format!("timeline-lane-{track:?}")).bounds();
-        let p = point(lane.left() + lane.size.width * 0.625, lane.center().y);
+        let p = point(
+            lane.left() + lane.size.width * beat_fraction(&view, cx, 20.),
+            lane.center().y,
+        );
         drop_files(w, cx, p, vec![second.clone()]);
     });
     wait_for_clips(cx, h, &view, 4).await;
@@ -350,7 +380,10 @@ async fn external_drop_uses_ruler_add_and_existing_lane_coordinates(cx: &mut Tes
     });
     act(cx, h, |w, cx| {
         let lane = w.find(format!("timeline-lane-{track:?}")).bounds();
-        let p = point(lane.left() + lane.size.width * 0.5, lane.center().y);
+        let p = point(
+            lane.left() + lane.size.width * beat_fraction(&view, cx, 16.),
+            lane.center().y,
+        );
         drop_files(w, cx, p, vec![second]);
     });
     cx.wait_for(h, TIMEOUT, |w, _| w.try_find("import-status").is_some())
@@ -376,7 +409,10 @@ async fn external_drop_uses_ruler_add_and_existing_lane_coordinates(cx: &mut Tes
         drop_files(
             w,
             cx,
-            point(ruler_at(w, 0.75).x, lane.center().y),
+            point(
+                ruler_at(w, beat_fraction(&view, cx, 24.)).x,
+                lane.center().y,
+            ),
             vec![first.clone(), first],
         );
     });
@@ -419,7 +455,7 @@ async fn sequence_and_browser_add_preserve_order_and_selection(cx: &mut TestAppC
     let second = wav(dir.path(), "둘.wav", 48_000, 96_000);
     let (h, view) = open(cx).await;
     act(cx, h, |w, cx| {
-        let p = ruler_at(w, 0.125);
+        let p = ruler_at(w, beat_fraction(&view, cx, 4.));
         enter_drop(w, cx, p, vec![first.clone(), second.clone()]);
         assert!(w.find("import-drop-preview").visible());
         drop_event(w, cx, FileDropEvent::Exited);
@@ -452,12 +488,7 @@ async fn sequence_and_browser_add_preserve_order_and_selection(cx: &mut TestAppC
         )
     });
     act(cx, h, |w, cx| {
-        let ruler = w.find("timeline-ruler").bounds();
-        w.click_at(
-            "timeline-ruler",
-            point(ruler.size.width * 0.375, ruler.size.height / 2.),
-            cx,
-        );
+        seek_ruler_beat(w, cx, &view, 12.);
         show_browser(w, cx);
         w.click("browser-tab-pool", cx);
         w.click("search", cx);
@@ -706,6 +737,33 @@ async fn awaiting_playback(
 }
 
 #[gpui_kit::test]
+async fn footer_locators_follow_the_loop_range_even_when_loop_is_off(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, mut output) = open_manual(cx).await;
+    import_at_start(
+        cx,
+        h,
+        &view,
+        wav(dir.path(), "Locators.wav", 48_000, 96_000),
+    )
+    .await;
+    act(cx, h, |w, cx| {
+        assert_eq!(w.find("loop-start-position").value(), Some("001.01.01"));
+        assert_eq!(w.find("loop-end-position").value(), Some("002.01.01"));
+        w.click("play", cx);
+    });
+    assert!(render(&mut output, 24_000) > 0.);
+    awaiting_playback(cx, h, &view, 1.).await;
+    act(cx, h, |w, cx| w.click("stop", cx));
+    choose_view(cx, h, "Set loop start").await;
+    act(cx, h, |w, cx| {
+        assert!(!view.read(cx).transport.looping);
+        assert_eq!(w.find("loop-start-position").value(), Some("001.02.01"));
+        assert_eq!(w.find("loop-end-position").value(), Some("002.01.01"));
+    });
+}
+
+#[gpui_kit::test]
 async fn audio_cursor_follows_consumed_frames_and_stop_keeps_position(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (h, view, mut output) = open_manual(cx).await;
@@ -725,12 +783,7 @@ async fn audio_cursor_follows_consumed_frames_and_stop_keeps_position(cx: &mut T
     advance_meter(cx);
     assert_eq!(cx.update(|cx| view.read(cx).transport.beat), 1.);
     act(cx, h, |w, cx| {
-        let p = ruler_at(w, 3.75 / 32.);
-        w.click_at(
-            "timeline-ruler",
-            p - w.find("timeline-ruler").bounds().origin,
-            cx,
-        );
+        seek_ruler_beat(w, cx, &view, 3.75);
         assert_eq!(view.read(cx).transport.beat, 3.75);
         w.click("play", cx);
     });
@@ -741,7 +794,8 @@ async fn audio_cursor_follows_consumed_frames_and_stop_keeps_position(cx: &mut T
     })
     .await;
     act(cx, h, |w, cx| {
-        seek_ruler(w, cx, 0.5);
+        zoom_out_from_start(w, cx, &view, 16.);
+        seek_ruler_beat(w, cx, &view, 16.);
         assert_eq!(view.read(cx).transport.beat, 16.);
         w.click("play", cx);
     });
@@ -838,8 +892,18 @@ async fn audio_loop_after_bar_sixteen_survives_panel_and_theme_changes(cx: &mut 
     .await;
     let moved_loop = act(cx, h, |w, cx| {
         w.click_at("timeline-ruler", point(px(1.), px(8.)), cx);
-        w.press("pagedown", cx);
-        w.press("pagedown", cx);
+        // The default zoom follows the window width; zoom out and page until bars 19–20 are visible.
+        while view.read(cx).time.viewport().span < 32. {
+            w.press("w", cx);
+        }
+        while {
+            let viewport = view.read(cx).time.viewport();
+            viewport.first + viewport.span < 77.
+        } {
+            w.press("pagedown", cx);
+        }
+        let viewport = view.read(cx).time.viewport();
+        assert!(viewport.first <= 72.);
         let bounds = w.find("loop-marker").bounds();
         let marker = |fraction| {
             point(
@@ -847,7 +911,7 @@ async fn audio_loop_after_bar_sixteen_survives_panel_and_theme_changes(cx: &mut 
                 bounds.center().y,
             )
         };
-        let fraction = |beat: f64| ((beat - 64.) / 32.) as f32;
+        let fraction = |beat: f64| ((beat - viewport.first) / viewport.span) as f32;
         w.drag(marker(fraction(72.)), marker(fraction(76.)), cx);
         assert_eq!(view.read(cx).audio_loop_beats(), 72. ..76.);
         assert!(!view.read(cx).transport.looping);
@@ -1617,6 +1681,7 @@ async fn scrolled_and_resized_drop_preserves_lane_and_bar_coordinates(cx: &mut T
     });
     cx.simulate_window_resize(h, size(px(1320.), px(800.)));
     act(cx, h, |w, cx| {
+        zoom_out_from_start(w, cx, &view, 16.);
         let height = w
             .find(format!("timeline-lane-{target:?}"))
             .bounds()
@@ -1630,7 +1695,10 @@ async fn scrolled_and_resized_drop_preserves_lane_and_bar_coordinates(cx: &mut T
         w.simulate_next_frame(cx);
         w.render_frame(cx);
         let lane = w.find(format!("timeline-lane-{target:?}")).bounds();
-        let p = point(ruler_at(w, 0.5).x, lane.center().y);
+        let p = point(
+            ruler_at(w, beat_fraction(&view, cx, 16.)).x,
+            lane.center().y,
+        );
         drop_files(w, cx, p, vec![source]);
     });
     wait_for_clips(cx, h, &view, 19).await;
@@ -1648,6 +1716,7 @@ async fn cancel_wav_check_and_keep_the_new_requests_original_cursor(cx: &mut Tes
     let stale = wav(dir.path(), "Cancelled.wav", 48_000, 48_000);
     let current = wav(dir.path(), "Current.wav", 48_000, 48_000);
     let (h, view) = open(cx).await;
+    act(cx, h, |w, cx| zoom_out_from_start(w, cx, &view, 24.));
     cx.run_until_parked();
     act(cx, h, |w, cx| {
         drop_files(w, cx, ruler_at(w, 0.), vec![stale]);
@@ -1659,11 +1728,12 @@ async fn cancel_wav_check_and_keep_the_new_requests_original_cursor(cx: &mut Tes
     act(cx, h, |w, cx| {
         w.click("cancel-import-check", cx);
         assert!(w.try_find("import-checking").is_none());
-        seek_ruler(w, cx, 0.5);
-        drop_files(w, cx, ruler_at(w, 0.5), vec![current]);
+        seek_ruler_beat(w, cx, &view, 16.);
+        let cursor = ruler_at(w, beat_fraction(&view, cx, 16.));
+        drop_files(w, cx, cursor, vec![current]);
         w.render_frame(cx);
         assert!(w.find("import-checking").visible());
-        seek_ruler(w, cx, 0.75);
+        seek_ruler_beat(w, cx, &view, 24.);
         assert_eq!(view.read(cx).transport.beat, 24.);
     });
     wait_for_clips(cx, h, &view, 1).await;
@@ -1775,13 +1845,19 @@ async fn import_reveals_the_clip_beyond_the_current_page(cx: &mut TestAppContext
     let dir = tempfile::tempdir().unwrap();
     let (h, view) = open(cx).await;
     import_at_start(cx, h, &view, wav(dir.path(), "First.wav", 48_000, 48_000)).await;
-    act(cx, h, |w, cx| {
+    let target = act(cx, h, |w, cx| {
         seek_ruler(w, cx, 0.);
+        let viewport = view.read(cx).time.viewport();
+        let step = viewport.grid.beats();
+        let target = (((viewport.first + viewport.span) / step).ceil() + 1.) * step;
         w.press("pagedown", cx);
-        seek_ruler(w, cx, 0.984375);
-        assert_eq!(view.read(cx).transport.beat, 35.5);
+        seek_ruler_beat(w, cx, &view, target);
+        assert_eq!(view.read(cx).transport.beat, target);
         w.press("pageup", cx);
+        let viewport = view.read(cx).time.viewport();
+        assert!(target > viewport.first + viewport.span);
         w.click("import-wav", cx);
+        target
     });
     cx.simulate_path_prompt_response(|_| {
         Some(vec![wav(dir.path(), "After screen.wav", 48_000, 48_000)])
@@ -1791,7 +1867,7 @@ async fn import_reveals_the_clip_beyond_the_current_page(cx: &mut TestAppContext
         let app = view.read(cx);
         let clip = &app.session.clips()[1];
         assert_eq!(app.clip_id(), Some(clip.id()));
-        assert_eq!(app.transport.beat, 35.5);
+        assert_eq!(app.transport.beat, target);
         assert!(w.find(format!("timeline-clip-{:?}", clip.id())).visible());
     });
 }
@@ -1827,13 +1903,15 @@ async fn loop_keys_and_structure_preserve_or_restore_the_range(cx: &mut TestAppC
     let path = wav(dir.path(), "Loop base.wav", 48_000, 96_000);
     import_at_start(cx, h, &view, path.clone()).await;
     act(cx, h, |w, cx| {
-        seek_ruler(w, cx, 1. / 32.);
+        zoom_out_from_start(w, cx, &view, 16.);
+        seek_ruler_beat(w, cx, &view, 1.);
         w.press("[", cx);
-        seek_ruler(w, cx, 3. / 32.);
+        seek_ruler_beat(w, cx, &view, 3.);
         w.press("]", cx);
         assert_eq!(view.read(cx).audio_loop_beats(), 1. ..3.);
         w.click("loop", cx);
-        drop_files(w, cx, ruler_at(w, 0.5), vec![path]);
+        let at = ruler_at(w, beat_fraction(&view, cx, 16.));
+        drop_files(w, cx, at, vec![path]);
     });
     wait_for_clips(cx, h, &view, 2).await;
     act(cx, h, |w, cx| {
@@ -1842,7 +1920,7 @@ async fn loop_keys_and_structure_preserve_or_restore_the_range(cx: &mut TestAppC
         seek_ruler(w, cx, 0.);
         w.press(WHOLE_LOOP, cx);
         assert_eq!(view.read(cx).audio_loop_beats(), 0. ..20.);
-        seek_ruler(w, cx, 0.5);
+        seek_ruler_beat(w, cx, &view, 16.);
         w.press("[", cx);
         assert_eq!(view.read(cx).audio_loop_beats(), 16. ..20.);
         w.press(UNDO, cx);
@@ -1856,12 +1934,12 @@ async fn loop_menu_sets_edges_without_seeking_and_rejects_a_short_range(cx: &mut
     let dir = tempfile::tempdir().unwrap();
     let (h, view, mut output) = open_manual(cx).await;
     import_at_start(cx, h, &view, wav(dir.path(), "Loop.wav", 48_000, 96_000)).await;
-    act(cx, h, |w, cx| seek_ruler(w, cx, 1.25 / 32.));
+    act(cx, h, |w, cx| seek_ruler_beat(w, cx, &view, 1.25));
     choose_view(cx, h, "Set loop start").await;
     act(cx, h, |w, cx| {
         assert_eq!(view.read(cx).audio_loop_beats(), 1.25..4.);
         assert_eq!(view.read(cx).transport.beat, 1.25);
-        seek_ruler(w, cx, 2. / 32.);
+        seek_ruler_beat(w, cx, &view, 2.);
     });
     choose_view(cx, h, "Set loop end").await;
     act(cx, h, |w, cx| {
@@ -1870,7 +1948,7 @@ async fn loop_menu_sets_edges_without_seeking_and_rejects_a_short_range(cx: &mut
             w.find("arrange-status").label(),
             Some(crate::messages::transport::LOOP_MINIMUM.text(cx))
         );
-        seek_ruler(w, cx, 2.25 / 32.);
+        seek_ruler_beat(w, cx, &view, 2.25);
     });
     choose_view(cx, h, "Set loop end").await;
     act(cx, h, |w, cx| {
@@ -1879,7 +1957,7 @@ async fn loop_menu_sets_edges_without_seeking_and_rejects_a_short_range(cx: &mut
         assert_eq!(app.transport.beat, 2.25);
         assert!(!app.transport.looping && !app.transport.playing);
         assert!(w.try_find("arrange-status").is_none());
-        seek_ruler(w, cx, 2. / 32.);
+        seek_ruler_beat(w, cx, &view, 2.);
         w.click("loop", cx);
         w.click("play", cx);
     });
@@ -1929,13 +2007,29 @@ async fn paging_past_a_focused_clip_keeps_shortcuts_and_manual_pan_suspends_foll
     });
     wait_for_clips(cx, h, &view, 2).await;
     choose_view(cx, h, "Overview").await;
-    act(cx, h, |w, cx| {
-        seek_ruler(w, cx, 31.75 / 32.);
+    let (start, first_page, next_page) = act(cx, h, |w, cx| {
+        let viewport = view.read(cx).time.viewport();
+        let step = viewport.grid.beats();
+        let right = viewport.first + viewport.span;
+        let start = ((right / step).ceil() - 1.) * step;
+        let bars = |first: f64, end: f64| {
+            format!(
+                "{}–{}",
+                (first / 4.).floor() as u32 + 1,
+                (end / 4.).ceil() as u32
+            )
+        };
+        seek_ruler_beat(w, cx, &view, start);
         w.click(clip.clone(), cx);
         assert_eq!(w.find(clip.clone()).focused(), Some(true));
-        assert_eq!(view.read(cx).transport.beat, 31.75);
+        assert_eq!(view.read(cx).transport.beat, start);
         w.press("space", cx);
         assert!(view.read(cx).transport.playing);
+        (
+            start,
+            bars(viewport.first, right),
+            bars(right, right + viewport.span),
+        )
     });
     render(&mut output, 12_000);
     advance_meter(cx);
@@ -1943,14 +2037,17 @@ async fn paging_past_a_focused_clip_keeps_shortcuts_and_manual_pan_suspends_foll
         let app = view.read(cx);
         assert_eq!(
             app.transport.beat,
-            32.25,
+            start + 0.5,
             "{:?}",
             app.audio.as_ref().unwrap().status
         );
     });
     act(cx, h, |w, cx| {
         assert!(w.try_find(clip.clone()).is_none());
-        assert_eq!(w.find("timeline-overview").value(), Some("9–16"));
+        assert_eq!(
+            w.find("timeline-overview").value(),
+            Some(next_page.as_str())
+        );
         w.press("f3", cx);
         assert!(w.find("mixer-bank").visible());
         assert!(w.find("timeline-ruler").visible());
@@ -1959,20 +2056,26 @@ async fn paging_past_a_focused_clip_keeps_shortcuts_and_manual_pan_suspends_foll
         assert!(w.find(clip.clone()).visible());
     });
     render(&mut output, 6_000);
-    awaiting_playback(cx, h, &view, 32.5).await;
+    awaiting_playback(cx, h, &view, start + 0.75).await;
     act(cx, h, |w, cx| {
         assert!(w.find(clip.clone()).visible());
-        assert_eq!(w.find("timeline-overview").value(), Some("1–8"));
+        assert_eq!(
+            w.find("timeline-overview").value(),
+            Some(first_page.as_str())
+        );
         w.press("space", cx);
         assert!(!view.read(cx).transport.playing);
     });
     assert_eq!(render(&mut output, 1024), 0.);
     act(cx, h, |w, cx| w.press("space", cx));
     render(&mut output, 6_000);
-    awaiting_playback(cx, h, &view, 32.75).await;
+    awaiting_playback(cx, h, &view, start + 1.).await;
     act(cx, h, |w, _| {
         assert!(w.try_find(clip).is_none());
-        assert_eq!(w.find("timeline-overview").value(), Some("9–16"));
+        assert_eq!(
+            w.find("timeline-overview").value(),
+            Some(next_page.as_str())
+        );
     });
 }
 
@@ -1992,14 +2095,14 @@ async fn seeking_a_sparse_long_wav_shows_hours_without_consuming_frames(cx: &mut
             cx,
         );
         assert_eq!(view.read(cx).transport.beat, 0.);
-        // One page back from the end (7208 beats) starts at beat 7176.
+        // Page back from the end so the ruler shows the hour boundary at beat 7200.
         w.press("pageup", cx);
-        for (offset, elapsed) in [
-            (23.75, "59:59.875"),
-            (24., "01:00:00.000"),
-            (24.25, "01:00:00.125"),
+        for (beat, elapsed) in [
+            (7199.75, "59:59.875"),
+            (7200., "01:00:00.000"),
+            (7200.25, "01:00:00.125"),
         ] {
-            seek_ruler(w, cx, offset / 32.);
+            seek_ruler_beat(w, cx, &view, beat);
             assert_eq!(w.find("elapsed-time").label(), Some(elapsed));
             assert!(!view.read(cx).transport.playing);
         }
@@ -2230,7 +2333,7 @@ async fn startup_engine_failure_keeps_the_session_and_retry_installs_output(
     let id = import_at_start(cx, h, &view, wav(dir.path(), "Startup.wav", 48_000, 48_000)).await;
     act(cx, h, |w, cx| {
         assert_eq!(w.find("play").disabled(), Some(true));
-        seek_ruler(w, cx, 1. / 32.);
+        seek_ruler_beat(w, cx, &view, 1.);
         w.click("loop", cx);
         mute_master(w, cx);
         w.click("output-summary", cx);

@@ -1195,22 +1195,28 @@ impl FoilApp {
     }
 
     pub(crate) fn tempo_field(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::{layout::FOOTER_TEMPO_WIDTH, theme::VALUE_SIZE};
+
         let bpm = self.session.tempo().bpm();
-        let display = format!("{bpm} BPM");
+        let display = format!("{bpm}.00");
         let colors = palette(cx);
+        let width = unit(FOOTER_TEMPO_WIDTH);
         if self.session.is_demo() {
             return div()
                 .id("tempo")
                 .test_support()
                 .role(Role::Label)
                 .aria_label(transport::TEMPO.text(cx))
-                .aria_value(display.clone())
-                .font_family(MONO)
-                .text_color(colors.secondary)
+                .aria_value(format!("{bpm} BPM"))
+                .w(width)
+                .text_center()
+                .font(crate::theme::numeric_font())
+                .text_size(VALUE_SIZE)
+                .line_height(unit(crate::transport::FOOTER_VALUE_LINE))
+                .text_color(colors.value)
                 .child(display)
                 .into_any_element();
         }
-        let width = unit(88.);
         if let Some(entry) = self.adjustments.entry.as_ref()
             && entry.target == NumericTarget::Tempo
         {
@@ -1227,7 +1233,7 @@ impl FoilApp {
                         .id("tempo-input")
                         .accessibility_id("tempo-input")
                         .aria_label(transport::TEMPO.text(cx))
-                        .small()
+                        .xsmall()
                         .h_6()
                         .font_family(MONO)
                         .suffix(
@@ -1256,16 +1262,23 @@ impl FoilApp {
         }
         let label = SharedString::from(label);
         let marked = mark.is_some();
-        button("tempo", mark.unwrap_or(display))
-            .outline()
+        Button::new("tempo")
+            .ghost()
+            .small()
+            .h_6()
+            .child(
+                div()
+                    .text_size(VALUE_SIZE)
+                    .text_color(if marked { colors.ink } else { colors.value })
+                    .text_ellipsis()
+                    .child(mark.unwrap_or(display)),
+            )
             .when(marked, |b| {
-                b.border_dashed()
-                    .border_color(colors.ink)
-                    .text_color(colors.ink)
+                b.outline().border_dashed().border_color(colors.ink)
             })
             .w(width)
             .track_focus(&self.adjustments.tempo_focus)
-            .font_family(MONO)
+            .font(crate::theme::numeric_font())
             .accessibility_label(label.clone())
             .tooltip(label)
             .on_click(cx.listener(|app, _, w, cx| app.open_tempo(w, cx)))

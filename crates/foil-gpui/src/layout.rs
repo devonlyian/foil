@@ -5,9 +5,39 @@ pub(crate) const MIN_WINDOW_HEIGHT: f32 = 480.;
 pub(crate) const TITLE_HEIGHT: f32 = 36.;
 pub(crate) const TOOLBAR_HEIGHT: f32 = 80. - TITLE_HEIGHT;
 pub(crate) const TRANSPORT_HEIGHT: f32 = 48.;
+pub(crate) const FOOTER_MARGIN: f32 = 5.5;
+pub(crate) const FOOTER_GROUP_GAP: f32 = 11.;
+pub(crate) const TRANSPORT_PANEL_HEIGHT: f32 = TRANSPORT_HEIGHT - 4.;
+pub(crate) const TRANSPORT_PANEL_WIDTH: f32 = 474.;
+pub(crate) const TRANSPORT_POSITION_WIDTH: f32 = 148.;
+pub(crate) const TRANSPORT_BUTTON_WIDTH: f32 = 34.;
+pub(crate) const TRANSPORT_COMPACT_BUTTON_WIDTH: f32 = 28.;
+pub(crate) const TRANSPORT_NARROW_BUTTON_WIDTH: f32 = 24.;
+pub(crate) const FOOTER_TEMPO_WIDTH: f32 = 88.;
+pub(crate) const FOOTER_OUTPUT_WIDTH: f32 = 95.;
+pub(crate) const FOOTER_OUTPUT_WITH_BUTTON_WIDTH: f32 = 115.;
 pub(crate) const GUTTER: f32 = 9.;
+/// Studio Pro's gutter before the right-hand browser is 1 pt wider than the others.
+pub(crate) const SIDE_GUTTER: f32 = GUTTER + 1.;
+/// Toolbar and bottom bar groups, excluding the 1 pt highlight below them.
+pub(crate) const GROUP_HEIGHT: f32 = 39.;
+pub(crate) const TOOLBAR_MARGIN: f32 = 5.5;
+pub(crate) const TOOLBAR_GROUP_GAP: f32 = 7.;
+// The group box's 1 pt highlight extends below its layout bounds.
+pub(crate) const TOOLBAR_GROUP_BOTTOM_INSET: f32 = 6.;
+pub(crate) const TOOLBAR_CONTROL_HEIGHT: f32 = 33.;
+pub(crate) const TOOLBAR_ICON_BUTTON_WIDTH: f32 = 32.;
+pub(crate) const TOOLBAR_SNAP_BUTTON_WIDTH: f32 = 30.;
+pub(crate) const TOOLBAR_GRID_MIN_WIDTH: f32 = 64.;
 /// Header rows of the side panel and mixer.
 pub(crate) const PANEL_HEADER_HEIGHT: f32 = 30.;
+pub(crate) const BROWSER_TAB_WIDTH: f32 = 33.5;
+pub(crate) const BROWSER_TAB_GAP: f32 = 5.5;
+pub(crate) const BROWSER_SEARCH_HEIGHT: f32 = 31.;
+pub(crate) const BROWSER_INSET: f32 = 10.;
+pub(crate) const BROWSER_ROW_HEIGHT: f32 = 26.;
+pub(crate) const BROWSER_DETAIL_ROW_HEIGHT: f32 = 38.;
+pub(crate) const BROWSER_EFFECT_ROW_HEIGHT: f32 = 56.;
 /// Loop strip, ticks and the 2 pt rule that separates the time header from the lanes.
 pub(crate) const RULER_HEIGHT: f32 = 32.;
 pub(crate) const RULER_TICKS_HEIGHT: f32 = 24.;
@@ -21,8 +51,8 @@ const CONTENT_BOTTOM: f32 = TRANSPORT_HEIGHT + GUTTER;
 const STUDIO_MIN_WIDTH: f32 = 1000.;
 const STUDIO_MIN_HEIGHT: f32 = 732.;
 const INSPECTOR_WIDTH: f32 = 200.;
-const TRACK_HEADER_WIDTH: f32 = 254.;
-const BROWSER_WIDTH: f32 = 371.;
+const TRACK_HEADER_WIDTH: f32 = 255.;
+const BROWSER_WIDTH: f32 = 370.;
 const INLINE_SIDE_WIDTH: f32 = 1120.;
 const COMPACT_TRANSPORT_WIDTH: f32 = 1280.;
 const WIDE_WIDTH: f32 = 1680.;
@@ -168,15 +198,11 @@ impl Layout {
         self.width >= NARROW_HEADER_WIDTH
     }
 
-    pub(crate) fn transport_key(self) -> bool {
-        self.width > STUDIO_MIN_WIDTH
-    }
-
     pub(crate) fn split_size(self, split: Split, x: f32, y: f32) -> f32 {
         let grip = GUTTER / 2.;
         match split {
             Split::Inspector => x - GUTTER - grip,
-            Split::Right => self.width - GUTTER - x - grip,
+            Split::Right => self.width - GUTTER - x - SIDE_GUTTER / 2.,
             Split::Dock => self.height - CONTENT_BOTTOM - y - grip,
         }
     }
@@ -268,19 +294,19 @@ impl Panels {
         // The measured desktop fits both fixed panels even when the ruler is narrow.
         // Dragging either panel wider must not consume that remaining ruler.
         let axis_min = if studio {
-            (inner - header - default_right - default_inspector - 2. * GUTTER)
+            (inner - header - default_right - default_inspector - GUTTER - SIDE_GUTTER)
                 .clamp(0., MIN_TIMELINE)
         } else {
             MIN_TIMELINE
         };
         let right = self.side.filter(|_| inline).map_or(0., |side| {
-            let room = inner - header - axis_min - GUTTER;
+            let room = inner - header - axis_min - SIDE_GUTTER;
             self.side_widths[side as usize]
                 .unwrap_or(default_right)
                 .max(MIN_RIGHT)
                 .min(room.max(0.))
         });
-        let work = inner - right - if right > 0. { GUTTER } else { 0. };
+        let work = inner - right - if right > 0. { SIDE_GUTTER } else { 0. };
         let inspector_room = if inline {
             work - header - axis_min - GUTTER
         } else {
@@ -457,7 +483,7 @@ mod tests {
             let l = panels.layout(w, h);
             assert!(l.show_arrange && !l.show_inspector && !l.show_dock);
             near(
-                l.work + l.right + if l.right > 0. { GUTTER } else { 0. },
+                l.work + l.right + if l.right > 0. { SIDE_GUTTER } else { 0. },
                 w - 2. * GUTTER,
             );
             near(l.header + l.timeline, l.work);

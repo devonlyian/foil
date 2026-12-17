@@ -1,8 +1,9 @@
 use crate::{
     adjustment::{Site, ratio},
-    arrange::{FoilApp, button, column, row},
+    arrange::{FoilApp, button, chrome_group, column, row},
     layout::{
-        Dock, Layout, MIN_MIX_STRIPS, MIX_OVERVIEW_HEIGHT, MIX_STRIP_WIDTH, PANEL_HEADER_HEIGHT,
+        Dock, FOOTER_OUTPUT_WIDTH, FOOTER_OUTPUT_WITH_BUTTON_WIDTH, Layout, MIN_MIX_STRIPS,
+        MIX_OVERVIEW_HEIGHT, MIX_STRIP_WIDTH, PANEL_HEADER_HEIGHT,
     },
     messages::{self, editor, mixer as m, timeline as track_copy},
     theme::{MONO, Palette, TITLE, palette, unit},
@@ -333,7 +334,11 @@ impl FoilApp {
             .into_any_element()
     }
 
-    pub(crate) fn master_transport(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(crate) fn master_transport(
+        &self,
+        output: Option<Button>,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
         let channel = self.session.channel(ChannelId::Master)?;
         let colors = palette(cx);
         let (levels, description) = if let Some(audio) = &self.audio {
@@ -381,25 +386,37 @@ impl FoilApp {
                         })
                 })
         };
+        let gain = Param::Gain(ChannelId::Master);
         Some(
-            row()
-                .w(unit(156.))
-                .flex_none()
-                .gap_2()
-                .child(
-                    column()
-                        .id("master-output-meter")
-                        .role(Role::Group)
-                        .aria_label(description)
-                        .w_12()
-                        .gap_1()
-                        .child(rail(levels[0]))
-                        .child(rail(levels[1])),
-                )
-                .child(self.inline_slider(Site::Transport, Param::Gain(ChannelId::Master), cx))
-                .children(self.value(Param::Gain(ChannelId::Master)).and_then(|gain| {
-                    self.readout(Site::Transport, Param::Gain(ChannelId::Master), gain, cx)
-                })),
+            chrome_group(colors).child(
+                column()
+                    .w(unit(if output.is_some() {
+                        FOOTER_OUTPUT_WITH_BUTTON_WIDTH
+                    } else {
+                        FOOTER_OUTPUT_WIDTH
+                    }))
+                    .gap(unit(2.))
+                    .child(
+                        column()
+                            .id("master-output-meter")
+                            .role(Role::Group)
+                            .aria_label(description)
+                            .gap(unit(1.))
+                            .child(rail(levels[0]))
+                            .child(rail(levels[1])),
+                    )
+                    .child(
+                        row()
+                            .gap_1()
+                            .child(self.inline_slider(Site::Transport, gain, cx))
+                            .children(
+                                self.value(gain).and_then(|value| {
+                                    self.readout(Site::Transport, gain, value, cx)
+                                }),
+                            )
+                            .children(output),
+                    ),
+            ),
         )
     }
 
@@ -1618,7 +1635,7 @@ impl FoilApp {
                                 .min_w_0()
                                 .truncate()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_sm()
+                                .text_xs()
                                 .tooltip({
                                     let name = name.clone();
                                     move |window, cx| Tooltip::new(name.clone()).build(window, cx)
@@ -1883,7 +1900,7 @@ impl FoilApp {
         let b = match site {
             DeviceSite::Strip | DeviceSite::Overview => Button::new(button_id)
                 .ghost()
-                .small()
+                .xsmall()
                 .compact()
                 .size_6()
                 .px_0()

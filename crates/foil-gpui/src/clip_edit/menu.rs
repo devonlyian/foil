@@ -1,13 +1,17 @@
-use gpui_kit::component::{
-    Disableable as _, Selectable as _,
-    menu::{DropdownMenu as _, PopupMenu},
+use gpui_kit::{
+    assets::IconName,
+    component::{
+        Disableable as _, Selectable as _, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        menu::{DropdownMenu as _, PopupMenu},
+    },
 };
 
 use super::*;
 use crate::{
-    arrange::{button, row},
-    layout::Layout,
-    theme::{palette, unit},
+    arrange::{button, chrome_group, column, row, toolbar_button, toolbar_icon_button},
+    layout::{Layout, TOOLBAR_GRID_MIN_WIDTH, TOOLBAR_SNAP_BUTTON_WIDTH},
+    theme::{BODY_SIZE, CAPTION_SIZE, Palette, palette, unit},
 };
 
 impl FoilApp {
@@ -23,22 +27,22 @@ impl FoilApp {
         let tool = editing.tool;
         let snap = viewport.snap_enabled;
         let accessible = m::actions(crate::messages::Locale::get(cx), tool.label(cx));
-        let label = if inline_snap {
-            SharedString::from(tool.label(cx))
+        let view = cx.weak_entity();
+        let menu_view = view.clone();
+        let trigger = if inline_snap {
+            toolbar_icon_button("clip-actions", IconName::Ellipsis, accessible.clone(), cx)
         } else {
-            m::compact_tool(
+            let label = m::compact_tool(
                 crate::messages::Locale::get(cx),
                 tool.label(cx),
                 snap.then_some(viewport.grid),
-            )
-            .into()
+            );
+            toolbar_button(button("clip-actions", label))
+                .dropdown_caret(true)
+                .accessibility_label(accessible.clone())
         };
-        let view = cx.weak_entity();
-        let menu_view = view.clone();
-        let menu = button("clip-actions", label)
-            .accessibility_label(accessible.clone())
+        let menu = trigger
             .tooltip(m::ACTIONS_TOOLTIP.text(cx))
-            .dropdown_caret(true)
             .disabled(disabled)
             .dropdown_menu(move |menu, w, cx| {
                 let Some(view) = menu_view.upgrade() else {
@@ -134,117 +138,126 @@ impl FoilApp {
                     .menu_with_enable(m::RESET_ZOOM.text(cx), Box::new(ResetZoom), zoom[2])
             });
 
-        let mut controls = Vec::with_capacity(1 + usize::from(editing.selection.is_some()));
+        let mut controls = Vec::with_capacity(
+            1 + usize::from(inline_tools)
+                + usize::from(inline_snap)
+                + usize::from(editing.selection.is_some()),
+        );
         let colors = palette(cx);
-        let mut group = row()
-            .gap_1()
-            .px_1()
-            .flex_none()
-            .rounded_sm()
-            .border_1()
-            .border_color(colors.outline)
-            .bg(colors.control)
-            .capture_any_mouse_down(cx.listener(|app, event: &MouseDownEvent, w, cx| {
-                // The button can take focus before GPUI draws its next focus frame.
-                if event.button == MouseButton::Left
-                    && let Some(editing) = &mut app.clip_edit
-                    && let Some(focus) = w
-                        .focused(cx)
-                        .filter(|focus| editing.timeline_focus.contains(focus, w))
-                {
-                    editing.last_timeline_focus = Some(focus.downgrade());
-                }
-            }));
+        let group = || {
+            chrome_group(colors).capture_any_mouse_down(cx.listener(
+                |app, event: &MouseDownEvent, w, cx| {
+                    // The button can take focus before GPUI draws its next focus frame.
+                    if event.button == MouseButton::Left
+                        && let Some(editing) = &mut app.clip_edit
+                        && let Some(focus) = w
+                            .focused(cx)
+                            .filter(|focus| editing.timeline_focus.contains(focus, w))
+                    {
+                        editing.last_timeline_focus = Some(focus.downgrade());
+                    }
+                },
+            ))
+        };
         if inline_tools {
-            group = group.children([
-                tool_button(
-                    &view,
-                    "range-tool",
-                    Tool::Range,
-                    tool,
-                    RangeTool,
-                    disabled,
-                    cx,
-                ),
-                tool_button(
-                    &view,
-                    "pointer-tool",
-                    Tool::Pointer,
-                    tool,
-                    PointerTool,
-                    disabled,
-                    cx,
-                ),
-                tool_button(
-                    &view,
-                    "split-tool",
-                    Tool::Split,
-                    tool,
-                    SplitTool,
-                    disabled,
-                    cx,
-                ),
-                tool_button(
-                    &view,
-                    "eraser-tool",
-                    Tool::Eraser,
-                    tool,
-                    EraserTool,
-                    disabled,
-                    cx,
-                ),
-                tool_button(
-                    &view,
-                    "paint-tool",
-                    Tool::Paint,
-                    tool,
-                    PaintTool,
-                    disabled,
-                    cx,
-                ),
-            ]);
+            controls.push(
+                group()
+                    .child(row().children([
+                        tool_button(
+                            &view,
+                            "range-tool",
+                            Tool::Range,
+                            tool,
+                            RangeTool,
+                            disabled,
+                            cx,
+                        ),
+                        tool_button(
+                            &view,
+                            "pointer-tool",
+                            Tool::Pointer,
+                            tool,
+                            PointerTool,
+                            disabled,
+                            cx,
+                        ),
+                        tool_button(
+                            &view,
+                            "split-tool",
+                            Tool::Split,
+                            tool,
+                            SplitTool,
+                            disabled,
+                            cx,
+                        ),
+                        tool_button(
+                            &view,
+                            "eraser-tool",
+                            Tool::Eraser,
+                            tool,
+                            EraserTool,
+                            disabled,
+                            cx,
+                        ),
+                        tool_button(
+                            &view,
+                            "paint-tool",
+                            Tool::Paint,
+                            tool,
+                            PaintTool,
+                            disabled,
+                            cx,
+                        ),
+                    ]))
+                    .into_any_element(),
+            );
         }
-        group = group.child(menu);
+        let mut edit_group = group().child(menu);
         if inline_snap {
             let grid_view = view.clone();
-            group = group.child(grid_button(
-                "arrange-grid",
-                viewport.grid,
-                disabled,
-                move |w, cx| {
-                    let app = grid_view.upgrade()?;
-                    let app = app.read(cx);
-                    Some(app.timeline_action_target(app.clip_edit.as_ref()?, w, cx))
-                },
-                cx,
-            ));
-            group = group.children([
-                button("snap-grid", m::SNAP.text(cx))
-                    .selected(snap)
-                    .toggled(snap)
-                    .when(snap, |b| b.bg(colors.tool_selected))
-                    .disabled(disabled)
-                    .on_click(timeline_action(&view, ToggleSnap))
-                    .into_any_element(),
-                zoom_button(
-                    &view,
-                    "zoom-out",
-                    "−",
-                    m::ZOOM_OUT.text(cx),
-                    ZoomOut,
-                    disabled || !viewport.zoom_available(-1),
-                ),
-                zoom_button(
-                    &view,
-                    "zoom-in",
-                    "+",
-                    m::ZOOM_IN.text(cx),
-                    ZoomIn,
-                    disabled || !viewport.zoom_available(1),
-                ),
-            ]);
+            edit_group = edit_group
+                .child(grid_dropdown(
+                    toolbar_grid_trigger(viewport.grid, disabled, cx),
+                    viewport.grid,
+                    move |w, cx| {
+                        let app = grid_view.upgrade()?;
+                        let app = app.read(cx);
+                        Some(app.timeline_action_target(app.clip_edit.as_ref()?, w, cx))
+                    },
+                ))
+                .child(
+                    selected_tool(
+                        toolbar_icon_button("snap-grid", IconName::Magnet, m::SNAP.text(cx), cx)
+                            .w(unit(TOOLBAR_SNAP_BUTTON_WIDTH)),
+                        snap,
+                        disabled,
+                        colors,
+                    )
+                    .on_click(timeline_action(&view, ToggleSnap)),
+                );
         }
-        controls.push(group.into_any_element());
+        controls.push(edit_group.into_any_element());
+        if inline_snap {
+            controls.push(
+                group()
+                    .child(
+                        toolbar_icon_button(
+                            "zoom-out",
+                            IconName::ZoomOut,
+                            m::ZOOM_OUT.text(cx),
+                            cx,
+                        )
+                        .disabled(disabled || !viewport.zoom_available(-1))
+                        .on_click(timeline_action(&view, ZoomOut)),
+                    )
+                    .child(
+                        toolbar_icon_button("zoom-in", IconName::ZoomIn, m::ZOOM_IN.text(cx), cx)
+                            .disabled(disabled || !viewport.zoom_available(1))
+                            .on_click(timeline_action(&view, ZoomIn)),
+                    )
+                    .into_any_element(),
+            );
+        }
         if let Some(selection) = &editing.selection {
             let summary = match selection {
                 Selection::Clips(ids) => {
@@ -258,17 +271,22 @@ impl FoilApp {
                 ),
             };
             controls.push(
-                div()
-                    .id("clip-selection-summary")
-                    .test_support()
-                    .role(Role::Status)
-                    .aria_label(summary.clone())
+                chrome_group(colors)
                     .min_w_0()
-                    .max_w(unit(224.))
-                    .truncate()
-                    .text_xs()
-                    .text_color(palette(cx).secondary)
-                    .child(summary)
+                    .flex_shrink_1()
+                    .child(
+                        div()
+                            .id("clip-selection-summary")
+                            .test_support()
+                            .role(Role::Status)
+                            .aria_label(summary.clone())
+                            .min_w_0()
+                            .max_w(unit(224.))
+                            .truncate()
+                            .text_size(BODY_SIZE)
+                            .text_color(colors.secondary)
+                            .child(summary),
+                    )
                     .into_any_element(),
             );
         }
@@ -304,17 +322,68 @@ pub(crate) fn grid_button(
     focus: impl Fn(&Window, &App) -> Option<FocusHandle> + 'static,
     cx: &App,
 ) -> impl IntoElement {
-    button(id, grid.label())
-        .accessibility_label(m::GRID_SIZE.text(cx))
-        .tooltip(m::GRID_SIZE.text(cx))
-        .dropdown_caret(true)
+    grid_dropdown(
+        button(id, grid.label())
+            .accessibility_label(m::GRID_SIZE.text(cx))
+            .tooltip(m::GRID_SIZE.text(cx))
+            .dropdown_caret(true)
+            .disabled(disabled),
+        grid,
+        focus,
+    )
+}
+
+fn toolbar_grid_trigger(grid: Grid, disabled: bool, cx: &App) -> Button {
+    let p = palette(cx);
+    let label = m::GRID_SIZE.text(cx);
+    let caption = crate::messages::editor::QUANTIZE.text(cx);
+    let opacity = if disabled { 0.5 } else { 1. };
+    toolbar_button(Button::new("arrange-grid").ghost().xsmall())
+        .min_w(unit(TOOLBAR_GRID_MIN_WIDTH))
+        .accessibility_label(label)
+        .tooltip(label)
         .disabled(disabled)
-        .dropdown_menu(move |menu, w, cx| {
-            let Some(focus) = focus(w, cx) else {
-                return menu;
-            };
-            grid_menu(menu.action_context(focus), grid)
-        })
+        .child(
+            column()
+                .w_full()
+                .items_center()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_size(CAPTION_SIZE)
+                        .text_color(p.caption.opacity(opacity))
+                        .child(caption),
+                )
+                .child(
+                    row()
+                        .relative()
+                        .w_full()
+                        .justify_center()
+                        .text_size(BODY_SIZE)
+                        .text_color(p.value.opacity(opacity))
+                        .child(grid.label())
+                        .child(
+                            div()
+                                .absolute()
+                                .right_0()
+                                .text_color(p.toolbar_caret.opacity(opacity))
+                                .child("▾"),
+                        ),
+                ),
+        )
+}
+
+fn grid_dropdown(
+    trigger: Button,
+    grid: Grid,
+    focus: impl Fn(&Window, &App) -> Option<FocusHandle> + 'static,
+) -> impl IntoElement {
+    trigger.dropdown_menu(move |menu, w, cx| {
+        let Some(focus) = focus(w, cx) else {
+            return menu;
+        };
+        grid_menu(menu.action_context(focus), grid)
+    })
 }
 
 fn timeline_action(
@@ -347,27 +416,34 @@ fn tool_button(
     disabled: bool,
     cx: &App,
 ) -> AnyElement {
-    button(id, tool.label(cx))
-        .selected(tool == current)
-        .toggled(tool == current)
-        .when(tool == current, |b| b.bg(palette(cx).tool_selected))
-        .disabled(disabled)
-        .on_click(timeline_action(view, action))
-        .into_any_element()
+    let icon = match tool {
+        Tool::Range => IconName::Brackets,
+        Tool::Pointer => IconName::MousePointer2,
+        Tool::Split => IconName::Scissors,
+        Tool::Eraser => IconName::Eraser,
+        Tool::Paint => IconName::Pencil,
+    };
+    selected_tool(
+        toolbar_icon_button(id, icon, tool.label(cx), cx),
+        tool == current,
+        disabled,
+        palette(cx),
+    )
+    .on_click(timeline_action(view, action))
+    .into_any_element()
 }
 
-fn zoom_button(
-    view: &WeakEntity<FoilApp>,
-    id: &'static str,
-    symbol: &'static str,
-    label: &'static str,
-    action: impl Action,
-    disabled: bool,
-) -> AnyElement {
-    button(id, symbol)
-        .accessibility_label(label)
-        .tooltip(label)
+fn selected_tool(button: Button, selected: bool, disabled: bool, colors: Palette) -> Button {
+    button
+        .selected(selected)
+        .toggled(selected)
         .disabled(disabled)
-        .on_click(timeline_action(view, action))
-        .into_any_element()
+        .when(selected, |button| {
+            let opacity = if disabled { 0.5 } else { 1. };
+            button
+                .bg(colors.tool_selected.opacity(opacity))
+                .when(!disabled, |button| {
+                    button.text_color(colors.tool_selected_icon)
+                })
+        })
 }

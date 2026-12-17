@@ -33,8 +33,8 @@ async fn midi_file_menu_cancel_and_drop_commit_one_undo(cx: &mut TestAppContext)
         assert!(session.history().past().is_empty());
     });
     act(cx, h, |w, cx| {
-        seek_ruler(w, cx, 0.125);
-        let at = ruler_at(w, 0.125);
+        seek_ruler_beat(w, cx, &view, 4.);
+        let at = ruler_at(w, beat_fraction(&view, cx, 4.));
         drop_files(w, cx, at, vec![path]);
     });
     cx.wait_for(h, TIMEOUT, |w, _| {
@@ -130,7 +130,7 @@ async fn midi_file_import_into_existing_song_uses_cursor_and_keeps_tempo(cx: &mu
     fs::write(&path, MIDI).unwrap();
     let (h, view) = open(cx).await;
     import_at_start(cx, h, &view, wav(dir.path(), "Voice.wav", 48_000, 480)).await;
-    act(cx, h, |w, cx| seek_ruler(w, cx, 0.125));
+    act(cx, h, |w, cx| seek_ruler_beat(w, cx, &view, 4.));
     project_menu(cx, h, midi::IMPORT_MENU.in_locale(Locale::En));
     pick_midi(cx, &path);
     cx.wait_for(h, TIMEOUT, |w, _| {

@@ -15,8 +15,10 @@ use crate::{
     },
     import::{AddToTrack, ImportMidi, ImportState, ImportWav},
     layout::{
-        Dock, GUTTER, Layout, PANEL_HEADER_HEIGHT, Panels, RULER_HEIGHT, Side, Split, TITLE_HEIGHT,
-        TOOLBAR_HEIGHT, TRANSPORT_HEIGHT,
+        Dock, GROUP_HEIGHT, GUTTER, Layout, PANEL_HEADER_HEIGHT, Panels, RULER_HEIGHT, SIDE_GUTTER,
+        Side, Split, TITLE_HEIGHT, TOOLBAR_CONTROL_HEIGHT, TOOLBAR_GROUP_BOTTOM_INSET,
+        TOOLBAR_GROUP_GAP, TOOLBAR_HEIGHT, TOOLBAR_ICON_BUTTON_WIDTH, TOOLBAR_MARGIN,
+        TRANSPORT_HEIGHT,
     },
     messages as m,
     mixer::{Mixer, icon_button},
@@ -42,8 +44,8 @@ use foil_project::{
 use gpui_kit::{
     assets::IconName,
     component::{
-        Disableable, Selectable, Sizable, TitleBar,
-        button::{Button, ButtonVariants},
+        Disableable, Icon, Selectable, Sizable, TitleBar,
+        button::{Button, ButtonCustomVariant, ButtonVariants},
         input::{Input, InputState},
         menu::DropdownMenu,
         resizable::resize_handle,
@@ -133,14 +135,44 @@ pub(crate) fn column() -> Div {
 pub(crate) fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
     Button::new(id)
         .ghost()
-        .small()
+        .xsmall()
         .compact()
         .h_6()
         .min_w_6()
         .px_1()
-        .text_xs()
         .label(label)
 }
+pub(crate) fn toolbar_button(button: Button) -> Button {
+    Styled::rounded(button, theme::TOOLBAR_CONTROL_RADIUS)
+        .h(unit(TOOLBAR_CONTROL_HEIGHT))
+        .px_1()
+        .text_size(theme::BODY_SIZE)
+}
+
+pub(crate) fn toolbar_icon_button(
+    id: &'static str,
+    icon: IconName,
+    name: impl Into<SharedString>,
+    cx: &App,
+) -> Button {
+    let p = palette(cx);
+    let name = name.into();
+    toolbar_button(
+        Button::new(id)
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .foreground(p.toolbar_icon)
+                    .hover(p.hover)
+                    .active(p.selected),
+            )
+            .xsmall(),
+    )
+    .w(unit(TOOLBAR_ICON_BUTTON_WIDTH))
+    .child(Icon::new(icon).size(theme::TOOLBAR_ICON_SIZE))
+    .accessibility_label(name.clone())
+    .tooltip(name)
+}
+
 pub(crate) fn text_input(input: &Entity<InputState>, cx: &App) -> Input {
     if m::Locale::get(cx) != m::Locale::Ko {
         return Input::new(input);
@@ -248,6 +280,16 @@ pub(crate) struct FoilApp {
     pub focus: FocusHandle,
     pub error: Option<m::Notice>,
     pub previous_side: Option<Side>,
+    /// The panel Studio Pro outlines in the gutter: the one last clicked or opened.
+    pub(crate) active_panel: PanelRegion,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PanelRegion {
+    Inspector,
+    Arrange,
+    Dock,
+    Side,
 }
 impl FoilApp {
     pub fn new(
@@ -294,7 +336,8 @@ impl FoilApp {
             }))
         };
         let (width, height) = window_units(window);
-        let wide = panels.layout(width, height).wide_axis;
+        let initial = panels.layout(width, height);
+        let wide = initial.wide_axis;
         let activation = (!demo).then(|| {
             cx.observe_window_activation(window, |app, w, cx| {
                 if !w.is_window_active() {
@@ -319,7 +362,7 @@ impl FoilApp {
             app.refresh_waveforms(w);
             cx.notify();
         });
-        let mut time = Timeline::new(wide, demo, cx);
+        let mut time = Timeline::new(wide, initial.timeline, demo, cx);
         time.connect(&session, window, cx);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -392,6 +435,7 @@ impl FoilApp {
             focus,
             error: None,
             previous_side: None,
+            active_panel: PanelRegion::Arrange,
             draft: cx.new(|cx| InputState::new(window, cx).placeholder(m::DRAFT.text(cx))),
         }
     }
@@ -545,7 +589,8 @@ impl FoilApp {
         self.last_clips.clear();
         self.lanes = ScrollHandle::new();
         self.transport = Transport::audio();
-        self.time = Timeline::new(self.layout(window).wide_axis, false, cx);
+        let layout = self.layout(window);
+        self.time = Timeline::new(layout.wide_axis, layout.timeline, false, cx);
         if let Some(location) = &location {
             self.time.restore(location.viewport);
         }
@@ -1102,9 +1147,11 @@ impl FoilApp {
         if same && self.layout(window).show_dock {
             self.panels.set_dock(None);
         } else if dock == Dock::Edit {
+            self.active_panel = PanelRegion::Dock;
             self.show_edit(window, cx);
             return;
         } else {
+            self.active_panel = PanelRegion::Dock;
             self.mixer.single_channel = single_channel;
             self.panels.set_dock(Some(dock));
         }
@@ -1121,6 +1168,9 @@ impl FoilApp {
             self.previous_side = self.panels.side;
         }
         self.panels.set_side(side);
+        if side.is_some() {
+            self.active_panel = PanelRegion::Side;
+        }
         self.refresh_browser_scope(window, cx);
         if side == Some(Side::Assistant) {
             self.assistant_opened(cx);
@@ -1180,7 +1230,9 @@ impl FoilApp {
         let add_instrument = self.allows_midi_creation();
         let instrument = self.selected_instrument();
         let performance = self.keyboard_performance();
-        let view = button("view", m::VIEW.text(cx))
+        let view = toolbar_icon_button("view", IconName::LayoutGrid, m::VIEW.text(cx), cx)
+            .w(unit(44.))
+            .dropdown_caret(true)
             .track_focus(&self.settings.trigger)
             .dropdown_menu(move |mut menu, window, cx| {
                 // The default cap is half the window, which hides later view commands.
@@ -1312,17 +1364,64 @@ impl FoilApp {
                         }
                     })
             });
+        let feedback = [
+            self.import_feedback(cx),
+            Preferences::problem_label(cx).map(|detail| {
+                button("settings-attention", m::preferences::PROBLEM.text(cx))
+                    .min_w_0()
+                    .flex_shrink_1()
+                    .tab_stop(true)
+                    .tooltip(detail)
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.open_preferences(window.focused(cx), window, cx)
+                    }))
+                    .into_any_element()
+            }),
+            self.project_feedback(cx).map(IntoElement::into_any_element),
+            self.waveforms
+                .as_ref()
+                .and_then(Waveforms::warning)
+                .map(|warning| {
+                    div()
+                        .id("waveform-cache-warning")
+                        .role(Role::Status)
+                        .min_w_0()
+                        .truncate()
+                        .text_color(p.secondary)
+                        .child(warning.render(cx))
+                        .into_any_element()
+                }),
+            self.error
+                .as_ref()
+                .map(|notice| notice.render(cx))
+                .or_else(|| demo.then(|| m::VISUAL.text(cx).into()))
+                .map(|status| {
+                    div()
+                        .id("arrange-status")
+                        .test_support()
+                        .role(Role::Status)
+                        .aria_label(status.clone())
+                        .min_w_0()
+                        .truncate()
+                        .text_color(p.secondary)
+                        .child(status)
+                        .into_any_element()
+                }),
+        ];
+        let has_feedback = feedback.iter().any(Option::is_some);
         row()
             .h(unit(TOOLBAR_HEIGHT))
             .flex_none()
+            .items_end()
             .bg(p.panel)
-            .px(unit(GUTTER))
-            .gap_2()
+            .px(unit(TOOLBAR_MARGIN))
+            .pb(unit(TOOLBAR_GROUP_BOTTOM_INSET))
+            .gap(unit(TOOLBAR_GROUP_GAP))
             .children(self.clip_toolbar(l, cx))
             .child(
                 chrome_group(p)
                     .child(
-                        button("undo", m::UNDO.text(cx))
+                        toolbar_icon_button("undo", IconName::Undo2, m::UNDO.text(cx), cx)
                             .disabled(history.past().is_empty())
                             .when_some(history.past().last(), |b, e| {
                                 b.tooltip(m::history::description(
@@ -1336,7 +1435,7 @@ impl FoilApp {
                             ),
                     )
                     .child(
-                        button("redo", m::REDO.text(cx))
+                        toolbar_icon_button("redo", IconName::Redo2, m::REDO.text(cx), cx)
                             .disabled(history.future().is_empty())
                             .when_some(history.future().first(), |b, e| {
                                 b.tooltip(m::history::description(
@@ -1351,79 +1450,57 @@ impl FoilApp {
                     ),
             )
             .when(!demo, |bar| {
-                bar.child(self.import_button("import-wav", m::import::IMPORT_WAV.text(cx), false))
+                bar.child(chrome_group(p).child(toolbar_button(self.import_button(
+                    "import-wav",
+                    m::import::IMPORT_WAV.text(cx),
+                    false,
+                ))))
             })
             .when(self.recording_report_available(), |bar| {
                 bar.child(
-                    button("recording-report", m::recording::STOP_DETAILS.text(cx))
+                    chrome_group(p).child(
+                        toolbar_button(button(
+                            "recording-report",
+                            m::recording::STOP_DETAILS.text(cx),
+                        ))
                         .tab_stop(true)
                         .on_click(cx.listener(|app, _, w, cx| app.open_recording_report(w, cx))),
+                    ),
                 )
             })
             .when(l.inline_overview(), |bar| {
                 bar.child(
-                    button("overview-toggle", m::OVERVIEW.text(cx))
+                    chrome_group(p).child(
+                        toolbar_icon_button(
+                            "overview-toggle",
+                            IconName::PanelTop,
+                            m::OVERVIEW.text(cx),
+                            cx,
+                        )
                         .selected(show_overview)
                         .on_click(cx.listener(|app, _, w, cx| app.toggle_overview(w, cx))),
+                    ),
                 )
             })
-            // Status sits in the flexible gap so it never pushes View or Project off the bar.
-            .child(
-                row()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .justify_end()
-                    .gap_2()
-                    .children(self.import_feedback(cx))
-                    .children(Preferences::problem_label(cx).map(|detail| {
-                        button("settings-attention", m::preferences::PROBLEM.text(cx))
-                            .min_w_0()
-                            .flex_shrink_1()
-                            .tab_stop(true)
-                            .tooltip(detail)
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.open_preferences(window.focused(cx), window, cx)
-                            }))
-                    }))
-                    .children(self.project_feedback(cx))
-                    .children(
-                        self.waveforms
-                            .as_ref()
-                            .and_then(Waveforms::warning)
-                            .map(|warning| warning.render(cx))
-                            .map(|warning| {
-                                div()
-                                    .id("waveform-cache-warning")
-                                    .role(Role::Status)
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(p.secondary)
-                                    .child(warning)
-                            }),
-                    )
-                    .children(
-                        self.error
-                            .as_ref()
-                            .map(|notice| notice.render(cx))
-                            .or_else(|| demo.then(|| m::VISUAL.text(cx).into()))
-                            .map(|status| {
-                                div()
-                                    .id("arrange-status")
-                                    .test_support()
-                                    .role(Role::Status)
-                                    .aria_label(status.clone())
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(p.secondary)
-                                    .child(status)
-                            }),
-                    ),
-            )
+            // Feedback uses the remaining space, never the View and Project slots.
+            .child(row().flex_1().min_w_0().when(has_feedback, |space| {
+                space.child(
+                    chrome_group(p)
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .justify_end()
+                        .text_size(theme::BODY_SIZE)
+                        .children(feedback.into_iter().flatten()),
+                )
+            }))
             .when(l.inline_audio_output() && !demo, |bar| {
-                bar.children(self.output_button(false, cx))
+                bar.children(
+                    self.output_button(false, cx)
+                        .map(|button| chrome_group(p).child(toolbar_button(button))),
+                )
             })
-            .child(view)
+            .child(chrome_group(p).child(view))
             .when(!demo, |bar| {
                 let enabled = self.allows_document();
                 let exporting = self.exporting();
@@ -1434,70 +1511,68 @@ impl FoilApp {
                 let replaceable = enabled && !exporting;
                 let locate = enabled && self.missing_media_count() > 0;
                 let collect = enabled && self.document.path.is_some();
-                bar.child(
-                    button("project-menu", m::project::MENU.text(cx)).dropdown_menu(
-                        move |menu, _, cx| {
-                            menu.menu_with_enable(
-                                m::project::NEW.text(cx),
-                                Box::new(NewProject),
-                                replaceable,
-                            )
-                            .menu_with_enable(
-                                m::project::OPEN.text(cx),
-                                Box::new(OpenProject),
-                                replaceable,
-                            )
-                            .separator()
-                            .menu_with_enable(
-                                m::project::SAVE.text(cx),
-                                Box::new(SaveProject),
-                                enabled || busy,
-                            )
-                            .menu_with_enable(
-                                m::project::SAVE_AS.text(cx),
-                                Box::new(SaveProjectAs),
-                                enabled,
-                            )
-                            .separator()
-                            .menu_with_enable(
-                                m::midi_file::IMPORT_MENU.text(cx),
-                                Box::new(ImportMidi),
-                                import_midi,
-                            )
-                            .menu_with_enable(
-                                m::midi_file::EXPORT_MENU.text(cx),
-                                Box::new(ExportMidi),
-                                export_midi,
-                            )
-                            .map(|menu| {
-                                if exporting {
-                                    menu.menu_with_enable(
-                                        m::project::EXPORT_CANCEL.text(cx),
-                                        Box::new(CancelExport),
-                                        cancel_export,
-                                    )
-                                } else {
-                                    menu.menu_with_enable(
-                                        m::project::EXPORT.text(cx),
-                                        Box::new(ExportWav),
-                                        export,
-                                    )
-                                }
-                            })
-                            .separator()
-                            .menu_with_enable(
-                                m::project::LOCATE_MISSING.text(cx),
-                                Box::new(LocateMissingMedia),
-                                locate,
-                            )
-                            .menu_with_enable(
-                                m::project::COLLECT.text(cx),
-                                Box::new(CollectMedia),
-                                collect,
-                            )
-                        },
-                    ),
-                )
+                let project = toolbar_button(button("project-menu", m::project::MENU.text(cx)))
+                    .dropdown_menu(move |menu, _, cx| {
+                        menu.menu_with_enable(
+                            m::project::NEW.text(cx),
+                            Box::new(NewProject),
+                            replaceable,
+                        )
+                        .menu_with_enable(
+                            m::project::OPEN.text(cx),
+                            Box::new(OpenProject),
+                            replaceable,
+                        )
+                        .separator()
+                        .menu_with_enable(
+                            m::project::SAVE.text(cx),
+                            Box::new(SaveProject),
+                            enabled || busy,
+                        )
+                        .menu_with_enable(
+                            m::project::SAVE_AS.text(cx),
+                            Box::new(SaveProjectAs),
+                            enabled,
+                        )
+                        .separator()
+                        .menu_with_enable(
+                            m::midi_file::IMPORT_MENU.text(cx),
+                            Box::new(ImportMidi),
+                            import_midi,
+                        )
+                        .menu_with_enable(
+                            m::midi_file::EXPORT_MENU.text(cx),
+                            Box::new(ExportMidi),
+                            export_midi,
+                        )
+                        .map(|menu| {
+                            if exporting {
+                                menu.menu_with_enable(
+                                    m::project::EXPORT_CANCEL.text(cx),
+                                    Box::new(CancelExport),
+                                    cancel_export,
+                                )
+                            } else {
+                                menu.menu_with_enable(
+                                    m::project::EXPORT.text(cx),
+                                    Box::new(ExportWav),
+                                    export,
+                                )
+                            }
+                        })
+                        .separator()
+                        .menu_with_enable(
+                            m::project::LOCATE_MISSING.text(cx),
+                            Box::new(LocateMissingMedia),
+                            locate,
+                        )
+                        .menu_with_enable(
+                            m::project::COLLECT.text(cx),
+                            Box::new(CollectMedia),
+                            collect,
+                        )
+                    });
+                bar.child(chrome_group(p).child(project))
             })
     }
     pub(crate) fn save_music_location(&mut self, window: &Window, cx: &App) {
@@ -1670,35 +1745,83 @@ impl FoilApp {
     }
 
     fn side_panel(&self, l: Layout, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use crate::{browser::panel_tab_button, layout::BROWSER_TAB_WIDTH};
+        use gpui_kit::assets::IconName;
         let p = palette(cx);
-        let mut tabs = row()
+        let showing_browser = self.panels.side == Some(Side::Browser);
+        let tabs = row()
+            .relative()
             .flex_none()
             .h(unit(PANEL_HEADER_HEIGHT))
-            .px_2()
-            .gap_1()
-            .border_b_1()
-            .border_color(p.hairline);
-        for (id, name, side) in [
-            ("browser", m::BROWSER.text(cx), Side::Browser),
-            ("assistant", m::ASSISTANT.text(cx), Side::Assistant),
-            ("history", m::HISTORY.text(cx), Side::History),
+            .bg(p.header)
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top_0()
+                    .h(px(1.))
+                    .bg(p.header_edge),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(1.))
+                    .bg(p.browser_tab_rule),
+            );
+        let tabs = if showing_browser {
+            tabs.child(self.browser_tabs(cx))
+        } else {
+            tabs.child(
+                panel_tab_button(
+                    "browser",
+                    m::BROWSER.text(cx),
+                    IconName::PanelRight,
+                    false,
+                    cx,
+                )
+                .w(unit(BROWSER_TAB_WIDTH))
+                .on_click(cx.listener(|a, _, w, cx| a.side(Some(Side::Browser), w, cx))),
+            )
+        };
+        let mut tabs = tabs.child(div().flex_1());
+        for (id, name, icon, side) in [
+            (
+                "assistant",
+                m::ASSISTANT.text(cx),
+                IconName::Bot,
+                Side::Assistant,
+            ),
+            (
+                "history",
+                m::HISTORY.text(cx),
+                IconName::FileText,
+                Side::History,
+            ),
         ] {
             tabs = tabs.child(
-                button(id, name)
-                    .selected(self.panels.side == Some(side))
+                panel_tab_button(id, name, icon, self.panels.side == Some(side), cx)
                     .on_click(cx.listener(move |a, _, w, cx| a.side(Some(side), w, cx))),
             );
         }
-        let tabs = tabs.child(div().flex_1()).child(
-            button("close-side", "×")
-                .accessibility_label(m::CLOSE_PANEL.text(cx))
-                .on_click(cx.listener(|a, _, w, cx| {
-                    if a.panels.side == Some(Side::Browser) {
-                        a.browser_toggle(w, cx);
-                    } else {
-                        a.side(None, w, cx);
-                    }
-                })),
+        let tabs = tabs.child(
+            panel_tab_button(
+                "close-side",
+                m::CLOSE_PANEL.text(cx),
+                IconName::Close,
+                false,
+                cx,
+            )
+            .on_click(cx.listener(|a, _, w, cx| {
+                if a.panels.side == Some(Side::Browser) {
+                    a.browser_toggle(w, cx);
+                } else {
+                    a.side(None, w, cx);
+                }
+            })),
         );
         column()
             .relative()
@@ -1734,6 +1857,7 @@ impl FoilApp {
                         .w(unit(l.inspector))
                         .flex_none()
                         .bg(p.panel)
+                        .capture_any_mouse_down(self.activate_on_press(PanelRegion::Inspector, cx))
                         .child(self.inspector(l, window, cx)),
                 );
                 if l.show_arrange {
@@ -1741,7 +1865,14 @@ impl FoilApp {
                 }
             }
             if l.show_arrange {
-                upper = upper.child(self.timeline(l, window, cx));
+                upper = upper.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .capture_any_mouse_down(self.activate_on_press(PanelRegion::Arrange, cx))
+                        .child(self.timeline(l, window, cx)),
+                );
             }
             work = work.child(upper);
         } else if l.split_dock && l.upper > 0. {
@@ -1755,6 +1886,7 @@ impl FoilApp {
                 div()
                     .flex_none()
                     .h(unit(if l.band > 0. { l.band } else { l.body }))
+                    .capture_any_mouse_down(self.activate_on_press(PanelRegion::Side, cx))
                     .child(self.side_panel(l, window, cx)),
             );
         }
@@ -1773,6 +1905,7 @@ impl FoilApp {
                     .flex_none()
                     .overflow_hidden()
                     .bg(p.panel)
+                    .capture_any_mouse_down(self.activate_on_press(PanelRegion::Dock, cx))
                     .child(dock),
             );
         }
@@ -1787,6 +1920,7 @@ impl FoilApp {
                         .w(unit(l.inspector))
                         .flex_none()
                         .bg(p.panel)
+                        .capture_any_mouse_down(self.activate_on_press(PanelRegion::Inspector, cx))
                         .child(self.inspector(l, window, cx)),
                 )
                 .child(panel_gutter(Axis::Horizontal, Some(Split::Inspector), p))
@@ -1810,6 +1944,7 @@ impl FoilApp {
             .py(gutter - edge - edge)
             .child(
                 row()
+                    .relative()
                     .items_stretch()
                     .w_full()
                     .h(unit(l.body).to_pixels(rem) + edge + edge)
@@ -1822,10 +1957,38 @@ impl FoilApp {
                                 div()
                                     .w(unit(l.right))
                                     .flex_none()
+                                    .capture_any_mouse_down(
+                                        self.activate_on_press(PanelRegion::Side, cx),
+                                    )
                                     .child(self.side_panel(l, window, cx)),
                             )
-                    }),
+                    })
+                    .children(panel_rect(l, self.active_panel).map(|(x, y, w, h)| {
+                        // 1 pt line centred in the gutter around the active panel.
+                        div()
+                            .absolute()
+                            .left(unit(x - FOCUS_RING_OFFSET))
+                            .top(unit(y - FOCUS_RING_OFFSET))
+                            .w(unit(w + 2. * FOCUS_RING_OFFSET))
+                            .h(unit(h + 2. * FOCUS_RING_OFFSET))
+                            .border_1()
+                            .border_color(p.gutter_grip)
+                            .rounded(unit(FOCUS_RING_OFFSET))
+                    })),
             )
+    }
+
+    fn activate_on_press(
+        &self,
+        region: PanelRegion,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |app, _: &MouseDownEvent, _, cx| {
+            if app.active_panel != region {
+                app.active_panel = region;
+                cx.notify();
+            }
+        })
     }
 
     fn title_identity(&self, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -1880,52 +2043,75 @@ impl FoilApp {
     }
 
     fn footer(&self, l: Layout, cx: &mut Context<Self>) -> Div {
+        use crate::layout::{FOOTER_GROUP_GAP, FOOTER_MARGIN};
+
         let p = palette(cx);
         let demo = self.session.is_demo();
+        let show_performance = l.inline_performance() && self.selected_instrument();
+        let show_capture = l.output_summary() && demo;
+        let summary = self.output_summary(l.output_summary(), cx);
+        let gap = unit(FOOTER_GROUP_GAP);
         row()
             .h(unit(TRANSPORT_HEIGHT))
             .flex_none()
-            .px(unit(GUTTER))
-            .gap_2()
+            .px(unit(FOOTER_MARGIN))
             .bg(p.footer)
             .when(l.inline_views(), |d| {
                 d.child(
-                    view_button(
-                        "inspector",
-                        IconName::Info,
-                        m::INSPECTOR.text(cx),
-                        l.show_inspector,
-                        p,
-                    )
-                    .on_click(cx.listener(|a, _, w, cx| a.toggle_inspector(w, cx))),
+                    chrome_group(p).mr(gap).child(
+                        view_button(
+                            "inspector",
+                            IconName::Info,
+                            m::INSPECTOR.text(cx),
+                            l.show_inspector,
+                            p,
+                        )
+                        .on_click(cx.listener(|a, _, w, cx| a.toggle_inspector(w, cx))),
+                    ),
                 )
             })
-            .when(l.inline_performance() && self.selected_instrument(), |d| {
-                d.child(self.performance_button(cx))
-            })
-            .children(self.output_summary(l.output_summary(), cx))
-            .when(l.output_summary() && demo, |d| {
+            .child(div().flex_1().min_w_0())
+            .when(summary.is_some() || show_performance || show_capture, |d| {
                 d.child(
-                    div()
-                        .id("capture-status")
-                        .test_support()
-                        .role(Role::Label)
-                        .aria_label(m::CAPTURE.text(cx))
-                        .child(m::CAPTURE.text(cx)),
+                    chrome_group(p)
+                        .mr(gap)
+                        .when(show_performance, |d| d.child(self.performance_button(cx)))
+                        .children(summary)
+                        .when(show_capture, |d| {
+                            d.child(
+                                div()
+                                    .id("capture-status")
+                                    .test_support()
+                                    .role(Role::Label)
+                                    .aria_label(m::CAPTURE.text(cx))
+                                    .text_color(p.caption)
+                                    .child(m::CAPTURE.text(cx)),
+                            )
+                        }),
                 )
             })
-            .child(div().flex_1().min_w_0())
-            .child(self.transport_controls(l, cx))
-            .children(self.panic_controls(cx))
-            .child(div().flex_1().min_w_0())
-            .when(
-                l.inline_audio_output() && !l.compact_transport() && !demo,
-                |d| d.children(self.output_button(true, cx)),
+            .child(
+                row()
+                    .h_full()
+                    .flex_none()
+                    .gap(gap)
+                    .child(self.transport_controls(l, cx))
+                    .children(self.panic_controls(cx))
+                    .children(self.transport_settings(l, cx))
+                    .when(l.inline_views(), |d| {
+                        let output = if l.inline_audio_output() && !l.compact_transport() && !demo {
+                            self.output_button(true, cx)
+                        } else {
+                            None
+                        };
+                        d.children(self.master_transport(output, cx))
+                    }),
             )
+            .child(div().flex_1().min_w_0())
             .when(l.inline_views(), |d| {
-                d.children(self.master_transport(cx)).child(
+                d.child(
                     chrome_group(p)
-                        .bg(p.footer_group)
+                        .ml(gap)
                         .child(
                             view_button(
                                 "edit",
@@ -1961,7 +2147,7 @@ impl FoilApp {
                         .child(
                             view_button(
                                 "browser-toggle",
-                                IconName::PanelRight,
+                                IconName::Folder,
                                 m::BROWSER.text(cx),
                                 l.show_side && self.panels.side == Some(Side::Browser),
                                 p,
@@ -2007,7 +2193,7 @@ impl Render for FoilApp {
             .bg(p.bg)
             .text_color(p.text)
             .font(theme::body_font())
-            .text_size(theme::LABEL_SIZE)
+            .text_size(theme::BODY_SIZE)
             .relative()
             .track_focus(&self.focus)
             .map(|root| self.clip_handlers(root, cx))
@@ -2302,15 +2488,24 @@ fn window_units(window: &Window) -> (f32, f32) {
     (size.width / rem_unit, size.height / rem_unit)
 }
 
-fn chrome_group(p: Palette) -> Div {
+/// Studio Pro toolbar and bottom bar group: 39 pt bevelled box with a 1 pt highlight below.
+pub(crate) fn chrome_group(p: Palette) -> Div {
     row()
         .flex_none()
+        .h(unit(GROUP_HEIGHT))
         .gap_1()
-        .px_1()
-        .rounded_sm()
+        .px(unit(4.))
+        .rounded(unit(8.))
         .border_1()
         .border_color(p.outline)
-        .bg(p.control)
+        .bg(p.group)
+        .shadow(vec![BoxShadow {
+            color: p.group_highlight,
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(0.),
+            spread_radius: px(0.),
+            inset: false,
+        }])
 }
 
 fn view_button(
@@ -2320,11 +2515,60 @@ fn view_button(
     open: bool,
     p: Palette,
 ) -> Button {
+    use crate::layout::{TOOLBAR_CONTROL_HEIGHT, TOOLBAR_ICON_BUTTON_WIDTH};
+
     icon_button(id, icon, name)
+        .w(unit(TOOLBAR_ICON_BUTTON_WIDTH))
+        .h(unit(TOOLBAR_CONTROL_HEIGHT))
+        .rounded_md()
+        .icon(gpui_kit::component::Icon::new(icon).size(unit(18.)))
         .tab_stop(true)
         .selected(open)
         .toggled(open)
-        .when(open, |b| b.bg(p.tool_selected))
+        .text_color(p.toolbar_icon)
+        .when(open, |b| {
+            b.bg(p.tool_selected).text_color(p.tool_selected_icon)
+        })
+}
+
+const FOCUS_RING_OFFSET: f32 = 5.;
+
+/// Bounds of a visible panel in content coordinates (x, y, width, height), matching `body`.
+fn panel_rect(l: Layout, region: PanelRegion) -> Option<(f32, f32, f32, f32)> {
+    let inspector_column = l.inspector_column && l.show_inspector;
+    let has_upper = l.upper >= RULER_HEIGHT && (l.show_inspector || l.show_arrange);
+    let (work_x, work_w) = if inspector_column {
+        (l.inspector + GUTTER, l.dock_width)
+    } else {
+        (0., l.work)
+    };
+    let band_top = l.upper + if l.band > 0. { GUTTER } else { 0. };
+    let band_height = if l.band > 0. { l.band } else { l.body };
+    let side_band = l.show_side && l.right == 0.;
+    let dock_top = if side_band {
+        band_top + band_height
+    } else {
+        l.upper
+    } + if l.split_dock { GUTTER } else { 0. };
+    let rect = match region {
+        PanelRegion::Inspector if inspector_column => (0., 0., l.inspector, l.body),
+        PanelRegion::Inspector if l.show_inspector && has_upper => (0., 0., l.inspector, l.upper),
+        PanelRegion::Arrange if l.show_arrange && has_upper => {
+            let lead = if l.show_inspector && !inspector_column {
+                l.inspector + GUTTER
+            } else {
+                0.
+            };
+            (work_x + lead, 0., work_w - lead, l.upper)
+        }
+        PanelRegion::Dock if l.show_dock => (work_x, dock_top, work_w, l.dock),
+        PanelRegion::Side if l.show_side && l.right > 0. => {
+            (l.work + SIDE_GUTTER, 0., l.right, l.body)
+        }
+        PanelRegion::Side if side_band => (work_x, band_top, work_w, band_height),
+        _ => return None,
+    };
+    (rect.2 > 0. && rect.3 > 0.).then_some(rect)
 }
 
 fn panel_gutter(axis: Axis, split: Option<Split>, p: Palette) -> Div {
@@ -2336,7 +2580,12 @@ fn panel_gutter(axis: Axis, split: Option<Split>, p: Palette) -> Div {
         .border_color(p.gutter_edge)
         .map(|d| {
             if vertical_divider {
-                d.w(unit(GUTTER)).h_full().border_l_1().border_r_1()
+                let width = if split == Some(Split::Right) {
+                    SIDE_GUTTER
+                } else {
+                    GUTTER
+                };
+                d.w(unit(width)).h_full().border_l_1().border_r_1()
             } else {
                 d.h(unit(GUTTER)).w_full().border_t_1().border_b_1()
             }
@@ -2360,9 +2609,8 @@ fn panel_gutter(axis: Axis, split: Option<Split>, p: Palette) -> Div {
                     })
                     .child(
                         resize_handle(id, axis)
-                            .with_appearance(Rc::new(move |_, _, _| {
-                                Some(div().size_full().bg(p.gutter_grip).into_any_element())
-                            }))
+                            // Studio Pro draws no grip; the focus ring is the only line in a gutter.
+                            .with_appearance(Rc::new(|_, _, _| Some(div().into_any_element())))
                             .on_drag(split, |s, _, _, cx| cx.new(|_| *s)),
                     ),
             )

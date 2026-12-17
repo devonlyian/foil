@@ -11,12 +11,11 @@ pub(crate) const PLAY_AT_END: Message = Message::new(
     "재생하기 전에 곡의 시작이나 다른 위치로 이동하세요",
 );
 pub(crate) const STOP: Message = Message::new("Stop", "정지");
-pub(crate) const RETURN: Message = Message::new("Return", "처음으로");
 pub(crate) const RETURN_TO_START: Message =
     Message::new("Return to song start", "곡 시작으로 이동");
 pub(crate) const LOOP: Message = Message::new("Loop", "루프");
-pub(crate) const LOOP_ON: Message = Message::new("Loop on", "루프 켜짐");
-pub(crate) const LOOP_OFF: Message = Message::new("Loop off", "루프 꺼짐");
+pub(crate) const LOOP_START: Message = Message::new("Loop start", "루프 시작");
+pub(crate) const LOOP_END: Message = Message::new("Loop end", "루프 끝");
 pub(crate) const LOOP_RANGE: Message = Message::new("Loop bars 5–8", "5–8마디 반복");
 pub(crate) const LOOP_WHOLE: Message = Message::new("Loop whole song", "곡 전체 반복");
 pub(crate) const SET_LOOP_START: Message = Message::new("Set loop start", "루프 시작 설정");
@@ -47,12 +46,12 @@ pub(crate) const ARRANGEMENT_MONITORING: Message = Message::new(
     "오디오 트랙 위치를 바꾸려면 먼저 입력 모니터링을 끄세요.",
 );
 pub(crate) const TEMPO: Message = Message::new("Tempo (BPM)", "템포(BPM)");
+pub(crate) const TEMPO_CAPTION: Message = Message::new("Tempo", "템포");
 pub(crate) const INVALID_TEMPO: Message = Message::new(
     "Enter a whole number from 1 to 65,535 BPM.",
     "1~65,535 BPM 사이의 정수를 입력하세요.",
 );
-pub(crate) const METER: Message = Message::new("4/4", "4/4");
-pub(crate) const KEY: Message = Message::new("B♭ maj", "B♭ 장조");
+pub(crate) const METER: Message = Message::new("Meter", "박자");
 
 pub(crate) fn bar_position(bar: usize, beat: usize, subdivision: usize) -> String {
     format!("{bar:03}.{beat:02}.{subdivision:02}")
@@ -68,10 +67,14 @@ pub(crate) fn subgrid_time(tempo: TempoMap, beat: f64) -> Option<String> {
     })
 }
 
+pub(crate) fn loop_position(beat: f64) -> String {
+    let steps = (beat * 4.).round() as usize;
+    bar_position(steps / 16 + 1, steps / 4 % 4 + 1, steps % 4 + 1)
+}
+
 pub(crate) fn loop_bounds(locale: Locale, tempo: TempoMap, start: f64, end: f64) -> String {
     let position = |beat: f64| {
-        let steps = (beat * 4.).round() as usize;
-        let base = bar_position(steps / 16 + 1, steps / 4 % 4 + 1, steps % 4 + 1);
+        let base = loop_position(beat);
         if let Some(time) = subgrid_time(tempo, beat) {
             format!("{base} ({time})")
         } else {

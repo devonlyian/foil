@@ -14,9 +14,10 @@ use foil_project::{
     time::Time,
 };
 use gpui_kit::{
+    assets::IconName,
     base::FocusTrapElement as _,
     component::{
-        Disableable as _,
+        Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         menu::{DropdownMenu as _, PopupMenuItem},
         scroll::ScrollableElement as _,
@@ -26,9 +27,10 @@ use gpui_kit::{
 };
 
 use crate::{
-    arrange::{FoilApp, button, column, row},
-    messages::{Notice, import::CANCEL, output as m},
+    arrange::{FoilApp, button, chrome_group, column, row},
+    messages::{Locale, Notice, import::CANCEL, output as m},
     theme::{palette, unit},
+    transport::footer_value_caption,
 };
 
 actions!(foil_output, [OpenOutput, ApplyOutput]);
@@ -704,8 +706,20 @@ impl FoilApp {
             ("toolbar-audio-output", &audio.toolbar)
         };
         let focus = focus.clone();
-        Some(
+        let trigger = if footer {
+            let label = m::OPEN.text(cx);
+            Button::new(id)
+                .ghost()
+                .small()
+                .icon(Icon::new(IconName::Volume2).size(unit(16.)))
+                .text_color(palette(cx).toolbar_icon)
+                .accessibility_label(label)
+                .tooltip(label)
+        } else {
             button(id, m::OPEN.text(cx))
+        };
+        Some(
+            trigger
                 .disabled(!self.audio_modal() && !self.allows_audio_output())
                 .track_focus(&focus)
                 .on_click(cx.listener(move |app, _, window, cx| {
@@ -715,38 +729,57 @@ impl FoilApp {
         )
     }
 
-    pub(crate) fn output_summary(
-        &self,
-        expanded: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    pub(crate) fn output_summary(&self, expanded: bool, cx: &mut Context<Self>) -> Option<Button> {
         let audio = self.audio.as_ref()?;
         let fault = audio.has_error();
         if !expanded && !fault {
             return None;
         }
+        let locale = Locale::get(cx);
+        let p = palette(cx);
         let label = if expanded {
-            m::summary(crate::messages::Locale::get(cx), &audio.status, fault)
+            m::summary(locale, &audio.status, fault)
         } else {
             m::FAULT.text(cx).into()
         };
         let focus = audio.summary.clone();
+        let actual = audio.status.actual.as_ref();
+        let frames = audio.status.observed_block_frames;
         Some(
-            button("output-summary", label.clone())
+            Button::new("output-summary")
+                .ghost()
+                .small()
+                .when(fault, |b| {
+                    b.icon(Icon::new(IconName::CircleAlert).size(unit(16.)))
+                        .text_color(p.danger)
+                })
+                .when(expanded, |b| {
+                    b.h(unit(37.))
+                        .child(if let Some(actual) = actual {
+                            footer_value_caption(
+                                m::rate(actual.choice.rate_hz),
+                                m::RATE.text(cx),
+                                p,
+                            )
+                        } else {
+                            footer_value_caption(m::UNCONNECTED.text(cx), m::TITLE.text(cx), p)
+                        })
+                        .when_some(frames, |b, frames| {
+                            b.child(footer_value_caption(
+                                m::buffer(locale, foil_audio::BufferChoice::Fixed(frames)),
+                                m::BUFFER.text(cx),
+                                p,
+                            ))
+                        })
+                })
                 .disabled(!self.audio_modal() && !self.allows_audio_output())
-                // Buttons do not shrink by default; this summary truncates like the other
-                // toolbar statuses, and its tooltip keeps the full text.
-                .flex_shrink_1()
-                .min_w_0()
-                .max_w_72()
                 .track_focus(&focus)
                 .accessibility_label(format!("{}: {label}", m::TITLE.text(cx)))
                 .tooltip(label)
                 .on_click(cx.listener(move |app, _, window, cx| {
                     focus.focus(window, cx);
                     app.open_audio_output(window, cx);
-                }))
-                .into_any_element(),
+                })),
         )
     }
 
@@ -754,11 +787,11 @@ impl FoilApp {
         let audio = self.audio.as_ref()?;
         let p = palette(cx);
         Some(
-            row()
-                .flex_none()
-                .gap_1()
+            chrome_group(p)
                 .child(
                     button("panic", m::PANIC.text(cx))
+                        .h_7()
+                        .px_2()
                         .tab_stop(true)
                         .outline()
                         .border_color(p.danger)
@@ -766,21 +799,17 @@ impl FoilApp {
                         .on_click(cx.listener(|app, _, window, cx| app.panic_audio(window, cx))),
                 )
                 .when(audio.status.panic_latched, |d| {
+                    let label = format!("{} · {}", m::MUTED.text(cx), m::RESUME.text(cx));
                     d.child(
-                        column()
-                            .items_center()
-                            .child(div().text_color(p.secondary).child(m::MUTED.text(cx)))
-                            .child(
-                                button("resume-output", m::RESUME.text(cx))
-                                    .tab_stop(true)
-                                    .accessibility_label(format!(
-                                        "{} · {}",
-                                        m::MUTED.text(cx),
-                                        m::RESUME.text(cx)
-                                    ))
-                                    .tooltip(m::MUTED.text(cx))
-                                    .on_click(cx.listener(|app, _, _, cx| app.resume_audio(cx))),
-                            ),
+                        Button::new("resume-output")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(IconName::Power).size(unit(16.)))
+                            .text_color(p.toolbar_icon)
+                            .tab_stop(true)
+                            .accessibility_label(label)
+                            .tooltip(m::MUTED.text(cx))
+                            .on_click(cx.listener(|app, _, _, cx| app.resume_audio(cx))),
                     )
                 }),
         )

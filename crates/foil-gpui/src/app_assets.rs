@@ -4,6 +4,15 @@ use std::borrow::Cow;
 gpui_kit::assets::icon_assets!(
     FoilIcons,
     [
+        Brackets,
+        MousePointer2,
+        Scissors,
+        Eraser,
+        LayoutGrid,
+        PanelTop,
+        Magnet,
+        ZoomOut,
+        ZoomIn,
         Power,
         PowerOff,
         SkipBack,
@@ -13,7 +22,13 @@ gpui_kit::assets::icon_assets!(
         Pencil,
         SlidersHorizontal,
         SlidersVertical,
-        PanelRight
+        Piano,
+        PanelRight,
+        Metronome,
+        Folder,
+        Volume2,
+        CircleAlert,
+        Piano
     ]
 );
 

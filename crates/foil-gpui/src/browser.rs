@@ -1,14 +1,18 @@
 use crate::{
     arrange::{FoilApp, button, column, row, text_input},
-    layout::Side,
+    layout::{
+        BROWSER_DETAIL_ROW_HEIGHT, BROWSER_INSET, BROWSER_ROW_HEIGHT, BROWSER_SEARCH_HEIGHT,
+        BROWSER_TAB_GAP, BROWSER_TAB_WIDTH, Side,
+    },
     messages::{self as m, browser as copy},
-    theme::{MONO, palette, unit},
+    theme::{BAR_CAPTION_SIZE, BODY_SIZE, MONO, palette, unit},
 };
 use foil_project::session::{ChannelId, ClipId, Material, Session, midi::PIANO_NAME};
 use gpui_kit::{
+    assets::IconName,
     component::{
-        Disableable, Selectable, Sizable,
-        button::{Button, ButtonVariants},
+        Disableable, Icon, Selectable, Sizable,
+        button::{Button, ButtonCustomVariant, ButtonVariants},
         input::{InputEvent, InputState},
         scroll::ScrollableElement,
     },
@@ -53,6 +57,15 @@ impl BrowserTab {
         }
     }
 
+    const fn icon(self) -> IconName {
+        match self {
+            Self::Instruments => IconName::Piano,
+            Self::Effects => IconName::SlidersHorizontal,
+            Self::Files => IconName::FolderClosed,
+            Self::Pool => IconName::Inbox,
+        }
+    }
+
     const fn search(self) -> m::Message {
         match self {
             Self::Instruments => copy::SEARCH_INSTRUMENTS,
@@ -61,6 +74,54 @@ impl BrowserTab {
             Self::Pool => copy::SEARCH_POOL,
         }
     }
+}
+
+const TAB_ICON_SIZE: Rems = unit(16.);
+
+pub(crate) fn panel_tab_button(
+    id: &'static str,
+    name: impl Into<SharedString>,
+    icon: IconName,
+    selected: bool,
+    cx: &App,
+) -> Button {
+    let p = palette(cx);
+    let name = name.into();
+    Button::new(id)
+        .xsmall()
+        .relative()
+        .w_6()
+        .h_full()
+        .p_0()
+        .rounded_none()
+        .rounded_t(unit(3.))
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .foreground(if selected {
+                    p.tool_selected_icon
+                } else {
+                    p.secondary
+                })
+                .hover(p.hover)
+                .active(if selected { p.panel } else { p.selected }),
+        )
+        .selected(selected)
+        .when(selected, |tab| {
+            tab.border_t_1()
+                .border_color(p.browser_tab_highlight)
+                .child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(1.))
+                        .bg(p.browser_tab_separator),
+                )
+        })
+        .child(Icon::new(icon).size(TAB_ICON_SIZE))
+        .accessibility_label(name.clone())
+        .tooltip(name)
 }
 
 actions!(
@@ -329,6 +390,21 @@ impl FoilApp {
         cx.notify();
     }
 
+    pub(crate) fn browser_tabs(&self, cx: &Context<Self>) -> Div {
+        row()
+            .h_full()
+            .gap(unit(BROWSER_TAB_GAP))
+            .children(BrowserTab::ALL.map(|tab| {
+                let selected = self.browser.active == tab;
+                panel_tab_button(tab.id(), tab.label().text(cx), tab.icon(), selected, cx)
+                    .w(unit(BROWSER_TAB_WIDTH))
+                    .toggled(selected)
+                    .on_click(
+                        cx.listener(move |app, _, window, cx| app.set_browser_tab(tab, window, cx)),
+                    )
+            }))
+    }
+
     pub fn browser_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let active = self.browser.active;
@@ -342,35 +418,38 @@ impl FoilApp {
         column()
             .flex_1()
             .min_h_0()
-            .py_2()
-            .gap_2()
-            .child(row().px_3().gap_1().children(BrowserTab::ALL.map(|tab| {
-                button(tab.id(), tab.label().text(cx))
-                    .small()
-                    .selected(active == tab)
-                    .toggled(active == tab)
-                    .on_click(
-                        cx.listener(move |app, _, window, cx| app.set_browser_tab(tab, window, cx)),
-                    )
-            })))
+            .pb_1()
+            .gap_1()
+            .text_color(p.text)
+            .text_size(BODY_SIZE)
             .child(
-                div().px_3().child(
-                    text_input(&self.browser.input, cx)
-                        .small()
-                        .bg(p.control)
-                        .id("search")
-                        .accessibility_id("search")
-                        .aria_label(active.search().text(cx)),
-                ),
+                row()
+                    .flex_none()
+                    .h(unit(BROWSER_SEARCH_HEIGHT))
+                    .px(unit(BROWSER_INSET))
+                    .child(
+                        text_input(&self.browser.input, cx)
+                            .xsmall()
+                            .h_6()
+                            .bg(p.panel)
+                            .border_color(p.panel)
+                            .text_size(BODY_SIZE)
+                            .suffix(
+                                Icon::new(IconName::Search)
+                                    .size(TAB_ICON_SIZE)
+                                    .text_color(p.caption),
+                            )
+                            .id("search")
+                            .accessibility_id("search")
+                            .aria_label(active.search().text(cx)),
+                    ),
             )
             .child(contents)
             .child(
-                div().px_3().child(
-                    button("return-timeline", m::RETURN_TIMELINE.text(cx))
-                        .h(unit(32.))
-                        .on_click(
-                            cx.listener(|app, _, window, cx| app.return_to_timeline(window, cx)),
-                        ),
+                div().px(unit(BROWSER_INSET)).child(
+                    button("return-timeline", m::RETURN_TIMELINE.text(cx)).on_click(
+                        cx.listener(|app, _, window, cx| app.return_to_timeline(window, cx)),
+                    ),
                 ),
             )
             .into_any_element()
@@ -396,8 +475,8 @@ impl FoilApp {
                 m::NO_RESULTS
             };
             div()
-                .px_3()
-                .text_color(p.secondary)
+                .px(unit(BROWSER_INSET))
+                .text_color(p.caption)
                 .when(!piano, |div| div.child(message.text(cx)))
         } else {
             let weak = cx.weak_entity();
@@ -429,20 +508,21 @@ impl FoilApp {
         column()
             .flex_1()
             .min_h_0()
-            .gap_2()
+            .gap_1()
             .when(piano, |panel| {
                 panel.child(
                     div()
-                        .px_3()
+                        .px(unit(BROWSER_INSET))
                         .id("browser-piano-instrument")
                         .when(self.allows_midi_creation(), |d| {
                             d.on_drag(InstrumentDrag, |drag, _, _, cx| cx.new(|_| *drag))
                         })
                         .child(
-                            button("browser-foil-piano", PIANO_NAME)
+                            button("browser-foil-piano", "")
                                 .w_full()
-                                .justify_start()
-                                .h_8()
+                                .h(unit(BROWSER_ROW_HEIGHT))
+                                .accessibility_label(PIANO_NAME)
+                                .child(div().flex_1().text_left().child(PIANO_NAME))
                                 .tooltip(m::editor::ADD_INSTRUMENT.text(cx))
                                 .disabled(!self.allows_midi_creation())
                                 .on_click(cx.listener(|app, _, window, cx| {
@@ -457,7 +537,7 @@ impl FoilApp {
                 |panel| {
                     panel.child(
                         column()
-                            .px_3()
+                            .px(unit(BROWSER_INSET))
                             .items_start()
                             .gap_1()
                             .when(active == BrowserTab::Instruments, |column| {
@@ -513,13 +593,12 @@ impl FoilApp {
                 m::import::media_clip(locale, &label, &media.name, &media.start).into();
             Button::new(id.clone())
                 .ghost()
-                .small()
+                .xsmall()
                 .justify_start()
-                .h_10()
+                .h(unit(BROWSER_DETAIL_ROW_HEIGHT))
                 .w_full()
                 .min_w_0()
-                .px_2()
-                .text_xs()
+                .px_1()
                 .accessibility_label(accessible.clone())
                 .tooltip(accessible)
                 .selected(selected || self.clip_selected(media.clip))
@@ -533,7 +612,8 @@ impl FoilApp {
                         .child(
                             row()
                                 .gap_2()
-                                .text_color(p.secondary)
+                                .text_size(BAR_CAPTION_SIZE)
+                                .text_color(p.caption)
                                 .child(
                                     div()
                                         .min_w_0()
@@ -550,15 +630,23 @@ impl FoilApp {
                         ),
                 )
         } else {
-            button(id.clone(), item.label.clone())
+            button(id.clone(), "")
                 .w_full()
-                .justify_start()
-                .h_8()
+                .h(unit(BROWSER_ROW_HEIGHT))
+                .accessibility_label(item.label.clone())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_left()
+                        .truncate()
+                        .child(item.label.clone()),
+                )
                 .selected(selected)
         };
         let view = view.clone();
         div()
-            .px_3()
+            .px(unit(BROWSER_INSET))
             .w_full()
             .child(element.on_click(move |_, window, cx| {
                 view.update(cx, |app, cx| {

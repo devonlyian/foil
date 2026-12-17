@@ -107,7 +107,7 @@ async fn save_new_and_open_restore_edits_and_audio_in_the_same_window(cx: &mut T
     let lead = cx.update(|cx| view.read(cx).session.clips()[0].id());
     act(cx, h, |w, cx| {
         w.click(format!("timeline-clip-{lead:?}"), cx);
-        seek_ruler(w, cx, 1. / 16.);
+        seek_ruler_beat(w, cx, &view, 2.);
         w.press("alt-x", cx);
         w.simulate_next_frame(cx);
         w.press("alt-right", cx);

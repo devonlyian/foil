@@ -71,6 +71,24 @@ fn next_frame(w: &mut Window, cx: &mut App) {
     w.render_frame(cx);
 }
 
+fn beat_fraction(app: &FoilApp, beat: f64) -> f32 {
+    let vp = app.time.viewport();
+    let fraction = (beat - vp.first) / vp.span;
+    assert!(
+        (0. ..=1.).contains(&fraction),
+        "beat {beat} is outside the viewport {vp:?}"
+    );
+    fraction as f32
+}
+
+fn ruler_at_beat(w: &Window, app: &FoilApp, beat: f64) -> Point<Pixels> {
+    ruler_at(w, beat_fraction(app, beat))
+}
+
+fn seek_beat(w: &mut Window, cx: &mut App, view: &Entity<FoilApp>, beat: f64) {
+    seek_ruler(w, cx, beat_fraction(view.read(cx), beat));
+}
+
 #[gpui_kit::test]
 async fn transport_tempo_commits_once_and_undo_redo_preserve_wav_time(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -255,7 +273,7 @@ async fn selection_split_duplicate_and_move_keep_arrange_inspector_browser_and_f
         assert_ne!(w.find(clip_target(double)).selected(), Some(true));
         assert!(w.try_find("inspector-clip-selection").is_none());
         w.click_with_modifiers(clip_target(double), Modifiers::shift(), cx);
-        seek_ruler(w, cx, 1. / 16.);
+        seek_beat(w, cx, &view, 2.);
         assert_eq!(view.read(cx).session.history().past().len(), 1);
         assert_eq!(w.find(clip_target(lead)).selected(), Some(true));
         assert_eq!(w.find(clip_target(double)).selected(), Some(true));
@@ -387,7 +405,7 @@ async fn collapsed_range_restarts_at_the_new_ruler_position(cx: &mut TestAppCont
     act(cx, h, |w, cx| {
         let revision = view.read(cx).session.revision();
         w.press("f4", cx);
-        seek_ruler(w, cx, 1. / 16.);
+        seek_beat(w, cx, &view, 2.);
         w.press("shift-right", cx);
         w.press("shift-left", cx);
         assert!(w.try_find("inspector-time-range").is_none());
@@ -401,7 +419,7 @@ async fn collapsed_range_restarts_at_the_new_ruler_position(cx: &mut TestAppCont
         );
         // Seeking with a real selection keeps it. Reversing through zero
         // still uses its fixed edge, not the independently moved cursor.
-        seek_ruler(w, cx, 3. / 16.);
+        seek_beat(w, cx, &view, 6.);
         w.press("shift-left", cx);
         w.press("shift-left", cx);
         assert_eq!(
@@ -409,7 +427,7 @@ async fn collapsed_range_restarts_at_the_new_ruler_position(cx: &mut TestAppCont
             Some("Time range · 1 track · 00:01.375–00:01.500")
         );
         w.press("shift-right", cx);
-        seek_ruler(w, cx, 2. / 16.);
+        seek_beat(w, cx, &view, 4.);
         w.press("shift-left", cx);
         assert_eq!(
             w.find("inspector-time-range").label(),
@@ -427,9 +445,9 @@ async fn keyboard_range_copy_split_and_confirm_paste_preserve_gaps_and_undo_in_o
     let (h, view) = open(cx).await;
     // A and C contain source audio; the copied region's middle row is empty.
     // At the destination only that empty row covers existing audio.
-    for (ix, (name, hz, frames, at)) in [
-        ("A.wav", 44_100, 22_050, 0.5),
-        ("B.wav", 48_000, 96_000, 1.5),
+    for (ix, (name, hz, frames, beat)) in [
+        ("A.wav", 44_100, 22_050, 1.),
+        ("B.wav", 48_000, 96_000, 3.),
         ("C.wav", 48_000, 72_000, 0.),
     ]
     .into_iter()
@@ -437,7 +455,7 @@ async fn keyboard_range_copy_split_and_confirm_paste_preserve_gaps_and_undo_in_o
     {
         let file = wav(dir.path(), name, hz, frames);
         act(cx, h, |w, cx| {
-            drop_files(w, cx, ruler_at(w, at / 16.), vec![file])
+            drop_files(w, cx, ruler_at_beat(w, view.read(cx), beat), vec![file])
         });
         wait_for_clips(cx, h, &view, ix + 1).await;
     }
@@ -455,7 +473,7 @@ async fn keyboard_range_copy_split_and_confirm_paste_preserve_gaps_and_undo_in_o
     act(cx, h, |w, cx| {
         w.press("f4", cx);
         w.click(header_target(top), cx);
-        seek_ruler(w, cx, 0.25 / 16.);
+        seek_beat(w, cx, &view, 0.5);
         w.press("2", cx);
         for _ in 0..8 {
             w.press("shift-right", cx);
@@ -494,7 +512,7 @@ async fn keyboard_range_copy_split_and_confirm_paste_preserve_gaps_and_undo_in_o
         assert_clip(view.read(cx), c, bottom, 0. ..1.5, 0. ..1.5);
         // Selecting a track and seeking does not retarget the copied rectangle.
         w.click(header_target(top), cx);
-        seek_ruler(w, cx, 2. / 16.);
+        seek_beat(w, cx, &view, 4.);
     });
     let revision = cx.update(|cx| view.read(cx).session.revision());
     act(cx, h, |w, cx| {
@@ -586,14 +604,15 @@ async fn confirming_paste_during_playback_uses_the_invocation_cursor_and_resumes
             .bounds()
             .center()
             .y;
-        drop_files(w, cx, point(ruler_at(w, 1. / 16.).x, y), vec![destination]);
+        let x = ruler_at_beat(w, view.read(cx), 2.).x;
+        drop_files(w, cx, point(x, y), vec![destination]);
     });
     wait_for_clips(cx, h, &view, 2).await;
     let copied = cx.update(|cx| view.read(cx).session.clips()[0].id());
     act(cx, h, |w, cx| {
         w.click(clip_target(copied), cx);
         w.press(COPY, cx);
-        seek_ruler(w, cx, 1.25 / 16.);
+        seek_beat(w, cx, &view, 2.5);
         w.press("space", cx);
     });
     assert!(render(&mut output, 6_000) < -0.1);

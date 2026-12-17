@@ -628,7 +628,7 @@ impl FoilApp {
         let view = view.clone();
         Button::new(("history-checkpoint-row", id.get()))
             .ghost()
-            .small()
+            .xsmall()
             .tab_stop(false)
             .role(Role::ListBoxOption)
             .selected(self.comparison.versions.checkpoint == Some(id))

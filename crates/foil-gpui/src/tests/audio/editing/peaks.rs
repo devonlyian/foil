@@ -11,7 +11,7 @@ use foil_project::{
 };
 
 use super::super::*;
-use super::{COPY, PASTE, clip_target, latest_edit, next_frame};
+use super::{COPY, PASTE, clip_target, latest_edit, next_frame, seek_beat};
 use crate::{editor::gutter, theme::unit, timeline::TimeAxis, waveforms::WaveSpan};
 
 const SILENCE: Peak = Peak { min: 0., max: 0. };
@@ -48,9 +48,22 @@ fn source_steps(app: &FoilApp, id: ClipId) -> usize {
         .source_steps(media_id(app, id))
 }
 
-fn seek_beat(w: &mut Window, cx: &mut App, app: &Entity<FoilApp>, beat: f64) {
-    let vp = app.read(cx).time.viewport();
-    seek_ruler(w, cx, ((beat - vp.first) / vp.span) as f32);
+fn zoom_out_to_coarse_arrange(w: &mut Window, cx: &mut App, view: &Entity<FoilApp>, id: ClipId) {
+    seek_beat(w, cx, view, 0.);
+    let app = view.read(cx);
+    let clip = app.session.clip(id).unwrap();
+    let beats = clip.beat_range(app.session.tempo());
+    let frames = clip.source_frame_bounds().unwrap();
+    let frames_per_beat = (frames.end - frames.start) / (beats.end - beats.start);
+    let ruler_pixels = f64::from(f32::from(w.find("timeline-ruler").bounds().size.width))
+        * f64::from(w.scale_factor());
+    while level_for_frames_per_pixel(
+        frames_per_beat * view.read(cx).time.viewport().span / ruler_pixels,
+    ) == 0
+    {
+        assert!(view.read(cx).time.viewport().zoom_available(-1));
+        w.press("-", cx);
+    }
 }
 
 fn open_edit_at_frame_zoom(w: &mut Window, cx: &mut App, app: &Entity<FoilApp>, id: ClipId) {
@@ -171,7 +184,7 @@ async fn short_waveform_does_not_starve_other_tracks_at_maximum_zoom_out(cx: &mu
     cx.simulate_window_scale_factor_change(h, 2.);
     act(cx, h, |w, cx| {
         seek_ruler(w, cx, 0.);
-        for _ in 0..4 {
+        while view.read(cx).time.viewport().zoom_available(-1) {
             w.press("-", cx);
         }
         assert_eq!(view.read(cx).time.viewport().span, 512.);
@@ -306,10 +319,7 @@ async fn coarse_arrange_edges_are_shared_by_pasted_clips_without_rescanning_othe
         let clips = view.read(cx).session.clips();
         (clips[0].id(), clips[1].id())
     });
-    act(cx, h, |w, cx| {
-        seek_ruler(w, cx, 0.);
-        w.press("-", cx);
-    });
+    act(cx, h, |w, cx| zoom_out_to_coarse_arrange(w, cx, &view, id));
     wait_for_waveforms(cx, h).await;
     act(cx, h, |w, cx| {
         assert!(assert_waveform(w, view.read(cx), id, Surface::Arrange, IMPULSES) > 0);
@@ -334,9 +344,8 @@ async fn coarse_arrange_edges_are_shared_by_pasted_clips_without_rescanning_othe
                 max: 0.25,
             },
         );
-        seek_ruler(w, cx, 0.);
         w.press("0", cx);
-        w.press("-", cx);
+        zoom_out_to_coarse_arrange(w, cx, &view, id);
         w.press("n", cx);
     });
     wait_for_waveforms(cx, h).await;

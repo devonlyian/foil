@@ -4,23 +4,31 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, App, Context, IntoElement, KeyBinding, NoAction, ParentElement, Role, SharedString,
-    Styled, TestSupportExt, Window, actions,
+    App, BoxShadow, Context, Div, FontWeight, KeyBinding, NoAction, ParentElement, Role,
+    SharedString, Styled, TestSupportExt, Window, actions,
     assets::IconName,
     base::TestTextExt as _,
     component::{
-        Disableable as _, Selectable as _, Sizable as _,
+        Disableable as _, Icon, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
-        label::Label,
     },
+    div, point,
     prelude::{FluentBuilder as _, InteractiveElement as _, StatefulInteractiveElement as _},
+    px,
 };
 
 use crate::{
-    arrange::{FoilApp, button, column, row},
-    layout::Layout,
-    messages::{recording as rec, transport as m},
-    theme::{MONO, palette, unit},
+    arrange::{FoilApp, chrome_group, column, row},
+    layout::{
+        Layout, TOOLBAR_CONTROL_HEIGHT, TRANSPORT_BUTTON_WIDTH, TRANSPORT_COMPACT_BUTTON_WIDTH,
+        TRANSPORT_NARROW_BUTTON_WIDTH, TRANSPORT_PANEL_HEIGHT, TRANSPORT_PANEL_WIDTH,
+        TRANSPORT_POSITION_WIDTH,
+    },
+    messages::{Locale, output, recording as rec, transport as m},
+    theme::{
+        BAR_CAPTION_SIZE, CAPTION_SIZE, DISPLAY_SIZE, Palette, VALUE_SIZE, numeric_font, palette,
+        unit,
+    },
 };
 
 use foil_project::{session::RANGE, time::Time};
@@ -495,18 +503,27 @@ impl FoilApp {
         cx.notify();
     }
 
-    pub(crate) fn transport_controls(&self, l: Layout, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn transport_controls(&self, l: Layout, cx: &mut Context<Self>) -> Div {
         let demo = self.session.is_demo();
         let empty = !demo && self.play_end_beat() == 0.;
         let p = palette(cx);
+        let locale = Locale::get(cx);
+        let tempo = *self.session.tempo();
         let playing = self.transport.playing || self.music_audition_playing();
         let recording = self.recording_busy();
         let compact = l.compact_transport();
         let hide_secondary = recording && !l.transport_click();
+        let width = if !l.transport_click() {
+            TRANSPORT_NARROW_BUTTON_WIDTH
+        } else if compact {
+            TRANSPORT_COMPACT_BUTTON_WIDTH
+        } else {
+            TRANSPORT_BUTTON_WIDTH
+        };
         let midi_mode = self.midi_recording_mode();
-        let midi_summary = midi_mode.zip(self.midi_route()).map(|(mode, route)| {
-            rec::midi_summary(crate::messages::Locale::get(cx), &route.source, mode)
-        });
+        let midi_summary = midi_mode
+            .zip(self.midi_route())
+            .map(|(mode, route)| rec::midi_summary(locale, &route.source, mode));
         let midi_monitor = self
             .midi_route()
             .is_some_and(|route| self.midi_monitored(route.track));
@@ -519,100 +536,157 @@ impl FoilApp {
             .audio
             .as_ref()
             .is_some_and(|audio| !audio.project_ready || audio.status.panic_latched);
+        let range = if demo { RANGE } else { self.audio_loop_beats() };
         let loop_tooltip = if empty {
             m::EMPTY_PLAY.text(cx).into()
         } else if demo {
             m::LOOP_RANGE.text(cx).into()
         } else {
-            let range = self.audio_loop_beats();
-            m::loop_bounds(
-                crate::messages::Locale::get(cx),
-                *self.session.tempo(),
-                range.start,
-                range.end,
-            )
+            m::loop_bounds(locale, tempo, range.start, range.end)
         };
         let position = SharedString::from(self.transport.position());
-        let elapsed = SharedString::from(self.transport.elapsed_time(self.session.tempo().bpm()));
+        let elapsed = SharedString::from(self.transport.elapsed_time(tempo.bpm()));
+        let playback_status = if let Some(audio) = &self.audio {
+            if audio.status.panic_latched {
+                output::MUTED.text(cx)
+            } else {
+                output::state(locale, audio.status.state)
+            }
+        } else {
+            output::state(
+                locale,
+                if playing {
+                    foil_audio::PlaybackState::Playing
+                } else {
+                    foil_audio::PlaybackState::Stopped
+                },
+            )
+        };
         let (play_icon, play_label) = if playing {
             (IconName::Pause, m::PAUSE.text(cx))
         } else {
             (IconName::Play, m::PLAY.text(cx))
         };
+        let play_tooltip = if empty {
+            m::EMPTY_PLAY.text(cx)
+        } else if audio_unavailable {
+            m::AUDIO_UNAVAILABLE.text(cx)
+        } else if at_end && !playing {
+            m::PLAY_AT_END.text(cx)
+        } else {
+            play_label
+        };
+        let record_tooltip = midi_summary.clone().unwrap_or_else(|| {
+            if demo {
+                m::RECORD_UNAVAILABLE
+            } else if self.selected_instrument() {
+                m::RECORD
+            } else {
+                rec::RECORD_SHORTCUT
+            }
+            .text(cx)
+            .to_owned()
+        });
+        let (inline_status, panel_status) = if compact && !recording {
+            (recording_status, None)
+        } else {
+            (None, recording_status)
+        };
+        let show_locators = l.inline_audio_output() && panel_status.is_none();
 
         row()
-            .flex_none()
+            .self_start()
+            .h(unit(TRANSPORT_PANEL_HEIGHT))
+            .when(!compact, |d| d.min_w(unit(TRANSPORT_PANEL_WIDTH)))
+            .px_2()
             .gap_2()
+            .justify_between()
+            .rounded(unit(8.))
+            .border_1()
+            .border_color(p.transport)
+            .bg(p.transport_gradient)
+            .shadow(vec![BoxShadow {
+                color: p.transport_highlight,
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
             .child(
                 column()
                     .id("position")
                     .test_support()
                     .role(Role::Label)
+                    .aria_label(position.clone())
                     .aria_value(position.clone())
-                    .w(unit(92.))
-                    .h_10()
-                    .justify_center()
+                    .aria_description(playback_status)
+                    .w(unit(TRANSPORT_POSITION_WIDTH))
                     .items_center()
-                    .rounded_sm()
-                    .bg(p.transport)
-                    .font_family(MONO)
-                    .line_height(unit(16.))
-                    .child(position.clone().test_text(position))
+                    .font(numeric_font())
                     .child(
-                        gpui_kit::div()
-                            .id("elapsed-time")
-                            .test_support()
-                            .role(Role::Label)
-                            .aria_label(elapsed.clone())
-                            .line_height(unit(16.))
-                            .text_color(p.secondary)
-                            .child(elapsed),
+                        div()
+                            .max_w_full()
+                            .text_ellipsis()
+                            .text_size(DISPLAY_SIZE)
+                            .line_height(unit(27.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.toolbar_icon)
+                            .child(position.clone().test_text(position)),
+                    )
+                    .child(
+                        row()
+                            .max_w_full()
+                            .gap_1()
+                            .child(
+                                footer_caption(elapsed.clone(), p)
+                                    .flex_none()
+                                    .id("elapsed-time")
+                                    .test_support()
+                                    .role(Role::Label)
+                                    .aria_label(elapsed),
+                            )
+                            .when_some(inline_status, |d, (status, _)| {
+                                d.child(
+                                    footer_caption(status.clone(), p)
+                                        .min_w_0()
+                                        .id("recording-status")
+                                        .test_support()
+                                        .role(Role::Status)
+                                        .aria_label(status),
+                                )
+                            }),
                     ),
             )
             .child(
                 row()
-                    .gap_1()
-                    .px_1()
-                    .rounded_sm()
-                    .bg(p.transport)
-                    .when(!hide_secondary, |controls| {
-                        controls.child(
-                            (if compact {
-                                transport_icon(
-                                    "return",
-                                    IconName::SkipBack,
-                                    m::RETURN_TO_START.text(cx),
-                                )
-                            } else {
-                                button("return", m::RETURN.text(cx))
-                                    .accessibility_label(m::RETURN_TO_START.text(cx))
-                                    .tab_stop(true)
-                            })
-                            .tooltip(m::RETURN_TO_START.text(cx))
-                            .disabled(recording)
-                            .on_click(cx.listener(|app, _, w, cx| app.return_to_zero(w, cx))),
+                    .when(!hide_secondary, |d| {
+                        d.child(
+                            transport_button("return", m::RETURN_TO_START.text(cx), width)
+                                .icon(Icon::new(IconName::SkipBack).size(unit(18.)))
+                                .text_color(p.toolbar_icon)
+                                .tooltip(m::RETURN_TO_START.text(cx))
+                                .disabled(recording)
+                                .on_click(cx.listener(|app, _, w, cx| app.return_to_zero(w, cx))),
                         )
                     })
                     .child(
-                        transport_icon("stop", IconName::Square, m::STOP.text(cx))
+                        transport_button("stop", m::STOP.text(cx), width)
+                            .child(div().size(unit(20.)).rounded(unit(3.)).bg(
+                                if !playing && !recording && !midi_monitor {
+                                    p.stopped
+                                } else {
+                                    p.toolbar_icon
+                                },
+                            ))
                             .tooltip(m::STOP.text(cx))
-                            .when(!playing && !recording && !midi_monitor, |b| {
-                                b.text_color(p.stopped)
-                            })
                             .on_click(cx.listener(|app, _, _, cx| app.stop_playback(cx))),
                     )
                     .child(
-                        transport_icon("play", play_icon, play_label)
+                        transport_button("play", play_label, width)
+                            .icon(Icon::new(play_icon).size(unit(23.)))
+                            .text_color(p.toolbar_icon)
                             .selected(playing)
-                            .tooltip(if empty {
-                                m::EMPTY_PLAY.text(cx)
-                            } else if audio_unavailable {
-                                m::AUDIO_UNAVAILABLE.text(cx)
-                            } else if at_end && !playing {
-                                m::PLAY_AT_END.text(cx)
-                            } else {
-                                play_label
-                            })
+                            .tooltip(play_tooltip)
                             .disabled(recording || empty || audio_unavailable || at_end && !playing)
                             .on_click(cx.listener(|app, _, _, cx| app.toggle_play(cx))),
                     )
@@ -620,124 +694,193 @@ impl FoilApp {
                         column()
                             .items_center()
                             .child(
-                                (if compact {
-                                    transport_icon("record", IconName::Circle, m::RECORD.text(cx))
-                                } else {
-                                    button("record", m::RECORD.text(cx)).tab_stop(true)
-                                })
-                                .toggled(recording)
-                                .selected(recording)
-                                .disabled(demo || recording)
-                                .tooltip(midi_summary.clone().unwrap_or_else(|| {
-                                    if demo {
-                                        m::RECORD_UNAVAILABLE
-                                    } else if self.selected_instrument() {
-                                        m::RECORD
+                                transport_button("record", m::RECORD.text(cx), width)
+                                    .when(midi_summary.is_some(), |b| b.h_6())
+                                    .child(div().size(unit(20.)).rounded_full().bg(if recording {
+                                        p.danger
+                                    } else if demo {
+                                        p.faint
                                     } else {
-                                        rec::RECORD_SHORTCUT
-                                    }
-                                    .text(cx)
-                                    .to_owned()
-                                }))
-                                .on_click(cx.listener(
-                                    |app, _, window, cx| app.request_recording(window, cx),
-                                )),
+                                        p.toolbar_icon
+                                    }))
+                                    .toggled(recording)
+                                    .selected(recording)
+                                    .disabled(demo || recording)
+                                    .tooltip(record_tooltip)
+                                    .on_click(cx.listener(|app, _, window, cx| {
+                                        app.request_recording(window, cx)
+                                    })),
                             )
-                            .when_some(midi_mode.zip(midi_summary), |column, (mode, summary)| {
-                                column.child(
-                                    gpui_kit::div()
+                            .when_some(midi_mode.zip(midi_summary), |d, (mode, summary)| {
+                                d.child(
+                                    div()
                                         .id("midi-recording-mode")
                                         .test_support()
                                         .role(Role::Label)
                                         .aria_label(summary)
-                                        .text_color(p.secondary)
+                                        .text_size(BAR_CAPTION_SIZE)
+                                        .text_color(p.caption)
                                         .child(rec::midi_mode(mode).text(cx)),
                                 )
                             }),
                     )
-                    .when(!hide_secondary, |controls| {
-                        controls.child(
-                            (if compact {
-                                transport_icon("loop", IconName::Repeat, m::LOOP.text(cx))
-                            } else {
-                                button(
-                                    "loop",
-                                    if looping {
-                                        m::LOOP_ON.text(cx)
-                                    } else {
-                                        m::LOOP_OFF.text(cx)
-                                    },
-                                )
-                                .accessibility_label(m::LOOP.text(cx))
-                                .tab_stop(true)
-                            })
-                            .selected(looping)
-                            .toggled(looping)
-                            .disabled(empty || recording)
-                            .tooltip(loop_tooltip)
-                            .on_click(cx.listener(|app, _, w, cx| app.toggle_loop_control(w, cx))),
+                    .when(!hide_secondary, |d| {
+                        d.child(
+                            transport_button("loop", m::LOOP.text(cx), width)
+                                .icon(Icon::new(IconName::Repeat).size(unit(width - 4.)))
+                                .text_color(p.toolbar_icon)
+                                .selected(looping)
+                                .toggled(looping)
+                                .when(looping, |b| {
+                                    b.bg(p.tool_selected).text_color(p.tool_selected_icon)
+                                })
+                                .disabled(empty || recording)
+                                .tooltip(loop_tooltip)
+                                .on_click(
+                                    cx.listener(|app, _, w, cx| app.toggle_loop_control(w, cx)),
+                                ),
                         )
                     }),
             )
-            .when_some(recording_status, |d, (status, elapsed)| {
+            .when(show_locators, |d| {
+                let locator = |id: &'static str, letter, label, beat| {
+                    let position =
+                        m::subgrid_time(tempo, beat).unwrap_or_else(|| m::loop_position(beat));
+                    row()
+                        .id(id)
+                        .test_support()
+                        .gap_2()
+                        .role(Role::Label)
+                        .aria_label(label)
+                        .aria_value(position.clone())
+                        .child(
+                            div()
+                                .text_size(CAPTION_SIZE)
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.caption)
+                                .child(letter),
+                        )
+                        .child(
+                            div()
+                                .font(numeric_font())
+                                .text_size(VALUE_SIZE)
+                                .text_color(p.value)
+                                .child(position),
+                        )
+                };
+                d.child(
+                    column()
+                        .line_height(unit(15.))
+                        .child(locator(
+                            "loop-start-position",
+                            "L",
+                            m::LOOP_START.text(cx),
+                            range.start,
+                        ))
+                        .child(locator(
+                            "loop-end-position",
+                            "R",
+                            m::LOOP_END.text(cx),
+                            range.end,
+                        )),
+                )
+            })
+            .when_some(panel_status, |d, (status, elapsed)| {
                 let label = if elapsed.is_empty() {
                     status.clone()
                 } else {
                     format!("{status} · {elapsed}")
                 };
                 d.child(
-                    column()
+                    footer_value_caption(status, elapsed, p)
                         .id("recording-status")
                         .test_support()
                         .role(Role::Status)
                         .aria_label(label)
-                        .w(unit(136.))
-                        .flex_none()
-                        .child(status)
-                        .child(
-                            gpui_kit::div()
-                                .font_family(MONO)
-                                .text_color(p.secondary)
-                                .child(elapsed),
-                        ),
+                        .w(unit(128.)),
                 )
             })
-            .when(!recording, |d| {
-                d.child(
-                    row()
-                        .gap_2()
-                        .font_family(MONO)
-                        .when(!compact, |r| {
-                            r.child(Label::new(m::METER.text(cx)).text_color(p.secondary))
-                        })
-                        .when(demo && l.transport_key(), |r| {
-                            r.child(Label::new(m::KEY.text(cx)).text_color(p.secondary))
-                        })
+    }
+
+    pub(crate) fn transport_settings(&self, l: Layout, cx: &mut Context<Self>) -> Option<Div> {
+        if self.recording_busy() {
+            return None;
+        }
+        let p = palette(cx);
+        let click = self.recording.click();
+        Some(
+            chrome_group(p)
+                .gap_2()
+                .when(l.transport_click(), |d| {
+                    d.child(footer_value_caption("4/4", m::METER.text(cx), p).px_1())
+                })
+                .child(
+                    column()
+                        .items_center()
+                        .justify_center()
                         .child(self.tempo_field(cx))
-                        .when(l.transport_click() && !demo, |r| {
-                            r.child(
-                                button("click", m::CLICK.text(cx))
-                                    .tab_stop(true)
-                                    .selected(self.recording.click())
-                                    .toggled(self.recording.click())
-                                    .tooltip(m::CLICK.text(cx))
-                                    .on_click(cx.listener(|app, _, _, cx| app.toggle_click(cx))),
-                            )
-                        }),
+                        .child(footer_caption(m::TEMPO_CAPTION.text(cx), p)),
                 )
-            })
-            .into_any_element()
+                .when(l.transport_click() && !self.session.is_demo(), |d| {
+                    d.child(
+                        transport_button("click", m::CLICK.text(cx), TRANSPORT_BUTTON_WIDTH)
+                            .icon(Icon::new(IconName::Metronome).size(unit(20.)))
+                            .text_color(p.toolbar_icon)
+                            .selected(click)
+                            .toggled(click)
+                            .when(click, |b| {
+                                b.bg(p.tool_selected).text_color(p.tool_selected_icon)
+                            })
+                            .tooltip(m::CLICK.text(cx))
+                            .on_click(cx.listener(|app, _, _, cx| app.toggle_click(cx))),
+                    )
+                }),
+        )
     }
 }
 
-fn transport_icon(id: &'static str, icon: IconName, label: &'static str) -> Button {
+// Studio Pro centres values 15.75 pt above their captions inside the 39 pt group.
+pub(crate) const FOOTER_VALUE_LINE: f32 = 16.;
+const FOOTER_CAPTION_LINE: f32 = 15.5;
+
+pub(crate) fn footer_caption(text: impl Into<SharedString>, p: Palette) -> Div {
+    div()
+        .max_w_full()
+        .text_ellipsis()
+        .text_size(BAR_CAPTION_SIZE)
+        .line_height(unit(FOOTER_CAPTION_LINE))
+        .text_color(p.caption)
+        .child(text.into())
+}
+
+pub(crate) fn footer_value_caption(
+    value: impl Into<SharedString>,
+    caption: impl Into<SharedString>,
+    p: Palette,
+) -> Div {
+    column()
+        .items_center()
+        .child(
+            div()
+                .max_w_full()
+                .text_ellipsis()
+                .text_size(VALUE_SIZE)
+                .line_height(unit(FOOTER_VALUE_LINE))
+                .text_color(p.value)
+                .child(value.into()),
+        )
+        .child(footer_caption(caption, p))
+}
+
+fn transport_button(id: &'static str, label: &'static str, width: f32) -> Button {
     Button::new(id)
         .ghost()
         .small()
-        .compact()
-        .size(unit(28.))
+        .size(unit(width))
+        .h(unit(TOOLBAR_CONTROL_HEIGHT))
+        .px_0()
+        .rounded_md()
         .tab_stop(true)
-        .icon(icon)
         .accessibility_label(label)
 }
 

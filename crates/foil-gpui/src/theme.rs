@@ -1,10 +1,13 @@
-use std::{borrow::Cow, sync::LazyLock};
+use std::{
+    borrow::Cow,
+    sync::{Arc, LazyLock},
+};
 
 use anyhow::Context as _;
 use gpui_kit::{
-    App, Font, FontFallbacks, Hsla, Rems,
+    App, Background, Font, FontFallbacks, FontFeatures, Hsla, Rems,
     component::{Colorize as _, Theme, ThemeMode},
-    font, px, rems, rgb,
+    font, linear_color_stop, linear_gradient, px, rems, rgb,
 };
 
 use foil_project::session::ChannelId;
@@ -15,8 +18,22 @@ pub(crate) const TITLE: &str = "Plus Jakarta Sans";
 pub(crate) const KOREAN: &str = "Wanted Sans";
 pub(crate) const MONO: &str = "JetBrains Mono";
 
-pub(crate) const LABEL_SIZE: Rems = unit(12.);
-pub(crate) const BODY_SIZE: Rems = unit(14.);
+// Text sizes measured from Studio Pro 8.1.1 (ink heights of Hangul and Latin digits at 2x).
+/// Captions above toolbar values and ruler beat numbers.
+pub(crate) const CAPTION_SIZE: Rems = unit(10.);
+/// Ruler bar numbers.
+pub(crate) const RULER_TEXT_SIZE: Rems = unit(11.);
+/// Captions under bottom bar values (박자, 템포, 퍼포먼스).
+pub(crate) const BAR_CAPTION_SIZE: Rems = unit(11.5);
+pub(crate) const LABEL_SIZE: Rems = unit(11.);
+/// Panel, list, button and menu text.
+pub(crate) const BODY_SIZE: Rems = unit(12.);
+/// Bottom bar values (4/4, 120.00, 44.1 kHz, locators).
+pub(crate) const VALUE_SIZE: Rems = unit(13.);
+/// Main transport time display.
+pub(crate) const DISPLAY_SIZE: Rems = unit(26.);
+pub(crate) const TOOLBAR_ICON_SIZE: Rems = unit(18.);
+pub(crate) const TOOLBAR_CONTROL_RADIUS: Rems = unit(6.);
 const CONTROL_RADIUS: Rems = unit(4.);
 const OVERLAY_RADIUS: Rems = unit(8.);
 
@@ -30,6 +47,17 @@ pub(crate) fn body_font() -> Font {
     Font {
         fallbacks: Some(FALLBACKS.clone()),
         ..font(BODY)
+    }
+}
+
+/// Body font with tabular figures: Studio Pro shows positions and tempo in its proportional UI face,
+/// and fixed-width digits keep running counters from shifting.
+pub(crate) fn numeric_font() -> Font {
+    static FEATURES: LazyLock<FontFeatures> =
+        LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
+    Font {
+        features: FEATURES.clone(),
+        ..body_font()
     }
 }
 
@@ -81,9 +109,16 @@ pub(crate) struct Palette {
     pub(crate) hairline: Hsla,
     pub(crate) outline: Hsla,
     pub(crate) text: Hsla,
+    /// Bright value text in the toolbar and bottom bar.
+    pub(crate) value: Hsla,
+    /// Captions under or above values.
+    pub(crate) caption: Hsla,
     pub(crate) secondary: Hsla,
     pub(crate) faint: Hsla,
     pub(crate) header: Hsla,
+    pub(crate) browser_tab_rule: Hsla,
+    pub(crate) browser_tab_highlight: Hsla,
+    pub(crate) browser_tab_separator: Hsla,
     pub(crate) ruler: Hsla,
     pub(crate) ruler_rule: Hsla,
     pub(crate) overview: Hsla,
@@ -96,13 +131,20 @@ pub(crate) struct Palette {
     pub(crate) grid_bar: Hsla,
     pub(crate) playhead: Hsla,
     pub(crate) tool_selected: Hsla,
+    pub(crate) toolbar_icon: Hsla,
+    pub(crate) tool_selected_icon: Hsla,
+    pub(crate) toolbar_caret: Hsla,
     pub(crate) gutter: Hsla,
     pub(crate) gutter_edge: Hsla,
     pub(crate) gutter_grip: Hsla,
     pub(crate) section: Hsla,
     pub(crate) footer: Hsla,
-    pub(crate) footer_group: Hsla,
+    /// Fill and bottom highlight of toolbar and bottom bar groups.
+    pub(crate) group: Hsla,
+    pub(crate) group_highlight: Hsla,
     pub(crate) transport: Hsla,
+    pub(crate) transport_gradient: Background,
+    pub(crate) transport_highlight: Hsla,
     pub(crate) stopped: Hsla,
     pub(crate) console: Hsla,
     pub(crate) main_strip: Hsla,
@@ -180,9 +222,14 @@ static DARK: LazyLock<Palette> = LazyLock::new(|| Palette {
     hairline: color(0x292D2F),
     outline: color(0x292D2F),
     text: color(0xD7D8D9),
+    value: color(0xF0F2F2),
+    caption: color(0xBDBFC1),
     secondary: color(0xA5A6A7),
     faint: color(0x777B7F),
     header: color(0x272A2D),
+    browser_tab_rule: color(0x3B3F42),
+    browser_tab_highlight: color(0x4C5156),
+    browser_tab_separator: color(0x212325),
     ruler: color(0x2B2D2F),
     ruler_rule: color(0x1E2023),
     overview: color(0x3B3F43),
@@ -195,13 +242,23 @@ static DARK: LazyLock<Palette> = LazyLock::new(|| Palette {
     grid_bar: color(0x414447),
     playhead: color(0xB2B2B2),
     tool_selected: color(0x0069CC),
+    toolbar_icon: color(0xCBCBCB),
+    tool_selected_icon: color(0xFFFFFF),
+    toolbar_caret: color(0x8E8F91),
     gutter: color(0x212325),
     gutter_edge: color(0x0A0C0D),
     gutter_grip: color(0x3C678E),
     section: color(0x222325),
     footer: color(0x373A3D),
-    footer_group: color(0x323538),
+    group: color(0x323538),
+    group_highlight: color(0x585B5D),
     transport: color(0x1A1D23),
+    transport_gradient: linear_gradient(
+        180.,
+        linear_color_stop(color(0x14161A), 0.),
+        linear_color_stop(color(0x1C2025), 1.),
+    ),
+    transport_highlight: color(0x5A5E61),
     stopped: color(0x339CFF),
     console: color(0x26282B),
     main_strip: color(0x2E3236),
@@ -227,9 +284,14 @@ static LIGHT: LazyLock<Palette> = LazyLock::new(|| Palette {
     hairline: color(0xCDD1D9),
     outline: color(0xB4BAC6),
     text: color(0x1B1E26),
+    value: color(0x111318),
+    caption: color(0x3D4352),
     secondary: color(0x525969),
     faint: color(0x8A91A0),
     header: color(0xE6E8EC),
+    browser_tab_rule: color(0xB4BAC6),
+    browser_tab_highlight: color(0xF7F8F9),
+    browser_tab_separator: color(0x9CA3B0),
     ruler: color(0xE6E8EC),
     ruler_rule: color(0xCDD1D9),
     overview: color(0xD5D9E0),
@@ -242,13 +304,23 @@ static LIGHT: LazyLock<Palette> = LazyLock::new(|| Palette {
     grid_bar: color(0xB4BAC6),
     playhead: color(0x1B1E26),
     tool_selected: color(0xD0D5DE),
+    toolbar_icon: color(0x3D4352),
+    tool_selected_icon: color(0x111318),
+    toolbar_caret: color(0x525969),
     gutter: color(0xD5D9E0),
     gutter_edge: color(0xB4BAC6),
     gutter_grip: color(0x525969),
     section: color(0xD5D9E0),
     footer: color(0xE6E8EC),
-    footer_group: color(0xF7F8F9),
+    group: color(0xF7F8F9),
+    group_highlight: color(0xFFFFFF),
     transport: color(0xD5D9E0),
+    transport_gradient: linear_gradient(
+        180.,
+        linear_color_stop(color(0xF7F8F9), 0.),
+        linear_color_stop(color(0xE0E3E8), 1.),
+    ),
+    transport_highlight: color(0xFFFFFF),
     stopped: color(0x245FCA),
     console: color(0xE6E8EC),
     main_strip: color(0xD5D9E0),

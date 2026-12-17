@@ -12,7 +12,7 @@ use foil_project::{
 };
 
 use super::super::*;
-use super::{Edit, next_frame};
+use super::{Edit, beat_fraction, next_frame};
 use crate::import::check_file;
 
 const RATE: u32 = 48_000;
@@ -220,17 +220,18 @@ fn link(w: &mut Window, cx: &mut App, other: ChannelId) {
     assert!(w.try_find("link-tracks-dialog").is_none());
 }
 
-fn wave_at(w: &Window, take: TakeId, seconds: f32) -> Point<Pixels> {
-    // At 120 BPM and the default 32-beat viewport, the right edge is 16 seconds.
+fn wave_at(w: &Window, app: &FoilApp, take: TakeId, seconds: f64) -> Point<Pixels> {
     let wave = w.find(format!("take-wave-{}", take.get()));
     let b = wave.bounds();
     assert!(wave.visible(), "wave {} is clipped: {b:?}", take.get());
-    point(b.left() + b.size.width * (seconds / 16.), b.center().y)
+    let fraction = beat_fraction(app, app.session.tempo().beat_at(at(seconds)));
+    point(b.left() + b.size.width * fraction, b.center().y)
 }
 
-fn swipe(w: &mut Window, cx: &mut App, take: TakeId, start: f32, end: f32) {
-    let from = wave_at(w, take, start);
-    let to = wave_at(w, take, end);
+fn swipe(w: &mut Window, cx: &mut App, view: &Entity<FoilApp>, take: TakeId, start: f64, end: f64) {
+    let app = view.read(cx);
+    let from = wave_at(w, app, take, start);
+    let to = wave_at(w, app, take, end);
     w.pointer_down(from, MouseButton::Left, cx);
     w.pointer_move(to, Some(MouseButton::Left), cx);
     w.pointer_up(to, MouseButton::Left, cx);
@@ -288,7 +289,7 @@ async fn linked_swipes_use_lane_position_and_change_both_tracks_in_one_undo(
         assert!(w.find("active-comp").visible());
         let count = history(view.read(cx));
         let beat = view.read(cx).transport.beat;
-        swipe(w, cx, a2, 1.75, 1.25);
+        swipe(w, cx, &view, a2, 1.75, 1.25);
         let app = view.read(cx);
         assert_eq!(history(app), count + 1);
         assert_eq!(source_at(app, a, 1.5), (a2, at(2.)));
@@ -296,8 +297,8 @@ async fn linked_swipes_use_lane_position_and_change_both_tracks_in_one_undo(
         assert_eq!(app.transport.beat, beat);
         link(w, cx, b);
         assert_eq!(history(view.read(cx)), count + 1);
-        let from = wave_at(w, a2, 2.);
-        let to = wave_at(w, a2, 2.5);
+        let from = wave_at(w, view.read(cx), a2, 2.);
+        let to = wave_at(w, view.read(cx), a2, 2.5);
         w.pointer_down(from, MouseButton::Left, cx);
         w.pointer_move(to, Some(MouseButton::Left), cx);
         w.render_frame(cx);
@@ -360,7 +361,7 @@ async fn missing_uncovered_and_offline_linked_lanes_never_partially_replace_the_
     act(cx, h, |w, cx| {
         link(w, cx, b);
         let count = history(view.read(cx));
-        swipe(w, cx, a2, 0.25, 0.75);
+        swipe(w, cx, &view, a2, 0.25, 0.75);
         reject(view.read(cx), count, "does not cover the selection");
         // Navigate down to the virtual lane even when not all rows fit the dock.
         w.press("down", cx);
@@ -389,7 +390,7 @@ async fn missing_uncovered_and_offline_linked_lanes_never_partially_replace_the_
         assert!(w.try_find("unlink-tracks").is_none());
         link(w, cx, b);
         let count = history(view.read(cx));
-        swipe(w, cx, a2, 1.5, 2.);
+        swipe(w, cx, &view, a2, 1.5, 2.);
         reject(view.read(cx), count, "is offline");
         assert_eq!(source_at(view.read(cx), a, 1.75), (a3, at(2.75)));
         assert_eq!(source_at(view.read(cx), b, 1.75), (b1, at(1.75)));
@@ -423,8 +424,8 @@ async fn take_gestures_cancel_on_escape_focus_and_stale_revision_and_survive_cli
     show_from_menu(cx, h).await;
     act(cx, h, |w, cx| {
         let count = history(view.read(cx));
-        let from = wave_at(w, a2, 1.);
-        let to = wave_at(w, a2, 2.);
+        let from = wave_at(w, view.read(cx), a2, 1.);
+        let to = wave_at(w, view.read(cx), a2, 2.);
         w.pointer_down(from, MouseButton::Left, cx);
         w.pointer_move(to, Some(MouseButton::Left), cx);
         w.press("escape", cx);
@@ -538,13 +539,21 @@ async fn inactive_waveforms_and_preserved_originals_remain_available(cx: &mut Te
         let wave = w.find(format!("take-wave-{}", a2.get())).bounds();
         let start = RATE as u64 / 2;
         let end = start + 4 * RATE as u64;
+        let tempo = app.session.tempo();
+        let range = take.time_range();
+        let beats = tempo.beat_at(range.start)..tempo.beat_at(range.end);
+        let vp = app.time.viewport();
+        let visible = beats.start.max(vp.first)..beats.end.min(vp.first + vp.span);
+        let pixels = f64::from(f32::from(wave.size.width) * w.scale_factor())
+            * (visible.end - visible.start)
+            / vp.span;
         let level = crate::waveforms::WaveSpan::from_frames(
             take.media(),
             start as f64..end as f64,
             start..end,
-            &(0. ..8.),
-            0. ..8.,
-            f64::from(f32::from(wave.size.width) * w.scale_factor() / 4.),
+            &beats,
+            visible,
+            pixels,
         )
         .unwrap();
         level
@@ -568,7 +577,7 @@ async fn inactive_waveforms_and_preserved_originals_remain_available(cx: &mut Te
                 .unwrap();
             app.execute(Command::Set(active.param(), -4.), w, cx);
         });
-        swipe(w, cx, a2, 1.5, 2.);
+        swipe(w, cx, &view, a2, 1.5, 2.);
         let original = view
             .read(cx)
             .session
@@ -625,7 +634,7 @@ async fn a_reopened_comp_renders_and_exports_the_same_take_boundary(cx: &mut Tes
         w.press("down", cx);
         w.press("down", cx);
         next_frame(w, cx);
-        swipe(w, cx, a3, 2., 4.);
+        swipe(w, cx, &view, a3, 2., 4.);
         let app = view.read(cx);
         assert_eq!(source_at(app, a, 1.999), (a1, at(1.999)));
         assert_eq!(source_at(app, a, 2.), (a3, at(3.)));

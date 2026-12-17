@@ -27,9 +27,9 @@ use gpui_kit::{
 use super::{BrowserTab, FirstFile, LastFile, NextFile, OpenFile, PlaceFile, PreviousFile};
 use crate::{
     arrange::{FoilApp, button, column, row},
-    layout::Side,
+    layout::{BROWSER_INSET, BROWSER_ROW_HEIGHT, Side},
     messages::{self as m, Locale, Notice, browser as copy, display_path, notice},
-    theme::{MONO, palette, unit},
+    theme::{BAR_CAPTION_SIZE, MONO, palette, unit},
 };
 
 fn status_label(
@@ -865,14 +865,14 @@ impl FoilApp {
             )
             .flex_1()
             .min_h_0()
-            .gap_2()
+            .gap_1()
             .child(
                 row()
-                    .px_3()
+                    .px(unit(BROWSER_INSET))
                     .gap_1()
                     .child(
                         button("browser-choose-folder", copy::CHOOSE.text(cx))
-                            .small()
+                            .xsmall()
                             .disabled(self.browser_picker_open() || self.import.busy())
                             .on_click(cx.listener(|app, _, window, cx| {
                                 app.choose_browser_root(window, cx)
@@ -880,7 +880,7 @@ impl FoilApp {
                     )
                     .child(
                         button("browser-refresh-folder", copy::REFRESH.text(cx))
-                            .small()
+                            .xsmall()
                             .disabled(files.root.is_none() || self.browser_picker_open())
                             .on_click(cx.listener(|app, _, window, cx| {
                                 app.refresh_browser_files(window, cx)
@@ -889,7 +889,7 @@ impl FoilApp {
                     .when(files.scope.is_some(), |row| {
                         row.child(
                             button("browser-parent-folder", copy::UP.text(cx))
-                                .small()
+                                .xsmall()
                                 .on_click(cx.listener(|app, _, window, cx| {
                                     app.open_browser_parent(window, cx)
                                 })),
@@ -900,24 +900,23 @@ impl FoilApp {
                 let name: SharedString = display_path(path).to_string().into();
                 d.child(
                     div()
-                        .px_3()
-                        .text_xs()
-                        .text_color(p.secondary)
+                        .px(unit(BROWSER_INSET))
+                        .text_size(BAR_CAPTION_SIZE)
+                        .text_color(p.caption)
                         .truncate()
                         .child(name),
                 )
             })
             .when_some(files.scan_error.as_ref(), |d, error| {
-                d.child(status_label("browser-folder-error", error.render(cx), p.text).mx_3())
+                d.child(
+                    status_label("browser-folder-error", error.render(cx), p.text)
+                        .mx(unit(BROWSER_INSET)),
+                )
             })
             .when(files.scan.task.is_some(), |d| {
                 d.child(
-                    status_label(
-                        "browser-folder-loading",
-                        copy::LOADING.text(cx),
-                        p.secondary,
-                    )
-                    .mx_3(),
+                    status_label("browser-folder-loading", copy::LOADING.text(cx), p.caption)
+                        .mx(unit(BROWSER_INSET)),
                 )
             })
             .when(
@@ -927,7 +926,10 @@ impl FoilApp {
                         || copy::CHOOSE_HINT.text(cx).into(),
                         |path| copy::empty(Locale::get(cx), path, searching),
                     );
-                    d.child(status_label("browser-folder-empty", message, p.secondary).mx_3())
+                    d.child(
+                        status_label("browser-folder-empty", message, p.caption)
+                            .mx(unit(BROWSER_INSET)),
+                    )
                 },
             )
             .child(
@@ -962,11 +964,11 @@ impl FoilApp {
             .when(place.is_some(), |d| {
                 d.child(
                     row()
-                        .px_3()
+                        .px(unit(BROWSER_INSET))
                         .gap_2()
                         .child(
                             button("browser-place-file", copy::ADD.text(cx))
-                                .small()
+                                .xsmall()
                                 .disabled(!self.allows_import())
                                 .on_click(cx.listener(|app, _, window, cx| {
                                     app.place_browser_file(window, cx)
@@ -988,10 +990,10 @@ impl FoilApp {
                             );
                             row.child(
                                 div()
-                                    .text_xs()
+                                    .text_size(BAR_CAPTION_SIZE)
                                     .min_w_0()
                                     .truncate()
-                                    .text_color(p.secondary)
+                                    .text_color(p.caption)
                                     .child(label),
                             )
                         }),
@@ -1021,8 +1023,8 @@ impl FoilApp {
         let mut item = div()
             .id(Arc::clone(&file.path))
             .w_full()
-            .px_3()
-            .pl(unit(12. + file.depth.min(10) as f32 * 12.));
+            .px(unit(BROWSER_INSET))
+            .pl(unit(BROWSER_INSET + file.depth.min(10) as f32 * 12.));
         if !directory && self.allows_import() {
             item = item.on_drag(
                 ExternalPaths([file.path.to_path_buf()].into_iter().collect()),
@@ -1031,15 +1033,16 @@ impl FoilApp {
         }
         item.child(
             button("browser-file-row", "")
-                .small()
+                .xsmall()
                 .w_full()
-                .h_7()
+                .h(unit(BROWSER_ROW_HEIGHT))
                 .justify_start()
                 .selected(selected)
                 .accessibility_label(file.title.clone())
                 .tooltip(file.title.clone())
                 .child(
                     row()
+                        .flex_1()
                         .min_w_0()
                         .gap_1()
                         .child(div().w_3().flex_none().child(prefix))
@@ -1067,17 +1070,17 @@ impl FoilApp {
         let source = match files.source.as_ref() {
             Some(Ok(source)) => source,
             Some(Err(error)) => {
-                return div().px_3().child(status_label(
+                return div().px(unit(BROWSER_INSET)).child(status_label(
                     "browser-file-error",
                     error.render(cx),
                     p.text,
                 ));
             }
             None => {
-                return div().px_3().child(status_label(
+                return div().px(unit(BROWSER_INSET)).child(status_label(
                     "browser-file-probing",
                     copy::PROBING.text(cx),
-                    p.secondary,
+                    p.caption,
                 ));
             }
         };
@@ -1097,7 +1100,7 @@ impl FoilApp {
                     .map(|error| SharedString::from(error.as_ref()))
             });
         column()
-            .px_3()
+            .px(unit(BROWSER_INSET))
             .py_1()
             .gap_1()
             .border_t_1()
@@ -1106,9 +1109,9 @@ impl FoilApp {
                 row()
                     .justify_between()
                     .gap_1()
-                    .text_xs()
+                    .text_size(BAR_CAPTION_SIZE)
                     .font_family(MONO)
-                    .text_color(p.secondary)
+                    .text_color(p.caption)
                     .child(copy::format(
                         locale,
                         source.channels(),
@@ -1130,7 +1133,7 @@ impl FoilApp {
                             "browser-play-preview",
                             if playing { copy::STOP } else { copy::PREVIEW }.text(cx),
                         )
-                        .small()
+                        .xsmall()
                         .disabled(!playing && blocked.is_some())
                         .on_click(cx.listener(
                             move |app, _, window, cx| {
@@ -1144,7 +1147,7 @@ impl FoilApp {
                     )
                     .child(
                         button("browser-loop-preview", copy::LOOP.text(cx))
-                            .small()
+                            .xsmall()
                             .selected(files.looping)
                             .toggled(files.looping)
                             .on_click(cx.listener(|app, _, _, cx| {
@@ -1163,7 +1166,8 @@ impl FoilApp {
                         div()
                             .flex_none()
                             .font_family(MONO)
-                            .text_xs()
+                            .text_size(BAR_CAPTION_SIZE)
+                            .text_color(p.caption)
                             .child(format!("{:+.1} dB", files.gain_db)),
                     ),
             )
@@ -1174,7 +1178,7 @@ impl FoilApp {
                 d.child(status_label(
                     "browser-preview-blocked",
                     reason.text(cx),
-                    p.secondary,
+                    p.caption,
                 ))
             })
             .when(
@@ -1183,7 +1187,7 @@ impl FoilApp {
                     d.child(status_label(
                         "browser-preview-opening",
                         copy::OPENING.text(cx),
-                        p.secondary,
+                        p.caption,
                     ))
                 },
             )

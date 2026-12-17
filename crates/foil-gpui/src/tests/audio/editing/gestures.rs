@@ -99,9 +99,15 @@ async fn boxed_clips_follow_scrolled_rows_in_either_direction(cx: &mut TestAppCo
     };
     act(cx, h, |w, cx| {
         w.click(clip_key(rows[0].0), cx);
+        let row_height = w
+            .find(format!("timeline-lane-{:?}", rows[0].1))
+            .bounds()
+            .size
+            .height
+            + px(1.);
         w.scroll(
             "timeline-scroll",
-            ScrollDelta::Pixels(point(px(0.), px(-520.))),
+            ScrollDelta::Pixels(point(px(0.), -(row_height * 11.))),
             cx,
         );
         w.simulate_next_frame(cx);
@@ -109,6 +115,50 @@ async fn boxed_clips_follow_scrolled_rows_in_either_direction(cx: &mut TestAppCo
         assert!(w.try_find(clip_key(rows[0].0)).is_none());
         assert!(w.find(clip_key(a)).visible());
         assert!(w.find(clip_key(b)).visible());
+
+        let offset = view.read(cx).lanes.offset().y / row_height;
+        let anchor = lane_at(w, upper, 2.5);
+        let (track, beat) = view.read(cx).lane_hit(anchor, w).unwrap();
+        w.pointer_move(anchor, None, cx);
+        w.press("e", cx);
+        let (zoomed_track, zoomed_beat) = view.read(cx).lane_hit(anchor, w).unwrap();
+        assert_eq!(zoomed_track, track);
+        assert!((zoomed_beat - beat).abs() < 1e-5);
+        w.press("shift-e", cx);
+        let grown = w.find(format!("timeline-lane-{upper:?}")).bounds();
+        assert!(grown.size.height > row_height);
+        assert!(
+            (view.read(cx).lanes.offset().y / (grown.size.height + px(1.)) - offset).abs() < 0.05
+        );
+        assert_eq!(
+            view.read(cx)
+                .lane_hit(point(anchor.x, grown.center().y), w)
+                .unwrap()
+                .0,
+            track
+        );
+        w.change_modifiers(
+            Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        w.scroll(
+            format!("timeline-lane-{upper:?}"),
+            ScrollDelta::Lines(point(0., -1.)),
+            cx,
+        );
+        w.change_modifiers(Modifiers::default(), cx);
+        assert_eq!(
+            w.find(format!("timeline-lane-{upper:?}"))
+                .bounds()
+                .size
+                .height
+                + px(1.),
+            row_height
+        );
+        w.press("0", cx);
         let top_left = lane_at(w, upper, 1.5);
         let bottom_right = lane_at(w, lower, 3.5);
         let revision = view.read(cx).session.revision();
@@ -166,6 +216,54 @@ async fn boxed_clips_follow_scrolled_rows_in_either_direction(cx: &mut TestAppCo
         w.pointer_up(to, MouseButton::Left, cx);
         assert_eq!(view.read(cx).session.revision(), revision + 1);
         assert_span(view.read(cx), b, lower, 4.0..5., 0.0..1.);
+    });
+}
+
+#[gpui_kit::test]
+async fn eraser_previews_group_and_sweep_without_committing_on_cancel(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let stem = wav(dir.path(), "Erase.wav", 48_000, 48_000);
+    let (h, view) = open(cx).await;
+    let rows = place(cx, h, &view, 2., vec![stem; 4]).await;
+    let [(a, track), (b, _), (c, _), (d, _)] = rows[..] else {
+        unreachable!()
+    };
+    act(cx, h, |w, cx| {
+        w.click(clip_key(a), cx);
+        w.change_modifiers(Modifiers::shift(), cx);
+        w.click(clip_key(c), cx);
+        w.change_modifiers(Modifiers::default(), cx);
+        w.press("4", cx);
+
+        let first = clip_bounds(w, a).center();
+        let last = clip_bounds(w, d).center();
+        let revision = view.read(cx).session.revision();
+        w.pointer_down(first, MouseButton::Left, cx);
+        assert_preview(w, &["Erase clips", "2"]);
+        w.pointer_move(last, Some(MouseButton::Left), cx);
+        assert_preview(w, &["Erase clips", "4"]);
+        w.press("escape", cx);
+        w.pointer_up(last, MouseButton::Left, cx);
+        assert_eq!(view.read(cx).session.revision(), revision);
+        assert_eq!(w.find(clip_key(a)).selected(), Some(true));
+        assert_eq!(w.find(clip_key(c)).selected(), Some(true));
+
+        press_and_move(w, cx, first, last);
+        view.update(cx, |app, cx| {
+            app.execute(foil_project::session::Command::Mute(track), w, cx)
+        });
+        w.pointer_up(last, MouseButton::Left, cx);
+        assert_eq!(view.read(cx).session.revision(), revision + 1);
+        assert_eq!(view.read(cx).session.clips().len(), 4);
+
+        w.drag(first, last, cx);
+        let app = view.read(cx);
+        assert!(app.session.clips().is_empty());
+        assert_eq!(app.session.revision(), revision + 2);
+        w.press(UNDO, cx);
+        for id in [a, b, c, d] {
+            assert!(view.read(cx).session.clip(id).is_some());
+        }
     });
 }
 

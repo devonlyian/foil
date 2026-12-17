@@ -25,7 +25,6 @@ mod surface;
 
 actions!(foil_piano, [ToggleKeyboardPerformance]);
 
-const GRID: u64 = MIDI_PPQ / 4;
 const BAR: u64 = MIDI_PPQ * TempoMap::BEATS_PER_BAR as u64;
 const DEFAULT_BARS: u64 = 8;
 const MIDDLE_C: u8 = 60;
@@ -147,8 +146,28 @@ enum Lane {
     Cc,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PianoTool {
+    #[default]
+    Pointer,
+    Paint,
+    Eraser,
+}
+
+impl PianoTool {
+    fn label(self, cx: &App) -> &'static str {
+        let message = match self {
+            Self::Pointer => messages::clip_edit::POINTER,
+            Self::Paint => messages::clip_edit::PAINT,
+            Self::Eraser => messages::clip_edit::ERASER,
+        };
+        message.text(cx)
+    }
+}
+
 struct Draft {
     edit: MidiEdit,
+    inserted: bool,
     clip: Arc<Clip>,
     index: surface::NoteIndex,
 }
@@ -161,6 +180,7 @@ pub(crate) struct PianoState {
     active: Option<EventId>,
     cursor: Cursor,
     lane: Lane,
+    tool: PianoTool,
     strength: u8,
     clipboard: Vec<Event>,
     view: surface::Viewport,
@@ -198,6 +218,7 @@ impl PianoState {
             active: None,
             cursor: Cursor::default(),
             lane: Lane::Velocity,
+            tool: PianoTool::default(),
             strength: 100,
             clipboard: Vec::new(),
             view: surface::Viewport::new(),
@@ -417,7 +438,14 @@ impl FoilApp {
         );
     }
 
-    fn create_midi_clip(
+    pub(crate) fn midi_paint_op(track: ChannelId, start: u64, end: u64, cx: &App) -> MidiOp {
+        MidiOp::AddClip {
+            track,
+            clip: MidiClipInput::new(m::MIDI_CLIP.text(cx), start, end - start, vec![], vec![]),
+        }
+    }
+
+    pub(crate) fn create_midi_clip(
         &mut self,
         operation: MidiOp,
         window: &mut Window,
@@ -498,6 +526,16 @@ impl FoilApp {
         let Some(edit) = self.piano_edit(changes) else {
             return true;
         };
+        self.commit_piano_edit(edit, inserted, window, cx)
+    }
+
+    fn commit_piano_edit(
+        &mut self,
+        edit: MidiEdit,
+        inserted: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let revision = self.session.revision();
         self.execute(Command::Midi(edit), window, cx);
         if self.session.revision() == revision {
@@ -516,6 +554,13 @@ impl FoilApp {
                 .filter(|id| previous.is_none_or(|previous| previous < *id))
                 .collect();
             self.piano.active = added.last().copied();
+            if let Some(event) = events(after).find(|event| Some(event.id()) == self.piano.active) {
+                self.piano.cursor.pulse = event.pulse();
+                match event {
+                    Event::Note(note) => self.piano.cursor.pitch = note.pitch,
+                    Event::Cc(_) => self.piano.lane = Lane::Cc,
+                }
+            }
             self.piano.selected = Arc::new(added);
             cx.notify();
         }
@@ -524,14 +569,31 @@ impl FoilApp {
 
     fn insert_piano_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cursor = self.piano.cursor;
+        let view = self.time.viewport();
+        let Some(clip_start) = self
+            .piano_clip()
+            .and_then(|clip| clip.pulse_range())
+            .map(|range| range.start)
+        else {
+            return;
+        };
+        let start = if view.snap_enabled {
+            let absolute = i128::from(clip_start + cursor.pulse);
+            u64::try_from(view.grid.snap_pulse(absolute) - i128::from(clip_start))
+                .map_err(|_| EditError::ClipBounds)
+        } else {
+            Ok(cursor.pulse)
+        };
         self.apply_piano_changes(
-            Ok(vec![MidiChange::InsertNote(NoteInput::new(
-                0,
-                cursor.pitch,
-                cursor.pulse,
-                GRID,
-                DEFAULT_VELOCITY,
-            ))]),
+            start.map(|start| {
+                vec![MidiChange::InsertNote(NoteInput::new(
+                    0,
+                    cursor.pitch,
+                    start,
+                    view.grid.pulses(),
+                    DEFAULT_VELOCITY,
+                ))]
+            }),
             window,
             cx,
         );
@@ -575,7 +637,7 @@ impl FoilApp {
             .collect()
     }
 
-    fn quantize_piano(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn quantize_piano(&mut self, strength: u8, window: &mut Window, cx: &mut Context<Self>) {
         if !self.music_pointer_allowed(cx) {
             return;
         }
@@ -586,19 +648,23 @@ impl FoilApp {
         else {
             return;
         };
-        let strength = self.piano.strength;
+        if strength == 0 {
+            return;
+        }
+        let grid = self.time.viewport().grid;
         let changes = self.piano_event_changes(|event| {
             let Event::Note(note) = event else {
                 return Ok(None);
             };
             let absolute = i128::from(start + note.start_pulse);
-            let snapped = (absolute + i128::from(GRID / 2)) / i128::from(GRID) * i128::from(GRID);
+            let snapped = grid.snap_pulse(absolute);
             let position =
                 absolute + ((snapped - absolute) * i128::from(strength) + 50).div_euclid(100);
             let mut input = note_input(note);
             input.start_pulse =
                 u64::try_from(position - i128::from(start)).map_err(|_| EditError::ClipBounds)?;
-            Ok(Some(MidiChange::UpdateNote(note.id, input)))
+            Ok((input.start_pulse != note.start_pulse)
+                .then_some(MidiChange::UpdateNote(note.id, input)))
         });
         self.apply_piano_changes(changes, window, cx);
     }

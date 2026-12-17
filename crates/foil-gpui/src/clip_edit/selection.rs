@@ -1,5 +1,5 @@
 use super::RangeEnds;
-use crate::{arrange::FoilApp, layout::Dock};
+use crate::arrange::FoilApp;
 use foil_project::{
     session::{
         ChannelId, Clip, ClipId,
@@ -58,15 +58,7 @@ impl FoilApp {
         self.selected = channel;
         self.reconcile_piano();
         self.sync_take_track();
-        self.close_clip_editor(window);
         self.refresh_music_comparison(cx);
-    }
-
-    fn close_clip_editor(&mut self, window: &Window) {
-        if self.panels.dock == Some(Dock::Edit) && !self.edit_available() {
-            self.panels.set_dock(None);
-            self.resize_timeline(window);
-        }
     }
 
     fn first_selected_clip(&self, ids: &[ClipId]) -> Option<ClipId> {

@@ -15,8 +15,8 @@ pub(crate) const OVERVIEW_PAN: Message = Message::new(
 );
 pub(crate) const RULER: Message = Message::new("Time ruler", "시간 눈금자");
 pub(crate) const RULER_SEEK: Message = Message::new(
-    "Click to seek or use Left and Right to move by a sixteenth note",
-    "클릭하거나 방향키를 눌러 재생 위치를 이동하세요.",
+    "Click to seek, use Left and Right to step, or drag vertically to zoom",
+    "클릭이나 좌우 방향키로 재생 위치를 옮기고, 위아래로 드래그해 확대하거나 축소합니다.",
 );
 pub(crate) const INTRO: Message = Message::new("Intro", "인트로");
 pub(crate) const VERSE: Message = Message::new("Verse", "벌스");
@@ -47,6 +47,23 @@ pub(crate) const SELECT_RANGE: Message = Message::new("Select range", "범위 �
 pub(crate) const MOVE_CLIPS: Message = Message::new("Move", "이동");
 pub(crate) const TRIM_CLIP: Message = Message::new("Trim", "트리밍");
 pub(crate) const SPLIT_CLIPS: Message = Message::new("Split", "나누기");
+pub(crate) const PAINT_CLIP: Message = Message::new("Draw MIDI clip", "MIDI 클립 그리기");
+pub(crate) const PAINT_NEEDS_INSTRUMENT: Message = Message::new(
+    "Draw on an instrument track. Record or import clips on audio tracks.",
+    "악기 트랙에 그릴 수 있습니다. 오디오 트랙에서는 녹음하거나 파일을 가져오세요.",
+);
+pub(crate) const PAINT_OCCUPIED: Message = Message::new(
+    "Draw in an empty part of this track.",
+    "트랙의 빈 구간에 그리세요.",
+);
+pub(crate) const PAINT_SAME_TRACK: Message = Message::new(
+    "Finish drawing on the track where you started.",
+    "그리기를 시작한 트랙에서 마치세요.",
+);
+
+pub(crate) fn eraser_preview(locale: Locale, count: usize) -> String {
+    sentence!(locale, "Erase clips · {count}", "클립 지우기 · {count}개")
+}
 
 fn snap_label(locale: Locale, snapped: bool) -> &'static str {
     if snapped {

@@ -8,15 +8,17 @@ use std::{
 
 use foil_project::{
     review::{Row, Status},
-    session::{BARS, Channel, ChannelId, Clip, ClipId, Material, Param, RANGE, Session},
+    session::{BARS, Channel, ChannelId, Clip, ClipId, Command, Material, Param, RANGE, Session},
     time::{MIDI_PPQ, Time},
 };
 
 use gpui_kit::{
     component::{
         Disableable, Selectable,
-        menu::{ContextMenuExt, PopupMenuItem},
+        menu::{ContextMenuExt, DropdownMenu as _, PopupMenuItem},
+        popover::Popover,
         scroll::Scrollbar,
+        slider::Slider,
     },
     prelude::*,
     *,
@@ -25,11 +27,14 @@ use gpui_kit::{
 use crate::{
     arrange::{FoilApp, button, column, row},
     browser::InstrumentDrag,
-    clip_edit::ToggleClipSelection,
+    clip_edit::{SetLaneHeight, ToggleClipSelection, Tool, menu::tool_menu},
     editor::material,
     import::ImportTarget,
-    layout::Layout,
-    messages::{editor as piano_copy, import as import_copy, recording as rec, timeline as m},
+    layout::{Layout, Panels},
+    messages::{
+        clip_edit as edit_copy, editor as piano_copy, import as import_copy, recording as rec,
+        timeline as m,
+    },
     theme::{MONO, Palette, palette, unit},
     waveforms::WaveSpan,
 };
@@ -39,7 +44,74 @@ mod gesture;
 const BEATS_PER_BAR: f64 = 4.;
 const DETAIL_END: f64 = 16. * BEATS_PER_BAR;
 const SONG_END: f64 = BARS as f64 * BEATS_PER_BAR;
-pub(crate) const SNAP: f64 = 0.25;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Grid {
+    Whole,
+    Half,
+    Quarter,
+    Eighth,
+    #[default]
+    Sixteenth,
+    ThirtySecond,
+    SixtyFourth,
+}
+
+impl Grid {
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Whole,
+        Self::Half,
+        Self::Quarter,
+        Self::Eighth,
+        Self::Sixteenth,
+        Self::ThirtySecond,
+        Self::SixtyFourth,
+    ];
+
+    pub(crate) const fn pulses(self) -> u64 {
+        (MIDI_PPQ * 4) / (1 << self as u32)
+    }
+
+    pub(crate) const fn beats(self) -> f64 {
+        self.pulses() as f64 / MIDI_PPQ as f64
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Whole => "1/1",
+            Self::Half => "1/2",
+            Self::Quarter => "1/4",
+            Self::Eighth => "1/8",
+            Self::Sixteenth => "1/16",
+            Self::ThirtySecond => "1/32",
+            Self::SixtyFourth => "1/64",
+        }
+    }
+
+    pub(crate) fn snap_pulse(self, absolute: i128) -> i128 {
+        let step = i128::from(self.pulses());
+        (absolute + step / 2).div_euclid(step) * step
+    }
+
+    pub(crate) fn next_pulse(self, absolute: i128, later: bool) -> i128 {
+        let step = i128::from(self.pulses());
+        if later {
+            (absolute.div_euclid(step) + 1) * step
+        } else {
+            (absolute - 1).div_euclid(step) * step
+        }
+    }
+
+    pub(crate) fn next_beat(self, beat: f64, later: bool) -> f64 {
+        let step = self.beats();
+        let index = beat / step;
+        // Conversion from project ticks may put a grid point just off its boundary.
+        if later {
+            ((index + 1e-6).floor() + 1.) * step
+        } else {
+            ((index - 1e-6).ceil() - 1.) * step
+        }
+    }
+}
 const RULER_HEIGHT: f32 = 48.;
 const ZOOM_MIN: f64 = 1.;
 const ZOOM_MAX: f64 = 512.;
@@ -88,7 +160,7 @@ impl TimeAxis {
         Self::new(self.first, self.span, bounds.size.width.into())
     }
 
-    fn grid_step(self, mut step: f64, min_space: f64) -> f64 {
+    pub(crate) fn grid_step(self, mut step: f64, min_space: f64) -> f64 {
         let needed = min_space * self.span / f64::from(self.width.max(1.));
         while step < needed {
             step *= 2.;
@@ -116,6 +188,7 @@ pub(crate) struct Viewport {
     pub(crate) first: f64,
     pub(crate) span: f64,
     pub(crate) snap_enabled: bool,
+    pub(crate) grid: Grid,
     zoomed: bool,
     manual: bool,
     demo: bool,
@@ -134,6 +207,7 @@ impl Viewport {
             first: if demo && !wide { 8. } else { 0. },
             span: if wide { 64. } else { 32. },
             snap_enabled: true,
+            grid: Grid::default(),
             zoomed: false,
             manual: false,
             demo,
@@ -158,10 +232,9 @@ impl Viewport {
     }
 
     pub(crate) fn snap_beat(self, beat: f64, bypass: bool) -> f64 {
-        if self.demo {
-            snapped(beat)
-        } else if self.snap_enabled && !bypass {
-            (beat / SNAP + 0.5).floor() * SNAP
+        if self.snap_enabled && !bypass {
+            let step = self.grid.beats();
+            (beat / step + 0.5).floor() * step
         } else {
             beat
         }
@@ -169,6 +242,15 @@ impl Viewport {
 
     pub(crate) fn snapped(self, beat: f64) -> f64 {
         self.snap_beat(beat, false).clamp(0., self.pan_end())
+    }
+
+    fn step_cursor(self, beat: f64, later: bool) -> f64 {
+        let next = if self.snap_enabled {
+            self.grid.next_beat(beat, later)
+        } else {
+            beat + if later { 1. } else { -1. } / MIDI_PPQ as f64
+        };
+        next.clamp(0., self.pan_end())
     }
 
     fn axis(self, width: f32) -> TimeAxis {
@@ -239,8 +321,33 @@ impl Viewport {
     }
 }
 
-fn snapped(beat: f64) -> f64 {
-    ((beat / SNAP).round() * SNAP).clamp(0., DETAIL_END)
+pub(crate) fn pointer_sweeps(
+    bounds: Bounds<Pixels>,
+    from: Point<Pixels>,
+    to: Point<Pixels>,
+) -> bool {
+    let mut enter = 0_f32;
+    let mut leave = 1_f32;
+    for (start, end, low, high) in [
+        (from.x, to.x, bounds.left(), bounds.right()),
+        (from.y, to.y, bounds.top(), bounds.bottom()),
+    ] {
+        let delta = end - start;
+        if delta == Pixels::ZERO {
+            if start < low || start >= high {
+                return false;
+            }
+        } else {
+            let a = (low - start) / delta;
+            let b = (high - start) / delta;
+            enter = enter.max(a.min(b));
+            leave = leave.min(a.max(b));
+            if enter > leave {
+                return false;
+            }
+        }
+    }
+    enter <= leave
 }
 
 fn zoom_modifier(modifiers: Modifiers) -> bool {
@@ -297,6 +404,15 @@ struct TabContinuation {
 struct LoopDrag {
     anchor: f64,
     cursor: f64,
+    press: Pixels,
+}
+
+struct RulerDrag {
+    start: Point<Pixels>,
+    axis: TimeAxis,
+    viewport: Viewport,
+    identity: (u64, u64),
+    dragged: bool,
 }
 
 pub(crate) struct Timeline {
@@ -320,6 +436,7 @@ pub(crate) struct Timeline {
     overview_bounds: Rc<Cell<Bounds<Pixels>>>,
     grab: Option<f64>,
     loop_drag: Option<LoopDrag>,
+    ruler_drag: Option<RulerDrag>,
     wheel_zoom_remainder: f32,
 }
 
@@ -357,6 +474,7 @@ impl Timeline {
             overview_bounds: Rc::default(),
             grab: None,
             loop_drag: None,
+            ruler_drag: None,
             wheel_zoom_remainder: 0.,
         }
     }
@@ -508,6 +626,7 @@ impl Timeline {
         self.drop_preview.is_some()
             || self.keyboard_drop.is_some()
             || self.loop_drag.is_some()
+            || self.ruler_drag.is_some()
             || self.grab.is_some()
     }
 
@@ -530,7 +649,7 @@ impl Timeline {
     }
 
     pub(crate) fn cancel_loop_drag(&mut self) -> bool {
-        self.loop_drag.take().is_some()
+        self.loop_drag.take().is_some() | self.ruler_drag.take().is_some()
     }
 
     pub(crate) fn clear_drop_preview(&mut self) -> bool {
@@ -720,9 +839,21 @@ impl FoilApp {
 
     pub(crate) fn toggle_snap(&mut self, cx: &mut Context<Self>) {
         self.time.viewport.snap_enabled = !self.time.viewport.snap_enabled;
-        if !self.cancel_clip_gesture(cx) {
-            cx.notify();
+        self.snap_changed(cx);
+    }
+
+    pub(crate) fn set_grid(&mut self, grid: Grid, cx: &mut Context<Self>) {
+        if self.time.viewport.grid != grid {
+            self.time.viewport.grid = grid;
+            self.snap_changed(cx);
         }
+    }
+
+    fn snap_changed(&mut self, cx: &mut Context<Self>) {
+        self.cancel_clip_gesture(cx);
+        self.cancel_piano_gesture(cx);
+        self.cancel_take_selection(cx);
+        cx.notify();
     }
 
     pub(crate) fn zoom_timeline(
@@ -739,9 +870,19 @@ impl FoilApp {
         if direction == 0 {
             self.time.viewport.reset_zoom(self.layout(window).wide_axis);
         } else {
-            let cursor = self.transport.beat;
-            let anchor = if view.axis(1.).contains(cursor) {
-                cursor
+            let ruler = self.time.ruler_bounds.get();
+            let x = window.mouse_position().x;
+            let anchor = if (ruler.left()..ruler.right()).contains(&x)
+                && self
+                    .time
+                    .window_bounds
+                    .get()
+                    .contains(&window.mouse_position())
+            {
+                view.axis(ruler.size.width.into())
+                    .beat_at((x - ruler.left()).into())
+            } else if view.axis(1.).contains(self.transport.beat) {
+                self.transport.beat
             } else {
                 view.first + view.span / 2.
             };
@@ -779,28 +920,43 @@ impl FoilApp {
     }
 
     fn zoom_wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.reset_zoom_wheel(event.modifiers);
-        if !zoom_modifier(event.modifiers)
-            || event.source != ScrollSource::Pointer
-            || !self.clip_pointer_allowed(window, cx)
-        {
+        if event.source != ScrollSource::Pointer || !self.clip_pointer_allowed(window, cx) {
             return;
         }
         let step = unit(WHEEL_ZOOM_STEP).to_pixels(window.rem_size());
-        let delta = event.delta.pixel_delta(step).y / step;
-        if delta == 0. {
-            return;
-        }
+        let delta = event.delta.pixel_delta(step);
         let ruler = self.time.ruler_bounds.get();
         let position = event.position;
-        let over_ruler = position.x >= ruler.left()
-            && position.x < ruler.right()
-            && position.y >= ruler.top() - unit(RULER_HEIGHT / 2.).to_pixels(window.rem_size())
-            && position.y < ruler.bottom();
-        if !over_ruler && self.lane_hit(position, window).is_none() {
+        let over_ruler = ruler.contains(&position);
+        let over_lanes = self.lanes.bounds().contains(&position);
+        if !over_ruler && !over_lanes {
+            return;
+        }
+        if event.modifiers.control && delta.y != Pixels::ZERO {
+            self.step_lane_height(delta.y > Pixels::ZERO, window, cx);
+            cx.stop_propagation();
             return;
         }
         let view = self.time.viewport;
+        if event.modifiers.shift || over_ruler && delta.x != Pixels::ZERO {
+            let dx = if delta.x == Pixels::ZERO {
+                delta.y
+            } else {
+                delta.x
+            };
+            self.pan_timeline(-f64::from(dx / ruler.size.width) * view.span, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if !over_ruler
+            && !(zoom_modifier(event.modifiers) && self.lane_hit(position, window).is_some())
+        {
+            return;
+        }
+        let delta = delta.y / step;
+        if delta == 0. {
+            return;
+        }
         if !view.zoom_available(delta.signum() as i32) {
             self.time.wheel_zoom_remainder = 0.;
             return;
@@ -818,6 +974,136 @@ impl FoilApp {
                 self.timeline_zoom_changed(window, cx);
             }
         }
+    }
+
+    pub(crate) fn step_lane_height(
+        &mut self,
+        taller: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let height = self.layout(window).lane;
+        let mut heights = Panels::LANE_HEIGHTS.into_iter();
+        let next = if taller {
+            heights.find(|value| *value > height)
+        } else {
+            heights.rfind(|value| *value < height)
+        };
+        if let Some(height) = next {
+            self.change_lane_height(height, window, cx);
+        }
+    }
+
+    pub(crate) fn change_lane_height(
+        &mut self,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.layout(window);
+        if !before.show_arrange {
+            return;
+        }
+        self.panels.set_lane_height(height);
+        let height = self.layout(window).lane;
+        if before.lane == height {
+            return;
+        }
+        self.cancel_clip_gesture(cx);
+        let rem = window.rem_size();
+        let old_height = unit(before.lane).to_pixels(rem);
+        let new_height = unit(height).to_pixels(rem);
+        let offset = self.lanes.offset();
+        // Lane indices follow the same immutable order on both sides of a height change.
+        let top_row_and_fraction = -offset.y / old_height;
+        let total_height = new_height * (self.time.order.len() + 1) as f32;
+        let maximum = (total_height - self.lanes.bounds().size.height).max(Pixels::ZERO);
+        self.lanes.set_offset(point(
+            offset.x,
+            -(new_height * top_row_and_fraction).min(maximum),
+        ));
+        if let Some(editing) = &self.clip_edit
+            && let Some(index) = Panels::LANE_HEIGHTS
+                .iter()
+                .position(|choice| *choice == height)
+            && editing.lane_slider.read(cx).value().end() != index as f32
+        {
+            editing
+                .lane_slider
+                .update(cx, |slider, cx| slider.set_value(index as f32, window, cx));
+        }
+        self.refresh_waveforms(window);
+        cx.notify();
+    }
+
+    fn update_ruler_drag(
+        &mut self,
+        position: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = &mut self.time.ruler_drag else {
+            return;
+        };
+        if drag.identity != (self.session.origin(), self.session.revision()) {
+            self.time.ruler_drag = None;
+            return;
+        }
+        let delta = position.y - drag.start.y;
+        drag.dragged |= delta.abs() >= unit(4.).to_pixels(window.rem_size());
+        if !drag.dragged || drag.viewport.demo {
+            return;
+        }
+        let from = drag.viewport;
+        let mut next = from;
+        let anchor = drag
+            .axis
+            .beat_at((drag.start.x - self.time.ruler_bounds.get().left()).into());
+        let factor = f64::from(delta / unit(WHEEL_ZOOM_STEP).to_pixels(window.rem_size())).exp2();
+        next.zoom_at(anchor, from.span * factor);
+        if self.time.viewport != next {
+            self.time.viewport = next;
+            self.timeline_zoom_changed(window, cx);
+        }
+    }
+
+    fn monitor_ruler_drag(window: &mut Window, app: WeakEntity<Self>) {
+        let moving = app.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture
+                && let Some(view) = moving.upgrade()
+                && view.read(cx).time.ruler_drag.is_some()
+            {
+                view.update(cx, |app, cx| {
+                    if event.dragging() {
+                        app.update_ruler_drag(event.position, window, cx);
+                    } else {
+                        app.time.ruler_drag = None;
+                    }
+                });
+            }
+        });
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture
+                && event.button == MouseButton::Left
+                && let Some(view) = app.upgrade()
+                && view.read(cx).time.ruler_drag.is_some()
+            {
+                view.update(cx, |app, cx| {
+                    app.update_ruler_drag(event.position, window, cx);
+                    if let Some(drag) = app.time.ruler_drag.take()
+                        && !drag.dragged
+                        && app.time.ruler_bounds.get().contains(&event.position)
+                    {
+                        let beat = drag.axis.beat_at(
+                            (event.position.x - app.time.ruler_bounds.get().left()).into(),
+                        );
+                        app.seek(app.time.viewport.snapped(beat), cx);
+                    }
+                    cx.stop_propagation();
+                });
+            }
+        });
     }
 
     pub(crate) fn cancel_loop_drag(&mut self, cx: &mut Context<Self>) -> bool {
@@ -902,21 +1188,13 @@ impl FoilApp {
         if !self.allows_import() || !l.show_arrange || !bounds.contains(&cursor) {
             return None;
         }
-        let rem = window.rem_size();
         let ruler = self.time.ruler_bounds.get();
         let x = cursor.x - ruler.left();
         if x < Pixels::ZERO {
             return Some(ImportTarget::drop_at(0., None));
         }
         let axis = self.time.viewport.axis(ruler.size.width.into());
-        let scroll = self.lanes.bounds();
-        let channel = if cursor.y >= scroll.top() {
-            let y = cursor.y - scroll.top() - self.lanes.offset().y;
-            let ix = (y / unit(l.lane).to_pixels(rem)).floor() as usize;
-            self.time.order.get(ix).copied()
-        } else {
-            None
-        };
+        let channel = self.lane_hit(cursor, window).map(|(channel, _)| channel);
         let tempo = self.session.tempo();
         let beat = self.time.viewport.snapped(axis.beat_at(x.into()));
         let at = tempo.time_at(beat).ok()?;
@@ -1269,7 +1547,10 @@ impl FoilApp {
                     .border_color(p.hairline)
                     .text_xs()
                     .text_color(p.secondary)
-                    .child(m::TRACKS.text(cx)),
+                    .when(self.clip_edit.is_none(), |r| r.child(m::TRACKS.text(cx)))
+                    .when_some(self.clip_edit.as_ref(), |r, edit| {
+                        r.children(self.track_height_controls(l, edit, cx))
+                    }),
             )
             .child(
                 column()
@@ -1300,7 +1581,7 @@ impl FoilApp {
                     .border_b_1()
                     .border_color(p.hairline)
                     .track_focus(&focus.row_focus)
-                    .child(self.timeline_header(l.header, track, focus, mark, cx))
+                    .child(self.timeline_header(l, track, focus, mark, cx))
                     .child(self.timeline_lane(id, axis, focus, mark, device_per_unit.into(), cx)),
             )
         });
@@ -1341,7 +1622,7 @@ impl FoilApp {
         let grid = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
-                paint_grid(bounds, axis, grid_loop.as_ref(), false, demo, p, window)
+                paint_grid(bounds, view, grid_loop.as_ref(), false, p, window)
             },
         );
         let head = canvas(
@@ -1371,6 +1652,7 @@ impl FoilApp {
         let monitor = canvas(
             move |bounds, _, _| measured.set(bounds),
             move |bounds, _, window, _| {
+                FoilApp::monitor_ruler_drag(window, weak.clone());
                 if !demo {
                     FoilApp::monitor_clip_gesture(window, weak.clone());
                     FoilApp::monitor_zoom(window, weak.clone());
@@ -1805,10 +2087,30 @@ impl FoilApp {
                             return;
                         }
                         app.cancel_clip_gesture(cx);
+                        let ruler = app.time.ruler_bounds.get();
+                        let axis = app.time.viewport.axis(ruler.size.width.into());
+                        let x = f32::from(event.position.x - ruler.left());
+                        let loop_range = app.audio_loop_beats();
+                        let tolerance = f32::from(unit(6.).to_pixels(window.rem_size()));
+                        let closest = [
+                            (loop_range.start, loop_range.end),
+                            (loop_range.end, loop_range.start),
+                        ]
+                        .into_iter()
+                        .filter(|(edge, _)| (axis.x(*edge) - x).abs() <= tolerance)
+                        .min_by(|(a, _), (b, _)| {
+                            (axis.x(*a) - x).abs().total_cmp(&(axis.x(*b) - x).abs())
+                        });
                         let at = app.marker_beat(event.position.x);
+                        let (cursor, anchor) = if loop_range.is_empty() {
+                            (at, at)
+                        } else {
+                            closest.unwrap_or((at, at))
+                        };
                         app.time.loop_drag = Some(LoopDrag {
-                            anchor: at,
-                            cursor: at,
+                            anchor,
+                            cursor,
+                            press: event.position.x,
                         });
                         app.time.focus_ruler(window, cx);
                     }),
@@ -1819,7 +2121,7 @@ impl FoilApp {
                     }
                     if let Some(drag) = app.time.loop_drag.take() {
                         let at = app.marker_beat(event.position.x);
-                        if drag.anchor != at {
+                        if drag.press != event.position.x && drag.anchor != at {
                             app.set_audio_loop_beats(drag.anchor.min(at), drag.anchor.max(at), cx);
                         } else {
                             cx.notify();
@@ -1986,6 +2288,7 @@ impl FoilApp {
         let focus = self.time.ruler.clone();
         let loop_beats = self.loop_beats();
         let beat = self.transport.beat;
+        let view = self.time.viewport;
         column()
             .w_full()
             .h(unit(RULER_HEIGHT))
@@ -2024,10 +2327,10 @@ impl FoilApp {
                     .aria_description(m::RULER_SEEK.text(cx))
                     .aria_value(format!("{beat:.2}"))
                     .on_action(cx.listener(|app, _: &SeekEarlier, _, cx| {
-                        app.seek(app.time.viewport.snapped(app.transport.beat - SNAP), cx)
+                        app.seek(app.time.viewport.step_cursor(app.transport.beat, false), cx)
                     }))
                     .on_action(cx.listener(|app, _: &SeekLater, _, cx| {
-                        app.seek(app.time.viewport.snapped(app.transport.beat + SNAP), cx)
+                        app.seek(app.time.viewport.step_cursor(app.transport.beat, true), cx)
                     }))
                     .on_action(cx.listener(|app, _: &PanPageEarlier, w, cx| {
                         app.pan_timeline(-app.time.viewport.span, w, cx)
@@ -2038,27 +2341,27 @@ impl FoilApp {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |app, event: &MouseDownEvent, window, cx| {
+                            if (!demo && !app.clip_pointer_allowed(window, cx))
+                                || app.time.gesturing()
+                            {
+                                return;
+                            }
                             app.time.focus_ruler(window, cx);
                             let bounds = app.time.ruler_bounds.get();
-                            let beat = axis
-                                .for_bounds(bounds)
-                                .beat_at((event.position.x - bounds.left()).into());
-                            app.seek(app.time.viewport.snapped(beat), cx);
+                            app.time.ruler_drag = Some(RulerDrag {
+                                start: event.position,
+                                axis: axis.for_bounds(bounds),
+                                viewport: app.time.viewport,
+                                identity: (app.session.origin(), app.session.revision()),
+                                dragged: false,
+                            });
                         }),
                     )
                     .child(
                         canvas(
                             move |bounds, _, _| measured.set(bounds),
                             move |bounds, _, window, _| {
-                                paint_grid(
-                                    bounds,
-                                    axis,
-                                    loop_beats.as_ref(),
-                                    true,
-                                    demo,
-                                    p,
-                                    window,
-                                );
+                                paint_grid(bounds, view, loop_beats.as_ref(), true, p, window);
                                 let axis = axis.for_bounds(bounds);
                                 if axis.contains(beat) {
                                     let h = f32::from(bounds.size.height);
@@ -2089,9 +2392,62 @@ impl FoilApp {
             .into_any_element()
     }
 
+    fn track_height_controls(
+        &self,
+        layout: Layout,
+        edit: &crate::clip_edit::ClipEditing,
+        cx: &App,
+    ) -> [AnyElement; 2] {
+        let slider = edit.lane_slider.clone();
+        let ruler = self.time.ruler.clone();
+        let height = layout.lane;
+        let label = edit_copy::TRACK_HEIGHT.text(cx);
+        [
+            button("track-height", m::TRACKS.text(cx))
+                .tooltip(label)
+                .accessibility_label(label)
+                .dropdown_caret(true)
+                .dropdown_menu(move |menu, _, _| {
+                    Panels::LANE_HEIGHTS.into_iter().fold(
+                        menu.action_context(ruler.clone()),
+                        |menu, choice| {
+                            menu.menu_with_check(
+                                format!("{choice}"),
+                                choice == height,
+                                Box::new(SetLaneHeight { height: choice }),
+                            )
+                        },
+                    )
+                })
+                .into_any_element(),
+            Popover::new("track-height-slider")
+                .trigger(
+                    button("track-height-adjust", "↕")
+                        .tooltip(label)
+                        .accessibility_label(label),
+                )
+                .content(move |_, _, cx| {
+                    let index = slider.read(cx).value().end() as usize;
+                    let height = Panels::LANE_HEIGHTS[index];
+                    let value = edit_copy::track_height(crate::messages::Locale::get(cx), height);
+                    column()
+                        .items_center()
+                        .gap_2()
+                        .child(div().font_family(MONO).text_xs().child(value.clone()))
+                        .child(
+                            Slider::new(&slider)
+                                .vertical()
+                                .h_32()
+                                .accessibility_label(value),
+                        )
+                })
+                .into_any_element(),
+        ]
+    }
+
     fn timeline_header(
         &self,
-        width: f32,
+        layout: Layout,
         channel: &Channel,
         track: &TrackView,
         mark: Option<Row>,
@@ -2099,6 +2455,7 @@ impl FoilApp {
     ) -> AnyElement {
         let p = palette(cx);
         let id = channel.id();
+        let width = layout.header;
         let channel_name = SharedString::from(channel.shared_name());
         let selected = self.selected == id;
         let (color, _) = p.track(id);
@@ -2162,6 +2519,76 @@ impl FoilApp {
             channel.name(),
             monitored,
         );
+        if layout.lane < 48. {
+            let app = cx.weak_entity();
+            let armed_disabled = recording_disabled || self.recording_busy();
+            let monitored_disabled = recording_disabled
+                || self.recording_busy() && (!monitored || channel.is_instrument());
+            let muted = self.session.muted(id);
+            let solo = self.session.solo(id);
+            let focus = track.name_focus.clone();
+            let menu = button(timeline_id("header-actions", id), "…")
+                .accessibility_label(edit_copy::TRACK_ACTIONS.text(cx))
+                .tooltip(edit_copy::TRACK_ACTIONS.text(cx))
+                .dropdown_menu(move |menu, _, cx| {
+                    let labels = [
+                        m::ARM.text(cx),
+                        m::MONITOR.text(cx),
+                        m::MUTE.text(cx),
+                        m::SOLO.text(cx),
+                    ];
+                    [armed, monitored, muted, solo]
+                        .into_iter()
+                        .enumerate()
+                        .fold(
+                            menu.action_context(focus.clone()),
+                            |menu, (index, checked)| {
+                                let app = app.clone();
+                                menu.item(
+                                    PopupMenuItem::new(labels[index])
+                                        .checked(checked)
+                                        .disabled(
+                                            [armed_disabled, monitored_disabled, false, false]
+                                                [index],
+                                        )
+                                        .on_click(move |_, w, cx| {
+                                            let app = app.clone();
+                                            w.defer(cx, move |w, cx| {
+                                                app.update(cx, |app, cx| match index {
+                                                    0 => app.toggle_track_arm(id, w, cx),
+                                                    1 => app.toggle_track_monitor(id, w, cx),
+                                                    2 => app.execute(Command::Mute(id), w, cx),
+                                                    _ => app.execute(Command::Solo(id), w, cx),
+                                                })
+                                                .ok();
+                                            });
+                                        }),
+                                )
+                            },
+                        )
+                });
+            return row()
+                .id(timeline_id("timeline-header", id))
+                .test_support()
+                .w(unit(width))
+                .h_full()
+                .flex_none()
+                .px_1()
+                .border_r_1()
+                .border_color(p.hairline)
+                .bg(if selected { p.selected } else { p.panel })
+                .child(
+                    div()
+                        .w(unit(3.))
+                        .h(unit(12.))
+                        .flex_none()
+                        .rounded_sm()
+                        .bg(color),
+                )
+                .child(name)
+                .child(menu)
+                .into_any_element();
+        }
         let controls = row()
             .h_6()
             .flex_none()
@@ -2384,6 +2811,7 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = palette(cx);
+        let instrument = self.session.channel(id).is_some_and(Channel::is_instrument);
         let lane = div()
             .id(timeline_id("timeline-lane", id))
             .test_support()
@@ -2393,6 +2821,16 @@ impl FoilApp {
             .h_full()
             .overflow_hidden()
             .when(self.selected == id, |d| d.bg(p.selected.opacity(0.18)))
+            .when_some(self.paint_cursor(instrument, false), |d, cursor| {
+                d.cursor(cursor).when(!instrument, |d| {
+                    d.tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(
+                            m::PAINT_NEEDS_INSTRUMENT.text(cx),
+                        )
+                        .build(window, cx)
+                    })
+                })
+            })
             .when(!self.session.is_demo(), |d| {
                 d.on_mouse_down(
                     MouseButton::Left,
@@ -2465,11 +2903,17 @@ impl FoilApp {
                     0.25,
                 )
             }));
-        if self.session.channel(id).is_some_and(Channel::is_instrument) {
+        if let Some(edit) = &self.clip_edit {
             let app = cx.weak_entity();
             let enabled = self.allows_midi_creation();
             let ruler = Rc::clone(&self.time.ruler_bounds);
+            let focus = self.time.ruler.clone();
+            let tool = edit.tool;
             lane.context_menu(move |menu, window, cx| {
+                let menu = tool_menu(menu.action_context(focus.clone()), tool, cx);
+                if !instrument {
+                    return menu;
+                }
                 let app = app.clone();
                 let bounds = ruler.get();
                 let start = (!window.last_input_was_keyboard() && bounds.size.width > Pixels::ZERO)
@@ -2477,7 +2921,7 @@ impl FoilApp {
                         axis.for_bounds(bounds)
                             .beat_at((window.mouse_position().x - bounds.left()).into())
                     });
-                menu.item(
+                menu.separator().item(
                     PopupMenuItem::new(piano_copy::NEW_MIDI_CLIP.text(cx))
                         .disabled(!enabled)
                         .on_click(move |_, window, cx| {
@@ -2523,18 +2967,22 @@ impl FoilApp {
         let visible_end = beats.end.min(axis.last());
         let visible_span = visible_end - visible_start;
         let (left, width) = axis.interval(visible_start, visible_end);
-        let fade_handles = selected
-            .then(|| {
-                self.fade_handles(
-                    clip,
-                    visible_start..visible_end,
-                    axis.x(visible_end) - axis.x(visible_start),
-                    gesture::clip_trim_insets(&beats, axis),
-                    &cx.weak_entity(),
-                    cx,
-                )
-            })
-            .flatten();
+        let fade_handles = (selected
+            && self
+                .clip_edit
+                .as_ref()
+                .is_none_or(|edit| edit.tool == Tool::Pointer))
+        .then(|| {
+            self.fade_handles(
+                clip,
+                visible_start..visible_end,
+                axis.x(visible_end) - axis.x(visible_start),
+                gesture::clip_trim_insets(&beats, axis),
+                &cx.weak_entity(),
+                cx,
+            )
+        })
+        .flatten();
         let device_width =
             f64::from((axis.x(visible_end) - axis.x(visible_start)) * device_per_unit);
         let wav = WaveSpan::new(clip, &beats, visible_start..visible_end, device_width);
@@ -2585,6 +3033,17 @@ impl FoilApp {
                 .rounded_sm()
                 .overflow_hidden()
                 .bg(bed)
+                .when_some(self.paint_cursor(midi, true), |d, cursor| {
+                    d.cursor(cursor).tooltip(move |window, cx| {
+                        let reason = if midi {
+                            m::PAINT_OCCUPIED
+                        } else {
+                            m::PAINT_NEEDS_INSTRUMENT
+                        };
+                        gpui_kit::component::tooltip::Tooltip::new(reason.text(cx))
+                            .build(window, cx)
+                    })
+                })
                 .role(Role::Button)
                 .aria_label(name.clone())
                 .aria_description(if demo || midi {
@@ -2593,6 +3052,12 @@ impl FoilApp {
                     m::AUDIO_CLIP_EDIT.text(cx)
                 })
                 .aria_selected(selected)
+                .when(self.erasing_clip(id), |d| {
+                    d.border_1()
+                        .border_dashed()
+                        .border_color(p.danger)
+                        .opacity(0.52)
+                })
                 .track_focus(&focus)
                 .key_context("FoilClip")
                 .when(!demo, |d| {
@@ -2801,16 +3266,18 @@ fn rect(window: &mut Window, bounds: Bounds<Pixels>, x: f32, y: f32, w: f32, h: 
 
 fn paint_grid(
     bounds: Bounds<Pixels>,
-    axis: TimeAxis,
+    view: Viewport,
     loop_beats: Option<&Range<f64>>,
     ruler: bool,
-    demo: bool,
     p: Palette,
     window: &mut Window,
 ) {
-    let bar_step = axis.bar_step(demo);
-    let tick_step = if demo { 1. } else { axis.grid_step(SNAP, 8.) };
-    let axis = axis.for_bounds(bounds);
+    let axis = view.axis(bounds.size.width.into());
+    let tick_step = if view.demo {
+        view.grid.beats().min(1.)
+    } else {
+        axis.grid_step(view.grid.beats(), 8.)
+    };
     let h = f32::from(bounds.size.height);
     if let Some(range) = loop_beats.filter(|range| axis.intersects(range.start, range.end)) {
         let start = axis.x(range.start.max(axis.first));
@@ -2842,8 +3309,12 @@ fn paint_grid(
             }
         }
     }
-    for beat in axis.grid_ticks(tick_step) {
-        let bar = beat % bar_step == 0.;
+    for beat in axis
+        .grid_ticks(tick_step)
+        .filter(|beat| beat % BEATS_PER_BAR != 0.)
+        .chain(axis.grid_ticks(BEATS_PER_BAR))
+    {
+        let bar = beat % BEATS_PER_BAR == 0.;
         let len = if ruler { if bar { 8. } else { 4. } } else { h };
         let color = if bar {
             if ruler { p.secondary } else { p.hairline }
@@ -2867,7 +3338,10 @@ fn overview_detail<'a>(
     // At overview scale a sixteenth-note gap is too small to read. Preserve
     // longer breaths and entrances without drawing every individual sample.
     let mut add = |start: f64, end: f64| {
-        if let Some(last) = spans.last_mut().filter(|last| start <= last.1 + SNAP) {
+        if let Some(last) = spans
+            .last_mut()
+            .filter(|last| start <= last.1 + Grid::Sixteenth.beats())
+        {
             last.1 = last.1.max(end);
         } else {
             spans.push((start, end));
@@ -2985,7 +3459,7 @@ fn paint_overview(app: &FoilApp, bounds: Bounds<Pixels>, p: Palette, window: &mu
 
 #[cfg(test)]
 mod tests {
-    use super::{DETAIL_END, SNAP, TimeAxis, Viewport, snapped, wheel_zoom_steps};
+    use super::{DETAIL_END, Grid, TimeAxis, Viewport, wheel_zoom_steps};
 
     #[test]
     fn loop_and_playhead_share_the_axis_at_both_opening_sizes() {
@@ -3007,9 +3481,10 @@ mod tests {
         for beat in [7.375, 15.75, 16., 31.75, 32., 39.375] {
             assert!((axis.beat_at(axis.x(beat)) - beat).abs() < 0.000_01);
         }
-        assert_eq!(snapped(axis.beat_at(axis.x(31.88))), 32.);
-        assert_eq!(snapped(-1.), 0.);
-        assert_eq!(snapped(DETAIL_END + 1.), DETAIL_END);
+        let view = Viewport::new(false);
+        assert_eq!(view.snapped(axis.beat_at(axis.x(31.88))), 32.);
+        assert_eq!(view.snapped(-1.), 0.);
+        assert_eq!(view.snapped(DETAIL_END + 1.), DETAIL_END);
     }
 
     #[test]
@@ -3096,7 +3571,8 @@ mod tests {
         view.pan(7.375);
         let axis = view.axis(544.);
         let bar_step = axis.bar_step(false);
-        let tick_step = axis.grid_step(SNAP, 8.);
+        view.grid = Grid::Eighth;
+        let tick_step = axis.grid_step(view.grid.beats(), 8.);
         assert_eq!(bar_step, 64.);
         assert_eq!(tick_step, 8.);
         assert_eq!(
@@ -3106,7 +3582,7 @@ mod tests {
         let mut minor = axis.grid_ticks(tick_step);
         assert_eq!(minor.next(), Some(8.));
         assert_eq!(minor.last(), Some(512.));
-        assert_eq!(view.snap_beat(8.125, false), 8.25);
+        assert_eq!(view.snap_beat(8.25, false), 8.5);
         assert_eq!(view.snap_beat(8.125, true), 8.125);
         assert_eq!(view.snapped(-0.125), 0.);
         assert_eq!(view.snapped(view.pan_end() + 3.), view.pan_end());

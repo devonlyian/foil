@@ -275,6 +275,165 @@ async fn piano_half_strength_quantize_rounds_ties_forward_without_shortening(
 }
 
 #[gpui_kit::test]
+async fn eighth_grid_draws_and_quantizes_one_edit_at_a_time(cx: &mut TestAppContext) {
+    use crate::timeline::Grid;
+    use foil_project::session::{
+        Command,
+        midi::{CcInput, MidiChange, MidiEdit, MidiOp, NoteInput, PIANO_NAME},
+    };
+
+    let (h, view) = open(cx).await;
+    let track = act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            let edit = MidiEdit::new(
+                &app.session,
+                vec![MidiOp::AddTrack {
+                    name: PIANO_NAME.into(),
+                    clips: vec![],
+                }],
+            );
+            app.execute(Command::Midi(edit), w, cx);
+        });
+        let track = view.read(cx).time.tracks()[0];
+        seek_ruler(w, cx, 0.);
+        w.click("arrange-grid", cx);
+        track
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_some())
+        .await;
+    act(cx, h, |w, cx| {
+        super::surface::select_menu_item(w, cx, "1/8")
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_none())
+        .await;
+    act(cx, h, |w, cx| {
+        let viewport = view.read(cx).time.viewport();
+        assert_eq!(viewport.grid, Grid::Eighth);
+        w.press("5", cx);
+        let lane = w.find(format!("timeline-lane-{track:?}")).bounds();
+        let y = lane.center().y;
+        let start = point(ruler_at(w, (4. / viewport.span) as f32).x, y);
+        let end = point(ruler_at(w, (6. / viewport.span) as f32).x, y);
+        w.pointer_down(end, MouseButton::Left, cx);
+        w.pointer_move(start, Some(MouseButton::Left), cx);
+        assert!(w.find("clip-edit-preview").visible());
+        assert!(view.read(cx).session.clips().is_empty());
+        w.pointer_up(start, MouseButton::Left, cx);
+        let clip = view.read(cx).selected_clip().unwrap();
+        assert_eq!(clip.pulse_range(), Some(3840..5760));
+        let id = clip.id();
+        view.update(cx, |app, cx| {
+            let edit = MidiEdit::new(
+                &app.session,
+                vec![MidiOp::Patch {
+                    clip: id,
+                    changes: vec![
+                        MidiChange::InsertNote(NoteInput::new(0, 60, 240, 120, 79)),
+                        MidiChange::InsertNote(NoteInput::new(0, 62, 670, 180, 103)),
+                        MidiChange::InsertNote(NoteInput::new(0, 61, 600, 90, 87)),
+                        MidiChange::InsertNote(NoteInput::new(0, 59, 1820, 40, 110)),
+                        MidiChange::InsertCc(CcInput::new(0, 64, 240, 81)),
+                    ],
+                }],
+            );
+            app.execute(Command::Midi(edit), w, cx);
+        });
+        w.press("f2", cx);
+        assert_eq!(w.find("piano-grid").focused(), Some(true));
+        w.click("piano-zoom-in", cx);
+        w.click("piano-zoom-in", cx);
+        let notes = phrase(view.read(cx)).notes().to_vec();
+        let cc = phrase(view.read(cx)).cc().to_vec();
+        let note_at = |w: &Window, pulse, pitch| roll_position(w, pulse, pitch, 2.);
+        let pick = |w: &mut Window, cx: &mut App, pulse, pitch| {
+            let at = note_at(w, pulse, pitch);
+            w.pointer_down(at, MouseButton::Left, cx);
+            w.pointer_up(at, MouseButton::Left, cx);
+        };
+        pick(w, cx, 280, 60);
+        w.change_modifiers(Modifiers::shift(), cx);
+        pick(w, cx, 730, 62);
+        pick(w, cx, 1840, 59);
+        w.change_modifiers(Modifiers::default(), cx);
+        let revision = view.read(cx).session.revision();
+        w.press("q", cx);
+        assert_eq!(phrase(view.read(cx)).notes(), notes);
+        assert_eq!(view.read(cx).session.revision(), revision);
+        w.change_modifiers(Modifiers::shift(), cx);
+        pick(w, cx, 1840, 59);
+        w.change_modifiers(Modifiers::default(), cx);
+        w.press("q", cx);
+        let after = phrase(view.read(cx));
+        assert_eq!(after.cc(), cc);
+        for note in after.notes() {
+            let mut expected = *notes
+                .iter()
+                .find(|previous| previous.id == note.id)
+                .unwrap();
+            if matches!(note.pitch, 60 | 62) {
+                expected.start_pulse = 480;
+            }
+            assert_eq!(*note, expected);
+        }
+        assert_eq!(view.read(cx).session.revision(), revision + 1);
+        w.press(UNDO, cx);
+        assert_eq!(phrase(view.read(cx)).notes(), notes);
+    });
+}
+
+#[gpui_kit::test]
+async fn piano_paint_and_eraser_only_commit_at_release(cx: &mut TestAppContext) {
+    let (h, view) = open(cx).await;
+    act(cx, h, |w, cx| {
+        add_from_browser(w, cx);
+        w.press("f2", cx);
+        w.press("3", cx);
+        let at = roll_position(w, 480, 60, 8.);
+        let end = roll_position(w, 960, 61, 8.);
+        let rev = view.read(cx).session.revision();
+        w.pointer_down(at, MouseButton::Left, cx);
+        w.pointer_move(end, Some(MouseButton::Left), cx);
+        assert!(phrase(view.read(cx)).notes().is_empty());
+        w.pointer_up(end, MouseButton::Left, cx);
+        let note = phrase(view.read(cx)).notes()[0];
+        assert_eq!(
+            (
+                note.start_pulse,
+                note.duration_pulses,
+                note.pitch,
+                note.velocity
+            ),
+            (480, 480, 60, 104)
+        );
+        assert_eq!(view.read(cx).session.revision(), rev + 1);
+
+        for pulse in [1440, 2160] {
+            let at = roll_position(w, pulse, 60, 8.);
+            w.pointer_down(at, MouseButton::Left, cx);
+            w.pointer_up(at, MouseButton::Left, cx);
+        }
+        let original = phrase(view.read(cx)).notes().to_vec();
+        assert_eq!(original[1].velocity, 96);
+        let start = roll_position(w, 300, 60, 8.);
+        let end = roll_position(w, 2500, 60, 8.);
+        w.press("4", cx);
+        w.pointer_down(start, MouseButton::Left, cx);
+        w.pointer_move(end, Some(MouseButton::Left), cx);
+        assert_eq!(phrase(view.read(cx)).notes(), original);
+        w.press("escape", cx);
+        w.pointer_up(end, MouseButton::Left, cx);
+        assert_eq!(phrase(view.read(cx)).notes(), original);
+
+        let before = view.read(cx).session.revision();
+        w.drag(start, end, cx);
+        assert!(phrase(view.read(cx)).notes().is_empty());
+        assert_eq!(view.read(cx).session.revision(), before + 1);
+        w.press(UNDO, cx);
+        assert_eq!(phrase(view.read(cx)).notes(), original);
+    });
+}
+
+#[gpui_kit::test]
 async fn piano_browser_drop_cancel_and_new_clip(cx: &mut TestAppContext) {
     let (h, view) = open(cx).await;
     act(cx, h, |w, cx| {

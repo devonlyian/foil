@@ -22,11 +22,12 @@ use gpui_kit::{
 
 use crate::{
     arrange::{FoilApp, button, column, row},
+    clip_edit::{SetGrid, menu::grid_button},
     import::{RequestFocus, import_backdrop, import_card},
     layout::{Dock, Layout},
     messages::{clip_edit as clip_copy, import::CANCEL, project::LOCATE, takes as m},
     theme::{MONO, Palette, palette, unit},
-    timeline::{SNAP, TimeAxis, Viewport},
+    timeline::{TimeAxis, Viewport},
     waveforms::WaveSpan,
 };
 
@@ -588,14 +589,12 @@ impl FoilApp {
         let here = self.takes.caret.unwrap_or(time.start);
         let tempo = *self.session.tempo();
         let next = if self.time.viewport().snap_enabled {
-            let steps = tempo.beat_at(here) / SNAP;
-            // Tick rounding can place a grid point infinitesimally on the wrong side.
-            let step = if right {
-                (steps + 1e-6).floor() + 1.
-            } else {
-                (steps - 1e-6).ceil() - 1.
-            };
-            tempo.time_at((step * SNAP).max(0.)).ok()
+            let beat = self
+                .time
+                .viewport()
+                .grid
+                .next_beat(tempo.beat_at(here), right);
+            tempo.time_at(beat.max(0.)).ok()
         } else if self.takes.midi_pitches.is_some() {
             tempo.pulse_at(here).ok().and_then(|pulse| {
                 let pulse = if right {
@@ -1049,12 +1048,19 @@ impl FoilApp {
                     )
                     .when(!l.show_arrange, |r| {
                         let view = axis.view;
-                        r.child(
+                        let focus = self.takes.focus.clone();
+                        r.child(grid_button(
+                            "takes-grid-size",
+                            view.grid,
+                            false,
+                            move |_, _| Some(focus.clone()),
+                            cx,
+                        ))
+                        .child(
                             button("takes-snap", clip_copy::SNAP.text(cx))
                                 .selected(view.snap_enabled)
                                 .toggled(view.snap_enabled)
                                 .on_click(cx.listener(|app, _, w, cx| {
-                                    app.cancel_take_selection(cx);
                                     app.toggle_snap(cx);
                                     app.takes.focus.focus(w, cx);
                                 })),
@@ -1113,6 +1119,13 @@ impl FoilApp {
                     .aria_label(m::TAKES.text(cx))
                     .track_focus(&self.takes.focus)
                     .key_context("FoilTakes")
+                    .on_action(cx.listener(|app, grid: &SetGrid, window, cx| {
+                        if app.music_pointer_allowed(cx) {
+                            app.set_grid(grid.grid, cx);
+                            app.takes.focus.focus(window, cx);
+                        }
+                        cx.stop_propagation();
+                    }))
                     .relative()
                     .min_h_0()
                     .flex_1()

@@ -31,7 +31,6 @@ pub(crate) const EMPTY_PIANO: Message = Message::new(
     "그리드를 더블클릭하거나 Enter를 눌러 음을 추가하세요.",
 );
 pub(crate) const PIANO_GRID: Message = Message::new("Piano roll grid", "피아노 롤 그리드");
-pub(crate) const PIANO_SNAP: Message = Message::new("Snap · 1/16", "스냅 · 1/16");
 pub(crate) const MIDI_START: Message = Message::new("Start (song pulses)", "시작 (곡 펄스)");
 pub(crate) const MIDI_LENGTH: Message = Message::new("Length (pulses)", "길이 (펄스)");
 pub(crate) const MIDI_BARS: Message = Message::new("Length (bars)", "길이 (마디)");

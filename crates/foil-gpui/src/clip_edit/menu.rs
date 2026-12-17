@@ -26,7 +26,12 @@ impl FoilApp {
         let label = if inline_snap {
             SharedString::from(tool.label(cx))
         } else {
-            m::compact_tool(crate::messages::Locale::get(cx), tool.label(cx), snap).into()
+            m::compact_tool(
+                crate::messages::Locale::get(cx),
+                tool.label(cx),
+                snap.then_some(viewport.grid),
+            )
+            .into()
         };
         let view = cx.weak_entity();
         let menu_view = view.clone();
@@ -74,52 +79,40 @@ impl FoilApp {
                         trim,
                     )
                 };
-                let menu = menu
-                    .accessibility_label(accessible.clone())
-                    .action_context(app.timeline_action_target(editing, w, cx))
-                    .scrollable(true)
-                    .menu_with_check(
-                        m::POINTER.text(cx),
-                        current_tool == Tool::Pointer,
-                        Box::new(PointerTool),
-                    )
-                    .menu_with_check(
-                        m::RANGE.text(cx),
-                        current_tool == Tool::Range,
-                        Box::new(RangeTool),
-                    )
-                    .menu_with_check(
-                        m::SPLIT.text(cx),
-                        current_tool == Tool::Split,
-                        Box::new(SplitTool),
-                    )
-                    .separator()
-                    .menu_with_enable(
-                        if matches!(editing.selection, Some(Selection::Range { .. })) {
-                            m::SPLIT_RANGE.text(cx)
-                        } else {
-                            m::SPLIT_AT_CURSOR.text(cx)
-                        },
-                        Box::new(SplitClips),
-                        selection.is_some(),
-                    )
-                    .menu_with_enable(
-                        m::DUPLICATE.text(cx),
-                        Box::new(DuplicateClips),
-                        selection.is_some(),
-                    )
-                    .menu_with_enable(m::COPY.text(cx), Box::new(CopyClips), selection.is_some())
-                    .menu_with_enable(
-                        m::PASTE.text(cx),
-                        Box::new(PasteClips),
-                        app.paste_content().is_some(),
-                    )
-                    .menu_with_enable(
-                        m::DELETE.text(cx),
-                        Box::new(DeleteClips),
-                        selection.is_some(),
-                    )
-                    .separator();
+                let menu = tool_menu(
+                    menu.accessibility_label(accessible.clone())
+                        .action_context(app.timeline_action_target(editing, w, cx))
+                        .scrollable(true),
+                    current_tool,
+                    cx,
+                )
+                .separator()
+                .menu_with_enable(
+                    if matches!(editing.selection, Some(Selection::Range { .. })) {
+                        m::SPLIT_RANGE.text(cx)
+                    } else {
+                        m::SPLIT_AT_CURSOR.text(cx)
+                    },
+                    Box::new(SplitClips),
+                    selection.is_some(),
+                )
+                .menu_with_enable(
+                    m::DUPLICATE.text(cx),
+                    Box::new(DuplicateClips),
+                    selection.is_some(),
+                )
+                .menu_with_enable(m::COPY.text(cx), Box::new(CopyClips), selection.is_some())
+                .menu_with_enable(
+                    m::PASTE.text(cx),
+                    Box::new(PasteClips),
+                    app.paste_content().is_some(),
+                )
+                .menu_with_enable(
+                    m::DELETE.text(cx),
+                    Box::new(DeleteClips),
+                    selection.is_some(),
+                )
+                .separator();
                 let menu = if compact_menu {
                     menu.submenu(m::MOVE_TRIM.text(cx), w, cx, move |menu, _, cx| {
                         move_trim(menu.scrollable(true), cx)
@@ -133,6 +126,9 @@ impl FoilApp {
                         viewport.snap_enabled,
                         Box::new(ToggleSnap),
                     )
+                    .submenu(m::GRID_SIZE.text(cx), w, cx, move |menu, _, _| {
+                        grid_menu(menu, viewport.grid)
+                    })
                     .menu_with_enable(m::ZOOM_IN.text(cx), Box::new(ZoomIn), zoom[1])
                     .menu_with_enable(m::ZOOM_OUT.text(cx), Box::new(ZoomOut), zoom[0])
                     .menu_with_enable(m::RESET_ZOOM.text(cx), Box::new(ResetZoom), zoom[2])
@@ -152,8 +148,7 @@ impl FoilApp {
                 {
                     editing.last_timeline_focus = Some(focus.downgrade());
                 }
-            }))
-            .child(menu);
+            }));
         if inline_tools {
             group = group.children([
                 tool_button(
@@ -183,9 +178,40 @@ impl FoilApp {
                     disabled,
                     cx,
                 ),
+                tool_button(
+                    &view,
+                    "eraser-tool",
+                    Tool::Eraser,
+                    tool,
+                    EraserTool,
+                    disabled,
+                    cx,
+                ),
+                tool_button(
+                    &view,
+                    "paint-tool",
+                    Tool::Paint,
+                    tool,
+                    PaintTool,
+                    disabled,
+                    cx,
+                ),
             ]);
         }
+        group = group.child(menu);
         if inline_snap {
+            let grid_view = view.clone();
+            group = group.child(grid_button(
+                "arrange-grid",
+                viewport.grid,
+                disabled,
+                move |w, cx| {
+                    let app = grid_view.upgrade()?;
+                    let app = app.read(cx);
+                    Some(app.timeline_action_target(app.clip_edit.as_ref()?, w, cx))
+                },
+                cx,
+            ));
             group = group.children([
                 button("snap-grid", m::SNAP.text(cx))
                     .selected(snap)
@@ -241,6 +267,47 @@ impl FoilApp {
         }
         controls
     }
+}
+
+pub(crate) fn tool_menu(mut menu: PopupMenu, current: Tool, cx: &App) -> PopupMenu {
+    let tools: [(Tool, Box<dyn Action>); 5] = [
+        (Tool::Pointer, Box::new(PointerTool)),
+        (Tool::Range, Box::new(RangeTool)),
+        (Tool::Split, Box::new(SplitTool)),
+        (Tool::Eraser, Box::new(EraserTool)),
+        (Tool::Paint, Box::new(PaintTool)),
+    ];
+    for (tool, action) in tools {
+        menu = menu.menu_with_check(tool.label(cx), tool == current, action);
+    }
+    menu
+}
+
+fn grid_menu(mut menu: PopupMenu, current: Grid) -> PopupMenu {
+    for grid in Grid::ALL {
+        menu = menu.menu_with_check(grid.label(), grid == current, Box::new(SetGrid { grid }));
+    }
+    menu
+}
+
+pub(crate) fn grid_button(
+    id: &'static str,
+    grid: Grid,
+    disabled: bool,
+    focus: impl Fn(&Window, &App) -> Option<FocusHandle> + 'static,
+    cx: &App,
+) -> impl IntoElement {
+    button(id, grid.label())
+        .accessibility_label(m::GRID_SIZE.text(cx))
+        .tooltip(m::GRID_SIZE.text(cx))
+        .dropdown_caret(true)
+        .disabled(disabled)
+        .dropdown_menu(move |menu, w, cx| {
+            let Some(focus) = focus(w, cx) else {
+                return menu;
+            };
+            grid_menu(menu.action_context(focus), grid)
+        })
 }
 
 fn timeline_action(

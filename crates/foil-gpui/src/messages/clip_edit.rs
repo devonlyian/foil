@@ -5,11 +5,16 @@ use std::{ops::Range, time::Duration};
 use foil_project::time::{TempoMap, Time};
 
 use super::transport::{bar_position, elapsed_time};
-use crate::timeline;
+use crate::timeline::Grid;
 
 pub(crate) const POINTER: Message = Message::new("Pointer", "포인터");
 pub(crate) const RANGE: Message = Message::new("Range", "범위");
 pub(crate) const SPLIT: Message = Message::new("Split", "나누기");
+pub(crate) const ERASER: Message = Message::new("Eraser", "지우개");
+pub(crate) const PAINT: Message = Message::new("Paint", "그리기");
+pub(crate) const GRID_SIZE: Message = Message::new("Grid size", "그리드 간격");
+pub(crate) const TRACK_HEIGHT: Message = Message::new("Track height", "트랙 높이");
+pub(crate) const TRACK_ACTIONS: Message = Message::new("Track actions", "트랙 작업");
 pub(crate) const SPLIT_AT_CURSOR: Message = Message::new("Split at cursor", "커서 위치에서 나누기");
 pub(crate) const SPLIT_RANGE: Message = Message::new("Split range", "범위 경계에서 나누기");
 pub(crate) const DUPLICATE: Message = Message::new("Duplicate", "복제");
@@ -24,7 +29,7 @@ pub(crate) const MOVE_BELOW: Message = Message::new("Move to track below", "아�
 pub(crate) const TRIM_START: Message =
     Message::new("Trim start to cursor", "시작을 커서까지 자르기");
 pub(crate) const TRIM_END: Message = Message::new("Trim end to cursor", "끝을 커서까지 자르기");
-pub(crate) const SNAP: Message = Message::new("Snap 1/16", "스냅 1/16");
+pub(crate) const SNAP: Message = Message::new("Snap", "스냅");
 pub(crate) const ZOOM_IN: Message = Message::new("Zoom in", "확대");
 pub(crate) const ZOOM_OUT: Message = Message::new("Zoom out", "축소");
 pub(crate) const RESET_ZOOM: Message = Message::new("Reset zoom", "확대/축소 초기화");
@@ -42,13 +47,17 @@ pub(crate) const REPLACE_RANGE: Message = Message::new(
 pub(crate) const CANCEL: Message = Message::new("Cancel", "취소");
 pub(crate) const REPLACE: Message = Message::new("Replace", "교체");
 
+pub(crate) fn track_height(locale: Locale, height: f32) -> String {
+    sentence!(locale, "Track height · {height}", "트랙 높이 · {height}")
+}
+
 pub(crate) fn actions(locale: Locale, tool: &str) -> String {
     sentence!(locale, "Clip actions · {tool}", "클립 작업 · {tool}")
 }
 
-pub(crate) fn compact_tool(locale: Locale, tool: &str, snap: bool) -> String {
-    if snap {
-        format!("{tool} · 1/16")
+pub(crate) fn compact_tool(locale: Locale, tool: &str, snap: Option<Grid>) -> String {
+    if let Some(grid) = snap {
+        format!("{tool} · {}", grid.label())
     } else {
         sentence!(locale, "{tool} · Free", "{tool} · 스냅 끔")
     }
@@ -88,9 +97,10 @@ pub(crate) fn destination_time(locale: Locale, range: &Range<Time>, tempo: &Temp
 pub(crate) fn time_bounds(range: &Range<Time>, tempo: &TempoMap) -> String {
     let position = |time: Time| {
         let beat = tempo.beat_at(time);
-        let steps = (beat / timeline::SNAP).round() as usize;
+        let position_unit = Grid::Sixteenth.beats();
+        let steps = (beat / position_unit).round() as usize;
         let bar = bar_position(steps / 16 + 1, steps / 4 % 4 + 1, steps % 4 + 1);
-        if tempo.time_at(steps as f64 * timeline::SNAP) == Ok(time) {
+        if tempo.time_at(steps as f64 * position_unit) == Ok(time) {
             bar
         } else {
             let elapsed = elapsed_time(Duration::from_secs_f64(time.seconds()));

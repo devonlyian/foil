@@ -59,6 +59,7 @@ pub(crate) struct Panels {
     pub(crate) overview: Option<bool>,
     pub(crate) side: Option<Side>,
     pub(crate) dock: Option<Dock>,
+    lane_height: Option<f32>,
     workspace: Workspace,
     inspector_width: Option<f32>,
     side_widths: [Option<f32>; 3],
@@ -72,6 +73,7 @@ impl Default for Panels {
             overview: None,
             side: Some(Side::Assistant),
             dock: Some(Dock::Mix),
+            lane_height: None,
             workspace: Workspace::Arrange,
             inspector_width: None,
             side_widths: [None; 3],
@@ -114,6 +116,13 @@ impl Layout {
 }
 
 impl Panels {
+    pub(crate) const LANE_HEIGHTS: [f32; 7] = [24., 32., 48., 64., 96., 128., 192.];
+    pub(crate) const DEFAULT_LANE_HEIGHT_INDEX: usize = 3;
+
+    pub(crate) fn set_lane_height(&mut self, height: f32) {
+        self.lane_height = Some(height.clamp(Self::LANE_HEIGHTS[0], Self::LANE_HEIGHTS[6]));
+    }
+
     pub(crate) fn set_dock(&mut self, dock: Option<Dock>) {
         self.dock = dock;
         if dock.is_some() {
@@ -275,13 +284,9 @@ impl Panels {
             right,
             band,
             dock,
-            lane: if hybrid {
-                62.
-            } else if (width, height) == (1280., 800.) {
-                49.
-            } else {
-                64.
-            },
+            lane: self
+                .lane_height
+                .unwrap_or(Self::LANE_HEIGHTS[Self::DEFAULT_LANE_HEIGHT_INDEX]),
             overview: if show_arrange && self.overview.unwrap_or(inline && height >= 800.) {
                 OVERVIEW_HEIGHT
             } else {
@@ -307,17 +312,18 @@ mod tests {
     #[test]
     fn default_geometry_at_all_target_sizes() {
         let panels = Panels::default();
-        // Width, height, Inspector, headers, timeline, right, band, dock, lane, overview.
-        for (w, h, inspector, header, axis, right, band, dock, lane, overview) in [
-            (640., 480., 0., 128., 512., 0., 0., 0., 64., 0.),
-            (683., 768., 0., 128., 555., 0., 0., 240., 64., 0.),
-            (960., 1080., 0., 160., 800., 0., 0., 339.84, 64., 0.),
-            (1080., 1920., 0., 160., 920., 0., 256., 480., 64., 0.),
-            (1280., 800., 200., 184., 560., 336., 0., 240., 49., 32.),
-            (1366., 768., 200., 184., 646., 336., 0., 240., 64., 0.),
-            (1440., 900., 200., 184., 720., 336., 0., 275.04, 64., 32.),
-            (1920., 1080., 208., 192., 1088., 432., 0., 368., 62., 32.),
-            (2560., 1440., 224., 208., 1728., 400., 0., 469.44, 64., 32.),
+        let lane = panels.layout(1280., 800.).lane;
+        // Width, height, Inspector, headers, timeline, right, band, dock, overview.
+        for (w, h, inspector, header, axis, right, band, dock, overview) in [
+            (640., 480., 0., 128., 512., 0., 0., 0., 0.),
+            (683., 768., 0., 128., 555., 0., 0., 240., 0.),
+            (960., 1080., 0., 160., 800., 0., 0., 339.84, 0.),
+            (1080., 1920., 0., 160., 920., 0., 256., 480., 0.),
+            (1280., 800., 200., 184., 560., 336., 0., 240., 32.),
+            (1366., 768., 200., 184., 646., 336., 0., 240., 0.),
+            (1440., 900., 200., 184., 720., 336., 0., 275.04, 32.),
+            (1920., 1080., 208., 192., 1088., 432., 0., 368., 32.),
+            (2560., 1440., 224., 208., 1728., 400., 0., 469.44, 32.),
         ] {
             let l = panels.layout(w, h);
             assert_eq!((l.width, l.height), (w, h));

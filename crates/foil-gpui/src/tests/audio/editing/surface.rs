@@ -33,11 +33,6 @@ async fn zoom_keeps_its_input_anchor_and_survives_relayout(cx: &mut TestAppConte
     )
     .await;
     let clip = cx.update(|cx| view.read(cx).clip_id());
-    let zoom_modifier = Modifiers {
-        platform: cfg!(target_os = "macos"),
-        control: !cfg!(target_os = "macos"),
-        ..Default::default()
-    };
     act(cx, h, |w, cx| {
         seek_ruler(w, cx, 0.25);
         assert_eq!(view.read(cx).transport.beat, 8.);
@@ -55,19 +50,11 @@ async fn zoom_keeps_its_input_anchor_and_survives_relayout(cx: &mut TestAppConte
         assert!(!view.read(cx).time.viewport().snap_enabled);
 
         let delta = |y| ScrollDelta::Pixels(point(px(0.), px(y)));
-        w.scroll("timeline-ruler", delta(48.), cx);
-        assert_eq!(view.read(cx).time.viewport().span, 16.);
-        w.change_modifiers(zoom_modifier, cx);
         w.scroll(format!("header-name-{track:?}"), delta(48.), cx);
         assert_eq!(view.read(cx).time.viewport().span, 16.);
-        // A released modifier discards an unfinished step.
-        w.scroll("timeline-ruler", delta(24.), cx);
-        w.change_modifiers(Modifiers::default(), cx);
-        w.change_modifiers(zoom_modifier, cx);
         w.scroll("timeline-ruler", delta(24.), cx);
         assert_eq!(view.read(cx).time.viewport().span, 16.);
         w.scroll("timeline-ruler", delta(16.), cx);
-        w.change_modifiers(Modifiers::default(), cx);
         let vp = view.read(cx).time.viewport();
         assert_eq!(vp.span, 8.);
         assert_near_beat(
@@ -108,6 +95,49 @@ async fn zoom_keeps_its_input_anchor_and_survives_relayout(cx: &mut TestAppConte
         assert_eq!((reset.first, reset.span), (0., 64.));
         assert!(!reset.snap_enabled);
         assert_eq!(app.session.history().past().len(), 1);
+    });
+}
+
+#[gpui_kit::test]
+async fn ruler_drag_and_shift_scroll_leave_the_playhead_in_place(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    import_at_start(
+        cx,
+        h,
+        &view,
+        wav(dir.path(), "Ruler.wav", 48_000, 48_000 * 12),
+    )
+    .await;
+    act(cx, h, |w, cx| {
+        seek_ruler(w, cx, 0.125);
+        let cursor = view.read(cx).transport.beat;
+        let before = view.read(cx).time.viewport();
+        let start = ruler_at(w, 0.5);
+        w.drag(start, start - point(px(0.), w.rem_size() * 2.5), cx);
+        let zoomed = view.read(cx).time.viewport();
+        assert!(zoomed.span < before.span);
+        let width = w.find("timeline-ruler").bounds().size.width;
+        assert_near_beat(
+            zoomed.first + zoomed.span / 2.,
+            before.first + before.span / 2.,
+            zoomed.span,
+            width,
+        );
+        assert_eq!(view.read(cx).transport.beat, cursor);
+
+        w.change_modifiers(Modifiers::shift(), cx);
+        w.scroll(
+            "timeline-ruler",
+            ScrollDelta::Pixels(point(px(0.), px(-48.))),
+            cx,
+        );
+        w.change_modifiers(Modifiers::default(), cx);
+        let panned = view.read(cx).time.viewport();
+        assert!(panned.first > zoomed.first);
+        assert_eq!(panned.span, zoomed.span);
+        assert_eq!(view.read(cx).transport.beat, cursor);
+        assert_eq!(view.read(cx).session.history().past().len(), 1);
     });
 }
 
@@ -164,14 +194,15 @@ async fn free_grid_aligns_the_ruler_range_loop_and_wav_drop_after_zoom(cx: &mut 
         let at = view.read(cx).transport.beat;
         assert_near_beat(at, start, 16., ruler_width);
         w.press("right", cx);
-        assert_near_beat(view.read(cx).transport.beat, at + 0.25, 16., ruler_width);
+        let stepped = at + 1. / foil_project::time::MIDI_PPQ as f64;
+        assert!((view.read(cx).transport.beat - stepped).abs() < 1e-6);
         let marker_y = w.find("loop-marker").bounds().center().y;
         w.drag(point(left, marker_y), point(right, marker_y), cx);
         let app = view.read(cx);
         let loop_beats = app.audio_loop_beats();
         assert_near_beat(loop_beats.start, start, 16., ruler_width);
         assert_near_beat(loop_beats.end, end, 16., ruler_width);
-        assert_near_beat(app.transport.beat, at + 0.25, 16., ruler_width);
+        assert!((app.transport.beat - stepped).abs() < 1e-6);
         assert!(!app.transport.looping);
         let marker = w.find("loop-marker");
         let summary = marker.value().unwrap();
@@ -213,7 +244,7 @@ async fn free_grid_aligns_the_ruler_range_loop_and_wav_drop_after_zoom(cx: &mut 
     });
 }
 
-fn select_menu_item(w: &mut Window, cx: &mut App, label: &str) {
+pub(super) fn select_menu_item(w: &mut Window, cx: &mut App, label: &str) {
     let mut menu = w.within("popup-menu");
     for _ in 0..24 {
         if let Some(item) = menu.try_find_by_label(label)

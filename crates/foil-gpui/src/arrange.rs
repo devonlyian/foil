@@ -286,6 +286,7 @@ impl FoilApp {
                 if !w.is_window_active() {
                     app.cancel_clip_gesture(cx);
                     app.cancel_piano_gesture(cx);
+                    app.cancel_loop_drag(cx);
                     if app.adjustments.fade_drag.take().is_some() {
                         cx.notify();
                     }
@@ -297,6 +298,7 @@ impl FoilApp {
         let bounds = cx.observe_window_bounds(window, |app, w, cx| {
             app.cancel_clip_gesture(cx);
             app.cancel_piano_gesture(cx);
+            app.cancel_loop_drag(cx);
             app.adjustments.fade_drag = None;
             app.resize_timeline(w);
             app.refresh_waveforms(w);

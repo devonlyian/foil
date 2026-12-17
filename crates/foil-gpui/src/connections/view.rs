@@ -10,7 +10,7 @@ use gpui_kit::{
 
 use crate::{
     arrange::{button, column, row, text_input},
-    messages::preferences::CANCEL,
+    messages::{display_path, preferences::CANCEL},
     theme,
 };
 
@@ -538,7 +538,7 @@ impl ConnectionSelector {
             .child(m::CODEX_EXECUTABLE.text(cx))
             .when_some(self.codex_path.as_ref(), |body, result| match result {
                 Ok(path) => {
-                    let path = path.to_string_lossy().into_owned();
+                    let path = display_path(path).to_string();
                     body.child(
                         caption(path.clone(), cx)
                             .id("connection-codex-path")

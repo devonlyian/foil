@@ -124,12 +124,11 @@ impl Problem {
         let Some(path) = path else {
             return m::NO_PATH.in_locale(locale).to_owned();
         };
-        let path = path.to_string_lossy();
         match self {
             Self::NoPath => m::NO_PATH.in_locale(locale).to_owned(),
-            Self::Unreadable(e) => format!("{}\n{e}", m::unreadable(locale, &path)),
-            Self::Invalid => m::invalid(locale, &path),
-            Self::Unwritable(e) => format!("{}\n{e}", m::unwritable(locale, &path)),
+            Self::Unreadable(e) => format!("{}\n{e}", m::unreadable(locale, path)),
+            Self::Invalid => m::invalid(locale, path),
+            Self::Unwritable(e) => format!("{}\n{e}", m::unwritable(locale, path)),
         }
     }
 }

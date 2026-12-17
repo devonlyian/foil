@@ -182,14 +182,24 @@ async fn midi_record_keyboard_mapping_then_loop_takes_and_range_undo(cx: &mut Te
         );
         (recorded[0].id(), app.session.history().past().len())
     });
-    act(cx, h, |w, cx| {
+    let reported = act(cx, h, |w, cx| {
         w.click("recording-report", cx);
         let label = w.find("recording-stop-detail");
         let detail = label.label().unwrap();
         assert!(detail.contains("Computer keyboard · Takes") && detail.contains("Passes: 3"));
-        assert!(detail.contains(dir.path().to_str().unwrap()));
+        let path = detail
+            .split_once("Original recording folder:\n")
+            .and_then(|(_, rest)| rest.lines().next())
+            .expect("the recording report names the original folder");
+        assert!(!path.starts_with(r"\\?\"), "{detail}");
         w.click("recording-stop-done", cx);
+        std::path::PathBuf::from(path)
     });
+    let registry = dir.path().join("recordings").canonicalize().unwrap();
+    assert_eq!(
+        reported.canonicalize().unwrap().parent(),
+        Some(registry.as_path())
+    );
     choose_view(cx, h, "Show takes").await;
     act(cx, h, |w, cx| {
         assert!(w.try_find("link-tracks").is_none());

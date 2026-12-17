@@ -17,7 +17,41 @@ pub(crate) mod timeline;
 pub(crate) mod transport;
 
 use gpui_kit::{App, SharedString};
-use std::sync::Arc;
+use std::{fmt, path::Path, sync::Arc};
+
+/// Show canonical Windows drive and share paths in their usual display form.
+pub(crate) fn display_path(path: &Path) -> impl fmt::Display + '_ {
+    fmt::from_fn(move |f| {
+        #[cfg(windows)]
+        {
+            use std::path::{Component, Prefix};
+
+            if let Some(Component::Prefix(prefix)) = path.components().next() {
+                let (remove, add) = match prefix.kind() {
+                    Prefix::VerbatimDisk(_) if path.has_root() => (r"\\?\", ""),
+                    Prefix::VerbatimUNC(..) => (r"\\?\UNC\", r"\\"),
+                    _ => return fmt::Display::fmt(&path.display(), f),
+                };
+                if let Some(path) = path.to_string_lossy().strip_prefix(remove) {
+                    return write!(f, "{add}{path}");
+                }
+            }
+        }
+        fmt::Display::fmt(&path.display(), f)
+    })
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn display_path_uses_windows_drive_and_share_notation() {
+    for (path, expected) in [
+        (r"\\?\C:\Foil\녹음", r"C:\Foil\녹음"),
+        (r"\\?\UNC\server\share\Foil", r"\\server\share\Foil"),
+        (r"\\?\Volume{1234}\Foil", r"\\?\Volume{1234}\Foil"),
+    ] {
+        assert_eq!(display_path(Path::new(path)).to_string(), expected);
+    }
+}
 
 macro_rules! sentence {
     ($locale:expr, $en:literal, $ko:literal $(, $args:expr)* $(,)?) => {

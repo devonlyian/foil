@@ -559,6 +559,11 @@ async fn connections_codex_picker_validates_saves_and_restores_native_path(
         }
     }
     let wanted = native.canonicalize().unwrap();
+    let shows_native = |label: Option<&str>| {
+        label.is_some_and(|path| {
+            !path.starts_with(r"\\?\") && Path::new(path).canonicalize().is_ok_and(|p| p == wanted)
+        })
+    };
     let handle = open_with(cx, &settings, None).await;
     click(cx, handle, "connection-add");
     click(cx, handle, "codex");
@@ -575,7 +580,7 @@ async fn connections_codex_picker_validates_saves_and_restores_native_path(
     cx.wait_for(handle, Duration::from_secs(2), |window, _| {
         window
             .try_find("connection-codex-path")
-            .is_some_and(|path| path.label() == wanted.to_str())
+            .is_some_and(|path| shows_native(path.label()))
     })
     .await;
     let saved = fs::read(&settings).unwrap();
@@ -591,10 +596,7 @@ async fn connections_codex_picker_validates_saves_and_restores_native_path(
     })
     .await;
     ui(cx, handle, |window, _| {
-        assert_eq!(
-            window.find("connection-codex-path").label(),
-            wanted.to_str()
-        );
+        assert!(shows_native(window.find("connection-codex-path").label()));
         assert!(window.find("connection-choose-codex").visible());
     });
     assert_eq!(fs::read(&settings).unwrap(), saved);
@@ -606,7 +608,7 @@ async fn connections_codex_picker_validates_saves_and_restores_native_path(
     cx.wait_for(new_handle, Duration::from_secs(2), |window, _| {
         window
             .try_find("connection-codex-path")
-            .is_some_and(|path| path.label() == wanted.to_str())
+            .is_some_and(|path| shows_native(path.label()))
     })
     .await;
 }

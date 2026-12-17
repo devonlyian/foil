@@ -150,22 +150,28 @@ async fn launch_sweep_removes_killed_exports_and_reports_what_remains(cx: &mut T
     let stuck = dir.path().join(".stuck.wav.tmp-4242-2");
     fs::create_dir(&stuck).unwrap();
     fs::write(stuck.join("inside"), b"x").unwrap();
-    journal.record_killed_export(&stuck).unwrap();
+    let canonical_stuck = stuck.canonicalize().unwrap();
+    journal.record_killed_export(&canonical_stuck).unwrap();
 
     let (h, view) = open(cx).await;
     cx.update(|cx| cx.set_global(crate::document::ExportRecords(Some(journal))));
     view.update(cx, |app, cx| app.sweep_exports(cx));
-    cx.wait_for(h, TIMEOUT, |w, _| {
-        w.try_find("export-status").is_some_and(|status| {
-            status.label().is_some_and(|label| {
-                label.starts_with(&format!(
-                    "Could not remove the unfinished export “{}”:",
-                    stuck.display()
-                )) && label.ends_with("Delete it manually.")
-            })
-        })
-    })
-    .await;
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("export-status").is_some())
+        .await;
+    act(cx, h, |w, _| {
+        let status = w.find("export-status");
+        let label = status.label().unwrap();
+        let path = label
+            .strip_prefix("Could not remove the unfinished export “")
+            .and_then(|detail| detail.split_once("”:"))
+            .map(|(path, _)| path)
+            .expect("the export report names the unfinished file");
+        assert!(
+            !path.starts_with(r"\\?\") && label.ends_with("Delete it manually."),
+            "{label}"
+        );
+        assert_eq!(Path::new(path).canonicalize().unwrap(), canonical_stuck);
+    });
     assert!(!killed.exists());
     assert!(stuck.is_dir());
     // The record stays, so the next launch tries again.

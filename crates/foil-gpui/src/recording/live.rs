@@ -15,7 +15,7 @@ use gpui_kit::{Action, App, AppContext, Context, FocusHandle, Task, Window, Wind
 use crate::{
     arrange::FoilApp,
     document::RecoveryDir,
-    messages::{Notice, recording as m, transport},
+    messages::{Notice, display_path, recording as m, transport},
 };
 
 use super::{passes, probe, setup::SetupDraft};
@@ -1257,7 +1257,7 @@ impl FoilApp {
                         detail,
                         "\n\n{name} · {}\n{}",
                         m::preserved(locale, *frames, rate_hz),
-                        path.display()
+                        display_path(path)
                     )
                     .expect("writing to a string cannot fail");
                 }
@@ -1321,7 +1321,7 @@ fn probe_live(result: &RecordingResult) -> anyhow::Result<Vec<(ChannelId, Source
                     && source.rate_hz() == result.rate_hz
                     && source.format() == PcmFormat::F32,
                 "The preserved file does not match the recording format: {}",
-                file.path.display()
+                display_path(&file.path)
             );
             Ok((id, source))
         })

@@ -8,7 +8,10 @@ use gpui_kit::component::{
 };
 
 use super::*;
-use crate::{messages::recording as r, recording};
+use crate::{
+    messages::{display_path, recording as r},
+    recording,
+};
 
 #[derive(Default)]
 pub(in crate::document) struct RecordingRecovery {
@@ -291,7 +294,7 @@ impl FoilApp {
                 if let Some(path) = &protected
                     && !matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
                 {
-                    return Err(Notice::detail(r::SNAPSHOT_PROTECTED, path.display()));
+                    return Err(Notice::detail(r::SNAPSHOT_PROTECTED, display_path(path)));
                 }
                 let registration = match registration {
                     Some(registration) => registration,

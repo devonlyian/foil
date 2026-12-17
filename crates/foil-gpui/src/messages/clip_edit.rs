@@ -1,4 +1,4 @@
-use super::{Locale, Message, sentence};
+use super::{Locale, Message, display_path, sentence};
 
 use std::{ops::Range, time::Duration};
 
@@ -102,10 +102,32 @@ pub(crate) fn time_bounds(range: &Range<Time>, tempo: &TempoMap) -> String {
 
 pub(crate) fn edit_error(locale: Locale, error: &foil_project::session::EditError) -> String {
     use foil_project::session::EditError;
-    if locale == Locale::En {
-        return error.to_string();
-    }
     match error {
+        EditError::InvalidSource(path) => sentence!(
+            locale,
+            "Unsupported or invalid WAV metadata: {}",
+            "지원되는 WAV 파일을 선택하세요.\n{}",
+            display_path(path)
+        ),
+        EditError::TimeOverflow(path) => sentence!(
+            locale,
+            "The WAV would extend beyond the supported project length: {}",
+            "WAV가 지원되는 곡 길이를 초과합니다.\n{}",
+            display_path(path)
+        ),
+        EditError::Overlap(path) => sentence!(
+            locale,
+            "{} overlaps a clip on the target track; import to a new track instead",
+            "이 파일은 대상 트랙의 클립과 겹칩니다. 새 트랙으로 가져오세요.\n{}",
+            display_path(path)
+        ),
+        EditError::MediaMismatch(path) => sentence!(
+            locale,
+            "{} has a different length, sample rate or channel count than the original",
+            "원본과 길이, 샘플 레이트 또는 채널 수가 다릅니다.\n{}",
+            display_path(path)
+        ),
+        _ if locale == Locale::En => error.to_string(),
         EditError::Invalid => "편집 대상 또는 값이 올바르지 않습니다.".into(),
         EditError::Unavailable => "이 편집은 사용할 수 없습니다.".into(),
         EditError::Blocked(_) => "현재 믹스의 라우팅 상태로 인해 제안을 적용할 수 없습니다.".into(),
@@ -117,16 +139,6 @@ pub(crate) fn edit_error(locale: Locale, error: &foil_project::session::EditErro
         EditError::TrackLimit { required, limit } => {
             format!("오디오 트랙이 {required}개 필요하지만 최대 {limit}개까지 사용할 수 있습니다.")
         }
-        EditError::InvalidSource(path) => {
-            format!("지원되는 WAV 파일을 선택하세요.\n{}", path.display())
-        }
-        EditError::TimeOverflow(path) => {
-            format!("WAV가 지원되는 곡 길이를 초과합니다.\n{}", path.display())
-        }
-        EditError::Overlap(path) => format!(
-            "이 파일은 대상 트랙의 클립과 겹칩니다. 새 트랙으로 가져오세요.\n{}",
-            path.display()
-        ),
         EditError::StaleRecording => {
             "녹음 중 프로젝트가 변경되었습니다. 녹음 파일을 적용하지 않았습니다.".into()
         }
@@ -166,10 +178,6 @@ pub(crate) fn edit_error(locale: Locale, error: &foil_project::session::EditErro
         EditError::InvalidMidi => "MIDI 이벤트, 클립, 트랙 또는 템포가 올바르지 않습니다.".into(),
         EditError::MidiOverlap => "같은 트랙의 MIDI 클립은 서로 겹칠 수 없습니다.".into(),
         EditError::StaleRelink => "프로젝트가 변경되었습니다. 파일을 다시 찾으세요.".into(),
-        EditError::MediaMismatch(path) => format!(
-            "원본과 길이, 샘플 레이트 또는 채널 수가 다릅니다.\n{}",
-            path.display()
-        ),
         EditError::ClipboardUnavailable => {
             "복사한 오디오를 사용할 수 없습니다. 가져온 파일을 복원하거나 다시 복사하세요.".into()
         }

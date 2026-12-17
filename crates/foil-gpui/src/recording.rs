@@ -6,7 +6,7 @@ use foil_audio::recording::{
 };
 use foil_project::session::{ChannelId, Session, SourceInfo, storage::ProjectFile};
 
-use crate::import::check_file;
+use crate::{import::check_file, messages::display_path};
 
 mod live;
 pub(crate) mod passes;
@@ -78,7 +78,10 @@ pub(crate) fn recover(
             .registration()
             .context("Missing recording registration")?;
         probe_and_apply(&mut session, registration, repaired.summary()).with_context(|| {
-            format!("Recovered files are in {}", repaired.directory().display())
+            format!(
+                "Recovered files are in {}",
+                display_path(repaired.directory())
+            )
         })?;
         repaired
             .into_registration()
@@ -116,11 +119,11 @@ fn probe_and_apply(
 
 fn probe(file: &RecordingFile) -> anyhow::Result<(ChannelId, SourceInfo)> {
     let source = check_file(&file.path)
-        .with_context(|| format!("Could not verify {}", file.path.display()))?;
+        .with_context(|| format!("Could not verify {}", display_path(&file.path)))?;
     ensure!(
         source.path() == file.path && source.total_frames() == file.frames,
         "{} changed after the recording was inspected",
-        file.path.display()
+        display_path(&file.path)
     );
     Ok((file.track.track(), source))
 }

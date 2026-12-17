@@ -13,7 +13,7 @@ use super::*;
 use crate::{
     arrange::{button, column, row},
     import::{RequestFocus, import_backdrop, import_card},
-    messages::import as import_messages,
+    messages::{display_path, import as import_messages},
 };
 
 pub(super) struct MissingDialog {
@@ -82,7 +82,7 @@ impl FoilApp {
                             div()
                                 .truncate()
                                 .text_color(p.secondary)
-                                .child(path.display().to_string()),
+                                .child(display_path(path).to_string()),
                         ),
                 )
                 .child(

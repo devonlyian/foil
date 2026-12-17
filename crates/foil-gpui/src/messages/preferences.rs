@@ -1,4 +1,6 @@
-use super::{Locale, Message};
+use std::path::Path;
+
+use super::{Locale, Message, display_path};
 
 pub(crate) const OPEN: Message = Message::new("Settings…", "설정…");
 pub(crate) const TITLE: Message = Message::new("Settings", "설정");
@@ -19,7 +21,8 @@ pub(crate) const NO_PATH: Message = Message::new(
     "Foil 설정 폴더에 접근할 수 없습니다. 시스템의 사용자 설정 폴더를 확인하고 Foil을 다시 시작하세요.",
 );
 
-pub(crate) fn unreadable(locale: Locale, path: &str) -> String {
+pub(crate) fn unreadable(locale: Locale, path: &Path) -> String {
+    let path = display_path(path);
     match locale {
         Locale::En => format!(
             "Couldn’t read settings at {path}. Check that the file is accessible, then try Apply again."
@@ -30,7 +33,8 @@ pub(crate) fn unreadable(locale: Locale, path: &str) -> String {
     }
 }
 
-pub(crate) fn invalid(locale: Locale, path: &str) -> String {
+pub(crate) fn invalid(locale: Locale, path: &Path) -> String {
+    let path = display_path(path);
     match locale {
         Locale::En => format!(
             "Settings at {path} are damaged or from an unsupported version. Move the file somewhere safe, then apply your settings again."
@@ -41,7 +45,8 @@ pub(crate) fn invalid(locale: Locale, path: &str) -> String {
     }
 }
 
-pub(crate) fn unwritable(locale: Locale, path: &str) -> String {
+pub(crate) fn unwritable(locale: Locale, path: &Path) -> String {
+    let path = display_path(path);
     match locale {
         Locale::En => format!(
             "Couldn’t save settings at {path}. Check that the folder is writable, then try Apply again."

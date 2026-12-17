@@ -1,6 +1,6 @@
 use foil_project::session::midi::smf::{MidiFileError, MidiImportSummary};
 
-use super::{Locale, Message, sentence};
+use super::{Locale, Message, display_path, sentence};
 
 pub const IMPORT_MENU: Message = Message::new("Import MIDI…", "MIDI 가져오기…");
 pub const EXPORT_MENU: Message = Message::new("Export MIDI…", "MIDI 내보내기…");
@@ -158,6 +158,7 @@ pub fn file_error(
     path: &std::path::Path,
     error: &MidiFileError,
 ) -> String {
+    let path = display_path(path);
     let detail = match error {
         MidiFileError::Extension => Message::new(
             "Choose a .mid or .midi file.",
@@ -207,18 +208,17 @@ pub fn file_error(
                 "Overlapping notes end out of order on {track}, MIDI channel {channel}, pitch {pitch}, pulse {pulse}. Shorten or move one note.",
                 "{track} 트랙의 MIDI 채널 {channel}, 음높이 {pitch}, 펄스 {pulse}에서 겹치는 노트의 종료 순서가 뒤바뀝니다. 노트를 줄이거나 옮겨 주세요."
             );
-            return format!("{} {cause}\n{}", action.in_locale(locale), path.display());
+            return format!("{} {cause}\n{path}", action.in_locale(locale));
         }
         MidiFileError::Io(error) => {
-            return format!("{}\n{}\n{error}", action.in_locale(locale), path.display());
+            return format!("{}\n{path}\n{error}", action.in_locale(locale));
         }
-        _ => return format!("{}\n{}\n{error}", action.in_locale(locale), path.display()),
+        _ => return format!("{}\n{path}\n{error}", action.in_locale(locale)),
     };
     format!(
-        "{} {}\n{}",
+        "{} {}\n{path}",
         action.in_locale(locale),
-        detail.in_locale(locale),
-        path.display()
+        detail.in_locale(locale)
     )
 }
 

@@ -1,4 +1,4 @@
-use super::{Locale, Message, sentence};
+use super::{Locale, Message, display_path, sentence};
 
 use std::{path::Path, time::Duration};
 
@@ -343,7 +343,7 @@ pub(crate) fn destination(locale: Locale, path: &Path) -> String {
         locale,
         "Recordings go to:\n{}",
         "녹음 저장 위치:\n{}",
-        path.display()
+        display_path(path)
     )
 }
 
@@ -405,7 +405,7 @@ pub(crate) fn original_location(locale: Locale, path: &Path) -> String {
         locale,
         "Original recording folder:\n{}",
         "원본 녹음 폴더:\n{}",
-        path.display()
+        display_path(path)
     )
 }
 
@@ -418,7 +418,7 @@ pub(crate) fn snapshot_error(
         locale,
         "Could not write the recovered project to {}: {error}",
         "복구한 프로젝트를 {}에 저장하지 못했습니다.\n{error}",
-        path.display()
+        display_path(path)
     )
 }
 
@@ -427,7 +427,7 @@ pub(crate) fn release_error(locale: Locale, path: &Path, error: &impl std::fmt::
         locale,
         "The recovered project is preserved at {}, but Foil could not finish recovery: {error}",
         "복구한 프로젝트를 {}에 보존했지만 복구를 마치지 못했습니다.\n{error}",
-        path.display()
+        display_path(path)
     )
 }
 
@@ -457,6 +457,6 @@ pub(crate) fn archive_reminder(locale: Locale, detail: &str, path: &Path) -> Str
         locale,
         "{detail}\n\nOriginal recordings will stay in:\n{}",
         "{detail}\n\n원본 녹음을 보존할 위치:\n{}",
-        path.display()
+        display_path(path)
     )
 }

@@ -1,4 +1,4 @@
-use super::{Locale, Message, sentence};
+use super::{Locale, Message, display_path, sentence};
 
 use std::fmt::{self, Display};
 
@@ -170,7 +170,7 @@ pub(crate) fn export_exists(locale: Locale, file: &str) -> String {
 }
 
 pub(crate) fn leftover_exports(locale: Locale, first: &LeftoverExport, count: usize) -> String {
-    let path = first.path.display();
+    let path = display_path(&first.path);
     let reason = clause(&first.error);
     if count == 1 {
         sentence!(
@@ -333,7 +333,7 @@ pub(crate) fn picker_error(locale: Locale, e: &impl Display) -> String {
 
 pub(crate) fn save_error(locale: Locale, name: &str, e: &StorageError) -> String {
     if let StorageError::UpgradeBackupConflict(path) = e {
-        let path = path.display();
+        let path = display_path(path);
         return sentence!(
             locale,
             "“{name}” was not changed because a different backup already exists. Use Save as to keep your changes in a new file.\n{path}",

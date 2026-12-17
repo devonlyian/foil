@@ -1,4 +1,4 @@
-use super::{Locale, Message, Notice, sentence};
+use super::{Locale, Message, Notice, display_path, sentence};
 
 use std::borrow::Cow;
 
@@ -137,7 +137,7 @@ pub(crate) fn restore_scope(locale: Locale, label: &str, branch: &str) -> String
 }
 
 pub(crate) fn recovery_error(locale: Locale, path: &std::path::Path, error: &str) -> String {
-    let path = path.display();
+    let path = display_path(path);
     sentence!(
         locale,
         "Couldn’t write the version recovery copy at {path}. The current version is unchanged.\n{error}",
@@ -146,7 +146,7 @@ pub(crate) fn recovery_error(locale: Locale, path: &std::path::Path, error: &str
 }
 
 pub(crate) fn repair_error(locale: Locale, path: &std::path::Path, error: &str) -> String {
-    let path = path.display();
+    let path = display_path(path);
     sentence!(
         locale,
         "Couldn’t replace the outdated recovery copy at {path}. Save the current project before closing.\n{error}",

@@ -404,7 +404,14 @@ impl FoilApp {
             return false;
         };
         let previous_midi_error = audio.status.midi_last_error.clone();
+        let previous_effects_error = audio.status.effects_error.clone();
         let (changed, clear_monitors, input_error) = audio.poll(cx.background_executor().now());
+        // Editor and graph preparation fail on the engine thread after the request returned.
+        let effects_error = audio
+            .status
+            .effects_error
+            .clone()
+            .filter(|error| previous_effects_error.as_ref() != Some(error));
         let midi_error = audio.status.midi_last_error.as_ref().is_some_and(|error| {
             previous_midi_error.as_ref().is_none_or(|previous| {
                 previous != error
@@ -434,6 +441,12 @@ impl FoilApp {
         if let Some(error) = input_error {
             self.recording_error(
                 Notice::detail(crate::messages::recording::INPUT_ERROR, error),
+                cx,
+            );
+        }
+        if let Some(error) = effects_error {
+            self.show_au_error(
+                Notice::detail(crate::messages::mixer::EFFECT_FAILED, error),
                 cx,
             );
         }

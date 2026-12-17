@@ -120,6 +120,10 @@ pub(crate) const NO_EDITOR: Message = Message::new(
     "Connect an audio engine to open the editor.",
     "편집기를 열려면 오디오 엔진을 연결하세요.",
 );
+pub(crate) const EDITOR_NEEDS_OUTPUT: Message = Message::new(
+    "Choose an audio output before opening the editor.",
+    "편집기를 열려면 먼저 오디오 출력을 선택하세요.",
+);
 pub(crate) const OPEN_EDITOR: Message = Message::new("Open editor…", "편집기 열기…");
 pub(crate) const CLOSE_EDITOR: Message = Message::new("Close editor", "편집기 닫기");
 pub(crate) const MOVE_UP: Message = Message::new("Move earlier", "앞으로 이동");

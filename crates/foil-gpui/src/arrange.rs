@@ -1367,7 +1367,59 @@ impl FoilApp {
                         .on_click(cx.listener(|app, _, w, cx| app.toggle_overview(w, cx))),
                 )
             })
-            .child(div().flex_1().min_w_0())
+            // Status sits in the flexible gap so it never pushes View or Project off the bar.
+            .child(
+                row()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .justify_end()
+                    .gap_2()
+                    .children(self.import_feedback(cx))
+                    .children(Preferences::problem_label(cx).map(|detail| {
+                        button("settings-attention", m::preferences::PROBLEM.text(cx))
+                            .min_w_0()
+                            .flex_shrink_1()
+                            .tab_stop(true)
+                            .tooltip(detail)
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.open_preferences(window.focused(cx), window, cx)
+                            }))
+                    }))
+                    .children(self.project_feedback(cx))
+                    .children(
+                        self.waveforms
+                            .as_ref()
+                            .and_then(Waveforms::warning)
+                            .map(|warning| warning.render(cx))
+                            .map(|warning| {
+                                div()
+                                    .id("waveform-cache-warning")
+                                    .role(Role::Status)
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(p.secondary)
+                                    .child(warning)
+                            }),
+                    )
+                    .children(
+                        self.error
+                            .as_ref()
+                            .map(|notice| notice.render(cx))
+                            .or_else(|| demo.then(|| m::VISUAL.text(cx).into()))
+                            .map(|status| {
+                                div()
+                                    .id("arrange-status")
+                                    .test_support()
+                                    .role(Role::Status)
+                                    .aria_label(status.clone())
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(p.secondary)
+                                    .child(status)
+                            }),
+                    ),
+            )
             .when(l.inline_audio_output() && !demo, |bar| {
                 bar.children(self.output_button(false, cx))
             })
@@ -1447,50 +1499,6 @@ impl FoilApp {
                     ),
                 )
             })
-            .children(self.import_feedback(cx))
-            .children(Preferences::problem_label(cx).map(|detail| {
-                button("settings-attention", m::preferences::PROBLEM.text(cx))
-                    .min_w_0()
-                    .flex_shrink_1()
-                    .tab_stop(true)
-                    .tooltip(detail)
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        app.open_preferences(window.focused(cx), window, cx)
-                    }))
-            }))
-            .children(self.project_feedback(cx))
-            .children(
-                self.waveforms
-                    .as_ref()
-                    .and_then(Waveforms::warning)
-                    .map(|warning| warning.render(cx))
-                    .map(|warning| {
-                        div()
-                            .id("waveform-cache-warning")
-                            .role(Role::Status)
-                            .min_w_0()
-                            .truncate()
-                            .text_color(p.secondary)
-                            .child(warning)
-                    }),
-            )
-            .children(
-                self.error
-                    .as_ref()
-                    .map(|notice| notice.render(cx))
-                    .or_else(|| demo.then(|| m::VISUAL.text(cx).into()))
-                    .map(|status| {
-                        div()
-                            .id("arrange-status")
-                            .test_support()
-                            .role(Role::Status)
-                            .aria_label(status.clone())
-                            .min_w_0()
-                            .truncate()
-                            .text_color(p.secondary)
-                            .child(status)
-                    }),
-            )
     }
     pub(crate) fn save_music_location(&mut self, window: &Window, cx: &App) {
         if self.comparison.music_location.is_none() {

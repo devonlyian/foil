@@ -114,6 +114,11 @@ impl FoilApp {
             self.show_au_error(m::NO_EDITOR.into(), cx);
             return;
         };
+        // The engine prepares the editor instance on the selected output's rate and block.
+        if audio.status.selected.is_none() {
+            self.show_au_error(m::EDITOR_NEEDS_OUTPUT.into(), cx);
+            return;
+        }
         let Some(engine) = &mut audio.engine else {
             self.show_au_error(m::NO_EDITOR.into(), cx);
             return;

@@ -2,6 +2,7 @@ use gpui_kit::{
     component::{
         Disableable as _, Selectable as _,
         button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
         input::Input,
         menu::{DropdownMenu as _, PopupMenuItem},
     },
@@ -10,14 +11,13 @@ use gpui_kit::{
 
 use crate::{
     arrange::{button, column, row, text_input},
-    messages::{display_path, preferences::CANCEL},
+    messages::{Locale, preferences::CANCEL},
     theme,
 };
 
 use super::*;
 
 const MODEL_PAGE_ROWS: usize = 8;
-const INSTALL_CODEX: &str = "https://developers.openai.com/codex/cli";
 
 fn command(id: &'static str, label: Message, cx: &App) -> Button {
     button(id, label.text(cx)).tab_stop(true)
@@ -44,13 +44,19 @@ fn actions_row() -> Div {
 impl Render for ConnectionSelector {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let profiles = self.profiles();
-        let (body, decision) = match (&self.form, &profiles) {
-            (Some(form), _) => {
+        let login = self
+            .active
+            .as_ref()
+            .filter(|op| !op.cancel.is_cancelled())
+            .and_then(|op| op.login.as_ref());
+        let (body, decision) = match (login, &self.form, &profiles) {
+            (Some(LoginPrompt::Device { url, code }), _, _) => (device_prompt(url, code, cx), None),
+            (_, Some(form), _) => {
                 let (fields, actions) = self.render_form(form, cx);
                 (fields, Some(actions))
             }
-            (_, Ok(profiles)) => (self.render_selector(profiles, cx), None),
-            (_, Err(error)) => (column().child(caption(m::diagnostic(*error, cx), cx)), None),
+            (_, _, Ok(profiles)) => (self.render_selector(profiles, cx), None),
+            (_, _, Err(error)) => (column().child(caption(m::diagnostic(*error, cx), cx)), None),
         };
         let pending = self
             .service
@@ -60,28 +66,32 @@ impl Render for ConnectionSelector {
             Ok(message) => message.text(cx).to_owned(),
             Err(error) => m::diagnostic(error, cx),
         });
-        let shows_codex_setup = match (&self.form, &profiles) {
-            (Some(Form::Edit(editor)), _) => editor.profile.provider == ProviderId::Codex,
-            (None, Ok(profiles)) => profiles.iter().any(|profile| {
-                Some(profile.value.id) == self.viewing
-                    && profile.value.provider == ProviderId::Codex
-            }),
-            _ => false,
-        };
-        let scroll = column().id("connections-scroll").min_h_0().overflow_y_scroll().p_1().gap_3().child(body)
+        let scroll = column()
+            .id("connections-scroll")
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_1()
+            .gap_3()
+            .child(body)
             .when_some(feedback, |body, text| {
-                body.child(div().id("connection-feedback").role(Role::Status).test_support().aria_label(text.clone()).child(caption(text, cx)))
-            })
-            .when(self.feedback.is_some_and(|feedback| matches!(feedback, Err(error) if error.action == Action::CodexUnavailable)), |body| {
-                body.when(!shows_codex_setup, |body| body.child(self.render_codex_setup(cx)))
+                body.child(status("connection-feedback", text, cx))
             })
             .children(pending.ok().into_iter().flatten().map(|(id, provider)| {
-                actions_row().id(id.to_string()).child(caption(m::provider(provider).text(cx), cx))
-                    .child(command("connection-retry-deletion", m::RETRY_DELETE, cx)
-                        .disabled(self.active.is_some())
-                        .on_click(cx.listener(move |selector, _, window, cx| {
-                            selector.run(Request::RetryDelete(id), OperationKind::Remove, window, cx);
-                        })))
+                actions_row()
+                    .id(id.to_string())
+                    .child(caption(m::provider(provider).text(cx), cx))
+                    .child(
+                        command("connection-retry-deletion", m::RETRY_DELETE, cx)
+                            .disabled(self.active.is_some())
+                            .on_click(cx.listener(move |selector, _, window, cx| {
+                                selector.run(
+                                    Request::RetryDelete(id),
+                                    OperationKind::Remove,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
             }));
         column()
             .min_h_0()
@@ -91,23 +101,18 @@ impl Render for ConnectionSelector {
             .when_some(self.active.as_ref(), |body, op| {
                 let label = if op.cancel.is_cancelled() {
                     m::STOPPING
-                } else if op.browser {
-                    m::BROWSER_WAIT
                 } else {
-                    op.kind.label()
+                    match op.login {
+                        Some(LoginPrompt::Browser) => m::BROWSER_WAIT,
+                        Some(LoginPrompt::Device { .. }) => m::DEVICE_WAIT,
+                        None => op.kind.label(),
+                    }
                 }
                 .text(cx);
                 body.child(
                     actions_row()
                         .flex_none()
-                        .child(
-                            div()
-                                .id("connection-progress")
-                                .role(Role::Status)
-                                .test_support()
-                                .aria_label(label)
-                                .child(caption(label, cx)),
-                        )
+                        .child(status("connection-progress", label, cx))
                         .when(op.kind.cancellable(), |row| {
                             row.child(
                                 command("connection-stop", CANCEL, cx)
@@ -226,9 +231,12 @@ impl ConnectionSelector {
             .when_some(p.base_url.as_deref(), |body, url| {
                 body.child(caption(url.to_owned(), cx))
             })
-            .when(p.provider == ProviderId::Codex, |body| {
-                body.child(caption(m::CODEX_SHARED.text(cx), cx))
-                    .child(self.render_codex_setup(cx))
+            .when_some(self.codex_plan.as_ref(), |body, plan| {
+                body.child(status(
+                    "connection-codex-plan",
+                    m::codex_plan(Locale::get(cx), plan.as_deref()),
+                    cx,
+                ))
             })
             .when(!profile.available, |body| {
                 body.child(caption(m::NO_ACCESS.text(cx), cx))
@@ -236,29 +244,38 @@ impl ConnectionSelector {
             .child(
                 actions_row()
                     .when(profile.available, |row| {
+                        let codex = p.provider == ProviderId::Codex;
                         row.child(
                             command("connection-status", m::CHECK_STATUS, cx)
                                 .disabled(busy)
                                 .on_click(cx.listener(move |selector, _, window, cx| {
-                                    selector.run(
-                                        Request::Status(id),
-                                        OperationKind::Status,
-                                        window,
-                                        cx,
-                                    );
+                                    let (request, kind) = if codex {
+                                        (
+                                            Request::Account(id),
+                                            OperationKind::Account {
+                                                report_status: true,
+                                            },
+                                        )
+                                    } else {
+                                        (Request::Status(id), OperationKind::Status)
+                                    };
+                                    selector.run(request, kind, window, cx);
                                 })),
                         )
                     })
-                    .when(profile.available && p.model.is_some(), |row| {
-                        let profile = p.clone();
-                        row.child(
-                            command("connection-check", m::CHECK_MODEL, cx)
-                                .disabled(busy)
-                                .on_click(cx.listener(move |selector, _, window, cx| {
-                                    selector.confirm_probe(profile.clone(), window, cx);
-                                })),
-                        )
-                    })
+                    .when(
+                        profile.available && p.model.is_some() && p.provider != ProviderId::Codex,
+                        |row| {
+                            let profile = p.clone();
+                            row.child(
+                                command("connection-check", m::CHECK_MODEL, cx)
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |selector, _, window, cx| {
+                                        selector.confirm_probe(profile.clone(), window, cx);
+                                    })),
+                            )
+                        },
+                    )
                     .when(
                         profile.available && p.auth_method != AuthMethod::Local,
                         |row| {
@@ -307,16 +324,20 @@ impl ConnectionSelector {
                                 selector.models(id, true, window, cx)
                             })),
                     )
-                    .when(p.provider == ProviderId::OpenAiCompatible, |row| {
-                        let profile = p.clone();
-                        row.child(
-                            command("connection-manual-model", m::MANUAL_MODEL, cx)
-                                .disabled(!mutable)
-                                .on_click(cx.listener(move |selector, _, window, cx| {
-                                    selector.manual_model(profile.clone(), window, cx)
-                                })),
-                        )
-                    }),
+                    .when(
+                        p.provider == ProviderId::OpenAiCompatible
+                            || p.provider.default_local_url().is_some(),
+                        |row| {
+                            let profile = p.clone();
+                            row.child(
+                                command("connection-manual-model", m::MANUAL_MODEL, cx)
+                                    .disabled(!mutable)
+                                    .on_click(cx.listener(move |selector, _, window, cx| {
+                                        selector.manual_model(profile.clone(), window, cx)
+                                    })),
+                            )
+                        },
+                    ),
             );
         if let Some(model) = &p.model {
             let model = model.clone();
@@ -332,9 +353,10 @@ impl ConnectionSelector {
             );
         }
         if let Some(search) = &self.search {
-            body = body
-                .child(field("connection-model-search", m::SEARCH, search, cx))
-                .child(self.render_models(p, search, cx));
+            body = body.child(field("connection-model-search", m::SEARCH, search, cx));
+        }
+        if self.catalog.loaded || !self.catalog.models.is_empty() {
+            body = body.child(self.render_models(p, cx));
         } else {
             body = body.child(caption(m::NO_CATALOG.text(cx), cx));
         }
@@ -349,13 +371,11 @@ impl ConnectionSelector {
         })
     }
 
-    fn render_models(
-        &self,
-        profile: &ConnectionProfile,
-        search: &Entity<InputState>,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let query = search.read(cx).value().to_lowercase();
+    fn render_models(&self, profile: &ConnectionProfile, cx: &mut Context<Self>) -> Div {
+        let query = self
+            .search
+            .as_ref()
+            .map_or_else(String::new, |search| search.read(cx).value().to_lowercase());
         let matches = self.catalog.models.iter().filter(|model| {
             query.is_empty()
                 || model.id.to_lowercase().contains(&query)
@@ -420,15 +440,50 @@ impl ConnectionSelector {
             .on_click(cx.listener(|selector, _, window, cx| selector.close_form(window, cx)));
         let controls = actions_row().flex_none().justify_end().child(cancel);
         match form {
-            Form::Provider => (
-                body.child(m::PICK_PROVIDER.text(cx))
-                    .children(ProviderId::ALL.map(|p| {
-                        command(p.as_str(), m::provider(p), cx).on_click(cx.listener(
-                            move |selector, _, window, cx| selector.choose_provider(p, window, cx),
-                        ))
-                    })),
-                controls,
-            ),
+            Form::Provider(engines) => {
+                let busy = self.active.is_some();
+                (
+                    body.child(m::PICK_PROVIDER.text(cx))
+                        .child(
+                            actions_row().child(
+                                command("connection-find-local", m::FIND_LOCAL, cx)
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|selector, _, window, cx| {
+                                        selector.discover_local(window, cx)
+                                    })),
+                            ),
+                        )
+                        .when_some(engines.as_deref(), |body, engines| {
+                            if engines.is_empty() {
+                                return body.child(caption(m::NO_LOCAL.text(cx), cx));
+                            }
+                            body.child(m::RESPONDING_LOCAL.text(cx))
+                                .children(engines.iter().map(|engine| {
+                                    let provider = engine.provider;
+                                    let label = format!(
+                                        "{} · {}",
+                                        m::provider(provider).text(cx),
+                                        engine.base_url
+                                    );
+                                    button(format!("connection-discovered-{provider}"), label)
+                                        .tab_stop(true)
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |selector, _, window, cx| {
+                                            selector.add_discovered(provider, window, cx)
+                                        }))
+                                }))
+                        })
+                        .child(caption(m::MANUAL_PROVIDER.text(cx), cx))
+                        .child(actions_row().children(ProviderId::ALL.map(|p| {
+                            command(p.as_str(), m::provider(p), cx)
+                                .disabled(busy)
+                                .on_click(cx.listener(move |selector, _, window, cx| {
+                                    selector.choose_provider(p, window, cx)
+                                }))
+                        }))),
+                    controls,
+                )
+            }
             Form::Auth(provider) => {
                 let p = *provider;
                 let (alternative, auth) = if p == ProviderId::OpenRouter {
@@ -473,33 +528,53 @@ impl ConnectionSelector {
                     )),
                 )
             }
-            Form::ChangeCodex(profile, existing) => {
-                let profile = profile.clone();
-                let existing = *existing;
-                (
-                    body.child(connection_target(&profile, cx))
-                        .child(caption(m::CODEX_CHANGE.text(cx), cx)),
-                    controls.child(
-                        command("connection-change-codex", m::CHANGE_ACCOUNT, cx).on_click(
-                            cx.listener(move |selector, _, window, cx| {
-                                selector.close_form(window, cx);
-                                selector.codex(
-                                    profile.clone(),
-                                    existing,
-                                    CodexAccountChange::AllowReplacement,
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        ),
+            Form::Codex {
+                editor,
+                acknowledged,
+            } => (
+                body.child(connection_target(&editor.profile, cx))
+                    .when_some(editor.name.as_ref(), |body, input| {
+                        body.child(field("connection-name", m::NAME, input, cx))
+                    })
+                    .child(status(
+                        foil_ai::provider::CODEX_LOGIN_RISK_WARNING_KEY,
+                        m::CODEX_LOGIN_RISK_WARNING.text(cx),
+                        cx,
+                    ))
+                    .child(
+                        Checkbox::new("connection-codex-risk")
+                            .label(m::CODEX_ACKNOWLEDGE.text(cx))
+                            .checked(*acknowledged)
+                            .tab_stop(true)
+                            .on_click(cx.listener(|selector, checked, _, cx| {
+                                if let Some(Form::Codex { acknowledged, .. }) = &mut selector.form {
+                                    *acknowledged = *checked;
+                                    cx.notify();
+                                }
+                            })),
                     ),
-                )
-            }
+                controls
+                    .child(
+                        command("connection-codex-device", m::CODEX_DEVICE, cx)
+                            .disabled(!acknowledged)
+                            .on_click(cx.listener(|selector, _, window, cx| {
+                                selector.codex(CodexLoginMethod::DeviceCode, window, cx)
+                            })),
+                    )
+                    .child(
+                        command("connection-submit", m::CODEX_BROWSER, cx)
+                            .primary()
+                            .disabled(!acknowledged)
+                            .on_click(cx.listener(|selector, _, window, cx| {
+                                selector.codex(CodexLoginMethod::Browser, window, cx)
+                            })),
+                    ),
+            ),
             Form::Disconnect(profile) => {
                 let id = profile.id;
                 (
                     body.child(connection_target(profile, cx))
-                        .child(caption(m::DISCONNECT_NOTE.text(cx), cx)),
+                        .child(caption(disconnect_note(profile.provider).text(cx), cx)),
                     controls.child(
                         command("connection-disconnect-confirm", m::CONFIRM_DISCONNECT, cx)
                             .danger()
@@ -529,37 +604,6 @@ impl ConnectionSelector {
         }
     }
 
-    fn render_codex_setup(&self, cx: &mut Context<Self>) -> Div {
-        let choose = command("connection-choose-codex", m::CHOOSE_CODEX, cx)
-            .disabled(self.active.is_some() || self.codex_picking)
-            .on_click(cx.listener(|selector, _, window, cx| selector.choose_codex(window, cx)));
-        column()
-            .gap_1()
-            .child(m::CODEX_EXECUTABLE.text(cx))
-            .when_some(self.codex_path.as_ref(), |body, result| match result {
-                Ok(path) => {
-                    let path = display_path(path).to_string();
-                    body.child(
-                        caption(path.clone(), cx)
-                            .id("connection-codex-path")
-                            .role(Role::Status)
-                            .test_support()
-                            .aria_label(path),
-                    )
-                }
-                Err(error) if !matches!(self.feedback, Some(Err(failure)) if failure == *error) => {
-                    body.child(caption(m::diagnostic(*error, cx), cx))
-                }
-                Err(_) => body,
-            })
-            .child(
-                actions_row().child(choose).child(
-                    command("connection-install-codex", m::CODEX_INSTALL, cx)
-                        .on_click(|_, _, cx| cx.open_url(INSTALL_CODEX)),
-                ),
-            )
-    }
-
     fn render_editor(
         &self,
         body: Div,
@@ -570,7 +614,6 @@ impl ConnectionSelector {
         let profile = &editor.profile;
         let target = connection_target(profile, cx);
         let note = match profile.auth_method {
-            AuthMethod::CodexLogin => Some(m::CODEX_SHARED),
             AuthMethod::OpenRouterPkce => Some(m::OPENROUTER_LOGIN),
             _ => None,
         };
@@ -585,15 +628,17 @@ impl ConnectionSelector {
         (
             body.child(target)
                 .when_some(note, |body, note| body.child(caption(note.text(cx), cx)))
-                .when(profile.provider == ProviderId::Codex, |body| {
-                    body.child(self.render_codex_setup(cx))
-                })
                 .when_some(editor.name.as_ref(), |body, input| {
                     body.child(field("connection-name", m::NAME, input, cx))
                 })
                 .when_some(editor.base.as_ref(), |body, input| {
+                    let note = if profile.provider.default_local_url().is_some() {
+                        m::LOCAL_ENDPOINT
+                    } else {
+                        m::ENDPOINT
+                    };
                     body.child(field("connection-base", m::BASE_URL, input, cx))
-                        .child(caption(m::ENDPOINT.text(cx), cx))
+                        .child(caption(note.text(cx), cx))
                 })
                 .when_some(editor.model.as_ref(), |body, input| {
                     body.child(field("connection-model-id", m::MODEL_ID, input, cx))
@@ -626,13 +671,56 @@ impl ConnectionSelector {
                 .child(
                     command("connection-submit", submit, cx)
                         .primary()
-                        .disabled(self.codex_picking)
                         .on_click(cx.listener(|selector, _, window, cx| {
                             selector.submit(KeyVerification::Catalog, window, cx);
                         })),
                 ),
         )
     }
+}
+
+fn disconnect_note(provider: ProviderId) -> Message {
+    if provider == ProviderId::Codex {
+        m::CODEX_DISCONNECT_NOTE
+    } else {
+        m::DISCONNECT_NOTE
+    }
+}
+
+fn status(id: &'static str, text: impl Into<SharedString>, cx: &App) -> impl IntoElement {
+    let text = text.into();
+    div()
+        .id(id)
+        .role(Role::Status)
+        .test_support()
+        .aria_label(text.clone())
+        .child(caption(text, cx))
+}
+
+fn device_prompt(url: &SharedString, code: &SharedString, cx: &App) -> Div {
+    let copy = |id, label, value: SharedString| {
+        command(id, label, cx).on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
+        })
+    };
+    column()
+        .gap_2()
+        .child(m::CODEX_DEVICE_HELP.text(cx))
+        .child(status("connection-device-code", code.clone(), cx))
+        .child(status("connection-device-url", url.clone(), cx))
+        .child(
+            actions_row()
+                .child(copy(
+                    "connection-copy-code",
+                    m::COPY_DEVICE_CODE,
+                    code.clone(),
+                ))
+                .child(copy(
+                    "connection-copy-url",
+                    m::COPY_VERIFICATION_URL,
+                    url.clone(),
+                )),
+        )
 }
 
 fn connection_target(profile: &ConnectionProfile, cx: &App) -> Div {

@@ -225,6 +225,8 @@ pub fn tool(value: ToolName) -> Message {
         }
         ToolName::AddMidiClip => Message::new("Propose MIDI clip", "MIDI 클립 제안"),
         ToolName::EditMidi => Message::new("Propose MIDI event changes", "MIDI 이벤트 변경 제안"),
+        ToolName::AskClarification => Message::new("Ask for clarification", "추가 설명 요청"),
+        ToolName::SubmitPlan => Message::new("Present a plan", "계획 제시"),
     }
 }
 
@@ -429,6 +431,7 @@ pub fn error(error: Error) -> super::Notice {
         Error::NeedsReview => STALE.into(),
         Error::Unauthorized | Error::InvalidContinuation => AUTH_CHANGED.into(),
         Error::NoModel => NO_CONNECTION.into(),
+        Error::ToolsUnsupported => super::connections::NO_ASSISTANT_TOOLS.into(),
         Error::InvalidScope | Error::InvalidLimits | Error::ConfirmationRequired => {
             INVALID_SCOPE.into()
         }

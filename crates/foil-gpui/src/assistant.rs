@@ -14,7 +14,7 @@ use foil_ai::{
         Charge, Connection, ConversationTurn, Coordinator, Error, ModelCall, ModelResult,
         ProjectStamp, PublishedCostBounds, SendApproval, State,
     },
-    provider::{ConnectionGeneration, ConnectionId, ProviderRegistry},
+    provider::{ConnectionGeneration, ConnectionId, ProviderRegistry, Support},
     tools::{PermissionMode, ReplyKind, ToolId, ToolName},
 };
 use foil_project::{
@@ -281,8 +281,11 @@ impl AssistantState {
             .connection_generation(id)
             .map_err(|error| m::error(Error::Provider(error)))?;
         let model = profile.model.as_deref().ok_or(m::NO_CONNECTION)?;
-        let bounds = registry.cached_models(id).ok().and_then(|models| {
-            let model = models.iter().find(|entry| entry.id == model)?;
+        let models = registry
+            .cached_models(id)
+            .map_err(|error| m::error(Error::Provider(error)))?;
+        let catalog_model = models.iter().find(|entry| entry.id == model);
+        let bounds = catalog_model.and_then(|model| {
             let rates = model.pricing?;
             // Profiles may contain user estimates; only published catalog maxima
             // are suitable for enforcing a hard cap.
@@ -292,7 +295,9 @@ impl AssistantState {
                 max_usd_per_token: rates.input_usd_per_token.max(rates.output_usd_per_token),
             })
         });
-        let connection = Connection::new(&profile, lease.clone(), bounds).map_err(m::error)?;
+        let connection = Connection::new(&profile, lease.clone(), bounds)
+            .map_err(m::error)?
+            .with_native_tools(catalog_model.map_or(Support::Unknown, |model| model.native_tools));
         let route = Route {
             id,
             lease,

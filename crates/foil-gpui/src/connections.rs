@@ -6,14 +6,12 @@ mod tests;
 
 pub(crate) use service::ConnectionService;
 
-use std::path::PathBuf;
-
 use foil_ai::{
     CancellationToken,
     credentials::ApiKey,
     provider::{
-        Action, AuthMethod, CodexAccountChange, ConnectionGeneration, ConnectionId,
-        ConnectionProfile, KeyVerification, ModelInfo, ProviderError, ProviderId,
+        AuthMethod, CodexLoginMethod, CodexRiskAcknowledgement, ConnectionGeneration, ConnectionId,
+        ConnectionProfile, KeyVerification, LocalDiscovery, ModelInfo, ProviderError, ProviderId,
     },
 };
 use gpui_kit::{
@@ -22,7 +20,7 @@ use gpui_kit::{
 };
 
 use crate::messages::{Message, connections as m};
-use service::{PageCursor, Profile, Reply, Request, until_cancelled};
+use service::{LoginPrompt, PageCursor, Profile, Reply, Request};
 
 struct Editor {
     profile: ConnectionProfile,
@@ -43,10 +41,13 @@ impl Editor {
 }
 
 enum Form {
-    Provider,
+    Provider(Option<Vec<LocalDiscovery>>),
     Auth(ProviderId),
     Edit(Editor),
-    ChangeCodex(ConnectionProfile, bool),
+    Codex {
+        editor: Editor,
+        acknowledged: bool,
+    },
     Probe(ConnectionProfile, Option<ConnectionGeneration>),
     Disconnect(ConnectionProfile),
     Model {
@@ -59,7 +60,7 @@ enum Form {
 impl Form {
     fn inputs(&self) -> impl Iterator<Item = &Entity<InputState>> {
         let (editor, model) = match self {
-            Self::Edit(editor) => (Some(editor), None),
+            Self::Edit(editor) | Self::Codex { editor, .. } => (Some(editor), None),
             Self::Model { input, .. } => (None, Some(input)),
             _ => (None, None),
         };
@@ -75,22 +76,16 @@ struct Catalog {
     offset: usize,
 }
 
-#[derive(Clone)]
 enum OperationKind {
     Save,
     SaveKey,
-    Select {
-        same_model: bool,
-    },
-    Login {
-        profile: ConnectionProfile,
-        existing: bool,
-    },
+    Select { same_model: bool },
+    Login,
     Status,
+    Account { report_status: bool },
+    DiscoverLocal,
     Probe,
-    Models {
-        refresh: bool,
-    },
+    Models { refresh: bool },
     Remove,
 }
 
@@ -98,18 +93,28 @@ impl OperationKind {
     fn cancellable(&self) -> bool {
         matches!(
             self,
-            Self::SaveKey | Self::Login { .. } | Self::Status | Self::Probe | Self::Models { .. }
+            Self::SaveKey
+                | Self::Login
+                | Self::Status
+                | Self::Account { .. }
+                | Self::DiscoverLocal
+                | Self::Probe
+                | Self::Models { .. }
         )
     }
 
     fn allows_disconnect(&self) -> bool {
-        matches!(self, Self::Status | Self::Probe | Self::Models { .. })
+        matches!(
+            self,
+            Self::Status | Self::Account { .. } | Self::Probe | Self::Models { .. }
+        )
     }
 
     fn label(&self) -> Message {
         match self {
             Self::Save | Self::SaveKey | Self::Select { .. } => m::SAVING,
-            Self::Login { .. } | Self::Probe | Self::Status => m::CHECKING,
+            Self::Login | Self::Probe | Self::Status | Self::Account { .. } => m::CHECKING,
+            Self::DiscoverLocal => m::FINDING_LOCAL,
             Self::Models { .. } => m::LOADING_MODELS,
             Self::Remove => m::REMOVING,
         }
@@ -120,7 +125,7 @@ struct Operation {
     epoch: u64,
     kind: OperationKind,
     cancel: CancellationToken,
-    browser: bool,
+    login: Option<LoginPrompt>,
     connection: Option<ConnectionGeneration>,
 }
 
@@ -144,15 +149,22 @@ pub(crate) struct ConnectionSelector {
     epoch: u64,
     active: Option<Operation>,
     feedback: Option<Result<Message, ProviderError>>,
-    codex_path: Option<Result<PathBuf, ProviderError>>,
-    codex_task: Option<Task<()>>,
-    codex_picking: bool,
+    codex_plan: Option<Option<String>>,
 }
 
 impl ConnectionSelector {
     pub(crate) fn new(service: ConnectionService, cx: &mut Context<Self>) -> Self {
+        let viewing = service.selected();
+        let models = viewing
+            .and_then(|id| {
+                service
+                    .backend()
+                    .and_then(|backend| backend.cached_models(id))
+                    .ok()
+            })
+            .unwrap_or_default();
         Self {
-            viewing: service.selected(),
+            viewing,
             service,
             trigger: cx.focus_handle().tab_stop(true),
             form_focus: cx.focus_handle(),
@@ -160,18 +172,23 @@ impl ConnectionSelector {
             restore: None,
             search: None,
             _search: None,
-            catalog: Catalog::default(),
+            catalog: Catalog {
+                models,
+                ..Catalog::default()
+            },
             epoch: 0,
             active: None,
             feedback: None,
-            codex_path: None,
-            codex_task: None,
-            codex_picking: false,
+            codex_plan: None,
         }
     }
 
-    pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
+    pub(crate) fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.trigger.focus(window, cx);
+        if !self.catalog.models.is_empty() {
+            self.search_input(window, cx);
+        }
+        self.load_account(window, cx);
     }
 
     fn inputs(&self) -> impl Iterator<Item = &Entity<InputState>> {
@@ -205,7 +222,7 @@ impl ConnectionSelector {
         if let Some(op) = self
             .active
             .as_ref()
-            .filter(|op| matches!(op.kind, OperationKind::SaveKey))
+            .filter(|op| matches!(op.kind, OperationKind::SaveKey | OperationKind::Login))
         {
             // Cancelling a store that has started publishing cannot roll it back.
             // Wait for the authoritative result before offering another mutation.
@@ -230,93 +247,44 @@ impl ConnectionSelector {
             .map(|p| p.value)
     }
 
-    pub(crate) fn resolve_viewed_codex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .viewing
-            .and_then(|id| self.profile(id))
-            .is_some_and(|profile| profile.provider == ProviderId::Codex)
+    fn load_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(profile) = self.viewing.and_then(|id| self.profile(id))
+            && profile.provider == ProviderId::Codex
         {
-            self.resolve_codex(window, cx);
-        }
-    }
-
-    fn resolve_codex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.codex_picking {
-            return;
-        }
-        let service = self.service.clone();
-        self.codex_task = Some(cx.spawn_in(window, async move |view, cx| {
-            let path = cx
-                .background_spawn(async move { service.resolve_codex() })
-                .await;
-            view.update_in(cx, |selector, _, cx| {
-                selector.codex_path = Some(path);
-                cx.notify();
-            })
-            .ok();
-        }));
-    }
-
-    fn choose_codex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.codex_picking || self.active.is_some() {
-            return;
-        }
-        let response = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(m::CODEX_PICKER.text(cx).into()),
-        });
-        self.codex_picking = true;
-        self.feedback = None;
-        let service = self.service.clone();
-        self.codex_task = Some(cx.spawn_in(window, async move |view, cx| {
-            let (path, feedback) = match response.await {
-                Ok(Ok(paths)) => match paths.and_then(|paths| paths.into_iter().next()) {
-                    Some(path) => match cx
-                        .background_spawn(async move { service.select_codex(path) })
-                        .await
-                    {
-                        Ok(path) => (Some(path), None),
-                        Err(error) => (None, Some(Err(error))),
-                    },
-                    None => (None, None),
+            self.run(
+                Request::Account(profile.id),
+                OperationKind::Account {
+                    report_status: false,
                 },
-                Ok(Err(_)) | Err(_) => (None, Some(Ok(m::CODEX_PICKER_FAILED))),
-            };
-            view.update_in(cx, |selector, _, cx| {
-                selector.codex_picking = false;
-                selector.feedback = feedback;
-                if let Some(path) = path {
-                    selector.codex_path = Some(Ok(path));
-                    if selector
-                        .viewing
-                        .and_then(|id| selector.profile(id))
-                        .is_some_and(|profile| profile.provider == ProviderId::Codex)
-                    {
-                        selector.catalog = Catalog::default();
-                        selector.search = None;
-                        selector._search = None;
-                    }
-                    crate::preferences::Preferences::connection_changed(cx);
-                }
-                cx.notify();
-            })
-            .ok();
-        }));
-        cx.notify();
+                window,
+                cx,
+            );
+        }
     }
 
     fn inspect(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
         if self.viewing != Some(id) {
             self.active = None;
             self.viewing = Some(id);
-            self.catalog = Catalog::default();
+            self.catalog = Catalog {
+                models: self
+                    .service
+                    .backend()
+                    .and_then(|backend| backend.cached_models(id))
+                    .unwrap_or_default(),
+                ..Catalog::default()
+            };
             self.search = None;
             self._search = None;
             self.feedback = None;
-            self.resolve_viewed_codex(window, cx);
+            self.codex_plan = None;
+            if !self.catalog.models.is_empty() {
+                self.search_input(window, cx);
+            }
             cx.notify();
+        }
+        if self.codex_plan.is_none() {
+            self.load_account(window, cx);
         }
     }
 
@@ -333,6 +301,12 @@ impl ConnectionSelector {
 
     fn close_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.form = None;
+        if matches!(
+            self.active.as_ref().map(|op| &op.kind),
+            Some(OperationKind::DiscoverLocal)
+        ) {
+            self.active = None;
+        }
         // Form controls reappear in the next frame; their retained handle is valid.
         self.restore
             .take()
@@ -344,7 +318,7 @@ impl ConnectionSelector {
 
     fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active.is_none() {
-            self.show_form(Form::Provider, window, cx);
+            self.show_form(Form::Provider(None), window, cx);
         }
     }
 
@@ -359,7 +333,9 @@ impl ConnectionSelector {
                 self.show_form(Form::Auth(provider), window, cx);
             }
             ProviderId::Codex => self.new_editor(provider, AuthMethod::CodexLogin, window, cx),
-            ProviderId::Ollama => self.new_editor(provider, AuthMethod::Local, window, cx),
+            p if p.default_local_url().is_some() => {
+                self.new_editor(p, AuthMethod::Local, window, cx)
+            }
             _ => self.new_editor(provider, AuthMethod::ApiKey, window, cx),
         }
     }
@@ -383,16 +359,18 @@ impl ConnectionSelector {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if profile.provider == ProviderId::Codex {
-            self.resolve_codex(window, cx);
-        }
         let compatible = profile.provider == ProviderId::OpenAiCompatible;
+        let local_url = profile.provider.default_local_url();
         let has_key = profile.auth_method == AuthMethod::ApiKey;
         let mut editor = Editor {
             name: (!replacing).then(|| {
                 cx.new(|cx| InputState::new(window, cx).default_value(profile.label.clone()))
             }),
-            base: (compatible && !replacing).then(|| cx.new(|cx| InputState::new(window, cx))),
+            base: ((compatible || local_url.is_some()) && !replacing).then(|| {
+                cx.new(|cx| {
+                    InputState::new(window, cx).default_value(local_url.unwrap_or_default())
+                })
+            }),
             model: (compatible && has_key && !replacing)
                 .then(|| cx.new(|cx| InputState::new(window, cx))),
             key: has_key.then(|| {
@@ -427,14 +405,19 @@ impl ConnectionSelector {
                 )
             })
             .collect();
-        self.show_form(Form::Edit(editor), window, cx);
+        let form = if editor.profile.provider == ProviderId::Codex {
+            Form::Codex {
+                editor,
+                acknowledged: false,
+            }
+        } else {
+            Form::Edit(editor)
+        };
+        self.show_form(form, window, cx);
     }
 
     fn submit(&mut self, verify: KeyVerification, window: &mut Window, cx: &mut Context<Self>) {
-        if self.composing(cx)
-            || self.codex_picking
-            || self.active.is_some()
-            || !matches!(self.form, Some(Form::Edit(_)))
+        if self.composing(cx) || self.active.is_some() || !matches!(self.form, Some(Form::Edit(_)))
         {
             return;
         }
@@ -445,7 +428,10 @@ impl ConnectionSelector {
             editor.profile.label = input.read(cx).value().trim().to_owned();
         }
         if let Some(input) = editor.base.take() {
-            editor.profile.base_url = Some(input.read(cx).value().trim().to_owned());
+            let value = input.read(cx).value();
+            let url = value.trim();
+            editor.profile.base_url =
+                (Some(url) != editor.profile.provider.default_local_url()).then(|| url.to_owned());
         }
         if let Some(input) = editor.model.take() {
             let value = input.read(cx).value();
@@ -472,9 +458,7 @@ impl ConnectionSelector {
             return;
         }
         match profile.auth_method {
-            AuthMethod::CodexLogin => {
-                self.codex(profile, replacing, CodexAccountChange::Keep, window, cx)
-            }
+            AuthMethod::CodexLogin => unreachable!("Codex has its own acknowledgement form"),
             AuthMethod::OpenRouterPkce => {
                 let previous = replacing.then_some(profile.id);
                 self.router(profile, previous, window, cx);
@@ -499,25 +483,72 @@ impl ConnectionSelector {
         }
     }
 
-    fn codex(
+    fn codex(&mut self, method: CodexLoginMethod, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composing(cx) || self.active.is_some() {
+            return;
+        }
+        let Some(Form::Codex {
+            editor,
+            acknowledged: true,
+        }) = &mut self.form
+        else {
+            return;
+        };
+        if let Some(input) = &editor.name {
+            let value = input.read(cx).value();
+            let label = value.trim();
+            if label.is_empty() {
+                self.feedback = Some(Ok(m::MISSING_FIELDS));
+                cx.notify();
+                return;
+            }
+            editor.profile.label = label.to_owned();
+        }
+        let previous = editor.replacing.then_some(editor.profile.id);
+        let request = Request::Codex {
+            profile: editor.profile.clone(),
+            previous,
+            method,
+            risk: CodexRiskAcknowledgement::Acknowledged,
+            publish: self.service.publish(None, previous),
+        };
+        self.close_form(window, cx);
+        self.run(request, OperationKind::Login, window, cx);
+    }
+
+    fn discover_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run(
+            Request::DiscoverLocal,
+            OperationKind::DiscoverLocal,
+            window,
+            cx,
+        );
+    }
+
+    fn add_discovered(
         &mut self,
-        profile: ConnectionProfile,
-        existing: bool,
-        change: CodexAccountChange,
+        provider: ProviderId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let kind = OperationKind::Login {
-            profile: profile.clone(),
-            existing,
+        let Some(Form::Provider(Some(engines))) = &self.form else {
+            return;
         };
-        let request = Request::Codex {
-            profile,
-            existing,
-            change,
-            publish: self.service.publish(None, None),
-        };
-        self.run(request, kind, window, cx);
+        if self.active.is_some() || !engines.iter().any(|engine| engine.provider == provider) {
+            return;
+        }
+        let profile = ConnectionProfile::new(
+            provider,
+            m::provider(provider).text(cx).to_owned(),
+            AuthMethod::Local,
+        );
+        self.close_form(window, cx);
+        self.run(
+            Request::AddLocal(profile, self.service.publish(None, None)),
+            OperationKind::Save,
+            window,
+            cx,
+        );
     }
 
     fn router(
@@ -527,12 +558,8 @@ impl ConnectionSelector {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let kind = OperationKind::Login {
-            profile: profile.clone(),
-            existing: previous.is_some(),
-        };
         let request = Request::OpenRouter(profile, previous, self.service.publish(None, previous));
-        self.run(request, kind, window, cx);
+        self.run(request, OperationKind::Login, window, cx);
     }
 
     fn models(
@@ -672,6 +699,7 @@ impl ConnectionSelector {
                 self.catalog = Catalog::default();
                 self.search = None;
                 self._search = None;
+                self.codex_plan = None;
                 self.run(
                     Request::Remove(id, self.service.publish(None, None)),
                     OperationKind::Remove,
@@ -693,7 +721,7 @@ impl ConnectionSelector {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.codex_picking || self.active.is_some() {
+        if self.active.is_some() {
             return;
         }
         let backend = match self.service.backend() {
@@ -723,8 +751,8 @@ impl ConnectionSelector {
         self.active = Some(Operation {
             epoch,
             kind,
-            cancel: cancel.clone(),
-            browser: false,
+            cancel,
+            login: None,
             connection,
         });
         self.feedback = None;
@@ -737,21 +765,25 @@ impl ConnectionSelector {
                             .active
                             .as_mut()
                             .filter(|active| active.epoch == epoch)?;
-                        let OperationKind::Login { profile, .. } = &active.kind else {
+                        if active.cancel.is_cancelled() {
+                            login.cancel.cancel();
                             return None;
-                        };
-                        let provider = profile.provider;
-                        active.browser = login.has_browser;
+                        }
+                        active.cancel = login.cancel;
+                        active.login = Some(login.prompt);
                         let wait = (login.start)(cx);
                         cx.notify();
-                        Some((provider, wait))
+                        Some(wait)
                     });
-                    let Ok(Some((provider, wait))) = handoff else {
-                        return;
-                    };
-                    until_cancelled(provider, &cancel, wait)
-                        .await
-                        .map(Reply::Saved)
+                    match handoff {
+                        Ok(Some(wait)) => wait.await.map(Reply::Saved),
+                        Ok(None) => Err(ProviderError {
+                            provider: None,
+                            status: None,
+                            action: foil_ai::provider::Action::Cancelled,
+                        }),
+                        Err(_) => return,
+                    }
                 }
                 result => result,
             };
@@ -789,7 +821,6 @@ impl ConnectionSelector {
             Ok(Reply::Saved(id)) => {
                 crate::preferences::Preferences::connection_changed(cx);
                 self.inspect(id, window, cx);
-                self.catalog = Catalog::default();
             }
             Ok(Reply::Removed) => {
                 crate::preferences::Preferences::connection_changed(cx);
@@ -816,6 +847,22 @@ impl ConnectionSelector {
                 self.search_input(window, cx);
             }
             Ok(Reply::Status(status)) => self.feedback = Some(Ok(m::status(status))),
+            Ok(Reply::AccountPlan(plan)) => {
+                self.codex_plan = Some(plan);
+                if matches!(
+                    active.kind,
+                    OperationKind::Account {
+                        report_status: true
+                    }
+                ) {
+                    self.feedback = Some(Ok(m::status(foil_ai::provider::ConnectionStatus::Ready)));
+                }
+            }
+            Ok(Reply::LocalEngines(engines)) => {
+                if let Some(Form::Provider(results)) = &mut self.form {
+                    *results = Some(engines);
+                }
+            }
             Ok(Reply::ProbePassed) => self.feedback = Some(Ok(m::PROBE_PASSED)),
             Ok(Reply::Selected) => {
                 crate::preferences::Preferences::connection_changed(cx);
@@ -826,16 +873,7 @@ impl ConnectionSelector {
             }
             Ok(Reply::Deleted) => {}
             Ok(Reply::Login(_)) => unreachable!("login handoff is handled before completion"),
-            Err(error) => match (&active.kind, error.action) {
-                (OperationKind::Login { profile, existing }, Action::SharedCodexAccount) => {
-                    self.show_form(Form::ChangeCodex(profile.clone(), *existing), window, cx);
-                }
-                (OperationKind::Login { profile, existing }, Action::CodexUnavailable) => {
-                    self.edit(profile.clone(), *existing, window, cx);
-                    self.feedback = Some(Err(error));
-                }
-                _ => self.feedback = Some(Err(error)),
-            },
+            Err(error) => self.feedback = Some(Err(error)),
         }
         cx.notify();
     }

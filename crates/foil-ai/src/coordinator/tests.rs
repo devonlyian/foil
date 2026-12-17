@@ -4,7 +4,7 @@ use foil_project::session::Session;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::provider::{Action, AuthMethod, FinishReason, RegistryOptions};
+use crate::provider::{Action, AuthMethod, ToolCall as NativeCall};
 
 struct TestClock(Cell<Instant>);
 
@@ -87,25 +87,75 @@ impl Host for FakeHost {
 #[derive(Default)]
 struct FakeProvider(Vec<String>);
 
+fn payload(request: &ModelRequest) -> String {
+    request
+        .messages
+        .iter()
+        .map(|message| match message {
+            ModelMessage::User { text } | ModelMessage::Assistant { text, .. } => text.as_str(),
+            ModelMessage::ToolResult { output_json, .. } => output_json.as_str(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[derive(Default)]
+struct Turn {
+    text: String,
+    calls: Vec<(&'static str, Value)>,
+}
+
+impl Turn {
+    fn answer(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            calls: Vec::new(),
+        }
+    }
+
+    fn tools(calls: Vec<(&'static str, Value)>) -> Self {
+        Self {
+            text: String::new(),
+            calls,
+        }
+    }
+}
+
 impl FakeProvider {
-    fn reply(&mut self, call: ModelCall, contents: Value) -> ModelResult {
-        self.0.push(call.request.text);
+    fn reply(&mut self, call: ModelCall, contents: Turn) -> ModelResult {
+        self.0.push(payload(&call.request));
+        let tool_calls: Vec<_> = contents
+            .calls
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, args))| NativeCall {
+                id: format!("call-{}-{index}", call.id.1),
+                name: name.into(),
+                arguments_json: args.to_string(),
+            })
+            .collect();
         ModelResult {
             id: call.id,
             result: Ok(ModelReply {
-                text: contents.to_string(),
+                text: contents.text,
+                finish_reason: if tool_calls.is_empty() {
+                    FinishReason::Completed
+                } else {
+                    FinishReason::ToolCalls
+                },
+                tool_calls,
+                replay: None,
                 usage: Usage {
                     input_tokens: Some(100),
                     output_tokens: Some(20),
                     cost_usd: None,
                 },
-                finish_reason: FinishReason::Completed,
             }),
         }
     }
 
     fn failed(&mut self, call: ModelCall) -> ModelResult {
-        self.0.push(call.request.text);
+        self.0.push(payload(&call.request));
         ModelResult {
             id: call.id,
             result: Err(ProviderError::new(ProviderId::Ollama, Action::Retry)),
@@ -131,8 +181,7 @@ fn configure_provider(provider: ProviderId) -> (ProviderRegistry, ConnectionProf
     let mut profile =
         ConnectionProfile::new(provider, "My private connection label".into(), method);
     profile.model = Some("test-text-model".into());
-    let registry =
-        ProviderRegistry::new(vec![profile.clone()], RegistryOptions::default()).unwrap();
+    let registry = ProviderRegistry::new(vec![profile.clone()]).unwrap();
     (registry, profile)
 }
 
@@ -210,7 +259,7 @@ impl Fixture {
             .unwrap()
     }
 
-    fn accept(&mut self, call: ModelCall, reply: Value) -> Result<Option<ModelCall>, Error> {
+    fn accept(&mut self, call: ModelCall, reply: Turn) -> Result<Option<ModelCall>, Error> {
         assert!(
             self.ui
                 .receive(self.provider.reply(call, reply), self.current)?
@@ -219,15 +268,19 @@ impl Fixture {
     }
 }
 
-fn reads() -> Value {
-    json!({"kind":"read", "text":"", "calls":[{"name":"session_summary","arguments_json":"{}"}]})
+fn reads() -> Turn {
+    Turn::tools(vec![("session_summary", json!({}))])
 }
 
-fn proposal() -> Value {
-    json!({"kind":"proposal","text":"Quieter phrase","calls":[{
-        "name":"add_midi_clip", "arguments_json":json!({"track_id":"12","start_pulse":1920,"length_pulses":960,
-            "notes":[{"channel":0,"pitch":60,"start_pulse":1920,"duration_pulses":960,"velocity":50}],"cc":[]}).to_string()
-    }]})
+fn proposal() -> Turn {
+    Turn {
+        text: "Quieter phrase".into(),
+        calls: vec![(
+            "add_midi_clip",
+            json!({"track_id":"12","start_pulse":1920,"length_pulses":960,
+            "notes":[{"channel":0,"pitch":60,"start_pulse":1920,"duration_pulses":960,"velocity":50}],"cc":[]}),
+        )],
+    }
 }
 
 #[test]
@@ -256,9 +309,9 @@ fn coordinator_rejects_a_bad_second_command_before_the_first_executes() {
     f.host.checkpoint = Some(f.approval.request_id);
     let call = f.send();
     let mut reply = proposal();
-    reply["calls"].as_array_mut().unwrap().push(
-        json!({"name":"edit_midi","arguments_json":"{\"clip_id\":\"39\",\"path\":\"/bad\"}"}),
-    );
+    reply
+        .calls
+        .push(("edit_midi", json!({"clip_id":"39","path":"/bad"})));
     assert!(matches!(
         f.accept(call, reply),
         Err(Error::Tool(ToolError::InvalidArguments(_)))
@@ -321,9 +374,7 @@ fn coordinator_refuses_unknown_cost_with_budget_and_requires_unbounded_confirmat
     ));
     f.approval.accept_without_usd_limit = true;
     let call = f.send();
-    let mut result = f
-        .provider
-        .reply(call, json!({"kind":"answer","text":"Okay","calls":[]}));
+    let mut result = f.provider.reply(call, Turn::answer("Okay"));
     result.result.as_mut().unwrap().usage.cost_usd = Some(0.);
     f.ui.receive(result, f.current).unwrap();
     f.ui.verify(f.current, &mut f.host).unwrap();
@@ -386,7 +437,10 @@ fn coordinator_run_plan_requires_a_new_disclosure_and_checkpoint() {
     let first = f.send();
     f.accept(
         first,
-        json!({"kind":"plan","text":"Reduce velocity on the first note.","calls":[]}),
+        Turn::tools(vec![(
+            "submit_plan",
+            json!({"steps":["Reduce velocity on the first note."]}),
+        )]),
     )
     .unwrap();
     let plan = f.ui.turn().unwrap().clone();
@@ -410,14 +464,70 @@ fn coordinator_run_plan_requires_a_new_disclosure_and_checkpoint() {
     ));
     f.host.checkpoint = Some(new_request);
     let second = f.send();
-    assert!(
-        second
-            .request
-            .text
-            .contains("Reduce velocity on the first note.")
-    );
+    assert!(payload(&second.request).contains("Reduce velocity on the first note."));
     f.accept(second, proposal()).unwrap();
     assert_eq!(f.ui.review().unwrap().scope().id(), new_request);
+}
+
+#[test]
+fn coordinator_read_reply_cannot_schedule_work_past_a_revision_change() {
+    let mut f = Fixture::local(PermissionMode::Ask);
+    let first = f.send();
+    f.current.revision += 1;
+    assert!(f.accept(first, reads()).unwrap().is_none());
+    assert_eq!(f.ui.state(), State::NeedsReview);
+    assert_eq!(f.host.read_count, 0);
+}
+
+#[test]
+fn coordinator_rejects_a_provider_reusing_a_previous_call_id() {
+    let mut f = Fixture::local(PermissionMode::Ask);
+    let first = f.send();
+    let second = f.accept(first, reads()).unwrap().unwrap();
+    let mut result = f.provider.reply(
+        second,
+        Turn::tools(vec![(
+            "measure_range",
+            json!({"start_pulse":0,"end_pulse":960}),
+        )]),
+    );
+    result.result.as_mut().unwrap().tool_calls[0].id = "call-1-0".into();
+    assert!(matches!(
+        f.ui.receive(result, f.current),
+        Err(Error::Tool(ToolError::DuplicateTarget))
+    ));
+    assert_eq!(f.host.read_count, 1);
+    assert_eq!(f.ui.state(), State::Failed);
+}
+
+#[test]
+fn coordinator_only_offers_plain_ask_if_the_model_cannot_call_tools() {
+    let mut f = Fixture::local(PermissionMode::Agent);
+    let profile = f.registry.connections().unwrap().remove(0);
+    let generation = f.registry.connection_generation(profile.id).unwrap();
+    let connection = Connection::new(&profile, generation, None)
+        .unwrap()
+        .with_native_tools(Support::Unsupported);
+    assert!(matches!(
+        f.ui.set_scope(f.current, context(), connection.clone(), Limits::default()),
+        Err(Error::ToolsUnsupported)
+    ));
+    assert!(f.ui.disclosure().is_none());
+
+    f.ui.begin(PermissionMode::Ask, "What is a cadence?".into(), None)
+        .unwrap();
+    f.approval.request_id =
+        f.ui.set_scope(f.current, context(), connection, Limits::default())
+            .unwrap()
+            .id();
+    let call = f.send();
+    assert!(call.request.tools.is_empty());
+    assert!(
+        f.accept(call, Turn::answer("A phrase ending."))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(f.ui.turn().unwrap().kind(), ReplyKind::Answer);
 }
 
 #[tokio::test]
@@ -480,13 +590,29 @@ fn coordinator_sends_only_the_user_request_scoped_numbers_and_verified_results()
     let mut f = Fixture::local(PermissionMode::Ask);
     let first = f.send();
     let mut reply = reads();
-    reply["text"] = json!("unverified model text that must not be echoed");
+    reply.text = "unverified model text that must not be echoed".into();
     let second = f.accept(first, reply).unwrap().unwrap();
-    f.accept(
-        second,
-        json!({"kind":"answer","text":"There is one clip.","calls":[]}),
-    )
-    .unwrap();
+    let [
+        ModelMessage::User { .. },
+        ModelMessage::Assistant {
+            text, tool_calls, ..
+        },
+        ModelMessage::ToolResult {
+            call_id,
+            output_json,
+        },
+    ] = second.request.messages.as_slice()
+    else {
+        panic!("expected the native history and one corresponding result");
+    };
+    assert!(text.is_empty());
+    assert_eq!(call_id, &tool_calls[0].id);
+    assert_eq!(
+        serde_json::from_str::<Value>(output_json).unwrap()["clips"][0]["clip_id"],
+        "39"
+    );
+    f.accept(second, Turn::answer("There is one clip."))
+        .unwrap();
     assert!(f.provider.0[0].contains("A quieter phrase in B-flat"));
     assert!(f.provider.0[1].contains("\"track_id\":\"12\",\"clip_id\":\"39\""));
     for payload in &f.provider.0 {
@@ -528,15 +654,14 @@ fn coordinator_explicit_retry_never_reexecutes_a_completed_read_or_accepts_old_r
         Err(Error::Provider(_))
     ));
     let third = f.ui.retry(f.approval, f.current, &f.host).unwrap();
-    assert!(third.request.text.contains("\"clip_id\":\"39\""));
+    assert!(payload(&third.request).contains("\"clip_id\":\"39\""));
     let late = ModelResult {
         id: old,
         result: Err(ProviderError::new(ProviderId::Ollama, Action::Retry)),
     };
     assert!(!f.ui.receive(late, f.current).unwrap());
     let fourth = f.accept(third, reads()).unwrap().unwrap();
-    f.accept(fourth, json!({"kind":"answer","text":"Done","calls":[]}))
-        .unwrap();
+    f.accept(fourth, Turn::answer("Done")).unwrap();
     assert_eq!(f.ui.turn().unwrap().request_id(), f.approval.request_id);
     assert_eq!(f.host.read_count, 1);
 }

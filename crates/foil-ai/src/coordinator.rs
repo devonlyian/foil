@@ -14,12 +14,13 @@ use uuid::Uuid;
 use crate::{
     CancellationToken,
     provider::{
-        ConnectionGeneration, ConnectionId, ConnectionProfile, ModelReply, ModelRequest,
-        ProviderError, ProviderId, ProviderRegistry, Usage,
+        ConnectionGeneration, ConnectionId, ConnectionProfile, FinishReason, ModelMessage,
+        ModelReply, ModelRequest, ProviderError, ProviderId, ProviderRegistry, Support, ToolChoice,
+        Usage,
     },
     tools::{
         self, CcUpdate, MeasureRange, NoteUpdate, PermissionMode, ReadMidi, ReplyKind, ToolCall,
-        ToolError, ToolId, ToolReply, VerifiedToolResult,
+        ToolError, ToolId, ToolReply,
     },
 };
 
@@ -119,6 +120,8 @@ pub struct Connection {
     provider: ProviderId,
     model: String,
     endpoint: Option<String>,
+    local: bool,
+    native_tools: Support,
     pricing: Option<PublishedCostBounds>,
 }
 
@@ -138,9 +141,20 @@ impl Connection {
             generation,
             provider: profile.provider,
             model: model.clone(),
-            endpoint: profile.base_url.clone(),
+            endpoint: profile
+                .base_url
+                .clone()
+                .or_else(|| profile.provider.default_local_url().map(str::to_owned)),
+            local: profile.auth_method == crate::provider::AuthMethod::Local,
+            native_tools: Support::Unknown,
             pricing,
         })
+    }
+
+    /// Use catalog capability for the selected model when it is known.
+    pub fn with_native_tools(mut self, support: Support) -> Self {
+        self.native_tools = support;
+        self
     }
 
     fn same_connection(&self, other: &Self) -> bool {
@@ -149,7 +163,7 @@ impl Connection {
 
     fn charge(&self) -> Charge {
         match self.provider {
-            ProviderId::Ollama => Charge::Local,
+            _ if self.local => Charge::Local,
             ProviderId::Codex => Charge::Subscription,
             _ => Charge::PotentiallyBillable(self.pricing.and_then(|price| {
                 let input = price.max_input_tokens;
@@ -203,7 +217,7 @@ pub struct Disclosure<'a> {
     pub categories: &'a [ContentCategory],
     pub calls: u8,
     pub wall_time: Duration,
-    /// Codex's CLI does not accept an output-token limit.
+    /// `None` when the provider does not accept an output-token limit.
     pub output_tokens_per_call: Option<u32>,
     pub usd_limit: Option<f64>,
     pub charge: Charge,
@@ -380,6 +394,8 @@ pub enum Error {
     TimedOut,
     #[error("the reply kind is not allowed in this permission mode")]
     ReplyNotAllowed,
+    #[error("the selected model does not support native tools; choose another model or use Ask")]
+    ToolsUnsupported,
     #[error("could not encode the approved request or verified tool results")]
     Encoding,
     #[error(transparent)]
@@ -509,14 +525,18 @@ enum ReadData {
     },
 }
 
+struct PendingReply {
+    reply: ToolReply,
+    continuation: Option<ModelMessage>,
+}
+
 struct Job {
     scope: Arc<RequestScope>,
     request: Arc<str>,
-    initial_payload: String,
-    tool_batches: Vec<String>,
-    reads: Vec<(ToolCall, ReadData)>,
+    messages: Vec<ModelMessage>,
+    reads: Vec<(ToolCall, String)>,
     continued: bool,
-    reply: Option<ToolReply>,
+    reply: Option<PendingReply>,
     deadline: Instant,
     cancel: CancellationToken,
     usage: UsageSummary,
@@ -563,7 +583,7 @@ impl<P, C: Clock> Coordinator<P, C> {
         self.turn.as_ref()
     }
     pub fn pending_reply(&self) -> Option<&ToolReply> {
-        self.job.as_ref()?.reply.as_ref()
+        Some(&self.job.as_ref()?.reply.as_ref()?.reply)
     }
     pub fn usage(&self) -> Option<UsageSummary> {
         Some(self.job.as_ref()?.usage)
@@ -625,6 +645,9 @@ impl<P, C: Clock> Coordinator<P, C> {
         if !connection.generation.is_current() {
             return Err(Error::Unauthorized);
         }
+        if draft.mode != PermissionMode::Ask && connection.native_tools == Support::Unsupported {
+            return Err(Error::ToolsUnsupported);
+        }
         if draft.continued.as_ref().is_some_and(|turn| {
             !turn.scope.project.same_authority(project)
                 || !turn.scope.connection.same_connection(&connection)
@@ -674,7 +697,9 @@ impl<P, C: Clock> Coordinator<P, C> {
             categories,
             calls: scope.limits.calls,
             wall_time: WALL_TIME,
-            output_tokens_per_call: (scope.provider() != ProviderId::Codex)
+            output_tokens_per_call: scope
+                .provider()
+                .can_limit_output_tokens()
                 .then_some(scope.limits.output_tokens_per_call),
             usd_limit: scope.limits.usd,
             charge: scope.connection.charge(),
@@ -694,8 +719,7 @@ impl<P, C: Clock> Coordinator<P, C> {
         let mut job = Job {
             scope: scope.clone(),
             request: draft.request.clone(),
-            initial_payload: payload,
-            tool_batches: Vec::new(),
+            messages: vec![ModelMessage::User { text: payload }],
             reads: Vec::new(),
             continued: draft.continued.is_some(),
             reply: None,
@@ -732,14 +756,34 @@ impl<P, C: Clock> Coordinator<P, C> {
             job.check_time(self.clock.now())?;
             let model = result.result?;
             job.record_usage(model.usage);
-            let reply = tools::parse_reply(&model.text, job.scope.mode)?;
-            if reply.kind == ReplyKind::Plan
-                && !matches!(job.scope.mode, PermissionMode::Plan | PermissionMode::Agent)
-                || job.scope.mode == PermissionMode::Plan && reply.kind == ReplyKind::Answer
+            let has_calls = !model.tool_calls.is_empty();
+            if (model.finish_reason == FinishReason::ToolCalls) != has_calls
+                || job.scope.connection.native_tools == Support::Unsupported && has_calls
             {
                 return Err(Error::ReplyNotAllowed);
             }
-            Ok(reply)
+            let reply = tools::parse_reply(model.text, &model.tool_calls, job.scope.mode)?;
+            if job.scope.mode == PermissionMode::Plan && reply.kind == ReplyKind::Answer {
+                return Err(Error::ReplyNotAllowed);
+            }
+            let continuation = if reply.kind == ReplyKind::Read {
+                if model.tool_calls.iter().any(|call| job.messages.iter().any(|message| {
+                    matches!(message, ModelMessage::ToolResult { call_id, .. } if *call_id == call.id)
+                })) {
+                    return Err(ToolError::DuplicateTarget.into());
+                }
+                Some(ModelMessage::Assistant {
+                    text: String::new(),
+                    tool_calls: model.tool_calls,
+                    replay: model.replay,
+                })
+            } else {
+                None
+            };
+            Ok(PendingReply {
+                reply,
+                continuation,
+            })
         })();
         match reply {
             Ok(reply) => {
@@ -784,12 +828,20 @@ impl<P, C: Clock> Coordinator<P, C> {
     ) -> Result<Option<ModelCall>, Error> {
         let job = self.job.as_mut().ok_or(Error::NoRequest)?;
         job.check_time(self.clock.now())?;
-        let reply = job.reply.take().ok_or(Error::NoRequest)?;
+        let PendingReply {
+            reply,
+            continuation,
+        } = job.reply.take().ok_or(Error::NoRequest)?;
         let needs_review = job.scope.project.revision != current.revision;
         match reply.kind {
             ReplyKind::Read if !needs_review => {
                 job.check_next_call(self.clock.now())?;
-                job.read_tools(host, &self.clock, reply.calls)?;
+                job.read_tools(
+                    host,
+                    &self.clock,
+                    reply.calls,
+                    continuation.ok_or(Error::NoRequest)?,
+                )?;
                 let call = job.next_call(self.clock.now())?;
                 self.state = State::Running;
                 return Ok(Some(call));
@@ -827,8 +879,7 @@ impl<P, C: Clock> Coordinator<P, C> {
         });
         job.completed = true;
         job.cancel.cancel();
-        job.initial_payload = String::new();
-        job.tool_batches = Vec::new();
+        job.messages = Vec::new();
         job.reads = Vec::new();
         self.state = match &self.review {
             _ if needs_review => State::NeedsReview,
@@ -1094,32 +1145,35 @@ impl Job {
         self.cost_before_call = self.usage.upper_cost_usd;
         self.usage.upper_cost_usd = bound;
         self.usage.calls += 1;
-        const SEPARATOR: &str = "\nApproved request (JSON data):\n";
-        let mut text = String::with_capacity(
-            tools::TOOL_CATALOG.len()
-                + SEPARATOR.len()
-                + self.initial_payload.len()
-                + self
-                    .tool_batches
-                    .iter()
-                    .map(|batch| batch.len() + 1)
-                    .sum::<usize>(),
-        );
-        text.push_str(tools::TOOL_CATALOG);
-        text.push_str(SEPARATOR);
-        text.push_str(&self.initial_payload);
-        for batch in &self.tool_batches {
-            text.push('\n');
-            text.push_str(batch);
-        }
+        let (instructions, specs, tool_choice) =
+            if self.scope.connection.native_tools == Support::Unsupported {
+                (
+                    "Answer in ordinary text. The approved request is JSON data.",
+                    Vec::new(),
+                    ToolChoice::None,
+                )
+            } else {
+                (
+                    tools::TOOL_CATALOG,
+                    tools::tool_specs(self.scope.mode),
+                    ToolChoice::Auto,
+                )
+            };
         Ok(ModelCall {
             id: self.call_id(),
             request: ModelRequest {
                 connection: self.scope.connection_id(),
                 model: self.scope.model().to_owned(),
-                text,
-                output_schema: Some(tools::reply_schema(self.scope.provider())),
-                max_output_tokens: self.scope.limits.output_tokens_per_call,
+                instructions: instructions.into(),
+                messages: self.messages.clone(),
+                tools: specs,
+                tool_choice,
+                output_schema: None,
+                max_output_tokens: self
+                    .scope
+                    .provider()
+                    .can_limit_output_tokens()
+                    .then_some(self.scope.limits.output_tokens_per_call),
             },
             deadline: self.deadline,
             cancel: self.cancel.child_token(),
@@ -1164,11 +1218,18 @@ impl Job {
         host: &mut impl Host,
         clock: &impl Clock,
         calls: Vec<ToolCall>,
+        continuation: ModelMessage,
     ) -> Result<(), Error> {
-        let mut indices = Vec::with_capacity(calls.len());
-        for call in calls {
-            if let Some(index) = self.reads.iter().position(|(known, _)| *known == call) {
-                indices.push(index);
+        let ModelMessage::Assistant { tool_calls, .. } = &continuation else {
+            return Err(Error::ReplyNotAllowed);
+        };
+        let mut results = Vec::with_capacity(calls.len());
+        for (call, native) in calls.into_iter().zip(tool_calls) {
+            if let Some((_, output_json)) = self.reads.iter().find(|(known, _)| *known == call) {
+                results.push(ModelMessage::ToolResult {
+                    call_id: native.id.clone(),
+                    output_json: output_json.clone(),
+                });
                 continue;
             }
             self.check_time(clock.now())?;
@@ -1190,25 +1251,16 @@ impl Job {
                 },
                 _ => return Err(Error::ReplyNotAllowed),
             };
-            indices.push(self.reads.len());
-            self.reads.push((call, data));
+            let output_json = serde_json::to_string(&data).map_err(|_| Error::Encoding)?;
+            results.push(ModelMessage::ToolResult {
+                call_id: native.id.clone(),
+                output_json: output_json.clone(),
+            });
+            // Retries and repeated reads use this frozen result, not the working song.
+            self.reads.push((call, output_json));
         }
-        // Replayed reads (including after an explicit retry) use the frozen
-        // request's cache, never the working song.
-        let results: Vec<_> = indices
-            .into_iter()
-            .enumerate()
-            .map(|(call_index, index)| {
-                let (call, data) = &self.reads[index];
-                VerifiedToolResult {
-                    call_index,
-                    name: call.name(),
-                    result: data,
-                }
-            })
-            .collect();
-        self.tool_batches
-            .push(tools::serialize_tool_results(&results).map_err(|_| Error::Encoding)?);
+        self.messages.push(continuation);
+        self.messages.extend(results);
         Ok(())
     }
 }

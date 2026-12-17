@@ -1,4 +1,4 @@
-use std::{fmt, path::PathBuf};
+use std::{fmt, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,22 +16,35 @@ pub enum ProviderId {
     Anthropic,
     Gemini,
     Ollama,
+    LmStudio,
+    LlamaCpp,
     #[serde(rename = "openai-compatible")]
     OpenAiCompatible,
 }
 
 impl ProviderId {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Codex,
         Self::OpenAi,
         Self::OpenRouter,
         Self::Anthropic,
         Self::Gemini,
         Self::Ollama,
+        Self::LmStudio,
+        Self::LlamaCpp,
         Self::OpenAiCompatible,
     ];
 
-    /// Codex app-server has no outbound token-limit setting; enforce the call and wall-time budget instead.
+    pub const fn default_local_url(self) -> Option<&'static str> {
+        match self {
+            Self::Ollama => Some("http://127.0.0.1:11434"),
+            Self::LmStudio => Some("http://127.0.0.1:1234/v1"),
+            Self::LlamaCpp => Some("http://127.0.0.1:8080"),
+            _ => None,
+        }
+    }
+
+    /// Codex rejects caller-supplied token caps; enforce the call and wall-time budget instead.
     pub const fn can_limit_output_tokens(self) -> bool {
         !matches!(self, Self::Codex)
     }
@@ -44,6 +57,8 @@ impl ProviderId {
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
             Self::Ollama => "ollama",
+            Self::LmStudio => "lm-studio",
+            Self::LlamaCpp => "llama-cpp",
             Self::OpenAiCompatible => "openai-compatible",
         }
     }
@@ -78,6 +93,10 @@ impl ConnectionId {
     pub fn new() -> Self {
         Self(Uuid::new_v4())
     }
+
+    pub(super) fn vault_entry(id: Uuid) -> Self {
+        Self(id)
+    }
 }
 
 impl Default for ConnectionId {
@@ -100,6 +119,8 @@ pub struct ConnectionProfile {
     pub provider: ProviderId,
     pub label: String,
     pub auth_method: AuthMethod,
+    /// Required for OpenAI-compatible; optional numeric-loopback HTTP(S) override for
+    /// Ollama, LM Studio and llama.cpp. The built-in adapters add `/api` or `/v1` if absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,7 +181,7 @@ pub struct ModelInfo {
     pub id: String,
     pub display_name: String,
     pub structured_output: Support,
-    /// Foil sends JSON contracts, never native provider tools.
+    /// Whether the selected model advertises native function tools.
     pub native_tools: Support,
     pub pricing: Option<ModelPricing>,
     pub max_input_tokens: Option<u64>,
@@ -173,12 +194,21 @@ pub struct ModelInfo {
 pub enum ModelRestriction {
     AutomaticRouting,
     NotTextModel,
+    NativeToolsUnsupported,
 }
 
 impl ModelInfo {
     /// A catalog entry can be shown even when Foil cannot use it.
     pub fn restriction(&self) -> Option<ModelRestriction> {
         super::model_restriction(self.provider, &self.id)
+    }
+
+    /// Reason an Assistant mode that needs tools cannot use this model.
+    pub fn assistant_write_restriction(&self) -> Option<ModelRestriction> {
+        self.restriction().or_else(|| {
+            (self.native_tools == Support::Unsupported)
+                .then_some(ModelRestriction::NativeToolsUnsupported)
+        })
     }
 }
 
@@ -190,15 +220,91 @@ pub struct ModelPage {
     pub next: Option<ModelCursor>,
 }
 
+/// A built-in loopback catalog that answered a discovery request.
+pub struct LocalDiscovery {
+    pub provider: ProviderId,
+    /// Address of the probed default, not an existing profile's override.
+    pub base_url: &'static str,
+    pub models: Vec<ModelInfo>,
+}
+
 pub struct ModelRequest {
     pub connection: ConnectionId,
     pub model: String,
-    pub text: String,
+    pub instructions: String,
+    pub messages: Vec<ModelMessage>,
+    pub tools: Vec<ToolSpec>,
+    pub tool_choice: ToolChoice,
     pub output_schema: Option<Value>,
-    pub max_output_tokens: u32,
+    pub max_output_tokens: Option<u32>,
+}
+
+#[derive(Clone)]
+pub enum ModelMessage {
+    User {
+        text: String,
+    },
+    Assistant {
+        text: String,
+        tool_calls: Vec<ToolCall>,
+        replay: Option<ProviderReplay>,
+    },
+    ToolResult {
+        call_id: String,
+        output_json: String,
+    },
+}
+
+/// Provider-owned model output needed for a stateless continuation. Never displayed or persisted.
+#[derive(Clone)]
+pub struct ProviderReplay(ProviderId, Arc<Value>);
+
+impl ProviderReplay {
+    pub(super) fn new(provider: ProviderId, payload: Value) -> Self {
+        Self(provider, Arc::new(payload))
+    }
+
+    pub(super) fn for_provider(&self, provider: ProviderId) -> Option<&Value> {
+        (self.0 == provider).then_some(self.1.as_ref())
+    }
+}
+
+#[derive(Clone)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolChoice {
+    Auto,
+    Required,
+    None,
+}
+
+impl ToolChoice {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Required => "required",
+            Self::None => "none",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments_json: String,
 }
 
 impl ModelRequest {
+    pub(super) fn has_tools(&self) -> bool {
+        !self.tools.is_empty() && self.tool_choice != ToolChoice::None
+    }
+
     /// Attach a typed JSON response contract. The caller remains responsible for
     /// limiting its schema keywords to the subset accepted by its chosen model.
     pub fn with_schema<T: schemars::JsonSchema>(mut self) -> Self {
@@ -221,10 +327,13 @@ pub struct Usage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinishReason {
     Completed,
+    ToolCalls,
 }
 
 pub struct ModelReply {
     pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub replay: Option<ProviderReplay>,
     pub usage: Usage,
     pub finish_reason: FinishReason,
 }
@@ -241,9 +350,6 @@ impl fmt::Debug for ModelReply {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionStatus {
     Ready,
-    LoginRequired,
-    /// Other CLI credentials are active. Replacing them requires explicit approval.
-    SharedCodexAccountInUse,
     MissingCredential,
     /// The compatible API does not implement model discovery; no text was sent.
     KeyStoredUnverified,
@@ -258,18 +364,39 @@ pub enum KeyVerification {
     FixedJsonProbe,
 }
 
+/// Localization key for the warning shown before every Codex login:
+/// "This is an unofficial route. OpenAI may change or block it. Use at your own risk."
+pub const CODEX_LOGIN_RISK_WARNING_KEY: &str = "connections.codex.unofficial_login_warning";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CodexAccountChange {
-    Keep,
-    /// Replace the shared CLI credential only after a separate user confirmation.
-    AllowReplacement,
+pub enum CodexRiskAcknowledgement {
+    NotAcknowledged,
+    Acknowledged,
 }
 
-#[derive(Default)]
-pub struct RegistryOptions {
-    pub codex_executable: Option<PathBuf>,
-    /// Project directories from which execution must never be allowed.
-    pub forbidden_codex_roots: Vec<PathBuf>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexLoginMethod {
+    /// Loopback login, with device-code fallback if neither authorized port is usable.
+    Browser,
+    DeviceCode,
+}
+
+/// Unverified routing/display information from this connection's access token.
+#[derive(Clone)]
+pub struct CodexAccount {
+    pub(super) account_id: String,
+    pub(super) plan_type: Option<String>,
+    pub(super) residency: Option<String>,
+}
+
+impl CodexAccount {
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    pub fn plan_type(&self) -> Option<&str> {
+        self.plan_type.as_deref()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -292,16 +419,18 @@ pub enum Action {
     RuntimeUnavailable,
     #[error("sign in or replace the connection credential")]
     Reconnect,
-    #[error("another shared CLI account is active; confirm the change explicitly")]
-    SharedCodexAccount,
+    #[error("acknowledge the unofficial Codex login warning before continuing")]
+    CodexRiskAcknowledgementRequired,
     #[error("OS credential storage unavailable; unlock it and retry")]
     CredentialStore,
     #[error("local credential deletion failed; retry local deletion")]
     DeleteCredential,
     #[error("connection settings could not be published; retry saving")]
     SaveSettings,
-    #[error("rate or usage limit reached; check provider limits before retrying")]
+    #[error("rate limit reached; wait before retrying")]
     RateLimited,
+    #[error("subscription usage or billing limit reached; check your ChatGPT plan and usage")]
+    UsageLimit,
     #[error("request failed; check the connection and retry explicitly")]
     Retry,
     #[error("request expired; retry explicitly")]
@@ -312,16 +441,12 @@ pub enum Action {
     InvalidResponse,
     #[error("the selected model does not support JSON schema output")]
     SchemaUnsupported,
+    #[error("the selected model does not support native tools; choose a model with tool support")]
+    ToolsUnsupported,
     #[error("model declined the request or did not complete its output")]
     Incomplete,
     #[error("model discovery is unavailable; enter a model ID explicitly")]
     CatalogUnavailable,
-    #[error("install Codex or select its native CLI executable")]
-    CodexUnavailable,
-    #[error("Codex isolation is unavailable; update Codex or select another connection")]
-    CodexIsolationUnavailable,
-    #[error("Codex requested a disallowed tool or approval; the reply was rejected")]
-    CodexToolDenied,
     #[error("login was denied or the callback could not be verified; start a new login")]
     LoginRejected,
 }

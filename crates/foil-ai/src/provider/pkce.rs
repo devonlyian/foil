@@ -1,4 +1,5 @@
 use std::{
+    io,
     net::{Ipv4Addr, Ipv6Addr},
     time::Duration,
 };
@@ -22,65 +23,127 @@ const LOGIN_LIMIT: Duration = Duration::from_secs(600);
 const REQUEST_LIMIT: Duration = Duration::from_secs(3);
 const MAX_REQUEST: usize = 8192;
 
-pub(super) struct Flow {
+pub(super) struct Loopback {
+    provider: ProviderId,
     ipv4: TcpListener,
     ipv6: Option<TcpListener>,
     host: String,
-    verifier: Zeroizing<String>,
-    state: Zeroizing<String>,
+    path: &'static str,
     expires: Instant,
 }
 
+pub(super) struct Proof {
+    pub verifier: Zeroizing<String>,
+    pub state: Zeroizing<String>,
+    pub challenge: String,
+}
+
+impl Proof {
+    pub fn new(provider: ProviderId) -> Result<Self, ProviderError> {
+        let verifier = random(provider)?;
+        let state = random(provider)?;
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        Ok(Self {
+            verifier,
+            state,
+            challenge,
+        })
+    }
+}
+
 pub(super) struct Callback {
-    code: Zeroizing<String>,
-    verifier: Zeroizing<String>,
+    pub code: Zeroizing<String>,
     stream: TcpStream,
-    expires: Instant,
+}
+
+pub(super) struct Flow {
+    listener: Loopback,
+    proof: Proof,
 }
 
 impl Flow {
     pub async fn start() -> Result<(Self, BrowserAuthorization), ProviderError> {
-        let verifier = random()?;
-        let state = random()?;
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        let ipv4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        let proof = Proof::new(P)?;
+        let listener = Loopback::bind(P, 0, "/callback", LOGIN_LIMIT)
             .await
             .map_err(|_| error(Action::Retry))?;
-        let port = ipv4.local_addr().map_err(|_| error(Action::Retry))?.port();
-        let ipv6 = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await.ok();
-        let host = format!("localhost:{port}");
-        let callback = format!("http://{host}/callback");
         let mut url =
             Url::parse("https://openrouter.ai/auth").map_err(|_| error(Action::InvalidProfile))?;
         url.query_pairs_mut()
-            .append_pair("callback_url", &callback)
-            .append_pair("code_challenge", &challenge)
+            .append_pair("callback_url", &listener.redirect_uri())
+            .append_pair("code_challenge", &proof.challenge)
             .append_pair("code_challenge_method", "S256")
-            .append_pair("state", &state)
+            .append_pair("state", &proof.state)
             .append_pair("key_label", "Foil");
         Ok((
-            Self {
-                ipv4,
-                ipv6,
-                host,
-                verifier,
-                state,
-                expires: Instant::now() + LOGIN_LIMIT,
-            },
+            Self { listener, proof },
             BrowserAuthorization::from_url(url),
         ))
     }
 
-    pub async fn accept(self, cancel: &CancellationToken) -> Result<Callback, ProviderError> {
+    pub async fn accept(self, cancel: &CancellationToken) -> Result<RouterCallback, ProviderError> {
+        let expires = self.listener.expires();
+        let callback = self.listener.accept(&self.proof.state, cancel).await?;
+        Ok(RouterCallback {
+            callback,
+            verifier: self.proof.verifier,
+            expires,
+        })
+    }
+}
+
+impl Loopback {
+    pub async fn bind(
+        provider: ProviderId,
+        port: u16,
+        path: &'static str,
+        limit: Duration,
+    ) -> io::Result<Self> {
+        let ipv4 = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+        let port = ipv4.local_addr()?.port();
+        let ipv6 = match TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await {
+            Ok(listener) => Some(listener),
+            // Do not send a localhost redirect if the other address family belongs
+            // to an unrelated listener. IPv4 alone is sufficient without IPv6.
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => return Err(error),
+            Err(_) => None,
+        };
+        Ok(Self {
+            provider,
+            ipv4,
+            ipv6,
+            host: format!("localhost:{port}"),
+            path,
+            expires: Instant::now() + limit,
+        })
+    }
+
+    pub fn redirect_uri(&self) -> String {
+        format!("http://{}{}", self.host, self.path)
+    }
+
+    pub fn expires(&self) -> Instant {
+        self.expires
+    }
+
+    pub async fn accept(
+        self,
+        state: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Callback, ProviderError> {
+        let provider = self.provider;
+        if Instant::now() >= self.expires {
+            return Err(ProviderError::new(provider, Action::TimedOut));
+        }
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(error(Action::Cancelled)),
-            _ = tokio::time::sleep_until(self.expires) => Err(error(Action::TimedOut)),
-            result = self.callback() => result,
+            _ = cancel.cancelled() => Err(ProviderError::new(provider, Action::Cancelled)),
+            _ = tokio::time::sleep_until(self.expires) => Err(ProviderError::new(provider, Action::TimedOut)),
+            result = self.callback(state) => result,
         }
     }
 
-    async fn callback(self) -> Result<Callback, ProviderError> {
+    async fn callback(self, state: &str) -> Result<Callback, ProviderError> {
         loop {
             let (mut stream, peer) = if let Some(ipv6) = &self.ipv6 {
                 tokio::select! {
@@ -90,28 +153,23 @@ impl Flow {
             } else {
                 self.ipv4.accept().await
             }
-            .map_err(|_| error(Action::Retry))?;
+            .map_err(|_| ProviderError::new(self.provider, Action::Retry))?;
             if !peer.ip().is_loopback() {
                 continue;
             }
             let result = timeout(REQUEST_LIMIT, async {
                 let request = read_head(&mut stream).await?;
-                parse(&request, &self.host, &self.state)
+                parse(&request, &self.host, self.path, state, self.provider == P)
             })
             .await;
             match result {
                 Ok(Some(Decision::Authorized(code))) => {
                     // Consuming the listeners closes admission before the one-time exchange starts.
-                    return Ok(Callback {
-                        code,
-                        verifier: self.verifier,
-                        stream,
-                        expires: self.expires,
-                    });
+                    return Ok(Callback { code, stream });
                 }
                 Ok(Some(Decision::Denied)) => {
                     respond(&mut stream, false).await;
-                    return Err(error(Action::LoginRejected));
+                    return Err(ProviderError::new(self.provider, Action::LoginRejected));
                 }
                 Ok(None) | Err(_) => respond(&mut stream, false).await,
             }
@@ -119,21 +177,37 @@ impl Flow {
     }
 }
 
-impl Callback {
+pub(super) struct RouterCallback {
+    callback: Callback,
+    verifier: Zeroizing<String>,
+    expires: Instant,
+}
+
+impl RouterCallback {
     pub async fn exchange(&self, http: &Http) -> Result<ApiKey, ProviderError> {
-        tokio::time::timeout_at(self.expires, http.exchange(&self.code, &self.verifier))
-            .await
-            .map_err(|_| error(Action::TimedOut))?
+        tokio::time::timeout_at(
+            self.expires,
+            http.exchange(&self.callback.code, &self.verifier),
+        )
+        .await
+        .map_err(|_| error(Action::TimedOut))?
     }
 
+    pub async fn respond(self, success: bool) {
+        self.callback.respond(success).await;
+    }
+}
+
+impl Callback {
     pub async fn respond(mut self, success: bool) {
         respond(&mut self.stream, success).await;
     }
 }
 
-fn random() -> Result<Zeroizing<String>, ProviderError> {
+fn random(provider: ProviderId) -> Result<Zeroizing<String>, ProviderError> {
     let mut data = Zeroizing::new([0u8; 32]);
-    getrandom::fill(&mut *data).map_err(|_| error(Action::RuntimeUnavailable))?;
+    getrandom::fill(&mut *data)
+        .map_err(|_| ProviderError::new(provider, Action::RuntimeUnavailable))?;
     Ok(Zeroizing::new(URL_SAFE_NO_PAD.encode(data.as_slice())))
 }
 
@@ -164,7 +238,13 @@ enum Decision {
     Denied,
 }
 
-fn parse(bytes: &[u8], expected_host: &str, expected_state: &str) -> Option<Decision> {
+fn parse(
+    bytes: &[u8],
+    expected_host: &str,
+    expected_path: &str,
+    expected_state: &str,
+    allow_denial_without_state: bool,
+) -> Option<Decision> {
     let mut lines = std::str::from_utf8(bytes).ok()?.split("\r\n");
     let mut request = lines.next()?.split(' ');
     if request.next()? != "GET" {
@@ -175,7 +255,7 @@ fn parse(bytes: &[u8], expected_host: &str, expected_state: &str) -> Option<Deci
         return None;
     }
     let (path, query) = target.split_once('?')?;
-    if path != "/callback" || query.contains('#') {
+    if path != expected_path || query.contains('#') {
         return None;
     }
     let mut host = None;
@@ -212,7 +292,8 @@ fn parse(bytes: &[u8], expected_host: &str, expected_state: &str) -> Option<Deci
     }
     if denied
         && code.is_none()
-        && (state.is_none() || state.as_deref().is_some_and(|s| s == expected_state))
+        && (state.as_deref().is_some_and(|s| s == expected_state)
+            || (allow_denial_without_state && state.is_none()))
     {
         // OpenRouter omits state on denial; never use a denial callback to exchange a key.
         return Some(Decision::Denied);

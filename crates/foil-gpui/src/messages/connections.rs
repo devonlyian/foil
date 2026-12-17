@@ -3,7 +3,7 @@ use foil_ai::provider::{
 };
 use gpui_kit::App;
 
-use super::Message;
+use super::{Locale, Message, sentence};
 
 pub(crate) const TITLE: Message = Message::new("Connections", "연결");
 pub(crate) const OPEN: Message = Message::new("Connections…", "연결…");
@@ -34,30 +34,43 @@ pub(crate) const KEY_AUTH: Message = Message::new("Use an API key…", "API 키 
 pub(crate) const LOGIN_AUTH: Message = Message::new("Use browser login…", "브라우저 로그인 사용…");
 pub(crate) const SIGN_IN: Message = Message::new("Sign in", "로그인");
 pub(crate) const SIGN_IN_AGAIN: Message = Message::new("Sign in again…", "다시 로그인…");
-pub(crate) const CHANGE_ACCOUNT: Message = Message::new("Change shared account", "공유 계정 변경");
-pub(crate) const CODEX_SHARED: Message = Message::new(
-    "Foil uses the account signed in to the Codex CLI. Managed Codex hooks may still run. Foil never installs the CLI automatically.",
-    "Foil은 Codex CLI에 로그인한 계정을 사용합니다. 관리자가 설정한 Codex 훅은 실행될 수 있습니다. Foil은 CLI를 자동으로 설치하지 않습니다.",
+pub(crate) const CODEX_LOGIN_RISK_WARNING: Message = Message::new(
+    "Foil uses an unofficial route to sign in to Codex. OpenAI may change or block it. Use it at your own risk.",
+    "Foil은 비공식 경로로 Codex에 로그인합니다. OpenAI가 이 경로를 변경하거나 차단할 수 있습니다. 위험을 감수할 경우에만 사용하세요.",
 );
-pub(crate) const CODEX_CHANGE: Message = Message::new(
-    "A different credential is active in the shared Codex CLI. Changing it can affect other apps that use the CLI. Continue with ChatGPT sign-in?",
-    "공유 Codex CLI에서 다른 자격 증명을 사용 중입니다. 계정을 변경하면 CLI를 사용하는 다른 앱에 영향을 줄 수 있습니다. ChatGPT 로그인을 계속할까요?",
+pub(crate) const CODEX_ACKNOWLEDGE: Message = Message::new(
+    "I understand and accept the risk",
+    "위험을 이해하고 감수합니다",
 );
-pub(crate) const CHOOSE_CODEX: Message =
-    Message::new("Choose Codex executable…", "Codex 실행 파일 선택…");
-pub(crate) const CODEX_PICKER: Message =
-    Message::new("Choose Codex executable", "Codex 실행 파일 선택");
-pub(crate) const CODEX_PICKER_FAILED: Message = Message::new(
-    "Couldn’t choose a file. Open the file picker and try again.",
-    "파일을 선택하지 못했습니다. 파일 선택 창을 열어 다시 시도하세요.",
+pub(crate) const CODEX_BROWSER: Message = Message::new("Sign in in browser", "브라우저에서 로그인");
+pub(crate) const CODEX_DEVICE: Message = Message::new("Use a device code", "기기 코드 사용");
+pub(crate) const CODEX_DEVICE_HELP: Message = Message::new(
+    "Open the verification page and enter this code.",
+    "인증 페이지를 열고 이 코드를 입력하세요.",
 );
-pub(crate) const CODEX_EXECUTABLE: Message = Message::new("Codex executable", "Codex 실행 파일");
-pub(crate) const CODEX_NATIVE_REQUIRED: Message = Message::new(
-    "Choose a native Codex executable, or install one on PATH. The npm startup script is not a native executable.",
-    "네이티브 Codex 실행 파일을 선택하거나 PATH에 설치하세요. npm 시작 스크립트는 네이티브 실행 파일이 아닙니다.",
+pub(crate) const DEVICE_WAIT: Message =
+    Message::new("Waiting for device verification", "기기 인증 대기 중");
+pub(crate) const COPY_DEVICE_CODE: Message = Message::new("Copy code", "코드 복사");
+pub(crate) const COPY_VERIFICATION_URL: Message =
+    Message::new("Copy verification URL", "인증 URL 복사");
+pub(crate) const UNKNOWN_PLAN: Message = Message::new(
+    "Codex plan not reported by the token",
+    "토큰에 Codex 요금제가 표시되지 않음",
 );
-pub(crate) const CODEX_INSTALL: Message =
-    Message::new("Codex installation instructions", "Codex 설치 안내");
+pub(crate) const FIND_LOCAL: Message = Message::new("Find local models", "로컬 모델 찾기");
+pub(crate) const FINDING_LOCAL: Message =
+    Message::new("Looking for local models", "로컬 모델 검색 중");
+pub(crate) const RESPONDING_LOCAL: Message =
+    Message::new("Responding local engines", "응답한 로컬 엔진");
+pub(crate) const NO_LOCAL: Message = Message::new(
+    "No local engines responded. Start your engine and try again, or enter its address manually.",
+    "응답한 로컬 엔진이 없습니다. 엔진을 시작한 뒤 다시 찾거나 주소를 직접 입력하세요.",
+);
+pub(crate) const MANUAL_PROVIDER: Message = Message::new("Set up manually", "직접 설정");
+pub(crate) const LOCAL_ENDPOINT: Message = Message::new(
+    "Use a numeric loopback address. Leave the default address in place unless the engine uses a different one.",
+    "숫자로 된 루프백 주소를 사용하세요. 엔진 주소가 다르지 않다면 기본 주소를 그대로 두세요.",
+);
 pub(crate) const OPENROUTER_LOGIN: Message = Message::new(
     "Sign in to OpenRouter in your browser. Foil stores the resulting key in your system’s credential store.",
     "브라우저에서 OpenRouter에 로그인하세요. 발급된 키는 시스템 자격 증명 저장소에 보관됩니다.",
@@ -82,8 +95,12 @@ pub(crate) const DISCONNECT: Message = Message::new("Disconnect…", "연결 해
 pub(crate) const CONFIRM_DISCONNECT: Message =
     Message::new("Disconnect from Foil", "Foil에서 연결 해제");
 pub(crate) const DISCONNECT_NOTE: Message = Message::new(
-    "This stops requests and removes the local connection. It does not revoke a remote key or sign out of the shared Codex CLI.",
-    "요청을 중단하고 이 기기의 연결만 제거합니다. 원격 키를 폐기하거나 공유 Codex CLI에서 로그아웃하지 않습니다.",
+    "This stops requests and removes the connection and any local key from Foil. It does not revoke a remote key.",
+    "요청을 중단하고 Foil에서 연결과 로컬 키를 제거합니다. 원격 키는 폐기하지 않습니다.",
+);
+pub(crate) const CODEX_DISCONNECT_NOTE: Message = Message::new(
+    "This stops requests and deletes Foil’s local Codex tokens. It does not sign you out of ChatGPT.",
+    "요청을 중단하고 Foil에 저장된 Codex 토큰을 삭제합니다. ChatGPT에서는 로그아웃되지 않습니다.",
 );
 pub(crate) const RETRY_DELETE: Message = Message::new(
     "Retry local credential deletion",
@@ -131,24 +148,49 @@ pub(crate) fn provider(provider: ProviderId) -> Message {
         ProviderId::Anthropic => Message::new("Anthropic", "Anthropic"),
         ProviderId::Gemini => Message::new("Gemini", "Gemini"),
         ProviderId::Ollama => Message::new("Ollama", "Ollama"),
+        ProviderId::LmStudio => Message::new("LM Studio", "LM Studio"),
+        ProviderId::LlamaCpp => Message::new("llama.cpp", "llama.cpp"),
         ProviderId::OpenAiCompatible => Message::new("OpenAI-compatible", "OpenAI 호환"),
     }
 }
 
 pub(crate) fn capability(model: &ModelInfo) -> Message {
-    match model.restriction() {
+    match model.assistant_write_restriction() {
         Some(ModelRestriction::AutomaticRouting) => {
             Message::new("Automatic routing not supported", "자동 모델 선택 미지원")
         }
         Some(ModelRestriction::NotTextModel) => {
             Message::new("Not a text model", "텍스트 모델 아님")
         }
-        None => match model.structured_output {
-            Support::Supported => Message::new("Structured output", "구조화 출력"),
-            Support::Unsupported => Message::new("Text only", "텍스트 전용"),
-            Support::Unknown => Message::new("Structured output unverified", "구조화 출력 미확인"),
-        },
+        Some(ModelRestriction::NativeToolsUnsupported) => NO_ASSISTANT_WRITES,
+        None if model.native_tools == Support::Supported => {
+            Message::new("Assistant tools", "어시스턴트 도구")
+        }
+        None => Message::new("Tool support unverified", "도구 지원 미확인"),
     }
+}
+
+pub(crate) const NO_ASSISTANT_TOOLS: Message = Message::new(
+    "No native tool support. Use Ask or choose another model.",
+    "네이티브 도구를 지원하지 않습니다. 질문 모드를 사용하거나 다른 모델을 선택하세요.",
+);
+const NO_ASSISTANT_WRITES: Message = Message::new(
+    "Assistant edits unavailable: no native tool support.",
+    "어시스턴트 편집 불가: 네이티브 도구를 지원하지 않습니다.",
+);
+
+pub(crate) fn codex_plan(locale: Locale, plan: Option<&str>) -> String {
+    plan.map_or_else(
+        || UNKNOWN_PLAN.in_locale(locale).to_owned(),
+        |plan| {
+            sentence!(
+                locale,
+                "Codex plan (reported by the token): {}",
+                "Codex 요금제(토큰에 표시된 값): {}",
+                plan
+            )
+        },
+    )
 }
 
 pub(crate) fn status(status: ConnectionStatus) -> Message {
@@ -156,10 +198,6 @@ pub(crate) fn status(status: ConnectionStatus) -> Message {
         ConnectionStatus::Ready => {
             Message::new("Connection is ready.", "연결을 사용할 수 있습니다.")
         }
-        ConnectionStatus::LoginRequired => {
-            Message::new("Sign in to continue.", "계속하려면 로그인하세요.")
-        }
-        ConnectionStatus::SharedCodexAccountInUse => CODEX_CHANGE,
         ConnectionStatus::MissingCredential => error(Action::Reconnect),
         ConnectionStatus::KeyStoredUnverified => Message::new(
             "Key is stored locally, but the endpoint does not list models. Check the selected model to verify access.",
@@ -222,7 +260,7 @@ fn error(action: Action) -> Message {
             "Sign in or replace the connection credential.",
             "로그인하거나 연결 자격 증명을 교체하세요.",
         ),
-        Action::SharedCodexAccount => CODEX_CHANGE,
+        Action::CodexRiskAcknowledgementRequired => CODEX_LOGIN_RISK_WARNING,
         Action::CredentialStore => Message::new(
             "Couldn’t save or read the credential. Unlock the system credential store and try again.",
             "자격 증명을 저장하거나 읽지 못했습니다. 시스템 자격 증명 저장소의 잠금을 해제하고 다시 시도하세요.",
@@ -238,6 +276,10 @@ fn error(action: Action) -> Message {
         Action::RateLimited => Message::new(
             "The provider limit was reached. Check usage limits before retrying.",
             "공급자의 사용 한도에 도달했습니다. 다시 시도하기 전에 사용 한도를 확인하세요.",
+        ),
+        Action::UsageLimit => Message::new(
+            "The Codex usage or billing limit was reached. Check your ChatGPT plan and usage.",
+            "Codex 사용량 또는 결제 한도에 도달했습니다. ChatGPT 요금제와 사용량을 확인하세요.",
         ),
         Action::Retry | Action::TimedOut => Message::new(
             "The request didn’t finish. Check the connection and try again.",
@@ -255,6 +297,7 @@ fn error(action: Action) -> Message {
             "The selected model does not support structured JSON output.",
             "선택한 모델은 구조화된 JSON 출력을 지원하지 않습니다.",
         ),
+        Action::ToolsUnsupported => NO_ASSISTANT_TOOLS,
         Action::Incomplete => Message::new(
             "The model declined the test or didn’t finish its reply.",
             "모델이 테스트를 거부했거나 응답을 끝내지 못했습니다.",
@@ -262,15 +305,6 @@ fn error(action: Action) -> Message {
         Action::CatalogUnavailable => Message::new(
             "This endpoint doesn’t list models. Enter a model ID directly.",
             "이 주소는 모델 목록을 제공하지 않습니다. 모델 ID를 직접 입력하세요.",
-        ),
-        Action::CodexUnavailable => CODEX_NATIVE_REQUIRED,
-        Action::CodexIsolationUnavailable => Message::new(
-            "Codex isolation is unavailable. Update Codex or select another connection.",
-            "Codex 격리 기능을 사용할 수 없습니다. Codex를 업데이트하거나 다른 연결을 선택하세요.",
-        ),
-        Action::CodexToolDenied => Message::new(
-            "Codex requested an unavailable tool or approval. The response was rejected.",
-            "Codex가 허용되지 않은 도구 또는 승인을 요청해 응답을 거부했습니다.",
         ),
         Action::LoginRejected => Message::new(
             "Sign-in was denied or could not be verified. Start a new sign-in.",

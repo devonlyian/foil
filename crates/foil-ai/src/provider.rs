@@ -11,7 +11,6 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     future::Future,
-    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -33,23 +32,38 @@ use self::types::{MAX_OUTPUT_TOKENS, MAX_RESPONSE_BYTES};
 pub type PublishProfiles =
     Box<dyn FnOnce(&[ConnectionProfile]) -> Result<(), SettingsPublishError> + Send>;
 
-/// Atomically publish the validated native Codex path without changing the profile list.
-pub type PublishCodexExecutable = Box<dyn FnOnce(&Path) -> Result<(), SettingsPublishError> + Send>;
-
 #[derive(Debug, Clone, Copy, thiserror::Error)]
 #[error("could not publish connection settings")]
 pub struct SettingsPublishError;
 
-/// The only way to obtain the authorization URL is an explicit browser handoff.
-pub struct BrowserAuthorization(Zeroizing<String>);
+/// Authorization details for handoff to the user's browser, never for logging.
+pub struct BrowserAuthorization {
+    url: Zeroizing<String>,
+    device_code: Option<Zeroizing<String>>,
+}
 
 impl BrowserAuthorization {
     pub fn url(&self) -> &str {
-        self.0.as_str()
+        &self.url
+    }
+
+    /// Present only for device-code login. Show to the user, but don't persist it.
+    pub fn device_code(&self) -> Option<&str> {
+        self.device_code.as_ref().map(|code| code.as_str())
     }
 
     fn from_url(url: Url) -> Self {
-        Self(Zeroizing::new(url.into()))
+        Self {
+            url: Zeroizing::new(url.into()),
+            device_code: None,
+        }
+    }
+
+    fn device(url: Url, device_code: Zeroizing<String>) -> Self {
+        Self {
+            url: Zeroizing::new(url.into()),
+            device_code: Some(device_code),
+        }
     }
 }
 
@@ -62,23 +76,28 @@ impl fmt::Debug for BrowserAuthorization {
 pub struct LoginAttempt {
     provider: ProviderId,
     connection: ConnectionId,
-    browser: Option<BrowserAuthorization>,
+    browser: BrowserAuthorization,
     result: oneshot::Receiver<Result<(), ProviderError>>,
     cancellation: CancellationToken,
 }
 
 impl LoginAttempt {
-    /// The profile ID, including the fresh ID chosen when replacing a PKCE connection.
+    /// The profile ID, including the fresh ID chosen when replacing a connection.
     pub fn connection_id(&self) -> ConnectionId {
         self.connection
     }
 
-    /// `None` means the installed Codex CLI was already signed in with ChatGPT.
-    pub fn browser(&self) -> Option<&BrowserAuthorization> {
-        self.browser.as_ref()
+    pub fn browser(&self) -> &BrowserAuthorization {
+        &self.browser
     }
     pub fn cancel(&self) {
         self.cancellation.cancel();
+    }
+
+    /// Cancel from another task while still awaiting the authoritative result with `wait`.
+    /// Once settings publication begins, cancellation does not abort or roll it back.
+    pub fn cancellation_token(&self) -> CancellationToken {
+        self.cancellation.clone()
     }
 
     /// Resolves after login is verified, any settings are published, and the worker is cleaned up.
@@ -143,6 +162,11 @@ struct Connection {
     models: Vec<ModelInfo>,
 }
 
+enum NewCredential {
+    ApiKey(ApiKey),
+    Codex(codex::Tokens),
+}
+
 #[derive(Clone)]
 struct Lease {
     profile: ConnectionProfile,
@@ -150,22 +174,18 @@ struct Lease {
 }
 
 impl ProviderRegistry {
-    pub fn new(
-        profiles: Vec<ConnectionProfile>,
-        options: RegistryOptions,
-    ) -> Result<Self, ProviderError> {
-        Self::with_credentials(profiles, options, Arc::new(OsCredentials))
+    pub fn new(profiles: Vec<ConnectionProfile>) -> Result<Self, ProviderError> {
+        Self::with_credentials(profiles, Arc::new(OsCredentials))
     }
 
     pub fn with_credentials(
         profiles: Vec<ConnectionProfile>,
-        options: RegistryOptions,
         credentials: Arc<dyn CredentialStore>,
     ) -> Result<Self, ProviderError> {
         Self::build(
             profiles,
             http::Http::new()?,
-            codex::Codex::new(options),
+            codex::Codex::new()?,
             credentials,
         )
     }
@@ -224,8 +244,7 @@ impl ProviderRegistry {
             .collect())
     }
 
-    /// Add a connection that does not use a Foil-managed key. For key profiles use
-    /// `store_api_key` or `start_openrouter_login` to avoid publishing a half-connection.
+    /// Add a keyless local connection. Use the key or OAuth APIs for authenticated profiles.
     pub async fn add_connection(
         &self,
         mut profile: ConnectionProfile,
@@ -233,7 +252,7 @@ impl ProviderRegistry {
     ) -> Result<(), ProviderError> {
         validate(&mut profile)?;
         let p = profile.provider;
-        if profile.auth_method.stores_key() {
+        if profile.auth_method != AuthMethod::Local {
             return Err(ProviderError::new(p, Action::InvalidProfile));
         }
         self.mutate(p, move |core| async move {
@@ -280,7 +299,7 @@ impl ProviderRegistry {
                 && (old.lease.profile.model != profile.model
                     || old.lease.profile.pricing != profile.pricing)
             {
-                core.renew(old);
+                core.renew(old, &profile);
             }
             old.lease.profile = profile;
             Ok(())
@@ -343,8 +362,14 @@ impl ProviderRegistry {
             core.validate_install(&profile, previous)?;
             validate_key(p, &key)?;
             cancellable(p, &worker_token, core.verify_key(&profile, &key, verify)).await?;
-            core.commit_key(profile, previous, key, publish, &worker_token)
-                .await
+            core.commit_credential(
+                profile,
+                previous,
+                NewCredential::ApiKey(key),
+                publish,
+                &worker_token,
+            )
+            .await
         })?;
         tokio::select! {
             biased;
@@ -371,7 +396,7 @@ impl ProviderRegistry {
         Ok(())
     }
 
-    /// Remove local access (not a remote key revocation or a shared Codex logout).
+    /// Remove local access, without signing out other apps or revoking the credential remotely.
     /// Active model requests are cancelled before publishing settings/deleting a credential.
     pub async fn remove_connection(
         &self,
@@ -390,7 +415,7 @@ impl ProviderRegistry {
                 let mut profiles = state.profiles();
                 let profile = profiles.remove(index);
                 state.connections[index].lease.generation.0.cancel();
-                (index, profiles, profile.auth_method.stores_key())
+                (index, profiles, profile.auth_method != AuthMethod::Local)
             };
             // If publication fails, the row remains available to retry removal but
             // its cancelled generation cannot run requests.
@@ -437,7 +462,16 @@ impl ProviderRegistry {
         self.operate(id, cancel, |core, profile, token| async move {
             let p = profile.provider;
             if p == ProviderId::Codex {
-                return core.codex_result(core.codex.status(&token).await);
+                return match core.page(&profile, None, None, &token).await {
+                    Ok((models, _)) => {
+                        core.cache(&profile, &token, &models, true)?;
+                        Ok(ConnectionStatus::Ready)
+                    }
+                    Err(error) if error.action == Action::Reconnect => {
+                        Ok(ConnectionStatus::MissingCredential)
+                    }
+                    Err(error) => Err(error),
+                };
             }
             cancellable(p, &token, async {
                 let key = match core.key(&profile).await {
@@ -468,63 +502,35 @@ impl ProviderRegistry {
         .await
     }
 
-    /// Resolve the configured native executable, or search PATH, without launching
-    /// it. Call on a blocking worker: resolution reads filesystem metadata.
-    pub fn codex_executable(&self) -> Result<PathBuf, ProviderError> {
-        self.0.core.codex.resolve_executable(None)
-    }
-
-    /// On a blocking worker, validate a user-selected absolute path without launching
-    /// it. Existing Codex connections use it only after settings publication succeeds.
-    pub fn set_codex_executable(
-        &self,
-        path: PathBuf,
-        publish: PublishCodexExecutable,
-    ) -> Result<PathBuf, ProviderError> {
-        let p = ProviderId::Codex;
-        let core = &self.0.core;
-        let _mutation = core
-            .mutations
-            .try_lock()
-            .map_err(|_| ProviderError::new(p, Action::Busy))?;
-        let _configuration = core.codex.lock_configuration()?;
-        let resolved = core.codex.resolve_executable(Some(path))?;
-        publish(&resolved).map_err(|_| ProviderError::new(p, Action::SaveSettings))?;
-        core.codex.set_executable(resolved.clone());
-        core.invalidate_codex()?;
-        Ok(resolved)
-    }
-
-    pub async fn start_codex_login(
+    /// Read the selected profile's routing/display claims without sending project data.
+    pub async fn codex_account(
         &self,
         id: ConnectionId,
-        change: CodexAccountChange,
-    ) -> Result<LoginAttempt, ProviderError> {
-        let lease = self.0.core.lease(id)?;
-        let p = lease.profile.provider;
-        if p != ProviderId::Codex {
-            return Err(ProviderError::new(p, Action::InvalidProfile));
-        }
-        self.start_login(
-            p,
-            id,
-            lease.generation.0.child_token(),
-            move |core, token, ready| async move {
-                if core.codex_result(core.codex.login(change, &token, ready).await)? {
-                    core.invalidate_codex()?;
-                }
-                Ok(())
-            },
-        )
+        cancel: CancellationToken,
+    ) -> Result<CodexAccount, ProviderError> {
+        self.operate(id, cancel, |core, profile, token| async move {
+            let p = profile.provider;
+            if p != ProviderId::Codex {
+                return Err(ProviderError::new(p, Action::InvalidProfile));
+            }
+            cancellable(
+                p,
+                &token,
+                core.codex.account(core.credentials.clone(), profile.id),
+            )
+            .await
+        })
         .await
     }
 
-    /// Authenticate a new Codex profile without persisting it on a cancelled
-    /// or failed login. The CLI account itself remains shared with Codex.
+    /// Sign in to a new Codex connection, or replace `previous` under a fresh ID.
+    /// Cancelled/failed login leaves the previous profile and tokens intact.
     pub async fn start_codex_connection(
         &self,
         mut profile: ConnectionProfile,
-        change: CodexAccountChange,
+        previous: Option<ConnectionId>,
+        method: CodexLoginMethod,
+        risk: CodexRiskAcknowledgement,
         publish: PublishProfiles,
     ) -> Result<LoginAttempt, ProviderError> {
         validate(&mut profile)?;
@@ -532,28 +538,39 @@ impl ProviderRegistry {
         if p != ProviderId::Codex {
             return Err(ProviderError::new(p, Action::InvalidProfile));
         }
-        self.start_login(
-            p,
-            profile.id,
-            self.0.core.lifetime.child_token(),
-            move |core, token, ready| async move {
-                core.validate_install(&profile, None)?;
-                if core.codex_result(core.codex.login(change, &token, ready).await)? {
-                    core.invalidate_codex()?;
-                }
-                let _lock = core.mutations.lock().await;
-                check(p, &token)?;
-                let mut profiles = {
-                    let state = core.state()?;
-                    require_fresh(&state, &profile)?;
-                    state.profiles()
-                };
-                profiles.push(profile.clone());
-                publish_on_worker(p, publish, profiles).await?;
-                core.state()?.connections.push(core.connection(profile));
-                Ok(())
-            },
-        )
+        if risk != CodexRiskAcknowledgement::Acknowledged {
+            return Err(ProviderError::new(
+                p,
+                Action::CodexRiskAcknowledgementRequired,
+            ));
+        }
+        if previous == Some(profile.id) {
+            profile.id = ConnectionId::new();
+        }
+        let token = match previous {
+            Some(id) => self.0.core.lease(id)?.generation.0.child_token(),
+            None => self.0.core.lifetime.child_token(),
+        };
+        self.start_login(p, profile.id, token, move |core, token, ready| async move {
+            core.validate_install(&profile, previous)?;
+            let (flow, browser) = core.codex.login(method, &token).await?;
+            ready
+                .send(browser)
+                .map_err(|_| ProviderError::new(p, Action::Cancelled))?;
+            core.codex
+                .finish_login(flow, &token, |tokens| async {
+                    core.commit_credential(
+                        profile,
+                        previous,
+                        NewCredential::Codex(tokens),
+                        publish,
+                        &token,
+                    )
+                    .await?;
+                    Ok(())
+                })
+                .await
+        })
         .await
     }
 
@@ -581,14 +598,20 @@ impl ProviderRegistry {
             core.validate_install(&profile, previous)?;
             let (flow, browser) = cancellable(p, &token, pkce::Flow::start()).await?;
             ready
-                .send(Ok(Some(browser)))
+                .send(browser)
                 .map_err(|_| ProviderError::new(p, Action::Cancelled))?;
             let callback = flow.accept(&token).await?;
             let result = async {
                 let key = cancellable(p, &token, callback.exchange(&core.http)).await?;
                 validate_key(p, &key)?;
-                core.commit_key(profile, previous, key, publish, &token)
-                    .await?;
+                core.commit_credential(
+                    profile,
+                    previous,
+                    NewCredential::ApiKey(key),
+                    publish,
+                    &token,
+                )
+                .await?;
                 Ok(())
             }
             .await;
@@ -606,11 +629,7 @@ impl ProviderRegistry {
         start: F,
     ) -> Result<LoginAttempt, ProviderError>
     where
-        F: FnOnce(
-                Arc<Core>,
-                CancellationToken,
-                oneshot::Sender<Result<Option<BrowserAuthorization>, ProviderError>>,
-            ) -> Fut
+        F: FnOnce(Arc<Core>, CancellationToken, oneshot::Sender<BrowserAuthorization>) -> Fut
             + Send
             + 'static,
         Fut: Future<Output = Result<(), ProviderError>> + Send + 'static,
@@ -623,7 +642,7 @@ impl ProviderRegistry {
             .runtime
             .dispatch(p, start(core, token.clone(), ready_tx))?;
         let browser = match ready_rx.await {
-            Ok(browser) => browser?,
+            Ok(browser) => browser,
             Err(_) => {
                 receive(p, result).await?;
                 return Err(ProviderError::new(p, Action::InvalidResponse));
@@ -637,6 +656,31 @@ impl ProviderRegistry {
             result,
             cancellation: token,
         })
+    }
+
+    /// Probe only the built-in numeric-loopback defaults, without creating a profile.
+    pub async fn discover_local(&self) -> Result<Vec<LocalDiscovery>, ProviderError> {
+        self.discover_local_with_cancel(CancellationToken::new())
+            .await
+    }
+
+    pub async fn discover_local_with_cancel(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<Vec<LocalDiscovery>, ProviderError> {
+        let provider = ProviderId::Ollama;
+        self.run(
+            provider,
+            self.0.core.lifetime.child_token(),
+            cancel,
+            |core, token| async move {
+                cancellable(provider, &token, async {
+                    Ok(core.http.discover_local().await)
+                })
+                .await
+            },
+        )
+        .await
     }
 
     pub fn cached_models(&self, id: ConnectionId) -> Result<Vec<ModelInfo>, ProviderError> {
@@ -770,28 +814,30 @@ impl ProviderRegistry {
                 if profile.model.as_deref() != Some(request.model.as_str())
                     || !valid_model_id(&request.model)
                     || !selectable(p, &request.model)
-                    || request.text.trim().is_empty()
-                    || request.text.len() > MAX_RESPONSE_BYTES
-                    || !(1..=MAX_OUTPUT_TOKENS).contains(&request.max_output_tokens)
-                    || request
-                        .output_schema
-                        .as_ref()
-                        .is_some_and(|schema| !schema.is_object() || schema["type"] != "object")
+                    || !valid_request(p, &request)
                 {
                     return Err(ProviderError::new(p, Action::InvalidRequest));
                 }
-                if request.output_schema.is_some()
-                    && core.cached_unsupported(&profile, &request.model)?
-                {
-                    return Err(ProviderError::new(p, Action::SchemaUnsupported));
-                }
+                let structured = if request.output_schema.is_some() || request.has_tools() {
+                    core.check_model_capability(&profile, &request)?
+                } else {
+                    Support::Unknown
+                };
                 let work = async {
                     if p == ProviderId::Codex {
-                        return core.codex_result(core.codex.complete(request, &token).await);
+                        return cancellable(
+                            p,
+                            &token,
+                            core.codex
+                                .complete(core.credentials.clone(), profile.id, request),
+                        )
+                        .await;
                     }
                     cancellable(p, &token, async {
                         let key = core.key(&profile).await?;
-                        core.http.complete(&profile, key.as_ref(), request).await
+                        core.http
+                            .complete(&profile, key.as_ref(), request, structured)
+                            .await
                     })
                     .await
                 };
@@ -803,7 +849,6 @@ impl ProviderRegistry {
                     biased;
                     _ = tokio::time::sleep_until(deadline.into()) => {
                         token.cancel();
-                        // Give the transport time to interrupt and reap Codex.
                         match work.await {
                             Err(error) if error.action != Action::Cancelled => Err(error),
                             _ => Err(ProviderError::new(p, Action::TimedOut)),
@@ -902,7 +947,7 @@ impl ProviderRegistry {
             biased;
             _ = cancel.cancelled() => {
                 token.cancel();
-                // Wait for the app-server interrupt/reap protocol rather than dropping its task.
+                // Wait until the transport has released the response or callback.
                 receive(p, response).await.and_then(|_| Err(ProviderError::new(p, Action::Cancelled)))
             }
             result = &mut response => {
@@ -935,42 +980,33 @@ impl Core {
     }
 
     fn connection(&self, profile: ConnectionProfile) -> Connection {
+        let models = if profile.provider == ProviderId::Codex {
+            codex::bundled_models()
+        } else {
+            http::bundled_models(profile.provider)
+        };
         Connection {
             lease: Lease {
                 profile,
                 generation: ConnectionGeneration(Arc::new(self.lifetime.child_token())),
             },
-            models: Vec::new(),
+            models,
         }
     }
 
-    fn renew(&self, connection: &mut Connection) {
+    fn renew(&self, connection: &mut Connection, profile: &ConnectionProfile) {
         connection.lease.generation.0.cancel();
         connection.lease.generation = ConnectionGeneration(Arc::new(self.lifetime.child_token()));
-        connection.models.clear();
-    }
-
-    fn invalidate_codex(&self) -> Result<(), ProviderError> {
-        for connection in &mut self.state()?.connections {
-            if connection.lease.profile.provider == ProviderId::Codex
-                && connection.lease.generation.is_current()
-            {
-                self.renew(connection);
+        if profile.provider == ProviderId::Codex {
+            // The account's live roster still applies. Only the user-entered price changes.
+            for model in &mut connection.models {
+                model.pricing = profile
+                    .pricing
+                    .filter(|_| profile.model.as_deref() == Some(&model.id));
             }
+        } else {
+            connection.models = http::bundled_models(profile.provider);
         }
-        Ok(())
-    }
-
-    fn codex_result<T>(&self, result: Result<T, ProviderError>) -> Result<T, ProviderError> {
-        if result.as_ref().is_err_and(|error| {
-            matches!(
-                error.action,
-                Action::Reconnect | Action::Retry | Action::SharedCodexAccount
-            )
-        }) {
-            self.invalidate_codex()?;
-        }
-        result
     }
 
     fn validate_install(
@@ -1029,18 +1065,23 @@ impl Core {
             KeyVerification::FixedJsonProbe => {
                 let reply = self
                     .http
-                    .complete(profile, Some(key), probe_request(profile)?)
+                    .complete(
+                        profile,
+                        Some(key),
+                        probe_request(profile)?,
+                        Support::Unknown,
+                    )
                     .await?;
                 probe_result(p, reply).map(|_| ())
             }
         }
     }
 
-    async fn commit_key(
+    async fn commit_credential(
         &self,
         profile: ConnectionProfile,
         previous: Option<ConnectionId>,
-        key: ApiKey,
+        credential: NewCredential,
         publish: PublishProfiles,
         cancel: &CancellationToken,
     ) -> Result<ConnectionId, ProviderError> {
@@ -1060,10 +1101,24 @@ impl Core {
             profiles.push(profile.clone());
         }
         let store = self.credentials.clone();
-        tokio::task::spawn_blocking(move || store.set(id, &key))
-            .await
-            .map_err(|_| ProviderError::new(p, Action::CredentialStore))?
-            .map_err(|_| ProviderError::new(p, Action::CredentialStore))?;
+        match credential {
+            NewCredential::ApiKey(key) => {
+                tokio::task::spawn_blocking(move || store.set(id, &key))
+                    .await
+                    .map_err(|_| ProviderError::new(p, Action::CredentialStore))?
+                    .map_err(|_| ProviderError::new(p, Action::CredentialStore))?;
+            }
+            NewCredential::Codex(tokens) => {
+                if let Err(error) = codex::Codex::store(store, id, tokens).await {
+                    // A staged chunk range can exist even if its write failed.
+                    self.state()?.cleanup.insert(id, p);
+                    match self.delete(p, id).await {
+                        Ok(()) => return Err(error),
+                        Err(cleanup) => return Err(cleanup),
+                    }
+                }
+            }
+        }
         let result = match check(p, cancel) {
             Ok(()) => publish_on_worker(p, publish, profiles).await,
             Err(error) => Err(error),
@@ -1100,11 +1155,15 @@ impl Core {
 
     async fn delete(&self, p: ProviderId, id: ConnectionId) -> Result<(), ProviderError> {
         let store = self.credentials.clone();
-        let failed = || ProviderError::new(p, Action::DeleteCredential);
-        tokio::task::spawn_blocking(move || store.delete(id))
-            .await
-            .map_err(|_| failed())?
-            .map_err(|_| failed())?;
+        if p == ProviderId::Codex {
+            self.codex.delete(store, id).await?;
+        } else {
+            let failed = || ProviderError::new(p, Action::DeleteCredential);
+            tokio::task::spawn_blocking(move || store.delete(id))
+                .await
+                .map_err(|_| failed())?
+                .map_err(|_| failed())?;
+        }
         self.state()?.cleanup.remove(&id);
         Ok(())
     }
@@ -1118,16 +1177,29 @@ impl Core {
     ) -> Result<(Vec<ModelInfo>, Option<String>), ProviderError> {
         let p = profile.provider;
         let (mut models, next) = if p == ProviderId::Codex {
-            self.codex_result(self.codex.models(cursor, token).await)?
+            (
+                cancellable(
+                    p,
+                    token,
+                    self.codex.models(self.credentials.clone(), profile.id),
+                )
+                .await?,
+                None,
+            )
         } else {
             cancellable(p, token, self.http.models(profile, key, cursor)).await?
         };
-        for model in &mut models {
-            if let Some(pricing) = profile
-                .pricing
-                .filter(|_| profile.model.as_deref() == Some(model.id.as_str()))
-            {
+        if let Some(model) = models
+            .iter_mut()
+            .find(|model| profile.model.as_deref() == Some(model.id.as_str()))
+        {
+            if let Some(pricing) = profile.pricing {
                 model.pricing = Some(pricing);
+            }
+            if p == ProviderId::Ollama {
+                model.native_tools =
+                    cancellable(p, token, self.http.ollama_tool_support(profile, &model.id))
+                        .await?;
             }
         }
         Ok((models, next))
@@ -1159,17 +1231,35 @@ impl Core {
         Ok(())
     }
 
-    fn cached_unsupported(
+    fn check_model_capability(
         &self,
         profile: &ConnectionProfile,
-        model: &str,
-    ) -> Result<bool, ProviderError> {
+        request: &ModelRequest,
+    ) -> Result<Support, ProviderError> {
         let state = self.state()?;
         let connection = &state.connections[state.index(profile.id)?];
-        Ok(connection
+        let model = connection
             .models
             .iter()
-            .any(|m| m.id == model && m.structured_output == Support::Unsupported))
+            .find(|model| model.id == request.model);
+        if request.output_schema.is_some()
+            && (profile.provider == ProviderId::Codex
+                || model.is_some_and(|m| m.structured_output == Support::Unsupported))
+        {
+            return Err(ProviderError::new(
+                profile.provider,
+                Action::SchemaUnsupported,
+            ));
+        }
+        if request.has_tools()
+            && model.is_some_and(|model| model.native_tools == Support::Unsupported)
+        {
+            return Err(ProviderError::new(
+                profile.provider,
+                Action::ToolsUnsupported,
+            ));
+        }
+        Ok(model.map_or(Support::Unknown, |model| model.structured_output))
     }
 }
 
@@ -1203,9 +1293,10 @@ async fn publish_on_worker(
 fn validate(profile: &mut ConnectionProfile) -> Result<(), ProviderError> {
     let p = profile.provider;
     let auth = profile.auth_method;
+    let built_in_local = p.default_local_url().is_some();
     let valid = match p {
         ProviderId::Codex => auth == AuthMethod::CodexLogin,
-        ProviderId::Ollama => auth == AuthMethod::Local,
+        _ if built_in_local => auth == AuthMethod::Local,
         ProviderId::OpenRouter => matches!(auth, AuthMethod::OpenRouterPkce | AuthMethod::ApiKey),
         ProviderId::OpenAiCompatible => matches!(auth, AuthMethod::ApiKey | AuthMethod::Local),
         _ => auth == AuthMethod::ApiKey,
@@ -1213,17 +1304,18 @@ fn validate(profile: &mut ConnectionProfile) -> Result<(), ProviderError> {
     if !valid
         || profile.label.trim().is_empty()
         || profile.label.chars().any(char::is_control)
-        || profile
-            .model
-            .as_deref()
-            .is_some_and(|m| !valid_model_id(m) || !selectable(p, m))
+        || profile.model.as_deref().is_some_and(|m| {
+            !valid_model_id(m)
+                || !selectable(p, m)
+                || (p == ProviderId::Codex && !codex::valid_slug(m))
+        })
         || profile.pricing.is_some_and(|pricing| !pricing.valid())
-        || (p == ProviderId::OpenAiCompatible) != profile.base_url.is_some()
+        || !built_in_local && (p == ProviderId::OpenAiCompatible) != profile.base_url.is_some()
     {
         return Err(ProviderError::new(p, Action::InvalidProfile));
     }
-    if p == ProviderId::OpenAiCompatible {
-        profile.base_url = Some(http::compatible_base(profile)?.into());
+    if profile.base_url.is_some() {
+        profile.base_url = Some(http::configured_base(profile)?.into());
     }
     Ok(())
 }
@@ -1279,10 +1371,11 @@ fn model_restriction(p: ProviderId, model: &str) -> Option<ModelRestriction> {
     {
         return Some(ModelRestriction::AutomaticRouting);
     }
-    if p == ProviderId::OpenAi
+    if matches!(p, ProviderId::OpenAi | ProviderId::Codex)
         && [
             "dall-e-",
             "gpt-image-",
+            "gpt-live-",
             "sora-",
             "text-embedding-",
             "tts-",
@@ -1297,6 +1390,92 @@ fn model_restriction(p: ProviderId, model: &str) -> Option<ModelRestriction> {
     None
 }
 
+fn valid_request(p: ProviderId, request: &ModelRequest) -> bool {
+    fn object_schema(schema: &Value) -> bool {
+        schema.is_object() && schema["type"] == "object"
+    }
+    if request
+        .max_output_tokens
+        .is_some_and(|limit| !(1..=MAX_OUTPUT_TOKENS).contains(&limit))
+        || p == ProviderId::Codex && request.max_output_tokens.is_some()
+        || p == ProviderId::Anthropic && request.max_output_tokens.is_none()
+        || request
+            .output_schema
+            .as_ref()
+            .is_some_and(|schema| !object_schema(schema) || !request.tools.is_empty())
+        || request.tool_choice == ToolChoice::Required && request.tools.is_empty()
+        || !matches!(request.messages.first(), Some(ModelMessage::User { .. }))
+    {
+        return false;
+    }
+    let mut names = HashSet::new();
+    if request.tools.iter().any(|tool| {
+        tool.name.is_empty()
+            || tool.name.len() > 64
+            || !tool
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || !names.insert(tool.name.as_str())
+            || !object_schema(&tool.parameters)
+    }) {
+        return false;
+    }
+    let mut bytes = request.instructions.len();
+    let mut pending = HashSet::new();
+    for message in &request.messages {
+        match message {
+            ModelMessage::User { text } => {
+                if !pending.is_empty() || text.trim().is_empty() {
+                    return false;
+                }
+                bytes = bytes.saturating_add(text.len());
+            }
+            ModelMessage::Assistant {
+                text,
+                tool_calls,
+                replay,
+            } => {
+                if !pending.is_empty() || (text.trim().is_empty() && tool_calls.is_empty()) {
+                    return false;
+                }
+                if replay.is_some()
+                    && !replay
+                        .as_ref()
+                        .is_some_and(|replay| replay.for_provider(p).is_some())
+                {
+                    return false;
+                }
+                bytes = bytes.saturating_add(text.len());
+                for call in tool_calls {
+                    if call.id.trim().is_empty() || !pending.insert(call.id.as_str()) {
+                        return false;
+                    }
+                    bytes = bytes
+                        .saturating_add(call.id.len())
+                        .saturating_add(call.name.len())
+                        .saturating_add(call.arguments_json.len());
+                }
+            }
+            ModelMessage::ToolResult {
+                call_id,
+                output_json,
+            } => {
+                if !pending.remove(call_id.as_str()) {
+                    return false;
+                }
+                bytes = bytes
+                    .saturating_add(call_id.len())
+                    .saturating_add(output_json.len());
+            }
+        }
+        if bytes > MAX_RESPONSE_BYTES {
+            return false;
+        }
+    }
+    pending.is_empty()
+}
+
 fn probe_request(profile: &ConnectionProfile) -> Result<ModelRequest, ProviderError> {
     let model = profile
         .model
@@ -1306,8 +1485,13 @@ fn probe_request(profile: &ConnectionProfile) -> Result<ModelRequest, ProviderEr
     Ok(ModelRequest {
         connection: profile.id,
         model,
-        text: "Return only the JSON object {\"ok\":true}.".into(),
-        max_output_tokens: 128,
+        instructions: String::new(),
+        messages: vec![ModelMessage::User {
+            text: "Return only the JSON object {\"ok\":true}.".into(),
+        }],
+        tools: Vec::new(),
+        tool_choice: ToolChoice::None,
+        max_output_tokens: profile.provider.can_limit_output_tokens().then_some(128),
         output_schema: Some(
             json!({"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}},"additionalProperties":false}),
         ),

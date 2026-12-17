@@ -1,19 +1,30 @@
+use serde_json::json;
+
 use super::*;
 
-fn call(name: ToolName, args: Value) -> Value {
+fn call(name: ToolName, args: Value) -> NativeCall {
     raw_call(name, &args.to_string())
 }
 
-fn raw_call(name: ToolName, args: &str) -> Value {
-    json!({"name": name, "arguments_json": args})
+fn raw_call(name: ToolName, args: &str) -> NativeCall {
+    NativeCall {
+        id: String::new(),
+        name: name.as_str().into(),
+        arguments_json: args.into(),
+    }
 }
 
-fn reply(kind: ReplyKind, calls: Vec<Value>) -> String {
-    json!({"kind": kind, "text": "Plain text", "calls": calls}).to_string()
+fn reply(mut calls: Vec<NativeCall>) -> Vec<NativeCall> {
+    for (index, call) in calls.iter_mut().enumerate() {
+        call.id = index.to_string();
+    }
+    calls
 }
 
-fn agent(kind: ReplyKind, calls: Vec<Value>) -> Result<ToolReply, ToolError> {
-    parse_reply(&reply(kind, calls), PermissionMode::Agent)
+fn agent(kind: ReplyKind, calls: Vec<NativeCall>) -> Result<ToolReply, ToolError> {
+    let parsed = parse_reply("Plain text".into(), &reply(calls), PermissionMode::Agent)?;
+    assert_eq!(parsed.kind, kind);
+    Ok(parsed)
 }
 
 fn note() -> Value {
@@ -24,14 +35,14 @@ fn cc() -> Value {
     json!({"channel":0,"controller":64,"pulse":960,"value":127})
 }
 
-fn create(notes: Vec<Value>, cc: Vec<Value>) -> Value {
+fn create(notes: Vec<Value>, cc: Vec<Value>) -> NativeCall {
     call(
         ToolName::CreateInstrumentClip,
         json!({"start_pulse":0,"length_pulses":3840,"notes":notes,"cc":cc}),
     )
 }
 
-fn add(track: &str, start_pulse: u64, length_pulses: u64) -> Value {
+fn add(track: &str, start_pulse: u64, length_pulses: u64) -> NativeCall {
     call(
         ToolName::AddMidiClip,
         json!({"track_id":track,"start_pulse":start_pulse,"length_pulses":length_pulses,"notes":[],"cc":[]}),
@@ -42,7 +53,7 @@ fn patch(clip_id: &str) -> Value {
     json!({"clip_id":clip_id,"insert_notes":[],"insert_cc":[],"update_notes":[],"update_cc":[],"delete_ids":[]})
 }
 
-fn read(clip_id: &str, start_pulse: u64, end_pulse: u64) -> Value {
+fn read(clip_id: &str, start_pulse: u64, end_pulse: u64) -> NativeCall {
     call(
         ToolName::ReadMidi,
         json!({"clip_id":clip_id,"start_pulse":start_pulse,"end_pulse":end_pulse}),
@@ -52,39 +63,33 @@ fn read(clip_id: &str, start_pulse: u64, end_pulse: u64) -> Value {
 #[test]
 fn prose_and_embedded_code_remain_display_text() {
     let text = "```json\n{\"name\":\"create_instrument_clip\"}\n```";
-    for kind in [ReplyKind::Answer, ReplyKind::Clarify, ReplyKind::Plan] {
-        let raw = json!({"kind": kind, "text": text, "calls": []});
-        let result = parse_reply(&raw.to_string(), PermissionMode::Ask).unwrap();
-        assert_eq!(result.kind, kind);
-        assert_eq!(result.text, text);
-        assert!(result.calls.is_empty());
-    }
+    let result = parse_reply(text.into(), &[], PermissionMode::Agent).unwrap();
+    assert_eq!(result.kind, ReplyKind::Answer);
+    assert_eq!(result.text, text);
+    assert!(result.calls.is_empty());
     assert_eq!(
-        parse_reply(text, PermissionMode::Agent),
-        Err(ToolError::InvalidEnvelope)
+        parse_reply(" \n".into(), &[], PermissionMode::Ask),
+        Err(ToolError::InvalidReply)
     );
 }
 
 #[test]
 fn all_read_modes_get_typed_calls() {
-    let raw = reply(
-        ReplyKind::Read,
-        vec![
-            call(ToolName::SessionSummary, json!({})),
-            read("0", 0, 960),
-            call(
-                ToolName::MeasureRange,
-                json!({"start_pulse": 0, "end_pulse": 960}),
-            ),
-        ],
-    );
+    let raw = reply(vec![
+        call(ToolName::SessionSummary, json!({})),
+        read("0", 0, 960),
+        call(
+            ToolName::MeasureRange,
+            json!({"start_pulse": 0, "end_pulse": 960}),
+        ),
+    ]);
     for mode in [
         PermissionMode::Ask,
         PermissionMode::Review,
         PermissionMode::Plan,
         PermissionMode::Agent,
     ] {
-        let parsed = parse_reply(&raw, mode).unwrap();
+        let parsed = parse_reply(String::new(), &raw, mode).unwrap();
         assert_eq!(
             parsed.calls,
             [
@@ -113,25 +118,22 @@ fn only_agent_accepts_write_batches_and_absolute_events() {
     changed["id"] = json!("9");
     args["update_cc"] = json!([changed]);
     args["delete_ids"] = json!(["8"]);
-    let raw = reply(
-        ReplyKind::Proposal,
-        vec![
-            create(vec![note()], vec![cc()]),
-            add("0", 3840, 960),
-            call(ToolName::EditMidi, args),
-        ],
-    );
+    let raw = reply(vec![
+        create(vec![note()], vec![cc()]),
+        add("0", 3840, 960),
+        call(ToolName::EditMidi, args),
+    ]);
     for mode in [
         PermissionMode::Ask,
         PermissionMode::Review,
         PermissionMode::Plan,
     ] {
         assert_eq!(
-            parse_reply(&raw, mode),
+            parse_reply(String::new(), &raw, mode),
             Err(ToolError::PermissionDenied(ToolName::CreateInstrumentClip))
         );
     }
-    let result = parse_reply(&raw, PermissionMode::Agent).unwrap();
+    let result = parse_reply(String::new(), &raw, PermissionMode::Agent).unwrap();
     let [
         ToolCall::CreateInstrumentClip(created),
         ToolCall::AddMidiClip(added),
@@ -153,26 +155,17 @@ fn only_agent_accepts_write_batches_and_absolute_events() {
 
 #[test]
 fn repeated_or_unexpected_fields_never_become_tools() {
-    for raw in [
-        r#"{"kind":"answer","text":"x","calls":[],"extra":false}"#,
-        r#"{"kind":"answer","kind":"answer","text":"x","calls":[]}"#,
-        r#"{"kind":"answer","text":"x"}"#,
-        r#"{"kind":"thinking","text":"x","calls":[]}"#,
-        r#"{"kind":"read","text":"x","calls":[{"name":"exec","arguments_json":"{}"}]}"#,
-        r#"{"kind":"read","text":"x","calls":[{"name":"session_summary","arguments_json":{}}]}"#,
-        r#"{"kind":"read","text":"x","calls":[{"name":"session_summary","arguments_json":"{}","extra":0}]}"#,
-        r#"{"kind":"read","text":"x","calls":[{"name":"session_summary","arguments_json":"{}","arguments_json":"{}"}]}"#,
-        r#"{"kind":"read","text":"x","calls":[["session_summary","{}"]]}"#,
-        r#"["answer","x",[]]"#,
-        r#"{"kind":"answer","text":"x","calls":[]} {}"#,
-        r#"{"kind":"answer","text":"x","calls":[]"#,
-    ] {
-        assert_eq!(
-            parse_reply(raw, PermissionMode::Agent),
-            Err(ToolError::InvalidEnvelope),
-            "{raw}"
-        );
-    }
+    let mut unknown = raw_call(ToolName::SessionSummary, "{}");
+    unknown.name = "exec".into();
+    assert_eq!(
+        agent(ReplyKind::Read, vec![unknown]),
+        Err(ToolError::InvalidReply)
+    );
+    let empty_id = raw_call(ToolName::SessionSummary, "{}");
+    assert_eq!(
+        parse_reply(String::new(), &[empty_id], PermissionMode::Agent),
+        Err(ToolError::InvalidReply)
+    );
     for raw in ["[]", "null", "{} true", "{", "{\"extra\":true}"] {
         assert_eq!(
             agent(
@@ -221,28 +214,43 @@ fn repeated_or_unexpected_fields_never_become_tools() {
 }
 
 #[test]
-fn reply_kind_owns_its_call_class() {
+fn groups_of_incompatible_calls_never_share_a_turn() {
     let summary = call(ToolName::SessionSummary, json!({}));
     let create = create(vec![], vec![]);
-    for kind in [ReplyKind::Answer, ReplyKind::Clarify, ReplyKind::Plan] {
-        for call in [&summary, &create] {
-            assert_eq!(
-                agent(kind, vec![call.clone()]),
-                Err(ToolError::InconsistentKind)
-            );
-        }
-    }
-    for (kind, wrong) in [(ReplyKind::Read, &create), (ReplyKind::Proposal, &summary)] {
-        assert_eq!(agent(kind, vec![]), Err(ToolError::InconsistentKind));
+    let clarification = call(
+        ToolName::AskClarification,
+        json!({"question":"Which clip?"}),
+    );
+    let plan = call(ToolName::SubmitPlan, json!({"steps":["First","Second"]}));
+    for calls in [
+        vec![summary.clone(), create],
+        vec![summary.clone(), clarification.clone()],
+        vec![plan.clone(), summary],
+        vec![clarification.clone(), plan.clone()],
+    ] {
         assert_eq!(
-            agent(kind, vec![wrong.clone()]),
-            Err(ToolError::InconsistentKind)
-        );
-        assert_eq!(
-            agent(kind, vec![summary.clone(), create.clone()]),
+            agent(ReplyKind::Read, calls),
             Err(ToolError::InconsistentKind)
         );
     }
+    assert_eq!(
+        agent(ReplyKind::Clarify, vec![clarification]).unwrap().text,
+        "Which clip?"
+    );
+    assert_eq!(
+        agent(ReplyKind::Plan, vec![plan.clone()]).unwrap().text,
+        "First\nSecond"
+    );
+    assert_eq!(
+        parse_reply(String::new(), &reply(vec![plan]), PermissionMode::Ask),
+        Err(ToolError::PermissionDenied(ToolName::SubmitPlan)),
+    );
+    let mut calls = reply(vec![read("4", 0, 100), read("4", 100, 200)]);
+    calls[1].id = calls[0].id.clone();
+    assert_eq!(
+        parse_reply(String::new(), &calls, PermissionMode::Ask),
+        Err(ToolError::DuplicateTarget)
+    );
 }
 
 #[test]
@@ -457,81 +465,55 @@ fn ids_round_trip_without_json_number_precision_loss() {
         agent(ReplyKind::Proposal, vec![call(ToolName::EditMidi, args)]),
         Err(ToolError::InvalidEvent)
     );
-
-    let text = "\"}],\"kind\":\"proposal\"\n```";
-    let payload = (ToolId(u64::MAX), text);
-    let json = serialize_tool_results(&[VerifiedToolResult {
-        call_index: 2,
-        name: ToolName::ReadMidi,
-        result: payload,
-    }])
-    .unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&json).unwrap(),
-        json!({"tool_results":[{"call_index":2,"name":"read_midi","result":["18446744073709551615",text]}]})
-    );
 }
 
 #[test]
-fn generated_provider_schemas_use_only_the_supported_subset() {
-    fn check(node: &Value, provider: ProviderId) {
+fn generated_tool_schemas_describe_the_strict_wire_objects() {
+    fn check(node: &Value) {
         let schema = node.as_object().unwrap();
         for key in schema.keys() {
             assert!(
                 matches!(
                     key.as_str(),
-                    "type" | "properties" | "required" | "additionalProperties" | "items" | "enum"
-                ) || provider == ProviderId::Gemini && key == "maxItems",
-                "{provider}: {key}"
+                    "type" | "properties" | "required" | "additionalProperties" | "items"
+                ),
+                "{key}"
             );
         }
         match node["type"].as_str().unwrap() {
             "object" => {
                 assert_eq!(node["additionalProperties"], false);
-                let required = node["required"].as_array().unwrap();
-                let props = node["properties"].as_object().unwrap();
-                assert_eq!(required.len(), props.len());
-                for (key, child) in props {
-                    assert!(required.contains(&json!(key)));
-                    check(child, provider);
+                if let Some(props) = node["properties"].as_object() {
+                    for (key, child) in props {
+                        assert!(node["required"].as_array().unwrap().contains(&json!(key)));
+                        check(child);
+                    }
                 }
             }
-            "array" => check(&node["items"], provider),
-            "string" => {
-                if let Some(values) = node["enum"].as_array() {
-                    assert!(!values.is_empty());
-                    assert!(values.iter().all(Value::is_string));
-                }
-            }
-            other => panic!("unexpected {provider} schema type {other}"),
+            "array" => check(&node["items"]),
+            "string" | "integer" => {}
+            other => panic!("unexpected schema type {other}"),
         }
     }
-    for provider in ProviderId::ALL {
-        let schema = reply_schema(provider);
-        check(&schema, provider);
-        assert_eq!(schema["type"], "object");
-        assert_eq!(
-            schema["properties"]["kind"]["enum"],
-            json!(["answer", "clarify", "plan", "read", "proposal"])
-        );
-        let calls = &schema["properties"]["calls"];
-        assert_eq!(
-            calls["items"]["properties"]["name"]["enum"],
-            json!([
-                "session_summary",
-                "read_midi",
-                "measure_range",
-                "create_instrument_clip",
-                "add_midi_clip",
-                "edit_midi"
-            ])
-        );
-        assert_eq!(
-            calls["items"]["properties"]["arguments_json"],
-            json!({"type":"string"})
-        );
-        if provider == ProviderId::Gemini {
-            assert_eq!(calls["maxItems"], MAX_CALLS);
-        }
+    let schemas = tool_specs(PermissionMode::Agent);
+    for spec in &schemas {
+        check(&spec.parameters);
     }
+    let edit = schemas
+        .iter()
+        .find(|spec| spec.name == "edit_midi")
+        .unwrap();
+    assert_eq!(
+        edit.parameters["properties"]["delete_ids"]["items"]["type"],
+        "string"
+    );
+    assert_eq!(
+        edit.parameters["properties"]["update_notes"]["items"]["properties"]["velocity"]["type"],
+        "integer"
+    );
+    let ask = tool_specs(PermissionMode::Ask);
+    assert!(
+        ask.iter()
+            .all(|spec| spec.name != "edit_midi" && spec.name != "submit_plan")
+    );
 }

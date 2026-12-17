@@ -117,6 +117,20 @@ fn journal_base_preserves_the_inactive_working_copy_and_uses_its_media_table() {
 }
 
 #[test]
+fn dropping_the_claim_reopens_the_run_even_with_a_shared_file_description() {
+    let temp = tempfile::tempdir().unwrap();
+    let (journal, directory, _) = fixture_run(temp.path());
+    let claim = journal.leftovers().pop().unwrap().unwrap();
+    // Model the descriptor a Unix child shares until it closes it during exec.
+    let inherited_file = claim.file.try_clone().unwrap();
+    drop(claim);
+
+    let recovered = journal.leftovers().pop().unwrap().unwrap();
+    assert_eq!(recovered.directory(), directory);
+    drop(inherited_file);
+}
+
+#[test]
 fn rejects_tampered_or_oversized_registry_entries_without_deleting_a_valid_run() {
     let temp = tempfile::tempdir().unwrap();
     let (journal, directory, record_path) = fixture_run(temp.path());

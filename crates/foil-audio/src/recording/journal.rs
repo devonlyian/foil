@@ -216,6 +216,19 @@ impl RecordingJournal {
     }
 }
 
+impl Drop for RecordingRegistration {
+    fn drop(&mut self) {
+        // On Unix, flock belongs to the open file description. A concurrent spawn can
+        // keep it alive in the child until exec, even with close-on-exec set.
+        if let Err(error) = self.file.unlock() {
+            eprintln!(
+                "Could not unlock recording registry entry {}: {error}. Closing its file handle.",
+                self.path.display()
+            );
+        }
+    }
+}
+
 impl RecordingRegistration {
     pub fn directory(&self) -> &Path {
         &self.directory

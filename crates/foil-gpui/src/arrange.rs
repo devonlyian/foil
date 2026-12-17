@@ -1,6 +1,7 @@
 use crate::{
     SessionMode,
     adjustment::Adjustments,
+    app_assets::StudioIcon,
     assistant::AssistantState,
     browser::{BrowserState, ShowFiles},
     clip_edit::ClipEditing,
@@ -21,7 +22,7 @@ use crate::{
         TRANSPORT_HEIGHT,
     },
     messages as m,
-    mixer::{Mixer, icon_button},
+    mixer::Mixer,
     output::{ApplyOutput, AudioWindow, OpenOutput},
     preferences::{ApplyPreferences, OpenPreferences, Preferences, SettingsWindow},
     recording::{
@@ -42,9 +43,8 @@ use foil_project::{
     time::{TempoMap, Time},
 };
 use gpui_kit::{
-    assets::IconName,
     component::{
-        Disableable, Icon, Selectable, Sizable, TitleBar,
+        Disableable, Selectable, Sizable, TitleBar,
         button::{Button, ButtonCustomVariant, ButtonVariants},
         input::{Input, InputState},
         menu::DropdownMenu,
@@ -151,7 +151,7 @@ pub(crate) fn toolbar_button(button: Button) -> Button {
 
 pub(crate) fn toolbar_icon_button(
     id: &'static str,
-    icon: IconName,
+    icon: StudioIcon,
     name: impl Into<SharedString>,
     cx: &App,
 ) -> Button {
@@ -168,7 +168,7 @@ pub(crate) fn toolbar_icon_button(
             .xsmall(),
     )
     .w(unit(TOOLBAR_ICON_BUTTON_WIDTH))
-    .child(Icon::new(icon).size(theme::TOOLBAR_ICON_SIZE))
+    .child(icon.icon().size(theme::TOOLBAR_ICON_SIZE))
     .accessibility_label(name.clone())
     .tooltip(name)
 }
@@ -1230,9 +1230,14 @@ impl FoilApp {
         let add_instrument = self.allows_midi_creation();
         let instrument = self.selected_instrument();
         let performance = self.keyboard_performance();
-        let view = toolbar_icon_button("view", IconName::LayoutGrid, m::VIEW.text(cx), cx)
+        let view = toolbar_icon_button("view", StudioIcon::Layout, m::VIEW.text(cx), cx)
             .w(unit(44.))
-            .dropdown_caret(true)
+            .child(
+                StudioIcon::Caret
+                    .icon()
+                    .size(unit(8.))
+                    .text_color(p.toolbar_caret),
+            )
             .track_focus(&self.settings.trigger)
             .dropdown_menu(move |mut menu, window, cx| {
                 // The default cap is half the window, which hides later view commands.
@@ -1421,7 +1426,7 @@ impl FoilApp {
             .child(
                 chrome_group(p)
                     .child(
-                        toolbar_icon_button("undo", IconName::Undo2, m::UNDO.text(cx), cx)
+                        toolbar_icon_button("undo", StudioIcon::Undo, m::UNDO.text(cx), cx)
                             .disabled(history.past().is_empty())
                             .when_some(history.past().last(), |b, e| {
                                 b.tooltip(m::history::description(
@@ -1435,7 +1440,7 @@ impl FoilApp {
                             ),
                     )
                     .child(
-                        toolbar_icon_button("redo", IconName::Redo2, m::REDO.text(cx), cx)
+                        toolbar_icon_button("redo", StudioIcon::Redo, m::REDO.text(cx), cx)
                             .disabled(history.future().is_empty())
                             .when_some(history.future().first(), |b, e| {
                                 b.tooltip(m::history::description(
@@ -1473,11 +1478,14 @@ impl FoilApp {
                     chrome_group(p).child(
                         toolbar_icon_button(
                             "overview-toggle",
-                            IconName::PanelTop,
+                            StudioIcon::Layout,
                             m::OVERVIEW.text(cx),
                             cx,
                         )
                         .selected(show_overview)
+                        .when(show_overview, |b| {
+                            b.bg(p.tool_selected).text_color(p.tool_selected_icon)
+                        })
                         .on_click(cx.listener(|app, _, w, cx| app.toggle_overview(w, cx))),
                     ),
                 )
@@ -1746,7 +1754,6 @@ impl FoilApp {
 
     fn side_panel(&self, l: Layout, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         use crate::{browser::panel_tab_button, layout::BROWSER_TAB_WIDTH};
-        use gpui_kit::assets::IconName;
         let p = palette(cx);
         let showing_browser = self.panels.side == Some(Side::Browser);
         let tabs = row()
@@ -1779,7 +1786,7 @@ impl FoilApp {
                 panel_tab_button(
                     "browser",
                     m::BROWSER.text(cx),
-                    IconName::PanelRight,
+                    StudioIcon::Folder,
                     false,
                     cx,
                 )
@@ -1792,13 +1799,13 @@ impl FoilApp {
             (
                 "assistant",
                 m::ASSISTANT.text(cx),
-                IconName::Bot,
+                StudioIcon::Assistant,
                 Side::Assistant,
             ),
             (
                 "history",
                 m::HISTORY.text(cx),
-                IconName::FileText,
+                StudioIcon::History,
                 Side::History,
             ),
         ] {
@@ -1811,7 +1818,7 @@ impl FoilApp {
             panel_tab_button(
                 "close-side",
                 m::CLOSE_PANEL.text(cx),
-                IconName::Close,
+                StudioIcon::Close,
                 false,
                 cx,
             )
@@ -2061,10 +2068,10 @@ impl FoilApp {
                     chrome_group(p).mr(gap).child(
                         view_button(
                             "inspector",
-                            IconName::Info,
+                            StudioIcon::Inspector,
                             m::INSPECTOR.text(cx),
                             l.show_inspector,
-                            p,
+                            cx,
                         )
                         .on_click(cx.listener(|a, _, w, cx| a.toggle_inspector(w, cx))),
                     ),
@@ -2115,20 +2122,20 @@ impl FoilApp {
                         .child(
                             view_button(
                                 "edit",
-                                IconName::Pencil,
+                                StudioIcon::Pencil,
                                 m::EDIT.text(cx),
                                 l.show_dock && self.panels.dock == Some(Dock::Edit),
-                                p,
+                                cx,
                             )
                             .on_click(cx.listener(|a, _, w, cx| a.toggle_dock(Dock::Edit, w, cx))),
                         )
                         .child(
                             view_button(
                                 "single-channel",
-                                IconName::SlidersHorizontal,
+                                StudioIcon::SingleChannel,
                                 m::mixer::SINGLE_CHANNEL.text(cx),
                                 self.single_channel_visible(l),
-                                p,
+                                cx,
                             )
                             .on_click(
                                 cx.listener(|a, _, w, cx| a.switch_dock(Dock::Mix, true, w, cx)),
@@ -2137,20 +2144,20 @@ impl FoilApp {
                         .child(
                             view_button(
                                 "mix",
-                                IconName::SlidersVertical,
+                                StudioIcon::Console,
                                 m::MIX.text(cx),
                                 self.console_visible(l),
-                                p,
+                                cx,
                             )
                             .on_click(cx.listener(|a, _, w, cx| a.toggle_dock(Dock::Mix, w, cx))),
                         )
                         .child(
                             view_button(
                                 "browser-toggle",
-                                IconName::Folder,
+                                StudioIcon::Folder,
                                 m::BROWSER.text(cx),
                                 l.show_side && self.panels.side == Some(Side::Browser),
-                                p,
+                                cx,
                             )
                             .on_click(cx.listener(|a, _, w, cx| a.browser_toggle(w, cx))),
                         ),
@@ -2510,22 +2517,16 @@ pub(crate) fn chrome_group(p: Palette) -> Div {
 
 fn view_button(
     id: &'static str,
-    icon: IconName,
+    icon: StudioIcon,
     name: &'static str,
     open: bool,
-    p: Palette,
+    cx: &App,
 ) -> Button {
-    use crate::layout::{TOOLBAR_CONTROL_HEIGHT, TOOLBAR_ICON_BUTTON_WIDTH};
-
-    icon_button(id, icon, name)
-        .w(unit(TOOLBAR_ICON_BUTTON_WIDTH))
-        .h(unit(TOOLBAR_CONTROL_HEIGHT))
-        .rounded_md()
-        .icon(gpui_kit::component::Icon::new(icon).size(unit(18.)))
+    let p = palette(cx);
+    toolbar_icon_button(id, icon, name, cx)
         .tab_stop(true)
         .selected(open)
         .toggled(open)
-        .text_color(p.toolbar_icon)
         .when(open, |b| {
             b.bg(p.tool_selected).text_color(p.tool_selected_icon)
         })

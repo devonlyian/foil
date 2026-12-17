@@ -17,9 +17,7 @@ use gpui_kit::{
     component::{
         Disableable, Selectable,
         menu::{ContextMenuExt, DropdownMenu as _, PopupMenuItem},
-        popover::Popover,
         scroll::Scrollbar,
-        slider::Slider,
     },
     prelude::*,
     *,
@@ -28,11 +26,12 @@ use gpui_kit::{
 use crate::{
     arrange::{FoilApp, button, column, row},
     browser::InstrumentDrag,
-    clip_edit::{SetLaneHeight, ToggleClipSelection, Tool, menu::tool_menu},
+    clip_edit::{ToggleClipSelection, Tool, menu::tool_menu},
     editor::material,
     import::ImportTarget,
     layout::{
-        Layout, Panels, RULER_HEIGHT, RULER_RULE_HEIGHT, RULER_STRIP_HEIGHT, RULER_TICKS_HEIGHT,
+        ARRANGE_STRIP_HEIGHT, Layout, Panels, RULER_HEIGHT, RULER_RULE_HEIGHT, RULER_STRIP_HEIGHT,
+        RULER_TICKS_HEIGHT,
     },
     messages::{
         clip_edit as edit_copy, editor as piano_copy, import as import_copy, recording as rec,
@@ -42,6 +41,7 @@ use crate::{
     waveforms::WaveSpan,
 };
 
+mod chrome;
 mod gesture;
 
 const BEATS_PER_BAR: f64 = 4.;
@@ -432,6 +432,7 @@ pub(crate) struct Timeline {
     viewport: Viewport,
     ruler: FocusHandle,
     overview: FocusHandle,
+    chrome: chrome::ArrangeStrip,
     tracks: BTreeMap<ChannelId, TrackView>,
     clips: BTreeMap<ClipId, ClipView>,
     order: Vec<ChannelId>,
@@ -470,6 +471,7 @@ impl Timeline {
             },
             ruler: cx.focus_handle().tab_stop(true),
             overview: cx.focus_handle().tab_stop(true),
+            chrome: chrome::ArrangeStrip::new(cx),
             tracks: BTreeMap::new(),
             clips: BTreeMap::new(),
             order: Vec::new(),
@@ -874,34 +876,36 @@ impl FoilApp {
         if !view.zoom_available(direction) {
             return;
         }
-        self.time.wheel_zoom_remainder = 0.;
-        if direction == 0 {
-            let layout = self.layout(window);
-            self.time
-                .viewport
-                .reset_zoom(layout.wide_axis, layout.timeline);
-        } else {
-            let ruler = self.time.ruler_bounds.get();
-            let x = window.mouse_position().x;
-            let anchor = if (ruler.left()..ruler.right()).contains(&x)
-                && self
-                    .time
-                    .window_bounds
-                    .get()
-                    .contains(&window.mouse_position())
-            {
-                view.axis(ruler.size.width.into())
-                    .beat_at((x - ruler.left()).into())
-            } else if view.axis(1.).contains(self.transport.beat) {
-                self.transport.beat
-            } else {
-                view.first + view.span / 2.
-            };
-            self.time
-                .viewport
-                .zoom_at(anchor, view.span * 2_f64.powi(-direction.signum()));
+        if direction != 0 {
+            self.zoom_timeline_to(view.span * 2_f64.powi(-direction.signum()), window, cx);
+            return;
         }
+        self.time.wheel_zoom_remainder = 0.;
+        let layout = self.layout(window);
+        self.time
+            .viewport
+            .reset_zoom(layout.wide_axis, layout.timeline);
         self.timeline_zoom_changed(window, cx);
+    }
+
+    fn zoom_timeline_to(&mut self, span: f64, window: &Window, cx: &mut Context<Self>) {
+        let view = self.time.viewport;
+        let ruler = self.time.ruler_bounds.get();
+        let position = window.mouse_position();
+        let anchor = if (ruler.left()..ruler.right()).contains(&position.x)
+            && self.timeline_content_bounds(window).contains(&position)
+        {
+            view.axis(ruler.size.width.into())
+                .beat_at((position.x - ruler.left()).into())
+        } else if view.axis(1.).contains(self.transport.beat) {
+            self.transport.beat
+        } else {
+            view.first + view.span / 2.
+        };
+        self.time.wheel_zoom_remainder = 0.;
+        if self.time.viewport.zoom_at(anchor, span) {
+            self.timeline_zoom_changed(window, cx);
+        }
     }
 
     fn timeline_zoom_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -1028,7 +1032,7 @@ impl FoilApp {
         // Lane indices follow the same immutable order on both sides of a height change.
         let top_row_and_fraction = -offset.y / old_height;
         let total_height = new_height * (self.time.order.len() + 1) as f32;
-        let maximum = (total_height - self.lanes.bounds().size.height).max(Pixels::ZERO);
+        let maximum = (total_height - unit(before.lane_area()).to_pixels(rem)).max(Pixels::ZERO);
         self.lanes.set_offset(point(
             offset.x,
             -(new_height * top_row_and_fraction).min(maximum),
@@ -1142,8 +1146,7 @@ impl FoilApp {
             return false;
         }
         let lane = unit(layout.lane).to_pixels(window.rem_size());
-        let visible =
-            unit(layout.upper - layout.overview - RULER_HEIGHT).to_pixels(window.rem_size());
+        let visible = unit(layout.lane_area()).to_pixels(window.rem_size());
         let offset = self.lanes.offset();
         let top = lane * ix as f32;
         let bottom = top + lane;
@@ -1192,9 +1195,16 @@ impl FoilApp {
         }
     }
 
+    fn timeline_content_bounds(&self, window: &Window) -> Bounds<Pixels> {
+        let mut bounds = self.time.window_bounds.get();
+        let strip = unit(ARRANGE_STRIP_HEIGHT).to_pixels(window.rem_size());
+        bounds.size.height = (bounds.size.height - strip).max(Pixels::ZERO);
+        bounds
+    }
+
     fn drop_target(&self, window: &Window) -> Option<ImportTarget> {
         let l = self.layout(window);
-        let bounds = self.time.window_bounds.get();
+        let bounds = self.timeline_content_bounds(window);
         let cursor = window.mouse_position();
         if !self.allows_import() || !l.show_arrange || !bounds.contains(&cursor) {
             return None;
@@ -1299,9 +1309,7 @@ impl FoilApp {
     fn visible_timeline_rows(&self, l: Layout, window: &Window) -> Range<usize> {
         let rem = window.rem_size();
         self.time.visible_rows(
-            unit(l.upper - l.overview - RULER_HEIGHT)
-                .to_pixels(rem)
-                .into(),
+            unit(l.lane_area()).to_pixels(rem).into(),
             self.lanes.offset().y.into(),
             unit(l.lane).to_pixels(rem).into(),
         )
@@ -1608,14 +1616,10 @@ impl FoilApp {
                         row()
                             .flex_1()
                             .min_h_0()
-                            .px_2()
+                            .justify_end()
+                            .px_1()
                             .bg(p.header)
-                            .text_xs()
-                            .text_color(p.secondary)
-                            .when(self.clip_edit.is_none(), |r| r.child(m::TRACKS.text(cx)))
-                            .when_some(self.clip_edit.as_ref(), |r, edit| {
-                                r.children(self.track_height_controls(l, edit, cx))
-                            }),
+                            .when(!demo, |r| r.child(self.arrange_add_track(cx))),
                     )
                     .child(
                         div()
@@ -1735,6 +1739,7 @@ impl FoilApp {
             move |bounds, _, _| measured.set(bounds),
             move |bounds, _, window, _| {
                 FoilApp::monitor_ruler_drag(window, weak.clone());
+                FoilApp::monitor_arrange_strip(window, weak.clone());
                 if !demo {
                     FoilApp::monitor_clip_gesture(window, weak.clone());
                     FoilApp::monitor_zoom(window, weak.clone());
@@ -1830,10 +1835,11 @@ impl FoilApp {
                     .child(head.absolute().inset_0().left(unit(l.header)))
                     .when(
                         (self.time.order.len() + usize::from(!demo)) as f32 * l.lane
-                            > l.upper - l.overview - RULER_HEIGHT,
+                            > l.lane_area(),
                         |d| d.child(Scrollbar::vertical(&self.lanes)),
                     ),
             )
+            .child(self.arrange_strip(l, window, cx))
             .child(monitor.absolute().inset_0())
             .children(self.clip_gesture_status(l, p, cx))
             .when_some(
@@ -1864,19 +1870,22 @@ impl FoilApp {
                                 .max(0.)
                                 + l.overview
                                 + RULER_HEIGHT;
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .left(unit(l.header + x))
-                                    .top(unit(y))
-                                    .w(unit(
-                                        (axis.x(beat + 32.) - axis.x(beat)).min(axis.width - x),
-                                    ))
-                                    .h(unit(l.lane))
-                                    .border_1()
-                                    .border_color(p.accent)
-                                    .bg(p.selected.opacity(0.5)),
-                            )
+                            let height = (l.upper - ARRANGE_STRIP_HEIGHT - y).min(l.lane);
+                            d.when(height > 0., |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .left(unit(l.header + x))
+                                        .top(unit(y))
+                                        .w(unit(
+                                            (axis.x(beat + 32.) - axis.x(beat)).min(axis.width - x),
+                                        ))
+                                        .h(unit(height))
+                                        .border_1()
+                                        .border_color(p.accent)
+                                        .bg(p.selected.opacity(0.5)),
+                                )
+                            })
                         })
                         .child(
                             div()
@@ -1915,7 +1924,7 @@ impl FoilApp {
                         div()
                             .absolute()
                             .top_0()
-                            .bottom_0()
+                            .bottom(unit(ARRANGE_STRIP_HEIGHT))
                             .left(unit(l.header + x))
                             .border_l_1()
                             .border_color(p.accent),
@@ -1966,18 +1975,11 @@ impl FoilApp {
             .flex_none()
             .items_stretch()
             .child(
-                row()
+                div()
                     .w(unit(l.header))
                     .flex_none()
-                    .px_2()
-                    .bg(p.panel)
-                    .text_color(p.secondary)
-                    .child(
-                        button("add-audio-track", rec::ADD_TRACK.text(cx))
-                            .tab_stop(true)
-                            .disabled(self.recording_busy())
-                            .on_click(cx.listener(|app, _, w, cx| app.add_audio_track(w, cx))),
-                    ),
+                    .border_r_1()
+                    .border_color(p.gutter_edge),
             )
             .child(
                 row()
@@ -2514,59 +2516,6 @@ impl FoilApp {
                     .border_color(p.ruler_rule),
             )
             .into_any_element()
-    }
-
-    fn track_height_controls(
-        &self,
-        layout: Layout,
-        edit: &crate::clip_edit::ClipEditing,
-        cx: &App,
-    ) -> [AnyElement; 2] {
-        let slider = edit.lane_slider.clone();
-        let ruler = self.time.ruler.clone();
-        let height = layout.lane;
-        let label = edit_copy::TRACK_HEIGHT.text(cx);
-        [
-            button("track-height", m::TRACKS.text(cx))
-                .tooltip(label)
-                .accessibility_label(label)
-                .dropdown_caret(true)
-                .dropdown_menu(move |menu, _, _| {
-                    Panels::LANE_HEIGHTS.into_iter().fold(
-                        menu.action_context(ruler.clone()),
-                        |menu, choice| {
-                            menu.menu_with_check(
-                                format!("{choice}"),
-                                choice == height,
-                                Box::new(SetLaneHeight { height: choice }),
-                            )
-                        },
-                    )
-                })
-                .into_any_element(),
-            Popover::new("track-height-slider")
-                .trigger(
-                    button("track-height-adjust", "↕")
-                        .tooltip(label)
-                        .accessibility_label(label),
-                )
-                .content(move |_, _, cx| {
-                    let index = slider.read(cx).value().end() as usize;
-                    let height = Panels::LANE_HEIGHTS[index];
-                    let value = edit_copy::track_height(crate::messages::Locale::get(cx), height);
-                    column()
-                        .items_center()
-                        .gap_2()
-                        .child(div().font_family(MONO).text_xs().child(value.clone()))
-                        .child(
-                            Slider::new(&slider)
-                                .vertical()
-                                .h_32()
-                                .accessibility_label(value),
-                        )
-                })
-                .into_any_element(),
-        ]
     }
 
     fn timeline_header(

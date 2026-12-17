@@ -1,4 +1,5 @@
 use crate::{
+    app_assets::StudioIcon,
     arrange::{FoilApp, button, column, row, text_input},
     editor::fades::{FadeDrag, FadeTarget, milliseconds},
     messages::{Locale, adjustment as m, transport},
@@ -1201,6 +1202,14 @@ impl FoilApp {
         let display = format!("{bpm}.00");
         let colors = palette(cx);
         let width = unit(FOOTER_TEMPO_WIDTH);
+        let tempo_value = |text: String, foreground| {
+            row()
+                .justify_center()
+                .gap_1()
+                .text_color(foreground)
+                .child(StudioIcon::Tempo.icon().size(unit(16.)))
+                .child(div().text_size(VALUE_SIZE).text_ellipsis().child(text))
+        };
         if self.session.is_demo() {
             return div()
                 .id("tempo")
@@ -1213,8 +1222,7 @@ impl FoilApp {
                 .font(crate::theme::numeric_font())
                 .text_size(VALUE_SIZE)
                 .line_height(unit(crate::transport::FOOTER_VALUE_LINE))
-                .text_color(colors.value)
-                .child(display)
+                .child(tempo_value(display, colors.value))
                 .into_any_element();
         }
         if let Some(entry) = self.adjustments.entry.as_ref()
@@ -1266,13 +1274,10 @@ impl FoilApp {
             .ghost()
             .small()
             .h_6()
-            .child(
-                div()
-                    .text_size(VALUE_SIZE)
-                    .text_color(if marked { colors.ink } else { colors.value })
-                    .text_ellipsis()
-                    .child(mark.unwrap_or(display)),
-            )
+            .child(tempo_value(
+                mark.unwrap_or(display),
+                if marked { colors.ink } else { colors.value },
+            ))
             .when(marked, |b| {
                 b.outline().border_dashed().border_color(colors.ink)
             })

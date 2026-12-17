@@ -504,7 +504,7 @@ impl FoilApp {
         let ruler = self.time.ruler_bounds.get();
         let scrollable = (self.time.order.len() + usize::from(!self.session.is_demo())) as f32
             * l.lane
-            > l.upper - l.overview - RULER_HEIGHT;
+            > l.lane_area();
         let right = if scrollable {
             lanes.right() - Scrollbar::width()
         } else {
@@ -971,7 +971,7 @@ impl FoilApp {
         };
         let rem = window.rem_size();
         let lane = unit(layout.lane).to_pixels(rem);
-        let height = unit(layout.upper - layout.overview - RULER_HEIGHT).to_pixels(rem);
+        let height = unit(layout.lane_area()).to_pixels(rem);
         let scroll = -self.lanes.offset().y;
         layout.show_arrange
             && (lane * top as f32) < scroll + height

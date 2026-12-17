@@ -1,14 +1,12 @@
-use gpui_kit::{
-    assets::IconName,
-    component::{
-        Disableable as _, Selectable as _, Sizable as _,
-        button::{Button, ButtonVariants as _},
-        menu::{DropdownMenu as _, PopupMenu},
-    },
+use gpui_kit::component::{
+    Disableable as _, Selectable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    menu::{DropdownMenu as _, PopupMenu},
 };
 
 use super::*;
 use crate::{
+    app_assets::StudioIcon,
     arrange::{button, chrome_group, column, row, toolbar_button, toolbar_icon_button},
     layout::{Layout, TOOLBAR_GRID_MIN_WIDTH, TOOLBAR_SNAP_BUTTON_WIDTH},
     theme::{BODY_SIZE, CAPTION_SIZE, Palette, palette, unit},
@@ -30,7 +28,7 @@ impl FoilApp {
         let view = cx.weak_entity();
         let menu_view = view.clone();
         let trigger = if inline_snap {
-            toolbar_icon_button("clip-actions", IconName::Ellipsis, accessible.clone(), cx)
+            toolbar_icon_button("clip-actions", StudioIcon::Overflow, accessible.clone(), cx)
         } else {
             let label = m::compact_tool(
                 crate::messages::Locale::get(cx),
@@ -38,7 +36,12 @@ impl FoilApp {
                 snap.then_some(viewport.grid),
             );
             toolbar_button(button("clip-actions", label))
-                .dropdown_caret(true)
+                .child(
+                    StudioIcon::Caret
+                        .icon()
+                        .size(unit(8.))
+                        .text_color(palette(cx).toolbar_caret),
+                )
                 .accessibility_label(accessible.clone())
         };
         let menu = trigger
@@ -227,7 +230,7 @@ impl FoilApp {
                 ))
                 .child(
                     selected_tool(
-                        toolbar_icon_button("snap-grid", IconName::Magnet, m::SNAP.text(cx), cx)
+                        toolbar_icon_button("snap-grid", StudioIcon::Snap, m::SNAP.text(cx), cx)
                             .w(unit(TOOLBAR_SNAP_BUTTON_WIDTH)),
                         snap,
                         disabled,
@@ -243,7 +246,7 @@ impl FoilApp {
                     .child(
                         toolbar_icon_button(
                             "zoom-out",
-                            IconName::ZoomOut,
+                            StudioIcon::ZoomOut,
                             m::ZOOM_OUT.text(cx),
                             cx,
                         )
@@ -251,7 +254,7 @@ impl FoilApp {
                         .on_click(timeline_action(&view, ZoomOut)),
                     )
                     .child(
-                        toolbar_icon_button("zoom-in", IconName::ZoomIn, m::ZOOM_IN.text(cx), cx)
+                        toolbar_icon_button("zoom-in", StudioIcon::ZoomIn, m::ZOOM_IN.text(cx), cx)
                             .disabled(disabled || !viewport.zoom_available(1))
                             .on_click(timeline_action(&view, ZoomIn)),
                     )
@@ -363,11 +366,12 @@ fn toolbar_grid_trigger(grid: Grid, disabled: bool, cx: &App) -> Button {
                         .text_color(p.value.opacity(opacity))
                         .child(grid.label())
                         .child(
-                            div()
-                                .absolute()
-                                .right_0()
-                                .text_color(p.toolbar_caret.opacity(opacity))
-                                .child("▾"),
+                            div().absolute().right_0().child(
+                                StudioIcon::Caret
+                                    .icon()
+                                    .size(unit(8.))
+                                    .text_color(p.toolbar_caret.opacity(opacity)),
+                            ),
                         ),
                 ),
         )
@@ -417,11 +421,11 @@ fn tool_button(
     cx: &App,
 ) -> AnyElement {
     let icon = match tool {
-        Tool::Range => IconName::Brackets,
-        Tool::Pointer => IconName::MousePointer2,
-        Tool::Split => IconName::Scissors,
-        Tool::Eraser => IconName::Eraser,
-        Tool::Paint => IconName::Pencil,
+        Tool::Range => StudioIcon::Range,
+        Tool::Pointer => StudioIcon::Pointer,
+        Tool::Split => StudioIcon::Split,
+        Tool::Eraser => StudioIcon::Eraser,
+        Tool::Paint => StudioIcon::Pencil,
     };
     selected_tool(
         toolbar_icon_button(id, icon, tool.label(cx), cx),

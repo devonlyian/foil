@@ -14,6 +14,94 @@ const PASTE: &str = if cfg!(target_os = "macos") {
     "ctrl-v"
 };
 
+#[gpui_kit::test]
+async fn arrange_strip_changes_the_view_without_editing_the_song(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    act(cx, h, |w, _| {
+        assert_eq!(w.find("timeline-scroll-right").disabled(), Some(true));
+        let track_add = w.find("add-audio-track").bounds();
+        assert!(track_add.center().y < w.find("timeline-scroll").bounds().top());
+    });
+    let track = import_at_start(cx, h, &view, wav(dir.path(), "Scroll.wav", 8_000, 64_000)).await;
+    let (revision, beat, lane) = act(cx, h, |w, cx| {
+        let app = view.read(cx);
+        let lane = app.layout(w).lane;
+        let strip = w.find("arrange-strip").bounds();
+        assert_eq!(w.find("timeline-scroll").bounds().bottom(), strip.top());
+        let scroll = w.find("timeline-scroll-thumb").bounds();
+        let before = app.time.viewport();
+        let (revision, beat) = (app.session.revision(), app.transport.beat);
+        w.drag(
+            point(scroll.left() + px(10.), scroll.center().y),
+            point(scroll.right() + px(12.), scroll.center().y),
+            cx,
+        );
+        let after = view.read(cx).time.viewport();
+        assert!(after.first > before.first);
+        assert_eq!(after.first, after.pan_end() - after.span);
+        assert_eq!(after.span, before.span);
+        w.click("timeline-scroll-left", cx);
+        assert!(view.read(cx).time.viewport().first < after.first);
+        w.click("timeline-zoom-slider", cx);
+        w.press("end", cx);
+        assert_eq!(view.read(cx).time.viewport().span, 1.);
+        w.press("left", cx);
+        assert_eq!(view.read(cx).time.viewport().span, 2.);
+        w.click("track-height", cx);
+        (revision, beat, lane)
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_some())
+        .await;
+    act(cx, h, |w, cx| w.press("escape", cx));
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_none())
+        .await;
+    act(cx, h, |w, cx| {
+        assert_eq!(w.find("track-height").focused(), Some(true));
+        w.press("enter", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_some())
+        .await;
+    act(cx, h, |w, cx| {
+        let mut menu = w.within("popup-menu");
+        let item = menu.find_by_label("96").path().last().unwrap().clone();
+        menu.click(item, cx);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        let app = view.read(cx);
+        assert!(app.layout(w).lane > lane);
+        let header = w.find(format!("timeline-header-{track:?}")).bounds();
+        assert_eq!(header.size.height + px(1.), px(96.));
+        assert_eq!(
+            (app.session.revision(), app.transport.beat),
+            (revision, beat)
+        );
+        let strip = w.find("arrange-strip").bounds();
+        assert!(
+            app.lane_hit(point(strip.right() - px(30.), strip.center().y), w)
+                .is_none()
+        );
+        w.click("track-height-adjust", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.find_all_by_role(gpui_kit::Role::Slider)
+            .iter()
+            .any(|slider| slider.label() == Some("Track height · 96"))
+    })
+    .await;
+    act(cx, h, |w, cx| {
+        w.press("tab", cx);
+        w.press("up", cx);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        let app = view.read(cx);
+        assert_eq!(app.layout(w).lane, 128.);
+        assert_eq!(app.session.revision(), revision);
+    });
+}
+
 fn assert_near_beat(actual: f64, expected: f64, span: f64, width: Pixels) {
     let one_pixel = span / f64::from(f32::from(width));
     assert!(

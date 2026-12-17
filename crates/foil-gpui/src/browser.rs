@@ -1,4 +1,5 @@
 use crate::{
+    app_assets::StudioIcon,
     arrange::{FoilApp, button, column, row, text_input},
     layout::{
         BROWSER_DETAIL_ROW_HEIGHT, BROWSER_INSET, BROWSER_ROW_HEIGHT, BROWSER_SEARCH_HEIGHT,
@@ -9,9 +10,8 @@ use crate::{
 };
 use foil_project::session::{ChannelId, ClipId, Material, Session, midi::PIANO_NAME};
 use gpui_kit::{
-    assets::IconName,
     component::{
-        Disableable, Icon, Selectable, Sizable,
+        Disableable, Selectable, Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants},
         input::{InputEvent, InputState},
         scroll::ScrollableElement,
@@ -57,12 +57,12 @@ impl BrowserTab {
         }
     }
 
-    const fn icon(self) -> IconName {
+    const fn icon(self) -> StudioIcon {
         match self {
-            Self::Instruments => IconName::Piano,
-            Self::Effects => IconName::SlidersHorizontal,
-            Self::Files => IconName::FolderClosed,
-            Self::Pool => IconName::Inbox,
+            Self::Instruments => StudioIcon::Instruments,
+            Self::Effects => StudioIcon::Effects,
+            Self::Files => StudioIcon::Files,
+            Self::Pool => StudioIcon::Pool,
         }
     }
 
@@ -76,12 +76,13 @@ impl BrowserTab {
     }
 }
 
-const TAB_ICON_SIZE: Rems = unit(16.);
+// The tab glyphs are wider than they are tall; their ink height is about 13 pt.
+const TAB_ICON_SIZE: Rems = unit(19.);
 
 pub(crate) fn panel_tab_button(
     id: &'static str,
     name: impl Into<SharedString>,
-    icon: IconName,
+    icon: StudioIcon,
     selected: bool,
     cx: &App,
 ) -> Button {
@@ -119,7 +120,7 @@ pub(crate) fn panel_tab_button(
                         .bg(p.browser_tab_separator),
                 )
         })
-        .child(Icon::new(icon).size(TAB_ICON_SIZE))
+        .child(icon.icon().size(TAB_ICON_SIZE))
         .accessibility_label(name.clone())
         .tooltip(name)
 }
@@ -435,8 +436,9 @@ impl FoilApp {
                             .border_color(p.panel)
                             .text_size(BODY_SIZE)
                             .suffix(
-                                Icon::new(IconName::Search)
-                                    .size(TAB_ICON_SIZE)
+                                StudioIcon::Search
+                                    .icon()
+                                    .size(unit(16.))
                                     .text_color(p.caption),
                             )
                             .id("search")

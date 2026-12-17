@@ -1,0 +1,551 @@
+use gpui_kit::base::A11yDisabledExt as _;
+use gpui_kit::component::{
+    Sizable as _,
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
+    popover::Popover,
+    slider::Slider,
+};
+
+use super::*;
+use crate::{
+    app_assets::StudioIcon,
+    clip_edit::SetLaneHeight,
+    messages::{Locale, clip_edit as edit_copy},
+    theme::BODY_SIZE,
+};
+
+const ARROW_WIDTH: f32 = 22.;
+const ZOOM_WIDTH: f32 = 102.;
+const HEIGHT_BUTTON_WIDTH: f32 = 24.;
+const MIN_SCROLL_THUMB_WIDTH: f32 = 30.;
+
+#[derive(Clone, Copy)]
+enum Control {
+    Scroll,
+    Zoom,
+}
+
+struct Rail {
+    start: Pixels,
+    end: Pixels,
+    center: Pixels,
+    thumb_width: Pixels,
+}
+
+impl Rail {
+    fn fraction(&self, center: Pixels) -> f64 {
+        if self.start < self.end {
+            f64::from(((center - self.start) / (self.end - self.start)).clamp(0., 1.))
+        } else {
+            0.
+        }
+    }
+}
+
+impl Control {
+    fn rail(self, view: Viewport, bounds: Bounds<Pixels>, rem: Pixels) -> Rail {
+        let width = bounds.size.width;
+        let (start, end, fraction, thumb_width) = match self {
+            Self::Scroll => {
+                let extent = view.pan_end();
+                let maximum = extent - view.span;
+                let minimum_thumb = unit(MIN_SCROLL_THUMB_WIDTH).to_pixels(rem).min(width / 2.);
+                // An empty song has no horizontal range; keep only an inactive thumb.
+                let (thumb_width, fraction) = if maximum > 0. {
+                    (
+                        (width * (view.span / extent) as f32).max(minimum_thumb),
+                        view.first / maximum,
+                    )
+                } else {
+                    (minimum_thumb, 0.)
+                };
+                (
+                    bounds.left() + thumb_width / 2.,
+                    bounds.right() - thumb_width / 2.,
+                    fraction,
+                    thumb_width,
+                )
+            }
+            Self::Zoom => (
+                bounds.left() + unit(5.).to_pixels(rem),
+                bounds.right() - unit(8.).to_pixels(rem),
+                (ZOOM_MAX / view.span).log2() / (ZOOM_MAX / ZOOM_MIN).log2(),
+                unit(4.).to_pixels(rem),
+            ),
+        };
+        Rail {
+            start,
+            end,
+            center: start + (end - start) * fraction as f32,
+            thumb_width,
+        }
+    }
+
+    fn enabled(self, app: &FoilApp, window: &Window, cx: &App) -> bool {
+        match self {
+            Self::Scroll => app.time.viewport.pan_end() > app.time.viewport.span,
+            Self::Zoom => app.clip_pointer_allowed(window, cx),
+        }
+    }
+
+    fn set_fraction(
+        self,
+        app: &mut FoilApp,
+        fraction: f64,
+        window: &Window,
+        cx: &mut Context<FoilApp>,
+    ) {
+        let view = app.time.viewport;
+        match self {
+            Self::Scroll => app.pan_timeline(
+                fraction * (view.pan_end() - view.span) - view.first,
+                window,
+                cx,
+            ),
+            Self::Zoom => {
+                app.zoom_timeline_to(ZOOM_MAX * (ZOOM_MIN / ZOOM_MAX).powf(fraction), window, cx)
+            }
+        }
+    }
+
+    fn key(
+        self,
+        app: &mut FoilApp,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<FoilApp>,
+    ) -> bool {
+        let direction = match key {
+            "right" | "up" | "pageup" => 1.,
+            "left" | "down" | "pagedown" => -1.,
+            "home" | "end" => {
+                self.set_fraction(app, if key == "end" { 1. } else { 0. }, window, cx);
+                return true;
+            }
+            _ => return false,
+        };
+        let page = matches!(key, "pageup" | "pagedown");
+        match self {
+            Self::Scroll => {
+                let delta = match key {
+                    "pageup" => -app.time.viewport.span,
+                    "pagedown" => app.time.viewport.span,
+                    _ => direction * BEATS_PER_BAR,
+                };
+                app.pan_timeline(delta, window, cx);
+            }
+            Self::Zoom if page => {
+                app.zoom_timeline_to(
+                    app.time.viewport.span * 2_f64.powf(-direction * 2.),
+                    window,
+                    cx,
+                );
+            }
+            Self::Zoom => app.zoom_timeline(direction as i32, window, cx),
+        }
+        true
+    }
+}
+
+struct Track {
+    focus: FocusHandle,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+}
+
+struct Grab {
+    control: Control,
+    bounds: Bounds<Pixels>,
+    offset: Pixels,
+    last_x: Pixels,
+}
+
+pub(super) struct ArrangeStrip {
+    height_menu: FocusHandle,
+    scroll: Track,
+    zoom: Track,
+    grab: Option<Grab>,
+}
+
+impl ArrangeStrip {
+    pub(super) fn new(cx: &mut App) -> Self {
+        let track = || Track {
+            focus: cx.focus_handle().tab_stop(true),
+            bounds: Rc::default(),
+        };
+        Self {
+            height_menu: cx.focus_handle().tab_stop(true),
+            scroll: track(),
+            zoom: track(),
+            grab: None,
+        }
+    }
+
+    fn track(&self, control: Control) -> &Track {
+        match control {
+            Control::Scroll => &self.scroll,
+            Control::Zoom => &self.zoom,
+        }
+    }
+}
+
+impl FoilApp {
+    pub(super) fn arrange_add_track(&self, cx: &mut Context<Self>) -> Button {
+        let p = palette(cx);
+        let label = rec::ADD_TRACK.text(cx);
+        strip_button("add-audio-track", p.toolbar_icon, p, cx)
+            .w_7()
+            .h_6()
+            .child(StudioIcon::AddTrack.icon().size(unit(16.)))
+            .tooltip(label)
+            .accessibility_label(label)
+            .disabled(self.recording_busy())
+            .on_click(cx.listener(|app, _, w, cx| app.add_audio_track(w, cx)))
+    }
+
+    pub(super) fn arrange_strip(
+        &self,
+        l: Layout,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = palette(cx);
+        let view = self.time.viewport;
+        let arrow = |later: bool, cx: &Context<Self>| {
+            let (id, icon, label, enabled, delta) = if later {
+                (
+                    "timeline-scroll-right",
+                    StudioIcon::ScrollRight,
+                    m::PAN_LATER,
+                    view.first + view.span < view.pan_end(),
+                    BEATS_PER_BAR,
+                )
+            } else {
+                (
+                    "timeline-scroll-left",
+                    StudioIcon::ScrollLeft,
+                    m::PAN_EARLIER,
+                    view.first > 0.,
+                    -BEATS_PER_BAR,
+                )
+            };
+            let label = label.text(cx);
+            strip_button(id, p.toolbar_caret, p, cx)
+                .w(unit(ARROW_WIDTH))
+                .child(icon.icon().size(unit(10.)))
+                .tooltip(label)
+                .accessibility_label(label)
+                .disabled(!enabled)
+                .on_click(cx.listener(move |app, _, w, cx| app.pan_timeline(delta, w, cx)))
+        };
+        row()
+            .id("arrange-strip")
+            .test_support()
+            .w_full()
+            .h(unit(ARRANGE_STRIP_HEIGHT))
+            .flex_none()
+            .items_stretch()
+            .bg(p.arrange_strip)
+            .child(
+                row()
+                    .w(unit(l.header))
+                    .flex_none()
+                    .justify_end()
+                    .border_r_1()
+                    .border_color(p.gutter_edge)
+                    .when(self.clip_edit.is_some(), |r| {
+                        r.child(self.track_height_menu(l, cx))
+                    }),
+            )
+            .child(arrow(false, cx))
+            .child(self.arrange_range(Control::Scroll, window, cx))
+            .child(arrow(true, cx))
+            .child(self.arrange_range(Control::Zoom, window, cx))
+            .when_some(self.clip_edit.as_ref(), |r, editing| {
+                let slider = editing.lane_slider.clone();
+                let label = edit_copy::TRACK_HEIGHT.text(cx);
+                r.child(
+                    Popover::new("track-height-slider")
+                        .anchor(Anchor::BottomRight)
+                        .trigger(
+                            strip_button("track-height-adjust", p.toolbar_caret, p, cx)
+                                .w(unit(HEIGHT_BUTTON_WIDTH))
+                                .h(unit(ARRANGE_STRIP_HEIGHT))
+                                .child(StudioIcon::LaneHeight.icon().size(unit(14.)))
+                                .tooltip(label)
+                                .accessibility_label(label),
+                        )
+                        .content(move |_, _, cx| {
+                            let index = slider.read(cx).value().end() as usize;
+                            let height = Panels::LANE_HEIGHTS[index];
+                            let value = edit_copy::track_height(Locale::get(cx), height);
+                            column()
+                                .items_center()
+                                .gap_2()
+                                .child(div().font_family(MONO).text_xs().child(value.clone()))
+                                .child(
+                                    Slider::new(&slider)
+                                        .vertical()
+                                        .h_32()
+                                        .tab_stop(true)
+                                        .accessibility_label(value),
+                                )
+                        }),
+                )
+            })
+    }
+
+    fn track_height_menu(&self, l: Layout, cx: &App) -> impl IntoElement {
+        let p = palette(cx);
+        let trigger = self.time.chrome.height_menu.clone();
+        let height = l.lane;
+        let label = edit_copy::TRACK_HEIGHT.text(cx);
+        strip_button("track-height", p.text, p, cx)
+            .track_focus(&trigger)
+            .w_16()
+            .h(unit(ARRANGE_STRIP_HEIGHT))
+            .text_size(BODY_SIZE)
+            .border_l_1()
+            .border_color(p.arrange_strip_divider)
+            .label(format!("{height}"))
+            .child(
+                StudioIcon::Caret
+                    .icon()
+                    .size(unit(8.))
+                    .text_color(p.toolbar_caret),
+            )
+            .tooltip(label)
+            .accessibility_label(edit_copy::track_height(Locale::get(cx), height))
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                Panels::LANE_HEIGHTS.into_iter().fold(
+                    menu.action_context(trigger.clone()),
+                    |menu, choice| {
+                        menu.menu_with_check(
+                            format!("{choice}"),
+                            choice == height,
+                            Box::new(SetLaneHeight { height: choice }),
+                        )
+                    },
+                )
+            })
+    }
+
+    fn arrange_range(
+        &self,
+        control: Control,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let p = palette(cx);
+        let view = self.time.viewport;
+        let track = self.time.chrome.track(control);
+        let measured = track.bounds.clone();
+        let focus = track.focus.clone();
+        let enabled = control.enabled(self, window, cx);
+        let a11y_step = |key| {
+            let view = cx.weak_entity();
+            move |_: Option<&gpui_kit::accesskit::ActionData>, window: &mut Window, cx: &mut App| {
+                view.update(cx, |app, cx| control.key(app, key, window, cx))
+                    .ok();
+            }
+        };
+        let (id, role, label, value) = match control {
+            Control::Scroll => (
+                "timeline-scroll-thumb",
+                Role::ScrollBar,
+                m::SCROLL,
+                format!(
+                    "{}–{}",
+                    (view.first / BEATS_PER_BAR).floor() as u64 + 1,
+                    ((view.first + view.span) / BEATS_PER_BAR).ceil() as u64
+                ),
+            ),
+            Control::Zoom => (
+                "timeline-zoom-slider",
+                Role::Slider,
+                m::ZOOM,
+                format!("{:.1}×", ZOOM_MAX / view.span),
+            ),
+        };
+        div()
+            .id(id)
+            .test_support()
+            .h_full()
+            .role(role)
+            .aria_label(label.text(cx))
+            .aria_value(value)
+            .aria_orientation(Orientation::Horizontal)
+            .map(|d| match control {
+                Control::Scroll => d.flex_1().min_w_0(),
+                Control::Zoom => d.w(unit(ZOOM_WIDTH)).flex_none(),
+            })
+            .when(enabled || focus.is_focused(window), |d| {
+                d.track_focus(&focus.clone().tab_stop(enabled))
+            })
+            .when(enabled, |d| {
+                d.hover(move |d| d.bg(p.hover.opacity(0.35)))
+                    .active(move |d| d.bg(p.selected))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |app, event: &MouseDownEvent, w, cx| {
+                            let track = app.time.chrome.track(control);
+                            track.focus.focus(w, cx);
+                            let bounds = track.bounds.get();
+                            let rail = control.rail(app.time.viewport, bounds, w.rem_size());
+                            let offset = event.position.x - rail.center;
+                            let on_thumb = offset.abs() <= rail.thumb_width / 2.;
+                            app.time.chrome.grab = Some(Grab {
+                                control,
+                                bounds,
+                                offset: if on_thumb { offset } else { Pixels::ZERO },
+                                last_x: event.position.x,
+                            });
+                            if !on_thumb {
+                                control.set_fraction(app, rail.fraction(event.position.x), w, cx);
+                            }
+                            w.refresh();
+                        }),
+                    )
+                    .on_key_down(cx.listener(move |app, event: &KeyDownEvent, w, cx| {
+                        if !event.keystroke.modifiers.modified()
+                            && control.key(app, &event.keystroke.key, w, cx)
+                        {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .on_a11y_action(AccessibleAction::Increment, a11y_step("right"))
+                    .on_a11y_action(AccessibleAction::Decrement, a11y_step("left"))
+            })
+            .child(
+                canvas(
+                    move |bounds, _, _| measured.set(bounds),
+                    move |bounds, _, window, _| {
+                        let rem = window.rem_size();
+                        let rail = control.rail(view, bounds, rem);
+                        let y = bounds.center().y;
+                        let u = |value| unit(value).to_pixels(rem);
+                        let hovered = enabled && bounds.contains(&window.mouse_position());
+                        let ink = if hovered {
+                            p.secondary
+                        } else {
+                            p.arrange_zoom_track
+                        };
+                        let fill_pill = |center: Pixels, width: Pixels, height: Pixels, color| {
+                            fill(
+                                Bounds::new(
+                                    point(center - width / 2., y - height / 2.),
+                                    size(width, height),
+                                ),
+                                color,
+                            )
+                            .corner_radii(width.min(height) / 2.)
+                        };
+                        match control {
+                            Control::Scroll => window.paint_quad(fill_pill(
+                                rail.center,
+                                rail.thumb_width,
+                                u(6.),
+                                if hovered {
+                                    p.secondary
+                                } else {
+                                    p.arrange_scroll_thumb
+                                },
+                            )),
+                            Control::Zoom => {
+                                window.paint_quad(fill_pill(
+                                    (rail.start + rail.end) / 2.,
+                                    rail.end - rail.start,
+                                    u(2.),
+                                    ink,
+                                ));
+                                window.paint_quad(fill_pill(rail.start, u(4.), u(4.), ink));
+                                window.paint_quad(fill_pill(rail.end, u(8.), u(8.), ink));
+                                window.paint_quad(fill_pill(
+                                    rail.center,
+                                    u(6.),
+                                    u(11.),
+                                    p.arrange_strip,
+                                ));
+                                window.paint_quad(fill_pill(
+                                    rail.center,
+                                    rail.thumb_width,
+                                    u(10.),
+                                    ink,
+                                ));
+                            }
+                        }
+                        paint_focus(bounds, &focus, p, window);
+                    },
+                )
+                .size_full(),
+            )
+            .a11y_disabled(!enabled)
+    }
+
+    pub(super) fn monitor_arrange_strip(window: &mut Window, app: WeakEntity<Self>) {
+        let moving = app.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, w, cx| {
+            if phase == DispatchPhase::Capture
+                && let Some(view) = moving.upgrade()
+                && view.read(cx).time.chrome.grab.is_some()
+            {
+                view.update(cx, |app, cx| {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        app.move_arrange_grab(event.position.x, w, cx);
+                    } else {
+                        app.time.chrome.grab = None;
+                    }
+                });
+            }
+        });
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, w, cx| {
+            if phase == DispatchPhase::Capture
+                && event.button == MouseButton::Left
+                && let Some(view) = app.upgrade()
+                && view.read(cx).time.chrome.grab.is_some()
+            {
+                view.update(cx, |app, cx| {
+                    app.move_arrange_grab(event.position.x, w, cx);
+                    app.time.chrome.grab = None;
+                });
+            }
+        });
+    }
+
+    fn move_arrange_grab(&mut self, x: Pixels, window: &Window, cx: &mut Context<Self>) {
+        let Some(grab) = &self.time.chrome.grab else {
+            return;
+        };
+        let control = grab.control;
+        if grab.bounds != self.time.chrome.track(control).bounds.get()
+            || !control.enabled(self, window, cx)
+        {
+            self.time.chrome.grab = None;
+            return;
+        }
+        if grab.last_x == x {
+            return;
+        }
+        let rail = control.rail(self.time.viewport, grab.bounds, window.rem_size());
+        let fraction = rail.fraction(x - grab.offset);
+        if let Some(grab) = &mut self.time.chrome.grab {
+            grab.last_x = x;
+        }
+        control.set_fraction(self, fraction, window, cx);
+    }
+}
+
+fn strip_button(id: &'static str, ink: Hsla, p: Palette, cx: &App) -> Button {
+    Button::new(id)
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .foreground(ink)
+                .hover(p.hover)
+                .active(p.selected),
+        )
+        .xsmall()
+        .compact()
+        .h_full()
+        .min_w_0()
+        .px_0()
+        .tab_stop(true)
+}

@@ -6,10 +6,9 @@ use std::{
 use gpui_kit::{
     App, BoxShadow, Context, Div, FontWeight, KeyBinding, NoAction, ParentElement, Role,
     SharedString, Styled, TestSupportExt, Window, actions,
-    assets::IconName,
     base::TestTextExt as _,
     component::{
-        Disableable as _, Icon, Selectable as _, Sizable as _,
+        Disableable as _, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
     },
     div, point,
@@ -18,6 +17,7 @@ use gpui_kit::{
 };
 
 use crate::{
+    app_assets::StudioIcon,
     arrange::{FoilApp, chrome_group, column, row},
     layout::{
         Layout, TOOLBAR_CONTROL_HEIGHT, TRANSPORT_BUTTON_WIDTH, TRANSPORT_COMPACT_BUTTON_WIDTH,
@@ -563,10 +563,12 @@ impl FoilApp {
             )
         };
         let (play_icon, play_label) = if playing {
-            (IconName::Pause, m::PAUSE.text(cx))
+            (StudioIcon::Pause, m::PAUSE.text(cx))
         } else {
-            (IconName::Play, m::PLAY.text(cx))
+            (StudioIcon::Play, m::PLAY.text(cx))
         };
+        let play_disabled = recording || empty || audio_unavailable || at_end && !playing;
+        let loop_disabled = empty || recording;
         let play_tooltip = if empty {
             m::EMPTY_PLAY.text(cx)
         } else if audio_unavailable {
@@ -662,8 +664,8 @@ impl FoilApp {
                     .when(!hide_secondary, |d| {
                         d.child(
                             transport_button("return", m::RETURN_TO_START.text(cx), width)
-                                .icon(Icon::new(IconName::SkipBack).size(unit(18.)))
-                                .text_color(p.toolbar_icon)
+                                .child(StudioIcon::ReturnToZero.icon().size(unit(16.)))
+                                .when(!recording, |b| b.text_color(p.toolbar_icon))
                                 .tooltip(m::RETURN_TO_START.text(cx))
                                 .disabled(recording)
                                 .on_click(cx.listener(|app, _, w, cx| app.return_to_zero(w, cx))),
@@ -671,23 +673,22 @@ impl FoilApp {
                     })
                     .child(
                         transport_button("stop", m::STOP.text(cx), width)
-                            .child(div().size(unit(20.)).rounded(unit(3.)).bg(
-                                if !playing && !recording && !midi_monitor {
-                                    p.stopped
-                                } else {
-                                    p.toolbar_icon
-                                },
-                            ))
+                            .child(StudioIcon::Stop.icon().size(unit(24.)))
+                            .text_color(if !playing && !recording && !midi_monitor {
+                                p.stopped
+                            } else {
+                                p.toolbar_icon
+                            })
                             .tooltip(m::STOP.text(cx))
                             .on_click(cx.listener(|app, _, _, cx| app.stop_playback(cx))),
                     )
                     .child(
                         transport_button("play", play_label, width)
-                            .icon(Icon::new(play_icon).size(unit(23.)))
-                            .text_color(p.toolbar_icon)
+                            .child(play_icon.icon().size(unit(20.)))
+                            .when(!play_disabled, |b| b.text_color(p.toolbar_icon))
                             .selected(playing)
                             .tooltip(play_tooltip)
-                            .disabled(recording || empty || audio_unavailable || at_end && !playing)
+                            .disabled(play_disabled)
                             .on_click(cx.listener(|app, _, _, cx| app.toggle_play(cx))),
                     )
                     .child(
@@ -696,13 +697,14 @@ impl FoilApp {
                             .child(
                                 transport_button("record", m::RECORD.text(cx), width)
                                     .when(midi_summary.is_some(), |b| b.h_6())
-                                    .child(div().size(unit(20.)).rounded_full().bg(if recording {
-                                        p.danger
-                                    } else if demo {
-                                        p.faint
-                                    } else {
-                                        p.toolbar_icon
-                                    }))
+                                    .child(StudioIcon::Record.icon().size(unit(24.)))
+                                    .when(!demo || recording, |b| {
+                                        b.text_color(if recording {
+                                            p.danger
+                                        } else {
+                                            p.toolbar_icon
+                                        })
+                                    })
                                     .toggled(recording)
                                     .selected(recording)
                                     .disabled(demo || recording)
@@ -727,14 +729,18 @@ impl FoilApp {
                     .when(!hide_secondary, |d| {
                         d.child(
                             transport_button("loop", m::LOOP.text(cx), width)
-                                .icon(Icon::new(IconName::Repeat).size(unit(width - 4.)))
-                                .text_color(p.toolbar_icon)
+                                .child(StudioIcon::Loop.icon().size(unit(width.min(32.))))
+                                .when(!loop_disabled, |b| {
+                                    b.text_color(if looping {
+                                        p.tool_selected_icon
+                                    } else {
+                                        p.toolbar_icon
+                                    })
+                                })
                                 .selected(looping)
                                 .toggled(looping)
-                                .when(looping, |b| {
-                                    b.bg(p.tool_selected).text_color(p.tool_selected_icon)
-                                })
-                                .disabled(empty || recording)
+                                .when(looping, |b| b.bg(p.tool_selected))
+                                .disabled(loop_disabled)
                                 .tooltip(loop_tooltip)
                                 .on_click(
                                     cx.listener(|app, _, w, cx| app.toggle_loop_control(w, cx)),
@@ -824,7 +830,7 @@ impl FoilApp {
                 .when(l.transport_click() && !self.session.is_demo(), |d| {
                     d.child(
                         transport_button("click", m::CLICK.text(cx), TRANSPORT_BUTTON_WIDTH)
-                            .icon(Icon::new(IconName::Metronome).size(unit(20.)))
+                            .child(StudioIcon::Metronome.icon().size(unit(22.)))
                             .text_color(p.toolbar_icon)
                             .selected(click)
                             .toggled(click)

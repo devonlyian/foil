@@ -1,8 +1,7 @@
 use foil_audio::{MidiInputSource, MidiMessage};
 use gpui_kit::{
-    assets::IconName,
     component::{
-        Disableable as _, Icon, Selectable as _, Sizable as _,
+        Disableable as _, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
     },
     prelude::*,
@@ -11,6 +10,7 @@ use gpui_kit::{
 
 use super::{FoilApp, MIDDLE_C};
 use crate::{
+    app_assets::StudioIcon,
     arrange::column,
     messages::recording as m,
     theme::{palette, unit},
@@ -139,7 +139,8 @@ impl FoilApp {
                     .small()
                     .h_6()
                     .w_8()
-                    .icon(Icon::new(IconName::Piano).size(unit(17.)))
+                    .p_0()
+                    .child(StudioIcon::Midi.icon().size(unit(23.)))
                     .text_color(p.toolbar_icon)
                     .when(active, |b| {
                         b.bg(p.tool_selected).text_color(p.tool_selected_icon)

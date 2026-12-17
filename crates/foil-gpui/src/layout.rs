@@ -43,6 +43,8 @@ pub(crate) const RULER_HEIGHT: f32 = 32.;
 pub(crate) const RULER_TICKS_HEIGHT: f32 = 24.;
 pub(crate) const RULER_RULE_HEIGHT: f32 = 2.;
 pub(crate) const RULER_STRIP_HEIGHT: f32 = RULER_HEIGHT - RULER_TICKS_HEIGHT - RULER_RULE_HEIGHT;
+/// Fixed strip below the Arrange lanes for track height, scrolling and zoom.
+pub(crate) const ARRANGE_STRIP_HEIGHT: f32 = 17.;
 pub(crate) const MIN_MIX_STRIPS: f32 = 208.;
 pub(crate) const MIX_STRIP_WIDTH: f32 = 88.;
 pub(crate) const MIX_OVERVIEW_HEIGHT: f32 = 32.;
@@ -158,6 +160,10 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
+    pub(crate) fn lane_area(self) -> f32 {
+        (self.upper - self.overview - RULER_HEIGHT - ARRANGE_STRIP_HEIGHT).max(0.)
+    }
+
     pub(crate) fn output_summary(self) -> bool {
         self.width > 1440.
     }
@@ -400,7 +406,7 @@ impl Panels {
         let upper = body
             - if split_dock { dock + GUTTER } else { dock }
             - if band > 0. { band + GUTTER } else { 0. };
-        let show_arrange = show_arrange && upper >= RULER_HEIGHT;
+        let show_arrange = show_arrange && upper >= RULER_HEIGHT + ARRANGE_STRIP_HEIGHT;
         let timeline = if show_arrange {
             work - header - inspector - if inspector > 0. { GUTTER } else { 0. }
         } else {
@@ -429,7 +435,7 @@ impl Panels {
                 .lane_height
                 .unwrap_or(Self::LANE_HEIGHTS[Self::DEFAULT_LANE_HEIGHT_INDEX]),
             overview: if show_arrange
-                && upper >= RULER_HEIGHT + OVERVIEW_HEIGHT
+                && upper >= RULER_HEIGHT + ARRANGE_STRIP_HEIGHT + OVERVIEW_HEIGHT
                 && self.overview.unwrap_or(false)
             {
                 OVERVIEW_HEIGHT

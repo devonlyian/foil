@@ -7,7 +7,10 @@ use foil_project::{
 
 use super::clip_edit::{REPLACE, SNAP};
 
-pub(crate) const TRACKS: Message = Message::new("Tracks", "트랙");
+pub(crate) const SCROLL: Message = Message::new("Timeline scroll", "타임라인 스크롤");
+pub(crate) const PAN_EARLIER: Message = Message::new("Scroll left", "왼쪽으로 스크롤");
+pub(crate) const PAN_LATER: Message = Message::new("Scroll right", "오른쪽으로 스크롤");
+pub(crate) const ZOOM: Message = Message::new("Timeline zoom", "타임라인 확대/축소");
 pub(crate) const OVERVIEW: Message = Message::new("Arrangement Overview", "편곡 개요");
 pub(crate) const OVERVIEW_PAN: Message = Message::new(
     "Drag or use Left and Right to pan without moving the playhead",

@@ -14,10 +14,9 @@ use foil_project::{
     time::Time,
 };
 use gpui_kit::{
-    assets::IconName,
     base::FocusTrapElement as _,
     component::{
-        Disableable as _, Icon, Sizable as _,
+        Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         menu::{DropdownMenu as _, PopupMenuItem},
         scroll::ScrollableElement as _,
@@ -27,6 +26,7 @@ use gpui_kit::{
 };
 
 use crate::{
+    app_assets::StudioIcon,
     arrange::{FoilApp, button, chrome_group, column, row},
     messages::{Locale, Notice, import::CANCEL, output as m},
     theme::{palette, unit},
@@ -711,8 +711,12 @@ impl FoilApp {
             Button::new(id)
                 .ghost()
                 .small()
-                .icon(Icon::new(IconName::Volume2).size(unit(16.)))
-                .text_color(palette(cx).toolbar_icon)
+                .size_6()
+                .p_0()
+                .child(StudioIcon::Speaker.icon().size(unit(16.)))
+                .when(self.audio_modal() || self.allows_audio_output(), |b| {
+                    b.text_color(palette(cx).toolbar_icon)
+                })
                 .accessibility_label(label)
                 .tooltip(label)
         } else {
@@ -750,8 +754,13 @@ impl FoilApp {
                 .ghost()
                 .small()
                 .when(fault, |b| {
-                    b.icon(Icon::new(IconName::CircleAlert).size(unit(16.)))
-                        .text_color(p.danger)
+                    b.child(
+                        StudioIcon::Alert
+                            .icon()
+                            .size(unit(16.))
+                            .text_color(p.danger),
+                    )
+                    .when(!expanded, |b| b.size_6().p_0())
                 })
                 .when(expanded, |b| {
                     b.h(unit(37.))
@@ -804,7 +813,9 @@ impl FoilApp {
                         Button::new("resume-output")
                             .ghost()
                             .small()
-                            .icon(Icon::new(IconName::Power).size(unit(16.)))
+                            .size_6()
+                            .p_0()
+                            .child(StudioIcon::Power.icon().size(unit(16.)))
                             .text_color(p.toolbar_icon)
                             .tab_stop(true)
                             .accessibility_label(label)

@@ -108,6 +108,8 @@ pub(crate) struct Layout {
     pub(crate) right: f32,
     pub(crate) band: f32,
     pub(crate) dock: f32,
+    /// Width of the Edit/Mix dock; narrower than `work` while the Inspector runs full height.
+    pub(crate) dock_width: f32,
     pub(crate) lane: f32,
     pub(crate) overview: f32,
     pub(crate) wide_axis: bool,
@@ -115,6 +117,8 @@ pub(crate) struct Layout {
     pub(crate) show_side: bool,
     pub(crate) show_arrange: bool,
     pub(crate) show_inspector: bool,
+    /// The Inspector spans the timeline and the dock, as in Studio Pro.
+    pub(crate) inspector_column: bool,
     pub(crate) split_dock: bool,
 }
 
@@ -371,6 +375,12 @@ impl Panels {
         } else {
             0.
         };
+        let inspector_column = show_arrange && inspector > 0. && band == 0.;
+        let dock_width = if inspector_column {
+            work - inspector - GUTTER
+        } else {
+            work
+        };
         Layout {
             width,
             height,
@@ -383,6 +393,7 @@ impl Panels {
             right,
             band,
             dock,
+            dock_width,
             lane: self
                 .lane_height
                 .unwrap_or(Self::LANE_HEIGHTS[Self::DEFAULT_LANE_HEIGHT_INDEX]),
@@ -399,6 +410,7 @@ impl Panels {
             show_side: right > 0. || band > 0. || replacement == Workspace::Side,
             show_arrange,
             show_inspector: inspector > 0. && upper >= RULER_HEIGHT,
+            inspector_column,
             split_dock,
         }
     }
@@ -451,6 +463,22 @@ mod tests {
             );
             assert_eq!(l.show_side, l.right > 0. || l.band > 0.);
         }
+    }
+
+    #[test]
+    fn inspector_spans_timeline_and_dock_like_studio_pro() {
+        let mut panels = Panels::default();
+        panels.toggle_inspector(1628., 1044.);
+        panels.set_dock(Some(Dock::Edit));
+        let l = panels.layout(1628., 1044.);
+        assert!(l.show_inspector && l.show_arrange && l.show_dock && l.inspector_column);
+        // Studio Pro 8.1.1 at 1628×1044: Inspector x 9–209, dock and timeline from x 218.
+        near(l.dock_width, l.work - l.inspector - GUTTER);
+        near(l.dock_width, l.header + l.timeline);
+        panels.toggle_inspector(1628., 1044.);
+        let closed = panels.layout(1628., 1044.);
+        assert!(!closed.inspector_column);
+        near(closed.dock_width, closed.work);
     }
 
     #[test]

@@ -125,7 +125,8 @@ fn assert_waveform(w: &Window, app: &FoilApp, id: ClipId, surface: Surface, expe
             assert_eq!(app.clip_id(), Some(id));
             (
                 beats.clone(),
-                f32::from(unit(l.work - gutter(l.work)).to_pixels(w.rem_size())) * w.scale_factor(),
+                f32::from(unit(l.dock_width - gutter(l.dock_width)).to_pixels(w.rem_size()))
+                    * w.scale_factor(),
             )
         }
     };

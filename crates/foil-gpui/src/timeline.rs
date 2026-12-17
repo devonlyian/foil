@@ -1474,7 +1474,7 @@ impl FoilApp {
                     clip,
                     &beats,
                     beats.clone(),
-                    to_device(l.work - crate::editor::gutter(l.work)),
+                    to_device(l.dock_width - crate::editor::gutter(l.dock_width)),
                 ));
             }
         }
@@ -1777,6 +1777,17 @@ impl FoilApp {
                     .min_h_0()
                     .flex_1()
                     .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0()
+                            .w(unit(l.header))
+                            .bg(p.panel)
+                            .border_r_1()
+                            .border_color(p.gutter_edge),
+                    )
                     .child(grid.absolute().inset_0().left(unit(l.header)))
                     .child(scroller)
                     .child(head.absolute().inset_0().left(unit(l.header)))
@@ -2120,7 +2131,7 @@ impl FoilApp {
             .border_color(p.hairline)
             .role(Role::Label)
             .aria_label(copy)
-            .aria_value(summary.clone())
+            .aria_value(summary)
             .aria_description(crate::messages::transport::LOOP_DRAG.text(cx))
             .overflow_hidden()
             .when(enabled, |d| {
@@ -2215,17 +2226,6 @@ impl FoilApp {
                             }),
                     )
                 },
-            )
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .text_color(p.secondary)
-                    .truncate()
-                    .child(summary),
             )
             .children(self.recording_ranges().0.and_then(|range| {
                 self.recording_span(

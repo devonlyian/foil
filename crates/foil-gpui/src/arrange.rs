@@ -1659,14 +1659,19 @@ impl FoilApp {
 
     fn body(&self, l: Layout, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
+        let inspector_column = l.inspector_column && l.show_inspector;
         let mut work = column()
-            .w(unit(l.work))
+            .w(unit(if inspector_column {
+                l.dock_width
+            } else {
+                l.work
+            }))
             .h_full()
             .flex_none()
             .overflow_hidden();
         if l.upper >= RULER_HEIGHT && (l.show_inspector || l.show_arrange) {
             let mut upper = row().items_stretch().flex_none().h(unit(l.upper));
-            if l.show_inspector {
+            if l.show_inspector && !inspector_column {
                 upper = upper.child(
                     column()
                         .w(unit(l.inspector))
@@ -1714,6 +1719,24 @@ impl FoilApp {
                     .child(dock),
             );
         }
+        let work = if inspector_column {
+            row()
+                .items_stretch()
+                .w(unit(l.work))
+                .h_full()
+                .flex_none()
+                .child(
+                    column()
+                        .w(unit(l.inspector))
+                        .flex_none()
+                        .bg(p.panel)
+                        .child(self.inspector(l, window, cx)),
+                )
+                .child(panel_gutter(Axis::Horizontal, Some(Split::Inspector), p))
+                .child(work)
+        } else {
+            row().flex_none().child(work)
+        };
         row()
             .items_stretch()
             .w_full()

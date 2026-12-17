@@ -929,7 +929,7 @@ impl FoilApp {
     fn take_axis(&self, l: Layout, window: &Window) -> TakeAxis {
         TakeAxis {
             view: self.time.viewport(),
-            width: l.work - HEADER,
+            width: l.dock_width - HEADER,
             device_per_unit: f64::from(unit(1.).to_pixels(window.rem_size()))
                 * f64::from(window.scale_factor()),
             tempo: *self.session.tempo(),

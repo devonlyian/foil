@@ -30,7 +30,7 @@ impl FoilApp {
         let colors = palette(cx);
         let dock = column()
             .id("clip-editor")
-            .w(unit(l.work))
+            .w(unit(l.dock_width))
             .h(unit(l.dock))
             .flex_none()
             .overflow_hidden()
@@ -136,13 +136,13 @@ impl FoilApp {
         let wave_handles = self.fade_handles(
             clip,
             beats.clone(),
-            l.work - gutter(l.work),
+            l.dock_width - gutter(l.dock_width),
             [0.; 2],
             &cx.weak_entity(),
             cx,
         );
         let device_width = f64::from(
-            f32::from(unit(l.work - gutter(l.work)).to_pixels(window.rem_size()))
+            f32::from(unit(l.dock_width - gutter(l.dock_width)).to_pixels(window.rem_size()))
                 * window.scale_factor(),
         );
         let wav = WaveSpan::new(clip, &beats, beats.clone(), device_width);
@@ -198,7 +198,7 @@ impl FoilApp {
                 .children(wave_handles.map(|handles| {
                     div()
                         .absolute()
-                        .left(unit(gutter(l.work)))
+                        .left(unit(gutter(l.dock_width)))
                         .right_0()
                         .top(unit(24.))
                         .bottom_0()

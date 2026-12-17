@@ -189,7 +189,7 @@ impl FoilApp {
             return;
         };
         let bank = Bank::new(
-            self.layout(window).work,
+            self.layout(window).dock_width,
             self.session.channels().len() - 1,
             self.mixer.first,
         );
@@ -250,7 +250,7 @@ impl FoilApp {
         let height = layout.dock - if overview { MIX_OVERVIEW_HEIGHT } else { 0. };
         let density = Density::for_height(height);
         let channels = self.session.channels();
-        let bank = Bank::new(layout.work, channels.len() - 1, self.mixer.first);
+        let bank = Bank::new(layout.dock_width, channels.len() - 1, self.mixer.first);
         let review = self.session.review(self.transport.beat);
         let strip_size = size(MIX_STRIP_WIDTH, height);
         let mut strips = row().items_stretch().flex_1().min_h_0();

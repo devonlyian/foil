@@ -1,0 +1,571 @@
+use std::{fs, path::Path};
+
+use foil_dsp::wav::{SampleFormat, WavInfo, WavReader};
+use foil_project::session::{
+    ChannelId, Command, CompSelection, Param, PcmFormat, Placement, RecordedPass, RecordedTrack,
+    midi::{MidiClipInput, NoteInput},
+    storage::{read_project, write_recovery},
+};
+
+use super::*;
+use crate::{project::tests::*, streaming::PAGE_FRAMES};
+
+fn settings(range: Option<Range<Time>>, rate_hz: u32, depth: ExportDepth) -> ExportSettings {
+    ExportSettings {
+        range,
+        rate_hz,
+        depth,
+    }
+}
+
+fn job(session: &Session, settings: &ExportSettings) -> ExportJob {
+    match ExportJob::prepare(session, settings) {
+        Ok(job) => job,
+        Err(error) => panic!("export was refused: {error}"),
+    }
+}
+
+fn refused(session: &Session, settings: &ExportSettings) -> ExportError {
+    match ExportJob::prepare(session, settings) {
+        Ok(_) => panic!("export was not refused"),
+        Err(error) => error,
+    }
+}
+
+fn run(job: ExportJob, path: &Path) -> Result<ExportSummary, ExportError> {
+    let mut run = job.start(path, None)?;
+    while !run.is_complete() {
+        run = run.advance(4_097)?;
+    }
+    run.finish()
+}
+
+fn read_wav(path: &Path) -> (WavInfo, Vec<[f32; 2]>) {
+    let mut reader = WavReader::open(path).unwrap();
+    let info = *reader.info();
+    assert_eq!(info.channels, 2);
+    let mut frames = vec![[0.0; 2]; info.frame_count as usize];
+    assert_eq!(
+        reader.read_at(0, frames.as_flattened_mut()).unwrap(),
+        frames.len()
+    );
+    (info, frames)
+}
+
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn sources(session: &Session) -> Vec<ChannelId> {
+    session
+        .channels()
+        .iter()
+        .map(|channel| channel.id())
+        .filter(|id| id.is_source())
+        .collect()
+}
+
+fn session_with(sources: Vec<foil_project::session::SourceInfo>) -> Session {
+    let mut session = Session::empty();
+    import(&mut session, sources, Time::ZERO, Placement::SeparateTracks);
+    session
+}
+
+#[test]
+fn fade_export_matches_seek_at_both_rates_without_mutating_wav_sources() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let dir = tempfile::tempdir().unwrap();
+    let (session, _, originals) = fade_project(dir.path());
+    let hash = |path: &Path| {
+        let mut digest = DefaultHasher::new();
+        fs::read(path).unwrap().hash(&mut digest);
+        digest.finish()
+    };
+    let before = originals.each_ref().map(|path| hash(path));
+    for hz in [44_100, 48_000] {
+        let start = Time::from_frames(1991, RATE_HZ).unwrap();
+        let stop = Time::from_frames(2157, RATE_HZ).unwrap();
+        let path = dir.path().join(format!("fade-{hz}.wav"));
+        let export = settings(Some(start..stop), hz, ExportDepth::Float32);
+        run(job(&session, &export), &path).unwrap();
+        let first = start.frame_at(hz).unwrap();
+        let frames = (stop.frame_at(hz).unwrap() - first) as usize;
+        assert_audio(
+            &read_wav(&path).1,
+            &render_from(&session, hz, first)[..frames],
+        );
+    }
+    assert_eq!(originals.each_ref().map(|path| hash(path)), before);
+}
+
+#[test]
+fn float_export_matches_playback_at_44_1_and_48_khz() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_wav(&dir.path().join("a.wav"), 44_100, 22_050, ramp);
+    let b = write_wav(&dir.path().join("b.wav"), RATE_HZ, 30_000, |_| {
+        [8192, -4096]
+    });
+    let mut session = session_with(vec![a, b]);
+    let tracks = sources(&session);
+    for (param, value) in [
+        (Param::Gain(tracks[0]), -6.),
+        (Param::Pan(tracks[1]), 40.),
+        (Param::Gain(ChannelId::Master), -3.),
+    ] {
+        session.execute(Command::Set(param, value)).unwrap();
+    }
+    for hz in [44_100, 48_000] {
+        let path = dir.path().join(format!("mix {hz}.wav"));
+        let summary = run(
+            job(&session, &settings(None, hz, ExportDepth::Float32)),
+            &path,
+        )
+        .unwrap();
+        let (info, exported) = read_wav(&path);
+        let frames = session.end_time().frame_at(hz).unwrap();
+        assert_eq!(info.sample_rate_hz, hz);
+        assert_eq!(info.sample_format, SampleFormat::Float32);
+        assert_eq!(info.frame_count, frames);
+        assert_eq!(summary.frame_count, frames);
+        assert!(!summary.clipped());
+        assert_audio(&exported, &render_from(&session, hz, 0));
+    }
+}
+
+#[test]
+fn midi_wav_export_uses_the_same_partial_render_and_mix() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = write_wav(&dir.path().join("guide.wav"), RATE_HZ, RATE_HZ, |_| {
+        [4096, -8192]
+    });
+    let guide = session_with(vec![wav.clone()]);
+    let mut session = session_with(vec![wav]);
+    add_piano(
+        &mut session,
+        MidiClipInput::new(
+            "Piano",
+            0,
+            1920,
+            vec![NoteInput::new(0, 69, 0, 1440, 127)],
+            vec![],
+        ),
+    );
+    let tracks = sources(&session);
+    for hz in [44_100, 48_000] {
+        let first = 4097;
+        let last = 20_000;
+        let at = |frame| Time::from_frames(frame, hz).unwrap();
+        let settings = settings(Some(at(first)..at(last)), hz, ExportDepth::Float32);
+        let path = dir.path().join(format!("piano {hz}.wav"));
+        let baseline = render_from(&session, hz, 0);
+        run(job(&session, &settings), &path).unwrap();
+        assert_audio(&read_wav(&path).1, &baseline[first as usize..last as usize]);
+        assert!(baseline.iter().any(|frame| (*frame)[0] != 0.125));
+
+        session.execute(Command::Mute(tracks[1])).unwrap();
+        run(job(&session, &settings), &path).unwrap();
+        let guide_pcm = render_from(&guide, hz, first);
+        assert_audio(&read_wav(&path).1, &guide_pcm[..(last - first) as usize]);
+        session.execute(Command::Mute(tracks[1])).unwrap();
+
+        session.execute(Command::Solo(tracks[1])).unwrap();
+        run(job(&session, &settings), &path).unwrap();
+        for ((solo, mixed), guide) in read_wav(&path)
+            .1
+            .into_iter()
+            .zip(&baseline[first as usize..last as usize])
+            .zip(guide_pcm)
+        {
+            assert!((solo[0] + guide[0] - mixed[0]).abs() <= 1e-6);
+            assert!((solo[1] + guide[1] - mixed[1]).abs() <= 1e-6);
+        }
+        session.execute(Command::Solo(tracks[1])).unwrap();
+    }
+}
+
+#[test]
+fn only_the_active_comp_plays_and_exports_after_reopening() {
+    const LENGTH: u64 = 257;
+    let dir = tempfile::tempdir().unwrap();
+    let source = |name, sample: [f32; 2]| {
+        let path = dir.path().join(name);
+        let mut writer = WavWriter::new(
+            File::create(&path).unwrap(),
+            WavSpec {
+                sample_rate_hz: RATE_HZ,
+                sample_format: SampleFormat::Float32,
+                frame_count: LENGTH * 2,
+            },
+        )
+        .unwrap();
+        writer.write_frames(&[sample; LENGTH as usize]).unwrap();
+        writer
+            .write_frames(&[[-sample[1], -sample[0]]; LENGTH as usize])
+            .unwrap();
+        drop(writer.finish().unwrap());
+        let path = path.canonicalize().unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        foil_project::session::SourceInfo::new(
+            path,
+            meta.len(),
+            meta.modified().unwrap(),
+            RATE_HZ,
+            2,
+            LENGTH * 2,
+            PcmFormat::F32,
+        )
+    };
+    let first = source("a.wav", [0.25, -0.125]);
+    let other = source("b.wav", [0.25, -0.5]);
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = sources(&session)[0];
+    for (source, source_start, active) in [
+        (first.clone(), Time::ZERO, true),
+        (other.clone(), time(LENGTH), false),
+    ] {
+        let pass = RecordedPass::new(
+            session.origin(),
+            session.revision(),
+            Time::ZERO..time(LENGTH),
+            vec![RecordedTrack::new(track, source, source_start)],
+        )
+        .with_activation(active);
+        session.execute(Command::RecordPass(pass)).unwrap();
+    }
+
+    let settings = settings(None, RATE_HZ, ExportDepth::Float32);
+    let baseline = dir.path().join("baseline.wav");
+    let snapshot = session.to_project_file().unwrap();
+    let offline =
+        Session::from_project_file(snapshot, None, vec![Some(first.clone()), None]).unwrap();
+    let err = job(&offline, &settings)
+        .start(other.path(), None)
+        .err()
+        .unwrap();
+    assert!(matches!(err, ExportError::SourceMedia));
+    run(job(&offline, &settings), &baseline).unwrap();
+    assert_eq!(read_wav(&baseline).1, vec![[0.25, -0.125]; LENGTH as usize]);
+
+    let cut = 113;
+    let selection = CompSelection::new(&session, session.takes()[1].id(), time(cut)..time(LENGTH));
+    session.execute(Command::Comp(selection)).unwrap();
+    let saved = dir.path().join("song.foil-recovery");
+    write_recovery(session.to_project_file().unwrap(), &saved, saved.parent()).unwrap();
+    let file = read_project(&saved).unwrap();
+    let resolved = file.resolve_media(saved.parent(), |path| {
+        [&first, &other]
+            .into_iter()
+            .find(|source| source.path() == path)
+            .cloned()
+    });
+    let restored = Session::from_project_file(file, saved.parent(), resolved).unwrap();
+    let exported = dir.path().join("comp.wav");
+    run(job(&restored, &settings), &exported).unwrap();
+    let (_, samples) = read_wav(&exported);
+    let [fade] = restored.crossfades() else {
+        panic!("the comp transition must survive reload")
+    };
+    assert_eq!(
+        Time::from_ticks(fade.before_ticks)
+            .frame_at(RATE_HZ)
+            .unwrap(),
+        cut
+    );
+    assert_eq!(
+        Time::from_ticks(fade.after_ticks)
+            .frame_at(RATE_HZ)
+            .unwrap(),
+        240 - cut
+    );
+    // The 113-frame left body shifts the full 5 ms transition toward the right.
+    let expected: Vec<_> = (0..LENGTH)
+        .map(|frame| {
+            let phase = std::f64::consts::FRAC_PI_2 * frame.min(239) as f64 / 239.;
+            let value = (0.25 * phase.cos() + 0.5 * phase.sin()) as f32;
+            [value, -value / 2.]
+        })
+        .collect();
+    assert_audio(&samples, &expected);
+    assert_audio(&samples, &render_from(&restored, RATE_HZ, 0));
+}
+
+#[test]
+fn pcm16_export_of_a_unity_stereo_mix_is_bit_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.wav");
+    let session = session_with(vec![write_wav(&source, RATE_HZ, 9_000, ramp)]);
+    let path = dir.path().join("mix.wav");
+    run(
+        job(&session, &settings(None, RATE_HZ, ExportDepth::Pcm16)),
+        &path,
+    )
+    .unwrap();
+    let exported = fs::read(&path).unwrap();
+    assert_eq!(exported.len(), 44 + 36_000);
+    assert_eq!(exported[44..], fs::read(&source).unwrap()[44..]);
+}
+
+#[test]
+fn range_export_covers_the_requested_frames_and_pads_past_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = session_with(vec![write_wav(
+        &dir.path().join("source.wav"),
+        RATE_HZ,
+        48_000,
+        |_| [8192, -4096],
+    )]);
+    let path = dir.path().join("range.wav");
+    let range = Some(time(12_000)..time(60_000));
+    run(
+        job(&session, &settings(range, RATE_HZ, ExportDepth::Float32)),
+        &path,
+    )
+    .unwrap();
+    let (info, exported) = read_wav(&path);
+    assert_eq!(info.frame_count, 48_000);
+    assert!(
+        exported[..36_000]
+            .iter()
+            .all(|&frame| frame == [0.25, -0.125])
+    );
+    assert!(exported[36_000..].iter().all(|&frame| frame == [0.0; 2]));
+
+    let empty = Some(time(12_000)..time(12_000));
+    assert!(matches!(
+        refused(&session, &settings(empty, RATE_HZ, ExportDepth::Float32)),
+        ExportError::EmptyRange
+    ));
+}
+
+#[test]
+fn pcm_clips_like_playback_and_float_keeps_the_overshoot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = session_with(vec![write_wav(
+        &dir.path().join("loud.wav"),
+        RATE_HZ,
+        4_800,
+        |_| [24_576, -24_576],
+    )]);
+    let track = sources(&session)[0];
+    session
+        .execute(Command::Set(Param::Gain(track), 6.))
+        .unwrap();
+    let expected = 0.75 * 10f32.powf(6.0 / 20.0);
+
+    let pcm = dir.path().join("pcm.wav");
+    let summary = run(
+        job(&session, &settings(None, RATE_HZ, ExportDepth::Pcm24)),
+        &pcm,
+    )
+    .unwrap();
+    assert!(summary.clipped());
+    assert!((summary.peak - expected).abs() <= 1e-5, "{}", summary.peak);
+    let (_, exported) = read_wav(&pcm);
+    assert!(
+        exported
+            .iter()
+            .all(|&frame| frame == [8_388_607.0 / 8_388_608.0, -1.0])
+    );
+
+    let float = dir.path().join("float.wav");
+    let summary = run(
+        job(&session, &settings(None, RATE_HZ, ExportDepth::Float32)),
+        &float,
+    )
+    .unwrap();
+    assert!(!summary.clipped());
+    let (_, exported) = read_wav(&float);
+    assert!(exported.iter().all(|frame| {
+        (frame[0] - expected).abs() <= 1e-5 && (frame[1] + expected).abs() <= 1e-5
+    }));
+}
+
+#[test]
+fn refusals_happen_before_any_file_is_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.wav");
+    let info = write_wav(&source, RATE_HZ, 4_800, ramp);
+    let original = fs::read(&source).unwrap();
+    let before = entries(dir.path());
+    let whole = settings(None, RATE_HZ, ExportDepth::Pcm24);
+
+    assert!(matches!(
+        refused(&Session::empty(), &whole),
+        ExportError::Empty
+    ));
+
+    let mut muted = session_with(vec![info.clone()]);
+    muted.execute(Command::Mute(ChannelId::Master)).unwrap();
+    assert!(matches!(refused(&muted, &whole), ExportError::MasterMuted));
+
+    let session = session_with(vec![info]);
+    let missing =
+        Session::from_project_file(session.to_project_file().unwrap(), None, vec![None]).unwrap();
+    assert!(matches!(
+        refused(&missing, &whole),
+        ExportError::MissingMedia { count: 1 }
+    ));
+
+    assert!(matches!(
+        refused(&session, &settings(None, 22_050, ExportDepth::Pcm24)),
+        ExportError::Rate(22_050)
+    ));
+
+    let error = run(job(&session, &whole), &source).err().unwrap();
+    assert!(matches!(error, ExportError::SourceMedia), "{error}");
+    assert_eq!(fs::read(&source).unwrap(), original);
+    assert_eq!(entries(dir.path()), before);
+}
+
+#[test]
+fn a_failed_discarded_or_dropped_export_leaves_the_destination_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("원본 source.wav");
+    let session = session_with(vec![write_wav(&source, RATE_HZ, 48_000, ramp)]);
+    let destination = dir.path().join("mix.wav");
+    fs::write(&destination, b"keep me").unwrap();
+    let whole = settings(None, RATE_HZ, ExportDepth::Pcm24);
+    let records = tempfile::tempdir().unwrap();
+    let journal = ExportJournal::new(records.path().to_owned());
+    let assert_untouched = || {
+        assert_eq!(fs::read(&destination).unwrap(), b"keep me");
+        let names = entries(dir.path());
+        assert!(
+            names.iter().all(|name| !name.contains(".tmp-")),
+            "{names:?}"
+        );
+        // A settled export leaves nothing for the next launch to sweep.
+        assert_eq!(entries(records.path()), Vec::<String>::new());
+    };
+
+    let run = job(&session, &whole)
+        .start(&destination, Some(&journal))
+        .unwrap();
+    assert_eq!(entries(records.path()).len(), 1);
+    run.advance(PAGE_FRAMES as u64).unwrap().discard().unwrap();
+    assert_untouched();
+
+    let run = job(&session, &whole)
+        .start(&destination, Some(&journal))
+        .unwrap();
+    drop(run.advance(PAGE_FRAMES as u64).unwrap());
+    assert_untouched();
+
+    let run = job(&session, &whole)
+        .start(&destination, Some(&journal))
+        .unwrap();
+    let run = run.advance(PAGE_FRAMES as u64).unwrap();
+    assert_eq!(run.done_frames(), PAGE_FRAMES as u64);
+    let moved = dir.path().join("moved.wav");
+    fs::rename(&source, &moved).unwrap();
+    let error = run.advance(PAGE_FRAMES as u64).err().unwrap();
+    assert!(
+        matches!(&error, ExportError::Media(message) if message.contains("원본 source.wav")),
+        "{error}"
+    );
+    assert_untouched();
+}
+
+#[test]
+fn the_next_sweep_removes_what_a_killed_export_left_and_spares_running_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = session_with(vec![write_wav(
+        &dir.path().join("source.wav"),
+        RATE_HZ,
+        48_000,
+        ramp,
+    )]);
+    let records = tempfile::tempdir().unwrap();
+    let journal = ExportJournal::new(records.path().to_owned());
+    let whole = settings(None, RATE_HZ, ExportDepth::Pcm24);
+
+    // A killed process releases its lock but leaves the record and the unfinished file.
+    let killed = dir.path().join(".killed.wav.tmp-4242-7");
+    fs::write(&killed, b"partial").unwrap();
+    journal.record_killed_export(&killed).unwrap();
+    // A record never names a user's file for deletion, whatever it says.
+    let kept = dir.path().join("mix.wav");
+    fs::write(&kept, b"keep me").unwrap();
+    journal.record_killed_export(&kept).unwrap();
+
+    let running = job(&session, &whole)
+        .start(&dir.path().join("running.wav"), Some(&journal))
+        .unwrap()
+        .advance(PAGE_FRAMES as u64)
+        .unwrap();
+    let running_temp = entries(dir.path())
+        .into_iter()
+        .find(|name| name.starts_with(".running.wav.tmp-"))
+        .unwrap();
+
+    let leftovers = journal.sweep();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    assert!(!killed.exists());
+    assert_eq!(fs::read(&kept).unwrap(), b"keep me");
+    assert!(dir.path().join(&running_temp).exists());
+    assert_eq!(entries(records.path()).len(), 1);
+
+    let mut running = running;
+    while !running.is_complete() {
+        running = running.advance(48_000).unwrap();
+    }
+    running.finish().unwrap();
+    assert_eq!(entries(records.path()), Vec::<String>::new());
+}
+
+#[test]
+fn a_sweep_removes_a_record_a_crash_left_while_writing_it_but_spares_a_live_writer() {
+    use std::{fs::File, time::SystemTime};
+
+    let records = tempfile::tempdir().unwrap();
+    let journal = ExportJournal::new(records.path().to_owned());
+    let writing = |name: &str, age| {
+        let path = records
+            .path()
+            .join(format!("{name}.{}", journal::WRITING_EXTENSION));
+        let file = File::create_new(&path).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+        file
+    };
+    let stale = journal::WRITING_STALE_AFTER * 2;
+    drop(writing("crashed", stale));
+    // A writer is unlocked only for the instant after creating its record.
+    drop(writing("creating", std::time::Duration::ZERO));
+    let held = writing("held", stale);
+    held.try_lock().unwrap();
+
+    let leftovers = journal.sweep();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    assert_eq!(
+        entries(records.path()),
+        [
+            format!("creating.{}", journal::WRITING_EXTENSION),
+            format!("held.{}", journal::WRITING_EXTENSION),
+        ]
+    );
+}
+
+#[test]
+fn a_sweep_reports_a_file_it_cannot_remove_and_keeps_its_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = tempfile::tempdir().unwrap();
+    let journal = ExportJournal::new(records.path().to_owned());
+    // A non-empty directory under the unfinished file's name cannot be removed as a file.
+    let stuck = dir.path().join(".stuck.wav.tmp-4242-9");
+    fs::create_dir(&stuck).unwrap();
+    fs::write(stuck.join("inside"), b"x").unwrap();
+    journal.record_killed_export(&stuck).unwrap();
+
+    for _ in 0..2 {
+        let leftovers = journal.sweep();
+        assert_eq!(leftovers.len(), 1, "{leftovers:?}");
+        assert_eq!(leftovers[0].path, stuck);
+        assert_eq!(entries(records.path()).len(), 1);
+    }
+}

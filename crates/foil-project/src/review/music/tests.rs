@@ -1,0 +1,537 @@
+use std::path::Path;
+
+use super::*;
+use crate::{
+    session::{
+        Command, ImportBatch, Placement, RecordedPass, RecordedTrack, Session,
+        editing::{ClipEdit, Operation, Selection},
+        media::{MediaRelink, RelinkAction},
+        midi::{
+            CcInput, MidiChange, MidiClipInput, MidiEdit, MidiOp, MidiRecordMode, MidiRecordedPass,
+            NoteInput,
+        },
+    },
+    time::TICKS_PER_SECOND,
+};
+
+fn seconds(value: u64) -> Time {
+    Time::from_ticks(value * TICKS_PER_SECOND)
+}
+
+fn midi(session: &mut Session, operations: Vec<MidiOp>) {
+    session
+        .execute(Command::Midi(MidiEdit::new(session, operations)))
+        .unwrap();
+}
+
+fn clip_edit(session: &mut Session, operation: Operation) {
+    session
+        .execute(Command::EditClips(ClipEdit::new(session, operation)))
+        .unwrap();
+}
+
+fn piano_clip(start_pulse: u64, notes: Vec<NoteInput>, cc: Vec<CcInput>) -> MidiOp {
+    MidiOp::AddTrack {
+        name: "Piano".into(),
+        clips: vec![MidiClipInput::new("Phrase", start_pulse, 960, notes, cc)],
+    }
+}
+
+fn note(pulse: u64, velocity: u8) -> NoteInput {
+    NoteInput::new(0, 60, pulse, 120, velocity)
+}
+
+fn first_note(session: &Session) -> (ChannelId, ClipId, EventId) {
+    let clip = &session.clips()[0];
+    let Material::Midi(phrase) = clip.material() else {
+        panic!("expected a MIDI clip")
+    };
+    (clip.channel(), clip.id(), phrase.notes()[0].id)
+}
+
+fn range(side: Option<&ChangeSide>) -> &MusicRange {
+    side.and_then(|side| side.range.as_ref()).unwrap()
+}
+
+fn pulses(tempo: &TempoMap, start: u64, end: u64) -> MusicRange {
+    MusicRange::new(
+        tempo.time_at_pulse(start).unwrap()..tempo.time_at_pulse(end).unwrap(),
+        Some(start..end),
+    )
+}
+
+fn wav(path: &str, modified: SystemTime) -> SourceInfo {
+    let base = Path::new(if cfg!(windows) { "C:\\" } else { "/" });
+    SourceInfo::new(
+        base.join(path),
+        58 + 4 * 48_000 * 2 * 4,
+        modified,
+        48_000,
+        2,
+        48_000 * 4,
+        PcmFormat::F32,
+    )
+}
+
+fn import(session: &mut Session) -> ClipId {
+    session
+        .execute(Command::Import(ImportBatch::new(
+            session.origin(),
+            session.revision(),
+            vec![wav("take.wav", SystemTime::UNIX_EPOCH)],
+            Time::ZERO,
+            Placement::SeparateTracks,
+        )))
+        .unwrap();
+    session.clips()[0].id()
+}
+
+#[test]
+fn music_note_velocity_and_movement_keep_the_event_id() {
+    let mut session = Session::empty();
+    midi(
+        &mut session,
+        vec![piano_clip(960, vec![note(100, 64)], vec![])],
+    );
+    let (track, clip, event) = first_note(&session);
+    let initial = session.song_snapshot();
+    midi(
+        &mut session,
+        vec![MidiOp::Patch {
+            clip,
+            changes: vec![MidiChange::UpdateNote(event, note(100, 100))],
+        }],
+    );
+    let louder = session.song_snapshot();
+    let changes = compare(&initial, &louder);
+    let [row] = changes.as_slice() else {
+        panic!("one velocity row: {changes:?}")
+    };
+    assert_eq!(
+        row.key(),
+        MusicChangeKey::Note(event, NoteProperty::Velocity)
+    );
+    assert_eq!(row.kind(), MusicChangeKind::Changed);
+    for (side, velocity) in [(row.before(), 64), (row.after(), 100)] {
+        let side = side.unwrap();
+        assert_eq!(side.track, Some(track));
+        assert!(
+            matches!(side.value, MusicValue::Note { clip: owner, note } if owner == clip && note.velocity == velocity)
+        );
+        assert_eq!(
+            side.range.as_ref(),
+            Some(&pulses(session.tempo(), 1060, 1180))
+        );
+    }
+    midi(
+        &mut session,
+        vec![MidiOp::Patch {
+            clip,
+            changes: vec![MidiChange::UpdateNote(event, note(320, 100))],
+        }],
+    );
+    let moved = session.song_snapshot();
+    let changes = compare(&louder, &moved);
+    let [row] = changes.as_slice() else {
+        panic!("one move row: {changes:?}")
+    };
+    assert_eq!(
+        row.key(),
+        MusicChangeKey::Note(event, NoteProperty::Position)
+    );
+    assert_eq!(row.kind(), MusicChangeKind::Changed);
+    assert_eq!(compare(&moved, &louder)[0].key(), row.key());
+    assert_eq!(range(row.before()), &pulses(session.tempo(), 1060, 1180));
+    assert_eq!(range(row.after()), &pulses(session.tempo(), 1280, 1400));
+    assert_eq!(
+        affected(&changes).time,
+        Some(pulses(session.tempo(), 1060, 1400).time)
+    );
+    assert_eq!(affected(&changes).tracks, BTreeSet::from([track]));
+}
+
+#[test]
+fn music_added_instrument_includes_clip_and_notes_and_pure_tempo_edit_is_global() {
+    let mut session = Session::empty();
+    let empty = session.song_snapshot();
+    midi(
+        &mut session,
+        vec![piano_clip(960, vec![note(0, 84), note(400, 70)], vec![])],
+    );
+    let old = session.song_snapshot();
+    let (track, clip, first) = first_note(&session);
+    let changes = compare(&empty, &old);
+    assert_eq!(
+        changes.iter().map(MusicChange::key).collect::<Vec<_>>(),
+        [
+            MusicChangeKey::Channel(track, ChannelProperty::Presence),
+            MusicChangeKey::Clip(clip, ClipProperty::Presence),
+            MusicChangeKey::Note(first, NoteProperty::Presence),
+            MusicChangeKey::Note(EventId(first.0 + 1), NoteProperty::Presence),
+        ]
+    );
+    assert!(
+        changes
+            .iter()
+            .all(|row| row.kind() == MusicChangeKind::Added && row.before().is_none())
+    );
+    assert_eq!(
+        range(changes[1].after()),
+        &pulses(session.tempo(), 960, 1920)
+    );
+    assert!(
+        compare(&old, &empty)
+            .iter()
+            .all(|row| row.kind() == MusicChangeKind::Removed && row.after().is_none())
+    );
+
+    session.execute(Command::SetTempo(60)).unwrap();
+    let changes = compare(&old, &session.song_snapshot());
+    let [row] = changes.as_slice() else {
+        panic!("only tempo was edited: {changes:?}")
+    };
+    assert_eq!(row.key(), MusicChangeKey::Tempo);
+    assert_eq!(
+        row.before().unwrap().value,
+        MusicValue::Tempo(TempoMap::audio())
+    );
+    assert_eq!(
+        row.after().unwrap().value,
+        MusicValue::Tempo(*session.tempo())
+    );
+    assert_eq!(range(row.before()).time, Time::ZERO..seconds(1));
+    assert_eq!(range(row.after()).time, Time::ZERO..seconds(2));
+    assert_eq!(affected(&changes).tracks, BTreeSet::from([track]));
+}
+
+#[test]
+fn music_fade_and_crossfade_report_only_the_affected_edges() {
+    let mut session = Session::empty();
+    let left = import(&mut session);
+    let before = session.song_snapshot();
+    let fade = Time::from_ticks(TICKS_PER_SECOND / 4);
+    clip_edit(
+        &mut session,
+        Operation::SetFades {
+            clip: left,
+            fade_in: fade,
+            fade_out: Time::ZERO,
+        },
+    );
+    let changes = compare(&before, &session.song_snapshot());
+    let [row] = changes.as_slice() else {
+        panic!("only fade-in was edited: {changes:?}")
+    };
+    assert_eq!(row.key(), MusicChangeKey::Clip(left, ClipProperty::FadeIn));
+    assert_eq!(row.before().unwrap().value, MusicValue::Fade(Time::ZERO));
+    assert_eq!(row.after().unwrap().value, MusicValue::Fade(fade));
+    assert_eq!(affected(&changes).time, Some(Time::ZERO..fade));
+
+    clip_edit(
+        &mut session,
+        Operation::Split {
+            clips: vec![left],
+            at: seconds(2),
+        },
+    );
+    let right = session.clips()[1].id();
+    let before = session.song_snapshot();
+    let half = TICKS_PER_SECOND / 100;
+    clip_edit(
+        &mut session,
+        Operation::SetCrossfade {
+            left,
+            right,
+            duration: Time::from_ticks(2 * half),
+        },
+    );
+    let changes = compare(&before, &session.song_snapshot());
+    let [row] = changes.as_slice() else {
+        panic!("only the crossfade was added: {changes:?}")
+    };
+    assert_eq!(row.kind(), MusicChangeKind::Added);
+    assert_eq!(row.key(), MusicChangeKey::Crossfade(left, right));
+    assert_eq!(
+        row.after().unwrap().value,
+        MusicValue::Crossfade(session.crossfades()[0])
+    );
+    assert_eq!(
+        range(row.after()).time,
+        Time::from_ticks(seconds(2).ticks() - half)..Time::from_ticks(seconds(2).ticks() + half)
+    );
+}
+
+#[test]
+fn music_mixer_gain_and_cross_track_move_report_their_track_scopes() {
+    let mut session = Session::empty();
+    let clip = import(&mut session);
+    let old_track = session.clips()[0].channel();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let new_track = session.channels()[1].id();
+    let initial = session.song_snapshot();
+    let gain = Param::Gain(old_track);
+    session.execute(Command::Set(gain, -6.)).unwrap();
+    let changed = session.song_snapshot();
+    let changes = compare(&initial, &changed);
+    let [row] = changes.as_slice() else {
+        panic!("one gain edit: {changes:?}")
+    };
+    assert_eq!(
+        row.key(),
+        MusicChangeKey::Channel(old_track, ChannelProperty::Value(gain))
+    );
+    assert_eq!(row.before().unwrap().value, MusicValue::Level(0.));
+    assert_eq!(row.after().unwrap().value, MusicValue::Level(-6.));
+    assert_eq!(range(row.after()).time, Time::ZERO..seconds(4));
+
+    clip_edit(
+        &mut session,
+        Operation::Move {
+            selection: Selection::Clips(vec![clip]),
+            at: seconds(1),
+            track: new_track,
+        },
+    );
+    let changes = compare(&changed, &session.song_snapshot());
+    let [row] = changes.as_slice() else {
+        panic!("one move edit: {changes:?}")
+    };
+    assert_eq!(
+        row.key(),
+        MusicChangeKey::Clip(clip, ClipProperty::Position)
+    );
+    assert_eq!(
+        affected(&changes).tracks,
+        BTreeSet::from([old_track, new_track])
+    );
+    assert_eq!(affected(&changes).time, Some(Time::ZERO..seconds(5)));
+}
+
+#[test]
+fn music_solo_covers_other_routes_while_mute_targets_its_track() {
+    let mut session = Session::empty();
+    midi(
+        &mut session,
+        vec![
+            piano_clip(960, vec![note(0, 96)], vec![]),
+            piano_clip(4800, vec![note(0, 96)], vec![]),
+        ],
+    );
+    let tracks = [session.channels()[0].id(), session.channels()[1].id()];
+    let before = session.song_snapshot();
+    session.execute(Command::Solo(tracks[0])).unwrap();
+    let solo = session.song_snapshot();
+    let changes = compare(&before, &solo);
+    let [row] = changes.as_slice() else {
+        panic!("one solo edit: {changes:?}");
+    };
+    assert_eq!(
+        row.key(),
+        MusicChangeKey::Channel(tracks[0], ChannelProperty::Solo)
+    );
+    assert_eq!(row.before().unwrap().value, MusicValue::Toggle(false));
+    assert_eq!(row.after().unwrap().value, MusicValue::Toggle(true));
+    assert_eq!(affected(&changes).tracks, BTreeSet::from(tracks));
+    assert_eq!(
+        affected(&changes).time,
+        Some(pulses(session.tempo(), 960, 5760).time)
+    );
+
+    session.execute(Command::Mute(tracks[0])).unwrap();
+    let changes = compare(&solo, &session.song_snapshot());
+    let [row] = changes.as_slice() else {
+        panic!("one mute edit: {changes:?}");
+    };
+    assert_eq!(
+        row.key(),
+        MusicChangeKey::Channel(tracks[0], ChannelProperty::Mute)
+    );
+    assert_eq!(row.before().unwrap().value, MusicValue::Toggle(false));
+    assert_eq!(row.after().unwrap().value, MusicValue::Toggle(true));
+    assert_eq!(affected(&changes).tracks, BTreeSet::from([tracks[0]]));
+    assert_eq!(range(row.after()), &pulses(session.tempo(), 960, 1920));
+}
+
+#[test]
+fn music_relink_ignores_path_only_but_not_a_changed_fingerprint() {
+    let mut session = Session::empty();
+    let clip = import(&mut session);
+    let Material::Wav(media) = *session.clips()[0].material() else {
+        panic!("expected WAV")
+    };
+    let original = session.song_snapshot();
+    let epoch = SystemTime::UNIX_EPOCH;
+    let relocate = |session: &mut Session, name, modified| {
+        session
+            .execute(Command::RelinkMedia(MediaRelink::new(
+                session,
+                RelinkAction::Locate,
+                vec![(media, wav(name, modified))],
+            )))
+            .unwrap();
+    };
+    relocate(&mut session, "moved.wav", epoch);
+    let relocated = session.song_snapshot();
+    assert!(compare(&original, &relocated).is_empty());
+    relocate(
+        &mut session,
+        "replacement.wav",
+        epoch + std::time::Duration::from_secs(60),
+    );
+    let changes = compare(&relocated, &session.song_snapshot());
+    let [row] = changes.as_slice() else {
+        panic!("changed source: {changes:?}")
+    };
+    assert_eq!(row.key(), MusicChangeKey::Clip(clip, ClipProperty::Source));
+    assert_eq!(row.kind(), MusicChangeKind::Changed);
+}
+
+#[test]
+fn music_cc_ranges_follow_the_same_channel_controller_to_its_next_point() {
+    let mut session = Session::empty();
+    let cc = vec![
+        CcInput::new(0, 64, 100, 127),
+        CcInput::new(1, 64, 150, 0),
+        CcInput::new(0, 7, 200, 100),
+        CcInput::new(0, 64, 450, 0),
+    ];
+    midi(&mut session, vec![piano_clip(960, vec![], cc)]);
+    let clip = &session.clips()[0];
+    let id = clip.id();
+    let Material::Midi(phrase) = clip.material() else {
+        panic!("expected MIDI")
+    };
+    let (first, last) = (phrase.cc()[0].id, phrase.cc()[3].id);
+    let initial = session.song_snapshot();
+    midi(
+        &mut session,
+        vec![MidiOp::Patch {
+            clip: id,
+            changes: vec![
+                MidiChange::UpdateCc(first, CcInput::new(0, 64, 100, 0)),
+                MidiChange::Delete(last),
+            ],
+        }],
+    );
+    let changes = compare(&initial, &session.song_snapshot());
+    let [value, removed] = changes.as_slice() else {
+        panic!("CC edits: {changes:?}")
+    };
+    assert_eq!(value.key(), MusicChangeKey::Cc(first, CcProperty::Value));
+    assert_eq!(range(value.before()), &pulses(session.tempo(), 1060, 1410));
+    assert_eq!(range(value.after()), &pulses(session.tempo(), 1060, 1920));
+    assert_eq!(
+        removed.key(),
+        MusicChangeKey::Cc(last, CcProperty::Presence)
+    );
+    assert_eq!(removed.kind(), MusicChangeKind::Removed);
+    assert_eq!(
+        range(removed.before()),
+        &pulses(session.tempo(), 1410, 1920)
+    );
+}
+
+#[test]
+fn music_rows_order_by_track_then_time_then_id() {
+    let mut session = Session::empty();
+    let empty = session.song_snapshot();
+    midi(
+        &mut session,
+        vec![
+            piano_clip(960, vec![note(400, 60), note(0, 61), note(0, 62)], vec![]),
+            piano_clip(0, vec![note(0, 63)], vec![]),
+        ],
+    );
+    let song = session.song_snapshot();
+    let (a, b) = (session.channels()[0].id(), session.channels()[1].id());
+    let note_order = |rows: &[MusicChange]| {
+        rows.iter()
+            .filter_map(|row| match row.key() {
+                MusicChangeKey::Note(id, NoteProperty::Presence) => {
+                    Some((row.affected_tracks().next().unwrap(), id))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = [
+        (a, EventId(2)),
+        (a, EventId(3)),
+        (a, EventId(1)),
+        (b, EventId(4)),
+    ];
+    assert_eq!(note_order(&compare(&empty, &song)), expected);
+    assert_eq!(note_order(&compare(&song, &empty)), expected);
+}
+
+#[test]
+fn music_compares_inactive_wav_and_midi_takes_without_timeline_clip_rows() {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let wav_track = session.channels()[0].id();
+    midi(
+        &mut session,
+        vec![MidiOp::AddTrack {
+            name: "Piano".into(),
+            clips: vec![],
+        }],
+    );
+    let midi_track = session.channels()[1].id();
+    let before = session.song_snapshot();
+    let source = SourceInfo::new(
+        wav("lane.wav", SystemTime::UNIX_EPOCH).path().to_owned(),
+        58 + 48_000 * 4,
+        SystemTime::UNIX_EPOCH,
+        48_000,
+        1,
+        48_000,
+        PcmFormat::F32,
+    );
+    session
+        .execute(Command::RecordPass(
+            RecordedPass::new(
+                session.origin(),
+                session.revision(),
+                seconds(1)..seconds(2),
+                vec![RecordedTrack::new(wav_track, source, Time::ZERO)],
+            )
+            .with_activation(false),
+        ))
+        .unwrap();
+    midi(
+        &mut session,
+        vec![MidiOp::Record {
+            track: midi_track,
+            mode: MidiRecordMode::Takes,
+            pass: MidiRecordedPass::new(0, 960, vec![note(0, 90)], vec![]).with_activation(false),
+        }],
+    );
+    let changes = compare(&before, &session.song_snapshot());
+    let [wav, midi] = changes.as_slice() else {
+        panic!("only hidden takes were added: {changes:?}")
+    };
+    assert_eq!(
+        wav.key(),
+        MusicChangeKey::Take(session.takes()[0].id(), TakeProperty::Presence)
+    );
+    assert!(matches!(
+        wav.after().unwrap().value,
+        MusicValue::WavTake {
+            kind: TakeKind::Recorded,
+            ..
+        }
+    ));
+    assert_eq!(range(wav.after()).time, seconds(1)..seconds(2));
+    assert_eq!(
+        midi.key(),
+        MusicChangeKey::Take(session.midi_takes()[0].id(), TakeProperty::Presence)
+    );
+    assert!(
+        matches!(&midi.after().unwrap().value, MusicValue::MidiTake(take) if take.kind() == TakeKind::Recorded && take.clips()[0].phrase().notes()[0].velocity == 90)
+    );
+    assert_eq!(range(midi.after()), &pulses(session.tempo(), 0, 960));
+    assert_eq!(
+        affected(&changes).tracks,
+        BTreeSet::from([wav_track, midi_track])
+    );
+}

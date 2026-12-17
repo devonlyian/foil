@@ -1,0 +1,3125 @@
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, HashSet},
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+};
+
+use foil_project::{
+    review::{Row, Status},
+    session::{BARS, Channel, ChannelId, Clip, ClipId, Material, Param, RANGE, Session},
+    time::{MIDI_PPQ, Time},
+};
+
+use gpui_kit::{
+    component::{
+        Disableable, Selectable,
+        menu::{ContextMenuExt, PopupMenuItem},
+        scroll::Scrollbar,
+    },
+    prelude::*,
+    *,
+};
+
+use crate::{
+    arrange::{FoilApp, button, column, row},
+    browser::InstrumentDrag,
+    clip_edit::ToggleClipSelection,
+    editor::material,
+    import::ImportTarget,
+    layout::Layout,
+    messages::{editor as piano_copy, import as import_copy, recording as rec, timeline as m},
+    theme::{MONO, Palette, palette, unit},
+    waveforms::WaveSpan,
+};
+
+mod gesture;
+
+const BEATS_PER_BAR: f64 = 4.;
+const DETAIL_END: f64 = 16. * BEATS_PER_BAR;
+const SONG_END: f64 = BARS as f64 * BEATS_PER_BAR;
+pub(crate) const SNAP: f64 = 0.25;
+const RULER_HEIGHT: f32 = 48.;
+const ZOOM_MIN: f64 = 1.;
+const ZOOM_MAX: f64 = 512.;
+const WHEEL_ZOOM_STEP: f32 = 40.;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TimeAxis {
+    first: f64,
+    span: f64,
+    width: f32,
+}
+
+impl TimeAxis {
+    pub(crate) fn new(first: f64, span: f64, width: f32) -> Self {
+        Self { first, span, width }
+    }
+
+    pub(crate) fn x(&self, beat: f64) -> f32 {
+        ((beat - self.first) * f64::from(self.width) / self.span) as f32
+    }
+
+    pub(crate) fn beat_at(&self, x: f32) -> f64 {
+        self.first + f64::from(x) * self.span / f64::from(self.width)
+    }
+
+    fn last(self) -> f64 {
+        self.first + self.span
+    }
+
+    fn contains(self, beat: f64) -> bool {
+        (self.first..self.last()).contains(&beat)
+    }
+
+    fn intersects(self, start: f64, end: f64) -> bool {
+        start < self.last() && end > self.first
+    }
+
+    fn interval(self, start: f64, end: f64) -> (DefiniteLength, DefiniteLength) {
+        (
+            relative(self.x(start) / self.width),
+            relative((self.x(end) - self.x(start)) / self.width),
+        )
+    }
+
+    fn for_bounds(self, bounds: Bounds<Pixels>) -> Self {
+        Self::new(self.first, self.span, bounds.size.width.into())
+    }
+
+    fn grid_step(self, mut step: f64, min_space: f64) -> f64 {
+        let needed = min_space * self.span / f64::from(self.width.max(1.));
+        while step < needed {
+            step *= 2.;
+        }
+        step
+    }
+
+    pub(crate) fn bar_step(self, demo: bool) -> f64 {
+        if demo {
+            BEATS_PER_BAR
+        } else {
+            self.grid_step(BEATS_PER_BAR, 48.)
+        }
+    }
+
+    pub(crate) fn grid_ticks(self, step: f64) -> impl Iterator<Item = f64> {
+        let first = (self.first / step).ceil() as u64;
+        let end = (self.last() / step).ceil() as u64;
+        (first..end).map(move |ix| ix as f64 * step)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Viewport {
+    pub(crate) first: f64,
+    pub(crate) span: f64,
+    pub(crate) snap_enabled: bool,
+    zoomed: bool,
+    manual: bool,
+    demo: bool,
+    play_end: f64,
+    take_end: f64,
+    recording_end: f64,
+}
+
+impl Viewport {
+    fn new(wide: bool) -> Self {
+        Self::for_mode(wide, true)
+    }
+
+    fn for_mode(wide: bool, demo: bool) -> Self {
+        Self {
+            first: if demo && !wide { 8. } else { 0. },
+            span: if wide { 64. } else { 32. },
+            snap_enabled: true,
+            zoomed: false,
+            manual: false,
+            demo,
+            play_end: if demo { DETAIL_END } else { 0. },
+            take_end: 0.,
+            recording_end: 0.,
+        }
+    }
+
+    pub(crate) fn pan_end(self) -> f64 {
+        if self.demo {
+            DETAIL_END
+        } else {
+            (self.play_end.max(self.take_end).max(self.recording_end) / BEATS_PER_BAR).ceil()
+                * BEATS_PER_BAR
+                + self.span
+        }
+    }
+
+    fn overview_end(self) -> f64 {
+        if self.demo { SONG_END } else { self.pan_end() }
+    }
+
+    pub(crate) fn snap_beat(self, beat: f64, bypass: bool) -> f64 {
+        if self.demo {
+            snapped(beat)
+        } else if self.snap_enabled && !bypass {
+            (beat / SNAP + 0.5).floor() * SNAP
+        } else {
+            beat
+        }
+    }
+
+    pub(crate) fn snapped(self, beat: f64) -> f64 {
+        self.snap_beat(beat, false).clamp(0., self.pan_end())
+    }
+
+    fn axis(self, width: f32) -> TimeAxis {
+        TimeAxis::new(self.first, self.span, width)
+    }
+
+    fn resize(&mut self, wide: bool) {
+        if !self.manual && !self.zoomed {
+            let default = Self::for_mode(wide, self.demo);
+            self.first = default.first;
+            self.span = default.span;
+        }
+    }
+
+    pub(crate) fn zoom_available(self, direction: i32) -> bool {
+        !self.demo
+            && match direction.cmp(&0) {
+                std::cmp::Ordering::Greater => self.span > ZOOM_MIN,
+                std::cmp::Ordering::Less => self.span < ZOOM_MAX,
+                std::cmp::Ordering::Equal => self.zoomed || self.manual,
+            }
+    }
+
+    fn zoom_at(&mut self, anchor: f64, span: f64) -> bool {
+        let span = span.clamp(ZOOM_MIN, ZOOM_MAX);
+        if span == self.span {
+            return false;
+        }
+        let offset = (anchor - self.first) / self.span;
+        self.span = span;
+        self.first = (anchor - offset * span).clamp(0., self.pan_end() - span);
+        self.zoomed = true;
+        true
+    }
+
+    fn reset_zoom(&mut self, wide: bool) {
+        self.zoomed = false;
+        self.manual = false;
+        self.resize(wide);
+    }
+
+    fn pan(&mut self, first: f64) -> bool {
+        let first = first.clamp(0., self.pan_end() - self.span);
+        if first == self.first {
+            return false;
+        }
+        self.first = first;
+        self.manual = true;
+        true
+    }
+
+    fn locate(&mut self, start: f64, end: f64) {
+        if start < self.first || end - start >= self.span {
+            self.pan(start);
+        } else if end > self.first + self.span {
+            self.pan(end - self.span);
+        }
+    }
+
+    fn reveal_beat(&mut self, beat: f64) -> bool {
+        if beat < self.first {
+            self.pan(beat)
+        } else if beat >= self.first + self.span {
+            self.pan(beat - self.span / 2.)
+        } else {
+            false
+        }
+    }
+}
+
+fn snapped(beat: f64) -> f64 {
+    ((beat / SNAP).round() * SNAP).clamp(0., DETAIL_END)
+}
+
+fn zoom_modifier(modifiers: Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        modifiers.platform
+    } else {
+        modifiers.control
+    }
+}
+
+fn wheel_zoom_steps(remainder: &mut f32, delta: f32) -> i32 {
+    if delta.is_sign_positive() != remainder.is_sign_positive() {
+        *remainder = 0.;
+    }
+    let total = *remainder + delta;
+    *remainder = total % 1.;
+    // More than nine steps cannot affect the 1–512 beat span.
+    (total as i32).clamp(-9, 9)
+}
+
+struct TrackView {
+    row_focus: FocusHandle,
+    name_focus: FocusHandle,
+    overview_detail: Vec<(f64, f64)>,
+    clips: Vec<ClipId>,
+    _focus: Subscription,
+}
+
+struct ClipView {
+    clip: Arc<Clip>,
+    focus: FocusHandle,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct DropPreview {
+    target: ImportTarget,
+    count: usize,
+    occupied: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct LaneGeometry {
+    bounds: Bounds<Pixels>,
+    scroll: Pixels,
+    rem: Pixels,
+    scale: f32,
+}
+
+struct TabContinuation {
+    focus: FocusHandle,
+    _subscription: Subscription,
+}
+
+struct LoopDrag {
+    anchor: f64,
+    cursor: f64,
+}
+
+pub(crate) struct Timeline {
+    viewport: Viewport,
+    ruler: FocusHandle,
+    overview: FocusHandle,
+    tracks: BTreeMap<ChannelId, TrackView>,
+    clips: BTreeMap<ClipId, ClipView>,
+    order: Vec<ChannelId>,
+    continuation: Option<[TabContinuation; 2]>,
+    _ruler_blur: Option<Subscription>,
+    pending_header_focus: Cell<Option<ChannelId>>,
+    pending_clip_focus: Cell<Option<ClipId>>,
+    gesture: Option<gesture::Gesture>,
+    drop_preview: Option<DropPreview>,
+    instrument_drop: Option<InstrumentDrop>,
+    keyboard_drop: Option<ExternalPaths>,
+    window_bounds: Rc<Cell<Bounds<Pixels>>>,
+    lane_geometry: Rc<Cell<Option<LaneGeometry>>>,
+    ruler_bounds: Rc<Cell<Bounds<Pixels>>>,
+    overview_bounds: Rc<Cell<Bounds<Pixels>>>,
+    grab: Option<f64>,
+    loop_drag: Option<LoopDrag>,
+    wheel_zoom_remainder: f32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum InstrumentDrop {
+    Empty(f64),
+    Occupied,
+    Outside,
+}
+
+impl Timeline {
+    pub(crate) fn new(wide: bool, demo: bool, cx: &mut App) -> Self {
+        Self {
+            viewport: if demo {
+                Viewport::new(wide)
+            } else {
+                Viewport::for_mode(wide, false)
+            },
+            ruler: cx.focus_handle().tab_stop(true),
+            overview: cx.focus_handle().tab_stop(true),
+            tracks: BTreeMap::new(),
+            clips: BTreeMap::new(),
+            order: Vec::new(),
+            continuation: None,
+            _ruler_blur: None,
+            pending_header_focus: Cell::default(),
+            pending_clip_focus: Cell::default(),
+            gesture: None,
+            drop_preview: None,
+            instrument_drop: None,
+            keyboard_drop: None,
+            window_bounds: Rc::default(),
+            lane_geometry: Rc::default(),
+            ruler_bounds: Rc::default(),
+            overview_bounds: Rc::default(),
+            grab: None,
+            loop_drag: None,
+            wheel_zoom_remainder: 0.,
+        }
+    }
+
+    pub(crate) fn connect(
+        &mut self,
+        session: &Session,
+        window: &mut Window,
+        cx: &mut Context<FoilApp>,
+    ) {
+        if !session.is_demo() && self.continuation.is_none() {
+            self._ruler_blur = Some(cx.on_blur(&self.ruler, window, |app, _, _| {
+                if let Some(edit) = &mut app.clip_edit
+                    && edit.selection.is_none()
+                {
+                    edit.range = None;
+                }
+            }));
+            self.continuation = Some([false, true].map(|later| {
+                let focus = cx.focus_handle().tab_stop(true);
+                let subscription = cx.on_focus(&focus, window, move |app, window, cx| {
+                    let visible = app.visible_timeline_rows(app.layout(window), window);
+                    let ix = if later {
+                        Some(visible.end)
+                    } else {
+                        visible.start.checked_sub(1)
+                    };
+                    if let Some(id) = ix.and_then(|ix| app.time.order.get(ix)).copied() {
+                        app.focus_timeline_channel(id, window, cx);
+                        app.refresh_waveforms(window);
+                        cx.notify();
+                    }
+                });
+                TabContinuation {
+                    focus,
+                    _subscription: subscription,
+                }
+            }));
+        }
+        self.order.clear();
+        self.order.extend(
+            session
+                .channels()
+                .iter()
+                .map(Channel::id)
+                .filter(|id| id.is_source()),
+        );
+        self.tracks.retain(|id, _| session.channel(*id).is_some());
+        for &id in &self.order {
+            self.tracks
+                .entry(id)
+                .or_insert_with(|| {
+                    let row_focus = cx.focus_handle();
+                    let focus = cx.on_focus_in(&row_focus, window, move |app, window, cx| {
+                        if app.reveal_timeline_channel(id, window) {
+                            app.refresh_waveforms(window);
+                            cx.notify();
+                        }
+                    });
+                    TrackView {
+                        row_focus,
+                        name_focus: cx.focus_handle().tab_stop(true),
+                        overview_detail: Vec::new(),
+                        clips: Vec::new(),
+                        _focus: focus,
+                    }
+                })
+                .clips
+                .clear();
+        }
+        let live: HashSet<_> = session.clips().iter().map(|clip| clip.id()).collect();
+        self.clips.retain(|id, _| live.contains(id));
+        for clip in session.clips() {
+            let view = self.clips.entry(clip.id()).or_insert_with(|| ClipView {
+                clip: Arc::clone(clip),
+                focus: cx.focus_handle().tab_stop(true),
+            });
+            if !Arc::ptr_eq(&view.clip, clip) {
+                view.clip = Arc::clone(clip);
+            }
+            if let Some(track) = self.tracks.get_mut(&clip.channel()) {
+                track.clips.push(clip.id());
+            }
+        }
+        let tempo = session.tempo();
+        let clips = &self.clips;
+        for track in self.tracks.values_mut() {
+            if session.is_demo() {
+                track.clips.sort_unstable_by(|a, b| {
+                    clips[a]
+                        .clip
+                        .beat_range(tempo)
+                        .start
+                        .total_cmp(&clips[b].clip.beat_range(tempo).start)
+                        .then_with(|| a.cmp(b))
+                });
+            } else {
+                track
+                    .clips
+                    .sort_unstable_by_key(|id| (clips[id].clip.time_range().unwrap().start, *id));
+            }
+            track.overview_detail =
+                overview_detail(track.clips.iter().map(|id| clips[id].clip.as_ref()), *tempo);
+        }
+        if !session.is_demo() {
+            self.viewport.play_end = tempo.beat_at(session.end_time());
+            self.viewport.take_end = session
+                .takes()
+                .iter()
+                .map(|take| tempo.beat_at(take.time_range().end))
+                .fold(0., f64::max);
+            self.viewport.first = self
+                .viewport
+                .first
+                .min(self.viewport.pan_end() - self.viewport.span);
+        }
+    }
+
+    pub(crate) fn tracks(&self) -> &[ChannelId] {
+        &self.order
+    }
+
+    fn clips_in_time(
+        &self,
+        track: ChannelId,
+        time: Range<Time>,
+    ) -> impl Iterator<Item = ClipId> + '_ {
+        let clips = self.tracks.get(&track).map_or(&[][..], |t| &t.clips);
+        let first =
+            clips.partition_point(|id| self.clips[id].clip.time_range().unwrap().end <= time.start);
+        clips[first..]
+            .iter()
+            .copied()
+            .take_while(move |id| self.clips[id].clip.time_range().unwrap().start < time.end)
+    }
+
+    pub(crate) fn range_contains_clips(&self, tracks: &[ChannelId], time: &Range<Time>) -> bool {
+        !time.is_empty()
+            && tracks
+                .iter()
+                .any(|id| self.clips_in_time(*id, time.clone()).next().is_some())
+    }
+
+    pub(crate) fn gesturing(&self) -> bool {
+        self.gesture.is_some()
+    }
+
+    pub(crate) fn input_busy(&self) -> bool {
+        self.drop_preview.is_some()
+            || self.keyboard_drop.is_some()
+            || self.loop_drag.is_some()
+            || self.grab.is_some()
+    }
+
+    pub(crate) fn track_index(&self, id: ChannelId) -> Option<usize> {
+        self.order.iter().position(|channel| *channel == id)
+    }
+
+    pub(crate) fn track_near(&self, ix: usize) -> Option<ChannelId> {
+        self.order
+            .get(ix.min(self.order.len().saturating_sub(1)))
+            .copied()
+    }
+
+    pub(crate) fn first_clip(&self, id: ChannelId) -> Option<ClipId> {
+        self.tracks.get(&id)?.clips.first().copied()
+    }
+
+    pub(crate) fn clip(&self, id: ClipId) -> Option<&Arc<Clip>> {
+        self.clips.get(&id).map(|view| &view.clip)
+    }
+
+    pub(crate) fn cancel_loop_drag(&mut self) -> bool {
+        self.loop_drag.take().is_some()
+    }
+
+    pub(crate) fn clear_drop_preview(&mut self) -> bool {
+        self.keyboard_drop = None;
+        self.drop_preview.take().is_some()
+    }
+
+    fn visible_rows(&self, height: f32, offset: f32, lane: f32) -> Range<usize> {
+        if self.viewport.demo {
+            return 0..self.order.len();
+        }
+        let first = ((-offset / lane).floor() as usize)
+            .saturating_sub(1)
+            .min(self.order.len());
+        let end = (((height - offset) / lane).ceil() as usize)
+            .saturating_add(1)
+            .min(self.order.len());
+        first..end.max(first)
+    }
+
+    pub(crate) fn resize(&mut self, wide: bool) {
+        self.viewport.resize(wide);
+    }
+
+    pub(crate) fn viewport(&self) -> Viewport {
+        self.viewport
+    }
+
+    pub(crate) fn restore(&mut self, viewport: Viewport) {
+        self.viewport = viewport;
+        self.grab = None;
+    }
+
+    pub(crate) fn locate(&mut self, start: f64, end: f64) {
+        self.viewport.locate(start, end);
+    }
+
+    pub(crate) fn follow(&mut self, beat: f64) -> bool {
+        if self.loop_drag.is_some() || self.viewport.axis(1.).contains(beat) {
+            return false;
+        }
+        let span = self.viewport.span;
+        let first = self.viewport.first;
+        self.viewport
+            .pan(first + ((beat - first) / span).floor() * span)
+    }
+
+    pub(crate) fn ruler_focus(&self) -> &FocusHandle {
+        &self.ruler
+    }
+
+    pub(crate) fn focus_ruler(&self, window: &mut Window, cx: &mut App) {
+        self.pending_header_focus.set(None);
+        self.pending_clip_focus.set(None);
+        self.ruler.focus(window, cx);
+    }
+
+    fn pan_pointer(&mut self, position: Point<Pixels>) -> bool {
+        let Some(grab) = self.grab else { return false };
+        let bounds = self.overview_bounds.get();
+        let axis = TimeAxis::new(0., self.viewport.overview_end(), bounds.size.width.into());
+        self.viewport
+            .pan(axis.beat_at((position.x - bounds.left()).into()) - grab)
+    }
+}
+
+actions!(
+    foil_timeline,
+    [
+        PanEarlier,
+        PanLater,
+        SeekEarlier,
+        SeekLater,
+        PanPageEarlier,
+        PanPageLater,
+        TrackUp,
+        TrackDown,
+        FirstTrack,
+        LastTrack,
+        ClipEarlier,
+        ClipLater,
+        EditClip
+    ]
+);
+
+pub(crate) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("left", PanEarlier, Some("FoilOverview")),
+        KeyBinding::new("right", PanLater, Some("FoilOverview")),
+        KeyBinding::new("left", SeekEarlier, Some("FoilRuler")),
+        KeyBinding::new("right", SeekLater, Some("FoilRuler")),
+        KeyBinding::new("pageup", PanPageEarlier, Some("FoilRuler")),
+        KeyBinding::new("pagedown", PanPageLater, Some("FoilRuler")),
+        KeyBinding::new("pageup", PanPageEarlier, Some("FoilOverview")),
+        KeyBinding::new("pagedown", PanPageLater, Some("FoilOverview")),
+        KeyBinding::new("up", TrackUp, Some("FoilTracks")),
+        KeyBinding::new("down", TrackDown, Some("FoilTracks")),
+        KeyBinding::new("home", FirstTrack, Some("FoilTracks")),
+        KeyBinding::new("end", LastTrack, Some("FoilTracks")),
+        KeyBinding::new("left", ClipEarlier, Some("FoilClip")),
+        KeyBinding::new("right", ClipLater, Some("FoilClip")),
+        KeyBinding::new("enter", EditClip, Some("FoilClip")),
+        KeyBinding::new("enter", EditClip, Some("FoilTracks")),
+    ]);
+}
+
+enum TrackNav {
+    Previous,
+    Next,
+    First,
+    Last,
+}
+
+impl FoilApp {
+    pub(crate) fn resize_timeline(&mut self, window: &Window) {
+        let layout = self.layout(window);
+        let wide = if self.session.is_demo() {
+            crate::layout::Panels::default()
+                .layout(layout.width, layout.height)
+                .wide_axis
+        } else {
+            layout.show_arrange && layout.wide_axis
+        };
+        self.time.resize(wide);
+    }
+
+    pub(crate) fn sync_recording_timeline(&mut self) {
+        self.time.viewport.recording_end = if self.recording_busy() {
+            let (looping, punch) = self.recording_ranges();
+            let tempo = self.session.tempo();
+            looping.into_iter().chain(punch).fold(
+                self.time.viewport.recording_end.max(self.transport.beat),
+                |end, range| end.max(tempo.beat_at(range.end)),
+            )
+        } else {
+            0.
+        };
+        let end = self.time.viewport.pan_end();
+        self.time.viewport.first = self
+            .time
+            .viewport
+            .first
+            .min((end - self.time.viewport.span).max(0.));
+    }
+
+    pub(crate) fn play_end_beat(&self) -> f64 {
+        self.time.viewport.play_end
+    }
+
+    pub(crate) fn loop_beats(&self) -> Option<Range<f64>> {
+        self.transport
+            .looping
+            .then(|| {
+                if self.session.is_demo() {
+                    RANGE
+                } else {
+                    self.audio_loop_beats()
+                }
+            })
+            .filter(|range| !range.is_empty())
+    }
+
+    pub(crate) fn cursor_beat(&self, beat: f64) -> f64 {
+        beat.clamp(0., self.time.viewport.pan_end())
+    }
+
+    pub(crate) fn pan_timeline(&mut self, beats: f64, window: &Window, cx: &mut Context<Self>) {
+        if let Some(audio) = &mut self.audio {
+            audio.follow = false;
+        }
+        if self.time.viewport.pan(self.time.viewport.first + beats) {
+            let notified = self.cancel_clip_gesture(cx);
+            self.refresh_waveforms(window);
+            if !notified {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn reveal_beat(&mut self, beat: f64) {
+        if self.time.viewport.reveal_beat(beat)
+            && let Some(audio) = &mut self.audio
+        {
+            audio.follow = false;
+        }
+    }
+
+    pub(crate) fn toggle_snap(&mut self, cx: &mut Context<Self>) {
+        self.time.viewport.snap_enabled = !self.time.viewport.snap_enabled;
+        if !self.cancel_clip_gesture(cx) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn zoom_timeline(
+        &mut self,
+        direction: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.time.viewport;
+        if !view.zoom_available(direction) {
+            return;
+        }
+        self.time.wheel_zoom_remainder = 0.;
+        if direction == 0 {
+            self.time.viewport.reset_zoom(self.layout(window).wide_axis);
+        } else {
+            let cursor = self.transport.beat;
+            let anchor = if view.axis(1.).contains(cursor) {
+                cursor
+            } else {
+                view.first + view.span / 2.
+            };
+            self.time
+                .viewport
+                .zoom_at(anchor, view.span * 2_f64.powi(-direction.signum()));
+        }
+        self.timeline_zoom_changed(window, cx);
+    }
+
+    fn timeline_zoom_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let notified = self.cancel_clip_gesture(cx);
+        if let Some(audio) = &mut self.audio {
+            audio.follow = false;
+        }
+        self.refresh_waveforms(window);
+        if !notified {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn reset_zoom_wheel(&mut self, modifiers: Modifiers) {
+        if !zoom_modifier(modifiers) {
+            self.time.wheel_zoom_remainder = 0.;
+        }
+    }
+
+    pub(crate) fn monitor_zoom(window: &mut Window, app: WeakEntity<Self>) {
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture {
+                app.update(cx, |app, cx| app.zoom_wheel(event, window, cx))
+                    .ok();
+            }
+        });
+    }
+
+    fn zoom_wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_zoom_wheel(event.modifiers);
+        if !zoom_modifier(event.modifiers)
+            || event.source != ScrollSource::Pointer
+            || !self.clip_pointer_allowed(window, cx)
+        {
+            return;
+        }
+        let step = unit(WHEEL_ZOOM_STEP).to_pixels(window.rem_size());
+        let delta = event.delta.pixel_delta(step).y / step;
+        if delta == 0. {
+            return;
+        }
+        let ruler = self.time.ruler_bounds.get();
+        let position = event.position;
+        let over_ruler = position.x >= ruler.left()
+            && position.x < ruler.right()
+            && position.y >= ruler.top() - unit(RULER_HEIGHT / 2.).to_pixels(window.rem_size())
+            && position.y < ruler.bottom();
+        if !over_ruler && self.lane_hit(position, window).is_none() {
+            return;
+        }
+        let view = self.time.viewport;
+        if !view.zoom_available(delta.signum() as i32) {
+            self.time.wheel_zoom_remainder = 0.;
+            return;
+        }
+        let steps = wheel_zoom_steps(&mut self.time.wheel_zoom_remainder, delta);
+        cx.stop_propagation();
+        if steps != 0 {
+            let axis = view.axis(ruler.size.width.into());
+            let anchor = axis.beat_at((position.x - ruler.left()).into());
+            if self
+                .time
+                .viewport
+                .zoom_at(anchor, view.span * 2_f64.powi(-steps))
+            {
+                self.timeline_zoom_changed(window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn cancel_loop_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        let cancelled = self.time.cancel_loop_drag();
+        if cancelled {
+            cx.notify();
+        }
+        cancelled
+    }
+
+    pub(crate) fn clear_drop_preview(&mut self, cx: &mut Context<Self>) -> bool {
+        let cleared = self.time.clear_drop_preview();
+        if cleared {
+            cx.notify();
+        }
+        cleared
+    }
+
+    pub(crate) fn reveal_timeline_channel(&self, id: ChannelId, window: &Window) -> bool {
+        let Some(ix) = self.time.track_index(id) else {
+            return false;
+        };
+        let layout = self.layout(window);
+        if !layout.show_arrange {
+            return false;
+        }
+        let lane = unit(layout.lane).to_pixels(window.rem_size());
+        let visible =
+            unit(layout.upper - layout.overview - RULER_HEIGHT).to_pixels(window.rem_size());
+        let offset = self.lanes.offset();
+        let top = lane * ix as f32;
+        let bottom = top + lane;
+        let y = if top < -offset.y {
+            -top
+        } else if bottom > visible - offset.y {
+            visible - bottom
+        } else {
+            return false;
+        };
+        self.lanes.set_offset(point(offset.x, y));
+        true
+    }
+
+    pub(crate) fn focus_timeline_channel(
+        &self,
+        id: ChannelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.time.pending_header_focus.set(None);
+        self.time.pending_clip_focus.set(None);
+        if let Some(track) = self.time.tracks.get(&id) {
+            let scrolled = self.reveal_timeline_channel(id, window);
+            if track.name_focus.is_rendered(window) && !scrolled {
+                track.name_focus.focus(window, cx);
+            } else {
+                // Keep shortcuts available while virtualization brings the target into view.
+                self.focus.focus(window, cx);
+                self.time.pending_header_focus.set(Some(id));
+                cx.on_next_frame(window, move |app, window, cx| {
+                    if app.time.pending_header_focus.get() == Some(id) {
+                        app.time.pending_header_focus.set(None);
+                        if app.focus.is_focused(window)
+                            && let Some(track) = app.time.tracks.get(&id)
+                        {
+                            track.name_focus.focus(window, cx);
+                        }
+                    }
+                });
+            }
+        } else if self.layout(window).show_arrange {
+            self.time.focus_ruler(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    fn drop_target(&self, window: &Window) -> Option<ImportTarget> {
+        let l = self.layout(window);
+        let bounds = self.time.window_bounds.get();
+        let cursor = window.mouse_position();
+        if !self.allows_import() || !l.show_arrange || !bounds.contains(&cursor) {
+            return None;
+        }
+        let rem = window.rem_size();
+        let ruler = self.time.ruler_bounds.get();
+        let x = cursor.x - ruler.left();
+        if x < Pixels::ZERO {
+            return Some(ImportTarget::drop_at(0., None));
+        }
+        let axis = self.time.viewport.axis(ruler.size.width.into());
+        let scroll = self.lanes.bounds();
+        let channel = if cursor.y >= scroll.top() {
+            let y = cursor.y - scroll.top() - self.lanes.offset().y;
+            let ix = (y / unit(l.lane).to_pixels(rem)).floor() as usize;
+            self.time.order.get(ix).copied()
+        } else {
+            None
+        };
+        let tempo = self.session.tempo();
+        let beat = self.time.viewport.snapped(axis.beat_at(x.into()));
+        let at = tempo.time_at(beat).ok()?;
+        Some(ImportTarget::drop_at(tempo.beat_at(at), channel))
+    }
+
+    fn instrument_drop_at(&self, window: &Window) -> Option<InstrumentDrop> {
+        let layout = self.layout(window);
+        let rem = window.rem_size();
+        let at = window.mouse_position();
+        let ruler = self.time.ruler_bounds.get();
+        let scroll = self.lanes.bounds();
+        if !self.allows_midi_creation()
+            || !layout.show_arrange
+            || !scroll.contains(&at)
+            || at.x < ruler.left()
+            || at.x >= ruler.right()
+        {
+            return None;
+        }
+        let first_empty = scroll.top()
+            + self.lanes.offset().y
+            + unit(layout.lane * self.time.order.len() as f32).to_pixels(rem);
+        if at.y < first_empty {
+            return Some(InstrumentDrop::Occupied);
+        }
+        let beat = self
+            .time
+            .viewport
+            .axis(ruler.size.width.into())
+            .beat_at((at.x - ruler.left()).into());
+        Some(InstrumentDrop::Empty(self.time.viewport.snapped(beat)))
+    }
+
+    pub(crate) fn preview_instrument_drop(
+        &mut self,
+        _: &DragMoveEvent<InstrumentDrag>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self
+            .instrument_drop_at(window)
+            .unwrap_or(InstrumentDrop::Outside);
+        if Some(target) != self.time.instrument_drop {
+            self.time.instrument_drop = Some(target);
+            cx.notify();
+        }
+    }
+
+    fn finish_instrument_drop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.instrument_drop_at(window);
+        self.time.instrument_drop = None;
+        if let Some(InstrumentDrop::Empty(beat)) = target {
+            self.add_instrument_track(Some(beat), window, cx);
+        } else if target == Some(InstrumentDrop::Occupied) {
+            self.error = Some(piano_copy::DROP_INSTRUMENT.into());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_instrument_drop(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.time.instrument_drop.take().is_none() || !cx.stop_active_drag(window) {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn empty_midi_clip_at(
+        &mut self,
+        track: ChannelId,
+        beat: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self
+            .session
+            .channel(track)
+            .is_some_and(Channel::is_instrument)
+        {
+            return false;
+        }
+        self.open_new_midi_clip(track, beat, window, cx);
+        true
+    }
+
+    fn visible_timeline_rows(&self, l: Layout, window: &Window) -> Range<usize> {
+        let rem = window.rem_size();
+        self.time.visible_rows(
+            unit(l.upper - l.overview - RULER_HEIGHT)
+                .to_pixels(rem)
+                .into(),
+            self.lanes.offset().y.into(),
+            unit(l.lane).to_pixels(rem).into(),
+        )
+    }
+
+    fn track_spacer(&self, rows: usize, lane: f32, later: bool) -> Div {
+        let spacer = div().flex_none().h(unit(rows as f32 * lane));
+        if let Some(continuation) = &self.time.continuation {
+            spacer.track_focus(&continuation[usize::from(later)].focus)
+        } else {
+            spacer
+        }
+    }
+
+    fn preview_drop(
+        &mut self,
+        event: &DragMoveEvent<ExternalPaths>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_clip_gesture(cx);
+        let preview = self.drop_target(window).map(|target| {
+            let occupied = target
+                .channel()
+                .and_then(|id| self.time.tracks.get(&id))
+                .is_some_and(|track| {
+                    let tempo = self.session.tempo();
+                    let ix = track.clips.partition_point(|id| {
+                        self.time.clips[id].clip.beat_range(tempo).end <= target.beat()
+                    });
+                    track.clips.get(ix).is_some_and(|id| {
+                        self.time.clips[id]
+                            .clip
+                            .beat_range(tempo)
+                            .contains(&target.beat())
+                    })
+                });
+            DropPreview {
+                target,
+                count: event.drag(cx).paths().len(),
+                occupied,
+            }
+        });
+        if preview.is_some() && window.last_input_was_keyboard() {
+            let paths = event.drag(cx);
+            if self.time.keyboard_drop.as_ref() != Some(paths) {
+                self.time.keyboard_drop = Some(paths.clone());
+            }
+        } else {
+            self.time.keyboard_drop = None;
+        }
+        if preview != self.time.drop_preview {
+            self.time.drop_preview = preview;
+            cx.notify();
+        }
+    }
+
+    fn submit_drop(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_during_recording(cx) {
+            return;
+        }
+        let target = self.drop_target(window);
+        self.clear_drop_preview(cx);
+        if let Some(target) = target {
+            self.begin_import(paths.paths().to_vec(), target, window, cx);
+        }
+    }
+
+    fn submit_keyboard_drop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // GPUI 0.3.16 suppresses on_drop's hover hit test after a keystroke:
+        // native drag events translate to mouse events after updating modality.
+        let Some(paths) = self.time.keyboard_drop.take() else {
+            return;
+        };
+        if self.refuse_during_recording(cx) {
+            return;
+        }
+        let target = self.drop_target(window);
+        self.clear_drop_preview(cx);
+        if let Some(target) = target
+            && cx.stop_active_drag(window)
+        {
+            self.begin_import(paths.0.into_vec(), target, window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn visible_clips<'a>(
+        &'a self,
+        track: &'a TrackView,
+        axis: TimeAxis,
+    ) -> impl Iterator<Item = &'a Arc<Clip>> {
+        let tempo = self.session.tempo();
+        // Project clips in a lane do not overlap; end coordinates are sorted too.
+        let first = if self.session.is_demo() {
+            0
+        } else {
+            track
+                .clips
+                .partition_point(|id| self.time.clips[id].clip.beat_range(tempo).end <= axis.first)
+        };
+        track.clips[first..]
+            .iter()
+            .map(|id| &self.time.clips[id].clip)
+            .take_while(move |clip| clip.beat_range(tempo).start < axis.last())
+    }
+
+    pub(crate) fn refresh_waveforms(&mut self, window: &Window) {
+        if self.waveforms.is_none() {
+            return;
+        }
+        let l = self.layout(window);
+        let scale = f64::from(window.scale_factor());
+        let rem = window.rem_size();
+        let to_device = |units| f64::from(f32::from(unit(units).to_pixels(rem))) * scale;
+        let mut views = Vec::new();
+        let tempo = self.session.tempo();
+        if l.show_arrange {
+            let rows = self.visible_timeline_rows(l, window);
+            let axis = self.time.viewport.axis(l.timeline);
+            for id in &self.time.order[rows] {
+                for clip in self.visible_clips(&self.time.tracks[id], axis) {
+                    let beats = clip.beat_range(tempo);
+                    let visible = beats.start.max(axis.first)..beats.end.min(axis.last());
+                    let width = axis.x(visible.end) - axis.x(visible.start);
+                    views.extend(WaveSpan::new(clip, &beats, visible, to_device(width)));
+                }
+            }
+        }
+        if l.show_dock && self.panels.dock == Some(crate::layout::Dock::Edit) {
+            if self.showing_takes() {
+                self.demand_take_waveforms(l, window, &mut views);
+            } else if let Some(clip) = self.selected_clip() {
+                let beats = clip.beat_range(tempo);
+                views.extend(WaveSpan::new(
+                    clip,
+                    &beats,
+                    beats.clone(),
+                    to_device(l.work - crate::editor::gutter(l.work)),
+                ));
+            }
+        }
+        if let Some(waves) = &mut self.waveforms {
+            waves.demand(views);
+        }
+    }
+
+    fn move_track(
+        &mut self,
+        from: ChannelId,
+        nav: TrackNav,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut tracks = self
+            .session
+            .channels()
+            .iter()
+            .filter(|channel| channel.id().is_source());
+        let Some(ix) = tracks.clone().position(|channel| channel.id() == from) else {
+            return;
+        };
+        let last = tracks.clone().count() - 1;
+        let target = match nav {
+            TrackNav::Previous => ix.saturating_sub(1),
+            TrackNav::Next => (ix + 1).min(last),
+            TrackNav::First => 0,
+            TrackNav::Last => last,
+        };
+        let Some(track) = tracks.nth(target) else {
+            return;
+        };
+        let id = track.id();
+        self.select_channel(id, window, cx);
+        self.focus_timeline_channel(id, window, cx);
+        self.refresh_waveforms(window);
+        cx.notify();
+    }
+
+    fn move_clip(&mut self, id: ClipId, later: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(from) = self.time.clip(id) else {
+            return;
+        };
+        let tempo = self.session.tempo();
+        let start = from.beat_range(tempo).start;
+        let Some(track) = self.time.tracks.get(&from.channel()) else {
+            return;
+        };
+        let candidates = track
+            .clips
+            .iter()
+            .map(|id| (*id, self.time.clips[id].clip.beat_range(tempo)));
+        let next = if later {
+            candidates
+                .filter(|(_, beats)| beats.start > start)
+                .min_by(|(_, a), (_, b)| a.start.total_cmp(&b.start))
+        } else {
+            candidates
+                .filter(|(_, beats)| beats.start < start)
+                .max_by(|(_, a), (_, b)| a.start.total_cmp(&b.start))
+        };
+        if let Some((id, beats)) = next
+            && let Some(focus) = self.time.clips.get(&id).map(|clip| clip.focus.clone())
+        {
+            let axis = self.time.viewport.axis(1.);
+            if !axis.intersects(beats.start, beats.end) {
+                self.time.locate(beats.start, beats.start + BEATS_PER_BAR);
+            }
+            self.select_clip(id, window, cx);
+            if self.session.is_demo() {
+                focus.focus(window, cx);
+            } else {
+                self.focus_timeline_clip(id, window, cx);
+            }
+            self.refresh_waveforms(window);
+            cx.notify();
+        }
+    }
+
+    fn open_timeline_clip(&mut self, id: ClipId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.time.clip(id).is_some() {
+            self.select_clip(id, window, cx);
+            self.takes.set_shown(false);
+            self.show_edit(window, cx);
+        }
+    }
+
+    pub(crate) fn timeline(
+        &self,
+        l: Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = palette(cx);
+        let demo = self.session.is_demo();
+        let view = self.time.viewport;
+        let axis = view.axis(l.timeline);
+        let review = self.session.review(self.transport.beat);
+        let playing_at = self.transport.beat;
+        let loop_beats = self.loop_beats();
+        let grid_loop = loop_beats.clone();
+        let time_header = row()
+            .items_stretch()
+            .flex_none()
+            .h(unit(l.overview + RULER_HEIGHT))
+            .child(
+                row()
+                    .flex_none()
+                    .w(unit(l.header))
+                    .px_2()
+                    .bg(p.panel)
+                    .border_r_1()
+                    .border_b_1()
+                    .border_color(p.hairline)
+                    .text_xs()
+                    .text_color(p.secondary)
+                    .child(m::TRACKS.text(cx)),
+            )
+            .child(
+                column()
+                    .w(unit(l.timeline))
+                    .flex_none()
+                    .when(l.overview > 0., |d| {
+                        d.child(self.timeline_overview(l.overview, cx))
+                    })
+                    .child(self.timeline_ruler(axis, cx)),
+            );
+        let visible = self.visible_timeline_rows(l, window);
+        let device_per_unit = (window.rem_size() / 16.) * window.scale_factor();
+        let rows = self.time.order[visible.clone()].iter().filter_map(|&id| {
+            let track = self.session.channel(id)?;
+            let focus = self.time.tracks.get(&id)?;
+            let mark = review.and_then(|review| {
+                review
+                    .rows
+                    .into_iter()
+                    .find(|mark| mark.proposed.channel == id && mark.status != Status::Discarded)
+            });
+            Some(
+                row()
+                    .items_stretch()
+                    .w_full()
+                    .h(unit(l.lane))
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(p.hairline)
+                    .track_focus(&focus.row_focus)
+                    .child(self.timeline_header(l.header, track, focus, mark, cx))
+                    .child(self.timeline_lane(id, axis, focus, mark, device_per_unit.into(), cx)),
+            )
+        });
+        let scroller = column()
+            .id("timeline-scroll")
+            .test_support()
+            .size_full()
+            .overflow_x_hidden()
+            .overflow_y_scroll()
+            .track_scroll(&self.lanes)
+            .when(visible.start > 0, |d| {
+                d.child(self.track_spacer(visible.start, l.lane, false))
+            })
+            .children(rows)
+            .when(visible.end < self.time.order.len(), |d| {
+                d.child(self.track_spacer(self.time.order.len() - visible.end, l.lane, true))
+            })
+            .when(!demo, |d| {
+                d.on_drag_move::<ExternalPaths>(cx.listener(FoilApp::preview_drop))
+                    .on_drop::<ExternalPaths>(cx.listener(FoilApp::submit_drop))
+                    .on_drop::<InstrumentDrag>(
+                        cx.listener(|app, _, window, cx| app.finish_instrument_drop(window, cx)),
+                    )
+                    .on_click(cx.listener(move |app, event: &ClickEvent, w, cx| {
+                        if !app.clip_pointer_allowed(w, cx) {
+                            return;
+                        }
+                        let first_empty = app.lanes.bounds().top()
+                            + app.lanes.offset().y
+                            + unit(l.lane * (app.time.order.len() + 1) as f32)
+                                .to_pixels(w.rem_size());
+                        if event.position().y >= first_empty {
+                            app.seek_in_lanes(event.position(), w, cx);
+                        }
+                    }))
+                    .child(self.add_lane(l, cx))
+            });
+        let grid = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                paint_grid(bounds, axis, grid_loop.as_ref(), false, demo, p, window)
+            },
+        );
+        let head = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let axis = axis.for_bounds(bounds);
+                if axis.contains(playing_at) {
+                    rect(
+                        window,
+                        bounds,
+                        axis.x(playing_at),
+                        0.,
+                        1.,
+                        bounds.size.height.into(),
+                        p.text,
+                    );
+                }
+            },
+        );
+
+        let measured = self.time.window_bounds.clone();
+        let scroll = self.lanes.clone();
+        let lane_geometry = self.time.lane_geometry.clone();
+        let weak = cx.weak_entity();
+        let keyboard_drop =
+            cx.listener(|app, _: &MouseUpEvent, w, cx| app.submit_keyboard_drop(w, cx));
+        let monitor = canvas(
+            move |bounds, _, _| measured.set(bounds),
+            move |bounds, _, window, _| {
+                if !demo {
+                    FoilApp::monitor_clip_gesture(window, weak.clone());
+                    FoilApp::monitor_zoom(window, weak.clone());
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture
+                            && event.button == MouseButton::Left
+                            && window.last_input_was_keyboard()
+                            && cx.has_active_drag()
+                        {
+                            keyboard_drop(event, window, cx);
+                        }
+                    });
+                }
+                let drop_view = weak.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture
+                        && event.button == MouseButton::Left
+                        && let Some(view) = drop_view.upgrade()
+                        && view.read(cx).time.instrument_drop.is_some()
+                    {
+                        if window.last_input_was_keyboard() && cx.has_active_drag() {
+                            cx.stop_active_drag(window);
+                            view.update(cx, |app, cx| app.finish_instrument_drop(window, cx));
+                            cx.stop_propagation();
+                        } else {
+                            window.defer(cx, move |_, cx| {
+                                view.update(cx, |app, cx| {
+                                    if app.time.instrument_drop.take().is_some() {
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }
+                    }
+                });
+                let geometry = LaneGeometry {
+                    bounds,
+                    scroll: scroll.offset().y,
+                    rem: window.rem_size(),
+                    scale: window.scale_factor(),
+                };
+                if !demo && lane_geometry.replace(Some(geometry)) != Some(geometry) {
+                    let weak = weak.clone();
+                    window.on_next_frame(move |w, cx| {
+                        weak.update(cx, |app, cx| {
+                            app.cancel_changed_clip_geometry(w, cx);
+                            app.refresh_waveforms(w);
+                            cx.notify();
+                        })
+                        .ok();
+                    });
+                }
+            },
+        );
+        column()
+            .id("timeline")
+            .relative()
+            .test_support()
+            .w(unit(l.header + l.timeline))
+            .h(unit(l.upper))
+            .flex_none()
+            .overflow_hidden()
+            .bg(p.bg)
+            .when_some(self.clip_edit.as_ref(), |timeline, edit| {
+                timeline
+                    .track_focus(&edit.timeline_focus)
+                    .key_context("FoilTimeline")
+                    .on_drop::<ExternalPaths>(cx.listener(FoilApp::submit_drop))
+                    .on_file_drop_exit(cx.listener(|app, _, _, cx| {
+                        app.clear_drop_preview(cx);
+                    }))
+            })
+            .child(time_header)
+            .child(
+                div()
+                    .relative()
+                    .min_h_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(grid.absolute().inset_0().left(unit(l.header)))
+                    .child(scroller)
+                    .child(head.absolute().inset_0().left(unit(l.header)))
+                    .when(
+                        (self.time.order.len() + usize::from(!demo)) as f32 * l.lane
+                            > l.upper - l.overview - RULER_HEIGHT,
+                        |d| d.child(Scrollbar::vertical(&self.lanes)),
+                    ),
+            )
+            .child(monitor.absolute().inset_0())
+            .children(self.clip_gesture_status(l, p, cx))
+            .when_some(
+                self.time
+                    .instrument_drop
+                    .filter(|drop| *drop != InstrumentDrop::Outside && cx.has_active_drag()),
+                |timeline, drop| {
+                    let (beat, caption): (_, SharedString) = match drop {
+                        InstrumentDrop::Empty(beat) => (
+                            Some(beat),
+                            format!(
+                                "{} · {}",
+                                piano_copy::DROP_NEW_TRACK.text(cx),
+                                import_copy::project_position(beat)
+                            )
+                            .into(),
+                        ),
+                        InstrumentDrop::Occupied => {
+                            (None, piano_copy::DROP_INSTRUMENT.text(cx).into())
+                        }
+                        InstrumentDrop::Outside => unreachable!("outside the instrument drop area"),
+                    };
+                    timeline
+                        .when_some(beat, |d, beat| {
+                            let x = axis.x(beat).clamp(0., axis.width);
+                            let y = (self.lanes.offset().y / window.rem_size() * 16.
+                                + l.lane * self.time.order.len() as f32)
+                                .max(0.)
+                                + l.overview
+                                + RULER_HEIGHT;
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .left(unit(l.header + x))
+                                    .top(unit(y))
+                                    .w(unit(
+                                        (axis.x(beat + 32.) - axis.x(beat)).min(axis.width - x),
+                                    ))
+                                    .h(unit(l.lane))
+                                    .border_1()
+                                    .border_color(p.accent)
+                                    .bg(p.selected.opacity(0.5)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("instrument-drop-preview")
+                                .test_support()
+                                .role(Role::Status)
+                                .aria_label(caption.clone())
+                                .absolute()
+                                .top_1()
+                                .left(unit(l.header + 4.))
+                                .px_2()
+                                .bg(p.panel)
+                                .child(caption),
+                        )
+                },
+            )
+            .when_some(
+                self.time
+                    .drop_preview
+                    .filter(|_| cx.has_active_drag() && self.allows_import()),
+                |d, preview| {
+                    let beat = preview.target.beat();
+                    let target = if preview.occupied {
+                        import_copy::OCCUPIED.text(cx)
+                    } else {
+                        preview.target.caption(&self.session, cx)
+                    };
+                    let text = import_copy::drop_preview(
+                        crate::messages::Locale::get(cx),
+                        *self.session.tempo(),
+                        beat,
+                        preview.count,
+                        target,
+                    );
+                    let x = axis.x(beat).clamp(0., axis.width);
+                    d.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(unit(l.header + x))
+                            .border_l_1()
+                            .border_color(p.accent),
+                    )
+                    .child(
+                        div()
+                            .id("import-drop-preview")
+                            .test_support()
+                            .absolute()
+                            .top_1()
+                            .left(unit(l.header + 4.))
+                            .px_2()
+                            .bg(p.panel)
+                            .text_color(p.text)
+                            .child(text),
+                    )
+                },
+            )
+            .into_any_element()
+    }
+
+    fn seek_in_lanes(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bounds = self.time.ruler_bounds.get();
+        let x = position.x - bounds.left();
+        if x < Pixels::ZERO || x > bounds.size.width {
+            return;
+        }
+        let beat = self
+            .time
+            .viewport
+            .axis(bounds.size.width.into())
+            .beat_at(x.into());
+        self.time.focus_ruler(window, cx);
+        self.seek(self.time.viewport.snapped(beat), cx);
+    }
+
+    fn add_lane(&self, l: Layout, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        row()
+            .id("add-lane")
+            .test_support()
+            .h(unit(l.lane))
+            .flex_none()
+            .items_stretch()
+            .child(
+                row()
+                    .w(unit(l.header))
+                    .flex_none()
+                    .px_2()
+                    .bg(p.panel)
+                    .text_color(p.secondary)
+                    .child(
+                        button("add-audio-track", rec::ADD_TRACK.text(cx))
+                            .tab_stop(true)
+                            .disabled(self.recording_busy())
+                            .on_click(cx.listener(|app, _, w, cx| app.add_audio_track(w, cx))),
+                    ),
+            )
+            .child(
+                row()
+                    .flex_1()
+                    .px_2()
+                    .gap_2()
+                    .when(self.time.order.is_empty(), |lane| {
+                        lane.child(
+                            button("empty-add-instrument", piano_copy::ADD_INSTRUMENT.text(cx))
+                                .disabled(!self.allows_midi_creation())
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.add_instrument_track(None, window, cx);
+                                })),
+                        )
+                        .child(self.import_button(
+                            "empty-import-wav",
+                            import_copy::IMPORT_WAV.text(cx),
+                            false,
+                        ))
+                        .child(
+                            button("empty-recording-setup", rec::SETUP.text(cx))
+                                .tab_stop(true)
+                                .on_click(cx.listener(|app, _, w, cx| {
+                                    app.open_recording_setup(None, w, cx)
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("empty-lane")
+                            .flex_1()
+                            .h_full()
+                            .on_click(cx.listener(|app, event: &ClickEvent, w, cx| {
+                                app.seek_in_lanes(event.position(), w, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn timeline_overview(&self, height: f32, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let measured = self.time.overview_bounds.clone();
+        let focus = self.time.overview.clone();
+        let weak = cx.weak_entity();
+        let move_grab = cx.listener(|app, event: &MouseMoveEvent, window, cx| {
+            if !event.dragging() {
+                app.time.grab = None;
+            } else if app.time.pan_pointer(event.position) {
+                app.refresh_waveforms(window);
+                cx.notify();
+            }
+        });
+        div()
+            .id("timeline-overview")
+            .test_support()
+            .relative()
+            .h(unit(height))
+            .w_full()
+            .flex_none()
+            .bg(p.well)
+            .track_focus(&self.time.overview)
+            .role(Role::Slider)
+            .aria_label(m::OVERVIEW.text(cx))
+            .aria_description(m::OVERVIEW_PAN.text(cx))
+            .aria_value(format!(
+                "{}–{}",
+                (self.time.viewport.first / BEATS_PER_BAR).floor() as u32 + 1,
+                ((self.time.viewport.first + self.time.viewport.span) / BEATS_PER_BAR).ceil()
+                    as u32
+            ))
+            .key_context("FoilOverview")
+            .on_action(
+                cx.listener(|app, _: &PanEarlier, w, cx| app.pan_timeline(-BEATS_PER_BAR, w, cx)),
+            )
+            .on_action(
+                cx.listener(|app, _: &PanLater, w, cx| app.pan_timeline(BEATS_PER_BAR, w, cx)),
+            )
+            .on_action(cx.listener(|app, _: &PanPageEarlier, w, cx| {
+                app.pan_timeline(-app.time.viewport.span, w, cx)
+            }))
+            .on_action(cx.listener(|app, _: &PanPageLater, w, cx| {
+                app.pan_timeline(app.time.viewport.span, w, cx)
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, event: &MouseDownEvent, window, cx| {
+                    app.time.overview.focus(window, cx);
+                    app.cancel_clip_gesture(cx);
+                    if let Some(audio) = &mut app.audio {
+                        audio.follow = false;
+                    }
+                    let bounds = app.time.overview_bounds.get();
+                    let axis = TimeAxis::new(
+                        0.,
+                        app.time.viewport.overview_end(),
+                        bounds.size.width.into(),
+                    );
+                    let beat = axis.beat_at((event.position.x - bounds.left()).into());
+                    let view = app.time.viewport;
+                    let offset = beat - view.first;
+                    if (0. ..=view.span).contains(&offset) {
+                        app.time.grab = Some(offset);
+                    } else {
+                        app.time.grab = Some(view.span / 2.);
+                        if app.time.pan_pointer(event.position) {
+                            app.refresh_waveforms(window);
+                            cx.notify();
+                        }
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|app, _, _, _| app.time.grab = None),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|app, _, _, _| app.time.grab = None),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| measured.set(bounds),
+                    move |bounds, _, window, cx| {
+                        if let Some(app) = weak.upgrade() {
+                            paint_overview(app.read(cx), bounds, p, window);
+                        }
+                        paint_focus(bounds, &focus, p, window);
+                        // Keep an active viewport grab synchronized even outside the overview hitbox.
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Capture {
+                                move_grab(event, window, cx);
+                            }
+                        });
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element()
+    }
+
+    fn marker_beat(&self, x: Pixels) -> f64 {
+        let bounds = self.time.ruler_bounds.get();
+        self.time
+            .viewport
+            .axis(bounds.size.width.into())
+            .beat_at((x - bounds.left()).into())
+    }
+
+    fn loop_marker(&self, axis: TimeAxis, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let copy = crate::messages::transport::LOOP_MARKER.text(cx);
+        let actual = self.audio_loop_beats();
+        let preview = self.time.loop_drag.as_ref().and_then(|drag| {
+            if drag.anchor == drag.cursor {
+                return None;
+            }
+            let tempo = self.session.tempo();
+            let start = self.snapped_loop_time(drag.anchor.min(drag.cursor))?;
+            let end = self.snapped_loop_time(drag.anchor.max(drag.cursor))?;
+            Some(tempo.beat_at(start)..tempo.beat_at(end))
+        });
+        let range = preview.as_ref().unwrap_or(&actual);
+        let enabled = self.play_end_beat() > 0.;
+        let (left, width) = axis.interval(
+            range.start.max(axis.first),
+            range.end.min(axis.last()).max(range.start.max(axis.first)),
+        );
+        let summary = if enabled {
+            crate::messages::transport::loop_bounds(
+                crate::messages::Locale::get(cx),
+                *self.session.tempo(),
+                range.start,
+                range.end,
+            )
+        } else {
+            crate::messages::transport::EMPTY_PLAY.text(cx).to_owned()
+        };
+        div()
+            .id("loop-marker")
+            .test_support()
+            .relative()
+            .w_full()
+            .h_6()
+            .flex_none()
+            .bg(p.panel)
+            .border_b_1()
+            .border_color(p.hairline)
+            .role(Role::Label)
+            .aria_label(copy)
+            .aria_value(summary.clone())
+            .aria_description(crate::messages::transport::LOOP_DRAG.text(cx))
+            .overflow_hidden()
+            .when(enabled, |d| {
+                d.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|app, event: &MouseDownEvent, window, cx| {
+                        if app.refuse_during_recording(cx) || app.recording_modal() {
+                            return;
+                        }
+                        app.cancel_clip_gesture(cx);
+                        let at = app.marker_beat(event.position.x);
+                        app.time.loop_drag = Some(LoopDrag {
+                            anchor: at,
+                            cursor: at,
+                        });
+                        app.time.focus_ruler(window, cx);
+                    }),
+                )
+                .capture_any_mouse_up(cx.listener(|app, event: &MouseUpEvent, _, cx| {
+                    if event.button != MouseButton::Left {
+                        return;
+                    }
+                    if let Some(drag) = app.time.loop_drag.take() {
+                        let at = app.marker_beat(event.position.x);
+                        if drag.anchor != at {
+                            app.set_audio_loop_beats(drag.anchor.min(at), drag.anchor.max(at), cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                }))
+                .child(
+                    canvas(|_, _, _| {}, {
+                        let moved = cx.listener(|app, event: &MouseMoveEvent, _, cx| {
+                            let at = app.marker_beat(event.position.x);
+                            if let Some(drag) = &mut app.time.loop_drag {
+                                if !event.dragging() {
+                                    app.time.loop_drag = None;
+                                } else {
+                                    drag.cursor = at;
+                                }
+                                cx.notify();
+                            }
+                        });
+                        move |_, _, window, _| {
+                            window.on_mouse_event(
+                                move |event: &MouseMoveEvent, phase, window, cx| {
+                                    if phase == DispatchPhase::Capture {
+                                        moved(event, window, cx);
+                                    }
+                                },
+                            );
+                        }
+                    })
+                    .absolute()
+                    .inset_0(),
+                )
+            })
+            .when(
+                enabled && !range.is_empty() && axis.intersects(range.start, range.end),
+                |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(left)
+                            .w(width)
+                            .h_full()
+                            .border_x_1()
+                            .border_color(p.secondary)
+                            .when(self.transport.looping || preview.is_some(), |d| {
+                                d.bg(p.selected)
+                            }),
+                    )
+                },
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .text_color(p.secondary)
+                    .truncate()
+                    .child(summary),
+            )
+            .children(self.recording_ranges().0.and_then(|range| {
+                self.recording_span(
+                    "recording-loop-range",
+                    axis,
+                    range,
+                    p.secondary,
+                    rec::LOOP.text(cx),
+                    0.12,
+                )
+            }))
+            .children(self.recording_ranges().1.and_then(|range| {
+                self.recording_span(
+                    "recording-punch-range",
+                    axis,
+                    range,
+                    p.accent,
+                    rec::PUNCH.text(cx),
+                    0.18,
+                )
+            }))
+            .into_any_element()
+    }
+
+    fn recording_span(
+        &self,
+        id: impl Into<ElementId>,
+        axis: TimeAxis,
+        range: Range<Time>,
+        color: Hsla,
+        label: &'static str,
+        fill_opacity: f32,
+    ) -> Option<AnyElement> {
+        let tempo = self.session.tempo();
+        let (start, end) = (tempo.beat_at(range.start), tempo.beat_at(range.end));
+        if !axis.intersects(start, end) {
+            return None;
+        }
+        let (left, width) = axis.interval(start.max(axis.first), end.min(axis.last()));
+        Some(
+            div()
+                .id(id)
+                .test_support()
+                .role(Role::Label)
+                .aria_label(label)
+                .absolute()
+                .left(left)
+                .w(width)
+                .top_0()
+                .bottom_0()
+                .border_x_1()
+                .border_color(color)
+                .bg(color.opacity(fill_opacity))
+                .into_any_element(),
+        )
+    }
+
+    fn timeline_ruler(&self, axis: TimeAxis, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let markers = [
+            (0., 16., m::INTRO.text(cx)),
+            (16., 32., m::VERSE.text(cx)),
+            (32., DETAIL_END, m::CHORUS.text(cx)),
+        ];
+        let marker_labels = markers
+            .into_iter()
+            .filter(|&(start, end, _)| self.session.is_demo() && axis.intersects(start, end))
+            .map(|(start, end, title)| {
+                let (left, width) = axis.interval(start.max(axis.first), end.min(axis.last()));
+                div()
+                    .absolute()
+                    .left(left)
+                    .w(width)
+                    .h_full()
+                    .overflow_hidden()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .border_l_1()
+                    .border_color(p.outline)
+                    .child(title)
+            });
+        let demo = self.session.is_demo();
+        let step = axis.bar_step(demo);
+        let leading_bar = (axis.first / step).floor() * step;
+        let partial_demo_bar = (demo && leading_bar < axis.first).then_some(leading_bar);
+        let numbers = partial_demo_bar
+            .into_iter()
+            .chain(axis.grid_ticks(step))
+            .map(|beat| {
+                let (left, width) =
+                    axis.interval(beat.max(axis.first), (beat + step).min(axis.last()));
+                let bar = (beat / BEATS_PER_BAR) as u64;
+                div()
+                    .absolute()
+                    .left(left)
+                    .w(width)
+                    .h_full()
+                    .pl_1()
+                    .overflow_hidden()
+                    .child((bar + 1).to_string())
+            });
+        let measured = self.time.ruler_bounds.clone();
+        let focus = self.time.ruler.clone();
+        let loop_beats = self.loop_beats();
+        let beat = self.transport.beat;
+        column()
+            .w_full()
+            .h(unit(RULER_HEIGHT))
+            .flex_none()
+            .text_xs()
+            .child(if self.session.is_demo() {
+                div()
+                    .relative()
+                    .w_full()
+                    .h_6()
+                    .flex_none()
+                    .bg(p.panel)
+                    .text_color(p.secondary)
+                    .border_b_1()
+                    .border_color(p.hairline)
+                    .overflow_hidden()
+                    .children(marker_labels)
+                    .into_any_element()
+            } else {
+                self.loop_marker(axis, cx)
+            })
+            .child(
+                div()
+                    .id("timeline-ruler")
+                    .test_support()
+                    .relative()
+                    .w_full()
+                    .h_6()
+                    .flex_none()
+                    .bg(p.bg)
+                    .text_color(p.secondary)
+                    .track_focus(&self.time.ruler)
+                    .key_context("FoilRuler")
+                    .role(Role::Slider)
+                    .aria_label(m::RULER.text(cx))
+                    .aria_description(m::RULER_SEEK.text(cx))
+                    .aria_value(format!("{beat:.2}"))
+                    .on_action(cx.listener(|app, _: &SeekEarlier, _, cx| {
+                        app.seek(app.time.viewport.snapped(app.transport.beat - SNAP), cx)
+                    }))
+                    .on_action(cx.listener(|app, _: &SeekLater, _, cx| {
+                        app.seek(app.time.viewport.snapped(app.transport.beat + SNAP), cx)
+                    }))
+                    .on_action(cx.listener(|app, _: &PanPageEarlier, w, cx| {
+                        app.pan_timeline(-app.time.viewport.span, w, cx)
+                    }))
+                    .on_action(cx.listener(|app, _: &PanPageLater, w, cx| {
+                        app.pan_timeline(app.time.viewport.span, w, cx)
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |app, event: &MouseDownEvent, window, cx| {
+                            app.time.focus_ruler(window, cx);
+                            let bounds = app.time.ruler_bounds.get();
+                            let beat = axis
+                                .for_bounds(bounds)
+                                .beat_at((event.position.x - bounds.left()).into());
+                            app.seek(app.time.viewport.snapped(beat), cx);
+                        }),
+                    )
+                    .child(
+                        canvas(
+                            move |bounds, _, _| measured.set(bounds),
+                            move |bounds, _, window, _| {
+                                paint_grid(
+                                    bounds,
+                                    axis,
+                                    loop_beats.as_ref(),
+                                    true,
+                                    demo,
+                                    p,
+                                    window,
+                                );
+                                let axis = axis.for_bounds(bounds);
+                                if axis.contains(beat) {
+                                    let h = f32::from(bounds.size.height);
+                                    rect(window, bounds, axis.x(beat) - 3., h - 8., 7., 4., p.text);
+                                    rect(window, bounds, axis.x(beat), h - 4., 1., 4., p.text);
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .font_family(MONO)
+                            .children(numbers),
+                    )
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| paint_focus(bounds, &focus, p, window),
+                        )
+                        .absolute()
+                        .inset_0(),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn timeline_header(
+        &self,
+        width: f32,
+        channel: &Channel,
+        track: &TrackView,
+        mark: Option<Row>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = palette(cx);
+        let id = channel.id();
+        let channel_name = SharedString::from(channel.shared_name());
+        let selected = self.selected == id;
+        let (color, _) = p.track(id);
+        let name = button(timeline_id("header-name", id), channel_name.clone())
+            .track_focus(&track.name_focus)
+            .w_full()
+            .justify_start()
+            .font_weight(if selected {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .tooltip(channel_name)
+            .on_click(cx.listener(move |app, _, w, cx| {
+                app.select_channel(id, w, cx);
+                app.focus_timeline_channel(id, w, cx);
+                app.refresh_waveforms(w);
+                cx.notify();
+            }));
+        let name = div()
+            .id(timeline_id("header-nav", id))
+            .flex_1()
+            .min_w_0()
+            .key_context("FoilTracks")
+            .on_action(cx.listener(move |app, _: &TrackUp, window, cx| {
+                app.move_track(id, TrackNav::Previous, window, cx)
+            }))
+            .on_action(cx.listener(move |app, _: &TrackDown, window, cx| {
+                app.move_track(id, TrackNav::Next, window, cx)
+            }))
+            .on_action(cx.listener(move |app, _: &FirstTrack, window, cx| {
+                app.move_track(id, TrackNav::First, window, cx)
+            }))
+            .on_action(cx.listener(move |app, _: &LastTrack, window, cx| {
+                app.move_track(id, TrackNav::Last, window, cx)
+            }))
+            .on_action(cx.listener(move |app, _: &EditClip, w, cx| {
+                app.select_channel(id, w, cx);
+                if app.clip_id().is_none() && app.empty_midi_clip_at(id, app.transport.beat, w, cx)
+                {
+                    return;
+                }
+                app.show_edit(w, cx);
+            }))
+            .child(name);
+        let mapping = self.recording.track(id);
+        let armed =
+            mapping.is_some_and(|track| track.is_armed()) || self.recording.midi_arm() == Some(id);
+        let monitored =
+            mapping.is_some_and(|track| track.is_monitored()) || self.midi_monitored(id);
+        let recording_disabled = !channel.is_audio_track() && !channel.is_instrument();
+        let arm_label = rec::track_toggle(
+            crate::messages::Locale::get(cx),
+            m::ARM.text(cx),
+            channel.name(),
+            armed,
+        );
+        let monitor_label = rec::track_toggle(
+            crate::messages::Locale::get(cx),
+            m::MONITOR.text(cx),
+            channel.name(),
+            monitored,
+        );
+        let controls = row()
+            .h_6()
+            .flex_none()
+            .child(
+                button(timeline_id("header-arm", id), "R")
+                    .tab_stop(true)
+                    .disabled(recording_disabled || self.recording_busy())
+                    .selected(armed)
+                    .toggled(armed)
+                    // Match the M/S toggles: the selected-row background hides the default style.
+                    .when(armed, |b| {
+                        b.bg(p.danger)
+                            .text_color(p.on_danger)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .accessibility_label(arm_label.clone())
+                    .tooltip(if recording_disabled {
+                        m::RECORD_UNAVAILABLE.text(cx).into()
+                    } else if channel.is_instrument() {
+                        rec::MIDI_ARM_COMMAND.text(cx).into()
+                    } else {
+                        SharedString::from(arm_label)
+                    })
+                    .on_click(cx.listener(move |app, _, w, cx| app.toggle_track_arm(id, w, cx))),
+            )
+            .child(
+                button(timeline_id("header-monitor", id), "I")
+                    .tab_stop(true)
+                    .disabled(
+                        recording_disabled
+                            || self.recording_busy() && (!monitored || channel.is_instrument()),
+                    )
+                    .selected(monitored)
+                    .toggled(monitored)
+                    .when(monitored, |b| {
+                        b.bg(p.accent)
+                            .text_color(p.on_accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .accessibility_label(monitor_label.clone())
+                    .tooltip(if recording_disabled {
+                        m::MONITOR_UNAVAILABLE.text(cx).into()
+                    } else if channel.is_instrument() {
+                        rec::MIDI_MONITOR_COMMAND.text(cx).into()
+                    } else {
+                        SharedString::from(monitor_label)
+                    })
+                    .on_click(
+                        cx.listener(move |app, _, w, cx| app.toggle_track_monitor(id, w, cx)),
+                    ),
+            )
+            .child(self.channel_toggle("header", channel, false, cx))
+            .child(self.channel_toggle("header", channel, true, cx));
+        let source_name = if channel.instrument().is_some() && mark.is_some() {
+            "MIDI"
+        } else {
+            channel.input()
+        };
+        let source_name = mapping.map_or_else(
+            || SharedString::from(source_name),
+            |track| rec::route(crate::messages::Locale::get(cx), track.route()).into(),
+        );
+        let input_peak = self.audio.as_ref().and_then(|audio| {
+            let meter = audio
+                .status
+                .input_meters
+                .iter()
+                .find(|meter| meter.track == id)?;
+            let db = foil_audio::peak_db(meter.peak[0].max(meter.peak[1]));
+            let peak = rec::input_peak(crate::messages::Locale::get(cx), db);
+            Some(
+                div()
+                    .id(timeline_id("header-input-peak", id))
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(rec::input_peak_description(
+                        crate::messages::Locale::get(cx),
+                        &peak,
+                        channel.name(),
+                        meter.overloads,
+                    ))
+                    .font_family(MONO)
+                    .text_color(p.secondary)
+                    .flex_none()
+                    .child(
+                        row()
+                            .gap_1()
+                            .child(peak)
+                            .when(meter.overloads > 0, |level| {
+                                level.child(div().size_1().bg(p.danger))
+                            }),
+                    )
+                    .into_any_element(),
+            )
+        });
+        let param = Param::Gain(id);
+        let gain = input_peak.or_else(|| {
+            self.value(param)
+                .map(|value| self.timeline_gain(id, param, value, cx))
+        });
+        let (top, bottom) = if width >= 184. {
+            (
+                Some(controls.into_any_element()),
+                row()
+                    .h_6()
+                    .flex_none()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(p.secondary)
+                            .child(source_name),
+                    )
+                    .children(gain),
+            )
+        } else {
+            (gain, controls)
+        };
+        let bottom = bottom.when_some(mark, |r, mark| {
+            let label = if width < 160. {
+                if mark.status == Status::Applied {
+                    "✓".into()
+                } else {
+                    "Δ".into()
+                }
+            } else {
+                m::review_value(crate::messages::Locale::get(cx), mark, true)
+            };
+            let color = if mark.active { p.ink } else { p.secondary };
+            r.child(
+                div()
+                    .id(timeline_id("header-review", id))
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .rounded_sm()
+                    .truncate()
+                    .text_center()
+                    .text_xs()
+                    .role(Role::Note)
+                    .aria_label(m::review_description(
+                        crate::messages::Locale::get(cx),
+                        mark,
+                    ))
+                    .font_family(MONO)
+                    .text_color(color)
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.outline)
+                    .when(mark.status == Status::Pending, |d| d.border_dashed())
+                    .child(label),
+            )
+        });
+        column()
+            .id(timeline_id("timeline-header", id))
+            .test_support()
+            .flex_none()
+            .w(unit(width))
+            .h_full()
+            .px_1()
+            .justify_center()
+            .overflow_hidden()
+            .bg(if selected { p.selected } else { p.panel })
+            .border_r_1()
+            .border_color(p.hairline)
+            .child(
+                row()
+                    .h_6()
+                    .flex_none()
+                    .child(
+                        div()
+                            .w(unit(3.))
+                            .h(unit(12.))
+                            .flex_none()
+                            .rounded_sm()
+                            .bg(color),
+                    )
+                    .child(name)
+                    .children(top),
+            )
+            .child(bottom)
+            .into_any_element()
+    }
+
+    fn timeline_gain(
+        &self,
+        id: ChannelId,
+        param: Param,
+        value: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let gain = m::db(value);
+        div()
+            .id(timeline_id("header-gain", id))
+            .test_support()
+            .w(unit(48.))
+            .flex_none()
+            .font_family(MONO)
+            .text_xs()
+            .text_right()
+            .text_color(palette(cx).secondary)
+            .role(Role::Label)
+            .aria_label(m::GAIN.text(cx))
+            .aria_value(gain)
+            .children(
+                self.readout(crate::adjustment::Site::Header, param, value, cx)
+                    .map(|button| button.px_0().w_full()),
+            )
+            .into_any_element()
+    }
+
+    fn timeline_lane(
+        &self,
+        id: ChannelId,
+        axis: TimeAxis,
+        track: &TrackView,
+        mark: Option<Row>,
+        device_per_unit: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = palette(cx);
+        let lane = div()
+            .id(timeline_id("timeline-lane", id))
+            .test_support()
+            .relative()
+            .min_w_0()
+            .flex_1()
+            .h_full()
+            .overflow_hidden()
+            .when(self.selected == id, |d| d.bg(p.selected.opacity(0.18)))
+            .when(!self.session.is_demo(), |d| {
+                d.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |app, event, w, cx| {
+                        app.begin_clip_gesture(id, None, event, w, cx);
+                    }),
+                )
+            })
+            .children(self.visible_clips(track, axis).filter_map(|clip| {
+                let clip = self.piano_projection(clip);
+                let beats = clip.beat_range(self.session.tempo());
+                if !axis.intersects(beats.start, beats.end) {
+                    return None;
+                }
+                let value = self.value(clip.param())?;
+                self.timeline_clip(clip, beats, axis, value, device_per_unit, cx)
+            }))
+            .when_some(mark, |d, mark| d.children(review_range(mark, axis, p, cx)))
+            .children(self.track_comparison_changes(id).filter_map(|change| {
+                let side = change
+                    .after()
+                    .filter(|side| side.track == Some(id))
+                    .or_else(|| change.before().filter(|side| side.track == Some(id)))?;
+                let range = &side.range.as_ref()?.time;
+                let tempo = self.session.tempo();
+                let (start, end) = (tempo.beat_at(range.start), tempo.beat_at(range.end));
+                if !axis.intersects(start, end) {
+                    return None;
+                }
+                let (left, width) = axis.interval(start.max(axis.first), end.min(axis.last()));
+                let label = crate::comparison::mark_label(change, side, tempo, cx);
+                Some(
+                    div()
+                        .id(crate::comparison::music_id("compare-mark", change.key()))
+                        .test_support()
+                        .role(Role::Note)
+                        .aria_label(label.clone())
+                        .absolute()
+                        .left(left)
+                        .top_1()
+                        .w(width)
+                        .min_w_1()
+                        .bottom_1()
+                        .border_1()
+                        .border_dashed()
+                        .border_color(p.ink)
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .max_w_full()
+                                .truncate()
+                                .bg(p.panel)
+                                .text_color(p.ink)
+                                .font_family(MONO)
+                                .px_1()
+                                .child(label),
+                        ),
+                )
+            }))
+            .children(self.clip_lane_highlights(id, axis, p))
+            .children(self.recorded_range(id).and_then(|range| {
+                self.recording_span(
+                    timeline_id("recorded-range", id),
+                    axis,
+                    range,
+                    p.danger,
+                    rec::RECORDED_INPUT.text(cx),
+                    0.25,
+                )
+            }));
+        if self.session.channel(id).is_some_and(Channel::is_instrument) {
+            let app = cx.weak_entity();
+            let enabled = self.allows_midi_creation();
+            let ruler = Rc::clone(&self.time.ruler_bounds);
+            lane.context_menu(move |menu, window, cx| {
+                let app = app.clone();
+                let bounds = ruler.get();
+                let start = (!window.last_input_was_keyboard() && bounds.size.width > Pixels::ZERO)
+                    .then(|| {
+                        axis.for_bounds(bounds)
+                            .beat_at((window.mouse_position().x - bounds.left()).into())
+                    });
+                menu.item(
+                    PopupMenuItem::new(piano_copy::NEW_MIDI_CLIP.text(cx))
+                        .disabled(!enabled)
+                        .on_click(move |_, window, cx| {
+                            let app = app.clone();
+                            window.defer(cx, move |window, cx| {
+                                app.update(cx, |app, cx| {
+                                    app.open_new_midi_clip(
+                                        id,
+                                        start.unwrap_or(app.transport.beat),
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .ok();
+                            });
+                        }),
+                )
+            })
+            .into_any_element()
+        } else {
+            lane.into_any_element()
+        }
+    }
+
+    fn timeline_clip(
+        &self,
+        clip: &Arc<Clip>,
+        beats: Range<f64>,
+        axis: TimeAxis,
+        value: f32,
+        device_per_unit: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let p = palette(cx);
+        let (_, bed) = p.track(clip.channel());
+        let id = clip.id();
+        let focus = self.time.clips.get(&id)?.focus.clone();
+        let selected = self.clip_selected(id);
+        let demo = self.session.is_demo();
+        let channel = clip.channel();
+        let trim_handles = self.clip_trim_handles(&beats, axis, selected, p);
+        let visible_start = beats.start.max(axis.first);
+        let visible_end = beats.end.min(axis.last());
+        let visible_span = visible_end - visible_start;
+        let (left, width) = axis.interval(visible_start, visible_end);
+        let fade_handles = selected
+            .then(|| {
+                self.fade_handles(
+                    clip,
+                    visible_start..visible_end,
+                    axis.x(visible_end) - axis.x(visible_start),
+                    gesture::clip_trim_insets(&beats, axis),
+                    &cx.weak_entity(),
+                    cx,
+                )
+            })
+            .flatten();
+        let device_width =
+            f64::from((axis.x(visible_end) - axis.x(visible_start)) * device_per_unit);
+        let wav = WaveSpan::new(clip, &beats, visible_start..visible_end, device_width);
+        let midi = matches!(clip.material(), Material::Midi(_));
+        let (material_left, material_width) = if wav.is_some() || midi {
+            (relative(0.), relative(1.))
+        } else {
+            (
+                relative(((beats.start - visible_start) / visible_span) as f32),
+                relative(((beats.end - beats.start) / visible_span) as f32),
+            )
+        };
+        let status = wav
+            .as_ref()
+            .and_then(|span| self.waveform_feedback(span, cx));
+        let material = if let Some(span) = wav {
+            crate::editor::wav_material(
+                Arc::clone(clip),
+                visible_start..visible_end,
+                value,
+                span,
+                None,
+                cx,
+            )
+        } else {
+            let shown = if midi {
+                visible_start..visible_end
+            } else {
+                beats
+            };
+            material(Arc::clone(clip), shown, value, cx)
+        };
+        let clip_element_id = timeline_id("timeline-clip", id);
+        let name = SharedString::from(clip.shared_name());
+        Some(
+            div()
+                .id(clip_element_id.clone())
+                .test_support()
+                .accessibility_id(clip_element_id.clone())
+                .group(clip_element_id.clone())
+                .absolute()
+                .left(left)
+                .w(width)
+                // Match WaveSpan's minimum raster column without moving either edit boundary.
+                .when(!demo, |clip| clip.min_w(unit(1. / device_per_unit)))
+                .top_1()
+                .bottom_1()
+                .rounded_sm()
+                .overflow_hidden()
+                .bg(bed)
+                .role(Role::Button)
+                .aria_label(name.clone())
+                .aria_description(if demo || midi {
+                    m::CLIP_EDIT.text(cx)
+                } else {
+                    m::AUDIO_CLIP_EDIT.text(cx)
+                })
+                .aria_selected(selected)
+                .track_focus(&focus)
+                .key_context("FoilClip")
+                .when(!demo, |d| {
+                    d.capture_any_mouse_down(|event, w, _| {
+                        if event.button == MouseButton::Left {
+                            // Do not retarget focus until a click or edit succeeds.
+                            w.prevent_default();
+                        }
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |app, event, w, cx| {
+                            app.begin_clip_gesture(channel, Some(id), event, w, cx);
+                        }),
+                    )
+                    .on_action(cx.listener(
+                        move |app, _: &ToggleClipSelection, w, cx| {
+                            if app.clip_input_allowed(w, cx) && !app.time.gesturing() {
+                                app.toggle_clip_selection(id, w, cx);
+                            } else {
+                                cx.propagate();
+                            }
+                        },
+                    ))
+                })
+                .on_click(cx.listener(move |app, event: &ClickEvent, w, cx| {
+                    if !demo
+                        && (matches!(event, ClickEvent::Mouse(_)) || !app.clip_input_allowed(w, cx))
+                    {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    if let Some(clip) = app.time.clips.get(&id) {
+                        clip.focus.focus(w, cx);
+                    }
+                    if event.click_count() == 2 {
+                        app.open_timeline_clip(id, w, cx);
+                    } else {
+                        app.select_clip(id, w, cx);
+                        app.refresh_waveforms(w);
+                        cx.notify();
+                    }
+                }))
+                .on_action(
+                    cx.listener(move |app, _: &EditClip, w, cx| app.open_timeline_clip(id, w, cx)),
+                )
+                .on_action(cx.listener(move |app, _: &ClipEarlier, window, cx| {
+                    app.move_clip(id, false, window, cx)
+                }))
+                .on_action(cx.listener(move |app, _: &ClipLater, window, cx| {
+                    app.move_clip(id, true, window, cx)
+                }))
+                .child(
+                    div()
+                        .absolute()
+                        .left(material_left)
+                        .w(material_width)
+                        .top_0()
+                        .bottom_0()
+                        .child(material)
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(if selected { p.secondary } else { bed })
+                                .group_hover(clip_element_id, move |s| s.border_color(p.text)),
+                        ),
+                )
+                .child(
+                    row()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .right_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .px_1()
+                                .bg(bed)
+                                .text_xs()
+                                .text_color(p.text)
+                                .truncate()
+                                .child(name),
+                        )
+                        .children(status),
+                )
+                .children(trim_handles)
+                .children(fade_handles)
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| paint_focus(bounds, &focus, p, window),
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+fn timeline_id(prefix: &str, id: impl std::fmt::Debug) -> SharedString {
+    format!("{prefix}-{id:?}").into()
+}
+
+fn review_range(mark: Row, axis: TimeAxis, p: Palette, cx: &App) -> Option<AnyElement> {
+    let range = if mark.status == Status::Applied {
+        mark.working?
+    } else {
+        mark.proposed
+    };
+    if !axis.intersects(range.start, range.end) {
+        return None;
+    }
+    let (left, width) = axis.interval(range.start, range.end);
+    let range_span = range.end - range.start;
+    let visible_start = range.start.max(axis.first);
+    let visible_end = range.end.min(axis.last());
+    let label_left = relative(((visible_start - range.start) / range_span) as f32);
+    let label_width = relative(((visible_end - visible_start) / range_span) as f32);
+    let color = if mark.active { p.ink } else { p.secondary };
+    let label = match m::review_block(crate::messages::Locale::get(cx), mark) {
+        Some(reason) => format!(
+            "{} · {reason}",
+            m::review_value(crate::messages::Locale::get(cx), mark, false)
+        ),
+        None => m::review_value(crate::messages::Locale::get(cx), mark, false),
+    };
+    Some(
+        div()
+            .id(timeline_id("timeline-review", mark.id))
+            .test_support()
+            .absolute()
+            .left(left)
+            .w(width)
+            .top_2()
+            .bottom_2()
+            .role(Role::Note)
+            .aria_label(m::review_description(
+                crate::messages::Locale::get(cx),
+                mark,
+            ))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_1()
+                    .right_1()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(color)
+                    .when(mark.status == Status::Pending, |d| d.border_dashed()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left(label_left)
+                    .w(label_width)
+                    .overflow_hidden()
+                    .px_2()
+                    .child(
+                        div().flex().justify_end().overflow_hidden().child(
+                            div()
+                                .rounded_sm()
+                                .px_1()
+                                .truncate()
+                                .text_xs()
+                                .font_family(MONO)
+                                .bg(p.panel)
+                                .text_color(color)
+                                .child(label),
+                        ),
+                    ),
+            )
+            .into_any_element(),
+    )
+}
+
+fn paint_focus(bounds: Bounds<Pixels>, focus: &FocusHandle, p: Palette, window: &mut Window) {
+    if focus.is_focused(window) && window.last_input_was_keyboard() {
+        let width = window.rem_size() / 8.;
+        window.paint_quad(quad(
+            bounds,
+            px(0.),
+            transparent_black(),
+            width,
+            p.accent,
+            BorderStyle::Solid,
+        ));
+    }
+}
+
+fn rect(window: &mut Window, bounds: Bounds<Pixels>, x: f32, y: f32, w: f32, h: f32, color: Hsla) {
+    if w > 0. && h > 0. {
+        window.paint_quad(fill(
+            Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h))),
+            color,
+        ));
+    }
+}
+
+fn paint_grid(
+    bounds: Bounds<Pixels>,
+    axis: TimeAxis,
+    loop_beats: Option<&Range<f64>>,
+    ruler: bool,
+    demo: bool,
+    p: Palette,
+    window: &mut Window,
+) {
+    let bar_step = axis.bar_step(demo);
+    let tick_step = if demo { 1. } else { axis.grid_step(SNAP, 8.) };
+    let axis = axis.for_bounds(bounds);
+    let h = f32::from(bounds.size.height);
+    if let Some(range) = loop_beats.filter(|range| axis.intersects(range.start, range.end)) {
+        let start = axis.x(range.start.max(axis.first));
+        let end = axis.x(range.end.min(axis.last()));
+        rect(
+            window,
+            bounds,
+            start,
+            0.,
+            end - start,
+            h,
+            p.selected.opacity(if ruler { 0.75 } else { 0.35 }),
+        );
+        if ruler {
+            for (boundary, inset) in [(range.start, 0.), (range.end, -4.)] {
+                let x = axis.x(boundary);
+                if (0. ..=axis.width).contains(&x) {
+                    rect(window, bounds, x + inset, 0., 4., 1., p.secondary);
+                    rect(
+                        window,
+                        bounds,
+                        (x + inset.signum()).min(axis.width - 1.),
+                        0.,
+                        1.,
+                        h,
+                        p.secondary,
+                    );
+                }
+            }
+        }
+    }
+    for beat in axis.grid_ticks(tick_step) {
+        let bar = beat % bar_step == 0.;
+        let len = if ruler { if bar { 8. } else { 4. } } else { h };
+        let color = if bar {
+            if ruler { p.secondary } else { p.hairline }
+        } else if ruler {
+            p.faint
+        } else {
+            p.hairline.opacity(0.52)
+        };
+        rect(window, bounds, axis.x(beat), h - len, 1., len, color);
+    }
+    if ruler {
+        rect(window, bounds, 0., h - 1., axis.width, 1., p.hairline);
+    }
+}
+
+fn overview_detail<'a>(
+    clips: impl Iterator<Item = &'a Clip>,
+    tempo: foil_project::time::TempoMap,
+) -> Vec<(f64, f64)> {
+    let mut spans: Vec<(f64, f64)> = Vec::new();
+    // At overview scale a sixteenth-note gap is too small to read. Preserve
+    // longer breaths and entrances without drawing every individual sample.
+    let mut add = |start: f64, end: f64| {
+        if let Some(last) = spans.last_mut().filter(|last| start <= last.1 + SNAP) {
+            last.1 = last.1.max(end);
+        } else {
+            spans.push((start, end));
+        }
+    };
+    for clip in clips {
+        match clip.material() {
+            Material::Audio(peaks) => {
+                let beats = clip.beat_range(&tempo);
+                let bin = (beats.end - beats.start) / peaks.len() as f64;
+                let mut onset = None;
+                let active = peaks.iter().map(|&(low, high)| low != 0. || high != 0.);
+                for (ix, active) in active.chain(std::iter::once(false)).enumerate() {
+                    if active {
+                        onset.get_or_insert(ix);
+                    } else if let Some(start) = onset.take() {
+                        add(
+                            beats.start + bin * start as f64,
+                            beats.start + bin * ix as f64,
+                        );
+                    }
+                }
+            }
+            Material::DemoMidi(notes) => {
+                for note in notes {
+                    add(note.start, note.start + note.duration);
+                }
+            }
+            Material::Midi(phrase) => {
+                if let Some(pulses) = clip.pulse_range() {
+                    for note in phrase.notes() {
+                        let start = pulses.start + note.start_pulse;
+                        let end = start + note.duration_pulses;
+                        add(start as f64 / MIDI_PPQ as f64, end as f64 / MIDI_PPQ as f64);
+                    }
+                }
+            }
+            Material::Wav(_) => {}
+        }
+    }
+    spans
+}
+
+fn paint_overview(app: &FoilApp, bounds: Bounds<Pixels>, p: Palette, window: &mut Window) {
+    let axis = TimeAxis::new(
+        0.,
+        app.time.viewport.overview_end(),
+        bounds.size.width.into(),
+    );
+    let h = f32::from(bounds.size.height);
+    if !app.session.is_demo()
+        && let Some(range) = app.loop_beats()
+    {
+        let start = axis.x(range.start);
+        let end = axis.x(range.end);
+        rect(window, bounds, start, 0., end - start, h, p.selected);
+        rect(window, bounds, start, 0., 1., h, p.secondary);
+        rect(window, bounds, end, 0., 1., h, p.secondary);
+    }
+    let lanes = app.session.channels().iter().filter(|c| c.id().is_source());
+    let lane_h = (h - 4.) / lanes.clone().count().max(1) as f32;
+    for (ix, channel) in lanes.enumerate() {
+        let y = 2. + ix as f32 * lane_h;
+        let Some(track) = app.time.tracks.get(&channel.id()) else {
+            continue;
+        };
+        let spans = track
+            .overview_detail
+            .iter()
+            .chain(channel.overview())
+            .copied();
+        let real = track
+            .clips
+            .iter()
+            .filter(|id| !app.session.is_demo() && app.time.clips[id].clip.is_audio())
+            .map(|id| {
+                let beats = app.time.clips[id].clip.beat_range(app.session.tempo());
+                (beats.start, beats.end)
+            });
+        for (first, end) in spans.chain(real) {
+            rect(
+                window,
+                bounds,
+                axis.x(first),
+                y,
+                axis.x(end) - axis.x(first),
+                (lane_h - 1.).max(1.),
+                p.secondary.opacity(0.5),
+            );
+        }
+    }
+    let view = app.time.viewport;
+    let start = axis.x(view.first);
+    let end = axis.x(view.first + view.span);
+    window.paint_quad(outline(
+        Bounds::new(
+            bounds.origin + point(px(start), px(1.)),
+            size(px(end - start), px(h - 2.)),
+        ),
+        p.text,
+        BorderStyle::Solid,
+    ));
+    if !view.axis(1.).contains(app.transport.beat) {
+        rect(
+            window,
+            bounds,
+            axis.x(app.transport.beat).min(axis.width - 1.),
+            0.,
+            1.,
+            h,
+            p.text,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DETAIL_END, SNAP, TimeAxis, Viewport, snapped, wheel_zoom_steps};
+
+    #[test]
+    fn loop_and_playhead_share_the_axis_at_both_opening_sizes() {
+        for (wide, width, loop_start, loop_end, head) in [
+            (false, 560., 140., 420., 175.),
+            (true, 1088., 272., 544., 306.),
+        ] {
+            let axis = Viewport::new(wide).axis(width);
+            assert_eq!(axis.x(16.), loop_start);
+            assert_eq!(axis.x(32.), loop_end);
+            assert_eq!(axis.x(18.), head);
+            assert_eq!(axis.beat_at(head), 18.);
+        }
+    }
+
+    #[test]
+    fn inverse_preserves_fractional_picks_even_with_a_panned_view() {
+        let axis = TimeAxis::new(7.375, 32., 555.);
+        for beat in [7.375, 15.75, 16., 31.75, 32., 39.375] {
+            assert!((axis.beat_at(axis.x(beat)) - beat).abs() < 0.000_01);
+        }
+        assert_eq!(snapped(axis.beat_at(axis.x(31.88))), 32.);
+        assert_eq!(snapped(-1.), 0.);
+        assert_eq!(snapped(DETAIL_END + 1.), DETAIL_END);
+    }
+
+    #[test]
+    fn manual_pan_is_bounded_and_not_reset_by_resize() {
+        let mut view = Viewport::new(false);
+        view.resize(true);
+        assert_eq!(view, Viewport::new(true));
+        view.resize(false);
+        view.pan(250.);
+        assert_eq!(view.first + view.span, DETAIL_END);
+        view.resize(true);
+        assert_eq!(view.span, 32.);
+        assert_eq!(view.first, 32.);
+        view.locate(16., 32.);
+        assert!(view.first <= 16. && view.first + view.span >= 32.);
+        view.pan(-40.);
+        assert_eq!(view.first, 0.);
+    }
+
+    #[test]
+    fn audio_zoom_keeps_the_anchor_and_snap_across_resize_and_reset() {
+        let mut view = Viewport::for_mode(false, false);
+        view.play_end = 100.125;
+        view.snap_enabled = false;
+        view.resize(false);
+        let width = 560.;
+        let x = width / 4.;
+        let beat = view.axis(width).beat_at(x);
+        assert_eq!(beat, 8.);
+        assert!(view.zoom_at(beat, 16.));
+        assert_eq!(view.axis(width).x(beat), x);
+        view.resize(true);
+        assert_eq!(view.axis(width).x(beat), x);
+        assert_eq!((view.first, view.span), (4., 16.));
+        assert_eq!(view.snapped(4.126), 4.126);
+
+        view.reset_zoom(true);
+        assert_eq!((view.first, view.span), (0., 64.));
+        assert_eq!(view.snapped(4.126), 4.126);
+        assert!(!view.zoom_available(0));
+        view.resize(false);
+        assert_eq!(view.span, 32.);
+    }
+
+    #[test]
+    fn audio_zoom_limits_and_locating_long_clips_respect_the_song_edges() {
+        let mut view = Viewport::for_mode(false, false);
+        view.play_end = 123.5;
+        view.pan(400.);
+        assert!(view.zoom_at(153., 0.25));
+        assert_eq!(view.span, 1.);
+        assert!(!view.zoom_available(1));
+        assert!(!view.zoom_at(124., 0.5));
+        assert_eq!(view.first + view.span, view.pan_end());
+
+        view.locate(10.25, 60.25);
+        assert_eq!(view.first, 10.25);
+        view.locate(10.75, 20.75);
+        assert_eq!(view.first, 10.75);
+
+        assert!(view.zoom_at(11.25, 2048.));
+        assert_eq!(view.span, 512.);
+        assert_eq!(view.first, 0.);
+        assert!(!view.zoom_available(-1));
+        assert!(!view.zoom_at(11.25, 1024.));
+    }
+
+    #[test]
+    fn revealing_the_right_boundary_brings_it_inside_the_viewport() {
+        let mut view = Viewport::for_mode(false, false);
+        view.play_end = 80.;
+        assert!(view.reveal_beat(32.));
+        assert!(view.axis(560.).contains(32.));
+        assert!(!view.reveal_beat(32.));
+        assert!(view.reveal_beat(4.));
+        assert!(view.axis(560.).contains(4.));
+    }
+
+    #[test]
+    fn adaptive_grid_stays_on_song_origin_without_changing_snap() {
+        let mut view = Viewport::for_mode(false, false);
+        view.play_end = 1000.;
+        view.zoom_at(0., 512.);
+        view.pan(7.375);
+        let axis = view.axis(544.);
+        let bar_step = axis.bar_step(false);
+        let tick_step = axis.grid_step(SNAP, 8.);
+        assert_eq!(bar_step, 64.);
+        assert_eq!(tick_step, 8.);
+        assert_eq!(
+            axis.grid_ticks(bar_step).take(2).collect::<Vec<_>>(),
+            [64., 128.]
+        );
+        let mut minor = axis.grid_ticks(tick_step);
+        assert_eq!(minor.next(), Some(8.));
+        assert_eq!(minor.last(), Some(512.));
+        assert_eq!(view.snap_beat(8.125, false), 8.25);
+        assert_eq!(view.snap_beat(8.125, true), 8.125);
+        assert_eq!(view.snapped(-0.125), 0.);
+        assert_eq!(view.snapped(view.pan_end() + 3.), view.pan_end());
+    }
+
+    #[test]
+    fn wheel_keeps_fractional_steps_until_the_direction_changes() {
+        let mut remainder = 0.;
+        assert_eq!(wheel_zoom_steps(&mut remainder, 0.75), 0);
+        assert_eq!(wheel_zoom_steps(&mut remainder, 1.75), 2);
+        assert_eq!(wheel_zoom_steps(&mut remainder, 0.5), 1);
+        assert_eq!(wheel_zoom_steps(&mut remainder, 0.75), 0);
+        assert_eq!(wheel_zoom_steps(&mut remainder, -0.75), 0);
+        assert_eq!(wheel_zoom_steps(&mut remainder, -0.25), -1);
+    }
+}

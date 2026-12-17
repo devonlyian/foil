@@ -1,0 +1,1368 @@
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::SystemTime,
+};
+
+use thiserror::Error;
+
+use crate::{
+    demo,
+    history::{DecisionEdit, Edit, History, Switch},
+    review::{self, Block, Decision, Proposal, Status},
+    time::{MIDI_PPQ, TICKS_PER_SECOND, TempoMap, Time},
+};
+
+pub mod editing;
+mod fades;
+#[cfg(test)]
+mod fixtures;
+mod import;
+pub mod media;
+pub mod midi;
+pub(crate) mod proposal;
+pub mod storage;
+mod takes;
+pub mod versions;
+
+use editing::ClipEdit;
+pub use fades::Crossfade;
+use media::MediaRelink;
+use midi::{MidiEdit, MidiPhrase, PIANO_NAME};
+pub use takes::{CompSelection, RecordDelta, RecordedPass, RecordedTrack, Take, TakeId, TakeKind};
+
+pub const SONG: &str = "밤의 편지";
+pub const BRANCH: &str = "main";
+pub const BPM: f64 = TempoMap::demo().bpm() as f64;
+pub const BARS: usize = 64;
+pub const RANGE: Range<f64> = 16.0..32.0;
+pub const MAX_SOURCE_TRACKS: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ChannelId {
+    Vocal,
+    Piano,
+    Strings,
+    Bass,
+    Drums,
+    Guitar,
+    Pad,
+    Harmony,
+    Reverb,
+    Delay,
+    Master,
+    Track(u64),
+}
+impl ChannelId {
+    pub fn is_source(self) -> bool {
+        !matches!(self, Self::Reverb | Self::Delay | Self::Master)
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ClipId {
+    Take3,
+    Take4,
+    Piano,
+    Strings,
+    Bass,
+    Drums,
+    Guitar,
+    Pad,
+    Harmony,
+    Project(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub struct MediaId(u64);
+
+impl MediaId {
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum DeviceId {
+    Eq,
+    Comp,
+    Glue,
+    Plate,
+    Tape,
+    Limiter,
+}
+impl DeviceId {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Eq => "EQ",
+            Self::Comp => "Compressor",
+            Self::Glue => "Glue",
+            Self::Plate => "Plate",
+            Self::Tape => "Tape",
+            Self::Limiter => "Limiter",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ChangeId {
+    VocalEq,
+    PianoEq,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Channel {
+    pub(crate) id: ChannelId,
+    pub(crate) name: Arc<str>,
+    pub(crate) inserts: &'static [DeviceId],
+    pub(crate) gain_db: f32,
+    pub(crate) pan: f32,
+    pub(crate) sends: &'static [(ChannelId, f32)],
+    pub(crate) peak_dbfs: Option<f32>,
+    pub(crate) instrument: Option<&'static str>,
+    pub(crate) overview: Vec<(f64, f64)>,
+}
+impl Channel {
+    fn plain(id: ChannelId, name: Arc<str>) -> Self {
+        Self {
+            id,
+            name,
+            inserts: &[],
+            gain_db: 0.,
+            pan: 0.,
+            sends: &[],
+            peak_dbfs: None,
+            instrument: None,
+            overview: Vec::new(),
+        }
+    }
+
+    pub const fn id(&self) -> ChannelId {
+        self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn shared_name(&self) -> Arc<str> {
+        Arc::clone(&self.name)
+    }
+
+    pub const fn inserts(&self) -> &[DeviceId] {
+        self.inserts
+    }
+
+    pub const fn sends(&self) -> &[(ChannelId, f32)] {
+        self.sends
+    }
+
+    pub const fn peak_dbfs(&self) -> Option<f32> {
+        self.peak_dbfs
+    }
+
+    pub const fn instrument(&self) -> Option<&'static str> {
+        self.instrument
+    }
+
+    pub fn is_instrument(&self) -> bool {
+        matches!(self.id, ChannelId::Track(_)) && self.instrument == Some(PIANO_NAME)
+    }
+
+    pub fn is_audio_track(&self) -> bool {
+        matches!(self.id, ChannelId::Track(_)) && !self.is_instrument()
+    }
+
+    pub fn overview(&self) -> &[(f64, f64)] {
+        &self.overview
+    }
+
+    pub fn levels(&self) -> [Option<f32>; 2] {
+        [self.peak_dbfs, self.peak_dbfs.map(|db| db - 2.)]
+    }
+    pub fn input(&self) -> &'static str {
+        self.instrument.unwrap_or(match self.id {
+            ChannelId::Master => "Mix bus",
+            ChannelId::Delay | ChannelId::Reverb => "FX return",
+            ChannelId::Vocal => "In 1",
+            ChannelId::Harmony => "In 2",
+            ChannelId::Guitar => "In 3",
+            ChannelId::Track(_) => "WAV",
+            _ => "MIDI",
+        })
+    }
+}
+#[derive(Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Clip {
+    pub(crate) id: ClipId,
+    pub(crate) channel: ChannelId,
+    pub(crate) name: Arc<str>,
+    pub(crate) span: ClipSpan,
+    pub(crate) material: Material,
+    pub(crate) volume: Vec<(f64, f32)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ClipSpan {
+    Demo(Range<f64>),
+    Wav {
+        time: Range<Time>,
+        source_start: Time,
+        rate_hz: u32,
+        take: Option<TakeId>,
+        fade_in_ticks: u64,
+        fade_out_ticks: u64,
+    },
+    Midi {
+        start_pulse: u64,
+        length_pulses: u64,
+        time: Range<Time>,
+    },
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Material {
+    Audio(Vec<(f32, f32)>),
+    DemoMidi(Vec<Note>),
+    Midi(Arc<MidiPhrase>),
+    Wav(MediaId),
+}
+
+#[derive(Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Note {
+    pub pitch: u8,
+    pub start: f64,
+    pub duration: f64,
+    pub velocity: u8,
+}
+impl Clip {
+    pub const fn id(&self) -> ClipId {
+        self.id
+    }
+
+    pub const fn channel(&self) -> ChannelId {
+        self.channel
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn shared_name(&self) -> Arc<str> {
+        Arc::clone(&self.name)
+    }
+
+    pub const fn material(&self) -> &Material {
+        &self.material
+    }
+
+    pub fn volume(&self) -> &[(f64, f32)] {
+        &self.volume
+    }
+
+    pub fn beat_range(&self, tempo: &TempoMap) -> Range<f64> {
+        match &self.span {
+            ClipSpan::Demo(beats) => beats.clone(),
+            ClipSpan::Wav { time, .. } => tempo.beat_at(time.start)..tempo.beat_at(time.end),
+            ClipSpan::Midi {
+                start_pulse,
+                length_pulses,
+                ..
+            } => {
+                *start_pulse as f64 / MIDI_PPQ as f64
+                    ..(start_pulse + length_pulses) as f64 / MIDI_PPQ as f64
+            }
+        }
+    }
+
+    pub fn pulse_range(&self) -> Option<Range<u64>> {
+        match self.span {
+            ClipSpan::Midi {
+                start_pulse,
+                length_pulses,
+                ..
+            } => Some(start_pulse..start_pulse + length_pulses),
+            _ => None,
+        }
+    }
+
+    pub const fn take_id(&self) -> Option<TakeId> {
+        match self.span {
+            ClipSpan::Demo(_) | ClipSpan::Midi { .. } => None,
+            ClipSpan::Wav { take, .. } => take,
+        }
+    }
+
+    /// The absolute, half-open span of a project clip.
+    pub fn time_range(&self) -> Option<Range<Time>> {
+        match &self.span {
+            ClipSpan::Demo(_) => None,
+            ClipSpan::Wav { time, .. } | ClipSpan::Midi { time, .. } => Some(time.clone()),
+        }
+    }
+
+    /// The lengths of the standalone in/out fades on a WAV clip.
+    pub fn fades(&self) -> Option<(Time, Time)> {
+        match self.span {
+            ClipSpan::Wav {
+                fade_in_ticks,
+                fade_out_ticks,
+                ..
+            } => Some((
+                Time::from_ticks(fade_in_ticks),
+                Time::from_ticks(fade_out_ticks),
+            )),
+            _ => None,
+        }
+    }
+
+    /// The exact half-open source span, in source-relative ticks.
+    pub fn source_time_range(&self) -> Option<Range<Time>> {
+        let ClipSpan::Wav {
+            time, source_start, ..
+        } = &self.span
+        else {
+            return None;
+        };
+        let duration = time.end.ticks().checked_sub(time.start.ticks())?;
+        let end = source_start.checked_add(Time::from_ticks(duration)).ok()?;
+        Some(*source_start..end)
+    }
+
+    /// The half-open range of native frames intersecting the exact source span.
+    pub fn source_frames(&self) -> Option<Range<u64>> {
+        let (source, frame_ticks) = self.source_frame_scale()?;
+        Some(source.start.ticks() / frame_ticks..source.end.ticks().div_ceil(frame_ticks))
+    }
+
+    /// Exact source boundaries expressed in native frames, without frame rounding.
+    pub fn source_frame_bounds(&self) -> Option<Range<f64>> {
+        let (source, frame_ticks) = self.source_frame_scale()?;
+        let frame_ticks = frame_ticks as f64;
+        Some(source.start.ticks() as f64 / frame_ticks..source.end.ticks() as f64 / frame_ticks)
+    }
+
+    fn source_frame_scale(&self) -> Option<(Range<Time>, u64)> {
+        let ClipSpan::Wav { rate_hz, .. } = self.span else {
+            return None;
+        };
+        let frame_ticks = Time::from_frames(1, rate_hz).ok()?.ticks();
+        Some((self.source_time_range()?, frame_ticks))
+    }
+
+    pub fn is_audio(&self) -> bool {
+        matches!(self.material, Material::Audio(_) | Material::Wav(_))
+    }
+    pub fn param(&self) -> Param {
+        if self.is_audio() {
+            Param::ClipGain(self.id)
+        } else {
+            Param::Velocity(self.id)
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Param {
+    Gain(ChannelId),
+    Send(ChannelId, ChannelId),
+    Pan(ChannelId),
+    ClipGain(ClipId),
+    Velocity(ClipId),
+}
+impl Param {
+    pub fn bounds(self) -> (f32, f32) {
+        match self {
+            Self::Gain(_) | Self::ClipGain(_) => (-48., 6.),
+            Self::Send(..) => (-48., 0.),
+            Self::Pan(_) => (-100., 100.),
+            Self::Velocity(_) => (1., 200.),
+        }
+    }
+    pub fn integral(self) -> bool {
+        matches!(self, Self::Pan(_) | Self::Velocity(_))
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Automation {
+    pub channel: ChannelId,
+    pub hz: u16,
+    pub start: f64,
+    pub end: f64,
+    pub db: f32,
+}
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Mix {
+    values: BTreeMap<Param, f32>,
+    muted: BTreeSet<ChannelId>,
+    solo: BTreeSet<ChannelId>,
+    bypassed: BTreeSet<(ChannelId, DeviceId)>,
+    eq: BTreeMap<ChangeId, Automation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavePoint {
+    instance: u64,
+    generation: u64,
+    next_checkpoint: u64,
+    serials: Vec<(versions::BranchId, u64)>,
+}
+
+#[non_exhaustive]
+pub struct Session {
+    origin: u64,
+    revision: u64,
+    structure_revision: u64,
+    pub(crate) proposals: Option<[Proposal; 2]>,
+    pub(crate) preview: bool,
+    history: History,
+    versions: versions::VersionBook,
+    media_home: Option<PathBuf>,
+    channels: Arc<Vec<Channel>>,
+    clips: Arc<Vec<Arc<Clip>>>,
+    media: Arc<Vec<MediaSource>>,
+    takes: Arc<Vec<Take>>,
+    midi_takes: Arc<Vec<midi::MidiTake>>,
+    crossfades: Arc<[Crossfade]>,
+    approvals: Arc<Vec<Arc<proposal::ApprovalRecord>>>,
+    proposal_permission_generation: u64,
+    tempo: TempoMap,
+    end_time: Time,
+    saved: Arc<Mix>,
+    mix: Arc<Mix>,
+    next_channel: u64,
+    next_clip: u64,
+    next_media: u64,
+    next_take: u64,
+    next_event: u64,
+}
+impl Session {
+    pub fn demo() -> Self {
+        Self::new(true)
+    }
+
+    pub fn empty() -> Self {
+        Self::new(false)
+    }
+
+    fn next_origin() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn new(is_demo: bool) -> Self {
+        let origin = Self::next_origin();
+        let (channels, clips, tempo, end_time) = if is_demo {
+            let tempo = TempoMap::demo();
+            let bpm = u64::from(tempo.bpm());
+            let ticks = BARS as u64 * u64::from(TempoMap::BEATS_PER_BAR) * 60 * TICKS_PER_SECOND;
+            (
+                demo::channels(),
+                demo::clips(),
+                tempo,
+                Time::from_ticks((ticks + bpm / 2) / bpm),
+            )
+        } else {
+            (
+                vec![Channel::plain(ChannelId::Master, Arc::from("Master"))],
+                Vec::new(),
+                TempoMap::audio(),
+                Time::ZERO,
+            )
+        };
+        let mut saved = Mix::default();
+        for c in &channels {
+            saved.values.insert(Param::Gain(c.id), c.gain_db);
+            saved.values.insert(Param::Pan(c.id), c.pan);
+            for &(target, db) in c.sends {
+                saved.values.insert(Param::Send(c.id, target), db);
+            }
+        }
+        for clip in &clips {
+            saved
+                .values
+                .insert(clip.param(), if clip.is_audio() { 0. } else { 100. });
+        }
+        let saved = Arc::new(saved);
+        Self {
+            channels: Arc::new(channels),
+            clips: Arc::new(clips.into_iter().map(Arc::new).collect()),
+            media: Arc::default(),
+            takes: Arc::default(),
+            midi_takes: Arc::default(),
+            crossfades: Arc::default(),
+            approvals: Arc::default(),
+            proposal_permission_generation: 0,
+            tempo,
+            end_time,
+            mix: Arc::clone(&saved),
+            origin,
+            revision: 0,
+            structure_revision: 0,
+            proposals: is_demo.then(|| review::proposals(origin)),
+            preview: is_demo,
+            history: History::default(),
+            versions: versions::VersionBook::new(origin),
+            media_home: None,
+            saved,
+            next_channel: 0,
+            next_clip: 0,
+            next_media: 0,
+            next_take: 1,
+            next_event: 1,
+        }
+    }
+
+    pub fn is_demo(&self) -> bool {
+        self.proposals.is_some()
+    }
+
+    pub const fn tempo(&self) -> &TempoMap {
+        &self.tempo
+    }
+
+    pub const fn end_time(&self) -> Time {
+        self.end_time
+    }
+
+    pub fn channels(&self) -> &[Channel] {
+        &self.channels
+    }
+
+    pub fn channel(&self, id: ChannelId) -> Option<&Channel> {
+        self.channels.iter().find(|c| c.id == id)
+    }
+
+    pub fn clips(&self) -> &[Arc<Clip>] {
+        &self.clips
+    }
+
+    pub fn crossfades(&self) -> &[Crossfade] {
+        &self.crossfades
+    }
+
+    pub fn clip(&self, id: ClipId) -> Option<&Arc<Clip>> {
+        if self.is_demo() {
+            return self.clips.iter().find(|c| c.id == id);
+        }
+        self.clips
+            .binary_search_by_key(&id, |c| c.id)
+            .ok()
+            .map(|ix| &self.clips[ix])
+    }
+
+    pub fn media_sources(&self) -> &[MediaSource] {
+        &self.media
+    }
+
+    pub fn media(&self, id: MediaId) -> Option<&MediaSource> {
+        self.media
+            .binary_search_by_key(&id, MediaSource::id)
+            .ok()
+            .map(|ix| &self.media[ix])
+    }
+
+    /// Media referenced by active clips or original lanes, in ID order.
+    pub fn media_in_use(&self) -> impl Iterator<Item = &MediaSource> + Clone {
+        self.referenced_media(self.takes.iter().map(Take::media))
+    }
+
+    /// Media referenced by active clips, in ID order. Take lanes do not play.
+    pub fn media_for_playback(&self) -> impl Iterator<Item = &MediaSource> + Clone {
+        self.referenced_media(std::iter::empty())
+    }
+
+    fn referenced_media(
+        &self,
+        additional: impl Iterator<Item = MediaId>,
+    ) -> impl Iterator<Item = &MediaSource> + Clone {
+        Self::referenced(&self.clips, &self.media, additional)
+    }
+
+    fn referenced<'a>(
+        clips: &'a [Arc<Clip>],
+        media: &'a [MediaSource],
+        additional: impl Iterator<Item = MediaId>,
+    ) -> impl Iterator<Item = &'a MediaSource> + Clone {
+        let mut used: Vec<MediaId> = clips
+            .iter()
+            .filter_map(|clip| match clip.material() {
+                Material::Wav(media) => Some(*media),
+                Material::Audio(_) | Material::DemoMidi(_) | Material::Midi(_) => None,
+            })
+            .chain(additional)
+            .collect();
+        used.sort_unstable();
+        used.dedup();
+        media
+            .iter()
+            .filter(move |media| used.binary_search(&media.id()).is_ok())
+    }
+
+    pub fn value(&self, p: Param) -> Option<f32> {
+        self.mix.values.get(&p).copied()
+    }
+
+    pub fn reset_value(&self, p: Param) -> Option<f32> {
+        match p {
+            Param::Velocity(ClipId::Project(_)) => self.mix.values.contains_key(&p).then_some(100.),
+            Param::Send(..) | Param::Velocity(_) => self.saved.values.get(&p).copied(),
+            _ => self.mix.values.contains_key(&p).then_some(0.),
+        }
+    }
+    pub fn muted(&self, id: ChannelId) -> bool {
+        self.mix.muted.contains(&id)
+    }
+    pub fn solo(&self, id: ChannelId) -> bool {
+        self.mix.solo.contains(&id)
+    }
+    pub fn bypassed(&self, id: ChannelId, d: DeviceId) -> bool {
+        self.mix.bypassed.contains(&(id, d))
+    }
+    pub fn dirty(&self) -> bool {
+        if self.is_demo() {
+            self.mix != self.saved
+        } else {
+            !self.history.is_saved() || self.versions.is_dirty()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PcmFormat {
+    U8,
+    I16,
+    I24,
+    I32,
+    F32,
+}
+
+impl PcmFormat {
+    pub const fn bits_per_sample(self) -> u16 {
+        match self {
+            Self::U8 => 8,
+            Self::I16 => 16,
+            Self::I24 => 24,
+            Self::I32 | Self::F32 => 32,
+        }
+    }
+}
+
+/// Metadata collected by the caller's WAV probe. Its equality and hash are the media fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct SourceInfo {
+    canonical_path: PathBuf,
+    byte_len: u64,
+    modified: SystemTime,
+    rate_hz: u32,
+    channels: u16,
+    total_frames: u64,
+    format: PcmFormat,
+}
+
+impl SourceInfo {
+    pub fn new(
+        canonical_path: PathBuf,
+        byte_len: u64,
+        modified: SystemTime,
+        rate_hz: u32,
+        channels: u16,
+        total_frames: u64,
+        format: PcmFormat,
+    ) -> Self {
+        Self {
+            canonical_path,
+            byte_len,
+            modified,
+            rate_hz,
+            channels,
+            total_frames,
+            format,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.canonical_path
+    }
+
+    pub const fn byte_len(&self) -> u64 {
+        self.byte_len
+    }
+
+    pub const fn modified(&self) -> SystemTime {
+        self.modified
+    }
+
+    pub const fn rate_hz(&self) -> u32 {
+        self.rate_hz
+    }
+
+    pub const fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    pub const fn total_frames(&self) -> u64 {
+        self.total_frames
+    }
+
+    pub const fn format(&self) -> PcmFormat {
+        self.format
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MediaSource {
+    id: MediaId,
+    fingerprint: Arc<SourceInfo>,
+    offline: bool,
+}
+
+pub(crate) struct RecordingRebases<'a>(HashMap<MediaId, HashMap<&'a SourceInfo, Arc<SourceInfo>>>);
+
+impl RecordingRebases<'_> {
+    pub(crate) fn replacement(&self, media: &MediaSource) -> Option<&Arc<SourceInfo>> {
+        self.0.get(&media.id)?.get(media.fingerprint())
+    }
+
+    pub(crate) fn apply(&self, media: &mut MediaSource) -> bool {
+        if let Some(verified) = self.replacement(media) {
+            media.fingerprint = Arc::clone(verified);
+            media.offline = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl MediaSource {
+    pub const fn id(&self) -> MediaId {
+        self.id
+    }
+
+    pub fn fingerprint(&self) -> &SourceInfo {
+        &self.fingerprint
+    }
+
+    pub const fn is_offline(&self) -> bool {
+        self.offline
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    SeparateTracks,
+    Sequence { target: Option<ChannelId> },
+}
+
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ImportBatch {
+    origin: u64,
+    base_revision: u64,
+    sources: Vec<SourceInfo>,
+    at: Time,
+    placement: Placement,
+}
+
+impl ImportBatch {
+    pub fn new(
+        origin: u64,
+        base_revision: u64,
+        sources: Vec<SourceInfo>,
+        at: Time,
+        placement: Placement,
+    ) -> Self {
+        Self {
+            origin,
+            base_revision,
+            sources,
+            at,
+            placement,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ImportDelta {
+    channel_ix: usize,
+    clip_ix: usize,
+    media_ix: usize,
+    channels: Vec<Channel>,
+    clips: Vec<Arc<Clip>>,
+    media: Vec<MediaSource>,
+    before_end: Time,
+    after_end: Time,
+}
+
+impl ImportDelta {
+    pub(crate) fn rebase_recordings(delta: &mut Arc<Self>, changes: &RecordingRebases<'_>) {
+        // A RecordPass can reuse a previously imported media ID.
+        if delta
+            .media
+            .iter()
+            .any(|media| changes.replacement(media).is_some())
+        {
+            for media in &mut Arc::make_mut(delta).media {
+                changes.apply(media);
+            }
+        }
+    }
+
+    pub fn channels(&self) -> &[Channel] {
+        &self.channels
+    }
+
+    pub fn clips(&self) -> &[Arc<Clip>] {
+        &self.clips
+    }
+
+    pub fn media_sources(&self) -> &[MediaSource] {
+        &self.media
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Command {
+    Set(Param, f32),
+    SetTempo(u16),
+    Midi(MidiEdit),
+    ApproveMidi(proposal::Approval),
+    Mute(ChannelId),
+    Solo(ChannelId),
+    Bypass(ChannelId, DeviceId),
+    ApplySelected,
+    Discard,
+    Import(ImportBatch),
+    AddAudioTrack,
+    RecordPass(RecordedPass),
+    RecordCombined(RecordedPass, MidiEdit),
+    Comp(CompSelection),
+    EditClips(ClipEdit),
+    RelinkMedia(MediaRelink),
+    Undo,
+    Redo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum EditError {
+    #[error("Invalid edit target or value")]
+    Invalid,
+    #[error("This edit is unavailable")]
+    Unavailable,
+    #[error("The active mix blocks {0:?}")]
+    Blocked(ChangeId),
+    #[error("Select at least one WAV file")]
+    EmptyImport,
+    #[error("The project changed while files were being checked")]
+    StaleImport,
+    #[error("The selected import track {0:?} is unavailable")]
+    InvalidTarget(ChannelId),
+    #[error("The import would require {required} source tracks; the limit is {limit}")]
+    TrackLimit { required: usize, limit: usize },
+    #[error("Unsupported or invalid WAV metadata: {}", .0.display())]
+    InvalidSource(std::path::PathBuf),
+    #[error("The WAV would extend beyond the supported project length: {}", .0.display())]
+    TimeOverflow(std::path::PathBuf),
+    #[error("{} overlaps a clip on the target track; import to a new track instead", .0.display())]
+    Overlap(std::path::PathBuf),
+    #[error("The project changed while recording. The recorded files were not applied.")]
+    StaleRecording,
+    #[error("Choose at least one audio track to record.")]
+    EmptyRecording,
+    #[error("The recording track {0:?} is unavailable or selected more than once.")]
+    InvalidRecordingTrack(ChannelId),
+    #[error("The project changed. Select the take again.")]
+    StaleComp,
+    #[error("Unlink the tracks before selecting an Original lane.")]
+    LinkedOriginal,
+    #[error("Take {ordinal} on {track} {reason} for {:.3}–{:.3} s. Shorten the range or unlink the tracks.", .start.seconds(), .end.seconds())]
+    LinkedComp {
+        track: Arc<str>,
+        ordinal: usize,
+        start: Time,
+        end: Time,
+        reason: &'static str,
+    },
+    #[error("Keep the selection inside the take.")]
+    CompBounds,
+    #[error("The take is missing. Locate its source before editing the comp.")]
+    OfflineTake,
+    #[error("The project changed. Select the clips again.")]
+    StaleClipEdit,
+    #[error("The project changed. Prepare the MIDI edit again.")]
+    StaleMidiEdit,
+    #[error("The project or proposal changed. Compare the changes again.")]
+    StaleProposal,
+    #[error("The current permissions or mix do not allow this proposal.")]
+    ProposalPermission,
+    #[error("A proposed change or its MIDI control effect goes outside the approved range.")]
+    ProposalBounds,
+    #[error("A proposed change would affect locked music.")]
+    ProposalLocked,
+    #[error("Invalid MIDI event, clip, track, or tempo")]
+    InvalidMidi,
+    #[error("MIDI clips on the same track must not overlap")]
+    MidiOverlap,
+    #[error("The project changed. Locate the files again.")]
+    StaleRelink,
+    #[error("{} has a different length, sample rate or channel count than the original", .0.display())]
+    MediaMismatch(PathBuf),
+    #[error("Copied audio is unavailable. Restore the import or copy again.")]
+    ClipboardUnavailable,
+    #[error("Select audio clips or a range containing audio.")]
+    EmptySelection,
+    #[error("Choose existing audio tracks with room for the selection.")]
+    TrackBounds,
+    #[error("Keep the clip inside the source and after project start.")]
+    ClipBounds,
+    #[error("The two fades must fit inside the WAV clip.")]
+    FadeBounds,
+    #[error("Choose two touching WAV clips on the same track.")]
+    CrossfadeBoundary,
+    #[error("The crossfade can be at most {:.3} ms at this boundary.", .maximum.seconds() * 1000.0)]
+    CrossfadeLimit { maximum: Time },
+    #[error("The project has exhausted its edit identifiers")]
+    Exhausted,
+}
+impl Session {
+    pub const fn origin(&self) -> u64 {
+        self.origin
+    }
+
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub const fn structure_revision(&self) -> u64 {
+        self.structure_revision
+    }
+
+    /// Moves verified recording references without creating a musical edit or changing the save point.
+    pub fn rebase_recordings(&mut self, changes: &[(MediaId, SourceInfo, SourceInfo)]) {
+        let changes = RecordingRebases::new(changes);
+        if changes.0.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for &id in changes.0.keys() {
+            if let Ok(ix) = self.media.binary_search_by_key(&id, MediaSource::id)
+                && changes.replacement(&self.media[ix]).is_some()
+            {
+                changed |= changes.apply(&mut Arc::make_mut(&mut self.media)[ix]);
+            }
+        }
+        if changed {
+            self.structure_revision += 1;
+        }
+        self.history.rebase_recordings(&changes);
+        self.versions.rebase_recordings(&changes);
+    }
+
+    pub fn automation(&self, id: ChangeId) -> Option<Automation> {
+        self.mix.eq.get(&id).copied()
+    }
+    pub fn has_solo(&self) -> bool {
+        !self.mix.solo.is_empty()
+    }
+    /// Whether the channel is open in the current mix, independent of demo inserts.
+    pub fn is_audible(&self, id: ChannelId) -> bool {
+        self.channel(id).is_some() && self.route_gate(id, self.has_solo()).is_none()
+    }
+    /// The channel's own mute/solo gate, excluding Master mute, so source meters stay
+    /// pre-Master while sharing the solo rules used by route explanations.
+    pub fn source_audible(&self, id: ChannelId) -> bool {
+        self.channel(id).is_some() && self.source_gate(id, self.has_solo()).is_none()
+    }
+
+    fn source_gate(&self, channel: ChannelId, has_solo: bool) -> Option<Block> {
+        if self.muted(channel) {
+            Some(Block::ChannelMuted)
+        } else if channel.is_source() && has_solo && !self.solo(channel) {
+            Some(Block::OtherSolo)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn route_gate(&self, channel: ChannelId, has_solo: bool) -> Option<Block> {
+        match self.source_gate(channel, has_solo) {
+            Some(Block::ChannelMuted) => Some(Block::ChannelMuted),
+            _ if self.muted(ChannelId::Master) => Some(Block::MasterMuted),
+            gate => gate,
+        }
+    }
+
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+    pub fn execute(&mut self, command: Command) -> Result<(), EditError> {
+        use Command::*;
+        let edit = match command {
+            Set(param, after) => {
+                let (min, max) = param.bounds();
+                if !(min..=max).contains(&after) || (param.integral() && after.fract() != 0.) {
+                    return Err(EditError::Invalid);
+                }
+                let before = self.value(param).ok_or(EditError::Invalid)?;
+                if before == after {
+                    return Ok(());
+                }
+                Edit::Value {
+                    param,
+                    before,
+                    after,
+                }
+            }
+            SetTempo(bpm) => {
+                let delta = self.prepare_tempo(bpm)?;
+                if delta.is_empty() {
+                    return Ok(());
+                }
+                Edit::Tempo(Arc::new(delta))
+            }
+            Midi(batch) => {
+                let delta = self.preview_midi(&batch)?;
+                if delta.is_empty() {
+                    return Ok(());
+                }
+                Edit::Midi(Arc::new(delta))
+            }
+            ApproveMidi(approval) => {
+                Edit::ApprovedMidi(Arc::new(self.prepare_approved_midi(&approval)?))
+            }
+            Mute(c) if self.channel(c).is_some() => Edit::Toggle {
+                switch: Switch::Mute(c),
+                before: self.muted(c),
+            },
+            Solo(c) if c.is_source() && self.channel(c).is_some() => Edit::Toggle {
+                switch: Switch::Solo(c),
+                before: self.solo(c),
+            },
+            Bypass(c, d) if self.channel(c).is_some_and(|c| c.inserts.contains(&d)) => {
+                Edit::Toggle {
+                    switch: Switch::Bypass(c, d),
+                    before: self.bypassed(c, d),
+                }
+            }
+            Mute(_) | Solo(_) | Bypass(..) => return Err(EditError::Invalid),
+            Import(batch) => Edit::Import(Arc::new(self.prepare_import(batch)?)),
+            AddAudioTrack => Edit::AddAudioTrack(Arc::new(self.prepare_audio_track()?)),
+            RecordPass(pass) => Edit::RecordPass(Arc::new(self.prepare_record_pass(pass)?)),
+            RecordCombined(wav, midi) => {
+                if !midi.is_record_pass() {
+                    return Err(EditError::InvalidMidi);
+                }
+                let wav = self.prepare_record_pass(wav)?;
+                let (next_clip, next_take) = wav.next_record_ids(self);
+                let midi = self.prepare_midi(&midi, next_clip, next_take)?;
+                if midi.is_empty() {
+                    Edit::RecordPass(Arc::new(wav))
+                } else {
+                    Edit::RecordCombined(Arc::new(wav), Arc::new(midi))
+                }
+            }
+            Comp(selection) => {
+                let Some(delta) = self.prepare_comp(&selection)? else {
+                    return Ok(());
+                };
+                Edit::Comp(Arc::new(delta))
+            }
+            EditClips(edit) => {
+                let Some(delta) = self.prepare_clip_edit(edit)? else {
+                    return Ok(());
+                };
+                Edit::Clips(Arc::new(delta))
+            }
+            RelinkMedia(relink) => {
+                let Some(delta) = self.prepare_relink(relink)? else {
+                    return Ok(());
+                };
+                Edit::Relink(Arc::new(delta))
+            }
+            Undo | Redo => {
+                let revision = self.revision.checked_add(1).ok_or(EditError::Exhausted)?;
+                let forward = matches!(command, Redo);
+                let edit = self.history.step(forward).ok_or(EditError::Unavailable)?;
+                self.write(&edit, forward);
+                self.revision = revision;
+                return Ok(());
+            }
+            ApplySelected | Discard => {
+                // Eligibility depends on the path and the base revision, never the playhead.
+                let review = self.review(RANGE.start).ok_or(EditError::Unavailable)?;
+                let apply = matches!(command, ApplySelected);
+                if apply && !review.can_apply {
+                    return Err(review
+                        .rows
+                        .iter()
+                        .find(|r| r.status == Status::Pending && r.checked && r.block.is_some())
+                        .map_or(EditError::Unavailable, |r| EditError::Blocked(r.id)));
+                }
+                if review.pending == 0 {
+                    return Err(EditError::Unavailable);
+                }
+                let changes = review.rows.map(|r| {
+                    (r.status == Status::Pending && (!apply || r.checked)).then(|| DecisionEdit {
+                        id: r.id,
+                        before: Decision {
+                            status: r.status,
+                            checked: r.checked,
+                        },
+                        original: self.automation(r.id),
+                        proposal: r.proposed,
+                    })
+                });
+                Edit::Batch {
+                    status: if apply {
+                        Status::Applied
+                    } else {
+                        Status::Discarded
+                    },
+                    changes,
+                }
+            }
+        };
+        let revision = self.revision.checked_add(1).ok_or(EditError::Exhausted)?;
+        self.write(&edit, true);
+        self.history.push(edit);
+        self.revision = revision;
+        Ok(())
+    }
+    fn write(&mut self, edit: &Edit, forward: bool) {
+        fn set<T: Ord>(set: &mut BTreeSet<T>, key: T, on: bool) {
+            if on {
+                set.insert(key);
+            } else {
+                set.remove(&key);
+            }
+        }
+        match edit {
+            Edit::Value {
+                param,
+                before,
+                after,
+            } => {
+                Arc::make_mut(&mut self.mix)
+                    .values
+                    .insert(*param, if forward { *after } else { *before });
+                if let Param::Velocity(id) = *param
+                    && matches!(id, ClipId::Project(_))
+                {
+                    self.structure_revision += 1;
+                }
+            }
+            Edit::Toggle { switch, before } => {
+                let on = forward != *before;
+                let mix = Arc::make_mut(&mut self.mix);
+                match *switch {
+                    Switch::Mute(c) => set(&mut mix.muted, c, on),
+                    Switch::Solo(c) => set(&mut mix.solo, c, on),
+                    Switch::Bypass(c, d) => set(&mut mix.bypassed, (c, d), on),
+                }
+            }
+            Edit::Batch { status, changes } => {
+                for e in changes.iter().flatten() {
+                    if let Some(proposal) = self.proposal_mut(e.id) {
+                        proposal.decision = if forward {
+                            Decision {
+                                status: *status,
+                                checked: false,
+                            }
+                        } else {
+                            e.before
+                        };
+                    }
+                    if *status == Status::Applied {
+                        if let Some(value) = if forward {
+                            Some(e.proposal)
+                        } else {
+                            e.original
+                        } {
+                            Arc::make_mut(&mut self.mix).eq.insert(e.id, value);
+                        } else {
+                            Arc::make_mut(&mut self.mix).eq.remove(&e.id);
+                        }
+                    }
+                }
+            }
+            Edit::Tempo(delta) | Edit::Midi(delta) => {
+                self.write_midi(delta, forward);
+                self.structure_revision += 1;
+            }
+            Edit::ApprovedMidi(delta) => {
+                self.write_approved_midi(delta, forward);
+                self.structure_revision += 1;
+            }
+            Edit::Import(delta) => {
+                self.write_import(delta, forward);
+                self.structure_revision += 1;
+            }
+            Edit::AddAudioTrack(channel) => {
+                self.write_audio_track(channel, forward);
+                self.structure_revision += 1;
+            }
+            Edit::RecordPass(delta) | Edit::Comp(delta) => {
+                self.write_record_delta(delta, forward);
+                self.structure_revision += 1;
+            }
+            Edit::RecordCombined(wav, midi) => {
+                self.write_record_delta(wav, forward);
+                self.write_midi(midi, forward);
+                // Each delta independently describes a change to the same base.
+                self.end_time = self
+                    .clips
+                    .iter()
+                    .filter_map(|clip| clip.time_range())
+                    .map(|time| time.end)
+                    .max()
+                    .unwrap_or(Time::ZERO);
+                self.structure_revision += 1;
+            }
+            Edit::Clips(delta) => {
+                self.write_clips(delta, forward);
+                self.structure_revision += 1;
+            }
+            Edit::Relink(delta) => {
+                self.write_relink(delta, forward);
+                self.structure_revision += 1;
+            }
+            Edit::Restore(delta) => {
+                self.install_song(delta.song(forward));
+                self.structure_revision += 1;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn review(session: &Session) -> review::ReviewState {
+        session.review(18.).expect("demo review")
+    }
+
+    #[test]
+    fn wav_source_bounds_preserve_partial_native_frames() {
+        for (rate_hz, frame_ticks) in [(44_100, 640), (48_000, 588)] {
+            let half_frame = Time::from_ticks(frame_ticks / 2);
+            let one_frame = Time::from_ticks(frame_ticks);
+            let one_and_a_half_frames = Time::from_ticks(frame_ticks * 3 / 2);
+            let mut clip = Clip {
+                id: ClipId::Project(1),
+                channel: ChannelId::Track(1),
+                name: Arc::from("WAV"),
+                span: ClipSpan::Wav {
+                    time: Time::ZERO..one_frame,
+                    source_start: half_frame,
+                    rate_hz,
+                    take: None,
+                    fade_in_ticks: 0,
+                    fade_out_ticks: 0,
+                },
+                material: Material::Wav(MediaId(1)),
+                volume: Vec::new(),
+            };
+            assert_eq!(
+                clip.source_time_range(),
+                Some(half_frame..one_and_a_half_frames)
+            );
+            assert_eq!(clip.source_frame_bounds(), Some(0.5..1.5));
+            assert_eq!(clip.source_frames(), Some(0..2));
+
+            clip.span = ClipSpan::Wav {
+                time: Time::from_ticks(319)..Time::from_ticks(319 + frame_ticks / 2),
+                source_start: half_frame,
+                rate_hz,
+                take: None,
+                fade_in_ticks: 0,
+                fade_out_ticks: 0,
+            };
+            assert_eq!(clip.source_time_range(), Some(half_frame..one_frame));
+            assert_eq!(clip.source_frame_bounds(), Some(0.5..1.0));
+            assert_eq!(clip.source_frames(), Some(0..1));
+        }
+    }
+
+    #[test]
+    fn partial_approval_and_discard_share_history() {
+        use Command::*;
+        let mut s = Session::demo();
+        let gain = Param::Gain(ChannelId::Vocal);
+        s.set_preview(false);
+        assert_eq!(review(&s).selected, 1);
+        assert!(!s.dirty());
+        s.execute(Set(gain, -4.)).unwrap();
+        s.execute(ApplySelected).unwrap();
+        let r = review(&s);
+        assert_eq!((r.selected, r.pending), (0, 1));
+        assert_eq!(s.automation(ChangeId::VocalEq).unwrap().db, -1.5);
+        assert!(s.automation(ChangeId::PianoEq).is_none());
+        s.execute(Discard).unwrap();
+        assert_eq!(review(&s).pending, 0);
+        s.execute(Undo).unwrap();
+        assert_eq!(review(&s).pending, 1);
+        s.set_checked(ChangeId::PianoEq, true);
+        s.execute(Undo).unwrap();
+        assert_eq!(review(&s).selected, 2);
+        assert_eq!(s.value(gain), Some(-4.));
+        s.execute(Undo).unwrap();
+        assert!(!s.dirty());
+        assert!(!review(&s).preview);
+        s.execute(Redo).unwrap();
+        for value in [f32::NAN, 7., f32::INFINITY] {
+            assert!(s.execute(Set(gain, value)).is_err());
+        }
+        s.execute(Set(gain, -4.)).unwrap();
+        assert_eq!(s.history().future().len(), 2);
+        s.execute(Set(gain, -3.)).unwrap();
+        assert!(s.execute(Redo).is_err());
+    }
+    #[test]
+    fn batch_is_atomic_and_discard_is_not_dirty() {
+        use Command::*;
+        let mut s = Session::demo();
+        s.execute(Discard).unwrap();
+        assert!(!s.dirty());
+        s.execute(Undo).unwrap();
+        s.set_checked(ChangeId::PianoEq, true);
+        s.execute(ApplySelected).unwrap();
+        assert_eq!(s.mix.eq.len(), 2);
+        s.execute(Undo).unwrap();
+        assert!(!s.dirty());
+        assert_eq!(review(&s).selected, 2);
+        s.execute(Redo).unwrap();
+        assert_eq!(review(&s).pending, 0);
+    }
+    #[test]
+    fn captured_mix_and_clip_defaults() {
+        let s = Session::demo();
+        assert!(!s.dirty());
+        assert_eq!(
+            s.channel(ChannelId::Vocal).expect("demo Vocal").levels(),
+            [Some(-6.2), Some(-8.2)]
+        );
+        for id in [ChannelId::Harmony, ChannelId::Strings] {
+            assert_eq!(s.channel(id).expect("demo channel").levels(), [None, None]);
+        }
+        assert_eq!(s.value(Param::Gain(ChannelId::Vocal)), Some(-2.4));
+        assert_eq!(
+            s.value(Param::Send(ChannelId::Vocal, ChannelId::Delay)),
+            Some(-18.)
+        );
+        assert_eq!(s.value(Param::Velocity(ClipId::Piano)), Some(100.));
+        let take = s.clip(ClipId::Take3).expect("demo take");
+        assert_eq!(take.beat_range(s.tempo()), RANGE);
+        assert_eq!(s.value(take.param()), Some(0.));
+    }
+}

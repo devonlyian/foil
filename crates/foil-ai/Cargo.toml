@@ -3,11 +3,13 @@ name = "foil-ai"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [lints]
 workspace = true
 
 [dependencies]
+foil-project.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -15,3 +17,13 @@ schemars.workspace = true
 tokio.workspace = true
 keyring.workspace = true
 thiserror.workspace = true
+tokio-util.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+zeroize.workspace = true
+url.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+aes-gcm.workspace = true
+dirs.workspace = true
+tempfile.workspace = true

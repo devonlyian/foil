@@ -3,13 +3,16 @@ name = "foil-dsp"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [lints]
 workspace = true
 
 [dependencies]
-symphonia.workspace = true
 rustfft.workspace = true
 ebur128.workspace = true
 rubato.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

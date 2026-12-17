@@ -1,0 +1,518 @@
+use std::{cell::Cell, f32::consts::TAU, path::Path};
+
+use foil_project::session::{
+    Command, Param, Placement,
+    midi::{MidiClipInput, MidiEdit, MidiOp, MidiRecordMode, NoteInput},
+};
+
+use super::*;
+use crate::{
+    AudioEngine, BufferChoice, ExportDepth, ExportJob, ExportSettings, InputChoice, InputRoute,
+    InputSetup, ManualOutput, MidiInputRoute, MidiInputSource, PlaybackState, RecordSchedule,
+    RecordingDestination, RecordingPlan, TrackInput,
+    project::tests::{assert_audio, import, time, write_wav},
+};
+
+const RATE: u32 = 48_000;
+
+fn wav(path: &Path, frames: u32, sample: impl Fn(u32) -> [i16; 2]) -> Session {
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        vec![write_wav(path, RATE, frames, sample)],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    session
+}
+
+fn piano() -> Session {
+    let mut session = Session::empty();
+    let clip = MidiClipInput::new(
+        "Eight bars",
+        0,
+        30_720,
+        vec![NoteInput::new(0, 69, 0, 960, 96)],
+        vec![],
+    );
+    session
+        .execute(Command::Midi(MidiEdit::new(
+            &session,
+            vec![MidiOp::AddTrack {
+                name: "Piano".into(),
+                clips: vec![clip],
+            }],
+        )))
+        .unwrap();
+    session
+}
+
+fn render(a: &Session, b: &Session, frames: Range<u64>) -> AuditionPair {
+    AuditionJob::prepare(a, b, time(frames.start)..time(frames.end), RATE, None)
+        .unwrap()
+        .render(&mut AuditionCache::default(), || false, |_, _| {})
+        .unwrap()
+}
+
+fn pump(output: &mut ManualOutput) {
+    while output.pump() {}
+}
+
+fn sample(output: &mut ManualOutput) -> [f32; 2] {
+    let mut sample = [f32::NAN; 2];
+    output.render(&mut sample, 2);
+    sample
+}
+
+#[test]
+fn audition_half_open_impulses_and_end_do_not_leak_adjacent_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = wav(&dir.path().join("edges.wav"), 20, |frame| match frame {
+        4 => [8192, -8192],
+        9 => [-16_384, 16_384],
+        3 | 10 => [30_000; 2],
+        _ => [0; 2],
+    });
+    let pair = render(&source, &source, 4..10);
+    assert!(
+        pair.report()
+            .original
+            .iter()
+            .all(|side| side.integrated_lufs().is_none())
+    );
+    assert!(!pair.report().matched);
+    assert_eq!(pair.frame_count(), 6);
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE).unwrap();
+    engine.set_click(true);
+    engine.start_audition(pair, false).unwrap();
+    pump(&mut output);
+    let mut pcm = [[0.; 2]; 7];
+    output.render(pcm.as_flattened_mut(), 2);
+    assert_eq!(pcm[0], [0.25, -0.25]);
+    assert_audio(&pcm[1..5], &[[0.; 2]; 4]);
+    assert_eq!(pcm[5], [-0.5, 0.5]);
+    assert_eq!(pcm[6], [0.; 2]);
+    let status = engine.poll().audition.unwrap();
+    assert_eq!(status.state, AuditionState::Ended);
+    assert_eq!(status.offset_frames, 6);
+    assert_eq!(output.output_starts(), 1);
+}
+
+#[test]
+fn audition_wraps_both_sides_and_retargets_a_five_millisecond_ramp() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = wav(&dir.path().join("a.wav"), 3, |i| [4096 * (i as i16 + 1); 2]);
+    let b = wav(&dir.path().join("b.wav"), 3, |i| {
+        [-4096 * (i as i16 + 1); 2]
+    });
+    let pair = render(&a, &b, 0..3);
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE).unwrap();
+    engine.start_audition(pair, true).unwrap();
+    pump(&mut output);
+    assert_eq!(sample(&mut output), [0.125; 2]);
+    engine.select_audition(AuditionSide::B);
+    assert!(!engine.poll().audition.unwrap().heard_b);
+    let mut rising = [[0.0; 2]; 73];
+    output.render(rising.as_flattened_mut(), 2);
+    for (i, frame) in rising.iter().enumerate() {
+        let amplitude = (1 + (i + 1) % 3) as f32 / 8.;
+        assert_audio(
+            &[*frame],
+            &[[amplitude * (1. - 2. * (i + 1) as f32 / 240.); 2]],
+        );
+    }
+    assert!(engine.poll().audition.unwrap().heard_b);
+    engine.select_audition(AuditionSide::A);
+    let mut falling = [[0.0; 2]; 4097];
+    output.render(falling.as_flattened_mut(), 2);
+    for (i, frame) in falling.iter().enumerate() {
+        let amplitude = (1 + (i + 74) % 3) as f32 / 8.;
+        let blend = (73. / 240.) * (1. - (i + 1).min(240) as f32 / 240.);
+        assert_audio(&[*frame], &[[amplitude * (1. - 2. * blend); 2]]);
+    }
+    let status = engine.poll();
+    assert_eq!(status.dropouts, 0);
+    let audition = status.audition.unwrap();
+    assert_eq!(audition.side, AuditionSide::A);
+    assert_eq!(audition.offset_frames, (74 + 4097) % 3);
+}
+
+#[test]
+fn audition_silent_baseline_against_new_eight_bar_piano() {
+    let baseline = Session::empty();
+    let proposal = piano();
+    let end = proposal.end_time().frame_at(RATE).unwrap();
+    let pair = render(&baseline, &proposal, 0..end);
+    assert_eq!(pair.frame_count(), 768_000);
+    assert_eq!(
+        pair.report().original[0].true_peak_dbtp(),
+        f64::NEG_INFINITY
+    );
+    assert!(!pair.report().matched);
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE).unwrap();
+    engine.set_project(&baseline).unwrap();
+    engine.start_audition(pair, false).unwrap();
+    pump(&mut output);
+    let mut pcm = [[0.0; 2]; 512];
+    output.render(pcm.as_flattened_mut(), 2);
+    assert!(pcm.iter().all(|frame| *frame == [0.; 2]));
+    engine.select_audition(AuditionSide::B);
+    output.render(pcm.as_flattened_mut(), 2);
+    assert!(pcm[240..].iter().any(|frame| frame[0].abs() > 0.01));
+    assert!(engine.poll().audition.unwrap().heard_b);
+    engine.stop_audition();
+    assert_eq!(engine.poll().state, PlaybackState::Stopped);
+    assert!(baseline.clips().is_empty());
+}
+
+#[test]
+fn audition_matches_loudness_without_changing_export_and_reuses_a() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = wav(&dir.path().join("tone.wav"), 2 * RATE, |frame| {
+        let value = (8192. * (TAU * 440. * frame as f32 / RATE as f32).sin()).round() as i16;
+        [value; 2]
+    });
+    let quieter = Session::from_project_file(
+        source.to_project_file().unwrap(),
+        None,
+        source
+            .media_sources()
+            .iter()
+            .map(|source| Some(source.fingerprint().clone()))
+            .collect(),
+    )
+    .unwrap();
+    let mut cache = AuditionCache::default();
+    let range = Time::ZERO..time(2 * u64::from(RATE));
+    let initial = AuditionJob::prepare(&quieter, &source, range.clone(), RATE, None)
+        .unwrap()
+        .render(&mut cache, || false, |_, _| {})
+        .unwrap();
+    source
+        .execute(Command::Set(Param::Gain(ChannelId::Master), 6.))
+        .unwrap();
+    let pair = AuditionJob::prepare(&quieter, &source, range, RATE, None)
+        .unwrap()
+        .render(&mut cache, || false, |_, _| {})
+        .unwrap();
+    assert!(Arc::ptr_eq(&initial.audio[0], &pair.audio[0]));
+    assert!(!Arc::ptr_eq(&initial.audio[1], &pair.audio[1]));
+    let report = pair.report();
+    let lufs_diff = |levels: [LoudnessMeasurement; 2]| {
+        levels[1].integrated_lufs().unwrap() - levels[0].integrated_lufs().unwrap()
+    };
+    assert!((lufs_diff(report.original) - 6.).abs() < 0.01);
+    assert!(lufs_diff(report.adjusted).abs() <= 0.5 && report.matched);
+    assert_eq!(report.gains[0], 1.);
+    assert!(report.gains[1] < 1.);
+    let settings = ExportSettings {
+        range: None,
+        rate_hz: RATE,
+        depth: ExportDepth::Float32,
+    };
+    let export_peak = |name, session| {
+        let job = ExportJob::prepare(session, &settings).unwrap();
+        let frames = job.frame_count();
+        job.start(&dir.path().join(name), None)
+            .unwrap()
+            .advance(frames)
+            .unwrap()
+            .finish()
+            .unwrap()
+            .peak
+    };
+    let export_difference = 20.
+        * (export_peak("b-export.wav", &source) / export_peak("a-export.wav", &quieter)).log10();
+    assert!((export_difference - 6.).abs() < 0.001);
+    // An unchanged plan must not let a physically replaced source pass a cache hit.
+    std::fs::write(dir.path().join("tone.wav"), b"not the original").unwrap();
+    assert!(matches!(
+        AuditionJob::prepare(
+            &quieter,
+            &source,
+            Time::ZERO..time(2 * u64::from(RATE)),
+            RATE,
+            None
+        )
+        .unwrap()
+        .render(&mut cache, || false, |_, _| {}),
+        Err(AuditionError::Media(_))
+    ));
+}
+
+#[test]
+fn audition_discards_a_cancelled_result_at_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = wav(&dir.path().join("a.wav"), 64, |_| [4096; 2]);
+    let b = wav(&dir.path().join("b.wav"), 64, |_| [8192; 2]);
+    let edit_generation = Cell::new(1);
+    let mut cache = AuditionCache::default();
+    let result = AuditionJob::prepare(&a, &b, Time::ZERO..time(64), RATE, None)
+        .unwrap()
+        .render(
+            &mut cache,
+            || edit_generation.get() != 1,
+            |done, total| {
+                if done == total {
+                    edit_generation.set(2);
+                }
+            },
+        );
+    assert!(matches!(result, Err(AuditionError::Cancelled)));
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE).unwrap();
+    assert!(!output.pump());
+    assert_eq!(sample(&mut output), [0.; 2]);
+    assert!(engine.poll().audition.is_none());
+}
+
+#[test]
+fn audition_refuses_missing_audible_media_but_honors_mute_solo_and_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = wav(&dir.path().join("offline.wav"), 32, |_| [16_384; 2]);
+    let mut missing =
+        Session::from_project_file(source.to_project_file().unwrap(), None, vec![None]).unwrap();
+    let online = wav(&dir.path().join("online.wav"), 64, |_| [4096; 2]);
+    let track = missing.clips()[0].channel();
+    let mut cache = AuditionCache::default();
+    let range = Time::ZERO..time(32);
+    assert!(
+        matches!(AuditionJob::prepare(&missing, &online, range.clone(), RATE, None).unwrap()
+        .render(&mut cache, || false, |_, _| {}), Err(AuditionError::Media(message)) if message.contains("offline.wav"))
+    );
+    let past_missing = render(&missing, &online, 32..64);
+    assert_eq!(
+        past_missing.report().original[0].true_peak_dbtp(),
+        f64::NEG_INFINITY
+    );
+    missing.execute(Command::AddAudioTrack).unwrap();
+    let other_track = missing
+        .channels()
+        .iter()
+        .find(|c| c.id().is_source() && c.id() != track)
+        .unwrap()
+        .id();
+    missing.execute(Command::Solo(other_track)).unwrap();
+    let solo = AuditionJob::prepare(&missing, &online, range.clone(), RATE, Some(track))
+        .unwrap()
+        .render(&mut cache, || false, |_, _| {})
+        .unwrap();
+    assert_eq!(
+        solo.report().original[0].true_peak_dbtp(),
+        f64::NEG_INFINITY
+    );
+    missing.execute(Command::Solo(other_track)).unwrap();
+    missing.execute(Command::Mute(ChannelId::Master)).unwrap();
+    let muted = render(&missing, &online, 0..32);
+    assert_eq!(
+        muted.report().original[0].true_peak_dbtp(),
+        f64::NEG_INFINITY
+    );
+    assert!(matches!(
+        AuditionJob::prepare(
+            &missing,
+            &online,
+            Time::ZERO..Time::from_ticks(1),
+            RATE,
+            None
+        ),
+        Err(AuditionError::EmptyRange)
+    ));
+    assert!(matches!(
+        AuditionJob::prepare(&missing, &online, time(64)..time(96), RATE, None),
+        Err(AuditionError::Empty)
+    ));
+}
+
+#[test]
+fn audition_close_restores_playback_but_stop_and_panic_do_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = wav(&dir.path().join("song.wav"), 24_000, |i| {
+        if i == 23_999 { [16_384; 2] } else { [8192; 2] }
+    });
+    let a = wav(&dir.path().join("a.wav"), 4, |_| [4096; 2]);
+    let pair = render(&a, &a, 0..4);
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE).unwrap();
+    engine.set_project(&song).unwrap();
+    engine.set_loop(Some(Time::ZERO..time(24_000))).unwrap();
+    engine.seek(time(23_998));
+    engine.play().unwrap();
+    pump(&mut output);
+    assert_eq!(sample(&mut output), [0.25; 2]);
+    engine.start_audition(pair.clone(), true).unwrap();
+    assert_eq!(sample(&mut output), [0.; 2]);
+    pump(&mut output);
+    assert_eq!(sample(&mut output), [0.125; 2]);
+    assert_eq!(engine.poll().position(), time(23_999));
+    engine.stop_audition();
+    assert_eq!(sample(&mut output), [0.; 2]);
+    pump(&mut output);
+    assert_eq!(sample(&mut output), [0.5; 2]);
+    assert_eq!(sample(&mut output), [0.25; 2]);
+    assert_eq!(engine.poll().position(), time(1));
+    assert_eq!(output.output_starts(), 1);
+    for panic in [false, true] {
+        engine.play().unwrap();
+        pump(&mut output);
+        let position = engine.poll().position();
+        engine.start_audition(pair.clone(), true).unwrap();
+        sample(&mut output);
+        pump(&mut output);
+        assert_eq!(sample(&mut output), [0.125; 2]);
+        if panic {
+            engine.panic_output();
+            assert_eq!(sample(&mut output), [0.; 2]);
+            assert!(engine.poll().panic_latched);
+            assert!(matches!(
+                engine.start_audition(pair.clone(), true),
+                Err(AudioError::PanicLatched)
+            ));
+            engine.resume_output();
+        } else {
+            engine.stop();
+        }
+        engine.stop_audition();
+        pump(&mut output);
+        assert_eq!(sample(&mut output), [0.; 2]);
+        let status = engine.poll();
+        assert!(status.audition.is_none());
+        assert_eq!(status.state, PlaybackState::Stopped);
+        assert_eq!(status.position(), position);
+    }
+}
+
+#[test]
+fn audition_output_loss_and_temporary_read_errors_close_silently() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = wav(&dir.path().join("audio.wav"), 4096, |_| [8192; 2]);
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE).unwrap();
+    engine.set_project(&source).unwrap();
+    for truncate in [true, false] {
+        let pair = render(&source, &source, 0..4096);
+        engine.play().unwrap();
+        pump(&mut output);
+        assert_eq!(sample(&mut output), [0.25; 2]);
+        if truncate {
+            pair.audio[1].file.lock().unwrap().set_len(0).unwrap();
+        }
+        engine.start_audition(pair, true).unwrap();
+        sample(&mut output);
+        pump(&mut output);
+        if !truncate {
+            assert_eq!(sample(&mut output), [0.25; 2]);
+            output.disconnect_output();
+        }
+        assert_eq!(sample(&mut output), [0.; 2]);
+        let failed = engine.poll().audition.unwrap();
+        assert_eq!(failed.state, AuditionState::Fault);
+        let failure = failed.failure.unwrap();
+        assert!(
+            if truncate {
+                failure.contains("read comparison audio")
+            } else {
+                failure.contains("output")
+            },
+            "{failure}"
+        );
+        engine.stop_audition();
+        pump(&mut output);
+        assert_eq!(sample(&mut output), [0.; 2]);
+        assert_eq!(engine.poll().state, PlaybackState::Stopped);
+    }
+}
+
+#[test]
+fn audition_refuses_monitoring_midi_recording_and_pending_output_rate_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = wav(&dir.path().join("audio.wav"), 4096, |_| [8192; 2]);
+    session
+        .execute(Command::Midi(MidiEdit::new(
+            &session,
+            vec![MidiOp::AddTrack {
+                name: "Piano".into(),
+                clips: vec![],
+            }],
+        )))
+        .unwrap();
+    let pair = render(&session, &session, 0..1024);
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE).unwrap();
+    engine.set_project(&session).unwrap();
+    pump(&mut output);
+    let choices = engine.poll();
+    let track = session.clips()[0].channel();
+    let setup = InputSetup::new(
+        InputChoice::new(
+            choices.input_catalog.devices[0].id.clone(),
+            1,
+            BufferChoice::Default,
+        ),
+        vec![TrackInput::new(track, InputRoute::Mono(0), false, true)],
+        0,
+    );
+    engine.set_input(Some(setup)).unwrap();
+    assert!(
+        matches!(engine.start_audition(pair.clone(), false), Err(AudioError::Plan(message)) if message.contains("monitoring"))
+    );
+    engine.set_input(None).unwrap();
+    pump(&mut output);
+    let piano = session
+        .channels()
+        .iter()
+        .find(|channel| channel.is_instrument())
+        .unwrap()
+        .id();
+    let route = MidiInputRoute {
+        track: piano,
+        source: MidiInputSource::ComputerKeyboard,
+        channel: None,
+        monitor: true,
+        mode: MidiRecordMode::Merge,
+    };
+    engine.set_midi_input(Some(route.clone())).unwrap();
+    assert!(
+        matches!(engine.start_audition(pair.clone(), false), Err(AudioError::Plan(message)) if message.contains("MIDI"))
+    );
+    engine.set_midi_input(None).unwrap();
+    let mut selected = choices.selected.unwrap();
+    selected.rate_hz = 44_100;
+    engine.select_output(selected).unwrap();
+    assert!(
+        matches!(engine.start_audition(pair.clone(), false), Err(AudioError::Plan(message)) if message.contains("output change"))
+    );
+    pump(&mut output);
+    assert_eq!(
+        engine.audition_rate(),
+        AuditionRate {
+            rate_hz: 44_100,
+            analysis_only: false
+        }
+    );
+    assert!(
+        matches!(engine.start_audition(pair.clone(), false), Err(AudioError::Plan(message)) if message.contains("Render the comparison again"))
+    );
+    let record = || {
+        RecordingPlan::midi(
+            &session,
+            route.clone(),
+            RecordSchedule::new(Time::ZERO, None, None, 0, false),
+            RecordingDestination::new(dir.path().join("recovery"), None),
+        )
+        .unwrap()
+    };
+    engine.start_recording(record()).unwrap();
+    assert!(matches!(
+        engine.start_audition(pair, false),
+        Err(AudioError::RecordingBusy)
+    ));
+    engine.stop_recording();
+    while output.pump_recording() {}
+    assert!(engine.take_recording_result().is_some());
+
+    let pair = AuditionJob::prepare(&session, &session, Time::ZERO..time(128), 44_100, None)
+        .unwrap()
+        .render(&mut AuditionCache::default(), || false, |_, _| {})
+        .unwrap();
+    engine.start_audition(pair, false).unwrap();
+    assert!(
+        matches!(engine.start_recording(record()), Err(AudioError::Plan(message)) if message.contains("comparison"))
+    );
+}

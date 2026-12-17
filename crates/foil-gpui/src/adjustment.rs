@@ -1,0 +1,1530 @@
+use crate::{
+    arrange::{FoilApp, button, column, row, text_input},
+    editor::fades::{FadeDrag, FadeTarget, milliseconds},
+    messages::{Locale, adjustment as m, transport},
+    theme::{MONO, palette, unit},
+};
+use foil_project::{
+    session::{ChannelId, ClipId, Command, EditError, Param, Session},
+    time::Time,
+};
+use gpui_kit::{
+    base::{FocusTrapElement as _, Slider, SliderIndicator, SliderThumb, SliderTrack},
+    component::{
+        Sizable,
+        button::{Button, ButtonVariants as _},
+        input::{Escape as InputEscape, InputEvent, InputState},
+        slider::{SliderEvent, SliderState, ValueMapping},
+        tooltip::Tooltip,
+    },
+    prelude::*,
+    *,
+};
+use std::{borrow::Cow, collections::BTreeMap};
+
+const GAIN_MARKS: [(f32, f32); 6] = [
+    (-48., 0.),
+    (-24., 0.18),
+    (-12., 0.38),
+    (-6., 0.58),
+    (0., 0.78),
+    (6., 1.),
+];
+const END_INSET: f32 = 6.;
+
+actions!(foil_adjustment, [OpenValue, CancelValue]);
+
+pub(crate) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("enter", OpenValue, Some("FoilAdjustment")),
+        KeyBinding::new("escape", CancelValue, Some("FoilAdjustmentEntry")),
+        KeyBinding::new("escape", CancelValue, Some("FoilAdjustmentEntry > Input")),
+    ]);
+}
+
+fn interpolate(value: f32, coordinates: impl Fn((f32, f32)) -> (f32, f32)) -> f32 {
+    let (first, base) = coordinates(GAIN_MARKS[0]);
+    if value <= first {
+        return base;
+    }
+    for pair in GAIN_MARKS.windows(2) {
+        let (a, x) = coordinates(pair[0]);
+        let (b, y) = coordinates(pair[1]);
+        if value <= b {
+            return x + (y - x) * ((value - a) / (b - a));
+        }
+    }
+    coordinates(GAIN_MARKS[GAIN_MARKS.len() - 1]).1
+}
+
+pub(crate) fn ratio(db: f32) -> f32 {
+    interpolate(db, |pair| pair)
+}
+
+fn gain_at(fraction: f32) -> f32 {
+    interpolate(fraction, |(db, normalized)| (normalized, db))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Site {
+    Strip,
+    Inspector,
+    Editor,
+    Slots,
+    Header,
+}
+
+impl Site {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Strip => "strip",
+            Self::Inspector => "inspector",
+            Self::Editor => "editor",
+            Self::Slots => "slots",
+            Self::Header => "header",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ControlId(Param, Site);
+
+impl ControlId {
+    fn id(self, kind: &str) -> SharedString {
+        fn channel(c: ChannelId) -> Cow<'static, str> {
+            Cow::Borrowed(match c {
+                ChannelId::Vocal => "vocal",
+                ChannelId::Piano => "piano",
+                ChannelId::Strings => "strings",
+                ChannelId::Bass => "bass",
+                ChannelId::Drums => "drums",
+                ChannelId::Guitar => "guitar",
+                ChannelId::Pad => "pad",
+                ChannelId::Harmony => "harmony",
+                ChannelId::Reverb => "reverb",
+                ChannelId::Delay => "delay",
+                ChannelId::Master => "master",
+                ChannelId::Track(id) => return Cow::Owned(format!("audio-{id}")),
+            })
+        }
+        let site = self.1.key();
+        let id = match self.0 {
+            Param::Gain(c) => format!("{kind}-{site}-{}-gain", channel(c)),
+            Param::Send(c, to) => format!("{kind}-{site}-{}-send-{}", channel(c), channel(to)),
+            Param::Pan(c) => format!("{kind}-{site}-{}-pan", channel(c)),
+            Param::ClipGain(c) | Param::Velocity(c) => {
+                let clip = match c {
+                    ClipId::Take3 => Cow::Borrowed("take3"),
+                    ClipId::Take4 => Cow::Borrowed("take4"),
+                    ClipId::Piano => Cow::Borrowed("piano"),
+                    ClipId::Strings => Cow::Borrowed("strings"),
+                    ClipId::Bass => Cow::Borrowed("bass"),
+                    ClipId::Drums => Cow::Borrowed("drums"),
+                    ClipId::Guitar => Cow::Borrowed("guitar"),
+                    ClipId::Pad => Cow::Borrowed("pad"),
+                    ClipId::Harmony => Cow::Borrowed("harmony"),
+                    ClipId::Project(id) => Cow::Owned(format!("clip-{id}")),
+                };
+                let kind_of_value = if matches!(self.0, Param::ClipGain(_)) {
+                    "clip-gain"
+                } else {
+                    "velocity"
+                };
+                format!("{kind}-{site}-{clip}-{kind_of_value}")
+            }
+        };
+        id.into()
+    }
+}
+
+fn name(session: &Session, param: Param, cx: &App) -> Option<String> {
+    Some(match param {
+        Param::Gain(c) => m::parameter(session.channel(c)?.name(), m::GAIN.text(cx)),
+        Param::Send(c, to) => m::parameter(
+            session.channel(c)?.name(),
+            &m::send(
+                crate::messages::Locale::get(cx),
+                session.channel(to)?.name(),
+            ),
+        ),
+        Param::Pan(c) => m::parameter(session.channel(c)?.name(), m::PAN.text(cx)),
+        Param::ClipGain(c) => m::parameter(session.clip(c)?.name(), m::CLIP_GAIN.text(cx)),
+        Param::Velocity(c) => m::parameter(session.clip(c)?.name(), m::VELOCITY.text(cx)),
+    })
+}
+
+fn suffix(param: Param) -> &'static str {
+    match param {
+        Param::Pan(_) => "",
+        Param::Velocity(_) => "%",
+        _ => " dB",
+    }
+}
+
+fn readout_text(param: Param, value: f32, units: bool) -> String {
+    match param {
+        Param::Pan(_) if value < 0. => format!("L{:.0}", -value),
+        Param::Pan(_) if value > 0. => format!("R{value:.0}"),
+        Param::Pan(_) => "C".into(),
+        Param::Velocity(_) => format!("{value:.0}%"),
+        _ => {
+            let sign = if value < 0. {
+                "−"
+            } else if value > 0. {
+                "+"
+            } else {
+                ""
+            };
+            let units = if units { suffix(param) } else { "" };
+            format!("{sign}{:.1}{units}", value.abs())
+        }
+    }
+}
+
+fn parse_value(param: Param, text: &str) -> Option<f32> {
+    let text = text.trim();
+    let value: f64 = if let Some(magnitude) = text.strip_prefix('−') {
+        if magnitude.starts_with(['-', '+']) {
+            return None;
+        }
+        -magnitude.parse::<f64>().ok()?
+    } else {
+        text.parse().ok()?
+    };
+    let (min, max) = param.bounds();
+    ((f64::from(min)..=f64::from(max)).contains(&value)
+        && (!param.integral() || value.fract() == 0.))
+        .then_some(value as f32)
+}
+
+fn keyboard_value(param: Param, current: f32, key: &str, fine: bool) -> Option<f32> {
+    let (min, max) = param.bounds();
+    let step = if fine && !param.integral() { 0.1 } else { 1. };
+    let next = match key {
+        "left" | "down" => current - step,
+        "right" | "up" => current + step,
+        "pageup" => current + step * 10.,
+        "pagedown" => current - step * 10.,
+        "home" => min,
+        "end" => max,
+        _ => return None,
+    };
+    // Starting on the normal tenth-dB grid should stay on it; a more precise
+    // typed value keeps its precision when nudged.
+    let next = if current == (current * 10.).round() / 10. {
+        (next * 10.).round() / 10.
+    } else {
+        next
+    };
+    Some(next.clamp(min, max))
+}
+
+struct Control {
+    state: Entity<SliderState>,
+    _subscription: Subscription,
+    focus: FocusHandle,
+    name: SharedString,
+    slider_id: SharedString,
+    readout_id: SharedString,
+}
+
+struct LiveValue {
+    control: ControlId,
+    original: f32,
+    value: f32,
+}
+
+struct PointerDrag {
+    control: ControlId,
+    axis: Axis,
+    last: Point<Pixels>,
+    position: Pixels,
+    fine_at_press: bool,
+    moved: bool,
+}
+
+impl PointerDrag {
+    fn along(axis: Axis, point: Point<Pixels>) -> Pixels {
+        if axis == Axis::Vertical {
+            point.y
+        } else {
+            point.x
+        }
+    }
+
+    fn move_to(
+        &mut self,
+        point: Point<Pixels>,
+        fine: bool,
+        bounds: Bounds<Pixels>,
+    ) -> Point<Pixels> {
+        let at = Self::along(self.axis, point);
+        let delta = at - Self::along(self.axis, self.last);
+        let (start, end) = if self.axis == Axis::Vertical {
+            (bounds.top(), bounds.bottom())
+        } else {
+            (bounds.left(), bounds.right())
+        };
+        self.position = if !self.moved && !fine {
+            at
+        } else {
+            self.position + delta * if fine { 0.1 } else { 1. }
+        };
+        self.last = point;
+        self.moved = true;
+        let position = self.position.clamp(start, end);
+        if self.axis == Axis::Vertical {
+            gpui_kit::point(point.x, position)
+        } else {
+            gpui_kit::point(position, point.y)
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SliderDrag(ControlId);
+
+impl Render for SliderDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumericTarget {
+    Parameter(ControlId),
+    Tempo,
+    Fade(FadeTarget, u64),
+}
+
+struct NumericEdit {
+    target: NumericTarget,
+    restore: Option<FocusHandle>,
+    invalid: bool,
+    fade_error: Option<EditError>,
+    fade_impact: Vec<ClipId>,
+}
+
+pub(crate) struct Adjustments {
+    controls: BTreeMap<ControlId, Control>,
+    _input_subscription: Subscription,
+    pointer: Option<PointerDrag>,
+    releasing: Option<ControlId>,
+    live: Option<LiveValue>,
+    pub(crate) fade_drag: Option<FadeDrag>,
+    input: Entity<InputState>,
+    entry: Option<NumericEdit>,
+    trap: FocusHandle,
+    tempo_focus: FocusHandle,
+}
+
+impl Adjustments {
+    pub(crate) fn new(session: &Session, window: &mut Window, cx: &mut Context<FoilApp>) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx));
+        let subscription =
+            cx.subscribe_in(&input, window, |app, input, event, w, cx| match event {
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                } => app.confirm_numeric(w, cx),
+                InputEvent::Blur
+                    if !input.focus_handle(cx).is_focused(w) && app.adjustments.editing_tempo() =>
+                {
+                    app.adjustments.entry = None;
+                    cx.notify();
+                }
+                InputEvent::Change => {
+                    if let Some(NumericEdit {
+                        target: NumericTarget::Fade(target, revision),
+                        ..
+                    }) = &app.adjustments.entry
+                    {
+                        let value = input.read(cx).value();
+                        let result = target.check(&app.session, *revision, &value);
+                        if let Some(entry) = &mut app.adjustments.entry {
+                            entry.invalid = result.is_err();
+                            match result {
+                                Ok((_, affected)) => {
+                                    entry.fade_error = None;
+                                    entry.fade_impact = affected;
+                                }
+                                Err(error) => {
+                                    entry.fade_error = Some(error);
+                                    entry.fade_impact.clear();
+                                }
+                            }
+                            cx.notify();
+                        }
+                    }
+                    if let Some(entry) = &mut app.adjustments.entry
+                        && entry.target == NumericTarget::Tempo
+                        && std::mem::take(&mut entry.invalid)
+                    {
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            });
+        let mut adjustments = Self {
+            controls: BTreeMap::new(),
+            _input_subscription: subscription,
+            pointer: None,
+            releasing: None,
+            live: None,
+            fade_drag: None,
+            input,
+            entry: None,
+            trap: cx.focus_handle(),
+            tempo_focus: cx.focus_handle().tab_stop(true),
+        };
+        adjustments.reconcile(session, window, cx);
+        adjustments
+    }
+
+    pub(crate) fn relocalize(&mut self, session: &Session, cx: &App) {
+        for (id, control) in &mut self.controls {
+            if let Some(label) = name(session, id.0, cx) {
+                control.name = label.into();
+            }
+        }
+    }
+
+    pub(crate) fn reconcile(
+        &mut self,
+        session: &Session,
+        window: &mut Window,
+        cx: &mut Context<FoilApp>,
+    ) {
+        self.controls.retain(|id, _| session.value(id.0).is_some());
+        let mut add = |param: Param, sites: &[Site]| {
+            let (min, max) = param.bounds();
+            let Some(initial) = session.value(param) else {
+                return;
+            };
+            let mut caption: Option<SharedString> = None;
+            for &site in sites {
+                let id = ControlId(param, site);
+                let std::collections::btree_map::Entry::Vacant(entry) = self.controls.entry(id)
+                else {
+                    continue;
+                };
+                let caption = match &caption {
+                    Some(caption) => caption.clone(),
+                    None => {
+                        let Some(name) = name(session, param, cx) else {
+                            return;
+                        };
+                        caption.insert(name.into()).clone()
+                    }
+                };
+                let state = cx.new(|_| {
+                    let state = SliderState::new()
+                        .min(min)
+                        .max(max)
+                        .step(if param.integral() { 1. } else { 0.1 })
+                        .default_value(initial);
+                    if matches!(param, Param::Gain(_) | Param::ClipGain(_)) {
+                        state.mapping(ValueMapping::custom(ratio, gain_at))
+                    } else {
+                        state
+                    }
+                });
+                let subscription =
+                    cx.subscribe_in(&state, window, move |app, sender, event, window, cx| {
+                        if app
+                            .adjustments
+                            .controls
+                            .get(&id)
+                            .is_some_and(|control| control.state == *sender)
+                        {
+                            app.slider_event(id, event, window, cx);
+                        }
+                    });
+                entry.insert(Control {
+                    state,
+                    _subscription: subscription,
+                    focus: cx.focus_handle().tab_stop(true),
+                    name: caption,
+                    slider_id: id.id("slider"),
+                    readout_id: id.id("readout"),
+                });
+            }
+        };
+        use Site::*;
+        for c in session.channels() {
+            add(Param::Gain(c.id()), &[Strip, Inspector, Header]);
+            add(Param::Pan(c.id()), &[Strip, Inspector]);
+            for &(to, _) in c.sends() {
+                add(Param::Send(c.id(), to), &[Strip, Inspector, Slots]);
+            }
+        }
+        for clip in session.clips() {
+            add(clip.param(), &[Inspector, Editor]);
+        }
+    }
+
+    pub(crate) fn focus_comparison_value(&self, param: Param, window: &mut Window, cx: &mut App) {
+        if let Some(control) = self.controls.get(&ControlId(param, Site::Strip)) {
+            control.focus.focus(window, cx);
+        }
+    }
+
+    pub(crate) fn focus_comparison_tempo(&self, window: &mut Window, cx: &mut App) {
+        self.tempo_focus.focus(window, cx);
+    }
+
+    pub(crate) fn editing(&self) -> bool {
+        self.entry.is_some()
+    }
+
+    fn editing_tempo(&self) -> bool {
+        self.entry
+            .as_ref()
+            .is_some_and(|entry| entry.target == NumericTarget::Tempo)
+    }
+
+    pub(crate) fn dragging(&self) -> bool {
+        self.pointer.is_some()
+            || self.releasing.is_some()
+            || self.live.is_some()
+            || self.fade_drag.is_some()
+    }
+
+    pub(crate) fn composing(&self, cx: &App) -> bool {
+        self.editing() && self.input.read(cx).is_composing()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn numeric_input(&self) -> Entity<InputState> {
+        self.input.clone()
+    }
+
+    fn set_control_value(control: &Control, value: f32, window: &mut Window, cx: &mut App) {
+        if control.state.read(cx).value().end() != value {
+            control
+                .state
+                .update(cx, |state, cx| state.set_value(value, window, cx));
+        }
+    }
+
+    fn sync_param(&self, param: Param, value: f32, window: &mut Window, cx: &mut App) {
+        for (_, control) in self
+            .controls
+            .range(ControlId(param, Site::Strip)..=ControlId(param, Site::Header))
+        {
+            Self::set_control_value(control, value, window, cx);
+        }
+    }
+}
+
+impl FoilApp {
+    pub(crate) fn live_audio_adjustment(&self) -> Option<(Param, f32)> {
+        self.adjustments
+            .live
+            .as_ref()
+            .map(|live| (live.control.0, live.value))
+    }
+
+    pub(crate) fn value(&self, param: Param) -> Option<f32> {
+        let committed = self.session.value(param)?;
+        Some(
+            self.adjustments
+                .live
+                .as_ref()
+                .filter(|live| live.control.0 == param)
+                .map_or(committed, |live| live.value),
+        )
+    }
+
+    pub(crate) fn reconcile_adjustment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_adjustment_drag(window, cx);
+        if self
+            .adjustments
+            .entry
+            .as_ref()
+            .is_some_and(|entry| {
+                matches!(entry.target, NumericTarget::Parameter(control) if !self.adjustments.controls.contains_key(&control))
+                    || matches!(entry.target, NumericTarget::Fade(_, revision) if revision != self.session.revision())
+            })
+        {
+            self.adjustments.entry = None;
+            self.focus.focus(window, cx);
+        }
+    }
+
+    pub(crate) fn sync_adjustments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let adjusted_param_changed = self
+            .adjustments
+            .live
+            .as_ref()
+            .is_some_and(|live| self.session.value(live.control.0) != Some(live.original));
+        if adjusted_param_changed {
+            self.end_adjustment_drag(window, cx);
+        }
+        for (id, control) in &self.adjustments.controls {
+            if let Some(value) = self.value(id.0) {
+                Adjustments::set_control_value(control, value, window, cx);
+            }
+        }
+    }
+
+    fn slider_event(
+        &mut self,
+        id: ControlId,
+        event: &SliderEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.recording_busy() {
+            return;
+        }
+        match event {
+            SliderEvent::Change(value) => {
+                if self.adjustments.releasing != Some(id)
+                    && !self
+                        .adjustments
+                        .pointer
+                        .as_ref()
+                        .is_some_and(|drag| drag.control == id)
+                {
+                    return;
+                }
+                // Base snaps from the minimum; quantize decimal dB here so returning
+                // to the original tenth really is a no-op in the project history.
+                let value = value.end();
+                let value = if id.0.integral() {
+                    value
+                } else {
+                    (value * 10.).round() / 10.
+                };
+                let Some(original) = self.session.value(id.0) else {
+                    return;
+                };
+                let previous = self.value(id.0);
+                self.adjustments.live = Some(LiveValue {
+                    control: id,
+                    original,
+                    value,
+                });
+                self.adjustments.sync_param(id.0, value, window, cx);
+                if previous != Some(value) {
+                    self.sync_audio_mix(Some((id.0, value)));
+                    cx.notify();
+                }
+            }
+            SliderEvent::Release(_) => {
+                if self
+                    .adjustments
+                    .releasing
+                    .take_if(|control| *control == id)
+                    .is_some()
+                    && let Some(live) = self.adjustments.live.take_if(|live| live.control == id)
+                {
+                    self.execute(Command::Set(id.0, live.value), window, cx);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn end_adjustment_drag(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let pointer = self.adjustments.pointer.take().map(|drag| drag.control);
+        let releasing = self.adjustments.releasing.take();
+        let live = self.adjustments.live.take().map(|live| live.control);
+        let fade_canceled = self.adjustments.fade_drag.take().is_some();
+        let Some(control) = live.or(releasing).or(pointer) else {
+            return fade_canceled;
+        };
+        if pointer.is_some() {
+            cx.stop_active_drag(window);
+        }
+        if let Some(slider) = self.adjustments.controls.get(&control) {
+            slider
+                .state
+                .update(cx, |state, cx| state.handle_release(cx));
+        }
+        if let Some(committed) = self.session.value(control.0) {
+            self.adjustments
+                .sync_param(control.0, committed, window, cx);
+        }
+        if live.is_some() {
+            self.sync_audio_mix(None);
+        }
+        true
+    }
+
+    fn press_slider(
+        &mut self,
+        id: ControlId,
+        axis: Axis,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.version_pending() || self.version_dialog_open() || self.refuse_during_recording(cx)
+        {
+            return;
+        }
+        self.end_adjustment_drag(window, cx);
+        let Some(control) = self.adjustments.controls.get(&id) else {
+            return;
+        };
+        control.focus.focus(window, cx);
+        if event.click_count == 2 {
+            if let Some(value) = self.session.reset_value(id.0) {
+                self.execute(Command::Set(id.0, value), window, cx);
+            }
+            return;
+        }
+        let state = control.state.read(cx);
+        let bounds = state.bounds();
+        let fraction = state.percentage().end;
+        let position = if axis == Axis::Vertical {
+            bounds.bottom() - bounds.size.height * fraction
+        } else {
+            bounds.left() + bounds.size.width * fraction
+        };
+        self.adjustments.pointer = Some(PointerDrag {
+            control: id,
+            axis,
+            last: event.position,
+            position,
+            fine_at_press: event.modifiers.shift,
+            moved: false,
+        });
+    }
+
+    fn move_slider(
+        &mut self,
+        id: ControlId,
+        point: Point<Pixels>,
+        fine: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pointer) = self
+            .adjustments
+            .pointer
+            .as_mut()
+            .filter(|p| p.control == id)
+        else {
+            return;
+        };
+        if pointer.moved && pointer.last == point {
+            return;
+        }
+        let state = &self.adjustments.controls[&id].state;
+        let bounds = state.read(cx).bounds();
+        if (if pointer.axis == Axis::Vertical {
+            bounds.size.height
+        } else {
+            bounds.size.width
+        }) <= Pixels::ZERO
+        {
+            return;
+        }
+        let position = pointer.move_to(point, fine, bounds);
+        let axis = pointer.axis;
+        state.update(cx, |state, cx| {
+            state.update_value_by_position(axis, position, false, window, cx)
+        });
+    }
+
+    fn release_slider(
+        &mut self,
+        id: ControlId,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .adjustments
+            .pointer
+            .as_ref()
+            .is_some_and(|p| p.control == id)
+        {
+            return;
+        }
+        if self.adjustments.pointer.as_ref().is_some_and(|p| p.moved) {
+            self.move_slider(id, event.position, event.modifiers.shift, window, cx);
+        }
+        self.adjustments.pointer = None;
+        self.adjustments.releasing = Some(id);
+        self.adjustments.controls[&id]
+            .state
+            .update(cx, |state, cx| state.handle_release(cx));
+    }
+
+    pub(crate) fn slider(
+        &self,
+        site: Site,
+        param: Param,
+        vertical: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = ControlId(param, site);
+        let Some(control) = self.adjustments.controls.get(&id) else {
+            return div().into_any_element();
+        };
+        let state = &control.state;
+        let p = palette(cx);
+        let axis = if vertical {
+            Axis::Vertical
+        } else {
+            Axis::Horizontal
+        };
+        let fraction = state.read(cx).percentage().end;
+        let pan = matches!(param, Param::Pan(_));
+        let bar_start = if pan { fraction.min(0.5) } else { 0. };
+        let bar_end = if pan { fraction.max(0.5) } else { fraction };
+        let rail = div()
+            .absolute()
+            .bg(p.well)
+            .rounded_sm()
+            .when(vertical, |d| {
+                d.left(relative(0.5)).ml(unit(-2.)).top_0().bottom_0().w_1()
+            })
+            .when(!vertical, |d| {
+                d.top(relative(0.5)).mt(unit(-2.)).left_0().right_0().h_1()
+            });
+        let thumb = SliderThumb::new(state)
+            .axis(axis)
+            // GPUI's native drag lifecycle is retained on the outer hit area;
+            // position is fed to Base after applying the product's Shift policy.
+            .disabled(true)
+            .absolute()
+            .rounded_sm()
+            .bg(p.control)
+            .border_1()
+            .border_color(p.secondary)
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(|d| d.bg(p.hover))
+            .when(vertical, |d| {
+                d.w_6()
+                    .h_3()
+                    .left(relative(0.5))
+                    .ml(unit(-12.))
+                    .bottom(relative(fraction))
+                    .mb(unit(-6.))
+            })
+            .when(!vertical, |d| {
+                d.w_3()
+                    .h_3()
+                    .top(relative(0.5))
+                    .mt(unit(-6.))
+                    .left(relative(fraction))
+                    .ml(unit(-6.))
+            })
+            .child(
+                div()
+                    .bg(p.secondary)
+                    .when(vertical, |d| d.w_4().h(unit(1.)))
+                    .when(!vertical, |d| d.w(unit(1.)).h_2()),
+            );
+        let track = SliderTrack::new(state)
+            .axis(axis)
+            .disabled(true)
+            .relative()
+            .size_full()
+            .child(
+                SliderIndicator::new(state)
+                    .absolute()
+                    .when(vertical, |d| {
+                        d.top(unit(END_INSET))
+                            .bottom(unit(END_INSET))
+                            .left_0()
+                            .right_0()
+                    })
+                    .when(!vertical, |d| {
+                        d.left(unit(END_INSET))
+                            .right(unit(END_INSET))
+                            .top_0()
+                            .bottom_0()
+                    })
+                    .child(rail)
+                    .when(!vertical, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(relative(0.5))
+                                .mt(unit(-2.))
+                                .h_1()
+                                .left(relative(bar_start))
+                                .right(relative(1. - bar_end))
+                                .bg(p.secondary),
+                        )
+                    })
+                    .when(pan, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(relative(0.5))
+                                .mt(unit(-4.))
+                                .w(unit(1.))
+                                .h_2()
+                                .left(relative(0.5))
+                                .bg(p.outline),
+                        )
+                    })
+                    .child(thumb),
+            );
+        let body = Slider::new(state)
+            .axis(axis)
+            .disabled(self.recording_busy())
+            .track_focus(&control.focus)
+            .accessibility_label(control.name.clone())
+            .size_full()
+            .child(track);
+        let app = cx.weak_entity();
+        let pointer = div()
+            .id(control.slider_id.clone())
+            .test_support()
+            .size_full()
+            .key_context("FoilAdjustment")
+            .on_action(cx.listener(move |app, _: &OpenValue, w, cx| app.open_numeric(id, w, cx)))
+            .capture_key_down(cx.listener(move |app, event: &KeyDownEvent, w, cx| {
+                let keys = &event.keystroke;
+                let mut m = keys.modifiers;
+                m.shift = false;
+                if m.modified() {
+                    return;
+                }
+                if let Some(next) = app
+                    .session
+                    .value(param)
+                    .and_then(|value| keyboard_value(param, value, &keys.key, keys.modifiers.shift))
+                {
+                    app.end_adjustment_drag(w, cx);
+                    app.execute(Command::Set(param, next), w, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |app, e, w, cx| app.press_slider(id, axis, e, w, cx)),
+            )
+            .on_drag(SliderDrag(id), move |drag, _, w, cx| {
+                let position = w.mouse_position();
+                let fine = w.modifiers().shift;
+                if let Some(app) = app.upgrade() {
+                    app.update(cx, |app, cx| {
+                        let fine = fine
+                            || app
+                                .adjustments
+                                .pointer
+                                .as_ref()
+                                .is_some_and(|p| p.fine_at_press);
+                        app.move_slider(id, position, fine, w, cx);
+                    });
+                }
+                cx.new(|_| *drag)
+            })
+            .on_drag_move(
+                cx.listener(move |app, e: &DragMoveEvent<SliderDrag>, w, cx| {
+                    if e.drag(cx).0 == id {
+                        app.move_slider(id, e.event.position, e.event.modifiers.shift, w, cx);
+                    }
+                }),
+            )
+            // Capture before Base's mouse-up forwards Release, so the final
+            // pointer position and release belong to the same transaction.
+            .capture_any_mouse_up(cx.listener(move |app, e: &MouseUpEvent, w, cx| {
+                if e.button == MouseButton::Left {
+                    app.release_slider(id, e, w, cx);
+                }
+            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |app, e, w, cx| app.release_slider(id, e, w, cx)),
+            )
+            .child(body);
+        SliderFocus {
+            focus: control.focus.clone(),
+            slider: pointer.into_any_element(),
+        }
+        .into_any_element()
+    }
+
+    pub(crate) fn readout(
+        &self,
+        site: Site,
+        param: Param,
+        value: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<Button> {
+        let id = ControlId(param, site);
+        let control = self.adjustments.controls.get(&id)?;
+        let label = SharedString::from(m::edit(
+            crate::messages::Locale::get(cx),
+            &control.name,
+            &readout_text(param, value, true),
+        ));
+        use foil_project::review::music::{ChannelProperty, ClipProperty, MusicChangeKey};
+        let key = match param {
+            Param::Gain(track) | Param::Pan(track) | Param::Send(track, _) => {
+                MusicChangeKey::Channel(track, ChannelProperty::Value(param))
+            }
+            Param::ClipGain(clip) | Param::Velocity(clip) => {
+                MusicChangeKey::Clip(clip, ClipProperty::Value(param))
+            }
+        };
+        let mark = self.comparison_parameter_mark(key, cx);
+        let colors = palette(cx);
+        Some(
+            button(
+                control.readout_id.clone(),
+                mark.clone().unwrap_or_else(|| {
+                    readout_text(
+                        param,
+                        value,
+                        matches!(site, Site::Inspector | Site::Editor | Site::Slots),
+                    )
+                }),
+            )
+            .when(mark.is_some(), |b| {
+                b.border_1()
+                    .border_dashed()
+                    .border_color(colors.ink)
+                    .text_color(colors.ink)
+            })
+            .when(site == Site::Strip, |b| b.xsmall())
+            .font_family(MONO)
+            .accessibility_label(label.clone())
+            .tooltip(label)
+            .on_click(cx.listener(move |app, _, w, cx| app.open_numeric(id, w, cx))),
+        )
+    }
+
+    fn open_numeric(&mut self, control: ControlId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.version_pending() || self.version_dialog_open() || self.refuse_during_recording(cx)
+        {
+            return;
+        }
+        self.end_adjustment_drag(window, cx);
+        let Some(value) = self.session.value(control.0) else {
+            return;
+        };
+        self.begin_numeric(
+            NumericTarget::Parameter(control),
+            value.to_string(),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_fade_numeric(
+        &mut self,
+        target: FadeTarget,
+        value: Time,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.version_pending()
+            || self.version_dialog_open()
+            || self.refuse_during_recording(cx)
+            || self.replacing()
+            || self.adjustments.editing()
+        {
+            return;
+        }
+        self.end_adjustment_drag(window, cx);
+        self.begin_numeric(
+            NumericTarget::Fade(target, self.session.revision()),
+            milliseconds(value).to_string(),
+            window,
+            cx,
+        );
+    }
+
+    fn open_tempo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_demo()
+            || self.version_pending()
+            || self.version_dialog_open()
+            || self.refuse_during_recording(cx)
+            || self.replacing()
+        {
+            return;
+        }
+        self.end_adjustment_drag(window, cx);
+        self.begin_numeric(
+            NumericTarget::Tempo,
+            self.session.tempo().bpm().to_string(),
+            window,
+            cx,
+        );
+    }
+
+    fn begin_numeric(
+        &mut self,
+        target: NumericTarget,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.time.clear_drop_preview();
+        self.adjustments.entry = Some(NumericEdit {
+            target,
+            restore: match target {
+                NumericTarget::Parameter(_) | NumericTarget::Fade(..) => window.focused(cx),
+                NumericTarget::Tempo => Some(self.adjustments.tempo_focus.clone()),
+            },
+            invalid: false,
+            fade_error: None,
+            fade_impact: Vec::new(),
+        });
+        self.adjustments.input.update(cx, |input, cx| {
+            input.set_value(value, window, cx);
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn close_numeric(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(entry) = self.adjustments.entry.take() else {
+            return false;
+        };
+        entry
+            .restore
+            .as_ref()
+            .unwrap_or(&self.focus)
+            .focus(window, cx);
+        true
+    }
+
+    fn confirm_numeric(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = &mut self.adjustments.entry else {
+            return;
+        };
+        let input = self.adjustments.input.read(cx);
+        if input.is_composing() {
+            return;
+        }
+        let value = input.value();
+        let command = match entry.target {
+            NumericTarget::Parameter(control) => {
+                parse_value(control.0, &value).map(|value| Command::Set(control.0, value))
+            }
+            NumericTarget::Tempo => value
+                .trim()
+                .parse::<std::num::NonZeroU16>()
+                .ok()
+                .map(|bpm| Command::SetTempo(bpm.get())),
+            NumericTarget::Fade(target, revision) => {
+                match target.check(&self.session, revision, &value) {
+                    Ok((command, _)) => Some(command),
+                    Err(error) => {
+                        entry.fade_error = Some(error);
+                        None
+                    }
+                }
+            }
+        };
+        let Some(command) = command else {
+            if !entry.invalid {
+                entry.invalid = true;
+                cx.notify();
+            }
+            self.adjustments
+                .input
+                .update(cx, |input, cx| input.focus(window, cx));
+            return;
+        };
+        let unchanged = match command {
+            Command::Set(param, value) => self.session.value(param) == Some(value),
+            Command::SetTempo(bpm) => self.session.tempo().bpm() == bpm,
+            Command::EditClips(_) => false,
+            _ => unreachable!("numeric editors only set parameters or tempo"),
+        };
+        self.close_numeric(window, cx);
+        if unchanged {
+            cx.notify();
+        } else {
+            self.execute(command, window, cx);
+        }
+    }
+
+    pub(crate) fn cancel_adjustment(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let handled = self.close_numeric(window, cx) || self.end_adjustment_drag(window, cx);
+        if handled {
+            cx.notify();
+        }
+        handled
+    }
+
+    fn cancel_numeric_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.adjustments.input.read(cx).is_composing() {
+            window.dispatch_action(Box::new(InputEscape), cx);
+        } else {
+            self.cancel_adjustment(window, cx);
+        }
+        cx.stop_propagation();
+    }
+
+    pub(crate) fn tempo_field(&self, cx: &mut Context<Self>) -> AnyElement {
+        let bpm = self.session.tempo().bpm();
+        let display = format!("{bpm} BPM");
+        let colors = palette(cx);
+        if self.session.is_demo() {
+            return div()
+                .id("tempo")
+                .test_support()
+                .role(Role::Label)
+                .aria_label(transport::TEMPO.text(cx))
+                .aria_value(display.clone())
+                .font_family(MONO)
+                .text_color(colors.secondary)
+                .child(display)
+                .into_any_element();
+        }
+        let width = unit(88.);
+        if let Some(entry) = self.adjustments.entry.as_ref()
+            && entry.target == NumericTarget::Tempo
+        {
+            let error = transport::INVALID_TEMPO.text(cx);
+            return div()
+                .id("tempo-entry")
+                .w(width)
+                .key_context("FoilAdjustmentEntry")
+                .on_action(
+                    cx.listener(|app, _: &CancelValue, w, cx| app.cancel_numeric_action(w, cx)),
+                )
+                .child(
+                    text_input(&self.adjustments.input, cx)
+                        .id("tempo-input")
+                        .accessibility_id("tempo-input")
+                        .aria_label(transport::TEMPO.text(cx))
+                        .small()
+                        .h_6()
+                        .font_family(MONO)
+                        .suffix(
+                            div()
+                                .id("tempo-unit")
+                                .font_family(MONO)
+                                .text_xs()
+                                .text_color(colors.secondary)
+                                .when(entry.invalid, |d| {
+                                    d.role(Role::Alert)
+                                        .aria_label(error)
+                                        .text_color(colors.danger)
+                                        .tooltip(move |w, cx| Tooltip::new(error).build(w, cx))
+                                })
+                                .child(if entry.invalid { "BPM !" } else { "BPM" }),
+                        ),
+                )
+                .into_any_element();
+        }
+        let mark =
+            self.comparison_parameter_mark(foil_project::review::music::MusicChangeKey::Tempo, cx);
+        let mut label = transport::edit_tempo(Locale::get(cx), bpm);
+        if let Some(mark) = &mark {
+            label.push_str(" · ");
+            label.push_str(mark);
+        }
+        let label = SharedString::from(label);
+        let marked = mark.is_some();
+        button("tempo", mark.unwrap_or(display))
+            .outline()
+            .when(marked, |b| {
+                b.border_dashed()
+                    .border_color(colors.ink)
+                    .text_color(colors.ink)
+            })
+            .w(width)
+            .track_focus(&self.adjustments.tempo_focus)
+            .font_family(MONO)
+            .accessibility_label(label.clone())
+            .tooltip(label)
+            .on_click(cx.listener(|app, _, w, cx| app.open_tempo(w, cx)))
+            .into_any_element()
+    }
+
+    pub(crate) fn numeric_overlay(
+        &self,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let entry = self.adjustments.entry.as_ref()?;
+        let locale = Locale::get(cx);
+        let (title, help) = match entry.target {
+            NumericTarget::Parameter(control) => {
+                let param = control.0;
+                let (min, max) = param.bounds();
+                (
+                    self.adjustments.controls[&control].name.clone(),
+                    m::allowed(
+                        locale,
+                        min,
+                        max,
+                        suffix(param),
+                        param.integral(),
+                        entry.invalid,
+                    ),
+                )
+            }
+            NumericTarget::Fade(target, _) => {
+                let (_, maximum) = target.value(&self.session).ok()?;
+                let help = if let Some(EditError::Invalid) = &entry.fade_error {
+                    m::MS_INPUT.text(cx).to_owned()
+                } else if let Some(error) = &entry.fade_error {
+                    crate::messages::clip_edit::edit_error(locale, error)
+                } else if entry.invalid {
+                    m::MS_INPUT.text(cx).to_owned()
+                } else if !entry.fade_impact.is_empty() {
+                    let clips = entry
+                        .fade_impact
+                        .iter()
+                        .filter_map(|&id| self.session.clip(id))
+                        .map(|clip| clip.name())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    m::affected_fades(locale, &clips)
+                } else {
+                    m::fade_limit(locale, milliseconds(maximum))
+                };
+                (target.caption(&self.session, cx)?.into(), help)
+            }
+            NumericTarget::Tempo => return None,
+        };
+        let p = palette(cx);
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(p.bg.opacity(0.72))
+                .child(
+                    column()
+                        .w(unit(300.))
+                        .p_4()
+                        .gap_2()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(p.outline)
+                        .bg(p.panel)
+                        .key_context("FoilAdjustmentEntry")
+                        .on_action(cx.listener(|app, _: &CancelValue, w, cx| {
+                            app.cancel_numeric_action(w, cx)
+                        }))
+                        .focus_trap("adjustment-entry", &self.adjustments.trap)
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title.clone()),
+                        )
+                        .child(
+                            text_input(&self.adjustments.input, cx)
+                                .id("adjustment-input")
+                                .accessibility_id("adjustment-input")
+                                .aria_label(title),
+                        )
+                        .child(
+                            div()
+                                .id("adjustment-range")
+                                .test_support()
+                                .text_xs()
+                                .font_family(MONO)
+                                .text_color(if entry.invalid { p.text } else { p.secondary })
+                                .when(entry.invalid, |d| {
+                                    d.role(Role::Alert)
+                                        .border_l_2()
+                                        .border_color(p.danger)
+                                        .pl_2()
+                                })
+                                .child(help),
+                        )
+                        .child(
+                            row()
+                                .justify_end()
+                                .gap_2()
+                                .child(button("adjustment-cancel", m::CANCEL.text(cx)).on_click(
+                                    cx.listener(|app, _, w, cx| {
+                                        app.cancel_adjustment(w, cx);
+                                    }),
+                                ))
+                                .child(
+                                    button("adjustment-confirm", m::CONFIRM.text(cx))
+                                        .primary()
+                                        .on_click(
+                                            cx.listener(|app, _, w, cx| app.confirm_numeric(w, cx)),
+                                        ),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+#[derive(IntoElement)]
+struct SliderFocus {
+    focus: FocusHandle,
+    slider: AnyElement,
+}
+
+impl RenderOnce for SliderFocus {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let show_ring = self.focus.is_focused(window) && window.last_input_was_keyboard();
+        div()
+            .relative()
+            .size_full()
+            .child(self.slider)
+            .when(show_ring, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded_sm()
+                        .border_2()
+                        .border_color(palette(cx).accent),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ChannelId, ClipId, ControlId, Param, PointerDrag, Site, gain_at, keyboard_value,
+        parse_value, ratio,
+    };
+    use gpui_kit::{Axis, Bounds, point, px, size};
+
+    #[gpui_kit::test]
+    async fn composing_korean_does_not_dismiss_or_start_transport(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{
+            AppContext, ElementInputHandler,
+            test::{TestInput, TestWindowExt},
+        };
+        cx.update(crate::initialize).unwrap();
+        let (handle, view) = crate::tests::open(cx, 1280., 800.).await;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("readout-strip-vocal-gain", cx);
+            let input = view.read(cx).adjustments.input.clone();
+            let bounds = window.find("adjustment-input").bounds();
+            let compose = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+                let mut ime =
+                    TestInput::new(ElementInputHandler::new(bounds, input.clone()), window);
+                ime.compose_text(None, "한", Some(1..1), cx);
+                assert!(input.read(cx).is_composing());
+            };
+            compose(window, cx);
+            window.press("space", cx);
+            assert!(!view.read(cx).transport.playing);
+            compose(window, cx);
+            window.press("escape", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("adjustment-input").visible());
+            assert!(!view.read(cx).adjustments.input.read(cx).is_composing());
+            window.press("escape", cx);
+            assert!(window.try_find("adjustment-input").is_none());
+            assert!(!view.read(cx).session.dirty());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn gain_ticks_and_intermediate_positions_share_one_scale() {
+        for (db, fraction) in [
+            (-48., 0.),
+            (-24., 0.18),
+            (-12., 0.38),
+            (-6., 0.58),
+            (0., 0.78),
+            (6., 1.),
+        ] {
+            assert!((ratio(db) - fraction).abs() < 0.0001);
+            assert!((gain_at(fraction) - db).abs() < 0.0001);
+        }
+        assert!((ratio(-3.) - 0.68).abs() < 0.0001);
+        assert!((gain_at(0.89) - 3.).abs() < 0.0001);
+        assert_eq!(ratio(f32::NEG_INFINITY), 0.);
+    }
+
+    #[test]
+    fn numeric_entry_does_not_coerce_invalid_or_out_of_range_text() {
+        let gain = Param::Gain(ChannelId::Vocal);
+        for invalid in [
+            "",
+            "word",
+            "NaN",
+            "inf",
+            "-inf",
+            "7",
+            "-48.1",
+            "6.00000001",
+            "−-3",
+        ] {
+            assert_eq!(parse_value(gain, invalid), None, "{invalid}");
+        }
+        assert_eq!(parse_value(gain, " −2.45 "), Some(-2.45));
+        assert_eq!(
+            parse_value(Param::Send(ChannelId::Vocal, ChannelId::Reverb), "0.1"),
+            None
+        );
+        let velocity = Param::Velocity(ClipId::Piano);
+        assert_eq!(parse_value(velocity, "50.5"), None);
+        assert_eq!(parse_value(velocity, "200"), Some(200.));
+    }
+
+    #[test]
+    fn keyboard_steps_preserve_bounds_and_parameter_units() {
+        let send = Param::Send(ChannelId::Vocal, ChannelId::Reverb);
+        assert_eq!(keyboard_value(send, -12., "right", false), Some(-11.));
+        assert_eq!(keyboard_value(send, -12., "left", true), Some(-12.1));
+        assert_eq!(keyboard_value(send, -0.1, "right", false), Some(0.));
+        assert_eq!(keyboard_value(send, -12., "home", false), Some(-48.));
+        assert_eq!(keyboard_value(send, -12., "end", false), Some(0.));
+        let pan = Param::Pan(ChannelId::Vocal);
+        assert_eq!(keyboard_value(pan, 0., "right", true), Some(1.));
+    }
+
+    #[test]
+    fn fine_drag_scales_motion_from_the_thumb_without_jumping_when_released() {
+        let mut drag = PointerDrag {
+            control: ControlId(Param::Gain(ChannelId::Vocal), Site::Strip),
+            axis: Axis::Vertical,
+            last: point(px(12.), px(52.)),
+            position: px(50.),
+            fine_at_press: true,
+            moved: false,
+        };
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(24.), px(100.)));
+        assert_eq!(
+            drag.move_to(point(px(12.), px(32.)), true, bounds).y,
+            px(48.)
+        );
+        assert_eq!(
+            drag.move_to(point(px(12.), px(30.)), false, bounds).y,
+            px(46.)
+        );
+        assert_eq!(
+            drag.move_to(point(px(12.), px(-50.)), false, bounds).y,
+            px(0.)
+        );
+        assert_eq!(
+            drag.move_to(point(px(12.), px(-45.)), false, bounds).y,
+            px(0.)
+        );
+    }
+}

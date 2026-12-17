@@ -1,5 +1,61 @@
 # Foil
 
-Foil is a digital audio workstation (DAW) being built in Rust for macOS and Windows.
+Foil is an open-source digital audio workstation (DAW) for macOS and Windows, written in Rust.
 
-It’s designed to let musicians audition AI-suggested edits to individual tracks, clips, and mix settings, compare them with the original, and keep only the changes they want.
+You can write and record a song, branch it into alternative versions, ask an AI assistant for changes to a chosen passage, and audition every proposal against the original before you keep any of it. Nothing the assistant suggests touches your project until you listen and approve it. Everything else, including recording, editing, version control and export, works offline without an account or an AI subscription.
+
+> **Status:** early development. Foil builds and runs from source on macOS (Apple silicon) and Windows (x64), but there is no release yet. See the [roadmap](#roadmap).
+
+## Features
+
+### Compose and record
+
+- Arrange, Mix and Edit views of one project, with a mixer, inspector and Browser.
+- **Foil Piano**, a built-in instrument that needs no sample library.
+- Piano roll for notes, velocity and controller (CC) data, with snap, quantize, clipboard and full keyboard editing.
+- MIDI recording from a MIDI keyboard or the computer keyboard, in Merge, Takes or Replace mode.
+- Multitrack audio recording with count-in, loop takes, punch in/out and a click.
+- Take lanes and comping, with non-destructive fades and equal-power crossfades.
+- Import WAV and Standard MIDI Files. Export the mix to WAV and the arrangement to MIDI.
+
+### Versions and comparison
+
+- Undo and redo for every musical edit.
+- Checkpoints and branches inside the project file. Switch between versions or restore a whole song in one step.
+- Range A/B comparison of two versions, with loudness matching for fair listening.
+
+### AI assistant
+
+- Ask, Review, Plan and Agent modes. Only Agent can propose edits, and only inside the range, tracks and locks you choose.
+- Before anything is sent, Foil shows exactly what will leave your computer: no project names, file paths, audio or credentials.
+- Proposals arrive as isolated MIDI changes. Listen to them, pick the ones you want, apply them as a single Undo step, or keep them as a branch.
+- Connect ChatGPT (Codex sign-in), OpenAI, OpenRouter, Anthropic, Gemini, any OpenAI-compatible endpoint, or local models through Ollama, LM Studio and llama.cpp. API keys and tokens are stored encrypted, with the key held in the OS keychain.
+
+### Everyday safety
+
+- Automatic recovery of unsaved projects and interrupted recordings.
+- A Panic control that silences all output until you resume.
+- Korean and English interface, with Dark, Light and System themes.
+
+## Roadmap
+
+Each milestone builds on the previous one. The [product requirements](docs/prd.md) describe the goals and acceptance criteria in detail.
+
+| Milestone | Scope | Status |
+|---|---|---|
+| **M1 · First public release** | Arrange and piano roll, built-in instrument, audio import, recording and playback, basic mixer, AI chat with MIDI tools, checkpoints and branches, range A/B comparison, WAV export, Korean/English and themes | Features in place. Remaining: verification on Windows and real audio/MIDI hardware, signed builds. |
+| **M2 · Arrangement and recording** | Automation, a multibranch version tree, Music Diff, partial apply and restore, three-way merge, external MCP, plug-in hosting (CLAP, VST3, AU) in floating windows, installable language and theme packs | Planned. Multitrack recording, takes and comping are already done. |
+| **M3 · Mixing and mastering** | Buses, sidechains, latency compensation, plug-in state comparison, measurement-based AI mixing, reference tracks, a mastering chain, stems, Freeze, isolated plug-in processing, extensions with commands and panels | Planned |
+| **M4 · Live and stable release** | Live sets with pinned arrangements, backing tracks and beat grids, low-latency chains, scenes, separate monitor and broadcast outputs, ASIO/WASAPI/CoreAudio verification, signed installers, published extension packages | Planned |
+
+## License
+
+Copyright (C) 2026 Ian Kim and the Foil contributors.
+
+Foil is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. See [LICENSE](LICENSE).
+
+Foil is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+As an additional permission under section 7 of the GNU GPL, extensions that use only the Foil extension interface may use any license. See the [Foil Extension Exception](LICENSE-EXTENSION-EXCEPTION.md).
+
+Third-party files keep their own licenses: the bundled fonts are under the SIL Open Font License 1.1 (see the `OFL.txt` file next to each font), and the agent skills under `.agents/skills` keep the licenses of their upstream projects.

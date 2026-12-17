@@ -37,7 +37,7 @@ fn status_label(
     text: impl Into<SharedString>,
     color: Hsla,
 ) -> impl IntoElement + Styled {
-    use gpui_kit::test::TestSupportExt as _;
+    use gpui_kit::base::TestSupportExt as _;
     let text = text.into();
     div()
         .id(id)

@@ -7,7 +7,7 @@ use std::{
         },
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
@@ -128,8 +128,6 @@ struct Worker {
     generation: Option<u64>,
     clock: Option<TransportClock>,
     status: Arc<Fault>,
-    editor: Option<EditorWorker>,
-    next_editor_poll: Instant,
 }
 
 impl Worker {
@@ -138,12 +136,6 @@ impl Worker {
             return false;
         }
         let Ok(mut packet) = self.input.pop() else {
-            if let Some(editor) = &mut self.editor
-                && Instant::now() >= self.next_editor_poll
-            {
-                self.next_editor_poll = Instant::now() + Duration::from_millis(20);
-                return editor.pump(&mut self.host);
-            }
             return false;
         };
         let rendered = (|| {
@@ -201,12 +193,13 @@ pub(super) struct LiveChain {
     shutdown: Arc<AtomicBool>,
     cancel: crate::au::Cancellation,
     thread: Option<thread::JoinHandle<()>>,
+    editor: Option<thread::JoinHandle<()>>,
     manual: Option<Worker>,
 }
 
 impl LiveChain {
     pub fn new(
-        host: ChainWorker,
+        mut host: ChainWorker,
         quantum: usize,
         fault: Arc<Fault>,
         cancel: crate::au::Cancellation,
@@ -223,10 +216,32 @@ impl LiveChain {
                 clock: None,
             })
         });
-        let editor = fault
-            .editor
-            .as_ref()
-            .map(|editor| EditorWorker::new(Arc::clone(editor), &host));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        // Even manual PCM pumping must never wait for plug-in UI or document state.
+        let editor = if let Some(control) = &fault.editor {
+            let connection = host
+                .take_editor()
+                .ok_or("Missing Audio Unit editor connection.")?;
+            let mut editor = EditorWorker::new(Arc::clone(control), connection, host.units());
+            let stop = Arc::clone(&shutdown);
+            let status = Arc::clone(&fault);
+            let control = Arc::clone(control);
+            Some(
+                thread::Builder::new()
+                    .name("foil-au-editor".into())
+                    .spawn(move || {
+                        while !stop.load(Acquire) && !status.is_stopped() {
+                            if !editor.pump() {
+                                thread::park_timeout(Duration::from_millis(20));
+                            }
+                        }
+                        control.stop();
+                    })
+                    .map_err(|error| error.to_string())?,
+            )
+        } else {
+            None
+        };
         let mut worker = Worker {
             host,
             input,
@@ -235,10 +250,7 @@ impl LiveChain {
             generation: None,
             clock: None,
             status: Arc::clone(&fault),
-            editor,
-            next_editor_poll: Instant::now(),
         };
-        let shutdown = Arc::new(AtomicBool::new(false));
         let (thread, manual) = if manual {
             (None, Some(worker))
         } else {
@@ -251,12 +263,23 @@ impl LiveChain {
                             thread::park_timeout(Duration::from_micros(100));
                         }
                     }
-                    if let Some(editor) = worker.editor.as_ref() {
-                        editor.control.stop();
+                });
+            match thread {
+                Ok(thread) => (Some(thread), None),
+                Err(error) => {
+                    shutdown.store(true, Release);
+                    cancel.cancel();
+                    if let Some(editor) = editor {
+                        editor.thread().unpark();
+                        if editor.join().is_err() {
+                            return Err(format!(
+                                "Could not start Audio Unit render worker: {error}; editor worker panicked."
+                            ));
+                        }
                     }
-                })
-                .map_err(|error| error.to_string())?;
-            (Some(thread), None)
+                    return Err(error.to_string());
+                }
+            }
         };
         Ok(Self {
             request,
@@ -274,6 +297,7 @@ impl LiveChain {
             shutdown,
             cancel,
             thread,
+            editor,
             manual,
         })
     }
@@ -408,12 +432,15 @@ impl Drop for LiveChain {
         self.cancel.cancel();
         // A manual worker has the same connection ownership as a threaded worker.
         drop(self.manual.take());
-        if let Some(thread) = self.thread.take() {
+        for thread in [self.thread.take(), self.editor.take()]
+            .into_iter()
+            .flatten()
+        {
             thread.thread().unpark();
             if thread.join().is_err() {
                 self.fault.fail(
                     EffectFailureKind::Crash,
-                    "Audio Unit chain worker panicked.".into(),
+                    "Audio Unit worker panicked.".into(),
                 );
             }
         }

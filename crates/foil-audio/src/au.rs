@@ -14,10 +14,10 @@ mod platform;
 #[path = "au/unsupported.rs"]
 mod platform;
 
-use platform::Connection;
 #[cfg(feature = "test-support")]
 pub use platform::set_test_host_executable;
 pub use platform::{Cancellation, run_host};
+use platform::{Connection, EditorConnection};
 
 const MAX_CONTROL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STATE_BYTES: usize = MAX_CONTROL_BYTES / 4 * 3 - 1024;
@@ -279,6 +279,7 @@ struct Block {
 
 pub struct ChainWorker {
     connection: Connection,
+    editor: Option<ChainEditor>,
     units: Vec<UnitInfo>,
     max_frames: u32,
     generation: Option<u64>,
@@ -318,8 +319,12 @@ impl ChainWorker {
         for info in &infos {
             info.validate()?;
         }
+        let editor = connection
+            .take_editor()
+            .ok_or(Error::Protocol("missing editor socket"))?;
         Ok(Self {
             connection,
+            editor: Some(ChainEditor { connection: editor }),
             units: infos,
             max_frames: config.max_frames,
             generation: None,
@@ -398,8 +403,27 @@ impl ChainWorker {
         self.connection.request("transport", transport)
     }
 
+    pub(crate) fn adopt(&mut self, lifetime: &Cancellation) -> Result<(), Error> {
+        let editor = self
+            .editor
+            .as_ref()
+            .ok_or(Error::Protocol("missing editor socket"))?;
+        self.connection.adopt(&editor.connection, lifetime)
+    }
+
+    pub(crate) fn take_editor(&mut self) -> Option<ChainEditor> {
+        self.editor.take()
+    }
+
+    fn editor(&mut self) -> Result<&mut ChainEditor, Error> {
+        self.editor
+            .as_mut()
+            .ok_or(Error::Protocol("editor is owned by a separate worker"))
+    }
+
     pub fn parameters(&mut self, unit: usize) -> Result<Vec<ParameterInfo>, Error> {
-        self.connection
+        self.editor()?
+            .connection
             .request("parameter", json!({ "unit": unit }))
     }
 
@@ -408,23 +432,22 @@ impl ChainWorker {
         if !value.is_finite() {
             return Err(Error::Invalid("Audio Unit parameter must be finite"));
         }
-        self.connection.request(
+        self.editor()?.connection.request(
             "parameter",
             json!({ "unit": unit, "address": address, "value": value }),
         )
     }
 
     pub fn state(&mut self, unit: usize) -> Result<Arc<[u8]>, Error> {
-        let state: String = self.connection.request("state", json!({ "unit": unit }))?;
+        let state: String = self
+            .editor()?
+            .connection
+            .request("state", json!({ "unit": unit }))?;
         decode_state(&state)
     }
 
     pub fn set_state(&mut self, unit: usize, state: &[u8]) -> Result<UnitInfo, Error> {
-        let info: UnitInfo = self.connection.request(
-            "state",
-            json!({ "unit": unit, "state": encode_state(state)? }),
-        )?;
-        info.validate()?;
+        let info = self.editor()?.set_state(unit, state)?;
         *self
             .units
             .get_mut(unit)
@@ -432,58 +455,108 @@ impl ChainWorker {
         Ok(info)
     }
 
+    /// Request an editor window; poll `editor_is_open` for completion.
     pub fn open_editor(&mut self, unit: usize) -> Result<(), Error> {
-        self.connection
-            .request("editor", json!({ "unit": unit, "action": "open" }))
+        self.editor()?.open_editor(unit)
     }
 
     pub fn editor_is_open(&mut self, unit: usize) -> Result<bool, Error> {
-        self.connection
-            .request("editor", json!({ "unit": unit, "action": "status" }))
+        Ok(self.editor()?.panel(unit)? == EditorPanel::Open)
     }
 
     pub fn close_editor(&mut self, unit: usize) -> Result<(), Error> {
-        self.connection
-            .request("editor", json!({ "unit": unit, "action": "close" }))
+        self.editor()?.close_editor(unit)
     }
 
     /// Finish pending gestures before saving, changing revisions, exporting, or closing the host.
     /// Consume the resulting edits with `next_state_event` before continuing the operation.
     pub fn flush_editor_state(&mut self) -> Result<(), Error> {
-        self.connection
-            .request("editor", json!({ "action": "flush" }))
+        self.editor()?.flush()
     }
 
-    /// Poll from the chain worker, including while playback is stopped and an editor is open.
     pub fn next_state_event(&mut self) -> Result<Option<StateEvent>, Error> {
-        let event: Option<StateEventWire> = self
-            .connection
-            .request("editor", json!({ "action": "next" }))?;
-        event
-            .map(|event| {
-                event.timing.validate()?;
-                let state = decode_state(&event.state)?;
-                *self
-                    .units
-                    .get_mut(event.unit)
-                    .ok_or(Error::Protocol("unknown unit in editor event"))? = event.timing.clone();
-                Ok(StateEvent {
-                    unit: event.unit,
-                    state,
-                    timing: event.timing,
-                })
-            })
-            .transpose()
+        let event = self.editor()?.next_state_event()?;
+        if let Some(event) = &event {
+            *self
+                .units
+                .get_mut(event.unit)
+                .ok_or(Error::Protocol("unknown unit in editor event"))? = event.timing.clone();
+        }
+        Ok(event)
     }
 
     /// Close the plug-in windows and reap the host. If an editor has unapplied edits, drain them
     /// with `next_state_event` before retrying; the connection remains available on that error.
     pub fn close(&mut self) -> Result<(), Error> {
+        if let Some(editor) = &mut self.editor {
+            editor
+                .connection
+                .request::<(), _>("editor", json!({"action": "finish"}))?;
+        }
         self.connection.close()
     }
 
     #[cfg(all(target_os = "macos", feature = "test-support"))]
     pub fn kill_host_for_test(&mut self) -> Result<(), Error> {
         self.connection.kill_for_test()
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EditorPanel {
+    Pending,
+    Open,
+    Closed,
+}
+
+pub(crate) struct ChainEditor {
+    connection: EditorConnection,
+}
+
+impl ChainEditor {
+    pub(crate) fn set_state(&mut self, unit: usize, state: &[u8]) -> Result<UnitInfo, Error> {
+        let info: UnitInfo = self.connection.request(
+            "state",
+            json!({ "unit": unit, "state": encode_state(state)? }),
+        )?;
+        info.validate()?;
+        Ok(info)
+    }
+
+    pub(crate) fn open_editor(&mut self, unit: usize) -> Result<(), Error> {
+        self.connection
+            .request("editor", json!({ "unit": unit, "action": "open" }))
+    }
+
+    pub(crate) fn panel(&mut self, unit: usize) -> Result<EditorPanel, Error> {
+        self.connection
+            .request("editor", json!({ "unit": unit, "action": "status" }))
+    }
+
+    pub(crate) fn close_editor(&mut self, unit: usize) -> Result<(), Error> {
+        self.connection
+            .request("editor", json!({ "unit": unit, "action": "close" }))
+    }
+
+    pub(crate) fn flush(&mut self) -> Result<(), Error> {
+        self.connection
+            .request("editor", json!({ "action": "flush" }))
+    }
+
+    pub(crate) fn next_state_event(&mut self) -> Result<Option<StateEvent>, Error> {
+        let event: Option<StateEventWire> = self
+            .connection
+            .request("editor", json!({ "action": "next" }))?;
+        event
+            .map(|event| {
+                event.timing.validate()?;
+                Ok(StateEvent {
+                    unit: event.unit,
+                    state: decode_state(&event.state)?,
+                    timing: event.timing,
+                })
+            })
+            .transpose()
     }
 }

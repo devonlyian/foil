@@ -7,7 +7,7 @@ use foil_project::session::{
 
 use crate::{
     MAX_TRACKS, TrackMix,
-    au::{ChainConfig, ChainWorker, ComponentDescription, UnitSpec},
+    au::{Cancellation, ChainConfig, ChainWorker, ComponentDescription, UnitSpec},
     render::BLOCK_FRAMES,
 };
 
@@ -95,7 +95,12 @@ impl RoutingPlan {
                 .all(|(a, b)| (a.source, a.target) == (b.source, b.target))
     }
 
-    pub fn native(&self, rate_hz: u32, device_frames: u32) -> (Self, Vec<ChainStatus>) {
+    pub fn native(
+        &self,
+        rate_hz: u32,
+        device_frames: u32,
+        cancel: &Cancellation,
+    ) -> Result<(Self, Vec<ChainStatus>), String> {
         let mut plan = self.clone();
         let mut exclusions = Vec::new();
         let config = ChainConfig::new(rate_hz, device_frames, false);
@@ -106,15 +111,19 @@ impl RoutingPlan {
             .chain(plan.master.iter_mut())
             .filter(|unit| !unit.bypassed)
         {
-            let reason: Arc<str> = match crate::au::probe(&insert.spec(), config) {
-                Ok(info) if native_latency(info.latency_seconds) => continue,
-                Ok(_) => {
-                    Arc::from("Reported latency exceeds 3 ms; excluded from Native Direct only.")
-                }
-                Err(error) => {
-                    format!("Native Direct could not validate this Audio Unit: {error}").into()
-                }
-            };
+            let reason: Arc<str> =
+                match crate::au::probe_cancellable(&insert.spec(), config, cancel) {
+                    Err(crate::au::Error::Cancelled) => {
+                        return Err(crate::au::Error::Cancelled.to_string());
+                    }
+                    Ok(info) if native_latency(info.latency_seconds) => continue,
+                    Ok(_) => Arc::from(
+                        "Reported latency exceeds 3 ms; excluded from Native Direct only.",
+                    ),
+                    Err(error) => {
+                        format!("Native Direct could not validate this Audio Unit: {error}").into()
+                    }
+                };
             insert.bypassed = true;
             exclusions.push(ChainStatus {
                 units: Arc::from(insert.unit.name()),
@@ -122,7 +131,7 @@ impl RoutingPlan {
                 error: Some(reason),
             });
         }
-        (plan, exclusions)
+        Ok((plan, exclusions))
     }
 
     pub fn inserts(&self) -> impl Iterator<Item = &Insert> + Clone {
@@ -388,7 +397,7 @@ impl Processing {
 
 enum Processor {
     Offline {
-        worker: ChainWorker,
+        worker: Box<ChainWorker>,
         clock: Option<TransportClock>,
     },
     Live(Box<LiveChain>),
@@ -409,6 +418,7 @@ impl Chain {
         processing: Processing,
         bus: bool,
         budget: &mut usize,
+        preparation: &Cancellation,
     ) -> Result<Self, String> {
         let Processing {
             rate_hz,
@@ -433,17 +443,27 @@ impl Chain {
         let processor = if specs.is_empty() {
             None
         } else {
-            let cancel = crate::au::Cancellation::default();
-            let mut worker = ChainWorker::prepare_cancellable(&specs, config, &cancel);
+            let mut worker = ChainWorker::prepare_cancellable(&specs, config, preparation);
+            if matches!(worker, Err(crate::au::Error::Cancelled)) {
+                return Err(crate::au::Error::Cancelled.to_string());
+            }
             if worker.is_err() && !offline && !bus && specs.len() > 1 {
                 // A failed source insert must not disable unrelated inserts. Probe only
                 // on prepare failure; the successful path loads just one child per chain.
                 let mut index = 0;
+                let mut cancelled = false;
                 specs.retain(|spec| {
+                    if cancelled {
+                        return false;
+                    }
                     let i = index;
                     index += 1;
-                    match crate::au::probe(spec, config) {
+                    match crate::au::probe_cancellable(spec, config, preparation) {
                         Ok(_) => true,
+                        Err(crate::au::Error::Cancelled) => {
+                            cancelled = true;
+                            false
+                        }
                         Err(error) => {
                             let fault = Arc::new(Fault::new(
                                 Arc::from(names[i]),
@@ -457,6 +477,9 @@ impl Chain {
                         }
                     }
                 });
+                if cancelled {
+                    return Err(crate::au::Error::Cancelled.to_string());
+                }
                 if !statuses.is_empty() && !specs.is_empty() {
                     let mut i = 0;
                     names.retain(|_| {
@@ -470,7 +493,7 @@ impl Chain {
                         !statuses.iter().any(|fault| fault.slot(device).is_some())
                     });
                     units = names.join(" → ").into();
-                    worker = ChainWorker::prepare_cancellable(&specs, config, &cancel);
+                    worker = ChainWorker::prepare_cancellable(&specs, config, preparation);
                 } else if specs.is_empty() {
                     return Ok(Self {
                         processor: Some(Processor::Failed),
@@ -482,7 +505,7 @@ impl Chain {
                 }
             }
             match worker {
-                Ok(worker) => {
+                Ok(mut worker) => {
                     for info in worker.units() {
                         let frames = (info.latency_seconds * f64::from(rate_hz)).round();
                         if !(0.0..=(32 * 1024 * 1024) as f64).contains(&frames) {
@@ -493,7 +516,7 @@ impl Chain {
                     }
                     if offline {
                         Some(Processor::Offline {
-                            worker,
+                            worker: Box::new(worker),
                             clock: None,
                         })
                     } else {
@@ -507,12 +530,16 @@ impl Chain {
                             Some(!processing.direct),
                         ));
                         statuses.push(Arc::clone(&fault));
+                        let lifetime = Cancellation::default();
+                        worker.adopt(&lifetime).map_err(|error| error.to_string())?;
                         Some(Processor::Live(Box::new(LiveChain::new(
-                            worker, quantum, fault, cancel, manual,
+                            worker, quantum, fault, lifetime, manual,
                         )?)))
                     }
                 }
-                Err(error) if offline => return Err(format!("{units}: {error}")),
+                Err(error) if offline || matches!(error, crate::au::Error::Cancelled) => {
+                    return Err(format!("{units}: {error}"));
+                }
                 Err(error) => {
                     let fault = Arc::new(Fault::new(Arc::clone(&units), devices.into(), bus, None));
                     fault.fail((&error).into(), error.to_string());
@@ -619,15 +646,20 @@ impl Graph {
     pub fn prepare(
         plan: &RoutingPlan,
         processing: Processing,
+        preparation: &Cancellation,
     ) -> Result<Option<Box<Self>>, String> {
+        if preparation.cancelled() {
+            return Err(crate::au::Error::Cancelled.to_string());
+        }
         if plan.is_empty() {
             return Ok(None);
         }
         // Bound all compensation and fallback lines together, not per plug-in.
         let mut budget = 256 * 1024 * 1024 / size_of::<[f32; 2]>();
         let direct = processing.direct;
-        let mut prepare =
-            |inserts: &[Insert], bus| Chain::prepare(inserts, processing, bus, &mut budget);
+        let mut prepare = |inserts: &[Insert], bus| {
+            Chain::prepare(inserts, processing, bus, &mut budget, preparation)
+        };
         let source_chains = plan
             .sources
             .iter()

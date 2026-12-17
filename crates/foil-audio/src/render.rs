@@ -980,6 +980,7 @@ impl OfflineMix {
             routing: RoutedMix::prepare(
                 &plan.routing,
                 crate::routing::Processing::offline(rate_hz),
+                &crate::au::Cancellation::default(),
             )?,
             meter: MeterFrame {
                 return_count: plan.routing.returns.len(),
@@ -1108,13 +1109,128 @@ pub(crate) struct RenderRecording {
 
 #[derive(Default)]
 pub(crate) struct EffectGraphs {
-    pub playback: Option<Box<RoutedMix>>,
-    pub native: Option<Box<RoutedMix>>,
-    pub native_monitor: bool,
-    pub native_instruments: bool,
+    playback: Option<Box<RoutedMix>>,
+    native: Option<Box<RoutedMix>>,
+    native_monitor: bool,
+    native_instruments: bool,
+    #[cfg(test)]
+    on_reap: Option<Box<dyn FnOnce() + Send>>,
+}
+
+struct RetiredGraphs {
+    graphs: [Option<Box<RoutedMix>>; 2],
+    #[cfg(test)]
+    on_reap: Option<Box<dyn FnOnce() + Send>>,
+}
+
+enum Retirement {
+    Graphs(RetiredGraphs),
+    Drain(std::sync::mpsc::SyncSender<()>),
+}
+
+static GRAPH_REAPER: std::sync::LazyLock<Result<std::sync::mpsc::Sender<Retirement>, String>> =
+    std::sync::LazyLock::new(|| {
+        let (send, receive) = std::sync::mpsc::channel::<Retirement>();
+        std::thread::Builder::new()
+            .name("foil-au-reaper".into())
+            .spawn(move || {
+                for work in receive {
+                    match work {
+                        Retirement::Graphs(retired) => {
+                            #[cfg(test)]
+                            if let Some(run) = retired.on_reap {
+                                run();
+                            }
+                            drop(retired.graphs);
+                        }
+                        Retirement::Drain(done) => {
+                            if let Err(error) = done.send(()) {
+                                eprintln!("Could not acknowledge Audio Unit cleanup: {error}");
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|error| format!("Could not start the Audio Unit reaper: {error}"))?;
+        Ok(send)
+    });
+
+pub(crate) fn drain_retired_graphs() -> Result<(), String> {
+    let Some(reaper) = std::sync::LazyLock::get(&GRAPH_REAPER) else {
+        return Ok(());
+    };
+    let (done, drained) = std::sync::mpsc::sync_channel(1);
+    reaper
+        .as_ref()
+        .map_err(Clone::clone)?
+        .send(Retirement::Drain(done))
+        .map_err(|error| format!("Could not drain retired Audio Units: {error}"))?;
+    drained
+        .recv()
+        .map_err(|error| format!("Could not finish Audio Unit cleanup: {error}"))
+}
+
+impl Drop for EffectGraphs {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        let test = self.on_reap.is_some();
+        #[cfg(not(test))]
+        let test = false;
+        if !test && self.playback.is_none() && self.native.is_none() {
+            return;
+        }
+        // This ownership reaches the disk pump through both accepted and discarded pages.
+        // Cleaning up a plug-in process must not take a disk or capture deadline with it.
+        let retired = RetiredGraphs {
+            graphs: [self.playback.take(), self.native.take()],
+            #[cfg(test)]
+            on_reap: self.on_reap.take(),
+        };
+        match GRAPH_REAPER.as_ref() {
+            Ok(reaper) => {
+                if let Err(error) = reaper.send(Retirement::Graphs(retired)) {
+                    eprintln!("Could not retire Audio Units: {error}");
+                }
+            }
+            Err(error) => eprintln!("{error}"),
+        }
+    }
 }
 
 impl EffectGraphs {
+    pub fn new(
+        playback: Option<Box<RoutedMix>>,
+        native: Option<Box<RoutedMix>>,
+        native_monitor: bool,
+        native_instruments: bool,
+    ) -> Result<Self, String> {
+        if playback.is_some() || native.is_some() {
+            GRAPH_REAPER.as_ref().map_err(Clone::clone)?;
+        }
+        Ok(Self {
+            playback,
+            native,
+            native_monitor,
+            native_instruments,
+            #[cfg(test)]
+            on_reap: None,
+        })
+    }
+
+    pub fn faults(&self) -> impl Iterator<Item = Arc<crate::routing::Fault>> + '_ {
+        [&self.playback, &self.native]
+            .into_iter()
+            .flatten()
+            .flat_map(|graph| graph.faults())
+    }
+
+    #[cfg(test)]
+    pub fn with_reap_callback(callback: impl FnOnce() + Send + 'static) -> Self {
+        GRAPH_REAPER.as_ref().unwrap();
+        let mut graphs = Self::default();
+        graphs.on_reap = Some(Box::new(callback));
+        graphs
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn pump(&mut self) -> bool {
         let mut work = false;
@@ -1126,6 +1242,15 @@ impl EffectGraphs {
 
     pub fn latency(&self) -> u64 {
         self.playback.as_ref().map_or(0, |graph| graph.latency())
+    }
+
+    fn reusable_with(&self, next: &Self) -> bool {
+        self.playback.is_none()
+            && self.native.is_none()
+            && next.playback.is_none()
+            && next.native.is_none()
+            && self.native_monitor == next.native_monitor
+            && self.native_instruments == next.native_instruments
     }
 }
 
@@ -1695,15 +1820,17 @@ impl Renderer {
                     && let Some(controls) = &next.controls
                     && setup.controls.layout.id != controls.layout.id
                 {
+                    let reuse = next
+                        .routing
+                        .as_ref()
+                        .is_none_or(|graphs| setup.graphs.reusable_with(graphs));
                     let slots = next
                         .layout_change
                         .as_ref()
-                        .filter(|change| {
-                            change.from == setup.controls.layout.id && next.routing.is_none()
-                        })
+                        .filter(|change| change.from == setup.controls.layout.id && reuse)
                         .map(|change| &change.slots[..controls.layout.tracks.len()]);
                     self.mixing.rearrange(slots);
-                    if let Some(graphs) = next.routing.take() {
+                    if !reuse && let Some(graphs) = next.routing.take() {
                         next.retired_routing = Some(std::mem::replace(&mut setup.graphs, graphs));
                         self.native_mixing.rearrange(None);
                         self.routing_position = None;

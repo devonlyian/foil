@@ -5,6 +5,7 @@
 #import <libkern/OSByteOrder.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <sys/socket.h>
@@ -14,7 +15,7 @@
 enum {
     Control = 1, InputPCM = 2, OutputPCM = 3,
     ControlLimit = 64 * 1024 * 1024, StateLimit = ControlLimit / 4 * 3 - 1024,
-    PCMHeader = 28, FrameLimit = 65536, ProtocolVersion = 1,
+    PCMHeader = 28, FrameLimit = 65536, ProtocolVersion = 2,
 };
 static const uint64_t ExactFrameLimit = UINT64_C(1) << 53;
 
@@ -303,7 +304,12 @@ static void *TreeObservation = &TreeObservation;
 @property(nonatomic) NSTimer *timer;
 @property(nonatomic) NSMutableSet<NSNumber *> *touches;
 @property(nonatomic) AUParameterTree *tree;
-@property(nonatomic) NSDictionary *snapshotError;
+@property(atomic) NSDictionary *snapshotError;
+// Protect the externally visible editor state, never the plug-in or AppKit calls.
+@property(nonatomic) NSString *panelStatus;
+@property(nonatomic) NSDictionary *panelError;
+@property(nonatomic) uint64_t panelTicket;
+@property(nonatomic) NSTimeInterval panelDeadline;
 @property(nonatomic) BOOL dirty;
 @property(nonatomic) uint64_t seen;
 @property(nonatomic) NSTimeInterval lastChange;
@@ -467,11 +473,13 @@ static NSArray *parameters(AUAudioUnit *unit) {
     NSDictionary *info = timing(self.audio);
     if (!bytes || !info) return unit_failure(@"Could not capture Audio Unit document state or timing", self.index);
     FoilEvents *events = self.events;
-    if (events.items.count >= 256 || bytes.length > StateLimit - events.bytes) {
-        return unit_failure(@"Audio Unit editor events are waiting for the project to apply them", self.index);
+    @synchronized (events) {
+        if (events.items.count >= 256 || bytes.length > StateLimit - events.bytes) {
+            return unit_failure(@"Audio Unit editor events are waiting for the project to apply them", self.index);
+        }
+        [events.items addObject:@{@"unit": @(self.index), @"state": bytes, @"timing": info}];
+        events.bytes += bytes.length;
     }
-    [events.items addObject:@{@"unit": @(self.index), @"state": bytes, @"timing": info}];
-    events.bytes += bytes.length;
     self.baseline = read_state_bytes(bytes);
     self.dirty = NO;
     return nil;
@@ -495,6 +503,9 @@ static NSArray *parameters(AUAudioUnit *unit) {
     self.labels = nil;
     self.panel.contentViewController = nil;
     self.panel = nil;
+    @synchronized (self) {
+        self.panelStatus = @"closed";
+    }
     for (NSWindow *window in NSApp.windows) {
         if (window != notification.object && window.isVisible) return;
     }
@@ -827,10 +838,13 @@ static id edit_unit(NSString *op, NSDictionary *args, FoilUnit *unit, NSDictiona
             return nil;
         }
         if ((*error = [unit capture])) return nil;
-        for (NSDictionary *edit in unit.events.items) {
-            if ([edit[@"unit"] unsignedIntegerValue] == unit.index) {
-                *error = unit_failure(@"Apply pending Audio Unit edits before restoring state", unit.index);
-                return nil;
+        FoilEvents *events = unit.events;
+        @synchronized (events) {
+            for (NSDictionary *edit in events.items) {
+                if ([edit[@"unit"] unsignedIntegerValue] == unit.index) {
+                    *error = unit_failure(@"Apply pending Audio Unit edits before restoring state", unit.index);
+                    return nil;
+                }
             }
         }
         NSDictionary *prior = read_state_bytes(state_bytes(unit.audio.fullStateForDocument));
@@ -848,43 +862,143 @@ static id edit_unit(NSString *op, NSDictionary *args, FoilUnit *unit, NSDictiona
     return nil;
 }
 
-static NSDictionary *open_editor(FoilUnit *unit) {
-    dispatch_semaphore_t ready = dispatch_semaphore_create(0);
-    __block NSDictionary *error = nil;
-    void (^finish)(void) = ^{
-        if (!unit.panel.isVisible) {
-            [unit.panel close];
-            error = unit_failure(@"Audio Unit editor window could not be shown", unit.index);
+static void open_editor(FoilUnit *unit) {
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 10;
+    uint64_t ticket;
+    @synchronized (unit) {
+        if ([unit.panelStatus isEqualToString:@"pending"]) return;
+        ticket = ++unit.panelTicket;
+        unit.panelStatus = @"pending";
+        unit.panelError = nil;
+        unit.panelDeadline = deadline;
+    }
+    __weak FoilUnit *weak = unit;
+    void (^finish)(NSViewController *) = ^(NSViewController *controller) {
+        FoilUnit *unit = weak;
+        if (!unit) return;
+        @synchronized (unit) {
+            if (unit.panelTicket != ticket) return;
         }
-        dispatch_semaphore_signal(ready);
-    };
-    dispatch_async(dispatch_get_main_queue(), ^{
+        if (NSProcessInfo.processInfo.systemUptime >= deadline) {
+            @synchronized (unit) {
+                unit.panelStatus = unit.panel ? @"open" : @"closed";
+                unit.panelError = failure(@"timeout", @"Audio Unit editor did not open in time", @(unit.index));
+            }
+            return;
+        }
         if (unit.panel) {
             [unit.panel makeKeyAndOrderFront:nil];
             [NSApp activate];
-            finish();
-            return;
+        } else {
+            unit.nativeEditor = controller;
+            [unit showEditor:controller];
         }
-        if (unit.nativeEditor) {
-            [unit showEditor:unit.nativeEditor];
-            finish();
-            return;
+        BOOL shown = unit.panel.isVisible;
+        @synchronized (unit) {
+            if (unit.panelTicket != ticket) shown = NO;
+            else {
+                unit.panelStatus = shown ? @"open" : @"closed";
+                if (!shown) unit.panelError = unit_failure(@"Audio Unit editor window could not be shown", unit.index);
+            }
         }
-        [unit.audio requestViewControllerWithCompletionHandler:^(NSViewController *controller) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                unit.nativeEditor = controller;
-                [unit showEditor:controller];
-                finish();
-            });
+        if (!shown) [unit.panel close];
+    };
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @synchronized (unit) {
+            if (unit.panelTicket != ticket) return;
+        }
+        if (unit.panel || unit.nativeEditor || NSProcessInfo.processInfo.systemUptime >= deadline) finish(unit.nativeEditor);
+        else [unit.audio requestViewControllerWithCompletionHandler:^(NSViewController *controller) {
+            dispatch_async(dispatch_get_main_queue(), ^{ finish(controller); });
         }];
     });
-    dispatch_semaphore_wait(ready, DISPATCH_TIME_FOREVER);
-    return error;
+}
+
+static void close_editor(FoilUnit *unit) {
+    @synchronized (unit) {
+        ++unit.panelTicket;
+        unit.panelStatus = unit.panel ? @"open" : @"closed";
+        unit.panelError = nil;
+    }
+    [unit closeEditor];
+}
+
+static void serve_editor(int fd, NSArray<FoilUnit *> *units, FoilEvents *events) {
+    uint64_t previousRequest = 0;
+    for (;;) @autoreleasepool {
+        uint8_t kind;
+        uint32_t length;
+        if (!receive_header(fd, &kind, &length) || kind != Control) break;
+        NSDictionary *request = read_control(fd, length);
+        NSString *op = request[@"op"];
+        uint64_t requestID;
+        if (![op isKindOfClass:NSString.class] || !uint_value(request[@"request_id"], &requestID) || requestID <= previousRequest) break;
+        previousRequest = requestID;
+        NSDictionary *args = [request[@"args"] isKindOfClass:NSDictionary.class] ? request[@"args"] : nil;
+        NSString *action = [args[@"action"] isKindOfClass:NSString.class] ? args[@"action"] : nil;
+        __block NSDictionary *error = nil;
+        __block id result = nil;
+        uint64_t index;
+        if ([op isEqualToString:@"editor"] && [action isEqualToString:@"next"]) {
+            NSDictionary *event;
+            @synchronized (events) {
+                event = events.items.firstObject;
+                if (event) {
+                    events.bytes -= [event[@"state"] length];
+                    [events.items removeObjectAtIndex:0];
+                }
+            }
+            if (event) {
+                result = @{@"unit": event[@"unit"], @"state": [event[@"state"] base64EncodedStringWithOptions:0], @"timing": event[@"timing"]};
+            } else {
+                for (FoilUnit *unit in units) if ((error = unit.snapshotError)) break;
+            }
+        } else if ([op isEqualToString:@"editor"] && ([action isEqualToString:@"flush"] || [action isEqualToString:@"finish"])) {
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                error = flush(units);
+                if (error || ![action isEqualToString:@"finish"]) return;
+                for (FoilUnit *unit in units) {
+                    close_editor(unit);
+                    if ((error = unit.snapshotError)) return;
+                }
+                @synchronized (events) {
+                    if (events.items.count) error = failure(@"request", @"Apply pending Audio Unit edits before closing", nil);
+                }
+            });
+        } else if (uint_value(args[@"unit"], &index) && index < units.count) {
+            FoilUnit *unit = units[(NSUInteger)index];
+            if ([op isEqualToString:@"editor"]) {
+                if ([action isEqualToString:@"open"]) open_editor(unit);
+                else if ([action isEqualToString:@"close"]) {
+                    dispatch_sync(dispatch_get_main_queue(), ^{
+                        close_editor(unit);
+                        error = unit.snapshotError;
+                    });
+                } else if ([action isEqualToString:@"status"]) {
+                    @synchronized (unit) {
+                        if ([unit.panelStatus isEqualToString:@"pending"] &&
+                            NSProcessInfo.processInfo.systemUptime >= unit.panelDeadline) {
+                            ++unit.panelTicket;
+                            unit.panelStatus = @"closed";
+                            unit.panelError = failure(@"timeout", @"Audio Unit editor did not open in time", @(unit.index));
+                        }
+                        result = unit.panelStatus ?: @"closed";
+                        error = unit.panelError;
+                    }
+                } else error = failure(@"request", @"Unknown Audio Unit editor operation", nil);
+            } else if ([op isEqualToString:@"parameter"] || [op isEqualToString:@"state"]) {
+                dispatch_sync(dispatch_get_main_queue(), ^{ result = edit_unit(op, args, unit, &error); });
+            } else error = failure(@"request", @"Unexpected Audio Unit editor operation", nil);
+        } else error = failure(@"request", @"Unknown Audio Unit slot", nil);
+        if (!send_control(fd, op, @(requestID), result, error)) break;
+    }
+    shutdown(fd, SHUT_RDWR);
 }
 
 static void release_units(NSMutableArray<FoilUnit *> *units) {
     dispatch_sync(dispatch_get_main_queue(), ^{
         for (FoilUnit *unit in units) {
+            close_editor(unit);
             [unit.panel close];
             unit.nativeEditor = nil;
             [unit stopObserving];
@@ -896,8 +1010,9 @@ static void release_units(NSMutableArray<FoilUnit *> *units) {
     });
 }
 
-static void serve(int fd) {
+static void serve(int fd, int editor) {
     NSMutableArray<FoilUnit *> *units = [NSMutableArray array];
+    dispatch_group_t controls = dispatch_group_create();
     FoilEvents *events = [[FoilEvents alloc] init];
     RenderContext context = {0};
     AURenderPullInputBlock pull = make_pull(&context);
@@ -977,63 +1092,26 @@ static void serve(int fd) {
                     prepared = !probe;
                     result = probe ? infos.firstObject : infos;
                 }
-                if (!prepared) release_units(units);
+                if (prepared) {
+                    dispatch_group_async(controls, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                        @autoreleasepool { serve_editor(editor, units, events); }
+                    });
+                } else release_units(units);
             }
         } else if ([op isEqualToString:@"close"]) {
-            dispatch_sync(dispatch_get_main_queue(), ^{
-                error = flush(units);
-                if (error) return;
-                for (FoilUnit *unit in units) {
-                    [unit closeEditor];
-                    if (unit.snapshotError) { error = unit.snapshotError; return; }
-                }
-                if (events.items.count) error = failure(@"request", @"Apply pending Audio Unit edits before closing", nil);
-            });
-            if (!error) {
-                release_units(units);
-                done = YES;
-            }
+            done = YES;
         } else if (prepared && [op isEqualToString:@"reset"] && [args isKindOfClass:NSDictionary.class] && uint_value(args[@"generation"], &generation)) {
             for (FoilUnit *unit in units) [unit.audio reset];
             generationKnown = YES;
             sequenceKnown = NO;
             context.discontinuity = YES;
         } else if (prepared && [op isEqualToString:@"transport"] && read_transport(args, &context.transport)) {
-        } else if (prepared && [args isKindOfClass:NSDictionary.class] &&
-                   ([op isEqualToString:@"editor"] || [op isEqualToString:@"state"] || [op isEqualToString:@"parameter"])) {
-            NSString *action = [args[@"action"] isKindOfClass:NSString.class] ? args[@"action"] : nil;
-            uint64_t index;
-            if ([op isEqualToString:@"editor"] && [action isEqualToString:@"next"]) {
-                dispatch_sync(dispatch_get_main_queue(), ^{
-                    NSDictionary *event = events.items.firstObject;
-                    if (event) {
-                        NSData *bytes = event[@"state"];
-                        result = @{@"unit": event[@"unit"], @"state": [bytes base64EncodedStringWithOptions:0], @"timing": event[@"timing"]};
-                        events.bytes -= bytes.length;
-                        [events.items removeObjectAtIndex:0];
-                    } else {
-                        for (FoilUnit *unit in units) if (unit.snapshotError) { error = unit.snapshotError; break; }
-                    }
-                });
-            } else if ([op isEqualToString:@"editor"] && [action isEqualToString:@"flush"]) {
-                dispatch_sync(dispatch_get_main_queue(), ^{ error = flush(units); });
-            } else if (uint_value(args[@"unit"], &index) && index < units.count) {
-                FoilUnit *unit = units[(NSUInteger)index];
-                if ([op isEqualToString:@"editor"]) {
-                    if ([action isEqualToString:@"open"]) error = open_editor(unit);
-                    else if ([action isEqualToString:@"close"]) {
-                        dispatch_sync(dispatch_get_main_queue(), ^{
-                            [unit closeEditor];
-                            error = unit.snapshotError;
-                        });
-                    } else if ([action isEqualToString:@"status"]) {
-                        dispatch_sync(dispatch_get_main_queue(), ^{ result = unit.panel ? @YES : @NO; });
-                    } else error = failure(@"request", @"Unknown Audio Unit editor operation", nil);
-                } else dispatch_sync(dispatch_get_main_queue(), ^{ result = edit_unit(op, args, unit, &error); });
-            } else error = failure(@"request", @"Unknown Audio Unit slot", nil);
         } else error = failure(@"request", @"Unexpected Audio Unit host operation", nil);
         if (!send_control(fd, op, @(requestID), result, error)) break;
     }
+    shutdown(editor, SHUT_RDWR);
+    dispatch_group_wait(controls, DISPATCH_TIME_FOREVER);
+    close(editor);
     release_units(units);
     free(pcm);
     free(planar);
@@ -1055,11 +1133,15 @@ int foil_au_run(void) {
             !uint_value(hello[@"args"], &version) || version != ProtocolVersion) return 2;
         deadline.tv_sec = 0;
         if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof(deadline))) return 2;
+        if (!connected_socket(STDOUT_FILENO)) return 2;
+        // Move the inherited editor socket off stdout before any plug-in can write there.
+        int editor = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        if (editor < 0 || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 2;
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
         if (!send_control(fd, @"hello", @1, @(ProtocolVersion), nil)) return 2;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            @autoreleasepool { serve(fd); }
+            @autoreleasepool { serve(fd, editor); }
             dispatch_async(dispatch_get_main_queue(), ^{
                 [NSApp stop:nil];
                 NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint

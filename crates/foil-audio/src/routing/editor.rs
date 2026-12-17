@@ -11,7 +11,7 @@ use std::{
 
 use foil_project::session::DeviceId;
 
-use crate::au::{ChainWorker, Error};
+use crate::au::{ChainEditor, EditorPanel, Error, UnitInfo};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuEditorState {
@@ -198,6 +198,11 @@ impl EditorControl {
         })
     }
 
+    #[cfg(test)]
+    pub fn acknowledge_state(&self, device: DeviceId, bytes: Arc<[u8]>) {
+        self.with(|state| state.applied.push((device, bytes, false)));
+    }
+
     pub fn already_applied(&self, device: DeviceId, bytes: &[u8]) -> bool {
         self.with(|state| {
             state.applied.iter().any(|(id, state, timing_changed)| {
@@ -208,33 +213,30 @@ impl EditorControl {
 }
 
 pub(crate) struct EditorWorker {
-    pub control: Arc<EditorControl>,
+    control: Arc<EditorControl>,
+    host: ChainEditor,
     watch: Vec<Option<EditorTag>>,
     latency: Vec<f64>,
 }
 
 impl EditorWorker {
-    pub fn new(control: Arc<EditorControl>, worker: &ChainWorker) -> Self {
+    pub fn new(control: Arc<EditorControl>, host: ChainEditor, units: &[UnitInfo]) -> Self {
         let len = control.devices.len();
         Self {
             control,
+            host,
             watch: vec![None; len],
-            latency: worker
-                .units()
-                .iter()
-                .map(|unit| unit.latency_seconds)
-                .collect(),
+            latency: units.iter().map(|unit| unit.latency_seconds).collect(),
         }
     }
 
-    pub fn pump(&mut self, worker: &mut ChainWorker) -> bool {
+    pub fn pump(&mut self) -> bool {
         if let Some(action) = self.control.with(|state| state.pending.pop_front()) {
             let result = match &action {
                 EditorAction::Open(device, tag) => {
                     let index = self.control.devices.iter().position(|id| id == device);
                     index.map_or(Ok(()), |i| {
-                        worker.open_editor(i).map(|()| {
-                            self.control.with(|state| state.open[i] = true);
+                        self.host.open_editor(i).map(|()| {
                             self.watch[i] = Some(*tag);
                         })
                     })
@@ -242,17 +244,17 @@ impl EditorWorker {
                 EditorAction::Close(device) => {
                     let index = self.control.devices.iter().position(|id| id == device);
                     index.map_or(Ok(()), |i| {
-                        worker.close_editor(i).map(|()| {
+                        self.host.close_editor(i).map(|()| {
                             self.control.with(|state| state.open[i] = false);
                         })
                     })
                 }
                 EditorAction::Restore(device, state) => {
                     let index = self.control.devices.iter().position(|id| id == device);
-                    index.map_or(Ok(()), |i| worker.set_state(i, state).map(|_| ()))
+                    index.map_or(Ok(()), |i| self.host.set_state(i, state).map(|_| ()))
                 }
-                EditorAction::Flush(_) => worker.flush_editor_state().and_then(|()| {
-                    while self.read_event(worker)? {}
+                EditorAction::Flush(_) => self.host.flush().and_then(|()| {
+                    while self.read_event()? {}
                     Ok(())
                 }),
             };
@@ -274,47 +276,57 @@ impl EditorWorker {
         if self.watch.iter().all(Option::is_none) {
             return false;
         }
-        match self.read_event(worker) {
-            Ok(true) => true,
-            Ok(false) => {
-                for (i, watch) in self.watch.iter_mut().enumerate() {
-                    if watch.is_none() {
-                        continue;
-                    }
-                    let open = self.control.with(|state| state.open[i]);
-                    match open.then(|| worker.editor_is_open(i)).transpose() {
-                        Ok(Some(true)) => continue,
-                        Ok(_) => self.control.with(|state| state.open[i] = false),
-                        Err(error) => self.control.with(|state| {
-                            state.open[i] = false;
-                            state.error = Some((
-                                Some(self.control.devices[i]),
-                                (&error).into(),
-                                error.to_string().into(),
-                            ));
-                        }),
-                    }
-                    *watch = None;
-                }
-                false
-            }
+        match self.read_event() {
+            Ok(true) => return true,
+            Ok(false) => {}
             Err(error) => {
                 self.control.with(|state| {
                     state.error = Some((None, (&error).into(), error.to_string().into()))
                 });
-                self.watch.fill(None);
-                false
             }
         }
+        for (i, watch) in self.watch.iter_mut().enumerate() {
+            if watch.is_none() {
+                continue;
+            }
+            let error = match self.host.panel(i) {
+                Ok(EditorPanel::Pending) => continue,
+                Ok(EditorPanel::Open) => {
+                    // Publish the AppKit completion, not the IPC acknowledgment.
+                    if self
+                        .control
+                        .with(|state| !std::mem::replace(&mut state.open[i], true))
+                    {
+                        self.control.sequence.fetch_add(1, Release);
+                    }
+                    continue;
+                }
+                Ok(EditorPanel::Closed) => None,
+                Err(error) => Some(error),
+            };
+            self.control.with(|state| {
+                state.open[i] = false;
+                if let Some(error) = error {
+                    state.error = Some((
+                        Some(self.control.devices[i]),
+                        (&error).into(),
+                        error.to_string().into(),
+                    ));
+                }
+            });
+            self.control.sequence.fetch_add(1, Release);
+            *watch = None;
+        }
+        false
     }
 
-    fn read_event(&mut self, worker: &mut ChainWorker) -> Result<bool, Error> {
+    fn read_event(&mut self) -> Result<bool, Error> {
         if self.control.with(|state| state.events.len()) >= MAX_PENDING {
             return Err(Error::Invalid(
                 "Too many pending Audio Unit state edits. Apply the edits before flushing.",
             ));
         }
-        let Some(event) = worker.next_state_event()? else {
+        let Some(event) = self.host.next_state_event()? else {
             return Ok(false);
         };
         if let Some(tag) = self.watch.get(event.unit).copied().flatten() {

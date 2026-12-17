@@ -1192,6 +1192,32 @@ mod tests {
     }
 
     #[test]
+    fn recycling_a_page_does_not_wait_for_retired_effects() {
+        use std::{sync::mpsc, time::Duration};
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let (pipe, mut render) = pipes();
+        let mut disk = DiskPump::new(Arc::new(Signals::default()));
+        disk.set_pipe(Some(pipe));
+
+        let mut page = Box::new(Page::new());
+        page.retired_routing = Some(crate::render::EffectGraphs::with_reap_callback(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            finished_tx.send(()).unwrap();
+        }));
+        assert!(render.recycle.push(page).is_ok());
+        assert_eq!(disk.pump(), Ok(false));
+        started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        // Neither the recycle turn nor another disk turn needed the destructor to finish.
+        assert_eq!(disk.pump(), Ok(false));
+        release_tx.send(()).unwrap();
+        finished_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+
+    #[test]
     fn full_track_page_pool_caps_pcm_at_sixteen_mib_and_reuses_buffers() {
         let tracks: Vec<_> = (0..128)
             .map(|id| TrackPlan {

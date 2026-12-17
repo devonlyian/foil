@@ -410,10 +410,10 @@ fn render(output: &mut ManualOutput, pcm: &mut [[f32; 2]], first: u64) {
     while output.pump() {}
 }
 
-fn wait_for_audio_status(
-    mut poll: impl FnMut() -> EngineStatus,
-    ready: impl Fn(&EngineStatus) -> bool,
-) -> EngineStatus {
+fn wait_for_audio_status<T: std::fmt::Debug>(
+    mut poll: impl FnMut() -> T,
+    ready: impl Fn(&T) -> bool,
+) -> T {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         let status = poll();
@@ -508,6 +508,145 @@ fn stopped_editor_opens_without_starting_audio_output() {
     );
     assert!(!failed.effect_slots[1].editor_open);
     engine.join().unwrap();
+}
+
+#[test]
+fn a_queued_insert_then_removal_restores_the_dry_path() {
+    au::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
+    let components = au::enumerate().unwrap();
+    let filter = find(&components, &[*b"lpas"]);
+    let mut unit_host =
+        ChainWorker::prepare(&[unit(filter, Arc::from([]))], config(false)).unwrap();
+    set(&mut unit_host, FILTER_CUTOFF, 900.);
+    let state = unit_host.state(0).unwrap();
+    unit_host.close().unwrap();
+
+    let signal: Vec<_> = [0., 0.5, 0., -0.5]
+        .into_iter()
+        .cycle()
+        .map(|v| [v; 2])
+        .take(24_576)
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    let track = add_wav(&mut session, &dir.path().join("swap.wav"), &signal);
+    let (mut engine, mut output) = playback();
+    engine.set_project(&session).unwrap();
+    engine.play().unwrap();
+    for _ in 0..4 {
+        assert!(output.pump());
+    }
+
+    routing(
+        &mut session,
+        RoutingOp::Insert {
+            channel: track,
+            index: 0,
+            unit: au_state(filter, state),
+        },
+    );
+    let device = session.channel(track).unwrap().inserts()[0];
+    engine.apply_arrangement(&session, None).unwrap();
+    assert!(output.pump());
+    routing(
+        &mut session,
+        RoutingOp::Remove {
+            channel: track,
+            device,
+        },
+    );
+    engine.apply_arrangement(&session, None).unwrap();
+    assert!(output.pump());
+
+    // Both changes have reached the ready queue before the first callback.
+    let mut played = vec![[0.; 2]; 20_480];
+    render(&mut output, &mut played, 0);
+    assert_eq!(&played[..4096], &signal[..4096]);
+    assert!(
+        played[9_216..10_240]
+            .iter()
+            .all(|sample| sample[0].abs() < 0.075),
+        "the queued insertion was not rendered"
+    );
+    assert_eq!(
+        &played[16_384..],
+        &signal[16_384..20_480],
+        "the removed insert still affects playback"
+    );
+}
+
+#[test]
+fn editor_open_and_flush_keep_the_render_worker_running() {
+    au::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
+    let components = au::enumerate().unwrap();
+    let filter = find(&components, &[*b"lpas"]);
+    let mut unit_host =
+        ChainWorker::prepare(&[unit(filter, Arc::from([]))], config(false)).unwrap();
+    set(&mut unit_host, FILTER_CUTOFF, 900.);
+    let state = unit_host.state(0).unwrap();
+    unit_host.close().unwrap();
+
+    let signal: Vec<_> = (0..2 * RATE)
+        .map(|i| {
+            let phase = TAU * i as f32 / RATE as f32;
+            [0.25 * (440. * phase).sin() + 0.25 * (12_000. * phase).sin(); 2]
+        })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    let track = add_wav(&mut session, &dir.path().join("editor.wav"), &signal);
+    routing(
+        &mut session,
+        RoutingOp::Insert {
+            channel: track,
+            index: 0,
+            unit: au_state(filter, state),
+        },
+    );
+    let device = session.channel(track).unwrap().inserts()[0];
+    let (mut engine, mut output) = playback();
+    engine.set_project(&session).unwrap();
+    engine.play().unwrap();
+    while output.pump() {}
+
+    let mut at = 0;
+    let mut advance = |output: &mut ManualOutput| {
+        let mut block = [[0.; 2]; BLOCK];
+        render(output, &mut block, at);
+        at += BLOCK as u64;
+        block
+    };
+    for _ in 0..4 {
+        advance(&mut output);
+    }
+    engine.open_au_editor(device, session.revision()).unwrap();
+    let opened = wait_for_audio_status(
+        || {
+            advance(&mut output);
+            engine.poll()
+        },
+        |status| {
+            status
+                .effect_slots
+                .iter()
+                .any(|slot| slot.device == device && slot.editor_open)
+                || status.effects_error.is_some()
+        },
+    );
+    assert_eq!(opened.effects_error, None);
+
+    let serial = engine.request_au_editor_flush().unwrap();
+    let (_, status) = wait_for_audio_status(
+        || {
+            let block = advance(&mut output);
+            assert!(block.iter().any(|sample| sample[0].abs() > 0.05));
+            (engine.poll_au_editor_flush(serial).unwrap(), engine.poll())
+        },
+        |(flushed, _)| *flushed,
+    );
+    assert_eq!(status.effect_slots[0].dropouts, 0);
+    engine.close_au_editor(device).unwrap();
+    wait_for_editor(&mut engine, Some(&mut output), device, false);
 }
 
 #[test]

@@ -183,8 +183,9 @@ impl RoutedMix {
     pub fn prepare(
         plan: &RoutingPlan,
         processing: Processing,
+        cancel: &crate::au::Cancellation,
     ) -> Result<Option<Box<Self>>, String> {
-        let Some(graph) = Graph::prepare(plan, processing)? else {
+        let Some(graph) = Graph::prepare(plan, processing, cancel)? else {
             return Ok(None);
         };
         Ok(Some(Box::new(Self {

@@ -53,6 +53,7 @@ impl From<RemoteError> for Error {
         match error.code.as_str() {
             "missing" => Self::Missing(error.detail),
             "version" => Self::VersionMismatch(error.detail),
+            "timeout" => Self::Timeout,
             "authorization" => Self::AwaitingAuthorization(error.detail),
             "unit" => Self::Unit {
                 unit: error.unit,

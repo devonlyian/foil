@@ -17,7 +17,7 @@ use super::{Block, Error};
 mod protocol;
 use protocol::{Incoming, Request, Wire};
 
-const PROTOCOL_VERSION: u32 = 1;
+const PROTOCOL_VERSION: u32 = 2;
 const REAP_GRACE: Duration = Duration::from_millis(150);
 
 #[derive(Default)]
@@ -41,7 +41,7 @@ impl Cancellation {
         Ok(())
     }
 
-    fn cancelled(&self) -> bool {
+    pub(crate) fn cancelled(&self) -> bool {
         self.0
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -113,6 +113,7 @@ pub fn run_host() -> Result<(), String> {
 
 pub(super) struct Connection {
     socket: Arc<UnixStream>,
+    editor: Option<EditorConnection>,
     cancellation: Option<Cancellation>,
     child: Child,
     request_id: u64,
@@ -123,20 +124,28 @@ pub(super) struct Connection {
 impl Connection {
     pub(super) fn spawn(max_frames: u32, cancel: Option<&Cancellation>) -> Result<Self, Error> {
         let (parent, child) = UnixStream::pair()?;
+        let (editor, child_editor) = UnixStream::pair()?;
         let socket = Arc::new(parent);
+        let editor = Arc::new(editor);
         if let Some(cancel) = cancel {
             cancel.attach(&socket)?;
+            cancel.attach(&editor)?;
         }
         let child = Command::new(host_path()?)
             .arg("--foil-au-host")
             .stdin(Stdio::from(OwnedFd::from(child)))
-            .stdout(Stdio::null())
+            .stdout(Stdio::from(OwnedFd::from(child_editor)))
             .stderr(Stdio::null())
             .env_clear()
             .current_dir("/")
             .spawn()?;
         let mut connection = Self {
             socket,
+            editor: Some(EditorConnection {
+                socket: editor,
+                request_id: 0,
+                closed: false,
+            }),
             cancellation: cancel.cloned(),
             child,
             request_id: 0,
@@ -156,27 +165,37 @@ impl Connection {
         args: P,
     ) -> Result<T, Error> {
         self.ensure_open()?;
-        self.request_id = self
-            .request_id
-            .checked_add(1)
-            .ok_or(Error::Protocol("request ID exhausted"))?;
-        let request_id = self.request_id;
-        let bytes = protocol::control_bytes(Request {
-            op,
-            request_id,
-            args,
-        })?;
-        let result = (|| {
-            let wire = Wire::new(&self.socket);
-            wire.send_control(&bytes)?;
-            let Incoming::Control(length) = wire.incoming(0)? else {
-                return Err(Error::Protocol("expected control response"));
-            };
-            let mut reply = vec![0; length];
-            wire.read(&mut reply)?;
-            protocol::control_response(&reply, op, request_id)
-        })();
+        let result = request(&self.socket, &mut self.request_id, op, args);
         self.finish(result)
+    }
+
+    pub(super) fn take_editor(&mut self) -> Option<EditorConnection> {
+        self.editor.take()
+    }
+
+    pub(super) fn adopt(
+        &mut self,
+        editor: &EditorConnection,
+        lifetime: &Cancellation,
+    ) -> Result<(), Error> {
+        if let Some(preparation) = &self.cancellation {
+            let mut state = preparation
+                .0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if state.cancelled {
+                return Err(Error::Cancelled);
+            }
+            let pcm = Arc::downgrade(&self.socket);
+            let editor = Arc::downgrade(&editor.socket);
+            state
+                .sockets
+                .retain(|socket| !socket.ptr_eq(&pcm) && !socket.ptr_eq(&editor));
+        }
+        lifetime.attach(&self.socket)?;
+        lifetime.attach(&editor.socket)?;
+        self.cancellation = Some(lifetime.clone());
+        Ok(())
     }
 
     pub(super) fn pcm(
@@ -282,6 +301,69 @@ impl Connection {
         self.child.wait()?;
         Ok(())
     }
+}
+
+// The editor has its own ordered request stream, but never owns or reaps the PCM child.
+pub(super) struct EditorConnection {
+    socket: Arc<UnixStream>,
+    request_id: u64,
+    closed: bool,
+}
+
+impl EditorConnection {
+    pub(super) fn request<T: DeserializeOwned, P: Serialize>(
+        &mut self,
+        op: &'static str,
+        args: P,
+    ) -> Result<T, Error> {
+        if self.closed {
+            return Err(Error::Disconnected(
+                "the editor connection is closed".into(),
+            ));
+        }
+        match request(&self.socket, &mut self.request_id, op, args) {
+            Err(Error::Io(error)) => {
+                self.closed = true;
+                shutdown(&self.socket);
+                if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                    Err(Error::Timeout)
+                } else {
+                    Err(Error::Disconnected(error.to_string()))
+                }
+            }
+            Err(error @ Error::Protocol(_)) => {
+                self.closed = true;
+                shutdown(&self.socket);
+                Err(error)
+            }
+            result => result,
+        }
+    }
+}
+
+fn request<T: DeserializeOwned, P: Serialize>(
+    socket: &UnixStream,
+    sequence: &mut u64,
+    op: &'static str,
+    args: P,
+) -> Result<T, Error> {
+    let request_id = sequence
+        .checked_add(1)
+        .ok_or(Error::Protocol("request ID exhausted"))?;
+    let bytes = protocol::control_bytes(Request {
+        op,
+        request_id,
+        args,
+    })?;
+    *sequence = request_id;
+    let wire = Wire::new(socket);
+    wire.send_control(&bytes)?;
+    let Incoming::Control(length) = wire.incoming(0)? else {
+        return Err(Error::Protocol("expected control response"));
+    };
+    let mut reply = vec![0; length];
+    wire.read(&mut reply)?;
+    protocol::control_response(&reply, op, request_id)
 }
 
 fn wait_for_exit(child: &mut Child) -> io::Result<Option<ExitStatus>> {

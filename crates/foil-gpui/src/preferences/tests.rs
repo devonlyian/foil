@@ -11,7 +11,7 @@ use super::{
     Language, Locale, Preferences, Problem, Settings, SettingsWriter, ThemeMode, VERSION,
     read_settings,
 };
-use crate::{SessionMode, initialize, tests::open_mode, theme};
+use crate::{SessionMode, initialize, messages::display_path, tests::open_mode, theme};
 
 fn write_settings(path: &std::path::Path, settings: Settings) -> Result<(), Problem> {
     SettingsWriter {
@@ -172,7 +172,7 @@ async fn preferences_save_failure_preserves_draft_and_saved_settings(cx: &mut Te
                 .find("settings-problem")
                 .label()
                 .unwrap()
-                .contains(path.to_str().unwrap())
+                .contains(&display_path(&path).to_string())
         );
     })
     .unwrap();

@@ -16,7 +16,6 @@ foil-project = { path = "crates/foil-project" }
 foil-dsp = { path = "crates/foil-dsp" }
 foil-audio = { path = "crates/foil-audio" }
 foil-ai = { path = "crates/foil-ai" }
-foil-registry = { path = "crates/foil-registry" }
 
 # UI — gpui-kit pins and re-exports its matching GPUI; do not add `gpui` separately.
 gpui-kit = "0.13.0"
@@ -29,14 +28,10 @@ midir = "0.11.2"
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat", "block2"] }
 block2 = "0.6.2"
 objc2 = "0.6.5"
-symphonia = { version = "0.6.1", features = ["mp3"] }
 rustfft = "6.4.1"
 ebur128 = "0.1.11"
 rubato = "5.1.1"
 midly = { version = "0.5.3", default-features = false, features = ["std", "strict"] }
-
-# Plugin hosting
-clack-host = "0.2.0"
 
 # AI orchestration
 reqwest = { version = "0.13.5", features = ["json"] }
@@ -51,14 +46,12 @@ url = "2.5.9"
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "zeroize"] }
 dirs = "6.0.0"
 keyring = "4.2.0"
-rusqlite = { version = "0.44.0", features = ["bundled"] }
 sha2 = "0.11.3"
 same-file = "1.0.6"
 base64 = "0.22.1"
 getrandom = "0.4.4"
 zeroize = "1.9.2"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
-toml = "1.2.3"
 
 # Real-time streaming
 rtrb = "0.4.1"

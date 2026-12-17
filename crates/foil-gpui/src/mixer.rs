@@ -24,6 +24,11 @@ use gpui_kit::{
     *,
 };
 
+mod racks;
+pub(crate) use racks::bind_keys;
+
+use crate::browser::EffectDestination;
+
 const BANK_BUTTON: f32 = 32.;
 const SLOT: f32 = 24.;
 const THUMB_INSET: f32 = 6.;
@@ -97,6 +102,7 @@ impl Bank {
 enum OverlayKind {
     Inserts,
     Sends,
+    Send(ChannelId),
     Device(DeviceId),
 }
 
@@ -108,6 +114,7 @@ struct Overlay {
     fallback: Option<FocusHandle>,
     // Opening an editor from the list replaces the surface, not its navigation path.
     return_slot: Option<(DeviceId, FocusHandle)>,
+    return_send: Option<FocusHandle>,
 }
 
 #[derive(Default)]
@@ -266,7 +273,17 @@ impl FoilApp {
             strips =
                 strips.child(self.channel_strip(channel, density, strip_size, review, window, cx));
         }
-        strips = strips.child(div().flex_1().min_w_0());
+        let gap = div().flex_1().min_w_0();
+        strips = strips.child(
+            self.effect_drop_region(
+                gap.id("mix-empty-bank")
+                    .test_support()
+                    .role(Role::Group)
+                    .aria_label(m::ADD_FX.text(cx)),
+                EffectDestination::Return,
+                cx,
+            ),
+        );
         if bank.last != 0 {
             strips = strips.child(self.bank_button(&bank, true, cx));
         }
@@ -441,7 +458,19 @@ impl FoilApp {
                 let owner = keyed_focus(channel_id("single-channel-owner", id), false, window, cx);
                 let mut inserts = section(m::INSERTS.text(cx), colors).flex_1().min_w_0();
                 let review = eq_row(self.session.review(self.transport.beat), id);
+                let demo = self.session.is_demo();
                 for device in channel.inserts().iter().copied() {
+                    if !demo {
+                        inserts = inserts.child(self.au_insert_row(
+                            DeviceSite::Overview,
+                            channel,
+                            device,
+                            Some(&owner),
+                            window,
+                            cx,
+                        ));
+                        continue;
+                    }
                     inserts = inserts.child(
                         row()
                             .gap_1()
@@ -463,12 +492,37 @@ impl FoilApp {
                 let mut sends = section(m::SENDS.text(cx), colors).flex_1().min_w_0();
                 for &(target, _) in channel.sends() {
                     if let Some(destination) = self.session.channel(target) {
-                        sends = sends.child(self.parameter_row(
-                            Site::Strip,
-                            Param::Send(id, target),
-                            destination.name(),
+                        sends = if demo {
+                            sends.child(self.parameter_row(
+                                Site::Strip,
+                                Param::Send(id, target),
+                                destination.name(),
+                                cx,
+                            ))
+                        } else {
+                            sends.child(self.au_send_row(
+                                DeviceSite::Overview,
+                                id,
+                                destination,
+                                &owner,
+                                window,
+                                cx,
+                            ))
+                        };
+                    }
+                }
+                if !demo {
+                    inserts = self.effect_drop_region(
+                        inserts.child(self.rack_add(DeviceSite::Overview, id, false, cx)),
+                        EffectDestination::Insert(id),
+                        cx,
+                    );
+                    if id.is_source() {
+                        sends = self.effect_drop_region(
+                            sends.child(self.rack_add(DeviceSite::Overview, id, true, cx)),
+                            EffectDestination::Send(id),
                             cx,
-                        ));
+                        );
                     }
                 }
                 let levels = self.audio.as_ref().map_or_else(
@@ -525,12 +579,17 @@ impl FoilApp {
                                     .child(div().h_8().child(meter(levels, [None; 2], colors))),
                             ),
                     )
-                    .child(inserts.when(channel.inserts().is_empty(), |v| {
+                    .child(inserts.when(demo && channel.inserts().is_empty(), |v| {
                         v.child(empty_slot(colors, cx))
                     }))
-                    .child(sends.when(channel.sends().is_empty(), |v| {
-                        v.child(empty_slot(colors, cx))
-                    }))
+                    .when(demo || id.is_source(), |r| {
+                        r.child(sends.when(demo && channel.sends().is_empty(), |v| {
+                            v.child(empty_slot(colors, cx))
+                        }))
+                    })
+                    .when(matches!(id, ChannelId::Fx(_)), |r| {
+                        r.child(self.remove_return(DeviceSite::Overview, id, cx))
+                    })
                     .into_any_element()
             },
         );
@@ -660,7 +719,113 @@ impl FoilApp {
 
         let demo = self.session.is_demo();
         if !demo {
-            strip = strip.child(self.parameter_row(Site::Strip, pan, m::PAN.text(cx), cx));
+            let slots = density.inline_slots();
+            if slots == 0 {
+                strip = strip.child(
+                    insert_row(colors, true)
+                        .child(self.rack_count(
+                            DeviceSite::Strip,
+                            channel,
+                            false,
+                            &owner,
+                            window,
+                            cx,
+                        ))
+                        .when(id.is_source(), |row| {
+                            row.child(self.rack_count(
+                                DeviceSite::Strip,
+                                channel,
+                                true,
+                                &owner,
+                                window,
+                                cx,
+                            ))
+                        })
+                        .children(
+                            self.value(pan)
+                                .and_then(|value| self.readout(Site::Strip, pan, value, cx))
+                                .map(|button| button.px_0().flex_1()),
+                        ),
+                );
+            } else {
+                for ix in 0..slots {
+                    let device = channel.inserts().get(ix).copied();
+                    let add = device.is_none() && ix == channel.inserts().len();
+                    let more = ix + 1 == slots && device.is_some();
+                    strip = strip.child(
+                        self.effect_drop_region(
+                            insert_row(colors, ix == 0)
+                                .when_some(device, |row, device| {
+                                    row.child(self.au_insert_row(
+                                        DeviceSite::Strip,
+                                        channel,
+                                        device,
+                                        Some(&owner),
+                                        window,
+                                        cx,
+                                    ))
+                                })
+                                .when(add, |row| {
+                                    row.child(self.rack_add(DeviceSite::Strip, id, false, cx))
+                                })
+                                .when(more, |row| {
+                                    row.child(self.rack_count(
+                                        DeviceSite::Strip,
+                                        channel,
+                                        false,
+                                        &owner,
+                                        window,
+                                        cx,
+                                    ))
+                                }),
+                            EffectDestination::Insert(id),
+                            cx,
+                        ),
+                    );
+                }
+                for ix in 0..slots {
+                    let destination = channel
+                        .sends()
+                        .get(ix)
+                        .and_then(|&(target, _)| self.session.channel(target));
+                    let add =
+                        id.is_source() && destination.is_none() && ix == channel.sends().len();
+                    let more = ix + 1 == slots && destination.is_some();
+                    let rack = row()
+                        .h_6()
+                        .min_w_0()
+                        .flex_none()
+                        .when_some(destination, |row, destination| {
+                            row.child(self.au_send_row(
+                                DeviceSite::Strip,
+                                id,
+                                destination,
+                                &owner,
+                                window,
+                                cx,
+                            ))
+                        })
+                        .when(add, |row| {
+                            row.child(self.rack_add(DeviceSite::Strip, id, true, cx))
+                        })
+                        .when(more, |row| {
+                            row.child(self.rack_count(
+                                DeviceSite::Strip,
+                                channel,
+                                true,
+                                &owner,
+                                window,
+                                cx,
+                            ))
+                        });
+                    strip = strip.child(if id.is_source() {
+                        self.effect_drop_region(rack, EffectDestination::Send(id), cx)
+                    } else {
+                        rack
+                    });
+                }
+                strip = strip.child(self.parameter_row(Site::Strip, pan, m::PAN.text(cx), cx));
+            }
         } else if density == Density::Compact {
             strip = strip.child(
                 insert_row(colors, true)
@@ -855,11 +1020,7 @@ impl FoilApp {
             .child(
                 row()
                     .items_stretch()
-                    .h(unit(if demo {
-                        density.fader_height(strip_size.height)
-                    } else {
-                        strip_size.height - 5. * SLOT
-                    }))
+                    .h(unit(density.fader_height(strip_size.height)))
                     .flex_none()
                     .child(div().w(unit(28.)).flex_none().child(self.slider(
                         Site::Strip,
@@ -989,6 +1150,7 @@ impl FoilApp {
             return div();
         };
         if !self.session.is_demo() {
+            let owner = keyed_focus(channel_id("overview-route", id), false, window, cx);
             let route = self.audio_route(channel);
             let label = if let Some(clip) = self.selected_clip()
                 && let Some(gain) = self.value(clip.param())
@@ -1027,13 +1189,25 @@ impl FoilApp {
                     div()
                         .id("audio-channel-route")
                         .test_support()
+                        .track_focus(&owner)
                         .role(Role::Label)
                         .aria_label(label.clone())
                         .min_w_0()
                         .truncate()
                         .text_color(colors.secondary)
                         .child(label),
-                );
+                )
+                .child(self.rack_count(DeviceSite::Overview, channel, false, &owner, window, cx))
+                .when(id.is_source(), |row| {
+                    row.child(self.rack_count(
+                        DeviceSite::Overview,
+                        channel,
+                        true,
+                        &owner,
+                        window,
+                        cx,
+                    ))
+                });
         }
         let owner_id = channel_id("overview-channel", id);
         let owner = keyed_focus(owner_id.clone(), false, window, cx);
@@ -1157,7 +1331,19 @@ impl FoilApp {
         let owner = keyed_focus(name_id.clone(), false, window, cx);
         let name = SharedString::from(channel.shared_name());
         let mut routing = section(m::INSERTS.text(cx), colors);
+        let demo = self.session.is_demo();
         for (ix, device) in channel.inserts().iter().copied().enumerate() {
+            if !demo {
+                routing = routing.child(self.au_insert_row(
+                    DeviceSite::Inspector,
+                    channel,
+                    device,
+                    Some(&owner),
+                    window,
+                    cx,
+                ));
+                continue;
+            }
             routing = routing.child(
                 row()
                     .h_6()
@@ -1184,12 +1370,23 @@ impl FoilApp {
         let mut sends = section(m::SENDS.text(cx), colors);
         for &(destination, _) in channel.sends() {
             if let Some(destination) = self.session.channel(destination) {
-                sends = sends.child(self.parameter_row(
-                    Site::Inspector,
-                    Param::Send(id, destination.id()),
-                    destination.name(),
-                    cx,
-                ));
+                sends = if demo {
+                    sends.child(self.parameter_row(
+                        Site::Inspector,
+                        Param::Send(id, destination.id()),
+                        destination.name(),
+                        cx,
+                    ))
+                } else {
+                    sends.child(self.au_send_row(
+                        DeviceSite::Inspector,
+                        id,
+                        destination,
+                        &owner,
+                        window,
+                        cx,
+                    ))
+                };
             }
         }
         let mut content = column().gap_2();
@@ -1216,11 +1413,27 @@ impl FoilApp {
                     v.child(empty_slot(colors, cx))
                 }));
         } else {
-            content = content.child(
-                div()
-                    .text_color(colors.secondary)
-                    .child(self.audio_route(channel)),
-            );
+            content = content
+                .child(
+                    div()
+                        .text_color(colors.secondary)
+                        .child(self.audio_route(channel)),
+                )
+                .child(self.effect_drop_region(
+                    routing.child(self.rack_add(DeviceSite::Inspector, id, false, cx)),
+                    EffectDestination::Insert(id),
+                    cx,
+                ))
+                .when(id.is_source(), |panel| {
+                    panel.child(self.effect_drop_region(
+                        sends.child(self.rack_add(DeviceSite::Inspector, id, true, cx)),
+                        EffectDestination::Send(id),
+                        cx,
+                    ))
+                })
+                .when(matches!(id, ChannelId::Fx(_)), |panel| {
+                    panel.child(self.remove_return(DeviceSite::Inspector, id, cx))
+                });
             if channel.is_audio_track() {
                 use crate::messages::recording as rec;
                 let route = self.recording.track(id).map_or_else(
@@ -1245,6 +1458,26 @@ impl FoilApp {
             content
                 .child(self.parameter_row(Site::Inspector, Param::Gain(id), m::GAIN.text(cx), cx))
                 .child(self.parameter_row(Site::Inspector, Param::Pan(id), m::PAN.text(cx), cx))
+                .when(!demo, |content| {
+                    let levels = self.audio.as_ref().map_or_else(
+                        || channel.levels(),
+                        |audio| {
+                            audio
+                                .meter(id)
+                                .sides
+                                .map(|side| m::finite_db(side.level_db))
+                        },
+                    );
+                    content.child(
+                        row()
+                            .gap_2()
+                            .child(self.channel_toggle("inspector", channel, false, cx))
+                            .when(id.is_source(), |row| {
+                                row.child(self.channel_toggle("inspector", channel, true, cx))
+                            })
+                            .child(div().h_6().child(meter(levels, [None; 2], colors))),
+                    )
+                })
         });
         let mut content = column().gap_2();
         let clip_selection = self
@@ -1605,7 +1838,9 @@ impl FoilApp {
             .open(opened)
             .when(site != DeviceSite::Overview, |b| b.flex_1().min_w_6());
         review_border(b, eq, palette(cx)).on_click(cx.listener(move |app, _, window, cx| {
-            if site == DeviceSite::Slots {
+            if matches!(device, DeviceId::AudioUnit(_)) {
+                app.open_au_editor(device, cx);
+            } else if site == DeviceSite::Slots {
                 let Some(overlay) = &mut app.mixer.overlay else {
                     return;
                 };
@@ -1747,16 +1982,19 @@ impl FoilApp {
             })
     }
 
-    pub(crate) fn reconcile_mixer(&mut self) {
+    pub(crate) fn reconcile_mixer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let bank_len = self.session.channels().len().saturating_sub(1);
         self.mixer.first = self.mixer.first.min(bank_len.saturating_sub(1));
-        if self
-            .mixer
-            .overlay
-            .as_ref()
-            .is_some_and(|overlay| self.session.channel(overlay.channel).is_none())
-        {
-            self.mixer.overlay = None;
+        if let Some(overlay) = &mut self.mixer.overlay {
+            if self.session.channel(overlay.channel).is_none() {
+                overlay.return_send = None;
+                overlay.return_slot = None;
+                self.dismiss_mixer(window, cx);
+            } else if let OverlayKind::Send(target) = overlay.kind
+                && self.session.send_mode(overlay.channel, target).is_none()
+            {
+                self.dismiss_mixer(window, cx);
+            }
         }
     }
 
@@ -1780,6 +2018,7 @@ impl FoilApp {
             trigger,
             fallback,
             return_slot: None,
+            return_send: None,
         });
         cx.notify();
     }
@@ -1793,13 +2032,16 @@ impl FoilApp {
         {
             overlay.kind = OverlayKind::Inserts;
             slot.focus(window, cx);
+        } else if let Some(send) = overlay.return_send.take() {
+            overlay.kind = OverlayKind::Sends;
+            send.focus(window, cx);
         } else {
             let overlay = self.mixer.overlay.take().expect("open mixer overlay");
             if overlay.trigger.is_rendered(window) {
                 overlay.trigger.focus(window, cx);
             } else if let Some(fallback) = overlay.fallback.filter(|h| h.is_rendered(window)) {
                 fallback.focus(window, cx);
-            } else if self.layout(window).show_arrange {
+            } else if overlay.channel.is_source() && self.layout(window).show_arrange {
                 self.focus_timeline_channel(overlay.channel, window, cx);
             } else {
                 self.focus.focus(window, cx);
@@ -1824,6 +2066,17 @@ impl FoilApp {
         let title = match overlay.kind {
             OverlayKind::Inserts => {
                 for (ix, device) in channel.inserts().iter().copied().enumerate() {
+                    if matches!(device, DeviceId::AudioUnit(_)) {
+                        body = body.child(self.au_insert_row(
+                            DeviceSite::Slots,
+                            channel,
+                            device,
+                            None,
+                            window,
+                            cx,
+                        ));
+                        continue;
+                    }
                     body = body.child(
                         row()
                             .h_8()
@@ -1848,20 +2101,54 @@ impl FoilApp {
                             .child(self.bypass_button(DeviceSite::Slots, channel, device, cx)),
                     );
                 }
+                if !self.session.is_demo() {
+                    body = self
+                        .effect_drop_region(
+                            body.child(self.rack_add(DeviceSite::Slots, id, false, cx)),
+                            EffectDestination::Insert(id),
+                            cx,
+                        )
+                        .when(matches!(id, ChannelId::Fx(_)), |body| {
+                            body.child(self.remove_return(DeviceSite::Slots, id, cx))
+                        });
+                }
                 m::panel_title(channel.name(), m::INSERTS.text(cx))
             }
             OverlayKind::Sends => {
                 for &(destination, _) in channel.sends() {
                     if let Some(destination) = self.session.channel(destination) {
-                        body = body.child(self.parameter_row(
-                            Site::Slots,
-                            Param::Send(id, destination.id()),
-                            destination.name(),
-                            cx,
-                        ));
+                        body = if self.session.is_demo() {
+                            body.child(self.parameter_row(
+                                Site::Slots,
+                                Param::Send(id, destination.id()),
+                                destination.name(),
+                                cx,
+                            ))
+                        } else {
+                            body.child(self.au_send_row(
+                                DeviceSite::Slots,
+                                id,
+                                destination,
+                                &overlay.focus,
+                                window,
+                                cx,
+                            ))
+                        };
                     }
                 }
+                if !self.session.is_demo() {
+                    body = self.effect_drop_region(
+                        body.child(self.rack_add(DeviceSite::Slots, id, true, cx)),
+                        EffectDestination::Send(id),
+                        cx,
+                    );
+                }
                 m::panel_title(channel.name(), m::SENDS.text(cx))
+            }
+            OverlayKind::Send(target) => {
+                let destination = self.session.channel(target)?;
+                body = body.child(self.send_detail(id, target, cx)?);
+                m::panel_title(channel.name(), destination.name())
             }
             OverlayKind::Device(device) => {
                 let bypassed = self.session.bypassed(id, device);
@@ -1905,6 +2192,8 @@ impl FoilApp {
             "mixer-overlay-close",
             if back {
                 m::BACK_TO_INSERTS.text(cx)
+            } else if overlay.return_send.is_some() {
+                m::BACK_TO_SENDS.text(cx)
             } else {
                 m::CLOSE.text(cx)
             },
@@ -1922,6 +2211,7 @@ impl FoilApp {
             })
             .w(unit(344.))
             .max_w_full()
+            .max_h_full()
             .gap_3()
             .p_4()
             .bg(colors.panel)
@@ -1937,7 +2227,11 @@ impl FoilApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             )
-            .child(body)
+            .child(
+                body.id("mixer-overlay-body")
+                    .min_h_0()
+                    .overflow_y_scrollbar(),
+            )
             .child(row().justify_end().child(close));
         Some(
             div()

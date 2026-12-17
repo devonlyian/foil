@@ -19,6 +19,7 @@ mod browser;
 mod comparison;
 mod document;
 mod editing;
+mod effects;
 mod history;
 mod music_workflow;
 mod recording;

@@ -147,6 +147,18 @@ impl FoilApp {
     }
 
     fn confirm_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.after_au_flush(window, cx, |app, result, window, cx| match result {
+            Ok(()) => app.confirm_export_after_flush(window, cx),
+            Err(error) => {
+                if let Some(dialog) = &mut app.document.export.dialog {
+                    dialog.error = Some(error);
+                    cx.notify();
+                }
+            }
+        });
+    }
+
+    fn confirm_export_after_flush(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dialog) = self.document.export.dialog.as_ref().filter(|d| !d.picking) else {
             return;
         };

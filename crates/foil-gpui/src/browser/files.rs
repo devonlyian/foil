@@ -376,6 +376,7 @@ impl FoilApp {
     }
 
     pub(crate) fn refresh_browser_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_effects(window, cx);
         let visible = self.files_shown(window);
         if visible != self.browser.files.visible {
             if visible {
@@ -389,6 +390,7 @@ impl FoilApp {
 
     pub(crate) fn replace_browser_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hide_browser_files(cx);
+        self.reset_effects_project();
         self.browser.files.clear_source();
         for tab in &mut self.browser.tabs {
             tab.selected = None;

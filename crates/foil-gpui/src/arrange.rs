@@ -80,6 +80,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     crate::timeline::bind_keys(cx);
     crate::clip_edit::bind_keys(cx);
     crate::adjustment::bind_keys(cx);
+    crate::mixer::bind_keys(cx);
     crate::comparison::bind_keys(cx);
     crate::assistant::bind_keys(cx);
     crate::import::bind_keys(cx);
@@ -200,7 +201,8 @@ pub(crate) struct BranchLocation {
 
 enum AudioStructureChange {
     Clips,
-    Instruments,
+    Arrangement,
+    Routing,
     Replace,
 }
 
@@ -402,7 +404,13 @@ impl FoilApp {
         }
         self.cancel_clip_gesture(cx);
         self.cancel_replace(window, cx);
-        if !self.session.dirty() && self.document.autosave.is_none() {
+        if !self.session.dirty()
+            && self.document.autosave.is_none()
+            && !self
+                .audio
+                .as_ref()
+                .is_some_and(|audio| audio.has_au_editors())
+        {
             self.import.cancel();
             self.assistant.close(window, cx);
             return true;
@@ -712,9 +720,39 @@ impl FoilApp {
         {
             return;
         }
+        if matches!(command, Command::Undo | Command::Redo) {
+            self.after_au_flush(window, cx, move |app, result, window, cx| match result {
+                Ok(()) => app.apply_project_command(command, window, cx),
+                Err(error) => app.show_au_error(error, cx),
+            });
+        } else {
+            self.apply_project_command(command, window, cx);
+        }
+    }
+
+    pub(crate) fn apply_au_state(
+        &mut self,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.version_pending() || self.replacing() || self.refuse_during_recording(cx) {
+            return false;
+        }
+        self.apply_project_command(command, window, cx);
+        self.error.is_none()
+    }
+
+    fn apply_project_command(
+        &mut self,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let undo = matches!(command, Command::Undo);
         let import = matches!(command, Command::Import(_));
         let relink = matches!(command, Command::RelinkMedia(_));
+        let routing = matches!(command, Command::Routing(_));
         let inline_error = matches!(
             command,
             Command::AddAudioTrack
@@ -735,6 +773,12 @@ impl FoilApp {
         };
         let had_error = self.error.take().is_some();
         if let Err(error) = self.session.execute(command) {
+            if routing {
+                self.error =
+                    Some(m::notice!(m::mixer::routing_error, routing_error = error => ref));
+                cx.notify();
+                return;
+            }
             if inline_error {
                 self.error =
                     Some(m::notice!(m::clip_edit::edit_error, captured_error = error => ref));
@@ -860,11 +904,12 @@ impl FoilApp {
                     | ProjectEdit::Tempo(_)
                     | ProjectEdit::Value { .. },
                 ) => AudioStructureChange::Clips,
+                Some(ProjectEdit::Routing(_)) => AudioStructureChange::Routing,
                 Some(ProjectEdit::Midi(_) | ProjectEdit::ApprovedMidi(_)) => {
                     if midi.is_some_and(|delta| delta.channels().is_empty()) {
                         AudioStructureChange::Clips
                     } else {
-                        AudioStructureChange::Instruments
+                        AudioStructureChange::Arrangement
                     }
                 }
                 _ => AudioStructureChange::Replace,
@@ -928,13 +973,17 @@ impl FoilApp {
         self.time.clear_drop_preview();
         self.time.cancel_loop_drag();
         self.reconcile_recording_tracks();
-        if !matches!(audio_change, AudioStructureChange::Replace)
-            && self.audio.as_ref().is_some_and(|audio| audio.project_ready)
+        if matches!(audio_change, AudioStructureChange::Routing)
+            || !matches!(audio_change, AudioStructureChange::Replace)
+                && self.audio.as_ref().is_some_and(|audio| audio.project_ready)
         {
             self.normalize_audio_loop();
             let range = self.audio_loop();
             if let Some(audio) = &mut self.audio {
-                if matches!(audio_change, AudioStructureChange::Instruments) {
+                if matches!(
+                    audio_change,
+                    AudioStructureChange::Arrangement | AudioStructureChange::Routing
+                ) {
                     audio.apply_arrangement(&self.session, range);
                 } else {
                     audio.apply_clip_edit(&self.session, range);
@@ -953,7 +1002,7 @@ impl FoilApp {
         self.time.connect(&self.session, window, cx);
         self.adjustments.reconcile(&self.session, window, cx);
         self.reconcile_adjustment(window, cx);
-        self.reconcile_mixer();
+        self.reconcile_mixer(window, cx);
         self.browser.reconcile(&self.session);
         self.revise_browser_project(window, cx);
         self.last_clips.retain(|channel, clip| {

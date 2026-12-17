@@ -768,7 +768,7 @@ fn native_direct_shortens_the_monitor_path_and_records_pre_fx() {
         capture(&mut device, 0);
         while device.pump_recording() {}
         let mut heard = vec![[0.; 2]; 3072];
-        for (block, samples) in heard.chunks_exact_mut(128).enumerate() {
+        for (block, samples) in heard.as_chunks_mut::<128>().0.iter_mut().enumerate() {
             let first = block as u64 * 128;
             capture(&mut device, first + 128);
             while device.pump() {}

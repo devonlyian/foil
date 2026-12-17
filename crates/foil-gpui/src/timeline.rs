@@ -1626,6 +1626,16 @@ impl FoilApp {
                     .border_b_1()
                     .border_color(p.hairline)
                     .track_focus(&focus.row_focus)
+                    .on_drop::<crate::browser::EffectDrag>(cx.listener(
+                        move |app, effect, window, cx| {
+                            app.drop_effect(
+                                effect,
+                                crate::browser::EffectDestination::Insert(id),
+                                window,
+                                cx,
+                            );
+                        },
+                    ))
                     .child(self.timeline_header(l, track, focus, mark, cx))
                     .child(self.timeline_lane(id, axis, focus, mark, device_per_unit.into(), cx)),
             )

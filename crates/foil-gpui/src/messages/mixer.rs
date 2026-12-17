@@ -68,6 +68,110 @@ pub(crate) fn panel_title(channel: &str, section: &str) -> String {
 
 pub(crate) const MISSING_DEVICE: Message = Message::new("Missing insert", "찾을 수 없는 인서트");
 
+pub(crate) const ADD_INSERT: Message = Message::new("Add insert…", "인서트 추가…");
+pub(crate) const ADD_SEND: Message = Message::new("Add send…", "센드 추가…");
+pub(crate) const ADD_FX: Message = Message::new("Add FX return…", "FX 리턴 추가…");
+pub(crate) const BROWSE_EFFECTS: Message = Message::new("Browse effects…", "이펙트 찾아보기…");
+pub(crate) const RESCAN: Message = Message::new("Rescan Audio Units", "Audio Unit 다시 검색");
+pub(crate) const SCANNING: Message = Message::new("Scanning Audio Units…", "Audio Unit 검색 중…");
+pub(crate) const SCAN_FAILED: Message = Message::new(
+    "Couldn’t scan Audio Units.",
+    "Audio Unit을 검색하지 못했습니다.",
+);
+pub(crate) const NO_AUDIO_UNITS: Message =
+    Message::new("No Audio Units found.", "설치된 Audio Unit이 없습니다.");
+pub(crate) const NO_MATCHING_UNITS: Message = Message::new(
+    "No matching Audio Units.",
+    "검색과 일치하는 Audio Unit이 없습니다.",
+);
+pub(crate) const STEREO: Message = Message::new("Stereo", "스테레오");
+pub(crate) const STEREO_UNCONFIRMED: Message =
+    Message::new("Stereo unconfirmed", "스테레오 미확인");
+pub(crate) const PROBING: Message = Message::new("Checking Audio Unit…", "Audio Unit 확인 중…");
+pub(crate) const PROBE_FAILED: Message = Message::new(
+    "Couldn’t add Audio Unit.",
+    "Audio Unit을 추가하지 못했습니다.",
+);
+pub(crate) const RETRY: Message = Message::new("Retry", "다시 시도");
+pub(crate) const SKIP: Message = Message::new("Skip", "건너뛰기");
+pub(crate) const UNSKIP: Message = Message::new("Show in chooser", "추가 목록에 다시 표시");
+pub(crate) const SKIPPED: Message = Message::new("Skipped", "건너뜀");
+pub(crate) const PREPARING: Message = Message::new("Preparing", "준비 중");
+pub(crate) const PREPARED: Message = Message::new("Ready", "준비됨");
+pub(crate) const AUTO_BYPASSED: Message = Message::new("Automatically bypassed", "자동 바이패스");
+pub(crate) const EFFECT_FAILED: Message = Message::new("Effect failed", "이펙트 오류");
+pub(crate) const EDITOR_FAILED: Message = Message::new(
+    "Couldn’t control the Audio Unit editor.",
+    "Audio Unit 편집기를 제어하지 못했습니다.",
+);
+pub(crate) const FLUSH_FAILED: Message = Message::new(
+    "Couldn’t capture the Audio Unit edits. Retry before continuing.",
+    "Audio Unit 편집 상태를 가져오지 못했습니다. 계속하려면 다시 시도하세요.",
+);
+pub(crate) const FLUSHING: Message = Message::new(
+    "Capturing Audio Unit edits…",
+    "Audio Unit 편집 상태 확인 중…",
+);
+pub(crate) const FLUSH_STALE: Message = Message::new(
+    "The project changed while capturing Audio Unit edits. Try again.",
+    "Audio Unit 편집 상태를 가져오는 동안 곡이 변경되었습니다. 다시 시도하세요.",
+);
+pub(crate) const NO_EDITOR: Message = Message::new(
+    "Connect an audio engine to open the editor.",
+    "편집기를 열려면 오디오 엔진을 연결하세요.",
+);
+pub(crate) const OPEN_EDITOR: Message = Message::new("Open editor…", "편집기 열기…");
+pub(crate) const CLOSE_EDITOR: Message = Message::new("Close editor", "편집기 닫기");
+pub(crate) const MOVE_UP: Message = Message::new("Move earlier", "앞으로 이동");
+pub(crate) const MOVE_DOWN: Message = Message::new("Move later", "뒤로 이동");
+pub(crate) const REMOVE_INSERT: Message = Message::new("Remove insert", "인서트 제거");
+pub(crate) const REMOVE_FX: Message = Message::new("Remove FX return", "FX 리턴 제거");
+pub(crate) const SEND_DETAILS: Message = Message::new("Send settings…", "센드 설정…");
+pub(crate) const BACK_TO_SENDS: Message = Message::new("Back to sends", "센드 목록으로");
+pub(crate) const SEND_ENABLED: Message = Message::new("Send enabled", "센드 켜기");
+pub(crate) const PRE_FADER: Message = Message::new("Pre-fader", "프리 페이더");
+pub(crate) const POST_FADER: Message = Message::new("Post-fader", "포스트 페이더");
+pub(crate) const PAN_LOCK: Message = Message::new("Follow channel pan", "채널 팬 따르기");
+pub(crate) const DISCONNECT_SEND: Message = Message::new("Disconnect send", "센드 연결 해제");
+
+pub(crate) fn effect_failure(kind: foil_audio::EffectFailureKind) -> Message {
+    use foil_audio::EffectFailureKind::*;
+    match kind {
+        Unavailable => Message::new("Unavailable", "사용할 수 없음"),
+        Missing => Message::new("Not installed", "설치되지 않음"),
+        Version => Message::new("Version mismatch", "버전 불일치"),
+        Authorization => Message::new("Awaiting authorization", "인증 대기"),
+        Timeout => Message::new("Timed out", "응답 시간 초과"),
+        Crash => Message::new("Host crashed", "호스트 비정상 종료"),
+        Render => EFFECT_FAILED,
+        Deadline => Message::new("Missed audio deadline", "오디오 처리 지연"),
+    }
+}
+
+pub(crate) fn dropout_count(locale: Locale, count: u64) -> String {
+    sentence!(locale, "Dropouts: {count}", "드롭아웃: {count}")
+}
+
+pub(crate) fn routing_error(locale: Locale, error: &foil_project::session::EditError) -> String {
+    use foil_project::session::EditError::*;
+    if locale == Locale::En {
+        return error.to_string();
+    }
+    match error {
+        StaleRouting => "곡이 변경되었습니다. 라우팅 편집을 다시 시도하세요.".into(),
+        RoutingChannel(channel) => format!("라우팅 채널 {channel:?}을 사용할 수 없습니다."),
+        RoutingDevice => "해당 채널에 인서트가 없습니다.".into(),
+        RoutingIndex => "채널의 기존 인서트 위치를 선택하세요.".into(),
+        InvalidAudioUnit => "Audio Unit ID 또는 표시 이름이 유효하지 않습니다.".into(),
+        AudioUnitStateSize => "Audio Unit 상태가 지원 크기를 초과합니다.".into(),
+        ReturnLimit(limit) => format!("FX 리턴은 최대 {limit}개까지 추가할 수 있습니다."),
+        InvalidSend => "센드는 기존 소스 트랙과 FX 리턴을 연결해야 합니다.".into(),
+        DuplicateSend => "이미 연결된 채널입니다.".into(),
+        MissingSend => "센드 연결이 없습니다.".into(),
+        _ => error.to_string(),
+    }
+}
+
 pub(crate) fn open_device(locale: Locale, channel: &str, device: &str) -> String {
     sentence!(
         locale,

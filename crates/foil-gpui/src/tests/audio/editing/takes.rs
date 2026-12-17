@@ -124,8 +124,27 @@ async fn takes_fade_controls_validate_cancel_drag_and_undo(cx: &mut TestAppConte
         if w.try_find("inspector-heading").is_none() {
             w.click("inspector", cx);
         }
+        let panel = w.find("inspector-panel").bounds();
+        let bounds = w.find(field.clone()).bounds();
+        if bounds.bottom() > panel.bottom() || bounds.top() < panel.top() {
+            let delta = panel.center().y - bounds.center().y;
+            w.scroll(
+                "inspector-panel",
+                ScrollDelta::Pixels(point(px(0.), delta)),
+                cx,
+            );
+        }
+        let bounds = w.find(field.clone()).bounds();
+        assert!(
+            panel.contains(&bounds.center()),
+            "{bounds:?} outside {panel:?}"
+        );
         w.click(field.clone(), cx);
-        assert!(w.find("adjustment-input").visible());
+        assert!(
+            w.try_find("adjustment-input")
+                .is_some_and(|input| input.visible()),
+            "Couldn’t activate fade at {bounds:?} within {panel:?}"
+        );
         w.input("1500", cx);
         w.press("enter", cx);
     });

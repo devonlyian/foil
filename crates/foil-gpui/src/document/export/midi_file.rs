@@ -312,6 +312,17 @@ impl FoilApp {
         if self.refuse_during_recording(cx) || !self.allows_midi_export() {
             return;
         }
+        self.after_au_flush(window, cx, |app, result, window, cx| match result {
+            Ok(()) if app.allows_midi_export() => app.open_midi_export_after_flush(window, cx),
+            Ok(()) => {}
+            Err(error) => {
+                app.document.export.outcome = Some(Outcome::Failed(error));
+                cx.notify();
+            }
+        });
+    }
+
+    fn open_midi_export_after_flush(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let suggested = format!("{}.mid", self.project_name());
         let dir = self
             .document

@@ -33,6 +33,9 @@ use crate::{
 
 actions!(foil_output, [OpenOutput, ApplyOutput]);
 
+mod effects;
+use effects::EffectEditors;
+
 // Below the console scale and below the useful numeric display range. Setting
 // only the sides to silence preserves the overload latch and its reset serial.
 const METER_FLOOR_DB: f32 = -96.;
@@ -53,6 +56,7 @@ pub(crate) struct AudioWindow {
     pub(crate) window: AnyWindowHandle,
     error: Option<Notice>,
     meters: BTreeMap<ChannelId, MeterBallistics>,
+    effects: EffectEditors,
     last_poll: Instant,
     trap: FocusHandle,
     toolbar: FocusHandle,
@@ -104,6 +108,7 @@ impl AudioWindow {
             window: window.window_handle(),
             error: None,
             meters: BTreeMap::new(),
+            effects: EffectEditors::default(),
             last_poll: cx.background_executor().now(),
             trap: cx.focus_handle(),
             toolbar: cx.focus_handle().tab_stop(true),
@@ -236,6 +241,7 @@ impl AudioWindow {
         let mut input_error = None;
         if let Some(engine) = &mut self.engine {
             let mut status = engine.poll();
+            changed |= self.effects.poll(engine, now);
             if self.status.input_error_serial != status.input_error_serial {
                 input_error = status.input_last_error.clone();
             }
@@ -287,6 +293,7 @@ impl AudioWindow {
 
     pub(crate) fn set_project(&mut self, session: &Session) {
         self.follow = false;
+        self.effects.reset();
         self.install_plan(session, |engine| engine.set_project(session));
     }
 
@@ -314,7 +321,13 @@ impl AudioWindow {
         session: &Session,
         range: Option<std::ops::Range<Time>>,
     ) {
-        self.install_plan(session, |engine| engine.apply_arrangement(session, range));
+        self.meters.retain(|id, _| session.channel(*id).is_some());
+        self.effects.retain_devices(session);
+        if let Some(engine) = &mut self.engine {
+            let result = engine.apply_arrangement(session, range);
+            self.project_ready = result.is_ok();
+            self.record(result);
+        }
     }
 
     fn install_plan(
@@ -435,6 +448,7 @@ impl FoilApp {
 
     pub(crate) fn audio_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = self.sync_audio_status(cx);
+        self.update_au_editors(window, cx);
         self.update_browser_preview_position(window, cx);
         changed |= self.refresh_music_comparison(cx);
         if let Some(result) = self

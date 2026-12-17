@@ -273,6 +273,17 @@ impl FoilApp {
                 };
                 ("project-progress", Role::Status, label)
             }
+            None if self
+                .audio
+                .as_ref()
+                .is_some_and(|audio| audio.au_flush_pending()) =>
+            {
+                (
+                    "project-progress",
+                    Role::Status,
+                    crate::messages::mixer::FLUSHING.text(cx).into(),
+                )
+            }
             None if self.recording_save_pending() => (
                 "save-pending",
                 Role::Status,
@@ -320,6 +331,33 @@ impl FoilApp {
     }
 
     fn start_save(
+        &mut self,
+        as_new: bool,
+        next: Option<Next>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.after_au_flush(window, cx, move |app, result, window, cx| match result {
+            Ok(())
+                if !app.replacing()
+                    && app.document.busy.is_none()
+                    && !app.refuse_during_recording(cx) =>
+            {
+                app.write_after_au_flush(as_new, next, window, cx);
+            }
+            Ok(()) => {
+                app.document.status = Some(m::SAVE_BLOCKED.into());
+                cx.notify();
+            }
+            Err(error) => {
+                app.document.status = Some(error);
+                app.recording_recovery_save_aborted(next, window, cx);
+                cx.notify();
+            }
+        });
+    }
+
+    fn write_after_au_flush(
         &mut self,
         as_new: bool,
         next: Option<Next>,
@@ -495,6 +533,16 @@ impl FoilApp {
         {
             return;
         }
+        self.after_au_flush(window, cx, move |app, result, window, cx| match result {
+            Ok(()) => app.request_after_au_flush(next, window, cx),
+            Err(error) => {
+                app.document.status = Some(error);
+                cx.notify();
+            }
+        });
+    }
+
+    fn request_after_au_flush(&mut self, next: Next, window: &mut Window, cx: &mut Context<Self>) {
         if !self.session.dirty() {
             if self.document.autosave.is_some() {
                 self.discard_then(next, window, cx);

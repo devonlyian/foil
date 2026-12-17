@@ -17,7 +17,10 @@ use gpui_kit::{
 };
 use std::time::Duration;
 
+mod effects;
 mod files;
+use effects::Effects;
+pub(crate) use effects::{EffectDestination, EffectDrag};
 use files::Files;
 pub(crate) use files::check_local_file;
 
@@ -147,6 +150,7 @@ pub(crate) struct BrowserState {
     active: BrowserTab,
     tabs: [TabState; 4],
     files: Files,
+    effects: Effects,
 }
 
 impl BrowserState {
@@ -165,6 +169,9 @@ impl BrowserState {
                         if state.query != query {
                             state.query = query;
                             state.filter();
+                            if tab == BrowserTab::Effects {
+                                app.browser.effects.filter(&state.query);
+                            }
                             if tab == BrowserTab::Files && app.browser.active == tab {
                                 app.scan_browser_files(window, cx);
                             }
@@ -188,6 +195,7 @@ impl BrowserState {
             active,
             tabs,
             files: Files::new(window, cx),
+            effects: Effects::default(),
         };
         browser.reconcile(session);
         browser
@@ -293,6 +301,9 @@ impl FoilApp {
     fn set_browser_tab(&mut self, tab: BrowserTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.browser.active != tab {
             self.hide_browser_files(cx);
+            if self.browser.active == BrowserTab::Effects {
+                self.hide_effects();
+            }
             self.browser.active = tab;
             self.browser.input = self.browser.tabs[tab as usize].input.clone();
         }
@@ -302,6 +313,7 @@ impl FoilApp {
     fn return_to_timeline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.panels.side == Some(Side::Browser) {
             self.hide_browser_files(cx);
+            self.hide_effects();
             self.panels.set_side(self.previous_side);
         }
         self.panels.arrange();
@@ -320,10 +332,12 @@ impl FoilApp {
     pub fn browser_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let active = self.browser.active;
-        let contents = if active == BrowserTab::Files {
-            self.browser_files(cx).into_any_element()
-        } else {
-            self.browser_catalogue(cx).into_any_element()
+        let contents = match active {
+            BrowserTab::Files => self.browser_files(cx).into_any_element(),
+            BrowserTab::Effects if !self.session.is_demo() => {
+                self.effects_panel(cx).into_any_element()
+            }
+            _ => self.browser_catalogue(cx).into_any_element(),
         };
         column()
             .flex_1()

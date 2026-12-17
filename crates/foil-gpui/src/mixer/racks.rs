@@ -464,8 +464,14 @@ impl FoilApp {
             .h_6()
             .when(site == DeviceSite::Strip, |row| row.flex_1())
             .when(site != DeviceSite::Strip, |row| row.flex_none())
-            .child(label)
-            .child(self.inline_slider(adjustment, param, cx))
+            .gap_1()
+            .child(label.flex_shrink_1())
+            // The thumb has a fixed size; without room it paints over the readout.
+            .child(
+                self.inline_slider(adjustment, param, cx)
+                    .flex_none()
+                    .w(unit(28.)),
+            )
             .children(
                 self.value(param)
                     .and_then(|value| self.readout(adjustment, param, value, cx))

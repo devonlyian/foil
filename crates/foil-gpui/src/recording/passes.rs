@@ -1,24 +1,20 @@
 use anyhow::{Context as _, ensure};
-use foil_audio::recording::{RecordingLayout, RecordingPass};
+use foil_audio::recording::{RecordedMidiPass, RecordingLayout, RecordingPass};
 use foil_project::{
     session::{
         ChannelId, Command, EditError, PcmFormat, RecordedPass, RecordedTrack, Session, SourceInfo,
+        midi::{MidiEdit, MidiOp},
     },
     time::Time,
 };
 
 /// `sources` contains the published, probed WAVs in layout order.
-pub(crate) fn build(
-    session: &Session,
-    origin: u64,
-    base_revision: u64,
+pub(crate) fn build<'a>(
     layout: &RecordingLayout,
     common_frames: u64,
-    sources: &[(ChannelId, SourceInfo)],
-) -> anyhow::Result<Vec<RecordedPass>> {
-    if session.origin() != origin || session.revision() != base_revision {
-        return Err(EditError::StaleRecording.into());
-    }
+    sources: &'a [(ChannelId, SourceInfo)],
+    midi: Vec<RecordedMidiPass>,
+) -> anyhow::Result<Vec<Pass<'a>>> {
     let rate_hz = layout.rate_hz();
     ensure!(
         sources.len() == layout.tracks().len()
@@ -33,19 +29,92 @@ pub(crate) fn build(
                 }),
         "Published WAVs do not match the recording tracks and format"
     );
-    layout
-        .passes(common_frames)?
-        .enumerate()
-        .map(|(ix, pass)| {
-            let revision = base_revision
-                .checked_add(ix as u64)
-                .ok_or(EditError::Exhausted)?;
-            command(origin, revision, rate_hz, pass, sources)
-        })
-        .collect()
+    let wav = if sources.is_empty() {
+        None
+    } else {
+        Some(layout.passes(common_frames)?)
+    };
+    ordered(wav.into_iter().flatten(), midi, rate_hz, sources)
 }
 
-pub(super) fn command(
+pub(crate) struct Pass<'a> {
+    wav: Option<RecordingPass>,
+    midi: Option<RecordedMidiPass>,
+    rate_hz: u32,
+    sources: &'a [(ChannelId, SourceInfo)],
+}
+
+pub(super) fn ordered(
+    wav: impl IntoIterator<Item = RecordingPass>,
+    midi: Vec<RecordedMidiPass>,
+    rate_hz: u32,
+    sources: &[(ChannelId, SourceInfo)],
+) -> anyhow::Result<Vec<Pass<'_>>> {
+    ensure!(
+        midi.windows(2).all(|pair| pair[0].index < pair[1].index),
+        "MIDI recording passes are not in recording order"
+    );
+    let mut midi = midi.into_iter().peekable();
+    let mut passes = Vec::new();
+    for (ix, wav) in wav.into_iter().enumerate() {
+        let midi = midi.next_if(|pass| pass.index == ix as u64);
+        passes.push(Pass {
+            wav: Some(wav),
+            midi,
+            rate_hz,
+            sources,
+        });
+    }
+    if !sources.is_empty() {
+        ensure!(
+            midi.peek().is_none(),
+            "MIDI pass exceeds the common recording range"
+        );
+    }
+    passes.extend(midi.map(|midi| Pass {
+        wav: None,
+        midi: Some(midi),
+        rate_hz,
+        sources,
+    }));
+    Ok(passes)
+}
+
+impl Pass<'_> {
+    pub(crate) fn execute(self, session: &mut Session) -> anyhow::Result<()> {
+        let wav = self
+            .wav
+            .map(|pass| {
+                wav_pass(
+                    session.origin(),
+                    session.revision(),
+                    self.rate_hz,
+                    pass,
+                    self.sources,
+                )
+            })
+            .transpose()?;
+        let midi = self.midi.map(|recorded| {
+            MidiEdit::new(
+                session,
+                vec![MidiOp::Record {
+                    track: recorded.track,
+                    pass: recorded.pass,
+                    mode: recorded.mode,
+                }],
+            )
+        });
+        let command = match (wav, midi) {
+            (Some(wav), Some(midi)) => Command::RecordCombined(wav, midi),
+            (Some(wav), None) => Command::RecordPass(wav),
+            (None, Some(midi)) => Command::Midi(midi),
+            (None, None) => unreachable!("empty recording passes are not queued"),
+        };
+        Ok(session.execute(command)?)
+    }
+}
+
+fn wav_pass(
     origin: u64,
     revision: u64,
     rate_hz: u32,
@@ -72,12 +141,12 @@ pub(super) fn command(
     .with_activation(pass.activates()))
 }
 
-pub(crate) fn apply(session: &mut Session, passes: Vec<RecordedPass>) -> anyhow::Result<()> {
+pub(crate) fn apply(session: &mut Session, passes: Vec<Pass<'_>>) -> anyhow::Result<()> {
     let total = passes.len();
     for (applied, pass) in passes.into_iter().enumerate() {
-        session
-            .execute(Command::RecordPass(pass))
-            .with_context(|| crate::messages::recording::pass_failure(applied, total))?;
+        pass.execute(session).with_context(|| {
+            crate::messages::recording::pass_failure(crate::messages::Locale::En, applied, total)
+        })?;
     }
     Ok(())
 }
@@ -99,7 +168,7 @@ mod tests {
         let track = session.channels()[0].id();
         let layout = RecordingLayout::new(
             RATE,
-            vec![RecordingTrack::new(track, 1).unwrap()],
+            vec![RecordingTrack::new(&session.channels()[0], 1).unwrap()],
             240,
             Some(PASS),
             true,
@@ -127,15 +196,7 @@ mod tests {
             (2 * PASS + 1, vec![0, PASS, 2 * PASS], Some(1)),
         ] {
             let (mut session, layout, sources) = fixture(frames);
-            let passes = build(
-                &session,
-                session.origin(),
-                session.revision(),
-                &layout,
-                frames,
-                &sources,
-            )
-            .unwrap();
+            let passes = build(&layout, frames, &sources, Vec::new()).unwrap();
             apply(&mut session, passes).unwrap();
             let takes = session.takes();
             assert_eq!(
@@ -161,17 +222,51 @@ mod tests {
     }
 
     #[test]
-    fn later_failure_leaves_preceding_pass_undoable() {
-        let (mut session, layout, sources) = fixture(PASS);
+    fn midi_record_mixed_pass_failure_preserves_the_previous_combined_edit() {
+        use foil_project::session::midi::{MidiRecordMode, MidiRecordedPass, NoteInput};
+
+        let (mut session, layout, sources) = fixture(2 * PASS);
+        session
+            .execute(Command::Midi(MidiEdit::new(
+                &session,
+                vec![MidiOp::AddTrack {
+                    name: "Piano".into(),
+                    clips: Vec::new(),
+                }],
+            )))
+            .unwrap();
+        let piano = session.channels()[1].id();
+        let wav = session.channels()[0].id();
+        let midi_pass = |index, track| {
+            RecordedMidiPass::new(
+                index,
+                track,
+                MidiRecordMode::Merge,
+                MidiRecordedPass::new(10, 480, vec![NoteInput::new(0, 64, 0, 480, 96)], Vec::new()),
+            )
+        };
         let passes = build(
-            &session,
-            session.origin(),
-            session.revision(),
             &layout,
-            3 * PASS,
+            2 * PASS,
             &sources,
+            vec![midi_pass(0, piano), midi_pass(1, wav)],
         )
         .unwrap();
+        let revision = session.revision();
+        let error = apply(&mut session, passes).unwrap_err();
+        assert!(error.to_string().contains("1 applied, 1 remaining"));
+        assert_eq!(session.revision(), revision + 1);
+        assert_eq!(session.takes()[0].track(), wav);
+        assert!(session.clips().iter().any(|clip| clip.channel() == piano));
+        assert!(session.clips().iter().any(|clip| clip.channel() == wav));
+        session.execute(Command::Undo).unwrap();
+        assert!(session.takes().is_empty() && session.clips().is_empty());
+    }
+
+    #[test]
+    fn later_failure_leaves_preceding_pass_undoable() {
+        let (mut session, layout, sources) = fixture(PASS);
+        let passes = build(&layout, 3 * PASS, &sources, Vec::new()).unwrap();
         let error = apply(&mut session, passes).unwrap_err();
         assert!(error.to_string().contains("1 applied, 2 remaining"));
         assert_eq!(session.clips()[0].take_id(), Some(session.takes()[0].id()));

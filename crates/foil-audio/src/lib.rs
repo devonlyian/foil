@@ -1,16 +1,25 @@
 //! Disk-streamed stereo playback, mixing, offline WAV export, and output device control.
 
+mod audition;
 mod device;
 mod engine;
 mod export;
+mod midi;
+mod piano;
 mod project;
+mod range_render;
 pub mod recording;
 mod render;
 mod streaming;
 
-use std::{error::Error, ops::Range};
+use std::{error::Error, ops::Range, sync::Arc};
 
 pub use cpal::DeviceId;
+
+pub use audition::{
+    AuditionCache, AuditionError, AuditionJob, AuditionPair, AuditionRate, AuditionReport,
+    AuditionSide, AuditionState, AuditionStatus,
+};
 
 pub use device::{
     BufferChoice, BufferSupport, DeviceCatalog, DeviceConfig, DeviceRecord, OutputChoice,
@@ -23,6 +32,7 @@ pub use export::{
     EXPORT_RATES_HZ, ExportDepth, ExportError, ExportJob, ExportJournal, ExportRun, ExportSettings,
     ExportSummary, LeftoverExport,
 };
+pub use midi::{MidiInputRoute, MidiInputSource, MidiMessage, MidiPort};
 pub use recording::{
     FrameSchedule, InputAccess, InputAccessError, InputChoice, InputConfig, InputMeter, InputRoute,
     InputSelectionError, InputSetup, RecordSchedule, RecordingDestination, RecordingEnd,
@@ -52,24 +62,65 @@ pub(crate) enum SourceChannels {
     Stereo,
 }
 
-/// A clip's range is absolute and half-open. Its source offset is relative to the original WAV.
-#[derive(Clone, Debug)]
+/// A clip's range is absolute and half-open.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClipPlan {
     pub id: u64,
-    pub media: MediaKey,
-    pub channels: SourceChannels,
     pub range_ticks: Range<u64>,
-    pub source_start_ticks: u64,
-    pub source_duration_ticks: u64,
+    pub source: ClipSource,
+    pub fades: FadePlan,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct FadePlan {
+    pub in_ticks: u64,
+    pub out_ticks: u64,
+    /// Parts of the outgoing crossfade before/after the end of this clip.
+    pub crossfade: Option<[u64; 2]>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ClipSource {
+    Wav {
+        media: MediaKey,
+        channels: SourceChannels,
+        source_start_ticks: u64,
+        source_duration_ticks: u64,
+    },
+    Piano(Arc<piano::PianoScore>),
 }
 
 const INVALID_SOURCE_RANGE: &str = "A WAV clip exceeds its source range.";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TrackKind {
+    Audio,
+    Instrument,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TrackPlan {
     pub id: u64,
+    pub kind: TrackKind,
     /// Sorted by start time, without overlap. Order determines dense clip slots.
     pub clips: Vec<ClipPlan>,
+}
+
+impl TrackPlan {
+    fn same_layout(old: &[Self], new: &[Self]) -> bool {
+        let identity = |track: &Self| (track.id, track.kind);
+        old.iter().map(identity).eq(new.iter().map(identity))
+    }
+
+    fn preserves_audio_slots(old: &[Self], new: &[Self]) -> bool {
+        old.iter()
+            .enumerate()
+            .filter(|(_, track)| track.kind == TrackKind::Audio)
+            .all(|(slot, old)| {
+                new.get(slot)
+                    .is_some_and(|new| new.kind == old.kind && new.id == old.id)
+            })
+    }
 }
 
 /// Immutable arrangement input. Track and clip IDs label status; neither is an array index.
@@ -156,8 +207,10 @@ pub enum AudioError {
     Time(#[from] foil_project::time::TimeError),
     #[error("{count} source tracks are required; Foil supports up to {MAX_TRACKS}")]
     TrackLimit { count: usize },
-    #[error("Import a WAV file or record a take to play.")]
+    #[error("Add a clip to play the project.")]
     Empty,
+    #[error("Turn off input monitoring before changing audio track slots.")]
+    ArrangementMonitoring,
     #[error("Output is muted. Resume output, then press Play.")]
     PanicLatched,
     #[error(transparent)]

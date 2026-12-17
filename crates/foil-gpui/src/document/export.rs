@@ -18,6 +18,8 @@ use crate::{
     theme::{MONO, unit},
 };
 
+mod midi_file;
+
 const DEPTHS: [ExportDepth; 3] = [ExportDepth::Pcm16, ExportDepth::Pcm24, ExportDepth::Float32];
 const DEFAULT_RATE_HZ: u32 = 48_000;
 /// Audio per background step; progress and cancellation are checked between steps.
@@ -48,7 +50,7 @@ struct ExportDialog {
     loop_only: bool,
     rate_hz: u32,
     depth: ExportDepth,
-    error: Option<SharedString>,
+    error: Option<Notice>,
     picking: bool,
 }
 
@@ -62,8 +64,8 @@ struct Running {
 }
 
 enum Outcome {
-    Finished(SharedString),
-    Failed(SharedString),
+    Finished(Notice),
+    Failed(Notice),
 }
 
 enum Step {
@@ -92,7 +94,7 @@ fn pick_depth(app: &mut FoilApp, depth: ExportDepth, _: &mut Window, cx: &mut Co
 
 impl FoilApp {
     pub(crate) fn exporting(&self) -> bool {
-        self.document.export.running.is_some()
+        self.document.export.running.is_some() || self.midi_export_stage().is_some()
     }
 
     pub(crate) fn allows_export(&self) -> bool {
@@ -125,7 +127,7 @@ impl FoilApp {
 
     pub(crate) fn close_export(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(dialog) = self.document.export.dialog.take() else {
-            return false;
+            return self.cancel_midi_export(cx);
         };
         if dialog.picking {
             self.document.export.task = None;
@@ -175,7 +177,10 @@ impl FoilApp {
         let job = match job {
             Ok(job) => job,
             Err(error) => {
-                dialog.error = Some(m::export_error(&error).into());
+                dialog.error = Some(match error {
+                    foil_audio::ExportError::Empty => m::EXPORT_EMPTY.into(),
+                    error => notice!(m::export_error, error = error => detail),
+                });
                 cx.notify();
                 return;
             }
@@ -197,7 +202,9 @@ impl FoilApp {
                         return;
                     }
                     Ok(Ok(None)) => {}
-                    Ok(Err(e)) => dialog.error = Some(m::picker_error(&e).into()),
+                    Ok(Err(e)) => {
+                        dialog.error = Some(notice!(m::picker_error, error = e => detail))
+                    }
                     Err(_) => dialog.error = Some(m::PICKER_LOST.into()),
                 }
                 cx.notify();
@@ -224,7 +231,9 @@ impl FoilApp {
         let file: SharedString = file_name(&path).into();
         // The file dialog confirmed replacing the chosen name, not the one with `.wav` added.
         if !has_extension && path.symlink_metadata().is_ok() {
-            self.document.export.outcome = Some(Outcome::Failed(m::export_exists(&file).into()));
+            self.document.export.outcome = Some(Outcome::Failed(
+                notice!(m::export_exists, captured_file = file => ref),
+            ));
             cx.notify();
             return;
         }
@@ -244,7 +253,7 @@ impl FoilApp {
         self.document.export.task = Some(cx.spawn_in(window, async move |view, cx| {
             let start = cx.background_spawn(async move { job.start(&path, journal.as_ref()) });
             let outcome = match start.await {
-                Err(error) => Outcome::Failed(m::export_file_error(&file, &error).into()),
+                Err(error) => Outcome::Failed(notice!(m::export_file_error, captured_file = file => ref, error = error => detail)),
                 Ok(mut run) => loop {
                     let done = run.done_frames();
                     let step = view
@@ -261,18 +270,18 @@ impl FoilApp {
                             break match cx.background_spawn(async move { run.discard() }).await {
                                 Ok(()) => Outcome::Finished(m::EXPORT_CANCELED.into()),
                                 Err(error) => {
-                                    Outcome::Failed(m::export_cancel_error(&file, &error).into())
+                                    Outcome::Failed(notice!(m::export_cancel_error, captured_file = file => ref, error = error => detail))
                                 }
                             };
                         }
                         Step::Continue if run.is_complete() => {
                             break match cx.background_spawn(async move { run.finish() }).await {
                                 Ok(summary) if summary.clipped() => Outcome::Finished(
-                                    m::exported_clipped(&file, peak_db(summary.peak)).into(),
+                                    notice!(m::exported_clipped, captured_file = file => ref, peak = peak_db(summary.peak) => copy),
                                 ),
-                                Ok(_) => Outcome::Finished(m::exported(&file).into()),
+                                Ok(_) => Outcome::Finished(notice!(m::exported, captured_file = file => ref)),
                                 Err(error) => {
-                                    Outcome::Failed(m::export_file_error(&file, &error).into())
+                                    Outcome::Failed(notice!(m::export_file_error, captured_file = file => ref, error = error => detail))
                                 }
                             };
                         }
@@ -284,7 +293,7 @@ impl FoilApp {
                                 Ok(next) => run = next,
                                 Err(error) => {
                                     break Outcome::Failed(
-                                        m::export_file_error(&file, &error).into(),
+                                        notice!(m::export_file_error, captured_file = file => ref, error = error => detail),
                                     );
                                 }
                             }
@@ -335,14 +344,15 @@ impl FoilApp {
         // The sweep is per launch, not per project: it continues if the project is replaced.
         cx.spawn(async move |view, cx| {
             let leftovers = sweep.await;
-            let Some(first) = leftovers.first() else {
+            let count = leftovers.len();
+            let Some(first) = leftovers.into_iter().next() else {
                 return;
             };
-            let message = m::leftover_exports(first, leftovers.len());
+            let message = notice!(m::leftover_exports, captured_first = first => ref, captured_count = count => copy);
             view.update(cx, |app, cx| {
                 let export = &mut app.document.export;
                 if export.running.is_none() {
-                    export.outcome = Some(Outcome::Failed(message.into()));
+                    export.outcome = Some(Outcome::Failed(message));
                     cx.notify();
                 }
             })
@@ -354,6 +364,10 @@ impl FoilApp {
     /// Refuses a command that would replace or close the project while an export runs.
     /// The refusal sits in the export status beside Cancel, where the way out is.
     pub(crate) fn refuse_during_export(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.midi_export_stage() == Some(MidiExportStage::Publishing) {
+            return true;
+        }
+        self.cancel_midi_export(cx);
         let Some(running) = &mut self.document.export.running else {
             return false;
         };
@@ -364,6 +378,9 @@ impl FoilApp {
 
     /// Stops at the next step boundary and removes the unfinished file.
     pub(crate) fn cancel_export(&mut self, cx: &mut Context<Self>) {
+        if self.cancel_midi_export(cx) {
+            return;
+        }
         if let Some(running) = &mut self.document.export.running
             && !running.canceling
         {
@@ -378,26 +395,33 @@ impl FoilApp {
     pub(crate) fn export_feedback(&self, compact: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let export = &self.document.export;
         let p = palette(cx);
+        if let Some(stage) = self.midi_export_stage() {
+            return self.midi_export_feedback(stage, compact, cx);
+        }
         if let Some(running) = &export.running {
             let label: SharedString = if running.canceling {
-                m::EXPORT_CANCELING.into()
+                m::EXPORT_CANCELING.text(cx).into()
             } else {
-                let progress =
-                    m::exporting(&running.file, running.done_frames, running.total_frames);
+                let progress = m::exporting(
+                    crate::messages::Locale::get(cx),
+                    &running.file,
+                    running.done_frames,
+                    running.total_frames,
+                );
                 if running.refused {
-                    format!("{progress} {}", m::EXPORT_BLOCKS).into()
+                    format!("{progress} {}", m::EXPORT_BLOCKS.text(cx)).into()
                 } else {
                     progress.into()
                 }
             };
             let action: SharedString = if running.canceling {
-                m::EXPORT_CANCELING.into()
+                m::EXPORT_CANCELING.text(cx).into()
             } else if running.refused {
-                m::EXPORT_BLOCKS.into()
+                m::EXPORT_BLOCKS.text(cx).into()
             } else if compact {
-                m::EXPORTING.into()
+                m::EXPORTING.text(cx).into()
             } else {
-                m::exporting_file(&running.file).into()
+                m::exporting_file(crate::messages::Locale::get(cx), &running.file).into()
             };
             // Neighbouring statuses shrink first; this text gives way only once they are gone.
             // The percentage and Cancel never shrink. Narrow windows cut the text, so hovering
@@ -405,7 +429,7 @@ impl FoilApp {
             let tip: SharedString = if running.canceling || running.refused {
                 action.clone()
             } else {
-                m::exporting_file(&running.file).into()
+                m::exporting_file(crate::messages::Locale::get(cx), &running.file).into()
             };
             let mut items = vec![
                 div()
@@ -439,9 +463,10 @@ impl FoilApp {
             items.push(
                 // A labelled button does not fit beside the percentage at 640 wide.
                 if compact {
-                    icon_button("export-cancel", IconName::Close, m::EXPORT_CANCEL)
+                    icon_button("export-cancel", IconName::Close, m::EXPORT_CANCEL.text(cx))
                 } else {
-                    button("export-cancel", m::CANCEL).accessibility_label(m::EXPORT_CANCEL)
+                    button("export-cancel", m::CANCEL.text(cx))
+                        .accessibility_label(m::EXPORT_CANCEL.text(cx))
                 }
                 .flex_none()
                 .tab_stop(true)
@@ -455,8 +480,8 @@ impl FoilApp {
             return Vec::new();
         };
         let (role, label) = match outcome {
-            Outcome::Finished(label) => (Role::Status, label.clone()),
-            Outcome::Failed(label) => (Role::Alert, label.clone()),
+            Outcome::Finished(label) => (Role::Status, label.render(cx)),
+            Outcome::Failed(label) => (Role::Alert, label.render(cx)),
         };
         vec![
             div()
@@ -467,6 +492,10 @@ impl FoilApp {
                 .min_w_0()
                 .truncate()
                 .text_color(p.secondary)
+                .tooltip({
+                    let label = label.clone();
+                    move |window, cx| Tooltip::new(label.clone()).build(window, cx)
+                })
                 .child(label)
                 .into_any_element(),
         ]
@@ -481,6 +510,7 @@ impl FoilApp {
         let loop_item = match &loop_region {
             Some(region) => (
                 transport::loop_bounds(
+                    crate::messages::Locale::get(cx),
                     tempo,
                     tempo.beat_at(region.start),
                     tempo.beat_at(region.end),
@@ -488,15 +518,19 @@ impl FoilApp {
                 range.is_some(),
                 Some(true),
             ),
-            None => (m::EXPORT_NO_LOOP.to_owned(), false, None),
+            None => (m::EXPORT_NO_LOOP.text(cx).to_owned(), false, None),
         };
         let range_label = if range.is_some() {
             loop_item.0.clone()
         } else {
-            m::EXPORT_WHOLE.to_owned()
+            m::EXPORT_WHOLE.text(cx).to_owned()
         };
         let range_items = vec![
-            (m::EXPORT_WHOLE.to_owned(), range.is_none(), Some(false)),
+            (
+                m::EXPORT_WHOLE.text(cx).to_owned(),
+                range.is_none(),
+                Some(false),
+            ),
             loop_item,
         ];
         let rate_items = EXPORT_RATES_HZ
@@ -513,7 +547,7 @@ impl FoilApp {
             .iter()
             .map(|&depth| {
                 (
-                    m::depth(depth).to_owned(),
+                    m::depth(crate::messages::Locale::get(cx), depth).to_owned(),
                     depth == dialog.depth,
                     Some(depth),
                 )
@@ -530,7 +564,7 @@ impl FoilApp {
                 .id("export-dialog")
                 .role(Role::Dialog)
                 .test_support()
-                .aria_label(m::EXPORT_TITLE)
+                .aria_label(m::EXPORT_TITLE.text(cx))
                 .child(
                     import_card(p)
                         .key_context("FoilExport")
@@ -546,11 +580,11 @@ impl FoilApp {
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(m::EXPORT_TITLE),
+                                .child(m::EXPORT_TITLE.text(cx)),
                         )
                         .child(choice_row(
                             "export-range",
-                            m::EXPORT_RANGE,
+                            m::EXPORT_RANGE.text(cx),
                             range_label,
                             range_items,
                             picking,
@@ -559,7 +593,7 @@ impl FoilApp {
                         ))
                         .child(choice_row(
                             "export-rate",
-                            output::RATE,
+                            output::RATE.text(cx),
                             output::rate(dialog.rate_hz),
                             rate_items,
                             picking,
@@ -568,8 +602,8 @@ impl FoilApp {
                         ))
                         .child(choice_row(
                             "export-depth",
-                            m::EXPORT_DEPTH,
-                            m::depth(dialog.depth).to_owned(),
+                            m::EXPORT_DEPTH.text(cx),
+                            m::depth(crate::messages::Locale::get(cx), dialog.depth).to_owned(),
                             depth_items,
                             picking,
                             pick_depth,
@@ -578,29 +612,34 @@ impl FoilApp {
                         .child(
                             div()
                                 .text_color(p.secondary)
-                                .child(m::export_length(&length)),
+                                .child(m::export_length(crate::messages::Locale::get(cx), &length)),
                         )
-                        .when_some(dialog.error.clone(), |card, error| {
-                            card.child(
-                                div()
-                                    .id("export-error")
-                                    .role(Role::Alert)
-                                    .test_support()
-                                    .aria_label(error.clone())
-                                    .child(error),
-                            )
-                        })
+                        .when_some(
+                            dialog.error.as_ref().map(|error| error.render(cx)),
+                            |card, error| {
+                                card.child(
+                                    div()
+                                        .id("export-error")
+                                        .role(Role::Alert)
+                                        .test_support()
+                                        .aria_label(error.clone())
+                                        .child(error),
+                                )
+                            },
+                        )
                         .child(
                             row()
                                 .gap_2()
                                 .justify_end()
-                                .child(button("export-close", m::CANCEL).tab_stop(true).on_click(
-                                    cx.listener(|app, _, window, cx| {
-                                        app.close_export(window, cx);
-                                    }),
-                                ))
                                 .child(
-                                    button("export-start", m::EXPORT_START)
+                                    button("export-close", m::CANCEL.text(cx))
+                                        .tab_stop(true)
+                                        .on_click(cx.listener(|app, _, window, cx| {
+                                            app.close_export(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    button("export-start", m::EXPORT_START.text(cx))
                                         .tab_stop(true)
                                         .primary()
                                         .disabled(picking)

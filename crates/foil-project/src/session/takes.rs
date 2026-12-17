@@ -173,6 +173,17 @@ pub struct RecordDelta {
 }
 
 impl RecordDelta {
+    pub(super) fn next_record_ids(&self, session: &Session) -> (u64, u64) {
+        (
+            self.clips
+                .as_ref()
+                .map_or(session.next_clip, ClipDelta::next_clip_id),
+            self.takes
+                .last()
+                .map_or(session.next_take, |take| take.id.get() + 1),
+        )
+    }
+
     pub(crate) fn rebase_recordings(delta: &mut Arc<Self>, changes: &RecordingRebases<'_>) {
         if delta
             .media
@@ -236,6 +247,19 @@ impl Session {
             .collect())
     }
 
+    /// Counts new hard cuts and clips losing existing fades in the proposed comp.
+    pub fn preview_comp_fades(
+        &self,
+        selection: &CompSelection,
+    ) -> Result<(usize, usize), EditError> {
+        Ok(self
+            .prepare_comp(selection)?
+            .and_then(|delta| delta.clips)
+            .map_or((0, 0), |clips| {
+                (clips.hard_cut_count(), clips.fade_changes().len())
+            }))
+    }
+
     fn resolve_comp(&self, selection: &CompSelection) -> Result<Vec<&Take>, EditError> {
         if self.is_demo() {
             return Err(EditError::Unavailable);
@@ -272,7 +296,7 @@ impl Session {
             .map(|&id| {
                 let track = self
                     .channel(id)
-                    .filter(|_| matches!(id, ChannelId::Audio(_)))
+                    .filter(|track| track.is_audio_track())
                     .ok_or(EditError::TrackBounds)?;
                 if !seen.insert(id) {
                     return Err(EditError::Invalid);
@@ -341,10 +365,7 @@ impl Session {
             source_start,
         } in tracks
         {
-            if !matches!(track, ChannelId::Audio(_))
-                || self.channel(track).is_none()
-                || !seen.insert(track)
-            {
+            if !self.channel(track).is_some_and(Channel::is_audio_track) || !seen.insert(track) {
                 return Err(EditError::InvalidRecordingTrack(track));
             }
             if source.format() != PcmFormat::F32 {
@@ -442,8 +463,12 @@ impl Session {
 
     pub(super) fn write_record_delta(&mut self, delta: &RecordDelta, forward: bool) {
         if forward {
-            self.media.extend(delta.media.iter().cloned());
-            self.takes.extend(delta.takes.iter().cloned());
+            if !delta.media.is_empty() {
+                Arc::make_mut(&mut self.media).extend(delta.media.iter().cloned());
+            }
+            if !delta.takes.is_empty() {
+                Arc::make_mut(&mut self.takes).extend(delta.takes.iter().cloned());
+            }
             if let Some(media) = delta.media.last() {
                 self.next_media = self.next_media.max(media.id.get() + 1);
             }
@@ -458,8 +483,14 @@ impl Session {
                 self.write_clips(clips, false);
             }
             // Later references have already been undone; only remove this edit's additions.
-            self.takes.truncate(self.takes.len() - delta.takes.len());
-            self.media.truncate(self.media.len() - delta.media.len());
+            if !delta.takes.is_empty() {
+                let takes = Arc::make_mut(&mut self.takes);
+                takes.truncate(takes.len() - delta.takes.len());
+            }
+            if !delta.media.is_empty() {
+                let media = Arc::make_mut(&mut self.media);
+                media.truncate(media.len() - delta.media.len());
+            }
         }
     }
 }

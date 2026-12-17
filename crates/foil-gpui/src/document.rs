@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     io,
     path::{Path, PathBuf},
     sync::{
@@ -10,12 +10,17 @@ use std::{
 };
 
 use foil_project::session::{
-    MediaId, Session, SourceInfo, TakeKind,
-    storage::{self, SaveTarget, StorageError},
+    Session,
+    storage::{self, MediaRelocation, SaveTarget, StorageError},
 };
 use gpui_kit::{prelude::*, *};
 
-use crate::{arrange::FoilApp, import::check_file, messages::project as m, theme::palette};
+use crate::{
+    arrange::FoilApp,
+    import::check_file,
+    messages::{Notice, notice, project as m},
+    theme::palette,
+};
 
 mod collect;
 mod export;
@@ -38,6 +43,7 @@ actions!(
         LocateMissingMedia,
         CollectMedia,
         ExportWav,
+        ExportMidi,
         CancelExport,
         StartExport
     ]
@@ -68,13 +74,14 @@ pub(crate) struct DocumentState {
     awaiting_user: bool,
     task: Option<Task<()>>,
     pub(crate) prompt: Option<Task<()>>,
-    pub(crate) status: Option<SharedString>,
+    pub(crate) status: Option<Notice>,
     missing: Option<MissingDialog>,
     export: ExportState,
     trap: FocusHandle,
     pub(crate) autosave: Option<Task<()>>,
     autosave_failed: bool,
     recovery_io: Option<async_channel::Receiver<()>>,
+    recovery_generation: u64,
     protected_recovery: HashSet<PathBuf>,
     recording_recovery: RecordingRecovery,
     canceled: Arc<AtomicBool>,
@@ -96,6 +103,7 @@ impl DocumentState {
             autosave: None,
             autosave_failed: false,
             recovery_io: None,
+            recovery_generation: 0,
             protected_recovery: HashSet::new(),
             recording_recovery: RecordingRecovery::default(),
             canceled: Arc::new(AtomicBool::new(false)),
@@ -133,14 +141,14 @@ impl Drop for DocumentState {
 }
 
 pub(crate) enum RecordingSnapshotFailure {
-    Write(String),
-    Release(String),
+    Write(Notice),
+    Release(Notice),
 }
 
-impl std::fmt::Display for RecordingSnapshotFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl RecordingSnapshotFailure {
+    pub(crate) fn notice(self) -> Notice {
         match self {
-            Self::Write(message) | Self::Release(message) => formatter.write_str(message),
+            Self::Write(message) | Self::Release(message) => message,
         }
     }
 }
@@ -148,9 +156,18 @@ impl std::fmt::Display for RecordingSnapshotFailure {
 pub(crate) enum Busy {
     Saving,
     Opening,
+    Version,
     RecoveringRecording,
     Locating,
     Collecting { done: usize, total: usize },
+    ExportingMidi(MidiExportStage),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MidiExportStage {
+    Checking,
+    Writing,
+    Publishing,
 }
 
 #[derive(Clone, Copy)]
@@ -170,7 +187,7 @@ struct RequestId {
 
 fn project_stem(path: Option<&Path>) -> Cow<'_, str> {
     path.and_then(Path::file_stem)
-        .map_or(Cow::Borrowed(m::UNTITLED), |name| name.to_string_lossy())
+        .map_or(Cow::Borrowed("Untitled"), |name| name.to_string_lossy())
 }
 
 impl FoilApp {
@@ -190,8 +207,13 @@ impl FoilApp {
             && self.session.origin() == id.origin
     }
 
+    pub(crate) fn version_pending(&self) -> bool {
+        matches!(self.document.busy, Some(Busy::Version))
+    }
+
     pub(crate) fn allows_document(&self) -> bool {
         !self.session.is_demo()
+            && !self.version_dialog_open()
             && !self.recording_busy()
             && !self.recording_modal()
             && !self.replacing()
@@ -209,13 +231,21 @@ impl FoilApp {
         project_stem(self.document.path.as_deref())
     }
 
-    pub(crate) fn project_title(&self) -> String {
-        m::title(&self.project_name(), self.session.dirty())
+    pub(crate) fn project_title(&self, cx: &App) -> String {
+        let name = self.document.path.as_deref().map_or_else(
+            || Cow::Borrowed(m::UNTITLED.text(cx)),
+            |path| project_stem(Some(path)),
+        );
+        m::title(
+            crate::messages::Locale::get(cx),
+            &name,
+            self.session.dirty(),
+        )
     }
 
-    pub(crate) fn sync_title(&self, window: &mut Window) {
+    pub(crate) fn sync_title(&self, window: &mut Window, cx: &App) {
         if !self.session.is_demo() {
-            window.set_window_title(&self.project_title());
+            window.set_window_title(&self.project_title(cx));
             window.set_window_edited(self.session.dirty());
         }
     }
@@ -229,20 +259,30 @@ impl FoilApp {
         let (id, role, label) = match busy {
             Some(busy) => {
                 let label = match busy {
-                    Busy::Saving => m::SAVING.into(),
-                    Busy::Opening => m::OPENING.into(),
-                    Busy::RecoveringRecording => crate::messages::recording::RECOVERING.into(),
-                    Busy::Locating => m::LOCATING.into(),
-                    Busy::Collecting { done, total } => m::collecting(*done, *total).into(),
+                    Busy::Saving => m::SAVING.text(cx).into(),
+                    Busy::Opening => m::OPENING.text(cx).into(),
+                    Busy::Version => crate::messages::history::WRITING_RECOVERY.text(cx).into(),
+                    Busy::RecoveringRecording => {
+                        crate::messages::recording::RECOVERING.text(cx).into()
+                    }
+                    Busy::Locating => m::LOCATING.text(cx).into(),
+                    Busy::ExportingMidi(_) => return None, // Rendered beside the export cancel action.
+                    Busy::Collecting { done, total } => {
+                        m::collecting(crate::messages::Locale::get(cx), *done, *total).into()
+                    }
                 };
                 ("project-progress", Role::Status, label)
             }
             None if self.recording_save_pending() => (
                 "save-pending",
                 Role::Status,
-                crate::messages::recording::SAVE_PENDING.into(),
+                crate::messages::recording::SAVE_PENDING.text(cx).into(),
             ),
-            None => ("project-status", Role::Alert, self.document.status.clone()?),
+            None => (
+                "project-status",
+                Role::Alert,
+                self.document.status.as_ref()?.render(cx),
+            ),
         };
         Some(
             div()
@@ -327,7 +367,9 @@ impl FoilApp {
                             app.document.status = None;
                         }
                     }
-                    Ok(Err(e)) => app.document.status = Some(m::picker_error(&e).into()),
+                    Ok(Err(e)) => {
+                        app.document.status = Some(notice!(m::picker_error, error = e => detail))
+                    }
                     Err(_) => app.document.status = Some(m::PICKER_LOST.into()),
                 }
                 app.document.clear_request();
@@ -348,32 +390,18 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) {
         let point = self.session.save_point();
-        let revision = self.session.revision();
         let file = match self.session.to_project_file() {
-            Ok(file) => file,
+            Ok(file) => file.with_media_home(self.document.path.as_deref().and_then(Path::parent)),
             Err(e) => {
                 self.document.clear_request();
-                self.document.status = Some(m::save_error(&self.project_name(), &e).into());
+                self.document.status = Some(
+                    notice!(m::save_error, name = self.project_name().into_owned() => ref, error = e => ref),
+                );
                 self.recording_recovery_save_aborted(next, window, cx);
                 cx.notify();
                 return;
             }
         };
-        let mut fingerprints = BTreeMap::new();
-        for take in self
-            .session
-            .takes()
-            .iter()
-            .filter(|take| take.kind() == TakeKind::Recorded)
-        {
-            fingerprints.entry(take.media()).or_insert_with(|| {
-                self.session
-                    .media(take.media())
-                    .expect("recorded take has media")
-                    .fingerprint()
-                    .clone()
-            });
-        }
         let as_new = matches!(target, SaveTarget::New(_));
         let write = cx.background_spawn(async move {
             storage::save_with_recordings(file, target, |path| {
@@ -389,14 +417,14 @@ impl FoilApp {
                 match result {
                     Ok((path, relocated)) => {
                         let cleanup = app.clean_saved_recovery(&path, as_new, cx);
-                        if revision == app.session.revision() && !relocated.is_empty() {
-                            app.rebase_saved_recordings(fingerprints, relocated, window, cx);
+                        if !relocated.is_empty() {
+                            app.rebase_saved_recordings(&relocated, window, cx);
                         }
                         app.session.mark_saved(point);
                         app.document.path = Some(path);
                         app.document.status = None;
                         app.document.autosave_failed = false;
-                        app.sync_title(window);
+                        app.sync_title(window, cx);
                         if app.session.dirty() {
                             app.schedule_autosave(window, cx);
                         }
@@ -405,7 +433,7 @@ impl FoilApp {
                     }
                     Err(e) => {
                         app.document.clear_request();
-                        app.document.status = Some(m::save_error(&app.project_name(), &e).into());
+                        app.document.status = Some(notice!(m::save_error, name = app.project_name().into_owned() => ref, error = e => ref));
                         app.recording_recovery_save_aborted(next, window, cx);
                         cx.notify();
                         None
@@ -429,7 +457,7 @@ impl FoilApp {
                     app.proceed(next, window, cx);
                 }
                 if let Some(error) = error {
-                    app.document.status = Some(m::discard_error(&error).into());
+                    app.document.status = Some(notice!(m::discard_error, error = error => detail));
                 }
                 cx.notify();
             })
@@ -440,22 +468,12 @@ impl FoilApp {
 
     fn rebase_saved_recordings(
         &mut self,
-        mut fingerprints: BTreeMap<MediaId, SourceInfo>,
-        relocated: Vec<(MediaId, SourceInfo)>,
+        relocated: &[MediaRelocation],
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let changes: Vec<_> = relocated
-            .into_iter()
-            .map(|(id, verified)| {
-                let before = fingerprints
-                    .remove(&id)
-                    .expect("saved recording was snapshotted");
-                (id, before, verified)
-            })
-            .collect();
         let structure = self.session.structure_revision();
-        self.session.rebase_recordings(&changes);
+        self.session.rebase_recordings(relocated);
         if self.session.structure_revision() != structure {
             let range = self.audio_loop();
             if let Some(audio) = &mut self.audio {
@@ -471,7 +489,10 @@ impl FoilApp {
     }
 
     pub(crate) fn request(&mut self, next: Next, window: &mut Window, cx: &mut Context<Self>) {
-        if self.refuse_during_recording(cx) || self.refuse_during_export(cx) {
+        if self.version_pending()
+            || self.refuse_during_recording(cx)
+            || self.refuse_during_export(cx)
+        {
             return;
         }
         if !self.session.dirty() {
@@ -484,22 +505,24 @@ impl FoilApp {
         }
         let origin = self.session.origin();
         let revision = self.session.revision();
-        let detail =
-            self.recording_archive(cx)
-                .map_or(Cow::Borrowed(m::SAVE_CHANGES_DETAIL), |path| {
-                    Cow::Owned(crate::messages::recording::archive_reminder(
-                        m::SAVE_CHANGES_DETAIL,
-                        &path,
-                    ))
-                });
+        let detail = self.recording_archive(cx).map_or(
+            Cow::Borrowed(m::SAVE_CHANGES_DETAIL.text(cx)),
+            |path| {
+                Cow::Owned(crate::messages::recording::archive_reminder(
+                    crate::messages::Locale::get(cx),
+                    m::SAVE_CHANGES_DETAIL.text(cx),
+                    &path,
+                ))
+            },
+        );
         let response = window.prompt(
             PromptLevel::Warning,
-            &m::save_changes_title(&self.project_name()),
+            &m::save_changes_title(crate::messages::Locale::get(cx), &self.project_name()),
             Some(&detail),
             &[
-                PromptButton::new(m::SAVE),
-                PromptButton::new(m::DONT_SAVE),
-                PromptButton::cancel(m::CANCEL),
+                PromptButton::new(m::SAVE.text(cx)),
+                PromptButton::new(m::DONT_SAVE.text(cx)),
+                PromptButton::cancel(m::CANCEL.text(cx)),
             ],
             cx,
         );
@@ -521,7 +544,7 @@ impl FoilApp {
                         }
                         _ if matches!(next, Next::RecoverRecording) => {
                             app.recording_recovery_failed(
-                                crate::messages::recording::CANCELED,
+                                crate::messages::recording::CANCELED.into(),
                                 window,
                                 cx,
                             );
@@ -546,9 +569,8 @@ impl FoilApp {
             let error = self
                 .document
                 .status
-                .as_deref()
-                .unwrap_or(crate::messages::recording::CANCELED)
-                .to_owned();
+                .clone()
+                .unwrap_or_else(|| crate::messages::recording::CANCELED.into());
             self.recording_recovery_failed(error, window, cx);
         }
     }
@@ -557,6 +579,7 @@ impl FoilApp {
         match next {
             Next::Close => {
                 self.import.cancel();
+                self.assistant.close(window, cx);
                 window.remove_window();
             }
             Next::New => self.replace_session(Session::empty(), None, window, cx),
@@ -571,7 +594,7 @@ impl FoilApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(m::OPEN_PICKER.into()),
+            prompt: Some(m::OPEN_PICKER.text(cx).into()),
         });
         self.document.awaiting_user = true;
         self.document.task = Some(cx.spawn_in(window, async move |view, cx| {
@@ -595,7 +618,9 @@ impl FoilApp {
                         }
                     }
                     Ok(Ok(None)) => {}
-                    Ok(Err(e)) => app.document.status = Some(m::picker_error(&e).into()),
+                    Ok(Err(e)) => {
+                        app.document.status = Some(notice!(m::picker_error, error = e => detail))
+                    }
                     Err(_) => app.document.status = Some(m::PICKER_LOST.into()),
                 }
                 app.document.clear_request();
@@ -611,7 +636,7 @@ impl FoilApp {
         id: RequestId,
         path: PathBuf,
         recovery: Option<PathBuf>,
-        notice: Option<SharedString>,
+        notice: Option<Notice>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -621,9 +646,9 @@ impl FoilApp {
                 Err(error) => return (path, None, Err(error.into())),
             };
             let result =
-                storage::read_project(recovery.as_deref().unwrap_or(&canonical)).map(|file| {
-                    let sources = file.resolve_media(canonical.parent(), |p| check_file(p).ok());
-                    (canonical, file, sources)
+                storage::read_project(recovery.as_deref().unwrap_or(&canonical)).and_then(|file| {
+                    let session = file.open(canonical.parent(), |p| check_file(p).ok())?;
+                    Ok((canonical, session))
                 });
             (path, recovery, result)
         });
@@ -633,10 +658,6 @@ impl FoilApp {
                 if !app.open_request_current(id, cx) {
                     return;
                 }
-                let result = result.and_then(|(path, file, sources)| {
-                    let session = Session::from_project_file(file, path.parent(), sources)?;
-                    Ok((path, session))
-                });
                 match (result, recovery) {
                     (Ok((path, mut session)), recovery) => {
                         if recovery.is_some() {
@@ -656,8 +677,11 @@ impl FoilApp {
                     (Err(e), None) => {
                         app.document.clear_request();
                         let name = crate::messages::import::file_name(&chosen);
-                        let status = m::with_notice(m::open_error(&name, &e), notice.as_deref());
-                        app.document.status = Some(status.into());
+                        let error = format!("{e:#}");
+                        app.document.status = Some(Notice::formatted(move |locale| {
+                            let notice = notice.as_ref().map(|notice| notice.in_locale(locale));
+                            m::with_notice(m::open_error(locale, &name, &error), notice.as_deref())
+                        }));
                         cx.notify();
                     }
                 }

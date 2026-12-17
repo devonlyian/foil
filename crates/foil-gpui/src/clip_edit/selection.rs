@@ -56,8 +56,10 @@ impl FoilApp {
         editing.primary = next_primary;
         editing.range = range;
         self.selected = channel;
+        self.reconcile_piano();
         self.sync_take_track();
         self.close_clip_editor(window);
+        self.refresh_music_comparison(cx);
     }
 
     fn close_clip_editor(&mut self, window: &Window) {
@@ -211,6 +213,9 @@ impl FoilApp {
         let prior_selection = editing.selection.as_ref();
         let lost_primary = prior_primary.is_some_and(|id| self.time.clip(id).is_none());
         let (selection, focus_header, should_focus) = match delta {
+            Some(delta) if matches!(delta.action(), ClipAction::Fade | ClipAction::Crossfade) => {
+                return;
+            }
             Some(delta) if !undo && delta.action() == ClipAction::Comp => {
                 let ids: Vec<_> = delta
                     .result_ids()

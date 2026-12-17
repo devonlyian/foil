@@ -3,7 +3,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, BufReader, BufWriter, Read, Seek, Write},
     path::Component,
     sync::atomic::AtomicBool,
 };
@@ -11,6 +11,8 @@ use std::{
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::midi::{MidiCc, MidiNote, MidiTake, MidiTakeClip};
+use super::versions::{Counters, SongSnapshot, VersionBook};
 use super::*;
 use crate::time::SUPPORTED_SAMPLE_RATES_HZ;
 
@@ -18,14 +20,141 @@ pub const EXTENSION: &str = "foil";
 pub const RECOVERY_EXTENSION: &str = "foil-recovery";
 pub const MEDIA_DIR: &str = "media";
 const FORMAT: &str = "foil-project";
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const RECORDINGS_DIR: &str = "recordings";
 
+mod versions;
+use versions::{CapturedVersions, VersionWire};
+
+/// A cheap in-memory capture, or a decoded project file awaiting media resolution.
+#[derive(Debug, Clone)]
+pub struct ProjectFile(ProjectContents, Option<PathBuf>);
+
+#[derive(Debug, Clone)]
+enum ProjectContents {
+    Captured(SongSnapshot, Arc<CapturedVersions>),
+    Wire(Box<ProjectWire>),
+}
+
+impl Serialize for ProjectFile {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.0 {
+            ProjectContents::Wire(wire) => wire.serialize(serializer),
+            ProjectContents::Captured(song, versions) => versions
+                .encode(song)
+                .map_err(serde::ser::Error::custom)?
+                .serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ProjectFile {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        ProjectWire::deserialize(deserializer).map(Self::wire)
+    }
+}
+
+impl PartialEq for ProjectFile {
+    fn eq(&self, other: &Self) -> bool {
+        serde_json::to_vec(self)
+            .ok()
+            .zip(serde_json::to_vec(other).ok())
+            .is_some_and(|(a, b)| a == b)
+    }
+}
+
+impl ProjectFile {
+    fn wire(wire: ProjectWire) -> Self {
+        Self(ProjectContents::Wire(Box::new(wire)), None)
+    }
+
+    pub(super) fn capture(song: SongSnapshot, book: &VersionBook) -> Result<Self, StorageError> {
+        let versions = CapturedVersions::new(book, &song);
+        versions.validate_paths(&song)?;
+        Ok(Self(
+            ProjectContents::Captured(song, Arc::new(versions)),
+            None,
+        ))
+    }
+
+    fn into_wire(self) -> Result<ProjectWire, StorageError> {
+        match self.0 {
+            ProjectContents::Wire(wire) => Ok(*wire),
+            ProjectContents::Captured(song, versions) => versions.encode(&song),
+        }
+    }
+
+    fn into_publish_wire(self) -> Result<ProjectWire, StorageError> {
+        // Captures come from already validated model edits. Wire input can come
+        // from Deserialize as well as read_project, so validate its arrangements
+        // before copying any media or staging a replacement.
+        if matches!(self.0, ProjectContents::Wire(_)) {
+            self.clone().open(self.1.as_deref(), |_| None)?;
+        }
+        self.into_wire()
+    }
+
+    /// Identifies the original project media directory when creating a Save As copy.
+    pub fn with_media_home(mut self, project_dir: Option<&Path>) -> Self {
+        self.1 = project_dir.map(Path::to_owned);
+        self
+    }
+
+    /// Resolves every version's media and opens the document using the same order.
+    pub fn open(
+        self,
+        project_dir: Option<&Path>,
+        mut probe: impl FnMut(&Path) -> Option<SourceInfo>,
+    ) -> Result<Session, StorageError> {
+        let file = match self.0 {
+            ProjectContents::Wire(_) => self,
+            ProjectContents::Captured(..) => Self::wire(self.into_wire()?),
+        };
+        let mut probed = HashMap::new();
+        let sources = file.resolve_media(project_dir, |path| {
+            if let Some(source) = probed.get(path) {
+                return Option::<SourceInfo>::clone(source);
+            }
+            let source = probe(path);
+            probed.insert(path.to_owned(), source.clone());
+            source
+        });
+        Session::from_project_file(file, project_dir, sources)
+    }
+
+    /// Active entries first, then historical media objects in ascending object-key order.
+    pub fn resolve_media(
+        &self,
+        project_dir: Option<&Path>,
+        mut probe: impl FnMut(&Path) -> Option<SourceInfo>,
+    ) -> Vec<Option<SourceInfo>> {
+        let captured;
+        let wire = match &self.0 {
+            ProjectContents::Wire(wire) => wire.as_ref(),
+            ProjectContents::Captured(song, versions) => {
+                // Only media keys are needed here. The capture already checked path encoding.
+                captured = versions.media_layout(song);
+                return captured
+                    .0
+                    .iter()
+                    .chain(captured.1.values())
+                    .map(|entry| entry.resolve_source(project_dir, &mut probe))
+                    .collect();
+            }
+        };
+        wire.media
+            .iter()
+            .chain(wire.versions.iter().flat_map(VersionWire::media_entries))
+            .map(|entry| entry.resolve_source(project_dir, &mut probe))
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ProjectFile {
+struct ProjectWire {
     format: String,
     format_version: u32,
     saved_with: String,
@@ -50,9 +179,45 @@ pub struct ProjectFile {
         skip_serializing_if = "Option::is_none"
     )]
     takes: Option<Vec<TakeEntry>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    next_event_id: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    midi_clips: Option<Vec<MidiClipEntry>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    midi_takes: Option<Vec<MidiTakeEntry>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    crossfades: Option<Vec<CrossfadeEntry>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    approvals: Option<Vec<super::proposal::ApprovalRecord>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    versions: Option<VersionWire>,
 }
 
-// Version 1 did not have these keys. An explicitly present null is not an absent key.
+// Version-specific keys distinguish explicit null from absence.
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     value: D,
 ) -> Result<Option<T>, D::Error> {
@@ -65,9 +230,9 @@ struct MediaEntry {
     id: u64,
     relative_path: Option<String>,
     absolute_path: String,
-    // A live snapshot can reject sources changed since they were loaded. This is not saved.
+    // Keep the in-memory fingerprint for path rebases. It is not project data.
     #[serde(skip)]
-    recording_modified: Option<SystemTime>,
+    fingerprints: Vec<MediaSource>,
     byte_len: u64,
     sample_rate_hz: u32,
     channels: u16,
@@ -118,6 +283,160 @@ struct TrackEntry {
     pan: f32,
     muted: bool,
     solo: bool,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    instrument: Option<Option<InstrumentEntry>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum InstrumentEntry {
+    #[serde(rename = "foil.piano")]
+    Piano,
+}
+
+impl InstrumentEntry {
+    const fn display_name(self) -> &'static str {
+        match self {
+            Self::Piano => PIANO_NAME,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MidiClipEntry {
+    id: u64,
+    track: u64,
+    name: String,
+    start_pulse: u64,
+    length_pulses: u64,
+    velocity_percent: u16,
+    notes: Vec<MidiNote>,
+    cc: Vec<MidiCc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MidiTakeEntry {
+    id: u64,
+    track: u64,
+    start_pulse: u64,
+    length_pulses: u64,
+    kind: TakeKindEntry,
+    midi_clips: Vec<MidiClipEntry>,
+}
+
+impl MidiTakeEntry {
+    fn from_take(take: &MidiTake) -> Self {
+        let ChannelId::Track(track) = take.track() else {
+            unreachable!("MIDI take instrument track");
+        };
+        let pulses = take.pulse_range();
+        Self {
+            id: take.id().get(),
+            track,
+            start_pulse: pulses.start,
+            length_pulses: pulses.end - pulses.start,
+            kind: take.kind().into(),
+            midi_clips: take
+                .clips()
+                .iter()
+                .map(|clip| {
+                    let ClipId::Project(id) = clip.id() else {
+                        unreachable!("MIDI take source clip ID");
+                    };
+                    let source = clip.pulse_range();
+                    MidiClipEntry {
+                        id,
+                        track,
+                        name: clip.name().to_owned(),
+                        start_pulse: source.start - pulses.start,
+                        length_pulses: source.end - source.start,
+                        velocity_percent: clip.velocity_percent(),
+                        notes: clip.phrase().notes().to_vec(),
+                        cc: clip.phrase().cc().to_vec(),
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    fn into_take(
+        self,
+        tempo: TempoMap,
+        next_clip: u64,
+        next_event: u64,
+    ) -> Result<MidiTake, StorageError> {
+        let invalid = StorageError::Invalid("invalid MIDI take bounds");
+        midi::span(tempo, self.start_pulse, self.length_pulses).map_err(|_| invalid)?;
+        let mut clips = Vec::with_capacity(self.midi_clips.len());
+        // Source IDs can recur in the arrangement and in other lanes, but
+        // each lane preserves the unambiguous IDs of its own source clips.
+        let mut clip_ids = HashSet::new();
+        let mut event_ids = HashSet::new();
+        let mut previous_end = 0;
+        for clip in self.midi_clips {
+            if clip.track != self.track
+                || clip.id >= next_clip
+                || !clip_ids.insert(clip.id)
+                || clip
+                    .notes
+                    .iter()
+                    .map(|note| note.id)
+                    .chain(clip.cc.iter().map(|point| point.id))
+                    .any(|id| id.0 >= next_event || !event_ids.insert(id))
+            {
+                return Err(StorageError::Invalid(
+                    "invalid MIDI take source ID or track",
+                ));
+            }
+            if !valid_param(
+                Param::Velocity(ClipId::Project(clip.id)),
+                f32::from(clip.velocity_percent),
+            ) {
+                return Err(StorageError::Invalid(
+                    "MIDI take source velocity out of range",
+                ));
+            }
+            let end = clip
+                .start_pulse
+                .checked_add(clip.length_pulses)
+                .filter(|&end| end <= self.length_pulses && end > clip.start_pulse)
+                .ok_or(StorageError::Invalid("invalid MIDI take source bounds"))?;
+            if clip.start_pulse < previous_end {
+                return Err(StorageError::Invalid(
+                    "MIDI take source clips overlap or are out of order",
+                ));
+            }
+            previous_end = end;
+            let phrase = MidiPhrase::from_ordered(clip.notes, clip.cc, clip.length_pulses)
+                .map_err(|_| StorageError::Invalid("invalid MIDI take events"))?;
+            clips.push(MidiTakeClip {
+                id: ClipId::Project(clip.id),
+                name: Arc::from(clip.name),
+                pulses: self.start_pulse + clip.start_pulse..self.start_pulse + end,
+                velocity_percent: clip.velocity_percent,
+                phrase: Arc::new(phrase),
+            });
+        }
+        if self.kind == TakeKindEntry::Recorded
+            && clips
+                .iter()
+                .all(|clip| clip.phrase().notes().is_empty() && clip.phrase().cc().is_empty())
+        {
+            return Err(StorageError::Invalid("recorded MIDI take has no events"));
+        }
+        Ok(MidiTake {
+            id: TakeId(self.id),
+            track: ChannelId::Track(self.track),
+            pulses: self.start_pulse..self.start_pulse + self.length_pulses,
+            kind: self.kind.into(),
+            clips,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -145,6 +464,27 @@ struct ClipEntry {
         skip_serializing_if = "Option::is_none"
     )]
     take_id: Option<Option<u64>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    fade_in_ticks: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    fade_out_ticks: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CrossfadeEntry {
+    left: u64,
+    right: u64,
+    before_ticks: u64,
+    after_ticks: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -165,6 +505,24 @@ struct TakeEntry {
 enum TakeKindEntry {
     Recorded,
     Original,
+}
+
+impl From<TakeKind> for TakeKindEntry {
+    fn from(kind: TakeKind) -> Self {
+        match kind {
+            TakeKind::Recorded => Self::Recorded,
+            TakeKind::Original => Self::Original,
+        }
+    }
+}
+
+impl From<TakeKindEntry> for TakeKind {
+    fn from(kind: TakeKindEntry) -> Self {
+        match kind {
+            TakeKindEntry::Recorded => Self::Recorded,
+            TakeKindEntry::Original => Self::Original,
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -193,6 +551,10 @@ pub enum StorageError {
     RecordingChanged(PathBuf),
     #[error("A different file already exists at {}. Choose another project folder or rename the conflicting file", .0.display())]
     RecordingConflict(PathBuf),
+    #[error("A different backup already exists at {}. Use Save As to keep both files.", .0.display())]
+    UpgradeBackupConflict(PathBuf),
+    #[error("The recovery was published, but the directory could not be synchronized: {0}")]
+    RecoverySync(#[source] io::Error),
 }
 
 pub enum SaveTarget {
@@ -205,40 +567,44 @@ impl Session {
         if self.is_demo() {
             return Err(StorageError::Demo);
         }
+        Ok(ProjectFile::capture(self.song_snapshot(), &self.versions)?
+            .with_media_home(self.media_home.as_deref()))
+    }
+
+    pub fn from_project_file(
+        file: ProjectFile,
+        project_dir: Option<&Path>,
+        mut sources: Vec<Option<SourceInfo>>,
+    ) -> Result<Session, StorageError> {
+        let mut file = file.into_wire()?;
+        file.upgrade()?;
+        let versions = file.versions.take();
+        let object_media = versions.as_ref().map_or(0, VersionWire::media_count);
+        if sources.len() != file.media.len() + object_media {
+            return Err(StorageError::Invalid("media list does not match"));
+        }
+        let object_sources = sources.split_off(file.media.len());
+        let mut session = file.into_session(project_dir, sources)?;
+        session.media_home = project_dir.map(Path::to_owned);
+        if let Some(versions) = versions {
+            versions.install(&mut session, project_dir, object_sources)?;
+        }
+        Ok(session)
+    }
+}
+
+impl SongSnapshot {
+    fn wire(&self) -> Result<ProjectWire, StorageError> {
         let value = |param| self.value(param).expect("stored mixer parameter");
-        let recordings: HashSet<_> = self
-            .takes
-            .iter()
-            .filter(|take| take.kind() == TakeKind::Recorded)
-            .map(Take::media)
-            .collect();
         let media = self
             .media_in_use()
-            .map(|media| {
-                let source = media.fingerprint();
-                let path = source.path();
-                Ok(MediaEntry {
-                    id: media.id().get(),
-                    relative_path: None,
-                    absolute_path: path
-                        .to_str()
-                        .ok_or_else(|| StorageError::PathEncoding(path.to_owned()))?
-                        .to_owned(),
-                    recording_modified: (!media.is_offline() && recordings.contains(&media.id()))
-                        .then(|| source.modified()),
-                    byte_len: source.byte_len(),
-                    sample_rate_hz: source.rate_hz(),
-                    channels: source.channels(),
-                    frames: source.total_frames(),
-                    sample_format: source.format().into(),
-                })
-            })
-            .collect::<Result<Vec<_>, StorageError>>()?;
+            .map(MediaEntry::capture)
+            .collect::<Result<_, _>>()?;
         let tracks = self
             .channels()
             .iter()
             .filter_map(|channel| {
-                let ChannelId::Audio(id) = channel.id() else {
+                let ChannelId::Track(id) = channel.id() else {
                     return None;
                 };
                 Some(TrackEntry {
@@ -248,25 +614,27 @@ impl Session {
                     pan: value(Param::Pan(channel.id())),
                     muted: self.muted(channel.id()),
                     solo: self.solo(channel.id()),
+                    instrument: Some(channel.is_instrument().then_some(InstrumentEntry::Piano)),
                 })
             })
             .collect();
-        let clips = self
-            .clips()
-            .iter()
-            .map(|clip| {
-                let (
-                    ClipId::Audio(id),
-                    ChannelId::Audio(track),
+        let mut clips = Vec::new();
+        let mut midi_clips = Vec::new();
+        for clip in self.clips() {
+            let (ClipId::Project(id), ChannelId::Track(track)) = (clip.id(), clip.channel()) else {
+                unreachable!("project clip IDs");
+            };
+            match (clip.material(), &clip.span) {
+                (
                     Material::Wav(media),
                     ClipSpan::Wav {
-                        time, source_start, ..
+                        time,
+                        source_start,
+                        fade_in_ticks,
+                        fade_out_ticks,
+                        ..
                     },
-                ) = (clip.id(), clip.channel(), clip.material(), &clip.span)
-                else {
-                    unreachable!("non-demo clips contain WAV audio")
-                };
-                ClipEntry {
+                ) => clips.push(ClipEntry {
                     id,
                     track,
                     media: media.get(),
@@ -274,16 +642,38 @@ impl Session {
                     start_ticks: time.start.ticks(),
                     end_ticks: time.end.ticks(),
                     source_start_ticks: source_start.ticks(),
-                    gain_db: value(Param::ClipGain(clip.id())),
+                    gain_db: value(clip.param()),
                     take_id: Some(clip.take_id().map(TakeId::get)),
+                    fade_in_ticks: (*fade_in_ticks != 0).then_some(*fade_in_ticks),
+                    fade_out_ticks: (*fade_out_ticks != 0).then_some(*fade_out_ticks),
+                }),
+                (
+                    Material::Midi(phrase),
+                    ClipSpan::Midi {
+                        start_pulse,
+                        length_pulses,
+                        ..
+                    },
+                ) => {
+                    midi_clips.push(MidiClipEntry {
+                        id,
+                        track,
+                        name: clip.name().to_owned(),
+                        start_pulse: *start_pulse,
+                        length_pulses: *length_pulses,
+                        velocity_percent: value(clip.param()) as u16,
+                        notes: phrase.notes().to_vec(),
+                        cc: phrase.cc().to_vec(),
+                    });
                 }
-            })
-            .collect();
+                _ => unreachable!("project clip material matches its span"),
+            }
+        }
         let takes = self
-            .takes
+            .takes()
             .iter()
             .map(|take| {
-                let ChannelId::Audio(track) = take.track() else {
+                let ChannelId::Track(track) = take.track() else {
                     unreachable!("takes belong to audio tracks");
                 };
                 let time = take.time_range();
@@ -295,23 +685,21 @@ impl Session {
                     end_ticks: time.end.ticks(),
                     source_start_ticks: take.source_start().ticks(),
                     gain_db: take.gain_db(),
-                    kind: match take.kind() {
-                        TakeKind::Recorded => TakeKindEntry::Recorded,
-                        TakeKind::Original => TakeKindEntry::Original,
-                    },
+                    kind: take.kind().into(),
                 }
             })
             .collect();
-        Ok(ProjectFile {
+        let counters = self.0.counters;
+        Ok(ProjectWire {
             format: FORMAT.into(),
             format_version: FORMAT_VERSION,
             saved_with: env!("CARGO_PKG_VERSION").into(),
             ticks_per_second: TICKS_PER_SECOND,
             tempo_bpm: self.tempo().bpm(),
-            next_track_id: self.next_channel,
-            next_clip_id: self.next_clip,
-            next_media_id: self.next_media,
-            next_take_id: Some(self.next_take),
+            next_track_id: counters.next_track_id,
+            next_clip_id: counters.next_clip_id,
+            next_media_id: counters.next_media_id,
+            next_take_id: Some(counters.next_take_id),
             media,
             tracks,
             master: MasterEntry {
@@ -321,48 +709,87 @@ impl Session {
             },
             clips,
             takes: Some(takes),
+            next_event_id: Some(counters.next_event_id),
+            midi_clips: Some(midi_clips),
+            midi_takes: Some(
+                self.midi_takes()
+                    .iter()
+                    .map(MidiTakeEntry::from_take)
+                    .collect(),
+            ),
+            crossfades: (!self.crossfades().is_empty()).then(|| {
+                self.crossfades()
+                    .iter()
+                    .map(|fade| {
+                        let (ClipId::Project(left), ClipId::Project(right)) =
+                            (fade.left, fade.right)
+                        else {
+                            unreachable!("WAV clip IDs")
+                        };
+                        CrossfadeEntry {
+                            left,
+                            right,
+                            before_ticks: fade.before_ticks,
+                            after_ticks: fade.after_ticks,
+                        }
+                    })
+                    .collect()
+            }),
+            approvals: (!self.approvals().is_empty()).then(|| {
+                self.approvals()
+                    .iter()
+                    .map(|record| (**record).clone())
+                    .collect()
+            }),
+            versions: None,
         })
     }
+}
 
-    pub fn from_project_file(
-        mut file: ProjectFile,
+impl ProjectWire {
+    fn into_session(
+        self,
         project_dir: Option<&Path>,
         sources: Vec<Option<SourceInfo>>,
     ) -> Result<Session, StorageError> {
-        file.upgrade()?;
-        let missing = || StorageError::Invalid("version 2 is missing the take list or counter");
-        let mut takes = file.takes.take().ok_or_else(missing)?;
-        let next_take = file.next_take_id.ok_or_else(missing)?;
+        let mut file = self;
+        let mut takes = file.takes.take().expect("upgraded take list");
+        let next_take = file.next_take_id.expect("upgraded take counter");
+        let next_event = file.next_event_id.expect("upgraded event counter");
         if file.ticks_per_second != TICKS_PER_SECOND {
             return Err(StorageError::Invalid("unsupported time base"));
         }
         if file.tempo_bpm == 0 {
             return Err(StorageError::Invalid("tempo must be positive"));
         }
-        if sources.len() != file.media.len() {
-            return Err(StorageError::Invalid("media list does not match"));
-        }
         if file.tracks.len() > MAX_SOURCE_TRACKS {
             return Err(StorageError::Invalid("too many tracks"));
         }
         file.clips.sort_unstable_by_key(|clip| clip.id);
         takes.sort_unstable_by_key(|take| take.id);
-        let track_ids: HashSet<_> = file.tracks.iter().map(|track| track.id).collect();
+        let tracks: HashMap<_, _> = file
+            .tracks
+            .iter()
+            .map(|track| (track.id, track.instrument.flatten()))
+            .collect();
+        let is_audio_track = |id| tracks.get(&id) == Some(&None);
+        let mut clip_ids: HashSet<_> = file.clips.iter().map(|clip| clip.id).collect();
         let media: HashMap<_, _> = file.media.iter().map(|entry| (entry.id, entry)).collect();
-        if track_ids.len() != file.tracks.len()
+        if tracks.len() != file.tracks.len()
             || media.len() != file.media.len()
-            || file.clips.windows(2).any(|pair| pair[0].id == pair[1].id)
+            || clip_ids.len() != file.clips.len()
             || takes.windows(2).any(|pair| pair[0].id == pair[1].id)
         {
             return Err(StorageError::Invalid("duplicate ID"));
         }
-        if track_ids.iter().any(|&id| id >= file.next_track_id)
+        if tracks.keys().any(|&id| id >= file.next_track_id)
             || file
                 .clips
                 .last()
                 .is_some_and(|clip| clip.id >= file.next_clip_id)
             || media.keys().any(|&id| id >= file.next_media_id)
             || next_take == 0
+            || next_event == 0
             || takes.first().is_some_and(|take| take.id == 0)
             || takes.last().is_some_and(|take| take.id >= next_take)
         {
@@ -379,7 +806,7 @@ impl Session {
         if file
             .clips
             .iter()
-            .any(|clip| !track_ids.contains(&clip.track) || !media.contains_key(&clip.media))
+            .any(|clip| !is_audio_track(clip.track) || !media.contains_key(&clip.media))
         {
             return Err(StorageError::Invalid(
                 "clip refers to a missing track or media",
@@ -396,7 +823,7 @@ impl Session {
         for take in &takes {
             let source = media
                 .get(&take.media)
-                .filter(|_| track_ids.contains(&take.track))
+                .filter(|_| is_audio_track(take.track))
                 .ok_or(StorageError::Invalid(
                     "take refers to a missing track or media",
                 ))?;
@@ -406,7 +833,7 @@ impl Session {
                 }
                 recorded_media.insert(take.media);
             }
-            if !valid_param(Param::ClipGain(ClipId::Audio(0)), take.gain_db) {
+            if !valid_param(Param::ClipGain(ClipId::Project(0)), take.gain_db) {
                 return Err(StorageError::Invalid("take gain out of range"));
             }
             if !fits_source(
@@ -444,68 +871,151 @@ impl Session {
             return Err(StorageError::Invalid("clips overlap on a track"));
         }
 
+        let tempo = TempoMap::with_bpm(file.tempo_bpm);
+        let mut midi_takes = file.midi_takes.take().unwrap_or_default();
+        midi_takes.sort_unstable_by_key(|take| take.id);
+        if midi_takes.windows(2).any(|pair| pair[0].id == pair[1].id)
+            || midi_takes.iter().any(|take| {
+                take.id == 0
+                    || take.id >= next_take
+                    || takes.binary_search_by_key(&take.id, |take| take.id).is_ok()
+                    || tracks.get(&take.track) != Some(&Some(InstrumentEntry::Piano))
+            })
+        {
+            return Err(StorageError::Invalid("invalid MIDI take ID or track"));
+        }
+        let midi_clips = file.midi_clips.take().expect("upgraded MIDI clip list");
+        let mut event_ids = HashSet::new();
+        let mut midi_by_time = Vec::with_capacity(midi_clips.len());
+        for clip in &midi_clips {
+            if !clip_ids.insert(clip.id) {
+                return Err(StorageError::Invalid("duplicate ID"));
+            }
+            if clip.id >= file.next_clip_id
+                || clip
+                    .notes
+                    .iter()
+                    .map(|note| note.id)
+                    .chain(clip.cc.iter().map(|point| point.id))
+                    .any(|id| id.0 >= next_event || !event_ids.insert(id))
+            {
+                return Err(StorageError::Invalid("invalid MIDI clip or event ID"));
+            }
+            if tracks.get(&clip.track) != Some(&Some(InstrumentEntry::Piano)) {
+                return Err(StorageError::Invalid(
+                    "MIDI clip requires an instrument track",
+                ));
+            }
+            let end = clip
+                .start_pulse
+                .checked_add(clip.length_pulses)
+                .ok_or(StorageError::Invalid("invalid MIDI clip bounds"))?;
+            midi_by_time.push((clip.track, clip.start_pulse, end));
+        }
+        midi_by_time.sort_unstable();
+        if midi_by_time
+            .windows(2)
+            .any(|pair| pair[0].0 == pair[1].0 && pair[0].2 > pair[1].1)
+        {
+            return Err(StorageError::Invalid("clips overlap on a track"));
+        }
+
         let mut session = Session::empty();
-        session.tempo = TempoMap::with_bpm(file.tempo_bpm);
+        session.tempo = tempo;
         session.next_channel = file.next_track_id;
         session.next_clip = file.next_clip_id;
         session.next_media = file.next_media_id;
         session.next_take = next_take;
-        session.takes = takes
-            .into_iter()
-            .map(|take| Take {
-                id: TakeId(take.id),
-                track: ChannelId::Audio(take.track),
-                media: MediaId(take.media),
-                time: Time::from_ticks(take.start_ticks)..Time::from_ticks(take.end_ticks),
-                source_start: Time::from_ticks(take.source_start_ticks),
-                gain_db: take.gain_db,
-                kind: match take.kind {
-                    TakeKindEntry::Recorded => TakeKind::Recorded,
-                    TakeKindEntry::Original => TakeKind::Original,
-                },
-            })
-            .collect();
-        session.channels.reserve(file.tracks.len());
+        session.next_event = next_event;
+        session.takes = Arc::new(
+            takes
+                .into_iter()
+                .map(|take| Take {
+                    id: TakeId(take.id),
+                    track: ChannelId::Track(take.track),
+                    media: MediaId(take.media),
+                    time: Time::from_ticks(take.start_ticks)..Time::from_ticks(take.end_ticks),
+                    source_start: Time::from_ticks(take.source_start_ticks),
+                    gain_db: take.gain_db,
+                    kind: take.kind.into(),
+                })
+                .collect(),
+        );
+        session.midi_takes = Arc::new(
+            midi_takes
+                .into_iter()
+                .map(|take| take.into_take(tempo, file.next_clip_id, next_event))
+                .collect::<Result<_, _>>()?,
+        );
+        let channels = Arc::make_mut(&mut session.channels);
+        channels.reserve(file.tracks.len());
+        let mix = Arc::make_mut(&mut session.mix);
         for (ix, track) in file.tracks.into_iter().enumerate() {
-            let id = ChannelId::Audio(track.id);
-            session
-                .channels
-                .insert(ix, Channel::plain(id, Arc::from(track.name)));
-            session
-                .mix
-                .restore_channel(id, track.gain_db, track.pan, track.muted);
+            let id = ChannelId::Track(track.id);
+            let mut channel = Channel::plain(id, Arc::from(track.name));
+            channel.instrument = track
+                .instrument
+                .flatten()
+                .map(InstrumentEntry::display_name);
+            channels.insert(ix, channel);
+            mix.restore_channel(id, track.gain_db, track.pan, track.muted);
             if track.solo {
-                session.mix.solo.insert(id);
+                mix.solo.insert(id);
             }
         }
-        session.mix.restore_channel(
+        mix.restore_channel(
             ChannelId::Master,
             file.master.gain_db,
             file.master.pan,
             file.master.muted,
         );
-        session.clips.reserve(file.clips.len());
+        let clips = Arc::make_mut(&mut session.clips);
+        clips.reserve(file.clips.len() + midi_clips.len());
         for clip in file.clips {
-            let id = ClipId::Audio(clip.id);
+            let id = ClipId::Project(clip.id);
             let start = Time::from_ticks(clip.start_ticks);
             let end = Time::from_ticks(clip.end_ticks);
-            session.clips.push(Arc::new(Clip {
+            clips.push(Arc::new(Clip {
                 id,
-                channel: ChannelId::Audio(clip.track),
+                channel: ChannelId::Track(clip.track),
                 name: Arc::from(clip.name),
                 span: ClipSpan::Wav {
                     time: start..end,
                     source_start: Time::from_ticks(clip.source_start_ticks),
                     rate_hz: media[&clip.media].sample_rate_hz,
                     take: clip.take_id.flatten().map(TakeId),
+                    fade_in_ticks: clip.fade_in_ticks.unwrap_or(0),
+                    fade_out_ticks: clip.fade_out_ticks.unwrap_or(0),
                 },
                 material: Material::Wav(MediaId(clip.media)),
                 volume: Vec::new(),
             }));
             session.end_time = session.end_time.max(end);
-            session.mix.values.insert(Param::ClipGain(id), clip.gain_db);
+            mix.values.insert(Param::ClipGain(id), clip.gain_db);
         }
-        session.media = file
+        for clip in midi_clips {
+            let span = midi::span(tempo, clip.start_pulse, clip.length_pulses)
+                .map_err(|_| StorageError::Invalid("invalid MIDI clip bounds"))?;
+            let phrase = MidiPhrase::from_ordered(clip.notes, clip.cc, clip.length_pulses)
+                .map_err(|_| StorageError::Invalid("invalid MIDI events"))?;
+            let clip_id = ClipId::Project(clip.id);
+            mix.values
+                .insert(Param::Velocity(clip_id), f32::from(clip.velocity_percent));
+            let clip = Clip {
+                id: clip_id,
+                channel: ChannelId::Track(clip.track),
+                name: Arc::from(clip.name),
+                span,
+                material: Material::Midi(Arc::new(phrase)),
+                volume: Vec::new(),
+            };
+            session.end_time = session
+                .end_time
+                .max(clip.time_range().expect("MIDI span").end);
+            clips.push(Arc::new(clip));
+        }
+        clips.sort_unstable_by_key(|clip| clip.id());
+        let mut media: Vec<_> = file
             .media
             .into_iter()
             .zip(sources)
@@ -525,7 +1035,27 @@ impl Session {
                 }
             })
             .collect();
-        session.media.sort_unstable_by_key(MediaSource::id);
+        media.sort_unstable_by_key(MediaSource::id);
+        session.media = Arc::new(media);
+        session.crossfades = file
+            .crossfades
+            .unwrap_or_default()
+            .into_iter()
+            .map(|fade| Crossfade {
+                left: ClipId::Project(fade.left),
+                right: ClipId::Project(fade.right),
+                before_ticks: fade.before_ticks,
+                after_ticks: fade.after_ticks,
+            })
+            .collect();
+        if !session.valid_fades() {
+            return Err(StorageError::Invalid(
+                "invalid fades or crossfade boundaries",
+            ));
+        }
+        let approvals = file.approvals.unwrap_or_default();
+        super::proposal::validate_approval_records(&approvals, Counters::read(&session))?;
+        session.approvals = Arc::new(approvals.into_iter().map(Arc::new).collect());
         session.saved = session.mix.clone();
         Ok(session)
     }
@@ -573,7 +1103,19 @@ fn valid_param(param: Param, value: f32) -> bool {
     (min..=max).contains(&value) && (!param.integral() || value.fract() == 0.)
 }
 
-impl ProjectFile {
+impl ProjectWire {
+    fn ensure_versions(&mut self) {
+        self.versions.get_or_insert_with(|| {
+            VersionWire::initial(Counters {
+                next_track_id: self.next_track_id,
+                next_clip_id: self.next_clip_id,
+                next_media_id: self.next_media_id,
+                next_take_id: self.next_take_id.expect("upgraded take counter"),
+                next_event_id: self.next_event_id.expect("upgraded event counter"),
+            })
+        });
+    }
+
     fn recorded_media_ids(&self) -> impl Iterator<Item = u64> {
         self.takes
             .iter()
@@ -586,63 +1128,76 @@ impl ProjectFile {
         if self.format != FORMAT {
             return Err(StorageError::NotProject);
         }
+        if self.format_version < 3
+            && (self.versions.is_some()
+                || self.approvals.is_some()
+                || self.crossfades.is_some()
+                || self
+                    .clips
+                    .iter()
+                    .any(|clip| clip.fade_in_ticks.is_some() || clip.fade_out_ticks.is_some()))
+        {
+            return Err(StorageError::Invalid(
+                "legacy project contains version, approval, or fade data",
+            ));
+        }
+        if self.format_version == 1 {
+            if self.takes.is_some()
+                || self.next_take_id.is_some()
+                || self.clips.iter().any(|clip| clip.take_id.is_some())
+            {
+                return Err(StorageError::Invalid("version 1 contains take data"));
+            }
+            self.format_version = 2;
+            self.takes = Some(Vec::new());
+            self.next_take_id = Some(1);
+        }
         match self.format_version {
-            1 => {
-                if self.takes.is_some()
-                    || self.next_take_id.is_some()
-                    || self.clips.iter().any(|clip| clip.take_id.is_some())
+            2 => {
+                if self.next_event_id.is_some()
+                    || self.midi_clips.is_some()
+                    || self.midi_takes.is_some()
+                    || self.tracks.iter().any(|track| track.instrument.is_some())
                 {
-                    return Err(StorageError::Invalid("version 1 contains take data"));
+                    return Err(StorageError::Invalid("legacy project contains MIDI data"));
                 }
                 self.format_version = FORMAT_VERSION;
-                self.takes = Some(Vec::new());
-                self.next_take_id = Some(1);
-            }
-            FORMAT_VERSION => {
-                if self.takes.is_none() || self.next_take_id.is_none() {
-                    return Err(StorageError::Invalid(
-                        "version 2 is missing the take list or counter",
-                    ));
+                self.next_event_id = Some(1);
+                self.midi_clips = Some(Vec::new());
+                for track in &mut self.tracks {
+                    track.instrument = Some(None);
                 }
             }
+            FORMAT_VERSION => {}
             version if version > FORMAT_VERSION => return Err(StorageError::NewerFormat(version)),
             _ => return Err(StorageError::Invalid("unsupported format version")),
         }
+        if self.takes.is_none() || self.next_take_id.is_none() {
+            return Err(StorageError::Invalid("missing take list or counter"));
+        }
+        if self.next_event_id.is_none()
+            || self.midi_clips.is_none()
+            || self.tracks.iter().any(|track| track.instrument.is_none())
+        {
+            return Err(StorageError::Invalid(
+                "missing MIDI data or instrument field",
+            ));
+        }
+        self.midi_takes.get_or_insert_with(Vec::new);
         for clip in &mut self.clips {
             clip.take_id.get_or_insert(None);
         }
         Ok(())
     }
 
-    pub fn resolve_media(
-        &self,
-        project_dir: Option<&Path>,
-        mut probe: impl FnMut(&Path) -> Option<SourceInfo>,
-    ) -> Vec<Option<SourceInfo>> {
-        self.media
-            .iter()
-            .map(|entry| {
-                let (relative, absolute) = entry.candidates(project_dir);
-                relative
-                    .as_deref()
-                    .into_iter()
-                    .chain(absolute)
-                    .find_map(|path| {
-                        probe(path).filter(|source| {
-                            entry.matches_geometry(source)
-                                && entry.byte_len == source.byte_len()
-                                && entry.sample_format == source.format().into()
-                        })
-                    })
-            })
-            .collect()
-    }
-
-    fn set_relative_paths(&mut self, project_dir: Option<&Path>) {
+    fn set_relative_paths(&mut self, project_dir: Option<&Path>) -> Result<(), StorageError> {
         for entry in &mut self.media {
-            entry.relative_path =
-                project_dir.and_then(|dir| relative_to(dir, Path::new(&entry.absolute_path)));
+            entry.set_relative(project_dir);
         }
+        if let Some(versions) = &mut self.versions {
+            versions.set_relative_paths(project_dir)?;
+        }
+        Ok(())
     }
 
     fn validate_mix(&self) -> Result<(), StorageError> {
@@ -650,14 +1205,19 @@ impl ProjectFile {
         if valid_param(Param::Gain(master), self.master.gain_db)
             && valid_param(Param::Pan(master), self.master.pan)
             && self.tracks.iter().all(|track| {
-                let id = ChannelId::Audio(track.id);
+                let id = ChannelId::Track(track.id);
                 valid_param(Param::Gain(id), track.gain_db)
                     && valid_param(Param::Pan(id), track.pan)
             })
             && self
                 .clips
                 .iter()
-                .all(|clip| valid_param(Param::ClipGain(ClipId::Audio(clip.id)), clip.gain_db))
+                .all(|clip| valid_param(Param::ClipGain(ClipId::Project(clip.id)), clip.gain_db))
+            && self
+                .midi_clips
+                .iter()
+                .flatten()
+                .all(|clip| (1..=200).contains(&clip.velocity_percent))
         {
             Ok(())
         } else {
@@ -667,6 +1227,68 @@ impl ProjectFile {
 }
 
 impl MediaEntry {
+    fn capture(media: &MediaSource) -> Result<Self, StorageError> {
+        let source = media.fingerprint();
+        let path = source.path();
+        Ok(Self {
+            id: media.id().get(),
+            relative_path: None,
+            absolute_path: path
+                .to_str()
+                .ok_or_else(|| StorageError::PathEncoding(path.to_owned()))?
+                .to_owned(),
+            fingerprints: vec![media.clone()],
+            byte_len: source.byte_len(),
+            sample_rate_hz: source.rate_hz(),
+            channels: source.channels(),
+            frames: source.total_frames(),
+            sample_format: source.format().into(),
+        })
+    }
+
+    fn set_relative(&mut self, project_dir: Option<&Path>) {
+        self.relative_path =
+            project_dir.and_then(|dir| relative_to(dir, Path::new(&self.absolute_path)));
+    }
+
+    fn resolve_source(
+        &self,
+        project_dir: Option<&Path>,
+        probe: &mut impl FnMut(&Path) -> Option<SourceInfo>,
+    ) -> Option<SourceInfo> {
+        let (relative, absolute) = self.candidates(project_dir);
+        relative
+            .as_deref()
+            .into_iter()
+            .chain(absolute)
+            .find_map(|path| probe(path).filter(|source| self.matches(source)))
+    }
+
+    fn publish_source(&self, home: Option<&Path>) -> Cow<'_, Path> {
+        let (relative, absolute) = self.candidates(home);
+        match relative.filter(|path| path.is_file()) {
+            Some(path) => Cow::Owned(path),
+            None => Cow::Borrowed(absolute.unwrap_or_else(|| Path::new(&self.absolute_path))),
+        }
+    }
+
+    fn validate_relocation(&self, path: &Path, modified: SystemTime) -> Result<(), StorageError> {
+        if self
+            .fingerprints
+            .iter()
+            .any(|source| !source.is_offline() && source.fingerprint().modified() != modified)
+        {
+            return Err(StorageError::RecordingChanged(path.to_owned()));
+        }
+        Ok(())
+    }
+
+    fn matches(&self, source: &SourceInfo) -> bool {
+        self.matches_geometry(source)
+            && self.byte_len == source.byte_len()
+            && self.sample_format == source.format().into()
+    }
+
     fn candidates(&self, project_dir: Option<&Path>) -> (Option<PathBuf>, Option<&Path>) {
         let relative = project_dir
             .zip(self.relative_path.as_deref())
@@ -697,14 +1319,13 @@ impl MediaEntry {
     }
 }
 
-pub fn read_project(path: &Path) -> Result<ProjectFile, StorageError> {
-    #[derive(Deserialize)]
-    struct Header {
-        format: Option<String>,
-        format_version: Option<u32>,
-    }
+#[derive(Deserialize)]
+struct Header {
+    format: Option<String>,
+    format_version: Option<u32>,
+}
 
-    let file = File::open(path)?;
+fn read_project_bytes(file: File) -> Result<Vec<u8>, StorageError> {
     let too_large = StorageError::Invalid("the file is too large");
     if file.metadata()?.len() > MAX_PROJECT_BYTES {
         return Err(too_large);
@@ -714,15 +1335,24 @@ pub fn read_project(path: &Path) -> Result<ProjectFile, StorageError> {
     if bytes.len() as u64 > MAX_PROJECT_BYTES {
         return Err(too_large);
     }
+    Ok(bytes)
+}
+
+pub fn read_project(path: &Path) -> Result<ProjectFile, StorageError> {
+    let bytes = read_project_bytes(File::open(path)?)?;
     let header: Header = serde_json::from_slice(&bytes)?;
     if header.format.as_deref() != Some(FORMAT) {
         return Err(StorageError::NotProject);
     }
     match header.format_version {
-        Some(1 | FORMAT_VERSION) => {
-            let mut project: ProjectFile = serde_json::from_slice(&bytes)?;
+        Some(1..=FORMAT_VERSION) => {
+            let mut project: ProjectWire = serde_json::from_slice(&bytes)?;
             project.upgrade()?;
-            Ok(project)
+            project.ensure_versions();
+            if let Some(versions) = &project.versions {
+                versions.validate()?;
+            }
+            Ok(ProjectFile::wire(project).with_media_home(path.parent()))
         }
         Some(version) if version > FORMAT_VERSION => Err(StorageError::NewerFormat(version)),
         _ => Err(StorageError::Invalid("unsupported format version")),
@@ -730,7 +1360,13 @@ pub fn read_project(path: &Path) -> Result<ProjectFile, StorageError> {
 }
 
 pub fn save_project(file: ProjectFile, target: SaveTarget) -> Result<PathBuf, StorageError> {
-    if file.recorded_media_ids().next().is_some() {
+    let file = file.into_publish_wire()?;
+    if file.recorded_media_ids().next().is_some()
+        || file
+            .versions
+            .as_ref()
+            .is_some_and(VersionWire::has_recordings)
+    {
         return Err(StorageError::RecordingsRequireVerification);
     }
     let path = save_path(target)?;
@@ -739,52 +1375,129 @@ pub fn save_project(file: ProjectFile, target: SaveTarget) -> Result<PathBuf, St
     Ok(path)
 }
 
-/// Verifies recorded media and makes any external recordings portable before publishing the project.
-/// Returns new fingerprints only for recordings whose paths moved.
+pub type MediaRelocation = (MediaId, SourceInfo, SourceInfo);
+pub type SavedProject = (PathBuf, Vec<MediaRelocation>);
+
+/// Verifies recorded media across the whole document and carries collected media into Save As.
+/// Each relocation identifies the exact old fingerprint, not only the media ID.
 pub fn save_with_recordings(
-    mut file: ProjectFile,
+    file: ProjectFile,
     target: SaveTarget,
     mut probe: impl FnMut(&Path) -> Result<SourceInfo, StorageError>,
-) -> Result<(PathBuf, Vec<(MediaId, SourceInfo)>), StorageError> {
+) -> Result<SavedProject, StorageError> {
+    let home = file
+        .1
+        .as_ref()
+        .and_then(|path| fs::canonicalize(path).ok())
+        .or_else(|| file.1.clone());
+    let as_new = matches!(target, SaveTarget::New(_));
+    let mut file = file.into_publish_wire()?;
     let ids: HashSet<_> = file.recorded_media_ids().collect();
+    let recordings = file
+        .media
+        .iter()
+        .filter(|entry| ids.contains(&entry.id))
+        .chain(file.versions.iter().flat_map(VersionWire::recorded_media))
+        .map(|entry| entry.publish_source(home.as_deref()).into_owned())
+        .collect::<HashSet<_>>();
     let path = save_path(target)?;
     let dir = parent_dir(&path);
     let media_dir = dir.join(MEDIA_DIR);
     let mut copies = RecordingCopies::default();
     let mut relocated = Vec::new();
     let prepared = (|| {
-        for entry in file
-            .media
-            .iter_mut()
-            .filter(|entry| ids.contains(&entry.id))
-        {
-            let source = Path::new(&entry.absolute_path);
-            let source = source.canonicalize().map_err(|error| {
-                io::Error::new(error.kind(), format!("{}: {error}", source.display()))
-            })?;
-            let verified = if source.starts_with(&media_dir) {
-                let verified = verified_recording(entry, &source, &mut probe)?;
-                if entry
-                    .recording_modified
-                    .is_some_and(|modified| modified != verified.modified())
-                {
-                    return Err(StorageError::RecordingChanged(source));
-                }
-                verified
-            } else {
-                copies.copy(entry, &source, &media_dir, &mut probe)?
+        let mut verified = HashMap::<PathBuf, (SystemTime, SourceInfo)>::new();
+        let mut seen = HashSet::new();
+        let mut prepare_media = |entry: &mut MediaEntry| {
+            let source = entry.publish_source(home.as_deref());
+            let recorded = recordings.contains(source.as_ref());
+            let collected = as_new
+                && home
+                    .as_ref()
+                    .is_some_and(|home| is_collected(home, &source));
+            if !recorded && !collected {
+                return Ok(());
+            }
+            let recorded_or_collected = |path: &Path| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{}: source is missing", path.display()),
+                )
             };
-            if verified.path() != Path::new(&entry.absolute_path) {
-                entry.absolute_path = verified
+            let canonical = match source.canonicalize() {
+                Ok(canonical) => canonical,
+                Err(error) if !recorded && error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("{}: {error}", source.display()),
+                    )
+                    .into());
+                }
+            };
+            let (modified, after) = match verified.entry(canonical.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    let before = canonical.metadata()?;
+                    if !before.is_file() {
+                        return Err(recorded_or_collected(&canonical).into());
+                    }
+                    let modified = before.modified()?;
+                    entry.validate_relocation(&canonical, modified)?;
+                    let after = if canonical.starts_with(&media_dir) {
+                        verified_media(entry, &canonical, &mut probe)?
+                    } else {
+                        copies.copy(entry, &canonical, &media_dir, recorded, &mut probe)?
+                    };
+                    slot.insert((modified, after))
+                }
+            };
+            entry.validate_relocation(&canonical, *modified)?;
+            if !entry.matches(after) {
+                return Err(StorageError::RecordingChanged(canonical));
+            }
+            if after.path() != Path::new(&entry.absolute_path) {
+                let id = MediaId(entry.id);
+                if entry.fingerprints.is_empty() {
+                    let before = SourceInfo::new(
+                        PathBuf::from(&entry.absolute_path),
+                        entry.byte_len,
+                        *modified,
+                        entry.sample_rate_hz,
+                        entry.channels,
+                        entry.frames,
+                        entry.sample_format.into(),
+                    );
+                    if seen.insert((id, before.clone())) {
+                        relocated.push((id, before, after.clone()));
+                    }
+                } else {
+                    for media in &entry.fingerprints {
+                        let before = media.fingerprint();
+                        if seen.insert((id, before.clone())) {
+                            relocated.push((id, before.clone(), after.clone()));
+                        }
+                    }
+                }
+                entry.absolute_path = after
                     .path()
                     .to_str()
-                    .ok_or_else(|| StorageError::PathEncoding(verified.path().to_owned()))?
+                    .ok_or_else(|| StorageError::PathEncoding(after.path().to_owned()))?
                     .to_owned();
-                relocated.push((MediaId(entry.id), verified));
             }
+            Ok(())
+        };
+        for entry in &mut file.media {
+            prepare_media(entry)?;
+        }
+        if let Some(versions) = &mut file.versions {
+            versions.apply_media(prepare_media)?;
         }
         if !copies.files.is_empty() {
-            sync_directory(&media_dir.join(RECORDINGS_DIR))?;
+            let recordings_dir = media_dir.join(RECORDINGS_DIR);
+            if recordings_dir.is_dir() {
+                sync_directory(&recordings_dir)?;
+            }
             sync_directory(&media_dir)?;
             sync_directory(dir)?;
         }
@@ -837,9 +1550,90 @@ fn save_path(target: SaveTarget) -> Result<PathBuf, StorageError> {
     Ok(fs::canonicalize(dir)?.join(name))
 }
 
-fn publish_project(mut file: ProjectFile, path: &Path) -> Result<(), StorageError> {
-    file.set_relative_paths(Some(parent_dir(path)));
-    write_atomic(path, &project_bytes(&file)?)
+fn publish_project(mut file: ProjectWire, path: &Path) -> Result<(), StorageError> {
+    file.set_relative_paths(Some(parent_dir(path)))?;
+    write_project(path, file)
+}
+
+// Link a fully written sibling without replacing an existing backup. A failed
+// backup must prevent publishing the upgrade, not damage the old document.
+fn preserve_legacy(path: &Path) -> Result<(), StorageError> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if file.metadata()?.len() > MAX_PROJECT_BYTES {
+        return Err(StorageError::Invalid("the file is too large"));
+    }
+    let reader = BufReader::new((&mut file).take(MAX_PROJECT_BYTES + 1));
+    let header = match serde_json::from_reader::<_, Header>(reader) {
+        Ok(header) => header,
+        Err(error) if error.is_io() => return Err(io::Error::other(error).into()),
+        Err(_) => return Ok(()),
+    };
+    let Some(version) = header
+        .format_version
+        .filter(|_| header.format.as_deref() == Some(FORMAT))
+    else {
+        return Ok(());
+    };
+    match version {
+        1 | 2 => {}
+        newer if newer > FORMAT_VERSION => return Err(StorageError::NewerFormat(newer)),
+        _ => return Ok(()),
+    }
+    file.rewind()?;
+    let original = read_project_bytes(file)?;
+    let mut backup = path.as_os_str().to_owned();
+    backup.push(format!(".v{version}.bak"));
+    let backup = PathBuf::from(backup);
+    let (temp, mut output) = create_stage(&backup)?;
+    let written = output.write_all(&original).and_then(|()| output.sync_all());
+    drop(output);
+    let linked = written
+        .and_then(|()| fs::hard_link(&temp, &backup))
+        .or_else(|error| {
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+            same_backup(&backup, &original).map(|_| ())
+        })
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                StorageError::UpgradeBackupConflict(backup)
+            } else {
+                error.into()
+            }
+        });
+    match linked {
+        Ok(()) => fs::remove_file(&temp)?,
+        Err(error) => return Err(cleanup_error(&temp, error)),
+    }
+    sync_directory(parent_dir(path))?;
+    Ok(())
+}
+
+fn same_backup(path: &Path, original: &[u8]) -> io::Result<()> {
+    let metadata = path.symlink_metadata()?;
+    let conflict = || io::Error::from(io::ErrorKind::AlreadyExists);
+    if !metadata.is_file() || metadata.len() != original.len() as u64 {
+        return Err(conflict());
+    }
+    let mut file = File::open(path)?;
+    let mut buffer = [0; 8192];
+    for chunk in original.chunks(buffer.len()) {
+        let target = &mut buffer[..chunk.len()];
+        file.read_exact(target)?;
+        if chunk != target {
+            return Err(conflict());
+        }
+    }
+    if file.read(&mut buffer[..1])? == 0 {
+        Ok(())
+    } else {
+        Err(conflict())
+    }
 }
 
 pub fn recovery_path(project_file: &Path) -> PathBuf {
@@ -847,15 +1641,15 @@ pub fn recovery_path(project_file: &Path) -> PathBuf {
 }
 
 pub fn write_recovery(
-    mut file: ProjectFile,
+    file: ProjectFile,
     path: &Path,
     project_dir: Option<&Path>,
 ) -> Result<(), StorageError> {
+    let mut file = file.into_publish_wire()?;
     fs::create_dir_all(parent_dir(path))?;
-    file.set_relative_paths(project_dir);
-    write_atomic(path, &project_bytes(&file)?)?;
-    sync_directory(parent_dir(path))?;
-    Ok(())
+    file.set_relative_paths(project_dir)?;
+    write_project(path, file)?;
+    sync_directory(parent_dir(path)).map_err(StorageError::RecoverySync)
 }
 
 pub fn remove_recovery(path: &Path) -> io::Result<()> {
@@ -878,19 +1672,61 @@ fn parent_dir(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-fn project_bytes(file: &ProjectFile) -> Result<Vec<u8>, serde_json::Error> {
-    let mut bytes = serde_json::to_vec_pretty(file)?;
-    bytes.push(b'\n');
-    Ok(bytes)
+fn write_project(path: &Path, mut file: ProjectWire) -> Result<(), StorageError> {
+    file.upgrade()?;
+    file.ensure_versions();
+    if let Some(versions) = &file.versions {
+        versions.validate()?;
+    }
+    let (temp, stage) = create_stage(path)?;
+    let written = project_bytes(&file, stage);
+    written
+        .and_then(|()| preserve_legacy(path))
+        .and_then(|()| fs::rename(&temp, path).map_err(StorageError::from))
+        .map_err(|error| cleanup_error(&temp, error))
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
-    let (temp, mut file) = create_stage(path)?;
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    written
-        .and_then(|()| fs::rename(&temp, path))
-        .map_err(|error| cleanup_error(&temp, error.into()))
+fn project_bytes(file: &ProjectWire, stage: File) -> Result<(), StorageError> {
+    let mut output = ProjectBytes {
+        writer: BufWriter::new(stage),
+        remaining: MAX_PROJECT_BYTES - 1,
+        exceeded: false,
+    };
+    if let Err(error) = serde_json::to_writer_pretty(&mut output, file) {
+        return Err(if output.exceeded {
+            StorageError::Invalid("the file is too large")
+        } else if error.is_io() {
+            io::Error::other(error).into()
+        } else {
+            error.into()
+        });
+    }
+    output.writer.write_all(b"\n")?;
+    output.flush()?;
+    output.writer.get_ref().sync_all()?;
+    Ok(())
+}
+
+struct ProjectBytes {
+    writer: BufWriter<File>,
+    remaining: u64,
+    exceeded: bool,
+}
+
+impl Write for ProjectBytes {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            self.exceeded = true;
+            return Err(io::Error::other("project size limit"));
+        }
+        let written = self.writer.write(bytes)?;
+        self.remaining -= written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
 }
 
 fn create_stage(path: &Path) -> Result<(PathBuf, File), StorageError> {
@@ -991,6 +1827,7 @@ impl RecordingCopies {
         entry: &MediaEntry,
         source: &Path,
         media_dir: &Path,
+        recorded: bool,
         probe: &mut impl FnMut(&Path) -> Result<SourceInfo, StorageError>,
     ) -> Result<SourceInfo, StorageError> {
         static NOT_CANCELED: AtomicBool = AtomicBool::new(false);
@@ -998,19 +1835,21 @@ impl RecordingCopies {
         let mut input = File::open(source)?;
         let before = input.metadata()?;
         let modified = before.modified()?;
-        if !before.is_file()
-            || before.len() != entry.byte_len
-            || entry
-                .recording_modified
-                .is_some_and(|stamp| stamp != modified)
-        {
+        if !before.is_file() || before.len() != entry.byte_len {
             return Err(StorageError::RecordingChanged(source.to_owned()));
         }
-        let dir = media_dir.join(RECORDINGS_DIR);
+        entry.validate_relocation(source, modified)?;
+        let dir = if recorded {
+            media_dir.join(RECORDINGS_DIR)
+        } else {
+            media_dir.to_owned()
+        };
         if self.buffer.is_empty() {
-            self.create_directory(media_dir)?;
-            self.create_directory(&dir)?;
             self.buffer.resize(COPY_BUFFER_BYTES, 0);
+        }
+        self.create_directory(media_dir)?;
+        if recorded {
+            self.create_directory(&dir)?;
         }
         let (stage, mut output) = create_stage(&dir.join("recording.wav"))?;
         let copied = hash_copy(&mut input, &mut output, &mut self.buffer, &NOT_CANCELED).and_then(
@@ -1054,7 +1893,7 @@ impl RecordingCopies {
             {
                 return Err(StorageError::RecordingConflict(destination));
             }
-            let verified = verified_recording(entry, &destination, probe)?;
+            let verified = verified_media(entry, &destination, probe)?;
             for after in [input.metadata()?, source.metadata()?] {
                 if after.len() != before.len() || after.modified()? != modified {
                     return Err(StorageError::RecordingChanged(source.to_owned()));
@@ -1103,28 +1942,27 @@ impl RecordingCopies {
     }
 }
 
-fn recording_name(digest: [u8; 32]) -> String {
+fn digest_hex(digest: [u8; 32]) -> String {
     use std::fmt::Write as _;
 
-    let mut name = String::with_capacity(68);
+    let mut hex = String::with_capacity(64);
     for byte in digest {
-        write!(name, "{byte:02x}").expect("writing to String");
+        write!(hex, "{byte:02x}").expect("writing to String");
     }
-    name.push_str(".wav");
-    name
+    hex
 }
 
-fn verified_recording(
+fn recording_name(digest: [u8; 32]) -> String {
+    format!("{}.wav", digest_hex(digest))
+}
+
+fn verified_media(
     entry: &MediaEntry,
     path: &Path,
     probe: &mut impl FnMut(&Path) -> Result<SourceInfo, StorageError>,
 ) -> Result<SourceInfo, StorageError> {
     let verified = probe(path)?;
-    if verified.path() != path
-        || verified.byte_len() != entry.byte_len
-        || !entry.matches_geometry(&verified)
-        || verified.format() != PcmFormat::F32
-    {
+    if verified.path() != path || !entry.matches(&verified) {
         return Err(StorageError::RecordingChanged(path.to_owned()));
     }
     Ok(verified)

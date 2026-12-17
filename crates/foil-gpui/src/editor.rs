@@ -1,8 +1,11 @@
 use std::{ops::Range, sync::Arc};
 
-use foil_project::session::{Clip, Command, Material, Note};
+use foil_project::{
+    session::{Clip, Command, Material, Note, midi::MidiPhrase},
+    time::MIDI_PPQ,
+};
 
-use gpui_kit::{component::Disableable as _, *};
+use gpui_kit::{component::Disableable as _, prelude::*, *};
 
 use crate::{
     arrange::{FoilApp, button, column, row},
@@ -13,6 +16,8 @@ use crate::{
     waveforms::WaveSpan,
 };
 
+pub(crate) mod fades;
+pub(crate) mod piano;
 pub(crate) mod takes;
 
 impl FoilApp {
@@ -47,7 +52,7 @@ impl FoilApp {
                         .flex_1()
                         .justify_center()
                         .text_color(colors.secondary)
-                        .child(m::SELECT_CLIP),
+                        .child(m::SELECT_CLIP.text(cx)),
                 )
                 .into_any_element();
         };
@@ -60,19 +65,19 @@ impl FoilApp {
         let (min, max) = param.bounds();
         let (kind, label, formatted, lower, higher) = if clip.is_audio() {
             (
-                m::WAVEFORM,
-                m::CLIP_GAIN,
+                m::WAVEFORM.text(cx),
+                m::CLIP_GAIN.text(cx),
                 m::clip_gain(value),
-                m::LOWER_GAIN,
-                m::RAISE_GAIN,
+                m::LOWER_GAIN.text(cx),
+                m::RAISE_GAIN.text(cx),
             )
         } else {
             (
-                m::PIANO_ROLL,
-                m::VELOCITY_SCALE,
+                m::PIANO_ROLL.text(cx),
+                m::VELOCITY_SCALE.text(cx),
                 m::velocity_scale(value),
-                m::LOWER_VELOCITY,
-                m::RAISE_VELOCITY,
+                m::LOWER_VELOCITY.text(cx),
+                m::RAISE_VELOCITY.text(cx),
             )
         };
         let step = |id, glyph, name, direction: f32, disabled| {
@@ -123,6 +128,15 @@ impl FoilApp {
             .child(increase);
 
         let beats = clip.beat_range(self.session.tempo());
+        let midi = matches!(clip.material(), Material::Midi(_));
+        let wave_handles = self.fade_handles(
+            clip,
+            beats.clone(),
+            l.work - gutter(l.work),
+            [0.; 2],
+            &cx.weak_entity(),
+            cx,
+        );
         let device_width = f64::from(
             f32::from(unit(l.work - gutter(l.work)).to_pixels(window.rem_size()))
                 * window.scale_factor(),
@@ -132,7 +146,9 @@ impl FoilApp {
             .as_ref()
             .and_then(|span| self.waveform_feedback(span, cx));
         let playhead = Some(self.transport.beat);
-        let material = if let Some(span) = wav {
+        let material = if midi {
+            self.piano_roll(clip, value, cx)
+        } else if let Some(span) = wav {
             wav_material(Arc::clone(clip), beats, value, span, playhead, cx)
         } else {
             clip_material(Arc::clone(clip), beats, value, playhead, colors, None)
@@ -164,12 +180,26 @@ impl FoilApp {
         .child(
             div()
                 .id("edit-material")
-                .role(Role::Image)
-                .aria_label(m::material_name(&name, kind))
+                .relative()
+                .when(!midi, |d| {
+                    d.role(Role::Image)
+                        .aria_label(m::material_name(&name, kind))
+                })
+                .flex()
+                .flex_col()
                 .flex_1()
                 .min_h_0()
                 .overflow_hidden()
-                .child(material),
+                .child(material)
+                .children(wave_handles.map(|handles| {
+                    div()
+                        .absolute()
+                        .left(unit(gutter(l.work)))
+                        .right_0()
+                        .top(unit(24.))
+                        .bottom_0()
+                        .child(handles)
+                })),
         )
         .into_any_element()
     }
@@ -221,6 +251,7 @@ fn clip_material(
             }
             let editing = playhead.is_some();
             let plot = Plot::new(bounds, &clip, &beats, editing, rem);
+            let locale = crate::messages::Locale::get(cx);
             let mut painter = Painter {
                 window,
                 cx,
@@ -228,22 +259,26 @@ fn clip_material(
                 rem,
                 pixel,
             };
-            painter.clip(&plot, &clip, &beats, value, editing);
+            painter.clip(&plot, &clip, &beats, value, editing, locale);
             if let Some((span, view)) = &wave
                 && let Some(view) = view.upgrade()
-                && let Some(waves) = view.read(cx).waveforms.as_ref()
-                && waves.status(span).is_none()
             {
-                let detail = colors.track(clip.channel()).0;
-                paint_wav(
-                    window,
-                    plot.notes,
-                    pixel,
-                    colors.secondary,
-                    detail,
-                    value,
-                    |ix, len| span.peak(ix, len, waves).map(|peak| (peak.min, peak.max)),
-                );
+                let app = view.read(cx);
+                if let Some(waves) = app.waveforms.as_ref()
+                    && waves.status(span).is_none()
+                {
+                    let detail = colors.track(clip.channel()).0;
+                    paint_wav(
+                        window,
+                        plot.notes,
+                        pixel,
+                        colors.secondary,
+                        detail,
+                        value,
+                        |ix, len| span.peak(ix, len, waves).map(|peak| (peak.min, peak.max)),
+                    );
+                }
+                app.paint_clip_fades(&clip, &beats, plot.notes, colors, window);
             }
             if let Some(beat) = playhead.filter(|beat| beats.contains(beat)) {
                 window.paint_quad(fill(
@@ -371,13 +406,24 @@ struct Painter<'a> {
 }
 
 impl Painter<'_> {
-    fn clip(&mut self, plot: &Plot, clip: &Clip, beats: &Range<f64>, value: f32, editing: bool) {
+    fn clip(
+        &mut self,
+        plot: &Plot,
+        clip: &Clip,
+        beats: &Range<f64>,
+        value: f32,
+        editing: bool,
+        locale: crate::messages::Locale,
+    ) {
         let bounds = plot.bounds;
         let (detail, bed) = self.colors.track(clip.channel());
         if editing {
             self.window.paint_quad(fill(bounds, self.colors.panel));
             self.window.paint_quad(fill(plot.notes, bed));
-            for (lane, label) in [(plot.velocity, m::VELOCITY), (plot.volume, m::VOLUME)] {
+            for (lane, label) in [
+                (plot.velocity, m::VELOCITY.in_locale(locale)),
+                (plot.volume, m::VOLUME.in_locale(locale)),
+            ] {
                 if let Some(lane) = lane {
                     self.window.paint_quad(fill(lane, self.colors.well));
                     self.rect(
@@ -396,7 +442,12 @@ impl Painter<'_> {
         }
         match clip.material() {
             Material::Audio(peaks) => self.waveform(plot.notes, peaks, value, detail),
-            Material::Midi(notes) => self.midi(plot, notes, value, detail, editing),
+            Material::DemoMidi(notes) => self.demo_midi(plot, notes, value, detail, editing),
+            Material::Midi(phrase) => {
+                if let Some(pulses) = clip.pulse_range() {
+                    self.midi(plot, phrase, pulses.start, value, detail);
+                }
+            }
             Material::Wav(_) => {}
         }
         if !clip.volume().is_empty() {
@@ -476,7 +527,42 @@ impl Painter<'_> {
         }
     }
 
-    fn midi(&mut self, plot: &Plot, notes: &[Note], percent: f32, detail: Hsla, editing: bool) {
+    fn midi(&mut self, plot: &Plot, phrase: &MidiPhrase, start: u64, percent: f32, detail: Hsla) {
+        let to_beat = |pulse| (start + pulse) as f64 / MIDI_PPQ as f64;
+        for note in phrase.notes() {
+            let x = plot.x(to_beat(note.start_pulse)).max(plot.notes.left());
+            let end = plot
+                .x(to_beat(note.start_pulse + note.duration_pulses))
+                .min(plot.notes.right());
+            if x >= plot.notes.right() {
+                break;
+            }
+            if end <= x {
+                continue;
+            }
+            let height = (plot.notes.size.height / 128.).max(self.pixel);
+            let y = plot.notes.top()
+                + (plot.notes.size.height - height) * (f32::from(127 - note.pitch) / 127.);
+            let velocity = f32::from(velocity_level(note.velocity, percent)) / 127.;
+            self.rect(
+                point(x, y),
+                size(
+                    (end - x).max(self.pixel).min(plot.notes.right() - x),
+                    height,
+                ),
+                detail.opacity(0.38 + 0.62 * velocity),
+            );
+        }
+    }
+
+    fn demo_midi(
+        &mut self,
+        plot: &Plot,
+        notes: &[Note],
+        percent: f32,
+        detail: Hsla,
+        editing: bool,
+    ) {
         let Some(first) = notes.first() else { return };
         let (lowest, highest) = notes
             .iter()
@@ -680,7 +766,7 @@ mod tests {
             true,
             px(16.),
         );
-        let Material::Midi(notes) = clip.material() else {
+        let Material::DemoMidi(notes) = clip.material() else {
             panic!("Piano has MIDI notes")
         };
         let d4 = notes

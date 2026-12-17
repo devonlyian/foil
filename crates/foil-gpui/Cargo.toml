@@ -18,9 +18,15 @@ foil-audio.workspace = true
 foil-ai.workspace = true
 foil-registry.workspace = true
 gpui-kit.workspace = true
+jiff.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
 dirs.workspace = true
+same-file.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sys-locale.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]

@@ -9,22 +9,27 @@ use std::{
 use foil_project::{
     review::{Row, Status},
     session::{BARS, Channel, ChannelId, Clip, ClipId, Material, Param, RANGE, Session},
-    time::Time,
+    time::{MIDI_PPQ, Time},
 };
 
 use gpui_kit::{
-    component::{Disableable, Selectable, scroll::Scrollbar},
+    component::{
+        Disableable, Selectable,
+        menu::{ContextMenuExt, PopupMenuItem},
+        scroll::Scrollbar,
+    },
     prelude::*,
     *,
 };
 
 use crate::{
     arrange::{FoilApp, button, column, row},
+    browser::InstrumentDrag,
     clip_edit::ToggleClipSelection,
     editor::material,
     import::ImportTarget,
     layout::Layout,
-    messages::{import as import_copy, recording as rec, timeline as m},
+    messages::{editor as piano_copy, import as import_copy, recording as rec, timeline as m},
     theme::{MONO, Palette, palette, unit},
     waveforms::WaveSpan,
 };
@@ -307,6 +312,7 @@ pub(crate) struct Timeline {
     pending_clip_focus: Cell<Option<ClipId>>,
     gesture: Option<gesture::Gesture>,
     drop_preview: Option<DropPreview>,
+    instrument_drop: Option<InstrumentDrop>,
     keyboard_drop: Option<ExternalPaths>,
     window_bounds: Rc<Cell<Bounds<Pixels>>>,
     lane_geometry: Rc<Cell<Option<LaneGeometry>>>,
@@ -315,6 +321,13 @@ pub(crate) struct Timeline {
     grab: Option<f64>,
     loop_drag: Option<LoopDrag>,
     wheel_zoom_remainder: f32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum InstrumentDrop {
+    Empty(f64),
+    Occupied,
+    Outside,
 }
 
 impl Timeline {
@@ -336,6 +349,7 @@ impl Timeline {
             pending_clip_focus: Cell::default(),
             gesture: None,
             drop_preview: None,
+            instrument_drop: None,
             keyboard_drop: None,
             window_bounds: Rc::default(),
             lane_geometry: Rc::default(),
@@ -405,11 +419,7 @@ impl Timeline {
                     TrackView {
                         row_focus,
                         name_focus: cx.focus_handle().tab_stop(true),
-                        overview_detail: if session.is_demo() {
-                            overview_detail(session, id)
-                        } else {
-                            Vec::new()
-                        },
+                        overview_detail: Vec::new(),
                         clips: Vec::new(),
                         _focus: focus,
                     }
@@ -448,6 +458,8 @@ impl Timeline {
                     .clips
                     .sort_unstable_by_key(|id| (clips[id].clip.time_range().unwrap().start, *id));
             }
+            track.overview_detail =
+                overview_detail(track.clips.iter().map(|id| clips[id].clip.as_ref()), *tempo);
         }
         if !session.is_demo() {
             self.viewport.play_end = tempo.beat_at(session.end_time());
@@ -481,7 +493,7 @@ impl Timeline {
             .take_while(move |id| self.clips[id].clip.time_range().unwrap().start < time.end)
     }
 
-    pub(crate) fn range_contains_audio(&self, tracks: &[ChannelId], time: &Range<Time>) -> bool {
+    pub(crate) fn range_contains_clips(&self, tracks: &[ChannelId], time: &Range<Time>) -> bool {
         !time.is_empty()
             && tracks
                 .iter()
@@ -911,6 +923,90 @@ impl FoilApp {
         Some(ImportTarget::drop_at(tempo.beat_at(at), channel))
     }
 
+    fn instrument_drop_at(&self, window: &Window) -> Option<InstrumentDrop> {
+        let layout = self.layout(window);
+        let rem = window.rem_size();
+        let at = window.mouse_position();
+        let ruler = self.time.ruler_bounds.get();
+        let scroll = self.lanes.bounds();
+        if !self.allows_midi_creation()
+            || !layout.show_arrange
+            || !scroll.contains(&at)
+            || at.x < ruler.left()
+            || at.x >= ruler.right()
+        {
+            return None;
+        }
+        let first_empty = scroll.top()
+            + self.lanes.offset().y
+            + unit(layout.lane * self.time.order.len() as f32).to_pixels(rem);
+        if at.y < first_empty {
+            return Some(InstrumentDrop::Occupied);
+        }
+        let beat = self
+            .time
+            .viewport
+            .axis(ruler.size.width.into())
+            .beat_at((at.x - ruler.left()).into());
+        Some(InstrumentDrop::Empty(self.time.viewport.snapped(beat)))
+    }
+
+    pub(crate) fn preview_instrument_drop(
+        &mut self,
+        _: &DragMoveEvent<InstrumentDrag>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self
+            .instrument_drop_at(window)
+            .unwrap_or(InstrumentDrop::Outside);
+        if Some(target) != self.time.instrument_drop {
+            self.time.instrument_drop = Some(target);
+            cx.notify();
+        }
+    }
+
+    fn finish_instrument_drop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.instrument_drop_at(window);
+        self.time.instrument_drop = None;
+        if let Some(InstrumentDrop::Empty(beat)) = target {
+            self.add_instrument_track(Some(beat), window, cx);
+        } else if target == Some(InstrumentDrop::Occupied) {
+            self.error = Some(piano_copy::DROP_INSTRUMENT.into());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_instrument_drop(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.time.instrument_drop.take().is_none() || !cx.stop_active_drag(window) {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn empty_midi_clip_at(
+        &mut self,
+        track: ChannelId,
+        beat: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self
+            .session
+            .channel(track)
+            .is_some_and(Channel::is_instrument)
+        {
+            return false;
+        }
+        self.open_new_midi_clip(track, beat, window, cx);
+        true
+    }
+
     fn visible_timeline_rows(&self, l: Layout, window: &Window) -> Range<usize> {
         let rem = window.rem_size();
         self.time.visible_rows(
@@ -1010,7 +1106,7 @@ impl FoilApp {
         axis: TimeAxis,
     ) -> impl Iterator<Item = &'a Arc<Clip>> {
         let tempo = self.session.tempo();
-        // WAV clips in a lane do not overlap; end coordinates are sorted too.
+        // Project clips in a lane do not overlap; end coordinates are sorted too.
         let first = if self.session.is_demo() {
             0
         } else {
@@ -1139,6 +1235,7 @@ impl FoilApp {
     fn open_timeline_clip(&mut self, id: ClipId, window: &mut Window, cx: &mut Context<Self>) {
         if self.time.clip(id).is_some() {
             self.select_clip(id, window, cx);
+            self.takes.set_shown(false);
             self.show_edit(window, cx);
         }
     }
@@ -1172,7 +1269,7 @@ impl FoilApp {
                     .border_color(p.hairline)
                     .text_xs()
                     .text_color(p.secondary)
-                    .child(m::TRACKS),
+                    .child(m::TRACKS.text(cx)),
             )
             .child(
                 column()
@@ -1224,6 +1321,9 @@ impl FoilApp {
             .when(!demo, |d| {
                 d.on_drag_move::<ExternalPaths>(cx.listener(FoilApp::preview_drop))
                     .on_drop::<ExternalPaths>(cx.listener(FoilApp::submit_drop))
+                    .on_drop::<InstrumentDrag>(
+                        cx.listener(|app, _, window, cx| app.finish_instrument_drop(window, cx)),
+                    )
                     .on_click(cx.listener(move |app, event: &ClickEvent, w, cx| {
                         if !app.clip_pointer_allowed(w, cx) {
                             return;
@@ -1284,6 +1384,28 @@ impl FoilApp {
                         }
                     });
                 }
+                let drop_view = weak.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture
+                        && event.button == MouseButton::Left
+                        && let Some(view) = drop_view.upgrade()
+                        && view.read(cx).time.instrument_drop.is_some()
+                    {
+                        if window.last_input_was_keyboard() && cx.has_active_drag() {
+                            cx.stop_active_drag(window);
+                            view.update(cx, |app, cx| app.finish_instrument_drop(window, cx));
+                            cx.stop_propagation();
+                        } else {
+                            window.defer(cx, move |_, cx| {
+                                view.update(cx, |app, cx| {
+                                    if app.time.instrument_drop.take().is_some() {
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }
+                    }
+                });
                 let geometry = LaneGeometry {
                     bounds,
                     scroll: scroll.offset().y,
@@ -1338,7 +1460,64 @@ impl FoilApp {
                     ),
             )
             .child(monitor.absolute().inset_0())
-            .children(self.clip_gesture_status(l, p))
+            .children(self.clip_gesture_status(l, p, cx))
+            .when_some(
+                self.time
+                    .instrument_drop
+                    .filter(|drop| *drop != InstrumentDrop::Outside && cx.has_active_drag()),
+                |timeline, drop| {
+                    let (beat, caption): (_, SharedString) = match drop {
+                        InstrumentDrop::Empty(beat) => (
+                            Some(beat),
+                            format!(
+                                "{} · {}",
+                                piano_copy::DROP_NEW_TRACK.text(cx),
+                                import_copy::project_position(beat)
+                            )
+                            .into(),
+                        ),
+                        InstrumentDrop::Occupied => {
+                            (None, piano_copy::DROP_INSTRUMENT.text(cx).into())
+                        }
+                        InstrumentDrop::Outside => unreachable!("outside the instrument drop area"),
+                    };
+                    timeline
+                        .when_some(beat, |d, beat| {
+                            let x = axis.x(beat).clamp(0., axis.width);
+                            let y = (self.lanes.offset().y / window.rem_size() * 16.
+                                + l.lane * self.time.order.len() as f32)
+                                .max(0.)
+                                + l.overview
+                                + RULER_HEIGHT;
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .left(unit(l.header + x))
+                                    .top(unit(y))
+                                    .w(unit(
+                                        (axis.x(beat + 32.) - axis.x(beat)).min(axis.width - x),
+                                    ))
+                                    .h(unit(l.lane))
+                                    .border_1()
+                                    .border_color(p.accent)
+                                    .bg(p.selected.opacity(0.5)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("instrument-drop-preview")
+                                .test_support()
+                                .role(Role::Status)
+                                .aria_label(caption.clone())
+                                .absolute()
+                                .top_1()
+                                .left(unit(l.header + 4.))
+                                .px_2()
+                                .bg(p.panel)
+                                .child(caption),
+                        )
+                },
+            )
             .when_some(
                 self.time
                     .drop_preview
@@ -1346,11 +1525,12 @@ impl FoilApp {
                 |d, preview| {
                     let beat = preview.target.beat();
                     let target = if preview.occupied {
-                        import_copy::OCCUPIED
+                        import_copy::OCCUPIED.text(cx)
                     } else {
-                        preview.target.caption(&self.session)
+                        preview.target.caption(&self.session, cx)
                     };
                     let text = import_copy::drop_preview(
+                        crate::messages::Locale::get(cx),
                         *self.session.tempo(),
                         beat,
                         preview.count,
@@ -1419,7 +1599,7 @@ impl FoilApp {
                     .bg(p.panel)
                     .text_color(p.secondary)
                     .child(
-                        button("add-audio-track", rec::ADD_TRACK)
+                        button("add-audio-track", rec::ADD_TRACK.text(cx))
                             .tab_stop(true)
                             .disabled(self.recording_busy())
                             .on_click(cx.listener(|app, _, w, cx| app.add_audio_track(w, cx))),
@@ -1431,13 +1611,20 @@ impl FoilApp {
                     .px_2()
                     .gap_2()
                     .when(self.time.order.is_empty(), |lane| {
-                        lane.child(self.import_button(
+                        lane.child(
+                            button("empty-add-instrument", piano_copy::ADD_INSTRUMENT.text(cx))
+                                .disabled(!self.allows_midi_creation())
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.add_instrument_track(None, window, cx);
+                                })),
+                        )
+                        .child(self.import_button(
                             "empty-import-wav",
-                            import_copy::IMPORT_WAV,
+                            import_copy::IMPORT_WAV.text(cx),
                             false,
                         ))
                         .child(
-                            button("empty-recording-setup", rec::SETUP)
+                            button("empty-recording-setup", rec::SETUP.text(cx))
                                 .tab_stop(true)
                                 .on_click(cx.listener(|app, _, w, cx| {
                                     app.open_recording_setup(None, w, cx)
@@ -1480,8 +1667,8 @@ impl FoilApp {
             .bg(p.well)
             .track_focus(&self.time.overview)
             .role(Role::Slider)
-            .aria_label(m::OVERVIEW)
-            .aria_description(m::OVERVIEW_PAN)
+            .aria_label(m::OVERVIEW.text(cx))
+            .aria_description(m::OVERVIEW_PAN.text(cx))
             .aria_value(format!(
                 "{}–{}",
                 (self.time.viewport.first / BEATS_PER_BAR).floor() as u32 + 1,
@@ -1568,7 +1755,7 @@ impl FoilApp {
 
     fn loop_marker(&self, axis: TimeAxis, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
-        let copy = crate::messages::transport::LOOP_MARKER;
+        let copy = crate::messages::transport::LOOP_MARKER.text(cx);
         let actual = self.audio_loop_beats();
         let preview = self.time.loop_drag.as_ref().and_then(|drag| {
             if drag.anchor == drag.cursor {
@@ -1586,9 +1773,14 @@ impl FoilApp {
             range.end.min(axis.last()).max(range.start.max(axis.first)),
         );
         let summary = if enabled {
-            crate::messages::transport::loop_bounds(*self.session.tempo(), range.start, range.end)
+            crate::messages::transport::loop_bounds(
+                crate::messages::Locale::get(cx),
+                *self.session.tempo(),
+                range.start,
+                range.end,
+            )
         } else {
-            crate::messages::transport::EMPTY_PLAY.to_owned()
+            crate::messages::transport::EMPTY_PLAY.text(cx).to_owned()
         };
         div()
             .id("loop-marker")
@@ -1603,7 +1795,7 @@ impl FoilApp {
             .role(Role::Label)
             .aria_label(copy)
             .aria_value(summary.clone())
-            .aria_description(crate::messages::transport::LOOP_DRAG)
+            .aria_description(crate::messages::transport::LOOP_DRAG.text(cx))
             .overflow_hidden()
             .when(enabled, |d| {
                 d.on_mouse_down(
@@ -1695,7 +1887,7 @@ impl FoilApp {
                     axis,
                     range,
                     p.secondary,
-                    rec::LOOP,
+                    rec::LOOP.text(cx),
                     0.12,
                 )
             }))
@@ -1705,7 +1897,7 @@ impl FoilApp {
                     axis,
                     range,
                     p.accent,
-                    rec::PUNCH,
+                    rec::PUNCH.text(cx),
                     0.18,
                 )
             }))
@@ -1748,9 +1940,9 @@ impl FoilApp {
     fn timeline_ruler(&self, axis: TimeAxis, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let markers = [
-            (0., 16., m::INTRO),
-            (16., 32., m::VERSE),
-            (32., DETAIL_END, m::CHORUS),
+            (0., 16., m::INTRO.text(cx)),
+            (16., 32., m::VERSE.text(cx)),
+            (32., DETAIL_END, m::CHORUS.text(cx)),
         ];
         let marker_labels = markers
             .into_iter()
@@ -1828,8 +2020,8 @@ impl FoilApp {
                     .track_focus(&self.time.ruler)
                     .key_context("FoilRuler")
                     .role(Role::Slider)
-                    .aria_label(m::RULER)
-                    .aria_description(m::RULER_SEEK)
+                    .aria_label(m::RULER.text(cx))
+                    .aria_description(m::RULER_SEEK.text(cx))
                     .aria_value(format!("{beat:.2}"))
                     .on_action(cx.listener(|app, _: &SeekEarlier, _, cx| {
                         app.seek(app.time.viewport.snapped(app.transport.beat - SNAP), cx)
@@ -1945,15 +2137,31 @@ impl FoilApp {
             }))
             .on_action(cx.listener(move |app, _: &EditClip, w, cx| {
                 app.select_channel(id, w, cx);
+                if app.clip_id().is_none() && app.empty_midi_clip_at(id, app.transport.beat, w, cx)
+                {
+                    return;
+                }
                 app.show_edit(w, cx);
             }))
             .child(name);
         let mapping = self.recording.track(id);
-        let armed = mapping.is_some_and(|track| track.is_armed());
-        let monitored = mapping.is_some_and(|track| track.is_monitored());
-        let recording_disabled = self.session.is_demo() || !matches!(id, ChannelId::Audio(_));
-        let arm_label = rec::track_toggle(m::ARM, channel.name(), armed);
-        let monitor_label = rec::track_toggle(m::MONITOR, channel.name(), monitored);
+        let armed =
+            mapping.is_some_and(|track| track.is_armed()) || self.recording.midi_arm() == Some(id);
+        let monitored =
+            mapping.is_some_and(|track| track.is_monitored()) || self.midi_monitored(id);
+        let recording_disabled = !channel.is_audio_track() && !channel.is_instrument();
+        let arm_label = rec::track_toggle(
+            crate::messages::Locale::get(cx),
+            m::ARM.text(cx),
+            channel.name(),
+            armed,
+        );
+        let monitor_label = rec::track_toggle(
+            crate::messages::Locale::get(cx),
+            m::MONITOR.text(cx),
+            channel.name(),
+            monitored,
+        );
         let controls = row()
             .h_6()
             .flex_none()
@@ -1971,7 +2179,9 @@ impl FoilApp {
                     })
                     .accessibility_label(arm_label.clone())
                     .tooltip(if recording_disabled {
-                        m::RECORD_UNAVAILABLE.into()
+                        m::RECORD_UNAVAILABLE.text(cx).into()
+                    } else if channel.is_instrument() {
+                        rec::MIDI_ARM_COMMAND.text(cx).into()
                     } else {
                         SharedString::from(arm_label)
                     })
@@ -1980,7 +2190,10 @@ impl FoilApp {
             .child(
                 button(timeline_id("header-monitor", id), "I")
                     .tab_stop(true)
-                    .disabled(recording_disabled || self.recording_busy() && !monitored)
+                    .disabled(
+                        recording_disabled
+                            || self.recording_busy() && (!monitored || channel.is_instrument()),
+                    )
                     .selected(monitored)
                     .toggled(monitored)
                     .when(monitored, |b| {
@@ -1990,7 +2203,9 @@ impl FoilApp {
                     })
                     .accessibility_label(monitor_label.clone())
                     .tooltip(if recording_disabled {
-                        m::MONITOR_UNAVAILABLE.into()
+                        m::MONITOR_UNAVAILABLE.text(cx).into()
+                    } else if channel.is_instrument() {
+                        rec::MIDI_MONITOR_COMMAND.text(cx).into()
                     } else {
                         SharedString::from(monitor_label)
                     })
@@ -2007,7 +2222,7 @@ impl FoilApp {
         };
         let source_name = mapping.map_or_else(
             || SharedString::from(source_name),
-            |track| rec::route(track.route()).into(),
+            |track| rec::route(crate::messages::Locale::get(cx), track.route()).into(),
         );
         let input_peak = self.audio.as_ref().and_then(|audio| {
             let meter = audio
@@ -2016,13 +2231,14 @@ impl FoilApp {
                 .iter()
                 .find(|meter| meter.track == id)?;
             let db = foil_audio::peak_db(meter.peak[0].max(meter.peak[1]));
-            let peak = rec::input_peak(db);
+            let peak = rec::input_peak(crate::messages::Locale::get(cx), db);
             Some(
                 div()
                     .id(timeline_id("header-input-peak", id))
                     .test_support()
                     .role(Role::Label)
                     .aria_label(rec::input_peak_description(
+                        crate::messages::Locale::get(cx),
                         &peak,
                         channel.name(),
                         meter.overloads,
@@ -2073,7 +2289,7 @@ impl FoilApp {
                     "Δ".into()
                 }
             } else {
-                m::review_value(mark, true)
+                m::review_value(crate::messages::Locale::get(cx), mark, true)
             };
             let color = if mark.active { p.ink } else { p.secondary };
             r.child(
@@ -2087,7 +2303,10 @@ impl FoilApp {
                     .text_center()
                     .text_xs()
                     .role(Role::Note)
-                    .aria_label(m::review_description(mark))
+                    .aria_label(m::review_description(
+                        crate::messages::Locale::get(cx),
+                        mark,
+                    ))
                     .font_family(MONO)
                     .text_color(color)
                     .bg(p.panel)
@@ -2146,7 +2365,7 @@ impl FoilApp {
             .text_right()
             .text_color(palette(cx).secondary)
             .role(Role::Label)
-            .aria_label(m::GAIN)
+            .aria_label(m::GAIN.text(cx))
             .aria_value(gain)
             .children(
                 self.readout(crate::adjustment::Site::Header, param, value, cx)
@@ -2165,7 +2384,7 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = palette(cx);
-        div()
+        let lane = div()
             .id(timeline_id("timeline-lane", id))
             .test_support()
             .relative()
@@ -2183,6 +2402,7 @@ impl FoilApp {
                 )
             })
             .children(self.visible_clips(track, axis).filter_map(|clip| {
+                let clip = self.piano_projection(clip);
                 let beats = clip.beat_range(self.session.tempo());
                 if !axis.intersects(beats.start, beats.end) {
                     return None;
@@ -2190,7 +2410,50 @@ impl FoilApp {
                 let value = self.value(clip.param())?;
                 self.timeline_clip(clip, beats, axis, value, device_per_unit, cx)
             }))
-            .when_some(mark, |d, mark| d.children(review_range(mark, axis, p)))
+            .when_some(mark, |d, mark| d.children(review_range(mark, axis, p, cx)))
+            .children(self.track_comparison_changes(id).filter_map(|change| {
+                let side = change
+                    .after()
+                    .filter(|side| side.track == Some(id))
+                    .or_else(|| change.before().filter(|side| side.track == Some(id)))?;
+                let range = &side.range.as_ref()?.time;
+                let tempo = self.session.tempo();
+                let (start, end) = (tempo.beat_at(range.start), tempo.beat_at(range.end));
+                if !axis.intersects(start, end) {
+                    return None;
+                }
+                let (left, width) = axis.interval(start.max(axis.first), end.min(axis.last()));
+                let label = crate::comparison::mark_label(change, side, tempo, cx);
+                Some(
+                    div()
+                        .id(crate::comparison::music_id("compare-mark", change.key()))
+                        .test_support()
+                        .role(Role::Note)
+                        .aria_label(label.clone())
+                        .absolute()
+                        .left(left)
+                        .top_1()
+                        .w(width)
+                        .min_w_1()
+                        .bottom_1()
+                        .border_1()
+                        .border_dashed()
+                        .border_color(p.ink)
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .max_w_full()
+                                .truncate()
+                                .bg(p.panel)
+                                .text_color(p.ink)
+                                .font_family(MONO)
+                                .px_1()
+                                .child(label),
+                        ),
+                )
+            }))
             .children(self.clip_lane_highlights(id, axis, p))
             .children(self.recorded_range(id).and_then(|range| {
                 self.recording_span(
@@ -2198,11 +2461,45 @@ impl FoilApp {
                     axis,
                     range,
                     p.danger,
-                    rec::RECORDED_INPUT,
+                    rec::RECORDED_INPUT.text(cx),
                     0.25,
                 )
-            }))
+            }));
+        if self.session.channel(id).is_some_and(Channel::is_instrument) {
+            let app = cx.weak_entity();
+            let enabled = self.allows_midi_creation();
+            let ruler = Rc::clone(&self.time.ruler_bounds);
+            lane.context_menu(move |menu, window, cx| {
+                let app = app.clone();
+                let bounds = ruler.get();
+                let start = (!window.last_input_was_keyboard() && bounds.size.width > Pixels::ZERO)
+                    .then(|| {
+                        axis.for_bounds(bounds)
+                            .beat_at((window.mouse_position().x - bounds.left()).into())
+                    });
+                menu.item(
+                    PopupMenuItem::new(piano_copy::NEW_MIDI_CLIP.text(cx))
+                        .disabled(!enabled)
+                        .on_click(move |_, window, cx| {
+                            let app = app.clone();
+                            window.defer(cx, move |window, cx| {
+                                app.update(cx, |app, cx| {
+                                    app.open_new_midi_clip(
+                                        id,
+                                        start.unwrap_or(app.transport.beat),
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .ok();
+                            });
+                        }),
+                )
+            })
             .into_any_element()
+        } else {
+            lane.into_any_element()
+        }
     }
 
     fn timeline_clip(
@@ -2226,10 +2523,23 @@ impl FoilApp {
         let visible_end = beats.end.min(axis.last());
         let visible_span = visible_end - visible_start;
         let (left, width) = axis.interval(visible_start, visible_end);
+        let fade_handles = selected
+            .then(|| {
+                self.fade_handles(
+                    clip,
+                    visible_start..visible_end,
+                    axis.x(visible_end) - axis.x(visible_start),
+                    gesture::clip_trim_insets(&beats, axis),
+                    &cx.weak_entity(),
+                    cx,
+                )
+            })
+            .flatten();
         let device_width =
             f64::from((axis.x(visible_end) - axis.x(visible_start)) * device_per_unit);
         let wav = WaveSpan::new(clip, &beats, visible_start..visible_end, device_width);
-        let (material_left, material_width) = if wav.is_some() {
+        let midi = matches!(clip.material(), Material::Midi(_));
+        let (material_left, material_width) = if wav.is_some() || midi {
             (relative(0.), relative(1.))
         } else {
             (
@@ -2241,9 +2551,21 @@ impl FoilApp {
             .as_ref()
             .and_then(|span| self.waveform_feedback(span, cx));
         let material = if let Some(span) = wav {
-            crate::editor::wav_material(Arc::clone(clip), beats, value, span, None, cx)
+            crate::editor::wav_material(
+                Arc::clone(clip),
+                visible_start..visible_end,
+                value,
+                span,
+                None,
+                cx,
+            )
         } else {
-            material(Arc::clone(clip), beats, value, cx)
+            let shown = if midi {
+                visible_start..visible_end
+            } else {
+                beats
+            };
+            material(Arc::clone(clip), shown, value, cx)
         };
         let clip_element_id = timeline_id("timeline-clip", id);
         let name = SharedString::from(clip.shared_name());
@@ -2265,10 +2587,10 @@ impl FoilApp {
                 .bg(bed)
                 .role(Role::Button)
                 .aria_label(name.clone())
-                .aria_description(if demo {
-                    m::CLIP_EDIT
+                .aria_description(if demo || midi {
+                    m::CLIP_EDIT.text(cx)
                 } else {
-                    m::AUDIO_CLIP_EDIT
+                    m::AUDIO_CLIP_EDIT.text(cx)
                 })
                 .aria_selected(selected)
                 .track_focus(&focus)
@@ -2361,6 +2683,7 @@ impl FoilApp {
                         .children(status),
                 )
                 .children(trim_handles)
+                .children(fade_handles)
                 .child(
                     canvas(
                         |_, _, _| {},
@@ -2378,7 +2701,7 @@ fn timeline_id(prefix: &str, id: impl std::fmt::Debug) -> SharedString {
     format!("{prefix}-{id:?}").into()
 }
 
-fn review_range(mark: Row, axis: TimeAxis, p: Palette) -> Option<AnyElement> {
+fn review_range(mark: Row, axis: TimeAxis, p: Palette, cx: &App) -> Option<AnyElement> {
     let range = if mark.status == Status::Applied {
         mark.working?
     } else {
@@ -2394,9 +2717,12 @@ fn review_range(mark: Row, axis: TimeAxis, p: Palette) -> Option<AnyElement> {
     let label_left = relative(((visible_start - range.start) / range_span) as f32);
     let label_width = relative(((visible_end - visible_start) / range_span) as f32);
     let color = if mark.active { p.ink } else { p.secondary };
-    let label = match m::review_block(mark) {
-        Some(reason) => format!("{} · {reason}", m::review_value(mark, false)),
-        None => m::review_value(mark, false),
+    let label = match m::review_block(crate::messages::Locale::get(cx), mark) {
+        Some(reason) => format!(
+            "{} · {reason}",
+            m::review_value(crate::messages::Locale::get(cx), mark, false)
+        ),
+        None => m::review_value(crate::messages::Locale::get(cx), mark, false),
     };
     Some(
         div()
@@ -2408,7 +2734,10 @@ fn review_range(mark: Row, axis: TimeAxis, p: Palette) -> Option<AnyElement> {
             .top_2()
             .bottom_2()
             .role(Role::Note)
-            .aria_label(m::review_description(mark))
+            .aria_label(m::review_description(
+                crate::messages::Locale::get(cx),
+                mark,
+            ))
             .child(
                 div()
                     .absolute()
@@ -2530,7 +2859,10 @@ fn paint_grid(
     }
 }
 
-fn overview_detail(session: &Session, channel: ChannelId) -> Vec<(f64, f64)> {
+fn overview_detail<'a>(
+    clips: impl Iterator<Item = &'a Clip>,
+    tempo: foil_project::time::TempoMap,
+) -> Vec<(f64, f64)> {
     let mut spans: Vec<(f64, f64)> = Vec::new();
     // At overview scale a sixteenth-note gap is too small to read. Preserve
     // longer breaths and entrances without drawing every individual sample.
@@ -2541,14 +2873,10 @@ fn overview_detail(session: &Session, channel: ChannelId) -> Vec<(f64, f64)> {
             spans.push((start, end));
         }
     };
-    for clip in session
-        .clips()
-        .iter()
-        .filter(|clip| clip.channel() == channel)
-    {
-        let beats = clip.beat_range(session.tempo());
+    for clip in clips {
         match clip.material() {
             Material::Audio(peaks) => {
+                let beats = clip.beat_range(&tempo);
                 let bin = (beats.end - beats.start) / peaks.len() as f64;
                 let mut onset = None;
                 let active = peaks.iter().map(|&(low, high)| low != 0. || high != 0.);
@@ -2563,12 +2891,21 @@ fn overview_detail(session: &Session, channel: ChannelId) -> Vec<(f64, f64)> {
                     }
                 }
             }
-            Material::Midi(notes) => {
+            Material::DemoMidi(notes) => {
                 for note in notes {
                     add(note.start, note.start + note.duration);
                 }
             }
-            Material::Wav(_) => add(beats.start, beats.end),
+            Material::Midi(phrase) => {
+                if let Some(pulses) = clip.pulse_range() {
+                    for note in phrase.notes() {
+                        let start = pulses.start + note.start_pulse;
+                        let end = start + note.duration_pulses;
+                        add(start as f64 / MIDI_PPQ as f64, end as f64 / MIDI_PPQ as f64);
+                    }
+                }
+            }
+            Material::Wav(_) => {}
         }
     }
     spans
@@ -2605,7 +2942,7 @@ fn paint_overview(app: &FoilApp, bounds: Bounds<Pixels>, p: Palette, window: &mu
         let real = track
             .clips
             .iter()
-            .filter(|_| !app.session.is_demo())
+            .filter(|id| !app.session.is_demo() && app.time.clips[id].clip.is_audio())
             .map(|id| {
                 let beats = app.time.clips[id].clip.beat_range(app.session.tempo());
                 (beats.start, beats.end)

@@ -22,17 +22,17 @@ impl FoilApp {
         let disabled = !l.show_arrange || editing.pending.is_some() || self.time.gesturing();
         let tool = editing.tool;
         let snap = viewport.snap_enabled;
-        let accessible = m::actions(tool.label());
+        let accessible = m::actions(crate::messages::Locale::get(cx), tool.label(cx));
         let label = if inline_snap {
-            SharedString::from(tool.label())
+            SharedString::from(tool.label(cx))
         } else {
-            m::compact_tool(tool.label(), snap).into()
+            m::compact_tool(crate::messages::Locale::get(cx), tool.label(cx), snap).into()
         };
         let view = cx.weak_entity();
         let menu_view = view.clone();
         let menu = button("clip-actions", label)
             .accessibility_label(accessible.clone())
-            .tooltip(m::ACTIONS_TOOLTIP)
+            .tooltip(m::ACTIONS_TOOLTIP.text(cx))
             .dropdown_caret(true)
             .disabled(disabled)
             .dropdown_menu(move |menu, w, cx| {
@@ -58,56 +58,84 @@ impl FoilApp {
                 let trim = app.trim_target().is_some();
                 let current_tool = editing.tool;
                 let zoom = [-1, 1, 0].map(|direction| viewport.zoom_available(direction));
-                let move_trim = move |menu: PopupMenu| {
-                    menu.menu_with_enable(m::MOVE_EARLIER, Box::new(NudgeEarlier), moves[0])
-                        .menu_with_enable(m::MOVE_LATER, Box::new(NudgeLater), moves[1])
-                        .menu_with_enable(m::MOVE_ABOVE, Box::new(MoveUpTrack), moves[2])
-                        .menu_with_enable(m::MOVE_BELOW, Box::new(MoveDownTrack), moves[3])
-                        .menu_with_enable(m::TRIM_START, Box::new(TrimStart), trim)
-                        .menu_with_enable(m::TRIM_END, Box::new(TrimEnd), trim)
+                let move_trim = move |menu: PopupMenu, cx: &App| {
+                    menu.menu_with_enable(
+                        m::MOVE_EARLIER.text(cx),
+                        Box::new(NudgeEarlier),
+                        moves[0],
+                    )
+                    .menu_with_enable(m::MOVE_LATER.text(cx), Box::new(NudgeLater), moves[1])
+                    .menu_with_enable(m::MOVE_ABOVE.text(cx), Box::new(MoveUpTrack), moves[2])
+                    .menu_with_enable(m::MOVE_BELOW.text(cx), Box::new(MoveDownTrack), moves[3])
+                    .menu_with_enable(m::TRIM_START.text(cx), Box::new(TrimStart), trim)
+                    .menu_with_enable(
+                        m::TRIM_END.text(cx),
+                        Box::new(TrimEnd),
+                        trim,
+                    )
                 };
                 let menu = menu
                     .accessibility_label(accessible.clone())
                     .action_context(app.timeline_action_target(editing, w, cx))
                     .scrollable(true)
                     .menu_with_check(
-                        m::POINTER,
+                        m::POINTER.text(cx),
                         current_tool == Tool::Pointer,
                         Box::new(PointerTool),
                     )
-                    .menu_with_check(m::RANGE, current_tool == Tool::Range, Box::new(RangeTool))
-                    .menu_with_check(m::SPLIT, current_tool == Tool::Split, Box::new(SplitTool))
+                    .menu_with_check(
+                        m::RANGE.text(cx),
+                        current_tool == Tool::Range,
+                        Box::new(RangeTool),
+                    )
+                    .menu_with_check(
+                        m::SPLIT.text(cx),
+                        current_tool == Tool::Split,
+                        Box::new(SplitTool),
+                    )
                     .separator()
                     .menu_with_enable(
                         if matches!(editing.selection, Some(Selection::Range { .. })) {
-                            m::SPLIT_RANGE
+                            m::SPLIT_RANGE.text(cx)
                         } else {
-                            m::SPLIT_AT_CURSOR
+                            m::SPLIT_AT_CURSOR.text(cx)
                         },
                         Box::new(SplitClips),
                         selection.is_some(),
                     )
-                    .menu_with_enable(m::DUPLICATE, Box::new(DuplicateClips), selection.is_some())
-                    .menu_with_enable(m::COPY, Box::new(CopyClips), selection.is_some())
                     .menu_with_enable(
-                        m::PASTE,
+                        m::DUPLICATE.text(cx),
+                        Box::new(DuplicateClips),
+                        selection.is_some(),
+                    )
+                    .menu_with_enable(m::COPY.text(cx), Box::new(CopyClips), selection.is_some())
+                    .menu_with_enable(
+                        m::PASTE.text(cx),
                         Box::new(PasteClips),
                         app.paste_content().is_some(),
                     )
-                    .menu_with_enable(m::DELETE, Box::new(DeleteClips), selection.is_some())
+                    .menu_with_enable(
+                        m::DELETE.text(cx),
+                        Box::new(DeleteClips),
+                        selection.is_some(),
+                    )
                     .separator();
                 let menu = if compact_menu {
-                    menu.submenu(m::MOVE_TRIM, w, cx, move |menu, _, _| {
-                        move_trim(menu.scrollable(true))
+                    menu.submenu(m::MOVE_TRIM.text(cx), w, cx, move |menu, _, cx| {
+                        move_trim(menu.scrollable(true), cx)
                     })
                 } else {
-                    move_trim(menu)
+                    move_trim(menu, cx)
                 };
                 menu.separator()
-                    .menu_with_check(m::SNAP, viewport.snap_enabled, Box::new(ToggleSnap))
-                    .menu_with_enable(m::ZOOM_IN, Box::new(ZoomIn), zoom[1])
-                    .menu_with_enable(m::ZOOM_OUT, Box::new(ZoomOut), zoom[0])
-                    .menu_with_enable(m::RESET_ZOOM, Box::new(ResetZoom), zoom[2])
+                    .menu_with_check(
+                        m::SNAP.text(cx),
+                        viewport.snap_enabled,
+                        Box::new(ToggleSnap),
+                    )
+                    .menu_with_enable(m::ZOOM_IN.text(cx), Box::new(ZoomIn), zoom[1])
+                    .menu_with_enable(m::ZOOM_OUT.text(cx), Box::new(ZoomOut), zoom[0])
+                    .menu_with_enable(m::RESET_ZOOM.text(cx), Box::new(ResetZoom), zoom[2])
             });
 
         let mut controls = Vec::with_capacity(1 + usize::from(editing.selection.is_some()));
@@ -135,14 +163,31 @@ impl FoilApp {
                     tool,
                     PointerTool,
                     disabled,
+                    cx,
                 ),
-                tool_button(&view, "range-tool", Tool::Range, tool, RangeTool, disabled),
-                tool_button(&view, "split-tool", Tool::Split, tool, SplitTool, disabled),
+                tool_button(
+                    &view,
+                    "range-tool",
+                    Tool::Range,
+                    tool,
+                    RangeTool,
+                    disabled,
+                    cx,
+                ),
+                tool_button(
+                    &view,
+                    "split-tool",
+                    Tool::Split,
+                    tool,
+                    SplitTool,
+                    disabled,
+                    cx,
+                ),
             ]);
         }
         if inline_snap {
             group = group.children([
-                button("snap-grid", m::SNAP)
+                button("snap-grid", m::SNAP.text(cx))
                     .selected(snap)
                     .toggled(snap)
                     .disabled(disabled)
@@ -152,7 +197,7 @@ impl FoilApp {
                     &view,
                     "zoom-out",
                     "−",
-                    m::ZOOM_OUT,
+                    m::ZOOM_OUT.text(cx),
                     ZoomOut,
                     disabled || !viewport.zoom_available(-1),
                 ),
@@ -160,7 +205,7 @@ impl FoilApp {
                     &view,
                     "zoom-in",
                     "+",
-                    m::ZOOM_IN,
+                    m::ZOOM_IN.text(cx),
                     ZoomIn,
                     disabled || !viewport.zoom_available(1),
                 ),
@@ -169,10 +214,15 @@ impl FoilApp {
         controls.push(group.into_any_element());
         if let Some(selection) = &editing.selection {
             let summary = match selection {
-                Selection::Clips(ids) => m::selected_clips(ids.len()),
-                Selection::Range { tracks, time } => {
-                    m::selected_range(tracks.len(), time, self.session.tempo())
+                Selection::Clips(ids) => {
+                    m::selected_clips(crate::messages::Locale::get(cx), ids.len())
                 }
+                Selection::Range { tracks, time } => m::selected_range(
+                    crate::messages::Locale::get(cx),
+                    tracks.len(),
+                    time,
+                    self.session.tempo(),
+                ),
             };
             controls.push(
                 div()
@@ -221,8 +271,9 @@ fn tool_button(
     current: Tool,
     action: impl Action,
     disabled: bool,
+    cx: &App,
 ) -> AnyElement {
-    button(id, tool.label())
+    button(id, tool.label(cx))
         .selected(tool == current)
         .toggled(tool == current)
         .disabled(disabled)

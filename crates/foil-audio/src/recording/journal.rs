@@ -7,14 +7,17 @@ use std::{
 };
 
 use foil_project::session::{
-    Session,
+    Channel,
     storage::{self, ProjectFile},
 };
 use serde::{Deserialize, Serialize};
 
-use super::storage::{RecordingLayout, RecordingStorageError, RecordingTrack};
+use super::{
+    midi::MidiSchedule,
+    storage::{RecordingLayout, RecordingStorageError, RecordingTrack},
+};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
 const RUN_PREFIX: &str = "run-";
 const RUN_SUFFIX_LEN: usize = 12;
@@ -39,6 +42,8 @@ struct Entry {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pass_frames: Option<u64>,
     looping: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    midi: Option<MidiSchedule>,
 }
 
 /// Exclusive claim on a run. Dropping the claim leaves the journal entry for recovery.
@@ -63,6 +68,7 @@ impl Entry {
                 first_start_frame: self.first_start_frame,
                 pass_frames: self.pass_frames,
                 looping: self.looping,
+                midi: self.midi,
             },
             file,
         }
@@ -119,6 +125,7 @@ impl RecordingJournal {
             first_start_frame: layout.first_start_frame,
             pass_frames: layout.pass_frames,
             looping: layout.looping,
+            midi: layout.midi,
         };
         let bytes = serde_json::to_vec(&entry).map_err(|source| RecordingStorageError::Json {
             path: path.clone(),
@@ -209,6 +216,19 @@ impl RecordingJournal {
     }
 }
 
+impl Drop for RecordingRegistration {
+    fn drop(&mut self) {
+        // On Unix, flock belongs to the open file description. A concurrent spawn can
+        // keep it alive in the child until exec, even with close-on-exec set.
+        if let Err(error) = self.file.unlock() {
+            eprintln!(
+                "Could not unlock recording registry entry {}: {error}. Closing its file handle.",
+                self.path.display()
+            );
+        }
+    }
+}
+
 impl RecordingRegistration {
     pub fn directory(&self) -> &Path {
         &self.directory
@@ -220,6 +240,12 @@ impl RecordingRegistration {
 
     pub fn layout(&self) -> &RecordingLayout {
         &self.layout
+    }
+
+    pub fn midi_events_path(&self) -> Option<PathBuf> {
+        self.layout
+            .midi_track()
+            .map(|_| super::midi::events_path(self.directory()))
     }
 
     pub fn base_path(&self) -> PathBuf {
@@ -281,18 +307,22 @@ pub(super) fn validate_base(
     directory: &Path,
     layout: &RecordingLayout,
 ) -> Result<(), RecordingStorageError> {
-    let sources = file.resolve_media(Some(directory), |_| None);
-    let session = Session::from_project_file(file, Some(directory), sources).map_err(|source| {
-        RecordingStorageError::Base {
-            path: base_path(directory),
-            source,
-        }
-    })?;
-    if layout
-        .tracks()
-        .iter()
-        .any(|track| !session.channels().iter().any(|ch| ch.id() == track.track()))
-    {
+    let session =
+        file.open(Some(directory), |_| None)
+            .map_err(|source| RecordingStorageError::Base {
+                path: base_path(directory),
+                source,
+            })?;
+    if layout.tracks().iter().any(|track| {
+        !session
+            .channel(track.track())
+            .is_some_and(Channel::is_audio_track)
+    }) || layout.midi.as_ref().is_some_and(|midi| {
+        !session
+            .channel(midi.track())
+            .is_some_and(Channel::is_instrument)
+            || midi.tempo_bpm() != session.tempo().bpm()
+    }) {
         return Err(RecordingStorageError::invalid(
             &base_path(directory),
             "the tracks do not match the base project",
@@ -334,7 +364,7 @@ fn open_abandoned(path: PathBuf) -> Result<Option<RecordingRegistration>, Record
             path: path.clone(),
             source,
         })?;
-    if entry.version != VERSION {
+    if entry.version != VERSION && (entry.version != 1 || entry.midi.is_some()) {
         return Err(RecordingStorageError::invalid(
             &path,
             "unsupported recording registry version",

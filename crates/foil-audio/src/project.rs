@@ -16,9 +16,9 @@ use foil_project::{
 };
 
 use crate::{
-    AudioError, ClipPlan, INVALID_SOURCE_RANGE, MAX_TRACKS, MasterMix, MediaKey, MixSlot, MixState,
-    ProjectPlan, SourceChannels, SourceError, SourceOpener, SourceReader, StructureKey, TrackMix,
-    TrackPlan,
+    AudioError, ClipPlan, ClipSource, FadePlan, INVALID_SOURCE_RANGE, MAX_TRACKS, MasterMix,
+    MediaKey, MixSlot, MixState, ProjectPlan, SourceChannels, SourceError, SourceOpener,
+    SourceReader, StructureKey, TrackKind, TrackMix, TrackPlan, piano::PianoScore,
 };
 
 pub(crate) fn structure(session: &Session) -> StructureKey {
@@ -30,8 +30,7 @@ pub(crate) fn structure(session: &Session) -> StructureKey {
 
 pub(crate) struct SessionMix {
     tracks: Vec<ChannelId>,
-    clips: Vec<ClipId>,
-    clip_slots: HashMap<ClipId, usize>,
+    wav_slots: HashMap<ClipId, usize>,
     pub(crate) mix: MixState,
     pub(crate) revision: u64,
 }
@@ -40,31 +39,62 @@ impl SessionMix {
     pub(crate) fn prepare(
         session: &Session,
     ) -> Result<(Self, ProjectPlan, Arc<dyn SourceOpener>), AudioError> {
+        let (binding, tracks, sources) = Self::prepare_sources(session)?;
+        let plan = ProjectPlan {
+            structure: binding.mix.structure,
+            tracks,
+            mix: binding.mix.clone(),
+        };
+        Ok((binding, plan, Arc::new(sources)))
+    }
+
+    pub(crate) fn prepare_offline(
+        session: &Session,
+    ) -> Result<(ProjectPlan, WavSources), AudioError> {
+        let (binding, tracks, sources) = Self::prepare_sources(session)?;
+        Ok((
+            ProjectPlan {
+                structure: binding.mix.structure,
+                tracks,
+                mix: binding.mix,
+            },
+            sources,
+        ))
+    }
+
+    fn prepare_sources(
+        session: &Session,
+    ) -> Result<(Self, Vec<TrackPlan>, WavSources), AudioError> {
         if session.is_demo() {
             return Err(AudioError::Plan("The demo has no audio output."));
         }
-        let tracks: Vec<_> = session
+        let sources = session
             .channels()
             .iter()
-            .map(|channel| channel.id())
-            .filter(|id| id.is_source())
-            .collect();
-        if tracks.len() > MAX_TRACKS {
-            return Err(AudioError::TrackLimit {
-                count: tracks.len(),
-            });
+            .filter(|channel| channel.id().is_source());
+        let count = sources.clone().count();
+        if count > MAX_TRACKS {
+            return Err(AudioError::TrackLimit { count });
         }
-        let mut slots = HashMap::with_capacity(tracks.len());
-        let mut plans = Vec::with_capacity(tracks.len());
-        for (slot, &channel) in tracks.iter().enumerate() {
-            let ChannelId::Audio(id) = channel else {
+        let mut tracks = Vec::with_capacity(count);
+        let mut slots = HashMap::with_capacity(count);
+        let mut plans = Vec::with_capacity(count);
+        for (slot, channel) in sources.enumerate() {
+            let ChannelId::Track(id) = channel.id() else {
                 return Err(AudioError::Plan(
-                    "The project contains a non-WAV source track.",
+                    "The project contains an invalid source track.",
                 ));
             };
-            slots.insert(channel, slot);
+            let kind = if channel.is_audio_track() {
+                TrackKind::Audio
+            } else {
+                TrackKind::Instrument
+            };
+            tracks.push(channel.id());
+            slots.insert(channel.id(), slot);
             plans.push(TrackPlan {
                 id,
+                kind,
                 clips: Vec::new(),
             });
         }
@@ -88,35 +118,61 @@ impl SessionMix {
                 SourceChannels::Stereo
             };
             media_plans.insert(source.id(), (key, duration, channels));
-            sources.0.insert(key, source.clone());
+            sources.media.insert(key, source.clone());
         }
         for clip in session.clips() {
-            let Material::Wav(media) = *clip.material() else {
-                continue;
+            let source = match clip.material() {
+                Material::Wav(media) => {
+                    let &(media, duration, channels) = media_plans
+                        .get(media)
+                        .ok_or(AudioError::Plan("A WAV clip refers to missing media."))?;
+                    let range = clip
+                        .source_time_range()
+                        .filter(|range| range.start < range.end && range.end <= duration)
+                        .ok_or(AudioError::Plan(INVALID_SOURCE_RANGE))?;
+                    ClipSource::Wav {
+                        media,
+                        channels,
+                        source_start_ticks: range.start.ticks(),
+                        source_duration_ticks: duration.ticks(),
+                    }
+                }
+                Material::Midi(phrase) => {
+                    let pulses = clip
+                        .pulse_range()
+                        .ok_or(AudioError::Plan("A MIDI clip has no musical range."))?;
+                    ClipSource::Piano(Arc::new(PianoScore {
+                        phrase: Arc::clone(phrase),
+                        start_pulse: pulses.start,
+                        tempo: *session.tempo(),
+                        velocity_percent: session.value(clip.param()).unwrap_or(100.0).round()
+                            as u16,
+                    }))
+                }
+                Material::Audio(_) | Material::DemoMidi(_) => continue,
             };
-            let (ClipId::Audio(id), Some(time)) = (clip.id(), clip.time_range()) else {
-                return Err(AudioError::Plan(
-                    "A WAV clip is missing its playback range.",
-                ));
+            let (ClipId::Project(id), Some(time)) = (clip.id(), clip.time_range()) else {
+                return Err(AudioError::Plan("A clip is missing its playback range."));
             };
-            let &(key, duration, channels) = media_plans
-                .get(&media)
-                .ok_or(AudioError::Plan("A WAV clip refers to missing media."))?;
             let track = slots
                 .get(&clip.channel())
                 .and_then(|&slot| plans.get_mut(slot))
-                .ok_or(AudioError::Plan("A WAV clip has no source track."))?;
-            let source = clip
-                .source_time_range()
-                .filter(|source| source.start < source.end && source.end <= duration)
-                .ok_or(AudioError::Plan(INVALID_SOURCE_RANGE))?;
+                .ok_or(AudioError::Plan("A clip has no source track."))?;
+            let (fade_in, fade_out) = clip.fades().unwrap_or_default();
+            let crossfades = session.crossfades();
+            let crossfade = crossfades
+                .binary_search_by_key(&clip.id(), |fade| fade.left)
+                .ok()
+                .map(|ix| [crossfades[ix].before_ticks, crossfades[ix].after_ticks]);
             track.clips.push(ClipPlan {
                 id,
-                media: key,
-                channels,
                 range_ticks: time.start.ticks()..time.end.ticks(),
-                source_start_ticks: source.start.ticks(),
-                source_duration_ticks: duration.ticks(),
+                source,
+                fades: FadePlan {
+                    in_ticks: fade_in.ticks(),
+                    out_ticks: fade_out.ticks(),
+                    crossfade,
+                },
             });
         }
         for track in &mut plans {
@@ -124,34 +180,30 @@ impl SessionMix {
                 .clips
                 .sort_unstable_by_key(|clip| clip.range_ticks.start);
         }
-        let clips = plans
+        let clip_count = plans.iter().map(|track| track.clips.len()).sum();
+        let wav_slots = plans
             .iter()
-            .flat_map(|track| track.clips.iter().map(|clip| ClipId::Audio(clip.id)))
-            .collect::<Vec<_>>();
+            .flat_map(|track| &track.clips)
+            .enumerate()
+            .filter_map(|(slot, clip)| {
+                matches!(clip.source, ClipSource::Wav { .. })
+                    .then_some((ClipId::Project(clip.id), slot))
+            })
+            .collect();
         let structure = structure(session);
         let mut binding = Self {
             mix: MixState {
                 structure,
                 tracks: vec![TrackMix::default(); tracks.len()],
-                clip_gains_db: vec![0.; clips.len()],
+                clip_gains_db: vec![0.; clip_count],
                 master: MasterMix::default(),
             },
             tracks,
-            clip_slots: clips
-                .iter()
-                .enumerate()
-                .map(|(slot, &id)| (id, slot))
-                .collect(),
-            clips,
+            wav_slots,
             revision: session.revision(),
         };
         binding.read_values(session);
-        let plan = ProjectPlan {
-            structure,
-            tracks: plans,
-            mix: binding.mix.clone(),
-        };
-        Ok((binding, plan, Arc::new(sources)))
+        Ok((binding, plans, sources))
     }
 
     pub(crate) fn preview(
@@ -164,28 +216,31 @@ impl SessionMix {
                 "The mix belongs to a different project structure.",
             ));
         }
-        live.map(|(param, value)| {
-            let slot = match param {
-                Param::Gain(ChannelId::Master) => Some(MixSlot::MasterGain),
-                Param::Pan(ChannelId::Master) => Some(MixSlot::MasterBalance),
-                Param::Gain(channel) => self
-                    .tracks
-                    .iter()
-                    .position(|id| *id == channel)
-                    .map(MixSlot::TrackGain),
-                Param::Pan(channel) => self
-                    .tracks
-                    .iter()
-                    .position(|id| *id == channel)
-                    .map(MixSlot::TrackPan),
-                Param::ClipGain(clip) => self.clip_slots.get(&clip).copied().map(MixSlot::ClipGain),
-                _ => None,
-            };
-            slot.map(|slot| (slot, value)).ok_or(AudioError::Plan(
-                "The live adjustment is not an audio parameter in this project.",
-            ))
-        })
-        .transpose()
+        live.filter(|(param, _)| !matches!(param, Param::Velocity(_)))
+            .map(|(param, value)| {
+                let slot = match param {
+                    Param::Gain(ChannelId::Master) => Some(MixSlot::MasterGain),
+                    Param::Pan(ChannelId::Master) => Some(MixSlot::MasterBalance),
+                    Param::Gain(channel) => self
+                        .tracks
+                        .iter()
+                        .position(|id| *id == channel)
+                        .map(MixSlot::TrackGain),
+                    Param::Pan(channel) => self
+                        .tracks
+                        .iter()
+                        .position(|id| *id == channel)
+                        .map(MixSlot::TrackPan),
+                    Param::ClipGain(clip) => {
+                        self.wav_slots.get(&clip).copied().map(MixSlot::ClipGain)
+                    }
+                    _ => None,
+                };
+                slot.map(|slot| (slot, value)).ok_or(AudioError::Plan(
+                    "The live adjustment is not an audio parameter in this project.",
+                ))
+            })
+            .transpose()
     }
 
     pub(crate) fn read_values(&mut self, session: &Session) {
@@ -198,8 +253,9 @@ impl SessionMix {
                 audible: session.source_audible(id),
             };
         }
-        for (&id, db) in self.clips.iter().zip(&mut self.mix.clip_gains_db) {
-            *db = value(Param::ClipGain(id));
+        // Piano clip slots stay at unity; velocity is compiled into their score.
+        for (&id, &slot) in &self.wav_slots {
+            self.mix.clip_gains_db[slot] = value(Param::ClipGain(id));
         }
         self.mix.master = MasterMix {
             gain_db: value(Param::Gain(master)),
@@ -210,13 +266,38 @@ impl SessionMix {
 }
 
 #[derive(Default)]
-struct WavSources(HashMap<MediaKey, MediaSource>);
+pub(crate) struct WavSources {
+    media: HashMap<MediaKey, MediaSource>,
+    require_online: bool,
+}
 
 impl WavSources {
+    pub(crate) fn require_online(mut self) -> Self {
+        self.require_online = true;
+        self
+    }
+
     fn source(&self, media: MediaKey) -> Result<&MediaSource, SourceError> {
-        self.0
+        let source = self
+            .media
             .get(&media)
-            .ok_or_else(|| "The source is not in this playback plan".into())
+            .ok_or("The source is not in this playback plan")?;
+        if self.require_online && source.is_offline() {
+            return Err(media_error(
+                source,
+                &"Offline media must be located before comparing.",
+            ));
+        }
+        Ok(source)
+    }
+
+    pub(crate) fn same_source(&self, other: &Self, key: MediaKey) -> bool {
+        self.media
+            .get(&key)
+            .zip(other.media.get(&key))
+            .is_some_and(|(a, b)| {
+                a.fingerprint() == b.fingerprint() && a.is_offline() == b.is_offline()
+            })
     }
 
     fn checked(source: &MediaSource) -> Result<WavReader, SourceError> {

@@ -11,7 +11,11 @@ use std::{
 use foil_project::session::storage::ProjectFile;
 use rtrb::{Consumer, Producer, RingBuffer};
 
-use crate::{AudioError, MAX_TRACKS, render::BLOCK_FRAMES};
+use crate::{
+    AudioError, MAX_TRACKS,
+    midi::{MidiPlaybackEvent, MidiTapEvent},
+    render::BLOCK_FRAMES,
+};
 
 use super::{
     CaptureConsumer, CaptureFault, CaptureRead, CaptureSignals, DenseRoute, RecordingJournal,
@@ -20,7 +24,9 @@ use super::{
 
 #[derive(Clone, Copy)]
 pub(crate) struct CommitBlock {
-    pub(crate) first_frame: u64,
+    pub(crate) stream_frame: u64,
+    pub(crate) midi_events: u16,
+    pub(crate) midi_reset: bool,
     pub(crate) playback_ns: i64,
     pub(crate) frames: usize,
     pub(crate) writing: bool,
@@ -33,9 +39,19 @@ pub(crate) fn commit_pipe(rate_hz: u32) -> (Producer<CommitBlock>, Consumer<Comm
 }
 
 pub(crate) struct WorkerInput {
+    pub(crate) capture: Option<WorkerCapture>,
+    pub(crate) output: Consumer<CommitBlock>,
+    pub(crate) midi: Option<WorkerMidi>,
+}
+
+pub(crate) struct WorkerMidi {
+    pub(crate) tap: Consumer<MidiTapEvent>,
+    pub(crate) playback: Producer<MidiPlaybackEvent>,
+}
+
+pub(crate) struct WorkerCapture {
     pub(crate) capture: CaptureConsumer,
     pub(crate) signals: Arc<CaptureSignals>,
-    pub(crate) output: Consumer<CommitBlock>,
     pub(crate) routes: Vec<DenseRoute>,
     pub(crate) channels: usize,
     pub(crate) correction_frames: i32,
@@ -134,18 +150,49 @@ struct Writer {
 }
 
 struct Writing {
-    input: WorkerInput,
+    output: Consumer<CommitBlock>,
+    midi: Option<WorkerMidi>,
+    capture: Option<WritingCapture>,
+}
+
+impl Writing {
+    fn next_block(
+        &mut self,
+        run: &RecordingRun,
+        store: &mut TakeStore,
+        now: Instant,
+    ) -> Option<CommitBlock> {
+        let block = self.output.pop().ok()?;
+        if let (Some(source), Some(midi)) = (&mut self.midi, &mut store.midi) {
+            match midi.commit(block, &mut source.tap, &mut source.playback, now) {
+                Ok(0) => {}
+                Ok(dropped) => {
+                    run.midi_dropped.fetch_add(dropped, Relaxed);
+                    run.stop(StopCause::MidiOverflow);
+                }
+                Err(error) => {
+                    run.fail(StopCause::Storage, error.to_string());
+                    // Do not checkpoint a partially written MIDI block.
+                    store.midi = None;
+                }
+            }
+        }
+        Some(block)
+    }
+}
+
+struct WritingCapture {
+    input: WorkerCapture,
     alignment: Alignment,
     captured: Vec<f32>,
     tracks: Vec<f32>,
     pending: Option<(CommitBlock, usize)>,
     drain_since: Option<Instant>,
     source_fault: bool,
-    output_fault: bool,
 }
 
-impl Writing {
-    fn new(input: WorkerInput, rate_hz: u32) -> Self {
+impl WritingCapture {
+    fn new(input: WorkerCapture, rate_hz: u32) -> Self {
         let samples = input.channels * BLOCK_FRAMES;
         let alignment = Alignment::new(
             rate_hz,
@@ -167,7 +214,6 @@ impl Writing {
             pending: None,
             drain_since: None,
             source_fault: false,
-            output_fault: false,
         }
     }
 
@@ -289,7 +335,13 @@ impl Writer {
                 .unwrap_or_else(|err| err.into_inner())
                 .take();
             if let Some(input) = input {
-                self.input = Some(Writing::new(input, self.run.rate_hz));
+                self.input = Some(Writing {
+                    output: input.output,
+                    midi: input.midi,
+                    capture: input
+                        .capture
+                        .map(|capture| WritingCapture::new(capture, self.run.rate_hz)),
+                });
             } else {
                 if self.run.output_closed.load(Acquire) {
                     self.finish();
@@ -302,78 +354,95 @@ impl Writer {
             return false;
         };
         let output_closed = self.run.output_closed.load(Acquire);
+        if writing
+            .capture
+            .as_ref()
+            .is_none_or(|capture| capture.pending.is_none())
+        {
+            if let Some(block) = writing.next_block(&self.run, store, now) {
+                let Some(capture) = &mut writing.capture else {
+                    return true;
+                };
+                match capture.alignment.output(block) {
+                    Ok(()) => capture.pending = Some((block, 0)),
+                    Err(cause) => {
+                        self.run.stop(cause);
+                        writing.capture = None;
+                        return true;
+                    }
+                }
+            } else if writing.capture.is_none() {
+                if output_closed {
+                    self.run.complete_input();
+                    self.finish();
+                    return true;
+                }
+                return false;
+            }
+        }
+        let Some(capture) = &mut writing.capture else {
+            return false;
+        };
         let last_write_end = self.run.last_write_end.load(Acquire) as i64;
         if output_closed
             && (last_write_end == 0
-                || writing.alignment.has_origin()
-                    && writing.alignment.pending_end() >= last_write_end)
+                || capture.alignment.has_origin()
+                    && capture.alignment.pending_end() >= last_write_end)
         {
             self.run.complete_input();
         }
-        if let Some(fault) = writing.input.signals.fault() {
+        if let Some(fault) = capture.input.signals.fault() {
             self.run.report_input_fault(fault.stop_cause());
         }
-        let captured = match writing.capture(&self.run) {
+        let captured = match capture.capture(&self.run) {
             Ok(captured) => captured,
             Err(cause) => {
                 self.run.report_input_fault(cause);
-                writing.source_fault = true;
+                capture.source_fault = true;
                 false
             }
         };
-        let initial_frames = 1 + u64::from(writing.input.correction_frames.min(0).unsigned_abs());
-        if writing.alignment.input_frames() >= initial_frames {
+        let initial_frames = 1 + u64::from(capture.input.correction_frames.min(0).unsigned_abs());
+        if capture.alignment.input_frames() >= initial_frames {
             self.link.primed.store(true, Release);
         }
-        if writing.pending.is_none()
-            && !writing.output_fault
-            && let Ok(block) = writing.input.output.pop()
-        {
-            match writing.alignment.output(block) {
-                Ok(()) => writing.pending = Some((block, 0)),
-                Err(cause) => {
-                    self.run.stop(cause);
-                    writing.output_fault = true;
-                }
-            }
-        }
-        if let Some((block, used)) = writing.pending {
-            let block_end = (block.first_frame + block.frames as u64) as i64;
-            let first = block.first_frame as i64 + used as i64;
+        if let Some((block, used)) = capture.pending {
+            let block_end = (block.stream_frame + block.frames as u64) as i64;
+            let first = block.stream_frame as i64 + used as i64;
             let terminal_input = output_closed
                 && !captured
                 && (self.run.pending_input_fault().is_some()
                     || self.run.cause().is_some_and(|cause| !cause.drain_input()));
             if output_closed && !self.run.input_complete() {
-                if (terminal_input || last_write_end <= writing.alignment.projected_end())
-                    && let Err(cause) = writing.alignment.flush()
+                if (terminal_input || last_write_end <= capture.alignment.projected_end())
+                    && let Err(cause) = capture.alignment.flush()
                 {
                     self.run.stop(cause);
-                    self.finish();
+                    writing.capture = None;
                     return true;
                 }
-                if writing.alignment.has_origin()
-                    && writing.alignment.pending_end() >= last_write_end
+                if capture.alignment.has_origin()
+                    && capture.alignment.pending_end() >= last_write_end
                 {
                     self.run.complete_input();
                 }
             }
             if !block.writing {
-                if writing.alignment.has_origin() {
-                    writing.alignment.discard_before(block_end);
+                if capture.alignment.has_origin() {
+                    capture.alignment.discard_before(block_end);
                 }
-                writing.pending = None;
+                capture.pending = None;
                 return true;
             }
-            let frames = if writing.alignment.has_origin() {
-                (writing.alignment.pending_end().min(block_end) - first).max(0) as usize
+            let frames = if capture.alignment.has_origin() {
+                (capture.alignment.pending_end().min(block_end) - first).max(0) as usize
             } else {
                 0
             };
             if frames != 0 {
-                let outcome = writing.write(first, frames, store);
-                writing.alignment.discard_before(first + frames as i64);
-                writing.pending = (used + frames != block.frames).then_some((block, used + frames));
+                let outcome = capture.write(first, frames, store);
+                capture.alignment.discard_before(first + frames as i64);
+                capture.pending = (used + frames != block.frames).then_some((block, used + frames));
                 match outcome {
                     Ok(()) => return true,
                     Err(RecordingStorageError::SizeLimitReached) => {
@@ -381,7 +450,7 @@ impl Writer {
                     }
                     Err(error) => self.run.fail(StopCause::Storage, error.to_string()),
                 }
-                self.finish();
+                writing.capture = None;
                 return true;
             }
             if output_closed {
@@ -389,13 +458,13 @@ impl Writer {
                     if let Some(cause) = self.run.pending_input_fault() {
                         self.run.stop(cause);
                     }
-                    self.finish();
+                    writing.capture = None;
                     return true;
                 }
-                let since = *writing.drain_since.get_or_insert(now);
+                let since = *capture.drain_since.get_or_insert(now);
                 if now.duration_since(since) >= Duration::from_secs(2) {
                     self.run.stop(StopCause::InputTimeout);
-                    self.finish();
+                    writing.capture = None;
                     return true;
                 }
             }

@@ -12,6 +12,7 @@ use rtrb::{Consumer, Producer, PushError};
 
 use crate::{
     MAX_TRACKS, MasterMix, MixSlot, MixState, TrackMix,
+    midi::{MIDI_BLOCK_EVENTS, MidiBlock, MidiRenderer, MidiSignals},
     recording::{
         BeatGrid, CaptureSignals, CommitBlock, LiveTrack, Monitor, MonitorBlock, MonitorMask,
         RecordingRun, StopCause, audio_offset_ns,
@@ -55,7 +56,15 @@ pub(crate) struct Signals {
     pub dropouts: AtomicU64,
     pub non_finite: AtomicU64,
     pub meter_serial: AtomicU64,
+    pub arrangement: AtomicU64,
+    pub rendered_layout: AtomicU64,
+    pub audition_epoch: AtomicU64,
+    pub audition_b: AtomicBool,
+    pub audition_heard_b: AtomicU64,
+    pub audition_fault: AtomicU64,
+    pub output_generation: AtomicU64,
     pub click: AtomicBool,
+    pub(crate) midi: MidiSignals,
     pub monitor_mask: Arc<MonitorMask>,
     pub monitor_underruns: Arc<AtomicU64>,
     position_seq: AtomicU64,
@@ -189,6 +198,7 @@ impl MeterReading {
 pub struct MeterFrame {
     pub epoch: u64,
     pub serial: u64,
+    pub(crate) layout: u64,
     /// Entries in project track order; use `tracks()` to exclude the unused capacity and Master.
     pub(crate) readings: [MeterReading; METER_SLOTS],
     pub(crate) track_count: usize,
@@ -199,6 +209,7 @@ impl Default for MeterFrame {
         Self {
             epoch: 0,
             serial: 0,
+            layout: 0,
             readings: [MeterReading::default(); METER_SLOTS],
             track_count: 0,
         }
@@ -215,7 +226,10 @@ impl MeterFrame {
     }
 
     pub(crate) fn merge(&mut self, other: Self) {
-        if self.epoch == other.epoch && self.track_count == other.track_count {
+        if self.epoch == other.epoch
+            && self.layout == other.layout
+            && self.track_count == other.track_count
+        {
             for (a, b) in self
                 .readings
                 .iter_mut()
@@ -357,13 +371,25 @@ struct ChannelCoefficients {
     master: [AtomicU32; 2],
 }
 
+#[derive(Default)]
+pub(crate) struct RenderLayout {
+    pub id: u64,
+    pub tracks: Arc<[u64]>,
+    pub overloads: Overloads,
+}
+
 pub(crate) struct Coefficients {
     channels: Arc<ChannelCoefficients>,
     clips: Box<[AtomicU32]>,
+    pub layout: Arc<RenderLayout>,
 }
 
 impl Coefficients {
     pub fn new(mix: &MixState) -> Self {
+        Self::for_layout(mix, Arc::default())
+    }
+
+    pub fn for_layout(mix: &MixState, layout: Arc<RenderLayout>) -> Self {
         let channels = Arc::new(ChannelCoefficients {
             sequence: AtomicU64::new(0),
             tracks: mix
@@ -373,12 +399,17 @@ impl Coefficients {
                 .collect(),
             master: master_coeffs(mix.master).map(|v| AtomicU32::new(v.to_bits())),
         });
-        Self::with_channels(channels, mix)
+        Self::with_channels(channels, mix, layout)
     }
 
-    fn with_channels(channels: Arc<ChannelCoefficients>, mix: &MixState) -> Self {
+    fn with_channels(
+        channels: Arc<ChannelCoefficients>,
+        mix: &MixState,
+        layout: Arc<RenderLayout>,
+    ) -> Self {
         Self {
             channels,
+            layout,
             clips: mix
                 .clip_gains_db
                 .iter()
@@ -396,7 +427,7 @@ impl Coefficients {
         mix: &MixState,
     ) -> Self {
         self.publish_channels(previous, previous_live, mix, None);
-        Self::with_channels(Arc::clone(&self.channels), mix)
+        Self::with_channels(Arc::clone(&self.channels), mix, Arc::clone(&self.layout))
     }
 
     pub fn publish(
@@ -585,29 +616,98 @@ impl<const N: usize> Ramp<N> {
 #[derive(Clone, Copy, Default)]
 struct TrackRamps {
     fader: Ramp<4>,
-    clip: Ramp<1>,
-    clip_slot: Option<usize>,
+    clips: [ClipRamp; 2],
+}
+
+#[derive(Clone, Copy, Default)]
+struct ClipRamp {
+    gain: Ramp<1>,
+    slot: Option<usize>,
+}
+
+impl ClipRamp {
+    fn retarget(&mut self, slot: usize, controls: &Coefficients, frames: u32) {
+        let same_clip = self.slot == Some(slot);
+        self.gain.retarget(
+            [controls.clip_gain(slot)],
+            if same_clip { frames } else { 0 },
+        );
+        self.slot = Some(slot);
+    }
+}
+
+impl TrackRamps {
+    fn clear_clips(&mut self) {
+        for clip in &mut self.clips {
+            clip.slot = None;
+        }
+    }
+
+    fn retarget_clips(
+        &mut self,
+        main: usize,
+        auxiliary: Option<usize>,
+        controls: &Coefficients,
+        frames: u32,
+    ) {
+        // At the join the foreground clip becomes the previous auxiliary.
+        // Preserve both ramps by slot as they trade places.
+        if self.clips[1].slot == Some(main)
+            || (auxiliary.is_some() && self.clips[0].slot == auxiliary)
+        {
+            self.clips.swap(0, 1);
+        }
+        self.clips[0].retarget(main, controls, frames);
+        if let Some(auxiliary) = auxiliary {
+            self.clips[1].retarget(auxiliary, controls, frames);
+        } else {
+            self.clips[1].slot = None;
+        }
+    }
 }
 
 struct MixBlock<'a> {
     page: Option<(&'a Page, usize)>,
     controls: &'a Coefficients,
     live: Option<MonitorBlock<'a>>,
+    midi: Option<(usize, &'a [f32])>,
     suppressed: [u64; 2],
     click: Option<&'a [f32]>,
+}
+
+#[derive(Clone, Copy)]
+struct LiveSources<'a> {
+    audio: Option<LiveTrack<'a>>,
+    midi: Option<&'a [f32]>,
+}
+
+impl LiveSources<'_> {
+    fn add(self, frame: usize, fader: TrackCoeffs, mut signal: [f32; 2]) -> [f32; 2] {
+        if let Some(live) = self.audio {
+            let [l, r] = live.mix(frame, fader);
+            signal[0] += l;
+            signal[1] += r;
+        }
+        if let Some(midi) = self.midi {
+            let mono = midi[frame];
+            signal[0] += mono * fader[2];
+            signal[1] += mono * fader[3];
+        }
+        signal
+    }
 }
 
 fn mix_gap(
     fader: &mut Ramp<4>,
     mixed: &mut [[f32; 2]],
     frames: std::ops::Range<usize>,
-    live: Option<LiveTrack<'_>>,
+    live: LiveSources<'_>,
     meter: &mut MeterReading,
     serial: u64,
 ) {
-    if let Some(live) = live {
+    if live.audio.is_some() || live.midi.is_some() {
         for frame in frames {
-            let signal = live.mix(frame, fader.next());
+            let signal = live.add(frame, fader.next(), [0.; 2]);
             meter.sample(signal, serial);
             mixed[frame][0] += signal[0];
             mixed[frame][1] += signal[1];
@@ -622,6 +722,7 @@ struct Mixing {
     master: Ramp<2>,
     snapshot: TrackSnapshot,
     sequence: Option<u64>,
+    force_snapshot: bool,
     ramp_frames: u32,
 }
 
@@ -632,12 +733,30 @@ impl Mixing {
             master: Ramp::default(),
             snapshot: TrackSnapshot::default(),
             sequence: None,
+            force_snapshot: false,
             ramp_frames: ((rate_hz + 100) / 200).max(1),
         }
     }
 
+    fn rearrange(&mut self, slots: Option<&[u8]>) {
+        if let Some(slots) = slots {
+            let previous = self.tracks;
+            for (track, &old_ix) in self.tracks.iter_mut().zip(slots) {
+                *track = previous
+                    .get(usize::from(old_ix))
+                    .copied()
+                    .unwrap_or_default();
+                track.clear_clips();
+            }
+            self.force_snapshot = true;
+        } else {
+            // A seek can move straight to the latest layout without consuming its swap page.
+            self.sequence = None;
+        }
+    }
+
     fn sync(&mut self, controls: &Coefficients) {
-        if self.sequence == Some(controls.channels.sequence.load(SeqCst)) {
+        if !self.force_snapshot && self.sequence == Some(controls.channels.sequence.load(SeqCst)) {
             return;
         }
         let Some(sequence) = controls.snapshot(&mut self.snapshot) else {
@@ -658,6 +777,7 @@ impl Mixing {
         }
         self.master.retarget(self.snapshot.master, frames);
         self.sequence = Some(sequence);
+        self.force_snapshot = false;
     }
 
     fn mix(&mut self, block: MixBlock<'_>, mixed: &mut [[f32; 2]], meter: &mut MeterFrame) -> bool {
@@ -668,7 +788,13 @@ impl Mixing {
         }
         mixed.fill([0.0; 2]);
         for (index, track) in self.tracks.iter_mut().enumerate().take(meter.track_count) {
-            let live = block.live.as_ref().and_then(|live| live.track(index));
+            let live = LiveSources {
+                audio: block.live.as_ref().and_then(|live| live.track(index)),
+                midi: block
+                    .midi
+                    .filter(|(slot, _)| *slot == index)
+                    .map(|(_, mono)| mono),
+            };
             let reading = &mut meter.readings[index];
             let mut pos = 0;
             if let Some((page, offset)) = block.page
@@ -690,33 +816,54 @@ impl Mixing {
                             reading,
                             meter.serial,
                         );
-                        track.clip_slot = None;
+                        track.clear_clips();
                     }
-                    track.clip.retarget(
-                        [block.controls.clip_gain(span.clip_slot)],
-                        if track.clip_slot == Some(span.clip_slot) {
-                            self.ramp_frames
-                        } else {
-                            0
-                        },
+                    track.retarget_clips(
+                        span.clip_slot,
+                        span.auxiliary.map(|aux| aux.clip_slot),
+                        block.controls,
+                        self.ramp_frames,
                     );
-                    track.clip_slot = Some(span.clip_slot);
-                    let pan_slot = if span.mono { 2 } else { 0 };
-                    for (frame, &[in_l, in_r]) in (a - offset..b - offset).zip(&input[a..b]) {
-                        let fader = track.fader.next();
-                        let [clip] = track.clip.next();
-                        let mut signal = [
-                            in_l * clip * fader[pan_slot],
-                            in_r * clip * fader[pan_slot + 1],
-                        ];
-                        if let Some(live) = live {
-                            let [l, r] = live.mix(frame, fader);
-                            signal[0] += l;
-                            signal[1] += r;
-                        }
+                    let pan = if span.mono { 2 } else { 0 };
+                    let [main, peer] = &mut track.clips;
+                    let mut add = |frame, fader, input| {
+                        let signal = live.add(frame, fader, input);
                         reading.sample(signal, meter.serial);
-                        mixed[frame][0] += signal[0];
-                        mixed[frame][1] += signal[1];
+                        let mixed: &mut [f32; 2] = &mut mixed[frame];
+                        mixed[0] += signal[0];
+                        mixed[1] += signal[1];
+                    };
+                    let frames = a - offset..b - offset;
+                    if let Some(aux) = span.auxiliary {
+                        let other_pan = if aux.mono { 2 } else { 0 };
+                        let aux_start = aux.offset + a - span.start;
+                        let auxiliary = &page.auxiliary_samples[aux_start..][..b - a];
+                        for ((frame, &[l, r]), &[other_l, other_r]) in
+                            frames.zip(&input[a..b]).zip(auxiliary)
+                        {
+                            let fader = track.fader.next();
+                            let [clip] = main.gain.next();
+                            let [other_clip] = peer.gain.next();
+                            add(
+                                frame,
+                                fader,
+                                [
+                                    l * clip * fader[pan] + other_l * other_clip * fader[other_pan],
+                                    r * clip * fader[pan + 1]
+                                        + other_r * other_clip * fader[other_pan + 1],
+                                ],
+                            );
+                        }
+                    } else {
+                        for (frame, &[l, r]) in frames.zip(&input[a..b]) {
+                            let fader = track.fader.next();
+                            let [clip] = main.gain.next();
+                            add(
+                                frame,
+                                fader,
+                                [l * clip * fader[pan], r * clip * fader[pan + 1]],
+                            );
+                        }
                     }
                     pos = b - offset;
                 }
@@ -730,7 +877,7 @@ impl Mixing {
                     reading,
                     meter.serial,
                 );
-                track.clip_slot = None;
+                track.clear_clips();
             }
         }
         let master = &mut meter.readings[meter.track_count];
@@ -774,6 +921,7 @@ impl OfflineMix {
                 page: Some((page, offset)),
                 controls,
                 live: None,
+                midi: None,
                 suppressed: [0; 2],
                 click: None,
             },
@@ -812,9 +960,10 @@ impl Overloads {
         }
     }
 
-    pub fn take(&self, epoch: u64, track_count: usize) -> Option<MeterFrame> {
+    pub fn take(&self, epoch: u64, layout: u64, track_count: usize) -> Option<MeterFrame> {
         let mut frame = MeterFrame {
             epoch,
+            layout,
             track_count,
             ..MeterFrame::default()
         };
@@ -837,7 +986,9 @@ pub(crate) struct RenderRecording {
     pub(crate) run: Arc<RecordingRun>,
     pub(crate) commits: Producer<CommitBlock>,
     pub(crate) file_limit: u64,
-    pub(crate) capture: Arc<CaptureSignals>,
+    pub(crate) capture: Option<Arc<CaptureSignals>>,
+    pub(crate) midi_tap: Option<Producer<crate::midi::MidiTapEvent>>,
+    pub(crate) midi_playback: Option<Consumer<crate::midi::MidiPlaybackEvent>>,
 }
 
 pub(crate) struct RenderSetup {
@@ -846,6 +997,7 @@ pub(crate) struct RenderSetup {
     pub(crate) recording: Option<RenderRecording>,
     pub(crate) clock_origin: Instant,
     pub(crate) grid: BeatGrid,
+    pub(crate) midi: Box<MidiRenderer>,
 }
 
 struct Click {
@@ -912,7 +1064,6 @@ impl Click {
 pub(crate) struct Renderer {
     pipe: RenderPipe,
     meters: Producer<MeterFrame>,
-    overloads: Arc<Overloads>,
     signals: Arc<Signals>,
     current: Option<Box<Page>>,
     held: Option<Box<Page>>,
@@ -920,6 +1071,7 @@ pub(crate) struct Renderer {
     expected: Option<u64>,
     epoch: u64,
     mixing: Mixing,
+    audition_blend: Ramp<1>,
     scratch: [[f32; 2]; BLOCK_FRAMES],
     peaks: MeterFrame,
     meter_frames: u32,
@@ -929,20 +1081,22 @@ pub(crate) struct Renderer {
     setup: Option<RenderSetup>,
     click: Click,
     fallback_frame: u64,
+    midi_start_generation: u64,
+    midi_committed_generation: u64,
+    fallback_ns: Option<i64>,
+    previous_playback_ns: Option<i64>,
 }
 
 impl Renderer {
     pub fn new(
         pipe: RenderPipe,
         meters: Producer<MeterFrame>,
-        overloads: Arc<Overloads>,
         signals: Arc<Signals>,
         rate_hz: u32,
     ) -> Self {
         Self {
             pipe,
             meters,
-            overloads,
             signals,
             current: None,
             held: None,
@@ -950,6 +1104,7 @@ impl Renderer {
             expected: None,
             epoch: 0,
             mixing: Mixing::new(rate_hz),
+            audition_blend: Ramp::default(),
             scratch: [[0.0; 2]; BLOCK_FRAMES],
             peaks: MeterFrame::default(),
             meter_frames: 0,
@@ -959,16 +1114,25 @@ impl Renderer {
             setup: None,
             click: Click::new(rate_hz),
             fallback_frame: 0,
+            midi_start_generation: 0,
+            midi_committed_generation: 0,
+            fallback_ns: None,
+            previous_playback_ns: None,
         }
     }
 
     pub(crate) fn configure(&mut self, setup: RenderSetup) {
+        self.midi_start_generation = self.signals.midi.generation.load(Acquire);
+        self.midi_committed_generation = self.midi_start_generation;
+        if self.signals.midi.manual.load(Relaxed) && setup.recording.is_none() {
+            self.fallback_ns = Some(self.signals.midi.manual_ns.load(Relaxed));
+        }
         self.setup = Some(setup);
     }
 
     pub(crate) fn clock_origin(&self) -> Option<Instant> {
         let setup = self.setup.as_ref()?;
-        setup.recording.as_ref().map(|_| setup.clock_origin)
+        (setup.recording.is_some() || self.signals.midi.has_route()).then_some(setup.clock_origin)
     }
 
     pub(crate) fn rate_hz(&self) -> u32 {
@@ -976,6 +1140,11 @@ impl Renderer {
     }
 
     pub(crate) fn output_fault(&self, xrun: bool) {
+        let (epoch, _) = self.signals.state();
+        if !xrun && epoch != 0 && self.signals.audition_epoch.load(Acquire) == epoch {
+            self.signals.audition_fault.store(epoch, Release);
+            self.signals.fault(epoch);
+        }
         if let Some(recording) = self
             .setup
             .as_ref()
@@ -1027,14 +1196,19 @@ impl Renderer {
             self.epoch = epoch;
             self.offset = 0;
             self.expected = None;
+            self.audition_blend = Ramp::default();
             self.mixing.sequence = None;
             self.click.tail = None;
             self.click.expected = None;
             for track in &mut self.mixing.tracks {
-                track.clip_slot = None;
+                track.clear_clips();
             }
             self.peaks = MeterFrame {
                 epoch,
+                layout: self
+                    .setup
+                    .as_ref()
+                    .map_or(0, |setup| setup.controls.layout.id),
                 ..MeterFrame::default()
             };
             self.meter_frames = 0;
@@ -1069,6 +1243,101 @@ impl Renderer {
         }
     }
 
+    fn render_audition<T: Copy>(
+        &mut self,
+        out: &mut [T],
+        channels: usize,
+        convert: impl Fn(f32) -> T,
+        epoch: u64,
+    ) {
+        let ramp_frames = (self.rate_hz * 5).div_ceil(1000);
+        let mut written = 0;
+        let frames = out.len() / channels;
+        while written < frames
+            && self.signals.state() == (epoch, Gate::Running)
+            && !self.signals.panic.load(Acquire)
+            && !self.signals.shutdown.load(Acquire)
+        {
+            if self.current.is_none() {
+                if !self.pipe.ready.peek().is_ok_and(|page| page.epoch <= epoch) {
+                    self.starve(epoch);
+                    break;
+                }
+                let Ok(page) = self.pipe.ready.pop() else {
+                    break;
+                };
+                if page.epoch != epoch
+                    || !page.audition
+                    || self.expected.is_some_and(|offset| offset != page.first)
+                {
+                    self.recycle(page);
+                    self.starve(epoch);
+                    break;
+                }
+                self.current = Some(page);
+                self.offset = 0;
+            }
+            let page = self.current.as_ref().expect("a comparison page is ready");
+            let n = (frames - written)
+                .min(BLOCK_FRAMES)
+                .min(page.len - self.offset);
+            let range = self.offset..self.offset + n;
+            let target = if self.signals.audition_b.load(Acquire) {
+                1.
+            } else {
+                0.
+            };
+            self.audition_blend.retarget([target], ramp_frames);
+            let mut heard_b = false;
+            for ((sample, &[al, ar]), &[bl, br]) in self.scratch[..n]
+                .iter_mut()
+                .zip(&page.samples[range.clone()])
+                .zip(&page.auxiliary_samples[range])
+            {
+                let [b] = self.audition_blend.next();
+                heard_b |= b > 0.;
+                let a = 1. - b;
+                *sample = [al * a + bl * b, ar * a + br * b];
+            }
+            // The audition mix is already through Master. Only the same final
+            // safety/commit boundary as song playback may touch these samples.
+            self.signals.committing_epoch.store(epoch, SeqCst);
+            if self.signals.committing_state() != (epoch, Gate::Running)
+                || self.signals.panic.load(Acquire)
+                || self.signals.shutdown.load(Acquire)
+            {
+                self.signals.committing_epoch.store(0, SeqCst);
+                break;
+            }
+            for (dst, [l, r]) in out[written * channels..(written + n) * channels]
+                .chunks_exact_mut(channels)
+                .zip(self.scratch[..n].iter().copied())
+            {
+                dst[0] = convert(l.clamp(-1., 1.));
+                dst[1] = convert(r.clamp(-1., 1.));
+            }
+            self.offset += n;
+            self.signals
+                .set_position(epoch, page.position(self.offset), self.rate_hz);
+            if heard_b && self.signals.audition_heard_b.load(Relaxed) != epoch {
+                self.signals.audition_heard_b.store(epoch, Release);
+            }
+            self.signals.committing_epoch.store(0, SeqCst);
+            written += n;
+            if self.offset == page.len {
+                let eof = page.eof;
+                self.expected = Some(page.next);
+                if eof {
+                    self.signals.transition(epoch, Gate::Running, Gate::Ended);
+                }
+                let page = self.current.take().expect("finished comparison page");
+                if !self.recycle(page) || eof {
+                    break;
+                }
+            }
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn render(&mut self, out: &mut [f32], channels: usize) {
         self.render_into(out, channels, 0.0, |sample| sample, None);
@@ -1088,15 +1357,46 @@ impl Renderer {
             return;
         }
         let frames = out.len() / channels;
-        let (playback_ns, estimated) = if self.clock_origin().is_some() {
-            let timing = timestamp
-                .unwrap_or_else(|| (audio_offset_ns(self.fallback_frame, self.rate_hz), true));
-            self.fallback_frame += frames as u64;
-            timing
-        } else {
-            (0, false)
-        };
         let (epoch, mode) = self.signals.state();
+        if epoch != 0 && self.signals.audition_epoch.load(Acquire) == epoch {
+            if self.prepare(epoch) && mode == Gate::Running {
+                self.render_audition(out, channels, convert, epoch);
+            }
+            return;
+        }
+        let midi_signals = &self.signals.midi;
+        let callback_frame = self.fallback_frame;
+        self.fallback_frame += frames as u64;
+        let (playback_ns, estimated) = timestamp.unwrap_or_else(|| {
+            (
+                self.fallback_ns
+                    .unwrap_or_else(|| audio_offset_ns(callback_frame, self.rate_hz)),
+                true,
+            )
+        });
+        if timestamp.is_some() || self.fallback_ns.is_some() {
+            self.fallback_ns =
+                Some(playback_ns.saturating_add(audio_offset_ns(frames as u64, self.rate_hz)));
+        }
+        if midi_signals.manual.load(Relaxed) {
+            midi_signals.manual_ns.store(
+                playback_ns.saturating_add(audio_offset_ns(frames as u64, self.rate_hz)),
+                Relaxed,
+            );
+        }
+        if midi_signals.has_route() && frames != 0 {
+            if estimated {
+                midi_signals.estimated.store(true, Relaxed);
+            }
+            if let Some(previous) = self.previous_playback_ns
+                && (playback_ns < previous || playback_ns.abs_diff(previous) > 2_000_000_000)
+            {
+                midi_signals.report_timing_fault();
+            }
+            self.previous_playback_ns = Some(playback_ns);
+        } else {
+            self.previous_playback_ns = None;
+        }
         if !self.prepare(epoch) {
             self.pause_monitor();
             return;
@@ -1113,20 +1413,44 @@ impl Renderer {
                 .as_ref()
                 .is_some_and(|setup| setup.recording.is_none() && setup.monitor.is_some())
             && self.signals.monitor_mask.load() != [0; 2];
-        if !playing && !monitor_only {
+        let midi_only = matches!(
+            mode,
+            Gate::Stopped | Gate::Ended | Gate::Waiting | Gate::Starved
+        ) && self
+            .setup
+            .as_ref()
+            .is_some_and(|setup| setup.recording.is_none())
+            && self.signals.midi.route().is_some_and(|route| route.monitor);
+        if !playing && !monitor_only && !midi_only {
+            if let Some(setup) = &mut self.setup {
+                setup.midi.clear();
+            }
             self.pause_monitor();
             return;
         }
         let mut written = 0;
+        let mut midi_budget = MIDI_BLOCK_EVENTS;
         while written < frames {
+            if written.is_multiple_of(BLOCK_FRAMES) {
+                midi_budget = MIDI_BLOCK_EVENTS;
+            }
             let recording = self
                 .setup
                 .as_ref()
                 .and_then(|setup| setup.recording.as_ref());
-            if let Some((recording, fault)) = recording
-                .and_then(|recording| recording.capture.fault().map(|fault| (recording, fault)))
-            {
+            if let Some((recording, fault)) = recording.and_then(|recording| {
+                recording
+                    .capture
+                    .as_ref()?
+                    .fault()
+                    .map(|fault| (recording, fault))
+            }) {
                 recording.run.report_input_fault(fault.stop_cause());
+            }
+            if let Some(recording) = recording.filter(|rec| rec.midi_tap.is_some())
+                && let Some(fault) = self.signals.midi.fault_since(self.midi_start_generation)
+            {
+                recording.run.stop(fault);
             }
             if self.signals.panic.load(Acquire)
                 || self.signals.shutdown.load(Acquire)
@@ -1149,19 +1473,53 @@ impl Renderer {
                         break;
                     }
                 }
-                let Ok(next) = self.pipe.ready.pop() else {
+                let Ok(mut next) = self.pipe.ready.pop() else {
                     break;
                 };
                 if next.epoch != epoch
+                    || next.audition
                     || self.expected.is_some_and(|expected| expected != next.first)
                 {
                     self.recycle(next);
                     self.starve(epoch);
                     break;
                 }
+                if let Some(setup) = &mut self.setup
+                    && let Some(bpm) = next.tempo_bpm
+                    && setup.grid.bpm != bpm
+                {
+                    setup.grid.bpm = bpm;
+                    self.click.tail = None;
+                    self.click.expected = None;
+                }
+                if let Some(setup) = &mut self.setup
+                    && let Some(controls) = &next.controls
+                    && setup.controls.layout.id != controls.layout.id
+                {
+                    let slots = next
+                        .layout_change
+                        .as_ref()
+                        .filter(|change| change.from == setup.controls.layout.id)
+                        .map(|change| &change.slots[..controls.layout.tracks.len()]);
+                    self.mixing.rearrange(slots);
+                    // Recycle the last reference with the page, never release it in the callback.
+                    next.retired_controls =
+                        Some(std::mem::replace(&mut setup.controls, Arc::clone(controls)));
+                    self.peaks = MeterFrame {
+                        epoch,
+                        layout: controls.layout.id,
+                        ..MeterFrame::default()
+                    };
+                    self.meter_frames = 0;
+                    self.meter_due = false;
+                }
                 self.current = Some(next);
                 self.offset = 0;
             }
+            let recording = self
+                .setup
+                .as_ref()
+                .and_then(|setup| setup.recording.as_ref());
             let page = if playing && !count_in {
                 self.current.as_deref()
             } else {
@@ -1169,47 +1527,54 @@ impl Renderer {
             };
             let click_enabled = self.signals.click.load(Acquire);
             let position = page.map_or(elapsed, |page| page.position(self.offset));
+            let limit = if self.signals.midi.has_route() {
+                BLOCK_FRAMES - written % BLOCK_FRAMES
+            } else {
+                BLOCK_FRAMES
+            };
             let mut n = (frames - written)
-                .min(BLOCK_FRAMES)
+                .min(limit)
                 .min((self.meter_period - self.meter_frames) as usize);
             if let Some(page) = page {
                 n = n.min(page.len - self.offset);
-                if click_enabled && let Some(range) = &page.loop_range {
+                if (click_enabled || recording.is_some())
+                    && let Some(range) = &page.loop_range
+                {
                     n = n.min((range.end - position) as usize);
                 }
             } else if count_in {
                 n = n.min((count_end - elapsed) as usize);
             }
             let mut file_frames = 0;
+            let mut writing = false;
             let mut suppress = [0; 2];
             if let Some(recording) = recording
                 && page.is_some()
             {
-                let (writing, chunk) = recording.run.schedule.gate(position, n);
-                n = chunk;
+                (writing, n) = recording.run.schedule.gate(position, n);
                 if writing {
                     file_frames = recording.run.recorded_frames.load(Relaxed);
                     n = n.min((recording.file_limit - file_frames) as usize);
-                    suppress = recording.run.armed;
+                    suppress = recording.run.suppressed;
                 }
             }
-            let writing = suppress != [0; 2];
             if n != 0 {
-                let (standby, recording, monitor, clock_grid) =
-                    self.setup
-                        .as_mut()
-                        .map_or((None, None, None, None), |setup| {
-                            let grid = setup
-                                .recording
-                                .as_ref()
-                                .map_or(setup.grid, |recording| recording.run.schedule.grid);
-                            (
-                                Some(setup.controls.as_ref()),
-                                setup.recording.as_mut(),
-                                setup.monitor.as_mut(),
-                                Some(grid),
-                            )
-                        });
+                let (standby, recording, monitor, clock_grid, midi_renderer) = self
+                    .setup
+                    .as_mut()
+                    .map_or((None, None, None, None, None), |setup| {
+                        let grid = setup
+                            .recording
+                            .as_ref()
+                            .map_or(setup.grid, |recording| recording.run.schedule.grid);
+                        (
+                            Some(setup.controls.as_ref()),
+                            setup.recording.as_mut(),
+                            setup.monitor.as_mut(),
+                            Some(grid),
+                            Some(setup.midi.as_mut()),
+                        )
+                    });
                 let controls = page.and_then(|page| page.controls.as_deref()).or(standby);
                 let Some(controls) = controls else { break };
                 self.peaks.track_count = controls.channels.tracks.len();
@@ -1225,11 +1590,49 @@ impl Renderer {
                     )
                 });
                 let live = monitor.and_then(|monitor| monitor.render(n, frames, written == 0));
+                let playback_ns =
+                    playback_ns.saturating_add(audio_offset_ns(written as u64, self.rate_hz));
+                let mut recording = recording;
+                let mut midi_renderer = midi_renderer;
+                let midi_route = self.signals.midi.route().and_then(|route| {
+                    let slot = controls
+                        .layout
+                        .tracks
+                        .iter()
+                        .position(|&id| id == route.track)?;
+                    Some((route, slot))
+                });
+                let midi = midi_renderer.as_deref_mut().and_then(|midi| {
+                    let Some((route, slot)) = midi_route else {
+                        midi.clear();
+                        return None;
+                    };
+                    midi.render(
+                        route,
+                        &self.signals.midi,
+                        MidiBlock {
+                            playback_ns,
+                            stream_frame: elapsed,
+                            voice_frame: callback_frame + written as u64,
+                            rate_hz: self.rate_hz,
+                            len: n,
+                            monitor: route.monitor,
+                        },
+                        &mut midi_budget,
+                        recording
+                            .as_deref_mut()
+                            .and_then(|rec| rec.midi_playback.as_mut()),
+                    )
+                    .map(|samples| (slot, samples))
+                });
+                let using_midi =
+                    midi.is_some() || recording.as_ref().is_some_and(|rec| rec.midi_tap.is_some());
                 if !self.mixing.mix(
                     MixBlock {
                         page: page.map(|page| (page, self.offset)),
                         controls,
                         live,
+                        midi,
                         suppressed: suppress,
                         click,
                     },
@@ -1245,33 +1648,70 @@ impl Renderer {
                     || self.signals.panic.load(Acquire)
                     || self.signals.shutdown.load(Acquire)
                     || recording.as_ref().is_some_and(|recording| {
-                        if let Some(fault) = recording.capture.fault() {
+                        if let Some(fault) = recording
+                            .capture
+                            .as_ref()
+                            .and_then(|capture| capture.fault())
+                        {
                             recording.run.report_input_fault(fault.stop_cause());
+                        }
+                        if recording.midi_tap.is_some()
+                            && let Some(fault) =
+                                self.signals.midi.fault_since(self.midi_start_generation)
+                        {
+                            recording.run.stop(fault);
                         }
                         recording.run.cause().is_some()
                     })
+                    || using_midi
+                        && midi_renderer
+                            .as_deref()
+                            .is_some_and(|midi| !midi.still_current(&self.signals.midi))
                 {
                     self.signals.committing_epoch.store(0, SeqCst);
                     break;
                 }
                 if let Some(recording) = recording {
-                    let block = CommitBlock {
-                        first_frame: elapsed,
-                        playback_ns: playback_ns
-                            .saturating_add(audio_offset_ns(written as u64, self.rate_hz)),
-                        frames: n,
-                        writing,
-                        callback_start: written == 0,
-                    };
-                    if recording.commits.push(block).is_err() {
+                    let Ok(commit_slot) = recording.commits.write_chunk_uninit(1) else {
                         recording.run.stop(StopCause::CommitOverflow);
                         self.signals.committing_epoch.store(0, SeqCst);
                         break;
+                    };
+                    let mut midi_events = 0;
+                    let mut midi_reset = false;
+                    if let (Some(tap), Some(midi)) = (&mut recording.midi_tap, midi_renderer) {
+                        let count = midi.tap().count();
+                        let Ok(tap_slots) = tap.write_chunk_uninit(count) else {
+                            let generation = self.signals.midi.generation.load(Acquire);
+                            self.signals.midi.overflow(generation, count);
+                            midi.clear();
+                            recording.run.stop(StopCause::MidiOverflow);
+                            self.signals.committing_epoch.store(0, SeqCst);
+                            break;
+                        };
+                        // Publish the complete batch before releasing the commit.
+                        debug_assert!(count <= MIDI_BLOCK_EVENTS);
+                        midi_events = tap_slots.fill_from_iter(midi.tap()) as u16;
+                        midi_reset = self.midi_committed_generation != midi.generation();
+                        self.midi_committed_generation = midi.generation();
                     }
+                    let block = CommitBlock {
+                        stream_frame: elapsed,
+                        playback_ns,
+                        frames: n,
+                        writing,
+                        callback_start: written == 0,
+                        midi_events,
+                        midi_reset,
+                    };
+                    commit_slot.fill_from_iter([block]);
                     let end = elapsed + n as u64;
                     recording.run.elapsed_frames.store(end, Release);
                     if estimated {
                         recording.run.output_estimated.store(true, Relaxed);
+                    }
+                    if recording.midi_tap.is_some() && self.signals.midi.estimated.load(Relaxed) {
+                        recording.run.input_estimated.store(true, Relaxed);
                     }
                     if writing {
                         file_frames += n as u64;
@@ -1282,7 +1722,7 @@ impl Renderer {
                         }
                     }
                 }
-                self.overloads.record(&self.peaks);
+                controls.layout.overloads.record(&self.peaks);
                 let mut non_finite = 0;
                 let out = &mut out[written * channels..(written + n) * channels];
                 for (dst, &src) in out.chunks_exact_mut(channels).zip(samples.iter()) {
@@ -1302,13 +1742,24 @@ impl Renderer {
                     self.offset += n;
                     self.signals
                         .set_position(epoch, page.position(self.offset), self.rate_hz);
+                    if self.offset == n {
+                        self.signals
+                            .rendered_layout
+                            .store(self.peaks.layout, Release);
+                    }
                 }
                 self.signals.committing_epoch.store(0, SeqCst);
                 written += n;
                 self.meter_frames += n as u32;
             }
             let finished = page.is_some_and(|page| self.offset == page.len);
-            let eof = finished && page.is_some_and(|page| page.eof);
+            let eof = finished
+                && page.is_some_and(|page| {
+                    page.eof
+                        && !self.pipe.ready.peek().is_ok_and(|next| {
+                            next.epoch == epoch && next.first == page.next && next.len != 0
+                        })
+                });
             if self.meter_frames == self.meter_period || eof {
                 self.meter_frames = 0;
                 self.meter_due = true;
@@ -1324,7 +1775,25 @@ impl Renderer {
                     {
                         recording.run.stop(StopCause::ScheduleEnd);
                     }
-                    self.signals.transition(epoch, Gate::Running, Gate::Ended);
+                    self.signals
+                        .rendered_layout
+                        .store(self.peaks.layout, Release);
+                    let waiting_for_layout = || {
+                        let pending = self.signals.arrangement.load(Acquire);
+                        pending != 0 && pending != self.peaks.layout
+                    };
+                    let next = if waiting_for_layout() {
+                        Gate::Waiting
+                    } else {
+                        Gate::Ended
+                    };
+                    if self.signals.transition(epoch, Gate::Running, next)
+                        && next == Gate::Ended
+                        && waiting_for_layout()
+                    {
+                        // The client can reserve a new layout concurrently with the last block.
+                        self.signals.transition(epoch, Gate::Ended, Gate::Waiting);
+                    }
                 }
                 if !self.recycle(page) || eof {
                     break;

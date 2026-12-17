@@ -17,10 +17,10 @@ use foil_project::{
 };
 
 use crate::{
-    AudioError, SourceOpener, frame_at,
+    AudioError, ProjectPlan, SourceOpener, frame_at,
     project::SessionMix,
-    render::{Coefficients, OfflineMix},
-    streaming::{PAGE_FRAMES, PageReader, Prepared},
+    range_render::{RangeError, RangeRender},
+    streaming::Prepared,
 };
 
 mod journal;
@@ -59,7 +59,7 @@ pub struct ExportSettings {
 pub enum ExportError {
     #[error(transparent)]
     Audio(#[from] AudioError),
-    #[error("There is no audio to export")]
+    #[error("There are no clips to export")]
     Empty,
     #[error("The export range is empty")]
     EmptyRange,
@@ -85,9 +85,18 @@ pub enum ExportError {
     Io(#[from] io::Error),
 }
 
+impl From<RangeError> for ExportError {
+    fn from(error: RangeError) -> Self {
+        match error {
+            RangeError::Media(message) => Self::Media(message),
+            RangeError::NonFinite { seconds } => Self::NonFinite { seconds },
+        }
+    }
+}
+
 /// One revision of the mix, prepared without I/O so later edits cannot reach the file.
 pub struct ExportJob {
-    plan: Arc<Prepared>,
+    plan: ProjectPlan,
     opener: Arc<dyn SourceOpener>,
     frames: Range<u64>,
     rate_hz: u32,
@@ -101,7 +110,7 @@ impl ExportJob {
         if !EXPORT_RATES_HZ.contains(&rate_hz) {
             return Err(ExportError::Rate(rate_hz));
         }
-        let (_, plan, opener) = SessionMix::prepare(session)?;
+        let (plan, opener) = SessionMix::prepare_offline(session)?;
         if session.muted(ChannelId::Master) {
             return Err(ExportError::MasterMuted);
         }
@@ -114,15 +123,11 @@ impl ExportJob {
         if missing != 0 {
             return Err(ExportError::MissingMedia { count: missing });
         }
-        let prepared = Prepared::new(
-            &plan.tracks,
-            rate_hz,
-            Arc::new(Coefficients::new(&plan.mix)),
-        );
-        if prepared.end == 0 {
+        let end = Prepared::end_frame(&plan.tracks, rate_hz);
+        if end == 0 {
             return Err(ExportError::Empty);
         }
-        let frames = settings.range.as_ref().map_or(0..prepared.end, |range| {
+        let frames = settings.range.as_ref().map_or(0..end, |range| {
             frame_at(range.start.ticks(), rate_hz)..frame_at(range.end.ticks(), rate_hz)
         });
         if frames.start >= frames.end {
@@ -139,8 +144,8 @@ impl ExportJob {
             error => ExportError::Wav(error),
         })?;
         Ok(Self {
-            plan: Arc::new(prepared),
-            opener,
+            plan,
+            opener: Arc::new(opener),
             frames,
             rate_hz,
             depth: settings.depth,
@@ -218,16 +223,15 @@ impl ExportJob {
             Ok(writer) => writer,
             Err(error) => return Err(temp.remove(error.into())),
         };
+        let render =
+            RangeRender::prepare(&self.plan, self.opener, self.frames, self.rate_hz, || true)
+                .expect("export preparation cannot cancel");
         Ok(ExportRun {
             writer,
             temp,
-            reader: PageReader::new(self.plan, self.opener, self.frames.start),
-            mix: OfflineMix::new(self.rate_hz),
-            block: Box::new([[0.0; 2]; PAGE_FRAMES]),
+            render,
             destination: destination.to_owned(),
-            first_frame: self.frames.start,
             total_frames: spec.frame_count,
-            done_frames: 0,
             rate_hz: self.rate_hz,
             depth: self.depth,
         })
@@ -239,31 +243,27 @@ pub struct ExportRun {
     // Declared before `temp`: the file must be closed before it can be removed on Windows.
     writer: WavWriter<BufWriter<File>>,
     temp: TempFile,
-    reader: PageReader,
-    mix: OfflineMix,
-    block: Box<[[f32; 2]; PAGE_FRAMES]>,
+    render: RangeRender,
     destination: PathBuf,
-    first_frame: u64,
     total_frames: u64,
-    done_frames: u64,
     rate_hz: u32,
     depth: ExportDepth,
 }
 
 impl ExportRun {
     pub const fn done_frames(&self) -> u64 {
-        self.done_frames
+        self.render.done_frames()
     }
 
     pub const fn is_complete(&self) -> bool {
-        self.done_frames == self.total_frames
+        self.done_frames() == self.total_frames
     }
 
     /// Writes at least `min_frames` more frames, or up to the end. On failure the unfinished
     /// file is removed.
     pub fn advance(mut self, min_frames: u64) -> Result<Self, ExportError> {
         let target = self
-            .done_frames
+            .done_frames()
             .saturating_add(min_frames)
             .min(self.total_frames);
         match self.write_until(target) {
@@ -277,36 +277,12 @@ impl ExportRun {
     }
 
     fn write_until(&mut self, target: u64) -> Result<(), ExportError> {
-        while self.done_frames < target {
-            let remaining = self.total_frames - self.done_frames;
-            let frames = match self.reader.next_page().map_err(ExportError::Media)? {
-                Some(page) => {
-                    let frames = (page.len as u64).min(remaining) as usize;
-                    let block = &mut self.block[..frames];
-                    if !self.mix.mix(page, 0, block) {
-                        return Err(ExportError::Media("The export mix was not ready.".into()));
-                    }
-                    if let Some(index) = block
-                        .iter()
-                        .position(|frame| !frame[0].is_finite() || !frame[1].is_finite())
-                    {
-                        let frame = self.first_frame + self.done_frames + index as u64;
-                        return Err(ExportError::NonFinite {
-                            seconds: frame as f64 / f64::from(self.rate_hz),
-                        });
-                    }
-                    frames
-                }
-                // The range may extend past the last clip.
-                None => {
-                    let frames = remaining.min(PAGE_FRAMES as u64) as usize;
-                    self.block[..frames].fill([0.0; 2]);
-                    frames
-                }
+        while self.done_frames() < target {
+            let Some(block) = self.render.next()? else {
+                break;
             };
             // PCM clips at full scale like the output callback; float keeps the overshoot.
-            self.writer.write_frames(&self.block[..frames])?;
-            self.done_frames += frames as u64;
+            self.writer.write_frames(block)?;
         }
         Ok(())
     }
@@ -316,7 +292,7 @@ impl ExportRun {
         let Self {
             writer,
             mut temp,
-            mix,
+            render,
             destination,
             total_frames,
             rate_hz,
@@ -345,7 +321,7 @@ impl ExportRun {
             frame_count: total_frames,
             rate_hz,
             depth,
-            peak: mix.peak(),
+            peak: render.peak(),
         })
     }
 

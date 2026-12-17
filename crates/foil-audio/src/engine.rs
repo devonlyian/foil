@@ -10,23 +10,27 @@ use std::{
 };
 
 use foil_project::{
-    session::{Param, Session},
+    session::{ChannelId, Param, Session},
     time::{TempoMap, Time},
 };
 use rtrb::{Consumer, RingBuffer};
 
 use crate::{
-    AudioError, DeviceCatalog, InputConfig, LoopRange, MAX_TRACKS, MediaKey, MeterFrame, MixSlot,
-    MixState, OutputChoice, OutputConfig, ProjectPlan, SourceOpener, StructureKey, TrackPlan,
-    default_output,
+    AudioError, AuditionStatus, ClipSource, DeviceCatalog, InputConfig, LoopRange, MAX_TRACKS,
+    MediaKey, MeterFrame, MixSlot, MixState, OutputChoice, OutputConfig, ProjectPlan, SourceOpener,
+    StructureKey, TrackPlan, default_output,
     device::{self, DeviceStream, Heartbeat},
     frame_at,
+    midi::{
+        MIDI_QUEUE_CAPACITY, MidiControl, MidiInputRoute, MidiInputSource, MidiMessage, MidiPacket,
+        MidiPort, MidiRenderer, enqueue_keyboard,
+    },
     project::{self, SessionMix},
     recording::{
         BeatGrid, Capture, InputChoice, InputMeter, InputSetup, RecordingId, RecordingPlan,
         RecordingResult, RecordingRun, RecordingStatus, StopCause,
     },
-    render::{Coefficients, Gate, Overloads, RenderRecording, RenderSetup, Renderer, Signals},
+    render::{Coefficients, Gate, RenderLayout, RenderRecording, RenderSetup, Renderer, Signals},
     resolve_output,
     streaming::{DiskPipe, DiskPump, Prepared, ReadEnd, ReadRequest, is_prereading, pipes},
     ticks_at,
@@ -37,6 +41,10 @@ use crate::{
 mod manual;
 #[cfg(any(test, feature = "test-support"))]
 pub use manual::ManualOutput;
+
+#[path = "engine/audition.rs"]
+mod audition;
+use audition::AuditionRequest;
 
 #[path = "engine/record.rs"]
 mod record;
@@ -61,6 +69,7 @@ pub struct EngineStatus {
     pub state: PlaybackState,
     pub epoch: u64,
     pub panic_latched: bool,
+    pub audition: Option<AuditionStatus>,
     pub structure: Option<StructureKey>,
     pub track_ids: Arc<[u64]>,
     pub position_ticks: u64,
@@ -83,6 +92,12 @@ pub struct EngineStatus {
     /// Advances on each reported input fault, including repeated failures with the same message.
     pub input_error_serial: u64,
     pub input_last_error: Option<Arc<str>>,
+    pub midi_ports: Arc<[MidiPort]>,
+    pub midi_input: Option<MidiInputRoute>,
+    pub midi_dropped_events: u64,
+    pub midi_overflow: bool,
+    pub midi_timing_estimated: bool,
+    pub midi_last_error: Option<Arc<str>>,
     pub selected: Option<OutputChoice>,
     pub actual: Option<OutputConfig>,
     pub estimated_block_frames: Option<u32>,
@@ -122,6 +137,7 @@ fn state_for_gate(gate: Gate, panic: bool, consumed: bool) -> PlaybackState {
 enum InstallMode {
     Stop,
     Edit(Option<LoopRange>),
+    Arrangement(Option<LoopRange>),
 }
 
 struct Arrangement {
@@ -132,6 +148,30 @@ struct Arrangement {
     media: Arc<HashSet<MediaKey>>,
     end_ticks: u64,
     controls: Arc<Coefficients>,
+    prepared: Mutex<Option<Arc<Prepared>>>,
+}
+
+impl Arrangement {
+    fn prepare(&self, rate_hz: u32, wanted: impl Fn() -> bool) -> Option<Arc<Prepared>> {
+        if let Some(plan) = self
+            .prepared
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .filter(|plan| plan.rate_hz == rate_hz)
+            .cloned()
+        {
+            return Some(plan);
+        }
+        let plan = Arc::new(Prepared::prepare(
+            &self.tracks,
+            rate_hz,
+            Arc::clone(&self.controls),
+            wanted,
+        )?);
+        *self.prepared.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::clone(&plan));
+        Some(plan)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -142,25 +182,39 @@ struct Request {
     plan: Option<Arc<Arrangement>>,
     loop_range: Option<LoopRange>,
     output: Option<Arc<OutputChoice>>,
+    output_generation: u64,
+    audition: Option<Arc<AuditionRequest>>,
     refresh: u64,
     input_refresh: u64,
     input_generation: u64,
     input: Option<Arc<InputSetup>>,
+    midi_input: Option<Arc<MidiInputRoute>>,
+    midi_serial: u64,
+    midi_refresh: u64,
     recording: Option<Arc<RecordingRequest>>,
     tempo_bpm: Option<u16>,
     // This plan can replace the clip layout in a compatible stream, even if a
     // later transport request reaches the control thread before the edit does.
     clip_edit: bool,
+    reuse_layout_change: bool,
+    seamless: bool,
     edit_fault: Option<Arc<str>>,
 }
 
 impl Request {
+    fn effective_midi(&self) -> Option<&MidiInputRoute> {
+        self.recording
+            .as_ref()
+            .and_then(|rec| rec.run.midi_route())
+            .or(self.midi_input.as_deref())
+    }
+
     fn reuses_structure(&self, old: StructureKey, ids: &[u64]) -> bool {
         self.plan.as_ref().is_some_and(|plan| {
             plan.structure == old
-                || self.clip_edit
-                    && plan.structure.origin == old.origin
-                    && plan.track_ids.as_ref() == ids
+                || plan.structure.origin == old.origin
+                    && (self.reuse_layout_change
+                        || self.clip_edit && plan.track_ids.as_ref() == ids)
         })
     }
 }
@@ -219,6 +273,7 @@ struct Client {
     request: Request,
     mix: MixState,
     live: Option<(MixSlot, f32)>,
+    layout_generation: u64,
 }
 
 impl Client {
@@ -229,10 +284,14 @@ impl Client {
             request: Request::default(),
             mix: MixState::default(),
             live: None,
+            layout_generation: 0,
         }
     }
 
     fn position(&self) -> u64 {
+        if self.request.audition.is_some() {
+            return self.request.anchor.resolve(&self.signals);
+        }
         if self.request.recording.is_none()
             && self.signals.state() == (self.request.epoch, Gate::Ended)
         {
@@ -250,6 +309,9 @@ impl Client {
 
     fn close_for_change(&self) -> (Anchor, Gate) {
         let (epoch, gate) = self.signals.close();
+        if self.request.audition.is_some() {
+            return (self.request.anchor, gate);
+        }
         let anchor = if gate == Gate::Ended && self.request.recording.is_none() {
             // EOF is a rounded output frame. Keep the exact project time across
             // subsequent Stop, loop, structure, and output changes.
@@ -277,13 +339,20 @@ impl Client {
     }
 
     fn change(&mut self, anchor: Anchor, playing: bool) {
+        self.signals.arrangement.store(0, Release);
+        self.request.seamless = false;
         self.request.epoch += 1;
         self.request.anchor = anchor;
         self.request.playing = playing && !self.signals.panic.load(Acquire);
         self.request.edit_fault = None;
+        let audition = self.request.audition.is_some();
+        let held = self.signals.panic.load(Acquire);
+        self.signals
+            .audition_epoch
+            .store(if audition { self.request.epoch } else { 0 }, Release);
         self.signals.request(
             self.request.epoch,
-            if self.request.playing {
+            if self.request.playing || audition && !held {
                 Gate::Waiting
             } else {
                 Gate::Stopped
@@ -308,15 +377,24 @@ impl Client {
         mode: InstallMode,
     ) -> Result<(), AudioError> {
         let clip_edit = matches!(mode, InstallMode::Edit(_));
+        let arrangement_edit = matches!(mode, InstallMode::Arrangement(_));
         let old = self.request.plan.as_ref();
+        if arrangement_edit && !old.is_some_and(|old| old.structure.origin == plan.structure.origin)
+        {
+            return Err(AudioError::Plan(
+                "Arrangement edits require the same project.",
+            ));
+        }
+        if arrangement_edit
+            && self.signals.monitor_mask.load() != [0; 2]
+            && old.is_some_and(|old| !TrackPlan::preserves_audio_slots(&old.tracks, &plan.tracks))
+        {
+            return Err(AudioError::ArrangementMonitoring);
+        }
         if clip_edit
             && !old.is_some_and(|old| {
                 old.structure.origin == plan.structure.origin
-                    && old
-                        .track_ids
-                        .iter()
-                        .copied()
-                        .eq(plan.tracks.iter().map(|track| track.id))
+                    && TrackPlan::same_layout(&old.tracks, &plan.tracks)
             })
         {
             return Err(AudioError::Plan(
@@ -329,7 +407,7 @@ impl Client {
         let (end_ticks, media) = validate_plan(&plan)?;
         let mut loop_range = match mode {
             InstallMode::Stop => self.request.loop_range.clone(),
-            InstallMode::Edit(range) => range,
+            InstallMode::Edit(range) | InstallMode::Arrangement(range) => range,
         };
         if end_ticks == 0 {
             loop_range = None;
@@ -338,23 +416,59 @@ impl Client {
         {
             range.range_ticks = 0..end_ticks;
         }
-        let (at, old_gate) = self.close_for_change();
+        let seamless = arrangement_edit
+            && self.request.playing
+            && self.signals.state() == (self.request.epoch, Gate::Running)
+            && !self.signals.panic.load(Acquire)
+            && !self.signals.shutdown.load(Acquire);
+        let stopped = (!seamless).then(|| self.close_for_change());
+        let track_ids: Arc<[u64]> = plan.tracks.iter().map(|track| track.id).collect();
         let controls = match old.filter(|_| clip_edit) {
             Some(old) => old.controls.for_clip_edit(&self.mix, self.live, &plan.mix),
-            None => Coefficients::new(&plan.mix),
+            None => {
+                self.layout_generation += 1;
+                Coefficients::for_layout(
+                    &plan.mix,
+                    Arc::new(RenderLayout {
+                        id: self.layout_generation,
+                        tracks: Arc::clone(&track_ids),
+                        ..RenderLayout::default()
+                    }),
+                )
+            }
         };
         let arrangement = Arc::new(Arrangement {
             opener,
             structure: plan.structure,
-            track_ids: plan.tracks.iter().map(|track| track.id).collect(),
+            track_ids,
             tracks: plan.tracks,
             media: Arc::new(media),
             end_ticks,
             controls: Arc::new(controls),
+            prepared: Mutex::default(),
         });
 
+        if seamless {
+            self.signals
+                .arrangement
+                .store(arrangement.controls.layout.id, Release);
+            // The old final page may have completed while the new plan was built.
+            self.signals
+                .transition(self.request.epoch, Gate::Ended, Gate::Waiting);
+            self.request.seamless = true;
+            self.request.reuse_layout_change = true;
+            self.request.plan = Some(arrangement);
+            self.request.loop_range = loop_range;
+            self.request.clip_edit = false;
+            self.mix = plan.mix;
+            self.live = None;
+            return Ok(());
+        }
+
+        let (at, old_gate) = stopped.expect("a non-seamless install closes the gate");
         let at = at.clamp(end_ticks);
-        let edit_fault = if clip_edit {
+        let preserves_transport = clip_edit || arrangement_edit;
+        let edit_fault = if preserves_transport {
             let latest = self.latest.lock().unwrap_or_else(|err| err.into_inner());
             let error =
                 if latest.epoch == self.request.epoch && latest.state == PlaybackState::Fault {
@@ -371,7 +485,7 @@ impl Client {
         } else {
             None
         };
-        let keep_playing = clip_edit
+        let keep_playing = preserves_transport
             && self.request.playing
             && is_prereading(old_gate)
             && edit_fault.is_none()
@@ -383,11 +497,14 @@ impl Client {
         self.request.plan = Some(arrangement);
         self.request.loop_range = loop_range;
         self.request.clip_edit = clip_edit;
+        self.request.reuse_layout_change = (clip_edit || arrangement_edit)
+            && self.request.reuse_layout_change
+            || arrangement_edit && keep_playing;
         self.mix = plan.mix;
         self.live = None;
         self.change(at, keep_playing);
         self.request.edit_fault = edit_fault;
-        if clip_edit && old_gate == Gate::Fault {
+        if preserves_transport && old_gate == Gate::Fault {
             self.signals
                 .transition(self.request.epoch, Gate::Stopped, Gate::Fault);
         }
@@ -449,6 +566,7 @@ impl Client {
 
     fn stop(&mut self) {
         let at = self.close_at_position();
+        self.request.audition = None;
         self.change(at, false);
     }
 
@@ -573,9 +691,10 @@ fn validate_plan(plan: &ProjectPlan) -> Result<(u64, HashSet<MediaKey>), AudioEr
             return Err(AudioError::Plan("Duplicate source track ID."));
         }
         let mut previous_end = 0;
-        for clip in &track.clips {
+        let mut incoming: Option<u64> = None;
+        for (ix, clip) in track.clips.iter().enumerate() {
             if !clips.insert(clip.id) {
-                return Err(AudioError::Plan("Duplicate audio clip ID."));
+                return Err(AudioError::Plan("Duplicate clip ID."));
             }
             let start = clip.range_ticks.start;
             let end = clip.range_ticks.end;
@@ -584,15 +703,67 @@ fn validate_plan(plan: &ProjectPlan) -> Result<(u64, HashSet<MediaKey>), AudioEr
                     "Clips must have valid ordered, non-overlapping ranges.",
                 ));
             }
-            if clip
-                .source_start_ticks
-                .checked_add(end - start)
-                .is_none_or(|source_end| source_end > clip.source_duration_ticks)
-            {
-                return Err(AudioError::Plan(crate::INVALID_SOURCE_RANGE));
+            match (&clip.source, track.kind) {
+                (
+                    ClipSource::Wav {
+                        media,
+                        source_start_ticks,
+                        source_duration_ticks,
+                        ..
+                    },
+                    crate::TrackKind::Audio,
+                ) => {
+                    if source_start_ticks
+                        .checked_add(end - start)
+                        .is_none_or(|at| at > *source_duration_ticks)
+                    {
+                        return Err(AudioError::Plan(crate::INVALID_SOURCE_RANGE));
+                    }
+                    sources.insert(*media);
+                    let range_error = AudioError::Plan("Invalid WAV fade or crossfade bounds.");
+                    let length = end - start;
+                    let fades = clip.fades;
+                    let head = incoming.take();
+                    if (head.is_some() && fades.in_ticks != 0)
+                        || (fades.crossfade.is_some() && fades.out_ticks != 0)
+                    {
+                        return Err(range_error);
+                    }
+                    let tail = fades
+                        .crossfade
+                        .map_or(fades.out_ticks, |[before, _]| before);
+                    if head
+                        .unwrap_or(fades.in_ticks)
+                        .checked_add(tail)
+                        .is_none_or(|sum| sum > length)
+                    {
+                        return Err(range_error);
+                    }
+                    if let Some([before, after]) = fades.crossfade {
+                        let has_peer = track.clips.get(ix + 1).is_some_and(|next| {
+                            next.range_ticks.start == end
+                                && matches!(next.source, ClipSource::Wav { source_start_ticks, .. }
+                                    if before <= source_start_ticks)
+                        });
+                        if !has_peer
+                            || (before == 0 && after == 0)
+                            || source_start_ticks
+                                .checked_add(length)
+                                .and_then(|end| end.checked_add(after))
+                                .is_none_or(|end| end > *source_duration_ticks)
+                        {
+                            return Err(range_error);
+                        }
+                        incoming = Some(after);
+                    }
+                }
+                (ClipSource::Piano(_), crate::TrackKind::Instrument)
+                    if clip.fades.in_ticks == 0
+                        && clip.fades.out_ticks == 0
+                        && clip.fades.crossfade.is_none() => {}
+                _ => return Err(AudioError::Plan("A clip does not match its source track.")),
             }
             previous_end = end;
-            sources.insert(clip.media);
         }
         end_ticks = end_ticks.max(previous_end);
     }
@@ -622,6 +793,7 @@ fn read_request(
             at: schedule.start_frame(),
             loop_range: schedule.loop_range(),
             repeat_short: false,
+            tempo_bpm: request.tempo_bpm,
             end: schedule
                 .stop_frame()
                 .map_or(ReadEnd::OpenEnded, ReadEnd::Until),
@@ -632,7 +804,7 @@ fn read_request(
     let loop_range = request.loop_range.as_ref().and_then(|range| {
         let a = frame_at(range.range_ticks.start, rate_hz);
         let b = frame_at(range.range_ticks.end, rate_hz).min(plan.end);
-        repeat_short = a == 0 && b == plan.end && b < crate::streaming::PAGE_FRAMES as u64;
+        repeat_short = b.saturating_sub(a) < crate::streaming::PAGE_FRAMES as u64;
         (a < b).then_some(a..b)
     });
     ReadRequest {
@@ -642,6 +814,7 @@ fn read_request(
         at,
         loop_range,
         repeat_short,
+        tempo_bpm: request.tempo_bpm,
         end: ReadEnd::Song,
     }
 }
@@ -689,12 +862,45 @@ impl<T> Mailbox<T> {
     }
 }
 
+enum DiskRead {
+    Song(ReadRequest),
+    Audition(crate::audition::AuditionRead),
+}
+
 #[derive(Default)]
 struct DiskUpdate {
     pipe: Option<Option<DiskPipe>>,
-    request: Option<Option<ReadRequest>>,
+    request: Option<Option<DiskRead>>,
+    swap: Option<PrepareSwap>,
+    ready_swap: Option<ReadRequest>,
     retain: Option<Retain>,
     shutdown: bool,
+}
+
+struct PrepareSwap {
+    request: Request,
+    arrangement: Arc<Arrangement>,
+    rate_hz: u32,
+}
+
+impl PrepareSwap {
+    fn prepare(self, signals: &Signals) -> Option<ReadRequest> {
+        let wanted = || {
+            signals.can_read(self.request.epoch)
+                && signals.arrangement.load(Acquire) == self.arrangement.controls.layout.id
+        };
+        if !wanted() {
+            return None;
+        }
+        let plan = self.arrangement.prepare(self.rate_hz, wanted)?;
+        wanted().then(|| read_request(&self.request, &self.arrangement, plan, 0))
+    }
+}
+
+#[derive(Default)]
+struct PrepUpdate {
+    swap: Option<PrepareSwap>,
+    stop: bool,
 }
 
 struct Retain {
@@ -713,8 +919,14 @@ impl DiskUpdate {
         if let Some(retain) = self.retain {
             disk.reconcile(retain.origin, Some(&retain.media), retain.rate_hz);
         }
-        if let Some(request) = self.request {
-            disk.set_request(request);
+        match self.request {
+            Some(Some(DiskRead::Song(read))) => disk.set_request(Some(read)),
+            Some(Some(DiskRead::Audition(read))) => disk.set_audition(read),
+            Some(None) => disk.set_request(None),
+            None => {}
+        }
+        if let Some(read) = self.ready_swap {
+            disk.reserve(read);
         }
     }
 }
@@ -724,12 +936,16 @@ fn disk_main(
     mailbox: &Mailbox<DiskUpdate>,
     requests: &Mailbox<Request>,
     errors: &DiskError,
+    preparation: &Mailbox<PrepUpdate>,
 ) {
     let mut disk = DiskPump::new(Arc::clone(&signals));
     loop {
-        let update = mailbox.read(std::mem::take);
+        let mut update = mailbox.read(std::mem::take);
         if update.shutdown {
             break;
+        }
+        if let Some(swap) = update.swap.take() {
+            preparation.publish(|update| update.swap = Some(swap));
         }
         update.apply(&mut disk);
         match disk.pump() {
@@ -755,6 +971,7 @@ pub struct AudioEngine {
     session_mix: Option<SessionMix>,
     tempo: TempoMap,
     next_recording: u64,
+    midi_keys: rtrb::Producer<MidiPacket>,
     #[cfg(any(test, feature = "test-support"))]
     manual: Option<manual::Boundary>,
     mailbox: Arc<Mailbox<Request>>,
@@ -776,14 +993,16 @@ impl AudioEngine {
         let signals = Arc::clone(&client.signals);
         let requests = Arc::clone(&mailbox);
         let status = Arc::clone(&client.latest);
+        let (midi_keys, midi_input) = RingBuffer::new(MIDI_QUEUE_CAPACITY);
         let control = thread::Builder::new()
             .name("foil-audio-control".into())
-            .spawn(move || control_main(backend, signals, requests, status, notify))?;
+            .spawn(move || control_main(backend, signals, requests, status, notify, midi_input))?;
         Ok(Self {
             client,
             session_mix: None,
             tempo: TempoMap::audio(),
             next_recording: 1,
+            midi_keys,
             #[cfg(any(test, feature = "test-support"))]
             manual: None,
             mailbox,
@@ -812,6 +1031,17 @@ impl AudioEngine {
         self.install_project(session, InstallMode::Edit(loop_range))
     }
 
+    /// Replaces the arrangement of this project without interrupting a running output stream.
+    /// Audible changes take effect together at the next available queued page boundary.
+    pub fn apply_arrangement(
+        &mut self,
+        session: &Session,
+        loop_range: Option<Range<Time>>,
+    ) -> Result<(), AudioError> {
+        let loop_range = loop_at_tempo(session.tempo(), loop_range)?;
+        self.install_project(session, InstallMode::Arrangement(loop_range))
+    }
+
     fn install_project(&mut self, session: &Session, mode: InstallMode) -> Result<(), AudioError> {
         self.require_no_recording()?;
         if self
@@ -829,8 +1059,28 @@ impl AudioEngine {
             .and_then(|manual| manual.opener.clone())
             .unwrap_or(opener);
         let old = self.client.request.plan.clone();
+        if self.client.request.audition.is_some() {
+            self.client.stop();
+            self.publish();
+        }
         self.client.set_plan(plan, opener, mode)?;
         self.reconcile_input(old.as_deref());
+        if self
+            .client
+            .request
+            .midi_input
+            .as_ref()
+            .is_some_and(|route| {
+                old.as_ref()
+                    .is_none_or(|old| old.structure.origin != session.origin())
+                    || !session
+                        .channels()
+                        .iter()
+                        .any(|channel| channel.id() == route.track && channel.is_instrument())
+            })
+        {
+            self.change_midi_route(None);
+        }
         self.session_mix = Some(binding);
         self.tempo = *session.tempo();
         self.client.request.tempo_bpm = Some(self.tempo.bpm());
@@ -840,12 +1090,16 @@ impl AudioEngine {
 
     pub fn play(&mut self) -> Result<(), AudioError> {
         self.require_no_recording()?;
+        if self.client.request.audition.is_some() {
+            self.stop();
+        }
         self.client.play()?;
         self.publish();
         Ok(())
     }
 
     pub fn stop(&mut self) {
+        self.clear_midi_notes();
         if self.client.request.recording.is_some() {
             self.stop_recording();
             return;
@@ -858,12 +1112,20 @@ impl AudioEngine {
         if self.client.request.recording.is_some() {
             return;
         }
+        if self.client.request.audition.is_some() {
+            self.client.stop();
+        }
         self.client.seek(at.ticks());
         self.publish();
     }
 
     pub fn set_loop(&mut self, range: Option<Range<Time>>) -> Result<(), AudioError> {
         self.require_no_recording()?;
+        if self.client.request.audition.is_some() {
+            return Err(AudioError::Plan(
+                "Close the comparison before changing the project loop.",
+            ));
+        }
         self.client.set_loop(loop_at_tempo(&self.tempo, range)?)?;
         self.publish();
         Ok(())
@@ -884,6 +1146,9 @@ impl AudioEngine {
         binding.read_values(session);
         self.client.sync_mix(&binding.mix, live)?;
         binding.revision = session.revision();
+        if self.client.request.audition.is_some() {
+            self.stop();
+        }
         Ok(())
     }
 
@@ -891,6 +1156,11 @@ impl AudioEngine {
     /// If an idle output failed, refreshes it without starting playback.
     pub fn retry(&mut self) -> Result<(), AudioError> {
         self.require_no_recording()?;
+        if self.client.request.audition.is_some() {
+            self.stop();
+            self.refresh_outputs();
+            return Ok(());
+        }
         if self.client.signals.state().1 == Gate::Fault {
             self.client.play()?;
         } else {
@@ -921,6 +1191,87 @@ impl AudioEngine {
         self.publish();
     }
 
+    /// Returns the requested route synchronously, even while connecting a port.
+    pub fn midi_input(&self) -> Option<&MidiInputRoute> {
+        self.client.request.midi_input.as_deref()
+    }
+
+    /// Refreshes the MIDI port list without connecting to any port.
+    pub fn refresh_midi_inputs(&mut self) {
+        self.client.request.midi_refresh += 1;
+        self.publish();
+    }
+
+    /// Routes MIDI to a single instrument. Enabling monitoring can open the selected
+    /// audio output while stopped, but never opens an audio input.
+    pub fn set_midi_input(&mut self, route: Option<MidiInputRoute>) -> Result<(), AudioError> {
+        self.require_no_recording()?;
+        if let Some(route) = &route {
+            self.require_audition_closed()?;
+            let track = self.client.request.plan.as_ref().and_then(|plan| {
+                plan.tracks
+                    .iter()
+                    .find(|track| ChannelId::Track(track.id) == route.track)
+            });
+            if track.is_none_or(|track| track.kind != crate::TrackKind::Instrument)
+                || route.channel.is_some_and(|channel| channel >= 16)
+            {
+                return Err(AudioError::Plan(
+                    "Select an instrument track and a valid MIDI channel.",
+                ));
+            }
+            if route.monitor && self.client.signals.panic.load(Acquire) {
+                return Err(AudioError::PanicLatched);
+            }
+        }
+        self.change_midi_route(route);
+        self.publish();
+        Ok(())
+    }
+
+    fn change_midi_route(&mut self, route: Option<MidiInputRoute>) {
+        self.client.signals.midi.estimated.store(false, Relaxed);
+        self.client.request.midi_input = route.map(Arc::new);
+        self.client.request.midi_serial += 1;
+        self.client
+            .signals
+            .midi
+            .request_route(self.client.request.midi_serial);
+    }
+
+    /// Sends one computer-keyboard event stamped on the common monotonic clock.
+    pub fn send_midi(&mut self, message: MidiMessage) -> Result<(), AudioError> {
+        self.enqueue_midi(message, self.client.signals.midi.now_ns())
+    }
+
+    fn enqueue_midi(&mut self, message: MidiMessage, at_ns: i64) -> Result<(), AudioError> {
+        if self.client.signals.panic.load(Acquire) {
+            return Err(AudioError::PanicLatched);
+        }
+        let route = self
+            .client
+            .request
+            .effective_midi()
+            .filter(|route| matches!(route.source, MidiInputSource::ComputerKeyboard))
+            .ok_or(AudioError::Plan(
+                "Select the computer keyboard MIDI input first.",
+            ))?;
+        let sent = enqueue_keyboard(
+            &mut self.midi_keys,
+            &self.client.signals.midi,
+            route,
+            message,
+            at_ns,
+        );
+        self.mailbox.wake();
+        sent
+    }
+
+    /// Drops queued input and silences live voices without changing the selected route.
+    pub fn clear_midi_notes(&self) {
+        self.client.signals.midi.clear();
+    }
+
     /// Commits an exact device/rate/buffer. Rejected choices leave the previous stream unchanged.
     /// Changing it stops playback without opening a stream until the next Play.
     pub fn select_output(&mut self, choice: OutputChoice) -> Result<(), AudioError> {
@@ -941,8 +1292,10 @@ impl AudioEngine {
             return Ok(());
         }
         drop(latest);
+        self.clear_midi_notes();
         self.client.stop();
         self.client.request.output = Some(Arc::new(choice));
+        self.client.request.output_generation += 1;
         self.client.signals.monitor_mask.set([0; 2]);
         self.client.request.input_generation += 1;
         self.publish();
@@ -951,6 +1304,7 @@ impl AudioEngine {
 
     pub fn panic_output(&self) {
         self.client.panic_output();
+        self.clear_midi_notes();
         self.client.signals.monitor_mask.set([0; 2]);
         if let Some(recording) = &self.client.request.recording {
             recording.run.stop(StopCause::Panic);
@@ -1043,14 +1397,21 @@ impl AudioEngine {
             }
         }
         result.panic_latched = self.client.signals.panic.load(Acquire);
-        result.meters = meters.and_then(|frame| {
-            rebase_meter(
-                frame,
-                latest_structure,
-                latest_ids.as_deref().unwrap_or(&result.track_ids),
-                &result,
-            )
-        });
+        result.audition =
+            audition::status(request, &self.client.signals, result.last_error.clone());
+        if result.audition.is_some() {
+            result.state = PlaybackState::Stopped;
+        }
+        result.meters = meters
+            .filter(|_| result.audition.is_none())
+            .and_then(|frame| {
+                rebase_meter(
+                    frame,
+                    latest_structure,
+                    latest_ids.as_deref().unwrap_or(&result.track_ids),
+                    &result,
+                )
+            });
         result.position_ticks = self.client.position();
         if let Some(actual) = &result.actual {
             result.position_frames = Some(frame_at(result.position_ticks, actual.choice.rate_hz));
@@ -1081,6 +1442,7 @@ impl AudioEngine {
 
     pub fn shutdown(&self) {
         self.client.signals.shutdown.store(true, Release);
+        self.clear_midi_notes();
         self.client.signals.close();
         if let Some(recording) = &self.client.request.recording {
             recording.run.stop(StopCause::Shutdown);
@@ -1224,12 +1586,9 @@ impl InputBackend for CpalBackend {
 
 struct ActiveStream<S> {
     device: DeviceStream<S>,
-    plan: Arc<Prepared>,
-    structure: StructureKey,
-    ids: Arc<[u64]>,
+    arrangement: Option<Arc<Arrangement>>,
     config: OutputConfig,
     meters: Consumer<MeterFrame>,
-    overloads: Arc<Overloads>,
     heartbeat: Heartbeat,
 }
 
@@ -1242,6 +1601,7 @@ struct Control<B: OutputBackend + InputBackend> {
     status: EngineStatus,
     active: Option<ActiveStream<B::Stream>>,
     active_input: Option<DeviceStream<B::InputStream>>,
+    midi: MidiControl,
     input_connection: Option<InputConnection>,
     input_xruns_closed: u64,
     monitor_drops_closed: u64,
@@ -1253,6 +1613,7 @@ struct Control<B: OutputBackend + InputBackend> {
     meter_notice_pending: bool,
     xruns_closed: u64,
     epoch: Option<u64>,
+    scheduled: Option<u64>,
     last_refresh: Option<u64>,
     last_input_refresh: Option<u64>,
     cache_scope: Option<(StructureKey, Option<u32>)>,
@@ -1266,6 +1627,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         latest: Arc<Mutex<EngineStatus>>,
         notify: async_channel::Sender<()>,
         disk: Arc<Mailbox<DiskUpdate>>,
+        midi_input: Consumer<MidiPacket>,
     ) -> Self {
         Self {
             last_notice: backend.now(),
@@ -1277,6 +1639,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             status: EngineStatus::default(),
             active: None,
             active_input: None,
+            midi: MidiControl::new(midi_input),
             input_connection: None,
             input_xruns_closed: 0,
             monitor_drops_closed: 0,
@@ -1288,6 +1651,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             meter_notice_pending: false,
             xruns_closed: 0,
             epoch: None,
+            scheduled: None,
             last_refresh: None,
             last_input_refresh: None,
             cache_scope: None,
@@ -1299,14 +1663,22 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             self.xruns_closed += active.device.telemetry.xruns.load(Relaxed);
             // Keep the consumer and disk side alive until the final callback has finished.
             drop(active.device);
+            self.midi.close_output();
             self.signals.committing_epoch.store(0, SeqCst);
-            if let Some(frame) = active
-                .overloads
-                .take(self.status.epoch, active.ids.len())
-                .and_then(|frame| {
-                    rebase_meter(frame, Some(active.structure), &active.ids, &self.status)
-                })
-            {
+            if let Some(frame) = active.arrangement.as_ref().and_then(|arrangement| {
+                let layout = &arrangement.controls.layout;
+                layout
+                    .overloads
+                    .take(self.status.epoch, layout.id, arrangement.track_ids.len())
+                    .and_then(|frame| {
+                        rebase_meter(
+                            frame,
+                            Some(arrangement.structure),
+                            &arrangement.track_ids,
+                            &self.status,
+                        )
+                    })
+            }) {
                 merge_meter(&mut self.closing_meter, frame);
             }
             self.disk.publish(|update| {
@@ -1380,13 +1752,27 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         let pending = latest.meters.take().and_then(|frame| {
             rebase_meter(frame, latest.structure, &latest.track_ids, &self.status)
         });
+        let audition_notice = |status: &EngineStatus| {
+            status
+                .audition
+                .as_ref()
+                .map(|a| (a.generation, a.state, a.side, a.heard_b))
+        };
         let immediate = latest.epoch != self.status.epoch
+            || audition_notice(&latest) != audition_notice(&self.status)
             || latest.state != self.status.state
+            || latest.structure != self.status.structure
             || latest.panic_latched != self.status.panic_latched
             || !Arc::ptr_eq(&latest.catalog, &self.status.catalog)
             || !Arc::ptr_eq(&latest.input_catalog, &self.status.input_catalog)
             || latest.input_last_error != self.status.input_last_error
             || latest.input_error_serial != self.status.input_error_serial
+            || !Arc::ptr_eq(&latest.midi_ports, &self.status.midi_ports)
+            || latest.midi_input != self.status.midi_input
+            || latest.midi_last_error != self.status.midi_last_error
+            || latest.midi_overflow != self.status.midi_overflow
+            || latest.midi_dropped_events != self.status.midi_dropped_events
+            || latest.midi_timing_estimated != self.status.midi_timing_estimated
             || latest.input_xruns != self.status.input_xruns
             || latest.actual_input != self.status.actual_input
             || latest.selected_input != self.status.selected_input
@@ -1437,15 +1823,21 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             }
             self.status.catalog = Arc::new(catalog);
             self.last_refresh = Some(sequence);
+            let epoch = self.status.epoch;
+            if epoch != 0
+                && self.signals.audition_epoch.load(Acquire) == epoch
+                && self.active.as_ref().is_some_and(|active| {
+                    resolve_output(&self.status.catalog, &active.config.choice).is_err()
+                })
+                && self.fault(epoch, "The audio output is no longer available.".into())
+            {
+                self.close_stream();
+            }
         }
     }
 
-    fn read(
-        &mut self,
-        request: &Request,
-        plan: &Arrangement,
-        prepared: Arc<Prepared>,
-    ) -> Option<ReadRequest> {
+    fn read(&mut self, request: &Request, plan: &Arrangement, rate_hz: u32) -> Option<ReadRequest> {
+        let prepared = plan.prepare(rate_hz, || self.signals.can_read(request.epoch))?;
         let read = read_request(request, plan, prepared, self.status.position_ticks);
         if request.recording.is_none() && request.clip_edit && read.at == read.plan.end {
             if self
@@ -1463,72 +1855,92 @@ impl<B: OutputBackend + InputBackend> Control<B> {
     fn start(
         &mut self,
         request: &Request,
-        plan: &Arrangement,
+        plan: &Arc<Arrangement>,
         config: OutputConfig,
         recording: Option<RenderRecording>,
     ) -> Result<(), String> {
-        let rate_hz = config.choice.rate_hz;
-        let prepared = Arc::new(Prepared::new(
-            &plan.tracks,
-            rate_hz,
-            Arc::clone(&plan.controls),
-        ));
         let reading = request.playing && self.signals.can_read(request.epoch);
         let read = if reading {
-            let Some(read) = self.read(request, plan, Arc::clone(&prepared)) else {
+            let Some(read) = self.read(request, plan, config.choice.rate_hz) else {
                 return Ok(());
             };
-            Some(read)
-        } else if recording.is_none() && self.input_connection.is_some() {
+            Some(DiskRead::Song(read))
+        } else if recording.is_none()
+            && (self.input_connection.is_some()
+                || self.midi.active_route().is_some_and(|route| route.monitor))
+        {
             None
         } else {
             return Ok(());
         };
+        self.open_stream(request, Some(Arc::clone(plan)), config, recording, read)
+    }
+
+    fn open_stream(
+        &mut self,
+        request: &Request,
+        arrangement: Option<Arc<Arrangement>>,
+        config: OutputConfig,
+        recording: Option<RenderRecording>,
+        read: Option<DiskRead>,
+    ) -> Result<(), String> {
+        let allowed = |signals: &Signals| {
+            (read.is_none() || signals.can_read(request.epoch))
+                && !signals.panic.load(Acquire)
+                && !signals.shutdown.load(Acquire)
+        };
+        if !allowed(&self.signals) {
+            return Ok(());
+        }
+        let rate_hz = config.choice.rate_hz;
         let (pipe, render_pipe) = pipes();
         let (meter_tx, meters) = RingBuffer::new(METER_CAPACITY);
-        let overloads = Arc::new(Overloads::default());
-        let mut renderer = Renderer::new(
-            render_pipe,
-            meter_tx,
-            Arc::clone(&overloads),
-            Arc::clone(&self.signals),
-            rate_hz,
-        );
+        let mut renderer = Renderer::new(render_pipe, meter_tx, Arc::clone(&self.signals), rate_hz);
         let (clock_origin, monitor) = self
             .input_connection
             .as_mut()
             .map_or((self.backend.now(), None), |connection| {
                 (connection.clock_origin, connection.monitor.take())
             });
-        renderer.configure(RenderSetup {
-            controls: Arc::clone(&plan.controls),
-            monitor,
-            recording,
-            clock_origin,
-            grid: BeatGrid {
+        if let Some(arrangement) = &arrangement {
+            // The same running device can gain its first instrument at a layout boundary.
+            let midi = Box::new(MidiRenderer::new(
+                self.midi.open_output(&self.signals.midi),
                 rate_hz,
-                bpm: request.tempo_bpm.unwrap_or(120),
-            },
-        });
-        if reading {
+                self.signals.midi.clock_offset_ns(clock_origin),
+                recording
+                    .as_ref()
+                    .is_some_and(|rec| rec.midi_playback.is_some()),
+            ));
+            renderer.configure(RenderSetup {
+                controls: Arc::clone(&arrangement.controls),
+                midi,
+                monitor,
+                recording,
+                clock_origin,
+                grid: BeatGrid {
+                    rate_hz,
+                    bpm: request.tempo_bpm.unwrap_or(120),
+                },
+            });
+        }
+        if matches!(read, Some(DiskRead::Song(_))) {
             self.status.state = PlaybackState::Opening;
             self.emit(None);
         }
-        let device = self.backend.start(&config, renderer).map_err(|error| format!("Could not start the selected audio output: {error}. Retry or select another output."))?;
-        if reading && !self.signals.can_read(request.epoch)
-            || self.signals.panic.load(Acquire)
-            || self.signals.shutdown.load(Acquire)
-        {
+        let device = self.backend.start(&config, renderer).map_err(|error| {
+            self.midi.close_output();
+            format!("Could not start the selected audio output: {error}. Retry or select another output.")
+        })?;
+        if !allowed(&self.signals) {
+            self.midi.close_output();
             return Ok(());
         }
         self.active = Some(ActiveStream {
             device,
-            plan: prepared,
-            structure: plan.structure,
-            ids: Arc::clone(&plan.track_ids),
+            arrangement,
             config,
             meters,
-            overloads,
             heartbeat: Heartbeat::new(self.backend.now()),
         });
         self.disk.publish(|update| {
@@ -1538,7 +1950,68 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         Ok(())
     }
 
+    fn apply_midi(&mut self, request: &Request) {
+        self.midi.update(
+            &self.signals,
+            request.effective_midi(),
+            request.midi_serial,
+            request.midi_refresh,
+        );
+        if let Some(recording) = request
+            .recording
+            .as_ref()
+            .filter(|recording| recording.run.midi_route().is_some())
+            && let Some(fault) = self.midi.fault(&self.signals.midi)
+        {
+            recording.run.stop(fault);
+        }
+    }
+
+    fn open_midi_monitor(&mut self, request: &Request) {
+        if self.active.is_some()
+            || self.status.last_error.is_some()
+            || request.recording.is_some()
+            || self.signals.panic.load(Acquire)
+            || !self.midi.active_route().is_some_and(|route| route.monitor)
+        {
+            return;
+        }
+        let Some(plan) = &request.plan else {
+            return;
+        };
+        let output = self
+            .status
+            .selected
+            .as_ref()
+            .map_or_else(
+                || default_output(&self.status.catalog),
+                |choice| Ok(choice.clone()),
+            )
+            .and_then(|choice| resolve_output(&self.status.catalog, &choice));
+        let opened = output
+            .map_err(|error| error.to_string())
+            .and_then(|output| {
+                self.status.selected = Some(output.choice.clone());
+                self.start(request, plan, output, None)
+            });
+        if let Err(error) = opened {
+            self.fault(request.epoch, error.into());
+        }
+    }
+
     fn apply(&mut self, request: &Request) {
+        self.apply_request(request);
+        if self.epoch == Some(request.epoch) {
+            self.signals
+                .output_generation
+                .store(request.output_generation, Release);
+        }
+    }
+
+    fn apply_request(&mut self, request: &Request) {
+        if self.signals.state().0 == request.epoch {
+            self.apply_midi(request);
+        }
         if self.last_input_refresh != Some(request.input_refresh) {
             self.status.input_catalog = Arc::new(self.backend.input_catalog());
             self.last_input_refresh = Some(request.input_refresh);
@@ -1552,13 +2025,28 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 self.input_fault(&error.to_string(), StopCause::CaptureLost);
             }
         }
-        if self.epoch == Some(request.epoch)
-            || self.signals.state().0 != request.epoch
-            || request.anchor.is_committing(&self.signals)
-        {
+        if self.epoch == Some(request.epoch) {
+            if request.seamless
+                && let (Some(active), Some(plan)) = (&self.active, &request.plan)
+                && self.scheduled != Some(plan.controls.layout.id)
+            {
+                self.scheduled = Some(plan.controls.layout.id);
+                self.disk.publish(|update| {
+                    update.swap = Some(PrepareSwap {
+                        request: request.clone(),
+                        arrangement: Arc::clone(plan),
+                        rate_hz: active.config.choice.rate_hz,
+                    })
+                });
+            }
+            self.open_midi_monitor(request);
+            return;
+        }
+        if self.signals.state().0 != request.epoch || request.anchor.is_committing(&self.signals) {
             return;
         }
         self.epoch = Some(request.epoch);
+        self.scheduled = None;
         self.status.epoch = request.epoch;
         self.status.last_error = request.edit_fault.clone();
         self.status.state = if self.status.last_error.is_some() {
@@ -1584,22 +2072,37 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         if let Some(choice) = request.output.as_deref() {
             self.status.selected = Some(choice.clone());
         }
+        if let Some(audition) = &request.audition {
+            if let Err(error) = self.start_audition(request, audition) {
+                self.fault(request.epoch, error.into());
+            }
+            return;
+        }
+        self.status.audition = None;
         let incompatible = self.active.as_ref().is_some_and(|active| {
-            !request.reuses_structure(active.structure, &active.ids)
-                || self.status.selected.as_ref() != Some(&active.config.choice)
+            active.arrangement.as_ref().is_none_or(|arrangement| {
+                !request.reuses_structure(arrangement.structure, &arrangement.track_ids)
+            }) || self.status.selected.as_ref() != Some(&active.config.choice)
         });
-        if incompatible {
+        let monitor_needs_layout = !request.playing
+            && (self.input_connection.is_some()
+                || self.midi.active_route().is_some_and(|route| route.monitor))
+            && self
+                .active
+                .as_ref()
+                .and_then(|active| active.arrangement.as_ref())
+                .zip(request.plan.as_ref())
+                .is_some_and(|(active, plan)| active.controls.layout.id != plan.controls.layout.id);
+        if incompatible || monitor_needs_layout {
             self.close_stream();
+            if self.input_connection.is_some() {
+                self.last_input_generation = None;
+            }
         } else if let (Some(active), Some(plan)) = (&mut self.active, &request.plan)
-            && active.structure != plan.structure
+            && let Some(arrangement) = &mut active.arrangement
+            && !Arc::ptr_eq(arrangement, plan)
         {
-            active.plan = Arc::new(Prepared::new(
-                &plan.tracks,
-                active.config.choice.rate_hz,
-                Arc::clone(&plan.controls),
-            ));
-            active.structure = plan.structure;
-            active.ids = Arc::clone(&plan.track_ids);
+            *arrangement = Arc::clone(plan);
         }
         self.retain_media(request);
         if self.apply_recording(request) {
@@ -1608,13 +2111,13 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         self.apply_monitor(request);
         if !request.playing || !self.signals.can_read(request.epoch) {
             self.disk.publish(|update| update.request = Some(None));
+            self.open_midi_monitor(request);
             return;
         }
-        if let (Some(prepared), Some(plan)) = (
-            self.active.as_ref().map(|active| Arc::clone(&active.plan)),
-            &request.plan,
-        ) {
-            let read = self.read(request, plan, prepared);
+        if let (Some(active), Some(plan)) = (&self.active, &request.plan) {
+            let read = self
+                .read(request, plan, active.config.choice.rate_hz)
+                .map(DiskRead::Song);
             self.disk.publish(|update| update.request = Some(read));
         } else if let Some(plan) = &request.plan {
             let output = self
@@ -1666,6 +2169,9 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         if self.signals.state().0 != epoch {
             return false;
         }
+        if self.signals.audition_epoch.load(Acquire) == epoch && epoch != 0 {
+            self.signals.audition_fault.store(epoch, Release);
+        }
         self.signals.fault(epoch);
         self.status.last_error = Some(error);
         self.status.state = PlaybackState::Fault;
@@ -1674,13 +2180,23 @@ impl<B: OutputBackend + InputBackend> Control<B> {
 
     fn take_meters(&mut self) -> Option<MeterFrame> {
         let mut aggregate = self.closing_meter.take();
-        if let Some(active) = &mut self.active {
+        if let Some(active) = &mut self.active
+            && let Some(arrangement) = &active.arrangement
+        {
+            let layout = &arrangement.controls.layout;
             while let Ok(frame) = active.meters.pop() {
-                if frame.epoch == self.status.epoch && !self.status.panic_latched {
+                if frame.epoch == self.status.epoch
+                    && frame.layout == layout.id
+                    && !self.status.panic_latched
+                {
                     merge_meter(&mut aggregate, frame);
                 }
             }
-            if let Some(frame) = active.overloads.take(self.status.epoch, active.ids.len()) {
+            if let Some(frame) =
+                layout
+                    .overloads
+                    .take(self.status.epoch, layout.id, arrangement.track_ids.len())
+            {
                 merge_meter(&mut aggregate, frame);
             }
         }
@@ -1702,11 +2218,25 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             return;
         }
         let position = self.signals.position(epoch);
+        if request.seamless
+            && let (Some(active), Some(plan)) = (&mut self.active, &request.plan)
+            && let Some(arrangement) = &mut active.arrangement
+            && arrangement.controls.layout.id != plan.controls.layout.id
+            && self.signals.rendered_layout.load(Acquire) == plan.controls.layout.id
+        {
+            *arrangement = Arc::clone(plan);
+            self.status.structure = Some(plan.structure);
+            self.status.track_ids = Arc::clone(&plan.track_ids);
+            self.closing_meter = None;
+            self.retain_media(request);
+        }
         self.status.panic_latched = self.signals.panic.load(Acquire);
         if self.status.panic_latched || self.status.last_error.is_none() {
             self.status.state = state_for_gate(gate, self.status.panic_latched, position.is_some());
         }
-        if let Some((frame, rate_hz)) = position {
+        if request.audition.is_none()
+            && let Some((frame, rate_hz)) = position
+        {
             self.status.position_frames = Some(frame);
             self.status.position_ticks = ticks_at(frame, rate_hz);
         }
@@ -1716,7 +2246,9 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 && active.heartbeat.timed_out(
                     self.backend.now(),
                     telemetry,
-                    is_prereading(gate) || self.status.monitoring,
+                    is_prereading(gate)
+                        || self.status.monitoring
+                        || self.midi.active_route().is_some_and(|route| route.monitor),
                 );
             let fault = telemetry.fault().or(if timeout {
                 Some("The audio output stopped responding. Retry or select another output.")
@@ -1726,6 +2258,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             if let Some(fault) = fault {
                 if self.fault(epoch, fault.into()) {
                     self.close_stream();
+                    self.signals.midi.clear();
                 }
             } else {
                 self.status.position_frames.get_or_insert_with(|| {
@@ -1759,7 +2292,26 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         self.observe_input();
         self.observe_recording(request);
         self.observe_monitor(request);
+        self.midi.forward(&self.signals);
+        if self.status.midi_input.as_ref() != self.midi.active_route() {
+            self.status.midi_input = self.midi.active_route().cloned();
+        }
+        self.status.midi_ports = Arc::clone(&self.midi.ports);
+        self.status.midi_dropped_events = self.signals.midi.dropped.load(Relaxed);
+        self.status.midi_timing_estimated = self.signals.midi.estimated.load(Relaxed);
+        let midi_fault = self.midi.fault(&self.signals.midi);
+        self.status.midi_overflow = midi_fault == Some(StopCause::MidiOverflow);
+        self.status.midi_last_error = self
+            .midi
+            .error
+            .clone()
+            .or_else(|| midi_fault.map(|fault| fault.message().into()));
         let meter = self.take_meters();
+        self.status.audition =
+            audition::status(request, &self.signals, self.status.last_error.clone());
+        if self.status.audition.is_some() {
+            self.status.state = PlaybackState::Stopped;
+        }
         self.emit(meter);
     }
 }
@@ -1770,15 +2322,35 @@ fn control_main(
     requests: Arc<Mailbox<Request>>,
     latest: Arc<Mutex<EngineStatus>>,
     notify: async_channel::Sender<()>,
+    midi_input: Consumer<MidiPacket>,
 ) -> Result<Option<JoinHandle<()>>, AudioError> {
     let disk = Arc::new(Mailbox::default());
     let errors = Arc::new(DiskError::default());
+    let preparation = Arc::new(Mailbox::<PrepUpdate>::default());
+    let prep_mailbox = Arc::clone(&preparation);
+    let prep_signals = Arc::clone(&signals);
+    let prep_disk = Arc::clone(&disk);
+    let preparer = thread::Builder::new()
+        .name("foil-audio-disk-prepare".into())
+        .spawn(move || {
+            loop {
+                let update = prep_mailbox.read(std::mem::take);
+                if update.stop {
+                    break;
+                }
+                if let Some(read) = update.swap.and_then(|swap| swap.prepare(&prep_signals)) {
+                    prep_disk.publish(|update: &mut DiskUpdate| update.ready_swap = Some(read));
+                }
+                prep_mailbox.wait(None);
+            }
+        })?;
     let disk_signals = Arc::clone(&signals);
     let disk_requests = Arc::clone(&requests);
     let disk_mailbox = Arc::clone(&disk);
     let disk_errors = Arc::clone(&errors);
     let finished = Arc::new(AtomicBool::new(false));
     let disk_finished = Arc::clone(&finished);
+    let disk_preparation = Arc::clone(&preparation);
     let worker = thread::Builder::new()
         .name("foil-audio-disk".into())
         .spawn(move || {
@@ -1790,12 +2362,29 @@ fn control_main(
                 }
             }
             let _wake = WakeOnExit(&disk_finished, &disk_requests);
-            disk_main(disk_signals, &disk_mailbox, &disk_requests, &disk_errors);
+            disk_main(
+                disk_signals,
+                &disk_mailbox,
+                &disk_requests,
+                &disk_errors,
+                &disk_preparation,
+            );
         });
-    let mut control = Control::new(backend, Arc::clone(&signals), latest, notify, disk);
+    let mut control = Control::new(
+        backend,
+        Arc::clone(&signals),
+        latest,
+        notify,
+        disk,
+        midi_input,
+    );
     let worker = match worker {
         Ok(worker) => worker,
         Err(error) => {
+            preparation.publish(|update| update.stop = true);
+            preparer
+                .join()
+                .map_err(|_| AudioError::ThreadFailed("Disk preparation"))?;
             let error = AudioError::Thread(error);
             let epoch = signals.state().0;
             control.status.epoch = epoch;
@@ -1819,6 +2408,7 @@ fn control_main(
             (control.active.is_some()
                 || control.active_input.is_some()
                 || control.recording.is_some()
+                || control.midi.needs_poll()
                 || control.epoch != Some(request.epoch))
             .then_some(CONTROL_INTERVAL),
         );
@@ -1828,6 +2418,10 @@ fn control_main(
     control.close_stream();
     let record = control.shutdown_recording();
     control.disk.publish(|update| update.shutdown = true);
+    preparation.publish(|update| update.stop = true);
+    let preparation = preparer
+        .join()
+        .map_err(|_| AudioError::ThreadFailed("Disk preparation"));
     worker
         .join()
         .map_err(|_| AudioError::ThreadFailed("Disk"))
@@ -1837,8 +2431,12 @@ fn control_main(
             control.fault(epoch, error.to_string().into());
             control.emit(None);
         })
+        .and(preparation)
         .map(|()| record)
 }
+
+#[cfg(test)]
+mod midi_record_tests;
 
 #[cfg(test)]
 mod record_tests;
@@ -1935,16 +2533,20 @@ mod tests {
         let tracks = (0..count as u64)
             .map(|i| TrackPlan {
                 id: 800 + i,
+                kind: crate::TrackKind::Audio,
                 clips: vec![ClipPlan {
                     id: 20_000 + i,
-                    media: MediaKey {
-                        id: i + 1,
-                        fingerprint: 3,
-                    },
-                    channels,
                     range_ticks: 0..end_frames * FRAME,
-                    source_start_ticks: 0,
-                    source_duration_ticks: end_frames * FRAME,
+                    fades: crate::FadePlan::default(),
+                    source: ClipSource::Wav {
+                        media: MediaKey {
+                            id: i + 1,
+                            fingerprint: 3,
+                        },
+                        channels,
+                        source_start_ticks: 0,
+                        source_duration_ticks: end_frames * FRAME,
+                    },
                 }],
             })
             .collect();
@@ -2071,7 +2673,10 @@ mod tests {
         let plan = session(2, 24_000, SourceChannels::Mono);
         let mut mix = plan.mix.clone();
         let mut plan = plan;
-        plan.tracks[1].clips[0].channels = SourceChannels::Stereo;
+        let ClipSource::Wav { channels, .. } = &mut plan.tracks[1].clips[0].source else {
+            unreachable!()
+        };
+        *channels = SourceChannels::Stereo;
         let (mut driver, _) = driver(
             plan,
             |media, _, _| if media == 1 { [0.5, 0.5] } else { [0.25, -0.5] },
@@ -2691,7 +3296,10 @@ mod tests {
         let mut plan = session(MAX_TRACKS, 1, SourceChannels::Stereo);
         let mut second = plan.tracks[0].clips[0].clone();
         second.id += MAX_TRACKS as u64;
-        second.media.id += MAX_TRACKS as u64;
+        let ClipSource::Wav { media, .. } = &mut second.source else {
+            unreachable!()
+        };
+        media.id += MAX_TRACKS as u64;
         second.range_ticks = FRAME..FRAME * 2;
         plan.tracks[0].clips.push(second);
         plan.mix.clip_gains_db.push(0.0);
@@ -2713,12 +3321,27 @@ mod tests {
         let mut plan = session(1, 2, SourceChannels::Stereo);
         let first = &mut plan.tracks[0].clips[0];
         first.range_ticks = FRAME / 2 - 1..FRAME * 3 / 2 + 1;
-        first.source_duration_ticks = first.range_ticks.end - first.range_ticks.start;
+        let ClipSource::Wav {
+            source_duration_ticks,
+            ..
+        } = &mut first.source
+        else {
+            unreachable!()
+        };
+        *source_duration_ticks = first.range_ticks.end - first.range_ticks.start;
         let mut second = first.clone();
         second.id += 1;
-        second.media.id += 1;
         second.range_ticks = FRAME * 3 / 2 + 1..FRAME * 3 + 1;
-        second.source_duration_ticks = second.range_ticks.end - second.range_ticks.start;
+        let ClipSource::Wav {
+            media,
+            source_duration_ticks,
+            ..
+        } = &mut second.source
+        else {
+            unreachable!()
+        };
+        media.id += 1;
+        *source_duration_ticks = second.range_ticks.end - second.range_ticks.start;
         plan.tracks[0].clips.push(second);
         plan.mix.clip_gains_db.push(0.0);
         let (mut driver, reads) = driver(
@@ -2750,7 +3373,13 @@ mod tests {
             let mut plan = session(1, 8, SourceChannels::Stereo);
             let clip = &mut plan.tracks[0].clips[0];
             clip.range_ticks = 0..3 * FRAME;
-            clip.source_start_ticks = trim;
+            let ClipSource::Wav {
+                source_start_ticks, ..
+            } = &mut clip.source
+            else {
+                unreachable!()
+            };
+            *source_start_ticks = trim;
             let waveform = |_, frame, _| [frame as f32 / 8.0, -(frame as f32) / 16.0];
             let (mut driver, _) = driver(plan, waveform, 1);
             driver.play().unwrap();
@@ -2814,8 +3443,16 @@ mod tests {
             invalid.structure.structure_revision += 1;
             invalid.mix.structure = invalid.structure;
             let clip = &mut invalid.tracks[0].clips[0];
-            clip.source_start_ticks = start;
-            clip.source_duration_ticks = duration;
+            let ClipSource::Wav {
+                source_start_ticks,
+                source_duration_ticks,
+                ..
+            } = &mut clip.source
+            else {
+                unreachable!()
+            };
+            *source_start_ticks = start;
+            *source_duration_ticks = duration;
             assert!(matches!(
                 driver.set_plan(invalid),
                 Err(AudioError::Plan("A WAV clip exceeds its source range."))

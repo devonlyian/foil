@@ -20,6 +20,7 @@ pub struct ManualOutput {
 struct ManualBackend {
     catalog: DeviceCatalog,
     input_starts: usize,
+    output_starts: usize,
     input_open_fails: bool,
 }
 
@@ -122,6 +123,7 @@ impl OutputBackend for ManualBackend {
         output: &OutputConfig,
         renderer: Renderer,
     ) -> Result<DeviceStream<Self::Stream>, cpal::Error> {
+        self.output_starts += 1;
         Ok(DeviceStream {
             _stream: renderer,
             telemetry: Arc::new(Telemetry::default()),
@@ -159,21 +161,25 @@ impl AudioEngine {
         };
         resolve_output(&catalog, &choice)?;
         let mut client = Client::new();
+        client.signals.midi.manual.store(true, Relaxed);
         client.request.output = Some(Arc::new(choice));
         let mailbox = Arc::new(Mailbox::default());
         mailbox.publish(|request: &mut Request| request.clone_from(&client.request));
         let (notify, notifications) = async_channel::bounded(1);
         let disk = DiskPump::new(Arc::clone(&client.signals));
+        let (midi_keys, midi_input) = RingBuffer::new(MIDI_QUEUE_CAPACITY);
         let mut control = Control::new(
             ManualBackend {
                 catalog,
                 input_starts: 0,
+                output_starts: 0,
                 input_open_fails: false,
             },
             Arc::clone(&client.signals),
             Arc::clone(&client.latest),
             notify,
             Arc::new(Mailbox::default()),
+            midi_input,
         );
         control.refresh(client.request.refresh);
         control.apply(&client.request);
@@ -189,12 +195,22 @@ impl AudioEngine {
             session_mix: None,
             tempo: TempoMap::audio(),
             next_recording: 1,
+            midi_keys,
             manual: Some(Boundary { opener, control }),
             mailbox,
             notifications,
             control: None,
         };
         Ok((engine, output))
+    }
+
+    /// For ManualOutput fixtures with a manually advanced playback clock.
+    pub fn send_midi_at(
+        &mut self,
+        message: MidiMessage,
+        monotonic_ns: u64,
+    ) -> Result<(), AudioError> {
+        self.enqueue_midi(message, monotonic_ns.min(i64::MAX as u64) as i64)
     }
 }
 
@@ -223,6 +239,34 @@ impl Drop for ManualOutput {
 }
 
 impl ManualOutput {
+    /// Number of synthetic output streams started over this engine's lifetime.
+    pub fn output_starts(&self) -> usize {
+        self.control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .backend
+            .output_starts
+    }
+
+    /// Lists or disconnects synthetic MIDI ports without accessing host MIDI devices.
+    pub fn set_midi_ports(&mut self, ports: Vec<MidiPort>) {
+        let mut control = self
+            .control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let signals = Arc::clone(&control.signals);
+        control.midi.set_manual_ports(&signals, ports);
+    }
+
+    /// Feeds the selected synthetic MIDI port with a device timestamp and a manual arrival time.
+    pub fn midi_port_at(&mut self, bytes: &[u8], device_us: u64, arrival_ns: u64) {
+        self.control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .midi
+            .manual_port_event(device_us, arrival_ns.min(i64::MAX as u64) as i64, bytes);
+    }
+
     /// Simulates a listed input becoming unavailable when the device is opened.
     pub fn set_input_open_failure(&mut self, fails: bool) {
         self.control
@@ -230,6 +274,18 @@ impl ManualOutput {
             .unwrap_or_else(|error| error.into_inner())
             .backend
             .input_open_fails = fails;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disconnect_output(&mut self) {
+        let control = self.control.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(active) = &control.active {
+            active
+                .device
+                .telemetry
+                .error(cpal::ErrorKind::DeviceNotAvailable);
+            active.device._stream.output_fault(false);
+        }
     }
 
     /// Number of synthetic input streams started over this engine's lifetime.
@@ -256,7 +312,12 @@ impl ManualOutput {
         let request = self.mailbox.read(|request| request.clone());
         control.refresh(request.refresh);
         control.apply(&request);
-        control.disk.read(std::mem::take).apply(&mut self.disk);
+        let mut update = control.disk.read(std::mem::take);
+        update.ready_swap = update
+            .swap
+            .take()
+            .and_then(|swap| swap.prepare(&control.signals));
+        update.apply(&mut self.disk);
         let (wrote, error) = match self.disk.pump() {
             Ok(wrote) => (wrote, None),
             Err(error) => (false, Some(error)),
@@ -354,9 +415,58 @@ impl ManualOutput {
 mod tests {
     use super::*;
     use crate::{
-        InputChoice, InputRoute, InputSetup, TrackInput, recording::CaptureRead, resolve_input,
+        InputChoice, InputRoute, InputSelectionError, InputSetup, TrackInput,
+        recording::CaptureRead, resolve_input,
     };
-    use foil_project::session::ChannelId;
+    use foil_project::session::{
+        Command,
+        midi::{MidiEdit, MidiOp},
+    };
+
+    #[test]
+    fn recording_input_rejects_an_instrument_route() {
+        let (mut engine, mut device) = AudioEngine::with_manual_output(48_000).unwrap();
+        let mut session = Session::empty();
+        session
+            .execute(Command::Midi(MidiEdit::new(
+                &session,
+                vec![MidiOp::AddTrack {
+                    name: "Piano".into(),
+                    clips: Vec::new(),
+                }],
+            )))
+            .unwrap();
+        session.execute(Command::AddAudioTrack).unwrap();
+        let piano = session.channels()[0].id();
+        let audio = session.channels()[1].id();
+        engine.set_project(&session).unwrap();
+
+        let catalog = engine.poll().input_catalog;
+        let choice = InputChoice::new(catalog.devices[0].id.clone(), 1, BufferChoice::Default);
+        let setup = |track| {
+            InputSetup::new(
+                choice.clone(),
+                vec![TrackInput::new(track, InputRoute::Mono(0), false, true)],
+                0,
+            )
+        };
+        assert_eq!(
+            setup(piano).validate(&session, 48_000),
+            Err(InputSelectionError::Track(piano)),
+        );
+        assert!(matches!(
+            engine.set_input(Some(setup(piano))),
+            Err(AudioError::Input(InputSelectionError::Track(track))) if track == piano
+        ));
+        device.pump();
+        assert_eq!(device.input_starts(), 0);
+
+        engine.set_input(Some(setup(audio))).unwrap();
+        device.pump();
+        let status = engine.poll();
+        assert!(status.monitoring);
+        assert_eq!(status.track_ids.as_ref(), &[0, 1]);
+    }
 
     #[test]
     fn manual_input_dispatches_at_the_supplied_capture_timestamp() {
@@ -364,14 +474,12 @@ mod tests {
         let catalog = engine.poll().input_catalog;
         let choice = InputChoice::new(catalog.devices[0].id.clone(), 1, BufferChoice::Default);
         let config = resolve_input(&catalog, &choice, 48_000).unwrap();
+        let mut session = Session::empty();
+        session.execute(Command::AddAudioTrack).unwrap();
+        let track = session.channels()[0].id();
         let setup = InputSetup::new(
             choice,
-            vec![TrackInput::new(
-                ChannelId::Audio(0),
-                InputRoute::Mono(0),
-                false,
-                true,
-            )],
+            vec![TrackInput::new(track, InputRoute::Mono(0), false, true)],
             0,
         );
         let (capture, mut pipes) = Capture::new(&config, &setup, false, Instant::now()).unwrap();

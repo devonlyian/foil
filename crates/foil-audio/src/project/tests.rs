@@ -5,14 +5,18 @@ use std::{
 };
 
 use foil_project::session::{
-    Command, ImportBatch, Placement, SourceInfo,
+    ChannelId, Command, ImportBatch, Placement, SourceInfo,
     editing::{ClipEdit, Edge, Operation, Selection},
     media::{MediaRelink, RelinkAction},
+    midi::{CcInput, MidiClipInput, MidiEdit, MidiOp, NoteInput},
     storage::{SaveTarget, read_project, save_project},
 };
 
 use super::*;
-use crate::{AudioEngine, BufferChoice, ManualOutput, OutputSelectionError, PlaybackState};
+use crate::{
+    AudioEngine, BufferChoice, InputChoice, InputRoute, InputSetup, ManualOutput,
+    OutputSelectionError, PlaybackState, TrackInput,
+};
 
 pub(crate) const RATE_HZ: u32 = 48_000;
 
@@ -138,6 +142,196 @@ fn edit(session: &mut Session, operation: Operation) {
     session.execute(Command::EditClips(command)).unwrap();
 }
 
+pub(crate) fn fade_project(dir: &Path) -> (Session, [ClipId; 2], [std::path::PathBuf; 2]) {
+    let left_path = dir.join("fade-left.wav");
+    let right_path = dir.join("fade-right.wav");
+    let left = write_wav(&left_path, RATE_HZ, 4096, |_| [8192, 8192]);
+    let mut writer =
+        foil_dsp::wav::RecordingWriter::new(File::create(&right_path).unwrap(), 44_100, 1).unwrap();
+    writer.write_interleaved(&[-0.5; 4096]).unwrap();
+    drop(writer.finish().unwrap());
+    let path = right_path.canonicalize().unwrap();
+    let meta = fs::metadata(&path).unwrap();
+    let right = SourceInfo::new(
+        path,
+        meta.len(),
+        meta.modified().unwrap(),
+        44_100,
+        1,
+        4096,
+        PcmFormat::F32,
+    );
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        vec![left],
+        Time::ZERO,
+        Placement::Sequence { target: None },
+    );
+    let track = session.clips()[0].channel();
+    let left = session.clips()[0].id();
+    edit(
+        &mut session,
+        Operation::Trim {
+            clip: left,
+            edge: Edge::End,
+            at: time(2048),
+        },
+    );
+    import(
+        &mut session,
+        vec![right],
+        time(2048),
+        Placement::Sequence {
+            target: Some(track),
+        },
+    );
+    let right = session.clips()[1].id();
+    edit(
+        &mut session,
+        Operation::Trim {
+            clip: right,
+            edge: Edge::Start,
+            at: time(3072),
+        },
+    );
+    edit(
+        &mut session,
+        Operation::Move {
+            selection: Selection::Clips(vec![right]),
+            at: time(2048),
+            track,
+        },
+    );
+    edit(
+        &mut session,
+        Operation::SetCrossfade {
+            left,
+            right,
+            duration: time(240),
+        },
+    );
+    (session, [left, right], [left_path, right_path])
+}
+
+#[test]
+fn fade_crosses_page_boundary_with_independent_stereo_and_mono_gain_and_pan() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, [left, right], _) = fade_project(dir.path());
+    let track = session.clips()[0].channel();
+    for (param, value) in [
+        (Param::Pan(track), 30.),
+        (Param::ClipGain(left), -3.),
+        (Param::ClipGain(right), 3.),
+    ] {
+        session.execute(Command::Set(param, value)).unwrap();
+    }
+    edit(
+        &mut session,
+        Operation::SetFades {
+            clip: left,
+            fade_in: time(3),
+            fade_out: Time::ZERO,
+        },
+    );
+    let linear = render_from(&session, RATE_HZ, 0);
+    let left = [0.25 * 0.7, 0.25].map(|sample| sample * 10_f32.powf(-3. / 20.));
+    let phase = 1.3 * std::f32::consts::FRAC_PI_4;
+    let right = [phase.cos(), phase.sin()].map(|pan| -0.5 * pan * 10_f32.powf(3. / 20.));
+    assert_audio(&linear[..4], &[[0.; 2], left.map(|x| x * 0.5), left, left]);
+    let first = 2048 - 120;
+    let end = first + 240;
+    assert_audio(&linear[first - 1..first + 1], &[left; 2]);
+    assert_audio(&linear[end - 1..end + 1], &[right; 2]);
+    for (i, actual) in linear[first..end].iter().enumerate() {
+        let angle = std::f64::consts::FRAC_PI_2 * i as f64 / 239.;
+        let expected = std::array::from_fn(|ch| {
+            left[ch] * angle.cos() as f32 + right[ch] * angle.sin() as f32
+        });
+        assert_audio(std::slice::from_ref(actual), &[expected]);
+    }
+    let seek = 2050;
+    let from_seek = render_from(&session, RATE_HZ, seek);
+    assert_audio(&from_seek, &linear[seek as usize..]);
+
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE_HZ).unwrap();
+    engine.set_project(&session).unwrap();
+    engine
+        .set_loop(Some(Time::ZERO..session.end_time()))
+        .unwrap();
+    engine.seek(time(2049));
+    engine.play().unwrap();
+    pump(&mut output);
+    let mut out = [[0.; 2]; 4097];
+    output.render(out.as_flattened_mut(), 2);
+    for (i, actual) in out.into_iter().enumerate() {
+        assert_audio(&[actual], &[linear[(2049 + i) % linear.len()]]);
+    }
+    assert_eq!(engine.poll().dropouts, 0);
+}
+
+#[test]
+fn fade_single_frame_uses_zero_or_midpoint_and_zero_duration_is_a_hard_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, [left, right], _) = fade_project(dir.path());
+    edit(
+        &mut session,
+        Operation::SetFades {
+            clip: left,
+            fade_in: time(1),
+            fade_out: Time::ZERO,
+        },
+    );
+    edit(
+        &mut session,
+        Operation::SetCrossfade {
+            left,
+            right,
+            duration: time(1),
+        },
+    );
+    let out = render_from(&session, RATE_HZ, 0);
+    let mono = std::f32::consts::FRAC_1_SQRT_2;
+    assert_audio(&out[..2], &[[0.; 2], [0.25; 2]]);
+    assert_audio(
+        &out[2047..2050],
+        &[[0.25; 2], [(0.25 - 0.5 * mono) * mono; 2], [-0.5 * mono; 2]],
+    );
+    edit(
+        &mut session,
+        Operation::SetCrossfade {
+            left,
+            right,
+            duration: Time::ZERO,
+        },
+    );
+    let cut = render_from(&session, RATE_HZ, 2047);
+    assert_audio(&cut[..2], &[[0.25; 2], [-0.5 * mono; 2]]);
+    edit(
+        &mut session,
+        Operation::SetCrossfade {
+            left,
+            right,
+            duration: Time::from_ticks(1),
+        },
+    );
+    let subframe = render_from(&session, RATE_HZ, 2047);
+    assert_audio(&subframe, &cut);
+    edit(
+        &mut session,
+        Operation::SetFades {
+            clip: left,
+            fade_in: Time::ZERO,
+            fade_out: time(3),
+        },
+    );
+    let faded = render_from(&session, RATE_HZ, 2044);
+    assert_audio(
+        &faded[..5],
+        &[[0.25; 2], [0.25; 2], [0.125; 2], [0.; 2], [-0.5 * mono; 2]],
+    );
+}
+
 fn assert_silent(output: &mut ManualOutput, samples: &mut [[f32; 2]]) {
     samples.fill([f32::NAN; 2]);
     output.render(samples.as_flattened_mut(), 2);
@@ -150,6 +344,474 @@ pub(crate) fn ramp(frame: u32) -> [i16; 2] {
 
 fn pcm(samples: [i16; 2]) -> [f32; 2] {
     samples.map(|sample| f32::from(sample) / 32768.)
+}
+
+pub(crate) fn add_piano(session: &mut Session, clip: MidiClipInput) {
+    let command = MidiEdit::new(
+        session,
+        vec![MidiOp::AddTrack {
+            name: "Piano".into(),
+            clips: vec![clip],
+        }],
+    );
+    session.execute(Command::Midi(command)).unwrap();
+}
+
+#[test]
+fn midi_frequency_pedal_same_tick_and_partial_render_agree() {
+    let mut session = Session::empty();
+    add_piano(
+        &mut session,
+        MidiClipInput::new(
+            "A4",
+            0,
+            1920,
+            vec![
+                NoteInput::new(0, 69, 0, 480, 100),
+                NoteInput::new(0, 69, 480, 240, 55),
+            ],
+            vec![
+                CcInput::new(0, 64, 0, 127),
+                CcInput::new(0, 64, 480, 0),
+                CcInput::new(0, 7, 650, 64),
+                CcInput::new(0, 11, 700, 32),
+                CcInput::new(0, 120, 815, 0),
+            ],
+        ),
+    );
+    for hz in [44_100, 48_000] {
+        let samples = render_from(&session, hz, 0);
+        let a4 = &samples[(hz / 20) as usize..(hz / 5) as usize];
+        let cycles = a4
+            .windows(2)
+            .filter(|w| w[0][0] <= 0. && w[1][0] > 0.)
+            .count();
+        assert_eq!(cycles, 66);
+        assert!(
+            samples[(hz / 3) as usize..(hz * 2 / 5) as usize]
+                .iter()
+                .any(|frame| frame[0] != 0.)
+        );
+        let cut = session
+            .tempo()
+            .time_at_pulse(815)
+            .unwrap()
+            .frame_at(hz)
+            .unwrap() as usize;
+        assert!(samples[cut..].iter().all(|frame| *frame == [0.; 2]));
+        for at in [2047, 4097, u64::from(hz / 4), u64::from(hz / 3)] {
+            assert_audio(&render_from(&session, hz, at), &samples[at as usize..]);
+        }
+    }
+}
+
+#[test]
+fn midi_uses_pedal_gain_and_release_first_voice_stealing() {
+    for hz in [44_100, 48_000] {
+        let mut sustained = Session::empty();
+        add_piano(
+            &mut sustained,
+            MidiClipInput::new(
+                "Pedal",
+                0,
+                1440,
+                vec![NoteInput::new(0, 69, 0, 96, 96)],
+                vec![
+                    CcInput::new(0, 64, 0, 64),
+                    CcInput::new(0, 7, 288, 0),
+                    CcInput::new(0, 7, 384, 127),
+                    CcInput::new(0, 64, 480, 63),
+                ],
+            ),
+        );
+        let samples = render_from(&sustained, hz, 0);
+        let span = |a: u64, b: u64| {
+            let frame = |pulse| {
+                sustained
+                    .tempo()
+                    .time_at_pulse(pulse)
+                    .unwrap()
+                    .frame_at(hz)
+                    .unwrap() as usize
+            };
+            &samples[frame(a)..frame(b)]
+        };
+        assert!(span(260, 280).iter().any(|frame| frame[0].abs() > 0.01)); // Release would already have ended.
+        assert!(span(288, 384).iter().all(|frame| *frame == [0.; 2]));
+        assert!(span(400, 450).iter().any(|frame| frame[0].abs() > 0.01));
+        assert!(span(650, 700).iter().all(|frame| *frame == [0.; 2]));
+
+        let mut notes: Vec<_> = (0..63).map(|_| NoteInput::new(0, 45, 0, 350, 1)).collect();
+        notes.push(NoteInput::new(0, 69, 30, 48, 80));
+        notes.push(NoteInput::new(0, 72, 100, 250, 80));
+        let mut over = Session::empty();
+        add_piano(
+            &mut over,
+            MidiClipInput::new("Steal release", 0, 960, notes.clone(), vec![]),
+        );
+        let mut reference = Session::empty();
+        notes.remove(63);
+        add_piano(
+            &mut reference,
+            MidiClipInput::new("64 held notes", 0, 960, notes, vec![]),
+        );
+        let at = over
+            .tempo()
+            .time_at_pulse(100)
+            .unwrap()
+            .frame_at(hz)
+            .unwrap() as usize;
+        let over = render_from(&over, hz, 0);
+        let reference = render_from(&reference, hz, 0);
+        assert!(
+            over[at - 512..at]
+                .iter()
+                .zip(&reference[at - 512..at])
+                .any(|(a, b)| a != b)
+        );
+        assert_audio(&over[at..], &reference[at..]);
+    }
+}
+
+#[test]
+fn midi_short_loop_wraps_inside_pages_at_nonzero_start() {
+    let mut session = Session::empty();
+    session.execute(Command::SetTempo(48_000)).unwrap();
+    add_piano(
+        &mut session,
+        MidiClipInput::new(
+            "Fast loop",
+            0,
+            3840,
+            vec![NoteInput::new(0, 69, 0, 3000, 127)],
+            vec![],
+        ),
+    );
+    for hz in [44_100, 48_000] {
+        let time_at = |pulse| session.tempo().time_at_pulse(pulse).unwrap();
+        let loop_at = time_at(960)..time_at(1920);
+        let start = loop_at.start.frame_at(hz).unwrap() as usize;
+        let end = loop_at.end.frame_at(hz).unwrap() as usize;
+        let linear = render_from(&session, hz, 0);
+        let (mut engine, mut output) = AudioEngine::with_manual_output(hz).unwrap();
+        engine.set_project(&session).unwrap();
+        engine.set_loop(Some(loop_at)).unwrap();
+        engine.seek(time_at(1300));
+        engine.play().unwrap();
+        pump(&mut output);
+        let at = engine.poll().position_frames.unwrap() as usize;
+        let mut pcm = [[0.; 2]; 4097];
+        output.render(pcm.as_flattened_mut(), 2);
+        for (offset, &frame) in pcm.iter().enumerate() {
+            assert_eq!(frame, linear[start + (at - start + offset) % (end - start)]);
+        }
+        let status = engine.poll();
+        assert_eq!(
+            status.position_frames,
+            Some((start + (at - start + pcm.len()) % (end - start)) as u64)
+        );
+        assert_eq!(status.dropouts, 0);
+    }
+}
+
+#[test]
+fn midi_arrangement_add_and_undo_keep_bars_five_to_eight_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    session.execute(Command::SetTempo(960)).unwrap();
+    let duration = session.tempo().time_at_pulse(30_720).unwrap();
+    let frame_count = duration.frame_at(RATE_HZ).unwrap() as u32;
+    let left = |i: u32| 2048 + (i % 13_301) as i16;
+    let wav = write_wav(&dir.path().join("guide.wav"), RATE_HZ, frame_count, |i| {
+        [left(i), 0]
+    });
+    import(
+        &mut session,
+        vec![wav],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let opening = session.tempo().time_at_pulse(15_360).unwrap();
+    let range = opening..duration;
+    let start = opening.frame_at(RATE_HZ).unwrap() as u32;
+    let end = duration.frame_at(RATE_HZ).unwrap() as u32;
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE_HZ).unwrap();
+    engine.set_project(&session).unwrap();
+    engine.set_loop(Some(range.clone())).unwrap();
+    engine.seek(opening);
+    engine.play().unwrap();
+    pump(&mut output);
+    let status = engine.poll();
+    let mut at = start;
+    let mut block = [[0.; 2]; 4097];
+    let mut run = |engine: &mut AudioEngine,
+                   output: &mut ManualOutput,
+                   active: Option<u64>,
+                   expected_signal| {
+        let mut piano_heard = false;
+        for _ in 0..14 {
+            pump(output);
+            output.render(block.as_flattened_mut(), 2);
+            for &[l, r] in &block {
+                // The piano is hard right. The unaffected track exposes every gap,
+                // repeat, or skipped frame while the layout changes around it.
+                assert_eq!(l, f32::from(left(at)) / 32768.);
+                piano_heard |= r != 0.;
+                at = if at + 1 == end { start } else { at + 1 };
+            }
+            let playing = engine.poll();
+            assert_eq!(playing.state, PlaybackState::Playing);
+            assert_eq!(playing.epoch, status.epoch);
+            assert_eq!(playing.actual, status.actual);
+            assert_eq!(playing.position_frames, Some(u64::from(at)));
+            assert_eq!(playing.dropouts, 0);
+            if let (Some(piano), Some(meter)) = (active, playing.meters)
+                && playing.track_ids.len() > 1
+            {
+                assert_eq!(playing.track_ids[1], piano);
+                assert_eq!(meter.tracks()[1].peak[0], 0.);
+                assert_eq!(meter.tracks().len(), 2);
+            }
+        }
+        assert_eq!(piano_heard, expected_signal);
+    };
+
+    run(&mut engine, &mut output, None, false);
+    add_piano(
+        &mut session,
+        MidiClipInput::new(
+            "Loop melody",
+            0,
+            30_720,
+            vec![NoteInput::new(0, 69, 15_360, 15_360, 127)],
+            vec![],
+        ),
+    );
+    let piano = session.clips()[1].channel();
+    session
+        .execute(Command::Set(Param::Pan(piano), 100.))
+        .unwrap();
+    engine
+        .apply_arrangement(&session, Some(range.clone()))
+        .unwrap();
+    assert_eq!(engine.poll().track_ids.len(), 1);
+    let ChannelId::Track(piano_id) = piano else {
+        unreachable!()
+    };
+    run(&mut engine, &mut output, Some(piano_id), true);
+    assert_eq!(engine.poll().track_ids.len(), 2);
+    session.execute(Command::Undo).unwrap();
+    session.execute(Command::Undo).unwrap();
+    engine.apply_arrangement(&session, Some(range)).unwrap();
+    run(&mut engine, &mut output, Some(piano_id), true); // Already queued pages finish.
+    run(&mut engine, &mut output, None, false);
+    assert_eq!(engine.poll().track_ids.len(), 1);
+}
+
+#[test]
+fn midi_arrangement_undo_supersedes_the_unqueued_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    let wav = write_wav(&dir.path().join("guide.wav"), RATE_HZ, 24_000, |_| {
+        [4096, -8192]
+    });
+    import(
+        &mut session,
+        vec![wav],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let range = Time::ZERO..session.end_time();
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE_HZ).unwrap();
+    engine.set_project(&session).unwrap();
+    engine.set_loop(Some(range.clone())).unwrap();
+    engine.play().unwrap();
+    pump(&mut output);
+    let epoch = engine.poll().epoch;
+
+    add_piano(
+        &mut session,
+        MidiClipInput::new(
+            "Cancelled",
+            0,
+            960,
+            vec![NoteInput::new(0, 69, 0, 960, 127)],
+            vec![],
+        ),
+    );
+    engine
+        .apply_arrangement(&session, Some(range.clone()))
+        .unwrap();
+    assert!(!output.pump()); // The candidate is prepared, but all ready pages still belong to the guide.
+    session.execute(Command::Undo).unwrap();
+    engine.apply_arrangement(&session, Some(range)).unwrap();
+    let mut block = [[0.; 2]; 4097];
+    for _ in 0..8 {
+        output.render(block.as_flattened_mut(), 2);
+        pump(&mut output);
+        assert!(block.iter().all(|&frame| frame == [0.125, -0.25]));
+        assert_eq!(engine.poll().track_ids.len(), 1);
+    }
+    let status = engine.poll();
+    assert_eq!(status.epoch, epoch);
+    assert_eq!(status.structure, Some(structure(&session)));
+    assert_eq!(status.dropouts, 0);
+}
+
+#[test]
+fn midi_arrangement_can_extend_the_song_after_the_old_final_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    let wav = write_wav(&dir.path().join("short.wav"), RATE_HZ, 32, |_| {
+        [4096, -8192]
+    });
+    import(
+        &mut session,
+        vec![wav],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE_HZ).unwrap();
+    engine.set_project(&session).unwrap();
+    engine.play().unwrap();
+    pump(&mut output);
+    let epoch = engine.poll().epoch;
+
+    add_piano(
+        &mut session,
+        MidiClipInput::new(
+            "Extension",
+            2,
+            958,
+            vec![NoteInput::new(0, 69, 0, 900, 100)],
+            vec![],
+        ),
+    );
+    engine.apply_arrangement(&session, None).unwrap();
+
+    // The score isn't prepared when the old queue ends. Keep the transport
+    // at that boundary instead of ending at the new song length or restarting.
+    let mut guide = [[f32::NAN; 2]; 33];
+    output.render(guide.as_flattened_mut(), 2);
+    assert_eq!(guide[..32], [[0.125, -0.25]; 32]);
+    assert_eq!(guide[32], [0.; 2]);
+    assert_eq!(engine.poll().state, PlaybackState::Buffering);
+    assert_eq!(engine.poll().position_frames, Some(32));
+
+    pump(&mut output);
+    let mut resumed = [[f32::NAN; 2]; 1024];
+    output.render(resumed.as_flattened_mut(), 2);
+    let reference = render_from(&session, RATE_HZ, 0);
+    let expected = &reference[32..32 + resumed.len()];
+    let first_tone = |frames: &[[f32; 2]]| frames.iter().position(|frame| frame[0] != 0.);
+    assert_eq!(first_tone(&resumed), first_tone(expected));
+    assert_audio(&resumed[512..], &expected[512..]);
+    let status = engine.poll();
+    assert_eq!(status.epoch, epoch);
+    assert_eq!(status.position_frames, Some(1056));
+    assert_eq!(status.dropouts, 0);
+}
+
+#[test]
+fn midi_arrangement_preserves_monitoring_and_rejects_audio_slot_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    let wav = write_wav(&dir.path().join("guide.wav"), RATE_HZ, 24_000, |_| {
+        [4096, -8192]
+    });
+    import(
+        &mut session,
+        vec![wav],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let track = session.clips()[0].channel();
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE_HZ).unwrap();
+    engine.set_project(&session).unwrap();
+    pump(&mut output);
+    let input = engine.poll().input_catalog.devices[0].id.clone();
+    engine
+        .set_input(Some(InputSetup::new(
+            InputChoice::new(input, 1, BufferChoice::Default),
+            vec![TrackInput::new(track, InputRoute::Mono(0), true, true)],
+            0,
+        )))
+        .unwrap();
+    let range = Time::ZERO..session.end_time();
+    engine.set_loop(Some(range.clone())).unwrap();
+    engine.play().unwrap();
+    pump(&mut output);
+    assert!(engine.poll().monitoring);
+    let start_count = output.input_starts();
+
+    add_piano(
+        &mut session,
+        MidiClipInput::new("Silent score", 0, 960, vec![], vec![]),
+    );
+    engine
+        .apply_arrangement(&session, Some(range.clone()))
+        .unwrap();
+    let mut samples = [[f32::NAN; 2]; 4097];
+    for _ in 0..6 {
+        pump(&mut output);
+        output.render(samples.as_flattened_mut(), 2);
+    }
+    let before = engine.poll();
+    assert!(before.monitoring);
+    assert_eq!(before.track_ids.len(), 2);
+    assert_eq!(output.input_starts(), start_count);
+
+    for _ in 0..2 {
+        session.execute(Command::Undo).unwrap();
+    }
+    assert!(matches!(
+        engine.apply_arrangement(&session, None),
+        Err(AudioError::ArrangementMonitoring)
+    ));
+    pump(&mut output);
+    output.render(samples.as_flattened_mut(), 2);
+    let after = engine.poll();
+    assert_eq!(after.structure, before.structure);
+    assert_eq!(after.epoch, before.epoch);
+    assert!(after.monitoring);
+    assert_eq!(output.input_starts(), start_count);
+    assert!(samples.iter().all(|&frame| frame == [0.125, -0.25]));
+}
+
+#[test]
+fn midi_velocity_drag_does_not_change_the_clip_mix_but_commit_changes_the_score() {
+    let melody = |velocity| {
+        MidiClipInput::new(
+            "A4",
+            0,
+            480,
+            vec![NoteInput::new(0, 69, 0, 480, velocity)],
+            vec![],
+        )
+    };
+    let mut session = Session::empty();
+    add_piano(&mut session, melody(100));
+    let mut reference = Session::empty();
+    add_piano(&mut reference, melody(50));
+
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE_HZ).unwrap();
+    engine.set_project(&session).unwrap();
+    engine.play().unwrap();
+    pump(&mut output);
+    let velocity = session.clips()[0].param();
+    engine.sync_mix(&session, Some((velocity, 50.0))).unwrap();
+    let mut block = [[0.; 2]; 1536];
+    output.render(block.as_flattened_mut(), 2);
+    let original = render_from(&session, RATE_HZ, 0);
+    assert_audio(&block, &original[..block.len()]);
+
+    session.execute(Command::Set(velocity, 50.0)).unwrap();
+    engine.apply_clip_edit(&session, None).unwrap();
+    output.render(block.as_flattened_mut(), 2); // Recycle the old plan before disk preroll.
+    pump(&mut output);
+    output.render(block.as_flattened_mut(), 2);
+    let expected = render_from(&reference, RATE_HZ, 0);
+    assert_audio(&block, &expected[block.len()..block.len() * 2]);
 }
 
 #[test]

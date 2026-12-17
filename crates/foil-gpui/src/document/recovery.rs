@@ -2,10 +2,13 @@ use std::{fs, io, time::Duration};
 
 use async_channel::Receiver;
 use foil_audio::recording::RecordingRegistration;
-use foil_project::session::storage::ProjectFile;
+use foil_project::session::{
+    storage::ProjectFile,
+    versions::{VersionOp, VersionTransition},
+};
 
 use super::*;
-use crate::messages::recording as rm;
+use crate::messages::{history as hm, recording as rm};
 
 mod recording;
 pub(super) use recording::RecordingRecovery;
@@ -20,6 +23,17 @@ pub(super) enum RecoveryFailure {
     Untitled(StorageError),
 }
 
+pub(crate) type VersionCompletion =
+    Box<dyn FnOnce(&mut FoilApp, Result<(), Notice>, &mut Window, &mut Context<FoilApp>)>;
+
+struct VersionRecovery {
+    generation: u64,
+    target: PathBuf,
+    project_dir: Option<PathBuf>,
+    previous: Option<ProjectFile>,
+    restart_autosave: bool,
+}
+
 fn recovery_dir(cx: &App) -> Option<&Path> {
     cx.try_global::<RecoveryDir>()?.0.as_deref()
 }
@@ -29,7 +43,7 @@ fn untitled_recovery(cx: &App) -> Option<PathBuf> {
 }
 
 impl DocumentState {
-    fn recovery_path(&self, cx: &App) -> Option<PathBuf> {
+    pub(super) fn recovery_path(&self, cx: &App) -> Option<PathBuf> {
         self.path
             .as_deref()
             .map(storage::recovery_path)
@@ -44,6 +58,7 @@ impl DocumentState {
         // Once a write starts, dropping its foreground task cannot stop it. Let
         // disk operations finish in order so cleanup cannot race an older write.
         let (finished, completion) = async_channel::bounded::<()>(1);
+        self.recovery_generation += 1;
         let previous = self.recovery_io.replace(completion);
         let (answer, result) = async_channel::bounded(1);
         cx.background_spawn(async move {
@@ -71,10 +86,10 @@ impl DocumentState {
         let target = project
             .map(storage::recovery_path)
             .or_else(|| untitled_recovery(cx))
-            .ok_or_else(|| RecordingSnapshotFailure::Write(rm::NO_RECOVERY_FOLDER.to_owned()))?;
+            .ok_or_else(|| RecordingSnapshotFailure::Write(rm::NO_RECOVERY_FOLDER.into()))?;
         if self.protected_recovery.contains(&target) {
             return Err(RecordingSnapshotFailure::Write(
-                rm::SNAPSHOT_PROTECTED.to_owned(),
+                rm::SNAPSHOT_PROTECTED.into(),
             ));
         }
         let base = project.and_then(Path::parent).map(Path::to_owned);
@@ -82,10 +97,10 @@ impl DocumentState {
         Ok(self.recovery_io(
             move || {
                 storage::write_recovery(file, &target, base.as_deref()).map_err(|error| {
-                    RecordingSnapshotFailure::Write(rm::snapshot_error(&target, &error))
+                    RecordingSnapshotFailure::Write(notice!(rm::snapshot_error, path = target.clone() => ref, error = error => detail))
                 })?;
                 registration.release().map_err(|error| {
-                    RecordingSnapshotFailure::Release(rm::release_error(&target, &error))
+                    RecordingSnapshotFailure::Release(notice!(rm::release_error, path = target => ref, error = error => detail))
                 })
             },
             cx,
@@ -94,8 +109,229 @@ impl DocumentState {
 }
 
 impl FoilApp {
+    fn needs_recovery(&self) -> bool {
+        self.session.dirty()
+            || self
+                .session
+                .versions()
+                .checkpoints()
+                .next_back()
+                .is_some_and(|checkpoint| !self.session.checkpoint_is_saved(checkpoint.id()))
+    }
+
+    /// Returns false when the requested version already matches the working state.
+    pub(crate) fn request_version(
+        &mut self,
+        op: VersionOp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, Notice> {
+        if let Some(blocked) = self.version_blocked(cx) {
+            return Err(blocked.into());
+        }
+        let transition = self
+            .session
+            .prepare_version(op)
+            .map_err(hm::version_error)?;
+        if !transition.has_changes() {
+            return Ok(false);
+        }
+        self.publish_version_transition(transition, None, window, cx)?;
+        Ok(true)
+    }
+
+    pub(crate) fn publish_version_transition(
+        &mut self,
+        transition: VersionTransition,
+        completion: Option<VersionCompletion>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), Notice> {
+        if let Some(blocked) = self.version_blocked(cx) {
+            return Err(blocked.into());
+        }
+        let target = self
+            .document
+            .recovery_path(cx)
+            .ok_or_else(|| Notice::from(hm::NO_RECOVERY_FOLDER))?;
+        if self.document.protected_recovery.contains(&target) {
+            return Err(hm::RECOVERY_PROTECTED.into());
+        }
+        let previous = self
+            .needs_recovery()
+            .then(|| self.session.to_project_file())
+            .transpose()
+            .map_err(|error| notice!(hm::recovery_error, path = target.clone() => ref, error = error => detail))?;
+        let file = transition
+            .project_file()
+            .map_err(|error| notice!(hm::recovery_error, path = target.clone() => ref, error = error => detail))?;
+        let project_dir = self
+            .document
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_owned);
+        let restart_autosave = self.document.autosave.take().is_some();
+        self.document.status = None;
+        let request = self.begin(Busy::Version);
+        let (write_path, write_dir) = (target.clone(), project_dir.clone());
+        let written = self.document.recovery_io(
+            move || storage::write_recovery(file, &write_path, write_dir.as_deref()),
+            cx,
+        );
+        let recovery = VersionRecovery {
+            generation: self.document.recovery_generation,
+            target,
+            project_dir,
+            previous,
+            restart_autosave,
+        };
+        // Do not drop this completion when resetting document transients: a
+        // candidate already on disk may still need rollback after a stale result.
+        cx.spawn_in(window, async move |view, cx| {
+            let result = written
+                .recv()
+                .await
+                .unwrap_or_else(|error| Err(StorageError::Io(io::Error::other(error))));
+            view.update_in(cx, |app, window, cx| {
+                let result = app.finish_version(request, transition, recovery, result, window, cx);
+                if let Some(completion) = completion {
+                    completion(app, result, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+        Ok(())
+    }
+
+    fn finish_version(
+        &mut self,
+        request: RequestId,
+        transition: VersionTransition,
+        recovery: VersionRecovery,
+        result: Result<(), StorageError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), Notice> {
+        let owns_request = self.version_pending() && self.document.next_request == request.number;
+        if owns_request {
+            self.document.clear_request();
+        }
+        let current_document = self.session.versions().project_id() == transition.project_id();
+        let current_target =
+            current_document && self.document.recovery_path(cx).as_ref() == Some(&recovery.target);
+        let current = owns_request
+            && current_target
+            && self.session.origin() == request.origin
+            && self.session.revision() == request.revision
+            && transition.is_current(&self.session);
+        let published = result.is_ok() || matches!(&result, Err(StorageError::RecoverySync(_)));
+        let failure = if !current {
+            owns_request.then(|| hm::STALE.into())
+        } else if let Err(error) = result {
+            Some(
+                notice!(hm::recovery_error, path = recovery.target.clone() => ref, error = error => detail),
+            )
+        } else {
+            let previous = self.session.versions().active_branch();
+            let changed_branch = previous != transition.active_branch();
+            let location = changed_branch.then(|| self.branch_location());
+            let changed_song = transition.changes_song();
+            let structure = self.session.structure_revision();
+            let selected_row = self.time.track_index(self.selected);
+            match self.session.commit_version(transition) {
+                Ok(()) => {
+                    self.document.autosave_failed = false;
+                    self.version_succeeded(window, cx);
+                    if let Some(location) = location {
+                        self.switched_branch(previous, location, window, cx);
+                    } else if changed_song {
+                        self.restored_song(structure, selected_row, window, cx);
+                    } else {
+                        self.sync_title(window, cx);
+                    }
+                    cx.notify();
+                    return Ok(());
+                }
+                Err(error) => Some(hm::version_error(error)),
+            }
+        };
+        if let Some(failure) = &failure {
+            self.version_failed(failure.clone(), cx);
+        }
+        // A later queued recovery operation already supersedes this candidate.
+        // Otherwise correct only the path and generation we published.
+        if published
+            && self.document.recovery_generation == recovery.generation
+            && !self.document.protected_recovery.contains(&recovery.target)
+        {
+            self.repair_version_recovery(recovery, current_target, window, cx);
+        } else if owns_request && recovery.restart_autosave {
+            self.schedule_autosave(window, cx);
+        }
+        cx.notify();
+        Err(failure.unwrap_or_else(|| hm::STALE.into()))
+    }
+
+    fn repair_version_recovery(
+        &mut self,
+        recovery: VersionRecovery,
+        current_target: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let VersionRecovery {
+            target,
+            project_dir,
+            previous,
+            ..
+        } = recovery;
+        let replacement = if current_target {
+            self.needs_recovery()
+                .then(|| self.session.to_project_file())
+                .transpose()
+        } else {
+            Ok(previous)
+        };
+        let file = match replacement {
+            Ok(file) => file,
+            Err(error) => {
+                self.version_failed(
+                    notice!(hm::repair_error, path = target => ref, error = error => detail),
+                    cx,
+                );
+                return;
+            }
+        };
+        let repair_path = target.clone();
+        let result = self.document.recovery_io(
+            move || match file {
+                Some(file) => storage::write_recovery(file, &repair_path, project_dir.as_deref()),
+                None => storage::remove_recovery(&repair_path).map_err(StorageError::from),
+            },
+            cx,
+        );
+        let generation = self.document.recovery_generation;
+        cx.spawn_in(window, async move |view, cx| {
+            if let Ok(Err(error)) = result.recv().await {
+                view.update_in(cx, |app, _, cx| {
+                    if app.document.recovery_generation == generation {
+                        app.version_failed(notice!(hm::repair_error, path = target => ref, error = error => detail), cx);
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn schedule_autosave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.is_demo() || (self.document.path.is_none() && recovery_dir(cx).is_none()) {
+        if self.version_pending()
+            || self.session.is_demo()
+            || (self.document.path.is_none() && recovery_dir(cx).is_none())
+        {
             return;
         }
         let timer = cx.background_executor().timer(AUTOSAVE_DELAY);
@@ -120,7 +356,7 @@ impl FoilApp {
             self.document.autosave = None;
             return None;
         }
-        let file = if self.session.dirty() {
+        let file = if self.needs_recovery() {
             match self.session.to_project_file() {
                 Ok(file) => Some(file),
                 Err(error) => {
@@ -154,7 +390,7 @@ impl FoilApp {
             Ok(()) => self.document.autosave_failed = false,
             Err(error) if !self.document.autosave_failed => {
                 self.document.autosave_failed = true;
-                self.document.status = Some(m::autosave_error(&error).into());
+                self.document.status = Some(notice!(m::autosave_error, error = error => detail));
                 cx.notify();
             }
             Err(_) => {}
@@ -215,7 +451,7 @@ impl FoilApp {
                     app.proceed(next, window, cx);
                 }
                 if let Some(error) = error {
-                    app.document.status = Some(m::discard_error(&error).into());
+                    app.document.status = Some(notice!(m::discard_error, error = error => detail));
                 }
                 cx.notify();
             })
@@ -227,7 +463,7 @@ impl FoilApp {
         &mut self,
         session: Session,
         path: PathBuf,
-        notice: Option<SharedString>,
+        notice: Option<Notice>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -249,11 +485,12 @@ impl FoilApp {
                     if app.current(id) {
                         app.document.clear_request();
                         if let Some(error) = error {
-                            let status = m::with_notice(
-                                m::discard_error(&error),
-                                app.document.status.as_deref(),
-                            );
-                            app.document.status = Some(status.into());
+                            let old = app.document.status.take();
+                            let error = format!("{error:#}");
+                            app.document.status = Some(Notice::formatted(move |locale| {
+                                let old = old.as_ref().map(|status| status.in_locale(locale));
+                                m::with_notice(m::discard_error(locale, &error), old.as_deref())
+                            }));
                         }
                         cx.notify();
                     }
@@ -345,18 +582,18 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) {
         self.document.task = None;
-        let title = project
-            .as_deref()
-            .map(|path| m::recover_title(&project_stem(Some(path))));
+        let title = project.as_deref().map(|path| {
+            m::recover_title(crate::messages::Locale::get(cx), &project_stem(Some(path)))
+        });
         let buttons = [
-            PromptButton::ok(m::RECOVER),
-            PromptButton::new(m::DISCARD),
-            PromptButton::cancel(m::CANCEL),
+            PromptButton::ok(m::RECOVER.text(cx)),
+            PromptButton::new(m::DISCARD.text(cx)),
+            PromptButton::cancel(m::CANCEL.text(cx)),
         ];
         let response = window.prompt(
             PromptLevel::Info,
-            title.as_deref().unwrap_or(m::RECOVER_UNTITLED),
-            Some(m::RECOVER_DETAIL),
+            title.as_deref().unwrap_or(m::RECOVER_UNTITLED.text(cx)),
+            Some(m::RECOVER_DETAIL.text(cx)),
             &buttons[..if project.is_some() { 3 } else { 2 }],
             cx,
         );
@@ -418,7 +655,9 @@ impl FoilApp {
                 } else if project.is_none() {
                     app.document.protected_recovery.insert(recovery.clone());
                 }
-                let notice = result.err().map(|error| m::discard_error(&error).into());
+                let notice = result
+                    .err()
+                    .map(|error| notice!(m::discard_error, error = error => detail));
                 if app.open_request_current(id, cx) {
                     if let Some(project) = project {
                         app.load_project(id, project, None, notice, window, cx);
@@ -444,10 +683,8 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) {
         let load = cx.background_spawn(async move {
-            let result = storage::read_project(&path).map(|file| {
-                let sources = file.resolve_media(None, |p| check_file(p).ok());
-                (file, sources)
-            });
+            let result = storage::read_project(&path)
+                .and_then(|file| file.open(None, |p| check_file(p).ok()));
             (path, result)
         });
         self.document.task = Some(cx.spawn_in(window, async move |view, cx| {
@@ -460,9 +697,7 @@ impl FoilApp {
                     }
                     return;
                 }
-                match result
-                    .and_then(|(file, sources)| Session::from_project_file(file, None, sources))
-                {
+                match result {
                     Ok(mut session) => {
                         session.mark_unsaved();
                         app.replace_session(session, None, window, cx);
@@ -511,16 +746,20 @@ impl FoilApp {
                 if !app.current(id) {
                     return;
                 }
-                let notice = match &failure {
-                    RecoveryFailure::Project(project) => {
-                        m::recovery_damaged(&project_stem(Some(project)))
+                let failed = error.is_some();
+                let description = match &failure {
+                    RecoveryFailure::Project(project) => notice!(m::recovery_damaged, name = project_stem(Some(project)).into_owned() => ref),
+                    RecoveryFailure::Untitled(error) => {
+                        let detail = format!("{error:#}");
+                        Notice::formatted(move |locale| m::open_error(locale, m::UNTITLED.in_locale(locale), &detail))
                     }
-                    RecoveryFailure::Untitled(error) => m::open_error(m::UNTITLED, error),
                 };
-                let notice = m::recovery_move_notice(notice, error.as_ref());
+                let notice = Notice::formatted(move |locale| {
+                    m::recovery_move_notice(locale, description.in_locale(locale).to_string(), error.as_ref())
+                });
                 if !app.open_request_current(id, cx) {
-                    if error.is_some() {
-                        app.document.status = Some(notice.into());
+                    if failed {
+                        app.document.status = Some(notice);
                     } else if app.session.dirty()
                         && app.document.recovery_path(cx).as_ref() == Some(&path)
                     {
@@ -530,11 +769,11 @@ impl FoilApp {
                 }
                 match failure {
                     RecoveryFailure::Project(project) => {
-                        app.load_project(id, project, None, Some(notice.into()), window, cx);
+                        app.load_project(id, project, None, Some(notice), window, cx);
                     }
                     RecoveryFailure::Untitled(_) => {
                         app.document.clear_request();
-                        app.document.status = Some(notice.into());
+                        app.document.status = Some(notice);
                         app.scan_recording_recovery(window, cx);
                         cx.notify();
                     }

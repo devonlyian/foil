@@ -1,0 +1,1088 @@
+//! Arrangement and mix comparisons for History and Assistant.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    hash::Hash,
+    ops::Range,
+    sync::Arc,
+    time::SystemTime,
+};
+
+use uuid::Uuid;
+
+use crate::{
+    session::{
+        Channel, ChannelId, Clip, ClipId, Crossfade, DeviceId, Material, MediaId, MediaSource,
+        Param, PcmFormat, SourceInfo, Take, TakeId, TakeKind,
+        midi::{EventId, MidiCc, MidiNote, MidiPhrase, MidiTake},
+        versions::{BranchId, CheckpointId, SongSnapshot},
+    },
+    time::{TempoMap, Time},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ChannelProperty {
+    Presence,
+    Name,
+    Instrument,
+    Order,
+    Inserts,
+    Value(Param),
+    Mute,
+    Solo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ClipProperty {
+    Presence,
+    Name,
+    Position,
+    Source,
+    Value(Param),
+    FadeIn,
+    FadeOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TakeProperty {
+    Presence,
+    Position,
+    Kind,
+    Source,
+    Gain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NoteProperty {
+    Presence,
+    Position,
+    Duration,
+    Channel,
+    Pitch,
+    Velocity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CcProperty {
+    Presence,
+    Position,
+    Channel,
+    Controller,
+    Value,
+}
+
+/// A row's identity does not depend on its values, location, or whether A or B has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MusicChangeKey {
+    Tempo,
+    Channel(ChannelId, ChannelProperty),
+    Clip(ClipId, ClipProperty),
+    Crossfade(ClipId, ClipId),
+    Take(TakeId, TakeProperty),
+    Note(EventId, NoteProperty),
+    Cc(EventId, CcProperty),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MusicChangeKind {
+    Added,
+    Removed,
+    Changed,
+}
+
+/// Half-open bounds on the song timeline. Pulses are present for MIDI material.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct MusicRange {
+    pub time: Range<Time>,
+    pub pulses: Option<Range<u64>>,
+}
+
+impl MusicRange {
+    pub fn new(time: Range<Time>, pulses: Option<Range<u64>>) -> Self {
+        Self { time, pulses }
+    }
+
+    fn midi(tempo: &TempoMap, pulses: Range<u64>) -> Self {
+        // The session validates absolute clip/take ends. Every event is bounded by its container.
+        let time = |pulse| tempo.time_at_pulse(pulse).expect("validated MIDI position");
+        Self::new(time(pulses.start)..time(pulses.end), Some(pulses))
+    }
+
+    fn cover(&mut self, other: &Self) {
+        cover(&mut self.time, &other.time);
+        if let Some(other) = &other.pulses {
+            match &mut self.pulses {
+                Some(pulses) => cover(pulses, other),
+                None => self.pulses = Some(other.clone()),
+            }
+        }
+    }
+}
+
+/// The metadata part of a WAV fingerprint. The storage path is not a musical property.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct WavFingerprint {
+    pub byte_len: u64,
+    pub modified: SystemTime,
+    pub rate_hz: u32,
+    pub channels: u16,
+    pub total_frames: u64,
+    pub format: PcmFormat,
+}
+
+impl From<&SourceInfo> for WavFingerprint {
+    fn from(source: &SourceInfo) -> Self {
+        Self {
+            byte_len: source.byte_len(),
+            modified: source.modified(),
+            rate_hz: source.rate_hz(),
+            channels: source.channels(),
+            total_frames: source.total_frames(),
+            format: source.format(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WavSource {
+    pub media: MediaId,
+    pub start: Time,
+    pub fingerprint: WavFingerprint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipSource {
+    Wav {
+        source: WavSource,
+        take: Option<TakeId>,
+    },
+    Midi,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MusicValue {
+    Tempo(TempoMap),
+    Channel {
+        name: Arc<str>,
+        instrument: Option<&'static str>,
+    },
+    Clip {
+        name: Arc<str>,
+        source: ClipSource,
+    },
+    Name(Arc<str>),
+    Instrument(Option<&'static str>),
+    Order(usize),
+    Inserts(&'static [DeviceId]),
+    Level(f32),
+    Toggle(bool),
+    /// Placement is carried by the side's track and absolute range.
+    Position,
+    ClipSource(ClipSource),
+    Fade(Time),
+    Crossfade(Crossfade),
+    TakeKind(TakeKind),
+    WavTake {
+        kind: TakeKind,
+        source: WavSource,
+        gain_db: f32,
+    },
+    WavSource(WavSource),
+    MidiTake(MidiTake),
+    /// The raw note is clip-relative; the side range gives its absolute extent.
+    Note {
+        clip: ClipId,
+        note: MidiNote,
+    },
+    /// The side range covers this point's state until the next point on the same CC lane or clip end.
+    Cc {
+        clip: ClipId,
+        point: MidiCc,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ChangeSide {
+    pub track: Option<ChannelId>,
+    pub range: Option<MusicRange>,
+    pub value: MusicValue,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MusicChange {
+    key: MusicChangeKey,
+    before: Option<ChangeSide>,
+    after: Option<ChangeSide>,
+    extra_tracks: Arc<[ChannelId]>,
+}
+
+impl MusicChange {
+    pub const fn key(&self) -> MusicChangeKey {
+        self.key
+    }
+    pub const fn before(&self) -> Option<&ChangeSide> {
+        self.before.as_ref()
+    }
+    pub const fn after(&self) -> Option<&ChangeSide> {
+        self.after.as_ref()
+    }
+
+    pub const fn kind(&self) -> MusicChangeKind {
+        match (&self.before, &self.after) {
+            (None, _) => MusicChangeKind::Added,
+            (_, None) => MusicChangeKind::Removed,
+            (Some(_), Some(_)) => MusicChangeKind::Changed,
+        }
+    }
+
+    fn sides(&self) -> impl Iterator<Item = &ChangeSide> {
+        self.before.iter().chain(&self.after)
+    }
+
+    /// Includes both endpoints of a track move and other affected routes for global mix rows.
+    pub fn affected_tracks(&self) -> impl Iterator<Item = ChannelId> + '_ {
+        self.before
+            .iter()
+            .filter_map(|side| side.track)
+            .chain(
+                self.after
+                    .iter()
+                    .filter_map(|side| side.track)
+                    .filter(|track| {
+                        Some(*track) != self.before.as_ref().and_then(|side| side.track)
+                    }),
+            )
+            .chain(self.extra_tracks.iter().copied())
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AffectedMusic {
+    pub time: Option<Range<Time>>,
+    pub tracks: BTreeSet<ChannelId>,
+}
+
+/// The bounding time interval and union of tracks for any selection of rows.
+pub fn affected<'a>(changes: impl IntoIterator<Item = &'a MusicChange>) -> AffectedMusic {
+    let mut result = AffectedMusic::default();
+    for change in changes {
+        result.tracks.extend(change.affected_tracks());
+        for range in change.sides().filter_map(|side| side.range.as_ref()) {
+            if !range.time.is_empty() {
+                match &mut result.time {
+                    Some(time) => cover(time, &range.time),
+                    None => result.time = Some(range.time.clone()),
+                }
+            }
+        }
+    }
+    result
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ComparisonVersion {
+    Working {
+        origin: u64,
+        revision: u64,
+    },
+    Checkpoint(CheckpointId),
+    /// `revision` is the generation of this candidate within the request.
+    Preview {
+        request_id: Uuid,
+        revision: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct ComparisonSideKey {
+    pub branch: BranchId,
+    pub version: ComparisonVersion,
+    /// Path and availability matter to rendering, even though they are not music edits.
+    pub media: BTreeMap<MediaId, (SourceInfo, bool)>,
+}
+
+impl ComparisonSideKey {
+    pub fn new(branch: BranchId, version: ComparisonVersion, song: &SongSnapshot) -> Self {
+        Self {
+            branch,
+            version,
+            media: song
+                .media_sources()
+                .iter()
+                .map(|source| {
+                    (
+                        source.id(),
+                        (source.fingerprint().clone(), source.is_offline()),
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ComparisonMode {
+    Context,
+    Solo(ChannelId),
+}
+
+/// Identity of a rendered A/B result. Store sets canonically regardless of UI insertion order.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct ComparisonCacheKey {
+    pub project_id: Uuid,
+    pub before: ComparisonSideKey,
+    pub after: ComparisonSideKey,
+    pub range: MusicRange,
+    pub tracks: BTreeSet<ChannelId>,
+    pub rate_hz: u32,
+    pub mode: ComparisonMode,
+    pub checked: BTreeSet<MusicChangeKey>,
+}
+
+impl ComparisonCacheKey {
+    pub fn new(
+        project_id: Uuid,
+        before: ComparisonSideKey,
+        after: ComparisonSideKey,
+        range: MusicRange,
+        tracks: BTreeSet<ChannelId>,
+        rate_hz: u32,
+        mode: ComparisonMode,
+    ) -> Self {
+        Self {
+            project_id,
+            before,
+            after,
+            range,
+            tracks,
+            rate_hz,
+            mode,
+            checked: BTreeSet::new(),
+        }
+    }
+}
+
+fn cover<T: Copy + Ord>(range: &mut Range<T>, other: &Range<T>) {
+    range.start = range.start.min(other.start);
+    range.end = range.end.max(other.end);
+}
+
+#[derive(Default, Clone)]
+struct Location {
+    track: Option<ChannelId>,
+    range: Option<MusicRange>,
+}
+
+impl Location {
+    fn track(track: ChannelId, range: Option<MusicRange>) -> Self {
+        Self {
+            track: Some(track),
+            range,
+        }
+    }
+
+    fn time(track: ChannelId, time: Range<Time>) -> Self {
+        Self::track(track, Some(MusicRange::new(time, None)))
+    }
+
+    fn midi(track: ChannelId, tempo: &TempoMap, pulses: Range<u64>) -> Self {
+        Self::track(track, Some(MusicRange::midi(tempo, pulses)))
+    }
+
+    fn set(self, value: MusicValue) -> ChangeSide {
+        ChangeSide {
+            track: self.track,
+            range: self.range,
+            value,
+        }
+    }
+}
+
+struct Rows<'a> {
+    rows: &'a mut Vec<MusicChange>,
+    locations: [Location; 2],
+    extra_tracks: Arc<[ChannelId]>,
+}
+
+impl<'a> Rows<'a> {
+    fn new(rows: &'a mut Vec<MusicChange>, locations: [Location; 2]) -> Self {
+        Self {
+            rows,
+            locations,
+            extra_tracks: Arc::default(),
+        }
+    }
+
+    fn row(&mut self, key: MusicChangeKey, values: [Option<MusicValue>; 2]) {
+        let [before, after] = values;
+        let before = before.map(|value| self.locations[0].clone().set(value));
+        let after = after.map(|value| self.locations[1].clone().set(value));
+        self.rows.push(MusicChange {
+            key,
+            before,
+            after,
+            extra_tracks: Arc::clone(&self.extra_tracks),
+        });
+    }
+
+    fn property<T: PartialEq>(
+        &mut self,
+        key: MusicChangeKey,
+        values: [T; 2],
+        value: impl Fn(T) -> MusicValue,
+    ) {
+        if values[0] != values[1] {
+            self.row(key, values.map(|property| Some(value(property))));
+        }
+    }
+
+    fn level(&mut self, key: MusicChangeKey, values: [Option<f32>; 2]) {
+        if values[0] != values[1] {
+            self.row(key, values.map(|level| level.map(MusicValue::Level)));
+        }
+    }
+
+    fn position(&mut self, key: MusicChangeKey, changed: bool) {
+        if changed {
+            self.row(
+                key,
+                [Some(MusicValue::Position), Some(MusicValue::Position)],
+            );
+        }
+    }
+}
+
+fn pair<K: Copy + Eq + Hash, V>(
+    before: impl IntoIterator<Item = (K, V)>,
+    after: impl IntoIterator<Item = (K, V)>,
+    mut visit: impl FnMut(K, [Option<V>; 2]),
+) {
+    let mut before: HashMap<_, _> = before.into_iter().collect();
+    for (id, value) in after {
+        visit(id, [before.remove(&id), Some(value)]);
+    }
+    for (id, value) in before {
+        visit(id, [Some(value), None]);
+    }
+}
+
+#[derive(Default)]
+struct Playback {
+    tracks: HashMap<ChannelId, MusicRange>,
+    whole: Option<MusicRange>,
+}
+
+impl Playback {
+    fn new(song: &SongSnapshot) -> Self {
+        let mut result = Self::default();
+        for clip in song.clips() {
+            if let Some(range) = clip_range(clip) {
+                match &mut result.whole {
+                    Some(whole) => whole.cover(&range),
+                    None => result.whole = Some(range.clone()),
+                }
+                result
+                    .tracks
+                    .entry(clip.channel())
+                    .and_modify(|current| current.cover(&range))
+                    .or_insert(range);
+            }
+        }
+        result
+    }
+
+    fn channel(&self, id: ChannelId, whole_mix: bool) -> Location {
+        Location::track(
+            id,
+            if whole_mix {
+                self.whole.clone()
+            } else {
+                self.tracks.get(&id).cloned()
+            },
+        )
+    }
+}
+
+/// Compares real project snapshots. Output is sorted by B's track order (then A-only tracks),
+/// earliest affected absolute time, and typed object/property ID. Global tempo comes first.
+/// Parent placement and tempo changes are not repeated as edits of unchanged relative MIDI data.
+pub fn compare(before: &SongSnapshot, after: &SongSnapshot) -> Vec<MusicChange> {
+    let songs = [before, after];
+    let mut changes = Vec::new();
+    compare_channels(songs, &mut changes);
+    compare_clips(songs, &mut changes);
+    compare_takes(songs, &mut changes);
+    compare_crossfades(songs, &mut changes);
+
+    let mut track_order = HashMap::new();
+    for track in [after, before]
+        .into_iter()
+        .flat_map(|song| song.channels())
+        .map(Channel::id)
+    {
+        let next = track_order.len() + 1;
+        track_order.entry(track).or_insert(next);
+    }
+    changes.sort_unstable_by_key(|change| {
+        let track = change
+            .after()
+            .or(change.before())
+            .and_then(|side| side.track);
+        let time = change
+            .sides()
+            .filter_map(|side| side.range.as_ref())
+            .map(|range| range.time.start)
+            .min();
+        (track.map_or(0, |id| track_order[&id]), time, change.key)
+    });
+    changes
+}
+
+fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
+    let playback = songs.map(Playback::new);
+    let routes: Arc<[_]> = songs
+        .into_iter()
+        .flat_map(SongSnapshot::channels)
+        .map(Channel::id)
+        .filter(|id| id.is_source())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let tempos = songs.map(|song| *song.tempo());
+    if tempos[0] != tempos[1] {
+        let locations = std::array::from_fn(|ix| {
+            let song = songs[ix];
+            let mut range = MusicRange::new(
+                Time::ZERO..song.end_time(),
+                playback[ix]
+                    .whole
+                    .as_ref()
+                    .and_then(|range| range.pulses.clone()),
+            );
+            for take in song.midi_takes() {
+                range.cover(&MusicRange::midi(song.tempo(), take.pulse_range()));
+            }
+            Location {
+                track: None,
+                range: Some(range),
+            }
+        });
+        let mut out = Rows::new(rows, locations);
+        out.extra_tracks = songs
+            .into_iter()
+            .flat_map(SongSnapshot::channels)
+            .filter(|channel| channel.is_instrument())
+            .map(Channel::id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        out.property(MusicChangeKey::Tempo, tempos, MusicValue::Tempo);
+    }
+
+    fn indexed(song: &SongSnapshot) -> impl Iterator<Item = (ChannelId, (usize, &Channel))> {
+        song.channels()
+            .iter()
+            .enumerate()
+            .map(|(ix, ch)| (ch.id(), (ix, ch)))
+    }
+    let members = songs.map(|song| {
+        song.channels()
+            .iter()
+            .map(Channel::id)
+            .collect::<BTreeSet<_>>()
+    });
+    let ranks: [_; 2] = std::array::from_fn(|ix| {
+        songs[ix]
+            .channels()
+            .iter()
+            .map(Channel::id)
+            .filter(|id| members[1 - ix].contains(id))
+            .enumerate()
+            .map(|(rank, id)| (id, rank))
+            .collect::<HashMap<_, _>>()
+    });
+    let [before, after] = songs.map(indexed);
+    let solo_mode = songs.map(|song| routes.iter().any(|&id| song.solo(id)));
+    pair(before, after, |id, entries| {
+        use ChannelProperty as P;
+        let key = |property| MusicChangeKey::Channel(id, property);
+        let master = id == ChannelId::Master;
+        let locations = playback.each_ref().map(|side| side.channel(id, master));
+        let mut out = Rows::new(rows, locations);
+        if master {
+            out.extra_tracks = Arc::clone(&routes);
+        }
+        let [Some((old_ix, old)), Some((new_ix, new))] = entries else {
+            out.row(
+                key(P::Presence),
+                entries.map(|entry| {
+                    entry.map(|(_, channel)| MusicValue::Channel {
+                        name: channel.shared_name(),
+                        instrument: channel.instrument(),
+                    })
+                }),
+            );
+            return;
+        };
+        if old.name() != new.name() {
+            out.row(
+                key(P::Name),
+                [old, new].map(|ch| Some(MusicValue::Name(ch.shared_name()))),
+            );
+        }
+        out.property(
+            key(P::Instrument),
+            [old.instrument(), new.instrument()],
+            MusicValue::Instrument,
+        );
+        out.property(
+            key(P::Inserts),
+            [old.inserts, new.inserts],
+            MusicValue::Inserts,
+        );
+        if old_ix != new_ix && ranks[0][&id] != ranks[1][&id] {
+            out.row(
+                key(P::Order),
+                [old_ix, new_ix].map(|ix| Some(MusicValue::Order(ix))),
+            );
+        }
+        for param in [Param::Gain(id), Param::Pan(id)] {
+            out.level(key(P::Value(param)), songs.map(|song| song.value(param)));
+        }
+        pair(
+            old.sends().iter().copied(),
+            new.sends().iter().copied(),
+            |target, _| {
+                let param = Param::Send(id, target);
+                out.level(key(P::Value(param)), songs.map(|song| song.value(param)));
+            },
+        );
+        out.property(
+            key(P::Mute),
+            songs.map(|song| song.muted(id)),
+            MusicValue::Toggle,
+        );
+        let solo = songs.map(|song| song.solo(id));
+        if solo[0] != solo[1] {
+            if solo_mode[0] != solo_mode[1] {
+                out.locations = playback.each_ref().map(|side| side.channel(id, true));
+                out.extra_tracks = routes
+                    .iter()
+                    .copied()
+                    .filter(|track| *track != id)
+                    .collect();
+            }
+            out.property(key(P::Solo), solo, MusicValue::Toggle);
+        }
+    });
+}
+
+fn clip_range(clip: &Clip) -> Option<MusicRange> {
+    clip.time_range()
+        .map(|time| MusicRange::new(time, clip.pulse_range()))
+}
+
+fn clip_position(clip: &Clip) -> (ChannelId, Option<Range<u64>>, Option<Range<Time>>) {
+    let pulses = clip.pulse_range();
+    let time = if pulses.is_none() {
+        clip.time_range()
+    } else {
+        None
+    };
+    (clip.channel(), pulses, time)
+}
+
+fn wav_source(song: &SongSnapshot, media: MediaId, start: Time) -> WavSource {
+    let sources = song.media_sources();
+    let ix = sources
+        .binary_search_by_key(&media, MediaSource::id)
+        .expect("referenced WAV source");
+    WavSource {
+        media,
+        start,
+        fingerprint: sources[ix].fingerprint().into(),
+    }
+}
+
+fn clip_source(song: &SongSnapshot, clip: &Clip) -> ClipSource {
+    match clip.material() {
+        Material::Wav(media) => ClipSource::Wav {
+            source: wav_source(
+                song,
+                *media,
+                clip.source_time_range().expect("WAV clip").start,
+            ),
+            take: clip.take_id(),
+        },
+        Material::Midi(_) => ClipSource::Midi,
+        Material::Audio(_) | Material::DemoMidi(_) => unreachable!("project clip"),
+    }
+}
+
+fn compare_clips(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
+    let [before, after] = songs.map(|song| {
+        song.clips()
+            .iter()
+            .filter(|clip| clip.time_range().is_some())
+            .map(|clip| (clip.id(), clip.as_ref()))
+    });
+    let mut events = [Events::default(), Events::default()];
+    pair(before, after, |id, clips| {
+        use ClipProperty as P;
+        let key = |property| MusicChangeKey::Clip(id, property);
+        let locations = clips.map(|clip| {
+            clip.map_or_else(Location::default, |clip| {
+                Location::track(clip.channel(), clip_range(clip))
+            })
+        });
+        let mut out = Rows::new(rows, locations);
+        let sources: [_; 2] =
+            std::array::from_fn(|ix| clips[ix].map(|clip| clip_source(songs[ix], clip)));
+        let phrases = clips.map(|clip| {
+            clip.and_then(|clip| match clip.material() {
+                Material::Midi(phrase) => Some((clip, phrase.as_ref())),
+                _ => None,
+            })
+        });
+        // A clip move or tempo change can share the unedited phrase.
+        if !matches!(phrases, [Some((_, old)), Some((_, new))] if std::ptr::eq(old, new)) {
+            for (events, phrase) in events.iter_mut().zip(phrases) {
+                if let Some((clip, phrase)) = phrase {
+                    events.extend(clip, phrase);
+                }
+            }
+        }
+        let [Some(old), Some(new)] = clips else {
+            out.row(
+                key(P::Presence),
+                std::array::from_fn(|ix| {
+                    let (clip, source) = (clips[ix]?, sources[ix]?);
+                    Some(MusicValue::Clip {
+                        name: clip.shared_name(),
+                        source,
+                    })
+                }),
+            );
+            return;
+        };
+        if old.name() != new.name() {
+            out.row(
+                key(P::Name),
+                [old, new].map(|clip| Some(MusicValue::Name(clip.shared_name()))),
+            );
+        }
+        out.position(key(P::Position), clip_position(old) != clip_position(new));
+        let sources = sources.map(|source| source.expect("present clip"));
+        out.property(key(P::Source), sources, MusicValue::ClipSource);
+        if old.param() == new.param() {
+            out.level(
+                key(P::Value(old.param())),
+                songs.map(|song| song.value(old.param())),
+            );
+        }
+        let [Some(old_fades), Some(new_fades)] = [old.fades(), new.fades()] else {
+            return;
+        };
+        for (entry, lengths) in [
+            (true, [old_fades.0, new_fades.0]),
+            (false, [old_fades.1, new_fades.1]),
+        ] {
+            if lengths[0] == lengths[1] {
+                continue;
+            }
+            let locations = std::array::from_fn(|ix| {
+                let clip = [old, new][ix];
+                let time = clip.time_range().expect("WAV clip");
+                let length = lengths[ix].ticks();
+                let range = if entry {
+                    time.start..Time::from_ticks(time.start.ticks() + length)
+                } else {
+                    Time::from_ticks(time.end.ticks() - length)..time.end
+                };
+                Location::time(clip.channel(), range)
+            });
+            Rows::new(rows, locations).property(
+                key(if entry { P::FadeIn } else { P::FadeOut }),
+                lengths,
+                MusicValue::Fade,
+            );
+        }
+    });
+    compare_events(songs.map(SongSnapshot::tempo), events, rows);
+}
+
+#[derive(Clone, Copy)]
+struct Event<'a, T> {
+    clip: &'a Clip,
+    event: T,
+    start: u64,
+    end: u64,
+}
+
+impl<T: PartialEq> Event<'_, T> {
+    fn same_value(self, other: Self) -> bool {
+        self.clip.id() == other.clip.id() && self.event == other.event
+    }
+
+    fn location(&self, tempo: &TempoMap) -> Location {
+        Location::midi(self.clip.channel(), tempo, self.start..self.end)
+    }
+}
+
+#[derive(Default)]
+struct Events<'a> {
+    notes: Vec<(EventId, Event<'a, MidiNote>)>,
+    cc: Vec<(EventId, Event<'a, MidiCc>)>,
+}
+
+impl<'a> Events<'a> {
+    fn extend(&mut self, clip: &'a Clip, phrase: &MidiPhrase) {
+        let pulses = clip.pulse_range().expect("MIDI clip");
+        self.notes.extend(phrase.notes().iter().map(|&event| {
+            let start = pulses.start + event.start_pulse;
+            (
+                event.id,
+                Event {
+                    clip,
+                    event,
+                    start,
+                    end: start + event.duration_pulses,
+                },
+            )
+        }));
+        // Each CC's state lasts until the next point for its channel/controller or clip end.
+        let mut next = HashMap::new();
+        self.cc.extend(phrase.cc().iter().rev().map(|&event| {
+            let start = pulses.start + event.pulse;
+            let end = next
+                .insert((event.channel, event.controller), start)
+                .unwrap_or(pulses.end);
+            (
+                event.id,
+                Event {
+                    clip,
+                    event,
+                    start,
+                    end,
+                },
+            )
+        }));
+    }
+}
+
+fn event_rows<'a, T: Copy + PartialEq>(
+    rows: &'a mut Vec<MusicChange>,
+    tempos: [&TempoMap; 2],
+    events: [Option<Event<'_, T>>; 2],
+) -> Rows<'a> {
+    Rows::new(
+        rows,
+        std::array::from_fn(|ix| {
+            events[ix].map_or_else(Location::default, |event| event.location(tempos[ix]))
+        }),
+    )
+}
+
+fn compare_events(
+    tempos: [&TempoMap; 2],
+    [before, after]: [Events<'_>; 2],
+    rows: &mut Vec<MusicChange>,
+) {
+    pair(before.notes, after.notes, |id, events| {
+        use NoteProperty as P;
+        if matches!(events, [Some(old), Some(new)] if old.same_value(new)) {
+            return;
+        }
+        let mut out = event_rows(rows, tempos, events);
+        let values = || {
+            events.map(|event| {
+                event.map(|event| MusicValue::Note {
+                    clip: event.clip.id(),
+                    note: event.event,
+                })
+            })
+        };
+        let [Some(old), Some(new)] = events else {
+            out.row(MusicChangeKey::Note(id, P::Presence), values());
+            return;
+        };
+        let (a, b) = (old.event, new.event);
+        for (property, changed) in [
+            (
+                P::Position,
+                old.clip.id() != new.clip.id() || a.start_pulse != b.start_pulse,
+            ),
+            (P::Duration, a.duration_pulses != b.duration_pulses),
+            (P::Channel, a.channel != b.channel),
+            (P::Pitch, a.pitch != b.pitch),
+            (P::Velocity, a.velocity != b.velocity),
+        ] {
+            if changed {
+                out.row(MusicChangeKey::Note(id, property), values());
+            }
+        }
+    });
+    pair(before.cc, after.cc, |id, events| {
+        use CcProperty as P;
+        if matches!(events, [Some(old), Some(new)] if old.same_value(new)) {
+            return;
+        }
+        let mut out = event_rows(rows, tempos, events);
+        let values = || {
+            events.map(|event| {
+                event.map(|event| MusicValue::Cc {
+                    clip: event.clip.id(),
+                    point: event.event,
+                })
+            })
+        };
+        let [Some(old), Some(new)] = events else {
+            out.row(MusicChangeKey::Cc(id, P::Presence), values());
+            return;
+        };
+        let (a, b) = (old.event, new.event);
+        for (property, changed) in [
+            (
+                P::Position,
+                old.clip.id() != new.clip.id() || a.pulse != b.pulse,
+            ),
+            (P::Channel, a.channel != b.channel),
+            (P::Controller, a.controller != b.controller),
+            (P::Value, a.value != b.value),
+        ] {
+            if changed {
+                out.row(MusicChangeKey::Cc(id, property), values());
+            }
+        }
+    });
+}
+
+#[derive(Clone, Copy)]
+enum TakeRef<'a> {
+    Wav(&'a Take),
+    Midi(&'a MidiTake),
+}
+
+impl TakeRef<'_> {
+    fn location(self, tempo: &TempoMap) -> Location {
+        match self {
+            Self::Wav(take) => Location::time(take.track(), take.time_range()),
+            Self::Midi(take) => Location::midi(take.track(), tempo, take.pulse_range()),
+        }
+    }
+
+    fn value(self, song: &SongSnapshot) -> MusicValue {
+        match self {
+            Self::Wav(take) => MusicValue::WavTake {
+                kind: take.kind(),
+                source: wav_source(song, take.media(), take.source_start()),
+                gain_db: take.gain_db(),
+            },
+            Self::Midi(take) => MusicValue::MidiTake(take.clone()),
+        }
+    }
+}
+
+fn compare_takes(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
+    let [before, after] = songs.map(|song| {
+        song.takes()
+            .iter()
+            .map(|take| (take.id(), TakeRef::Wav(take)))
+            .chain(
+                song.midi_takes()
+                    .iter()
+                    .map(|take| (take.id(), TakeRef::Midi(take))),
+            )
+    });
+    pair(before, after, |id, takes| {
+        use TakeProperty as P;
+        let key = |property| MusicChangeKey::Take(id, property);
+        let values = || std::array::from_fn(|ix| takes[ix].map(|take| take.value(songs[ix])));
+        let mut out = Rows::new(
+            rows,
+            std::array::from_fn(|ix| {
+                takes[ix].map_or_else(Location::default, |take| take.location(songs[ix].tempo()))
+            }),
+        );
+        match takes {
+            [Some(TakeRef::Wav(old)), Some(TakeRef::Wav(new))] => {
+                out.position(
+                    key(P::Position),
+                    old.track() != new.track() || old.time_range() != new.time_range(),
+                );
+                out.property(key(P::Kind), [old.kind(), new.kind()], MusicValue::TakeKind);
+                out.property(
+                    key(P::Source),
+                    [
+                        wav_source(songs[0], old.media(), old.source_start()),
+                        wav_source(songs[1], new.media(), new.source_start()),
+                    ],
+                    MusicValue::WavSource,
+                );
+                out.property(
+                    key(P::Gain),
+                    [old.gain_db(), new.gain_db()],
+                    MusicValue::Level,
+                );
+            }
+            [Some(TakeRef::Midi(old)), Some(TakeRef::Midi(new))] => {
+                out.position(
+                    key(P::Position),
+                    old.track() != new.track() || old.pulse_range() != new.pulse_range(),
+                );
+                out.property(key(P::Kind), [old.kind(), new.kind()], MusicValue::TakeKind);
+                if old.clips() != new.clips() {
+                    out.row(key(P::Source), values());
+                }
+            }
+            [Some(_), Some(_)] => out.row(key(P::Source), values()),
+            _ => out.row(key(P::Presence), values()),
+        }
+    });
+}
+
+fn compare_crossfades(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
+    let [before, after] = songs.map(|song| {
+        song.crossfades()
+            .iter()
+            .map(|fade| ((fade.left, fade.right), *fade))
+    });
+    pair(before, after, |(left, right), fades| {
+        if fades[0] == fades[1] {
+            return;
+        }
+        let locations = std::array::from_fn(|ix| {
+            fades[ix].map_or_else(Location::default, |fade| {
+                let clips = songs[ix].clips();
+                let left_ix = clips
+                    .binary_search_by_key(&left, |clip| clip.id())
+                    .expect("left clip of crossfade");
+                let clip = &clips[left_ix];
+                let boundary = clip
+                    .time_range()
+                    .expect("WAV clip of crossfade")
+                    .end
+                    .ticks();
+                Location::time(
+                    clip.channel(),
+                    Time::from_ticks(boundary - fade.before_ticks)
+                        ..Time::from_ticks(boundary + fade.after_ticks),
+                )
+            })
+        });
+        Rows::new(rows, locations).row(
+            MusicChangeKey::Crossfade(left, right),
+            fades.map(|fade| fade.map(MusicValue::Crossfade)),
+        );
+    });
+}
+
+#[cfg(test)]
+mod tests;

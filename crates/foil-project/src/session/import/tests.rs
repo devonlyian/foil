@@ -20,9 +20,9 @@ fn empty_session_only_has_master_and_rejects_edits_to_unknown_objects() {
     assert_eq!(session.end_time(), Time::ZERO);
     assert_eq!(session.tempo().bpm(), 120);
     assert!(!session.dirty());
-    let missing = ChannelId::Audio(42);
+    let missing = ChannelId::Track(42);
     assert!(session.channel(missing).is_none());
-    assert!(session.clip(ClipId::Audio(42)).is_none());
+    assert!(session.clip(ClipId::Project(42)).is_none());
     assert!(session.value(Param::Gain(missing)).is_none());
     session.set_checked(ChangeId::VocalEq, true);
     session.set_preview(true);
@@ -33,7 +33,7 @@ fn empty_session_only_has_master_and_rejects_edits_to_unknown_objects() {
     for command in [
         Command::Set(Param::Gain(missing), 0.),
         Command::Set(Param::Gain(ChannelId::Master), f32::NAN),
-        Command::Set(Param::ClipGain(ClipId::Audio(42)), 0.),
+        Command::Set(Param::ClipGain(ClipId::Project(42)), 0.),
         Command::Set(Param::Send(ChannelId::Master, missing), -12.),
         Command::Mute(missing),
         Command::Solo(missing),
@@ -171,7 +171,7 @@ fn invalid_batches_leave_prior_values_history_and_identifiers_intact() {
     bad_channels.channels = 4;
     let unsupported_rate = source("bad-rate.wav", 45_000, 48_000);
     let too_many = vec![wav("too-many.wav"); MAX_SOURCE_TRACKS];
-    let nonexistent = ChannelId::Audio(99);
+    let nonexistent = ChannelId::Track(99);
     let overlap = wav("overlap.wav");
     let empty_source = source("empty.wav", 48_000, 0);
     let overflow = wav("overflow.wav");
@@ -282,8 +282,8 @@ fn invalid_batches_leave_prior_values_history_and_identifiers_intact() {
         Placement::SeparateTracks,
     );
     assert_eq!(session.channels().len(), MAX_SOURCE_TRACKS + 1);
-    assert_eq!(session.channels()[1].id(), ChannelId::Audio(1));
-    assert_eq!(session.clips()[1].id(), ClipId::Audio(1));
+    assert_eq!(session.channels()[1].id(), ChannelId::Track(1));
+    assert_eq!(session.clips()[1].id(), ClipId::Project(1));
 }
 
 #[test]

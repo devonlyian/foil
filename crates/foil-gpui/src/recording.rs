@@ -1,8 +1,12 @@
 use anyhow::{Context as _, ensure};
-use foil_audio::recording::{RecordingFile, RecordingRegistration, RecordingSummary};
+use std::ops::Range;
+
+use foil_audio::recording::{
+    RecordedMidiPass, RecordingFile, RecordingRegistration, RecordingSummary,
+};
 use foil_project::session::{ChannelId, Session, SourceInfo, storage::ProjectFile};
 
-use crate::import::check_file;
+use crate::{import::check_file, messages::display_path};
 
 mod live;
 pub(crate) mod passes;
@@ -13,31 +17,45 @@ pub(crate) use live::{
     StartRecording, ToggleClick,
 };
 
+fn midi_kept_range(passes: &[RecordedMidiPass]) -> Option<(Range<u64>, usize)> {
+    let range = passes
+        .iter()
+        .map(|recorded| {
+            let pass = &recorded.pass;
+            pass.start_pulse()..pass.start_pulse() + pass.length_pulses()
+        })
+        .reduce(|left, right| left.start.min(right.start)..left.end.max(right.end))?;
+    Some((range, passes.len()))
+}
+
 fn base_session(registration: &RecordingRegistration, probe: bool) -> anyhow::Result<Session> {
     let file = registration.read_base()?;
     let directory = Some(registration.directory());
-    let sources = file.resolve_media(directory, |path| {
+    Ok(file.open(directory, |path| {
         probe.then(|| check_file(path).ok()).flatten()
-    });
-    Ok(Session::from_project_file(file, directory, sources)?)
+    })?)
 }
 
 pub(crate) fn inspect(
     registration: &RecordingRegistration,
-) -> (Vec<String>, anyhow::Result<RecordingSummary>) {
+) -> (
+    Vec<(foil_project::session::ChannelId, Option<String>)>,
+    anyhow::Result<RecordingSummary>,
+) {
     let base = base_session(registration, false);
     let tracks = registration
         .layout()
         .tracks()
         .iter()
-        .map(|track| {
-            base.as_ref()
+        .map(|track| track.track())
+        .chain(registration.layout().midi_track())
+        .map(|id| {
+            let name = base
+                .as_ref()
                 .ok()
-                .and_then(|session| session.channel(track.track()))
-                .map_or_else(
-                    || crate::messages::recording::track_id(track.track()),
-                    |channel| channel.name().to_owned(),
-                )
+                .and_then(|session| session.channel(id))
+                .map(|channel| channel.name().to_owned());
+            (id, name)
         })
         .collect();
     (tracks, base.and_then(|_| Ok(registration.summary()?)))
@@ -60,7 +78,10 @@ pub(crate) fn recover(
             .registration()
             .context("Missing recording registration")?;
         probe_and_apply(&mut session, registration, repaired.summary()).with_context(|| {
-            format!("Recovered files are in {}", repaired.directory().display())
+            format!(
+                "Recovered files are in {}",
+                display_path(repaired.directory())
+            )
         })?;
         repaired
             .into_registration()
@@ -79,7 +100,7 @@ fn probe_and_apply(
     registration: &RecordingRegistration,
     summary: &RecordingSummary,
 ) -> anyhow::Result<()> {
-    if summary.common_frames == 0 {
+    if summary.common_frames == 0 && summary.midi_passes.is_empty() {
         return Ok(());
     }
     let sources = summary
@@ -88,23 +109,21 @@ fn probe_and_apply(
         .map(probe)
         .collect::<anyhow::Result<Vec<_>>>()?;
     let passes = passes::build(
-        session,
-        session.origin(),
-        session.revision(),
         registration.layout(),
         summary.common_frames,
         &sources,
+        summary.midi_passes.clone(),
     )?;
     passes::apply(session, passes)
 }
 
 fn probe(file: &RecordingFile) -> anyhow::Result<(ChannelId, SourceInfo)> {
     let source = check_file(&file.path)
-        .with_context(|| format!("Could not verify {}", file.path.display()))?;
+        .with_context(|| format!("Could not verify {}", display_path(&file.path)))?;
     ensure!(
         source.path() == file.path && source.total_frames() == file.frames,
         "{} changed after the recording was inspected",
-        file.path.display()
+        display_path(&file.path)
     );
     Ok((file.track.track(), source))
 }

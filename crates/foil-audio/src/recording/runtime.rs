@@ -8,15 +8,15 @@ use std::{
 };
 
 use foil_project::{
-    session::{Session, storage::ProjectFile},
+    session::{ChannelId, Session, midi::MidiRecordMode, storage::ProjectFile},
     time::TempoMap,
 };
 
 use super::{
-    FrameSchedule, InputSetup, RecordSchedule, RecordingFile, RecordingLayout, RecordingPass,
-    RecordingRegistration, RecordingTrack, StoredRecording,
+    FrameSchedule, InputSetup, RecordSchedule, RecordedMidiPass, RecordingFile, RecordingLayout,
+    RecordingPass, RecordingRegistration, RecordingTrack, StoredRecording, midi::MidiSchedule,
 };
-use crate::{AudioError, StructureKey, project};
+use crate::{AudioError, MidiInputRoute, StructureKey, project};
 
 #[derive(Clone, Debug)]
 pub struct RecordingDestination {
@@ -45,7 +45,9 @@ impl RecordingDestination {
 pub struct RecordingPlan {
     pub(crate) structure: StructureKey,
     pub(crate) revision: u64,
-    pub(crate) setup: InputSetup,
+    pub(crate) setup: Option<InputSetup>,
+    midi: Option<(usize, MidiInputRoute)>,
+    instruments: Vec<(usize, ChannelId)>,
     pub(crate) schedule: RecordSchedule,
     pub(crate) destination: RecordingDestination,
     pub(crate) base: ProjectFile,
@@ -73,7 +75,7 @@ impl RecordingPlan {
                     .iter()
                     .find(|track| track.track() == channel.id() && track.is_armed())
                     .map(|track| {
-                        RecordingTrack::new(channel.id(), track.route().channels())
+                        RecordingTrack::new(channel, track.route().channels())
                             .map(|track| (slot, track))
                     })
             })
@@ -83,6 +85,40 @@ impl RecordingPlan {
                 "Arm an audio track with an input route before recording.",
             ));
         }
+        Self::prepare(session, Some(setup), schedule, destination, tracks)
+    }
+
+    pub fn midi(
+        session: &Session,
+        route: MidiInputRoute,
+        schedule: RecordSchedule,
+        destination: RecordingDestination,
+    ) -> Result<Self, AudioError> {
+        Self::prepare(session, None, schedule, destination, Vec::new())?.with_midi(route)
+    }
+
+    pub fn with_midi(mut self, route: MidiInputRoute) -> Result<Self, AudioError> {
+        let &(slot, _) = self
+            .instruments
+            .iter()
+            .find(|(_, track)| *track == route.track)
+            .ok_or(AudioError::Plan(
+                "Choose an instrument track for MIDI recording.",
+            ))?;
+        if route.channel.is_some_and(|channel| channel >= 16) {
+            return Err(AudioError::Plan("Choose All or MIDI channel 1–16."));
+        }
+        self.midi = Some((slot, route));
+        Ok(self)
+    }
+
+    fn prepare(
+        session: &Session,
+        setup: Option<InputSetup>,
+        schedule: RecordSchedule,
+        destination: RecordingDestination,
+        tracks: Vec<(usize, RecordingTrack)>,
+    ) -> Result<Self, AudioError> {
         let tempo = *session.tempo();
         schedule.validate(&tempo)?;
         let base = session
@@ -92,6 +128,15 @@ impl RecordingPlan {
             structure: project::structure(session),
             revision: session.revision(),
             setup,
+            midi: None,
+            instruments: session
+                .channels()
+                .iter()
+                .filter(|channel| channel.id().is_source())
+                .enumerate()
+                .filter(|(_, channel)| channel.is_instrument())
+                .map(|(slot, channel)| (slot, channel.id()))
+                .collect(),
             schedule,
             destination,
             base,
@@ -167,7 +212,10 @@ pub struct RecordingResult {
     pub rate_hz: u32,
     pub files: Vec<RecordingFile>,
     pub common_frames: u64,
+    /// First-generation MIDI extent before clipping it to the WAV files, if armed.
+    pub midi_frames: Option<u64>,
     pub passes: Vec<RecordingPass>,
+    pub midi_passes: Vec<RecordedMidiPass>,
     pub end: RecordingEnd,
     pub directory: PathBuf,
     pub registration: Option<RecordingRegistration>,
@@ -199,6 +247,9 @@ pub(crate) enum StopCause {
     InputTimeout,
     InputXrun,
     OutputXrun,
+    MidiOverflow,
+    MidiDisconnected,
+    MidiTiming,
 }
 
 impl StopCause {
@@ -220,6 +271,9 @@ impl StopCause {
             14 => Self::InputTimeout,
             15 => Self::InputXrun,
             16 => Self::OutputXrun,
+            17 => Self::MidiOverflow,
+            18 => Self::MidiDisconnected,
+            19 => Self::MidiTiming,
             _ => return None,
         })
     }
@@ -236,6 +290,9 @@ impl StopCause {
             Self::CaptureLost => "The audio input disconnected.",
             Self::InputXrun => "The audio input reported an xrun.",
             Self::OutputXrun => "The audio output reported an xrun.",
+            Self::MidiOverflow => "The recording MIDI queue lost events.",
+            Self::MidiDisconnected => "The MIDI input disconnected.",
+            Self::MidiTiming => "The MIDI input clock became discontinuous.",
             Self::CaptureInvalid => "The input sent malformed or non-finite samples.",
             Self::CaptureOverflow => "The recording input queue lost samples.",
             Self::Clock => {
@@ -259,7 +316,8 @@ pub(crate) struct RecordingRun {
     pub(crate) schedule: FrameSchedule,
     pub(crate) destination: RecordingDestination,
     pub(crate) layout: RecordingLayout,
-    pub(crate) armed: [u64; 2],
+    pub(crate) suppressed: [u64; 2],
+    midi_route: Option<MidiInputRoute>,
     stop: AtomicU8,
     input_fault: AtomicU8,
     input_complete: AtomicBool,
@@ -268,6 +326,7 @@ pub(crate) struct RecordingRun {
     pub(crate) elapsed_frames: AtomicU64,
     pub(crate) recorded_frames: AtomicU64,
     pub(crate) last_write_end: AtomicU64,
+    pub(crate) midi_dropped: AtomicU64,
     pub(crate) output_estimated: AtomicBool,
     pub(crate) input_estimated: AtomicBool,
     pub(crate) result: Mutex<Option<RecordingResult>>,
@@ -279,20 +338,32 @@ impl RecordingRun {
         plan: &RecordingPlan,
         rate_hz: u32,
     ) -> Result<Self, AudioError> {
-        if plan.setup.correction_frames().unsigned_abs() > rate_hz {
+        if plan
+            .setup
+            .as_ref()
+            .is_some_and(|setup| setup.correction_frames().unsigned_abs() > rate_hz)
+        {
             return Err(crate::InputSelectionError::Correction(rate_hz).into());
         }
         let schedule = plan.schedule.compile(&plan.tempo, rate_hz)?;
-        let layout = RecordingLayout::new(
+        let midi_route = plan.midi.as_ref().map(|(_, route)| route);
+        let midi = midi_route.map(|route| MidiSchedule::new(route, &schedule));
+        let layout = RecordingLayout::with_midi(
             rate_hz,
             plan.tracks.iter().map(|&(_, track)| track).collect(),
             schedule.first_record_frame(),
             schedule.pass_frames(),
             schedule.loop_range().is_some(),
+            midi,
         )?;
-        let mut armed = [0; 2];
+        let mut suppressed = [0; 2];
         for &(slot, _) in &plan.tracks {
-            armed[slot / 64] |= 1 << (slot % 64);
+            suppressed[slot / 64] |= 1 << (slot % 64);
+        }
+        if let Some((slot, route)) = &plan.midi
+            && route.mode != MidiRecordMode::Merge
+        {
+            suppressed[slot / 64] |= 1 << (slot % 64);
         }
         Ok(Self {
             id,
@@ -302,7 +373,8 @@ impl RecordingRun {
             schedule,
             destination: plan.destination.clone(),
             layout,
-            armed,
+            suppressed,
+            midi_route: midi_route.cloned(),
             stop: AtomicU8::new(0),
             input_fault: AtomicU8::new(0),
             input_complete: AtomicBool::new(false),
@@ -311,10 +383,15 @@ impl RecordingRun {
             elapsed_frames: AtomicU64::new(0),
             recorded_frames: AtomicU64::new(0),
             last_write_end: AtomicU64::new(0),
+            midi_dropped: AtomicU64::new(0),
             output_estimated: AtomicBool::new(false),
             input_estimated: AtomicBool::new(false),
             result: Mutex::default(),
         })
+    }
+
+    pub(crate) fn midi_route(&self) -> Option<&MidiInputRoute> {
+        self.midi_route.as_ref()
     }
 
     pub(crate) fn cause(&self) -> Option<StopCause> {
@@ -409,6 +486,8 @@ impl RecordingRun {
                 super::RecordingSummary {
                     files: Vec::new(),
                     common_frames: 0,
+                    midi_frames: None,
+                    midi_passes: Vec::new(),
                 },
                 None,
             ),
@@ -438,7 +517,9 @@ impl RecordingRun {
             rate_hz: self.rate_hz,
             files: summary.files,
             common_frames: summary.common_frames,
+            midi_frames: summary.midi_frames,
             passes,
+            midi_passes: summary.midi_passes,
             end,
             directory,
             registration,

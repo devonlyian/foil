@@ -115,7 +115,7 @@ fn channel(
             ChannelId::Reverb => "Reverb",
             ChannelId::Delay => "Delay",
             ChannelId::Master => "Master",
-            ChannelId::Audio(_) => unreachable!("demo tracks use fixed IDs"),
+            ChannelId::Track(_) => unreachable!("demo tracks use fixed IDs"),
         }
         .into(),
         inserts,
@@ -246,7 +246,7 @@ fn midi(
         channel,
         name: name.into(),
         span: ClipSpan::Demo(bar_beat(bars.start)..bar_beat(bars.end)),
-        material: Material::Midi(notes),
+        material: Material::DemoMidi(notes),
         volume: Vec::new(),
     }
 }
@@ -703,7 +703,7 @@ mod tests {
     }
 
     fn notes(clip: &Clip) -> &[Note] {
-        let Material::Midi(notes) = &clip.material else {
+        let Material::DemoMidi(notes) = &clip.material else {
             panic!("expected a MIDI clip")
         };
         notes
@@ -807,7 +807,7 @@ mod tests {
                 .any(|&(beat, db)| beat == 32.0 && db == 0.0)
         );
         for clip in &clips {
-            if let Material::Midi(notes) = &clip.material {
+            if let Material::DemoMidi(notes) = &clip.material {
                 let beats = clip.beat_range(&crate::time::TempoMap::demo());
                 assert!(notes.iter().all(|note| {
                     note.start >= beats.start

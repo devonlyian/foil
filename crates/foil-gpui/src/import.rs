@@ -24,11 +24,23 @@ use gpui_kit::{
 
 use crate::{
     arrange::{FoilApp, button, column, row},
-    messages::import as m,
+    messages::{Notice, import as m, notice},
     theme::{Palette, palette, unit},
 };
 
-actions!(foil_import, [ImportWav, AddToTrack, ConfirmImport]);
+mod midi_file;
+use midi_file::MidiPlacement;
+
+actions!(
+    foil_import,
+    [ImportWav, ImportMidi, AddToTrack, ConfirmImport]
+);
+
+#[derive(Clone, Copy)]
+enum Picker {
+    Wav { selected_track: bool },
+    Midi,
+}
 
 pub(crate) fn bind_keys(cx: &mut App) {
     let import = if cfg!(target_os = "macos") {
@@ -65,10 +77,14 @@ impl ImportTarget {
         self.channel
     }
 
-    pub(crate) fn caption(self, session: &foil_project::session::Session) -> &str {
+    pub(crate) fn caption<'a>(
+        self,
+        session: &'a foil_project::session::Session,
+        cx: &App,
+    ) -> &'a str {
         self.channel
             .and_then(|id| session.channel(id))
-            .map_or(m::NEW_TRACK, foil_project::session::Channel::name)
+            .map_or(m::NEW_TRACK.text(cx), foil_project::session::Channel::name)
     }
 }
 
@@ -100,7 +116,15 @@ struct PlacementDialog {
 enum ImportStage {
     Picking,
     Checking,
+    CheckingMidi,
     Placing(PlacementDialog),
+    PlacingMidi(MidiPlacement),
+}
+
+impl ImportStage {
+    fn placing(&self) -> bool {
+        matches!(self, Self::Placing(_) | Self::PlacingMidi(_))
+    }
 }
 
 pub(crate) struct ImportState {
@@ -108,7 +132,7 @@ pub(crate) struct ImportState {
     pending: Option<(Request, ImportStage)>,
     task: Option<Task<()>>,
     trap: FocusHandle,
-    status: Vec<SharedString>,
+    status: Vec<Notice>,
     details: Option<FocusHandle>,
 }
 
@@ -130,7 +154,10 @@ impl ImportState {
 
     pub(crate) fn modal(&self) -> bool {
         self.details.is_some()
-            || matches!(&self.pending, Some((request, ImportStage::Placing(_))) if request.restore.is_some())
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|(request, stage)| stage.placing() && request.restore.is_some())
     }
 
     pub(crate) fn reset(&mut self) {
@@ -143,7 +170,7 @@ impl ImportState {
         let (request, stage) = self.pending.take()?;
         request.cancel.store(true, Ordering::Relaxed);
         self.task = None;
-        Some(RequestFocus(if matches!(stage, ImportStage::Placing(_)) {
+        Some(RequestFocus(if stage.placing() {
             request.restore
         } else {
             None
@@ -228,7 +255,7 @@ pub(crate) fn check_file(path: &Path) -> anyhow::Result<SourceInfo> {
 fn check_files(
     paths: Vec<PathBuf>,
     cancelled: &AtomicBool,
-) -> Result<Vec<CheckedFile>, Vec<SharedString>> {
+) -> Result<Vec<CheckedFile>, Vec<Notice>> {
     let mut files = Vec::with_capacity(paths.len());
     let mut errors = Vec::new();
     for path in paths {
@@ -240,7 +267,9 @@ fn check_files(
                 name: m::file_name(&path),
                 source,
             }),
-            Err(error) => errors.push(m::probe_error(&path, &error).into()),
+            Err(error) => errors.push(
+                notice!(m::probe_error, captured_path = path => ref, error = error => detail),
+            ),
         }
     }
     if errors.is_empty() {
@@ -252,18 +281,7 @@ fn check_files(
 
 impl FoilApp {
     pub(crate) fn allows_import(&self) -> bool {
-        !self.session.is_demo()
-            && !self.recording_busy()
-            && !self.recording_modal()
-            && !self.replacing()
-            && !self.import.busy()
-            && !self.import.modal()
-            && !self.adjustments.editing()
-            && !self.mixer.overlay_open()
-            && !self.audio_modal()
-            && self.document.busy.is_none()
-            && self.document.prompt.is_none()
-            && !self.document.modal()
+        self.allows_document()
     }
 
     pub(crate) fn import_button(
@@ -325,6 +343,20 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_import_picker(Picker::Wav { selected_track }, window, cx);
+    }
+
+    pub(crate) fn midi_import_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_import_picker(Picker::Midi, window, cx);
+    }
+
+    fn open_import_picker(&mut self, picker: Picker, window: &mut Window, cx: &mut Context<Self>) {
+        let selected_track = matches!(
+            picker,
+            Picker::Wav {
+                selected_track: true
+            }
+        );
         if self.refuse_during_recording(cx)
             || !self.allows_import()
             || selected_track && !self.selected.is_source()
@@ -342,7 +374,14 @@ impl FoilApp {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some(m::PICKER.into()),
+            prompt: Some(
+                match picker {
+                    Picker::Wav { .. } => m::PICKER,
+                    Picker::Midi => crate::messages::midi_file::IMPORT_PICKER,
+                }
+                .text(cx)
+                .into(),
+            ),
         });
         self.import.task = Some(cx.spawn_in(window, async move |view, cx| {
             let result = paths.await;
@@ -352,16 +391,18 @@ impl FoilApp {
                         return;
                     }
                     match result {
-                        Ok(Ok(Some(paths))) if !paths.is_empty() => {
-                            app.check_import(paths, window, cx);
-                        }
+                        Ok(Ok(Some(paths))) if !paths.is_empty() => match picker {
+                            Picker::Wav { .. } => app.check_import(paths, window, cx),
+                            Picker::Midi => app.check_midi_import(paths, window, cx),
+                        },
                         result => {
                             app.import.cancel();
                             match result {
                                 Ok(Ok(_)) => {}
-                                Ok(Err(error)) => {
-                                    app.import.status.push(m::picker_error(&error).into())
-                                }
+                                Ok(Err(error)) => app
+                                    .import
+                                    .status
+                                    .push(notice!(m::picker_error, error = error => detail)),
                                 Err(_) => app.import.status.push(m::PICKER_LOST.into()),
                             }
                             cx.notify();
@@ -385,8 +426,25 @@ impl FoilApp {
         if paths.is_empty() || self.refuse_during_recording(cx) || !self.allows_import() {
             return;
         }
-        self.start_request(target, ImportStage::Checking, window.focused(cx));
-        self.check_import(paths, window, cx);
+        let midi_files = paths
+            .iter()
+            .filter(|path| foil_project::session::midi::smf::is_midi_path(path))
+            .count();
+        if midi_files == 0 {
+            self.start_request(target, ImportStage::Checking, window.focused(cx));
+            self.check_import(paths, window, cx);
+        } else if midi_files == paths.len() {
+            // SMF tracks are appended as new instruments, never onto the row under the drop.
+            self.start_request(
+                ImportTarget::drop_at(target.beat, None),
+                ImportStage::CheckingMidi,
+                window.focused(cx),
+            );
+            self.check_midi_import(paths, window, cx);
+        } else {
+            self.import.status = vec![crate::messages::midi_file::MIXED_DROP.into()];
+            cx.notify();
+        }
     }
 
     fn check_import(&mut self, paths: Vec<PathBuf>, window: &Window, cx: &mut Context<Self>) {
@@ -411,7 +469,7 @@ impl FoilApp {
     fn finish_probe(
         &mut self,
         id: RequestId,
-        result: Result<Vec<CheckedFile>, Vec<SharedString>>,
+        result: Result<Vec<CheckedFile>, Vec<Notice>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -451,6 +509,10 @@ impl FoilApp {
     }
 
     pub(crate) fn confirm_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(&self.import.pending, Some((_, ImportStage::PlacingMidi(_)))) {
+            self.confirm_midi_import(window, cx);
+            return;
+        }
         let Some((request, ImportStage::Placing(_))) = &self.import.pending else {
             return;
         };
@@ -487,7 +549,9 @@ impl FoilApp {
                 );
             }
             Err(error) => {
-                self.import.status.push(m::position_error(&error).into());
+                self.import
+                    .status
+                    .push(notice!(m::position_error, error = error => detail));
                 cx.notify();
             }
         }
@@ -518,14 +582,20 @@ impl FoilApp {
         }
     }
 
-    pub(crate) fn import_failed(&mut self, error: &foil_project::session::EditError) {
-        self.import.status = vec![m::edit_error(error).into()];
+    pub(crate) fn import_failed(&mut self, error: foil_project::session::EditError) {
+        self.import.status =
+            vec![notice!(crate::messages::clip_edit::edit_error, captured_error = error => ref)];
     }
 
     pub(crate) fn import_feedback(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = palette(cx);
         let stage = self.import.pending.as_ref().map(|(_, stage)| stage);
-        if matches!(stage, Some(ImportStage::Checking)) {
+        if let Some(ImportStage::Checking | ImportStage::CheckingMidi) = stage {
+            let label = if matches!(stage, Some(ImportStage::CheckingMidi)) {
+                crate::messages::midi_file::CHECKING
+            } else {
+                m::CHECKING
+            };
             return Some(
                 row()
                     .gap_2()
@@ -534,10 +604,10 @@ impl FoilApp {
                             .id("import-checking")
                             .test_support()
                             .role(Role::Status)
-                            .child(m::CHECKING),
+                            .child(label.text(cx)),
                     )
                     .child(
-                        button("cancel-import-check", m::CANCEL).on_click(cx.listener(
+                        button("cancel-import-check", m::CANCEL.text(cx)).on_click(cx.listener(
                             |app, _, w, cx| {
                                 app.cancel_import(w, cx);
                             },
@@ -549,7 +619,7 @@ impl FoilApp {
         if self.import.status.is_empty() {
             return None;
         }
-        let summary = self.import.status[0].clone();
+        let summary = self.import.status[0].render(cx);
         Some(
             row()
                 .min_w_0()
@@ -566,7 +636,7 @@ impl FoilApp {
                         .child(summary),
                 )
                 .child(
-                    button("import-details", m::DETAILS)
+                    button("import-details", m::DETAILS.text(cx))
                         .flex_none()
                         .on_click(cx.listener(|app, _, window, cx| {
                             app.import.details =
@@ -591,7 +661,7 @@ impl FoilApp {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(m::DETAILS_TITLE),
+                                    .child(m::DETAILS_TITLE.text(cx)),
                             )
                             .child(
                                 column()
@@ -601,22 +671,25 @@ impl FoilApp {
                                         self.import
                                             .status
                                             .iter()
-                                            .cloned()
-                                            .map(|status| div().child(status)),
+                                            .map(|status| div().child(status.render(cx))),
                                     )
                                     .overflow_y_scrollbar()
                                     .id("import-detail-list"),
                             )
                             .child(row().justify_end().child(
-                                button("close-import-details", m::CLOSE).on_click(cx.listener(
-                                    |app, _, w, cx| {
+                                button("close-import-details", m::CLOSE.text(cx)).on_click(
+                                    cx.listener(|app, _, w, cx| {
                                         app.cancel_import(w, cx);
-                                    },
-                                )),
+                                    }),
+                                ),
                             )),
                     )
                     .into_any_element(),
             );
+        }
+        if let Some((request, ImportStage::PlacingMidi(dialog))) = self.import.pending.as_ref() {
+            request.restore.as_ref()?;
+            return Some(self.midi_import_overlay(dialog, cx));
         }
         let (request, ImportStage::Placing(dialog)) = self.import.pending.as_ref()? else {
             return None;
@@ -636,9 +709,9 @@ impl FoilApp {
             usize::from(request.target.channel.is_none())
         };
         let target = if dialog.separate {
-            m::SEPARATE
+            m::SEPARATE.text(cx)
         } else {
-            request.target.caption(&self.session)
+            request.target.caption(&self.session, cx)
         };
         let mut start = at;
         let files = dialog.files.iter().enumerate().map(|(ix, file)| {
@@ -646,7 +719,15 @@ impl FoilApp {
             let end = duration.and_then(|duration| start.checked_add(duration));
             let label = end.map_or_else(
                 |_| file.name.clone(),
-                |end| m::placement_file(ix, &file.name, start.seconds(), end.seconds()),
+                |end| {
+                    m::placement_file(
+                        crate::messages::Locale::get(cx),
+                        ix,
+                        &file.name,
+                        start.seconds(),
+                        end.seconds(),
+                    )
+                },
             );
             if !dialog.separate
                 && let Ok(end) = end
@@ -660,7 +741,13 @@ impl FoilApp {
                 .aria_label(label.clone())
                 .child(label)
         });
-        let summary = m::placement(target, request.target.beat, added, tracks + added);
+        let summary = m::placement(
+            crate::messages::Locale::get(cx),
+            target,
+            request.target.beat,
+            added,
+            tracks + added,
+        );
         let p = palette(cx);
         Some(
             import_backdrop(p)
@@ -680,14 +767,14 @@ impl FoilApp {
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(m::PLACE_TITLE),
+                                .child(m::PLACE_TITLE.text(cx)),
                         )
                         .when(!request.target.sequence_only, |d| {
                             d.child(
                                 row().gap_2().children(
                                     [
-                                        (true, "import-separate", m::SEPARATE),
-                                        (false, "import-sequence", m::SEQUENCE),
+                                        (true, "import-separate", m::SEPARATE.text(cx)),
+                                        (false, "import-sequence", m::SEQUENCE.text(cx)),
                                     ]
                                     .map(
                                         |(separate, id, name)| {
@@ -727,14 +814,18 @@ impl FoilApp {
                             row()
                                 .justify_end()
                                 .gap_2()
-                                .child(button("cancel-import", m::CANCEL).on_click(cx.listener(
-                                    |app, _, w, cx| {
+                                .child(button("cancel-import", m::CANCEL.text(cx)).on_click(
+                                    cx.listener(|app, _, w, cx| {
                                         app.cancel_import(w, cx);
-                                    },
-                                )))
-                                .child(button("confirm-import", m::IMPORT).primary().on_click(
-                                    cx.listener(|app, _, w, cx| app.confirm_import(w, cx)),
-                                )),
+                                    }),
+                                ))
+                                .child(
+                                    button("confirm-import", m::IMPORT.text(cx))
+                                        .primary()
+                                        .on_click(
+                                            cx.listener(|app, _, w, cx| app.confirm_import(w, cx)),
+                                        ),
+                                ),
                         ),
                 )
                 .into_any_element(),

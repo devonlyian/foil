@@ -1,16 +1,21 @@
 use crate::{
-    arrange::{FoilApp, button, column, row},
-    messages::adjustment as m,
+    arrange::{FoilApp, button, column, row, text_input},
+    editor::fades::{FadeDrag, FadeTarget, milliseconds},
+    messages::{Locale, adjustment as m, transport},
     theme::{MONO, palette, unit},
 };
-use foil_project::session::{ChannelId, ClipId, Command, Param, Session};
+use foil_project::{
+    session::{ChannelId, ClipId, Command, EditError, Param, Session},
+    time::Time,
+};
 use gpui_kit::{
     base::{FocusTrapElement as _, Slider, SliderIndicator, SliderThumb, SliderTrack},
     component::{
         Sizable,
         button::{Button, ButtonVariants as _},
-        input::{Escape as InputEscape, Input, InputEvent, InputState},
+        input::{Escape as InputEscape, InputEvent, InputState},
         slider::{SliderEvent, SliderState, ValueMapping},
+        tooltip::Tooltip,
     },
     prelude::*,
     *,
@@ -99,7 +104,7 @@ impl ControlId {
                 ChannelId::Reverb => "reverb",
                 ChannelId::Delay => "delay",
                 ChannelId::Master => "master",
-                ChannelId::Audio(id) => return Cow::Owned(format!("audio-{id}")),
+                ChannelId::Track(id) => return Cow::Owned(format!("audio-{id}")),
             })
         }
         let site = self.1.key();
@@ -118,7 +123,7 @@ impl ControlId {
                     ClipId::Guitar => Cow::Borrowed("guitar"),
                     ClipId::Pad => Cow::Borrowed("pad"),
                     ClipId::Harmony => Cow::Borrowed("harmony"),
-                    ClipId::Audio(id) => Cow::Owned(format!("clip-{id}")),
+                    ClipId::Project(id) => Cow::Owned(format!("clip-{id}")),
                 };
                 let kind_of_value = if matches!(self.0, Param::ClipGain(_)) {
                     "clip-gain"
@@ -132,16 +137,19 @@ impl ControlId {
     }
 }
 
-fn name(session: &Session, param: Param) -> Option<String> {
+fn name(session: &Session, param: Param, cx: &App) -> Option<String> {
     Some(match param {
-        Param::Gain(c) => m::parameter(session.channel(c)?.name(), m::GAIN),
+        Param::Gain(c) => m::parameter(session.channel(c)?.name(), m::GAIN.text(cx)),
         Param::Send(c, to) => m::parameter(
             session.channel(c)?.name(),
-            &m::send(session.channel(to)?.name()),
+            &m::send(
+                crate::messages::Locale::get(cx),
+                session.channel(to)?.name(),
+            ),
         ),
-        Param::Pan(c) => m::parameter(session.channel(c)?.name(), m::PAN),
-        Param::ClipGain(c) => m::parameter(session.clip(c)?.name(), m::CLIP_GAIN),
-        Param::Velocity(c) => m::parameter(session.clip(c)?.name(), m::VELOCITY),
+        Param::Pan(c) => m::parameter(session.channel(c)?.name(), m::PAN.text(cx)),
+        Param::ClipGain(c) => m::parameter(session.clip(c)?.name(), m::CLIP_GAIN.text(cx)),
+        Param::Velocity(c) => m::parameter(session.clip(c)?.name(), m::VELOCITY.text(cx)),
     })
 }
 
@@ -282,10 +290,19 @@ impl Render for SliderDrag {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumericTarget {
+    Parameter(ControlId),
+    Tempo,
+    Fade(FadeTarget, u64),
+}
+
 struct NumericEdit {
-    control: ControlId,
+    target: NumericTarget,
     restore: Option<FocusHandle>,
     invalid: bool,
+    fade_error: Option<EditError>,
+    fade_impact: Vec<ClipId>,
 }
 
 pub(crate) struct Adjustments {
@@ -294,37 +311,82 @@ pub(crate) struct Adjustments {
     pointer: Option<PointerDrag>,
     releasing: Option<ControlId>,
     live: Option<LiveValue>,
+    pub(crate) fade_drag: Option<FadeDrag>,
     input: Entity<InputState>,
     entry: Option<NumericEdit>,
     trap: FocusHandle,
+    tempo_focus: FocusHandle,
 }
 
 impl Adjustments {
     pub(crate) fn new(session: &Session, window: &mut Window, cx: &mut Context<FoilApp>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx));
-        let subscription = cx.subscribe_in(&input, window, |app, _, event, w, cx| {
-            if matches!(
-                event,
+        let subscription =
+            cx.subscribe_in(&input, window, |app, input, event, w, cx| match event {
                 InputEvent::PressEnter {
                     secondary: false,
-                    shift: false
+                    shift: false,
+                } => app.confirm_numeric(w, cx),
+                InputEvent::Blur
+                    if !input.focus_handle(cx).is_focused(w) && app.adjustments.editing_tempo() =>
+                {
+                    app.adjustments.entry = None;
+                    cx.notify();
                 }
-            ) {
-                app.confirm_numeric(w, cx);
-            }
-        });
+                InputEvent::Change => {
+                    if let Some(NumericEdit {
+                        target: NumericTarget::Fade(target, revision),
+                        ..
+                    }) = &app.adjustments.entry
+                    {
+                        let value = input.read(cx).value();
+                        let result = target.check(&app.session, *revision, &value);
+                        if let Some(entry) = &mut app.adjustments.entry {
+                            entry.invalid = result.is_err();
+                            match result {
+                                Ok((_, affected)) => {
+                                    entry.fade_error = None;
+                                    entry.fade_impact = affected;
+                                }
+                                Err(error) => {
+                                    entry.fade_error = Some(error);
+                                    entry.fade_impact.clear();
+                                }
+                            }
+                            cx.notify();
+                        }
+                    }
+                    if let Some(entry) = &mut app.adjustments.entry
+                        && entry.target == NumericTarget::Tempo
+                        && std::mem::take(&mut entry.invalid)
+                    {
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            });
         let mut adjustments = Self {
             controls: BTreeMap::new(),
             _input_subscription: subscription,
             pointer: None,
             releasing: None,
             live: None,
+            fade_drag: None,
             input,
             entry: None,
             trap: cx.focus_handle(),
+            tempo_focus: cx.focus_handle().tab_stop(true),
         };
         adjustments.reconcile(session, window, cx);
         adjustments
+    }
+
+    pub(crate) fn relocalize(&mut self, session: &Session, cx: &App) {
+        for (id, control) in &mut self.controls {
+            if let Some(label) = name(session, id.0, cx) {
+                control.name = label.into();
+            }
+        }
     }
 
     pub(crate) fn reconcile(
@@ -349,7 +411,7 @@ impl Adjustments {
                 let caption = match &caption {
                     Some(caption) => caption.clone(),
                     None => {
-                        let Some(name) = name(session, param) else {
+                        let Some(name) = name(session, param, cx) else {
                             return;
                         };
                         caption.insert(name.into()).clone()
@@ -401,12 +463,31 @@ impl Adjustments {
         }
     }
 
+    pub(crate) fn focus_comparison_value(&self, param: Param, window: &mut Window, cx: &mut App) {
+        if let Some(control) = self.controls.get(&ControlId(param, Site::Strip)) {
+            control.focus.focus(window, cx);
+        }
+    }
+
+    pub(crate) fn focus_comparison_tempo(&self, window: &mut Window, cx: &mut App) {
+        self.tempo_focus.focus(window, cx);
+    }
+
     pub(crate) fn editing(&self) -> bool {
         self.entry.is_some()
     }
 
+    fn editing_tempo(&self) -> bool {
+        self.entry
+            .as_ref()
+            .is_some_and(|entry| entry.target == NumericTarget::Tempo)
+    }
+
     pub(crate) fn dragging(&self) -> bool {
-        self.pointer.is_some() || self.releasing.is_some() || self.live.is_some()
+        self.pointer.is_some()
+            || self.releasing.is_some()
+            || self.live.is_some()
+            || self.fade_drag.is_some()
     }
 
     pub(crate) fn composing(&self, cx: &App) -> bool {
@@ -461,7 +542,10 @@ impl FoilApp {
             .adjustments
             .entry
             .as_ref()
-            .is_some_and(|entry| !self.adjustments.controls.contains_key(&entry.control))
+            .is_some_and(|entry| {
+                matches!(entry.target, NumericTarget::Parameter(control) if !self.adjustments.controls.contains_key(&control))
+                    || matches!(entry.target, NumericTarget::Fade(_, revision) if revision != self.session.revision())
+            })
         {
             self.adjustments.entry = None;
             self.focus.focus(window, cx);
@@ -550,8 +634,9 @@ impl FoilApp {
         let pointer = self.adjustments.pointer.take().map(|drag| drag.control);
         let releasing = self.adjustments.releasing.take();
         let live = self.adjustments.live.take().map(|live| live.control);
+        let fade_canceled = self.adjustments.fade_drag.take().is_some();
         let Some(control) = live.or(releasing).or(pointer) else {
-            return false;
+            return fade_canceled;
         };
         if pointer.is_some() {
             cx.stop_active_drag(window);
@@ -579,7 +664,8 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.refuse_during_recording(cx) {
+        if self.version_pending() || self.version_dialog_open() || self.refuse_during_recording(cx)
+        {
             return;
         }
         self.end_adjustment_drag(window, cx);
@@ -873,16 +959,39 @@ impl FoilApp {
     ) -> Option<Button> {
         let id = ControlId(param, site);
         let control = self.adjustments.controls.get(&id)?;
-        let label = SharedString::from(m::edit(&control.name, &readout_text(param, value, true)));
+        let label = SharedString::from(m::edit(
+            crate::messages::Locale::get(cx),
+            &control.name,
+            &readout_text(param, value, true),
+        ));
+        use foil_project::review::music::{ChannelProperty, ClipProperty, MusicChangeKey};
+        let key = match param {
+            Param::Gain(track) | Param::Pan(track) | Param::Send(track, _) => {
+                MusicChangeKey::Channel(track, ChannelProperty::Value(param))
+            }
+            Param::ClipGain(clip) | Param::Velocity(clip) => {
+                MusicChangeKey::Clip(clip, ClipProperty::Value(param))
+            }
+        };
+        let mark = self.comparison_parameter_mark(key, cx);
+        let colors = palette(cx);
         Some(
             button(
                 control.readout_id.clone(),
-                readout_text(
-                    param,
-                    value,
-                    matches!(site, Site::Inspector | Site::Editor | Site::Slots),
-                ),
+                mark.clone().unwrap_or_else(|| {
+                    readout_text(
+                        param,
+                        value,
+                        matches!(site, Site::Inspector | Site::Editor | Site::Slots),
+                    )
+                }),
             )
+            .when(mark.is_some(), |b| {
+                b.border_1()
+                    .border_dashed()
+                    .border_color(colors.ink)
+                    .text_color(colors.ink)
+            })
             .when(site == Site::Strip, |b| b.xsmall())
             .font_family(MONO)
             .accessibility_label(label.clone())
@@ -892,35 +1001,100 @@ impl FoilApp {
     }
 
     fn open_numeric(&mut self, control: ControlId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.refuse_during_recording(cx) {
+        if self.version_pending() || self.version_dialog_open() || self.refuse_during_recording(cx)
+        {
             return;
         }
         self.end_adjustment_drag(window, cx);
         let Some(value) = self.session.value(control.0) else {
             return;
         };
+        self.begin_numeric(
+            NumericTarget::Parameter(control),
+            value.to_string(),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_fade_numeric(
+        &mut self,
+        target: FadeTarget,
+        value: Time,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.version_pending()
+            || self.version_dialog_open()
+            || self.refuse_during_recording(cx)
+            || self.replacing()
+            || self.adjustments.editing()
+        {
+            return;
+        }
+        self.end_adjustment_drag(window, cx);
+        self.begin_numeric(
+            NumericTarget::Fade(target, self.session.revision()),
+            milliseconds(value).to_string(),
+            window,
+            cx,
+        );
+    }
+
+    fn open_tempo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_demo()
+            || self.version_pending()
+            || self.version_dialog_open()
+            || self.refuse_during_recording(cx)
+            || self.replacing()
+        {
+            return;
+        }
+        self.end_adjustment_drag(window, cx);
+        self.begin_numeric(
+            NumericTarget::Tempo,
+            self.session.tempo().bpm().to_string(),
+            window,
+            cx,
+        );
+    }
+
+    fn begin_numeric(
+        &mut self,
+        target: NumericTarget,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.time.clear_drop_preview();
         self.adjustments.entry = Some(NumericEdit {
-            control,
-            restore: window.focused(cx),
+            target,
+            restore: match target {
+                NumericTarget::Parameter(_) | NumericTarget::Fade(..) => window.focused(cx),
+                NumericTarget::Tempo => Some(self.adjustments.tempo_focus.clone()),
+            },
             invalid: false,
+            fade_error: None,
+            fade_impact: Vec::new(),
         });
         self.adjustments.input.update(cx, |input, cx| {
-            input.set_value(value.to_string(), window, cx);
+            input.set_value(value, window, cx);
             input.focus(window, cx);
             input.select_all(window, cx);
         });
         cx.notify();
     }
 
-    fn close_numeric(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<ControlId> {
-        let entry = self.adjustments.entry.take()?;
+    fn close_numeric(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(entry) = self.adjustments.entry.take() else {
+            return false;
+        };
         entry
             .restore
             .as_ref()
             .unwrap_or(&self.focus)
             .focus(window, cx);
-        Some(entry.control)
+        true
     }
 
     fn confirm_numeric(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -931,7 +1105,27 @@ impl FoilApp {
         if input.is_composing() {
             return;
         }
-        let Some(value) = parse_value(entry.control.0, &input.value()) else {
+        let value = input.value();
+        let command = match entry.target {
+            NumericTarget::Parameter(control) => {
+                parse_value(control.0, &value).map(|value| Command::Set(control.0, value))
+            }
+            NumericTarget::Tempo => value
+                .trim()
+                .parse::<std::num::NonZeroU16>()
+                .ok()
+                .map(|bpm| Command::SetTempo(bpm.get())),
+            NumericTarget::Fade(target, revision) => {
+                match target.check(&self.session, revision, &value) {
+                    Ok((command, _)) => Some(command),
+                    Err(error) => {
+                        entry.fade_error = Some(error);
+                        None
+                    }
+                }
+            }
+        };
+        let Some(command) = command else {
             if !entry.invalid {
                 entry.invalid = true;
                 cx.notify();
@@ -941,12 +1135,17 @@ impl FoilApp {
                 .update(cx, |input, cx| input.focus(window, cx));
             return;
         };
-        let param = entry.control.0;
+        let unchanged = match command {
+            Command::Set(param, value) => self.session.value(param) == Some(value),
+            Command::SetTempo(bpm) => self.session.tempo().bpm() == bpm,
+            Command::EditClips(_) => false,
+            _ => unreachable!("numeric editors only set parameters or tempo"),
+        };
         self.close_numeric(window, cx);
-        if self.session.value(param) == Some(value) {
+        if unchanged {
             cx.notify();
         } else {
-            self.execute(Command::Set(param, value), window, cx);
+            self.execute(command, window, cx);
         }
     }
 
@@ -955,12 +1154,98 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let handled =
-            self.close_numeric(window, cx).is_some() || self.end_adjustment_drag(window, cx);
+        let handled = self.close_numeric(window, cx) || self.end_adjustment_drag(window, cx);
         if handled {
             cx.notify();
         }
         handled
+    }
+
+    fn cancel_numeric_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.adjustments.input.read(cx).is_composing() {
+            window.dispatch_action(Box::new(InputEscape), cx);
+        } else {
+            self.cancel_adjustment(window, cx);
+        }
+        cx.stop_propagation();
+    }
+
+    pub(crate) fn tempo_field(&self, cx: &mut Context<Self>) -> AnyElement {
+        let bpm = self.session.tempo().bpm();
+        let display = format!("{bpm} BPM");
+        let colors = palette(cx);
+        if self.session.is_demo() {
+            return div()
+                .id("tempo")
+                .test_support()
+                .role(Role::Label)
+                .aria_label(transport::TEMPO.text(cx))
+                .aria_value(display.clone())
+                .font_family(MONO)
+                .text_color(colors.secondary)
+                .child(display)
+                .into_any_element();
+        }
+        let width = unit(88.);
+        if let Some(entry) = self.adjustments.entry.as_ref()
+            && entry.target == NumericTarget::Tempo
+        {
+            let error = transport::INVALID_TEMPO.text(cx);
+            return div()
+                .id("tempo-entry")
+                .w(width)
+                .key_context("FoilAdjustmentEntry")
+                .on_action(
+                    cx.listener(|app, _: &CancelValue, w, cx| app.cancel_numeric_action(w, cx)),
+                )
+                .child(
+                    text_input(&self.adjustments.input, cx)
+                        .id("tempo-input")
+                        .accessibility_id("tempo-input")
+                        .aria_label(transport::TEMPO.text(cx))
+                        .small()
+                        .h_6()
+                        .font_family(MONO)
+                        .suffix(
+                            div()
+                                .id("tempo-unit")
+                                .font_family(MONO)
+                                .text_xs()
+                                .text_color(colors.secondary)
+                                .when(entry.invalid, |d| {
+                                    d.role(Role::Alert)
+                                        .aria_label(error)
+                                        .text_color(colors.danger)
+                                        .tooltip(move |w, cx| Tooltip::new(error).build(w, cx))
+                                })
+                                .child(if entry.invalid { "BPM !" } else { "BPM" }),
+                        ),
+                )
+                .into_any_element();
+        }
+        let mark =
+            self.comparison_parameter_mark(foil_project::review::music::MusicChangeKey::Tempo, cx);
+        let mut label = transport::edit_tempo(Locale::get(cx), bpm);
+        if let Some(mark) = &mark {
+            label.push_str(" · ");
+            label.push_str(mark);
+        }
+        let label = SharedString::from(label);
+        let marked = mark.is_some();
+        button("tempo", mark.unwrap_or(display))
+            .outline()
+            .when(marked, |b| {
+                b.border_dashed()
+                    .border_color(colors.ink)
+                    .text_color(colors.ink)
+            })
+            .w(width)
+            .track_focus(&self.adjustments.tempo_focus)
+            .font_family(MONO)
+            .accessibility_label(label.clone())
+            .tooltip(label)
+            .on_click(cx.listener(|app, _, w, cx| app.open_tempo(w, cx)))
+            .into_any_element()
     }
 
     pub(crate) fn numeric_overlay(
@@ -969,10 +1254,48 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let entry = self.adjustments.entry.as_ref()?;
-        let param = entry.control.0;
-        let (min, max) = param.bounds();
+        let locale = Locale::get(cx);
+        let (title, help) = match entry.target {
+            NumericTarget::Parameter(control) => {
+                let param = control.0;
+                let (min, max) = param.bounds();
+                (
+                    self.adjustments.controls[&control].name.clone(),
+                    m::allowed(
+                        locale,
+                        min,
+                        max,
+                        suffix(param),
+                        param.integral(),
+                        entry.invalid,
+                    ),
+                )
+            }
+            NumericTarget::Fade(target, _) => {
+                let (_, maximum) = target.value(&self.session).ok()?;
+                let help = if let Some(EditError::Invalid) = &entry.fade_error {
+                    m::MS_INPUT.text(cx).to_owned()
+                } else if let Some(error) = &entry.fade_error {
+                    crate::messages::clip_edit::edit_error(locale, error)
+                } else if entry.invalid {
+                    m::MS_INPUT.text(cx).to_owned()
+                } else if !entry.fade_impact.is_empty() {
+                    let clips = entry
+                        .fade_impact
+                        .iter()
+                        .filter_map(|&id| self.session.clip(id))
+                        .map(|clip| clip.name())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    m::affected_fades(locale, &clips)
+                } else {
+                    m::fade_limit(locale, milliseconds(maximum))
+                };
+                (target.caption(&self.session, cx)?.into(), help)
+            }
+            NumericTarget::Tempo => return None,
+        };
         let p = palette(cx);
-        let title = self.adjustments.controls[&entry.control].name.clone();
         Some(
             div()
                 .absolute()
@@ -993,12 +1316,7 @@ impl FoilApp {
                         .bg(p.panel)
                         .key_context("FoilAdjustmentEntry")
                         .on_action(cx.listener(|app, _: &CancelValue, w, cx| {
-                            if app.adjustments.input.read(cx).is_composing() {
-                                w.dispatch_action(Box::new(InputEscape), cx);
-                            } else {
-                                app.cancel_adjustment(w, cx);
-                            }
-                            cx.stop_propagation();
+                            app.cancel_numeric_action(w, cx)
                         }))
                         .focus_trap("adjustment-entry", &self.adjustments.trap)
                         .child(
@@ -1008,7 +1326,7 @@ impl FoilApp {
                                 .child(title.clone()),
                         )
                         .child(
-                            Input::new(&self.adjustments.input)
+                            text_input(&self.adjustments.input, cx)
                                 .id("adjustment-input")
                                 .accessibility_id("adjustment-input")
                                 .aria_label(title),
@@ -1026,27 +1344,23 @@ impl FoilApp {
                                         .border_color(p.danger)
                                         .pl_2()
                                 })
-                                .child(m::allowed(
-                                    min,
-                                    max,
-                                    suffix(param),
-                                    param.integral(),
-                                    entry.invalid,
-                                )),
+                                .child(help),
                         )
                         .child(
                             row()
                                 .justify_end()
                                 .gap_2()
-                                .child(button("adjustment-cancel", m::CANCEL).on_click(
+                                .child(button("adjustment-cancel", m::CANCEL.text(cx)).on_click(
                                     cx.listener(|app, _, w, cx| {
                                         app.cancel_adjustment(w, cx);
                                     }),
                                 ))
                                 .child(
-                                    button("adjustment-confirm", m::CONFIRM).primary().on_click(
-                                        cx.listener(|app, _, w, cx| app.confirm_numeric(w, cx)),
-                                    ),
+                                    button("adjustment-confirm", m::CONFIRM.text(cx))
+                                        .primary()
+                                        .on_click(
+                                            cx.listener(|app, _, w, cx| app.confirm_numeric(w, cx)),
+                                        ),
                                 ),
                         ),
                 )

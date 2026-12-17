@@ -1,0 +1,6 @@
+{"id":1,"result":{"userAgent":"foil/0.172.0 (Mac OS; arm64) unknown (foil; 0.1.0)","codexHome":"/fixture/.codex","platformFamily":"unix","platformOs":"macos"}}
+{"method":"configWarning","params":{"summary":"`[features].multi_agent` is deprecated.","details":null},"emittedAtMs":1797420929416}
+{"method":"remoteControl/status/changed","params":{"status":"disabled","serverName":"host","installationId":"00000000-0000-0000-0000-000000000000","environmentId":null},"emittedAtMs":1797420929416}
+{"method":"warning","params":{"threadId":null,"message":"Codex could not update marketplace `x`: failed to run git ls-remote"},"emittedAtMs":1797420929417}
+{"method":"account/updated","params":{"authMode":"chatgpt","planType":"team","reason":"workspaceRoutingReady"},"emittedAtMs":1797420930426}
+{"id":2,"result":{"account":{"type":"chatgpt","email":"user@example.com","planType":"team","workspaceName":"ws"},"userId":"user-x","requiresOpenaiAuth":true,"workspaceRouting":{"chatgptAccountId":"00000000-0000-0000-0000-000000000000","backendOrigin":"https://chatgpt.com","accountRoutingOverride":"NO_CONSTRAINT"}}}

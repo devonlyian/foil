@@ -15,11 +15,30 @@ use gpui_kit::{
 
 use super::{FoilApp, SessionMode, open_mode, responsive::choose_view};
 
+mod comparison;
 mod document;
 mod editing;
+mod history;
+mod music_workflow;
 mod recording;
+mod surfaces;
 
 const TIMEOUT: Duration = Duration::from_secs(1);
+const SUPPORTED_SIZES: [(f32, f32); 13] = [
+    (640., 480.),
+    (683., 768.),
+    (767., 800.),
+    (768., 800.),
+    (960., 1080.),
+    (1119., 800.),
+    (1120., 800.),
+    (1280., 800.),
+    (1366., 768.),
+    (1440., 900.),
+    (1920., 1080.),
+    (2560., 1440.),
+    (1080., 1920.),
+];
 const UNDO: &str = if cfg!(target_os = "macos") {
     "cmd-z"
 } else {
@@ -379,7 +398,7 @@ async fn sequence_and_browser_add_preserve_order_and_selection(cx: &mut TestAppC
         w.click("confirm-import", cx);
     });
     wait_for_clips(cx, h, &view, 2).await;
-    let track = cx.update(|cx| {
+    let (track, first_row, second_row) = cx.update(|cx| {
         let app = view.read(cx);
         let clips = app.session.clips();
         assert_eq!(app.session.channels().len(), 2);
@@ -389,7 +408,11 @@ async fn sequence_and_browser_add_preserve_order_and_selection(cx: &mut TestAppC
             clips[1].time_range().unwrap().start
         );
         assert_eq!(clips[1].time_range().unwrap().end.seconds(), 5.);
-        clips[0].channel()
+        (
+            clips[0].channel(),
+            format!("media-clip-{:?}", clips[0].id()),
+            format!("media-clip-{:?}", clips[1].id()),
+        )
     });
     act(cx, h, |w, cx| {
         let ruler = w.find("timeline-ruler").bounds();
@@ -402,8 +425,8 @@ async fn sequence_and_browser_add_preserve_order_and_selection(cx: &mut TestAppC
         w.input("둘", cx);
     });
     cx.wait_for(h, TIMEOUT, |w, _| {
-        w.try_find("media-clip-Audio(0)").is_none()
-            && w.try_find("media-clip-Audio(1)")
+        w.try_find(first_row.clone()).is_none()
+            && w.try_find(second_row.clone())
                 .is_some_and(|item| item.visible())
     })
     .await;
@@ -580,7 +603,9 @@ async fn dirty_close_keeps_the_project_until_explicitly_confirmed(cx: &mut TestA
         w.click("slider-strip-master-gain", cx);
         w.press("end", cx);
     });
-    cx.simulate_prompt_answer(crate::messages::project::DONT_SAVE);
+    cx.simulate_prompt_answer(
+        crate::messages::project::DONT_SAVE.in_locale(crate::messages::Locale::En),
+    );
     cx.run_until_parked();
     assert!(!cx.has_pending_prompt());
     assert!(cx.update(|cx| view.read(cx).session.dirty()));
@@ -588,7 +613,9 @@ async fn dirty_close_keeps_the_project_until_explicitly_confirmed(cx: &mut TestA
         !visual.simulate_close(),
         "the revised project must be confirmed again"
     );
-    cx.simulate_prompt_answer(crate::messages::project::DONT_SAVE);
+    cx.simulate_prompt_answer(
+        crate::messages::project::DONT_SAVE.in_locale(crate::messages::Locale::En),
+    );
     cx.run_until_parked();
     assert!(cx.update_window(h, |_, _, _| ()).is_err());
 }
@@ -620,7 +647,9 @@ async fn dirty_close_does_not_commit_when_the_prompt_is_replaced_without_an_answ
     cx.update(App::reset_prompt_builder);
     assert!(!visual.simulate_close());
     assert!(cx.has_pending_prompt());
-    cx.simulate_prompt_answer(crate::messages::project::DONT_SAVE);
+    cx.simulate_prompt_answer(
+        crate::messages::project::DONT_SAVE.in_locale(crate::messages::Locale::En),
+    );
     cx.run_until_parked();
     assert!(cx.update_window(h, |_, _, _| ()).is_err());
 }
@@ -691,7 +720,7 @@ async fn audio_fader_preview_escape_commit_and_history_match_the_output(cx: &mut
     let dir = tempfile::tempdir().unwrap();
     let (h, view, mut output) = open_manual(cx).await;
     let id = import_at_start(cx, h, &view, wav(dir.path(), "Fader.wav", 48_000, 240_000)).await;
-    let ChannelId::Audio(channel) = id else {
+    let ChannelId::Track(channel) = id else {
         panic!("WAV has a source track")
     };
     let param = Param::Gain(id);
@@ -953,7 +982,9 @@ async fn closing_the_audio_window_releases_its_engine_and_panic_works_from_demo(
     assert!(render(&mut output, 1024) > 0.);
     let mut visual = VisualTestContext::from_window(h, cx);
     assert!(!visual.simulate_close());
-    cx.simulate_prompt_answer(crate::messages::project::DONT_SAVE);
+    cx.simulate_prompt_answer(
+        crate::messages::project::DONT_SAVE.in_locale(crate::messages::Locale::En),
+    );
     cx.run_until_parked();
     output.render(&mut samples, 2);
     assert!(samples.into_iter().all(|sample| sample == 0.));
@@ -973,7 +1004,7 @@ async fn audio_mix_displays_measured_peaks_and_keyboard_resets_clip(cx: &mut Tes
     let (h, view, mut output) = open_manual(cx).await;
     let path = signal_wav(dir.path(), "Loud.wav", 48_000, 144_000, Some(24_576));
     let id = import_at_start(cx, h, &view, path).await;
-    let ChannelId::Audio(number) = id else {
+    let ChannelId::Track(number) = id else {
         panic!("WAV has a source track")
     };
     act(cx, h, |w, cx| {
@@ -1187,7 +1218,28 @@ async fn output_panel_applies_only_after_confirmation_and_does_not_resume_playba
 async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
     cx: &mut TestAppContext,
 ) {
+    use foil_ai::provider::{AuthMethod, ConnectionProfile, ProviderId};
+
     let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("settings.json");
+    let mut connection =
+        ConnectionProfile::new(ProviderId::Ollama, "Local".into(), AuthMethod::Local);
+    connection.model = Some("fixture-model".into());
+    std::fs::write(
+        &settings,
+        serde_json::json!({
+            "version": 2, "language": "en", "theme": "dark", "light": "light", "dark": "dark",
+            "connections": { "profiles": [&connection], "selected": connection.id },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    cx.update(|cx| {
+        cx.set_global(crate::preferences::Preferences::load(
+            Some(settings),
+            Some("en"),
+        ))
+    });
     let (h, view) = open(cx).await;
     let track = import_at_start(
         cx,
@@ -1203,21 +1255,7 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
     .await;
     for dark in [true, false] {
         cx.update(|cx| crate::theme::change(dark, cx));
-        for (width, height) in [
-            (640., 480.),
-            (683., 768.),
-            (767., 800.),
-            (768., 800.),
-            (960., 1080.),
-            (1119., 800.),
-            (1120., 800.),
-            (1280., 800.),
-            (1366., 768.),
-            (1440., 900.),
-            (1920., 1080.),
-            (2560., 1440.),
-            (1080., 1920.),
-        ] {
+        for (width, height) in SUPPORTED_SIZES {
             cx.simulate_window_resize(h, size(px(width), px(height)));
             act(cx, h, |w, cx| {
                 assert_eq!(crate::theme::dark(cx), dark);
@@ -1246,6 +1284,7 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
                     "play",
                     "record",
                     "loop",
+                    "tempo",
                     "panic",
                     "resume-output",
                 ] {
@@ -1265,17 +1304,18 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
                     w.try_find("timeline-overview").is_some(),
                     width >= 1120. && height >= 800.
                 );
-                assert_eq!(
-                    w.elements()
-                        .iter()
-                        .any(|e| e.visible() && e.value() == Some("120.00 BPM")),
-                    width >= 768.
-                );
+                assert_eq!(w.find("tempo").label(), Some("Edit tempo · 120 BPM"));
                 assert!(w.try_find("tools").is_none());
                 assert_eq!(w.try_find("click").is_some(), width >= 768.);
                 assert_eq!(w.try_find("inspector-heading").is_some(), width >= 1120.);
-                assert!(w.try_find_by_label(crate::messages::VISUAL).is_none());
-                assert!(w.try_find_by_label(crate::messages::CAPTURE).is_none());
+                assert!(
+                    w.try_find_by_label(crate::messages::VISUAL.text(cx))
+                        .is_none()
+                );
+                assert!(
+                    w.try_find_by_label(crate::messages::CAPTURE.text(cx))
+                        .is_none()
+                );
                 if width == 1280. {
                     let header = w.find("inspector-heading");
                     let name = w.find(format!("inspector-channel-{track:?}"));
@@ -1319,7 +1359,7 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
                 assert!(
                     app.recording_modal(),
                     "Record at {width}×{height}: {:?}",
-                    app.error
+                    app.error.as_ref().map(|error| error.render(cx))
                 );
             });
             cx.wait_for(h, TIMEOUT, |w, _| {
@@ -1368,16 +1408,76 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
                 w.press("escape", cx);
                 assert!(w.try_find("output-device").is_none());
             });
+
+            act(cx, h, |w, cx| {
+                w.click("view", cx);
+                let mut menu = w.within("popup-menu");
+                let item = menu.find_by_label("Assistant");
+                if item.visible() {
+                    menu.click(item.path().last().unwrap().clone(), cx);
+                } else {
+                    for _ in 0..menu.find_all_by_role(gpui_kit::Role::MenuItem).len() {
+                        if menu.find_by_label("Assistant").selected() == Some(true) {
+                            break;
+                        }
+                        menu.press("down", cx);
+                    }
+                    assert_eq!(menu.find_by_label("Assistant").selected(), Some(true));
+                    menu.press("enter", cx);
+                }
+            });
+            cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_none())
+                .await;
+            act(cx, h, |w, cx| {
+                let visible = |w: &Window, id: &str| {
+                    let control = w.find(id.to_owned());
+                    assert!(control.visible(), "{id} at {width}×{height}");
+                    assert!(
+                        control.bounds().right() <= px(width),
+                        "{id} clipped at {width}"
+                    );
+                };
+                assert!(
+                    w.find_by_label("Your request").visible(),
+                    "Draft at {width}×{height}"
+                );
+                visible(w, "assistant-confirm-scope");
+                let reveal = |w: &mut Window, cx: &mut App, id: &'static str| {
+                    let viewport = w.find("assistant-scroll").bounds();
+                    let target = w.find(id).bounds().center();
+                    if target.y <= viewport.top() || target.y >= viewport.bottom() {
+                        w.scroll(
+                            "assistant-scroll",
+                            ScrollDelta::Pixels(point(px(0.), viewport.center().y - target.y)),
+                            cx,
+                        );
+                    }
+                    visible(w, id);
+                };
+                reveal(w, cx, "assistant-use-selection");
+                w.click("assistant-use-selection", cx);
+                reveal(w, cx, "assistant-range-start");
+                reveal(w, cx, "assistant-range-end");
+                let draft = w.find_by_label("Your request").bounds().center();
+                w.pointer_down(draft, MouseButton::Left, cx);
+                w.pointer_up(draft, MouseButton::Left, cx);
+                assert_eq!(w.find_by_label("Your request").focused(), Some(true));
+                if w.find_by_label("Your request").value() == Some("") {
+                    w.input("Describe the selected clip", cx);
+                }
+                assert_eq!(
+                    w.find_by_label("Your request").value(),
+                    Some("Describe the selected clip"),
+                );
+                w.click("assistant-confirm-scope", cx);
+                visible(w, "assistant-send");
+                assert_eq!(w.find("assistant-send").disabled(), None);
+                assert!(view.read(cx).session.review(0.).is_none());
+                w.click("assistant-edit-request", cx);
+                w.click("close-side", cx);
+            });
         }
     }
-    choose_view(cx, h, "Assistant").await;
-    act(cx, h, |w, cx| {
-        assert_eq!(
-            w.find("no-proposal").label(),
-            Some("No proposal for this project")
-        );
-        assert!(view.read(cx).session.review(0.).is_none());
-    });
 }
 
 #[gpui_kit::test]
@@ -1688,7 +1788,7 @@ async fn loop_menu_sets_edges_without_seeking_and_rejects_a_short_range(cx: &mut
         assert_eq!(view.read(cx).audio_loop_beats(), 1.25..4.);
         assert_eq!(
             w.find("arrange-status").label(),
-            Some(crate::messages::transport::LOOP_MINIMUM)
+            Some(crate::messages::transport::LOOP_MINIMUM.text(cx))
         );
         seek_ruler(w, cx, 2.25 / 32.);
     });
@@ -1834,7 +1934,7 @@ async fn undo_removes_a_numeric_editor_and_discards_a_late_drag_release(cx: &mut
         wav(dir.path(), "Editable.wav", 48_000, 48_000),
     )
     .await;
-    let ChannelId::Audio(number) = id else {
+    let ChannelId::Track(number) = id else {
         panic!("expected a source")
     };
     let readout = format!("readout-strip-audio-{number}-gain");

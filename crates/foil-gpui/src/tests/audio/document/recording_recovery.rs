@@ -2,7 +2,11 @@ use foil_audio::recording::{RecordingJournal, RecordingLayout, RecordingTrack, T
 use foil_project::{session::Session, time::Time};
 
 use super::*;
-use crate::{document::RecoveryDir, import::check_file, messages::recording as r};
+use crate::{
+    document::RecoveryDir,
+    import::check_file,
+    messages::{display_path, recording as r},
+};
 
 const RATE: u32 = 48_000;
 const PASS: u64 = 256;
@@ -17,7 +21,7 @@ fn take_store(root: &Path) -> TakeStore {
         session.channels()[..2]
             .iter()
             .enumerate()
-            .map(|(ix, channel)| RecordingTrack::new(channel.id(), ix as u16 + 1).unwrap())
+            .map(|(ix, channel)| RecordingTrack::new(channel, ix as u16 + 1).unwrap())
             .collect(),
         128,
         Some(PASS),
@@ -67,7 +71,11 @@ fn recording_offer(cx: &mut TestAppContext, h: AnyWindowHandle, action: &str) ->
 
 fn choose_recording(cx: &mut TestAppContext, h: AnyWindowHandle, action: &str) {
     act(cx, h, |window, cx| {
-        let button = if action == r::LATER { "cancel" } else { "ok" };
+        let button = if action == r::LATER.in_locale(crate::messages::Locale::En) {
+            "cancel"
+        } else {
+            "ok"
+        };
         assert_eq!(window.find(button).label(), Some(action));
         window.click(button, cx);
     });
@@ -125,19 +133,22 @@ async fn offers_untitled_first_and_later_keeps_unlocked_recordings(cx: &mut Test
     let (h, view, _) = open_manual(cx).await;
     cx.simulate_window_resize(h, gpui_kit::size(gpui_kit::px(640.), gpui_kit::px(480.)));
     startup(cx, h, &view, &root);
-    assert_eq!(cx.pending_prompt().unwrap().0, m::RECOVER_UNTITLED);
+    assert_eq!(
+        cx.pending_prompt().unwrap().0,
+        m::RECOVER_UNTITLED.in_locale(crate::messages::Locale::En)
+    );
     assert!(act(cx, h, |w, _| w
         .try_find("recording-recovery-detail")
         .is_none()));
-    cx.simulate_prompt_answer(m::DISCARD);
+    cx.simulate_prompt_answer(m::DISCARD.in_locale(crate::messages::Locale::En));
     cx.run_until_parked();
-    let detail = recording_offer(cx, h, r::RECOVER);
+    let detail = recording_offer(cx, h, r::RECOVER.in_locale(crate::messages::Locale::En));
     assert!(detail.contains("Audio 1, Audio 2"));
     assert!(detail.contains("00:00.012 · 576 frames"));
-    assert!(detail.contains(abandoned[0].to_str().unwrap()));
-    choose_recording(cx, h, r::LATER);
-    let detail = recording_offer(cx, h, r::RECOVER);
-    assert!(detail.contains(abandoned[1].to_str().unwrap()));
+    assert!(detail.contains(&display_path(&abandoned[0]).to_string()));
+    choose_recording(cx, h, r::LATER.in_locale(crate::messages::Locale::En));
+    let detail = recording_offer(cx, h, r::RECOVER.in_locale(crate::messages::Locale::En));
+    assert!(detail.contains(&display_path(&abandoned[1]).to_string()));
     act(cx, h, |window, cx| window.press("escape", cx));
     cx.run_until_parked();
     assert!(!cx.has_pending_prompt());
@@ -182,16 +193,19 @@ async fn dirty_confirmation_preserves_the_current_document_until_recovery_succee
     let origin = cx.update(|cx| view.read(cx).session.origin());
 
     startup(cx, h, &view, &root);
-    choose_recording(cx, h, r::RECOVER);
+    choose_recording(cx, h, r::RECOVER.in_locale(crate::messages::Locale::En));
     assert_eq!(
         cx.pending_prompt().unwrap().0,
-        m::save_changes_title(m::UNTITLED)
+        m::save_changes_title(
+            crate::messages::Locale::En,
+            m::UNTITLED.in_locale(crate::messages::Locale::En)
+        )
     );
-    cx.simulate_prompt_answer(m::CANCEL);
+    cx.simulate_prompt_answer(m::CANCEL.in_locale(crate::messages::Locale::En));
     cx.run_until_parked();
-    let detail = recording_offer(cx, h, r::RETRY);
-    assert!(detail.contains(r::CANCELED));
-    assert!(detail.contains(directory.to_str().unwrap()));
+    let detail = recording_offer(cx, h, r::RETRY.in_locale(crate::messages::Locale::En));
+    assert!(detail.contains(r::CANCELED.in_locale(crate::messages::Locale::En)));
+    assert!(detail.contains(&display_path(&directory).to_string()));
     assert!(entry.is_file());
     cx.update(|cx| {
         let session = &view.read(cx).session;
@@ -199,8 +213,8 @@ async fn dirty_confirmation_preserves_the_current_document_until_recovery_succee
         assert!(session.dirty() && session.muted(ChannelId::Master));
     });
 
-    choose_recording(cx, h, r::RETRY);
-    cx.simulate_prompt_answer(m::DONT_SAVE);
+    choose_recording(cx, h, r::RETRY.in_locale(crate::messages::Locale::En));
+    cx.simulate_prompt_answer(m::DONT_SAVE.in_locale(crate::messages::Locale::En));
     cx.run_until_parked();
     assert!(!entry.exists());
     assert_recovered(&reopen(&snapshot));
@@ -215,8 +229,8 @@ async fn dirty_confirmation_preserves_the_current_document_until_recovery_succee
     act(cx, h, |w, cx| w.press(UNDO, cx));
     act(cx, h, |w, cx| w.press(NEW, cx));
     let (_, detail) = cx.pending_prompt().unwrap();
-    assert!(detail.contains(root.join("recordings").to_str().unwrap()));
-    cx.simulate_prompt_answer(m::DONT_SAVE);
+    assert!(detail.contains(&display_path(&root.join("recordings")).to_string()));
+    cx.simulate_prompt_answer(m::DONT_SAVE.in_locale(crate::messages::Locale::En));
     cx.run_until_parked();
     for (bytes, path) in originals {
         assert_eq!(fs::read(path).unwrap(), bytes);
@@ -241,17 +255,17 @@ async fn damaged_audio_and_failed_snapshot_write_keep_the_registration_for_retry
     let (h, view, _) = open_manual(cx).await;
     let origin = cx.update(|cx| view.read(cx).session.origin());
     startup(cx, h, &view, &root);
-    let detail = recording_offer(cx, h, r::RETRY);
+    let detail = recording_offer(cx, h, r::RETRY.in_locale(crate::messages::Locale::En));
     assert!(detail.contains(path.to_str().unwrap()));
     fs::write(&path, &original).unwrap();
-    choose_recording(cx, h, r::RETRY);
-    let detail = recording_offer(cx, h, r::RETRY);
-    assert!(detail.contains(snapshot.to_str().unwrap()));
+    choose_recording(cx, h, r::RETRY.in_locale(crate::messages::Locale::En));
+    let detail = recording_offer(cx, h, r::RETRY.in_locale(crate::messages::Locale::En));
+    assert!(detail.contains(&display_path(&snapshot).to_string()));
     assert!(entry.is_file());
     assert_eq!(cx.update(|cx| view.read(cx).session.origin()), origin);
 
     fs::remove_dir(&snapshot).unwrap();
-    choose_recording(cx, h, r::RETRY);
+    choose_recording(cx, h, r::RETRY.in_locale(crate::messages::Locale::En));
     assert_recovered(&reopen(&snapshot));
     assert!(!entry.exists());
     assert_eq!(fs::read(&path).unwrap(), original);
@@ -272,17 +286,20 @@ async fn durable_snapshot_and_unreleased_registration_open_as_separate_copies(
 
     let (h, view, _) = open_manual(cx).await;
     startup(cx, h, &view, &root);
-    assert_eq!(cx.pending_prompt().unwrap().0, m::RECOVER_UNTITLED);
-    cx.simulate_prompt_answer(m::RECOVER);
+    assert_eq!(
+        cx.pending_prompt().unwrap().0,
+        m::RECOVER_UNTITLED.in_locale(crate::messages::Locale::En)
+    );
+    cx.simulate_prompt_answer(m::RECOVER.in_locale(crate::messages::Locale::En));
     cx.run_until_parked();
     let first = cx.update(|cx| {
         let session = &view.read(cx).session;
         assert_recovered(session);
         session.origin()
     });
-    recording_offer(cx, h, r::RECOVER);
-    choose_recording(cx, h, r::RECOVER);
-    cx.simulate_prompt_answer(m::DONT_SAVE);
+    recording_offer(cx, h, r::RECOVER.in_locale(crate::messages::Locale::En));
+    choose_recording(cx, h, r::RECOVER.in_locale(crate::messages::Locale::En));
+    cx.simulate_prompt_answer(m::DONT_SAVE.in_locale(crate::messages::Locale::En));
     cx.run_until_parked();
     assert!(!entry.exists());
     cx.update(|cx| {

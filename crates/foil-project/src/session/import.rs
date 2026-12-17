@@ -79,7 +79,7 @@ pub(super) fn next_id(next: &mut u64) -> Result<u64, EditError> {
 }
 
 impl Session {
-    fn check_track_limit(&self, new_channels: usize) -> Result<(), EditError> {
+    pub(super) fn check_track_limit(&self, new_channels: usize) -> Result<(), EditError> {
         let required = (self.channels.len() - 1).saturating_add(new_channels);
         if required > MAX_SOURCE_TRACKS {
             return Err(EditError::TrackLimit {
@@ -96,35 +96,36 @@ impl Session {
         }
         self.check_track_limit(1)?;
         let mut next_channel = self.next_channel;
-        let id = ChannelId::Audio(next_id(&mut next_channel)?);
+        let id = ChannelId::Track(next_id(&mut next_channel)?);
         let names = Names::new(self.channels.iter().map(Channel::shared_name));
         Ok(Channel::plain(id, names.next_audio()))
     }
 
     pub(super) fn write_audio_track(&mut self, channel: &Channel, forward: bool) {
         if forward {
-            self.init_audio_track(channel);
-            self.channels
-                .insert(self.channels.len() - 1, channel.clone());
+            self.init_track_values(channel);
+            let channels = Arc::make_mut(&mut self.channels);
+            channels.insert(channels.len() - 1, channel.clone());
         } else {
-            self.channels.remove(self.channels.len() - 2);
-            self.remove_audio_track_values(channel.id);
+            let channels = Arc::make_mut(&mut self.channels);
+            channels.remove(channels.len() - 2);
+            self.remove_track_values(channel.id);
         }
     }
 
-    fn init_audio_track(&mut self, channel: &Channel) {
-        self.mix
-            .values
-            .insert(Param::Gain(channel.id), channel.gain_db);
-        self.mix.values.insert(Param::Pan(channel.id), channel.pan);
-        if let ChannelId::Audio(id) = channel.id {
+    pub(super) fn init_track_values(&mut self, channel: &Channel) {
+        let values = &mut Arc::make_mut(&mut self.mix).values;
+        values.insert(Param::Gain(channel.id), channel.gain_db);
+        values.insert(Param::Pan(channel.id), channel.pan);
+        if let ChannelId::Track(id) = channel.id {
             self.next_channel = self.next_channel.max(id + 1);
         }
     }
 
-    fn remove_audio_track_values(&mut self, id: ChannelId) {
-        self.mix.values.remove(&Param::Gain(id));
-        self.mix.values.remove(&Param::Pan(id));
+    pub(super) fn remove_track_values(&mut self, id: ChannelId) {
+        let values = &mut Arc::make_mut(&mut self.mix).values;
+        values.remove(&Param::Gain(id));
+        values.remove(&Param::Pan(id));
     }
 
     pub(super) fn prepare_import(&self, batch: ImportBatch) -> Result<ImportDelta, EditError> {
@@ -148,7 +149,7 @@ impl Session {
             Placement::SeparateTracks => sources.len(),
             Placement::Sequence { target: None } => 1,
             Placement::Sequence { target: Some(id) } => {
-                if !id.is_source() || self.channel(id).is_none() {
+                if !self.channel(id).is_some_and(Channel::is_audio_track) {
                     return Err(EditError::InvalidTarget(id));
                 }
                 0
@@ -210,7 +211,7 @@ impl Session {
                 id
             } else {
                 let track_number = next_id(&mut next_channel)?;
-                let id = ChannelId::Audio(track_number);
+                let id = ChannelId::Track(track_number);
                 let name = if source.path().file_stem().is_some() {
                     Arc::clone(&base_name)
                 } else {
@@ -236,7 +237,7 @@ impl Session {
                 id
             };
             delta.clips.push(Arc::new(Clip {
-                id: ClipId::Audio(clip_number),
+                id: ClipId::Project(clip_number),
                 channel,
                 name: clip_names.reserve(base_name),
                 span: ClipSpan::Wav {
@@ -244,6 +245,8 @@ impl Session {
                     source_start: Time::ZERO,
                     rate_hz,
                     take: None,
+                    fade_in_ticks: 0,
+                    fade_out_ticks: 0,
                 },
                 material: Material::Wav(media_id),
                 volume: Vec::new(),
@@ -259,18 +262,23 @@ impl Session {
 
     pub(super) fn write_import(&mut self, delta: &ImportDelta, forward: bool) {
         if forward {
-            self.channels.splice(
-                delta.channel_ix..delta.channel_ix,
-                delta.channels.iter().cloned(),
-            );
-            self.clips.extend(delta.clips.iter().cloned());
-            self.media.extend(delta.media.iter().cloned());
-            for channel in &delta.channels {
-                self.init_audio_track(channel);
+            if !delta.channels.is_empty() {
+                Arc::make_mut(&mut self.channels).splice(
+                    delta.channel_ix..delta.channel_ix,
+                    delta.channels.iter().cloned(),
+                );
             }
+            Arc::make_mut(&mut self.clips).extend(delta.clips.iter().cloned());
+            if !delta.media.is_empty() {
+                Arc::make_mut(&mut self.media).extend(delta.media.iter().cloned());
+            }
+            for channel in &delta.channels {
+                self.init_track_values(channel);
+            }
+            let values = &mut Arc::make_mut(&mut self.mix).values;
             for clip in &delta.clips {
-                self.mix.values.insert(clip.param(), 0.);
-                if let ClipId::Audio(id) = clip.id {
+                values.insert(clip.param(), 0.);
+                if let ClipId::Project(id) = clip.id {
                     self.next_clip = self.next_clip.max(id + 1);
                 }
             }
@@ -281,15 +289,20 @@ impl Session {
         } else {
             // Undo is LIFO: later users of any newly created MediaId were undone first.
             // Sources borrowed from older imports are not part of this delta.
-            self.channels
-                .drain(delta.channel_ix..delta.channel_ix + delta.channels.len());
-            self.clips.truncate(delta.clip_ix);
-            self.media.truncate(delta.media_ix);
-            for channel in &delta.channels {
-                self.remove_audio_track_values(channel.id);
+            if !delta.channels.is_empty() {
+                Arc::make_mut(&mut self.channels)
+                    .drain(delta.channel_ix..delta.channel_ix + delta.channels.len());
             }
+            Arc::make_mut(&mut self.clips).truncate(delta.clip_ix);
+            if !delta.media.is_empty() {
+                Arc::make_mut(&mut self.media).truncate(delta.media_ix);
+            }
+            for channel in &delta.channels {
+                self.remove_track_values(channel.id);
+            }
+            let values = &mut Arc::make_mut(&mut self.mix).values;
             for clip in &delta.clips {
-                self.mix.values.remove(&clip.param());
+                values.remove(&clip.param());
             }
             self.end_time = delta.before_end;
         }

@@ -2,22 +2,20 @@ use std::{collections::BTreeMap, ops::Range, path::PathBuf, rc::Rc, time::Durati
 
 use anyhow::{Context as _, ensure};
 use foil_audio::{
-    FrameSchedule, InputAccess, InputAccessError, InputChoice, InputSetup, OutputChoice,
-    RecordSchedule, RecordingDestination, RecordingEnd, RecordingId, RecordingPhase, RecordingPlan,
-    RecordingResult, TrackInput, recording::RecordingJournal,
+    FrameSchedule, InputAccess, InputAccessError, InputChoice, InputSetup, MidiInputRoute,
+    MidiInputSource, OutputChoice, RecordSchedule, RecordingDestination, RecordingEnd, RecordingId,
+    RecordingPhase, RecordingPlan, RecordingResult, TrackInput, recording::RecordingJournal,
 };
 use foil_project::{
-    session::{ChannelId, Command, PcmFormat, SourceInfo},
-    time::Time,
+    session::{ChannelId, Command, PcmFormat, SourceInfo, midi::MidiRecordMode},
+    time::{MIDI_PPQ, Time},
 };
-use gpui_kit::{
-    Action, App, AppContext, Context, FocusHandle, SharedString, Task, Window, WindowId, actions,
-};
+use gpui_kit::{Action, App, AppContext, Context, FocusHandle, Task, Window, WindowId, actions};
 
 use crate::{
     arrange::FoilApp,
     document::RecoveryDir,
-    messages::{recording as m, transport},
+    messages::{Notice, display_path, recording as m, transport},
 };
 
 use super::{passes, probe, setup::SetupDraft};
@@ -41,8 +39,10 @@ pub(crate) struct StartRecording {
 
 type AccessReceiver = async_channel::Receiver<Result<InputAccess, InputAccessError>>;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct Settings {
+    pub(super) midi_modes: MidiModes,
+    pub(super) key_velocity: u8,
     pub(super) device: Option<InputChoice>,
     pub(super) tracks: BTreeMap<ChannelId, TrackInput>,
     pub(super) correction_frames: i32,
@@ -50,6 +50,44 @@ pub(super) struct Settings {
     pub(super) loop_range: Option<Range<Time>>,
     pub(super) punch: Option<Range<Time>>,
     pub(super) click: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            midi_modes: MidiModes::default(),
+            key_velocity: 96,
+            device: None,
+            tracks: BTreeMap::new(),
+            correction_frames: 0,
+            count_in: 0,
+            loop_range: None,
+            punch: None,
+            click: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MidiModes([MidiRecordMode; 2]);
+
+impl Default for MidiModes {
+    fn default() -> Self {
+        Self([
+            MidiRecordMode::for_schedule(false),
+            MidiRecordMode::for_schedule(true),
+        ])
+    }
+}
+
+impl MidiModes {
+    pub(super) const fn get(self, looping: bool) -> MidiRecordMode {
+        self.0[looping as usize]
+    }
+
+    pub(super) fn set(&mut self, looping: bool, mode: MidiRecordMode) {
+        self.0[usize::from(looping)] = mode;
+    }
 }
 
 impl Settings {
@@ -84,6 +122,7 @@ struct AccessScope {
     origin: u64,
     revision: u64,
     input: InputChoice,
+    midi: Option<MidiInputRoute>,
     output: OutputChoice,
     project: Option<PathBuf>,
 }
@@ -99,6 +138,8 @@ struct Run {
     origin: u64,
     revision: u64,
     tracks: Vec<ChannelId>,
+    midi_route: Option<MidiInputRoute>,
+    midi_kept: Option<(Range<u64>, usize)>,
     schedule: FrameSchedule,
     rate_hz: u32,
     elapsed_frames: u64,
@@ -107,7 +148,7 @@ struct Run {
 }
 
 pub(super) struct StoppedReport {
-    pub(super) detail: SharedString,
+    pub(super) detail: Notice,
     pub(super) recovery: Option<PathBuf>,
 }
 
@@ -120,6 +161,8 @@ pub(crate) struct RecordingState {
     pub(super) report: Option<StoppedReport>,
     pub(super) report_open: bool,
     configured: bool,
+    midi_arm: Option<ChannelId>,
+    pub(super) midi_port_lost: bool,
     confirmed_parent: Option<PathBuf>,
     permission: Option<PermissionRequest>,
     run: Option<Run>,
@@ -140,6 +183,8 @@ impl RecordingState {
             report: None,
             report_open: false,
             configured: false,
+            midi_arm: None,
+            midi_port_lost: false,
             confirmed_parent: None,
             permission: None,
             run: None,
@@ -156,6 +201,27 @@ impl RecordingState {
 
     pub(crate) fn track(&self, id: ChannelId) -> Option<TrackInput> {
         self.settings.tracks.get(&id).copied()
+    }
+
+    pub(crate) const fn midi_arm(&self) -> Option<ChannelId> {
+        self.midi_arm
+    }
+
+    pub(crate) const fn key_velocity(&self) -> u8 {
+        self.settings.key_velocity
+    }
+
+    pub(super) fn midi_reselected(
+        &mut self,
+        previous: Option<&MidiInputRoute>,
+        route: &MidiInputRoute,
+    ) {
+        if previous.is_none_or(|old| {
+            old.track != route.track || old.source != route.source || old.channel != route.channel
+        }) {
+            self.midi_arm = None;
+        }
+        self.midi_port_lost = false;
     }
 
     pub(super) fn apply(&mut self, settings: Settings, parent: Option<PathBuf>) {
@@ -199,6 +265,10 @@ impl FoilApp {
         self.recording.run.is_some()
     }
 
+    pub(crate) fn recording_permission_pending(&self) -> bool {
+        self.recording.permission.is_some()
+    }
+
     pub(crate) fn recording_modal(&self) -> bool {
         self.recording.draft.is_some()
             || self.recording.monitor.is_some()
@@ -214,11 +284,7 @@ impl FoilApp {
         }
     }
 
-    pub(crate) fn recording_error(
-        &mut self,
-        message: impl Into<SharedString>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn recording_error(&mut self, message: impl Into<Notice>, cx: &mut Context<Self>) {
         self.error = Some(message.into());
         cx.notify();
     }
@@ -248,7 +314,9 @@ impl FoilApp {
         {
             engine.set_click(false);
             if !busy {
-                let result = engine.set_input(None);
+                let result = engine
+                    .set_input(None)
+                    .and_then(|()| engine.set_midi_input(None));
                 if result.is_err() {
                     audio.record(result);
                 }
@@ -265,6 +333,28 @@ impl FoilApp {
             .retain(|id, _| self.session.channel(*id).is_some());
         if self.recording.settings.tracks.len() != removed {
             self.recording.permission = None;
+        }
+        if self
+            .recording
+            .midi_arm
+            .is_some_and(|track| self.session.channel(track).is_none())
+        {
+            self.recording.midi_arm = None;
+            self.recording.permission = None;
+        }
+        if self
+            .midi_route()
+            .is_some_and(|route| self.session.channel(route.track).is_none())
+        {
+            self.recording.midi_port_lost = false;
+            if let Some(audio) = &mut self.audio
+                && let Some(engine) = &mut audio.engine
+            {
+                let result = engine.set_midi_input(None);
+                if result.is_err() {
+                    audio.record(result);
+                }
+            }
         }
     }
 
@@ -285,6 +375,18 @@ impl FoilApp {
                 *mapping = TrackInput::new(id, mapping.route(), mapping.is_armed(), false);
             }
         }
+        if !self.recording.midi_port_lost
+            && self.recording.run.as_ref().is_none_or(|run| run.finishing)
+            && let Some(audio) = &mut self.audio
+            && let Some(engine) = &mut audio.engine
+            && let Some(mut route) = engine.midi_input().filter(|route| route.monitor).cloned()
+        {
+            route.monitor = false;
+            let result = engine.set_midi_input(Some(route));
+            if result.is_err() {
+                audio.record(result);
+            }
+        }
     }
 
     pub(crate) fn update_recording_elapsed(&mut self) {
@@ -295,30 +397,40 @@ impl FoilApp {
         }
     }
 
-    pub(crate) fn recording_status(&self) -> Option<(String, String)> {
+    pub(crate) fn recording_status(&self, cx: &App) -> Option<(String, String)> {
         let audio = self.audio.as_ref()?;
         let run = self.recording.run.as_ref();
         let status = &audio.status.recording;
         let (title, frames, rate) = if let Some(run) = run {
             let current = status.id == Some(run.id);
             let title = if run.finishing || run.stop_requested {
-                m::FINISHING.to_owned()
+                m::FINISHING.text(cx).to_owned()
             } else {
                 match current.then_some(status.phase) {
-                    Some(RecordingPhase::CountingIn(beats)) => m::count_in_remaining(beats),
-                    Some(RecordingPhase::Preroll | RecordingPhase::WaitingForPunch) => {
-                        m::WAITING_FOR_PUNCH.to_owned()
+                    Some(RecordingPhase::CountingIn(beats)) => {
+                        m::count_in_remaining(crate::messages::Locale::get(cx), beats)
                     }
-                    Some(RecordingPhase::Recording(pass)) => m::recording_take(pass),
-                    Some(RecordingPhase::Finalizing) => m::FINISHING.to_owned(),
-                    _ => m::PREPARING.to_owned(),
+                    Some(RecordingPhase::Preroll | RecordingPhase::WaitingForPunch) => {
+                        m::WAITING_FOR_PUNCH.text(cx).to_owned()
+                    }
+                    Some(RecordingPhase::Recording(pass)) => {
+                        m::recording_take(crate::messages::Locale::get(cx), pass)
+                    }
+                    Some(RecordingPhase::Finalizing) => m::FINISHING.text(cx).to_owned(),
+                    _ => m::PREPARING.text(cx).to_owned(),
                 }
             };
             (title, run.elapsed_frames, run.rate_hz)
-        } else if audio.status.monitoring {
-            return Some((m::MONITORING.to_owned(), String::new()));
+        } else if audio.status.monitoring
+            || audio
+                .status
+                .midi_input
+                .as_ref()
+                .is_some_and(|route| route.monitor)
+        {
+            return Some((m::MONITORING.text(cx).to_owned(), String::new()));
         } else if self.recording.permission.is_some() {
-            return Some((m::MICROPHONE_ACCESS.to_owned(), String::new()));
+            return Some((m::MICROPHONE_ACCESS.text(cx).to_owned(), String::new()));
         } else {
             return None;
         };
@@ -429,6 +541,24 @@ impl FoilApp {
             self.recording_error(m::STOP_SETUP, cx);
             return;
         }
+        if self
+            .session
+            .channel(track)
+            .is_some_and(|channel| channel.is_instrument())
+        {
+            if self.recording.midi_arm() == Some(track) {
+                self.recording.midi_arm = None;
+            } else if self.configured_midi_route(track).is_some() {
+                self.recording.midi_arm = Some(track);
+            } else {
+                self.open_recording_setup(Some(track), window, cx);
+                return;
+            }
+            self.recording.permission = None;
+            self.error = None;
+            cx.notify();
+            return;
+        }
         let Some(mapping) = self.recording.settings.tracks.get_mut(&track) else {
             self.open_recording_setup(Some(track), window, cx);
             return;
@@ -450,6 +580,21 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .session
+            .channel(track)
+            .is_some_and(|channel| channel.is_instrument())
+        {
+            if self.recording_modal() || self.refuse_during_recording(cx) {
+                return;
+            }
+            if self.configured_midi_route(track).is_some() {
+                self.set_midi_monitor(track, !self.midi_monitored(track), cx);
+            } else {
+                self.open_recording_setup(Some(track), window, cx);
+            }
+            return;
+        }
         if let Some(mapping) = self.recording.settings.tracks.get_mut(&track)
             && mapping.is_monitored()
         {
@@ -498,26 +643,139 @@ impl FoilApp {
         }
         if self.transport.playing {
             self.recording_error(m::STOP_PLAYBACK, cx);
-        } else if self.recording_conflict(cx) {
+            return;
+        }
+        if self.recording_conflict(cx) {
             self.recording_error(m::BUSY, cx);
-        } else if self.recording.settings.device.is_none() {
-            self.open_recording_setup(None, window, cx);
-        } else if !self
+            return;
+        }
+        let armed_midi = self.recording.midi_arm();
+        let armed_wav = self
             .recording
             .settings
             .tracks
             .values()
-            .any(TrackInput::is_armed)
+            .any(TrackInput::is_armed);
+        if armed_midi.is_some() && self.armed_midi_route().is_none() {
+            self.open_recording_setup(armed_midi, window, cx);
+            return;
+        }
+        if let Some(route) = self.armed_midi_route()
+            && matches!(route.source, MidiInputSource::Port(_))
+            && self.audio.as_ref().is_none_or(|audio| {
+                audio
+                    .status
+                    .midi_input
+                    .as_ref()
+                    .is_none_or(|active| active.source != route.source)
+            })
         {
+            self.recording_error(m::MIDI_CONNECTING, cx);
+            return;
+        }
+        if self.recording.settings.device.is_none() && (armed_wav || armed_midi.is_none()) {
+            self.open_recording_setup(armed_midi, window, cx);
+            return;
+        }
+        if !armed_wav && armed_midi.is_none() {
             self.recording_error(m::ARM_FIRST, cx);
-        } else {
-            match self.recording_parent(cx) {
-                None => self.recording_error(m::NO_RECOVERY_FOLDER, cx),
-                Some(parent) if Some(&parent) != self.recording.confirmed_parent.as_ref() => {
-                    self.open_recording_setup(None, window, cx);
-                }
-                Some(_) => self.check_recording_permission(Intent::Record, window, cx),
+            return;
+        }
+        match self.recording_parent(cx) {
+            None => self.recording_error(m::NO_RECOVERY_FOLDER, cx),
+            Some(parent) if Some(&parent) != self.recording.confirmed_parent.as_ref() => {
+                self.open_recording_setup(armed_midi, window, cx);
             }
+            Some(_) if armed_wav => self.check_recording_permission(Intent::Record, window, cx),
+            Some(_) => match self.recording_output() {
+                Some(output) => self.begin_recording(output.rate_hz, window, cx),
+                None => self.recording_error(m::OUTPUT_FIRST, cx),
+            },
+        }
+    }
+
+    pub(crate) fn midi_route(&self) -> Option<&MidiInputRoute> {
+        self.audio.as_ref()?.engine.as_ref()?.midi_input()
+    }
+
+    fn configured_midi_route(&self, track: ChannelId) -> Option<&MidiInputRoute> {
+        self.midi_route()
+            .filter(|route| route.track == track && !self.recording.midi_port_lost)
+    }
+
+    fn armed_midi_route(&self) -> Option<&MidiInputRoute> {
+        self.configured_midi_route(self.recording.midi_arm()?)
+    }
+
+    pub(crate) fn midi_monitored(&self, track: ChannelId) -> bool {
+        self.configured_midi_route(track)
+            .is_some_and(|route| route.monitor)
+            && self
+                .audio
+                .as_ref()
+                .is_some_and(|audio| !audio.status.panic_latched)
+    }
+
+    pub(crate) fn set_midi_monitor(
+        &mut self,
+        track: ChannelId,
+        enable: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(mut route) = self.configured_midi_route(track).cloned() else {
+            return false;
+        };
+        if route.monitor == enable {
+            return true;
+        }
+        let Some(engine) = self.audio.as_mut().and_then(|audio| audio.engine.as_mut()) else {
+            return false;
+        };
+        route.monitor = enable;
+        if let Err(error) = engine.set_midi_input(Some(route)) {
+            self.recording_error(Notice::detail(m::MIDI_INPUT_ERROR, error), cx);
+            return false;
+        }
+        self.release_performance_notes(cx);
+        self.error = None;
+        self.sync_audio_status(cx);
+        self.ensure_audio_clock(cx);
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn midi_recording_mode(&self) -> Option<MidiRecordMode> {
+        if let Some(run) = &self.recording.run {
+            return run.midi_route.as_ref().map(|route| route.mode);
+        }
+        self.midi_route()?;
+        Some(
+            self.recording
+                .settings
+                .midi_modes
+                .get(self.recording.settings.loop_range.is_some()),
+        )
+    }
+
+    pub(crate) fn observe_midi_fault(&mut self, cx: &mut Context<Self>) {
+        let Some(audio) = &self.audio else { return };
+        let Some(error) = audio.status.midi_last_error.clone() else {
+            return;
+        };
+        let Some(route) = self.midi_route() else {
+            return;
+        };
+        if matches!(route.source, MidiInputSource::Port(_)) && audio.status.midi_input.is_none() {
+            if !self.recording.midi_port_lost {
+                self.recording.midi_port_lost = true;
+                self.recording.midi_arm = None;
+                self.cancel_recording_permission();
+                self.release_performance_notes(cx);
+                self.recording_error(Notice::detail(m::MIDI_PORT_LOST, error), cx);
+            }
+        } else {
+            self.release_performance_notes(cx);
+            self.recording_error(Notice::detail(m::MIDI_INPUT_ERROR, error), cx);
         }
     }
 
@@ -527,6 +785,7 @@ impl FoilApp {
             origin: self.session.origin(),
             revision: self.session.revision(),
             input: self.recording.settings.device.clone()?,
+            midi: self.armed_midi_route().cloned(),
             output: self.recording_output()?,
             project: self.document.path.clone(),
         })
@@ -559,7 +818,7 @@ impl FoilApp {
             &scope.input,
             scope.output.rate_hz,
         ) {
-            self.recording_error(error.to_string(), cx);
+            self.recording_error(Notice::detail(m::INPUT_ERROR, error), cx);
             return;
         }
         let answer = self.recording.request_access();
@@ -593,7 +852,9 @@ impl FoilApp {
                     Ok(Ok(InputAccess::PromptGranted)) => {
                         app.recording_error(m::PERMISSION_READY, cx)
                     }
-                    Ok(Err(error)) => app.recording_error(error.to_string(), cx),
+                    Ok(Err(error)) => {
+                        app.recording_error(Notice::detail(m::INPUT_ERROR, error), cx)
+                    }
                     Err(_) => app.recording_error(m::ACCESS_INTERRUPTED, cx),
                 }
             })
@@ -637,35 +898,65 @@ impl FoilApp {
                 self.ensure_audio_clock(cx);
                 cx.notify();
             }
-            Err(error) => self.recording_error(error.to_string(), cx),
+            Err(error) => self.recording_error(Notice::detail(m::INPUT_ERROR, error), cx),
         }
     }
 
-    fn begin_recording(&mut self, rate_hz: u32, window: &Window, cx: &mut Context<Self>) {
+    fn begin_recording(&mut self, rate_hz: u32, window: &mut Window, cx: &mut Context<Self>) {
         let Some(destination) = self.recording_destination(cx) else {
             self.recording_error(m::NO_RECOVERY_FOLDER, cx);
             return;
         };
-        let Some(input) = self.recording.settings.input() else {
-            return;
-        };
-        let Some(audio) = self.audio.as_mut() else {
+        let input = self
+            .recording
+            .settings
+            .input()
+            .filter(|input| input.tracks().iter().any(TrackInput::is_armed));
+        let midi = self.armed_midi_route().cloned().map(|mut route| {
+            route.mode = self
+                .recording
+                .settings
+                .midi_modes
+                .get(self.recording.settings.loop_range.is_some());
+            route
+        });
+        let midi_track = midi.as_ref().map(|route| route.track);
+        let Some(audio) = self.audio.as_mut().filter(|audio| audio.project_ready) else {
+            self.recording_error(transport::AUDIO_UNAVAILABLE, cx);
             return;
         };
         let Some(engine) = &mut audio.engine else {
             return;
         };
         let tracks = input
-            .tracks()
             .iter()
+            .flat_map(|input| input.tracks())
             .filter(|track| track.is_armed())
             .map(TrackInput::track)
+            .chain(midi_track)
             .collect();
         let schedule = self.recording.settings.schedule(audio.status.position());
         let started = schedule
             .compile(self.session.tempo(), rate_hz)
             .and_then(|frames| {
-                let plan = RecordingPlan::new(&self.session, input, schedule, destination)?;
+                let plan = match (input, midi.clone()) {
+                    (Some(input), midi) => {
+                        let plan = RecordingPlan::new(&self.session, input, schedule, destination)?;
+                        if let Some(midi) = midi {
+                            plan.with_midi(midi)?
+                        } else {
+                            plan
+                        }
+                    }
+                    (None, Some(midi)) => {
+                        RecordingPlan::midi(&self.session, midi, schedule, destination)?
+                    }
+                    (None, None) => {
+                        return Err(foil_audio::AudioError::Plan(
+                            "Arm a track before recording.",
+                        ));
+                    }
+                };
                 let id = engine.start_recording(plan)?;
                 Ok((id, frames))
             });
@@ -677,6 +968,8 @@ impl FoilApp {
                     origin: self.session.origin(),
                     revision: self.session.revision(),
                     tracks,
+                    midi_route: midi,
+                    midi_kept: None,
                     schedule,
                     rate_hz,
                     elapsed_frames: 0,
@@ -684,16 +977,25 @@ impl FoilApp {
                     stop_requested: false,
                 });
                 audio.follow = true;
+                if midi_track == Some(self.selected) && self.keyboard_performance() {
+                    self.focus_performance(window, cx);
+                }
                 self.sync_audio_status(cx);
                 self.ensure_audio_clock(cx);
                 cx.notify();
             }
-            Err(error) => self.recording_error(error.to_string(), cx),
+            Err(error) => self.recording_error(Notice::detail(m::INPUT_ERROR, error), cx),
         }
     }
 
     pub(crate) fn stop_live_recording(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Some(run) = &mut self.recording.run {
+        if self.recording.run.is_some() {
+            self.release_performance_notes(cx);
+            let run = self
+                .recording
+                .run
+                .as_mut()
+                .expect("recording run is present");
             if !run.stop_requested && !run.finishing {
                 run.stop_requested = true;
                 if let Some(engine) = self.audio.as_mut().and_then(|audio| audio.engine.as_mut()) {
@@ -725,23 +1027,36 @@ impl FoilApp {
             return;
         };
         run.finishing = true;
+        run.midi_kept = super::midi_kept_range(&result.midi_passes);
+        self.release_performance_notes(cx);
         let normal = matches!(
             result.end,
             RecordingEnd::Stopped | RecordingEnd::ScheduleEnded | RecordingEnd::SizeLimitReached
         );
         if !normal {
             self.clear_input_monitors();
-            self.report_stopped(&result, &result.end.to_string(), cx);
+            self.report_stopped(&result, m::end_reason(&result.end), cx);
             self.finish_recording(window, cx);
             return;
         }
-        if result.common_frames == 0 {
-            // The engine's normal completion removes only an empty run's own files and journal.
+        let longer_originals = result.midi_frames.is_some_and(|frames| {
+            !result.files.is_empty()
+                && (frames > result.common_frames
+                    || result
+                        .files
+                        .iter()
+                        .any(|file| file.frames > result.common_frames))
+        });
+        if result.common_frames == 0 && result.midi_passes.is_empty() {
+            // Empty runs are removed by the engine; disjoint mixed inputs are not empty.
+            if longer_originals {
+                self.report_stopped(&result, m::NO_COMMON_RANGE.into(), cx);
+            }
             self.finish_recording(window, cx);
             return;
         }
         if !self.result_matches(&result, window) {
-            self.report_stopped(&result, m::RESULT_CHANGED, cx);
+            self.report_stopped(&result, m::RESULT_CHANGED.into(), cx);
             self.finish_recording(window, cx);
             return;
         }
@@ -761,35 +1076,40 @@ impl FoilApp {
                     return None;
                 }
                 if !app.result_matches(&result, window) {
-                    app.report_stopped(&result, m::RESULT_CHANGED, cx);
+                    app.report_stopped(&result, m::RESULT_CHANGED.into(), cx);
                     app.finish_recording(window, cx);
                     return None;
                 }
                 let recoverable = result.registration.is_some();
-                let persist = (|| {
-                    let sources = sources?;
-                    let passes = result.passes.iter().copied().enumerate().map(|(ix, pass)| {
-                        let revision = result
-                            .revision
-                            .checked_add(ix as u64)
-                            .context("Recording revision overflowed")?;
-                        passes::command(result.origin, revision, result.rate_hz, pass, &sources)
-                    });
+                let persist = (|| -> Result<_, Notice> {
+                    let failure = |error: anyhow::Error| Notice::detail(m::FINISH_ERROR, error);
+                    let sources = sources.map_err(failure)?;
+                    let passes = passes::ordered(
+                        result.passes.iter().copied(),
+                        std::mem::take(&mut result.midi_passes),
+                        result.rate_hz,
+                        &sources,
+                    )
+                    .map_err(failure)?;
                     app.apply_recording_passes(passes, window, cx)?;
                     let registration = result
                         .registration
                         .take()
-                        .context("Missing recording registration")?;
-                    let snapshot = app.session.to_project_file()?;
+                        .context("Missing recording registration")
+                        .map_err(failure)?;
+                    let snapshot = app
+                        .session
+                        .to_project_file()
+                        .map_err(|error| failure(error.into()))?;
                     let project = app.document.path.clone();
                     app.document
                         .persist_recording_snapshot(snapshot, project.as_deref(), registration, cx)
-                        .map_err(|error| anyhow::anyhow!("{error}"))
+                        .map_err(crate::document::RecordingSnapshotFailure::notice)
                 })();
                 match persist {
                     Ok(persist) => Some(persist),
                     Err(error) => {
-                        app.show_stopped(&result, &format!("{error:#}"), recoverable, cx);
+                        app.show_stopped(&result, error, recoverable, cx);
                         if app.session.revision() != result.revision {
                             app.schedule_autosave(window, cx);
                         }
@@ -814,17 +1134,18 @@ impl FoilApp {
                     return;
                 }
                 match persisted {
-                    Ok(Ok(())) if result.end == RecordingEnd::SizeLimitReached => {
-                        app.show_stopped(&result, &result.end.to_string(), false, cx);
+                    Ok(Ok(())) if longer_originals => {
+                        app.show_stopped(&result, m::COMMON_RANGE.into(), false, cx);
+                    }
+                    Ok(Ok(()))
+                        if result.end == RecordingEnd::SizeLimitReached
+                            || result.midi_frames.is_some() =>
+                    {
+                        app.show_stopped(&result, m::end_reason(&result.end), false, cx);
                     }
                     Ok(Ok(())) => {}
-                    Ok(Err(error)) => app.show_stopped(&result, &error.to_string(), true, cx),
-                    Err(_) => app.show_stopped(
-                        &result,
-                        "Could not confirm the recording recovery snapshot.",
-                        true,
-                        cx,
-                    ),
+                    Ok(Err(error)) => app.show_stopped(&result, error.notice(), true, cx),
+                    Err(_) => app.show_stopped(&result, m::SNAPSHOT_UNCONFIRMED.into(), true, cx),
                 }
                 app.finish_recording(window, cx);
             })
@@ -841,10 +1162,19 @@ impl FoilApp {
                 && self.session.origin() == run.origin
                 && run.revision == result.revision
                 && self.session.revision() == run.revision
-                && result.files.len() == run.tracks.len()
+                && result.files.len() + usize::from(run.midi_route.is_some()) == run.tracks.len()
                 && run.tracks.iter().all(|&track| {
                     self.session.channel(track).is_some()
-                        && result.files.iter().any(|file| file.track.track() == track)
+                        && (run
+                            .midi_route
+                            .as_ref()
+                            .is_some_and(|route| route.track == track)
+                            || result.files.iter().any(|file| file.track.track() == track))
+                })
+                && result.midi_passes.iter().all(|pass| {
+                    run.midi_route
+                        .as_ref()
+                        .is_some_and(|route| route.track == pass.track)
                 })
         })
     }
@@ -852,7 +1182,11 @@ impl FoilApp {
     fn finish_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.recording.run = None;
         self.recording.result_task = None;
-        if self.error.as_deref() == Some(m::STOP_FIRST) {
+        if self
+            .error
+            .as_ref()
+            .is_some_and(|error| error.is(m::STOP_FIRST))
+        {
             self.error = None;
         }
         self.sync_audio_status(cx);
@@ -864,34 +1198,106 @@ impl FoilApp {
         cx.notify();
     }
 
-    fn report_stopped(&mut self, result: &RecordingResult, cause: &str, cx: &mut Context<Self>) {
+    fn report_stopped(&mut self, result: &RecordingResult, cause: Notice, cx: &mut Context<Self>) {
         self.show_stopped(result, cause, result.registration.is_some(), cx);
     }
 
     fn show_stopped(
         &mut self,
         result: &RecordingResult,
-        cause: &str,
+        cause: Notice,
         recoverable: bool,
         cx: &mut Context<Self>,
     ) {
-        let mut detail = format!("{cause}\n\n{}", m::original_location(&result.directory));
-        for file in &result.files {
-            let name = self.session.channel(file.track.track()).map_or_else(
-                || m::track_id(file.track.track()),
-                |channel| channel.name().to_owned(),
-            );
-            use std::fmt::Write as _;
-            write!(
-                detail,
-                "\n\n{name} · {}\n{}",
-                m::preserved(file.frames, result.rate_hz),
-                file.path.display()
+        let directory = result.directory.clone();
+        let rate_hz = result.rate_hz;
+        let files: Vec<_> = result
+            .files
+            .iter()
+            .map(|file| {
+                let track = file.track.track();
+                let name = self
+                    .session
+                    .channel(track)
+                    .map(|channel| channel.name().to_owned());
+                (track, name, file.frames, file.path.clone())
+            })
+            .collect();
+        let midi_kept = self
+            .recording
+            .run
+            .as_ref()
+            .and_then(|run| run.midi_kept.clone());
+        let midi = result
+            .midi_frames
+            .zip(
+                self.recording
+                    .run
+                    .as_ref()
+                    .and_then(|run| run.midi_route.clone()),
             )
-            .expect("writing to a string cannot fail");
-        }
+            .map(|(frames, route)| {
+                let name = self
+                    .session
+                    .channel(route.track)
+                    .map(|channel| channel.name().to_owned());
+                (frames, route, name)
+            });
         self.recording.report = Some(StoppedReport {
-            detail: detail.into(),
+            detail: Notice::formatted(move |locale| {
+                use std::fmt::Write as _;
+                let cause = cause.in_locale(locale);
+                let mut detail = format!("{cause}\n\n{}", m::original_location(locale, &directory));
+                for (track, name, frames, path) in &files {
+                    let name = name.as_deref().map_or_else(
+                        || std::borrow::Cow::Owned(m::track_id(locale, *track)),
+                        std::borrow::Cow::Borrowed,
+                    );
+                    write!(
+                        detail,
+                        "\n\n{name} · {}\n{}",
+                        m::preserved(locale, *frames, rate_hz),
+                        display_path(path)
+                    )
+                    .expect("writing to a string cannot fail");
+                }
+                if let Some((frames, route, name)) = &midi {
+                    let name = name.as_deref().map_or_else(
+                        || std::borrow::Cow::Owned(m::track_id(locale, route.track)),
+                        std::borrow::Cow::Borrowed,
+                    );
+                    write!(
+                        detail,
+                        "\n\n{name} · {}\n{}",
+                        m::midi_summary(locale, &route.source, route.mode),
+                        m::preserved(locale, *frames, rate_hz)
+                    )
+                    .expect("writing to a string cannot fail");
+                    if let Some((pulses, count)) = &midi_kept {
+                        let bar = |pulse| {
+                            let sixteenth = pulse / (MIDI_PPQ / 4);
+                            let label = transport::bar_position(
+                                (sixteenth / 16 + 1) as usize,
+                                (sixteenth / 4 % 4 + 1) as usize,
+                                (sixteenth % 4 + 1) as usize,
+                            );
+                            let offset = pulse % (MIDI_PPQ / 4);
+                            if offset == 0 {
+                                label
+                            } else {
+                                format!("{label}+{offset}")
+                            }
+                        };
+                        write!(
+                            detail,
+                            "\n{}",
+                            m::midi_preserved(locale, &bar(pulses.start), &bar(pulses.end), *count)
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
+                }
+                detail
+            }),
             recovery: recoverable.then(|| result.directory.clone()),
         });
         cx.notify();
@@ -900,8 +1306,8 @@ impl FoilApp {
 
 fn probe_live(result: &RecordingResult) -> anyhow::Result<Vec<(ChannelId, SourceInfo)>> {
     ensure!(
-        !result.passes.is_empty(),
-        "The recording contains no complete frames to apply."
+        !result.passes.is_empty() || !result.midi_passes.is_empty(),
+        "The recording contains no passes to apply."
     );
     result
         .files
@@ -915,7 +1321,7 @@ fn probe_live(result: &RecordingResult) -> anyhow::Result<Vec<(ChannelId, Source
                     && source.rate_hz() == result.rate_hz
                     && source.format() == PcmFormat::F32,
                 "The preserved file does not match the recording format: {}",
-                file.path.display()
+                display_path(&file.path)
             );
             Ok((id, source))
         })

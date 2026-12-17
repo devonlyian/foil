@@ -125,6 +125,14 @@ pub(crate) struct Mixer {
 }
 
 impl Mixer {
+    pub(crate) fn bank_start(&self) -> usize {
+        self.first
+    }
+
+    pub(crate) fn set_bank_start(&mut self, first: usize) {
+        self.first = first;
+    }
+
     pub(crate) fn overlay_open(&self) -> bool {
         self.overlay.is_some()
     }
@@ -171,6 +179,26 @@ impl DeviceSite {
 }
 
 impl FoilApp {
+    pub(crate) fn reveal_mix_channel(&mut self, id: ChannelId, window: &Window) {
+        let Some(index) = self
+            .session
+            .channels()
+            .iter()
+            .filter(|channel| channel.id() != ChannelId::Master)
+            .position(|channel| channel.id() == id)
+        else {
+            return;
+        };
+        let bank = Bank::new(
+            self.layout(window).work,
+            self.session.channels().len() - 1,
+            self.mixer.first,
+        );
+        if index < bank.first || index >= bank.first + bank.visible {
+            self.mixer.first = index.min(bank.last);
+        }
+    }
+
     pub(crate) fn channel_overview_open(&self, layout: Layout) -> bool {
         !self.mixer.overview_folded && layout.dock >= MIN_STRIP_HEIGHT + OVERVIEW
     }
@@ -221,7 +249,7 @@ impl FoilApp {
             .id("mixer-bank")
             .test_support()
             .role(Role::Group)
-            .aria_label(messages::MIX)
+            .aria_label(messages::MIX.text(cx))
             .size_full()
             .bg(colors.panel)
             .when(overview, |v| {
@@ -238,9 +266,13 @@ impl FoilApp {
             bank.first.saturating_sub(1)
         };
         let (id, icon, name) = if later {
-            ("mix-next", IconName::ChevronRight, m::SHOW_NEXT)
+            ("mix-next", IconName::ChevronRight, m::SHOW_NEXT.text(cx))
         } else {
-            ("mix-previous", IconName::ChevronLeft, m::SHOW_PREVIOUS)
+            (
+                "mix-previous",
+                IconName::ChevronLeft,
+                m::SHOW_PREVIOUS.text(cx),
+            )
         };
         let colors = palette(cx);
         row()
@@ -306,7 +338,7 @@ impl FoilApp {
                         )
                     })
                     .when(!id.is_source() && !master, |r| {
-                        r.child(div().text_color(colors.secondary).child(m::FX))
+                        r.child(div().text_color(colors.secondary).child(m::FX.text(cx)))
                     })
                     .child(div().text_ellipsis().child(label)),
             )
@@ -334,7 +366,7 @@ impl FoilApp {
 
         let demo = self.session.is_demo();
         if !demo {
-            strip = strip.child(self.parameter_row(Site::Strip, pan, m::PAN, cx));
+            strip = strip.child(self.parameter_row(Site::Strip, pan, m::PAN.text(cx), cx));
         } else if density == Density::Compact {
             strip = strip.child(
                 insert_row(colors, true)
@@ -427,7 +459,7 @@ impl FoilApp {
                     ),
                 );
             }
-            strip = strip.child(self.parameter_row(Site::Strip, pan, m::PAN, cx));
+            strip = strip.child(self.parameter_row(Site::Strip, pan, m::PAN.text(cx), cx));
         }
         let (levels, holds, peak, description, connected, clipped) =
             if let Some(audio) = &self.audio {
@@ -438,8 +470,18 @@ impl FoilApp {
                 (
                     levels,
                     holds,
-                    m::sample_peak(connected, meter.number_db()),
-                    m::sample_meter_description(channel.name(), holds, connected, meter.clipped),
+                    m::sample_peak(
+                        crate::messages::Locale::get(cx),
+                        connected,
+                        meter.number_db(),
+                    ),
+                    m::sample_meter_description(
+                        crate::messages::Locale::get(cx),
+                        channel.name(),
+                        holds,
+                        connected,
+                        meter.clipped,
+                    ),
                     connected,
                     meter.clipped,
                 )
@@ -450,8 +492,8 @@ impl FoilApp {
                     levels,
                     channel
                         .peak_dbfs()
-                        .map_or_else(|| m::SILENCE.into(), m::peak),
-                    m::meter_description(channel.name(), levels),
+                        .map_or_else(|| m::SILENCE.text(cx).into(), m::peak),
+                    m::meter_description(crate::messages::Locale::get(cx), channel.name(), levels),
                     true,
                     false,
                 )
@@ -470,12 +512,12 @@ impl FoilApp {
             .when(connected, |d| {
                 d.child(div().text_color(colors.secondary).child(if demo && master {
                     if limiter_bypassed {
-                        m::LIMITER_BYPASSED
+                        m::LIMITER_BYPASSED.text(cx)
                     } else {
-                        m::LIMITER_SHORT
+                        m::LIMITER_SHORT.text(cx)
                     }
                 } else {
-                    m::LEVEL_UNIT
+                    m::LEVEL_UNIT.text(cx)
                 }))
             })
             .when(demo, |d| {
@@ -489,7 +531,8 @@ impl FoilApp {
                 )
             })
             .when(!demo, |d| {
-                let label = m::clip_latch(channel.name(), clipped);
+                let label =
+                    m::clip_latch(crate::messages::Locale::get(cx), channel.name(), clipped);
                 let latch_id = channel_id("mix-clip-latch", id);
                 let focus = keyed_focus(latch_id.clone(), true, window, cx);
                 d.child(
@@ -547,7 +590,11 @@ impl FoilApp {
                                 })
                             }),
                     )
-                    .child(div().text_color(colors.secondary).child(m::GAIN_UNIT)),
+                    .child(
+                        div()
+                            .text_color(colors.secondary)
+                            .child(m::GAIN_UNIT.text(cx)),
+                    ),
             )
             .child(
                 row()
@@ -576,7 +623,7 @@ impl FoilApp {
             (
                 "solo",
                 "S",
-                track_copy::SOLO,
+                track_copy::SOLO.text(cx),
                 self.session.solo(id),
                 colors.solo,
                 colors.on_signal,
@@ -585,20 +632,40 @@ impl FoilApp {
             (
                 "mute",
                 "M",
-                track_copy::MUTE,
+                track_copy::MUTE.text(cx),
                 self.session.muted(id),
                 colors.danger,
                 colors.on_danger,
             )
         };
-        let desc = m::panel_title(channel.name(), name);
-        button(SharedString::from(format!("{region}-{key}-{id:?}")), label)
+        use foil_project::review::music::{ChannelProperty, MusicChangeKey};
+        let property = if solo {
+            ChannelProperty::Solo
+        } else {
+            ChannelProperty::Mute
+        };
+        let proposed = self.comparison_parameter_mark(MusicChangeKey::Channel(id, property), cx);
+        let mut desc = m::panel_title(channel.name(), name);
+        if let Some(mark) = &proposed {
+            desc.push_str(" · ");
+            desc.push_str(mark);
+        }
+        let glyph: SharedString = match (proposed.is_some(), solo) {
+            (true, true) => "SΔ",
+            (true, false) => "MΔ",
+            (false, _) => label,
+        }
+        .into();
+        button(SharedString::from(format!("{region}-{key}-{id:?}")), glyph)
             .accessibility_label(desc.clone())
             .tooltip(desc)
             .toggled(active)
             .selected(active)
             .when(active, |b| {
                 b.bg(fill).text_color(ink).font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(proposed.is_some(), |b| {
+                b.border_1().border_dashed().border_color(colors.ink)
             })
             .on_click(cx.listener(move |app, _, window, cx| {
                 let command = if solo {
@@ -625,9 +692,15 @@ impl FoilApp {
             let route = self.audio_route(channel);
             let label = if let Some(clip) = self.selected_clip()
                 && let Some(gain) = self.value(clip.param())
-                && let Some((metadata, bounds)) = self.audio_source_detail(clip)
+                && let Some((metadata, bounds)) = self.audio_source_detail(clip, cx)
             {
-                m::overview_source(&route, &metadata, &bounds, gain)
+                m::overview_source(
+                    crate::messages::Locale::get(cx),
+                    &route,
+                    &metadata,
+                    &bounds,
+                    gain,
+                )
             } else {
                 route
             };
@@ -642,7 +715,7 @@ impl FoilApp {
                     icon_button(
                         "channel-overview",
                         IconName::ChevronDown,
-                        messages::CHANNEL_OVERVIEW,
+                        messages::CHANNEL_OVERVIEW.text(cx),
                     )
                     .aria_expanded(true)
                     .on_click(cx.listener(|app, _, window, cx| {
@@ -691,7 +764,8 @@ impl FoilApp {
                     .child(self.bypass_button(DeviceSite::Overview, channel, device, cx)),
             );
         }
-        let tag = eq.and_then(track_copy::review_block);
+        let tag =
+            eq.and_then(|row| track_copy::review_block(crate::messages::Locale::get(cx), row));
         row()
             .h(unit(OVERVIEW))
             .flex_none()
@@ -703,7 +777,7 @@ impl FoilApp {
                 icon_button(
                     "channel-overview",
                     IconName::ChevronDown,
-                    messages::CHANNEL_OVERVIEW,
+                    messages::CHANNEL_OVERVIEW.text(cx),
                 )
                 .aria_expanded(true)
                 .on_click(cx.listener(|app, _, window, cx| {
@@ -711,7 +785,7 @@ impl FoilApp {
                     app.focus.focus(window, cx);
                 })),
             )
-            .child(div().child(messages::CHANNEL_OVERVIEW))
+            .child(div().child(messages::CHANNEL_OVERVIEW.text(cx)))
             .child(
                 div()
                     .id(owner_id)
@@ -722,7 +796,7 @@ impl FoilApp {
             )
             .child(
                 route.child(route_arrow(colors)).children(
-                    self.route_destination(id)
+                    self.route_destination(id, cx)
                         .map(|label| div().whitespace_nowrap().child(label)),
                 ),
             )
@@ -750,15 +824,20 @@ impl FoilApp {
         }
     }
 
-    fn audio_source_detail(&self, clip: &Clip) -> Option<(String, String)> {
+    fn audio_source_detail(&self, clip: &Clip, cx: &App) -> Option<(String, String)> {
         let Material::Wav(id) = clip.material() else {
             return None;
         };
         let media = self.session.media(*id)?.fingerprint();
         let time = Time::from_frames(media.total_frames(), media.rate_hz()).ok()?;
         Some((
-            m::source_info(media.rate_hz(), media.channels(), time),
-            m::clip_source(clip.source_time_range()?),
+            m::source_info(
+                crate::messages::Locale::get(cx),
+                media.rate_hz(),
+                media.channels(),
+                time,
+            ),
+            m::clip_source(crate::messages::Locale::get(cx), clip.source_time_range()?),
         ))
     }
 
@@ -777,7 +856,7 @@ impl FoilApp {
         let name_id = channel_id("inspector-channel", id);
         let owner = keyed_focus(name_id.clone(), false, window, cx);
         let name = SharedString::from(channel.shared_name());
-        let mut routing = section(m::INSERTS, colors);
+        let mut routing = section(m::INSERTS.text(cx), colors);
         for (ix, device) in channel.inserts().iter().copied().enumerate() {
             routing = routing.child(
                 row()
@@ -799,10 +878,10 @@ impl FoilApp {
                     .child(self.bypass_button(DeviceSite::Inspector, channel, device, cx)),
             );
             if let Some(change) = eq.filter(|_| device == DeviceId::Eq) {
-                routing = routing.child(self.eq_summary(change, colors));
+                routing = routing.child(self.eq_summary(change, colors, cx));
             }
         }
-        let mut sends = section(m::SENDS, colors);
+        let mut sends = section(m::SENDS.text(cx), colors);
         for &(destination, _) in channel.sends() {
             if let Some(destination) = self.session.channel(destination) {
                 sends = sends.child(self.parameter_row(
@@ -821,29 +900,31 @@ impl FoilApp {
                         .justify_between()
                         .child(div().text_color(colors.secondary).child(channel.input()))
                         .child(route_arrow(colors))
-                        .children(self.route_destination(id)),
+                        .children(self.route_destination(id, cx)),
                 )
                 .child(routing.when(channel.inserts().is_empty(), |v| {
-                    v.child(empty_slot(colors))
+                    v.child(empty_slot(colors, cx))
                 }))
-                .child(sends.when(channel.sends().is_empty(), |v| v.child(empty_slot(colors))));
+                .child(sends.when(channel.sends().is_empty(), |v| {
+                    v.child(empty_slot(colors, cx))
+                }));
         } else {
             content = content.child(
                 div()
                     .text_color(colors.secondary)
                     .child(self.audio_route(channel)),
             );
-            if matches!(id, ChannelId::Audio(_)) {
+            if channel.is_audio_track() {
                 use crate::messages::recording as rec;
                 let route = self.recording.track(id).map_or_else(
-                    || rec::NO_ROUTE.to_owned(),
-                    |mapping| rec::route(mapping.route()),
+                    || rec::NO_ROUTE.text(cx).to_owned(),
+                    |mapping| rec::route(crate::messages::Locale::get(cx), mapping.route()),
                 );
                 content = content.child(
-                    section(rec::RECORDING_INPUT, colors)
+                    section(rec::RECORDING_INPUT.text(cx), colors)
                         .child(div().text_color(colors.secondary).child(route))
                         .child(
-                            button("inspector-recording-setup", rec::SETUP)
+                            button("inspector-recording-setup", rec::SETUP.text(cx))
                                 .tab_stop(true)
                                 .disabled(self.recording_busy())
                                 .on_click(cx.listener(move |app, _, w, cx| {
@@ -858,14 +939,15 @@ impl FoilApp {
             .as_ref()
             .and_then(|editing| editing.selection.as_ref());
         if let Some(Selection::Range { tracks, time }) = clip_selection {
-            let (count, bounds) = m::time_range(tracks.len(), time);
+            let (count, bounds) =
+                m::time_range(crate::messages::Locale::get(cx), tracks.len(), time);
             content = content.child(
-                section(m::TIME_RANGE, colors).child(
+                section(m::TIME_RANGE.text(cx), colors).child(
                     column()
                         .id("inspector-time-range")
                         .test_support()
                         .role(Role::Label)
-                        .aria_label(format!("{} · {count} · {bounds}", m::TIME_RANGE))
+                        .aria_label(format!("{} · {count} · {bounds}", m::TIME_RANGE.text(cx)))
                         .text_color(colors.secondary)
                         .child(count)
                         .child(div().font_family(MONO).child(bounds)),
@@ -874,21 +956,25 @@ impl FoilApp {
         } else if let Some(clip) = self.selected_clip() {
             let beats = clip.beat_range(self.session.tempo());
             let value = if clip.is_audio() {
-                editor::CLIP_GAIN
+                editor::CLIP_GAIN.text(cx)
             } else {
-                editor::VELOCITY_SCALE
+                editor::VELOCITY_SCALE.text(cx)
             };
             content = content.child(
-                section(m::CLIP, colors)
+                section(m::CLIP.text(cx), colors)
                     .child(key_value(
                         clip.shared_name(),
-                        format!("{} {}", m::BARS, m::clip_bars(beats.start, beats.end)),
+                        format!(
+                            "{} {}",
+                            m::BARS.text(cx),
+                            m::clip_bars(beats.start, beats.end)
+                        ),
                         colors,
                     ))
                     .when_some(
                         match clip_selection {
                             Some(Selection::Clips(ids)) if ids.len() > 1 => {
-                                Some(m::primary_clip(ids.len()))
+                                Some(m::primary_clip(crate::messages::Locale::get(cx), ids.len()))
                             }
                             _ => None,
                         },
@@ -904,28 +990,44 @@ impl FoilApp {
                             )
                         },
                     )
-                    .when_some(self.audio_source_detail(clip), |d, (metadata, bounds)| {
-                        d.child(div().text_color(colors.secondary).child(metadata))
-                            .child(
-                                div()
-                                    .id("inspector-clip-source")
-                                    .test_support()
-                                    .role(Role::Label)
-                                    .aria_label(bounds.clone())
-                                    .text_color(colors.secondary)
-                                    .child(bounds),
-                            )
+                    .when_some(
+                        self.audio_source_detail(clip, cx),
+                        |d, (metadata, bounds)| {
+                            d.child(div().text_color(colors.secondary).child(metadata))
+                                .child(
+                                    div()
+                                        .id("inspector-clip-source")
+                                        .test_support()
+                                        .role(Role::Label)
+                                        .aria_label(bounds.clone())
+                                        .text_color(colors.secondary)
+                                        .child(bounds),
+                                )
+                        },
+                    )
+                    .when_some(self.piano_event_summary(clip, cx), |section, summary| {
+                        section.child(
+                            div()
+                                .id("inspector-midi-event")
+                                .test_support()
+                                .role(Role::Label)
+                                .aria_label(summary.clone())
+                                .text_color(colors.secondary)
+                                .child(summary),
+                        )
                     })
-                    .child(self.parameter_row(Site::Inspector, clip.param(), value, cx)),
+                    .child(self.parameter_row(Site::Inspector, clip.param(), value, cx))
+                    .children(self.fade_properties(clip, &cx.weak_entity(), cx)),
             );
         } else {
             let label = if self.time.first_clip(id).is_some() {
-                m::NO_CLIP_SELECTED
+                m::NO_CLIP_SELECTED.text(cx)
             } else {
-                m::NO_CLIP
+                m::NO_CLIP.text(cx)
             };
             content = content.child(
-                section(m::CLIP, colors).child(div().text_color(colors.secondary).child(label)),
+                section(m::CLIP.text(cx), colors)
+                    .child(div().text_color(colors.secondary).child(label)),
             );
         }
         column()
@@ -948,11 +1050,11 @@ impl FoilApp {
                             .id("inspector-heading")
                             .test_support()
                             .role(Role::Heading)
-                            .aria_label(messages::INSPECTOR)
+                            .aria_label(messages::INSPECTOR.text(cx))
                             .flex_none()
                             .font_family(TITLE)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(messages::INSPECTOR),
+                            .child(messages::INSPECTOR.text(cx)),
                     )
                     .child(
                         div()
@@ -980,10 +1082,15 @@ impl FoilApp {
                             .child(self.parameter_row(
                                 Site::Inspector,
                                 Param::Gain(id),
-                                m::GAIN,
+                                m::GAIN.text(cx),
                                 cx,
                             ))
-                            .child(self.parameter_row(Site::Inspector, Param::Pan(id), m::PAN, cx)),
+                            .child(self.parameter_row(
+                                Site::Inspector,
+                                Param::Pan(id),
+                                m::PAN.text(cx),
+                                cx,
+                            )),
                     )
                     .flex_1()
                     .min_h_0()
@@ -1023,10 +1130,10 @@ impl FoilApp {
             .child(self.slider(site, param, false, cx))
     }
 
-    fn route_destination(&self, id: ChannelId) -> Option<SharedString> {
-        self.session
-            .channel(ChannelId::Master)
-            .map(|master| m::destination(id, master.name()).into())
+    fn route_destination(&self, id: ChannelId, cx: &App) -> Option<SharedString> {
+        self.session.channel(ChannelId::Master).map(|master| {
+            m::destination(crate::messages::Locale::get(cx), id, master.name()).into()
+        })
     }
 
     fn slot_button(
@@ -1070,8 +1177,16 @@ impl FoilApp {
         } else {
             format!("S{count}")
         };
-        let accessible = m::slot_list_name(channel.name(), inserts, count);
-        let tooltip = eq.map_or_else(|| accessible.clone(), track_copy::review_description);
+        let accessible = m::slot_list_name(
+            crate::messages::Locale::get(cx),
+            channel.name(),
+            inserts,
+            count,
+        );
+        let tooltip = eq.map_or_else(
+            || accessible.clone(),
+            |row| track_copy::review_description(crate::messages::Locale::get(cx), row),
+        );
         let fallback = fallback.clone();
         let b = button(button_id, label)
             .xsmall()
@@ -1125,7 +1240,7 @@ impl FoilApp {
             keyed_focus(button_id.clone(), true, window, cx)
         };
         let opened = self.mixer.shows(id, kind);
-        let accessible = m::open_device(channel.name(), device);
+        let accessible = m::open_device(crate::messages::Locale::get(cx), channel.name(), device);
         let label = if let Some(change) = eq {
             m::eq_short(change, room_for_value)
         } else if site == DeviceSite::Strip {
@@ -1133,7 +1248,10 @@ impl FoilApp {
         } else {
             format!("{}…", device.name())
         };
-        let tooltip = eq.map_or_else(|| accessible.clone(), track_copy::review_description);
+        let tooltip = eq.map_or_else(
+            || accessible.clone(),
+            |row| track_copy::review_description(crate::messages::Locale::get(cx), row),
+        );
         let fallback = fallback.cloned();
         let b = button(button_id, label)
             .when(site == DeviceSite::Strip, |b| {
@@ -1174,7 +1292,12 @@ impl FoilApp {
         let id = channel.id();
         let bypassed = self.session.bypassed(id, device);
         let colors = palette(cx);
-        let accessible = m::device_action(channel.name(), device, bypassed);
+        let accessible = m::device_action(
+            crate::messages::Locale::get(cx),
+            channel.name(),
+            device,
+            bypassed,
+        );
         let icon = if bypassed {
             IconName::PowerOff
         } else {
@@ -1194,16 +1317,28 @@ impl FoilApp {
                 .when(site == DeviceSite::Strip, |b| {
                     b.rounded_none().border_l_1().border_color(colors.outline)
                 }),
-            DeviceSite::Dialog => button(button_id, if bypassed { m::ENABLE } else { m::BYPASS })
-                .icon(icon)
-                .px_2(),
-            DeviceSite::Inspector | DeviceSite::Slots => {
-                button(button_id, if bypassed { m::OFF } else { m::ON })
-                    .w_6()
-                    .px_0()
-                    .flex_none()
-                    .bg(colors.control)
-            }
+            DeviceSite::Dialog => button(
+                button_id,
+                if bypassed {
+                    m::ENABLE.text(cx)
+                } else {
+                    m::BYPASS.text(cx)
+                },
+            )
+            .icon(icon)
+            .px_2(),
+            DeviceSite::Inspector | DeviceSite::Slots => button(
+                button_id,
+                if bypassed {
+                    m::OFF.text(cx)
+                } else {
+                    m::ON.text(cx)
+                },
+            )
+            .w_6()
+            .px_0()
+            .flex_none()
+            .bg(colors.control),
         };
         b.accessibility_label(accessible.clone())
             .tooltip(accessible)
@@ -1215,16 +1350,16 @@ impl FoilApp {
             }))
     }
 
-    fn eq_summary(&self, change: Row, colors: Palette) -> Div {
+    fn eq_summary(&self, change: Row, colors: Palette, cx: &App) -> Div {
         let id = change.proposed.channel;
-        let eq_value = m::eq_range_value(change);
+        let eq_value = m::eq_range_value(crate::messages::Locale::get(cx), change);
         let displayed = track_copy::db(change.current_db);
         let p = if change.active {
             colors.ink
         } else {
             colors.secondary
         };
-        let note = track_copy::review_block(change);
+        let note = track_copy::review_block(crate::messages::Locale::get(cx), change);
         column()
             .gap_1()
             .pl_1()
@@ -1250,15 +1385,15 @@ impl FoilApp {
                     ),
             )
             .child(key_value(
-                m::WORKING_RANGE,
+                m::WORKING_RANGE.text(cx),
                 track_copy::db(change.working_db),
                 colors,
             ))
             .child(key_value(
                 if change.active {
-                    m::PREVIEW_AT_PLAYHEAD
+                    m::PREVIEW_AT_PLAYHEAD.text(cx)
                 } else {
-                    m::AT_PLAYHEAD
+                    m::AT_PLAYHEAD.text(cx)
                 },
                 displayed,
                 colors,
@@ -1367,15 +1502,14 @@ impl FoilApp {
                                 window,
                                 cx,
                             ))
-                            .child(
-                                div()
-                                    .text_color(colors.secondary)
-                                    .child(m::device_status(self.session.bypassed(id, device))),
-                            )
+                            .child(div().text_color(colors.secondary).child(m::device_status(
+                                crate::messages::Locale::get(cx),
+                                self.session.bypassed(id, device),
+                            )))
                             .child(self.bypass_button(DeviceSite::Slots, channel, device, cx)),
                     );
                 }
-                m::panel_title(channel.name(), m::INSERTS)
+                m::panel_title(channel.name(), m::INSERTS.text(cx))
             }
             OverlayKind::Sends => {
                 for &(destination, _) in channel.sends() {
@@ -1388,14 +1522,14 @@ impl FoilApp {
                         ));
                     }
                 }
-                m::panel_title(channel.name(), m::SENDS)
+                m::panel_title(channel.name(), m::SENDS.text(cx))
             }
             OverlayKind::Device(device) => {
                 let bypassed = self.session.bypassed(id, device);
                 let status = if device == DeviceId::Eq && bypassed {
-                    m::EQ_BYPASSED
+                    m::EQ_BYPASSED.text(cx)
                 } else {
-                    m::device_status(bypassed)
+                    m::device_status(crate::messages::Locale::get(cx), bypassed)
                 };
                 body = body.child(
                     row()
@@ -1412,16 +1546,24 @@ impl FoilApp {
                             .find(|change| change.proposed.channel == id)
                     })
                 {
-                    body = body.child(self.eq_details(change, colors));
+                    body = body.child(self.eq_details(change, colors, cx));
                 }
-                body = body.child(div().text_color(colors.secondary).child(m::VISUAL_DEVICE));
+                body = body.child(
+                    div()
+                        .text_color(colors.secondary)
+                        .child(m::VISUAL_DEVICE.text(cx)),
+                );
                 m::device_name(channel.name(), device)
             }
         };
         let back = matches!(overlay.kind, OverlayKind::Device(_)) && overlay.return_slot.is_some();
         let close = button(
             "mixer-overlay-close",
-            if back { m::BACK_TO_INSERTS } else { m::CLOSE },
+            if back {
+                m::BACK_TO_INSERTS.text(cx)
+            } else {
+                m::CLOSE.text(cx)
+            },
         )
         .on_click(cx.listener(|app, _, window, cx| {
             app.dismiss_mixer(window, cx);
@@ -1467,7 +1609,7 @@ impl FoilApp {
         )
     }
 
-    fn eq_details(&self, change: Row, colors: Palette) -> Div {
+    fn eq_details(&self, change: Row, colors: Palette, cx: &App) -> Div {
         let p = if change.active {
             colors.ink
         } else {
@@ -1479,26 +1621,30 @@ impl FoilApp {
         }
         column()
             .gap_1()
-            .child(key_value(m::BARS, m::REVIEW_BARS, colors))
+            .child(key_value(m::BARS.text(cx), m::REVIEW_BARS.text(cx), colors))
             .child(key_value(
                 m::eq_band(change),
-                format!("{} · {}", m::WORKING_RANGE, db(change.working_db)),
+                format!("{} · {}", m::WORKING_RANGE.text(cx), db(change.working_db)),
                 colors,
             ))
             .when(change.status == Status::Pending, |v| {
-                v.child(key_value(m::PROPOSED_RANGE, db(change.proposed.db), colors))
+                v.child(key_value(
+                    m::PROPOSED_RANGE.text(cx),
+                    db(change.proposed.db),
+                    colors,
+                ))
             })
             .when(change.status == Status::Applied, |v| {
-                v.child(div().child(m::eq_range_value(change)))
+                v.child(div().child(m::eq_range_value(crate::messages::Locale::get(cx), change)))
             })
             .child(
                 row()
                     .justify_between()
                     .text_color(p)
                     .child(if change.active {
-                        m::PREVIEW_AT_PLAYHEAD
+                        m::PREVIEW_AT_PLAYHEAD.text(cx)
                     } else {
-                        m::AT_PLAYHEAD
+                        m::AT_PLAYHEAD.text(cx)
                     })
                     .child(div().font_family(MONO).child(db(change.current_db))),
             )
@@ -1506,10 +1652,17 @@ impl FoilApp {
                 v.child(
                     div()
                         .text_color(colors.secondary)
-                        .child(track_copy::review_description(change)),
+                        .child(track_copy::review_description(
+                            crate::messages::Locale::get(cx),
+                            change,
+                        )),
                 )
             })
-            .child(div().text_color(colors.secondary).child(m::EQ_WRITE_SCOPE))
+            .child(
+                div()
+                    .text_color(colors.secondary)
+                    .child(m::EQ_WRITE_SCOPE.text(cx)),
+            )
     }
 }
 
@@ -1616,8 +1769,8 @@ fn slot_number(ix: usize, colors: Palette) -> Div {
         .child((ix + 1).to_string())
 }
 
-fn empty_slot(colors: Palette) -> Div {
-    div().text_color(colors.secondary).child(m::EMPTY)
+fn empty_slot(colors: Palette, cx: &App) -> Div {
+    div().text_color(colors.secondary).child(m::EMPTY.text(cx))
 }
 
 fn key_value(

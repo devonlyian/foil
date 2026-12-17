@@ -161,7 +161,7 @@ fn a_pass_replaces_only_its_tracks_and_preserves_original_gain_and_source() {
         assert_eq!(original.media(), media(before));
     }
     let snapshot = session.to_project_file().unwrap();
-    let lanes = session.takes.clone();
+    let lanes = session.takes().to_vec();
     session.execute(Command::Undo).unwrap();
     let undone = Session::from_project_file(initial, None, vec![None; 3]).unwrap();
     assert_eq!(
@@ -216,8 +216,8 @@ fn invalid_or_stale_second_track_cannot_commit_any_part_of_a_pass() {
             EditError::InvalidRecordingTrack(ChannelId::Master),
         ),
         (
-            RecordedTrack::new(ChannelId::Audio(999), valid.clone(), at(0)),
-            EditError::InvalidRecordingTrack(ChannelId::Audio(999)),
+            RecordedTrack::new(ChannelId::Track(999), valid.clone(), at(0)),
+            EditError::InvalidRecordingTrack(ChannelId::Track(999)),
         ),
         (
             RecordedTrack::new(b, valid.clone(), at(1)),
@@ -282,7 +282,7 @@ fn malformed_link_sets_and_take_id_exhaustion_change_nothing() {
         (vec![a], true),
         (vec![a, b, a], false),
         (vec![a, ChannelId::Master], true),
-        (vec![a, ChannelId::Audio(u64::MAX)], true),
+        (vec![a, ChannelId::Track(u64::MAX)], true),
     ] {
         let expected = || {
             if invalid_link {
@@ -377,12 +377,12 @@ fn linked_comp_uses_ordinals_in_creation_order_and_rejects_every_incomplete_targ
         .iter()
         .position(|media| media.id() == offline)
         .unwrap();
-    session.media[ix].offline = true;
+    Arc::make_mut(&mut session.media)[ix].offline = true;
     let select = linked(&session, a2, at(2)..at(3));
     let error = session.preview_comp(&select).unwrap_err();
     assert!(error.to_string().contains("Take 2 on C is offline"));
     assert_eq!(session.execute(Command::Comp(select)), Err(error));
-    session.media[ix].offline = false;
+    Arc::make_mut(&mut session.media)[ix].offline = false;
     assert_eq!(session.to_project_file().unwrap(), snapshot);
     assert_eq!(session.revision(), revision);
 

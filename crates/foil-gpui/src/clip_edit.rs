@@ -29,11 +29,11 @@ pub(crate) enum Tool {
 }
 
 impl Tool {
-    pub(crate) fn label(self) -> &'static str {
+    pub(crate) fn label(self, cx: &App) -> &'static str {
         match self {
-            Self::Pointer => m::POINTER,
-            Self::Range => m::RANGE,
-            Self::Split => m::SPLIT,
+            Self::Pointer => m::POINTER.text(cx),
+            Self::Range => m::RANGE.text(cx),
+            Self::Split => m::SPLIT.text(cx),
         }
     }
 }
@@ -288,8 +288,12 @@ impl FoilApp {
             .selection
             .as_ref()
             .filter(|selection| match selection {
-                Selection::Clips(ids) => !ids.is_empty(),
-                Selection::Range { tracks, time } => self.time.range_contains_audio(tracks, time),
+                Selection::Clips(ids) => ids.iter().any(|&id| {
+                    self.time
+                        .clip(id)
+                        .is_some_and(|clip| clip.time_range().is_some())
+                }),
+                Selection::Range { tracks, time } => self.time.range_contains_clips(tracks, time),
             })
     }
 
@@ -551,7 +555,7 @@ impl FoilApp {
     }
 
     fn report_clip_error(&mut self, error: EditError, cx: &mut Context<Self>) {
-        self.error = Some(error.to_string().into());
+        self.error = Some(crate::messages::notice!(m::edit_error, captured_error = error => ref));
         cx.notify();
     }
 }

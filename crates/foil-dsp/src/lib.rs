@@ -1,7 +1,9 @@
-//! WAV I/O, sample-rate conversion, waveform peaks, and metronome sounds.
+//! WAV I/O, sample-rate conversion, waveform peaks, loudness, metronome, and piano synthesis.
 
 pub mod click;
+pub mod loudness;
 pub mod peaks;
+pub mod piano;
 pub mod resample;
 pub mod wav;
 

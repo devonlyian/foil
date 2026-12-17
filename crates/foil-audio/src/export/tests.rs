@@ -3,11 +3,12 @@ use std::{fs, path::Path};
 use foil_dsp::wav::{SampleFormat, WavInfo, WavReader};
 use foil_project::session::{
     ChannelId, Command, CompSelection, Param, PcmFormat, Placement, RecordedPass, RecordedTrack,
+    midi::{MidiClipInput, NoteInput},
     storage::{read_project, write_recovery},
 };
 
 use super::*;
-use crate::project::tests::*;
+use crate::{project::tests::*, streaming::PAGE_FRAMES};
 
 fn settings(range: Option<Range<Time>>, rate_hz: u32, depth: ExportDepth) -> ExportSettings {
     ExportSettings {
@@ -76,6 +77,33 @@ fn session_with(sources: Vec<foil_project::session::SourceInfo>) -> Session {
 }
 
 #[test]
+fn fade_export_matches_seek_at_both_rates_without_mutating_wav_sources() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let dir = tempfile::tempdir().unwrap();
+    let (session, _, originals) = fade_project(dir.path());
+    let hash = |path: &Path| {
+        let mut digest = DefaultHasher::new();
+        fs::read(path).unwrap().hash(&mut digest);
+        digest.finish()
+    };
+    let before = originals.each_ref().map(|path| hash(path));
+    for hz in [44_100, 48_000] {
+        let start = Time::from_frames(1991, RATE_HZ).unwrap();
+        let stop = Time::from_frames(2157, RATE_HZ).unwrap();
+        let path = dir.path().join(format!("fade-{hz}.wav"));
+        let export = settings(Some(start..stop), hz, ExportDepth::Float32);
+        run(job(&session, &export), &path).unwrap();
+        let first = start.frame_at(hz).unwrap();
+        let frames = (stop.frame_at(hz).unwrap() - first) as usize;
+        assert_audio(
+            &read_wav(&path).1,
+            &render_from(&session, hz, first)[..frames],
+        );
+    }
+    assert_eq!(originals.each_ref().map(|path| hash(path)), before);
+}
+
+#[test]
 fn float_export_matches_playback_at_44_1_and_48_khz() {
     let dir = tempfile::tempdir().unwrap();
     let a = write_wav(&dir.path().join("a.wav"), 44_100, 22_050, ramp);
@@ -106,6 +134,57 @@ fn float_export_matches_playback_at_44_1_and_48_khz() {
         assert_eq!(summary.frame_count, frames);
         assert!(!summary.clipped());
         assert_audio(&exported, &render_from(&session, hz, 0));
+    }
+}
+
+#[test]
+fn midi_wav_export_uses_the_same_partial_render_and_mix() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = write_wav(&dir.path().join("guide.wav"), RATE_HZ, RATE_HZ, |_| {
+        [4096, -8192]
+    });
+    let guide = session_with(vec![wav.clone()]);
+    let mut session = session_with(vec![wav]);
+    add_piano(
+        &mut session,
+        MidiClipInput::new(
+            "Piano",
+            0,
+            1920,
+            vec![NoteInput::new(0, 69, 0, 1440, 127)],
+            vec![],
+        ),
+    );
+    let tracks = sources(&session);
+    for hz in [44_100, 48_000] {
+        let first = 4097;
+        let last = 20_000;
+        let at = |frame| Time::from_frames(frame, hz).unwrap();
+        let settings = settings(Some(at(first)..at(last)), hz, ExportDepth::Float32);
+        let path = dir.path().join(format!("piano {hz}.wav"));
+        let baseline = render_from(&session, hz, 0);
+        run(job(&session, &settings), &path).unwrap();
+        assert_audio(&read_wav(&path).1, &baseline[first as usize..last as usize]);
+        assert!(baseline.iter().any(|frame| (*frame)[0] != 0.125));
+
+        session.execute(Command::Mute(tracks[1])).unwrap();
+        run(job(&session, &settings), &path).unwrap();
+        let guide_pcm = render_from(&guide, hz, first);
+        assert_audio(&read_wav(&path).1, &guide_pcm[..(last - first) as usize]);
+        session.execute(Command::Mute(tracks[1])).unwrap();
+
+        session.execute(Command::Solo(tracks[1])).unwrap();
+        run(job(&session, &settings), &path).unwrap();
+        for ((solo, mixed), guide) in read_wav(&path)
+            .1
+            .into_iter()
+            .zip(&baseline[first as usize..last as usize])
+            .zip(guide_pcm)
+        {
+            assert!((solo[0] + guide[0] - mixed[0]).abs() <= 1e-6);
+            assert!((solo[1] + guide[1] - mixed[1]).abs() <= 1e-6);
+        }
+        session.execute(Command::Solo(tracks[1])).unwrap();
     }
 }
 
@@ -189,11 +268,30 @@ fn only_the_active_comp_plays_and_exports_after_reopening() {
     let exported = dir.path().join("comp.wav");
     run(job(&restored, &settings), &exported).unwrap();
     let (_, samples) = read_wav(&exported);
-    assert_eq!(samples[..cut as usize], vec![[0.25, -0.125]; cut as usize]);
+    let [fade] = restored.crossfades() else {
+        panic!("the comp transition must survive reload")
+    };
     assert_eq!(
-        samples[cut as usize..],
-        vec![[0.5, -0.25]; (LENGTH - cut) as usize]
+        Time::from_ticks(fade.before_ticks)
+            .frame_at(RATE_HZ)
+            .unwrap(),
+        cut
     );
+    assert_eq!(
+        Time::from_ticks(fade.after_ticks)
+            .frame_at(RATE_HZ)
+            .unwrap(),
+        240 - cut
+    );
+    // The 113-frame left body shifts the full 5 ms transition toward the right.
+    let expected: Vec<_> = (0..LENGTH)
+        .map(|frame| {
+            let phase = std::f64::consts::FRAC_PI_2 * frame.min(239) as f64 / 239.;
+            let value = (0.25 * phase.cos() + 0.5 * phase.sin()) as f32;
+            [value, -value / 2.]
+        })
+        .collect();
+    assert_audio(&samples, &expected);
     assert_audio(&samples, &render_from(&restored, RATE_HZ, 0));
 }
 

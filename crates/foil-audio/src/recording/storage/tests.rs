@@ -1,6 +1,9 @@
 use std::time::SystemTime;
 
-use foil_project::session::{Command, ImportBatch, PcmFormat, Placement, Session, SourceInfo};
+use foil_project::session::{
+    Command, ImportBatch, PcmFormat, Placement, Session, SourceInfo,
+    midi::{MidiEdit, MidiOp},
+};
 
 use super::*;
 
@@ -35,9 +38,9 @@ pub(in crate::recording) fn fixture(root: &Path) -> (Session, RecordingLayout) {
     let tracks = session
         .channels()
         .iter()
-        .filter(|channel| channel.id().is_source())
+        .filter(|channel| channel.is_audio_track())
         .zip([1, 2])
-        .map(|(track, channels)| RecordingTrack::new(track.id(), channels).unwrap())
+        .map(|(track, channels)| RecordingTrack::new(track, channels).unwrap())
         .collect();
     let layout = RecordingLayout::new(48_000, tracks, 24_000, Some(48), true).unwrap();
     (session, layout)
@@ -59,6 +62,33 @@ fn samples(path: &Path) -> Vec<f32> {
         info.frame_count
     );
     samples
+}
+
+#[test]
+fn rejects_an_instrument_with_a_matching_recording_track_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, layout) = fixture(temp.path());
+    let mut session = Session::empty();
+    session
+        .execute(Command::Midi(MidiEdit::new(
+            &session,
+            vec![MidiOp::AddTrack {
+                name: "Piano".into(),
+                clips: Vec::new(),
+            }],
+        )))
+        .unwrap();
+    session.execute(Command::AddAudioTrack).unwrap();
+
+    let piano = session.channel(layout.tracks()[0].track()).unwrap();
+    assert!(matches!(
+        RecordingTrack::new(piano, 1),
+        Err(RecordingStorageError::Layout(_))
+    ));
+    assert!(matches!(
+        validate_base(session.to_project_file().unwrap(), temp.path(), &layout),
+        Err(RecordingStorageError::Invalid { .. }),
+    ));
 }
 
 #[test]

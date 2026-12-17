@@ -1,15 +1,15 @@
 use crate::{
-    arrange::{FoilApp, button, column, row},
+    arrange::{FoilApp, button, column, row, text_input},
     layout::Side,
     messages as m,
     theme::{MONO, palette, unit},
 };
-use foil_project::session::{ChannelId, ClipId, Material, Session};
+use foil_project::session::{ChannelId, ClipId, Material, Session, midi::PIANO_NAME};
 use gpui_kit::{
     component::{
-        Selectable, Sizable,
+        Disableable, Selectable, Sizable,
         button::{Button, ButtonVariants},
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
         scroll::ScrollableElement,
     },
     prelude::*,
@@ -21,7 +21,7 @@ struct MediaItem {
     clip: ClipId,
     name: SharedString,
     start: SharedString,
-    accessible: SharedString,
+    offline: bool,
 }
 
 struct Item {
@@ -32,8 +32,24 @@ struct Item {
     media: Option<MediaItem>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct InstrumentDrag;
+
+impl Render for InstrumentDrag {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        div()
+            .px_2()
+            .h_6()
+            .bg(p.control)
+            .text_color(p.text)
+            .child(PIANO_NAME)
+    }
+}
+
 pub(crate) struct BrowserState {
     pub input: Entity<InputState>,
+    instrument: Option<&'static str>,
     items: Vec<Item>,
     query: String,
     _subscription: Subscription,
@@ -42,9 +58,9 @@ pub(crate) struct BrowserState {
 impl BrowserState {
     pub fn new(session: &Session, window: &mut Window, cx: &mut Context<FoilApp>) -> Self {
         let placeholder = if session.is_demo() {
-            m::SEARCH
+            m::SEARCH.text(cx)
         } else {
-            m::import::MEDIA_SEARCH
+            m::import::MEDIA_SEARCH.text(cx)
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let subscription = cx.subscribe(&input, |app, input, event: &InputEvent, cx| {
@@ -55,6 +71,7 @@ impl BrowserState {
         });
         let mut browser = Self {
             input,
+            instrument: None,
             items: Vec::new(),
             query: String::new(),
             _subscription: subscription,
@@ -65,6 +82,7 @@ impl BrowserState {
 
     pub(crate) fn reconcile(&mut self, session: &Session) {
         self.items.clear();
+        self.instrument = (!session.is_demo()).then_some(PIANO_NAME);
         if !session.is_demo() {
             for clip in session.clips() {
                 let Material::Wav(source) = clip.material() else {
@@ -79,25 +97,20 @@ impl BrowserState {
                     &m::import::file_name(source.fingerprint().path()),
                     track.name(),
                 );
-                let label = if source.is_offline() {
-                    m::project::missing_label(&label)
-                } else {
-                    label
-                };
                 let start = m::transport::elapsed_time(Duration::from_secs_f64(
                     clip.time_range().unwrap().start.seconds(),
                 ));
-                let accessible = m::import::media_clip(&label, clip.name(), &start);
+                let search = format!("{label} {} {start}", clip.name()).to_lowercase();
                 self.items.push(Item {
                     id: format!("media-clip-{:?}", clip.id()).into(),
                     channel: track.id(),
-                    search: accessible.to_lowercase(),
+                    search,
                     label: label.into(),
                     media: Some(MediaItem {
                         clip: clip.id(),
                         name: clip.shared_name().into(),
                         start: start.into(),
-                        accessible: accessible.into(),
+                        offline: source.is_offline(),
                     }),
                 });
             }
@@ -147,7 +160,31 @@ impl FoilApp {
     pub fn browser_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let mut results = column().flex_1().min_h_0().px_3().gap_1();
-        let mut empty = true;
+        let instrument = self
+            .browser
+            .instrument
+            .filter(|name| name.to_lowercase().contains(&self.browser.query));
+        if let Some(instrument) = instrument {
+            results = results.child(
+                div()
+                    .id("browser-piano-instrument")
+                    .when(self.allows_midi_creation(), |d| {
+                        d.on_drag(InstrumentDrag, |drag, _, _, cx| cx.new(|_| *drag))
+                    })
+                    .child(
+                        button("browser-foil-piano", instrument)
+                            .w_full()
+                            .justify_start()
+                            .h_8()
+                            .tooltip(m::editor::ADD_INSTRUMENT.text(cx))
+                            .disabled(!self.allows_midi_creation())
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.add_instrument_track(None, window, cx);
+                            })),
+                    ),
+            );
+        }
+        let mut empty = instrument.is_none();
         for item in self
             .browser
             .items
@@ -159,6 +196,14 @@ impl FoilApp {
             let clip = item.media.as_ref().map(|media| media.clip);
             let row_button = if let Some(media) = &item.media {
                 let selected = self.clip_selected(media.clip);
+                let locale = crate::messages::Locale::get(cx);
+                let label: SharedString = if media.offline {
+                    m::project::missing_label(locale, &item.label).into()
+                } else {
+                    item.label.clone()
+                };
+                let accessible: SharedString =
+                    m::import::media_clip(locale, &label, &media.name, &media.start).into();
                 Button::new(item.id.clone())
                     .ghost()
                     .small()
@@ -168,8 +213,8 @@ impl FoilApp {
                     .min_w_0()
                     .px_2()
                     .text_xs()
-                    .accessibility_label(media.accessible.clone())
-                    .tooltip(media.accessible.clone())
+                    .accessibility_label(accessible.clone())
+                    .tooltip(accessible.clone())
                     .selected(selected)
                     .toggled(selected)
                     .child(
@@ -177,7 +222,7 @@ impl FoilApp {
                             .min_w_0()
                             .flex_1()
                             .text_left()
-                            .child(div().truncate().child(item.label.clone()))
+                            .child(div().truncate().child(label))
                             .child(
                                 row()
                                     .gap_2()
@@ -220,11 +265,11 @@ impl FoilApp {
         }
         if empty {
             let message = if self.session.is_demo() {
-                m::NO_RESULTS
-            } else if self.browser.items.is_empty() {
-                m::import::MEDIA_EMPTY
+                m::NO_RESULTS.text(cx)
+            } else if self.browser.items.is_empty() && self.browser.query.is_empty() {
+                m::import::MEDIA_EMPTY.text(cx)
             } else {
-                m::import::MEDIA_NO_RESULTS
+                m::import::MEDIA_NO_RESULTS.text(cx)
             };
             results = results.child(div().text_color(p.secondary).child(message));
         }
@@ -235,15 +280,15 @@ impl FoilApp {
             .gap_2()
             .child(
                 div().px_3().child(
-                    Input::new(&self.browser.input)
+                    text_input(&self.browser.input, cx)
                         .small()
                         .bg(p.control)
                         .id("search")
                         .accessibility_id("search")
                         .aria_label(if self.session.is_demo() {
-                            m::SEARCH
+                            m::SEARCH.text(cx)
                         } else {
-                            m::import::MEDIA_SEARCH
+                            m::import::MEDIA_SEARCH.text(cx)
                         }),
                 ),
             )
@@ -253,14 +298,21 @@ impl FoilApp {
                         .px_3()
                         .items_start()
                         .gap_1()
+                        .child(
+                            button("browser-add-instrument", m::editor::ADD_INSTRUMENT.text(cx))
+                                .disabled(!self.allows_midi_creation())
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.add_instrument_track(None, window, cx);
+                                })),
+                        )
                         .child(self.import_button(
                             "browser-import-wav",
-                            m::import::IMPORT_WAV,
+                            m::import::IMPORT_WAV.text(cx),
                             false,
                         ))
                         .child(self.import_button(
                             "browser-add-to-track",
-                            m::import::ADD_TO_TRACK,
+                            m::import::ADD_TO_TRACK.text(cx),
                             true,
                         )),
                 )
@@ -268,7 +320,7 @@ impl FoilApp {
             .child(results.overflow_y_scrollbar().id("browser-results"))
             .child(
                 div().px_3().child(
-                    button("return-timeline", m::RETURN_TIMELINE)
+                    button("return-timeline", m::RETURN_TIMELINE.text(cx))
                         .h(unit(32.))
                         .on_click(cx.listener(|app, _, w, cx| app.return_to_timeline(w, cx))),
                 ),

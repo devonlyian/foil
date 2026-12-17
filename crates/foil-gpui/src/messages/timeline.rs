@@ -1,70 +1,105 @@
-use std::ops::Range;
+use super::{Locale, Message, sentence};
 
 use foil_project::{
     review::{Block, Row, Status},
     session::EditError,
-    time::{TempoMap, Time},
 };
 
-use super::clip_edit::{REPLACE, SNAP, time_bounds};
+use super::clip_edit::{REPLACE, SNAP};
 
-pub(crate) const TRACKS: &str = "Tracks";
-pub(crate) const OVERVIEW: &str = "Arrangement Overview";
-pub(crate) const OVERVIEW_PAN: &str =
-    "Drag or use Left and Right to pan without moving the playhead";
-pub(crate) const RULER: &str = "Time ruler";
-pub(crate) const RULER_SEEK: &str =
-    "Click to seek or use Left and Right to move by a sixteenth note";
-pub(crate) const INTRO: &str = "Intro";
-pub(crate) const VERSE: &str = "Verse";
-pub(crate) const CHORUS: &str = "Chorus";
-pub(crate) const ARM: &str = "Record arm";
-pub(crate) const MONITOR: &str = "Input monitoring";
-pub(crate) const RECORD_UNAVAILABLE: &str = "Record arm requires an audio engine";
-pub(crate) const MONITOR_UNAVAILABLE: &str = "Input monitoring requires an audio engine";
-pub(crate) const MUTE: &str = "Mute";
-pub(crate) const SOLO: &str = "Solo";
-pub(crate) const GAIN: &str = "Track gain";
-pub(crate) const CLIP_EDIT: &str = "Double-click or press Enter to open Edit";
-pub(crate) const AUDIO_CLIP_EDIT: &str = "Drag to move or trim with Pointer. Press Enter to open Edit or Shift+Enter to toggle selection.";
-pub(crate) const BOX_SELECT: &str = "Select clips";
-pub(crate) const SELECT_RANGE: &str = "Select range";
-pub(crate) const MOVE_CLIPS: &str = "Move";
-pub(crate) const TRIM_CLIP: &str = "Trim";
-pub(crate) const SPLIT_CLIPS: &str = "Split";
+pub(crate) const TRACKS: Message = Message::new("Tracks", "트랙");
+pub(crate) const OVERVIEW: Message = Message::new("Arrangement Overview", "편곡 개요");
+pub(crate) const OVERVIEW_PAN: Message = Message::new(
+    "Drag or use Left and Right to pan without moving the playhead",
+    "드래그하거나 방향키를 눌러 뷰를 이동하세요.",
+);
+pub(crate) const RULER: Message = Message::new("Time ruler", "시간 눈금자");
+pub(crate) const RULER_SEEK: Message = Message::new(
+    "Click to seek or use Left and Right to move by a sixteenth note",
+    "클릭하거나 방향키를 눌러 재생 위치를 이동하세요.",
+);
+pub(crate) const INTRO: Message = Message::new("Intro", "인트로");
+pub(crate) const VERSE: Message = Message::new("Verse", "벌스");
+pub(crate) const CHORUS: Message = Message::new("Chorus", "코러스");
+pub(crate) const ARM: Message = Message::new("Record arm", "녹음 대기");
+pub(crate) const MONITOR: Message = Message::new("Input monitoring", "입력 모니터링");
+pub(crate) const RECORD_UNAVAILABLE: Message = Message::new(
+    "Record arm requires an audio engine",
+    "녹음 대기는 오디오 엔진이 필요합니다",
+);
+pub(crate) const MONITOR_UNAVAILABLE: Message = Message::new(
+    "Input monitoring requires an audio engine",
+    "입력 모니터링은 오디오 엔진이 필요합니다",
+);
+pub(crate) const MUTE: Message = Message::new("Mute", "음소거");
+pub(crate) const SOLO: Message = Message::new("Solo", "솔로");
+pub(crate) const GAIN: Message = Message::new("Track gain", "트랙 게인");
+pub(crate) const CLIP_EDIT: Message = Message::new(
+    "Double-click or press Enter to open Edit",
+    "더블클릭하거나 Enter를 눌러 편집을 여세요",
+);
+pub(crate) const AUDIO_CLIP_EDIT: Message = Message::new(
+    "Drag to move or trim with Pointer. Press Enter to open Edit or Shift+Enter to toggle selection.",
+    "포인터로 드래그해 이동하거나 자릅니다. Enter로 편집을 열고 Shift+Enter로 선택을 전환합니다.",
+);
+pub(crate) const BOX_SELECT: Message = Message::new("Select clips", "클립 선택");
+pub(crate) const SELECT_RANGE: Message = Message::new("Select range", "범위 선택");
+pub(crate) const MOVE_CLIPS: Message = Message::new("Move", "이동");
+pub(crate) const TRIM_CLIP: Message = Message::new("Trim", "트리밍");
+pub(crate) const SPLIT_CLIPS: Message = Message::new("Split", "나누기");
 
-fn snap_label(snapped: bool) -> &'static str {
-    if snapped { SNAP } else { "Free" }
+fn snap_label(locale: Locale, snapped: bool) -> &'static str {
+    if snapped {
+        SNAP
+    } else {
+        Message::new("Free", "스냅 끔")
+    }
+    .in_locale(locale)
 }
 
 pub(crate) fn clip_preview(
+    locale: Locale,
     action: &str,
     track: &str,
     rows: usize,
-    tempo: &TempoMap,
-    time: &Range<Time>,
+    time: &str,
     snapped: bool,
     replace: usize,
 ) -> String {
     use std::fmt::Write as _;
-    let time = time_bounds(time, tempo);
     let mut label = format!("{action} · {track}");
     if rows > 1 {
-        let _ = write!(label, " · {rows} tracks");
+        label.push_str(&sentence!(locale, " · {rows} tracks", " · 트랙 {rows}개"));
     }
-    let _ = write!(label, " · {time} · {}", snap_label(snapped));
+    let _ = write!(label, " · {time} · {}", snap_label(locale, snapped));
     if replace != 0 {
-        let _ = write!(label, " · {REPLACE} {replace}");
+        let replace_label = REPLACE.in_locale(locale);
+        label.push_str(&sentence!(
+            locale,
+            " · {replace_label} {replace}",
+            " · {replace}개 {replace_label}"
+        ));
     }
     label
 }
 
-pub(crate) fn preview_unchanged(action: &str, snapped: bool) -> String {
-    format!("{action} · No change · {}", snap_label(snapped))
+pub(crate) fn preview_unchanged(locale: Locale, action: &str, snapped: bool) -> String {
+    sentence!(
+        locale,
+        "{action} · No change · {}",
+        "{action} · 변경 없음 · {}",
+        snap_label(locale, snapped)
+    )
 }
 
-pub(crate) fn preview_invalid(action: &str, error: &EditError, snapped: bool) -> String {
-    format!("{action} · {error} · {}", snap_label(snapped))
+pub(crate) fn preview_invalid(
+    locale: Locale,
+    action: &str,
+    error: &EditError,
+    snapped: bool,
+) -> String {
+    let error = super::clip_edit::edit_error(locale, error);
+    format!("{action} · {error} · {}", snap_label(locale, snapped))
 }
 
 pub(crate) fn db(value: f32) -> String {
@@ -72,12 +107,12 @@ pub(crate) fn db(value: f32) -> String {
     format!("{sign}{:.1} dB", value.abs())
 }
 
-pub(crate) fn review_value(row: Row, compact: bool) -> String {
+pub(crate) fn review_value(locale: Locale, row: Row, compact: bool) -> String {
     if let Some(work) = row.working.filter(|_| row.status == Status::Applied) {
         if compact {
-            "Applied".into()
+            Message::new("Applied", "적용됨").in_locale(locale).into()
         } else {
-            format!("Applied {}", db(work.db))
+            sentence!(locale, "Applied {}", "적용됨 {}", db(work.db))
         }
     } else if compact {
         format!("Δ {}", db(row.proposed.db).trim_end_matches(" dB"))
@@ -86,27 +121,47 @@ pub(crate) fn review_value(row: Row, compact: bool) -> String {
     }
 }
 
-pub(crate) fn review_description(row: Row) -> String {
-    let value = review_value(row, false);
+pub(crate) fn review_description(locale: Locale, row: Row) -> String {
+    let value = review_value(locale, row, false);
     let reason = match row.block {
-        Some(Block::EqBypassed) => "EQ bypassed. Enable EQ to restore the path.",
-        Some(Block::ChannelMuted) => "Track muted. Unmute the track to restore the path.",
-        Some(Block::MasterMuted) => "Master muted. Unmute Master to restore the path.",
-        Some(Block::OtherSolo) => {
-            "Another track is soloed. Solo this track too or clear the other solos."
-        }
-        Some(Block::Conflict) => "The working EQ changed. Review or uncheck this proposal.",
+        Some(Block::EqBypassed) => Message::new(
+            "EQ bypassed. Enable EQ to restore the path.",
+            "EQ를 우회 중입니다. 경로를 복원하려면 EQ를 켜세요.",
+        )
+        .in_locale(locale),
+        Some(Block::ChannelMuted) => Message::new(
+            "Track muted. Unmute the track to restore the path.",
+            "트랙이 음소거되었습니다. 경로를 복원하려면 음소거를 해제하세요.",
+        )
+        .in_locale(locale),
+        Some(Block::MasterMuted) => Message::new(
+            "Master muted. Unmute Master to restore the path.",
+            "마스터가 음소거되었습니다. 경로를 복원하려면 Master 음소거를 해제하세요.",
+        )
+        .in_locale(locale),
+        Some(Block::OtherSolo) => Message::new(
+            "Another track is soloed. Solo this track too or clear the other solos.",
+            "다른 트랙이 솔로 상태입니다. 이 트랙도 솔로로 설정하거나 다른 솔로를 해제하세요.",
+        )
+        .in_locale(locale),
+        Some(Block::Conflict) => Message::new(
+            "The working EQ changed. Review or uncheck this proposal.",
+            "현재 EQ가 변경되었습니다. 이 제안을 검토하거나 선택을 해제하세요.",
+        )
+        .in_locale(locale),
         None => return value,
     };
     format!("{value} · {reason}")
 }
 
-pub(crate) fn review_block(row: Row) -> Option<&'static str> {
+pub(crate) fn review_block(locale: Locale, row: Row) -> Option<&'static str> {
     Some(match row.block? {
-        Block::EqBypassed => "EQ bypassed",
-        Block::ChannelMuted => "Track muted",
-        Block::MasterMuted => "Master muted",
-        Block::OtherSolo => "Other track soloed",
-        Block::Conflict => "EQ changed",
+        Block::EqBypassed => Message::new("EQ bypassed", "EQ 우회 중").in_locale(locale),
+        Block::ChannelMuted => Message::new("Track muted", "트랙 음소거됨").in_locale(locale),
+        Block::MasterMuted => Message::new("Master muted", "마스터 음소거됨").in_locale(locale),
+        Block::OtherSolo => {
+            Message::new("Other track soloed", "다른 트랙 솔로 중").in_locale(locale)
+        }
+        Block::Conflict => Message::new("EQ changed", "EQ 변경됨").in_locale(locale),
     })
 }

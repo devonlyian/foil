@@ -16,8 +16,8 @@ pub(crate) struct PendingReplace {
     edit: ClipEdit,
     preview: ClipPreview,
     restore: Option<FocusHandle>,
-    impact: SharedString,
-    position: SharedString,
+    affected: usize,
+    position: Range<Time>,
     tracks: SharedString,
 }
 
@@ -46,8 +46,8 @@ impl PendingReplace {
                 (time, track_names(session, tracks))
             };
         Self {
-            impact: m::replacement_impact(preview.replacement_count(), affected).into(),
-            position: m::destination_time(&time, session.tempo()).into(),
+            affected,
+            position: time,
             tracks: tracks.into(),
             edit,
             preview,
@@ -79,7 +79,9 @@ impl FoilApp {
         }
         match self.session.preview_clips(&edit) {
             Ok(preview) if preview.is_empty() => {}
-            Ok(preview) if preview.replacement_count() == 0 => {
+            Ok(preview)
+                if preview.replacement_count() == 0 && preview.fade_changes().is_empty() =>
+            {
                 self.execute(Command::EditClips(edit), w, cx)
             }
             Ok(preview) => {
@@ -146,6 +148,21 @@ impl FoilApp {
         let editing = self.clip_edit.as_ref()?;
         let pending = editing.pending.as_ref()?;
         let p = palette(cx);
+        let replacing = pending.preview.replacement_count() != 0;
+        let title = if replacing {
+            m::REPLACE_TITLE
+        } else {
+            m::FADE_IMPACT_TITLE
+        }
+        .text(cx);
+        let affected_fades = pending
+            .preview
+            .fade_changes()
+            .iter()
+            .filter_map(|&id| self.session.clip(id))
+            .map(|clip| clip.name())
+            .collect::<Vec<_>>()
+            .join(", ");
         Some(
             div()
                 .absolute()
@@ -161,7 +178,7 @@ impl FoilApp {
                         .id("replace-dialog")
                         .test_support()
                         .role(Role::AlertDialog)
-                        .aria_label(m::REPLACE_TITLE)
+                        .aria_label(title)
                         .w(unit(420.))
                         .max_w_full()
                         .p_4()
@@ -183,18 +200,35 @@ impl FoilApp {
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(m::REPLACE_TITLE),
+                                .child(title),
                         )
-                        .child(div().text_sm().child(pending.impact.clone()))
-                        .when(pending.preview.destination_range().is_some(), |dialog| {
-                            dialog.child(div().text_sm().child(m::REPLACE_RANGE))
+                        .when(replacing, |dialog| {
+                            dialog.child(div().text_sm().child(m::replacement_impact(
+                                crate::messages::Locale::get(cx),
+                                pending.preview.replacement_count(),
+                                pending.affected,
+                            )))
                         })
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.secondary)
-                                .child(pending.position.clone()),
-                        )
+                        .when(!pending.preview.fade_changes().is_empty(), |dialog| {
+                            dialog.child(div().text_sm().child(
+                                crate::messages::adjustment::affected_fades(
+                                    crate::messages::Locale::get(cx),
+                                    &affected_fades,
+                                ),
+                            ))
+                        })
+                        .when(pending.preview.destination_range().is_some(), |dialog| {
+                            dialog.child(div().text_sm().child(m::REPLACE_RANGE.text(cx)))
+                        })
+                        .when(!pending.position.is_empty(), |dialog| {
+                            dialog.child(div().text_xs().text_color(p.secondary).child(
+                                m::destination_time(
+                                    crate::messages::Locale::get(cx),
+                                    &pending.position,
+                                    self.session.tempo(),
+                                ),
+                            ))
+                        })
                         .child(
                             div()
                                 .id("replace-tracks")
@@ -209,15 +243,23 @@ impl FoilApp {
                                 .justify_end()
                                 .gap_2()
                                 .child(
-                                    button("cancel-replace", m::CANCEL)
+                                    button("cancel-replace", m::CANCEL.text(cx))
                                         .track_focus(&editing.replace_cancel)
                                         .on_click(cx.listener(|app, _, w, cx| {
                                             app.cancel_replace(w, cx);
                                         })),
                                 )
-                                .child(button("confirm-replace", m::REPLACE).danger().on_click(
-                                    cx.listener(|app, _, w, cx| app.confirm_replace(w, cx)),
-                                )),
+                                .child(
+                                    button(
+                                        "confirm-replace",
+                                        if replacing { m::REPLACE } else { m::APPLY_EDIT }.text(cx),
+                                    )
+                                    .when(replacing, |button| button.danger())
+                                    .when(!replacing, |button| button.outline())
+                                    .on_click(
+                                        cx.listener(|app, _, w, cx| app.confirm_replace(w, cx)),
+                                    ),
+                                ),
                         ),
                 )
                 .into_any_element(),

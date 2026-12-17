@@ -6,6 +6,7 @@ use std::{
 use foil_project::session::{
     ChannelId, Command as Edit, Param,
     storage::{SaveTarget, save_project},
+    versions::{VersionFrom, VersionOp, VersionReason},
 };
 use serde_json::{Value, json};
 
@@ -59,11 +60,74 @@ fn discovers_saved_project_runs_and_retains_the_exact_base_snapshot() {
             .unwrap()
             .ends_with("guide-1.wav")
     );
-    let base = entry.read_base().unwrap();
-    let sources = base.resolve_media(Some(entry.directory()), |_| None);
-    let restored = Session::from_project_file(base, Some(entry.directory()), sources).unwrap();
+    let restored = entry
+        .read_base()
+        .unwrap()
+        .open(Some(entry.directory()), |_| None)
+        .unwrap();
     assert_eq!(restored.value(Param::Gain(ChannelId::Master)), Some(-6.));
     assert_eq!(restored.to_project_file().unwrap(), snapshot);
+}
+
+#[test]
+fn journal_base_preserves_the_inactive_working_copy_and_uses_its_media_table() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (mut session, layout) = fixture(root);
+    let main = session.versions().active_branch();
+    let media_id = session.media_sources()[0].id();
+    let original_source = session.media_sources()[0].fingerprint().path().to_owned();
+    let transition = session
+        .prepare_version(VersionOp::Checkpoint {
+            label: "Guide".into(),
+            reason: VersionReason::Manual,
+        })
+        .unwrap();
+    session.commit_version(transition).unwrap();
+    let transition = session
+        .prepare_version(VersionOp::CreateBranch {
+            name: "Quiet".into(),
+            from: VersionFrom::Working,
+            switch: true,
+        })
+        .unwrap();
+    session.commit_version(transition).unwrap();
+    session
+        .execute(Edit::Set(Param::Gain(ChannelId::Master), -12.))
+        .unwrap();
+    let journal = RecordingJournal::new(root.join("recovery"));
+    let mut store =
+        TakeStore::new(&journal, None, session.to_project_file().unwrap(), layout).unwrap();
+    store.write_block(&[&[0.25; 2], &[-0.5; 4]]).unwrap();
+    drop(store);
+    let run = journal.leftovers().pop().unwrap().unwrap();
+    let mut restored = run
+        .read_base()
+        .unwrap()
+        .open(Some(run.directory()), |_| None)
+        .unwrap();
+    assert_eq!(restored.value(Param::Gain(ChannelId::Master)), Some(-12.));
+    let transition = restored.prepare_version(VersionOp::Switch(main)).unwrap();
+    restored.commit_version(transition).unwrap();
+    assert_eq!(restored.value(Param::Gain(ChannelId::Master)), Some(0.));
+    assert_eq!(
+        restored.media(media_id).unwrap().fingerprint().path(),
+        original_source
+    );
+}
+
+#[test]
+fn dropping_the_claim_reopens_the_run_even_with_a_shared_file_description() {
+    let temp = tempfile::tempdir().unwrap();
+    let (journal, directory, _) = fixture_run(temp.path());
+    let claim = journal.leftovers().pop().unwrap().unwrap();
+    // Model the descriptor a Unix child shares until it closes it during exec.
+    let inherited_file = claim.file.try_clone().unwrap();
+    drop(claim);
+
+    let recovered = journal.leftovers().pop().unwrap().unwrap();
+    assert_eq!(recovered.directory(), directory);
+    drop(inherited_file);
 }
 
 #[test]
@@ -73,7 +137,7 @@ fn rejects_tampered_or_oversized_registry_entries_without_deleting_a_valid_run()
     let bytes = fs::read(&record_path).unwrap();
     let original: Value = serde_json::from_slice(&bytes).unwrap();
     for (field, replacement) in [
-        ("version", json!(2)),
+        ("version", json!(VERSION + 1)),
         ("directory", json!(directory.join(".."))),
         (
             "directory",
@@ -116,7 +180,9 @@ fn rejects_tampered_or_oversized_registry_entries_without_deleting_a_valid_run()
         .set_len(MAX_RECORD_BYTES + 1)
         .unwrap();
     assert!(journal.leftovers().pop().unwrap().is_err());
-    fs::write(&record_path, bytes).unwrap();
+    let mut v1 = original;
+    v1["version"] = json!(1);
+    fs::write(&record_path, serde_json::to_vec(&v1).unwrap()).unwrap();
     assert_eq!(
         journal
             .leftovers()

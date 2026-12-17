@@ -58,6 +58,7 @@ uuid = { version = "1.29.3", features = ["v4", "serde"] }
 rtrb = "0.4.1"
 
 # Common
+cc = "1.14.0"
 anyhow = "1.0.105"
 thiserror = "2.0.21"
 clap = { version = "4.6.10", features = ["derive"] }

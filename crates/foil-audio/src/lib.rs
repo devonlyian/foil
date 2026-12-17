@@ -1,5 +1,6 @@
 //! Disk-streamed stereo playback, mixing, offline WAV export, and output device control.
 
+pub mod au;
 mod audition;
 mod device;
 mod engine;

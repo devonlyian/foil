@@ -298,6 +298,8 @@ static void *TreeObservation = &TreeObservation;
 @property(nonatomic) AVAudioFormat *format;
 @property(nonatomic) AUAudioFrameCount maxFrames;
 @property(nonatomic) NSPanel *panel;
+// Some Audio Units hand out their view controller only once per instance.
+@property(nonatomic) NSViewController *nativeEditor;
 @property(nonatomic) NSTimer *timer;
 @property(nonatomic) NSMutableSet<NSNumber *> *touches;
 @property(nonatomic) AUParameterTree *tree;
@@ -491,6 +493,7 @@ static NSArray *parameters(AUAudioUnit *unit) {
     [self stopObserving];
     self.sliders = nil;
     self.labels = nil;
+    self.panel.contentViewController = nil;
     self.panel = nil;
     for (NSWindow *window in NSApp.windows) {
         if (window != notification.object && window.isVisible) return;
@@ -548,7 +551,10 @@ static NSArray *parameters(AUAudioUnit *unit) {
         }
     }
     if (!stack.arrangedSubviews.count) [stack addArrangedSubview:[NSTextField labelWithString:@"This Audio Unit has no exposed parameters."]];
-    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 400, 380)];
+    // A shorter document sits at the bottom of a non-flipped clip view, so size to the content.
+    [stack layoutSubtreeIfNeeded];
+    CGFloat height = MIN(MAX(stack.fittingSize.height, 120), 600);
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 400, height)];
     scroll.hasVerticalScroller = YES;
     scroll.documentView = stack;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -559,7 +565,7 @@ static NSArray *parameters(AUAudioUnit *unit) {
     ]];
     NSViewController *controller = [[NSViewController alloc] init];
     controller.view = scroll;
-    controller.preferredContentSize = NSMakeSize(400, 380);
+    controller.preferredContentSize = NSMakeSize(400, height);
     return controller;
 }
 
@@ -859,8 +865,14 @@ static NSDictionary *open_editor(FoilUnit *unit) {
             finish();
             return;
         }
+        if (unit.nativeEditor) {
+            [unit showEditor:unit.nativeEditor];
+            finish();
+            return;
+        }
         [unit.audio requestViewControllerWithCompletionHandler:^(NSViewController *controller) {
             dispatch_async(dispatch_get_main_queue(), ^{
+                unit.nativeEditor = controller;
                 [unit showEditor:controller];
                 finish();
             });
@@ -874,6 +886,7 @@ static void release_units(NSMutableArray<FoilUnit *> *units) {
     dispatch_sync(dispatch_get_main_queue(), ^{
         for (FoilUnit *unit in units) {
             [unit.panel close];
+            unit.nativeEditor = nil;
             [unit stopObserving];
             [unit.audio deallocateRenderResources];
             unit.audio.musicalContextBlock = nil;

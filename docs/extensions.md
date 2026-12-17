@@ -81,3 +81,7 @@ export function activate(foil) {
 | Failures | The host limits execution time, memory, and request volume. If an extension fails or stops responding, the host stops it and shows the cause and how to restart or disable it. Playback, recording, and other extensions continue running. Users can recover by starting in safe mode without external extensions. |
 
 The first stable release will support development in folders and distribution through local files. Authors and users must be able to complete this workflow with the same package, without an online marketplace.
+
+## Licensing
+
+Foil is licensed under the GNU GPL version 3 or later. The [Foil Extension Exception](../LICENSE-EXTENSION-EXCEPTION.md) lets extensions that communicate with Foil only through the extension manifest, resource formats and host API described here use any license, including a proprietary one. The exception does not cover changes to Foil itself or code that links against Foil.

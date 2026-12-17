@@ -185,9 +185,7 @@ async fn show_from_menu(cx: &mut TestAppContext, h: AnyWindowHandle) {
     cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_some())
         .await;
     act(cx, h, |w, cx| {
-        let mut menu = w.within("popup-menu");
-        let item = menu.find_by_label("Show takes");
-        menu.click(item.path().last().unwrap().clone(), cx);
+        crate::tests::responsive::select_menu_item(w, cx, "Show takes")
     });
     cx.wait_for(h, TIMEOUT, |w, _| {
         w.try_find("takes-editor").is_some_and(|e| e.visible())

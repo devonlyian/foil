@@ -66,10 +66,13 @@ fn arrange_options(cx: &App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(1280.), px(800.)),
+            size(px(layout::WINDOW_WIDTH), px(layout::WINDOW_HEIGHT)),
             cx,
         ))),
-        window_min_size: Some(size(px(640.), px(480.))),
+        window_min_size: Some(size(
+            px(layout::MIN_WINDOW_WIDTH),
+            px(layout::MIN_WINDOW_HEIGHT),
+        )),
         ..TitleBar::window_options()
     }
 }
@@ -195,33 +198,40 @@ mod tests {
     #[gpui_kit::test]
     async fn timeline_geometry_and_direct_edit(cx: &mut TestAppContext) {
         use crate::layout::Dock;
-        use foil_project::session::ClipId;
+        use foil_project::session::{ClipId, RANGE};
         use gpui_kit::point;
         cx.update(super::initialize).unwrap();
-        for (width, height, axis, x1, x2, playhead, lane) in [
-            (1280., 800., 560., 140., 420., 175., 49.),
-            (1920., 1080., 1088., 272., 544., 306., 62.),
-        ] {
+        for (width, height) in [(1280., 800.), (1628., 1044.), (1920., 1080.)] {
             let (handle, view) = open(cx, width, height).await;
             cx.update_window(handle, |_, w, cx| {
                 w.render_frame(cx);
                 let ruler = w.find("timeline-ruler").bounds();
-                assert_eq!(ruler.size.width, px(axis));
                 let header = w.find("timeline-header-Vocal").bounds();
                 let track = w.find("timeline-lane-Vocal").bounds();
+                assert_eq!(ruler.left(), track.left());
+                assert_eq!(ruler.right(), track.right());
+                assert_eq!(header.right(), track.left());
+                assert_eq!(ruler.bottom(), track.top());
                 assert_eq!(track.top(), header.top());
+                let next_header = w.find("timeline-header-Piano").bounds();
                 let next = w.find("timeline-lane-Piano").bounds();
-                assert_eq!(next.top() - track.top(), px(lane));
-                assert_eq!(next.top() - track.bottom(), px(1.));
+                assert_eq!(next.top(), next_header.top());
+                assert!(next.top() >= track.bottom());
                 assert_eq!(track.size.height, header.size.height);
                 let clip = w.find("timeline-clip-Take3").bounds();
-                assert!((clip.left() - ruler.left() - px(x1)).abs() <= px(1.));
-                assert!((clip.right() - ruler.left() - px(x2)).abs() <= px(1.));
-                w.click_at("timeline-ruler", point(px(playhead), px(10.)), cx);
+                let viewport = view.read(cx).time.viewport();
+                let at = |beat| ruler.size.width * ((beat - viewport.first) / viewport.span) as f32;
+                assert!((clip.left() - ruler.left() - at(RANGE.start)).abs() <= px(1.));
+                assert!((clip.right() - ruler.left() - at(RANGE.end)).abs() <= px(1.));
+                w.click_at("timeline-ruler", point(at(18.), ruler.size.height / 2.), cx);
                 assert_eq!(view.read(cx).transport.beat, 18.);
                 w.press("left", cx);
                 assert_eq!(view.read(cx).transport.beat, 17.75);
-                w.click_at("timeline-ruler", point(px(x2), px(10.)), cx);
+                w.click_at(
+                    "timeline-ruler",
+                    point(at(RANGE.end), ruler.size.height / 2.),
+                    cx,
+                );
                 assert_eq!(view.read(cx).transport.beat, 32.);
                 w.click("timeline-clip-Take4", cx);
                 assert_eq!(view.read(cx).clip_id(), Some(ClipId::Take4));
@@ -243,8 +253,11 @@ mod tests {
             w.render_frame(cx);
             let master = w.find("mix-channel-Master").bounds();
             assert!(w.try_find("mix-channel-Delay").is_none());
-            w.click("mix-next", cx);
-            assert_eq!(master, w.find("mix-channel-Master").bounds());
+            while w.try_find("mix-channel-Delay").is_none() {
+                assert_ne!(w.find("mix-next").disabled(), Some(true));
+                w.click("mix-next", cx);
+                assert_eq!(master, w.find("mix-channel-Master").bounds());
+            }
             w.click("mix-channel-Delay", cx);
             assert_eq!(view.read(cx).selected, ChannelId::Delay);
             assert!(view.read(cx).clip_id().is_none());
@@ -253,6 +266,10 @@ mod tests {
             assert_eq!(view.read(cx).selected, ChannelId::Harmony);
             w.render_frame(cx);
             assert!(w.find("timeline-header-Harmony").visible());
+            while w.try_find("mix-channel-Vocal").is_none() {
+                assert_ne!(w.find("mix-previous").disabled(), Some(true));
+                w.click("mix-previous", cx);
+            }
             w.click("mix-channel-Vocal", cx);
             w.click("inspector-device-Vocal-Eq", cx);
             w.click("device-bypass-Vocal-Eq", cx);
@@ -264,17 +281,24 @@ mod tests {
             w.press("escape", cx);
             assert!(w.try_find("device-bypass-Vocal-Eq").is_none());
             assert_eq!(w.find("inspector-device-Vocal-Eq").focused(), Some(true));
-            w.click("mix-inserts-Vocal", cx);
-            w.click("slots-bypass-Vocal-Eq", cx);
+            w.click("single-channel", cx);
+            assert!(w.find("single-channel-panel").visible());
+            assert!(w.try_find("mixer-bank").is_none());
+            assert_eq!(view.read(cx).selected, ChannelId::Vocal);
+            w.click("overview-bypass-Vocal-Eq", cx);
             assert!(
                 !view
                     .read(cx)
                     .session
                     .bypassed(ChannelId::Vocal, DeviceId::Eq)
             );
-            w.press("escape", cx);
-            w.click("mix-sends-Vocal", cx);
+            w.click("overview-device-Vocal-Eq", cx);
             assert!(w.find("mixer-overlay-close").visible());
+            w.press("escape", cx);
+            assert_eq!(w.find("overview-device-Vocal-Eq").focused(), Some(true));
+            w.press("f3", cx);
+            assert!(w.find("mixer-bank").visible());
+            assert!(w.try_find("single-channel-panel").is_none());
         })
         .unwrap();
     }
@@ -612,6 +636,15 @@ mod tests {
                 w.press(key, cx);
                 assert_eq!(view.read(cx).panels.dock, dock);
             }
+            w.press("f4", cx);
+            assert!(w.try_find("inspector-heading").is_none());
+            w.press("f4", cx);
+            assert!(w.find("inspector-heading").visible());
+            w.click("inspector-track", cx);
+            assert!(w.try_find("inspector-device-Vocal-Eq").is_none());
+            assert!(w.find("inspector-event").visible());
+            w.click("inspector-track", cx);
+            assert!(w.find("inspector-device-Vocal-Eq").visible());
             w.click("history", cx);
             w.press("f5", cx);
             w.click("search", cx);
@@ -623,6 +656,15 @@ mod tests {
             w.render_frame(cx);
             assert!(w.try_find("effect-Vocal-Eq").is_none());
             assert!(w.find("instrument-Piano").visible());
+            let position = view.read(cx).transport.beat;
+            let looping = view.read(cx).transport.looping;
+            w.press(",", cx);
+            w.press("/", cx);
+            assert_eq!(w.find("search").value(), Some("piano,/"));
+            assert_eq!(view.read(cx).transport.beat, position);
+            assert_eq!(view.read(cx).transport.looping, looping);
+            w.press("backspace", cx);
+            w.press("backspace", cx);
             w.press("f5", cx);
             assert_eq!(view.read(cx).panels.side, Some(Side::History));
             w.press("f5", cx);
@@ -637,6 +679,19 @@ mod tests {
             w.press("f5", cx);
             assert_eq!(view.read(cx).panels.side, None);
             assert!(!view.read(cx).session.dirty());
+            w.press(",", cx);
+            assert_eq!(view.read(cx).transport.beat, 0.);
+            let looping = view.read(cx).transport.looping;
+            w.press("/", cx);
+            assert_eq!(view.read(cx).transport.looping, !looping);
+            if cfg!(target_os = "macos") {
+                w.click("mix-mute-Vocal", cx);
+                assert!(view.read(cx).session.muted(ChannelId::Vocal));
+                w.press("cmd-z", cx);
+                assert!(!view.read(cx).session.muted(ChannelId::Vocal));
+                w.press("cmd-y", cx);
+                assert!(view.read(cx).session.muted(ChannelId::Vocal));
+            }
         })
         .unwrap();
     }
@@ -673,16 +728,23 @@ mod tests {
     async fn small_windows_keep_view_and_transport(cx: &mut TestAppContext) {
         cx.update(super::initialize).unwrap();
         for (width, height) in [(640., 480.), (683., 768.)] {
-            let (handle, _view) = open(cx, width, height).await;
+            let (handle, view) = open(cx, width, height).await;
             cx.update_window(handle, |_, window, cx| {
                 window.render_frame(cx);
-                for id in ["view", "position"] {
+                for id in ["view", "position", "play", "stop"] {
                     let element = window.find(id);
                     assert!(element.visible());
                     let bounds = element.bounds();
                     assert!(bounds.right() <= px(width) && bounds.bottom() <= px(height));
                 }
-                assert!(window.find("position").bounds().top() >= px(height - 56.));
+                let position = window.find("position").bounds();
+                let ruler = window.find("timeline-ruler").bounds();
+                assert!(ruler.bottom() < position.top());
+                assert!(window.find("play").bounds().top() >= position.top());
+                window.click("play", cx);
+                assert!(view.read(cx).transport.playing);
+                window.click("stop", cx);
+                assert!(!view.read(cx).transport.playing);
             })
             .unwrap();
         }

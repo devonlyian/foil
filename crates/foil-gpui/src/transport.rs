@@ -4,8 +4,8 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, App, Context, IntoElement, KeyBinding, ParentElement, Role, SharedString, Styled,
-    TestSupportExt, Window, actions,
+    AnyElement, App, Context, IntoElement, KeyBinding, NoAction, ParentElement, Role, SharedString,
+    Styled, TestSupportExt, Window, actions,
     assets::IconName,
     base::TestTextExt as _,
     component::{
@@ -30,10 +30,23 @@ const BEATS_PER_BAR: usize = 4;
 const SIXTEENTHS_PER_BEAT: usize = 4;
 const DETAIL_END: f64 = (16 * BEATS_PER_BAR) as f64;
 
-actions!(foil_loop, [SetLoopStart, SetLoopEnd, LoopWholeSong]);
+actions!(
+    foil_loop,
+    [
+        SetLoopStart,
+        SetLoopEnd,
+        LoopWholeSong,
+        ReturnToZero,
+        ToggleLoop
+    ]
+);
 
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new(",", ReturnToZero, Some("Foil")),
+        KeyBinding::new("/", ToggleLoop, Some("Foil")),
+        KeyBinding::new(",", NoAction, Some("Input")),
+        KeyBinding::new("/", NoAction, Some("Input")),
         KeyBinding::new("[", SetLoopStart, Some("FoilRuler")),
         KeyBinding::new("]", SetLoopEnd, Some("FoilRuler")),
         KeyBinding::new(
@@ -356,6 +369,29 @@ impl FoilApp {
         }
     }
 
+    fn transport_edit_allowed(&self, window: &Window, cx: &App) -> bool {
+        !(window.last_input_was_keyboard() && self.typing(window, cx))
+            && !self.composing(cx)
+            && !self.recording_modal()
+            && !self.replacing()
+            && !self.audio_modal()
+            && !self.import.modal()
+            && !self.document.modal()
+            && !self.mixer.overlay_open()
+    }
+
+    pub(crate) fn return_to_zero(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.transport_edit_allowed(window, cx) {
+            self.seek(0., cx);
+        }
+    }
+
+    pub(crate) fn toggle_loop_control(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.transport_edit_allowed(window, cx) {
+            self.toggle_loop(cx);
+        }
+    }
+
     fn toggle_loop(&mut self, cx: &mut Context<Self>) {
         if self.refuse_during_recording(cx) || self.recording_modal() {
             return;
@@ -460,7 +496,7 @@ impl FoilApp {
         let playing = self.transport.playing || self.music_audition_playing();
         let recording = self.recording_busy();
         let compact = l.compact_transport();
-        let hide_secondary = recording && compact;
+        let hide_secondary = recording && !l.transport_click();
         let midi_mode = self.midi_recording_mode();
         let midi_summary = midi_mode.zip(self.midi_route()).map(|(mode, route)| {
             rec::midi_summary(crate::messages::Locale::get(cx), &route.source, mode)
@@ -500,7 +536,7 @@ impl FoilApp {
 
         row()
             .flex_none()
-            .gap(if compact { unit(8.) } else { unit(12.) })
+            .gap_2()
             .child(
                 column()
                     .id("position")
@@ -512,7 +548,7 @@ impl FoilApp {
                     .justify_center()
                     .items_center()
                     .rounded_sm()
-                    .bg(p.well)
+                    .bg(p.transport)
                     .font_family(MONO)
                     .line_height(unit(16.))
                     .child(position.clone().test_text(position))
@@ -530,6 +566,9 @@ impl FoilApp {
             .child(
                 row()
                     .gap_1()
+                    .px_1()
+                    .rounded_sm()
+                    .bg(p.transport)
                     .when(!hide_secondary, |controls| {
                         controls.child(
                             (if compact {
@@ -544,13 +583,16 @@ impl FoilApp {
                                     .tab_stop(true)
                             })
                             .tooltip(m::RETURN_TO_START.text(cx))
-                            .on_click(cx.listener(|app, _, _, cx| app.seek(0., cx))),
+                            .disabled(recording)
+                            .on_click(cx.listener(|app, _, w, cx| app.return_to_zero(w, cx))),
                         )
                     })
                     .child(
                         transport_icon("stop", IconName::Square, m::STOP.text(cx))
                             .tooltip(m::STOP.text(cx))
-                            .disabled(!playing && !recording && !midi_monitor)
+                            .when(!playing && !recording && !midi_monitor, |b| {
+                                b.text_color(p.stopped)
+                            })
                             .on_click(cx.listener(|app, _, _, cx| app.stop_playback(cx))),
                     )
                     .child(
@@ -627,22 +669,7 @@ impl FoilApp {
                             .toggled(looping)
                             .disabled(empty || recording)
                             .tooltip(loop_tooltip)
-                            .on_click(cx.listener(|app, _, _, cx| app.toggle_loop(cx))),
-                        )
-                    })
-                    .when(!compact, |d| {
-                        d.child(
-                            button("click", m::CLICK.text(cx))
-                                .tab_stop(true)
-                                .selected(self.recording.click())
-                                .toggled(self.recording.click())
-                                .disabled(demo || recording)
-                                .tooltip(if demo {
-                                    m::CLICK_UNAVAILABLE.text(cx)
-                                } else {
-                                    m::CLICK.text(cx)
-                                })
-                                .on_click(cx.listener(|app, _, _, cx| app.toggle_click(cx))),
+                            .on_click(cx.listener(|app, _, w, cx| app.toggle_loop_control(w, cx))),
                         )
                     }),
             )
@@ -669,15 +696,27 @@ impl FoilApp {
                         ),
                 )
             })
-            .when(!recording, |d| d.child(self.tempo_field(cx)))
-            .when(!compact && !recording, |d| {
+            .when(!recording, |d| {
                 d.child(
                     row()
                         .gap_2()
                         .font_family(MONO)
-                        .child(Label::new(m::METER.text(cx)).text_color(p.secondary))
-                        .when(demo, |r| {
+                        .when(!compact, |r| {
+                            r.child(Label::new(m::METER.text(cx)).text_color(p.secondary))
+                        })
+                        .when(demo && l.transport_key(), |r| {
                             r.child(Label::new(m::KEY.text(cx)).text_color(p.secondary))
+                        })
+                        .child(self.tempo_field(cx))
+                        .when(l.transport_click() && !demo, |r| {
+                            r.child(
+                                button("click", m::CLICK.text(cx))
+                                    .tab_stop(true)
+                                    .selected(self.recording.click())
+                                    .toggled(self.recording.click())
+                                    .tooltip(m::CLICK.text(cx))
+                                    .on_click(cx.listener(|app, _, _, cx| app.toggle_click(cx))),
+                            )
                         }),
                 )
             })

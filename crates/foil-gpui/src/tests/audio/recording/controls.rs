@@ -130,7 +130,10 @@ async fn recording_blocks_document_and_music_changes_but_coalesces_save(cx: &mut
     act(cx, h, |w, cx| w.click(format!("header-arm-{track:?}"), cx));
     choose_input(cx, h, false);
     arm(cx, h, track);
-    act(cx, h, |w, cx| w.click("play", cx));
+    act(cx, h, |w, cx| {
+        show_mix(w, cx);
+        w.click("play", cx);
+    });
     act(cx, h, |w, cx| w.click("record", cx));
     assert_feedback(
         cx,
@@ -167,10 +170,10 @@ async fn recording_blocks_document_and_music_changes_but_coalesces_save(cx: &mut
     });
     refused(cx, h, &view, |cx| {
         act(cx, h, |w, cx| {
-            let marker = w.find("loop-marker").bounds().origin;
+            let marker = w.find("loop-marker").bounds();
             w.drag(
-                marker + point(px(10.), px(8.)),
-                marker + point(px(54.), px(8.)),
+                point(marker.left() + px(10.), marker.center().y),
+                point(marker.left() + px(54.), marker.center().y),
                 cx,
             );
         })

@@ -49,6 +49,10 @@ impl FoilApp {
             return dock
                 .child(
                     row()
+                        .id("edit-empty")
+                        .test_support()
+                        .role(Role::Label)
+                        .aria_label(m::SELECT_CLIP.text(cx))
                         .flex_1()
                         .justify_center()
                         .text_color(colors.secondary)

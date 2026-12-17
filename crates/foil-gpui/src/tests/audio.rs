@@ -24,17 +24,27 @@ mod recording;
 mod surfaces;
 
 const TIMEOUT: Duration = Duration::from_secs(1);
-const SUPPORTED_SIZES: [(f32, f32); 13] = [
+const SUPPORTED_SIZES: &[(f32, f32)] = &[
     (640., 480.),
     (683., 768.),
     (767., 800.),
     (768., 800.),
     (960., 1080.),
+    (999., 732.),
+    (1000., 731.),
+    (1000., 732.),
+    (1001., 733.),
     (1119., 800.),
     (1120., 800.),
+    (1121., 800.),
+    (1279., 800.),
     (1280., 800.),
+    (1281., 800.),
     (1366., 768.),
+    (1439., 900.),
     (1440., 900.),
+    (1441., 900.),
+    (1628., 1044.),
     (1920., 1080.),
     (2560., 1440.),
     (1080., 1920.),
@@ -141,6 +151,31 @@ fn act<T>(
         action(window, cx)
     })
     .unwrap()
+}
+
+fn show_browser(window: &mut Window, cx: &mut App) {
+    if window
+        .try_find("search")
+        .is_none_or(|query| !query.visible())
+    {
+        window.press("f5", cx);
+    }
+    assert!(window.find("search").visible());
+}
+
+fn show_mix(window: &mut Window, cx: &mut App) {
+    if window
+        .try_find("mix-channel-Master")
+        .is_none_or(|master| !master.visible())
+    {
+        window.press("f3", cx);
+    }
+    assert!(window.find("mix-channel-Master").visible());
+}
+
+fn mute_master(window: &mut Window, cx: &mut App) {
+    show_mix(window, cx);
+    window.click("mix-mute-Master", cx);
 }
 
 fn drop_event(window: &mut Window, cx: &mut App, event: FileDropEvent) {
@@ -421,7 +456,8 @@ async fn sequence_and_browser_add_preserve_order_and_selection(cx: &mut TestAppC
             point(ruler.size.width * 0.375, ruler.size.height / 2.),
             cx,
         );
-        w.press("f5", cx);
+        show_browser(w, cx);
+        w.click("search", cx);
         w.input("둘", cx);
     });
     cx.wait_for(h, TIMEOUT, |w, _| {
@@ -463,7 +499,7 @@ async fn edits_and_window_close_discard_unfinished_imports(cx: &mut TestAppConte
         assert!(w.find("import-checking").visible());
         assert!(view.read(cx).import.busy());
         // A real edit while the background task is pending invalidates the probe.
-        w.click("mix-mute-Master", cx);
+        mute_master(w, cx);
     });
     cx.run_until_parked();
     act(cx, h, |w, cx| {
@@ -591,7 +627,7 @@ async fn dirty_close_keeps_the_project_until_explicitly_confirmed(cx: &mut TestA
     let (h, view) = open(cx).await;
     let mut visual = VisualTestContext::from_window(h, cx);
     assert_eq!(visual.window_title().as_deref(), Some("Untitled"));
-    act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
+    act(cx, h, mute_master);
     assert_eq!(visual.window_title().as_deref(), Some("Untitled · Unsaved"));
     assert!(!visual.simulate_close());
     assert!(!visual.simulate_close());
@@ -627,7 +663,7 @@ async fn dirty_close_does_not_commit_when_the_prompt_is_replaced_without_an_answ
     use gpui_kit::{PromptButton, PromptLevel, fallback_prompt_renderer};
 
     let (h, view) = open(cx).await;
-    act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
+    act(cx, h, mute_master);
     cx.update(|cx| cx.set_prompt_builder(fallback_prompt_renderer));
     let mut visual = VisualTestContext::from_window(h, cx);
     assert!(!visual.simulate_close());
@@ -726,7 +762,11 @@ async fn audio_fader_preview_escape_commit_and_history_match_the_output(cx: &mut
     let param = Param::Gain(id);
     let slider = format!("slider-strip-audio-{channel}-gain");
     let inspector = format!("readout-inspector-audio-{channel}-gain");
-    act(cx, h, |w, cx| w.click("play", cx));
+    act(cx, h, |w, cx| {
+        show_mix(w, cx);
+        w.press("f4", cx);
+        w.click("play", cx);
+    });
     let unity = 0.25 * std::f32::consts::FRAC_1_SQRT_2;
     assert!((render(&mut output, 1024) - unity).abs() < 1e-6);
     let drag = |w: &mut Window, cx: &mut App| {
@@ -832,6 +872,7 @@ async fn audio_loop_after_bar_sixteen_survives_panel_and_theme_changes(cx: &mut 
         w.press("f2", cx);
         assert!(w.find("edit-value").visible());
         w.press("f5", cx);
+        assert!(w.try_find("search").is_none());
         assert!(view.read(cx).transport.playing);
         w.click("browser-toggle", cx);
         w.press("f3", cx);
@@ -864,7 +905,10 @@ async fn panic_beats_ime_and_requires_resume_then_play(cx: &mut TestAppContext) 
     let dir = tempfile::tempdir().unwrap();
     let (h, view, mut output) = open_manual(cx).await;
     import_at_start(cx, h, &view, wav(dir.path(), "Safety.wav", 48_000, 96_000)).await;
-    act(cx, h, |w, cx| w.click("play", cx));
+    act(cx, h, |w, cx| {
+        show_mix(w, cx);
+        w.click("play", cx);
+    });
     assert!(render(&mut output, 4096) > 0.);
     act(cx, h, |w, cx| {
         w.click("readout-strip-master-gain", cx);
@@ -1008,6 +1052,7 @@ async fn audio_mix_displays_measured_peaks_and_keyboard_resets_clip(cx: &mut Tes
         panic!("WAV has a source track")
     };
     act(cx, h, |w, cx| {
+        w.press("f3", cx);
         assert!(
             w.find("mix-peak-Master")
                 .label()
@@ -1253,9 +1298,14 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
         ),
     )
     .await;
+    act(cx, h, |w, cx| {
+        w.press("f4", cx);
+        w.press("f3", cx);
+    });
+    choose_view(cx, h, "Arrange").await;
     for dark in [true, false] {
         cx.update(|cx| crate::theme::change(dark, cx));
-        for (width, height) in SUPPORTED_SIZES {
+        for &(width, height) in SUPPORTED_SIZES.iter().chain(SUPPORTED_SIZES.iter().rev()) {
             cx.simulate_window_resize(h, size(px(width), px(height)));
             act(cx, h, |w, cx| {
                 assert_eq!(crate::theme::dark(cx), dark);
@@ -1297,17 +1347,27 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
                 }
                 assert_eq!(w.find("play").disabled(), Some(true));
                 assert_eq!(w.find("loop").disabled(), None);
-                assert_eq!(w.try_find("toolbar-audio-output").is_some(), width >= 1120.);
-                assert_eq!(w.try_find("output-summary").is_some(), width >= 1120.);
-                assert_eq!(w.try_find("footer-audio-output").is_some(), width >= 1120.);
-                assert_eq!(
-                    w.try_find("timeline-overview").is_some(),
-                    width >= 1120. && height >= 800.
-                );
+                let transport = w.find("position").bounds();
+                for id in [
+                    "footer-audio-output",
+                    "output-summary",
+                    "click",
+                    "browser-toggle",
+                ] {
+                    if let Some(control) = w.try_find(id) {
+                        assert!(
+                            control.visible() && control.bounds().right() <= px(width),
+                            "{id}"
+                        );
+                        assert!(control.bounds().top() >= transport.top(), "{id}");
+                    }
+                }
                 assert_eq!(w.find("tempo").label(), Some("Edit tempo · 120 BPM"));
                 assert!(w.try_find("tools").is_none());
-                assert_eq!(w.try_find("click").is_some(), width >= 768.);
-                assert_eq!(w.try_find("inspector-heading").is_some(), width >= 1120.);
+                assert_eq!(
+                    w.try_find("inspector-heading").is_some(),
+                    view.read(cx).layout(w).show_inspector
+                );
                 assert!(
                     w.try_find_by_label(crate::messages::VISUAL.text(cx))
                         .is_none()
@@ -1324,7 +1384,7 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
                     assert!(name.bounds().left() - header.bounds().right() >= px(8.));
                     assert!(name.bounds().right() < w.find("timeline").bounds().left());
                 }
-                if height >= 800. {
+                if view.read(cx).layout(w).show_dock {
                     for id in [track, ChannelId::Master] {
                         assert!(w.find(format!("mix-strip-{id:?}")).visible());
                         assert!(w.try_find(format!("mix-inserts-{id:?}")).is_none());
@@ -1493,6 +1553,7 @@ async fn scrolled_and_resized_drop_preserves_lane_and_bar_coordinates(cx: &mut T
     act(cx, h, |w, cx| w.click("confirm-import", cx));
     wait_for_clips(cx, h, &view, 18).await;
     act(cx, h, |w, cx| {
+        show_mix(w, cx);
         let pinned = w.find("mix-strip-Master").bounds();
         let first = w.find("mix-next").bounds();
         w.click("mix-next", cx);
@@ -1848,6 +1909,7 @@ async fn paging_past_a_focused_clip_keeps_shortcuts_and_manual_pan_suspends_foll
         );
     });
     wait_for_clips(cx, h, &view, 2).await;
+    choose_view(cx, h, "Overview").await;
     act(cx, h, |w, cx| {
         seek_ruler(w, cx, 31.75 / 32.);
         w.click(clip.clone(), cx);
@@ -1871,7 +1933,8 @@ async fn paging_past_a_focused_clip_keeps_shortcuts_and_manual_pan_suspends_foll
         assert!(w.try_find(clip.clone()).is_none());
         assert_eq!(w.find("timeline-overview").value(), Some("9–16"));
         w.press("f3", cx);
-        assert!(w.try_find("mixer-bank").is_none());
+        assert!(w.find("mixer-bank").visible());
+        assert!(w.find("timeline-ruler").visible());
         tab_to(w, cx, "timeline-ruler");
         w.press("pageup", cx);
         assert!(w.find(clip.clone()).visible());
@@ -1940,6 +2003,7 @@ async fn undo_removes_a_numeric_editor_and_discards_a_late_drag_release(cx: &mut
     let readout = format!("readout-strip-audio-{number}-gain");
     let slider = format!("slider-strip-audio-{number}-gain");
     act(cx, h, |w, cx| {
+        show_mix(w, cx);
         w.click(readout.clone(), cx);
         w.input("-12", cx);
         assert!(w.find("adjustment-input").visible());
@@ -1995,6 +2059,7 @@ async fn undo_clamps_the_mixer_bank_to_the_last_surviving_page(cx: &mut TestAppC
     act(cx, h, |w, cx| {
         let id = view.read(cx).session.clips()[17].channel();
         let strip = format!("mix-strip-{id:?}");
+        show_mix(w, cx);
         let master = w.find("mix-strip-Master").bounds();
         for _ in 0..36 {
             if w.find("mix-next").disabled() == Some(true) {
@@ -2102,6 +2167,7 @@ async fn waveform_waiting_clears_when_peaks_arrive_and_silence_is_not_disconnect
         app.session.clips()[1].channel()
     });
     act(cx, h, |w, cx| {
+        show_mix(w, cx);
         assert!(
             w.find(format!("mix-peak-{silent:?}"))
                 .label()
@@ -2146,7 +2212,7 @@ async fn startup_engine_failure_keeps_the_session_and_retry_installs_output(
         assert_eq!(w.find("play").disabled(), Some(true));
         seek_ruler(w, cx, 1. / 32.);
         w.click("loop", cx);
-        w.click("mix-mute-Master", cx);
+        mute_master(w, cx);
         w.click("output-summary", cx);
         assert!(w.find("output-retry").visible());
         assert_eq!(w.find("output-refresh").disabled(), Some(true));

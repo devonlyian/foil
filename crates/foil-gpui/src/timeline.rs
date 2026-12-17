@@ -30,7 +30,7 @@ use crate::{
     clip_edit::{SetLaneHeight, ToggleClipSelection, Tool, menu::tool_menu},
     editor::material,
     import::ImportTarget,
-    layout::{Layout, Panels},
+    layout::{Layout, Panels, RULER_HEIGHT, RULER_TICKS_HEIGHT},
     messages::{
         clip_edit as edit_copy, editor as piano_copy, import as import_copy, recording as rec,
         timeline as m,
@@ -112,7 +112,6 @@ impl Grid {
         }
     }
 }
-const RULER_HEIGHT: f32 = 48.;
 const ZOOM_MIN: f64 = 1.;
 const ZOOM_MAX: f64 = 512.;
 const WHEEL_ZOOM_STEP: f32 = 40.;
@@ -766,14 +765,9 @@ enum TrackNav {
 impl FoilApp {
     pub(crate) fn resize_timeline(&mut self, window: &Window) {
         let layout = self.layout(window);
-        let wide = if self.session.is_demo() {
-            crate::layout::Panels::default()
-                .layout(layout.width, layout.height)
-                .wide_axis
-        } else {
-            layout.show_arrange && layout.wide_axis
-        };
-        self.time.resize(wide);
+        if layout.show_arrange {
+            self.time.resize(layout.wide_axis);
+        }
     }
 
     pub(crate) fn sync_recording_timeline(&mut self) {
@@ -1541,7 +1535,7 @@ impl FoilApp {
                     .flex_none()
                     .w(unit(l.header))
                     .px_2()
-                    .bg(p.panel)
+                    .bg(p.header)
                     .border_r_1()
                     .border_b_1()
                     .border_color(p.hairline)
@@ -1637,7 +1631,7 @@ impl FoilApp {
                         0.,
                         1.,
                         bounds.size.height.into(),
-                        p.text,
+                        p.playhead,
                     );
                 }
             },
@@ -1715,7 +1709,7 @@ impl FoilApp {
             .h(unit(l.upper))
             .flex_none()
             .overflow_hidden()
-            .bg(p.bg)
+            .bg(p.lane)
             .when_some(self.clip_edit.as_ref(), |timeline, edit| {
                 timeline
                     .track_focus(&edit.timeline_focus)
@@ -1946,7 +1940,7 @@ impl FoilApp {
             .h(unit(height))
             .w_full()
             .flex_none()
-            .bg(p.well)
+            .bg(p.overview)
             .track_focus(&self.time.overview)
             .role(Role::Slider)
             .aria_label(m::OVERVIEW.text(cx))
@@ -2069,9 +2063,9 @@ impl FoilApp {
             .test_support()
             .relative()
             .w_full()
-            .h_6()
+            .h(unit(RULER_HEIGHT - RULER_TICKS_HEIGHT))
             .flex_none()
-            .bg(p.panel)
+            .bg(p.overview)
             .border_b_1()
             .border_color(p.hairline)
             .role(Role::Label)
@@ -2259,9 +2253,8 @@ impl FoilApp {
                     .overflow_hidden()
                     .px_2()
                     .flex()
-                    .items_center()
-                    .border_l_1()
-                    .border_color(p.outline)
+                    .items_end()
+                    .line_height(unit(12.))
                     .child(title)
             });
         let demo = self.session.is_demo();
@@ -2294,18 +2287,12 @@ impl FoilApp {
             .h(unit(RULER_HEIGHT))
             .flex_none()
             .text_xs()
-            .child(if self.session.is_demo() {
+            .child(if demo {
                 div()
-                    .relative()
                     .w_full()
-                    .h_6()
+                    .h(unit(RULER_HEIGHT - RULER_TICKS_HEIGHT))
                     .flex_none()
-                    .bg(p.panel)
-                    .text_color(p.secondary)
-                    .border_b_1()
-                    .border_color(p.hairline)
-                    .overflow_hidden()
-                    .children(marker_labels)
+                    .bg(p.overview)
                     .into_any_element()
             } else {
                 self.loop_marker(axis, cx)
@@ -2316,9 +2303,9 @@ impl FoilApp {
                     .test_support()
                     .relative()
                     .w_full()
-                    .h_6()
+                    .h(unit(RULER_TICKS_HEIGHT))
                     .flex_none()
-                    .bg(p.bg)
+                    .bg(p.ruler)
                     .text_color(p.secondary)
                     .track_focus(&self.time.ruler)
                     .key_context("FoilRuler")
@@ -2365,8 +2352,16 @@ impl FoilApp {
                                 let axis = axis.for_bounds(bounds);
                                 if axis.contains(beat) {
                                     let h = f32::from(bounds.size.height);
-                                    rect(window, bounds, axis.x(beat) - 3., h - 8., 7., 4., p.text);
-                                    rect(window, bounds, axis.x(beat), h - 4., 1., 4., p.text);
+                                    rect(
+                                        window,
+                                        bounds,
+                                        axis.x(beat) - 3.,
+                                        h - 8.,
+                                        7.,
+                                        4.,
+                                        p.playhead,
+                                    );
+                                    rect(window, bounds, axis.x(beat), h - 4., 1., 4., p.playhead);
                                 }
                             },
                         )
@@ -2378,7 +2373,9 @@ impl FoilApp {
                             .absolute()
                             .inset_0()
                             .font_family(MONO)
-                            .children(numbers),
+                            .line_height(unit(12.))
+                            .children(numbers)
+                            .children(marker_labels),
                     )
                     .child(
                         canvas(
@@ -3316,12 +3313,14 @@ fn paint_grid(
     {
         let bar = beat % BEATS_PER_BAR == 0.;
         let len = if ruler { if bar { 8. } else { 4. } } else { h };
-        let color = if bar {
-            if ruler { p.secondary } else { p.hairline }
-        } else if ruler {
-            p.faint
+        let color = if ruler {
+            if bar { p.secondary } else { p.faint }
+        } else if bar {
+            p.grid_bar
+        } else if beat % 1. == 0. {
+            p.grid_beat
         } else {
-            p.hairline.opacity(0.52)
+            p.grid_subdivision
         };
         rect(window, bounds, axis.x(beat), h - len, 1., len, color);
     }

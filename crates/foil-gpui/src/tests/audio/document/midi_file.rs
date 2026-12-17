@@ -161,7 +161,7 @@ async fn midi_file_stale_picker_never_publishes(cx: &mut TestAppContext) {
     .await;
     act(cx, h, |w, cx| w.click("confirm-midi-import", cx));
     project_menu(cx, h, midi::EXPORT_MENU.in_locale(Locale::En));
-    act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
+    act(cx, h, mute_master);
     cx.update(|cx| assert!(view.read(cx).session.muted(ChannelId::Master)));
     choose_save_path(cx, &destination);
     cx.wait_for(h, TIMEOUT, |w, _| {

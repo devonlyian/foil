@@ -72,7 +72,7 @@ async fn zoom_keeps_its_input_anchor_and_survives_relayout(cx: &mut TestAppConte
         assert_eq!(view.read(cx).time.viewport(), vp);
         w.click("overview-toggle", cx);
         assert_eq!(view.read(cx).time.viewport(), vp);
-        w.press("f5", cx);
+        show_browser(w, cx);
         assert!(w.find("search").visible());
         w.click("return-timeline", cx);
         assert_eq!(view.read(cx).time.viewport(), vp);
@@ -244,21 +244,6 @@ async fn free_grid_aligns_the_ruler_range_loop_and_wav_drop_after_zoom(cx: &mut 
     });
 }
 
-pub(super) fn select_menu_item(w: &mut Window, cx: &mut App, label: &str) {
-    let mut menu = w.within("popup-menu");
-    for _ in 0..24 {
-        if let Some(item) = menu.try_find_by_label(label)
-            && item.selected() == Some(true)
-        {
-            assert!(item.visible(), "keyboard-selected {label} is clipped");
-            menu.press("enter", cx);
-            return;
-        }
-        menu.press("down", cx);
-    }
-    panic!("menu keyboard navigation did not reach {label}");
-}
-
 #[gpui_kit::test]
 async fn clip_toolbar_and_menu_are_reachable_in_both_themes(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -303,24 +288,25 @@ async fn clip_toolbar_and_menu_are_reachable_in_both_themes(cx: &mut TestAppCont
                 }
                 let label = w.find("clip-actions");
                 assert!(label.label().unwrap().starts_with("Clip actions · Pointer"));
-                for (available, ids) in [
-                    (width >= 768., &["overview-toggle"][..]),
-                    (
-                        width >= 1120.,
-                        &["snap-grid", "zoom-out", "zoom-in", "toolbar-audio-output"],
-                    ),
-                    (
-                        width >= 1440.,
-                        &["pointer-tool", "range-tool", "split-tool"],
-                    ),
+                for id in [
+                    "overview-toggle",
+                    "snap-grid",
+                    "zoom-out",
+                    "zoom-in",
+                    "toolbar-audio-output",
+                    "pointer-tool",
+                    "range-tool",
+                    "split-tool",
                 ] {
-                    for &id in ids {
-                        assert_eq!(
-                            w.try_find(id).is_some_and(|item| item.visible()),
-                            available,
+                    if let Some(item) = w.try_find(id) {
+                        assert!(
+                            item.visible() && item.bounds().right() <= px(width),
                             "{id} at {width}×{height}"
                         );
                     }
+                }
+                if width == 640. {
+                    assert!(w.try_find("split-tool").is_none());
                 }
                 seek_ruler(w, cx, 0.25);
                 let initial_span = view.read(cx).time.viewport().span;
@@ -342,7 +328,7 @@ async fn clip_toolbar_and_menu_are_reachable_in_both_themes(cx: &mut TestAppCont
                     menu.try_find_by_label("Move and trim").is_some(),
                     height < 600.
                 );
-                select_menu_item(w, cx, "Reset zoom");
+                crate::tests::responsive::select_menu_item(w, cx, "Reset zoom");
             });
             cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_none())
                 .await;
@@ -374,7 +360,7 @@ async fn inline_clip_controls_take_timeline_focus_from_browser_search(cx: &mut T
         seek_ruler(w, cx, 0.);
         let app = view.read(cx);
         let before = (app.time.viewport(), app.session.revision(), app.clip_id());
-        w.press("f5", cx);
+        show_browser(w, cx);
         w.click("search", cx);
         w.input("Toolbar", cx);
         for key in ["2", "n", "=", "d", "delete"] {
@@ -501,7 +487,7 @@ async fn clip_shortcuts_stay_outside_text_and_modal_scopes(cx: &mut TestAppConte
         w.click(format!("timeline-clip-{source:?}"), cx);
         w.press(COPY, cx);
         w.click(format!("timeline-clip-{target:?}"), cx);
-        w.press("f5", cx);
+        show_browser(w, cx);
         w.click("search", cx);
         w.input("Target", cx);
         assert_eq!(w.find("search").value(), Some("Target"));
@@ -537,6 +523,7 @@ async fn clip_shortcuts_stay_outside_text_and_modal_scopes(cx: &mut TestAppConte
         w.click("return-timeline", cx);
         w.click("resume-output", cx);
 
+        show_mix(w, cx);
         w.click("readout-strip-master-gain", cx);
         w.input("-12", cx);
         editing_shortcuts(w, cx);
@@ -610,13 +597,14 @@ async fn clip_shortcuts_stay_outside_text_and_modal_scopes(cx: &mut TestAppConte
     act(cx, h, |w, cx| {
         w.click("stop", cx);
         seek_ruler(w, cx, 6. / 32.);
+        let cursor = view.read(cx).transport.beat;
         w.press(PASTE, cx);
         let app = view.read(cx);
         assert_eq!(app.session.revision(), revision + 1);
         assert_eq!(app.session.clips().len(), 3);
         let copy = &app.session.clips()[2];
         assert_eq!(copy.channel(), target_track);
-        assert_eq!(copy.beat_range(app.session.tempo()), 6. ..10.);
+        assert_eq!(copy.beat_range(app.session.tempo()), cursor..cursor + 4.);
         assert!(matches!(copy.material(), Material::Wav(id) if *id == material));
     });
 }

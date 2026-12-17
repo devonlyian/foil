@@ -111,6 +111,7 @@ async fn save_new_and_open_restore_edits_and_audio_in_the_same_window(cx: &mut T
         w.press("alt-x", cx);
         w.simulate_next_frame(cx);
         w.press("alt-right", cx);
+        show_mix(w, cx);
         w.click("slider-strip-master-gain", cx);
         w.press("down", cx);
     });
@@ -133,7 +134,7 @@ async fn save_new_and_open_restore_edits_and_audio_in_the_same_window(cx: &mut T
     assert!(before.iter().any(|sample| sample.abs() > 0.01));
     act(cx, h, |w, cx| {
         w.click("stop", cx);
-        w.click("mix-mute-Master", cx);
+        mute_master(w, cx);
         assert!(view.read(cx).session.muted(master));
     });
     let expected = cx.update(|cx| view.read(cx).session.to_project_file().unwrap());
@@ -166,7 +167,7 @@ async fn save_new_and_open_restore_edits_and_audio_in_the_same_window(cx: &mut T
         assert_eq!(app.transport.beat, 0.);
         assert!(app.session.muted(master));
     });
-    act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
+    act(cx, h, mute_master);
     let after = play_from_start(cx, h, &mut output);
     assert_eq!(before, after);
 }
@@ -176,7 +177,7 @@ async fn new_can_cancel_or_discard_and_close_can_save(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (h, view) = open(cx).await;
     let origin = act(cx, h, |w, cx| {
-        w.click("mix-mute-Master", cx);
+        mute_master(w, cx);
         w.press(NEW, cx);
         view.read(cx).session.origin()
     });
@@ -198,7 +199,7 @@ async fn new_can_cancel_or_discard_and_close_can_save(cx: &mut TestAppContext) {
         assert!(!session.muted(ChannelId::Master));
     });
 
-    act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
+    act(cx, h, mute_master);
     let mut visual = VisualTestContext::from_window(h, cx);
     assert!(!visual.simulate_close());
     cx.simulate_prompt_answer(m::SAVE.in_locale(crate::messages::Locale::En));
@@ -218,7 +219,7 @@ async fn save_as_occupied_folder_keeps_existing_document_and_edits(cx: &mut Test
     let (h, view) = open(cx).await;
     let file = save_untitled(cx, h, dir.path()).await;
     let saved = fs::read(&file).unwrap();
-    act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
+    act(cx, h, mute_master);
     project_menu(cx, h, m::SAVE_AS.in_locale(crate::messages::Locale::En));
     cx.run_until_parked();
     choose_save_path(cx, &occupied);
@@ -243,6 +244,7 @@ async fn edits_after_save_snapshot_stay_unsaved(cx: &mut TestAppContext) {
     let (h, view) = open(cx).await;
     let file = save_untitled(cx, h, dir.path()).await;
     act(cx, h, |w, cx| {
+        show_mix(w, cx);
         w.click("slider-strip-master-gain", cx);
         w.press("down", cx);
         w.press(SAVE, cx);
@@ -252,7 +254,7 @@ async fn edits_after_save_snapshot_stay_unsaved(cx: &mut TestAppContext) {
         );
         // The save command snapshots synchronously. Keep this edit in the same
         // foreground update so completion cannot run before it.
-        w.click("mix-mute-Master", cx);
+        mute_master(w, cx);
     });
     cx.wait_for(h, TIMEOUT, |w, _| w.try_find("project-progress").is_none())
         .await;
@@ -284,7 +286,7 @@ async fn bad_project_files_leave_the_current_project_open(cx: &mut TestAppContex
     let dir = tempfile::tempdir().unwrap();
     let (h, view) = open(cx).await;
     let origin = act(cx, h, |w, cx| {
-        w.click("mix-mute-Master", cx);
+        mute_master(w, cx);
         view.read(cx).session.origin()
     });
     for (name, content, message) in [
@@ -323,7 +325,7 @@ async fn bad_project_files_leave_the_current_project_open(cx: &mut TestAppContex
 async fn save_shortcut_does_not_interrupt_browser_ime(cx: &mut TestAppContext) {
     let (h, view) = open(cx).await;
     act(cx, h, |w, cx| {
-        w.press("f5", cx);
+        show_browser(w, cx);
         w.click("search", cx);
         let input = view.read(cx).browser.input.clone();
         let bounds = w.find("search").bounds();

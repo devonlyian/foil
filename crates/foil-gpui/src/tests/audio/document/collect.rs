@@ -134,7 +134,7 @@ async fn collection_does_not_relink_or_save_after_concurrent_edit(cx: &mut TestA
     act(cx, h, |w, cx| {
         // GPUI cannot apply the copy result before this foreground update ends.
         view.update(cx, |app, cx| app.collect_media(w, cx));
-        w.click("mix-mute-Master", cx);
+        mute_master(w, cx);
     });
     cx.wait_for(h, TIMEOUT, |w, _| {
         w.try_find("project-status").is_some_and(|status| {

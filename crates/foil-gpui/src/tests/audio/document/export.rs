@@ -198,7 +198,7 @@ async fn background_export_pins_the_revision_while_editing_continues(cx: &mut Te
     act(cx, h, |w, cx| {
         // GPUI cannot apply a background step before this foreground update ends.
         view.update(cx, |app, cx| app.render_export(job, path.clone(), w, cx));
-        w.click("mix-mute-Master", cx);
+        mute_master(w, cx);
     });
     act(cx, h, |w, _| {
         assert!(w.try_find("export-dialog").is_none());
@@ -271,7 +271,7 @@ async fn export_failures_keep_existing_files(cx: &mut TestAppContext) {
     .await;
     assert_eq!(fs::read(&existing).unwrap(), b"keep me");
 
-    act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
+    act(cx, h, mute_master);
     act(cx, h, |w, cx| w.press(EXPORT, cx));
     act(cx, h, |w, cx| w.click("export-start", cx));
     act(cx, h, |w, _| {

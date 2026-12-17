@@ -1,7 +1,21 @@
 use gpui_kit::{AssetSource, SharedString, assets::Assets};
 use std::borrow::Cow;
 
-gpui_kit::assets::icon_assets!(FoilIcons, [Power, PowerOff, SkipBack, Circle, Repeat]);
+gpui_kit::assets::icon_assets!(
+    FoilIcons,
+    [
+        Power,
+        PowerOff,
+        SkipBack,
+        Circle,
+        Repeat,
+        Info,
+        Pencil,
+        SlidersHorizontal,
+        SlidersVertical,
+        PanelRight
+    ]
+);
 
 pub(crate) struct FoilAssets;
 

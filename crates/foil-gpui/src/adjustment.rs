@@ -71,6 +71,7 @@ pub(crate) enum Site {
     Inspector,
     Editor,
     Slots,
+    Transport,
     Header,
 }
 
@@ -81,6 +82,7 @@ impl Site {
             Self::Inspector => "inspector",
             Self::Editor => "editor",
             Self::Slots => "slots",
+            Self::Transport => "transport",
             Self::Header => "header",
         }
     }

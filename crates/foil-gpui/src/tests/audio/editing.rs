@@ -221,7 +221,11 @@ async fn selection_split_duplicate_and_move_keep_arrange_inspector_browser_and_f
         wav(dir.path(), "Double.wav", 48_000, 96_000),
     ];
     let (h, view) = open(cx).await;
-    act(cx, h, |w, cx| drop_files(w, cx, ruler_at(w, 0.), files));
+    choose_view(cx, h, "Overview").await;
+    act(cx, h, |w, cx| {
+        w.press("f4", cx);
+        drop_files(w, cx, ruler_at(w, 0.), files);
+    });
     wait_for_placement(cx, h).await;
     act(cx, h, |w, cx| w.press("enter", cx));
     wait_for_clips(cx, h, &view, 2).await;
@@ -290,7 +294,7 @@ async fn selection_split_duplicate_and_move_keep_arrange_inspector_browser_and_f
         (*right, *other_right)
     });
     act(cx, h, |w, cx| {
-        w.press("f5", cx);
+        show_browser(w, cx);
         let original = w.find(media_target(lead));
         let piece = w.find(media_target(right));
         assert_eq!(original.checked(), Some(false));
@@ -381,6 +385,7 @@ async fn collapsed_range_restarts_at_the_new_ruler_position(cx: &mut TestAppCont
     import_at_start(cx, h, &view, wav(dir.path(), "Range.wav", 48_000, 192_000)).await;
     act(cx, h, |w, cx| {
         let revision = view.read(cx).session.revision();
+        w.press("f4", cx);
         seek_ruler(w, cx, 1. / 16.);
         w.press("shift-right", cx);
         w.press("shift-left", cx);
@@ -447,6 +452,7 @@ async fn keyboard_range_copy_split_and_confirm_paste_preserve_gaps_and_undo_in_o
         )
     });
     act(cx, h, |w, cx| {
+        w.press("f4", cx);
         w.click(header_target(top), cx);
         seek_ruler(w, cx, 0.25 / 16.);
         w.press("2", cx);

@@ -11,7 +11,15 @@ use std::{ops::Range, time::Duration};
 pub(crate) const INSERTS: Message = Message::new("Inserts", "인서트");
 pub(crate) const SENDS: Message = Message::new("Sends", "센드");
 pub(crate) const OUTPUT_BUS: Message = Message::new("Stereo out", "스테레오 출력");
+pub(crate) const TRACK: Message = Message::new("Track", "트랙");
 pub(crate) const CLIP: Message = Message::new("Clip", "클립");
+pub(crate) const EVENT: Message = Message::new("Event", "이벤트");
+pub(crate) const SINGLE_CHANNEL: Message = Message::new("Single channel", "단일 채널");
+pub(crate) const SELECT_CHANNEL: Message = Message::new("Select channel", "채널 선택");
+pub(crate) const NO_CHANNEL_SELECTED: Message =
+    Message::new("No channel selected", "선택된 채널 없음");
+pub(crate) const NO_TRACK_SELECTED: Message =
+    Message::new("No track selected", "선택된 트랙이 없습니다");
 pub(crate) const TIME_RANGE: Message = Message::new("Time range", "시간 범위");
 pub(crate) const GAIN: Message = Message::new("Gain", "게인");
 pub(crate) const PAN: Message = Message::new("Pan", "팬");

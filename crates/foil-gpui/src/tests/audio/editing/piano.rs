@@ -11,7 +11,7 @@ fn phrase(app: &FoilApp) -> &MidiPhrase {
 }
 
 fn add_from_browser(w: &mut Window, cx: &mut App) {
-    w.press("f5", cx);
+    show_browser(w, cx);
     assert!(w.find("browser-foil-piano").visible());
     w.click("browser-foil-piano", cx);
 }
@@ -302,7 +302,7 @@ async fn eighth_grid_draws_and_quantizes_one_edit_at_a_time(cx: &mut TestAppCont
     cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_some())
         .await;
     act(cx, h, |w, cx| {
-        super::surface::select_menu_item(w, cx, "1/8")
+        crate::tests::responsive::select_menu_item(w, cx, "1/8")
     });
     cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_none())
         .await;
@@ -437,7 +437,7 @@ async fn piano_paint_and_eraser_only_commit_at_release(cx: &mut TestAppContext) 
 async fn piano_browser_drop_cancel_and_new_clip(cx: &mut TestAppContext) {
     let (h, view) = open(cx).await;
     act(cx, h, |w, cx| {
-        w.press("f5", cx);
+        show_browser(w, cx);
         let from = w.find("browser-foil-piano").bounds().center();
         let add = w.find("add-lane").bounds();
         let ruler = w.find("timeline-ruler").bounds();

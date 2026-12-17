@@ -1,7 +1,7 @@
 use crate::{
     adjustment::{Site, ratio},
     arrange::{FoilApp, button, column, row},
-    layout::Layout,
+    layout::{Dock, Layout, MIN_MIX_STRIPS, MIX_OVERVIEW_HEIGHT, MIX_STRIP_WIDTH, RULER_HEIGHT},
     messages::{self, editor, mixer as m, timeline as track_copy},
     theme::{MONO, Palette, TITLE, palette, unit},
 };
@@ -16,6 +16,7 @@ use gpui_kit::{
     component::{
         Disableable, Selectable, Sizable,
         button::{Button, ButtonVariants},
+        menu::{DropdownMenu, PopupMenuItem},
         scroll::ScrollableElement,
         tooltip::Tooltip,
     },
@@ -23,12 +24,8 @@ use gpui_kit::{
     *,
 };
 
-const MIN_STRIP_WIDTH: f32 = 88.;
-const MAX_STRIP_WIDTH: f32 = 112.;
 const BANK_BUTTON: f32 = 32.;
-const OVERVIEW: f32 = 32.;
 const SLOT: f32 = 24.;
-const MIN_STRIP_HEIGHT: f32 = 208.;
 const THUMB_INSET: f32 = 6.;
 const SCALE: [(f32, &str); 6] = [
     (-48., "−48"),
@@ -72,7 +69,6 @@ impl Density {
 }
 
 struct Bank {
-    strip_width: f32,
     first: usize,
     visible: usize,
     last: usize,
@@ -80,19 +76,16 @@ struct Bank {
 
 impl Bank {
     fn new(width: f32, ordinary: usize, remembered_first: usize) -> Self {
-        // Widen strips only once the whole bank and pinned Master fit.
-        let strip_width = (width / (ordinary + 1) as f32)
-            .floor()
-            .clamp(MIN_STRIP_WIDTH, MAX_STRIP_WIDTH);
-        let room = width - strip_width;
-        let visible = if room >= ordinary as f32 * strip_width {
+        let room = width - MIX_STRIP_WIDTH;
+        let visible = if room >= ordinary as f32 * MIX_STRIP_WIDTH {
             ordinary
         } else {
-            ((room - 2. * BANK_BUTTON) / strip_width).floor().max(1.) as usize
+            ((room - 2. * BANK_BUTTON) / MIX_STRIP_WIDTH)
+                .floor()
+                .max(0.) as usize
         };
         let last = ordinary - visible;
         Self {
-            strip_width,
             first: remembered_first.min(last),
             visible,
             last,
@@ -120,7 +113,12 @@ struct Overlay {
 #[derive(Default)]
 pub(crate) struct Mixer {
     first: usize,
+    wheel: f32,
     overview_folded: bool,
+    track_folded: bool,
+    event_folded: bool,
+    pub(crate) single_channel: bool,
+    pub(crate) master_selected: bool,
     overlay: Option<Overlay>,
 }
 
@@ -131,6 +129,7 @@ impl Mixer {
 
     pub(crate) fn set_bank_start(&mut self, first: usize) {
         self.first = first;
+        self.wheel = 0.;
     }
 
     pub(crate) fn overlay_open(&self) -> bool {
@@ -199,12 +198,27 @@ impl FoilApp {
         }
     }
 
+    pub(crate) fn console_visible(&self, layout: Layout) -> bool {
+        layout.show_dock && self.panels.dock == Some(Dock::Mix) && !self.mixer.single_channel
+    }
+
+    pub(crate) fn single_channel_visible(&self, layout: Layout) -> bool {
+        layout.show_dock && self.panels.dock == Some(Dock::Mix) && self.mixer.single_channel
+    }
+
+    fn selected_mixer_channel(&self) -> Option<&Channel> {
+        (self.selected != ChannelId::Master || self.mixer.master_selected)
+            .then(|| self.session.channel(self.selected))
+            .flatten()
+    }
+
     pub(crate) fn channel_overview_open(&self, layout: Layout) -> bool {
-        !self.mixer.overview_folded && layout.dock >= MIN_STRIP_HEIGHT + OVERVIEW
+        self.console_visible(layout) && !self.mixer.overview_folded && layout.routing_row_fits()
     }
 
     pub(crate) fn toggle_channel_overview(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.layout(window).dock >= MIN_STRIP_HEIGHT + OVERVIEW {
+        let layout = self.layout(window);
+        if self.console_visible(layout) && layout.routing_row_fits() {
             self.mixer.overview_folded = !self.mixer.overview_folded;
             cx.notify();
         }
@@ -217,13 +231,28 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = palette(cx);
+        if layout.dock < MIN_MIX_STRIPS {
+            return row()
+                .h_full()
+                .px_2()
+                .bg(colors.console)
+                .child(if self.mixer.single_channel {
+                    m::SINGLE_CHANNEL.text(cx)
+                } else {
+                    messages::MIX.text(cx)
+                })
+                .into_any_element();
+        }
+        if self.mixer.single_channel {
+            return self.single_mixer_channel(window, cx);
+        }
         let overview = self.channel_overview_open(layout);
-        let height = layout.dock - if overview { OVERVIEW } else { 0. };
+        let height = layout.dock - if overview { MIX_OVERVIEW_HEIGHT } else { 0. };
         let density = Density::for_height(height);
         let channels = self.session.channels();
         let bank = Bank::new(layout.work, channels.len() - 1, self.mixer.first);
         let review = self.session.review(self.transport.beat);
-        let strip_size = size(bank.strip_width, height);
+        let strip_size = size(MIX_STRIP_WIDTH, height);
         let mut strips = row().items_stretch().flex_1().min_h_0();
         if bank.last != 0 {
             strips = strips.child(self.bank_button(&bank, false, cx));
@@ -251,11 +280,276 @@ impl FoilApp {
             .role(Role::Group)
             .aria_label(messages::MIX.text(cx))
             .size_full()
-            .bg(colors.panel)
+            .bg(colors.console)
             .when(overview, |v| {
                 v.child(self.channel_overview(review, window, cx))
             })
             .child(strips)
+            .when(bank.last != 0, |v| {
+                v.on_scroll(cx.listener(move |app, event: &ScrollEvent, window, cx| {
+                    let step = unit(MIX_STRIP_WIDTH).to_pixels(window.rem_size());
+                    let delta = event.delta.pixel_delta(step);
+                    let delta = if delta.x.abs() > delta.y.abs() {
+                        delta.x
+                    } else {
+                        delta.y
+                    };
+                    app.mixer.wheel -= delta / step;
+                    let shifts = app.mixer.wheel.trunc();
+                    app.mixer.wheel -= shifts;
+                    if shifts != 0. {
+                        let first = bank
+                            .first
+                            .saturating_add_signed(shifts as isize)
+                            .min(bank.last);
+                        if first != bank.first {
+                            app.cancel_adjustment(window, cx);
+                            app.mixer.first = first;
+                            cx.notify();
+                        }
+                    }
+                    cx.stop_propagation();
+                }))
+            })
+            .into_any_element()
+    }
+
+    pub(crate) fn master_transport(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let channel = self.session.channel(ChannelId::Master)?;
+        let colors = palette(cx);
+        let (levels, description) = if let Some(audio) = &self.audio {
+            let meter = audio.meter(ChannelId::Master);
+            let connected = audio.status.actual.is_some();
+            (
+                meter.sides.map(|side| m::finite_db(side.level_db)),
+                m::sample_meter_description(
+                    messages::Locale::get(cx),
+                    channel.name(),
+                    meter.sides.map(|side| m::finite_db(side.hold_db)),
+                    connected,
+                    meter.clipped,
+                ),
+            )
+        } else {
+            let levels = channel.levels();
+            (
+                levels,
+                m::meter_description(messages::Locale::get(cx), channel.name(), levels),
+            )
+        };
+        let rail = |level: Option<f32>| {
+            div()
+                .relative()
+                .h_1()
+                .w_full()
+                .bg(colors.well)
+                .when_some(level, |rail, db| {
+                    let [green, amber, red] = meter_bands(db);
+                    let band = |start, end, color| {
+                        div()
+                            .absolute()
+                            .h_full()
+                            .left(relative(start))
+                            .w(relative(end - start))
+                            .bg(color)
+                    };
+                    rail.child(band(0., green, colors.ok))
+                        .when(amber > green, |rail| {
+                            rail.child(band(green, amber, colors.warn))
+                        })
+                        .when(red > amber, |rail| {
+                            rail.child(band(amber, red, colors.danger))
+                        })
+                })
+        };
+        Some(
+            row()
+                .w(unit(156.))
+                .flex_none()
+                .gap_2()
+                .child(
+                    column()
+                        .id("master-output-meter")
+                        .role(Role::Group)
+                        .aria_label(description)
+                        .w_12()
+                        .gap_1()
+                        .child(rail(levels[0]))
+                        .child(rail(levels[1])),
+                )
+                .child(self.inline_slider(Site::Transport, Param::Gain(ChannelId::Master), cx))
+                .children(self.value(Param::Gain(ChannelId::Master)).and_then(|gain| {
+                    self.readout(Site::Transport, Param::Gain(ChannelId::Master), gain, cx)
+                })),
+        )
+    }
+
+    fn single_mixer_channel(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let colors = palette(cx);
+        let selected = self.selected_mixer_channel();
+        let name = selected.map_or_else(
+            || m::SELECT_CHANNEL.text(cx).into(),
+            |channel| SharedString::from(channel.shared_name()),
+        );
+        let view = cx.weak_entity();
+        let selector = button("single-channel-select", name)
+            .tab_stop(true)
+            .dropdown_caret(true)
+            .tooltip(m::SELECT_CHANNEL.text(cx))
+            .dropdown_menu(move |mut menu, _, cx| {
+                let Some(app) = view.upgrade() else {
+                    return menu;
+                };
+                let state = app.read(cx);
+                let selected = state.selected_mixer_channel().map(Channel::id);
+                for channel in state.session.channels() {
+                    let id = channel.id();
+                    let view = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(SharedString::from(channel.shared_name()))
+                            .checked(selected == Some(id))
+                            .on_click(move |_, window, cx| {
+                                view.update(cx, |app, cx| {
+                                    app.select_channel(id, window, cx);
+                                    app.reveal_timeline_channel(id, window);
+                                    app.reveal_mix_channel(id, window);
+                                    app.refresh_waveforms(window);
+                                    cx.notify();
+                                })
+                                .ok();
+                            }),
+                    );
+                }
+                menu.scrollable(true)
+            });
+        let empty = m::NO_CHANNEL_SELECTED.text(cx);
+        let content = selected.map_or_else(
+            || {
+                row()
+                    .id("single-channel-empty")
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(empty)
+                    .flex_1()
+                    .justify_center()
+                    .text_color(colors.secondary)
+                    .child(empty)
+                    .into_any_element()
+            },
+            |channel| {
+                let id = channel.id();
+                let owner = keyed_focus(channel_id("single-channel-owner", id), false, window, cx);
+                let mut inserts = section(m::INSERTS.text(cx), colors).flex_1().min_w_0();
+                let review = eq_row(self.session.review(self.transport.beat), id);
+                for device in channel.inserts().iter().copied() {
+                    inserts = inserts.child(
+                        row()
+                            .gap_1()
+                            .child(self.device_button(
+                                DeviceSlot {
+                                    site: DeviceSite::Overview,
+                                    channel,
+                                    device,
+                                    eq: review.filter(|_| device == DeviceId::Eq),
+                                    room_for_value: true,
+                                },
+                                Some(&owner),
+                                window,
+                                cx,
+                            ))
+                            .child(self.bypass_button(DeviceSite::Overview, channel, device, cx)),
+                    );
+                }
+                let mut sends = section(m::SENDS.text(cx), colors).flex_1().min_w_0();
+                for &(target, _) in channel.sends() {
+                    if let Some(destination) = self.session.channel(target) {
+                        sends = sends.child(self.parameter_row(
+                            Site::Strip,
+                            Param::Send(id, target),
+                            destination.name(),
+                            cx,
+                        ));
+                    }
+                }
+                let levels = self.audio.as_ref().map_or_else(
+                    || channel.levels(),
+                    |audio| {
+                        audio
+                            .meter(id)
+                            .sides
+                            .map(|side| m::finite_db(side.level_db))
+                    },
+                );
+                row()
+                    .id("single-channel-scroll")
+                    .items_start()
+                    .track_focus(&owner)
+                    .gap_3()
+                    .p_2()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(
+                        section(m::TRACK.text(cx), colors)
+                            .w(unit(192.))
+                            .flex_none()
+                            .child(self.parameter_row(
+                                Site::Strip,
+                                Param::Gain(id),
+                                m::GAIN.text(cx),
+                                cx,
+                            ))
+                            .child(self.parameter_row(
+                                Site::Strip,
+                                Param::Pan(id),
+                                m::PAN.text(cx),
+                                cx,
+                            ))
+                            .child(
+                                row()
+                                    .gap_1()
+                                    .child(self.channel_toggle(
+                                        "single-channel",
+                                        channel,
+                                        false,
+                                        cx,
+                                    ))
+                                    .when(id.is_source(), |r| {
+                                        r.child(self.channel_toggle(
+                                            "single-channel",
+                                            channel,
+                                            true,
+                                            cx,
+                                        ))
+                                    })
+                                    .child(div().h_8().child(meter(levels, [None; 2], colors))),
+                            ),
+                    )
+                    .child(inserts.when(channel.inserts().is_empty(), |v| {
+                        v.child(empty_slot(colors, cx))
+                    }))
+                    .child(sends.when(channel.sends().is_empty(), |v| {
+                        v.child(empty_slot(colors, cx))
+                    }))
+                    .into_any_element()
+            },
+        );
+        column()
+            .id("single-channel-panel")
+            .test_support()
+            .role(Role::Group)
+            .aria_label(m::SINGLE_CHANNEL.text(cx))
+            .size_full()
+            .bg(colors.console)
+            .child(content)
+            .child(
+                row()
+                    .h(unit(RULER_HEIGHT))
+                    .px_2()
+                    .flex_none()
+                    .bg(colors.main_strip)
+                    .child(selector),
+            )
             .into_any_element()
     }
 
@@ -286,7 +580,7 @@ impl FoilApp {
                     .disabled(target == bank.first)
                     .on_click(cx.listener(move |app, _, window, cx| {
                         app.cancel_adjustment(window, cx);
-                        app.mixer.first = target;
+                        app.mixer.set_bank_start(target);
                         cx.notify();
                     })),
             )
@@ -355,13 +649,13 @@ impl FoilApp {
             .w(unit(strip_size.width))
             .h_full()
             .flex_none()
-            .px(unit(2. + (strip_size.width - MIN_STRIP_WIDTH) / 4.))
+            .px(unit(2.))
             .border_r_1()
             .border_color(colors.hairline)
             .when(id == ChannelId::Reverb || master, |v| {
                 v.border_l_1().border_color(colors.outline)
             })
-            .when(master, |v| v.border_r_0())
+            .when(master, |v| v.border_r_0().bg(colors.main_strip))
             .child(name);
 
         let demo = self.session.is_demo();
@@ -705,7 +999,7 @@ impl FoilApp {
                 route
             };
             return row()
-                .h(unit(OVERVIEW))
+                .h(unit(MIX_OVERVIEW_HEIGHT))
                 .flex_none()
                 .px_2()
                 .gap_2()
@@ -767,7 +1061,7 @@ impl FoilApp {
         let tag =
             eq.and_then(|row| track_copy::review_block(crate::messages::Locale::get(cx), row));
         row()
-            .h(unit(OVERVIEW))
+            .h(unit(MIX_OVERVIEW_HEIGHT))
             .flex_none()
             .px_2()
             .gap_2()
@@ -892,8 +1186,15 @@ impl FoilApp {
                 ));
             }
         }
-        let mut content = column().gap_2().px_3().py_1();
-        if self.session.is_demo() {
+        let mut content = column().gap_2();
+        let has_track = self.selected_mixer_channel().is_some();
+        if !has_track {
+            content = content.child(
+                div()
+                    .text_color(colors.secondary)
+                    .child(m::NO_TRACK_SELECTED.text(cx)),
+            );
+        } else if self.session.is_demo() {
             content = content
                 .child(
                     row()
@@ -934,6 +1235,12 @@ impl FoilApp {
                 );
             }
         }
+        let track = content.when(has_track, |content| {
+            content
+                .child(self.parameter_row(Site::Inspector, Param::Gain(id), m::GAIN.text(cx), cx))
+                .child(self.parameter_row(Site::Inspector, Param::Pan(id), m::PAN.text(cx), cx))
+        });
+        let mut content = column().gap_2();
         let clip_selection = self
             .clip_edit
             .as_ref()
@@ -1039,7 +1346,7 @@ impl FoilApp {
             .child(
                 row()
                     .flex_none()
-                    .h_8()
+                    .h(unit(RULER_HEIGHT))
                     .px_3()
                     .gap_2()
                     .justify_between()
@@ -1056,42 +1363,60 @@ impl FoilApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(messages::INSPECTOR.text(cx)),
                     )
-                    .child(
-                        div()
-                            .id(name_id)
-                            .test_support()
-                            .track_focus(&owner)
-                            .focus_visible(|d| d.bg(colors.selected).text_color(colors.ink))
-                            .role(Role::Label)
-                            .aria_label(name.clone())
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_sm()
-                            .tooltip({
-                                let name = name.clone();
-                                move |window, cx| Tooltip::new(name.clone()).build(window, cx)
-                            })
-                            .child(name),
-                    ),
+                    .when(has_track, |header| {
+                        header.child(
+                            div()
+                                .id(name_id)
+                                .test_support()
+                                .track_focus(&owner)
+                                .focus_visible(|d| d.bg(colors.selected).text_color(colors.ink))
+                                .role(Role::Label)
+                                .aria_label(name.clone())
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_sm()
+                                .tooltip({
+                                    let name = name.clone();
+                                    move |window, cx| Tooltip::new(name.clone()).build(window, cx)
+                                })
+                                .child(name),
+                        )
+                    }),
             )
             .child(
-                content
+                column()
+                    .gap_1()
                     .child(
-                        column()
-                            .child(self.parameter_row(
-                                Site::Inspector,
-                                Param::Gain(id),
-                                m::GAIN.text(cx),
-                                cx,
-                            ))
-                            .child(self.parameter_row(
-                                Site::Inspector,
-                                Param::Pan(id),
-                                m::PAN.text(cx),
-                                cx,
-                            )),
+                        inspector_disclosure(
+                            "inspector-track",
+                            m::TRACK.text(cx),
+                            self.mixer.track_folded,
+                            colors,
+                        )
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.mixer.track_folded = !app.mixer.track_folded;
+                            cx.notify();
+                        })),
                     )
+                    .when(!self.mixer.track_folded, |body| {
+                        body.child(track.px_3().py_1())
+                    })
+                    .child(
+                        inspector_disclosure(
+                            "inspector-event",
+                            m::EVENT.text(cx),
+                            self.mixer.event_folded,
+                            colors,
+                        )
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.mixer.event_folded = !app.mixer.event_folded;
+                            cx.notify();
+                        })),
+                    )
+                    .when(!self.mixer.event_folded, |body| {
+                        body.child(content.px_3().py_1())
+                    })
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
@@ -1731,6 +2056,26 @@ pub(crate) fn icon_button(
         .icon(icon)
         .accessibility_label(name.clone())
         .tooltip(name)
+}
+
+fn inspector_disclosure(
+    id: &'static str,
+    label: &'static str,
+    folded: bool,
+    colors: Palette,
+) -> Button {
+    button(id, label)
+        .w_full()
+        .justify_start()
+        .tab_stop(true)
+        .px_2()
+        .bg(colors.section)
+        .aria_expanded(!folded)
+        .icon(if folded {
+            IconName::ChevronRight
+        } else {
+            IconName::ChevronDown
+        })
 }
 
 fn route_arrow(colors: Palette) -> Div {

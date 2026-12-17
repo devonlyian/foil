@@ -182,10 +182,6 @@ pub const VISUAL: Message = Message::new(
     "화면 데모 · 오디오 재생 및 저장 없음",
 );
 pub const CAPTURE: Message = Message::new("Captured meters", "캡처된 미터");
-pub const UNSUPPORTED: Message = Message::new(
-    "Unavailable in this visual prototype",
-    "화면 데모에서는 사용할 수 없습니다",
-);
 pub const SAVED: Message = Message::new("Saved", "저장됨");
 pub const DIRTY: Message = Message::new("Unsaved", "저장되지 않음");
 pub const VIEW: Message = Message::new("View", "보기");
@@ -213,9 +209,6 @@ pub fn device_result(device: &str, channel: &str) -> String {
     format!("{device} · {channel}")
 }
 pub const DRAFT: Message = Message::new("Local draft · Not sent", "로컬 초안 · 전송하지 않음");
-pub const SNAP: Message = Message::new("Snap 1/16", "스냅 1/16");
-pub const WORKSPACES: Message = Message::new("Mix   Master   Live", "믹스   마스터   라이브");
-pub const TOOLS: Message = Message::new("Range   Split   Quantize", "범위   나누기   퀀타이즈");
 pub const FAILED: Message = Message::new(
     "Edit unavailable. Check the selected targets and ranges.",
     "편집할 수 없습니다. 선택한 대상과 범위를 확인하세요.",

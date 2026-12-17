@@ -47,7 +47,7 @@ fn resize_surfaces(
     h: AnyWindowHandle,
     mut assert_surface: impl FnMut(&mut Window, &mut App),
 ) {
-    for (width, height) in SUPPORTED_SIZES {
+    for &(width, height) in SUPPORTED_SIZES.iter().chain(SUPPORTED_SIZES.iter().rev()) {
         cx.simulate_window_resize(h, size(px(width), px(height)));
         act(cx, h, &mut assert_surface);
     }
@@ -65,6 +65,50 @@ fn resize_surfaces(
 }
 
 #[gpui_kit::test]
+async fn empty_session_opens_browser_and_switches_the_shared_dock(cx: &mut TestAppContext) {
+    let (h, view, _) = open_manual(cx).await;
+    act(cx, h, |w, cx| {
+        assert!(w.find("browser-foil-piano").visible());
+        assert!(w.find("timeline-ruler").visible());
+        for id in [
+            "inspector-heading",
+            "edit-empty",
+            "mixer-bank",
+            "single-channel-panel",
+        ] {
+            assert!(w.try_find(id).is_none(), "{id} visible on startup");
+        }
+        let controls = ["edit", "single-channel", "mix", "browser-toggle"];
+        for buttons in controls.windows(2) {
+            assert!(w.find(buttons[0]).bounds().right() <= w.find(buttons[1]).bounds().left());
+        }
+        w.press("f2", cx);
+        assert!(w.find("edit-empty").visible());
+        w.click("single-channel", cx);
+        assert!(w.find("single-channel-empty").visible());
+        assert!(w.find("single-channel-select").visible());
+        assert!(w.try_find("edit-empty").is_none());
+        assert!(w.find("browser-foil-piano").visible());
+        w.press("f3", cx);
+        assert!(w.find("mix-channel-Master").visible());
+        assert!(w.try_find("single-channel-panel").is_none());
+        w.press("f3", cx);
+        assert!(w.try_find("mixer-bank").is_none());
+    });
+    cx.simulate_window_resize(h, size(px(640.), px(480.)));
+    act(cx, h, |w, cx| {
+        w.press("f2", cx);
+        assert!(w.find("edit-empty").visible());
+        assert!(w.try_find("timeline-ruler").is_none());
+        w.press("escape", cx);
+        assert!(w.find("timeline-ruler").visible());
+        reaches(w, "panic");
+        assert_eq!(view.read(cx).transport.beat, 0.);
+        assert!(!view.read(cx).session.dirty());
+    });
+}
+
+#[gpui_kit::test]
 async fn responsive_piano_history_connections_and_comp_keep_commands_reachable(
     cx: &mut TestAppContext,
 ) {
@@ -73,7 +117,7 @@ async fn responsive_piano_history_connections_and_comp_keep_commands_reachable(
     let folder = tempfile::tempdir().unwrap();
     let (h, view, _) = open_manual(cx).await;
     act(cx, h, |w, cx| {
-        w.press("f5", cx);
+        assert!(w.find("browser-foil-piano").visible());
         w.click("browser-foil-piano", cx);
         w.press("f2", cx);
         w.press("enter", cx);

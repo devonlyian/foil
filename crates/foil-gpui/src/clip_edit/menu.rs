@@ -16,8 +16,8 @@ impl FoilApp {
             return Vec::new();
         };
         let viewport = self.time.viewport();
-        let inline_snap = l.width >= 1120.;
-        let inline_tools = l.width >= 1440.;
+        let inline_snap = l.inline_snap();
+        let inline_tools = l.inline_tools();
         let compact_menu = l.height < 600.;
         let disabled = !l.show_arrange || editing.pending.is_some() || self.time.gesturing();
         let tool = editing.tool;
@@ -135,9 +135,15 @@ impl FoilApp {
             });
 
         let mut controls = Vec::with_capacity(1 + usize::from(editing.selection.is_some()));
+        let colors = palette(cx);
         let mut group = row()
-            .gap_2()
+            .gap_1()
+            .px_1()
             .flex_none()
+            .rounded_sm()
+            .border_1()
+            .border_color(colors.outline)
+            .bg(colors.control)
             .capture_any_mouse_down(cx.listener(|app, event: &MouseDownEvent, w, cx| {
                 // The button can take focus before GPUI draws its next focus frame.
                 if event.button == MouseButton::Left
@@ -153,19 +159,19 @@ impl FoilApp {
             group = group.children([
                 tool_button(
                     &view,
-                    "pointer-tool",
-                    Tool::Pointer,
+                    "range-tool",
+                    Tool::Range,
                     tool,
-                    PointerTool,
+                    RangeTool,
                     disabled,
                     cx,
                 ),
                 tool_button(
                     &view,
-                    "range-tool",
-                    Tool::Range,
+                    "pointer-tool",
+                    Tool::Pointer,
                     tool,
-                    RangeTool,
+                    PointerTool,
                     disabled,
                     cx,
                 ),
@@ -216,6 +222,7 @@ impl FoilApp {
                 button("snap-grid", m::SNAP.text(cx))
                     .selected(snap)
                     .toggled(snap)
+                    .when(snap, |b| b.bg(colors.tool_selected))
                     .disabled(disabled)
                     .on_click(timeline_action(&view, ToggleSnap))
                     .into_any_element(),
@@ -343,6 +350,7 @@ fn tool_button(
     button(id, tool.label(cx))
         .selected(tool == current)
         .toggled(tool == current)
+        .when(tool == current, |b| b.bg(palette(cx).tool_selected))
         .disabled(disabled)
         .on_click(timeline_action(view, action))
         .into_any_element()

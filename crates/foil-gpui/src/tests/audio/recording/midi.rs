@@ -3,7 +3,7 @@ use foil_audio::{MidiInputSource, MidiPort};
 use foil_project::session::{TakeKind, midi::MidiNote};
 
 fn add_piano(w: &mut Window, cx: &mut App) {
-    w.press("f5", cx);
+    show_browser(w, cx);
     w.click("browser-foil-piano", cx);
     w.press("f2", cx);
 }

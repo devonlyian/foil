@@ -32,7 +32,7 @@ async fn autosave_keeps_the_committed_file_and_save_cleans_recovery(cx: &mut Tes
     let file = save_untitled(cx, h, dir.path()).await;
     let recovery = storage::recovery_path(&file);
     let saved = fs::read(&file).unwrap();
-    act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
+    act(cx, h, mute_master);
     cx.run_until_parked();
     cx.executor().advance_clock(Duration::from_millis(900));
     cx.run_until_parked();
@@ -56,7 +56,7 @@ async fn project_recovery_can_be_canceled_recovered_discarded_or_ignored(cx: &mu
     let file = save_untitled(cx, h, dir.path()).await;
     let recovery = storage::recovery_path(&file);
     let saved = fs::read(&file).unwrap();
-    act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
+    act(cx, h, mute_master);
     advance_autosave(cx);
     let backup = fs::read(&recovery).unwrap();
     act(cx, h, |w, cx| w.press(NEW, cx));
@@ -108,7 +108,7 @@ async fn project_recovery_can_be_canceled_recovered_discarded_or_ignored(cx: &mu
     assert!(!recovery.exists());
     assert_eq!(visual.window_title().as_deref(), Some("My Song"));
     assert!(!cx.update(|cx| view.read(cx).session.dirty()));
-    act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
+    act(cx, h, mute_master);
     advance_autosave(cx);
     assert!(storage::read_project(&recovery).is_ok());
     assert_eq!(fs::read(&bad).unwrap(), b"{");
@@ -133,7 +133,7 @@ async fn damaged_recovery_is_protected_when_it_cannot_be_moved(cx: &mut TestAppC
         })
     })
     .await;
-    act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
+    act(cx, h, mute_master);
     advance_autosave(cx);
     assert_eq!(fs::read(&recovery).unwrap(), b"{");
     act(cx, h, |w, cx| w.press(UNDO, cx));
@@ -147,7 +147,7 @@ async fn canceled_open_keeps_the_current_recovery_continuously(cx: &mut TestAppC
     let (h, view) = open(cx).await;
     let file = save_untitled(cx, h, dir.path()).await;
     let recovery = storage::recovery_path(&file);
-    act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
+    act(cx, h, mute_master);
     advance_autosave(cx);
     let old_recovery = fs::read(&recovery).unwrap();
 
@@ -218,7 +218,7 @@ async fn save_as_cleans_stale_recovery_at_the_destination(cx: &mut TestAppContex
     choose_open_path(cx, &source);
     cx.run_until_parked();
 
-    act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
+    act(cx, h, mute_master);
     advance_autosave(cx);
     let current = storage::recovery_path(&source);
     assert!(current.exists());
@@ -242,7 +242,7 @@ async fn untitled_recovery_restores_an_unsaved_project_and_save_as_cleans_it(
     let (h, view) = open(cx).await;
     cx.update(|cx| cx.set_global(RecoveryDir(Some(dir.path().to_path_buf()))));
     let recovery = dir.path().join("untitled.foil-recovery");
-    act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
+    act(cx, h, mute_master);
     advance_autosave(cx);
     let backup = fs::read(&recovery).unwrap();
     act(cx, h, |w, cx| w.press(NEW, cx));
@@ -346,7 +346,7 @@ async fn dont_save_new_proceeds_if_the_recovery_directory_is_a_file(cx: &mut Tes
     let not_a_folder = dir.path().join("recovery");
     fs::write(&not_a_folder, b"keep me").unwrap();
     cx.update(|cx| cx.set_global(RecoveryDir(Some(not_a_folder.clone()))));
-    act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
+    act(cx, h, mute_master);
     advance_autosave(cx);
     act(cx, h, |w, cx| w.press(NEW, cx));
     cx.simulate_prompt_answer(m::DONT_SAVE.in_locale(crate::messages::Locale::En));
@@ -372,13 +372,13 @@ async fn autosave_failure_reports_without_losing_edits_and_demo_never_writes(
     let not_a_folder = dir.path().join("recovery");
     fs::write(&not_a_folder, b"keep me").unwrap();
     cx.update(|cx| cx.set_global(RecoveryDir(Some(not_a_folder.clone()))));
-    act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
+    act(cx, h, mute_master);
     advance_autosave(cx);
     let status = act(cx, h, |w, _| {
         w.find("project-status").label().unwrap().to_owned()
     });
     assert!(status.starts_with("Autosave failed"));
-    act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
+    act(cx, h, mute_master);
     advance_autosave(cx);
     act(cx, h, |w, cx| {
         assert_eq!(w.find("project-status").label(), Some(status.as_str()));
@@ -390,7 +390,7 @@ async fn autosave_failure_reports_without_losing_edits_and_demo_never_writes(
 
     cx.update(|cx| cx.set_global(RecoveryDir(Some(dir.path().to_path_buf()))));
     let (demo, _) = open_mode(cx, 1280., 800., SessionMode::Demo).await;
-    act(cx, demo, |w, cx| w.click("mix-mute-Master", cx));
+    act(cx, demo, mute_master);
     advance_autosave(cx);
     assert!(!dir.path().join("untitled.foil-recovery").exists());
 }

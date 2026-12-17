@@ -14,18 +14,21 @@ use crate::{
         takes::{ShowTakes, TakesState},
     },
     import::{AddToTrack, ImportMidi, ImportState, ImportWav},
-    layout::{Dock, Layout, Panels, Side, Split},
+    layout::{
+        Dock, GUTTER, Layout, Panels, RULER_HEIGHT, Side, Split, TITLE_HEIGHT, TOOLBAR_HEIGHT,
+        TRANSPORT_HEIGHT,
+    },
     messages as m,
-    mixer::Mixer,
+    mixer::{Mixer, icon_button},
     output::{ApplyOutput, AudioWindow, OpenOutput},
     preferences::{ApplyPreferences, OpenPreferences, Preferences, SettingsWindow},
     recording::{
         AddAudioTrack, ApplyRecordingSetup, CancelRecordingSetup, RecordingSetup, RecordingState,
         StartRecording, ToggleClick,
     },
-    theme::{self, KOREAN, TITLE, palette, unit},
+    theme::{self, KOREAN, Palette, TITLE, palette, unit},
     timeline::Timeline,
-    transport::{LoopWholeSong, SetLoopEnd, SetLoopStart, Transport},
+    transport::{LoopWholeSong, ReturnToZero, SetLoopEnd, SetLoopStart, ToggleLoop, Transport},
     waveforms::Waveforms,
 };
 use foil_project::{
@@ -37,12 +40,13 @@ use foil_project::{
     time::{TempoMap, Time},
 };
 use gpui_kit::{
+    assets::IconName,
     component::{
         Disableable, Selectable, Sizable, TitleBar,
         button::{Button, ButtonVariants},
         input::{Input, InputState},
         menu::DropdownMenu,
-        resizable::{HandleEdge, resize_handle},
+        resizable::resize_handle,
     },
     prelude::*,
     *,
@@ -56,6 +60,7 @@ actions!(
         Inspector,
         Overview,
         ChannelOverview,
+        SingleChannel,
         Edit,
         Mix,
         Browser,
@@ -103,6 +108,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("f2", Edit, Some("Foil")),
         KeyBinding::new("f3", Mix, Some("Foil")),
+        KeyBinding::new("f4", Inspector, Some("Foil")),
         KeyBinding::new("f5", Browser, Some("Foil")),
         KeyBinding::new(undo, UndoEdit, Some("Foil")),
         KeyBinding::new(redo, RedoEdit, Some("Foil")),
@@ -111,6 +117,9 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Dismiss, Some("Foil")),
         KeyBinding::new("escape", Dismiss, Some("FoilModal")),
     ]);
+    if cfg!(target_os = "macos") {
+        cx.bind_keys([KeyBinding::new("cmd-y", RedoEdit, Some("Foil"))]);
+    }
 }
 
 pub(crate) fn row() -> Div {
@@ -252,9 +261,13 @@ impl FoilApp {
         };
         let mut panels = Panels::default();
         let closed = if demo {
+            panels.inspector = true;
+            panels.overview = Some(true);
+            panels.set_side(Some(Side::Assistant));
+            panels.set_dock(Some(Dock::Mix));
+            panels.arrange();
             None
         } else {
-            panels.set_side(None);
             window.set_window_title(m::project::UNTITLED.text(cx));
             let view = cx.weak_entity();
             window.on_window_should_close(cx, move |window, cx| {
@@ -277,10 +290,8 @@ impl FoilApp {
                 }
             }))
         };
-        let size = window.viewport_size();
-        let wide = panels
-            .layout(size.width.into(), size.height.into())
-            .wide_axis;
+        let (width, height) = window_units(window);
+        let wide = panels.layout(width, height).wide_axis;
         let activation = (!demo).then(|| {
             cx.observe_window_activation(window, |app, w, cx| {
                 if !w.is_window_active() {
@@ -592,11 +603,8 @@ impl FoilApp {
     }
 
     pub fn layout(&self, window: &Window) -> Layout {
-        let size = window.viewport_size();
-        self.panels.layout(
-            size.width / window.rem_size() * 16.,
-            size.height / window.rem_size() * 16.,
-        )
+        let (width, height) = window_units(window);
+        self.panels.layout(width, height)
     }
     pub fn clip_id(&self) -> Option<ClipId> {
         self.selected_clip().map(|clip| clip.id())
@@ -656,6 +664,7 @@ impl FoilApp {
             self.end_adjustment_drag(window, cx);
         }
         self.selected = id;
+        self.mixer.master_selected = id == ChannelId::Master;
         self.sync_take_track();
         if self.clip_edit.is_some() {
             let primary = self
@@ -676,9 +685,6 @@ impl FoilApp {
             && let Some(clip) = self.time.first_clip(id)
         {
             self.last_clips.insert(id, clip);
-        }
-        if !self.edit_available() && self.panels.dock == Some(Dock::Edit) {
-            self.panels.set_dock(None);
         }
     }
     pub fn select_clip(&mut self, id: ClipId, window: &mut Window, cx: &mut Context<Self>) {
@@ -971,17 +977,21 @@ impl FoilApp {
     }
 
     pub fn show_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.edit_available() {
-            self.cancel_clip_gesture(cx);
-            self.end_adjustment_drag(window, cx);
-            if self.clip_id().is_none() {
-                self.takes.set_shown(true);
-            }
-            self.panels.set_dock(Some(Dock::Edit));
-            self.piano.focus(window, cx);
-            self.refresh_waveforms(window);
-            cx.notify();
+        self.cancel_clip_gesture(cx);
+        self.end_adjustment_drag(window, cx);
+        let editable = self.edit_available();
+        if editable && self.clip_id().is_none() {
+            self.takes.set_shown(true);
         }
+        self.panels.set_dock(Some(Dock::Edit));
+        if editable {
+            self.piano.focus(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+        self.resize_timeline(window);
+        self.refresh_waveforms(window);
+        cx.notify();
     }
     pub(crate) fn typing(&self, w: &Window, cx: &App) -> bool {
         self.adjustments.editing()
@@ -1019,18 +1029,33 @@ impl FoilApp {
         self.execute(cmd, w, cx);
     }
     pub fn toggle_dock(&mut self, dock: Dock, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_dock(dock, false, window, cx);
+    }
+
+    fn switch_dock(
+        &mut self,
+        dock: Dock,
+        single_channel: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_clip_gesture(cx);
         self.cancel_piano_gesture(cx);
         self.takes.clear_selection();
         self.cancel_adjustment(window, cx);
-        if self.panels.dock == Some(dock) && self.layout(window).show_dock {
+        let same = self.panels.dock == Some(dock)
+            && (dock == Dock::Edit || self.mixer.single_channel == single_channel);
+        if same && self.layout(window).show_dock {
             self.panels.set_dock(None);
         } else if dock == Dock::Edit {
             self.show_edit(window, cx);
             return;
         } else {
+            self.mixer.single_channel = single_channel;
             self.panels.set_dock(Some(dock));
         }
+        self.focus.focus(window, cx);
+        self.resize_timeline(window);
         self.refresh_waveforms(window);
         cx.notify();
     }
@@ -1064,7 +1089,8 @@ impl FoilApp {
     fn toggle_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_clip_gesture(cx);
         self.end_adjustment_drag(window, cx);
-        self.panels.toggle_inspector(self.layout(window).width);
+        let (width, height) = window_units(window);
+        self.panels.toggle_inspector(width, height);
         self.resize_timeline(window);
         self.refresh_waveforms(window);
         cx.notify();
@@ -1078,10 +1104,14 @@ impl FoilApp {
     }
     fn toolbar(&self, l: Layout, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
-        let editable = self.edit_available();
         let has_takes = self.has_selected_takes();
         let routed = self.channel_overview_open(l);
-        let show_mixer = l.show_dock && l.dock >= 240. && self.panels.dock == Some(Dock::Mix);
+        let show_mixer = self.console_visible(l);
+        let single_channel = self.single_channel_visible(l);
+        let inspector = l.show_inspector;
+        let edit = l.show_dock && self.panels.dock == Some(Dock::Edit);
+        let browser = l.show_side && self.panels.side == Some(Side::Browser);
+        let show_overview = l.overview > 0.;
         let history = self.session.history();
         let demo = self.session.is_demo();
         let import_enabled = self.allows_import();
@@ -1095,7 +1125,12 @@ impl FoilApp {
         let performance = self.keyboard_performance();
         let view = button("view", m::VIEW.text(cx))
             .track_focus(&self.settings.trigger)
-            .dropdown_menu(move |mut menu, _, cx| {
+            .dropdown_menu(move |mut menu, window, cx| {
+                // The default cap is half the window, which hides later view commands.
+                menu = menu.scrollable(true).max_h(
+                    window.viewport_size().height
+                        - unit(TITLE_HEIGHT + TOOLBAR_HEIGHT + GUTTER).to_pixels(window.rem_size()),
+                );
                 if !demo {
                     menu = menu
                         .menu_with_enable(
@@ -1149,6 +1184,15 @@ impl FoilApp {
                             Box::new(OpenOutput),
                             output_enabled,
                         )
+                        .menu(
+                            m::transport::RETURN_TO_START.text(cx),
+                            Box::new(ReturnToZero),
+                        )
+                        .menu_with_enable(
+                            m::transport::LOOP.text(cx),
+                            Box::new(ToggleLoop),
+                            loop_enabled,
+                        )
                         .menu_with_enable(
                             m::transport::SET_LOOP_START.text(cx),
                             Box::new(SetLoopStart),
@@ -1167,20 +1211,25 @@ impl FoilApp {
                         .separator();
                 }
                 menu.menu(m::ARRANGE.text(cx), Box::new(Arrange))
-                    .menu(m::INSPECTOR.text(cx), Box::new(Inspector))
-                    .menu(m::OVERVIEW.text(cx), Box::new(Overview))
+                    .menu_with_check(m::INSPECTOR.text(cx), inspector, Box::new(Inspector))
+                    .menu_with_check(m::OVERVIEW.text(cx), show_overview, Box::new(Overview))
                     .separator()
-                    .menu_with_enable(m::EDIT.text(cx), Box::new(Edit), editable)
+                    .menu_with_check(m::EDIT.text(cx), edit, Box::new(Edit))
                     .menu_with_enable(m::takes::SHOW.text(cx), Box::new(ShowTakes), has_takes)
-                    .menu(m::MIX.text(cx), Box::new(Mix))
+                    .menu_with_check(
+                        m::mixer::SINGLE_CHANNEL.text(cx),
+                        single_channel,
+                        Box::new(SingleChannel),
+                    )
+                    .menu_with_check(m::MIX.text(cx), show_mixer, Box::new(Mix))
                     .menu_with_check_and_disabled(
                         m::CHANNEL_OVERVIEW.text(cx),
                         routed,
                         Box::new(ChannelOverview),
-                        !show_mixer,
+                        !show_mixer || !l.routing_row_fits(),
                     )
                     .separator()
-                    .menu(m::BROWSER.text(cx), Box::new(Browser))
+                    .menu_with_check(m::BROWSER.text(cx), browser, Box::new(Browser))
                     .menu(m::ASSISTANT.text(cx), Box::new(Assistant))
                     .menu(m::HISTORY.text(cx), Box::new(History))
                     .separator()
@@ -1206,13 +1255,65 @@ impl FoilApp {
                     })
             });
         row()
-            .h_10()
+            .h(unit(TOOLBAR_HEIGHT))
             .flex_none()
             .bg(p.panel)
-            .px_2()
+            .px(unit(GUTTER))
             .gap_2()
-            .border_b_1()
-            .border_color(p.hairline)
+            .children(self.clip_toolbar(l, cx))
+            .child(
+                chrome_group(p)
+                    .child(
+                        button("undo", m::UNDO.text(cx))
+                            .disabled(history.past().is_empty())
+                            .when_some(history.past().last(), |b, e| {
+                                b.tooltip(m::history::description(
+                                    m::Locale::get(cx),
+                                    &self.session,
+                                    e,
+                                ))
+                            })
+                            .on_click(
+                                cx.listener(|app, _, w, cx| app.execute(Command::Undo, w, cx)),
+                            ),
+                    )
+                    .child(
+                        button("redo", m::REDO.text(cx))
+                            .disabled(history.future().is_empty())
+                            .when_some(history.future().first(), |b, e| {
+                                b.tooltip(m::history::description(
+                                    m::Locale::get(cx),
+                                    &self.session,
+                                    e,
+                                ))
+                            })
+                            .on_click(
+                                cx.listener(|app, _, w, cx| app.execute(Command::Redo, w, cx)),
+                            ),
+                    ),
+            )
+            .when(!demo, |bar| {
+                bar.child(self.import_button("import-wav", m::import::IMPORT_WAV.text(cx), false))
+            })
+            .when(self.recording_report_available(), |bar| {
+                bar.child(
+                    button("recording-report", m::recording::STOP_DETAILS.text(cx))
+                        .tab_stop(true)
+                        .on_click(cx.listener(|app, _, w, cx| app.open_recording_report(w, cx))),
+                )
+            })
+            .when(l.inline_overview(), |bar| {
+                bar.child(
+                    button("overview-toggle", m::OVERVIEW.text(cx))
+                        .selected(show_overview)
+                        .on_click(cx.listener(|app, _, w, cx| app.toggle_overview(w, cx))),
+                )
+            })
+            .child(div().flex_1().min_w_0())
+            .when(l.inline_audio_output() && !demo, |bar| {
+                bar.children(self.output_button(false, cx))
+            })
+            .child(view)
             .when(!demo, |bar| {
                 let enabled = self.allows_document();
                 let exporting = self.exporting();
@@ -1288,68 +1389,6 @@ impl FoilApp {
                     ),
                 )
             })
-            .child(view)
-            .when(instrument, |bar| bar.child(self.performance_button(cx)))
-            .when(self.recording_report_available(), |bar| {
-                bar.child(
-                    button("recording-report", m::recording::STOP_DETAILS.text(cx))
-                        .tab_stop(true)
-                        .on_click(cx.listener(|app, _, w, cx| app.open_recording_report(w, cx))),
-                )
-            })
-            .when(!demo, |bar| {
-                bar.child(self.import_button("import-wav", m::import::IMPORT_WAV.text(cx), false))
-                    .children(self.clip_toolbar(l, cx))
-                    .when(l.output_summary(), |bar| {
-                        bar.children(self.output_button(false, cx))
-                    })
-            })
-            .when(demo && l.width >= 950., |bar| {
-                bar.child(
-                    button("pointer", m::clip_edit::POINTER.text(cx))
-                        .selected(true)
-                        .disabled(true),
-                )
-                .child(
-                    button("tools", m::TOOLS.text(cx))
-                        .disabled(true)
-                        .tooltip(m::UNSUPPORTED.text(cx)),
-                )
-                .child(m::SNAP.text(cx))
-            })
-            .child(
-                button("undo", m::UNDO.text(cx))
-                    .disabled(history.past().is_empty())
-                    .when_some(history.past().last(), |b, e| {
-                        b.tooltip(m::history::description(
-                            crate::messages::Locale::get(cx),
-                            &self.session,
-                            e,
-                        ))
-                    })
-                    .on_click(cx.listener(|app, _, w, cx| app.execute(Command::Undo, w, cx))),
-            )
-            .child(
-                button("redo", m::REDO.text(cx))
-                    .disabled(history.future().is_empty())
-                    .when_some(history.future().first(), |b, e| {
-                        b.tooltip(m::history::description(
-                            crate::messages::Locale::get(cx),
-                            &self.session,
-                            e,
-                        ))
-                    })
-                    .on_click(cx.listener(|app, _, w, cx| app.execute(Command::Redo, w, cx))),
-            )
-            .when(demo || l.width >= 768., |bar| {
-                bar.child(
-                    button("overview-toggle", m::OVERVIEW.text(cx))
-                        .selected(l.overview > 0.)
-                        .on_click(cx.listener(|app, _, w, cx| app.toggle_overview(w, cx))),
-                )
-            })
-            .child(div().flex_1())
-            .children(self.output_summary(l.output_summary(), cx))
             .children(self.import_feedback(cx))
             .children(Preferences::problem_label(cx).map(|detail| {
                 button("settings-attention", m::preferences::PROBLEM.text(cx))
@@ -1569,7 +1608,7 @@ impl FoilApp {
         let p = palette(cx);
         let mut tabs = row()
             .flex_none()
-            .h_10()
+            .h(unit(RULER_HEIGHT))
             .px_2()
             .gap_1()
             .border_b_1()
@@ -1588,7 +1627,13 @@ impl FoilApp {
         let tabs = tabs.child(div().flex_1()).child(
             button("close-side", "×")
                 .accessibility_label(m::CLOSE_PANEL.text(cx))
-                .on_click(cx.listener(|a, _, w, cx| a.side(None, w, cx))),
+                .on_click(cx.listener(|a, _, w, cx| {
+                    if a.panels.side == Some(Side::Browser) {
+                        a.browser_toggle(w, cx);
+                    } else {
+                        a.side(None, w, cx);
+                    }
+                })),
         );
         column()
             .relative()
@@ -1601,9 +1646,9 @@ impl FoilApp {
                 Some(Side::Assistant) if !self.session.is_demo() => self.assistant_panel(cx),
                 _ => self.comparison(l, window, cx),
             })
-            .when(l.right > 0., |panel| panel.child(handle(Split::Right)))
             .into_any_element()
     }
+
     fn body(&self, l: Layout, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let mut work = column()
@@ -1611,24 +1656,31 @@ impl FoilApp {
             .h_full()
             .flex_none()
             .overflow_hidden();
-        let mut upper = row().items_stretch().flex_none().h(unit(l.upper));
-        if l.show_inspector {
-            upper = upper.child(
-                column()
-                    .relative()
-                    .w(unit(l.inspector))
-                    .bg(p.panel)
-                    .child(self.inspector(l, window, cx))
-                    .when(l.show_arrange, |d| d.child(handle(Split::Inspector))),
-            );
-        }
-        if l.show_arrange {
-            upper = upper.child(self.timeline(l, window, cx));
-        }
-        if l.show_inspector || l.show_arrange {
+        if l.upper >= RULER_HEIGHT && (l.show_inspector || l.show_arrange) {
+            let mut upper = row().items_stretch().flex_none().h(unit(l.upper));
+            if l.show_inspector {
+                upper = upper.child(
+                    column()
+                        .w(unit(l.inspector))
+                        .flex_none()
+                        .bg(p.panel)
+                        .child(self.inspector(l, window, cx)),
+                );
+                if l.show_arrange {
+                    upper = upper.child(panel_gutter(Axis::Horizontal, Some(Split::Inspector), p));
+                }
+            }
+            if l.show_arrange {
+                upper = upper.child(self.timeline(l, window, cx));
+            }
             work = work.child(upper);
+        } else if l.split_dock && l.upper > 0. {
+            work = work.child(div().h(unit(l.upper)).flex_none().bg(p.panel));
         }
         if l.show_side && l.right == 0. {
+            if l.band > 0. {
+                work = work.child(panel_gutter(Axis::Vertical, None, p));
+            }
             work = work.child(
                 div()
                     .flex_none()
@@ -1637,55 +1689,68 @@ impl FoilApp {
             );
         }
         if l.show_dock {
+            let dock = if self.panels.dock == Some(Dock::Edit) {
+                self.editor(l, window, cx)
+            } else {
+                self.mixer(l, window, cx)
+            };
+            if l.split_dock {
+                work = work.child(panel_gutter(Axis::Vertical, Some(Split::Dock), p));
+            }
             work = work.child(
                 column()
-                    .relative()
                     .h(unit(l.dock))
                     .flex_none()
+                    .overflow_hidden()
                     .bg(p.panel)
-                    .child(if self.panels.dock == Some(Dock::Edit) {
-                        self.editor(l, window, cx)
-                    } else {
-                        self.mixer(l, window, cx)
-                    })
-                    .when(l.show_arrange, |d| d.child(handle(Split::Dock))),
+                    .child(dock),
             );
         }
         row()
             .items_stretch()
             .w_full()
             .flex_none()
+            .px(unit(GUTTER))
             .h(unit(l.body))
+            .bg(p.gutter)
             .child(work)
             .when(l.right > 0., |d| {
-                d.child(
-                    div()
-                        .w(unit(l.right))
-                        .flex_none()
-                        .child(self.side_panel(l, window, cx)),
-                )
+                d.child(panel_gutter(Axis::Horizontal, Some(Split::Right), p))
+                    .child(
+                        div()
+                            .w(unit(l.right))
+                            .flex_none()
+                            .child(self.side_panel(l, window, cx)),
+                    )
             })
     }
+
     fn footer(&self, l: Layout, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
+        let demo = self.session.is_demo();
         row()
-            .h(unit(56.))
+            .h(unit(TRANSPORT_HEIGHT))
             .flex_none()
-            .px_3()
+            .px(unit(GUTTER))
             .gap_2()
-            .bg(p.panel)
-            .border_t_1()
-            .border_color(p.outline)
-            .when(l.width >= 1120., |d| {
+            .bg(p.footer)
+            .when(l.inline_views(), |d| {
                 d.child(
-                    button("inspector", m::INSPECTOR.text(cx))
-                        .selected(l.show_inspector)
-                        .on_click(cx.listener(|a, _, w, cx| {
-                            a.toggle_inspector(w, cx);
-                        })),
+                    view_button(
+                        "inspector",
+                        IconName::Info,
+                        m::INSPECTOR.text(cx),
+                        l.show_inspector,
+                        p,
+                    )
+                    .on_click(cx.listener(|a, _, w, cx| a.toggle_inspector(w, cx))),
                 )
             })
-            .when(l.width >= 1120. && self.session.is_demo(), |d| {
+            .when(l.inline_performance() && self.selected_instrument(), |d| {
+                d.child(self.performance_button(cx))
+            })
+            .children(self.output_summary(l.output_summary(), cx))
+            .when(l.output_summary() && demo, |d| {
                 d.child(
                     div()
                         .id("capture-status")
@@ -1695,29 +1760,58 @@ impl FoilApp {
                         .child(m::CAPTURE.text(cx)),
                 )
             })
-            .child(div().flex_1())
+            .child(div().flex_1().min_w_0())
             .child(self.transport_controls(l, cx))
             .children(self.panic_controls(cx))
-            .child(div().flex_1())
-            .when(l.output_summary() && !self.session.is_demo(), |d| {
+            .child(div().flex_1().min_w_0())
+            .when(l.inline_audio_output() && !demo, |d| {
                 d.children(self.output_button(true, cx))
             })
-            .when(l.width >= 1120., |d| {
-                d.child(
-                    button("edit", m::EDIT.text(cx))
-                        .disabled(!self.edit_available())
-                        .selected(self.panels.dock == Some(Dock::Edit))
-                        .on_click(cx.listener(|a, _, w, cx| a.toggle_dock(Dock::Edit, w, cx))),
-                )
-                .child(
-                    button("mix", m::MIX.text(cx))
-                        .selected(self.panels.dock == Some(Dock::Mix))
-                        .on_click(cx.listener(|a, _, w, cx| a.toggle_dock(Dock::Mix, w, cx))),
-                )
-                .child(
-                    button("browser-toggle", m::BROWSER.text(cx))
-                        .selected(self.panels.side == Some(Side::Browser))
-                        .on_click(cx.listener(|a, _, w, cx| a.browser_toggle(w, cx))),
+            .when(l.inline_views(), |d| {
+                d.children(self.master_transport(cx)).child(
+                    chrome_group(p)
+                        .child(
+                            view_button(
+                                "edit",
+                                IconName::Pencil,
+                                m::EDIT.text(cx),
+                                l.show_dock && self.panels.dock == Some(Dock::Edit),
+                                p,
+                            )
+                            .on_click(cx.listener(|a, _, w, cx| a.toggle_dock(Dock::Edit, w, cx))),
+                        )
+                        .child(
+                            view_button(
+                                "single-channel",
+                                IconName::SlidersHorizontal,
+                                m::mixer::SINGLE_CHANNEL.text(cx),
+                                self.single_channel_visible(l),
+                                p,
+                            )
+                            .on_click(
+                                cx.listener(|a, _, w, cx| a.switch_dock(Dock::Mix, true, w, cx)),
+                            ),
+                        )
+                        .child(
+                            view_button(
+                                "mix",
+                                IconName::SlidersVertical,
+                                m::MIX.text(cx),
+                                self.console_visible(l),
+                                p,
+                            )
+                            .on_click(cx.listener(|a, _, w, cx| a.toggle_dock(Dock::Mix, w, cx))),
+                        )
+                        .child(
+                            view_button(
+                                "browser-toggle",
+                                IconName::PanelRight,
+                                m::BROWSER.text(cx),
+                                l.show_side && self.panels.side == Some(Side::Browser),
+                                p,
+                            )
+                            .on_click(cx.listener(|a, _, w, cx| a.browser_toggle(w, cx))),
+                        ),
                 )
             })
     }
@@ -1728,7 +1822,7 @@ impl Render for FoilApp {
         let p = palette(cx);
         let title =
             TitleBar::new()
-                .h_10()
+                .h(unit(TITLE_HEIGHT))
                 .bg(p.panel)
                 .on_close_window(cx.listener(|app, _, w, cx| {
                     if app.session.is_demo() || app.should_close(w, cx) {
@@ -1781,14 +1875,7 @@ impl Render for FoilApp {
                             )
                         })
                         .child(div().flex_1())
-                        .child(m::ARRANGE.text(cx))
-                        .when(l.width >= 900. && self.session.is_demo(), |r| {
-                            r.child(
-                                button("workspaces", m::WORKSPACES.text(cx))
-                                    .disabled(true)
-                                    .tooltip(m::UNSUPPORTED.text(cx)),
-                            )
-                        }),
+                        .child(m::ARRANGE.text(cx)),
                 );
         column()
             .size_full()
@@ -1902,7 +1989,16 @@ impl Render for FoilApp {
                         && a.close_music_comparison(w, cx))
                     && !a.clear_clip_selection(w, cx)
                 {
-                    cx.propagate();
+                    let layout = a.layout(w);
+                    if !layout.show_arrange && !layout.split_dock {
+                        a.panels.arrange();
+                        a.time.focus_ruler(w, cx);
+                        a.resize_timeline(w);
+                        a.refresh_waveforms(w);
+                        cx.notify();
+                    } else {
+                        cx.propagate();
+                    }
                 }
             }))
             .on_action(cx.listener(|app, _: &OpenOutput, w, cx| {
@@ -1913,6 +2009,8 @@ impl Render for FoilApp {
             .on_action(cx.listener(|app, _: &SetLoopStart, w, cx| app.set_loop_edge(false, w, cx)))
             .on_action(cx.listener(|app, _: &SetLoopEnd, w, cx| app.set_loop_edge(true, w, cx)))
             .on_action(cx.listener(|app, _: &LoopWholeSong, w, cx| app.set_whole_loop(w, cx)))
+            .on_action(cx.listener(|app, _: &ReturnToZero, w, cx| app.return_to_zero(w, cx)))
+            .on_action(cx.listener(|app, _: &ToggleLoop, w, cx| app.toggle_loop_control(w, cx)))
             .on_action(cx.listener(|app, _: &ImportWav, w, cx| {
                 if !app.composing(cx) && !(w.last_input_was_keyboard() && app.typing(w, cx)) {
                     app.import_picker(false, w, cx);
@@ -1987,12 +2085,19 @@ impl Render for FoilApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|a, _: &Inspector, w, cx| {
-                a.toggle_inspector(w, cx);
+                if !a.composing(cx) && !a.audio_modal() {
+                    a.toggle_inspector(w, cx);
+                }
             }))
             .on_action(cx.listener(|a, _: &Overview, w, cx| a.toggle_overview(w, cx)))
             .on_action(
                 cx.listener(|a, _: &ChannelOverview, w, cx| a.toggle_channel_overview(w, cx)),
             )
+            .on_action(cx.listener(|a, _: &SingleChannel, w, cx| {
+                if !a.composing(cx) && !a.audio_modal() {
+                    a.switch_dock(Dock::Mix, true, w, cx);
+                }
+            }))
             .on_action(cx.listener(|a, _: &Edit, w, cx| {
                 if !a.composing(cx) && !a.audio_modal() {
                     a.toggle_dock(Dock::Edit, w, cx)
@@ -2026,13 +2131,11 @@ impl Render for FoilApp {
             .on_drag_move(cx.listener(|a, e: &DragMoveEvent<Split>, w, cx| {
                 a.cancel_clip_gesture(cx);
                 let split = *e.drag(cx);
+                let rem_unit = unit(1.).to_pixels(w.rem_size());
                 let at = e.event.position;
-                let l = a.layout(w);
-                let value = match split {
-                    Split::Inspector => at.x / w.rem_size() * 16.,
-                    Split::Right => l.width - at.x / w.rem_size() * 16.,
-                    Split::Dock => l.height - 56. - at.y / w.rem_size() * 16.,
-                };
+                let value = a
+                    .layout(w)
+                    .split_size(split, at.x / rem_unit, at.y / rem_unit);
                 a.panels.resize(split, value);
                 a.resize_timeline(w);
                 a.refresh_waveforms(w);
@@ -2040,7 +2143,9 @@ impl Render for FoilApp {
             }))
             .child(title)
             .child(self.toolbar(l, cx))
+            .child(panel_gutter(Axis::Vertical, None, p))
             .child(self.body(l, window, cx))
+            .child(panel_gutter(Axis::Vertical, None, p))
             .child(self.footer(l, cx))
             .children(self.mixer_overlay(window, cx))
             .children(self.fade_events(cx))
@@ -2062,14 +2167,75 @@ impl Render for Split {
         Empty
     }
 }
-fn handle(split: Split) -> AnyElement {
-    let (id, axis, edge) = match split {
-        Split::Inspector => ("resize-inspector", Axis::Horizontal, HandleEdge::Trailing),
-        Split::Right => ("resize-side", Axis::Horizontal, HandleEdge::Leading),
-        Split::Dock => ("resize-dock", Axis::Vertical, HandleEdge::Leading),
-    };
-    resize_handle(id, axis)
-        .inside(edge)
-        .on_drag(split, |s, _, _, cx| cx.new(|_| *s))
-        .into_any_element()
+fn window_units(window: &Window) -> (f32, f32) {
+    let size = window.viewport_size();
+    let rem_unit = unit(1.).to_pixels(window.rem_size());
+    (size.width / rem_unit, size.height / rem_unit)
+}
+
+fn chrome_group(p: Palette) -> Div {
+    row()
+        .flex_none()
+        .gap_1()
+        .px_1()
+        .rounded_sm()
+        .border_1()
+        .border_color(p.outline)
+        .bg(p.control)
+}
+
+fn view_button(
+    id: &'static str,
+    icon: IconName,
+    name: &'static str,
+    open: bool,
+    p: Palette,
+) -> Button {
+    icon_button(id, icon, name)
+        .tab_stop(true)
+        .selected(open)
+        .toggled(open)
+        .when(open, |b| b.bg(p.tool_selected))
+}
+
+fn panel_gutter(axis: Axis, split: Option<Split>, p: Palette) -> Div {
+    let vertical_divider = axis == Axis::Horizontal;
+    div()
+        .relative()
+        .flex_none()
+        .bg(p.gutter)
+        .border_color(p.gutter_edge)
+        .map(|d| {
+            if vertical_divider {
+                d.w(unit(GUTTER)).h_full().border_l_1().border_r_1()
+            } else {
+                d.h(unit(GUTTER)).w_full().border_t_1().border_b_1()
+            }
+        })
+        .when_some(split, |d, split| {
+            let id = match split {
+                Split::Inspector => "resize-inspector",
+                Split::Right => "resize-side",
+                Split::Dock => "resize-dock",
+            };
+            d.child(
+                div()
+                    .absolute()
+                    .size_full()
+                    .map(|d| {
+                        if vertical_divider {
+                            d.left(relative(0.5))
+                        } else {
+                            d.top(relative(0.5))
+                        }
+                    })
+                    .child(
+                        resize_handle(id, axis)
+                            .with_appearance(Rc::new(move |_, _, _| {
+                                Some(div().size_full().bg(p.gutter_grip).into_any_element())
+                            }))
+                            .on_drag(split, |s, _, _, cx| cx.new(|_| *s)),
+                    ),
+            )
+        })
 }

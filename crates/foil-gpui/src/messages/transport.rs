@@ -42,10 +42,6 @@ pub(crate) const RECORD_UNAVAILABLE: Message = Message::new(
     "녹음에는 오디오 엔진이 필요합니다",
 );
 pub(crate) const CLICK: Message = Message::new("Click", "메트로놈");
-pub(crate) const CLICK_UNAVAILABLE: Message = Message::new(
-    "The metronome requires an audio engine",
-    "메트로놈에는 오디오 엔진이 필요합니다",
-);
 pub(crate) const ARRANGEMENT_MONITORING: Message = Message::new(
     "Turn off input monitoring before changing audio track slots.",
     "오디오 트랙 위치를 바꾸려면 먼저 입력 모니터링을 끄세요.",

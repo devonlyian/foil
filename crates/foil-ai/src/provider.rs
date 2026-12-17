@@ -3,9 +3,13 @@
 mod codex;
 mod http;
 mod pkce;
+pub(crate) mod progress;
 mod types;
 
+pub use progress::{StreamPhase, StreamProgress, StreamUpdates};
 pub use types::*;
+
+use progress::{StreamMonitor, WireStage};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -21,7 +25,9 @@ use zeroize::Zeroizing;
 
 use crate::{
     CancellationToken,
-    credentials::{ApiKey, CredentialError, CredentialStore, OsCredentials},
+    credentials::{
+        ApiKey, CredentialError, CredentialReader, CredentialStore, KeychainWait, OsCredentials,
+    },
     runtime::{Runtime, receive},
 };
 
@@ -145,7 +151,7 @@ impl Drop for Owner {
 struct Core {
     http: http::Http,
     codex: codex::Codex,
-    credentials: Arc<dyn CredentialStore>,
+    credentials: CredentialReader,
     state: Mutex<State>,
     mutations: tokio::sync::Mutex<()>,
     lifetime: CancellationToken,
@@ -175,7 +181,7 @@ struct Lease {
 
 impl ProviderRegistry {
     pub fn new(profiles: Vec<ConnectionProfile>) -> Result<Self, ProviderError> {
-        Self::with_credentials(profiles, Arc::new(OsCredentials))
+        Self::with_credentials(profiles, Arc::new(OsCredentials::default()))
     }
 
     pub fn with_credentials(
@@ -199,7 +205,7 @@ impl ProviderRegistry {
         let core = Core {
             http,
             codex,
-            credentials,
+            credentials: CredentialReader::new(credentials),
             state: Mutex::default(),
             mutations: tokio::sync::Mutex::new(()),
             lifetime: CancellationToken::new(),
@@ -218,6 +224,11 @@ impl ProviderRegistry {
             runtime,
             core: Arc::new(core),
         })))
+    }
+
+    /// Observe OS credential-store prompts without requesting credentials.
+    pub fn keychain_wait(&self) -> Option<KeychainWait> {
+        self.0.core.credentials.store().keychain_wait()
     }
 
     pub fn connections(&self) -> Result<Vec<ConnectionProfile>, ProviderError> {
@@ -786,16 +797,16 @@ impl ProviderRegistry {
         generation: &ConnectionGeneration,
         cancel: CancellationToken,
     ) -> Result<ModelReply, ProviderError> {
-        self.complete_before(request, generation, cancel, None)
+        self.complete_observed(request, generation, cancel, None)
             .await
     }
 
-    pub(crate) async fn complete_before(
+    pub(crate) async fn complete_observed(
         &self,
         request: ModelRequest,
         generation: &ConnectionGeneration,
         cancel: CancellationToken,
-        deadline: Option<std::time::Instant>,
+        stream: Option<StreamMonitor>,
     ) -> Result<ModelReply, ProviderError> {
         let lease = self.0.core.lease(request.connection)?;
         let p = lease.profile.provider;
@@ -807,8 +818,12 @@ impl ProviderRegistry {
             lease.generation.0.child_token(),
             cancel,
             move |core, token| async move {
-                if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-                    return Err(ProviderError::new(p, Action::TimedOut));
+                let now = std::time::Instant::now();
+                let stream = stream.unwrap_or_else(StreamMonitor::new);
+                if let Some(deadline) = stream.budget().and_then(progress::RequestBudget::deadline)
+                    && now >= deadline.end
+                {
+                    return Err(deadline.timeout(p, now, Some(&stream)));
                 }
                 let profile = lease.profile;
                 if profile.model.as_deref() != Some(request.model.as_str())
@@ -828,33 +843,37 @@ impl ProviderRegistry {
                         return cancellable(
                             p,
                             &token,
-                            core.codex
-                                .complete(core.credentials.clone(), profile.id, request),
+                            core.codex.complete(
+                                core.credentials.clone(),
+                                profile.id,
+                                request,
+                                &stream,
+                            ),
                         )
                         .await;
                     }
                     cancellable(p, &token, async {
+                        if profile.auth_method.stores_key() {
+                            stream.stage(WireStage::LoadingCredentials);
+                        }
                         let key = core.key(&profile).await?;
+                        stream.stage(WireStage::AwaitingHeaders);
                         core.http
                             .complete(&profile, key.as_ref(), request, structured)
                             .await
                     })
                     .await
                 };
-                let Some(deadline) = deadline else {
+                let Some(budget) = stream.budget() else {
                     return work.await;
                 };
-                let mut work = std::pin::pin!(work);
                 tokio::select! {
                     biased;
-                    _ = tokio::time::sleep_until(deadline.into()) => {
+                    deadline = budget.expired() => {
                         token.cancel();
-                        match work.await {
-                            Err(error) if error.action != Action::Cancelled => Err(error),
-                            _ => Err(ProviderError::new(p, Action::TimedOut)),
-                        }
+                        Err(deadline.timeout(p, std::time::Instant::now(), Some(&stream)))
                     }
-                    result = &mut work => result,
+                    result = work => result,
                 }
             },
         )
@@ -1032,10 +1051,9 @@ impl Core {
         }
         let id = profile.id;
         let p = profile.provider;
-        let store = self.credentials.clone();
-        tokio::task::spawn_blocking(move || store.get(id))
+        self.credentials
+            .read(id)
             .await
-            .map_err(|_| ProviderError::new(p, Action::CredentialStore))?
             .map(Some)
             .map_err(|failure| {
                 ProviderError::new(
@@ -1101,23 +1119,25 @@ impl Core {
             profiles.push(profile.clone());
         }
         let store = self.credentials.clone();
-        match credential {
+        let stored = match credential {
             NewCredential::ApiKey(key) => {
-                tokio::task::spawn_blocking(move || store.set(id, &key))
-                    .await
-                    .map_err(|_| ProviderError::new(p, Action::CredentialStore))?
-                    .map_err(|_| ProviderError::new(p, Action::CredentialStore))?;
-            }
-            NewCredential::Codex(tokens) => {
-                if let Err(error) = codex::Codex::store(store, id, tokens).await {
-                    // A staged chunk range can exist even if its write failed.
-                    self.state()?.cleanup.insert(id, p);
-                    match self.delete(p, id).await {
-                        Ok(()) => return Err(error),
-                        Err(cleanup) => return Err(cleanup),
-                    }
+                let unavailable = |_| ProviderError::new(p, Action::CredentialStore);
+                match tokio::task::spawn_blocking(move || store.store().set(id, &key)).await {
+                    Ok(result) => result.map_err(unavailable),
+                    Err(_) => Err(ProviderError::new(p, Action::CredentialStore)),
                 }
             }
+            NewCredential::Codex(tokens) => codex::Codex::store(store, id, tokens).await,
+        };
+        if let Err(error) = stored {
+            // Rename may have succeeded even if the containing directory's sync failed.
+            self.state()?.cleanup.insert(id, p);
+            if let Err(cleanup) = self.delete(p, id).await
+                && cleanup.action != Action::DeleteCredential
+            {
+                return Err(cleanup);
+            }
+            return Err(error);
         }
         let result = match check(p, cancel) {
             Ok(()) => publish_on_worker(p, publish, profiles).await,
@@ -1159,7 +1179,7 @@ impl Core {
             self.codex.delete(store, id).await?;
         } else {
             let failed = || ProviderError::new(p, Action::DeleteCredential);
-            tokio::task::spawn_blocking(move || store.delete(id))
+            tokio::task::spawn_blocking(move || store.store().delete(id))
                 .await
                 .map_err(|_| failed())?
                 .map_err(|_| failed())?;

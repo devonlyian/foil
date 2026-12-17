@@ -364,17 +364,17 @@ async fn provider_transport_redacts_429_malformed_truncated_and_oversized_replie
             .unwrap();
     });
     for (action, status) in [
-        (Action::RateLimited, Some(429)),
-        (Action::InvalidResponse, None),
-        (Action::Incomplete, None),
-        (Action::InvalidResponse, None),
-        (Action::ResponseTooLarge, None),
+        (Action::RateLimited, 429),
+        (Action::InvalidResponse, 200),
+        (Action::Incomplete, 200),
+        (Action::InvalidResponse, 200),
+        (Action::ResponseTooLarge, 200),
     ] {
         let error = registry
             .complete(request(&profile), CancellationToken::new())
             .await
             .unwrap_err();
-        assert_eq!((error.action, error.status), (action, status));
+        assert_eq!((error.action, error.status), (action, Some(status)));
         assert!(!format!("{error:?} {error}").contains(SECRET));
         assert!(!format!("{error:?} {error}").contains(TEXT));
     }
@@ -433,6 +433,39 @@ async fn provider_cancel_or_disconnect_wins_against_a_late_reply() {
                 Action::Disconnected
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn provider_http_failure_exposes_only_bounded_protocol_identifiers() {
+    let (listener, base) = listen().await;
+    let profile = profile(ProviderId::OpenAi, AuthMethod::ApiKey, "test");
+    let store = Arc::new(Store::default());
+    store.set(profile.id, &ApiKey::new(SECRET.into())).unwrap();
+    let registry = registry(vec![profile.clone()], store, Some(base));
+    for (response, wanted) in [
+        (
+            json!({"error":{"type":"invalid_request_error","code":"invalid_json_schema",
+            "param":"tools[0].parameters", "message":SECRET,"internal":SECRET}}),
+            "HTTP 400 · type=invalid_request_error · code=invalid_json_schema · param=tools[0].parameters",
+        ),
+        (
+            json!({"error":{"type":"private_token_can_be_ascii", "code":SECRET,
+            "param":format!("tools[0].{}", "parameters".repeat(12)), "message":SECRET}}),
+            "HTTP 400",
+        ),
+    ] {
+        let backend = async {
+            let (stream, _) = accept(&listener).await;
+            raw_reply(stream, 400, &response.to_string()).await.unwrap();
+        };
+        let ((), result) = tokio::join!(
+            backend,
+            registry.complete(request(&profile), CancellationToken::new())
+        );
+        let failure = result.unwrap_err();
+        assert_eq!(failure.detail().unwrap().to_string(), wanted);
+        assert!(!format!("{failure:?} {failure}").contains(SECRET));
     }
 }
 

@@ -159,7 +159,7 @@ impl Flow {
         )
         .await?;
         if !response.status().is_success() {
-            return Err(status_error(response, Action::LoginRejected).await);
+            return Err(status_error(response, Action::LoginRejected, None).await);
         }
         #[derive(Deserialize)]
         struct Device {
@@ -377,9 +377,10 @@ async fn token(
         let status = response.status().as_u16();
         let body: Option<Value> = read_json(response).await.ok();
         if refresh && body.as_ref().and_then(oauth_error) == Some("invalid_grant") {
-            return Err(ProviderError {
-                status: Some(status),
-                ..error(Action::Reconnect)
+            let error = error(Action::Reconnect).with_status(status);
+            return Err(match body {
+                Some(body) => error.with_upstream(&body),
+                None => error,
             });
         }
         let fallback = if !refresh && status == 400 {

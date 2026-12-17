@@ -50,11 +50,7 @@ struct Fixture {
 }
 
 fn error(action: Action) -> ProviderError {
-    ProviderError {
-        provider: None,
-        status: None,
-        action,
-    }
+    ProviderError::general(action)
 }
 
 fn publish_changes(

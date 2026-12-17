@@ -356,6 +356,18 @@ fn notes(app: &FoilApp, clip: ClipId) -> &foil_project::session::midi::MidiPhras
     phrase
 }
 
+fn apply_has_primary_fill(window: &Window, cx: &App) -> bool {
+    let button = window
+        .find("assistant-apply")
+        .bounds()
+        .scale(window.scale_factor());
+    let accent = gpui_kit::Background::from(crate::theme::palette(cx).accent);
+    window
+        .painted_quads()
+        .iter()
+        .any(|quad| quad.bounds == button && quad.background == accent)
+}
+
 fn hear_preview(cx: &mut TestAppContext, handle: AnyWindowHandle, output: &mut ManualOutput) {
     act(cx, handle, |w, cx| {
         assert_eq!(w.find("assistant-apply").disabled(), Some(true));
@@ -563,12 +575,22 @@ async fn assistant_applies_only_the_auditioned_eight_bar_piano_as_one_edit(
         assert!(view.read(cx).session.clips().is_empty());
         assert!(dir.path().join("recovery/untitled.foil-recovery").is_file());
     });
-    wire.reply(proposal(note()));
+    let mut tool_only = proposal(note());
+    tool_only["content"] = json!(" \n");
+    wire.reply(tool_only);
     cx.wait_for(handle, SHORT, |w, _| w.try_find("audition-match").is_some())
         .await;
+    act(cx, handle, |w, cx| {
+        assert!(w.try_find("assistant-review-explanation").is_none());
+        assert!(!apply_has_primary_fill(w, cx));
+    });
     hear_preview(cx, handle, &mut output);
     act(cx, handle, |w, cx| {
         assert!(view.read(cx).comparison_heard_b());
+        assert!(
+            apply_has_primary_fill(w, cx),
+            "auditioned Apply must paint the primary fill"
+        );
         w.click("assistant-apply", cx);
         assert_eq!(
             view.read(cx).session.clips()[0].pulse_range(),

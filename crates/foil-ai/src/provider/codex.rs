@@ -1,27 +1,32 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
 use reqwest::{
     Client, RequestBuilder, Response,
-    header::{ACCEPT, AUTHORIZATION, HeaderValue, USER_AGENT},
+    header::{ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, HeaderValue, USER_AGENT},
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::{
+    sync::{Mutex as AsyncMutex, watch},
+    time::{Instant, timeout_at},
+};
 use url::Url;
 use zeroize::Zeroizing;
 
 use crate::{
     CancellationToken,
-    credentials::{CredentialError, CredentialStore},
+    credentials::{CredentialError, CredentialReader},
 };
 
 use super::{
     Action, BrowserAuthorization, CodexAccount, CodexLoginMethod, ConnectionId, MAX_RESPONSE_BYTES,
-    ModelInfo, ModelReply, ModelRequest, ProviderError, ProviderId, Support, cancellable,
+    ModelInfo, ModelReply, ModelRequest, ProviderError, ProviderId, Support, TimeoutLimit,
+    cancellable, http,
+    progress::{StreamMonitor, WireStage},
 };
 
 mod oauth;
@@ -41,10 +46,27 @@ const CLIENT_VERSION: &str = "0.172.0";
 
 pub(super) struct Codex {
     client: Client,
+    streaming: Client,
+    stream_limits: StreamLimits,
     auth: Url,
     backend: Url,
     ports: [u16; 2],
     sessions: Mutex<HashMap<ConnectionId, Arc<AsyncMutex<Session>>>>,
+}
+
+#[derive(Clone, Copy)]
+struct StreamLimits {
+    first_event: Duration,
+    idle: Duration,
+}
+
+impl Default for StreamLimits {
+    fn default() -> Self {
+        Self {
+            first_event: Duration::from_secs(90),
+            idle: Duration::from_secs(60),
+        }
+    }
 }
 
 type TokenResult = Result<Arc<Tokens>, ProviderError>;
@@ -52,7 +74,7 @@ type TokenFlight = watch::Receiver<Option<TokenResult>>;
 
 #[derive(Default)]
 struct Session {
-    tokens: Option<Arc<Tokens>>,
+    tokens: Weak<Tokens>,
     denial: Option<ProviderError>,
     flight: Option<TokenFlight>,
     removed: bool,
@@ -72,20 +94,29 @@ impl Codex {
     }
 
     fn at(auth: Url, backend: Url, ports: [u16; 2], no_proxy: bool) -> Result<Self, ProviderError> {
-        let builder = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(90));
-        let builder = if no_proxy {
-            builder.no_proxy()
-        } else {
-            builder
+        let builder = || {
+            let client = Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .connect_timeout(Duration::from_secs(10));
+            if no_proxy { client.no_proxy() } else { client }
         };
+        let unavailable = |_| error(Action::RuntimeUnavailable);
         Ok(Self {
-            client: builder
+            client: builder()
+                .timeout(Duration::from_secs(90))
                 .build()
-                .map_err(|_| error(Action::RuntimeUnavailable))?,
+                .map_err(unavailable)?,
+            // Preserve the actual Content-Encoding for diagnostics even if Cargo
+            // later unifies a decompression feature from another dependency.
+            streaming: builder()
+                .no_gzip()
+                .no_brotli()
+                .no_zstd()
+                .no_deflate()
+                .build()
+                .map_err(unavailable)?,
+            stream_limits: StreamLimits::default(),
             auth,
             backend,
             ports,
@@ -125,26 +156,26 @@ impl Codex {
     }
 
     pub async fn store(
-        store: Arc<dyn CredentialStore>,
+        store: CredentialReader,
         id: ConnectionId,
         tokens: Tokens,
     ) -> Result<(), ProviderError> {
         on_vault(Action::CredentialStore, move || {
-            vault::set(store.as_ref(), id, &tokens)
+            vault::set(store.store(), id, &tokens)
         })
         .await
     }
 
     pub async fn delete(
         &self,
-        store: Arc<dyn CredentialStore>,
+        store: CredentialReader,
         id: ConnectionId,
     ) -> Result<(), ProviderError> {
         let session = self.session(id)?;
         let flight = {
             let mut state = session.lock().await;
             state.removed = true;
-            state.tokens = None;
+            state.tokens = Weak::new();
             state.flight.clone()
         };
         if let Some(mut flight) = flight {
@@ -152,10 +183,7 @@ impl Codex {
             // was cancelled. Whether it succeeds or fails, deletion owns the vault next.
             drop(flight.wait_for(Option::is_some).await);
         }
-        on_vault(Action::DeleteCredential, move || {
-            vault::delete(store.as_ref(), id)
-        })
-        .await?;
+        on_vault(Action::DeleteCredential, move || store.store().delete(id)).await?;
         self.sessions
             .lock()
             .map_err(|_| error(Action::RuntimeUnavailable))?
@@ -165,10 +193,10 @@ impl Codex {
 
     pub async fn account(
         &self,
-        store: Arc<dyn CredentialStore>,
+        store: CredentialReader,
         id: ConnectionId,
     ) -> Result<CodexAccount, ProviderError> {
-        self.tokens(store, id, None)
+        self.tokens(store, id, None, None)
             .await?
             .account
             .clone()
@@ -177,23 +205,30 @@ impl Codex {
 
     pub async fn models(
         &self,
-        store: Arc<dyn CredentialStore>,
+        store: CredentialReader,
         id: ConnectionId,
     ) -> Result<Vec<ModelInfo>, ProviderError> {
         let mut url = self.backend.join("models").map_err(|_| invalid())?;
         url.query_pairs_mut()
             .append_pair("client_version", CLIENT_VERSION);
         let request = self.client.get(url).header(ACCEPT, "application/json");
-        let response = self.authorized(store, id, request).await?;
+        let (response, _) = self.authorized(store, id, request, None).await?;
+        let status = response.status().as_u16();
         let value: Value = read_json(response).await?;
-        model_list(&value)
+        model_list(&value).map_err(|error| {
+            error
+                .with_status(status)
+                .with_upstream(&value)
+                .with_expectation(None, "model catalog has no models array")
+        })
     }
 
     pub async fn complete(
         &self,
-        store: Arc<dyn CredentialStore>,
+        store: CredentialReader,
         id: ConnectionId,
         request: ModelRequest,
+        stream: &StreamMonitor,
     ) -> Result<ModelReply, ProviderError> {
         if request.output_schema.is_some() {
             return Err(error(Action::SchemaUnsupported));
@@ -201,38 +236,103 @@ impl Codex {
         let body = responses::encode(&request);
         let url = self.backend.join("responses").map_err(|_| invalid())?;
         let wire = self
-            .client
+            .streaming
             .post(url)
+            // The current full OMP/Codex HTTP route does not require a beta header.
             .header(ACCEPT, "text/event-stream")
-            .header("OpenAI-Beta", "responses=experimental")
+            .header(ACCEPT_ENCODING, "identity")
             .header("session-id", &body.session)
             .header("x-client-request-id", &body.session)
             .header("x-codex-routing-hint", format!("model={}", request.model))
             .json(&body.value);
-        let response = self.authorized(store, id, wire).await?;
-        responses::read(response, request, body.session).await
+        let (response, started) = self
+            .authorized(store, id, wire, Some(stream))
+            .await
+            .map_err(|error| stream.diagnose(error))?;
+        let clock = responses::StreamClock {
+            started,
+            first_event: started + self.stream_limits.first_event,
+            idle: self.stream_limits.idle,
+        };
+        responses::read(response, request, body.session, stream, clock)
+            .await
+            .map_err(|error| stream.diagnose(error))
     }
 
     async fn authorized(
         &self,
-        store: Arc<dyn CredentialStore>,
+        store: CredentialReader,
         id: ConnectionId,
         request: RequestBuilder,
-    ) -> Result<Response, ProviderError> {
+        stream: Option<&StreamMonitor>,
+    ) -> Result<(Response, Instant), ProviderError> {
         let original = request.try_clone().ok_or_else(invalid)?;
-        let tokens = self.tokens(store.clone(), id, None).await?;
-        let response = send(headers(request, &tokens)?).await?;
-        let response = if response.status().as_u16() == 401 {
+        let tokens = self.tokens(store.clone(), id, None, stream).await?;
+        let (response, started) = self.send_authorized(request, &tokens, stream).await?;
+        let (response, started) = if response.status().as_u16() == 401 {
             drop(response);
-            let fresh = self.tokens(store, id, Some(&tokens)).await?;
-            send(headers(original, &fresh)?).await?
+            if let Some(stream) = stream {
+                stream.stage(WireStage::RefreshingCredentials);
+            }
+            let fresh = self.tokens(store, id, Some(&tokens), stream).await?;
+            self.send_authorized(original, &fresh, stream).await?
         } else {
-            response
+            (response, started)
         };
-        if !response.status().is_success() {
-            return Err(status_error(response, Action::Retry).await);
+        if stream.is_some()
+            && response
+                .headers()
+                .get_all(CONTENT_ENCODING)
+                .iter()
+                .any(|coding| {
+                    !coding.to_str().is_ok_and(|value| {
+                        value
+                            .split(',')
+                            .all(|token| token.trim().eq_ignore_ascii_case("identity"))
+                    })
+                })
+        {
+            return Err(error(Action::InvalidResponse).with_expectation(
+                None,
+                "provider returned a content encoding other than identity",
+            ));
         }
-        Ok(response)
+        if !response.status().is_success() {
+            let read = status_error(response, Action::Retry, stream);
+            return Err(match stream {
+                Some(stream) => timeout_at(started + self.stream_limits.first_event, read)
+                    .await
+                    .unwrap_or_else(|_| {
+                        stream.timeout(P, TimeoutLimit::FirstStreamEvent, started.elapsed())
+                    }),
+                None => read.await,
+            });
+        }
+        Ok((response, started))
+    }
+
+    async fn send_authorized(
+        &self,
+        request: RequestBuilder,
+        tokens: &Tokens,
+        stream: Option<&StreamMonitor>,
+    ) -> Result<(Response, Instant), ProviderError> {
+        let request = headers(request, tokens)?;
+        // Keychain reads and refreshes finish before this HTTP attempt starts.
+        let started = Instant::now();
+        let response = if let Some(stream) = stream {
+            stream.stage(WireStage::AwaitingHeaders);
+            let response = timeout_at(started + self.stream_limits.first_event, send(request))
+                .await
+                .map_err(|_| {
+                    stream.timeout(P, TimeoutLimit::FirstStreamEvent, started.elapsed())
+                })??;
+            stream.headers(response.status().as_u16(), response.headers());
+            response
+        } else {
+            send(request).await?
+        };
+        Ok((response, started))
     }
 
     fn session(&self, id: ConnectionId) -> Result<Arc<AsyncMutex<Session>>, ProviderError> {
@@ -245,57 +345,74 @@ impl Codex {
 
     async fn tokens(
         &self,
-        store: Arc<dyn CredentialStore>,
+        store: CredentialReader,
         id: ConnectionId,
-        rejected: Option<&Arc<Tokens>>,
+        rejected: Option<&Tokens>,
+        stream: Option<&StreamMonitor>,
     ) -> TokenResult {
+        if let Some(stream) = stream {
+            stream.stage(WireStage::LoadingCredentials);
+        }
         let session = self.session(id)?;
         let mut state = session.lock().await;
         if state.removed {
             return Err(error(Action::Disconnected));
         }
-        if let Some(denial) = state.denial {
-            return Err(denial);
+        if let Some(denial) = &state.denial {
+            return Err(denial.clone());
         }
         let flight = if let Some(flight) = &state.flight {
+            if let Some(stream) = stream {
+                stream.stage(WireStage::RefreshingCredentials);
+            }
             flight.clone()
         } else {
-            if let Some(tokens) = &state.tokens
-                && !tokens.needs_refresh()?
-                && !rejected.is_some_and(|rejected| Arc::ptr_eq(rejected, tokens))
+            let tokens = match state.tokens.upgrade() {
+                Some(tokens) => tokens,
+                None => {
+                    // Credential reads are cancellable waits; only a refresh
+                    // that may rotate an issued token owns a background task.
+                    let key = store.read(id).await.map_err(credential_error)?;
+                    Arc::new(vault::decode(key).map_err(credential_error)?)
+                }
+            };
+            if !tokens.needs_refresh()?
+                && !rejected
+                    .is_some_and(|rejected| rejected.access.as_str() == tokens.access.as_str())
             {
-                return Ok(tokens.clone());
+                state.tokens = Arc::downgrade(&tokens);
+                return Ok(tokens);
+            }
+            if let Some(stream) = stream {
+                stream.stage(WireStage::RefreshingCredentials);
             }
             let (ready, flight) = watch::channel(None);
             state.flight = Some(flight.clone());
-            let cached = state.tokens.clone();
             let worker = session.clone();
             let client = self.client.clone();
             let auth = self.auth.clone();
             // Own the exchange through vault publication. A waiter dropping its
             // request cannot lose rotated credentials or restart the same refresh.
             tokio::spawn(async move {
-                let result = load_or_refresh(store, id, cached, &client, &auth).await;
+                let result = refresh_tokens(store, id, tokens, &client, &auth).await;
                 let mut state = worker.lock().await;
-                state.tokens = result.as_ref().ok().filter(|_| !state.removed).cloned();
+                state.tokens = result
+                    .as_ref()
+                    .ok()
+                    .filter(|_| !state.removed)
+                    .map_or_else(Weak::new, Arc::downgrade);
                 state.denial = result
                     .as_ref()
                     .err()
-                    .copied()
-                    .filter(|error| error.action == Action::Reconnect);
+                    .filter(|error| error.action == Action::Reconnect)
+                    .cloned();
                 state.flight = None;
                 ready.send_replace(Some(result));
             });
             flight
         };
         drop(state);
-        let tokens = wait_tokens(flight).await?;
-        // If a proactive reader joined an older flight just as this turn got a
-        // 401, that flight may have only loaded the now-rejected token.
-        if rejected.is_some_and(|rejected| Arc::ptr_eq(rejected, &tokens)) {
-            return Err(error(Action::Reconnect));
-        }
-        Ok(tokens)
+        wait_tokens(flight).await
     }
 }
 
@@ -309,27 +426,13 @@ async fn wait_tokens(mut flight: TokenFlight) -> TokenResult {
         .clone()
 }
 
-async fn load_or_refresh(
-    store: Arc<dyn CredentialStore>,
+async fn refresh_tokens(
+    store: CredentialReader,
     id: ConnectionId,
-    cached: Option<Arc<Tokens>>,
+    tokens: Arc<Tokens>,
     client: &Client,
     auth: &Url,
 ) -> TokenResult {
-    let tokens = match cached {
-        Some(tokens) => tokens,
-        None => {
-            let vault = store.clone();
-            let tokens = on_vault(Action::CredentialStore, move || {
-                vault::get(vault.as_ref(), id)
-            })
-            .await?;
-            if !tokens.needs_refresh()? {
-                return Ok(Arc::new(tokens));
-            }
-            Arc::new(tokens)
-        }
-    };
     let fresh = oauth::refresh(client, auth, &tokens.refresh).await?;
     if tokens.account.as_ref().map(CodexAccount::account_id)
         != fresh.account.as_ref().map(CodexAccount::account_id)
@@ -340,10 +443,17 @@ async fn load_or_refresh(
     let fresh = Arc::new(fresh);
     let persist = fresh.clone();
     on_vault(Action::CredentialStore, move || {
-        vault::set(store.as_ref(), id, &persist)
+        vault::replace(store.store(), id, &persist)
     })
     .await?;
     Ok(fresh)
+}
+
+fn credential_error(failure: CredentialError) -> ProviderError {
+    error(match failure {
+        CredentialError::Missing => Action::Reconnect,
+        CredentialError::Unavailable => Action::CredentialStore,
+    })
 }
 
 async fn on_vault<T: Send + 'static>(
@@ -462,37 +572,30 @@ fn model(id: &str, name: &str, is_default: bool) -> ModelInfo {
 }
 
 async fn send(request: RequestBuilder) -> Result<Response, ProviderError> {
-    request.send().await.map_err(transport)
+    let started = Instant::now();
+    request
+        .send()
+        .await
+        .map_err(|err| http::transport_error(P, err, started.elapsed()))
 }
 
-fn transport(err: reqwest::Error) -> ProviderError {
-    error(if err.is_timeout() {
-        Action::TimedOut
-    } else {
-        Action::Retry
-    })
+async fn read_json<T: DeserializeOwned>(response: Response) -> Result<T, ProviderError> {
+    http::read_json_response(response, P).await
 }
 
-async fn read_json<T: DeserializeOwned>(mut response: Response) -> Result<T, ProviderError> {
-    if response
-        .content_length()
-        .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
-    {
-        return Err(error(Action::ResponseTooLarge));
-    }
-    let mut bytes = Zeroizing::new(Vec::new());
-    while let Some(chunk) = response.chunk().await.map_err(transport)? {
-        if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
-            return Err(error(Action::ResponseTooLarge));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&bytes).map_err(|_| invalid())
-}
-
-async fn status_error(response: Response, fallback: Action) -> ProviderError {
+async fn status_error(
+    response: Response,
+    fallback: Action,
+    stream: Option<&StreamMonitor>,
+) -> ProviderError {
     let status = response.status().as_u16();
-    let body: Option<Value> = read_json(response).await.ok();
+    let body: Option<Value> = http::read_json_observed(response, P, |bytes| {
+        if let Some(stream) = stream {
+            stream.received(bytes);
+        }
+    })
+    .await
+    .ok();
     http_error(status, fallback, body.as_ref())
 }
 
@@ -506,9 +609,11 @@ fn http_error(status: u16, fallback: Action, body: Option<&Value>) -> ProviderEr
             fallback
         }),
     };
-    ProviderError {
-        status: Some(status),
-        ..error(action)
+    let error = error(action).with_status(status);
+    if let Some(body) = body {
+        error.with_upstream(body)
+    } else {
+        error
     }
 }
 

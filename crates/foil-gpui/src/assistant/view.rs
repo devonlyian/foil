@@ -52,8 +52,12 @@ fn status(id: &'static str, text: impl Into<SharedString>, p: Palette) -> impl I
         .aria_label(text)
 }
 
+fn command(id: impl Into<ElementId>, label: Message, cx: &App) -> Button {
+    button(id, label.text(cx)).px_2().tab_stop(true)
+}
+
 fn action(id: impl Into<ElementId>, label: Message, cx: &App) -> Button {
-    button(id, label.text(cx)).outline().px_2().tab_stop(true)
+    command(id, label, cx).outline()
 }
 
 fn field(
@@ -81,10 +85,13 @@ impl FoilApp {
         let p = palette(cx);
         let locale = Locale::get(cx);
         let working = state.coordinator.state();
-        let run = match state.publishing {
-            Some(Publishing::Checkpoint) => m::WAIT_CHECKPOINT,
-            Some(Publishing::Branch) => m::WAIT_BRANCH,
-            None => m::state(working),
+        let run: SharedString = match state.publishing {
+            Some(Publishing::Checkpoint) => m::WAIT_CHECKPOINT.text(cx).into(),
+            Some(Publishing::Branch) => m::WAIT_BRANCH.text(cx).into(),
+            None => state.coordinator.stream_progress().map_or_else(
+                || m::state(working).text(cx).into(),
+                |progress| m::stream_progress(locale, progress).into(),
+            ),
         };
         let open_review = state.review.is_some() && !state.disclose;
         let mut body = column().min_w_0().w_full().p_3().gap_2();
@@ -119,10 +126,17 @@ impl FoilApp {
         }
         if open_review
             && let Some(review) = &state.review
-            && !review.explanation().is_empty()
+            && !review.explanation().trim().is_empty()
         {
+            let title = m::EXPLANATION.text(cx);
             body = body
-                .child(caption(m::EXPLANATION.text(cx), p))
+                .child(
+                    caption(title, p)
+                        .id("assistant-review-explanation")
+                        .role(Role::Heading)
+                        .test_support()
+                        .aria_label(title),
+                )
                 .child(review.explanation().clone());
         }
         if state.disclose {
@@ -152,11 +166,12 @@ impl FoilApp {
                 .reply
                 .as_ref()
                 .filter(|reply| {
-                    !open_review
-                        || state
-                            .review
-                            .as_ref()
-                            .is_none_or(|review| *reply != review.explanation())
+                    !reply.trim().is_empty()
+                        && (!open_review
+                            || state
+                                .review
+                                .as_ref()
+                                .is_none_or(|review| *reply != review.explanation()))
                 })
                 .cloned();
             body = body.child(
@@ -210,7 +225,7 @@ impl FoilApp {
                     .border_color(p.hairline)
                     .p_2()
                     .gap_1()
-                    .child(status("assistant-status", run.text(cx), p))
+                    .child(status("assistant-status", run, p))
                     .child(self.assistant_decisions(p, cx)),
             )
             .into_any_element()
@@ -778,7 +793,7 @@ impl FoilApp {
                 .gap_1()
                 .child(self.assistant_composer(true, cx))
                 .child(
-                    action("assistant-stop", m::STOP, cx)
+                    command("assistant-stop", m::STOP, cx)
                         .primary()
                         .disabled(state.publishing == Some(Publishing::Branch))
                         .on_click(cx.listener(|app, _, _, cx| app.assistant_stop(cx))),
@@ -823,7 +838,7 @@ impl FoilApp {
                             ),
                         )
                         .child(
-                            action("assistant-send", m::SEND, cx)
+                            command("assistant-send", m::SEND, cx)
                                 .primary()
                                 .disabled(needs_cost && !state.accept_cost)
                                 .on_click(cx.listener(|app, _, window, cx| {
@@ -854,7 +869,7 @@ impl FoilApp {
                                 })),
                         )
                         .child(
-                            action("assistant-keep-confirm", m::KEEP_CONFIRM, cx)
+                            command("assistant-keep-confirm", m::KEEP_CONFIRM, cx)
                                 .primary()
                                 .disabled(
                                     self.assistant_recording_busy()
@@ -869,11 +884,12 @@ impl FoilApp {
                 );
         }
         let mut commands = column().gap_1().child(self.assistant_composer(false, cx));
-        let submit = action("assistant-confirm-scope", m::REVIEW_SEND, cx)
+        let submit = command("assistant-confirm-scope", m::REVIEW_SEND, cx)
             .on_click(cx.listener(|app, _, window, cx| app.assistant_submit(window, cx)));
         let Some(review) = &state.review else {
             return commands.child(submit.primary());
         };
+        let submit = submit.outline();
         let blocked = self.assistant_apply_blocked();
         let stale = review.stale(self.session.revision());
         if let Some(reason) = &blocked {
@@ -883,7 +899,7 @@ impl FoilApp {
             .gap_1()
             .flex_wrap()
             .child(
-                action("assistant-apply", m::APPLY, cx)
+                command("assistant-apply", m::APPLY, cx)
                     .primary()
                     .disabled(blocked.is_some())
                     .on_click(

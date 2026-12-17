@@ -533,8 +533,12 @@ fn coordinator_only_offers_plain_ask_if_the_model_cannot_call_tools() {
 #[tokio::test]
 async fn coordinator_expired_dispatch_does_not_contact_provider() {
     let mut f = Fixture::local(PermissionMode::Ask);
-    let mut call = f.send();
-    call.deadline = Instant::now() - Duration::from_secs(1);
+    let call = f.send();
+    f.ui.job
+        .as_ref()
+        .unwrap()
+        .budget
+        .start(Instant::now() - WALL_TIME);
     let reply = call.complete(&f.registry).await;
     assert_eq!(reply.result.unwrap_err().action, Action::TimedOut);
 }
@@ -555,16 +559,56 @@ fn coordinator_caps_model_calls_and_reuses_verified_reads() {
 fn coordinator_uses_one_180_second_deadline_across_calls() {
     let mut f = Fixture::local(PermissionMode::Ask);
     let first = f.send();
+    assert!(f.ui.verification_deadline().is_none());
+    f.ui.clock.advance(WALL_TIME);
+    let budget = f.ui.job.as_ref().unwrap().budget.clone();
+    budget.start(f.ui.clock.now());
     f.ui.clock.advance(Duration::from_secs(179));
     let second = f.accept(first, reads()).unwrap().unwrap();
-    assert_eq!(second.deadline(), f.ui.clock.now() + Duration::from_secs(1));
+    budget.start(f.ui.clock.now());
+    assert_eq!(
+        f.ui.verification_deadline(),
+        Some(f.ui.clock.now() + Duration::from_secs(1))
+    );
     f.ui.clock.advance(Duration::from_secs(1));
-    assert!(matches!(f.accept(second, reads()), Err(Error::TimedOut)));
-    assert!(matches!(
-        f.ui.retry(f.approval, f.current, &f.host),
-        Err(Error::TimedOut)
-    ));
+    let result = f.accept(second, reads());
+    let Err(Error::Provider(error)) = result else {
+        panic!("expected the request wall budget")
+    };
+    assert_eq!(error.action, Action::TimedOut);
+    assert_eq!(
+        error.detail().unwrap().to_string(),
+        "Assistant wall budget · 180.0 s elapsed"
+    );
+    let retry = f.ui.retry(f.approval, f.current, &f.host);
+    assert!(matches!(retry, Err(Error::Provider(error)) if error.action == Action::TimedOut));
     assert_eq!(f.provider.0.len(), 2);
+}
+
+#[test]
+fn coordinator_preserves_an_idle_timeout_received_after_the_wall_budget() {
+    use crate::provider::TimeoutLimit;
+    let mut f = Fixture::local(PermissionMode::Ask);
+    let call = f.send();
+    f.ui.job.as_ref().unwrap().budget.start(f.ui.clock.now());
+    f.ui.clock.advance(WALL_TIME);
+    let result = ModelResult {
+        id: call.id,
+        result: Err(ProviderError::timeout(
+            ProviderId::Codex,
+            TimeoutLimit::StreamIdle,
+            Duration::from_secs(60),
+            Some("response.in_progress"),
+        )),
+    };
+    let error = f.ui.receive(result, f.current).unwrap_err();
+    let Error::Provider(error) = error else {
+        panic!("expected the provider timeout")
+    };
+    assert_eq!(
+        error.detail().unwrap().to_string(),
+        "SSE idle timeout · 60.0 s elapsed · last SSE event: response.in_progress",
+    );
 }
 
 #[test]

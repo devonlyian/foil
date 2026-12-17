@@ -7,7 +7,7 @@ use std::{
 
 use foil_ai::{
     CancellationToken,
-    credentials::ApiKey,
+    credentials::{ApiKey, KeychainWait},
     provider::{
         Action, CodexLoginMethod, CodexRiskAcknowledgement, ConnectionGeneration, ConnectionId,
         ConnectionProfile, ConnectionStatus, KeyVerification, LocalDiscovery, ModelCursor,
@@ -109,6 +109,9 @@ pub(super) trait Backend: Send + Sync {
     fn generation(&self, id: ConnectionId) -> Result<Option<ConnectionGeneration>, ProviderError>;
     fn pending_deletions(&self) -> Result<Vec<(ConnectionId, ProviderId)>, ProviderError>;
     fn revoke(&self, id: ConnectionId) -> Result<(), ProviderError>;
+    fn keychain_wait(&self) -> Option<KeychainWait> {
+        None
+    }
     fn run(&self, request: Request, cancel: CancellationToken) -> Work<Reply>;
 }
 
@@ -143,7 +146,7 @@ impl ConnectionService {
         self.registry
             .get_or_init(|| ProviderRegistry::new(Vec::new()))
             .as_ref()
-            .map_err(|error| *error)
+            .map_err(Clone::clone)
     }
 
     pub(super) fn backend(&self) -> Result<&dyn Backend, ProviderError> {
@@ -178,6 +181,10 @@ impl ConnectionService {
 }
 
 impl Backend for ProviderRegistry {
+    fn keychain_wait(&self) -> Option<KeychainWait> {
+        ProviderRegistry::keychain_wait(self)
+    }
+
     fn profiles(&self) -> Result<Vec<Profile>, ProviderError> {
         Ok(self
             .connections()?
@@ -265,11 +272,8 @@ impl Backend for ProviderRegistry {
                     registry.discover_local_with_cancel(cancel).await?,
                 )),
                 Request::Probe(id, generation) => {
-                    let generation = generation.ok_or(ProviderError {
-                        provider: None,
-                        status: None,
-                        action: Action::Cancelled,
-                    })?;
+                    let generation =
+                        generation.ok_or_else(|| ProviderError::general(Action::Cancelled))?;
                     registry
                         .probe_structured_output_in_generation(id, &generation, cancel)
                         .await?;
@@ -304,6 +308,33 @@ impl Backend for ProviderRegistry {
                 }
             }
         })
+    }
+}
+
+pub(super) async fn track_keychain<T>(
+    work: Work<T>,
+    keychain: &mut Option<KeychainWait>,
+    mut changed: impl FnMut(),
+) -> Result<T, ProviderError> {
+    let Some(keychain) = keychain else {
+        return work.await;
+    };
+    let mut work = pin!(work);
+    loop {
+        let mut update = pin!(keychain.changed());
+        match poll_fn(|cx| {
+            if let Poll::Ready(result) = work.as_mut().poll(cx) {
+                Poll::Ready(Ok(result))
+            } else {
+                update.as_mut().poll(cx).map(Err)
+            }
+        })
+        .await
+        {
+            Ok(result) => return result,
+            Err(Some(_)) => changed(),
+            Err(None) => return work.await,
+        }
     }
 }
 
@@ -344,11 +375,7 @@ pub(super) async fn until_cancelled<T>(
     let mut future = pin!(future);
     poll_fn(|cx| {
         if cancel.as_mut().poll(cx).is_ready() {
-            Poll::Ready(Err(ProviderError {
-                provider: Some(provider),
-                status: None,
-                action: Action::Cancelled,
-            }))
+            Poll::Ready(Err(ProviderError::new(provider, Action::Cancelled)))
         } else {
             future.as_mut().poll(cx)
         }

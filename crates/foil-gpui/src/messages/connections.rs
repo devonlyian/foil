@@ -1,5 +1,5 @@
 use foil_ai::provider::{
-    Action, ConnectionStatus, ModelInfo, ModelRestriction, ProviderId, Support,
+    Action, ConnectionStatus, ModelInfo, ModelRestriction, ProviderError, ProviderId, Support,
 };
 use gpui_kit::App;
 
@@ -130,6 +130,8 @@ pub(crate) const NO_CATALOG: Message = Message::new(
 pub(crate) const BROWSER_WAIT: Message =
     Message::new("Waiting for browser sign-in", "브라우저 로그인 대기 중");
 pub(crate) const CHECKING: Message = Message::new("Checking connection", "연결 확인 중");
+pub(crate) const KEYCHAIN_WAIT: Message =
+    Message::new("Waiting for keychain access…", "키체인 접근 허용 대기 중…");
 pub(crate) const LOADING_MODELS: Message = Message::new("Loading models", "모델 불러오는 중");
 pub(crate) const SAVING: Message = Message::new("Saving connection settings", "연결 설정 저장 중");
 pub(crate) const REMOVING: Message = Message::new("Removing local connection", "로컬 연결 제거 중");
@@ -207,24 +209,37 @@ pub(crate) fn status(status: ConnectionStatus) -> Message {
     }
 }
 
-pub(crate) fn diagnostic(error: foil_ai::provider::ProviderError, cx: &App) -> String {
-    diagnostic_in(error, super::Locale::get(cx))
+pub(crate) fn diagnostic(error: &ProviderError, cx: &App) -> String {
+    diagnostic_in(error, Locale::get(cx))
 }
 
-pub(crate) fn diagnostic_in(
-    error: foil_ai::provider::ProviderError,
-    locale: super::Locale,
-) -> String {
-    let detail = self::error(error.action).in_locale(locale);
-    match (error.provider, error.status) {
-        (Some(provider_id), Some(status)) => format!(
-            "{} · HTTP {status}\n{detail}",
-            provider(provider_id).in_locale(locale)
-        ),
-        (Some(provider_id), None) => {
-            format!("{} · {detail}", provider(provider_id).in_locale(locale))
-        }
-        (None, _) => detail.to_owned(),
+pub(crate) fn diagnostic_in(error: &ProviderError, locale: Locale) -> String {
+    const DETAILS: Message = Message::new("Details:", "자세한 정보:");
+    let recovery = self::error(error.action).in_locale(locale);
+    let mut notice = match error.provider {
+        Some(provider_id) => format!("{} · {recovery}", provider(provider_id).in_locale(locale)),
+        None => recovery.to_owned(),
+    };
+    if let Some(detail) = error.detail() {
+        notice.push('\n');
+        notice.push_str(DETAILS.in_locale(locale));
+        notice.push(' ');
+        notice.push_str(&detail.to_string());
+    }
+    notice
+}
+
+#[test]
+fn connections_localizes_the_separate_provider_details_line() {
+    let mut error = ProviderError::new(ProviderId::Codex, Action::InvalidResponse);
+    for (locale, label) in [(Locale::En, "Details:"), (Locale::Ko, "자세한 정보:")] {
+        assert_eq!(diagnostic_in(&error, locale).lines().count(), 1);
+        error.status = Some(422);
+        assert_eq!(
+            diagnostic_in(&error, locale).lines().nth(1).unwrap(),
+            format!("{label} HTTP 422"),
+        );
+        error.status = None;
     }
 }
 

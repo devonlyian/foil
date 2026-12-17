@@ -1,5 +1,6 @@
 use foil_ai::{
     coordinator::{Charge, ContentCategory, Error, State, UsageSummary},
+    provider::{StreamPhase, StreamProgress},
     tools::{PermissionMode, ToolName},
 };
 
@@ -299,6 +300,36 @@ pub fn limits(
     format!("{time} · {output} · {usd}")
 }
 
+pub(crate) fn stream_progress(locale: Locale, progress: StreamProgress) -> String {
+    let phase = match progress.phase {
+        StreamPhase::Waiting => state(State::Running),
+        StreamPhase::WaitingForKeychain => super::connections::KEYCHAIN_WAIT,
+        StreamPhase::Reasoning => Message::new("Reasoning", "추론 중"),
+        StreamPhase::ToolArguments => Message::new("Writing tool call", "도구 호출 작성 중"),
+        StreamPhase::Text => Message::new("Writing reply", "답변 작성 중"),
+    }
+    .in_locale(locale);
+    if let Some(tokens) = progress.output_tokens {
+        sentence!(
+            locale,
+            "{} · {} output tokens",
+            "{} · 출력 {}토큰",
+            phase,
+            tokens
+        )
+    } else if progress.output_bytes > 0 {
+        sentence!(
+            locale,
+            "{} · {} bytes received",
+            "{} · {}바이트 수신",
+            phase,
+            progress.output_bytes
+        )
+    } else {
+        phase.to_owned()
+    }
+}
+
 pub fn usage(locale: Locale, usage: UsageSummary) -> String {
     let number = |value: Option<u64>| {
         value.map_or_else(
@@ -426,7 +457,7 @@ pub fn error(error: Error) -> super::Notice {
     use super::Notice;
     match error {
         Error::Provider(error) => {
-            Notice::formatted(move |locale| super::connections::diagnostic_in(error, locale))
+            Notice::formatted(move |locale| super::connections::diagnostic_in(&error, locale))
         }
         Error::NeedsReview => STALE.into(),
         Error::Unauthorized | Error::InvalidContinuation => AUTH_CHANGED.into(),
@@ -448,11 +479,6 @@ pub fn error(error: Error) -> super::Notice {
         Error::CallLimit => Message::new(
             "The request reached its call limit.",
             "요청이 호출 한도에 도달했습니다.",
-        )
-        .into(),
-        Error::TimedOut => Message::new(
-            "The request timed out. Review the scope before retrying.",
-            "요청 시간이 초과되었습니다. 다시 시도하기 전에 범위를 확인하세요.",
         )
         .into(),
         Error::CheckpointRequired => WAIT_CHECKPOINT.into(),

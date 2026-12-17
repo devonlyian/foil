@@ -1,7 +1,4 @@
-use std::{
-    net::Ipv4Addr,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::net::Ipv4Addr;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::json;
@@ -13,7 +10,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::credentials::ApiKey;
+use crate::credentials::{ApiKey, CredentialStore, Vault as EncryptedVault, tests::TestKeys};
 use crate::provider::{
     AuthMethod, CodexRiskAcknowledgement, ConnectionProfile, FinishReason, ModelMessage,
     ProviderRegistry, PublishProfiles, SettingsPublishError, ToolChoice, ToolSpec, http, pkce,
@@ -29,8 +26,6 @@ const WAIT: Duration = Duration::from_secs(3);
 #[derive(Default)]
 struct Vault {
     entries: Mutex<HashMap<ConnectionId, String>>,
-    fail_next_chunk: AtomicBool,
-    fail_delete: AtomicBool,
 }
 
 impl CredentialStore for Vault {
@@ -44,11 +39,6 @@ impl CredentialStore for Vault {
     }
 
     fn set(&self, id: ConnectionId, key: &ApiKey) -> Result<(), CredentialError> {
-        if key.expose().len() * 2 > 2560
-            || (key.expose().len() > 128 && self.fail_next_chunk.swap(false, Ordering::Relaxed))
-        {
-            return Err(CredentialError::Unavailable);
-        }
         self.entries
             .lock()
             .unwrap()
@@ -57,9 +47,6 @@ impl CredentialStore for Vault {
     }
 
     fn delete(&self, id: ConnectionId) -> Result<(), CredentialError> {
-        if self.fail_delete.load(Ordering::Relaxed) {
-            return Err(CredentialError::Unavailable);
-        }
         self.entries.lock().unwrap().remove(&id);
         Ok(())
     }
@@ -99,13 +86,24 @@ fn registry(
     base: Url,
     ports: [u16; 2],
 ) -> ProviderRegistry {
-    let codex = Codex::at(
+    registry_with_limits(profiles, store, base, ports, StreamLimits::default())
+}
+
+fn registry_with_limits(
+    profiles: Vec<ConnectionProfile>,
+    store: Arc<dyn CredentialStore>,
+    base: Url,
+    ports: [u16; 2],
+    limits: StreamLimits,
+) -> ProviderRegistry {
+    let mut codex = Codex::at(
         base.clone(),
         base.join("backend-api/codex/").unwrap(),
         ports,
         true,
     )
     .unwrap();
+    codex.stream_limits = limits;
     ProviderRegistry::build(profiles, http::Http::new().unwrap(), codex, store).unwrap()
 }
 
@@ -620,35 +618,25 @@ async fn provider_codex_failed_settings_publication_discards_candidate_only() {
 }
 
 #[test]
-fn provider_codex_large_tokens_stay_in_vault_and_replace_atomically() {
-    let store = Vault::default();
+fn provider_codex_large_tokens_use_the_shared_encrypted_store() {
+    let root = tempfile::tempdir().unwrap();
+    let keys = TestKeys::default();
+    let store = EncryptedVault::at(root.path().to_path_buf(), keys.clone());
     let id = ConnectionId::new();
     let old = tokens(ACCOUNT, &"old".repeat(1400), false);
     let new = tokens(ACCOUNT, &"new".repeat(1400), false);
     assert!(old.access.len() > 2560 && old.refresh.len() > 2560);
     vault::set(&store, id, &old).unwrap();
-    store.fail_next_chunk.store(true, Ordering::Relaxed);
-    assert_eq!(
-        vault::set(&store, id, &new),
-        Err(CredentialError::Unavailable)
-    );
-    assert_eq!(
-        vault::get(&store, id).unwrap().access.as_str(),
-        old.access.as_str()
-    );
-    vault::set(&store, id, &new).unwrap();
+    vault::replace(&store, id, &new).unwrap();
     let read = vault::get(&store, id).unwrap();
     assert_eq!(read.access.as_str(), new.access.as_str());
     assert_eq!(read.refresh.as_str(), new.refresh.as_str());
-    store.fail_delete.store(true, Ordering::Relaxed);
-    assert_eq!(vault::delete(&store, id), Err(CredentialError::Unavailable));
+    assert_eq!(keys.creations(), 1);
+    store.delete(id).unwrap();
     assert!(matches!(
         vault::get(&store, id),
         Err(CredentialError::Missing)
     ));
-    store.fail_delete.store(false, Ordering::Relaxed);
-    vault::delete(&store, id).unwrap();
-    assert!(store.entries.lock().unwrap().is_empty());
 }
 
 async fn model_reply(listener: &TcpListener, access: &str, empty: bool) {
@@ -818,7 +806,19 @@ fn request(profile: &ConnectionProfile) -> ModelRequest {
 }
 
 async fn start_stream(stream: &mut TcpStream) {
-    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await.unwrap();
+    start_stream_with_type(stream, Some(b"text/event-stream; charset=utf-8")).await;
+}
+
+async fn start_stream_with_type(stream: &mut TcpStream, media_type: Option<&[u8]>) {
+    let mut headers =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n".to_vec();
+    if let Some(media_type) = media_type {
+        headers.extend_from_slice(b"Content-Type: ");
+        headers.extend_from_slice(media_type);
+        headers.extend_from_slice(b"\r\n");
+    }
+    headers.extend_from_slice(b"\r\n");
+    stream.write_all(&headers).await.unwrap();
 }
 
 async fn chunk(stream: &mut TcpStream, data: &[u8]) {
@@ -860,7 +860,11 @@ async fn provider_codex_sse_text_native_calls_and_reasoning_replay() {
         let (mut stream, wire) = accept(&listener).await;
         assert_eq!(wire.line(), "POST /backend-api/codex/responses HTTP/1.1");
         assert_eq!(wire.header("accept"), "text/event-stream");
-        assert_eq!(wire.header("openai-beta"), "responses=experimental");
+        assert_eq!(wire.header("accept-encoding"), "identity");
+        assert_eq!(wire.header("openai-beta"), "");
+        assert_eq!(wire.header("content-type"), "application/json");
+        assert_eq!(wire.header("originator"), "foil");
+        assert_eq!(wire.header("version"), CLIENT_VERSION);
         assert_eq!(
             wire.header("x-codex-routing-hint"),
             format!("model={MODEL}")
@@ -870,11 +874,13 @@ async fn provider_codex_sse_text_native_calls_and_reasoning_replay() {
         assert_eq!(body["stream"], true);
         assert_eq!(
             body["input"][0],
-            json!({"role":"developer","content":"Use Foil's MIDI tools."})
+            json!({"type":"message","role":"developer","content":[{"type":"input_text","text":"Use Foil's MIDI tools."}]})
         );
         assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(body["tools"][0]["strict"], false);
+        assert_eq!(body["parallel_tool_calls"], true);
         assert_eq!(body["tool_choice"], "auto");
-        assert_eq!(body["reasoning"]["effort"], "low");
+        assert_eq!(body["reasoning"], json!({"effort":"low","summary":"auto"}));
         assert_eq!(body["text"]["verbosity"], "low");
         assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
         assert_eq!(body["prompt_cache_key"], wire.header("session-id"));
@@ -938,6 +944,134 @@ async fn provider_codex_sse_text_native_calls_and_reasoning_replay() {
     };
     let ((), next) = tokio::join!(back, registry.complete(next, CancellationToken::new()));
     assert_eq!(next.unwrap().text, "Done");
+}
+
+#[tokio::test]
+async fn provider_codex_indexless_stream_keeps_interleaved_items_separate() {
+    let (listener, base) = fixture().await;
+    let store = Arc::new(Vault::default());
+    let profile = profile();
+    vault::set(
+        store.as_ref(),
+        profile.id,
+        &tokens(ACCOUNT, "indexless", false),
+    )
+    .unwrap();
+    let registry = registry(vec![profile.clone()], store, base, [0, 0]);
+    let backend = async {
+        let (mut stream, _) = accept(&listener).await;
+        start_stream(&mut stream).await;
+        chunk(
+            &mut stream,
+            b"\xef\xbb\xbf: first comment\r\nevent: ping\r\ndata: \r\n\r\n",
+        )
+        .await;
+        chunk(&mut stream, b"event: response.in_progress\ndata: {}\n\n").await;
+        // Based on codex-api's indexless partial-answer fixture and OMP's
+        // interleaved argument and idless function-call fixtures.
+        sse(
+            &mut stream,
+            &[
+                json!({"type":"response.created", "response":{"id":"resp_fixture"}}),
+                json!({"type":"codex.response.metadata"}),
+                json!({"type":"response.output_item.done","item":{"type":"configuration_update","reasoning":{"effort":"low"}}}),
+                json!({"type":"response.output_item.added","item":{"type":"reasoning","id":"rs_fixture","summary":[]}}),
+                json!({"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_fixture","encrypted_content":"fixture","summary":[]}}),
+                json!({"type":"response.output_item.added","item":{"type":"message","id":"msg_fixture","role":"assistant","content":[]}}),
+                json!({"type":"response.output_text.delta","delta":"Two clips."}),
+                json!({"type":"response.output_text.done"}),
+                json!({"type":"response.output_item.done","item":{"type":"message","id":"msg_fixture","role":"assistant","content":[]}}),
+                json!({"type":"response.output_item.added","item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"read_midi","arguments":""}}),
+                json!({"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_b","name":"read_midi","arguments":""}}),
+                json!({"type":"response.function_call_arguments.delta","item_id":"fc_a","delta":"{\"clip_id\":"}),
+                json!({"type":"response.function_call_arguments.delta","call_id":"call_b","delta":"{\"clip_id\":"}),
+                json!({"type":"response.function_call_arguments.delta","delta":"ambiguous fragment"}),
+                json!({"type":"response.function_call_arguments.delta","call_id":"call_b","delta":"\"8\"}"}),
+                json!({"type":"response.function_call_arguments.delta","item_id":"fc_a","delta":"\"7\"}"}),
+                json!({"type":"response.function_call_arguments.done","item_id":"fc_a","arguments":""}),
+                json!({"type":"response.function_call_arguments.done","call_id":"call_b"}),
+                json!({"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_b","name":"read_midi","arguments":""}}),
+                json!({"type":"response.output_item.done","item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"read_midi","arguments":""}}),
+                json!({"type":"response.completed","response":{"id":"resp_fixture","status":null,"output":null,"usage":{"input_tokens":10,"output_tokens":12}}}),
+            ],
+        )
+        .await;
+    };
+    let ((), reply) = tokio::join!(
+        backend,
+        registry.complete(request(&profile), CancellationToken::new())
+    );
+    let reply = reply.unwrap();
+    assert_eq!(reply.text, "Two clips.");
+    assert_eq!(reply.finish_reason, FinishReason::ToolCalls);
+    assert_eq!(
+        reply
+            .tool_calls
+            .iter()
+            .map(|call| (call.id.as_str(), call.arguments_json.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("call_a", r#"{"clip_id":"7"}"#),
+            ("call_b", r#"{"clip_id":"8"}"#)
+        ],
+    );
+    assert_eq!(reply.usage.output_tokens, Some(12));
+    assert!(reply.replay.is_some());
+}
+
+#[tokio::test]
+async fn provider_codex_reports_stream_failure_context_without_output_content() {
+    let (listener, base) = fixture().await;
+    let store = Arc::new(Vault::default());
+    let profile = profile();
+    vault::set(
+        store.as_ref(),
+        profile.id,
+        &tokens(ACCOUNT, "diagnostic", false),
+    )
+    .unwrap();
+    let registry = registry(vec![profile.clone()], store, base, [0, 0]);
+    for (events, expected) in [
+        (
+            vec![
+                json!({"type":"response.output_item.done","item":{"type":"function_call","name":"read_midi","arguments":SECRET}}),
+                json!({"type":"response.completed","response":{}}),
+            ],
+            "response.completed: function call is missing call_id",
+        ),
+        (
+            vec![
+                json!({"type":"response.output_text.delta","delta":SECRET,"output_index":"hidden"}),
+            ],
+            "response.output_text.delta: invalid output_index",
+        ),
+        (
+            vec![json!({"type":"response.in_progress","message":SECRET})],
+            "terminal response event missing",
+        ),
+    ] {
+        let backend = async {
+            let (mut stream, _) = accept(&listener).await;
+            start_stream(&mut stream).await;
+            sse(&mut stream, &events).await;
+        };
+        let ((), result) = tokio::join!(
+            backend,
+            registry.complete(request(&profile), CancellationToken::new())
+        );
+        let failure = result.unwrap_err();
+        assert_eq!(failure.action, Action::InvalidResponse);
+        let detail = failure.detail().unwrap().to_string();
+        assert!(
+            detail.starts_with(&format!("HTTP 200 · {expected} ·")),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("content-type=text/event-stream"),
+            "{detail}"
+        );
+        assert!(!format!("{failure:?} {failure}").contains(SECRET));
+    }
 }
 
 #[tokio::test]
@@ -1024,6 +1158,534 @@ async fn provider_codex_limits_incomplete_events_and_cancel_do_not_produce_repli
         registry.complete(request(&profile), cancel.clone())
     );
     assert_eq!(result.unwrap_err().action, Action::Cancelled);
+}
+
+#[tokio::test]
+async fn provider_codex_distinguishes_first_event_and_idle_timeouts() {
+    for first_event_seen in [false, true] {
+        let (listener, base) = fixture().await;
+        let store = Arc::new(Vault::default());
+        let profile = profile();
+        vault::set(
+            store.as_ref(),
+            profile.id,
+            &tokens(ACCOUNT, "timing", false),
+        )
+        .unwrap();
+        let registry = registry_with_limits(
+            vec![profile.clone()],
+            store,
+            base,
+            [0, 0],
+            StreamLimits {
+                first_event: Duration::from_millis(400),
+                idle: Duration::from_millis(100),
+            },
+        );
+        let backend = async {
+            let (mut stream, _) = accept(&listener).await;
+            start_stream(&mut stream).await;
+            if first_event_seen {
+                chunk(
+                    &mut stream,
+                    b"data: {\"type\":\"response.in_progress\"}\n\n",
+                )
+                .await;
+            }
+            let mut buffer = [0];
+            timeout(WAIT, async {
+                loop {
+                    tokio::select! {
+                        read = stream.read(&mut buffer) => match read {
+                            Ok(0) => return,
+                            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => return,
+                            other => panic!("timed-out stream wasn't closed: {other:?}"),
+                        },
+                        () = tokio::time::sleep(Duration::from_millis(25)) => {
+                            // Bytes keep arriving, but comments aren't SSE response events.
+                            if stream.write_all(b"d\r\n: keepalive\n\n\r\n").await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }).await.unwrap();
+        };
+        let ((), result) = tokio::join!(
+            backend,
+            registry.complete(request(&profile), CancellationToken::new())
+        );
+        let error = result.unwrap_err();
+        assert_eq!(error.action, Action::TimedOut);
+        let detail = error.detail().unwrap().to_string();
+        if first_event_seen {
+            assert!(
+                detail.starts_with("HTTP 200 · SSE idle timeout"),
+                "{detail}"
+            );
+            assert!(
+                detail.contains("last SSE event: response.in_progress"),
+                "{detail}"
+            );
+        } else {
+            assert!(
+                detail.starts_with("HTTP 200 · first SSE event timeout"),
+                "{detail}"
+            );
+            assert!(detail.contains("no SSE event received"), "{detail}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn provider_codex_keeps_steady_sse_alive_and_reports_phases_without_content() {
+    use crate::provider::StreamPhase;
+    let (listener, base) = fixture().await;
+    let store = Arc::new(Vault::default());
+    let profile = profile();
+    vault::set(
+        store.as_ref(),
+        profile.id,
+        &tokens(ACCOUNT, "phases", false),
+    )
+    .unwrap();
+    let idle = Duration::from_millis(320);
+    let first_event = Duration::from_millis(320);
+    let registry = registry_with_limits(
+        vec![profile.clone()],
+        store,
+        base,
+        [0, 0],
+        StreamLimits { first_event, idle },
+    );
+    let generation = registry.connection_generation(profile.id).unwrap();
+    let monitor = StreamMonitor::new();
+    let mut progress = monitor.updates();
+    let (checked, mut check) = tokio::sync::mpsc::channel(1);
+    let backend = async {
+        let (mut stream, _) = accept(&listener).await;
+        start_stream(&mut stream).await;
+        let steps = [
+            json!({"type":"response.reasoning_summary_text.delta","delta": SECRET}),
+            json!({"type":"response.output_item.done","item":{
+                "type":"function_call","call_id":"call_1","name":"read_midi","arguments":"{\"clip_id\":\"7\"}"
+            }}),
+            json!({"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"Ready."}),
+        ];
+        for event in steps {
+            let event = format!("data: {event}\n\n");
+            chunk(&mut stream, event.as_bytes()).await;
+            timeout(WAIT, check.recv()).await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(125)).await;
+        }
+        sse(&mut stream, &[json!({"type":"response.completed","response":{"usage":{"input_tokens":13,"output_tokens":17}}})]).await;
+    };
+    let observer = async {
+        for (phase, bytes) in [
+            (StreamPhase::Reasoning, SECRET.len() as u64),
+            (StreamPhase::ToolArguments, SECRET.len() as u64),
+            (StreamPhase::Text, (SECRET.len() + "Ready.".len()) as u64),
+        ] {
+            let update = timeout(WAIT, async {
+                loop {
+                    let next = progress.changed().await.unwrap();
+                    if !matches!(
+                        next.phase,
+                        StreamPhase::Waiting | StreamPhase::WaitingForKeychain
+                    ) {
+                        break next;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(update.phase, phase);
+            assert_eq!(update.output_bytes, bytes);
+            assert!(!format!("{update:?}").contains(SECRET));
+            checked.send(()).await.unwrap();
+        }
+    };
+    let started = Instant::now();
+    let ((), (), reply) = tokio::join!(
+        backend,
+        observer,
+        registry.complete_observed(
+            request(&profile),
+            &generation,
+            CancellationToken::new(),
+            Some(monitor.clone())
+        ),
+    );
+    assert!(started.elapsed() > idle);
+    let reply = reply.unwrap();
+    assert_eq!(reply.text, "Ready.");
+    assert_eq!(reply.tool_calls[0].arguments_json, r#"{"clip_id":"7"}"#);
+    assert_eq!(monitor.progress().output_tokens, Some(17));
+}
+
+#[tokio::test]
+async fn provider_codex_wall_timer_retains_the_last_event_and_drops_the_stream() {
+    use crate::provider::progress::RequestBudget;
+    let (listener, base) = fixture().await;
+    let store = Arc::new(Vault::default());
+    let profile = profile();
+    vault::set(store.as_ref(), profile.id, &tokens(ACCOUNT, "wall", false)).unwrap();
+    let registry = registry(vec![profile.clone()], store, base, [0, 0]);
+    let generation = registry.connection_generation(profile.id).unwrap();
+    let backend = async {
+        let (mut stream, _) = accept(&listener).await;
+        start_stream(&mut stream).await;
+        chunk(&mut stream, b"data: {\"type\":\"response.created\"}\n\n").await;
+        match timeout(WAIT, stream.read(&mut [0])).await.unwrap() {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("wall-expired stream wasn't closed: {other:?}"),
+        }
+    };
+    let monitor = StreamMonitor::new().with_budget(RequestBudget::new(Duration::from_millis(300)));
+    let ((), result) = tokio::join!(
+        backend,
+        registry.complete_observed(
+            request(&profile),
+            &generation,
+            CancellationToken::new(),
+            Some(monitor)
+        ),
+    );
+    let error = result.unwrap_err();
+    assert_eq!(error.action, Action::TimedOut);
+    let detail = error.detail().unwrap().to_string();
+    assert!(
+        detail.starts_with("HTTP 200 · Assistant wall budget"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("last SSE event: response.created"),
+        "{detail}"
+    );
+}
+
+#[tokio::test]
+async fn provider_codex_coordinator_budget_excludes_a_blocked_vault_read_and_can_stop() {
+    use crate::provider::{StreamPhase, progress::RequestBudget};
+    for stop in [false, true] {
+        let (listener, base) = fixture().await;
+        let root = tempfile::tempdir().unwrap();
+        let profile = profile();
+        let keys = TestKeys::default();
+        let initialize = EncryptedVault::at(root.path().to_owned(), keys.clone());
+        vault::set(
+            &initialize,
+            profile.id,
+            &tokens(ACCOUNT, "native-access", false),
+        )
+        .unwrap();
+        drop(initialize);
+
+        let before = keys.reads();
+        let (entered, release) = keys.block_next_read();
+        let store = Arc::new(EncryptedVault::at(root.path().to_owned(), keys.clone()));
+        let registry = registry_with_limits(
+            vec![profile.clone()],
+            store,
+            base,
+            [0, 0],
+            StreamLimits {
+                first_event: Duration::from_millis(300),
+                idle: Duration::from_millis(300),
+            },
+        );
+        let mut waiting = registry.keychain_wait().unwrap();
+        let budget = RequestBudget::new(Duration::from_millis(300));
+        let monitor = StreamMonitor::new().with_budget(budget.clone());
+        let generation = registry.connection_generation(profile.id).unwrap();
+        let cancel = CancellationToken::new();
+        let mut running = tokio::spawn({
+            let registry = registry.clone();
+            let request = request(&profile);
+            let cancel = cancel.clone();
+            let monitor = monitor.clone();
+            async move {
+                registry
+                    .complete_observed(request, &generation, cancel, Some(monitor))
+                    .await
+            }
+        });
+        timeout(WAIT, entered).await.unwrap().unwrap();
+        assert!(waiting.is_waiting());
+        assert_eq!(monitor.progress().phase, StreamPhase::WaitingForKeychain);
+
+        if stop {
+            cancel.cancel();
+            let result = timeout(Duration::from_millis(300), &mut running)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.unwrap_err().action, Action::Cancelled);
+            assert!(waiting.is_waiting()); // The native prompt itself is still owned by the OS.
+            assert!(
+                timeout(Duration::from_millis(25), listener.accept())
+                    .await
+                    .is_err()
+            );
+        } else {
+            assert!(
+                timeout(Duration::from_millis(425), &mut running)
+                    .await
+                    .is_err()
+            );
+        }
+
+        assert!(budget.deadline().is_none());
+        release.send(()).unwrap();
+        timeout(WAIT, async {
+            while waiting.is_waiting() {
+                waiting.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        let answer = || async {
+            let (mut stream, wire) = accept(&listener).await;
+            assert_eq!(wire.line(), "POST /backend-api/codex/responses HTTP/1.1");
+            start_stream(&mut stream).await;
+            sse(&mut stream, &[json!({"type":"response.completed","response":{
+                "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Ready"}]}]
+            }})]).await;
+        };
+        if stop {
+            // Releasing a canceled request's native read cannot send a POST.
+            assert!(
+                timeout(Duration::from_millis(25), listener.accept())
+                    .await
+                    .is_err()
+            );
+        } else {
+            let ((), result) = tokio::join!(answer(), running);
+            assert_eq!(result.unwrap().unwrap().text, "Ready");
+            assert!(budget.deadline().is_some());
+        }
+        let ((), next) = tokio::join!(
+            answer(),
+            registry.complete(request(&profile), CancellationToken::new())
+        );
+        assert_eq!(next.unwrap().text, "Ready");
+        assert_eq!(keys.reads(), before + 1);
+    }
+}
+
+async fn stream_fixture(
+    first_ms: u64,
+    idle_ms: u64,
+) -> (TcpListener, ProviderRegistry, ConnectionProfile) {
+    let (listener, base) = fixture().await;
+    let store = Arc::new(Vault::default());
+    let profile = profile();
+    vault::set(
+        store.as_ref(),
+        profile.id,
+        &tokens(ACCOUNT, "framing", false),
+    )
+    .unwrap();
+    let registry = registry_with_limits(
+        vec![profile.clone()],
+        store,
+        base,
+        [0, 0],
+        StreamLimits {
+            first_event: Duration::from_millis(first_ms),
+            idle: Duration::from_millis(idle_ms),
+        },
+    );
+    (listener, registry, profile)
+}
+
+async fn await_stream_close(mut stream: TcpStream) {
+    match timeout(WAIT, stream.read(&mut [0])).await.unwrap() {
+        Ok(0) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("stream not released after the reply: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn provider_codex_dispatches_sse_with_normalized_or_omitted_content_type() {
+    let (listener, registry, profile) = stream_fixture(900, 500).await;
+    for content_type in [
+        Some(b"text/event-stream; charset=utf-8".as_slice()),
+        Some(b"TEXT/EVENT-STREAM \t; CHARSET=UTF-8".as_slice()),
+        Some(b"text/event-stream; extra=\"\xff\"".as_slice()),
+        None,
+    ] {
+        let backend = async {
+            let (mut stream, _) = accept(&listener).await;
+            start_stream_with_type(&mut stream, content_type).await;
+            chunk(&mut stream, b"event: response.completed\r\ndata:{\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Ready\"}]}]}}\r\n\r\n").await;
+            // This connection doesn't send EOF until Foil acts on the terminal frame.
+            await_stream_close(stream).await;
+        };
+        let ((), result) = tokio::join!(
+            backend,
+            registry.complete(request(&profile), CancellationToken::new())
+        );
+        assert_eq!(result.unwrap().text, "Ready");
+    }
+}
+
+#[tokio::test]
+async fn provider_codex_rejects_explicit_non_sse_media_without_buffering_its_body() {
+    let (listener, registry, profile) = stream_fixture(900, 500).await;
+    let backend = async {
+        let (mut stream, _) = accept(&listener).await;
+        let media_type = format!("Text/Html; private={SECRET}");
+        start_stream_with_type(&mut stream, Some(media_type.as_bytes())).await;
+        // There is no body or EOF available to buffer before reporting the header error.
+        await_stream_close(stream).await;
+    };
+    let ((), result) = tokio::join!(
+        backend,
+        registry.complete(request(&profile), CancellationToken::new())
+    );
+    let failure = result.unwrap_err();
+    assert_eq!(failure.action, Action::InvalidResponse);
+    let details = failure.detail().unwrap().to_string();
+    assert!(
+        details.starts_with("HTTP 200 · expected a text/event-stream response"),
+        "{details}"
+    );
+    assert!(
+        details.contains("content-type=text/html")
+            && details.contains("0 bytes received · 0 SSE frames"),
+        "{details}"
+    );
+    assert!(!format!("{failure:?} {failure} {details}").contains(SECRET));
+}
+
+#[tokio::test]
+async fn provider_codex_sse_dispatches_lf_crlf_and_cr_without_waiting_for_eof() {
+    let (listener, registry, profile) = stream_fixture(900, 500).await;
+    for separator in ["\n", "\r\n", "\r"] {
+        let wire = [
+            ": comment before first event",
+            "id: private-cursor",
+            "retry: 250",
+            "event: response.output_text.delta",
+            "data:{",
+            "data: \"output_index\": 0,",
+            "data:\"delta\":\"Framed text\"}",
+            "",
+            "event: response.completed",
+            "data:{\"response\":{}}",
+            "",
+            "",
+        ]
+        .join(separator);
+        let backend = async {
+            let (mut stream, _) = accept(&listener).await;
+            start_stream(&mut stream).await;
+            // Deliberately end chunks before any LF paired with CR.
+            for bytes in wire.as_bytes().split_inclusive(|&byte| byte == b'\r') {
+                if !bytes.is_empty() {
+                    chunk(&mut stream, bytes).await;
+                }
+            }
+            await_stream_close(stream).await;
+        };
+        let ((), result) = tokio::join!(
+            backend,
+            registry.complete(request(&profile), CancellationToken::new())
+        );
+        assert_eq!(result.unwrap().text, "Framed text");
+    }
+}
+
+#[tokio::test]
+async fn provider_codex_keepalives_do_not_preempt_the_first_event_budget() {
+    let (listener, registry, profile) = stream_fixture(950, 75).await;
+    let backend = async {
+        let (mut stream, _) = accept(&listener).await;
+        start_stream(&mut stream).await;
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            chunk(&mut stream, b": still waiting\r\n\r\n").await;
+        }
+        // The delay exceeded the inter-event idle limit, but not the first-event limit.
+        let data = b"event: response.completed\r\ndata:{\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Ready\"}]}]}}\r\n\r\n";
+        chunk(&mut stream, data).await;
+        await_stream_close(stream).await;
+    };
+    let ((), result) = tokio::join!(
+        backend,
+        registry.complete(request(&profile), CancellationToken::new())
+    );
+    assert_eq!(result.unwrap().text, "Ready");
+}
+
+#[tokio::test]
+async fn provider_codex_timeout_trace_distinguishes_headers_body_and_unknown_events() {
+    let (listener, registry, profile) = stream_fixture(400, 100).await;
+    for (wire, expected) in [
+        (None, "awaiting HTTP response headers · no HTTP response headers · content-type=absent · content-encoding=absent · 0 bytes received · 0 SSE frames".to_owned()),
+        (Some(""), "received HTTP response headers · content-type=text/event-stream · content-encoding=absent · 0 bytes received · 0 SSE frames".to_owned()),
+        (Some("data: incomplete"), "reading HTTP response body · content-type=text/event-stream · content-encoding=absent · 16 bytes received · 0 SSE frames".to_owned()),
+        {
+            let wire = ": ping\r\n\r\nevent: codex.rate_limits\r\ndata: {}\r\n\r\ndata: {\"type\":\"response.unfamiliar\"}\r\n\r\n";
+            (Some(wire), format!("reading HTTP response body · content-type=text/event-stream · content-encoding=absent · {} bytes received · 3 SSE frames · first unrecognized event type: codex.rate_limits", wire.len()))
+        },
+    ] {
+        let backend = async {
+            let (mut stream, _) = accept(&listener).await;
+            if let Some(wire) = wire {
+                start_stream(&mut stream).await;
+                if !wire.is_empty() {
+                    chunk(&mut stream, wire.as_bytes()).await;
+                }
+            }
+            await_stream_close(stream).await;
+        };
+        let ((), result) = tokio::join!(backend, registry.complete(request(&profile), CancellationToken::new()));
+        let error = result.unwrap_err();
+        assert_eq!(error.status, wire.map(|_| 200));
+        assert_eq!(error.action, Action::TimedOut);
+        let detail = error.detail().unwrap().to_string();
+        assert!(detail.contains("first SSE event timeout") && detail.ends_with(&expected), "{detail}");
+    }
+}
+
+#[tokio::test]
+async fn provider_codex_reports_unadvertised_compression_without_decoding_it() {
+    let (listener, registry, profile) = stream_fixture(900, 500).await;
+    // gzip of `data: {"type":"response.created"}\\n\\n`.
+    const GZIP_SSE: &[u8] = &[
+        0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0x03, 0x4b, 0x49, 0x2c, 0x49, 0xb4, 0x52, 0xa8, 0x56,
+        0x2a, 0xa9, 0x2c, 0x48, 0x55, 0xb2, 0x52, 0x2a, 0x4a, 0x2d, 0x2e, 0xc8, 0xcf, 0x2b, 0x4e,
+        0xd5, 0x4b, 0x2e, 0x4a, 0x4d, 0x2c, 0x49, 0x4d, 0x51, 0xaa, 0xe5, 0xe2, 0x02, 0, 0xd0,
+        0x78, 0xae, 0x6d, 0x23, 0, 0, 0,
+    ];
+    let backend = async {
+        let (mut stream, wire) = accept(&listener).await;
+        assert_eq!(wire.header("accept-encoding"), "identity");
+        let mut response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; private={SECRET}\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", GZIP_SSE.len()).into_bytes();
+        response.extend_from_slice(GZIP_SSE);
+        stream.write_all(&response).await.unwrap();
+    };
+    let ((), result) = tokio::join!(
+        backend,
+        registry.complete(request(&profile), CancellationToken::new())
+    );
+    let error = result.unwrap_err();
+    let detail = error.detail().unwrap().to_string();
+    assert_eq!(error.action, Action::InvalidResponse);
+    assert!(
+        detail.contains("content-type=text/event-stream · content-encoding=gzip"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("0 bytes received · 0 SSE frames"),
+        "{detail}"
+    );
+    assert!(!format!("{error:?} {error} {detail}").contains(SECRET));
 }
 
 #[tokio::test]

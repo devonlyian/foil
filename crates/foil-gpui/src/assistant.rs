@@ -6,7 +6,12 @@ mod view;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::{collections::BTreeSet, time::Instant};
+use std::{
+    collections::BTreeSet,
+    future::{Future, poll_fn},
+    pin::pin,
+    task::Poll,
+};
 
 use foil_ai::{
     CancellationToken,
@@ -669,15 +674,42 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The provider registry dispatches network and process work onto its
-        // bounded runtime; this task owns only delivery to the original window.
+        // The bounded provider runtime owns credentials and HTTP; this task
+        // delivers progress and completion only to the originating window.
         let cancel = call.cancellation();
-        let deadline = call.deadline();
         let epoch = self.assistant.epoch;
+        let mut updates = call.progress_updates();
         self.assistant.task = Some(cx.spawn_in(window, async move |view, cx| {
-            let result = call.complete(&registry).await;
+            let mut completion = pin!(call.complete(&registry));
+            let result = loop {
+                let mut changed = pin!(updates.changed());
+                match poll_fn(|cx| {
+                    if let Poll::Ready(result) = completion.as_mut().poll(cx) {
+                        Poll::Ready(Ok(result))
+                    } else {
+                        changed.as_mut().poll(cx).map(Err)
+                    }
+                })
+                .await
+                {
+                    Ok(result) => break result,
+                    Err(None) => break completion.await,
+                    Err(Some(_)) => {
+                        let active = view.update_in(cx, |app, _, cx| {
+                            if app.assistant.epoch != epoch {
+                                return false;
+                            }
+                            cx.notify();
+                            true
+                        });
+                        if !active.unwrap_or(false) {
+                            return;
+                        }
+                    }
+                }
+            };
             view.update_in(cx, |app, window, cx| {
-                app.receive_assistant_call(epoch, result, cancel, deadline, window, cx)
+                app.receive_assistant_call(epoch, result, cancel, window, cx)
             })
             .ok();
         }));
@@ -688,7 +720,6 @@ impl FoilApp {
         epoch: u64,
         result: ModelResult,
         cancel: CancellationToken,
-        deadline: Instant,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -709,9 +740,10 @@ impl FoilApp {
                 return;
             }
         }
-        let (Some(reply), Some(request)) = (
+        let (Some(reply), Some(request), Some(deadline)) = (
             self.assistant.coordinator.pending_reply(),
             &self.assistant.request,
+            self.assistant.coordinator.verification_deadline(),
         ) else {
             return;
         };

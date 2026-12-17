@@ -1,7 +1,10 @@
-use std::{net::IpAddr, time::Duration};
+use std::{
+    net::IpAddr,
+    time::{Duration, Instant},
+};
 
 use reqwest::{
-    Client, RequestBuilder,
+    Client, RequestBuilder, Response,
     header::{AUTHORIZATION, HeaderValue},
 };
 use serde::{
@@ -16,7 +19,7 @@ use crate::credentials::ApiKey;
 
 use super::{
     Action, AuthMethod, ConnectionProfile, LocalDiscovery, MAX_RESPONSE_BYTES, ModelInfo,
-    ModelPricing, ModelReply, ModelRequest, ProviderError, ProviderId, Support,
+    ModelPricing, ModelReply, ModelRequest, ProviderError, ProviderId, Support, TimeoutLimit,
 };
 
 const ANTHROPIC_VERSION: &str = "2026-10-21";
@@ -367,12 +370,15 @@ impl Http {
                 url
             }
         };
-        let UniqueJson(data) =
-            fetch(auth(p, self.client(&url).post(url), key)?.json(&body), p).await?;
+        let (UniqueJson(data), status) =
+            fetch_with_status(auth(p, self.client(&url).post(url), key)?.json(&body), p).await?;
         if key.is_some_and(|key| json_reflects_key(&data, key.expose())) {
-            return Err(ProviderError::new(p, Action::InvalidResponse));
+            return Err(ProviderError::new(p, Action::InvalidResponse)
+                .with_status(status)
+                .with_expectation(None, "response echoed credential material"));
         }
         wire::decode(p, &data, &request)
+            .map_err(|error| error.with_status(status).with_upstream(&data))
     }
 
     pub async fn exchange(&self, code: &str, verifier: &str) -> Result<ApiKey, ProviderError> {
@@ -516,17 +522,20 @@ async fn fetch<T: DeserializeOwned>(
     req: RequestBuilder,
     provider: ProviderId,
 ) -> Result<T, ProviderError> {
-    let transport = |error: reqwest::Error| {
-        ProviderError::new(
-            provider,
-            if error.is_timeout() {
-                Action::TimedOut
-            } else {
-                Action::Retry
-            },
-        )
-    };
-    let mut response = req.send().await.map_err(transport)?;
+    fetch_with_status(req, provider)
+        .await
+        .map(|(value, _)| value)
+}
+
+async fn fetch_with_status<T: DeserializeOwned>(
+    req: RequestBuilder,
+    provider: ProviderId,
+) -> Result<(T, u16), ProviderError> {
+    let started = Instant::now();
+    let response = req
+        .send()
+        .await
+        .map_err(|error| transport_error(provider, error, started.elapsed()))?;
     let status = response.status();
     if !status.is_success() {
         let action = match status.as_u16() {
@@ -534,13 +543,43 @@ async fn fetch<T: DeserializeOwned>(
             429 => Action::RateLimited,
             _ => Action::Retry,
         };
-        return Err(ProviderError {
-            provider: Some(provider),
-            status: Some(status.as_u16()),
-            action,
-        });
+        let error = ProviderError::new(provider, action).with_status(status.as_u16());
+        return Err(
+            match read_json_response::<Value>(response, provider).await {
+                Ok(body) => error.with_upstream(&body),
+                Err(_) => error,
+            },
+        );
     }
-    let too_large = || ProviderError::new(provider, Action::ResponseTooLarge);
+    Ok((
+        read_json_since(response, provider, started, |_| {}).await?,
+        status.as_u16(),
+    ))
+}
+
+pub(super) async fn read_json_response<T: DeserializeOwned>(
+    response: Response,
+    provider: ProviderId,
+) -> Result<T, ProviderError> {
+    read_json_observed(response, provider, |_| {}).await
+}
+
+pub(super) async fn read_json_observed<T: DeserializeOwned>(
+    response: Response,
+    provider: ProviderId,
+    received: impl FnMut(usize),
+) -> Result<T, ProviderError> {
+    read_json_since(response, provider, Instant::now(), received).await
+}
+
+async fn read_json_since<T: DeserializeOwned>(
+    mut response: Response,
+    provider: ProviderId,
+    started: Instant,
+    mut received: impl FnMut(usize),
+) -> Result<T, ProviderError> {
+    let status = response.status().as_u16();
+    let too_large = || ProviderError::new(provider, Action::ResponseTooLarge).with_status(status);
     if response
         .content_length()
         .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
@@ -548,13 +587,38 @@ async fn fetch<T: DeserializeOwned>(
         return Err(too_large());
     }
     let mut body = Zeroizing::new(Vec::new());
-    while let Some(chunk) = response.chunk().await.map_err(transport)? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| transport_error(provider, error, started.elapsed()).with_status(status))?
+    {
+        received(chunk.len());
         if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
             return Err(too_large());
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).map_err(|_| ProviderError::new(provider, Action::InvalidResponse))
+    serde_json::from_slice(&body).map_err(|_| {
+        ProviderError::new(provider, Action::InvalidResponse)
+            .with_status(status)
+            .with_expectation(None, "response body did not decode as provider JSON")
+    })
+}
+
+pub(super) fn transport_error(
+    provider: ProviderId,
+    error: reqwest::Error,
+    elapsed: Duration,
+) -> ProviderError {
+    if !error.is_timeout() {
+        return ProviderError::new(provider, Action::Retry);
+    }
+    let limit = if error.is_connect() {
+        TimeoutLimit::Connect
+    } else {
+        TimeoutLimit::HttpRequest
+    };
+    ProviderError::timeout(provider, limit, elapsed, None)
 }
 
 /// Reject duplicate object keys before object-valued tool arguments can be

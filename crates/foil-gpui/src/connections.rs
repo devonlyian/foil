@@ -8,7 +8,7 @@ pub(crate) use service::ConnectionService;
 
 use foil_ai::{
     CancellationToken,
-    credentials::ApiKey,
+    credentials::{ApiKey, KeychainWait},
     provider::{
         AuthMethod, CodexLoginMethod, CodexRiskAcknowledgement, ConnectionGeneration, ConnectionId,
         ConnectionProfile, KeyVerification, LocalDiscovery, ModelInfo, ProviderError, ProviderId,
@@ -20,7 +20,7 @@ use gpui_kit::{
 };
 
 use crate::messages::{Message, connections as m};
-use service::{LoginPrompt, PageCursor, Profile, Reply, Request};
+use service::{LoginPrompt, PageCursor, Profile, Reply, Request, track_keychain};
 
 struct Editor {
     profile: ConnectionProfile,
@@ -127,6 +127,7 @@ struct Operation {
     cancel: CancellationToken,
     login: Option<LoginPrompt>,
     connection: Option<ConnectionGeneration>,
+    keychain: Option<KeychainWait>,
 }
 
 impl Drop for Operation {
@@ -748,17 +749,26 @@ impl ConnectionSelector {
         let epoch = self.epoch;
         let cancel = CancellationToken::new();
         let work = backend.run(request, cancel.clone());
+        let mut keychain = backend.keychain_wait();
         self.active = Some(Operation {
             epoch,
             kind,
             cancel,
             login: None,
             connection,
+            keychain: keychain.clone(),
         });
         self.feedback = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let result = match work.await {
+            let result = track_keychain(work, &mut keychain, || {
+                this.update_in(cx, |selector, _, cx| {
+                    selector.refresh_keychain_notice(epoch, cx)
+                })
+                .ok();
+            })
+            .await;
+            let result = match result {
                 Ok(Reply::Login(login)) => {
                     let handoff = this.update_in(cx, |selector, _, cx| {
                         let active = selector
@@ -776,12 +786,17 @@ impl ConnectionSelector {
                         Some(wait)
                     });
                     match handoff {
-                        Ok(Some(wait)) => wait.await.map(Reply::Saved),
-                        Ok(None) => Err(ProviderError {
-                            provider: None,
-                            status: None,
-                            action: foil_ai::provider::Action::Cancelled,
-                        }),
+                        Ok(Some(wait)) => track_keychain(wait, &mut keychain, || {
+                            this.update_in(cx, |selector, _, cx| {
+                                selector.refresh_keychain_notice(epoch, cx)
+                            })
+                            .ok();
+                        })
+                        .await
+                        .map(Reply::Saved),
+                        Ok(None) => {
+                            Err(ProviderError::general(foil_ai::provider::Action::Cancelled))
+                        }
                         Err(_) => return,
                     }
                 }
@@ -793,6 +808,12 @@ impl ConnectionSelector {
             .ok();
         })
         .detach();
+    }
+
+    fn refresh_keychain_notice(&self, epoch: u64, cx: &mut Context<Self>) {
+        if self.active.as_ref().is_some_and(|op| op.epoch == epoch) {
+            cx.notify();
+        }
     }
 
     fn finish(

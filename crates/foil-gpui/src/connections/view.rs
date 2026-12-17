@@ -56,13 +56,13 @@ impl Render for ConnectionSelector {
                 (fields, Some(actions))
             }
             (_, _, Ok(profiles)) => (self.render_selector(profiles, cx), None),
-            (_, _, Err(error)) => (column().child(caption(m::diagnostic(*error, cx), cx)), None),
+            (_, _, Err(error)) => (column().child(caption(m::diagnostic(error, cx), cx)), None),
         };
         let pending = self
             .service
             .backend()
             .and_then(|backend| backend.pending_deletions());
-        let feedback = self.feedback.map(|result| match result {
+        let feedback = self.feedback.as_ref().map(|result| match result {
             Ok(message) => message.text(cx).to_owned(),
             Err(error) => m::diagnostic(error, cx),
         });
@@ -101,6 +101,12 @@ impl Render for ConnectionSelector {
             .when_some(self.active.as_ref(), |body, op| {
                 let label = if op.cancel.is_cancelled() {
                     m::STOPPING
+                } else if op
+                    .keychain
+                    .as_ref()
+                    .is_some_and(|keychain| keychain.is_waiting())
+                {
+                    m::KEYCHAIN_WAIT
                 } else {
                     match op.login {
                         Some(LoginPrompt::Browser) => m::BROWSER_WAIT,

@@ -15,8 +15,9 @@ use crate::{
     CancellationToken,
     provider::{
         ConnectionGeneration, ConnectionId, ConnectionProfile, FinishReason, ModelMessage,
-        ModelReply, ModelRequest, ProviderError, ProviderId, ProviderRegistry, Support, ToolChoice,
-        Usage,
+        ModelReply, ModelRequest, ProviderError, ProviderId, ProviderRegistry, StreamProgress,
+        StreamUpdates, Support, ToolChoice, Usage,
+        progress::{RequestBudget, StreamMonitor},
     },
     tools::{
         self, CcUpdate, MeasureRange, NoteUpdate, PermissionMode, ReadMidi, ReplyKind, ToolCall,
@@ -390,8 +391,6 @@ pub enum Error {
     BudgetExceeded,
     #[error("the model call limit was reached")]
     CallLimit,
-    #[error("the request timed out")]
-    TimedOut,
     #[error("the reply kind is not allowed in this permission mode")]
     ReplyNotAllowed,
     #[error("the selected model does not support native tools; choose another model or use Ask")]
@@ -465,7 +464,7 @@ struct CallId(Uuid, u8);
 pub struct ModelCall {
     id: CallId,
     request: ModelRequest,
-    deadline: Instant,
+    stream: StreamMonitor,
     cancel: CancellationToken,
     generation: ConnectionGeneration,
 }
@@ -474,17 +473,18 @@ impl ModelCall {
     pub fn cancellation(&self) -> CancellationToken {
         self.cancel.child_token()
     }
-    pub fn deadline(&self) -> Instant {
-        self.deadline
+    /// Subscribe before starting a streaming call. Updates contain no model text.
+    pub fn progress_updates(&self) -> StreamUpdates {
+        self.stream.updates()
     }
 
     pub async fn complete(self, registry: &ProviderRegistry) -> ModelResult {
         let result = registry
-            .complete_before(
+            .complete_observed(
                 self.request,
                 &self.generation,
                 self.cancel,
-                Some(self.deadline),
+                Some(self.stream),
             )
             .await;
         ModelResult {
@@ -537,7 +537,8 @@ struct Job {
     reads: Vec<(ToolCall, String)>,
     continued: bool,
     reply: Option<PendingReply>,
-    deadline: Instant,
+    budget: RequestBudget,
+    stream: Option<StreamMonitor>,
     cancel: CancellationToken,
     usage: UsageSummary,
     cost_before_call: Option<f64>,
@@ -723,7 +724,8 @@ impl<P, C: Clock> Coordinator<P, C> {
             reads: Vec::new(),
             continued: draft.continued.is_some(),
             reply: None,
-            deadline: self.clock.now() + WALL_TIME,
+            budget: RequestBudget::new(WALL_TIME),
+            stream: None,
             cancel: CancellationToken::new(),
             usage: UsageSummary {
                 upper_cost_usd: Some(0.),
@@ -737,6 +739,25 @@ impl<P, C: Clock> Coordinator<P, C> {
         self.job = Some(job);
         self.state = State::Running;
         Ok(call)
+    }
+
+    pub fn stream_progress(&self) -> Option<StreamProgress> {
+        if self.state != State::Running {
+            return None;
+        }
+        self.job
+            .as_ref()?
+            .stream
+            .as_ref()
+            .map(StreamMonitor::progress)
+    }
+
+    pub fn verification_deadline(&self) -> Option<Instant> {
+        self.job
+            .as_ref()?
+            .budget
+            .deadline()
+            .map(|deadline| deadline.end)
     }
 
     /// Returns false for a result that no longer belongs to an active call.
@@ -753,8 +774,10 @@ impl<P, C: Clock> Coordinator<P, C> {
             return Ok(false);
         }
         let reply = (|| {
-            job.check_time(self.clock.now())?;
+            // A delayed UI poll must not replace an already diagnosed transport
+            // failure with a generic budget error. Late successful replies still expire.
             let model = result.result?;
+            job.check_time(self.clock.now())?;
             job.record_usage(model.usage);
             let has_calls = !model.tool_calls.is_empty();
             if (model.finish_reason == FinishReason::ToolCalls) != has_calls
@@ -1114,8 +1137,12 @@ impl Job {
     }
 
     fn check_time(&self, now: Instant) -> Result<(), Error> {
-        if now >= self.deadline {
-            return Err(Error::TimedOut);
+        if let Some(deadline) = self.budget.deadline()
+            && now >= deadline.end
+        {
+            return Err(deadline
+                .timeout(self.scope.provider(), now, self.stream.as_ref())
+                .into());
         }
         Ok(())
     }
@@ -1159,6 +1186,8 @@ impl Job {
                     ToolChoice::Auto,
                 )
             };
+        let stream = StreamMonitor::new().with_budget(self.budget.clone());
+        self.stream = Some(stream.clone());
         Ok(ModelCall {
             id: self.call_id(),
             request: ModelRequest {
@@ -1175,7 +1204,7 @@ impl Job {
                     .can_limit_output_tokens()
                     .then_some(self.scope.limits.output_tokens_per_call),
             },
-            deadline: self.deadline,
+            stream,
             cancel: self.cancel.child_token(),
             generation: self.scope.connection.generation.clone(),
         })

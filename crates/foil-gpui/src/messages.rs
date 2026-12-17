@@ -1,5 +1,6 @@
 pub(crate) mod adjustment;
 pub(crate) mod assistant;
+pub(crate) mod browser;
 pub(crate) mod clip_edit;
 pub(crate) mod comparison;
 pub(crate) mod connections;
@@ -199,7 +200,6 @@ pub const REDO: Message = Message::new("Redo", "다시 실행");
 pub const CLOSE_PANEL: Message = Message::new("Close panel", "패널 닫기");
 pub const DARK: Message = Message::new("Dark theme", "어두운 테마");
 pub const LIGHT: Message = Message::new("Light theme", "밝은 테마");
-pub const SEARCH: Message = Message::new("Search instruments and effects", "악기 및 이펙트 검색");
 pub const RETURN_TIMELINE: Message = Message::new("Return to timeline", "타임라인으로 돌아가기");
 pub const NO_RESULTS: Message = Message::new(
     "No matching devices. Try another device or track name.",

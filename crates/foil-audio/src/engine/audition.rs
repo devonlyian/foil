@@ -143,6 +143,7 @@ impl AudioEngine {
             },
         );
         signals.audition_b.store(false, Release);
+        client.cancel_preview();
         client.request.audition = Some(Arc::new(AuditionRequest {
             pair: Mutex::new(Some(pair)),
             config,

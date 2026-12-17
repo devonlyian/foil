@@ -537,14 +537,7 @@ impl FoilApp {
         if self.settings.locale != locale {
             self.settings.locale = locale;
             self.adjustments.relocalize(&self.session, cx);
-            let search = if self.session.is_demo() {
-                messages::SEARCH.text(cx)
-            } else {
-                messages::import::MEDIA_SEARCH.text(cx)
-            };
-            self.browser
-                .input
-                .update(cx, |input, cx| input.set_placeholder(search, window, cx));
+            self.browser.relocalize(window, cx);
             self.draft.update(cx, |input, cx| {
                 input.set_placeholder(messages::DRAFT.text(cx), window, cx)
             });

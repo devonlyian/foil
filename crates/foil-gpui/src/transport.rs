@@ -270,6 +270,11 @@ impl FoilApp {
                 || audio.task_pending()
                 || self.recording_busy()
                 || audio.status.monitoring
+                || audio
+                    .status
+                    .preview
+                    .as_ref()
+                    .is_some_and(foil_audio::PreviewStatus::is_active)
         })
     }
 

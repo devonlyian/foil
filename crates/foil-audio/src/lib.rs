@@ -7,6 +7,7 @@ mod engine;
 mod export;
 mod midi;
 mod piano;
+mod preview;
 mod project;
 mod range_render;
 pub mod recording;
@@ -34,6 +35,8 @@ pub use export::{
     ExportSummary, LeftoverExport,
 };
 pub use midi::{MidiInputRoute, MidiInputSource, MidiMessage, MidiPort};
+pub use preview::{PreviewPhase, PreviewStatus};
+pub use project::{pcm_format, probe_wav};
 pub use recording::{
     FrameSchedule, InputAccess, InputAccessError, InputChoice, InputConfig, InputMeter, InputRoute,
     InputSelectionError, InputSetup, RecordSchedule, RecordingDestination, RecordingEnd,

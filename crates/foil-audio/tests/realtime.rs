@@ -133,6 +133,38 @@ fn production_callback_does_not_allocate_reallocate_or_free() {
     engine.play().unwrap();
     while device.pump() {}
     let mut out = [0.0; 4097 * 4];
+    let preview_path = directory.path().join("preview.wav");
+    let mut writer = foil_dsp::wav::WavWriter::new(
+        std::fs::File::create(&preview_path).unwrap(),
+        foil_dsp::wav::WavSpec {
+            sample_rate_hz: RATE,
+            sample_format: foil_dsp::wav::SampleFormat::Float32,
+            frame_count: 17,
+        },
+    )
+    .unwrap();
+    writer.write_frames(&[[0.25; 2]; 17]).unwrap();
+    writer.finish().unwrap();
+    let preview = foil_audio::probe_wav(&preview_path).unwrap();
+    engine.start_preview(preview.clone(), true, 0.).unwrap();
+    device.pump();
+    let first = &mut out[..16];
+    callback(&mut device, first, 4);
+    assert_eq!(first, &[0.5, 0.5, 0., 0.].repeat(4));
+    engine.start_preview(preview, false, 0.).unwrap();
+    // A full, partly consumed preview ring cannot play under the new generation.
+    callback(&mut device, first, 4);
+    assert_eq!(first, &[0.25, 0.25, 0., 0.].repeat(4));
+    device.pump();
+    let ending = &mut out[..24 * 4];
+    callback(&mut device, ending, 4);
+    assert_eq!(&ending[..17 * 4], &[0.5, 0.5, 0., 0.].repeat(17));
+    assert_eq!(&ending[17 * 4..], &[0.25, 0.25, 0., 0.].repeat(7));
+    engine.stop_preview();
+    engine.seek(Time::ZERO);
+    callback(&mut device, &mut out[..4], 4);
+    assert_eq!(out[..4], [0.; 4]);
+    while device.pump() {}
     for frames in FRAME_COUNTS {
         callback(&mut device, &mut out[..frames * 4], 4);
         assert!(

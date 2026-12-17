@@ -295,6 +295,7 @@ async fn selection_split_duplicate_and_move_keep_arrange_inspector_browser_and_f
     });
     act(cx, h, |w, cx| {
         show_browser(w, cx);
+        w.click("browser-tab-pool", cx);
         let original = w.find(media_target(lead));
         let piece = w.find(media_target(right));
         assert_eq!(original.checked(), Some(false));

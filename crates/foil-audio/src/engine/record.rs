@@ -176,6 +176,7 @@ impl AudioEngine {
         {
             self.clear_midi_notes();
         }
+        self.client.cancel_preview();
         self.client.signals.click.store(run.schedule.click, Release);
         self.client.signals.close();
         self.client.request.recording = Some(Arc::new(RecordingRequest {

@@ -10,7 +10,7 @@ use std::{
 };
 
 use foil_project::{
-    session::{ChannelId, Param, Session},
+    session::{ChannelId, Param, Session, SourceInfo},
     time::{TempoMap, Time},
 };
 use rtrb::{Consumer, RingBuffer};
@@ -25,6 +25,7 @@ use crate::{
         MIDI_QUEUE_CAPACITY, MidiControl, MidiInputRoute, MidiInputSource, MidiMessage, MidiPacket,
         MidiPort, MidiRenderer, enqueue_keyboard,
     },
+    preview::{PreviewDisk, PreviewPhase, PreviewRequest, PreviewStatus},
     project::{self, SessionMix},
     recording::{
         BeatGrid, Capture, InputChoice, InputMeter, InputSetup, RecordingId, RecordingPlan,
@@ -70,6 +71,9 @@ pub struct EngineStatus {
     pub epoch: u64,
     pub panic_latched: bool,
     pub audition: Option<AuditionStatus>,
+    pub preview: Option<PreviewStatus>,
+    /// Invalidates pending file actions even when no preview stream is open.
+    pub preview_generation: u64,
     pub structure: Option<StructureKey>,
     pub track_ids: Arc<[u64]>,
     pub position_ticks: u64,
@@ -184,6 +188,7 @@ struct Request {
     output: Option<Arc<OutputChoice>>,
     output_generation: u64,
     audition: Option<Arc<AuditionRequest>>,
+    preview: Option<PreviewRequest>,
     refresh: u64,
     input_refresh: u64,
     input_generation: u64,
@@ -286,6 +291,11 @@ impl Client {
             live: None,
             layout_generation: 0,
         }
+    }
+
+    fn cancel_preview(&mut self) {
+        self.signals.preview.advance();
+        self.request.preview = None;
     }
 
     fn position(&self) -> u64 {
@@ -633,6 +643,16 @@ fn valid_loop(range: &LoopRange, end_ticks: u64) -> bool {
 fn gain_valid(db: f32) -> bool {
     (-48.0..=6.0).contains(&db)
 }
+fn validate_preview_gain(db: f32) -> Result<(), AudioError> {
+    if (-60.0..=6.0).contains(&db) {
+        Ok(())
+    } else {
+        Err(AudioError::Plan(
+            "Preview level must be between −60 and +6 dB.",
+        ))
+    }
+}
+
 fn pan_valid(pan: f32) -> bool {
     (-100.0..=100.0).contains(&pan)
 }
@@ -1017,7 +1037,123 @@ impl AudioEngine {
     }
 
     pub fn set_project(&mut self, session: &Session) -> Result<(), AudioError> {
+        self.stop_preview();
         self.install_project(session, InstallMode::Stop)
+    }
+
+    /// Auditions a checked WAV on the selected output, without moving the song cursor.
+    pub fn start_preview(
+        &mut self,
+        source: SourceInfo,
+        looping: bool,
+        gain_db: f32,
+    ) -> Result<(), AudioError> {
+        self.require_no_recording()?;
+        let signals = &self.client.signals;
+        let request = &self.client.request;
+        if signals.panic.load(Acquire) {
+            return Err(AudioError::Plan("Resume output before previewing files."));
+        }
+        if signals.shutdown.load(Acquire) {
+            return Err(AudioError::Plan("The audio output is closing."));
+        }
+        if request.audition.is_some() {
+            return Err(AudioError::Plan(
+                "Close the A/B comparison before previewing files.",
+            ));
+        }
+        if signals.output_generation.load(Acquire) != request.output_generation {
+            return Err(AudioError::Plan(
+                "Wait for the selected audio output before previewing files.",
+            ));
+        }
+        validate_preview_gain(gain_db)?;
+        Time::from_frames(source.total_frames(), source.rate_hz())?;
+        let latest = self
+            .client
+            .latest
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let choice = request
+            .output
+            .as_deref()
+            .or(latest.selected.as_ref())
+            .ok_or(AudioError::Plan(
+                "Select an audio output before previewing files.",
+            ))?;
+        if latest.epoch == request.epoch
+            && latest.state == PlaybackState::Fault
+            && latest.actual.is_none()
+        {
+            return Err(AudioError::Plan(
+                "Retry the selected audio output before previewing files.",
+            ));
+        }
+        let rate_hz = resolve_output(&latest.catalog, choice)?.choice.rate_hz;
+        drop(latest);
+        let generation = signals.preview.advance();
+        signals.preview.set_gain(gain_db);
+        self.client.request.preview = Some(PreviewRequest {
+            generation,
+            source: Arc::new(source),
+            rate_hz,
+            start: Time::ZERO,
+            looping,
+            playing: true,
+        });
+        self.publish();
+        Ok(())
+    }
+
+    /// Moves only the file cursor. Seeking an ended preview does not restart it.
+    pub fn seek_preview(&mut self, at: Time) -> Result<(), AudioError> {
+        let status = self
+            .poll()
+            .preview
+            .ok_or(AudioError::Plan("No file preview is open."))?;
+        let request = self
+            .client
+            .request
+            .preview
+            .as_mut()
+            .ok_or(AudioError::Plan("No file preview is open."))?;
+        let duration = Time::from_frames(request.source.total_frames(), request.source.rate_hz())?;
+        request.start = at.min(duration);
+        request.playing = status.is_active();
+        request.generation = self.client.signals.preview.advance();
+        self.publish();
+        Ok(())
+    }
+
+    /// Adjusts the preview output only; the song mix and current file position are unchanged.
+    pub fn set_preview(&mut self, looping: bool, gain_db: f32) -> Result<(), AudioError> {
+        validate_preview_gain(gain_db)?;
+        let status = self
+            .poll()
+            .preview
+            .ok_or(AudioError::Plan("No file preview is open."))?;
+        let request = self
+            .client
+            .request
+            .preview
+            .as_mut()
+            .ok_or(AudioError::Plan("No file preview is open."))?;
+        if request.looping != looping {
+            request.looping = looping;
+            request.start = status.position();
+            request.playing = status.is_active();
+            request.generation = self.client.signals.preview.advance();
+            self.publish();
+        }
+        self.client.signals.preview.set_gain(gain_db);
+        Ok(())
+    }
+
+    pub fn stop_preview(&mut self) {
+        if self.client.request.preview.is_some() {
+            self.client.cancel_preview();
+            self.publish();
+        }
     }
 
     /// Installs a clip-only change and its updated loop without changing the output selection.
@@ -1292,6 +1428,7 @@ impl AudioEngine {
             return Ok(());
         }
         drop(latest);
+        self.client.cancel_preview();
         self.clear_midi_notes();
         self.client.stop();
         self.client.request.output = Some(Arc::new(choice));
@@ -1304,6 +1441,7 @@ impl AudioEngine {
 
     pub fn panic_output(&self) {
         self.client.panic_output();
+        self.client.signals.preview.advance();
         self.clear_midi_notes();
         self.client.signals.monitor_mask.set([0; 2]);
         if let Some(recording) = &self.client.request.recording {
@@ -1397,6 +1535,19 @@ impl AudioEngine {
             }
         }
         result.panic_latched = self.client.signals.panic.load(Acquire);
+        let preview_generation = self.client.signals.preview.generation();
+        result.preview_generation = preview_generation;
+        result.preview = request
+            .preview
+            .as_ref()
+            .filter(|preview| preview.generation == preview_generation && !result.panic_latched)
+            .map(|preview| {
+                result
+                    .preview
+                    .take()
+                    .filter(|status| status.generation == preview.generation)
+                    .unwrap_or_else(|| preview.status())
+            });
         result.audition =
             audition::status(request, &self.client.signals, result.last_error.clone());
         if result.audition.is_some() {
@@ -1442,6 +1593,7 @@ impl AudioEngine {
 
     pub fn shutdown(&self) {
         self.client.signals.shutdown.store(true, Release);
+        self.client.signals.preview.advance();
         self.clear_midi_notes();
         self.client.signals.close();
         if let Some(recording) = &self.client.request.recording {
@@ -1590,6 +1742,7 @@ struct ActiveStream<S> {
     config: OutputConfig,
     meters: Consumer<MeterFrame>,
     heartbeat: Heartbeat,
+    preview: PreviewDisk,
 }
 
 struct Control<B: OutputBackend + InputBackend> {
@@ -1611,6 +1764,7 @@ struct Control<B: OutputBackend + InputBackend> {
     last_recording: Option<RecordingId>,
     closing_meter: Option<MeterFrame>,
     meter_notice_pending: bool,
+    preview_notice_pending: bool,
     xruns_closed: u64,
     epoch: Option<u64>,
     scheduled: Option<u64>,
@@ -1649,6 +1803,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             last_recording: None,
             closing_meter: None,
             meter_notice_pending: false,
+            preview_notice_pending: false,
             xruns_closed: 0,
             epoch: None,
             scheduled: None,
@@ -1760,6 +1915,15 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         };
         let immediate = latest.epoch != self.status.epoch
             || audition_notice(&latest) != audition_notice(&self.status)
+            || latest
+                .preview
+                .as_ref()
+                .map(|preview| (preview.generation, preview.phase))
+                != self
+                    .status
+                    .preview
+                    .as_ref()
+                    .map(|preview| (preview.generation, preview.phase))
             || latest.state != self.status.state
             || latest.structure != self.status.structure
             || latest.panic_latched != self.status.panic_latched
@@ -1788,14 +1952,21 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             || latest.dropouts != self.status.dropouts
             || latest.realtime_denied != self.status.realtime_denied;
         self.meter_notice_pending |= meter.is_some();
+        self.preview_notice_pending |= latest.preview != self.status.preview;
         let now = self.backend.now();
         let changed = immediate
             || (now.duration_since(self.last_notice) >= Duration::from_millis(33)
-                && (*latest != self.status || self.meter_notice_pending));
+                && (*latest != self.status
+                    || self.meter_notice_pending
+                    || self.preview_notice_pending));
         if changed {
             self.last_notice = now;
             self.meter_notice_pending = false;
+            self.preview_notice_pending = false;
             latest.clone_from(&self.status);
+        } else if self.preview_notice_pending {
+            // Seeking and loop changes use the last consumed frame even between UI notices.
+            latest.preview.clone_from(&self.status.preview);
         }
         latest.meters = match (pending, meter) {
             (Some(mut previous), Some(next)) => {
@@ -1824,6 +1995,23 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             self.status.catalog = Arc::new(catalog);
             self.last_refresh = Some(sequence);
             let epoch = self.status.epoch;
+            if self
+                .status
+                .preview
+                .as_ref()
+                .is_some_and(PreviewStatus::is_active)
+                && self.active.as_ref().is_some_and(|active| {
+                    resolve_output(&self.status.catalog, &active.config.choice).is_err()
+                })
+            {
+                let error = Arc::<str>::from("The selected audio output is no longer available.");
+                if let Some(preview) = &mut self.status.preview {
+                    preview.phase = PreviewPhase::Fault;
+                    preview.error = Some(Arc::clone(&error));
+                }
+                self.fault(epoch, error);
+                self.close_stream();
+            }
             if epoch != 0
                 && self.signals.audition_epoch.load(Acquire) == epoch
                 && self.active.as_ref().is_some_and(|active| {
@@ -1896,6 +2084,8 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         let (pipe, render_pipe) = pipes();
         let (meter_tx, meters) = RingBuffer::new(METER_CAPACITY);
         let mut renderer = Renderer::new(render_pipe, meter_tx, Arc::clone(&self.signals), rate_hz);
+        let (preview, preview_render) = PreviewDisk::new(self.backend.manual_recording());
+        renderer.set_preview(preview_render);
         let (clock_origin, monitor) = self
             .input_connection
             .as_mut()
@@ -1942,6 +2132,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             config,
             meters,
             heartbeat: Heartbeat::new(self.backend.now()),
+            preview,
         });
         self.disk.publish(|update| {
             update.pipe = Some(Some(pipe));
@@ -2002,10 +2193,80 @@ impl<B: OutputBackend + InputBackend> Control<B> {
     fn apply(&mut self, request: &Request) {
         self.apply_request(request);
         if self.epoch == Some(request.epoch) {
+            self.apply_preview(request);
             self.signals
                 .output_generation
                 .store(request.output_generation, Release);
         }
+    }
+
+    fn apply_preview(&mut self, request: &Request) {
+        let preview = request.preview.as_ref().filter(|preview| {
+            preview.generation == self.signals.preview.generation()
+                && !self.signals.panic.load(Acquire)
+                && request.recording.is_none()
+                && request.audition.is_none()
+        });
+        let Some(preview) = preview else {
+            if let Some(active) = &mut self.active {
+                active.preview.apply(&self.signals.preview, None);
+            }
+            self.status.preview = None;
+            return;
+        };
+        if self.status.preview.as_ref().is_some_and(|status| {
+            status.generation == preview.generation && status.phase == PreviewPhase::Fault
+        }) {
+            return;
+        }
+        let previous = self
+            .status
+            .preview
+            .as_ref()
+            .filter(|status| status.generation == preview.generation);
+        if self.active.is_none() && preview.playing && previous.is_none_or(PreviewStatus::is_active)
+        {
+            let opened = self.open_preview_output(request, preview.rate_hz);
+            if let Err(error) = opened {
+                self.fault(request.epoch, error.as_str().into());
+                self.status.preview = Some(preview.failed(error));
+                return;
+            }
+        }
+        if let Some(active) = &mut self.active {
+            let continuation = self
+                .status
+                .preview
+                .as_ref()
+                .filter(|status| {
+                    active.preview.generation() != preview.generation
+                        && status.generation == preview.generation
+                })
+                .map(|status| PreviewRequest {
+                    start: status.position(),
+                    playing: status.is_active(),
+                    ..preview.clone()
+                });
+            active.preview.apply(
+                &self.signals.preview,
+                continuation.as_ref().or(Some(preview)),
+            );
+        }
+    }
+
+    fn open_preview_output(&mut self, request: &Request, rate_hz: u32) -> Result<(), String> {
+        if let Some(error) = &self.status.last_error {
+            return Err(error.to_string());
+        }
+        let choice = self
+            .status
+            .selected
+            .as_ref()
+            .filter(|choice| choice.rate_hz == rate_hz)
+            .ok_or("Select an audio output before previewing files.")?;
+        let output =
+            resolve_output(&self.status.catalog, choice).map_err(|error| error.to_string())?;
+        self.open_stream(request, request.plan.clone(), output, None, None)
     }
 
     fn apply_request(&mut self, request: &Request) {
@@ -2248,6 +2509,11 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                     telemetry,
                     is_prereading(gate)
                         || self.status.monitoring
+                        || self
+                            .status
+                            .preview
+                            .as_ref()
+                            .is_some_and(PreviewStatus::is_active)
                         || self.midi.active_route().is_some_and(|route| route.monitor),
                 );
             let fault = telemetry.fault().or(if timeout {
@@ -2256,6 +2522,13 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 None
             });
             if let Some(fault) = fault {
+                if let Some(preview) = request
+                    .preview
+                    .as_ref()
+                    .filter(|preview| preview.generation == self.signals.preview.generation())
+                {
+                    self.status.preview = Some(preview.failed(fault));
+                }
                 if self.fault(epoch, fault.into()) {
                     self.close_stream();
                     self.signals.midi.clear();
@@ -2286,6 +2559,20 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         }
         if self.status.panic_latched {
             self.status.state = PlaybackState::Stopped;
+        }
+        if let Some(preview) = request.preview.as_ref().filter(|preview| {
+            preview.generation == self.signals.preview.generation() && !self.status.panic_latched
+        }) && !self
+            .status
+            .preview
+            .as_ref()
+            .is_some_and(|status| status.generation == preview.generation && !status.is_active())
+        {
+            self.status.preview = Some(
+                self.active
+                    .as_ref()
+                    .map_or_else(|| preview.status(), |active| active.preview.status(preview)),
+            );
         }
         self.status.dropouts = self.signals.dropouts.load(Relaxed);
         self.status.non_finite_samples = self.signals.non_finite.load(Relaxed);

@@ -2,7 +2,7 @@ use crate::{
     SessionMode,
     adjustment::Adjustments,
     assistant::AssistantState,
-    browser::BrowserState,
+    browser::{BrowserState, ShowFiles},
     clip_edit::ClipEditing,
     comparison::Comparison,
     document::{
@@ -83,6 +83,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     crate::comparison::bind_keys(cx);
     crate::assistant::bind_keys(cx);
     crate::import::bind_keys(cx);
+    crate::browser::bind_keys(cx);
     crate::document::bind_keys(cx);
     crate::transport::bind_keys(cx);
     crate::preferences::bind_keys(cx);
@@ -312,6 +313,7 @@ impl FoilApp {
             app.cancel_loop_drag(cx);
             app.adjustments.fade_drag = None;
             app.resize_timeline(w);
+            app.refresh_browser_scope(w, cx);
             app.refresh_waveforms(w);
             cx.notify();
         });
@@ -541,6 +543,7 @@ impl FoilApp {
         }
         self.time.connect(&self.session, window, cx);
         self.browser.reconcile(&self.session);
+        self.replace_browser_project(window, cx);
         if let Some(waveforms) = &mut self.waveforms {
             waveforms.reconcile(&self.session);
         }
@@ -952,6 +955,7 @@ impl FoilApp {
         self.reconcile_adjustment(window, cx);
         self.reconcile_mixer();
         self.browser.reconcile(&self.session);
+        self.revise_browser_project(window, cx);
         self.last_clips.retain(|channel, clip| {
             self.time
                 .clip(*clip)
@@ -984,6 +988,7 @@ impl FoilApp {
             self.takes.set_shown(true);
         }
         self.panels.set_dock(Some(Dock::Edit));
+        self.refresh_browser_scope(window, cx);
         if editable {
             self.piano.focus(window, cx);
         } else {
@@ -1054,6 +1059,7 @@ impl FoilApp {
             self.mixer.single_channel = single_channel;
             self.panels.set_dock(Some(dock));
         }
+        self.refresh_browser_scope(window, cx);
         self.focus.focus(window, cx);
         self.resize_timeline(window);
         self.refresh_waveforms(window);
@@ -1066,6 +1072,7 @@ impl FoilApp {
             self.previous_side = self.panels.side;
         }
         self.panels.set_side(side);
+        self.refresh_browser_scope(window, cx);
         if side == Some(Side::Assistant) {
             self.assistant_opened(cx);
         }
@@ -1091,6 +1098,7 @@ impl FoilApp {
         self.end_adjustment_drag(window, cx);
         let (width, height) = window_units(window);
         self.panels.toggle_inspector(width, height);
+        self.refresh_browser_scope(window, cx);
         self.resize_timeline(window);
         self.refresh_waveforms(window);
         cx.notify();
@@ -1230,6 +1238,7 @@ impl FoilApp {
                     )
                     .separator()
                     .menu_with_check(m::BROWSER.text(cx), browser, Box::new(Browser))
+                    .menu(m::browser::FILES.text(cx), Box::new(ShowFiles))
                     .menu(m::ASSISTANT.text(cx), Box::new(Assistant))
                     .menu(m::HISTORY.text(cx), Box::new(History))
                     .separator()
@@ -1981,6 +1990,7 @@ impl Render for FoilApp {
                     && !a.cancel_import(w, cx)
                     && !a.cancel_instrument_drop(w, cx)
                     && !a.clear_drop_preview(cx)
+                    && !a.dismiss_browser_preview(w, cx)
                     && !a.cancel_loop_drag(cx)
                     && !a.cancel_piano_gesture(cx)
                     && !a.cancel_clip_gesture(cx)
@@ -2079,6 +2089,7 @@ impl Render for FoilApp {
                 a.cancel_clip_gesture(cx);
                 a.end_adjustment_drag(w, cx);
                 a.panels.arrange();
+                a.refresh_browser_scope(w, cx);
                 a.focus.focus(w, cx);
                 a.resize_timeline(w);
                 a.refresh_waveforms(w);
@@ -2110,10 +2121,15 @@ impl Render for FoilApp {
                 }
             }))
             .on_action(cx.listener(|a, _: &Browser, w, cx| {
-                if !a.composing(cx) && !a.audio_modal() {
+                if !a.composing(cx)
+                    && !a.audio_modal()
+                    && !a.import.modal()
+                    && !a.browser_picker_open()
+                {
                     a.browser_toggle(w, cx)
                 }
             }))
+            .on_action(cx.listener(|a, _: &ShowFiles, w, cx| a.show_files(w, cx)))
             .on_action(cx.listener(|a, _: &Assistant, w, cx| a.side(Some(Side::Assistant), w, cx)))
             .on_action(cx.listener(|a, _: &History, w, cx| a.side(Some(Side::History), w, cx)))
             .on_action(cx.listener(|app, _: &SwitchTheme, _, cx| app.quick_theme(cx)))

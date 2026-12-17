@@ -8,10 +8,10 @@ use std::{
 
 use foil_dsp::{
     resample::RateReader,
-    wav::{SampleFormat, WavReader},
+    wav::{SampleFormat, WavInfo, WavReader},
 };
 use foil_project::{
-    session::{ChannelId, ClipId, Material, MediaSource, Param, PcmFormat, Session},
+    session::{ChannelId, ClipId, Material, MediaSource, Param, PcmFormat, Session, SourceInfo},
     time::Time,
 };
 
@@ -306,51 +306,79 @@ impl WavSources {
                 a.fingerprint() == b.fingerprint() && a.is_offline() == b.is_offline()
             })
     }
+}
 
-    fn checked(source: &MediaSource) -> Result<WavReader, SourceError> {
-        let fingerprint = source.fingerprint();
-        let path = fingerprint.path();
-        let changed = || io::Error::other("The WAV no longer matches the imported original");
-        let verify = |meta: fs::Metadata| -> io::Result<()> {
-            if !meta.is_file()
-                || meta.len() != fingerprint.byte_len()
-                || meta.modified()? != fingerprint.modified()
-            {
-                return Err(changed());
-            }
-            Ok(())
-        };
-        let open = || -> Result<WavReader, SourceError> {
-            if fs::canonicalize(path)? != path {
-                return Err(changed().into());
-            }
-            // Inspect both the path and the open handle; replacement must not make the
-            // reader, the cached samples and the requested fingerprint disagree.
-            verify(fs::metadata(path)?)?;
-            let file = File::open(path)?;
-            verify(file.metadata()?)?;
-            let wav = WavReader::from_reader(file)?;
-            let info = wav.info();
-            let format = match info.sample_format {
-                SampleFormat::PcmU8 => PcmFormat::U8,
-                SampleFormat::PcmI16 => PcmFormat::I16,
-                SampleFormat::PcmI24 => PcmFormat::I24,
-                SampleFormat::PcmI32 => PcmFormat::I32,
-                SampleFormat::Float32 => PcmFormat::F32,
-            };
-            if info.file_len_bytes != fingerprint.byte_len()
-                || info.sample_rate_hz != fingerprint.rate_hz()
-                || info.channels != fingerprint.channels()
-                || info.frame_count != fingerprint.total_frames()
-                || format != fingerprint.format()
-            {
-                return Err(changed().into());
-            }
-            verify(fs::metadata(path)?)?;
-            Ok(wav)
-        };
-        open().map_err(|reason| media_error(source, &reason))
+pub fn probe_wav(path: &std::path::Path) -> Result<SourceInfo, SourceError> {
+    let path = path.canonicalize()?;
+    let before = path.metadata()?;
+    if !before.is_file() {
+        return Err("The WAV source is not a regular file".into());
     }
+    let file = File::open(&path)?;
+    let modified = before.modified()?;
+    let opened = file.metadata()?;
+    let wav = WavReader::from_reader(file)?;
+    let info = wav.info();
+    let fingerprint = SourceInfo::new(
+        path,
+        info.file_len_bytes,
+        modified,
+        info.sample_rate_hz,
+        info.channels,
+        info.frame_count,
+        pcm_format(*info),
+    );
+    verify_wav_metadata(&fingerprint, &before)?;
+    verify_wav_metadata(&fingerprint, &opened)?;
+    verify_wav_metadata(&fingerprint, &fingerprint.path().metadata()?)?;
+    Ok(fingerprint)
+}
+
+pub fn pcm_format(info: WavInfo) -> PcmFormat {
+    match info.sample_format {
+        SampleFormat::PcmU8 => PcmFormat::U8,
+        SampleFormat::PcmI16 => PcmFormat::I16,
+        SampleFormat::PcmI24 => PcmFormat::I24,
+        SampleFormat::PcmI32 => PcmFormat::I32,
+        SampleFormat::Float32 => PcmFormat::F32,
+    }
+}
+
+fn changed_wav() -> io::Error {
+    io::Error::other("The WAV no longer matches the checked original")
+}
+
+fn verify_wav_metadata(fingerprint: &SourceInfo, meta: &fs::Metadata) -> io::Result<()> {
+    if !meta.is_file()
+        || meta.len() != fingerprint.byte_len()
+        || meta.modified()? != fingerprint.modified()
+    {
+        return Err(changed_wav());
+    }
+    Ok(())
+}
+
+pub(crate) fn checked_wav(fingerprint: &SourceInfo) -> Result<WavReader, SourceError> {
+    let path = fingerprint.path();
+    if fs::canonicalize(path)? != path {
+        return Err(changed_wav().into());
+    }
+    // Check the path as well as the handle we will actually read.
+    verify_wav_metadata(fingerprint, &path.metadata()?)?;
+    let file = File::open(path)?;
+    verify_wav_metadata(fingerprint, &file.metadata()?)?;
+    let wav = WavReader::from_reader(file)?;
+    let info = wav.info();
+    if info.file_len_bytes != fingerprint.byte_len()
+        || info.sample_rate_hz != fingerprint.rate_hz()
+        || info.channels != fingerprint.channels()
+        || info.frame_count != fingerprint.total_frames()
+        || pcm_format(*info) != fingerprint.format()
+    {
+        return Err(changed_wav().into());
+    }
+    verify_wav_metadata(fingerprint, &path.metadata()?)?;
+    Ok(wav)
 }
 
 fn media_error(source: &MediaSource, reason: &dyn std::fmt::Display) -> SourceError {
@@ -361,7 +389,7 @@ impl SourceOpener for WavSources {
     fn validate(&self, media: MediaKey) -> Result<(), SourceError> {
         let source = self.source(media)?;
         if !source.is_offline() {
-            Self::checked(source)?;
+            checked_wav(source.fingerprint()).map_err(|reason| media_error(source, &reason))?;
         }
         Ok(())
     }
@@ -375,7 +403,8 @@ impl SourceOpener for WavSources {
                 .map_err(|reason| media_error(source, &reason))?;
             return Ok(Box::new(SilentReader { frames }));
         }
-        let wav = Self::checked(source)?;
+        let wav =
+            checked_wav(source.fingerprint()).map_err(|reason| media_error(source, &reason))?;
         let reader =
             RateReader::new(wav, output_hz).map_err(|reason| media_error(source, &reason))?;
         Ok(Box::new(WavRateReader {

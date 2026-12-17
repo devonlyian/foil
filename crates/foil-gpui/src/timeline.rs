@@ -2,6 +2,7 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, HashSet},
     ops::Range,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
 };
@@ -384,7 +385,7 @@ struct ClipView {
 struct DropPreview {
     target: ImportTarget,
     count: usize,
-    occupied: bool,
+    conflict: Option<crate::messages::Message>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1299,33 +1300,83 @@ impl FoilApp {
         }
     }
 
+    pub(crate) fn browser_file_target(&self, path: &Path) -> ImportTarget {
+        let channel = self.selected.is_source().then_some(self.selected);
+        let beat = self.time.viewport().snapped(self.transport.beat);
+        self.file_target(ImportTarget::drop_at(beat, channel), &[path])
+    }
+
+    pub(crate) fn submit_browser_file(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.browser_file_target(&path);
+        self.begin_import(vec![path], target, window, cx);
+    }
+
+    fn file_target(&self, target: ImportTarget, paths: &[impl AsRef<Path>]) -> ImportTarget {
+        if paths
+            .iter()
+            .all(|path| foil_project::session::midi::smf::is_midi_path(path.as_ref()))
+        {
+            ImportTarget::drop_at(target.beat(), None)
+        } else {
+            target
+        }
+    }
+
+    pub(crate) fn file_drop_conflict(
+        &self,
+        target: ImportTarget,
+        paths: &[impl AsRef<Path>],
+    ) -> Option<crate::messages::Message> {
+        let channel = self.session.channel(target.channel()?)?;
+        if !channel.is_audio_track() {
+            return Some(import_copy::AUDIO_TRACK_REQUIRED);
+        }
+        let track = self.time.tracks.get(&channel.id())?;
+        let start = self.session.tempo().time_at(target.beat()).ok()?;
+        let length = paths.iter().try_fold(Time::ZERO, |length, path| {
+            length
+                .checked_add(self.browser_wav_duration(path.as_ref())?)
+                .ok()
+        });
+        let end = length.and_then(|duration| start.checked_add(duration).ok());
+        let ix = track.clips.partition_point(|id| {
+            self.time.clips[id]
+                .clip
+                .time_range()
+                .is_some_and(|range| range.end <= start)
+        });
+        let range = self
+            .time
+            .clips
+            .get(track.clips.get(ix)?)?
+            .clip
+            .time_range()?;
+        (range.contains(&start) || end.is_some_and(|end| end > range.start))
+            .then_some(import_copy::OCCUPIED)
+    }
+
     fn preview_drop(
         &mut self,
         event: &DragMoveEvent<ExternalPaths>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.allows_import() {
+            return;
+        }
         self.cancel_clip_gesture(cx);
+        let paths = event.drag(cx).paths();
         let preview = self.drop_target(window).map(|target| {
-            let occupied = target
-                .channel()
-                .and_then(|id| self.time.tracks.get(&id))
-                .is_some_and(|track| {
-                    let tempo = self.session.tempo();
-                    let ix = track.clips.partition_point(|id| {
-                        self.time.clips[id].clip.beat_range(tempo).end <= target.beat()
-                    });
-                    track.clips.get(ix).is_some_and(|id| {
-                        self.time.clips[id]
-                            .clip
-                            .beat_range(tempo)
-                            .contains(&target.beat())
-                    })
-                });
+            let target = self.file_target(target, paths);
             DropPreview {
                 target,
-                count: event.drag(cx).paths().len(),
-                occupied,
+                count: paths.len(),
+                conflict: self.file_drop_conflict(target, paths),
             }
         });
         if preview.is_some() && window.last_input_was_keyboard() {
@@ -1800,11 +1851,10 @@ impl FoilApp {
                     .filter(|_| cx.has_active_drag() && self.allows_import()),
                 |d, preview| {
                     let beat = preview.target.beat();
-                    let target = if preview.occupied {
-                        import_copy::OCCUPIED.text(cx)
-                    } else {
-                        preview.target.caption(&self.session, cx)
-                    };
+                    let target = preview.conflict.map_or_else(
+                        || preview.target.caption(&self.session, cx),
+                        |reason| reason.text(cx),
+                    );
                     let text = import_copy::drop_preview(
                         crate::messages::Locale::get(cx),
                         *self.session.tempo(),

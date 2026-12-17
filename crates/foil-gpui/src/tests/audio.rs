@@ -15,6 +15,7 @@ use gpui_kit::{
 
 use super::{FoilApp, SessionMode, open_mode, responsive::choose_view};
 
+mod browser;
 mod comparison;
 mod document;
 mod editing;
@@ -457,6 +458,7 @@ async fn sequence_and_browser_add_preserve_order_and_selection(cx: &mut TestAppC
             cx,
         );
         show_browser(w, cx);
+        w.click("browser-tab-pool", cx);
         w.click("search", cx);
         w.input("둘", cx);
     });

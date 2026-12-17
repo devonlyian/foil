@@ -13,6 +13,7 @@ use rtrb::{Consumer, Producer, PushError};
 use crate::{
     MAX_TRACKS, MasterMix, MixSlot, MixState, TrackMix,
     midi::{MIDI_BLOCK_EVENTS, MidiBlock, MidiRenderer, MidiSignals},
+    preview::{PreviewGate, PreviewRender},
     recording::{
         BeatGrid, CaptureSignals, CommitBlock, LiveTrack, Monitor, MonitorBlock, MonitorMask,
         RecordingRun, StopCause, audio_offset_ns,
@@ -62,6 +63,7 @@ pub(crate) struct Signals {
     pub audition_b: AtomicBool,
     pub audition_heard_b: AtomicU64,
     pub audition_fault: AtomicU64,
+    pub preview: Arc<PreviewGate>,
     pub output_generation: AtomicU64,
     pub click: AtomicBool,
     pub(crate) midi: MidiSignals,
@@ -1073,6 +1075,7 @@ pub(crate) struct Renderer {
     mixing: Mixing,
     audition_blend: Ramp<1>,
     scratch: [[f32; 2]; BLOCK_FRAMES],
+    preview: Option<PreviewRender>,
     peaks: MeterFrame,
     meter_frames: u32,
     meter_period: u32,
@@ -1106,6 +1109,7 @@ impl Renderer {
             mixing: Mixing::new(rate_hz),
             audition_blend: Ramp::default(),
             scratch: [[0.0; 2]; BLOCK_FRAMES],
+            preview: None,
             peaks: MeterFrame::default(),
             meter_frames: 0,
             meter_period: (rate_hz / 30).max(1),
@@ -1118,6 +1122,39 @@ impl Renderer {
             midi_committed_generation: 0,
             fallback_ns: None,
             previous_playback_ns: None,
+        }
+    }
+
+    pub(crate) fn set_preview(&mut self, preview: PreviewRender) {
+        self.preview = Some(preview);
+    }
+
+    fn render_preview_only<T: Copy>(
+        &mut self,
+        out: &mut [T],
+        channels: usize,
+        convert: &impl Fn(f32) -> T,
+    ) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        for chunk in out.chunks_mut(BLOCK_FRAMES * channels) {
+            if self.signals.panic.load(Acquire)
+                || self.signals.shutdown.load(Acquire)
+                || !preview.has_audio(self.signals.preview.generation())
+            {
+                break;
+            }
+            let samples = &mut self.scratch[..chunk.len() / channels];
+            samples.fill([0.0; 2]);
+            preview.add(&self.signals.preview, samples);
+            for (dst, src) in chunk.chunks_exact_mut(channels).zip(samples) {
+                for (output, input) in dst.iter_mut().zip(src) {
+                    if input.is_finite() {
+                        *output = convert(input.clamp(-1., 1.));
+                    }
+                }
+            }
         }
     }
 
@@ -1357,6 +1394,9 @@ impl Renderer {
             return;
         }
         let frames = out.len() / channels;
+        if let Some(preview) = &mut self.preview {
+            preview.discard_stale(self.signals.preview.generation());
+        }
         let (epoch, mode) = self.signals.state();
         if epoch != 0 && self.signals.audition_epoch.load(Acquire) == epoch {
             if self.prepare(epoch) && mode == Gate::Running {
@@ -1399,6 +1439,7 @@ impl Renderer {
         }
         if !self.prepare(epoch) {
             self.pause_monitor();
+            self.render_preview_only(out, channels, &convert);
             return;
         }
         self.send_meter();
@@ -1426,6 +1467,7 @@ impl Renderer {
                 setup.midi.clear();
             }
             self.pause_monitor();
+            self.render_preview_only(out, channels, &convert);
             return;
         }
         let mut written = 0;
@@ -1723,6 +1765,9 @@ impl Renderer {
                     }
                 }
                 controls.layout.overloads.record(&self.peaks);
+                if let Some(preview) = &mut self.preview {
+                    preview.add(&self.signals.preview, samples);
+                }
                 let mut non_finite = 0;
                 let out = &mut out[written * channels..(written + n) * channels];
                 for (dst, &src) in out.chunks_exact_mut(channels).zip(samples.iter()) {
@@ -1804,6 +1849,7 @@ impl Renderer {
         }
         if written != frames {
             self.pause_monitor();
+            self.render_preview_only(&mut out[written * channels..], channels, &convert);
         }
     }
 }

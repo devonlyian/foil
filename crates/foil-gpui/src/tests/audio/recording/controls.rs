@@ -161,7 +161,14 @@ async fn recording_blocks_document_and_music_changes_but_coalesces_save(cx: &mut
     refused(cx, h, &view, |cx| {
         act(cx, h, |w, cx| w.click("mix-mute-Master", cx))
     });
-    refused(cx, h, &view, |cx| act(cx, h, |w, cx| w.press(UNDO, cx)));
+    refused(cx, h, &view, |cx| {
+        act(cx, h, |w, cx| {
+            let header = format!("header-name-{track:?}");
+            w.click(header.clone(), cx);
+            assert_eq!(w.find(header).focused(), Some(true));
+            w.press(UNDO, cx);
+        })
+    });
     refused(cx, h, &view, |cx| {
         act(cx, h, |w, cx| {
             seek_ruler(w, cx, 0.5);

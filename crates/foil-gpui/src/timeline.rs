@@ -2378,7 +2378,8 @@ impl FoilApp {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |app, event: &MouseDownEvent, window, cx| {
-                            if (!demo && !app.clip_pointer_allowed(window, cx))
+                            if app.refuse_during_recording(cx)
+                                || (!demo && !app.clip_pointer_allowed(window, cx))
                                 || app.time.gesturing()
                             {
                                 return;

@@ -1410,7 +1410,6 @@ impl FoilApp {
                     }))
             }))
             .children(self.project_feedback(cx))
-            .children(self.export_feedback(l.width < 768., cx))
             .children(
                 self.waveforms
                     .as_ref()
@@ -1734,6 +1733,57 @@ impl FoilApp {
             })
     }
 
+    fn title_identity(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        // The project name and branch fill the space left by export controls, not vice versa.
+        row()
+            .absolute()
+            .inset_0()
+            .gap_3()
+            .overflow_hidden()
+            .child(
+                div()
+                    .font_family(TITLE)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_sm()
+                    .child("Foil"),
+            )
+            .when(self.session.is_demo(), |r| {
+                r.child(div().font_family(KOREAN).text_sm().child(SONG))
+                    .child(BRANCH)
+                    .child(
+                        div()
+                            .text_color(p.secondary)
+                            .child(if self.session.dirty() {
+                                m::DIRTY.text(cx)
+                            } else {
+                                m::SAVED.text(cx)
+                            }),
+                    )
+            })
+            .when(!self.session.is_demo(), |r| {
+                let branch = self.version_branch_name();
+                r.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(TITLE)
+                        .text_sm()
+                        .child(self.project_title(cx)),
+                )
+                .child(
+                    div()
+                        .id("active-branch")
+                        .role(Role::Label)
+                        .test_support()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(p.secondary)
+                        .aria_label(branch.clone())
+                        .child(branch),
+                )
+            })
+    }
+
     fn footer(&self, l: Layout, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let demo = self.session.is_demo();
@@ -1773,9 +1823,10 @@ impl FoilApp {
             .child(self.transport_controls(l, cx))
             .children(self.panic_controls(cx))
             .child(div().flex_1().min_w_0())
-            .when(l.inline_audio_output() && !demo, |d| {
-                d.children(self.output_button(true, cx))
-            })
+            .when(
+                l.inline_audio_output() && !l.compact_transport() && !demo,
+                |d| d.children(self.output_button(true, cx)),
+            )
             .when(l.inline_views(), |d| {
                 d.children(self.master_transport(cx)).child(
                     chrome_group(p)
@@ -1829,63 +1880,31 @@ impl Render for FoilApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let l = self.layout(window);
         let p = palette(cx);
-        let title =
-            TitleBar::new()
-                .h(unit(TITLE_HEIGHT))
-                .bg(p.panel)
-                .on_close_window(cx.listener(|app, _, w, cx| {
-                    if app.session.is_demo() || app.should_close(w, cx) {
-                        w.remove_window();
-                    }
-                }))
-                .child(
-                    row()
-                        .w_full()
-                        .gap_3()
-                        .px_3()
-                        .child(
-                            div()
-                                .font_family(TITLE)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_sm()
-                                .child("Foil"),
-                        )
-                        .when(self.session.is_demo(), |r| {
-                            r.child(div().font_family(KOREAN).text_sm().child(SONG))
-                                .child(BRANCH)
-                                .child(div().text_color(p.secondary).child(
-                                    if self.session.dirty() {
-                                        m::DIRTY.text(cx)
-                                    } else {
-                                        m::SAVED.text(cx)
-                                    },
-                                ))
-                        })
-                        .when(!self.session.is_demo(), |r| {
-                            let branch = self.version_branch_name();
-                            r.child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(TITLE)
-                                    .text_sm()
-                                    .child(self.project_title(cx)),
-                            )
-                            .child(
-                                div()
-                                    .id("active-branch")
-                                    .role(Role::Label)
-                                    .test_support()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(p.secondary)
-                                    .aria_label(branch.clone())
-                                    .child(branch),
-                            )
-                        })
-                        .child(div().flex_1())
-                        .child(m::ARRANGE.text(cx)),
-                );
+        let title = TitleBar::new()
+            .h(unit(TITLE_HEIGHT))
+            .bg(p.panel)
+            .on_close_window(cx.listener(|app, _, w, cx| {
+                if app.session.is_demo() || app.should_close(w, cx) {
+                    w.remove_window();
+                }
+            }))
+            .child(
+                row()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_3()
+                    .px_3()
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.title_identity(p, cx)),
+                    )
+                    .children(self.export_feedback(l.width < 768., cx))
+                    .child(m::ARRANGE.text(cx)),
+            );
         column()
             .size_full()
             .overflow_hidden()

@@ -19,6 +19,7 @@ const INSPECTOR_WIDTH: f32 = 200.;
 const TRACK_HEADER_WIDTH: f32 = 254.;
 const BROWSER_WIDTH: f32 = 371.;
 const INLINE_SIDE_WIDTH: f32 = 1120.;
+const COMPACT_TRANSPORT_WIDTH: f32 = 1280.;
 const WIDE_WIDTH: f32 = 1680.;
 const NARROW_HEADER_WIDTH: f32 = 768.;
 const SIDE_BAND_WINDOW_HEIGHT: f32 = 1200.;
@@ -151,7 +152,7 @@ impl Layout {
     }
 
     pub(crate) fn compact_transport(self) -> bool {
-        self.width <= INLINE_SIDE_WIDTH
+        self.width <= COMPACT_TRANSPORT_WIDTH
     }
 
     pub(crate) fn transport_click(self) -> bool {

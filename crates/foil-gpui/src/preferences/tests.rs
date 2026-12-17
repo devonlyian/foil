@@ -278,9 +278,9 @@ async fn preferences_system_appearance_keeps_input_and_panic(cx: &mut TestAppCon
     let (engine, mut output) = AudioEngine::with_manual_output(48_000).unwrap();
     let (handle, view) =
         open_mode(cx, 1280., 800., SessionMode::ManualAudio(Box::new(engine))).await;
-    menu(cx, handle, "view", "브라우저");
     let input = cx
         .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
             window.click("search", cx);
             window.input("Track", cx);
             let input = view.read(cx).browser.input.clone();

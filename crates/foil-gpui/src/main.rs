@@ -309,12 +309,25 @@ mod tests {
             ChannelId::{Reverb, Vocal},
             Param,
         };
+        use gpui_kit::{ScrollDelta, point};
         let send = Param::Send(Vocal, Reverb);
         cx.update(super::initialize).unwrap();
         let (h, view) = open(cx, 1280., 800.).await;
         cx.update_window(h, |_, w, cx| {
             let slider = "slider-inspector-vocal-send-reverb";
             w.render_frame(cx);
+            if w.try_find("inspector-heading").is_none() {
+                w.press("f4", cx);
+            }
+            if !w.find(slider).visible() {
+                let distance = w.find(slider).bounds().center().y
+                    - w.find("inspector-panel").bounds().center().y;
+                w.scroll(
+                    "inspector-panel",
+                    ScrollDelta::Pixels(point(px(0.), -distance)),
+                    cx,
+                );
+            }
             w.click(slider, cx);
             for (key, value) in [
                 ("home", -48.),

@@ -254,7 +254,7 @@ async fn picker_cancellation_and_invalid_batch_leave_the_empty_project_unchanged
         assert_eq!(app.transport.beat, 0.);
         assert_eq!(app.session.tempo().bpm(), 120);
         assert!(!app.transport.looping && !app.transport.playing);
-        assert!(app.panels.side.is_none());
+        assert!(w.find("browser-foil-piano").visible());
         assert_eq!(w.find("play").disabled(), Some(true));
         assert_eq!(w.find("loop").disabled(), Some(true));
         w.press(
@@ -835,7 +835,7 @@ async fn audio_loop_after_bar_sixteen_survives_panel_and_theme_changes(cx: &mut 
         signal_wav(dir.path(), "Long.wav", 48_000, 48_000 * 42, None),
     )
     .await;
-    act(cx, h, |w, cx| {
+    let moved_loop = act(cx, h, |w, cx| {
         w.click_at("timeline-ruler", point(px(1.), px(8.)), cx);
         w.press("pagedown", cx);
         w.press("pagedown", cx);
@@ -846,21 +846,23 @@ async fn audio_loop_after_bar_sixteen_survives_panel_and_theme_changes(cx: &mut 
                 bounds.center().y,
             )
         };
-        w.drag(marker(0.25), marker(0.375), cx);
+        let fraction = |beat: f64| ((beat - 64.) / 32.) as f32;
+        w.drag(marker(fraction(72.)), marker(fraction(76.)), cx);
         assert_eq!(view.read(cx).audio_loop_beats(), 72. ..76.);
         assert!(!view.read(cx).transport.looping);
-        w.drag(marker(0.25), marker(0.2578125), cx);
+        let step = view.read(cx).time.viewport().grid.beats();
+        let moved = (72. + step)..76.;
+        w.drag(marker(fraction(72.)), marker(fraction(moved.start)), cx);
         w.click("loop-marker", cx);
-        assert_eq!(view.read(cx).audio_loop_beats(), 72. ..76.);
-        let bounds = w.find("timeline-ruler").bounds();
-        let p = ruler_at(w, (75.75 - 64.) / 32.);
-        w.click_at("timeline-ruler", p - bounds.origin, cx);
+        assert_eq!(view.read(cx).audio_loop_beats(), moved);
+        seek_ruler(w, cx, fraction(75.75));
         assert_eq!(view.read(cx).transport.beat, 75.75);
         w.click("loop", cx);
         w.click("play", cx);
+        moved
     });
     render(&mut output, 12_000);
-    awaiting_playback(cx, h, &view, 72.25).await;
+    awaiting_playback(cx, h, &view, moved_loop.start + 0.25).await;
     let selected = cx.update(|cx| {
         view.read(cx)
             .audio
@@ -883,18 +885,18 @@ async fn audio_loop_after_bar_sixteen_survives_panel_and_theme_changes(cx: &mut 
     choose_view(cx, h, "Light theme").await;
     assert!(!cx.update(|cx| crate::theme::dark(cx)));
     render(&mut output, 6000);
-    awaiting_playback(cx, h, &view, 72.5).await;
+    awaiting_playback(cx, h, &view, moved_loop.start + 0.5).await;
     cx.update(|cx| {
         let app = view.read(cx);
         assert!(app.transport.playing && app.transport.looping);
-        assert_eq!(app.audio_loop_beats(), 72. ..76.);
+        assert_eq!(app.audio_loop_beats(), moved_loop);
         assert_eq!(app.audio.as_ref().unwrap().status.selected, selected);
     });
     act(cx, h, |w, cx| {
         w.press("space", cx);
         assert!(!view.read(cx).transport.playing);
         assert!(view.read(cx).transport.looping);
-        assert_eq!(view.read(cx).audio_loop_beats(), 72. ..76.);
+        assert_eq!(view.read(cx).audio_loop_beats(), moved_loop);
         assert_eq!(
             view.read(cx).audio.as_ref().unwrap().status.selected,
             selected
@@ -1359,7 +1361,8 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
                     if let Some(control) = w.try_find(id) {
                         assert!(
                             control.visible() && control.bounds().right() <= px(width),
-                            "{id}"
+                            "{id} at {width}×{height}: {:?}",
+                            control.bounds()
                         );
                         assert!(control.bounds().top() >= transport.top(), "{id}");
                     }
@@ -1563,9 +1566,14 @@ async fn scrolled_and_resized_drop_preserves_lane_and_bar_coordinates(cx: &mut T
         assert_eq!(first, w.find("mix-next").bounds());
         w.click("mix-previous", cx);
     });
+    let target_row = 12;
     let (first, target, last) = cx.update(|cx| {
         let clips = view.read(cx).session.clips();
-        (clips[0].channel(), clips[12].channel(), clips[17].channel())
+        (
+            clips[0].channel(),
+            clips[target_row].channel(),
+            clips[17].channel(),
+        )
     });
     act(cx, h, |w, cx| {
         w.click(format!("header-name-{first:?}"), cx);
@@ -1589,15 +1597,18 @@ async fn scrolled_and_resized_drop_preserves_lane_and_bar_coordinates(cx: &mut T
             w.find(format!("header-name-{first:?}")).focused(),
             Some(true)
         );
+        let scroll = w.find("timeline-scroll").bounds();
+        let lane = w.find(format!("timeline-lane-{first:?}")).bounds();
+        let distance = lane.center().y + lane.size.height * target_row as f32 - scroll.center().y;
         w.scroll(
             "timeline-scroll",
-            ScrollDelta::Pixels(point(px(0.), px(-520.))),
+            ScrollDelta::Pixels(point(px(0.), -distance)),
             cx,
         );
         w.simulate_next_frame(cx);
         w.render_frame(cx);
         assert!(w.find(format!("timeline-lane-{target:?}")).visible());
-        assert!(w.try_find("timeline-lane-Audio(0)").is_none());
+        assert!(w.try_find(format!("timeline-lane-{first:?}")).is_none());
         w.press("space", cx);
         assert!(view.read(cx).transport.playing);
         w.press("space", cx);
@@ -1605,9 +1616,14 @@ async fn scrolled_and_resized_drop_preserves_lane_and_bar_coordinates(cx: &mut T
     });
     cx.simulate_window_resize(h, size(px(1320.), px(800.)));
     act(cx, h, |w, cx| {
+        let height = w
+            .find(format!("timeline-lane-{target:?}"))
+            .bounds()
+            .size
+            .height;
         w.scroll(
             "timeline-scroll",
-            ScrollDelta::Pixels(point(px(0.), px(-180.))),
+            ScrollDelta::Pixels(point(px(0.), -height)),
             cx,
         );
         w.simulate_next_frame(cx);
@@ -1965,6 +1981,7 @@ async fn seeking_a_sparse_long_wav_shows_hours_without_consuming_frames(cx: &mut
     let path = signal_wav(dir.path(), "Long.wav", 8_000, 8_000 * 3604, None);
     let (h, view) = open(cx).await;
     import_at_start(cx, h, &view, path).await;
+    choose_view(cx, h, "Overview").await;
     act(cx, h, |w, cx| {
         // The overview pans by full-song coordinates. The ruler still owns seeking.
         let overview = w.find("timeline-overview").bounds();

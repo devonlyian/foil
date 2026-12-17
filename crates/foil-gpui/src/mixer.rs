@@ -1338,6 +1338,8 @@ impl FoilApp {
             );
         }
         column()
+            .id("inspector-panel")
+            .test_support()
             .size_full()
             .min_h_0()
             .bg(colors.panel)

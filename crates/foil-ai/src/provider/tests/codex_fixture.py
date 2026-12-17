@@ -25,7 +25,8 @@ for line in sys.stdin:
     method = msg.get('method')
     msg_id = msg.get('id')
     p = msg.get('params', {})
-    with open(trace, 'a', encoding='utf-8') as log:
+    # Tests match "method\n"; text mode would write CRLF on Windows.
+    with open(trace, 'a', encoding='utf-8', newline='\n') as log:
         log.write((method or 'denial') + '\n')
     assert 'jsonrpc' not in msg
     if method == 'initialize':

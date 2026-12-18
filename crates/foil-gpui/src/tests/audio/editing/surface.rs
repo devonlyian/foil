@@ -152,6 +152,10 @@ async fn track_column_releases_mute_and_lane_arrows_scroll(cx: &mut TestAppConte
         let app = view.read(cx);
         assert!(!app.session.any_source_muted());
         assert_eq!(app.session.history().past().len(), edits + 1);
+        w.click("unmute-all", cx);
+        let app = view.read(cx);
+        assert_eq!(app.session.muted_sources(), vec![tracks[0], tracks[2]]);
+        assert_eq!(app.session.history().past().len(), edits + 2);
     });
     act(cx, h, |w, cx| {
         let revision = view.read(cx).session.revision();

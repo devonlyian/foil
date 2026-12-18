@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     demo,
-    history::{DecisionEdit, Edit, History, ReleasedSwitches, Switch},
+    history::{DecisionEdit, Edit, History, Switch},
     review::{self, Block, Decision, Proposal, Status},
     time::{MIDI_PPQ, TICKS_PER_SECOND, TempoMap, Time},
 };
@@ -643,14 +643,52 @@ impl Session {
     pub fn any_source_muted(&self) -> bool {
         self.mix.muted.iter().any(|id| id.is_source())
     }
+    pub fn muted_sources(&self) -> Vec<ChannelId> {
+        self.switched_sources(&self.mix.muted).collect()
+    }
     pub fn solo(&self, id: ChannelId) -> bool {
         self.mix.solo.contains(&id)
     }
     pub fn any_source_solo(&self) -> bool {
         self.mix.solo.iter().any(|id| id.is_source())
     }
+    pub fn soloed_sources(&self) -> Vec<ChannelId> {
+        self.switched_sources(&self.mix.solo).collect()
+    }
+    fn switched_sources(&self, switched: &BTreeSet<ChannelId>) -> impl Iterator<Item = ChannelId> {
+        self.channels()
+            .iter()
+            .map(Channel::id)
+            .filter(move |id| id.is_source() && switched.contains(id))
+    }
     pub fn bypassed(&self, id: ChannelId, d: DeviceId) -> bool {
         self.mix.bypassed.contains(&(id, d))
+    }
+    pub fn has_inserts(&self) -> bool {
+        self.channels().iter().any(|c| !c.inserts().is_empty())
+    }
+    pub fn active_inserts(&self) -> Vec<(ChannelId, DeviceId)> {
+        self.active_insert_ids().collect()
+    }
+    fn active_insert_ids(&self) -> impl Iterator<Item = (ChannelId, DeviceId)> {
+        self.channels().iter().flat_map(move |c| {
+            let id = c.id();
+            c.inserts()
+                .iter()
+                .copied()
+                .filter(move |&d| !self.bypassed(id, d))
+                .map(move |d| (id, d))
+        })
+    }
+    fn switch_state(&self, switch: Switch) -> Option<bool> {
+        match switch {
+            Switch::Mute(c) if self.channel(c).is_some() => Some(self.muted(c)),
+            Switch::Solo(c) if c.is_source() && self.channel(c).is_some() => Some(self.solo(c)),
+            Switch::Bypass(c, d) if self.channel(c).is_some_and(|c| c.inserts().contains(&d)) => {
+                Some(self.bypassed(c, d))
+            }
+            _ => None,
+        }
     }
     pub fn dirty(&self) -> bool {
         if self.is_demo() {
@@ -869,6 +907,8 @@ pub enum Command {
     ClearMute,
     ClearSolo,
     Bypass(ChannelId, DeviceId),
+    BypassAllInserts,
+    SetSwitches(Arc<[Switch]>, bool),
     Routing(RoutingEdit),
     ApplySelected,
     Discard,
@@ -1090,40 +1130,53 @@ impl Session {
             ApproveMidi(approval) => {
                 Edit::ApprovedMidi(Arc::new(self.prepare_approved_midi(&approval)?))
             }
-            Mute(c) if self.channel(c).is_some() => Edit::Toggle {
-                switch: Switch::Mute(c),
-                before: self.muted(c),
-            },
-            Solo(c) if c.is_source() && self.channel(c).is_some() => Edit::Toggle {
-                switch: Switch::Solo(c),
-                before: self.solo(c),
-            },
-            ClearMute | ClearSolo => {
-                let mute = matches!(command, ClearMute);
-                let channels: Vec<_> = self
-                    .channels()
-                    .iter()
-                    .map(Channel::id)
-                    .filter(|&id| {
-                        id.is_source() && if mute { self.muted(id) } else { self.solo(id) }
-                    })
+            Mute(_) | Solo(_) | Bypass(..) => {
+                let switch = match command {
+                    Mute(c) => Switch::Mute(c),
+                    Solo(c) => Switch::Solo(c),
+                    Bypass(c, d) => Switch::Bypass(c, d),
+                    _ => unreachable!(),
+                };
+                let before = self.switch_state(switch).ok_or(EditError::Invalid)?;
+                Edit::Toggle { switch, before }
+            }
+            ClearMute => {
+                let switches: Vec<_> = self
+                    .switched_sources(&self.mix.muted)
+                    .map(Switch::Mute)
                     .collect();
-                if channels.is_empty() {
-                    return Ok(());
-                }
-                Edit::Release(Arc::new(if mute {
-                    ReleasedSwitches::Mute(channels)
-                } else {
-                    ReleasedSwitches::Solo(channels)
-                }))
+                return self.execute_switches(switches, false);
             }
-            Bypass(c, d) if self.channel(c).is_some_and(|c| c.inserts.contains(&d)) => {
-                Edit::Toggle {
-                    switch: Switch::Bypass(c, d),
-                    before: self.bypassed(c, d),
-                }
+            ClearSolo => {
+                let switches: Vec<_> = self
+                    .switched_sources(&self.mix.solo)
+                    .map(Switch::Solo)
+                    .collect();
+                return self.execute_switches(switches, false);
             }
-            Mute(_) | Solo(_) | Bypass(..) => return Err(EditError::Invalid),
+            BypassAllInserts => {
+                let switches: Vec<_> = self
+                    .active_insert_ids()
+                    .map(|(c, d)| Switch::Bypass(c, d))
+                    .collect();
+                return self.execute_switches(switches, true);
+            }
+            SetSwitches(switches, on) => {
+                let mut seen = HashSet::new();
+                let mut changes =
+                    |switch| self.switch_state(switch) == Some(!on) && seen.insert(switch);
+                let mut remaining = switches.iter().copied();
+                // Reuse the supplied slice when every switch changes.
+                if let Some(first_skipped) = remaining.position(|switch| !changes(switch)) {
+                    let switches: Vec<_> = switches[..first_skipped]
+                        .iter()
+                        .copied()
+                        .chain(remaining.filter(|&switch| changes(switch)))
+                        .collect();
+                    return self.execute_switches(switches, on);
+                }
+                return self.execute_switches(switches, on);
+            }
             Routing(edit) => {
                 let Some(delta) = self.prepare_routing(edit)? else {
                     return Ok(());
@@ -1207,6 +1260,22 @@ impl Session {
                 }
             }
         };
+        self.push_edit(edit)
+    }
+    fn execute_switches(
+        &mut self,
+        switches: impl AsRef<[Switch]> + Into<Arc<[Switch]>>,
+        on: bool,
+    ) -> Result<(), EditError> {
+        if switches.as_ref().is_empty() {
+            return Ok(());
+        }
+        self.push_edit(Edit::Switches {
+            switches: switches.into(),
+            on,
+        })
+    }
+    fn push_edit(&mut self, edit: Edit) -> Result<(), EditError> {
         let revision = self.revision.checked_add(1).ok_or(EditError::Exhausted)?;
         self.write(&edit, true);
         self.history.push(edit);
@@ -1247,15 +1316,10 @@ impl Session {
             Edit::Toggle { switch, before } => {
                 set_switch(Arc::make_mut(&mut self.mix), *switch, forward != *before);
             }
-            Edit::Release(release) => {
-                let (channels, switch): (&[ChannelId], fn(ChannelId) -> Switch) =
-                    match release.as_ref() {
-                        ReleasedSwitches::Mute(channels) => (channels, Switch::Mute),
-                        ReleasedSwitches::Solo(channels) => (channels, Switch::Solo),
-                    };
+            Edit::Switches { switches, on } => {
                 let mix = Arc::make_mut(&mut self.mix);
-                for &id in channels {
-                    set_switch(mix, switch(id), !forward);
+                for &switch in switches.iter() {
+                    set_switch(mix, switch, forward == *on);
                 }
             }
             Edit::Batch { status, changes } => {

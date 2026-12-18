@@ -3,7 +3,7 @@ use super::{Locale, Message, Notice, display_path, sentence};
 use std::borrow::Cow;
 
 use foil_project::{
-    history::{Edit, ReleasedSwitches, Switch},
+    history::{Edit, Switch},
     review::Status,
     session::{
         Channel, ChannelId, ClipId, DeviceId, Param, Session,
@@ -337,14 +337,18 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 }
             }
         }
-        Edit::Release(release) => match release.as_ref() {
-            ReleasedSwitches::Mute(_) => {
-                sentence!(locale, "Unmute all tracks", "모든 트랙 뮤트 해제")
+        Edit::Switches { switches, on } => match (switches[0], *on) {
+            (Switch::Mute(_), false) => Message::new("Unmute all tracks", "모든 트랙 뮤트 해제"),
+            (Switch::Mute(_), true) => Message::new("Restore track mutes", "트랙 뮤트 복원"),
+            (Switch::Solo(_), false) => Message::new("Unsolo all tracks", "모든 트랙 솔로 해제"),
+            (Switch::Solo(_), true) => Message::new("Restore track solos", "트랙 솔로 복원"),
+            (Switch::Bypass(..), true) => {
+                Message::new("Deactivate all inserts", "모든 인서트 비활성화")
             }
-            ReleasedSwitches::Solo(_) => {
-                sentence!(locale, "Unsolo all tracks", "모든 트랙 솔로 해제")
-            }
-        },
+            (Switch::Bypass(..), false) => Message::new("Reactivate inserts", "인서트 다시 활성화"),
+        }
+        .in_locale(locale)
+        .into(),
         Edit::Batch { status, changes } => {
             let verb = if *status == Status::Applied {
                 Message::new("Apply", "적용").in_locale(locale)

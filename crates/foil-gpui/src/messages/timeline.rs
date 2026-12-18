@@ -12,8 +12,10 @@ pub(crate) const PAN_EARLIER: Message = Message::new("Scroll left", "왼쪽으�
 pub(crate) const PAN_LATER: Message = Message::new("Scroll right", "오른쪽으로 스크롤");
 pub(crate) const TRACKS_UP: Message = Message::new("Scroll tracks up", "트랙 위로 스크롤");
 pub(crate) const TRACKS_DOWN: Message = Message::new("Scroll tracks down", "트랙 아래로 스크롤");
-pub(crate) const UNMUTE_ALL: Message = Message::new("Unmute all tracks", "모든 트랙 뮤트 해제");
-pub(crate) const UNSOLO_ALL: Message = Message::new("Unsolo all tracks", "모든 트랙 솔로 해제");
+pub(crate) const GLOBAL_MUTE: Message = Message::new("Global mute", "전체 뮤트");
+pub(crate) const GLOBAL_SOLO: Message = Message::new("Global solo", "전체 솔로");
+pub(crate) const ACTIVATE_ALL_INSERTS: Message =
+    Message::new("Activate all inserts", "모든 인서트 활성화");
 pub(crate) const WAVEFORM_ZOOM: Message = Message::new("Waveform zoom", "파형 확대");
 pub(crate) const WAVEFORM_ZOOM_DRAG: Message = Message::new(
     "Drag up or down to enlarge waveforms without changing the audio",

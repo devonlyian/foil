@@ -99,6 +99,35 @@ fn open_inserts(w: &mut Window, cx: &mut App, id: ChannelId) {
 }
 
 #[gpui_kit::test]
+async fn activate_all_inserts_restores_only_the_inserts_it_turned_off(cx: &mut TestAppContext) {
+    let (h, view) = unavailable_audio(cx).await;
+    let track = add_track(cx, h, &view);
+    let off = add_insert(cx, h, &view, track, "Already off");
+    let running = add_insert(cx, h, &view, track, "Running");
+    let master = add_insert(cx, h, &view, ChannelId::Master, "Master filter");
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            app.execute(Command::Bypass(track, off), w, cx)
+        });
+        let edits = view.read(cx).session.history().past().len();
+        assert_eq!(w.find("activate-all-inserts").checked(), Some(true));
+        w.click("activate-all-inserts", cx);
+        let app = view.read(cx);
+        assert!(app.session.active_inserts().is_empty());
+        assert_eq!(app.session.history().past().len(), edits + 1);
+        assert_eq!(w.find("activate-all-inserts").checked(), Some(false));
+        w.click("activate-all-inserts", cx);
+        let app = view.read(cx);
+        assert_eq!(
+            app.session.active_inserts(),
+            vec![(track, running), (ChannelId::Master, master)]
+        );
+        assert!(app.session.bypassed(track, off));
+        assert_eq!(app.session.history().past().len(), edits + 2);
+    });
+}
+
+#[gpui_kit::test]
 async fn routing_slot_moves_bypasses_and_removes_with_one_undo_each(cx: &mut TestAppContext) {
     let (h, view) = unavailable_audio(cx).await;
     let track = add_track(cx, h, &view);

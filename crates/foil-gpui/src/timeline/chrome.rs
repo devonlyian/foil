@@ -14,6 +14,7 @@ use crate::{
     messages::{Locale, clip_edit as edit_copy},
     theme::BODY_SIZE,
 };
+use foil_project::{history::Switch, session::DeviceId};
 
 const ARROW_WIDTH: f32 = 22.;
 const ZOOM_WIDTH: f32 = 102.;
@@ -181,6 +182,9 @@ pub(super) struct ArrangeStrip {
     waveform_focus: FocusHandle,
     waveform_zoom: usize,
     waveform_grab: Option<WaveformGrab>,
+    released_mutes: Vec<ChannelId>,
+    released_solos: Vec<ChannelId>,
+    suspended_inserts: Vec<(ChannelId, DeviceId)>,
 }
 
 impl ArrangeStrip {
@@ -197,6 +201,9 @@ impl ArrangeStrip {
             waveform_focus: cx.focus_handle().tab_stop(true),
             waveform_zoom: 0,
             waveform_grab: None,
+            released_mutes: Vec::new(),
+            released_solos: Vec::new(),
+            suspended_inserts: Vec::new(),
         }
     }
 
@@ -277,6 +284,7 @@ impl FoilApp {
                     .border_color(p.gutter_edge)
                     .child(self.global_switch(false, cx))
                     .child(self.global_switch(true, cx))
+                    .child(self.inserts_switch(cx))
                     .child(div().flex_1().min_w_0())
                     .when_some(self.clip_edit.as_ref(), |r, editing| {
                         r.child(self.track_height_menu(l, cx))
@@ -432,28 +440,27 @@ impl FoilApp {
             })
     }
 
-    /// Studio Pro's track-column M/S: lit while any track is muted or soloed, click releases all.
+    /// Studio Pro's Global Mute/Solo: lit while any track is muted or soloed. A click releases
+    /// them all; the next click restores exactly the tracks it released.
     fn global_switch(&self, solo: bool, cx: &mut Context<Self>) -> Button {
         let p = palette(cx);
-        let (id, glyph, label, active, fill, ink, command) = if solo {
+        let (id, glyph, label, active, fill, ink) = if solo {
             (
                 "unsolo-all",
                 "S",
-                m::UNSOLO_ALL.text(cx),
+                m::GLOBAL_SOLO.text(cx),
                 self.session.any_source_solo(),
                 p.solo,
                 p.on_signal,
-                Command::ClearSolo,
             )
         } else {
             (
                 "unmute-all",
                 "M",
-                m::UNMUTE_ALL.text(cx),
+                m::GLOBAL_MUTE.text(cx),
                 self.session.any_source_muted(),
                 p.danger,
                 p.on_danger,
-                Command::ClearMute,
             )
         };
         strip_button(id, if active { ink } else { p.text }, p, cx)
@@ -469,7 +476,122 @@ impl FoilApp {
             .toggled(active)
             .selected(active)
             .disabled(self.recording_busy())
-            .on_click(cx.listener(move |app, _, w, cx| app.execute(command.clone(), w, cx)))
+            .on_click(cx.listener(move |app, _, w, cx| app.toggle_global_switch(solo, w, cx)))
+    }
+
+    fn toggle_global_switch(&mut self, solo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let active = if solo {
+            self.session.any_source_solo()
+        } else {
+            self.session.any_source_muted()
+        };
+        if active {
+            let released = if solo {
+                self.session.soloed_sources()
+            } else {
+                self.session.muted_sources()
+            };
+            let revision = self.session.revision();
+            self.execute(
+                if solo {
+                    Command::ClearSolo
+                } else {
+                    Command::ClearMute
+                },
+                window,
+                cx,
+            );
+            if self.session.revision() != revision {
+                let memory = if solo {
+                    &mut self.time.chrome.released_solos
+                } else {
+                    &mut self.time.chrome.released_mutes
+                };
+                *memory = released;
+            }
+            return;
+        }
+        let released = std::mem::take(if solo {
+            &mut self.time.chrome.released_solos
+        } else {
+            &mut self.time.chrome.released_mutes
+        });
+        if released.is_empty() {
+            return;
+        }
+        let switches: Arc<[Switch]> = released
+            .into_iter()
+            .map(|id| {
+                if solo {
+                    Switch::Solo(id)
+                } else {
+                    Switch::Mute(id)
+                }
+            })
+            .collect();
+        self.execute(Command::SetSwitches(switches, true), window, cx);
+    }
+
+    /// Inserts the last "deactivate all" turned off and that are still off.
+    fn suspended_inserts(&self) -> bool {
+        self.time
+            .chrome
+            .suspended_inserts
+            .iter()
+            .any(|&(channel, device)| self.session.bypassed(channel, device))
+    }
+
+    /// Studio Pro's Activate All Inserts: blue while inserts run. A click deactivates every active
+    /// insert; the next click reactivates only those, so inserts already off stay off.
+    fn inserts_switch(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let suspended = self.suspended_inserts();
+        if !suspended && !self.session.has_inserts() {
+            return div()
+                .w(unit(GLOBAL_SWITCH_WIDTH))
+                .flex_none()
+                .border_r_1()
+                .border_color(p.arrange_strip_divider)
+                .into_any_element();
+        }
+        let label = m::ACTIVATE_ALL_INSERTS.text(cx);
+        strip_button(
+            "activate-all-inserts",
+            if suspended { p.toolbar_caret } else { p.accent },
+            p,
+            cx,
+        )
+        .w(unit(GLOBAL_SWITCH_WIDTH))
+        .h(unit(ARRANGE_STRIP_HEIGHT))
+        .border_r_1()
+        .border_color(p.arrange_strip_divider)
+        .child(StudioIcon::Power.icon().size(unit(14.)))
+        .tooltip(label)
+        .accessibility_label(label)
+        .toggled(!suspended)
+        .selected(!suspended)
+        .disabled(self.recording_busy())
+        .on_click(cx.listener(|app, _, w, cx| app.toggle_inserts(w, cx)))
+        .into_any_element()
+    }
+
+    fn toggle_inserts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.suspended_inserts() {
+            let switches: Arc<[Switch]> = std::mem::take(&mut self.time.chrome.suspended_inserts)
+                .into_iter()
+                .map(|(channel, device)| Switch::Bypass(channel, device))
+                .collect();
+            self.execute(Command::SetSwitches(switches, false), window, cx);
+            return;
+        }
+        let active = self.session.active_inserts();
+        let revision = self.session.revision();
+        self.execute(Command::BypassAllInserts, window, cx);
+        self.time.chrome.suspended_inserts = if self.session.revision() != revision {
+            active
+        } else {
+            Vec::new()
+        };
     }
 
     /// Studio Pro's vertical lane scroller: ▲, a thin thumb, ▼.

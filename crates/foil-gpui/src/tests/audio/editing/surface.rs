@@ -64,7 +64,7 @@ async fn arrange_strip_changes_the_view_without_editing_the_song(cx: &mut TestAp
         .await;
     act(cx, h, |w, cx| {
         let mut menu = w.within("popup-menu");
-        let item = menu.find_by_label("96").path().last().unwrap().clone();
+        let item = menu.find_by_label("Normal").path().last().unwrap().clone();
         menu.click(item, cx);
     });
     cx.run_until_parked();
@@ -87,7 +87,7 @@ async fn arrange_strip_changes_the_view_without_editing_the_song(cx: &mut TestAp
     cx.wait_for(h, TIMEOUT, |w, _| {
         w.find_all_by_role(gpui_kit::Role::Slider)
             .iter()
-            .any(|slider| slider.label() == Some("Track height · 96"))
+            .any(|slider| slider.label() == Some("Track height · Normal"))
     })
     .await;
     act(cx, h, |w, cx| {
@@ -99,6 +99,59 @@ async fn arrange_strip_changes_the_view_without_editing_the_song(cx: &mut TestAp
         let app = view.read(cx);
         assert_eq!(app.layout(w).lane, 128.);
         assert_eq!(app.session.revision(), revision);
+    });
+}
+
+#[gpui_kit::test]
+async fn track_column_releases_mute_and_lane_arrows_scroll(cx: &mut TestAppContext) {
+    let (h, view) = open(cx).await;
+    act(cx, h, |w, cx| {
+        for _ in 0..3 {
+            w.click("add-audio-track", cx);
+        }
+        assert_eq!(w.find("lanes-scroll-up").disabled(), Some(true));
+        w.click("track-height", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_some())
+        .await;
+    act(cx, h, |w, cx| {
+        let mut menu = w.within("popup-menu");
+        let item = menu.find_by_label("X-Large").path().last().unwrap().clone();
+        menu.click(item, cx);
+    });
+    cx.run_until_parked();
+    let tracks = act(cx, h, |w, cx| {
+        assert_eq!(
+            w.find("track-height").label(),
+            Some("Track height · X-Large")
+        );
+        let lane = view.read(cx).layout(w).lane;
+        let before = view.read(cx).lanes.offset().y;
+        w.click("lanes-scroll-down", cx);
+        assert_eq!(view.read(cx).lanes.offset().y, before - px(lane));
+        assert_ne!(w.find("lanes-scroll-up").disabled(), Some(true));
+        w.click("lanes-scroll-up", cx);
+        assert_eq!(view.read(cx).lanes.offset().y, before);
+        view.read(cx)
+            .session
+            .channels()
+            .iter()
+            .map(|channel| channel.id())
+            .filter(|id| id.is_source())
+            .collect::<Vec<_>>()
+    });
+    view.update(cx, |app, _| {
+        app.session.execute(Command::Mute(tracks[0])).unwrap();
+        app.session.execute(Command::Mute(tracks[2])).unwrap();
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        let edits = view.read(cx).session.history().past().len();
+        assert_eq!(w.find("unmute-all").checked(), Some(true));
+        w.click("unmute-all", cx);
+        let app = view.read(cx);
+        assert!(!app.session.any_source_muted());
+        assert_eq!(app.session.history().past().len(), edits + 1);
     });
 }
 

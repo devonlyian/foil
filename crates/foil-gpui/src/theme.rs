@@ -141,7 +141,6 @@ pub(crate) struct Palette {
     pub(crate) gutter: Hsla,
     pub(crate) gutter_edge: Hsla,
     pub(crate) gutter_grip: Hsla,
-    pub(crate) section: Hsla,
     pub(crate) footer: Hsla,
     /// Fill and bottom highlight of toolbar and bottom bar groups.
     pub(crate) group: Hsla,
@@ -256,7 +255,6 @@ static DARK: LazyLock<Palette> = LazyLock::new(|| Palette {
     gutter: color(0x212325),
     gutter_edge: color(0x0A0C0D),
     gutter_grip: color(0x3C678E),
-    section: color(0x222325),
     footer: color(0x373A3D),
     group: color(0x323538),
     group_highlight: color(0x585B5D),
@@ -322,7 +320,6 @@ static LIGHT: LazyLock<Palette> = LazyLock::new(|| Palette {
     gutter: color(0xD5D9E0),
     gutter_edge: color(0xB4BAC6),
     gutter_grip: color(0x525969),
-    section: color(0xD5D9E0),
     footer: color(0xE6E8EC),
     group: color(0xF7F8F9),
     group_highlight: color(0xFFFFFF),

@@ -1451,7 +1451,8 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
                     let name = w.find(format!("inspector-channel-{track:?}"));
                     assert!(header.visible() && name.visible());
                     assert_eq!(name.label(), Some("tone440_44k_mono extra long name"));
-                    assert!(name.bounds().left() - header.bounds().right() >= px(8.));
+                    // Studio Pro shows the track identity row below the Inspector header.
+                    assert!(name.bounds().top() >= header.bounds().bottom());
                     assert!(name.bounds().right() < w.find("timeline").bounds().left());
                 }
                 if view.read(cx).layout(w).show_dock {

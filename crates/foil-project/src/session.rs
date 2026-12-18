@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     demo,
-    history::{DecisionEdit, Edit, History, Switch},
+    history::{DecisionEdit, Edit, History, ReleasedSwitches, Switch},
     review::{self, Block, Decision, Proposal, Status},
     time::{MIDI_PPQ, TICKS_PER_SECOND, TempoMap, Time},
 };
@@ -640,8 +640,14 @@ impl Session {
     pub fn muted(&self, id: ChannelId) -> bool {
         self.mix.muted.contains(&id)
     }
+    pub fn any_source_muted(&self) -> bool {
+        self.mix.muted.iter().any(|id| id.is_source())
+    }
     pub fn solo(&self, id: ChannelId) -> bool {
         self.mix.solo.contains(&id)
+    }
+    pub fn any_source_solo(&self) -> bool {
+        self.mix.solo.iter().any(|id| id.is_source())
     }
     pub fn bypassed(&self, id: ChannelId, d: DeviceId) -> bool {
         self.mix.bypassed.contains(&(id, d))
@@ -860,6 +866,8 @@ pub enum Command {
     ApproveMidi(proposal::Approval),
     Mute(ChannelId),
     Solo(ChannelId),
+    ClearMute,
+    ClearSolo,
     Bypass(ChannelId, DeviceId),
     Routing(RoutingEdit),
     ApplySelected,
@@ -1090,6 +1098,25 @@ impl Session {
                 switch: Switch::Solo(c),
                 before: self.solo(c),
             },
+            ClearMute | ClearSolo => {
+                let mute = matches!(command, ClearMute);
+                let channels: Vec<_> = self
+                    .channels()
+                    .iter()
+                    .map(Channel::id)
+                    .filter(|&id| {
+                        id.is_source() && if mute { self.muted(id) } else { self.solo(id) }
+                    })
+                    .collect();
+                if channels.is_empty() {
+                    return Ok(());
+                }
+                Edit::Release(Arc::new(if mute {
+                    ReleasedSwitches::Mute(channels)
+                } else {
+                    ReleasedSwitches::Solo(channels)
+                }))
+            }
             Bypass(c, d) if self.channel(c).is_some_and(|c| c.inserts.contains(&d)) => {
                 Edit::Toggle {
                     switch: Switch::Bypass(c, d),
@@ -1187,13 +1214,21 @@ impl Session {
         Ok(())
     }
     fn write(&mut self, edit: &Edit, forward: bool) {
-        fn set<T: Ord>(set: &mut BTreeSet<T>, key: T, on: bool) {
-            if on {
-                set.insert(key);
-            } else {
-                set.remove(&key);
+        fn set_switch(mix: &mut Mix, switch: Switch, on: bool) {
+            fn set<T: Ord>(set: &mut BTreeSet<T>, key: T, on: bool) {
+                if on {
+                    set.insert(key);
+                } else {
+                    set.remove(&key);
+                }
+            }
+            match switch {
+                Switch::Mute(c) => set(&mut mix.muted, c, on),
+                Switch::Solo(c) => set(&mut mix.solo, c, on),
+                Switch::Bypass(c, d) => set(&mut mix.bypassed, (c, d), on),
             }
         }
+
         match edit {
             Edit::Value {
                 param,
@@ -1210,12 +1245,17 @@ impl Session {
                 }
             }
             Edit::Toggle { switch, before } => {
-                let on = forward != *before;
+                set_switch(Arc::make_mut(&mut self.mix), *switch, forward != *before);
+            }
+            Edit::Release(release) => {
+                let (channels, switch): (&[ChannelId], fn(ChannelId) -> Switch) =
+                    match release.as_ref() {
+                        ReleasedSwitches::Mute(channels) => (channels, Switch::Mute),
+                        ReleasedSwitches::Solo(channels) => (channels, Switch::Solo),
+                    };
                 let mix = Arc::make_mut(&mut self.mix);
-                match *switch {
-                    Switch::Mute(c) => set(&mut mix.muted, c, on),
-                    Switch::Solo(c) => set(&mut mix.solo, c, on),
-                    Switch::Bypass(c, d) => set(&mut mix.bypassed, (c, d), on),
+                for &id in channels {
+                    set_switch(mix, switch(id), !forward);
                 }
             }
             Edit::Batch { status, changes } => {

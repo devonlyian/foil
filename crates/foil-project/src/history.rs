@@ -30,6 +30,12 @@ impl DecisionEdit {
     }
 }
 
+#[derive(Debug)]
+pub enum ReleasedSwitches {
+    Mute(Vec<ChannelId>),
+    Solo(Vec<ChannelId>),
+}
+
 #[derive(Debug, Clone)]
 pub enum Edit {
     Value {
@@ -41,6 +47,7 @@ pub enum Edit {
         switch: Switch,
         before: bool,
     },
+    Release(Arc<ReleasedSwitches>),
     Batch {
         status: Status,
         changes: [Option<DecisionEdit>; 2],
@@ -147,7 +154,10 @@ impl History {
 
 #[cfg(test)]
 mod tests {
-    use crate::session::{ChannelId, Command, Param, Session};
+    use crate::session::{
+        ChannelId, Command, Param, Session,
+        routing::{AuKey, AuState, RoutingEdit, RoutingOp},
+    };
 
     #[test]
     fn undo_and_redo_cross_the_save_point_without_reusing_a_discarded_point() {
@@ -183,6 +193,94 @@ mod tests {
         session.execute(Command::Undo).unwrap();
         assert!(session.muted(ChannelId::Master));
         assert!(!session.dirty());
+    }
+
+    #[test]
+    fn clear_mute_releases_only_muted_sources_in_one_edit() {
+        let mut session = Session::empty();
+        for _ in 0..3 {
+            session.execute(Command::AddAudioTrack).unwrap();
+        }
+        let first = session.channels()[0].id();
+        let second = session.channels()[1].id();
+        let untouched = session.channels()[2].id();
+        let key = AuKey::new(
+            u32::from_be_bytes(*b"aufx"),
+            u32::from_be_bytes(*b"dely"),
+            u32::from_be_bytes(*b"appl"),
+        );
+        let unit = AuState::new(key, "Delay", 1, Default::default());
+        session
+            .execute(Command::Routing(RoutingEdit::new(
+                &session,
+                RoutingOp::AddReturn { source: None, unit },
+            )))
+            .unwrap();
+        let fx = session.channels()[3].id();
+        for id in [first, second, ChannelId::Master, fx] {
+            session.execute(Command::Mute(id)).unwrap();
+        }
+        assert!(session.any_source_muted());
+        let before = session.history().past().len();
+
+        session.execute(Command::ClearMute).unwrap();
+        assert!(!session.muted(first));
+        assert!(!session.muted(second));
+        assert!(session.muted(ChannelId::Master));
+        assert!(session.muted(fx));
+        assert!(!session.any_source_muted());
+        assert_eq!(session.history().past().len(), before + 1);
+
+        let revision = session.revision();
+        session.execute(Command::ClearMute).unwrap();
+        assert_eq!(session.revision(), revision);
+
+        session.execute(Command::Undo).unwrap();
+        assert!(session.muted(first));
+        assert!(session.muted(second));
+        assert!(!session.muted(untouched));
+        assert!(session.muted(ChannelId::Master));
+        assert!(session.muted(fx));
+
+        session.execute(Command::Redo).unwrap();
+        assert!(!session.any_source_muted());
+        assert!(session.muted(ChannelId::Master));
+        assert!(session.muted(fx));
+    }
+
+    #[test]
+    fn clear_solo_without_soloed_sources_preserves_revision_and_history() {
+        let mut session = Session::empty();
+        session.execute(Command::Mute(ChannelId::Master)).unwrap();
+        session.execute(Command::Undo).unwrap();
+        let revision = session.revision();
+
+        session.execute(Command::ClearSolo).unwrap();
+
+        assert_eq!(session.revision(), revision);
+        assert!(session.history().past().is_empty());
+        session.execute(Command::Redo).unwrap();
+        assert!(session.muted(ChannelId::Master));
+    }
+
+    #[test]
+    fn clear_solo_releases_both_tracks_in_one_undo_step() {
+        let mut session = Session::demo();
+        session.execute(Command::Solo(ChannelId::Vocal)).unwrap();
+        session.execute(Command::Solo(ChannelId::Piano)).unwrap();
+        assert!(session.any_source_solo());
+        let before = session.history().past().len();
+
+        session.execute(Command::ClearSolo).unwrap();
+        assert!(!session.solo(ChannelId::Vocal));
+        assert!(!session.solo(ChannelId::Piano));
+        assert!(!session.any_source_solo());
+        assert_eq!(session.history().past().len(), before + 1);
+
+        session.execute(Command::Undo).unwrap();
+        assert!(session.solo(ChannelId::Vocal));
+        assert!(session.solo(ChannelId::Piano));
+        assert!(!session.solo(ChannelId::Strings));
     }
 
     #[test]

@@ -657,11 +657,35 @@ mod tests {
             assert!(w.try_find("inspector-heading").is_none());
             w.press("f4", cx);
             assert!(w.find("inspector-heading").visible());
-            w.click("inspector-track", cx);
-            assert!(w.try_find("inspector-device-Vocal-Eq").is_none());
-            assert!(w.find("inspector-event").visible());
-            w.click("inspector-track", cx);
-            assert!(w.find("inspector-device-Vocal-Eq").visible());
+            w.click("timeline-clip-Take3", cx);
+            let event = "slider-inspector-take3-clip-gain";
+            let gain = "slider-inspector-vocal-gain";
+            let pan = "slider-inspector-vocal-pan";
+            let inserts = "inspector-device-Vocal-Eq";
+            assert!(w.find(event).visible());
+            assert!(w.find(gain).visible() && w.find(pan).visible());
+            assert_eq!(w.find("inspector-show-event").checked(), Some(true));
+            assert_eq!(w.find("inspector-show-channel").checked(), Some(true));
+
+            w.click("inspector-show-event", cx);
+            assert_eq!(w.find("inspector-show-event").checked(), Some(false));
+            assert!(w.try_find(event).is_none());
+            assert!(w.find(gain).visible() && w.find(pan).visible());
+            w.click("inspector-show-event", cx);
+            assert_eq!(w.find("inspector-show-event").checked(), Some(true));
+            assert!(w.find(event).visible());
+
+            w.click("inspector-show-channel", cx);
+            assert_eq!(w.find("inspector-show-channel").checked(), Some(false));
+            for control in [gain, pan, inserts] {
+                assert!(w.try_find(control).is_none());
+            }
+            assert!(w.find(event).visible());
+            w.click("inspector-show-channel", cx);
+            assert_eq!(w.find("inspector-show-channel").checked(), Some(true));
+            for control in [gain, pan, inserts] {
+                assert!(w.find(control).visible());
+            }
             w.click("history", cx);
             w.press("f5", cx);
             w.click("search", cx);

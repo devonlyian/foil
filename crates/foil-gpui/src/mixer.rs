@@ -1,6 +1,7 @@
 use crate::{
     adjustment::{Site, ratio},
-    arrange::{FoilApp, button, chrome_group, column, row},
+    app_assets::StudioIcon,
+    arrange::{FoilApp, button, chrome_group, column, row, toolbar_icon_button},
     layout::{
         Dock, FOOTER_OUTPUT_WIDTH, FOOTER_OUTPUT_WITH_BUTTON_WIDTH, Layout, MIN_MIX_STRIPS,
         MIX_OVERVIEW_HEIGHT, MIX_STRIP_WIDTH, PANEL_HEADER_HEIGHT,
@@ -120,16 +121,30 @@ struct Overlay {
     return_send: Option<FocusHandle>,
 }
 
-#[derive(Default)]
 pub(crate) struct Mixer {
     first: usize,
     wheel: f32,
     overview_folded: bool,
-    track_folded: bool,
-    event_folded: bool,
+    show_event: bool,
+    show_channel: bool,
     pub(crate) single_channel: bool,
     pub(crate) master_selected: bool,
     overlay: Option<Overlay>,
+}
+
+impl Default for Mixer {
+    fn default() -> Self {
+        Self {
+            first: 0,
+            wheel: 0.,
+            overview_folded: false,
+            show_event: true,
+            show_channel: true,
+            single_channel: false,
+            master_selected: false,
+            overlay: None,
+        }
+    }
 }
 
 impl Mixer {
@@ -1341,14 +1356,180 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = palette(cx);
-        let id = self.selected;
-        let Some(channel) = self.session.channel(id) else {
-            return div().into_any_element();
+        let event_toggle = inspector_toggle(
+            "inspector-show-event",
+            StudioIcon::InspectorEvent,
+            m::SHOW_EVENT_INSPECTOR.text(cx),
+            self.mixer.show_event,
+            cx,
+        )
+        .on_click(cx.listener(|app, _, _, cx| {
+            app.mixer.show_event = !app.mixer.show_event;
+            cx.notify();
+        }));
+        let channel_toggle = inspector_toggle(
+            "inspector-show-channel",
+            StudioIcon::InspectorChannel,
+            m::SHOW_CHANNEL_STRIP.text(cx),
+            self.mixer.show_channel,
+            cx,
+        )
+        .on_click(cx.listener(|app, _, _, cx| {
+            app.mixer.show_channel = !app.mixer.show_channel;
+            cx.notify();
+        }));
+        let panel = column()
+            .id("inspector-panel")
+            .test_support()
+            .size_full()
+            .min_h_0()
+            .bg(colors.panel)
+            .border_r_1()
+            .border_color(colors.hairline)
+            .child(
+                row()
+                    .flex_none()
+                    .h(unit(PANEL_HEADER_HEIGHT))
+                    .px_3()
+                    .gap_2()
+                    .justify_between()
+                    .bg(colors.header)
+                    .border_b_1()
+                    .border_color(colors.hairline)
+                    .child(
+                        div()
+                            .id("inspector-heading")
+                            .test_support()
+                            .role(Role::Heading)
+                            .aria_label(messages::INSPECTOR.text(cx))
+                            .min_w_0()
+                            .truncate()
+                            .font_family(TITLE)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(messages::INSPECTOR.text(cx)),
+                    )
+                    .child(
+                        row()
+                            .flex_none()
+                            .gap_1()
+                            .child(event_toggle)
+                            .child(channel_toggle),
+                    ),
+            );
+
+        let Some(channel) = self.selected_mixer_channel() else {
+            return panel
+                .child(
+                    div()
+                        .p_3()
+                        .text_center()
+                        .text_color(colors.secondary)
+                        .child(m::NO_TRACK_SELECTED.text(cx)),
+                )
+                .into_any_element();
         };
-        let eq = eq_row(self.session.review(self.transport.beat), id);
+        let id = channel.id();
         let name_id = channel_id("inspector-channel", id);
         let owner = keyed_focus(name_id.clone(), false, window, cx);
         let name = SharedString::from(channel.shared_name());
+        panel
+            .child(
+                row()
+                    .flex_none()
+                    .h_6()
+                    .px_3()
+                    .gap_2()
+                    .child(div().flex_none().w(unit(2.)).h_4().bg(colors.track(id).0))
+                    .child(
+                        div()
+                            .id(name_id)
+                            .test_support()
+                            .track_focus(&owner)
+                            .focus_visible(|d| d.bg(colors.selected).text_color(colors.ink))
+                            .role(Role::Label)
+                            .aria_label(name.clone())
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_xs()
+                            .tooltip({
+                                let name = name.clone();
+                                move |window, cx| Tooltip::new(name.clone()).build(window, cx)
+                            })
+                            .child(name),
+                    ),
+            )
+            .child(
+                column()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .id("inspector-scroll")
+                    .child(self.inspector_track_settings(channel, cx).px_3().py_1())
+                    .when(self.mixer.show_event, |body| {
+                        body.child(self.inspector_event(cx).px_3().py_1())
+                    })
+                    .when(self.mixer.show_channel, |body| {
+                        body.child(div().flex_1()).child(
+                            self.inspector_channel_strip(channel, &owner, window, cx)
+                                .px_3()
+                                .py_1(),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn inspector_track_settings(&self, channel: &Channel, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let id = channel.id();
+        let settings = column().flex_none().gap_2();
+        if self.session.is_demo() {
+            return settings.child(
+                row()
+                    .justify_between()
+                    .child(div().text_color(colors.secondary).child(channel.input()))
+                    .child(route_arrow(colors))
+                    .children(self.route_destination(id, cx)),
+            );
+        }
+        settings
+            .child(
+                div()
+                    .text_color(colors.secondary)
+                    .child(self.audio_route(channel)),
+            )
+            .when(channel.is_audio_track(), |settings| {
+                use crate::messages::recording as rec;
+                let route = self.recording.track(id).map_or_else(
+                    || rec::NO_ROUTE.text(cx).to_owned(),
+                    |mapping| rec::route(crate::messages::Locale::get(cx), mapping.route()),
+                );
+                settings.child(
+                    section(rec::RECORDING_INPUT.text(cx), colors)
+                        .child(div().text_color(colors.secondary).child(route))
+                        .child(
+                            button("inspector-recording-setup", rec::SETUP.text(cx))
+                                .tab_stop(true)
+                                .disabled(self.recording_busy())
+                                .on_click(cx.listener(move |app, _, w, cx| {
+                                    app.open_recording_setup(Some(id), w, cx)
+                                })),
+                        ),
+                )
+            })
+    }
+
+    fn inspector_channel_strip(
+        &self,
+        channel: &Channel,
+        owner: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let colors = palette(cx);
+        let id = channel.id();
+        let eq = eq_row(self.session.review(self.transport.beat), id);
         let mut routing = section(m::INSERTS.text(cx), colors);
         let demo = self.session.is_demo();
         for (ix, device) in channel.inserts().iter().copied().enumerate() {
@@ -1357,7 +1538,7 @@ impl FoilApp {
                     DeviceSite::Inspector,
                     channel,
                     device,
-                    Some(&owner),
+                    Some(owner),
                     window,
                     cx,
                 ));
@@ -1376,7 +1557,7 @@ impl FoilApp {
                             eq: None,
                             room_for_value: true,
                         },
-                        Some(&owner),
+                        Some(owner),
                         window,
                         cx,
                     ))
@@ -1401,43 +1582,24 @@ impl FoilApp {
                         DeviceSite::Inspector,
                         id,
                         destination,
-                        &owner,
+                        owner,
                         window,
                         cx,
                     ))
                 };
             }
         }
-        let mut content = column().gap_2();
-        let has_track = self.selected_mixer_channel().is_some();
-        if !has_track {
-            content = content.child(
-                div()
-                    .text_color(colors.secondary)
-                    .child(m::NO_TRACK_SELECTED.text(cx)),
-            );
-        } else if self.session.is_demo() {
-            content = content
-                .child(
-                    row()
-                        .justify_between()
-                        .child(div().text_color(colors.secondary).child(channel.input()))
-                        .child(route_arrow(colors))
-                        .children(self.route_destination(id, cx)),
-                )
+        let strip = column().flex_none().gap_2();
+        let strip = if demo {
+            strip
                 .child(routing.when(channel.inserts().is_empty(), |v| {
                     v.child(empty_slot(colors, cx))
                 }))
                 .child(sends.when(channel.sends().is_empty(), |v| {
                     v.child(empty_slot(colors, cx))
-                }));
+                }))
         } else {
-            content = content
-                .child(
-                    div()
-                        .text_color(colors.secondary)
-                        .child(self.audio_route(channel)),
-                )
+            strip
                 .child(self.effect_drop_region(
                     routing.child(self.rack_add(DeviceSite::Inspector, id, false, cx)),
                     EffectDestination::Insert(id),
@@ -1452,53 +1614,34 @@ impl FoilApp {
                 })
                 .when(matches!(id, ChannelId::Fx(_)), |panel| {
                     panel.child(self.remove_return(DeviceSite::Inspector, id, cx))
-                });
-            if channel.is_audio_track() {
-                use crate::messages::recording as rec;
-                let route = self.recording.track(id).map_or_else(
-                    || rec::NO_ROUTE.text(cx).to_owned(),
-                    |mapping| rec::route(crate::messages::Locale::get(cx), mapping.route()),
-                );
-                content = content.child(
-                    section(rec::RECORDING_INPUT.text(cx), colors)
-                        .child(div().text_color(colors.secondary).child(route))
-                        .child(
-                            button("inspector-recording-setup", rec::SETUP.text(cx))
-                                .tab_stop(true)
-                                .disabled(self.recording_busy())
-                                .on_click(cx.listener(move |app, _, w, cx| {
-                                    app.open_recording_setup(Some(id), w, cx)
-                                })),
-                        ),
-                );
-            }
-        }
-        let track = content.when(has_track, |content| {
-            content
-                .child(self.parameter_row(Site::Inspector, Param::Gain(id), m::GAIN.text(cx), cx))
-                .child(self.parameter_row(Site::Inspector, Param::Pan(id), m::PAN.text(cx), cx))
-                .when(!demo, |content| {
-                    let levels = self.audio.as_ref().map_or_else(
-                        || channel.levels(),
-                        |audio| {
-                            audio
-                                .meter(id)
-                                .sides
-                                .map(|side| m::finite_db(side.level_db))
-                        },
-                    );
-                    content.child(
-                        row()
-                            .gap_2()
-                            .child(self.channel_toggle("inspector", channel, false, cx))
-                            .when(id.is_source(), |row| {
-                                row.child(self.channel_toggle("inspector", channel, true, cx))
-                            })
-                            .child(div().h_6().child(meter(levels, [None; 2], colors))),
-                    )
                 })
-        });
-        let mut content = column().gap_2();
+        };
+        let levels = self.audio.as_ref().map_or_else(
+            || channel.levels(),
+            |audio| {
+                audio
+                    .meter(id)
+                    .sides
+                    .map(|side| m::finite_db(side.level_db))
+            },
+        );
+        strip
+            .child(self.parameter_row(Site::Inspector, Param::Gain(id), m::GAIN.text(cx), cx))
+            .child(self.parameter_row(Site::Inspector, Param::Pan(id), m::PAN.text(cx), cx))
+            .child(
+                row()
+                    .gap_2()
+                    .child(self.channel_toggle("inspector", channel, false, cx))
+                    .when(id.is_source(), |row| {
+                        row.child(self.channel_toggle("inspector", channel, true, cx))
+                    })
+                    .child(div().h_6().child(meter(levels, [None; 2], colors))),
+            )
+    }
+
+    fn inspector_event(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let content = column().flex_none().gap_2();
         let clip_selection = self
             .clip_edit
             .as_ref()
@@ -1506,7 +1649,7 @@ impl FoilApp {
         if let Some(Selection::Range { tracks, time }) = clip_selection {
             let (count, bounds) =
                 m::time_range(crate::messages::Locale::get(cx), tracks.len(), time);
-            content = content.child(
+            content.child(
                 section(m::TIME_RANGE.text(cx), colors).child(
                     column()
                         .id("inspector-time-range")
@@ -1517,7 +1660,7 @@ impl FoilApp {
                         .child(count)
                         .child(div().font_family(MONO).child(bounds)),
                 ),
-            );
+            )
         } else if let Some(clip) = self.selected_clip() {
             let beats = clip.beat_range(self.session.tempo());
             let value = if clip.is_audio() {
@@ -1525,7 +1668,7 @@ impl FoilApp {
             } else {
                 editor::VELOCITY_SCALE.text(cx)
             };
-            content = content.child(
+            content.child(
                 section(m::CLIP.text(cx), colors)
                     .child(key_value(
                         clip.shared_name(),
@@ -1583,106 +1726,14 @@ impl FoilApp {
                     })
                     .child(self.parameter_row(Site::Inspector, clip.param(), value, cx))
                     .children(self.fade_properties(clip, &cx.weak_entity(), cx)),
-            );
+            )
         } else {
-            let label = if self.time.first_clip(id).is_some() {
-                m::NO_CLIP_SELECTED.text(cx)
-            } else {
-                m::NO_CLIP.text(cx)
-            };
-            content = content.child(
-                section(m::CLIP.text(cx), colors)
-                    .child(div().text_color(colors.secondary).child(label)),
-            );
+            content.child(
+                div()
+                    .text_color(colors.secondary)
+                    .child(m::NO_EVENT_SELECTED.text(cx)),
+            )
         }
-        column()
-            .id("inspector-panel")
-            .test_support()
-            .size_full()
-            .min_h_0()
-            .bg(colors.panel)
-            .border_r_1()
-            .border_color(colors.hairline)
-            .child(
-                row()
-                    .flex_none()
-                    .h(unit(PANEL_HEADER_HEIGHT))
-                    .px_3()
-                    .gap_2()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(colors.hairline)
-                    .child(
-                        div()
-                            .id("inspector-heading")
-                            .test_support()
-                            .role(Role::Heading)
-                            .aria_label(messages::INSPECTOR.text(cx))
-                            .flex_none()
-                            .font_family(TITLE)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(messages::INSPECTOR.text(cx)),
-                    )
-                    .when(has_track, |header| {
-                        header.child(
-                            div()
-                                .id(name_id)
-                                .test_support()
-                                .track_focus(&owner)
-                                .focus_visible(|d| d.bg(colors.selected).text_color(colors.ink))
-                                .role(Role::Label)
-                                .aria_label(name.clone())
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_xs()
-                                .tooltip({
-                                    let name = name.clone();
-                                    move |window, cx| Tooltip::new(name.clone()).build(window, cx)
-                                })
-                                .child(name),
-                        )
-                    }),
-            )
-            .child(
-                column()
-                    .gap_1()
-                    .child(
-                        inspector_disclosure(
-                            "inspector-track",
-                            m::TRACK.text(cx),
-                            self.mixer.track_folded,
-                            colors,
-                        )
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.mixer.track_folded = !app.mixer.track_folded;
-                            cx.notify();
-                        })),
-                    )
-                    .when(!self.mixer.track_folded, |body| {
-                        body.child(track.px_3().py_1())
-                    })
-                    .child(
-                        inspector_disclosure(
-                            "inspector-event",
-                            m::EVENT.text(cx),
-                            self.mixer.event_folded,
-                            colors,
-                        )
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.mixer.event_folded = !app.mixer.event_folded;
-                            cx.notify();
-                        })),
-                    )
-                    .when(!self.mixer.event_folded, |body| {
-                        body.child(content.px_3().py_1())
-                    })
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .id("inspector-scroll"),
-            )
-            .into_any_element()
     }
 
     fn parameter_row(&self, site: Site, param: Param, label: &str, cx: &mut Context<Self>) -> Div {
@@ -2379,23 +2430,25 @@ pub(crate) fn icon_button(
         .tooltip(name)
 }
 
-fn inspector_disclosure(
+fn inspector_toggle(
     id: &'static str,
+    icon: StudioIcon,
     label: &'static str,
-    folded: bool,
-    colors: Palette,
+    show: bool,
+    cx: &App,
 ) -> Button {
-    button(id, label)
-        .w_full()
-        .justify_start()
+    let colors = palette(cx);
+    toolbar_icon_button(id, icon, label, cx)
+        .size_6()
+        .p_0()
+        .bg(colors.header)
         .tab_stop(true)
-        .px_2()
-        .bg(colors.section)
-        .aria_expanded(!folded)
-        .icon(if folded {
-            IconName::ChevronRight
+        .selected(show)
+        .toggled(show)
+        .text_color(if show {
+            colors.tool_selected_icon
         } else {
-            IconName::ChevronDown
+            colors.secondary
         })
 }
 

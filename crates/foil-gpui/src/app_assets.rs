@@ -43,6 +43,8 @@ studio_icons! {
     AddTrack => "add-track",
     ScrollLeft => "scroll-left",
     ScrollRight => "scroll-right",
+    ScrollUp => "scroll-up",
+    ScrollDown => "scroll-down",
     LaneHeight => "lane-height",
     Overflow => "overflow",
     Inspector => "inspector",
@@ -69,6 +71,8 @@ studio_icons! {
     Search => "search",
     Alert => "alert",
     Power => "power",
+    InspectorEvent => "inspector-event",
+    InspectorChannel => "inspector-channel",
 }
 
 pub(crate) struct FoilAssets;

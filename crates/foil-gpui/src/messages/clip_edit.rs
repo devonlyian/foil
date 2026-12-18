@@ -47,8 +47,20 @@ pub(crate) const REPLACE_RANGE: Message = Message::new(
 pub(crate) const CANCEL: Message = Message::new("Cancel", "취소");
 pub(crate) const REPLACE: Message = Message::new("Replace", "교체");
 
-pub(crate) fn track_height(locale: Locale, height: f32) -> String {
-    sentence!(locale, "Track height · {height}", "트랙 높이 · {height}")
+/// Track size names in `Panels::LANE_HEIGHTS` order, as in Studio Pro.
+pub(crate) const TRACK_SIZES: [Message; 8] = [
+    Message::new("Minimal", "미니멀"),
+    Message::new("Overview", "오버뷰"),
+    Message::new("Tiny", "극소"),
+    Message::new("Small", "스몰"),
+    Message::new("Normal", "노멀"),
+    Message::new("Medium", "중간"),
+    Message::new("Large", "라지"),
+    Message::new("X-Large", "X-라지"),
+];
+
+pub(crate) fn track_height(locale: Locale, size: &str) -> String {
+    sentence!(locale, "Track height · {size}", "트랙 높이 · {size}")
 }
 
 pub(crate) fn actions(locale: Locale, tool: &str) -> String {

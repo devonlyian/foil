@@ -3,7 +3,7 @@ use super::{Locale, Message, Notice, display_path, sentence};
 use std::borrow::Cow;
 
 use foil_project::{
-    history::{Edit, Switch},
+    history::{Edit, ReleasedSwitches, Switch},
     review::Status,
     session::{
         Channel, ChannelId, ClipId, DeviceId, Param, Session,
@@ -337,6 +337,14 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 }
             }
         }
+        Edit::Release(release) => match release.as_ref() {
+            ReleasedSwitches::Mute(_) => {
+                sentence!(locale, "Unmute all tracks", "모든 트랙 뮤트 해제")
+            }
+            ReleasedSwitches::Solo(_) => {
+                sentence!(locale, "Unsolo all tracks", "모든 트랙 솔로 해제")
+            }
+        },
         Edit::Batch { status, changes } => {
             let verb = if *status == Status::Applied {
                 Message::new("Apply", "적용").in_locale(locale)

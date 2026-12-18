@@ -10,6 +10,10 @@ use super::clip_edit::{REPLACE, SNAP};
 pub(crate) const SCROLL: Message = Message::new("Timeline scroll", "타임라인 스크롤");
 pub(crate) const PAN_EARLIER: Message = Message::new("Scroll left", "왼쪽으로 스크롤");
 pub(crate) const PAN_LATER: Message = Message::new("Scroll right", "오른쪽으로 스크롤");
+pub(crate) const TRACKS_UP: Message = Message::new("Scroll tracks up", "트랙 위로 스크롤");
+pub(crate) const TRACKS_DOWN: Message = Message::new("Scroll tracks down", "트랙 아래로 스크롤");
+pub(crate) const UNMUTE_ALL: Message = Message::new("Unmute all tracks", "모든 트랙 뮤트 해제");
+pub(crate) const UNSOLO_ALL: Message = Message::new("Unsolo all tracks", "모든 트랙 솔로 해제");
 pub(crate) const ZOOM: Message = Message::new("Timeline zoom", "타임라인 확대/축소");
 pub(crate) const OVERVIEW: Message = Message::new("Arrangement Overview", "편곡 개요");
 pub(crate) const OVERVIEW_PAN: Message = Message::new(

@@ -39,6 +39,8 @@ pub(crate) const BROWSER_ROW_HEIGHT: f32 = 26.;
 pub(crate) const BROWSER_DETAIL_ROW_HEIGHT: f32 = 38.;
 pub(crate) const BROWSER_EFFECT_ROW_HEIGHT: f32 = 56.;
 /// Loop strip, ticks and the 2 pt rule that separates the time header from the lanes.
+/// Studio Pro's vertical lane scroller between the timeline and the arrange frame.
+pub(crate) const LANE_SCROLL_WIDTH: f32 = 16.;
 pub(crate) const RULER_HEIGHT: f32 = 32.;
 pub(crate) const RULER_TICKS_HEIGHT: f32 = 24.;
 pub(crate) const RULER_RULE_HEIGHT: f32 = 2.;
@@ -215,11 +217,24 @@ impl Layout {
 }
 
 impl Panels {
-    pub(crate) const LANE_HEIGHTS: [f32; 7] = [24., 32., 48., 64., 96., 128., 192.];
+    /// One height per Studio Pro track size, from Minimal to X-Large.
+    pub(crate) const LANE_HEIGHTS: [f32; 8] = [24., 32., 48., 64., 96., 128., 192., 256.];
     pub(crate) const DEFAULT_LANE_HEIGHT_INDEX: usize = 3;
 
     pub(crate) fn set_lane_height(&mut self, height: f32) {
-        self.lane_height = Some(height.clamp(Self::LANE_HEIGHTS[0], Self::LANE_HEIGHTS[6]));
+        self.lane_height = Some(height.clamp(
+            Self::LANE_HEIGHTS[0],
+            Self::LANE_HEIGHTS[Self::LANE_HEIGHTS.len() - 1],
+        ));
+    }
+
+    /// The preset whose height is closest to `height`.
+    pub(crate) fn lane_size_index(height: f32) -> usize {
+        Self::LANE_HEIGHTS
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (*a - height).abs().total_cmp(&(*b - height).abs()))
+            .map_or(Self::DEFAULT_LANE_HEIGHT_INDEX, |(index, _)| index)
     }
 
     pub(crate) fn set_dock(&mut self, dock: Option<Dock>) {
@@ -299,14 +314,15 @@ impl Panels {
         };
         // The measured desktop fits both fixed panels even when the ruler is narrow.
         // Dragging either panel wider must not consume that remaining ruler.
+        let fixed = header + LANE_SCROLL_WIDTH;
         let axis_min = if studio {
-            (inner - header - default_right - default_inspector - GUTTER - SIDE_GUTTER)
+            (inner - fixed - default_right - default_inspector - GUTTER - SIDE_GUTTER)
                 .clamp(0., MIN_TIMELINE)
         } else {
             MIN_TIMELINE
         };
         let right = self.side.filter(|_| inline).map_or(0., |side| {
-            let room = inner - header - axis_min - SIDE_GUTTER;
+            let room = inner - fixed - axis_min - SIDE_GUTTER;
             self.side_widths[side as usize]
                 .unwrap_or(default_right)
                 .max(MIN_RIGHT)
@@ -314,7 +330,7 @@ impl Panels {
         });
         let work = inner - right - if right > 0. { SIDE_GUTTER } else { 0. };
         let inspector_room = if inline {
-            work - header - axis_min - GUTTER
+            work - fixed - axis_min - GUTTER
         } else {
             0.
         };
@@ -408,7 +424,7 @@ impl Panels {
             - if band > 0. { band + GUTTER } else { 0. };
         let show_arrange = show_arrange && upper >= RULER_HEIGHT + ARRANGE_STRIP_HEIGHT;
         let timeline = if show_arrange {
-            work - header - inspector - if inspector > 0. { GUTTER } else { 0. }
+            work - header - LANE_SCROLL_WIDTH - inspector - if inspector > 0. { GUTTER } else { 0. }
         } else {
             0.
         };
@@ -492,7 +508,7 @@ mod tests {
                 l.work + l.right + if l.right > 0. { SIDE_GUTTER } else { 0. },
                 w - 2. * GUTTER,
             );
-            near(l.header + l.timeline, l.work);
+            near(l.header + l.timeline + LANE_SCROLL_WIDTH, l.work);
             near(l.body + CONTENT_TOP + CONTENT_BOTTOM, h);
             near(
                 l.upper + if l.band > 0. { l.band + GUTTER } else { 0. },
@@ -511,7 +527,7 @@ mod tests {
         assert!(l.show_inspector && l.show_arrange && l.show_dock && l.inspector_column);
         // Studio Pro 8.1.1 at 1628×1044: Inspector x 9–209, dock and timeline from x 218.
         near(l.dock_width, l.work - l.inspector - GUTTER);
-        near(l.dock_width, l.header + l.timeline);
+        near(l.dock_width, l.header + l.timeline + LANE_SCROLL_WIDTH);
         panels.toggle_inspector(1628., 1044.);
         let closed = panels.layout(1628., 1044.);
         assert!(!closed.inspector_column);

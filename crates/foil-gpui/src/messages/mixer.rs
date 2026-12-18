@@ -13,13 +13,16 @@ pub(crate) const SENDS: Message = Message::new("Sends", "센드");
 pub(crate) const OUTPUT_BUS: Message = Message::new("Stereo out", "스테레오 출력");
 pub(crate) const TRACK: Message = Message::new("Track", "트랙");
 pub(crate) const CLIP: Message = Message::new("Clip", "클립");
-pub(crate) const EVENT: Message = Message::new("Event", "이벤트");
+pub(crate) const SHOW_EVENT_INSPECTOR: Message =
+    Message::new("Show event inspector", "이벤트 인스펙터 표시");
+pub(crate) const SHOW_CHANNEL_STRIP: Message =
+    Message::new("Show channel strip", "채널 스트립 표시");
 pub(crate) const SINGLE_CHANNEL: Message = Message::new("Single channel", "단일 채널");
 pub(crate) const SELECT_CHANNEL: Message = Message::new("Select channel", "채널 선택");
 pub(crate) const NO_CHANNEL_SELECTED: Message =
     Message::new("No channel selected", "선택된 채널 없음");
 pub(crate) const NO_TRACK_SELECTED: Message =
-    Message::new("No track selected", "선택된 트랙이 없습니다");
+    Message::new("No track is selected.", "선택된 트랙이 없습니다.");
 pub(crate) const TIME_RANGE: Message = Message::new("Time range", "시간 범위");
 pub(crate) const GAIN: Message = Message::new("Gain", "게인");
 pub(crate) const PAN: Message = Message::new("Pan", "팬");
@@ -45,9 +48,8 @@ pub(crate) const VISUAL_DEVICE: Message = Message::new(
     "Visual settings only. No plug-in or signal processing is running.",
     "화면 데모용 장치입니다. 실제 오디오는 처리하지 않습니다.",
 );
-pub(crate) const NO_CLIP: Message =
-    Message::new("This channel has no clip.", "이 채널에는 클립이 없습니다.");
-pub(crate) const NO_CLIP_SELECTED: Message = Message::new("No clip selected", "선택한 클립 없음");
+pub(crate) const NO_EVENT_SELECTED: Message =
+    Message::new("No event is selected.", "선택된 이벤트가 없습니다.");
 pub(crate) const SILENCE: Message = Message::new("−∞", "−∞");
 pub(crate) const LEVEL_UNIT: Message = Message::new("dBFS", "dBFS");
 pub(crate) const GAIN_UNIT: Message = Message::new("dB", "dB");

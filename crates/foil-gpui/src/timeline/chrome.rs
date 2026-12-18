@@ -3,6 +3,7 @@ use gpui_kit::component::{
     Sizable as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     popover::Popover,
+    scroll::ScrollbarMode,
     slider::Slider,
 };
 
@@ -16,7 +17,10 @@ use crate::{
 
 const ARROW_WIDTH: f32 = 22.;
 const ZOOM_WIDTH: f32 = 102.;
-const HEIGHT_BUTTON_WIDTH: f32 = 24.;
+const TRACK_SIZE_WIDTH: f32 = 72.;
+const GLOBAL_SWITCH_WIDTH: f32 = 48.;
+const LANE_ARROW_HEIGHT: f32 = 14.;
+const LANE_THUMB_WIDTH: f32 = 5.;
 const MIN_SCROLL_THUMB_WIDTH: f32 = 30.;
 
 #[derive(Clone, Copy)]
@@ -249,9 +253,11 @@ impl FoilApp {
                 row()
                     .w(unit(l.header))
                     .flex_none()
-                    .justify_end()
                     .border_r_1()
                     .border_color(p.gutter_edge)
+                    .child(self.global_switch(false, cx))
+                    .child(self.global_switch(true, cx))
+                    .child(div().flex_1().min_w_0())
                     .when(self.clip_edit.is_some(), |r| {
                         r.child(self.track_height_menu(l, cx))
                     }),
@@ -268,16 +274,19 @@ impl FoilApp {
                         .anchor(Anchor::BottomRight)
                         .trigger(
                             strip_button("track-height-adjust", p.toolbar_caret, p, cx)
-                                .w(unit(HEIGHT_BUTTON_WIDTH))
+                                .w(unit(LANE_SCROLL_WIDTH))
                                 .h(unit(ARRANGE_STRIP_HEIGHT))
                                 .child(StudioIcon::LaneHeight.icon().size(unit(14.)))
                                 .tooltip(label)
                                 .accessibility_label(label),
                         )
                         .content(move |_, _, cx| {
-                            let index = slider.read(cx).value().end() as usize;
-                            let height = Panels::LANE_HEIGHTS[index];
-                            let value = edit_copy::track_height(Locale::get(cx), height);
+                            let index = (slider.read(cx).value().end() as usize)
+                                .min(edit_copy::TRACK_SIZES.len() - 1);
+                            let value = edit_copy::track_height(
+                                Locale::get(cx),
+                                edit_copy::TRACK_SIZES[index].text(cx),
+                            );
                             column()
                                 .items_center()
                                 .gap_2()
@@ -294,19 +303,164 @@ impl FoilApp {
             })
     }
 
+    /// Studio Pro's track-column M/S: lit while any track is muted or soloed, click releases all.
+    fn global_switch(&self, solo: bool, cx: &mut Context<Self>) -> Button {
+        let p = palette(cx);
+        let (id, glyph, label, active, fill, ink, command) = if solo {
+            (
+                "unsolo-all",
+                "S",
+                m::UNSOLO_ALL.text(cx),
+                self.session.any_source_solo(),
+                p.solo,
+                p.on_signal,
+                Command::ClearSolo,
+            )
+        } else {
+            (
+                "unmute-all",
+                "M",
+                m::UNMUTE_ALL.text(cx),
+                self.session.any_source_muted(),
+                p.danger,
+                p.on_danger,
+                Command::ClearMute,
+            )
+        };
+        strip_button(id, if active { ink } else { p.text }, p, cx)
+            .w(unit(GLOBAL_SWITCH_WIDTH))
+            .h(unit(ARRANGE_STRIP_HEIGHT))
+            .text_size(BODY_SIZE)
+            .border_r_1()
+            .border_color(p.arrange_strip_divider)
+            .when(active, |b| b.bg(fill))
+            .label(glyph)
+            .tooltip(label)
+            .accessibility_label(label)
+            .toggled(active)
+            .selected(active)
+            .disabled(self.recording_busy())
+            .on_click(cx.listener(move |app, _, w, cx| app.execute(command.clone(), w, cx)))
+    }
+
+    /// Studio Pro's vertical lane scroller: ▲, a thin thumb, ▼.
+    pub(super) fn lane_scroller(
+        &self,
+        l: Layout,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = palette(cx);
+        let rem = window.rem_size();
+        let rows = self.time.order.len() + usize::from(!self.session.is_demo());
+        let content = unit(rows as f32 * l.lane).to_pixels(rem);
+        let area = unit(l.lane_area()).to_pixels(rem);
+        let offset = self.lanes.offset().y;
+        let overflow = content > area;
+        let arrow = |down: bool, cx: &mut Context<Self>| {
+            let (id, icon, label, enabled, rows) = if down {
+                (
+                    "lanes-scroll-down",
+                    StudioIcon::ScrollDown,
+                    m::TRACKS_DOWN.text(cx),
+                    overflow && offset > area - content,
+                    1.,
+                )
+            } else {
+                (
+                    "lanes-scroll-up",
+                    StudioIcon::ScrollUp,
+                    m::TRACKS_UP.text(cx),
+                    offset < Pixels::ZERO,
+                    -1.,
+                )
+            };
+            strip_button(id, p.toolbar_caret, p, cx)
+                .w_full()
+                .h(unit(LANE_ARROW_HEIGHT))
+                .flex_none()
+                .child(icon.icon().size(unit(10.)))
+                .tooltip(label)
+                .accessibility_label(label)
+                .disabled(!enabled)
+                .on_click(cx.listener(move |app, _, w, cx| app.scroll_lanes(rows, w, cx)))
+        };
+        let arrows = unit(2. * LANE_ARROW_HEIGHT).to_pixels(rem);
+        let track_width = unit(LANE_SCROLL_WIDTH).to_pixels(rem);
+        let thumb = unit(LANE_THUMB_WIDTH).to_pixels(rem);
+        let inset = (track_width - thumb) / 2.;
+        column()
+            .id("lane-scroller")
+            .test_support()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right_0()
+            .w(unit(LANE_SCROLL_WIDTH))
+            .bg(p.arrange_strip)
+            .border_l_1()
+            .border_color(p.arrange_strip_divider)
+            .child(arrow(false, cx))
+            .child(div().relative().flex_1().min_h_0().when(overflow, |d| {
+                // The track excludes both arrows, so shrink the scroll size by the same
+                // amount to keep the thumb travel equal to the lanes' scroll range.
+                d.child(
+                    Scrollbar::vertical(&self.lanes)
+                        .id("lane-scrollbar")
+                        .mode(ScrollbarMode::Always)
+                        .viewport_from_layout()
+                        .scroll_size(size(track_width, content - arrows))
+                        .styles(|styles| {
+                            let thumb_style = |color: Hsla| {
+                                move |s: gpui_kit::component::scroll::ScrollbarThumbStyle| {
+                                    s.bg(color)
+                                        .width(thumb)
+                                        .inset(inset)
+                                        .radius(thumb / 2.)
+                                        .min_length(unit(20.).to_pixels(rem))
+                                }
+                            };
+                            styles
+                                .track(|t| t.width(track_width))
+                                .thumb(thumb_style(p.arrange_scroll_thumb))
+                                .thumb_hover(thumb_style(p.secondary))
+                                .thumb_active(thumb_style(p.secondary))
+                        }),
+                )
+            }))
+            .child(arrow(true, cx))
+    }
+
+    fn scroll_lanes(&mut self, rows: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let l = self.layout(window);
+        let rem = window.rem_size();
+        let count = self.time.order.len() + usize::from(!self.session.is_demo());
+        let content = unit(count as f32 * l.lane).to_pixels(rem);
+        let area = unit(l.lane_area()).to_pixels(rem);
+        let lowest = (area - content).min(Pixels::ZERO);
+        let offset = self.lanes.offset();
+        let y = (offset.y - unit(rows * l.lane).to_pixels(rem)).clamp(lowest, Pixels::ZERO);
+        if y != offset.y {
+            self.lanes.set_offset(point(offset.x, y));
+            self.refresh_waveforms(window);
+            cx.notify();
+        }
+    }
+
     fn track_height_menu(&self, l: Layout, cx: &App) -> impl IntoElement {
         let p = palette(cx);
         let trigger = self.time.chrome.height_menu.clone();
-        let height = l.lane;
+        let current = Panels::lane_size_index(l.lane);
+        let size = edit_copy::TRACK_SIZES[current].text(cx);
         let label = edit_copy::TRACK_HEIGHT.text(cx);
         strip_button("track-height", p.text, p, cx)
             .track_focus(&trigger)
-            .w_16()
+            .w(unit(TRACK_SIZE_WIDTH))
             .h(unit(ARRANGE_STRIP_HEIGHT))
             .text_size(BODY_SIZE)
             .border_l_1()
             .border_color(p.arrange_strip_divider)
-            .label(format!("{height}"))
+            .label(size)
             .child(
                 StudioIcon::Caret
                     .icon()
@@ -314,18 +468,22 @@ impl FoilApp {
                     .text_color(p.toolbar_caret),
             )
             .tooltip(label)
-            .accessibility_label(edit_copy::track_height(Locale::get(cx), height))
-            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
-                Panels::LANE_HEIGHTS.into_iter().fold(
-                    menu.action_context(trigger.clone()),
-                    |menu, choice| {
-                        menu.menu_with_check(
-                            format!("{choice}"),
-                            choice == height,
-                            Box::new(SetLaneHeight { height: choice }),
-                        )
-                    },
-                )
+            .accessibility_label(edit_copy::track_height(Locale::get(cx), size))
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, cx| {
+                Panels::LANE_HEIGHTS
+                    .into_iter()
+                    .zip(edit_copy::TRACK_SIZES)
+                    .enumerate()
+                    .fold(
+                        menu.action_context(trigger.clone()),
+                        |menu, (index, (height, name))| {
+                            menu.menu_with_check(
+                                name.text(cx),
+                                index == current,
+                                Box::new(SetLaneHeight { height }),
+                            )
+                        },
+                    )
             })
     }
 

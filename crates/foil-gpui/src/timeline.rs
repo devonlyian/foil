@@ -30,8 +30,8 @@ use crate::{
     editor::material,
     import::ImportTarget,
     layout::{
-        ARRANGE_STRIP_HEIGHT, Layout, Panels, RULER_HEIGHT, RULER_RULE_HEIGHT, RULER_STRIP_HEIGHT,
-        RULER_TICKS_HEIGHT,
+        ARRANGE_STRIP_HEIGHT, LANE_SCROLL_WIDTH, Layout, Panels, RULER_HEIGHT, RULER_RULE_HEIGHT,
+        RULER_STRIP_HEIGHT, RULER_TICKS_HEIGHT,
     },
     messages::{
         clip_edit as edit_copy, editor as piano_copy, import as import_copy, recording as rec,
@@ -1636,6 +1636,31 @@ impl FoilApp {
                         d.child(self.timeline_overview(l.overview, cx))
                     })
                     .child(self.timeline_ruler(axis, cx)),
+            )
+            .child(
+                column()
+                    .w(unit(LANE_SCROLL_WIDTH))
+                    .flex_none()
+                    .when(l.overview > 0., |d| {
+                        d.child(div().h(unit(l.overview)).flex_none().bg(p.overview))
+                    })
+                    .child(
+                        div()
+                            .h(unit(RULER_STRIP_HEIGHT))
+                            .flex_none()
+                            .bg(p.overview)
+                            .border_t_1()
+                            .border_color(p.overview_edge),
+                    )
+                    .child(div().h(unit(RULER_TICKS_HEIGHT)).flex_none().bg(p.ruler))
+                    .child(
+                        div()
+                            .h(unit(RULER_RULE_HEIGHT))
+                            .flex_none()
+                            .bg(p.gutter)
+                            .border_t_1()
+                            .border_color(p.ruler_rule),
+                    ),
             );
         let visible = self.visible_timeline_rows(l, window);
         let device_per_unit = (window.rem_size() / 16.) * window.scale_factor();
@@ -1674,7 +1699,8 @@ impl FoilApp {
         let scroller = column()
             .id("timeline-scroll")
             .test_support()
-            .size_full()
+            .h_full()
+            .w(unit(l.header + l.timeline))
             .overflow_x_hidden()
             .overflow_y_scroll()
             .track_scroll(&self.lanes)
@@ -1798,7 +1824,7 @@ impl FoilApp {
             .id("timeline")
             .relative()
             .test_support()
-            .w(unit(l.header + l.timeline))
+            .w(unit(l.header + l.timeline + LANE_SCROLL_WIDTH))
             .h(unit(l.upper))
             .flex_none()
             .overflow_hidden()
@@ -1830,14 +1856,22 @@ impl FoilApp {
                             .border_r_1()
                             .border_color(p.gutter_edge),
                     )
-                    .child(grid.absolute().inset_0().left(unit(l.header)))
+                    .child(
+                        grid.absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(unit(l.header))
+                            .w(unit(l.timeline)),
+                    )
                     .child(scroller)
-                    .child(head.absolute().inset_0().left(unit(l.header)))
-                    .when(
-                        (self.time.order.len() + usize::from(!demo)) as f32 * l.lane
-                            > l.lane_area(),
-                        |d| d.child(Scrollbar::vertical(&self.lanes)),
-                    ),
+                    .child(
+                        head.absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(unit(l.header))
+                            .w(unit(l.timeline)),
+                    )
+                    .child(self.lane_scroller(l, window, cx)),
             )
             .child(self.arrange_strip(l, window, cx))
             .child(monitor.absolute().inset_0())

@@ -440,6 +440,26 @@ async fn real_au_routing_scan_add_drop_reorder_and_reopen(cx: &mut TestAppContex
     .await;
     let first = inserts(cx, &view, track)[0];
     act(cx, h, |w, cx| {
+        w.click((SharedString::from(row_id.clone()), 1usize), cx);
+        assert_eq!(
+            view.read(cx).session.channel(track).unwrap().inserts(),
+            [first]
+        );
+        w.press("enter", cx);
+    });
+    cx.wait_for(h, timeout, |_, cx| {
+        view.read(cx)
+            .session
+            .channel(track)
+            .unwrap()
+            .inserts()
+            .len()
+            == 2
+    })
+    .await;
+    act(cx, h, |w, cx| w.press(UNDO, cx));
+    assert_eq!(inserts(cx, &view, track), [first]);
+    act(cx, h, |w, cx| {
         w.drag_to(row_id.clone(), format!("header-name-{track:?}"), cx)
     });
     cx.wait_for(h, timeout, |_, cx| {

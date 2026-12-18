@@ -538,7 +538,7 @@ async fn pick_output_rate(
         menu.click(item, cx);
     });
     cx.run_until_parked();
-    act(cx, h, |w, cx| w.click("output-apply", cx));
+    act(cx, h, |w, cx| w.click("settings-confirm", cx));
     pump_record(output);
     cx.wait_for(h, TIMEOUT, |w, _| w.try_find("output-device").is_none())
         .await;

@@ -69,6 +69,10 @@ async fn empty_session_opens_browser_and_switches_the_shared_dock(cx: &mut TestA
     let (h, view, _) = open_manual(cx).await;
     act(cx, h, |w, cx| {
         assert!(w.find("browser-foil-piano").visible());
+        w.click("browser-group-foil", cx);
+        assert!(w.try_find("browser-foil-piano").is_none());
+        w.press("enter", cx);
+        assert!(w.find("browser-foil-piano").visible());
         assert!(w.find("timeline-ruler").visible());
         for id in [
             "inspector-heading",
@@ -84,6 +88,14 @@ async fn empty_session_opens_browser_and_switches_the_shared_dock(cx: &mut TestA
         }
         w.press("f2", cx);
         assert!(w.find("edit-empty").visible());
+        for id in [
+            "editor-toolbar",
+            "edit-track-heading",
+            "edit-ruler",
+            "edit-lane",
+        ] {
+            assert!(w.find(id).visible());
+        }
         w.click("single-channel", cx);
         assert!(w.find("single-channel-empty").visible());
         assert!(w.find("single-channel-select").visible());
@@ -109,6 +121,67 @@ async fn empty_session_opens_browser_and_switches_the_shared_dock(cx: &mut TestA
 }
 
 #[gpui_kit::test]
+async fn audio_editor_keeps_the_selected_track_frame_without_a_clip(cx: &mut TestAppContext) {
+    let (h, view, _) = open_manual(cx).await;
+    choose_view(cx, h, "Add audio track").await;
+    let (audio, name) = act(cx, h, |w, cx| {
+        let app = view.read(cx);
+        let track = app.session.channel(app.selected).unwrap();
+        let id = track.id();
+        let name = track.name().to_owned();
+        assert!(app.clip_id().is_none());
+        w.press("f2", cx);
+        assert_eq!(w.find("edit-track-heading").label(), Some(name.as_str()));
+        assert!(w.try_find("edit-empty").is_none());
+        assert!(w.try_find("edit-material").is_none());
+
+        let ruler = w.find("edit-ruler").bounds();
+        let lane = w.find("edit-lane").bounds();
+        let level = w.find("edit-level").bounds();
+        assert_eq!(ruler.bottom(), lane.top());
+        assert_eq!(ruler.left(), lane.left());
+        assert_eq!(level.right(), lane.left());
+        assert_eq!(level.top(), lane.top());
+        let revision = view.read(cx).session.revision();
+
+        w.click_at("edit-ruler", point(px(39.), px(12.)), cx);
+        let snapped = view.read(cx).transport.beat;
+        assert!(snapped > 0.);
+        assert!(w.find("edit-ruler").focused().unwrap_or(false));
+        w.click("edit-snap", cx);
+        w.click_at("edit-ruler", point(px(39.), px(12.)), cx);
+        assert_ne!(view.read(cx).transport.beat, snapped);
+        assert_eq!(view.read(cx).session.revision(), revision);
+
+        w.click("edit-close", cx);
+        assert!(w.try_find("edit-ruler").is_none());
+        assert!(w.find("timeline-ruler").visible());
+        assert_eq!(view.read(cx).selected, id);
+        (id, name)
+    });
+    act(cx, h, |w, cx| {
+        assert!(w.find("browser-foil-piano").visible());
+        w.click("browser-foil-piano", cx);
+        w.press("enter", cx);
+        w.press("f2", cx);
+        assert!(w.find("piano-grid").visible());
+        w.click("edit-track-select", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_some())
+        .await;
+    act(cx, h, |w, cx| {
+        crate::tests::responsive::select_menu_item(w, cx, &name);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_none())
+        .await;
+    act(cx, h, |w, cx| {
+        assert_eq!(view.read(cx).selected, audio);
+        assert!(w.find("edit-ruler").visible());
+        assert!(w.try_find("piano-grid").is_none());
+    });
+}
+
+#[gpui_kit::test]
 async fn responsive_piano_history_connections_and_comp_keep_commands_reachable(
     cx: &mut TestAppContext,
 ) {
@@ -119,7 +192,13 @@ async fn responsive_piano_history_connections_and_comp_keep_commands_reachable(
     act(cx, h, |w, cx| {
         assert!(w.find("browser-foil-piano").visible());
         w.click("browser-foil-piano", cx);
+        w.press("enter", cx);
         w.press("f2", cx);
+        let app = view.read(cx);
+        let track = app.session.channel(app.selected).unwrap();
+        let heading = w.find("edit-track-heading");
+        assert_eq!(heading.label(), Some(track.name()));
+        assert_eq!(heading.bounds().top(), w.find("piano-grid").bounds().top());
         w.press("enter", cx);
         w.click("piano-zoom-in", cx);
         w.click("loop", cx);
@@ -133,7 +212,15 @@ async fn responsive_piano_history_connections_and_comp_keep_commands_reachable(
     assert!(!original.is_empty());
     resize_surfaces(cx, h, |w, cx| {
         transport_reaches(w);
-        for id in ["piano-grid", "piano-zoom-in", "piano-edit-event"] {
+        for id in [
+            "piano-grid",
+            "piano-tool",
+            "piano-tool-paint",
+            "piano-tool-eraser",
+            "piano-zoom-in",
+            "piano-zoom-slider",
+            "piano-edit-event",
+        ] {
             reaches(w, id);
         }
         let app = view.read(cx);

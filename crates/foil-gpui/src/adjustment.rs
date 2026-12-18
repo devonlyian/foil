@@ -796,6 +796,10 @@ impl FoilApp {
         };
         let fraction = state.read(cx).percentage().end;
         let pan = matches!(param, Param::Pan(_) | Param::SendPan(..));
+        let channel_strip = matches!(site, Site::Strip | Site::Inspector);
+        let console_pan = channel_strip && !vertical && matches!(param, Param::Pan(_));
+        let console_fader = channel_strip && vertical && matches!(param, Param::Gain(_));
+        let header_gain = site == Site::Header && !vertical && matches!(param, Param::Gain(_));
         let bar_start = if pan { fraction.min(0.5) } else { 0. };
         let bar_end = if pan { fraction.max(0.5) } else { fraction };
         let rail = div()
@@ -807,7 +811,27 @@ impl FoilApp {
             })
             .when(!vertical, |d| {
                 d.top(relative(0.5)).mt(unit(-2.)).left_0().right_0().h_1()
-            });
+            })
+            .when(console_fader, |d| {
+                d.w(unit(14.)).ml(unit(-7.)).bg(p.fader_track).child(
+                    div()
+                        .absolute()
+                        .left(relative(0.5))
+                        .ml(unit(-1.))
+                        .top_0()
+                        .bottom_0()
+                        .w(unit(2.))
+                        .bg(p.well),
+                )
+            })
+            .when(console_pan, |d| {
+                d.mt(unit(-8.))
+                    .h_4()
+                    .bg(p.console_pan_well)
+                    .border_1()
+                    .border_color(p.gutter_edge)
+            })
+            .when(header_gain, |d| d.mt(unit(-2.5)).h(unit(5.)).rounded_full());
         let thumb = SliderThumb::new(state)
             .axis(axis)
             // GPUI's native drag lifecycle is retained on the outer hit area;
@@ -838,17 +862,53 @@ impl FoilApp {
                     .left(relative(fraction))
                     .ml(unit(-6.))
             })
-            .child(
-                div()
-                    .bg(p.secondary)
-                    .when(vertical, |d| d.w_4().h(unit(1.)))
-                    .when(!vertical, |d| d.w(unit(1.)).h_2()),
-            );
+            .when(console_fader, |d| {
+                d.w(unit(18.))
+                    .ml(unit(-9.))
+                    .h(unit(26.))
+                    .mb(unit(-13.))
+                    .border_color(p.gutter_edge)
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(p.fader_grip, 0.),
+                        linear_color_stop(p.fader_cap, 1.),
+                    ))
+            })
+            .when(console_pan, |d| {
+                d.w(unit(2.))
+                    .ml(unit(-1.))
+                    .h(unit(14.))
+                    .mt(unit(-7.))
+                    .border_0()
+                    .bg(p.console_pan_marker)
+            })
+            .when(header_gain, |d| {
+                d.w_1()
+                    .ml(unit(-2.))
+                    .h(unit(5.))
+                    .mt(unit(-2.5))
+                    .border_0()
+                    .rounded_full()
+                    .bg(p.fader_cap)
+            })
+            .when(!console_pan && !header_gain, |d| {
+                d.child(
+                    div()
+                        .bg(if console_fader {
+                            p.fader_grip
+                        } else {
+                            p.secondary
+                        })
+                        .when(vertical, |d| d.w_4().h(unit(1.)))
+                        .when(!vertical, |d| d.w(unit(1.)).h_2()),
+                )
+            });
         let track = SliderTrack::new(state)
             .axis(axis)
             .disabled(true)
             .relative()
             .size_full()
+            .when(console_fader, |d| d.overflow_hidden())
             .child(
                 SliderIndicator::new(state)
                     .absolute()
@@ -865,7 +925,7 @@ impl FoilApp {
                             .bottom_0()
                     })
                     .child(rail)
-                    .when(!vertical, |d| {
+                    .when(!vertical && !console_pan, |d| {
                         d.child(
                             div()
                                 .absolute()
@@ -874,7 +934,10 @@ impl FoilApp {
                                 .h_1()
                                 .left(relative(bar_start))
                                 .right(relative(1. - bar_end))
-                                .bg(p.secondary),
+                                .bg(p.secondary)
+                                .when(header_gain, |d| {
+                                    d.mt(unit(-2.5)).h(unit(5.)).rounded_full().bg(p.fader_cap)
+                                }),
                         )
                     })
                     .when(pan, |d| {

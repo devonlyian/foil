@@ -24,6 +24,10 @@ async fn arrange_strip_changes_the_view_without_editing_the_song(cx: &mut TestAp
         assert!(track_add.center().y < w.find("timeline-scroll").bounds().top());
     });
     let track = import_at_start(cx, h, &view, wav(dir.path(), "Scroll.wav", 8_000, 64_000)).await;
+    let ChannelId::Track(number) = track else {
+        panic!("WAV has a source track");
+    };
+    let gain_slider = format!("slider-header-audio-{number}-gain");
     let (revision, beat, lane) = act(cx, h, |w, cx| {
         let app = view.read(cx);
         let lane = app.layout(w).lane;
@@ -73,6 +77,12 @@ async fn arrange_strip_changes_the_view_without_editing_the_song(cx: &mut TestAp
         assert!(app.layout(w).lane > lane);
         let header = w.find(format!("timeline-header-{track:?}")).bounds();
         assert_eq!(header.size.height + px(1.), px(96.));
+        let controls = w.find(format!("header-arm-{track:?}")).bounds();
+        let gain = w.find(gain_slider.clone());
+        assert!(gain.visible());
+        assert!(gain.bounds().top() >= controls.bottom());
+        assert!(gain.bounds().bottom() <= header.bottom());
+        assert!(w.try_find(format!("header-input-{track:?}")).is_none());
         assert_eq!(
             (app.session.revision(), app.transport.beat),
             (revision, beat)
@@ -99,6 +109,86 @@ async fn arrange_strip_changes_the_view_without_editing_the_song(cx: &mut TestAp
         let app = view.read(cx);
         assert_eq!(app.layout(w).lane, 128.);
         assert_eq!(app.session.revision(), revision);
+        let input = format!("header-input-{track:?}");
+        assert!(w.find(input.clone()).bounds().top() >= w.find(gain_slider).bounds().bottom());
+        w.click(input, cx);
+        assert!(view.read(cx).recording_modal());
+        assert!(w.find("apply-recording-setup").visible());
+    });
+}
+
+#[gpui_kit::test]
+async fn track_header_keeps_channel_controls_reachable_when_wrapped(cx: &mut TestAppContext) {
+    let (h, view) = open(cx).await;
+    let track = act(cx, h, |w, cx| {
+        w.click("add-audio-track", cx);
+        w.click("add-audio-track", cx);
+        view.read(cx)
+            .session
+            .channels()
+            .iter()
+            .filter(|channel| channel.id().is_source())
+            .nth(1)
+            .unwrap()
+            .id()
+    });
+    let header = format!("timeline-header-{track:?}");
+    let name = format!("header-name-{track:?}");
+    let number = format!("header-number-{track:?}");
+    let kind = format!("header-type-{track:?}");
+    let mute = format!("header-mute-{track:?}");
+    let solo = format!("header-solo-{track:?}");
+    let arm = format!("header-arm-{track:?}");
+    let monitor = format!("header-monitor-{track:?}");
+
+    cx.simulate_window_resize(h, size(px(640.), px(480.)));
+    act(cx, h, |w, cx| {
+        assert_eq!(w.find(number.clone()).label(), Some("2"));
+        assert_eq!(w.find(kind.clone()).label(), Some("Audio track"));
+        let header = w.find(header).bounds();
+        let name = w.find(name.clone()).bounds();
+        let mut right = header.left();
+        for control in [&mute, &solo, &arm, &monitor] {
+            let control = w.find(control.clone());
+            assert!(control.visible());
+            let bounds = control.bounds();
+            assert!(bounds.top() >= name.bottom() && bounds.bottom() <= header.bottom());
+            assert!(bounds.left() >= right && bounds.right() <= header.right());
+            right = bounds.right();
+        }
+        w.click(mute.clone(), cx);
+        assert!(view.read(cx).session.muted(track));
+    });
+    cx.simulate_window_resize(h, size(px(1280.), px(800.)));
+    act(cx, h, |w, cx| {
+        let monitor = w.find(monitor).bounds();
+        let name = w.find(name).bounds();
+        assert_eq!(monitor.center().y, name.center().y);
+        assert!(monitor.right() <= name.left());
+        assert!(name.right() <= w.find(kind).bounds().left());
+        w.click(mute, cx);
+        assert!(!view.read(cx).session.muted(track));
+        w.click("track-height", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_some())
+        .await;
+    act(cx, h, |w, cx| {
+        let mut menu = w.within("popup-menu");
+        let item = menu.find_by_label("Normal").path().last().unwrap().clone();
+        menu.click(item, cx);
+    });
+    cx.run_until_parked();
+    let ChannelId::Track(number) = track else {
+        panic!("Audio track has a source ID");
+    };
+    act(cx, h, |w, cx| {
+        let gain = Param::Gain(track);
+        let before = view.read(cx).session.value(gain).unwrap();
+        w.click(format!("slider-header-audio-{number}-gain"), cx);
+        w.press("home", cx);
+        assert!(view.read(cx).session.value(gain).unwrap() < before);
+        w.press("secondary-z", cx);
+        assert_eq!(view.read(cx).session.value(gain), Some(before));
     });
 }
 
@@ -241,7 +331,7 @@ async fn zoom_keeps_its_input_anchor_and_survives_relayout(cx: &mut TestAppConte
         w.click("overview-toggle", cx);
         assert_eq!(view.read(cx).time.viewport(), vp);
         show_browser(w, cx);
-        assert!(w.find("search").visible());
+        assert!(w.find("browser-search").visible());
         w.click("return-timeline", cx);
         assert_eq!(view.read(cx).time.viewport(), vp);
         assert_eq!(view.read(cx).clip_id(), clip);
@@ -547,7 +637,7 @@ async fn inline_clip_controls_take_timeline_focus_from_browser_search(cx: &mut T
         let app = view.read(cx);
         let before = (app.time.viewport(), app.session.revision(), app.clip_id());
         show_browser(w, cx);
-        w.click("search", cx);
+        focus_browser_search(w, cx);
         w.input("Toolbar", cx);
         for key in ["2", "n", "=", "d", "delete"] {
             w.press(key, cx);
@@ -674,7 +764,7 @@ async fn clip_shortcuts_stay_outside_text_and_modal_scopes(cx: &mut TestAppConte
         w.press(COPY, cx);
         w.click(format!("timeline-clip-{target:?}"), cx);
         show_browser(w, cx);
-        w.click("search", cx);
+        focus_browser_search(w, cx);
         w.input("Target", cx);
         assert_eq!(w.find("search").value(), Some("Target"));
         editing_shortcuts(w, cx);
@@ -726,7 +816,7 @@ async fn clip_shortcuts_stay_outside_text_and_modal_scopes(cx: &mut TestAppConte
     act(cx, h, |w, cx| {
         editing_shortcuts(w, cx);
         unchanged(w, cx);
-        assert!(w.find("output-cancel").visible());
+        assert!(w.find("settings-cancel").visible());
         w.press("escape", cx);
         drop_files(w, cx, ruler_at(w, 0.), vec![source_file; 2]);
     });

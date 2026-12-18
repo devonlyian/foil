@@ -1,25 +1,126 @@
 use std::{cell::Cell, ops::Range, rc::Rc};
 
 use gpui_kit::{
-    component::{Disableable as _, Selectable as _, menu::DropdownMenu as _},
+    base::{A11yDisabledExt as _, Tab, Tabs},
+    component::{
+        Disableable as _, Selectable as _, Sizable as _,
+        button::{Button, ButtonVariants as _},
+    },
     prelude::*,
 };
 
 use super::*;
 use crate::{
-    arrange::{button, column, row},
+    app_assets::StudioIcon,
+    arrange::{button, chrome_group, column, row, toolbar_button, toolbar_icon_button},
     clip_edit::{SetGrid, menu::grid_button},
-    theme::{Palette, palette, unit},
+    layout::{
+        PANEL_HEADER_HEIGHT, PIANO_CONTROLLER_FRACTION, PIANO_CONTROLLER_HEIGHT,
+        PIANO_CONTROLLER_TAB_HEIGHT, PIANO_KEY_ROW, PIANO_KEY_WIDTH, TOOLBAR_GRID_MIN_WIDTH,
+        TOOLBAR_ICON_BUTTON_WIDTH,
+    },
+    theme::{BODY_SIZE, CAPTION_SIZE, Palette, TOOLBAR_ICON_SIZE, palette, unit},
     timeline::{Grid, TimeAxis, pointer_sweeps},
 };
 
-const ROW: f32 = 16.;
-const GUTTER: f32 = 76.;
-const RULER: f32 = 24.;
-const LANE: f32 = 32.;
+fn is_accidental(pitch: u8) -> bool {
+    matches!(pitch % 12, 1 | 3 | 6 | 8 | 10)
+}
+
+const ACCIDENTAL_WIDTH: f32 = 0.63;
 const DEFAULT_SPAN: f64 = 8.;
 const MIN_SPAN: f64 = 0.25;
 const MAX_SPAN: f64 = 512.;
+
+/// Horizontal viewport chrome mirrors the piano's existing span and first beat.
+#[derive(Clone, Copy)]
+enum ViewControl {
+    Scroll,
+    Zoom,
+}
+
+impl ViewControl {
+    fn fraction(self, length: f64, first: f64, span: f64) -> f64 {
+        match self {
+            Self::Scroll if length > span => (first / (length - span)).clamp(0., 1.),
+            Self::Scroll => 0.,
+            Self::Zoom => (MAX_SPAN / span).log2() / (MAX_SPAN / MIN_SPAN).log2(),
+        }
+    }
+
+    fn rail(
+        self,
+        bounds: Bounds<Pixels>,
+        length: f64,
+        view: &Viewport,
+        rem: Pixels,
+    ) -> (Pixels, Pixels, f64) {
+        let inset = unit(4.).to_pixels(rem);
+        let width = (bounds.size.width - inset * 2.).max(Pixels::ZERO);
+        let min = unit(8.).to_pixels(rem).min(width);
+        let thumb = match self {
+            Self::Scroll if length > view.span => (width * (view.span / length) as f32).max(min),
+            Self::Scroll => width,
+            Self::Zoom => min,
+        };
+        (thumb, inset, self.fraction(length, view.first, view.span))
+    }
+
+    fn set(self, app: &mut FoilApp, fraction: f64, window: &mut Window, cx: &mut Context<FoilApp>) {
+        if !app.music_pointer_allowed(cx) {
+            return;
+        }
+        let Some(map) = app.piano_map(window) else {
+            return;
+        };
+        match self {
+            Self::Scroll => {
+                app.cancel_piano_gesture(cx);
+                app.piano.view.first = map.max_first(map.span) * fraction.clamp(0., 1.);
+                cx.notify();
+            }
+            Self::Zoom => {
+                let span = MAX_SPAN / (MAX_SPAN / MIN_SPAN).powf(fraction.clamp(0., 1.));
+                app.set_piano_span(&map, span, None, cx);
+            }
+        }
+    }
+
+    fn key(
+        self,
+        app: &mut FoilApp,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<FoilApp>,
+    ) -> bool {
+        let Some(map) = app.piano_map(window) else {
+            return false;
+        };
+        let current = self.fraction(pulse_to_beat(map.length()), map.first, map.span);
+        let step = match self {
+            Self::Scroll if map.max_first(map.span) == 0. => return false,
+            Self::Scroll => map.span / (map.max_first(map.span) * 4.),
+            Self::Zoom => 1. / (MAX_SPAN / MIN_SPAN).log2(),
+        };
+        let fraction = match key {
+            "left" => current - step,
+            "right" => current + step,
+            "pageup" => current - step * 4.,
+            "pagedown" => current + step * 4.,
+            "home" => 0.,
+            "end" => 1.,
+            _ => return false,
+        };
+        self.set(app, fraction, window, cx);
+        true
+    }
+}
+
+#[derive(Default)]
+struct RailPointer {
+    bounds: Cell<Bounds<Pixels>>,
+    grab: Cell<Option<(ClipId, Pixels)>>,
+}
 
 /// Maximum note end per block of sorted onsets. A long held note remains
 /// visible after panning, without scanning the intervening short notes.
@@ -137,11 +238,14 @@ impl Map {
         view: &Viewport,
         pulses: Range<u64>,
     ) -> Option<Self> {
-        let row = unit(ROW).to_pixels(rem);
-        let gutter = unit(GUTTER).to_pixels(rem);
-        let ruler_height = unit(RULER).to_pixels(rem);
-        let lane_height = unit(LANE).to_pixels(rem);
-        if bounds.size.width <= gutter || bounds.size.height <= ruler_height + lane_height {
+        let row = unit(PIANO_KEY_ROW).to_pixels(rem);
+        let gutter = unit(PIANO_KEY_WIDTH).to_pixels(rem);
+        let ruler_height = unit(PANEL_HEADER_HEIGHT).to_pixels(rem);
+        let tabs = unit(PIANO_CONTROLLER_TAB_HEIGHT).to_pixels(rem);
+        let lane_height = unit(PIANO_CONTROLLER_HEIGHT)
+            .to_pixels(rem)
+            .min(bounds.size.height * PIANO_CONTROLLER_FRACTION);
+        if bounds.size.width <= gutter || bounds.size.height <= ruler_height + tabs + lane_height {
             return None;
         }
         let width = bounds.size.width - gutter;
@@ -149,9 +253,15 @@ impl Map {
         let ruler = Bounds::new(point(x, bounds.top()), size(width, ruler_height));
         let notes = Bounds::new(
             ruler.bottom_left(),
-            size(width, bounds.size.height - ruler_height - lane_height),
+            size(
+                width,
+                bounds.size.height - ruler_height - tabs - lane_height,
+            ),
         );
-        let lane = Bounds::new(notes.bottom_left(), size(width, lane_height));
+        let lane = Bounds::new(
+            point(x, bounds.bottom() - lane_height),
+            size(width, lane_height),
+        );
         let rows = (notes.size.height / row).min(128.);
         let first = view.first.clamp(
             0.,
@@ -175,6 +285,13 @@ impl Map {
     fn rows(&self) -> f32 {
         (self.notes.size.height / self.row).min(128.)
     }
+    fn visible_pitches(&self) -> impl Iterator<Item = u8> {
+        // A white key can extend half a row past its pitch on either side.
+        let first = (self.top_row - 0.5).floor() as u8;
+        let end = ((self.top_row + self.rows() + 0.5).ceil() as u8).min(128);
+        (first..end).map(|row| 127 - row)
+    }
+
     fn length(&self) -> u64 {
         self.pulses.end - self.pulses.start
     }
@@ -203,6 +320,28 @@ impl Map {
     }
     fn y(&self, pitch: u8) -> Pixels {
         self.notes.top() + self.row * (f32::from(127 - pitch) - self.top_row)
+    }
+
+    fn key_at(&self, at: Point<Pixels>) -> Option<u8> {
+        if at.x >= self.notes.left()
+            || !self.bounds.contains(&at)
+            || !(self.notes.top()..self.notes.bottom()).contains(&at.y)
+        {
+            return None;
+        }
+        let pitch = u8::try_from(self.pitch_at(at.y))
+            .ok()
+            .filter(|p| *p < 128)?;
+        let gutter = self.notes.left() - self.bounds.left();
+        if is_accidental(pitch) && at.x >= self.bounds.left() + gutter * ACCIDENTAL_WIDTH {
+            Some(if at.y < self.y(pitch) + self.row / 2. {
+                pitch + 1
+            } else {
+                pitch - 1
+            })
+        } else {
+            Some(pitch)
+        }
     }
     fn lane_value(&self, y: Pixels) -> f32 {
         (self.lane.bottom() - y) / self.lane.size.height * 127.
@@ -248,12 +387,6 @@ enum Drag {
     Box { extend: bool },
     Paint { start: i64, pitch: u8 },
     Erase,
-}
-
-#[derive(Action, Clone, PartialEq)]
-#[action(namespace = foil_piano, no_json)]
-struct SetPianoTool {
-    tool: PianoTool,
 }
 
 pub(super) struct Gesture {
@@ -349,10 +482,11 @@ impl FoilApp {
         self.piano.focus(window, cx);
     }
 
-    pub(crate) fn piano_roll(
+    pub(in crate::editor) fn piano_roll(
         &self,
         clip: &Arc<Clip>,
         value: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = palette(cx);
@@ -362,11 +496,7 @@ impl FoilApp {
         let projected = Arc::clone(self.piano_projection(clip));
         let playhead = self.transport.beat;
         let viewport = self.time.viewport();
-        let snap = viewport.snap_enabled;
         let lane = self.piano.lane;
-        let tool = self.piano.tool;
-        let tool_focus = self.piano.focus.clone();
-        let grid_focus = self.piano.focus.clone();
         let state = RollPaint {
             focus: self.piano.focus.clone(),
             pressed_keys: self.piano.performance.pitches(),
@@ -411,24 +541,6 @@ impl FoilApp {
                 .as_ref()
                 .is_some_and(|g| g.invalid.is_some()),
         };
-        let quantize_allowed =
-            self.piano_clip()
-                .and_then(|clip| phrase(clip))
-                .is_some_and(|phrase| {
-                    phrase
-                        .notes()
-                        .iter()
-                        .any(|note| self.piano.selected.contains(&note.id))
-                });
-        let strength_label = format!("{}%", self.piano.strength);
-        let zoom = |id, label: messages::Message, glyph, direction| {
-            button(id, glyph)
-                .accessibility_label(label.text(cx))
-                .tooltip(label.text(cx))
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    app.zoom_piano(direction, None, window, cx)
-                }))
-        };
         let grid = div()
             .id("piano-grid")
             .test_support()
@@ -437,10 +549,6 @@ impl FoilApp {
             .aria_description(m::EMPTY_PIANO.text(cx))
             .track_focus(&self.piano.focus)
             .key_context("FoilPiano FoilPerformance")
-            .on_action(cx.listener(|app, tool: &SetPianoTool, window, cx| {
-                app.set_piano_tool(tool.tool, window, cx);
-                cx.stop_propagation();
-            }))
             .on_action(cx.listener(|app, grid: &SetGrid, window, cx| {
                 if app.music_pointer_allowed(cx) {
                     app.set_grid(grid.grid, cx);
@@ -501,96 +609,427 @@ impl FoilApp {
             .min_h_0()
             .min_w_0()
             .child(
-                row()
-                    .h_6()
-                    .flex_none()
-                    .px_2()
-                    .gap_1()
-                    .bg(colors.panel)
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(grid.size_full())
                     .child(
-                        button("piano-tool", tool.label(cx))
-                            .dropdown_caret(true)
-                            .dropdown_menu(move |menu, _, cx| {
-                                [PianoTool::Pointer, PianoTool::Paint, PianoTool::Eraser]
-                                    .into_iter()
-                                    .fold(
-                                        menu.action_context(tool_focus.clone()),
-                                        |menu, choice| {
-                                            menu.menu_with_check(
-                                                choice.label(cx),
-                                                choice == tool,
-                                                Box::new(SetPianoTool { tool: choice }),
-                                            )
-                                        },
-                                    )
-                            }),
-                    )
-                    .child(grid_button(
-                        "piano-grid-size",
-                        viewport.grid,
-                        false,
-                        move |_, _| Some(grid_focus.clone()),
-                        cx,
-                    ))
-                    .child(
-                        button("piano-snap", messages::clip_edit::SNAP.text(cx))
-                            .selected(snap)
-                            .toggled(snap)
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.toggle_snap(cx);
-                                app.piano.focus(window, cx);
-                            })),
-                    )
-                    .child(zoom(
-                        "piano-zoom-out",
-                        messages::clip_edit::ZOOM_OUT,
-                        "−",
-                        -1,
-                    ))
-                    .child(zoom("piano-zoom-in", messages::clip_edit::ZOOM_IN, "+", 1))
-                    .child(
-                        button("piano-quantize", m::QUANTIZE.text(cx))
-                            .disabled(!quantize_allowed)
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.quantize_piano(app.piano.strength, window, cx);
-                                app.piano.focus(window, cx);
-                            })),
-                    )
-                    .child(
-                        button("piano-strength", strength_label)
-                            .accessibility_label(m::QUANTIZE_STRENGTH.text(cx))
-                            .tooltip(m::QUANTIZE_STRENGTH.text(cx))
-                            .on_click(cx.listener(|app, _, w, cx| app.open_piano_strength(w, cx))),
-                    )
-                    .child(div().flex_1().min_w_0())
-                    .child(
-                        button("piano-velocity-lane", m::VELOCITY.text(cx))
-                            .selected(lane == Lane::Velocity)
-                            .toggled(lane == Lane::Velocity)
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.piano.lane = Lane::Velocity;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        button("piano-cc-lane", m::MIDI_CC.text(cx))
-                            .selected(lane == Lane::Cc)
-                            .toggled(lane == Lane::Cc)
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.piano.lane = Lane::Cc;
-                                cx.notify();
-                            })),
-                    )
-                    .when(lane == Lane::Cc, |tools| {
-                        tools.child(
-                            button("piano-add-cc", m::ADD_CC.text(cx))
-                                .on_click(cx.listener(|app, _, w, cx| app.open_insert_cc(w, cx))),
-                        )
-                    }),
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left_0()
+                            .right_0()
+                            .h(unit(PIANO_CONTROLLER_HEIGHT))
+                            .max_h(relative(PIANO_CONTROLLER_FRACTION))
+                            .child(self.piano_lane_tabs(colors, cx)),
+                    ),
             )
-            .child(grid)
             .child(self.piano_event_list(clip, colors, cx))
+            .child(self.piano_navigation(clip, colors, window, cx))
             .into_any_element()
+    }
+
+    pub(in crate::editor) fn piano_toolbar(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
+        let p = palette(cx);
+        let viewport = self.time.viewport();
+        let tool = self.piano.tool;
+        let grid_focus = self.piano.focus.clone();
+        let quantize_allowed =
+            self.piano_clip()
+                .and_then(|clip| phrase(clip))
+                .is_some_and(|phrase| {
+                    phrase
+                        .notes()
+                        .iter()
+                        .any(|note| self.piano.selected.contains(&note.id))
+                });
+        let tools = chrome_group(p).children(
+            [
+                (PianoTool::Pointer, "piano-tool", StudioIcon::Pointer, "1"),
+                (
+                    PianoTool::Paint,
+                    "piano-tool-paint",
+                    StudioIcon::Pencil,
+                    "3",
+                ),
+                (
+                    PianoTool::Eraser,
+                    "piano-tool-eraser",
+                    StudioIcon::Eraser,
+                    "4",
+                ),
+            ]
+            .map(|(choice, id, icon, shortcut)| {
+                toolbar_icon_button(id, icon, choice.label(cx), cx)
+                    .tooltip(format!("{} ({shortcut})", choice.label(cx)))
+                    .selected(tool == choice)
+                    .toggled(tool == choice)
+                    .when(tool == choice, |b| {
+                        b.bg(p.tool_selected).text_color(p.tool_selected_icon)
+                    })
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.set_piano_tool(choice, window, cx);
+                    }))
+            }),
+        );
+        let quantize_settings = chrome_group(p)
+            .child(
+                toolbar_button(button("piano-quantize", "Q"))
+                    .w(unit(TOOLBAR_ICON_BUTTON_WIDTH))
+                    .text_size(TOOLBAR_ICON_SIZE)
+                    .accessibility_label(m::QUANTIZE.text(cx))
+                    .tooltip(format!("{} (Q)", m::QUANTIZE.text(cx)))
+                    .disabled(!quantize_allowed)
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.quantize_piano(app.piano.strength, window, cx);
+                        app.piano.focus(window, cx);
+                    })),
+            )
+            .child(
+                toolbar_button(Button::new("piano-strength").ghost().xsmall())
+                    .min_w(unit(TOOLBAR_GRID_MIN_WIDTH))
+                    .accessibility_label(m::QUANTIZE_STRENGTH.text(cx))
+                    .tooltip(m::QUANTIZE_STRENGTH.text(cx))
+                    .child(
+                        column()
+                            .w_full()
+                            .items_center()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(CAPTION_SIZE)
+                                    .text_color(p.caption)
+                                    .child(m::QUANTIZE.text(cx)),
+                            )
+                            .child(
+                                row()
+                                    .relative()
+                                    .w_full()
+                                    .justify_center()
+                                    .text_size(BODY_SIZE)
+                                    .text_color(p.value)
+                                    .child(format!("{}%", self.piano.strength))
+                                    .child(
+                                        div().absolute().right_0().child(
+                                            StudioIcon::Caret
+                                                .icon()
+                                                .size(unit(8.))
+                                                .text_color(p.toolbar_caret),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .on_click(cx.listener(|app, _, w, cx| app.open_piano_strength(w, cx))),
+            )
+            .child(grid_button(
+                "piano-grid-size",
+                viewport.grid,
+                false,
+                move |_, _| Some(grid_focus.clone()),
+                cx,
+            ))
+            .child(
+                toolbar_icon_button(
+                    "piano-snap",
+                    StudioIcon::Snap,
+                    messages::clip_edit::SNAP.text(cx),
+                    cx,
+                )
+                .selected(viewport.snap_enabled)
+                .toggled(viewport.snap_enabled)
+                .when(viewport.snap_enabled, |b| {
+                    b.bg(p.tool_selected).text_color(p.tool_selected_icon)
+                })
+                .on_click(cx.listener(|app, _, window, cx| {
+                    app.toggle_snap(cx);
+                    app.piano.focus(window, cx);
+                })),
+            );
+        [tools, quantize_settings].map(IntoElement::into_any_element)
+    }
+
+    fn piano_lane_tabs(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let lane = self.piano.lane;
+        row()
+            .absolute()
+            .bottom(relative(1.))
+            .left(unit(PIANO_KEY_WIDTH))
+            .right_0()
+            .h(unit(PIANO_CONTROLLER_TAB_HEIGHT))
+            .bg(p.arrange_strip)
+            .child(
+                Tabs::new("piano-controller-tabs")
+                    .aria_label(m::CONTROLLER_LANES.text(cx))
+                    .flex()
+                    .gap_1()
+                    .px_1()
+                    .children(
+                        [
+                            (Lane::Velocity, "piano-velocity-lane", m::VELOCITY),
+                            (Lane::Cc, "piano-cc-lane", m::NOTE_CONTROLLERS),
+                        ]
+                        .map(|(choice, id, label)| {
+                            Tab::new(id)
+                                .accessibility_label(label.text(cx))
+                                .h(unit(PIANO_CONTROLLER_TAB_HEIGHT))
+                                .px_2()
+                                .rounded(unit(2.))
+                                .text_size(CAPTION_SIZE)
+                                .border_1()
+                                .border_color(p.arrange_strip)
+                                .selected(lane == choice)
+                                .styles(|s| {
+                                    s.selected(|s| {
+                                        s.bg(p.tool_selected).text_color(p.tool_selected_icon)
+                                    })
+                                })
+                                .when(lane != choice, |b| b.hover(move |b| b.bg(p.hover)))
+                                .focus_visible(move |b| b.border_color(p.accent))
+                                .child(label.text(cx))
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.piano.lane = choice;
+                                    cx.notify();
+                                }))
+                        }),
+                    ),
+            )
+            .when(lane == Lane::Cc, |tabs| {
+                tabs.child(
+                    button("piano-add-cc", m::ADD_CC.text(cx))
+                        .h(unit(PIANO_CONTROLLER_TAB_HEIGHT))
+                        .text_size(CAPTION_SIZE)
+                        .on_click(cx.listener(|app, _, w, cx| app.open_insert_cc(w, cx))),
+                )
+            })
+    }
+
+    fn piano_navigation(
+        &self,
+        clip: &Clip,
+        p: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let zoom = |id, label: messages::Message, icon, direction| {
+            toolbar_icon_button(id, icon, label.text(cx), cx)
+                .h_6()
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.zoom_piano(direction, None, window, cx);
+                }))
+        };
+        let out = zoom(
+            "piano-zoom-out",
+            messages::clip_edit::ZOOM_OUT,
+            StudioIcon::ZoomOut,
+            -1,
+        );
+        let plus = zoom(
+            "piano-zoom-in",
+            messages::clip_edit::ZOOM_IN,
+            StudioIcon::ZoomIn,
+            1,
+        );
+        let length = clip
+            .pulse_range()
+            .map_or(0., |range| pulse_to_beat(range.end - range.start));
+        row()
+            .h_6()
+            .flex_none()
+            .pl(unit(PIANO_KEY_WIDTH))
+            .bg(p.arrange_strip)
+            .child(self.piano_view_rail(ViewControl::Scroll, length, window, cx))
+            .child(out)
+            .child(self.piano_view_rail(ViewControl::Zoom, length, window, cx))
+            .child(plus)
+    }
+
+    fn piano_view_rail(
+        &self,
+        control: ViewControl,
+        length: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (id, role, label, enabled) = match control {
+            ViewControl::Scroll => (
+                "piano-scroll",
+                Role::ScrollBar,
+                messages::timeline::SCROLL,
+                length > self.piano.view.span,
+            ),
+            ViewControl::Zoom => (
+                "piano-zoom-slider",
+                Role::Slider,
+                messages::timeline::ZOOM,
+                true,
+            ),
+        };
+        let p = palette(cx);
+        let state = window.use_keyed_state(id, cx, |_, cx| {
+            (
+                Rc::new(RailPointer::default()),
+                cx.focus_handle().tab_stop(true),
+            )
+        });
+        let (pointer, focus) = state.read(cx).clone();
+        let measure = Rc::clone(&pointer);
+        let press = Rc::clone(&pointer);
+        let focus_on_press = focus.clone();
+        let view = self.piano.view.clone();
+        let app = cx.weak_entity();
+        let step = |key| {
+            let view = cx.weak_entity();
+            move |_: Option<&gpui_kit::accesskit::ActionData>, window: &mut Window, cx: &mut App| {
+                view.update(cx, |app, cx| control.key(app, key, window, cx))
+                    .ok();
+            }
+        };
+        let value = match control {
+            ViewControl::Scroll => format!(
+                "{:.0}%",
+                control.fraction(length, view.first, view.span) * 100.
+            ),
+            ViewControl::Zoom => format!("{:.1}×", DEFAULT_SPAN / view.span),
+        };
+        div()
+            .id(id)
+            .test_support()
+            .role(role)
+            .aria_label(label.text(cx))
+            .aria_value(value)
+            .aria_orientation(Orientation::Horizontal)
+            .h_full()
+            .map(|d| match control {
+                ViewControl::Scroll => d.flex_1().min_w_0(),
+                ViewControl::Zoom => d.w(unit(90.)).flex_none(),
+            })
+            .when(enabled, |d| {
+                d.track_focus(&focus)
+                    .border_1()
+                    .border_color(p.arrange_strip)
+                    .focus_visible(move |d| d.border_color(p.accent))
+                    .on_key_down(cx.listener(move |app, e: &KeyDownEvent, window, cx| {
+                        if !e.keystroke.modifiers.modified()
+                            && control.key(app, &e.keystroke.key, window, cx)
+                        {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .on_a11y_action(AccessibleAction::Increment, step("right"))
+                    .on_a11y_action(AccessibleAction::Decrement, step("left"))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |app, event: &MouseDownEvent, window, cx| {
+                            if !app.music_pointer_allowed(cx) {
+                                return;
+                            }
+                            let Some(clip) = app.piano.clip else { return };
+                            focus_on_press.focus(window, cx);
+                            let bounds = press.bounds.get();
+                            let (thumb, inset, fraction) =
+                                control.rail(bounds, length, &app.piano.view, window.rem_size());
+                            let travel = bounds.size.width - inset * 2. - thumb;
+                            let start = bounds.left() + inset + thumb / 2.;
+                            let offset = event.position.x - (start + travel * fraction as f32);
+                            let on_thumb = offset.abs() <= thumb / 2.;
+                            press
+                                .grab
+                                .set(Some((clip, if on_thumb { offset } else { Pixels::ZERO })));
+                            if !on_thumb && travel > Pixels::ZERO {
+                                control.set(
+                                    app,
+                                    f64::from((event.position.x - start) / travel),
+                                    window,
+                                    cx,
+                                );
+                            }
+                            window.refresh();
+                        }),
+                    )
+            })
+            .child(
+                canvas(
+                    move |bounds, _, _| measure.bounds.set(bounds),
+                    move |bounds, _, window, _| {
+                        let (thumb, inset, fraction) =
+                            control.rail(bounds, length, &view, window.rem_size());
+                        let travel = (bounds.size.width - inset * 2. - thumb).max(Pixels::ZERO);
+                        let bar = |x, width, height, color| {
+                            fill(
+                                Bounds::new(
+                                    point(x, bounds.center().y - height / 2.),
+                                    size(width, height),
+                                ),
+                                color,
+                            )
+                            .corner_radii(height / 2.)
+                        };
+                        let x = bounds.left() + inset;
+                        let rem = window.rem_size();
+                        if matches!(control, ViewControl::Zoom) {
+                            window.paint_quad(bar(
+                                x,
+                                travel + thumb,
+                                unit(2.).to_pixels(rem),
+                                p.arrange_zoom_track,
+                            ));
+                        }
+                        let height = if matches!(control, ViewControl::Zoom) {
+                            10.
+                        } else {
+                            6.
+                        };
+                        let color = if enabled && bounds.contains(&window.mouse_position()) {
+                            p.secondary
+                        } else {
+                            p.arrange_scroll_thumb
+                        };
+                        window.paint_quad(bar(
+                            x + travel * fraction as f32,
+                            thumb,
+                            unit(height).to_pixels(rem),
+                            color,
+                        ));
+                        if pointer.grab.get().is_none() {
+                            return;
+                        }
+                        let drag = Rc::clone(&pointer);
+                        let app = app.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Capture {
+                                return;
+                            }
+                            if !event.dragging() {
+                                drag.grab.set(None);
+                                return;
+                            }
+                            let Some((clip, offset)) = drag.grab.get() else {
+                                return;
+                            };
+                            if travel > Pixels::ZERO {
+                                app.update(cx, |app, cx| {
+                                    if app.piano.clip == Some(clip) {
+                                        let fraction =
+                                            (event.position.x - offset - x - thumb / 2.) / travel;
+                                        control.set(app, f64::from(fraction), window, cx);
+                                    }
+                                })
+                                .ok();
+                            }
+                        });
+                        let release = Rc::clone(&pointer);
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, _| {
+                            if phase == DispatchPhase::Capture && event.button == MouseButton::Left
+                            {
+                                release.grab.set(None);
+                            }
+                        });
+                    },
+                )
+                .size_full(),
+            )
+            .a11y_disabled(!enabled)
     }
 
     fn piano_event_list(&self, clip: &Arc<Clip>, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -685,6 +1124,12 @@ impl FoilApp {
         let Some(map) = self.piano_map(window) else {
             return;
         };
+        let span = (self.piano.view.span * 2_f64.powi(-direction)).clamp(MIN_SPAN, MAX_SPAN);
+        self.set_piano_span(&map, span, at, cx);
+        self.piano.focus(window, cx);
+    }
+
+    fn set_piano_span(&mut self, map: &Map, span: f64, at: Option<Pixels>, cx: &mut Context<Self>) {
         self.cancel_piano_gesture(cx);
         let anchor = at
             .map_or_else(
@@ -693,10 +1138,8 @@ impl FoilApp {
             )
             .clamp(map.first, map.first + map.span);
         let ratio = (anchor - map.first) / map.span;
-        let span = (self.piano.view.span * 2_f64.powi(-direction)).clamp(MIN_SPAN, MAX_SPAN);
         self.piano.view.span = span;
         self.piano.view.first = (anchor - span * ratio).clamp(0., map.max_first(span));
-        self.piano.focus(window, cx);
         cx.notify();
     }
 
@@ -975,11 +1418,7 @@ impl FoilApp {
         if !map.bounds.contains(&at) {
             return;
         }
-        if at.x < map.notes.left()
-            && (map.notes.top()..map.notes.bottom()).contains(&at.y)
-            && let Ok(pitch) = u8::try_from(map.pitch_at(at.y))
-            && pitch < 128
-        {
+        if let Some(pitch) = map.key_at(at) {
             self.press_performance_pointer(pitch, window, cx);
             cx.stop_propagation();
             return;
@@ -1501,115 +1940,60 @@ impl super::super::Painter<'_> {
         playhead: f64,
     ) {
         let p = self.colors;
-        let (detail, bed) = p.track(track);
+        let detail = p.track(track).0;
         self.window.paint_quad(fill(map.bounds, p.panel));
-        self.window.paint_quad(fill(map.notes, p.bg));
-        self.window.paint_quad(fill(map.lane, p.well));
-        let content = Bounds::new(
-            map.notes.origin,
-            size(
-                map.notes.size.width,
-                map.notes.size.height + map.lane.size.height,
-            ),
-        );
-        if let Some(bounds) = intersection(
-            Bounds::new(
-                point(map.x(0), content.top()),
-                size(map.x(map.length()) - map.x(0), content.size.height),
-            ),
-            content,
-        ) {
-            self.window.paint_quad(fill(bounds, bed.opacity(0.55)));
-        }
-        let gutter = map.notes.left() - map.bounds.left();
-        let rows = map.top_row.floor() as u8..((map.top_row + map.rows()).ceil() as u8).min(128);
-        for row in rows {
-            let pitch = 127 - row;
-            let y = map.y(pitch);
-            let top = y.max(map.notes.top());
-            let bottom = (y + map.row).min(map.notes.bottom());
-            let sharp = matches!(pitch % 12, 1 | 3 | 6 | 8 | 10);
-            self.rect(
-                point(map.bounds.left(), top),
-                size(gutter, bottom - top),
-                if piano.pressed_keys & (1 << pitch) != 0 {
-                    p.selected
-                } else if sharp {
-                    p.well
-                } else {
-                    p.control
-                },
-            );
-            if sharp {
+        self.window.paint_quad(fill(map.ruler, p.ruler));
+        let left = map.x(0);
+        let right = map.x(map.length());
+        for (area, part) in [
+            (map.notes, p.piano_part),
+            (map.lane, p.piano_controller_part),
+        ] {
+            self.window.paint_quad(fill(area, p.piano_background));
+            if let Some(part_bounds) = intersection(
+                Bounds::new(
+                    point(left, area.top()),
+                    size(right - left, area.size.height),
+                ),
+                area,
+            ) {
+                self.window.paint_quad(fill(part_bounds, part));
+                if area == map.notes {
+                    for pitch in map.visible_pitches().filter(|p| is_accidental(*p)) {
+                        let stripe = Bounds::new(
+                            point(part_bounds.left(), map.y(pitch)),
+                            size(part_bounds.size.width, map.row),
+                        );
+                        if let Some(stripe) = intersection(stripe, part_bounds) {
+                            self.window.paint_quad(fill(stripe, p.piano_part_stripe));
+                        }
+                    }
+                }
                 self.rect(
-                    point(map.notes.left(), top),
-                    size(map.notes.size.width, bottom - top),
-                    p.bg.opacity(0.35),
+                    part_bounds.origin,
+                    size(part_bounds.size.width, self.pixel),
+                    p.well,
                 );
-            }
-            if pitch % 12 == 0 && y >= map.notes.top() && bottom - y >= map.row {
-                self.label(
-                    pitch_name(pitch),
-                    point(map.bounds.left() + unit(8.).to_pixels(self.rem), y),
-                    map.row,
-                );
-            }
-            if y >= map.notes.top() {
                 self.rect(
-                    point(map.bounds.left(), y),
-                    size(map.bounds.size.width, self.pixel),
-                    if pitch % 12 == 0 {
-                        p.outline
-                    } else {
-                        p.hairline
-                    },
+                    point(part_bounds.left(), part_bounds.bottom() - self.pixel),
+                    size(part_bounds.size.width, self.pixel),
+                    p.well,
                 );
             }
+            self.time_grid(area, map.axis, piano.grid);
+            for x in [left, right] {
+                if (area.left()..area.right()).contains(&x) {
+                    self.rect(
+                        point(x, area.top()),
+                        size(self.pixel, area.size.height),
+                        p.well,
+                    );
+                }
+            }
         }
-        let bar = f64::from(TempoMap::BEATS_PER_BAR);
-        let min_tick = f64::from(f32::from(unit(8.).to_pixels(self.rem)));
-        let tick_step = map.axis.grid_step(piano.grid.beats(), min_tick);
-        let bar_step = map
-            .axis
-            .grid_step(bar, f64::from(f32::from(unit(40.).to_pixels(self.rem))));
-        for beat in map
-            .axis
-            .grid_ticks(tick_step)
-            .filter(|beat| beat % bar != 0.)
-            .chain(map.axis.grid_ticks(bar))
-        {
-            let bar = beat % bar == 0.;
-            let x = map.beat_x(beat);
-            self.rect(
-                point(x, map.notes.top()),
-                size(self.pixel, content.size.height),
-                if bar { p.outline } else { p.hairline },
-            );
-        }
-        for beat in map.axis.grid_ticks(bar_step) {
-            let x = map.beat_x(beat);
-            self.label(
-                format!("{}", beat as u64 / u64::from(TempoMap::BEATS_PER_BAR) + 1),
-                point(x + unit(4.).to_pixels(self.rem), map.ruler.top()),
-                map.ruler.size.height,
-            );
-        }
-        self.label(
-            match piano.lane {
-                Lane::Velocity => m::VELOCITY.text(self.cx),
-                Lane::Cc => m::MIDI_CC.text(self.cx),
-            },
-            point(
-                map.bounds.left() + unit(8.).to_pixels(self.rem),
-                map.lane.top(),
-            ),
-            map.lane.size.height,
-        );
-        self.rect(
-            map.lane.origin,
-            size(map.lane.size.width, self.pixel),
-            p.hairline,
-        );
+        self.ruler_ticks(map.ruler, map.axis, piano.grid);
+        self.piano_keys(map, piano.pressed_keys);
+        self.piano_controller_scale(map);
         let visible = map.visible_pulses();
         let start = visible.start;
         for note in piano.index.visible(phrase, visible) {
@@ -1732,6 +2116,111 @@ impl super::super::Painter<'_> {
                 size(self.pixel, map.bounds.size.height),
                 p.text,
             );
+        }
+    }
+
+    fn piano_keys(&mut self, map: &Map, pressed: u128) {
+        let p = self.colors;
+        let keyboard = Bounds::new(
+            point(map.bounds.left(), map.notes.top()),
+            size(map.notes.left() - map.bounds.left(), map.notes.size.height),
+        );
+        for accidental in [false, true] {
+            for pitch in map
+                .visible_pitches()
+                .filter(|p| is_accidental(*p) == accidental)
+            {
+                let top = map.y(pitch);
+                let (y, bottom, width) = if accidental {
+                    (top, top + map.row, keyboard.size.width * ACCIDENTAL_WIDTH)
+                } else {
+                    let above = f32::from(u8::from(pitch < 127 && is_accidental(pitch + 1)));
+                    let below = f32::from(u8::from(pitch > 0 && is_accidental(pitch - 1)));
+                    (
+                        top - map.row * above / 2.,
+                        top + map.row * (1. + below / 2.),
+                        keyboard.size.width,
+                    )
+                };
+                if let Some(key) = intersection(
+                    Bounds::new(point(keyboard.left(), y), size(width, bottom - y)),
+                    keyboard,
+                ) {
+                    let fill_color = if pressed & (1 << pitch) != 0 {
+                        p.tool_selected
+                    } else if accidental {
+                        p.piano_accidental_key
+                    } else {
+                        p.piano_natural_key
+                    };
+                    let line_color = if accidental { p.well } else { p.piano_key_line };
+                    self.window.paint_quad(fill(key, fill_color));
+                    self.rect(
+                        point(key.left(), key.bottom() - self.pixel),
+                        size(key.size.width, self.pixel),
+                        line_color,
+                    );
+                    if pitch % 12 == 0
+                        && top >= keyboard.top()
+                        && top + map.row <= keyboard.bottom()
+                    {
+                        let color = if pressed & (1 << pitch) != 0 {
+                            p.tool_selected_icon
+                        } else {
+                            p.piano_key_label
+                        };
+                        self.paint_label_color(
+                            pitch_name(pitch),
+                            point(keyboard.right() - unit(18.).to_pixels(self.rem), top),
+                            map.row,
+                            CAPTION_SIZE,
+                            color,
+                        );
+                    }
+                }
+            }
+        }
+        self.rect(
+            point(keyboard.right() - self.pixel, keyboard.top()),
+            size(self.pixel, keyboard.size.height),
+            p.well,
+        );
+    }
+
+    fn piano_controller_scale(&mut self, map: &Map) {
+        let p = self.colors;
+        let left = map.bounds.left();
+        let right = map.lane.left();
+        let height = map.lane.size.height;
+        let top = map.lane.top();
+        let bounds = Bounds::new(point(left, top), size(right - left, height));
+        self.window.paint_quad(fill(bounds, p.panel));
+        self.window
+            .paint_quad(outline(bounds, p.well, BorderStyle::Solid));
+        let label_height = unit(11.).to_pixels(self.rem);
+        for step in 0..=8 {
+            let y = (top + height * (step as f32 / 8.)).min(map.lane.bottom() - self.pixel);
+            let label = match step {
+                0 => Some("127"),
+                4 => Some("64"),
+                8 => Some("0"),
+                _ => None,
+            };
+            let tick = unit(if label.is_some() { 5. } else { 3. }).to_pixels(self.rem);
+            self.rect(point(right - tick, y), size(tick, self.pixel), p.secondary);
+            if let Some(label) = label {
+                self.paint_label_color(
+                    label,
+                    point(
+                        right - unit(26.).to_pixels(self.rem),
+                        (y - label_height / 2.)
+                            .clamp(top, (map.lane.bottom() - label_height).max(top)),
+                    ),
+                    label_height,
+                    CAPTION_SIZE,
+                    p.caption,
+                );
+            }
         }
     }
 

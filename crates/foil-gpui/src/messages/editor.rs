@@ -1,13 +1,21 @@
 use super::Message;
 
-pub(crate) const SELECT_CLIP: Message = Message::new(
-    "Select an audio or MIDI clip to edit.",
-    "편집할 오디오 또는 MIDI 클립을 선택하세요.",
-);
+pub(crate) const SELECT_TRACK: Message =
+    Message::new("Select a track to edit", "편집할 트랙을 선택하세요");
+pub(crate) const EDITOR_TOOLS: Message = Message::new("Editor tools", "편집기 도구");
+pub(crate) const CLOSE_EDITOR: Message = Message::new("Close editor", "편집기 닫기");
+pub(crate) const EDITOR_RULER: Message = Message::new("Editor ruler", "편집기 눈금자");
+pub(crate) const EDITOR_LANE: Message = Message::new("Editor lane", "편집기 레인");
+pub(crate) const WAVEFORM_LEVEL: Message =
+    Message::new("Waveform level (dBFS)", "파형 레벨 (dBFS)");
 pub(crate) const WAVEFORM: Message = Message::new("Waveform", "파형");
 pub(crate) const PIANO_ROLL: Message = Message::new("Piano roll", "피아노 롤");
 pub(crate) const CLIP_GAIN: Message = Message::new("Clip gain", "클립 게인");
 pub(crate) const VELOCITY_SCALE: Message = Message::new("Velocity scale", "벨로시티 배율");
+pub(crate) const INSTRUMENT: Message = Message::new("Instrument", "악기");
+pub(crate) const NOTE_CONTROLLERS: Message = Message::new("Note controllers", "노트 컨트롤러");
+pub(crate) const CONTROLLER_LANES: Message = Message::new("Controller lanes", "컨트롤러 레인");
+pub(crate) const SELECT_EDITOR_TRACK: Message = Message::new("Editor track", "편집기 트랙");
 pub(crate) const VELOCITY: Message = Message::new("Velocity", "벨로시티");
 pub(crate) const VOLUME: Message = Message::new("Volume", "볼륨");
 pub(crate) const LOWER_GAIN: Message = Message::new("Decrease clip gain", "클립 게인 낮추기");
@@ -35,7 +43,6 @@ pub(crate) const MIDI_START: Message = Message::new("Start (song pulses)", "시�
 pub(crate) const MIDI_LENGTH: Message = Message::new("Length (pulses)", "길이 (펄스)");
 pub(crate) const MIDI_BARS: Message = Message::new("Length (bars)", "길이 (마디)");
 pub(crate) const MIDI_PITCH: Message = Message::new("Pitch (0–127)", "음높이 (0–127)");
-pub(crate) const MIDI_CC: Message = Message::new("CC", "CC");
 pub(crate) const MIDI_CC_NUMBER: Message = Message::new("CC number (0–127)", "CC 번호 (0–127)");
 pub(crate) const MIDI_CC_VALUE: Message = Message::new("CC value (0–127)", "CC 값 (0–127)");
 pub(crate) const ADD_CC: Message = Message::new("Add CC…", "CC 추가…");

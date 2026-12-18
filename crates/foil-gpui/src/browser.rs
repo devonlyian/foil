@@ -2,24 +2,27 @@ use crate::{
     app_assets::StudioIcon,
     arrange::{FoilApp, button, column, row, text_input},
     layout::{
-        BROWSER_DETAIL_ROW_HEIGHT, BROWSER_INSET, BROWSER_ROW_HEIGHT, BROWSER_SEARCH_HEIGHT,
-        BROWSER_TAB_GAP, BROWSER_TAB_WIDTH, Side,
+        BROWSER_BAR_HEIGHT, BROWSER_CARD_GAP, BROWSER_CARD_HEIGHT, BROWSER_INFO_HEIGHT,
+        BROWSER_INSET, BROWSER_ROW_HEIGHT, BROWSER_SEARCH_HEIGHT, BROWSER_TAB_GAP,
+        BROWSER_TAB_WIDTH, BROWSER_TREE_INDENT, Side,
     },
     messages::{self as m, browser as copy},
-    theme::{BAR_CAPTION_SIZE, BODY_SIZE, MONO, palette, unit},
+    theme::{BAR_CAPTION_SIZE, BODY_SIZE, BROWSER_TITLE_SIZE, LABEL_SIZE, palette, unit},
 };
-use foil_project::session::{ChannelId, ClipId, Material, Session, midi::PIANO_NAME};
+use foil_project::session::{Session, midi::PIANO_NAME};
 use gpui_kit::{
     component::{
-        Disableable, Selectable, Sizable,
+        Selectable, Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants},
         input::{InputEvent, InputState},
-        scroll::ScrollableElement,
     },
     prelude::*,
     *,
 };
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap};
+
+mod collection;
+use collection::Catalogue;
 
 mod effects;
 mod files;
@@ -34,10 +37,18 @@ pub(crate) enum BrowserTab {
     Effects,
     Files,
     Pool,
+    Home,
 }
 
 impl BrowserTab {
-    const ALL: [Self; 4] = [Self::Instruments, Self::Effects, Self::Files, Self::Pool];
+    const CONTENTS: [Self; 4] = [Self::Instruments, Self::Effects, Self::Files, Self::Pool];
+    const ALL: [Self; 5] = [
+        Self::Home,
+        Self::Instruments,
+        Self::Effects,
+        Self::Files,
+        Self::Pool,
+    ];
 
     const fn id(self) -> &'static str {
         match self {
@@ -45,6 +56,7 @@ impl BrowserTab {
             Self::Effects => "browser-tab-effects",
             Self::Files => "browser-tab-files",
             Self::Pool => "browser-tab-pool",
+            Self::Home => "browser-tab-home",
         }
     }
 
@@ -54,6 +66,7 @@ impl BrowserTab {
             Self::Effects => copy::EFFECTS,
             Self::Files => copy::FILES,
             Self::Pool => copy::POOL,
+            Self::Home => copy::HOME,
         }
     }
 
@@ -63,6 +76,7 @@ impl BrowserTab {
             Self::Effects => StudioIcon::Effects,
             Self::Files => StudioIcon::Files,
             Self::Pool => StudioIcon::Pool,
+            Self::Home => StudioIcon::BrowserHome,
         }
     }
 
@@ -72,6 +86,25 @@ impl BrowserTab {
             Self::Effects => copy::SEARCH_EFFECTS,
             Self::Files => copy::SEARCH_FILES,
             Self::Pool => copy::SEARCH_POOL,
+            Self::Home => copy::HOME,
+        }
+    }
+
+    const fn collapsible_search(self) -> bool {
+        matches!(self, Self::Instruments | Self::Files | Self::Pool)
+    }
+
+    const fn sort_modes(self) -> &'static [Sort] {
+        match self {
+            Self::Instruments | Self::Effects => &[Sort::All, Sort::Vendor, Sort::Type],
+            Self::Pool => &[
+                Sort::All,
+                Sort::Track,
+                Sort::Location,
+                Sort::Take,
+                Sort::Recording,
+            ],
+            Self::Home | Self::Files => &[],
         }
     }
 }
@@ -134,7 +167,10 @@ actions!(
         FirstFile,
         LastFile,
         OpenFile,
-        PlaceFile
+        PlaceFile,
+        InsertPiano,
+        InsertEffect,
+        CloseSearch
     ]
 );
 
@@ -151,44 +187,143 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("home", FirstFile, Some("FoilFileList")),
         KeyBinding::new("end", LastFile, Some("FoilFileList")),
         KeyBinding::new("enter", OpenFile, Some("FoilFileList")),
+        KeyBinding::new("enter", InsertPiano, Some("FoilBrowserPiano")),
+        KeyBinding::new("enter", InsertEffect, Some("FoilBrowserEffect")),
+        KeyBinding::new("escape", CloseSearch, Some("FoilBrowserSearch")),
+        KeyBinding::new("escape", CloseSearch, Some("FoilBrowserSearch > Input")),
         KeyBinding::new(add, PlaceFile, Some("FoilBrowserFiles")),
     ]);
 }
 
-struct MediaItem {
-    clip: ClipId,
-    name: SharedString,
-    start: SharedString,
-    offline: bool,
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Sort {
+    All,
+    Vendor,
+    Type,
+    Track,
+    Location,
+    Take,
+    Recording,
 }
 
-struct Item {
+impl Sort {
+    const fn label(self) -> m::Message {
+        match self {
+            Self::All => copy::ALL,
+            Self::Vendor => copy::VENDOR,
+            Self::Type => copy::TYPE,
+            Self::Track => copy::TRACK,
+            Self::Location => copy::LOCATION,
+            Self::Take => copy::TAKE,
+            Self::Recording => copy::RECORDING_SORT,
+        }
+    }
+
+    const fn id(self) -> &'static str {
+        match self {
+            Self::All => "browser-sort-all",
+            Self::Vendor => "browser-sort-vendor",
+            Self::Type => "browser-sort-type",
+            Self::Track => "browser-sort-track",
+            Self::Location => "browser-sort-location",
+            Self::Take => "browser-sort-take",
+            Self::Recording => "browser-sort-recording",
+        }
+    }
+}
+
+enum GroupName {
+    Text(SharedString),
+    Message(m::Message),
+}
+
+struct Group {
     id: SharedString,
-    channel: ChannelId,
-    label: SharedString,
-    search: String,
-    media: Option<MediaItem>,
+    name: GroupName,
+}
+
+impl Group {
+    fn label(&self, cx: &App) -> SharedString {
+        match &self.name {
+            GroupName::Text(name) => name.clone(),
+            GroupName::Message(message) => message.text(cx).into(),
+        }
+    }
+}
+
+enum BrowserRow {
+    Group { group: Group, expanded: bool },
+    Item { index: usize, nested: bool },
 }
 
 struct TabState {
     input: Entity<InputState>,
-    items: Vec<Item>,
-    visible: Vec<usize>,
+    search_open: bool,
     query: String,
     selected: Option<SharedString>,
+    sort: Sort,
+    group_focus: FocusHandle,
+    disclosure: HashMap<SharedString, bool>,
+    search_disclosure: HashMap<SharedString, bool>,
     scroll: UniformListScrollHandle,
     _subscription: Subscription,
 }
 
 impl TabState {
-    fn filter(&mut self) {
-        self.visible.clear();
-        self.visible.extend(
-            self.items
-                .iter()
-                .enumerate()
-                .filter_map(|(ix, item)| item.search.contains(&self.query).then_some(ix)),
-        );
+    fn disclosure(&self) -> &HashMap<SharedString, bool> {
+        if self.query.is_empty() {
+            &self.disclosure
+        } else {
+            &self.search_disclosure
+        }
+    }
+
+    fn toggle_group(&mut self, id: SharedString, expanded: bool) {
+        let disclosure = if self.query.is_empty() {
+            &mut self.disclosure
+        } else {
+            &mut self.search_disclosure
+        };
+        disclosure.insert(id.clone(), !expanded);
+        self.selected = Some(id);
+    }
+
+    fn tree(
+        &self,
+        entries: impl Iterator<Item = (usize, Option<Group>)>,
+        expand: bool,
+    ) -> Vec<BrowserRow> {
+        let mut rows = Vec::new();
+        let mut groups = BTreeMap::new();
+        for (index, group) in entries {
+            if let Some(group) = group {
+                groups
+                    .entry(group.id.clone())
+                    .or_insert_with(|| (group, Vec::new()))
+                    .1
+                    .push(index);
+            } else {
+                rows.push(BrowserRow::Item {
+                    index,
+                    nested: false,
+                });
+            }
+        }
+        for (group, indices) in groups.into_values() {
+            let expanded = self
+                .disclosure()
+                .get(&group.id)
+                .copied()
+                .unwrap_or(expand || !self.query.is_empty());
+            rows.push(BrowserRow::Group { group, expanded });
+            if expanded {
+                rows.extend(indices.into_iter().map(|index| BrowserRow::Item {
+                    index,
+                    nested: true,
+                }));
+            }
+        }
+        rows
     }
 }
 
@@ -211,6 +346,11 @@ pub(crate) struct BrowserState {
     pub input: Entity<InputState>,
     active: BrowserTab,
     tabs: [TabState; 4],
+    home_focus: FocusHandle,
+    search_focus: FocusHandle,
+    piano_focus: FocusHandle,
+    effect_focus: FocusHandle,
+    catalogue: Catalogue,
     files: Files,
     effects: Effects,
 }
@@ -218,7 +358,7 @@ pub(crate) struct BrowserState {
 impl BrowserState {
     pub fn new(session: &Session, window: &mut Window, cx: &mut Context<FoilApp>) -> Self {
         let active = BrowserTab::Instruments;
-        let tabs = BrowserTab::ALL.map(|tab| {
+        let tabs = BrowserTab::CONTENTS.map(|tab| {
             let placeholder = tab.search().text(cx);
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
             let subscription = cx.subscribe_in(
@@ -226,17 +366,26 @@ impl BrowserState {
                 window,
                 move |app, input, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::Change) {
-                        let query = input.read(cx).value().trim().to_lowercase();
+                        let value = input.read(cx).value();
+                        let query = value.trim().to_lowercase();
                         let state = &mut app.browser.tabs[tab as usize];
-                        if state.query != query {
-                            state.query = query;
-                            state.filter();
-                            if tab == BrowserTab::Effects {
-                                app.browser.effects.filter(&state.query);
+                        let closed = state.search_open && value.is_empty();
+                        if closed {
+                            state.search_open = false;
+                            if input.focus_handle(cx).is_focused(window) {
+                                app.browser.search_focus.focus(window, cx);
                             }
+                        }
+                        let changed = state.query != query;
+                        if changed {
+                            state.query = query;
+                            state.search_disclosure.clear();
+                            app.refresh_browser_contents(tab);
                             if tab == BrowserTab::Files && app.browser.active == tab {
                                 app.scan_browser_files(window, cx);
                             }
+                        }
+                        if closed || changed {
                             cx.notify();
                         }
                     }
@@ -244,10 +393,17 @@ impl BrowserState {
             );
             TabState {
                 input,
-                items: Vec::new(),
-                visible: Vec::new(),
+                search_open: false,
                 query: String::new(),
                 selected: None,
+                sort: if matches!(tab, BrowserTab::Instruments | BrowserTab::Effects) {
+                    Sort::Vendor
+                } else {
+                    Sort::All
+                },
+                group_focus: cx.focus_handle().tab_stop(true),
+                disclosure: HashMap::new(),
+                search_disclosure: HashMap::new(),
                 scroll: UniformListScrollHandle::new(),
                 _subscription: subscription,
             }
@@ -256,6 +412,11 @@ impl BrowserState {
             input: tabs[active as usize].input.clone(),
             active,
             tabs,
+            home_focus: cx.focus_handle().tab_stop(true),
+            search_focus: cx.focus_handle().tab_stop(true),
+            piano_focus: cx.focus_handle().tab_stop(true),
+            effect_focus: cx.focus_handle().tab_stop(true),
+            catalogue: Catalogue::default(),
             files: Files::new(window, cx),
             effects: Effects::default(),
         };
@@ -264,7 +425,7 @@ impl BrowserState {
     }
 
     pub(crate) fn relocalize(&self, window: &mut Window, cx: &mut Context<FoilApp>) {
-        for tab in BrowserTab::ALL {
+        for tab in BrowserTab::CONTENTS {
             let placeholder = tab.search().text(cx);
             self.tabs[tab as usize].input.update(cx, |state, cx| {
                 state.set_placeholder(placeholder, window, cx);
@@ -273,78 +434,21 @@ impl BrowserState {
     }
 
     pub(crate) fn reconcile(&mut self, session: &Session) {
-        for tab in &mut self.tabs {
-            tab.items.clear();
-        }
-        for clip in session.clips() {
-            let Material::Wav(media) = clip.material() else {
-                continue;
-            };
-            let (Some(source), Some(track), Some(time)) = (
-                session.media(*media),
-                session.channel(clip.channel()),
-                clip.time_range(),
-            ) else {
-                continue;
-            };
-            let label = m::device_result(
-                &m::import::file_name(source.fingerprint().path()),
-                track.name(),
-            );
-            let start = m::transport::elapsed_time(Duration::from_secs_f64(time.start.seconds()));
-            let search = format!("{label} {} {start}", clip.name()).to_lowercase();
-            self.tabs[BrowserTab::Pool as usize].items.push(Item {
-                id: format!("media-clip-{:?}", clip.id()).into(),
-                channel: track.id(),
-                search,
-                label: label.into(),
-                media: Some(MediaItem {
-                    clip: clip.id(),
-                    name: clip.shared_name().into(),
-                    start: start.into(),
-                    offline: source.is_offline(),
-                }),
-            });
-        }
-        if session.is_demo() {
-            for channel in session.channels() {
-                let mut add = |tab: BrowserTab, name: &str, key: String| {
-                    let label = m::device_result(name, channel.name());
-                    self.tabs[tab as usize].items.push(Item {
-                        id: key.into(),
-                        channel: channel.id(),
-                        search: label.to_lowercase(),
-                        label: label.into(),
-                        media: None,
-                    });
-                };
-                if let Some(name) = channel.instrument() {
-                    add(
-                        BrowserTab::Instruments,
-                        name,
-                        format!("instrument-{:?}", channel.id()),
-                    );
-                }
-                for &device in channel.inserts() {
-                    if let Some(name) = session.device_name(device) {
-                        add(
-                            BrowserTab::Effects,
-                            name,
-                            format!("effect-{:?}-{device:?}", channel.id()),
-                        );
-                    }
-                }
-            }
-        }
-        for tab in &mut self.tabs {
-            tab.filter();
-            if tab
-                .selected
-                .as_ref()
-                .is_some_and(|id| !tab.items.iter().any(|item| &item.id == id))
-            {
-                tab.selected = None;
-            }
+        self.catalogue.reconcile(session, &mut self.tabs);
+    }
+
+    fn search_visible(&self, tab: BrowserTab) -> bool {
+        tab == BrowserTab::Effects
+            || (tab.collapsible_search() && self.tabs[tab as usize].search_open)
+    }
+
+    pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
+        if self.active == BrowserTab::Home {
+            self.home_focus.focus(window, cx);
+        } else if self.search_visible(self.active) {
+            self.input.focus_handle(cx).focus(window, cx);
+        } else {
+            self.search_focus.focus(window, cx);
         }
     }
 }
@@ -367,7 +471,9 @@ impl FoilApp {
                 self.hide_effects();
             }
             self.browser.active = tab;
-            self.browser.input = self.browser.tabs[tab as usize].input.clone();
+            if tab != BrowserTab::Home {
+                self.browser.input = self.browser.tabs[tab as usize].input.clone();
+            }
         }
         self.side(Some(Side::Browser), window, cx);
     }
@@ -395,7 +501,7 @@ impl FoilApp {
         row()
             .h_full()
             .gap(unit(BROWSER_TAB_GAP))
-            .children(BrowserTab::ALL.map(|tab| {
+            .children(BrowserTab::ALL.into_iter().map(|tab| {
                 let selected = self.browser.active == tab;
                 panel_tab_button(tab.id(), tab.label().text(cx), tab.icon(), selected, cx)
                     .w(unit(BROWSER_TAB_WIDTH))
@@ -410,262 +516,386 @@ impl FoilApp {
         let p = palette(cx);
         let active = self.browser.active;
         let contents = match active {
+            BrowserTab::Home => self.browser_home(cx).into_any_element(),
             BrowserTab::Files => self.browser_files(cx).into_any_element(),
             BrowserTab::Effects if !self.session.is_demo() => {
                 self.effects_panel(cx).into_any_element()
             }
             _ => self.browser_catalogue(cx).into_any_element(),
         };
-        column()
+        let mut panel = column()
             .flex_1()
             .min_h_0()
-            .pb_1()
-            .gap_1()
             .text_color(p.text)
-            .text_size(BODY_SIZE)
-            .child(
-                row()
-                    .flex_none()
-                    .h(unit(BROWSER_SEARCH_HEIGHT))
-                    .px(unit(BROWSER_INSET))
-                    .child(
-                        text_input(&self.browser.input, cx)
-                            .xsmall()
-                            .h_6()
-                            .bg(p.panel)
-                            .border_color(p.panel)
-                            .text_size(BODY_SIZE)
-                            .suffix(
-                                StudioIcon::Search
-                                    .icon()
-                                    .size(unit(16.))
-                                    .text_color(p.caption),
-                            )
-                            .id("search")
-                            .accessibility_id("search")
-                            .aria_label(active.search().text(cx)),
-                    ),
-            )
+            .text_size(BODY_SIZE);
+        if !active.sort_modes().is_empty() {
+            panel = panel.child(self.browser_sort_row(active, cx));
+        }
+        if active != BrowserTab::Files && self.browser.search_visible(active) {
+            panel = panel.child(self.browser_search(active, cx));
+        }
+        let return_button = button("return-timeline", m::RETURN_TIMELINE.text(cx))
+            .xsmall()
+            .on_click(cx.listener(|app, _, window, cx| app.return_to_timeline(window, cx)));
+        panel
             .child(contents)
             .child(
-                div().px(unit(BROWSER_INSET)).child(
-                    button("return-timeline", m::RETURN_TIMELINE.text(cx)).on_click(
-                        cx.listener(|app, _, window, cx| app.return_to_timeline(window, cx)),
-                    ),
-                ),
+                div()
+                    .flex_none()
+                    .px(unit(BROWSER_INSET))
+                    .child(return_button),
             )
             .into_any_element()
     }
 
-    fn browser_catalogue(&self, cx: &mut Context<Self>) -> Div {
-        let active = self.browser.active;
-        let tab = &self.browser.tabs[active as usize];
-        let p = palette(cx);
-        let piano = active == BrowserTab::Instruments
-            && !self.session.is_demo()
-            && PIANO_NAME.to_lowercase().contains(&tab.query);
-        let results = if tab.visible.is_empty() {
-            let message = if active == BrowserTab::Pool {
-                if tab.query.is_empty() {
-                    m::import::MEDIA_EMPTY
-                } else {
-                    copy::NO_POOL_MATCH
-                }
-            } else if active == BrowserTab::Effects && tab.query.is_empty() {
-                copy::NO_EFFECTS
-            } else {
-                m::NO_RESULTS
-            };
-            div()
-                .px(unit(BROWSER_INSET))
-                .text_color(p.caption)
-                .when(!piano, |div| div.child(message.text(cx)))
-        } else {
-            let weak = cx.weak_entity();
-            let list = uniform_list(
-                "browser-catalogue",
-                tab.visible.len(),
-                move |range, _, cx| {
-                    let Some(entity) = weak.upgrade() else {
-                        return Vec::new();
-                    };
-                    let app = entity.read(cx);
-                    let tab = &app.browser.tabs[active as usize];
-                    range
-                        .filter_map(|ix| tab.visible.get(ix))
-                        .map(|&ix| app.browser_catalogue_row(active, &tab.items[ix], &weak, cx))
-                        .collect()
-                },
-            )
-            .size_full()
-            .track_scroll(&tab.scroll);
-            let scroll = tab.scroll.0.borrow().base_handle.clone();
-            column()
-                .relative()
-                .min_h_0()
-                .flex_1()
-                .child(list)
-                .vertical_scrollbar(&scroll)
-        };
-        column()
-            .flex_1()
-            .min_h_0()
-            .gap_1()
-            .when(piano, |panel| {
-                panel.child(
-                    div()
-                        .px(unit(BROWSER_INSET))
-                        .id("browser-piano-instrument")
-                        .when(self.allows_midi_creation(), |d| {
-                            d.on_drag(InstrumentDrag, |drag, _, _, cx| cx.new(|_| *drag))
-                        })
-                        .child(
-                            button("browser-foil-piano", "")
-                                .w_full()
-                                .h(unit(BROWSER_ROW_HEIGHT))
-                                .accessibility_label(PIANO_NAME)
-                                .child(div().flex_1().text_left().child(PIANO_NAME))
-                                .tooltip(m::editor::ADD_INSTRUMENT.text(cx))
-                                .disabled(!self.allows_midi_creation())
-                                .on_click(cx.listener(|app, _, window, cx| {
-                                    app.add_instrument_track(None, window, cx)
-                                })),
-                        ),
-                )
-            })
-            .when(
-                matches!(active, BrowserTab::Pool | BrowserTab::Instruments)
-                    && !self.session.is_demo(),
-                |panel| {
-                    panel.child(
-                        column()
-                            .px(unit(BROWSER_INSET))
-                            .items_start()
-                            .gap_1()
-                            .when(active == BrowserTab::Instruments, |column| {
-                                column.child(
-                                    button(
-                                        "browser-add-instrument",
-                                        m::editor::ADD_INSTRUMENT.text(cx),
-                                    )
-                                    .disabled(!self.allows_midi_creation())
-                                    .on_click(cx.listener(
-                                        |app, _, window, cx| {
-                                            app.add_instrument_track(None, window, cx)
-                                        },
-                                    )),
-                                )
-                            })
-                            .child(self.import_button(
-                                "browser-import-wav",
-                                m::import::IMPORT_WAV.text(cx),
-                                false,
-                            ))
-                            .child(self.import_button(
-                                "browser-add-to-track",
-                                m::import::ADD_TO_TRACK.text(cx),
-                                true,
-                            )),
-                    )
-                },
-            )
-            .child(results)
+    fn browser_search_button(&self, tab: BrowserTab, cx: &Context<Self>) -> Button {
+        let state = &self.browser.tabs[tab as usize];
+        browser_icon_button("browser-search", tab.search().text(cx), cx)
+            .track_focus(&self.browser.search_focus)
+            .aria_expanded(state.search_open)
+            .child(StudioIcon::Search.icon().size(unit(14.)))
+            .on_click(cx.listener(move |app, _, window, cx| {
+                let state = &mut app.browser.tabs[tab as usize];
+                state.search_open = true;
+                state.input.focus_handle(cx).focus(window, cx);
+                cx.notify();
+            }))
     }
 
-    fn browser_catalogue_row(
+    fn close_browser_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &mut self.browser.tabs[self.browser.active as usize];
+        if state.input.read(cx).is_composing() {
+            state.input.update(cx, |input, cx| {
+                EntityInputHandler::unmark_text(input, window, cx)
+            });
+            return;
+        }
+        state.search_open = false;
+        state.input.update(cx, |input, cx| input.clean(window, cx));
+        self.browser.search_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn browser_search(&self, active: BrowserTab, cx: &Context<Self>) -> Div {
+        let p = palette(cx);
+        let collapsible = active.collapsible_search();
+        let search = text_input(&self.browser.input, cx)
+            .xsmall()
+            .h_5()
+            .bg(p.panel)
+            .border_color(p.outline)
+            .text_size(BAR_CAPTION_SIZE)
+            .cleanable(collapsible)
+            .when(!collapsible, |search| {
+                search.suffix(
+                    StudioIcon::Search
+                        .icon()
+                        .size(unit(14.))
+                        .text_color(p.caption),
+                )
+            })
+            .id("search")
+            .accessibility_id("search")
+            .aria_label(active.search().text(cx));
+        row()
+            .flex_none()
+            .h(unit(BROWSER_SEARCH_HEIGHT))
+            .px(unit(BROWSER_INSET))
+            .when(collapsible, |row| {
+                row.key_context("FoilBrowserSearch").on_action(cx.listener(
+                    |app, _: &CloseSearch, window, cx| app.close_browser_search(window, cx),
+                ))
+            })
+            .child(search)
+    }
+
+    fn refresh_browser_contents(&mut self, tab: BrowserTab) {
+        let state = &self.browser.tabs[tab as usize];
+        if tab == BrowserTab::Effects && !self.session.is_demo() {
+            self.browser.effects.filter(state);
+        } else if matches!(
+            tab,
+            BrowserTab::Instruments | BrowserTab::Effects | BrowserTab::Pool
+        ) {
+            self.browser.catalogue.filter(tab, state);
+        }
+    }
+
+    fn browser_sort_row(&self, tab: BrowserTab, cx: &Context<Self>) -> Div {
+        let p = palette(cx);
+        let active = self.browser.tabs[tab as usize].sort;
+        row()
+            .min_h(unit(BROWSER_BAR_HEIGHT))
+            .flex_none()
+            .px(unit(BROWSER_INSET))
+            .gap_1()
+            .text_size(BAR_CAPTION_SIZE)
+            .text_color(p.caption)
+            .child(
+                row()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(copy::SORT.text(cx))
+                    .children(tab.sort_modes().iter().copied().map(|sort| {
+                        let selected = sort == active;
+                        button(sort.id(), sort.label().text(cx))
+                            .xsmall()
+                            .p_1()
+                            .toggled(selected)
+                            .text_color(if selected { p.text } else { p.caption })
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                let state = &mut app.browser.tabs[tab as usize];
+                                state.sort = sort;
+                                state.scroll.scroll_to_item(0, ScrollStrategy::Nearest);
+                                app.refresh_browser_contents(tab);
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .when(tab.collapsible_search(), |row| {
+                row.child(self.browser_search_button(tab, cx))
+            })
+    }
+
+    fn browser_group_row(
         &self,
         tab: BrowserTab,
-        item: &Item,
+        group: &Group,
+        expanded: bool,
         view: &WeakEntity<Self>,
         cx: &App,
-    ) -> Div {
-        let p = palette(cx);
-        let channel = item.channel;
-        let id = item.id.clone();
-        let clip = item.media.as_ref().map(|media| media.clip);
-        let selected = self.browser.tabs[tab as usize].selected.as_ref() == Some(&id);
-        let element = if let Some(media) = &item.media {
-            let locale = m::Locale::get(cx);
-            let label: SharedString = if media.offline {
-                m::project::missing_label(locale, &item.label).into()
-            } else {
-                item.label.clone()
-            };
-            let accessible: SharedString =
-                m::import::media_clip(locale, &label, &media.name, &media.start).into();
-            Button::new(id.clone())
-                .ghost()
-                .xsmall()
-                .justify_start()
-                .h(unit(BROWSER_DETAIL_ROW_HEIGHT))
-                .w_full()
-                .min_w_0()
-                .px_1()
-                .accessibility_label(accessible.clone())
-                .tooltip(accessible)
-                .selected(selected || self.clip_selected(media.clip))
-                .toggled(self.clip_selected(media.clip))
-                .child(
-                    column()
-                        .min_w_0()
-                        .flex_1()
-                        .text_left()
-                        .child(div().truncate().child(label))
-                        .child(
-                            row()
-                                .gap_2()
-                                .text_size(BAR_CAPTION_SIZE)
-                                .text_color(p.caption)
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .truncate()
-                                        .child(media.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .font_family(MONO)
-                                        .child(media.start.clone()),
-                                ),
-                        ),
-                )
-        } else {
-            button(id.clone(), "")
-                .w_full()
-                .h(unit(BROWSER_ROW_HEIGHT))
-                .accessibility_label(item.label.clone())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_left()
-                        .truncate()
-                        .child(item.label.clone()),
-                )
-                .selected(selected)
-        };
+    ) -> Button {
+        let id = group.id.clone();
+        let label = group.label(cx);
+        let state = &self.browser.tabs[tab as usize];
+        let selected = state.selected.as_ref() == Some(&id);
         let view = view.clone();
-        div()
-            .px(unit(BROWSER_INSET))
-            .w_full()
-            .child(element.on_click(move |_, window, cx| {
+        browser_row(id.clone(), selected, cx)
+            .when(selected, |row| row.track_focus(&state.group_focus))
+            .aria_expanded(expanded)
+            .accessibility_label(label.clone())
+            .child(browser_tree_item(
+                0,
+                Some(expanded),
+                StudioIcon::Folder,
+                label,
+                cx,
+            ))
+            .on_click(move |_, window, cx| {
                 view.update(cx, |app, cx| {
-                    app.browser.tabs[tab as usize].selected = Some(id.clone());
-                    if let Some(clip) = clip {
-                        app.select_clip(clip, window, cx);
-                        if let Some(clip) = app.selected_clip() {
-                            app.reveal_beat(clip.beat_range(app.session.tempo()).start);
-                        }
-                    } else {
-                        app.select_channel(channel, window, cx);
-                    }
-                    app.reveal_timeline_channel(channel, window);
-                    app.refresh_waveforms(window);
+                    let state = &mut app.browser.tabs[tab as usize];
+                    state.toggle_group(id.clone(), expanded);
+                    state.group_focus.focus(window, cx);
+                    app.refresh_browser_contents(tab);
                     cx.notify();
                 })
                 .ok();
-            }))
+            })
     }
+
+    fn browser_home(&self, cx: &Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        column()
+            .id("browser-home-cards")
+            .overflow_y_scroll()
+            .flex_1()
+            .min_h_0()
+            .pt_8()
+            .px(unit(BROWSER_CARD_GAP))
+            .gap(unit(BROWSER_CARD_GAP))
+            .children(
+                [
+                    (
+                        BrowserTab::Instruments,
+                        "browser-home-instruments",
+                        copy::INSTRUMENTS_CARD,
+                    ),
+                    (
+                        BrowserTab::Effects,
+                        "browser-home-effects",
+                        copy::EFFECTS_CARD,
+                    ),
+                    (BrowserTab::Files, "browser-home-files", copy::FILES_CARD),
+                    (BrowserTab::Pool, "browser-home-pool", copy::POOL_CARD),
+                ]
+                .into_iter()
+                .map(|(tab, id, description)| {
+                    let title = tab.label().text(cx);
+                    Button::new(id)
+                        .ghost()
+                        .flex_none()
+                        .w_full()
+                        .h(unit(BROWSER_CARD_HEIGHT))
+                        .px_0()
+                        .border_1()
+                        .border_color(p.browser_pool)
+                        .bg(p.browser_card)
+                        .when(tab == BrowserTab::Instruments, |card| {
+                            card.track_focus(&self.browser.home_focus)
+                        })
+                        .accessibility_label(title)
+                        .tooltip(description.text(cx))
+                        .child(
+                            row()
+                                .w_full()
+                                .pr(unit(BROWSER_INSET))
+                                .child(row().justify_center().w(unit(56.)).flex_none().child(
+                                    tab.icon().icon().size(unit(26.)).text_color(p.secondary),
+                                ))
+                                .child(
+                                    column()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_left()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(BROWSER_TITLE_SIZE)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(LABEL_SIZE)
+                                                .text_color(p.secondary)
+                                                .child(description.text(cx)),
+                                        ),
+                                ),
+                        )
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.set_browser_tab(tab, window, cx)
+                        }))
+                }),
+            )
+    }
+}
+
+fn browser_icon_button(id: &'static str, label: &'static str, cx: &App) -> Button {
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .size(unit(BROWSER_BAR_HEIGHT))
+        .p_0()
+        .text_color(palette(cx).secondary)
+        .accessibility_label(label)
+        .tooltip(label)
+}
+
+fn browser_bar(cx: &App) -> Div {
+    row()
+        .min_h(unit(BROWSER_BAR_HEIGHT))
+        .flex_none()
+        .px(unit(BROWSER_INSET))
+        .gap_1()
+        .text_size(BAR_CAPTION_SIZE)
+        .border_b_1()
+        .border_color(palette(cx).hairline)
+}
+
+fn browser_breadcrumb(tab: BrowserTab, cx: &App) -> Div {
+    browser_bar(cx).child(tab.label().text(cx)).child(
+        StudioIcon::ScrollRight
+            .icon()
+            .size(unit(10.))
+            .text_color(palette(cx).ink),
+    )
+}
+
+fn browser_detail(id: &'static str, height: f32, cx: &App) -> Stateful<Div> {
+    column()
+        .id(id)
+        .h(unit(height - BROWSER_BAR_HEIGHT))
+        .max_h(relative(0.48))
+        .flex_none()
+        .overflow_y_scroll()
+        .px(unit(BROWSER_INSET))
+        .py_2()
+        .gap_1()
+        .border_t_1()
+        .border_color(palette(cx).hairline)
+}
+
+fn browser_info(
+    icon: StudioIcon,
+    title: impl Into<SharedString>,
+    details: impl IntoIterator<Item = SharedString>,
+    cx: &App,
+) -> Div {
+    let p = palette(cx);
+    let title = title.into();
+    row()
+        .flex_none()
+        .items_start()
+        .pt_1()
+        .gap_2()
+        .child(icon.icon().size(unit(32.)).text_color(p.secondary))
+        .child(
+            column()
+                .min_w_0()
+                .child(div().truncate().text_size(BROWSER_TITLE_SIZE).child(title))
+                .children(details.into_iter().map(|line| {
+                    div()
+                        .text_size(BAR_CAPTION_SIZE)
+                        .text_color(p.secondary)
+                        .child(line)
+                })),
+        )
+}
+
+fn browser_tree_item(
+    depth: usize,
+    expanded: Option<bool>,
+    icon: StudioIcon,
+    label: SharedString,
+    cx: &App,
+) -> Div {
+    const LEVEL_INDENT: f32 = 20.;
+    let color = palette(cx).secondary;
+    // Button centres its content independently of the outer button style.
+    row()
+        .w_full()
+        .pl(unit(depth as f32 * LEVEL_INDENT))
+        .gap_1()
+        .child(
+            row()
+                .justify_center()
+                .w(unit(BROWSER_TREE_INDENT))
+                .flex_none()
+                .when_some(expanded, |d, expanded| {
+                    d.child(
+                        (if expanded {
+                            StudioIcon::ScrollDown
+                        } else {
+                            StudioIcon::ScrollRight
+                        })
+                        .icon()
+                        .size(unit(10.))
+                        .text_color(color),
+                    )
+                }),
+        )
+        .child(icon.icon().size(unit(16.)).text_color(color))
+        .child(div().flex_1().min_w_0().text_left().truncate().child(label))
+}
+
+fn browser_row(id: impl Into<ElementId>, selected: bool, cx: &App) -> Button {
+    let p = palette(cx);
+    Button::new(id)
+        .xsmall()
+        .rounded_none()
+        .w_full()
+        .h(unit(BROWSER_ROW_HEIGHT))
+        .px(unit(BROWSER_INSET))
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .foreground(if selected { p.text } else { p.secondary })
+                .hover(p.hover)
+                .active(p.selected),
+        )
+        .when(selected, |row| row.bg(p.selected))
+        .selected(selected)
+        .toggled(selected)
 }

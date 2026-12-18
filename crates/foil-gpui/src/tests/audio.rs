@@ -157,12 +157,21 @@ fn act<T>(
 
 fn show_browser(window: &mut Window, cx: &mut App) {
     if window
-        .try_find("search")
-        .is_none_or(|query| !query.visible())
+        .try_find("browser-tab-instruments")
+        .is_none_or(|tab| !tab.visible())
     {
         window.press("f5", cx);
     }
-    assert!(window.find("search").visible());
+    assert!(window.find("browser-tab-instruments").visible());
+}
+
+fn focus_browser_search(window: &mut Window, cx: &mut App) {
+    if window.try_find("search").is_some() {
+        window.click("search", cx);
+    } else {
+        window.click("browser-search", cx);
+    }
+    assert_eq!(window.find("search").focused(), Some(true));
 }
 
 fn show_mix(window: &mut Window, cx: &mut App) {
@@ -451,8 +460,12 @@ async fn external_drop_uses_ruler_add_and_existing_lane_coordinates(cx: &mut Tes
 #[gpui_kit::test]
 async fn sequence_and_browser_add_preserve_order_and_selection(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let first = wav(dir.path(), "하나.wav", 44_100, 44_100);
-    let second = wav(dir.path(), "둘.wav", 48_000, 96_000);
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    let first = wav(&a, "하나.wav", 44_100, 44_100);
+    let second = wav(&b, "둘.wav", 48_000, 96_000);
     let (h, view) = open(cx).await;
     act(cx, h, |w, cx| {
         let p = ruler_at(w, beat_fraction(&view, cx, 4.));
@@ -491,7 +504,15 @@ async fn sequence_and_browser_add_preserve_order_and_selection(cx: &mut TestAppC
         seek_ruler_beat(w, cx, &view, 12.);
         show_browser(w, cx);
         w.click("browser-tab-pool", cx);
-        w.click("search", cx);
+        assert!(
+            w.find(second_row.clone()).bounds().top() < w.find(first_row.clone()).bounds().top()
+        );
+        w.click("browser-sort-location", cx);
+        assert!(
+            w.find(first_row.clone()).bounds().top() < w.find(second_row.clone()).bounds().top()
+        );
+        assert!(w.try_find("search").is_none());
+        focus_browser_search(w, cx);
         w.input("둘", cx);
     });
     cx.wait_for(h, TIMEOUT, |w, _| {
@@ -941,7 +962,7 @@ async fn audio_loop_after_bar_sixteen_survives_panel_and_theme_changes(cx: &mut 
         w.press("f2", cx);
         assert!(w.find("edit-value").visible());
         w.press("f5", cx);
-        assert!(w.try_find("search").is_none());
+        assert!(w.try_find("browser-tab-instruments").is_none());
         assert!(view.read(cx).transport.playing);
         w.click("browser-toggle", cx);
         w.press("f3", cx);
@@ -1214,6 +1235,7 @@ async fn output_panel_applies_only_after_confirmation_and_does_not_resume_playba
     act(cx, h, |w, cx| w.click("play", cx));
     render(&mut output, 12_000);
     awaiting_playback(cx, h, &view, 0.5).await;
+    cx.update(|cx| crate::theme::change(false, cx));
 
     for apply in [false, true] {
         act(cx, h, |w, cx| w.click("toolbar-audio-output", cx));
@@ -1250,9 +1272,9 @@ async fn output_panel_applies_only_after_confirmation_and_does_not_resume_playba
             assert!(view.read(cx).transport.playing);
             w.click(
                 if apply {
-                    "output-apply"
+                    "settings-confirm"
                 } else {
-                    "output-cancel"
+                    "settings-cancel"
                 },
                 cx,
             );
@@ -1281,6 +1303,7 @@ async fn output_panel_applies_only_after_confirmation_and_does_not_resume_playba
             assert_eq!(app.transport.playing, !apply);
             assert_eq!(app.transport.beat, 0.5);
             assert_eq!(w.find("toolbar-audio-output").focused(), Some(true));
+            assert!(!crate::theme::dark(cx));
         });
     }
     assert_eq!(render(&mut output, 1024), 0.);
@@ -1293,7 +1316,7 @@ async fn output_panel_applies_only_after_confirmation_and_does_not_resume_playba
     });
     pump(&mut output);
     cx.wait_for(h, TIMEOUT, |w, _| {
-        w.find("output-apply").disabled().is_none()
+        w.find("output-buffer").disabled().is_none()
     })
     .await;
     act(cx, h, |w, cx| w.click("output-buffer", cx));
@@ -1306,16 +1329,46 @@ async fn output_panel_applies_only_after_confirmation_and_does_not_resume_playba
     });
     cx.run_until_parked();
     act(cx, h, |w, cx| {
-        w.click("output-apply", cx);
-        assert_eq!(w.find("output-apply").disabled(), Some(true));
-        assert_eq!(w.find("output-cancel").disabled(), Some(true));
+        for (id, label) in [
+            ("settings-audio-device", "Audio device"),
+            ("settings-audio-processing", "Processing"),
+        ] {
+            assert_eq!(w.find(id).label(), Some(label));
+            let caption = w.within(id).find("caption");
+            assert_eq!(caption.value(), Some(label));
+            assert!(caption.visible());
+        }
+        tab_to(w, cx, "settings-audio-device");
+        w.press("right", cx);
+        w.press("space", cx);
+        assert!(w.find("output-process-block").visible());
+        assert!(w.try_find("output-buffer").is_none());
+        w.click("settings-general", cx);
+        assert!(w.find("settings-language").visible());
+        w.click("settings-audio", cx);
+        w.click("settings-audio-device", cx);
+        assert!(w.try_find("output-process-block").is_none());
+        assert!(
+            w.find("output-buffer")
+                .label()
+                .unwrap()
+                .ends_with("64 frames")
+        );
+        w.click("settings-apply", cx);
+        assert_eq!(w.find("settings-confirm").disabled(), Some(true));
+        assert_eq!(w.find("settings-cancel").disabled(), Some(true));
         w.press("enter", cx);
-        assert!(w.find("output-apply").visible());
+        assert!(w.find("settings-confirm").visible());
     });
     pump(&mut output);
-    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("output-apply").is_none())
-        .await;
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.find("settings-cancel").disabled().is_none()
+    })
+    .await;
     act(cx, h, |w, cx| {
+        assert!(w.find("output-buffer").visible());
+        w.click("settings-confirm", cx);
+        assert!(w.try_find("settings-dialog").is_none());
         let app = view.read(cx);
         let audio = app.audio.as_ref().unwrap();
         assert_eq!(
@@ -1535,7 +1588,7 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
             }
             act(cx, h, |w, cx| {
                 assert!(w.find("output-device").visible());
-                assert!(w.find("output-cancel").visible());
+                assert!(w.find("settings-cancel").visible());
                 w.press("escape", cx);
                 assert!(w.try_find("output-device").is_none());
             });
@@ -1791,9 +1844,9 @@ async fn placement_cancel_and_panic_obey_the_focused_dialog(cx: &mut TestAppCont
     act(cx, h, |w, cx| {
         tab_to(w, cx, "output-refresh");
         w.press("enter", cx);
-        assert_eq!(w.find("output-apply").disabled(), Some(true));
+        assert_eq!(w.find("settings-confirm").disabled(), Some(true));
         assert_eq!(w.find("output-refresh").disabled(), Some(true));
-        assert_eq!(w.find("output-cancel").disabled(), None);
+        assert_eq!(w.find("settings-cancel").disabled(), None);
     });
     pump(&mut output);
     cx.wait_for(h, TIMEOUT, |w, _| {
@@ -1801,7 +1854,7 @@ async fn placement_cancel_and_panic_obey_the_focused_dialog(cx: &mut TestAppCont
     })
     .await;
     act(cx, h, |w, cx| {
-        tab_to(w, cx, "output-cancel");
+        tab_to(w, cx, "settings-cancel");
         w.press("enter", cx);
         assert!(w.try_find("output-device").is_none());
     });

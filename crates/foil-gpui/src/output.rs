@@ -14,12 +14,10 @@ use foil_project::{
     time::Time,
 };
 use gpui_kit::{
-    base::FocusTrapElement as _,
     component::{
         Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         menu::{DropdownMenu as _, PopupMenuItem},
-        scroll::ScrollableElement as _,
     },
     prelude::*,
     *,
@@ -28,12 +26,13 @@ use gpui_kit::{
 use crate::{
     app_assets::StudioIcon,
     arrange::{FoilApp, button, chrome_group, column, row},
-    messages::{Locale, Notice, import::CANCEL, output as m},
+    messages::{Locale, Notice, output as m},
+    preferences::{settings_choice, settings_group, settings_readout},
     theme::{palette, unit},
     transport::footer_value_caption,
 };
 
-actions!(foil_output, [OpenOutput, ApplyOutput]);
+actions!(foil_output, [OpenOutput]);
 
 mod effects;
 use effects::EffectEditors;
@@ -42,12 +41,17 @@ use effects::EffectEditors;
 // only the sides to silence preserves the overload latch and its reset serial.
 const METER_FLOOR_DB: f32 = -96.;
 
+#[derive(Clone, Copy)]
+enum CatalogRequest {
+    Refresh,
+    Apply { close: bool },
+}
+
 struct OutputDialog {
-    restore: Option<FocusHandle>,
     draft: Option<OutputChoice>,
     edited: bool,
     details: bool,
-    pending: Option<(Arc<DeviceCatalog>, bool)>,
+    pending: Option<(Arc<DeviceCatalog>, CatalogRequest)>,
 }
 
 pub(crate) struct AudioWindow {
@@ -60,7 +64,6 @@ pub(crate) struct AudioWindow {
     meters: BTreeMap<ChannelId, MeterBallistics>,
     effects: EffectEditors,
     last_poll: Instant,
-    trap: FocusHandle,
     toolbar: FocusHandle,
     footer: FocusHandle,
     summary: FocusHandle,
@@ -112,7 +115,6 @@ impl AudioWindow {
             meters: BTreeMap::new(),
             effects: EffectEditors::default(),
             last_poll: cx.background_executor().now(),
-            trap: cx.focus_handle(),
             toolbar: cx.focus_handle().tab_stop(true),
             footer: cx.focus_handle().tab_stop(true),
             summary: cx.focus_handle().tab_stop(true),
@@ -349,16 +351,16 @@ impl AudioWindow {
         }
     }
 
-    fn refresh(&mut self, applying: bool) {
+    fn refresh(&mut self, request: CatalogRequest) {
         if let Some(engine) = &mut self.engine {
             engine.refresh_outputs();
-            self.wait_for_catalog(applying);
+            self.wait_for_catalog(request);
         }
     }
 
-    fn wait_for_catalog(&mut self, applying: bool) {
+    fn wait_for_catalog(&mut self, request: CatalogRequest) {
         if let Some(dialog) = &mut self.dialog {
-            dialog.pending = Some((Arc::clone(&self.status.catalog), applying));
+            dialog.pending = Some((Arc::clone(&self.status.catalog), request));
         }
     }
 }
@@ -475,19 +477,24 @@ impl FoilApp {
             self.receive_recording_result(result, window, cx);
             changed = true;
         }
-        let mut finish_apply = false;
+        let mut finish_apply = None;
         if let Some(audio) = &mut self.audio {
             let finished = audio
                 .dialog
                 .as_ref()
                 .and_then(|dialog| dialog.pending.as_ref())
-                .and_then(|(old_catalog, applying)| {
-                    (!Arc::ptr_eq(old_catalog, &audio.status.catalog)).then_some(*applying)
+                .and_then(|(old_catalog, request)| {
+                    (!Arc::ptr_eq(old_catalog, &audio.status.catalog)).then_some(*request)
                 });
-            if let Some(applied) = finished {
-                finish_apply = applied && !audio.has_error();
+            if let Some(request) = finished {
+                let failed = audio.has_error();
                 if let Some(dialog) = &mut audio.dialog {
                     dialog.pending = None;
+                    if let CatalogRequest::Apply { close } = request {
+                        finish_apply = Some((close, failed));
+                        dialog.edited = failed;
+                        dialog.details |= failed;
+                    }
                 }
                 changed = true;
             }
@@ -499,8 +506,12 @@ impl FoilApp {
                 changed = true;
             }
         }
-        if finish_apply {
-            self.close_audio_output(window, cx);
+        if let Some((close, failed)) = finish_apply {
+            if failed {
+                self.select_audio_device_preferences(window, cx);
+            } else {
+                self.finish_output_preferences(close, window, cx);
+            }
         }
         let follows = self.audio.as_ref().is_some_and(|audio| {
             audio.follow
@@ -571,13 +582,15 @@ impl FoilApp {
     }
 
     pub(crate) fn allows_audio_output(&self) -> bool {
-        self.audio.is_some()
-            && !self.version_pending()
+        self.audio.is_some() && !self.settings.is_open() && self.may_configure_output()
+    }
+
+    pub(crate) fn may_configure_output(&self) -> bool {
+        !self.version_pending()
             && !self.version_dialog_open()
             && !self.recording_busy()
             && !self.recording_modal()
             && !self.replacing()
-            && !self.audio_modal()
             && !self.document.modal()
             && !self.import.busy()
             && !self.import.modal()
@@ -586,51 +599,71 @@ impl FoilApp {
     }
 
     pub(crate) fn open_audio_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.refuse_during_recording(cx) || !self.allows_audio_output() {
-            return;
+        if !self.refuse_during_recording(cx) && self.allows_audio_output() {
+            self.open_audio_preferences(window, cx);
         }
+    }
+
+    pub(crate) fn begin_output_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_clip_gesture(cx);
         self.cancel_adjustment(window, cx);
         self.time.clear_drop_preview();
         self.sync_audio_status(cx);
         if let Some(audio) = &mut self.audio {
             audio.dialog = Some(OutputDialog {
-                restore: window.focused(cx),
                 draft: audio.status.selected.clone(),
                 edited: false,
                 details: false,
                 pending: None,
             });
-            audio.trap.focus(window, cx);
-            audio.refresh(false);
+            audio.refresh(CatalogRequest::Refresh);
         }
         self.ensure_audio_clock(cx);
         cx.notify();
     }
 
-    pub(crate) fn close_audio_output(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(audio) = &mut self.audio else {
-            return false;
-        };
-        if audio
-            .dialog
-            .as_ref()
-            .and_then(|dialog| dialog.pending.as_ref())
-            .is_some_and(|(_, applying)| *applying)
-        {
-            return true;
+    pub(crate) fn discard_output_draft(&mut self) {
+        if let Some(audio) = &mut self.audio {
+            audio.dialog = None;
         }
-        let Some(dialog) = audio.dialog.take() else {
-            return false;
+    }
+
+    pub(crate) fn output_applying(&self) -> bool {
+        matches!(self.output_request(), Some(CatalogRequest::Apply { .. }))
+    }
+
+    fn output_request(&self) -> Option<CatalogRequest> {
+        self.audio
+            .as_ref()?
+            .dialog
+            .as_ref()?
+            .pending
+            .as_ref()
+            .map(|(_, request)| *request)
+    }
+
+    pub(crate) fn output_draft_changed(&self) -> bool {
+        self.audio
+            .as_ref()
+            .and_then(|audio| audio.dialog.as_ref())
+            .is_some_and(|dialog| dialog.edited)
+    }
+
+    pub(crate) fn output_commit_ready(&self, audio_page: bool) -> bool {
+        let Some(audio) = &self.audio else {
+            return true;
         };
-        let restore = dialog.restore.filter(|focus| focus.is_rendered(window));
-        restore.as_ref().unwrap_or(&self.focus).focus(window, cx);
-        cx.notify();
-        true
+        let Some(dialog) = &audio.dialog else {
+            return true;
+        };
+        if dialog.pending.is_some() && (audio_page || dialog.edited) {
+            return false;
+        }
+        !dialog.edited
+            || (audio.engine.is_some()
+                && dialog.draft.as_ref().is_some_and(|choice| {
+                    foil_audio::resolve_output(&audio.status.catalog, choice).is_ok()
+                }))
     }
 
     fn retry_audio_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -647,7 +680,7 @@ impl FoilApp {
                 let result = engine.retry();
                 audio.record(result);
                 if audio.error.is_none() {
-                    audio.wait_for_catalog(false);
+                    audio.wait_for_catalog(CatalogRequest::Refresh);
                 }
             }
         } else {
@@ -663,14 +696,19 @@ impl FoilApp {
                 engine.seek(at);
                 let result = engine.set_loop(looping);
                 audio.record(result);
-                audio.refresh(false);
+                audio.refresh(CatalogRequest::Refresh);
             }
         }
         self.audio_update(window, cx);
         cx.notify();
     }
 
-    fn apply_audio_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn commit_output_draft(
+        &mut self,
+        close: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(audio) = &mut self.audio else { return };
         let Some(dialog) = &audio.dialog else { return };
         if dialog.pending.is_some() {
@@ -687,9 +725,12 @@ impl FoilApp {
         let accepted = result.is_ok();
         audio.record(result);
         if accepted {
-            audio.refresh(true);
-        } else if let Some(dialog) = &mut audio.dialog {
-            dialog.details = true;
+            audio.refresh(CatalogRequest::Apply { close });
+        } else {
+            if let Some(dialog) = &mut audio.dialog {
+                dialog.details = true;
+            }
+            self.select_audio_device_preferences(window, cx);
         }
         if accepted && changed {
             self.clear_input_monitors();
@@ -881,14 +922,8 @@ impl FoilApp {
             })
             .collect();
         let disabled = disabled || self.recording_busy();
-        column()
-            .gap_1()
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(m::PROCESSING.text(cx)),
-            )
-            .child(choice_row(
+        settings_group(palette(cx))
+            .child(settings_choice(
                 "output-process-block",
                 m::PROCESS_BLOCK.text(cx),
                 m::buffer(
@@ -903,7 +938,7 @@ impl FoilApp {
                 set_process_block,
                 cx,
             ))
-            .child(choice_row(
+            .child(settings_choice(
                 "output-monitor-mode",
                 m::MONITOR_MODE.text(cx),
                 m::monitor_mode(locale, mode).into(),
@@ -975,15 +1010,19 @@ impl FoilApp {
             )
     }
 
-    pub(crate) fn output_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let audio = self.audio.as_ref()?;
-        let dialog = audio.dialog.as_ref()?;
+    fn device_settings(
+        &self,
+        audio: &AudioWindow,
+        dialog: &OutputDialog,
+        saving: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let p = palette(cx);
         let catalog = &audio.status.catalog;
         let draft = dialog.draft.as_ref();
         let record =
             draft.and_then(|draft| catalog.devices.iter().find(|record| record.id == draft.id));
-        let pending = dialog.pending.as_ref().map(|(_, applying)| *applying);
+        let disabled = saving || dialog.pending.is_some();
         let device_items = catalog
             .devices
             .iter()
@@ -1054,12 +1093,6 @@ impl FoilApp {
                 })
             })
             .collect::<Vec<_>>();
-        let valid = draft.is_some_and(|draft| foil_audio::resolve_output(catalog, draft).is_ok());
-        let no_devices = pending.is_none() && catalog.devices.is_empty();
-        let error = audio
-            .error(cx)
-            .or_else(|| no_devices.then(|| m::NO_DEVICES.text(cx).into()))
-            .or_else(|| (draft.is_some() && !valid).then(|| m::INVALID_DRAFT.text(cx).into()));
         let device_label = draft
             .and_then(|choice| catalog.label(&choice.id))
             .unwrap_or_else(|| m::SELECT_DEVICE.text(cx).into());
@@ -1071,102 +1104,121 @@ impl FoilApp {
             || m::UNAVAILABLE.text(cx).into(),
             |choice| m::buffer(crate::messages::Locale::get(cx), choice.buffer),
         );
+        column()
+            .gap_3()
+            .child(
+                settings_group(p)
+                    .child(settings_choice(
+                        "output-device",
+                        m::DEVICE.text(cx),
+                        device_label,
+                        device_items,
+                        disabled,
+                        set_output_draft,
+                        cx,
+                    ))
+                    .child(settings_choice(
+                        "output-rate",
+                        m::RATE.text(cx),
+                        rate_label,
+                        rate_items,
+                        disabled,
+                        set_output_draft,
+                        cx,
+                    ))
+                    .child(settings_choice(
+                        "output-buffer",
+                        m::BUFFER.text(cx),
+                        buffer_label,
+                        buffer_items,
+                        disabled,
+                        set_output_draft,
+                        cx,
+                    )),
+            )
+            .child(
+                settings_group(p).children(
+                    m::telemetry(locale, &audio.status)
+                        .into_iter()
+                        .map(|(id, label, value)| settings_readout(id, label.text(cx), value, p)),
+                ),
+            )
+    }
+
+    pub(crate) fn audio_preferences_refresh(
+        &self,
+        blocked: bool,
+        cx: &Context<Self>,
+    ) -> Option<Button> {
+        let audio = self.audio.as_ref()?;
         Some(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(p.bg.opacity(0.72))
-                .occlude()
-                .child(
-                    column()
-                        .w(unit(448.))
-                        .max_w_full()
-                        .gap_2()
-                        .p_4()
-                        .rounded_lg()
-                        .bg(p.panel)
-                        .border_1()
-                        .border_color(p.outline)
-                        .shadow_lg()
-                        .key_context("FoilOutput")
-                        .focus_trap("audio-output-dialog", &audio.trap)
-                        .on_action(cx.listener(|app, _: &ApplyOutput, window, cx| {
-                            if app
-                                .audio
-                                .as_ref()
-                                .is_some_and(|audio| audio.trap.is_focused(window))
-                            {
-                                app.apply_audio_output(window, cx);
-                            } else {
-                                cx.propagate();
-                            }
-                        }))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(m::TITLE.text(cx)),
-                        )
-                        .child(choice_row(
-                            "output-device",
-                            m::DEVICE.text(cx),
-                            device_label,
-                            device_items,
-                            pending.is_some(),
-                            set_output_draft,
-                            cx,
-                        ))
-                        .child(choice_row(
-                            "output-rate",
-                            m::RATE.text(cx),
-                            rate_label,
-                            rate_items,
-                            pending.is_some(),
-                            set_output_draft,
-                            cx,
-                        ))
-                        .child(choice_row(
-                            "output-buffer",
-                            m::BUFFER.text(cx),
-                            buffer_label,
-                            buffer_items,
-                            pending.is_some(),
-                            set_output_draft,
-                            cx,
-                        ))
-                        .child(
-                            column().text_color(p.secondary).children(
-                                m::telemetry(crate::messages::Locale::get(cx), &audio.status)
-                                    .map(|line| div().child(line)),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .id("audio-output-processing-scroll")
-                                .max_h_24()
-                                .child(self.processing_settings(
-                                    &audio.status,
-                                    pending.is_some() || dialog.edited,
-                                    cx,
-                                ))
-                                .overflow_y_scrollbar(),
-                        )
-                        .when(audio.status.realtime_denied, |d| {
-                            d.child(m::REALTIME_DENIED.text(cx))
-                        })
-                        .when(audio.status.non_finite_samples != 0, |d| {
-                            d.child(m::non_finite(
-                                crate::messages::Locale::get(cx),
-                                audio.status.non_finite_samples,
-                            ))
-                        })
-                        .when_some(error, |d, error| {
-                            d.child(
+            button("output-refresh", m::REFRESH.text(cx))
+                .outline()
+                .tab_stop(true)
+                .disabled(blocked || audio.engine.is_none() || audio.task_pending())
+                .on_click(cx.listener(|app, _, _, cx| {
+                    if let Some(audio) = &mut app.audio {
+                        audio.refresh(CatalogRequest::Refresh);
+                    }
+                    app.ensure_audio_clock(cx);
+                    cx.notify();
+                })),
+        )
+    }
+
+    pub(crate) fn audio_preferences_content(
+        &self,
+        processing: bool,
+        saving: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let audio = self.audio.as_ref()?;
+        let dialog = audio.dialog.as_ref()?;
+        let p = palette(cx);
+        let pending = self.output_request();
+        let error = audio
+            .error(cx)
+            .or_else(|| {
+                (pending.is_none() && audio.status.catalog.devices.is_empty())
+                    .then(|| m::NO_DEVICES.text(cx).into())
+            })
+            .or_else(|| {
+                dialog
+                    .draft
+                    .as_ref()
+                    .filter(|draft| {
+                        foil_audio::resolve_output(&audio.status.catalog, draft).is_err()
+                    })
+                    .map(|_| m::INVALID_DRAFT.text(cx).into())
+            });
+        let content = if processing {
+            self.processing_settings(
+                &audio.status,
+                saving || pending.is_some() || dialog.edited,
+                cx,
+            )
+        } else {
+            self.device_settings(audio, dialog, saving, cx)
+        };
+        Some(
+            column()
+                .gap_3()
+                .when(audio.status.realtime_denied, |d| {
+                    d.child(m::REALTIME_DENIED.text(cx))
+                })
+                .when(audio.status.non_finite_samples != 0, |d| {
+                    d.child(m::non_finite(
+                        Locale::get(cx),
+                        audio.status.non_finite_samples,
+                    ))
+                })
+                .when_some(error, |d, error| {
+                    d.child(
+                        settings_group(p)
+                            .child(
                                 row()
                                     .gap_2()
+                                    .flex_wrap()
                                     .child(m::FAULT.text(cx))
                                     .child(
                                         button(
@@ -1195,7 +1247,7 @@ impl FoilApp {
                                     .child(
                                         button("output-retry", m::RETRY.text(cx))
                                             .tab_stop(true)
-                                            .disabled(pending.is_some())
+                                            .disabled(saving || pending.is_some())
                                             .on_click(cx.listener(|app, _, window, cx| {
                                                 app.retry_audio_output(window, cx)
                                             })),
@@ -1205,57 +1257,23 @@ impl FoilApp {
                                 d.child(
                                     div()
                                         .id("output-error-detail")
-                                        .max_h_20()
                                         .text_color(p.secondary)
-                                        .child(error)
-                                        .overflow_y_scrollbar(),
+                                        .child(error),
                                 )
-                            })
-                        })
-                        .child(div().text_color(p.secondary).child(match pending {
-                            Some(true) => m::APPLYING.text(cx),
-                            Some(false) => m::REFRESHING.text(cx),
-                            None => m::APPLY_STOPS.text(cx),
-                        }))
-                        .child(
-                            row()
-                                .gap_2()
-                                .child(
-                                    button("output-refresh", m::REFRESH.text(cx))
-                                        .tab_stop(true)
-                                        .disabled(audio.engine.is_none() || pending.is_some())
-                                        .on_click(cx.listener(|app, _, _, cx| {
-                                            if let Some(audio) = &mut app.audio {
-                                                audio.refresh(false);
-                                            }
-                                            app.ensure_audio_clock(cx);
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(div().flex_1())
-                                .child(
-                                    button("output-cancel", CANCEL.text(cx))
-                                        .tab_stop(true)
-                                        .disabled(pending == Some(true))
-                                        .on_click(cx.listener(|app, _, window, cx| {
-                                            app.close_audio_output(window, cx);
-                                        })),
-                                )
-                                .child(
-                                    button("output-apply", m::APPLY.text(cx))
-                                        .tab_stop(true)
-                                        .primary()
-                                        .disabled(
-                                            pending.is_some() || !valid || audio.engine.is_none(),
-                                        )
-                                        .on_click(cx.listener(|app, _, window, cx| {
-                                            app.apply_audio_output(window, cx)
-                                        })),
-                                ),
-                        ),
-                )
-                .into_any_element(),
+                            }),
+                    )
+                })
+                .child(content),
         )
+    }
+
+    pub(crate) fn audio_preferences_notice(&self, cx: &App) -> &'static str {
+        match self.output_request() {
+            Some(CatalogRequest::Apply { .. }) => m::APPLYING,
+            Some(CatalogRequest::Refresh) => m::REFRESHING,
+            None => m::APPLY_STOPS,
+        }
+        .text(cx)
     }
 }
 
@@ -1300,9 +1318,11 @@ fn set_output_draft(
     _: &mut Window,
     cx: &mut Context<FoilApp>,
 ) {
-    if let Some(dialog) = app.audio.as_mut().and_then(|audio| audio.dialog.as_mut()) {
+    if let Some(audio) = &mut app.audio
+        && let Some(dialog) = &mut audio.dialog
+    {
+        dialog.edited = audio.status.selected.as_ref() != Some(&choice);
         dialog.draft = Some(choice);
-        dialog.edited = true;
         cx.notify();
     }
 }
@@ -1317,32 +1337,50 @@ pub(crate) fn choice_row<T: Clone + 'static>(
     pick: fn(&mut FoilApp, T, &mut Window, &mut Context<FoilApp>),
     cx: &mut Context<FoilApp>,
 ) -> Div {
+    let accessible = format!("{label}: {value}");
+    row()
+        .gap_2()
+        .child(div().w_24().child(label))
+        .child(choice_button(
+            button(id, value).min_w_0().flex_1(),
+            accessible,
+            choices,
+            disabled,
+            pick,
+            cx,
+        ))
+}
+
+pub(crate) fn choice_button<T: Clone + 'static>(
+    trigger: Button,
+    accessible: String,
+    choices: Vec<(String, bool, Option<T>)>,
+    disabled: bool,
+    pick: fn(&mut FoilApp, T, &mut Window, &mut Context<FoilApp>),
+    cx: &Context<FoilApp>,
+) -> impl IntoElement {
     let view = cx.weak_entity();
-    row().gap_2().child(div().w_24().child(label)).child(
-        button(id, value.clone())
-            .outline()
-            .min_w_0()
-            .flex_1()
-            .tab_stop(true)
-            .accessibility_label(format!("{label}: {value}"))
-            .disabled(disabled || choices.is_empty())
-            .dropdown_menu(move |mut menu, _, _| {
-                for (name, checked, choice) in &choices {
-                    let choice = choice.clone();
-                    let view = view.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(name.clone())
-                            .checked(*checked)
-                            .disabled(choice.is_none())
-                            .on_click(move |_, window, cx| {
-                                if let Some(choice) = choice.clone() {
-                                    view.update(cx, |app, cx| pick(app, choice, window, cx))
-                                        .ok();
-                                }
-                            }),
-                    );
-                }
-                menu
-            }),
-    )
+    trigger
+        .outline()
+        .tab_stop(true)
+        .accessibility_label(accessible)
+        .disabled(disabled || choices.is_empty())
+        .dropdown_menu(move |mut menu, _, _| {
+            for (name, checked, choice) in &choices {
+                let choice = choice.clone();
+                let view = view.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(name.clone())
+                        .checked(*checked)
+                        .disabled(choice.is_none())
+                        .on_click(move |_, window, cx| {
+                            if let Some(choice) = choice.clone() {
+                                view.update(cx, |app, cx| pick(app, choice, window, cx))
+                                    .ok();
+                            }
+                        }),
+                );
+            }
+            menu
+        })
 }

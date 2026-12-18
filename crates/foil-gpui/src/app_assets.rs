@@ -74,6 +74,10 @@ studio_icons! {
     Power => "power",
     InspectorEvent => "inspector-event",
     InspectorChannel => "inspector-channel",
+    BrowserHome => "browser-home",
+    AudioTrack => "audio-track",
+    TrackMonitor => "track-monitor",
+    Settings => "settings",
 }
 
 pub(crate) struct FoilAssets;

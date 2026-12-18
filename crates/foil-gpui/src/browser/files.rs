@@ -16,7 +16,7 @@ use foil_project::{
 };
 use gpui_kit::{
     component::{
-        Disableable, Selectable, Sizable,
+        Disableable, IconName, Selectable, Sizable,
         scroll::ScrollableElement,
         slider::{Slider, SliderEvent, SliderState},
     },
@@ -24,10 +24,13 @@ use gpui_kit::{
     *,
 };
 
-use super::{BrowserTab, FirstFile, LastFile, NextFile, OpenFile, PlaceFile, PreviousFile};
+use super::{
+    BrowserTab, FirstFile, LastFile, NextFile, OpenFile, PlaceFile, PreviousFile, StudioIcon,
+    browser_bar, browser_detail, browser_icon_button, browser_info, browser_row, browser_tree_item,
+};
 use crate::{
     arrange::{FoilApp, button, column, row},
-    layout::{BROWSER_INSET, BROWSER_ROW_HEIGHT, Side},
+    layout::{BROWSER_INFO_HEIGHT, BROWSER_INSET, BROWSER_WAV_INFO_HEIGHT, Side},
     messages::{self as m, Locale, Notice, browser as copy, display_path, notice},
     theme::{BAR_CAPTION_SIZE, MONO, palette, unit},
 };
@@ -61,6 +64,58 @@ struct FileRow {
     title: SharedString,
     kind: Kind,
     depth: usize,
+    location: Option<Location>,
+}
+
+#[derive(Clone, Copy)]
+enum Location {
+    Desktop,
+    Documents,
+    Music,
+    Chosen,
+}
+
+impl Location {
+    const fn label(self) -> Option<m::Message> {
+        match self {
+            Self::Desktop => Some(copy::DESKTOP),
+            Self::Documents => Some(copy::DOCUMENTS),
+            Self::Music => Some(copy::MUSIC),
+            Self::Chosen => None,
+        }
+    }
+}
+
+impl FileRow {
+    fn directory(path: PathBuf, location: Location) -> Self {
+        let name = path.file_name().map_or_else(
+            || path.to_string_lossy().into_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let title = display_path(&path).to_string().into();
+        Self {
+            path: Arc::from(path.into_boxed_path()),
+            name: name.into(),
+            title,
+            kind: Kind::Directory,
+            depth: 0,
+            location: Some(location),
+        }
+    }
+
+    fn label(&self, cx: &App) -> SharedString {
+        self.location
+            .and_then(Location::label)
+            .map_or_else(|| self.name.clone(), |label| label.text(cx).into())
+    }
+
+    fn icon(&self) -> StudioIcon {
+        match self.kind {
+            Kind::Directory => StudioIcon::Folder,
+            Kind::Wav => StudioIcon::Speaker,
+            Kind::Midi => StudioIcon::Midi,
+        }
+    }
 }
 
 struct Scan {
@@ -198,8 +253,9 @@ fn scan_files(
             path: Arc::from(path.into_boxed_path()),
             name,
             title,
-            depth: if searching { 0 } else { depth },
+            depth: if searching { 1 } else { depth + 1 },
             kind,
+            location: None,
         });
     }
     Ok(Scan { root, rows })
@@ -240,6 +296,8 @@ impl Drop for Job {
 }
 
 pub(super) struct Files {
+    locations: Vec<FileRow>,
+    active_location: Option<usize>,
     root: Option<PathBuf>,
     scope: Option<PathBuf>,
     expanded: BTreeSet<PathBuf>,
@@ -292,7 +350,21 @@ impl Files {
                 }
             }),
         ];
+        let mut locations: Vec<FileRow> = Vec::new();
+        for (path, location) in [
+            (dirs::desktop_dir(), Location::Desktop),
+            (dirs::document_dir(), Location::Documents),
+            (dirs::audio_dir(), Location::Music),
+        ] {
+            if let Some(path) = path
+                && !locations.iter().any(|row| *row.path == path)
+            {
+                locations.push(FileRow::directory(path, location));
+            }
+        }
         Self {
+            locations,
+            active_location: None,
             root: None,
             scope: None,
             expanded: BTreeSet::new(),
@@ -318,8 +390,24 @@ impl Files {
         }
     }
 
+    fn row(&self, ix: usize) -> Option<&FileRow> {
+        if let Some(active) = self.active_location
+            && let Some(child) = ix.checked_sub(active + 1)
+        {
+            self.rows
+                .get(child)
+                .or_else(|| self.locations.get(ix.saturating_sub(self.rows.len())))
+        } else {
+            self.locations.get(ix)
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.locations.len() + self.rows.len()
+    }
+
     fn selected(&self) -> Option<&FileRow> {
-        self.selected_ix.and_then(|ix| self.rows.get(ix))
+        self.selected_ix.and_then(|ix| self.row(ix))
     }
 
     fn clear_source(&mut self) {
@@ -433,16 +521,32 @@ impl FoilApp {
                     app.browser.files.picker.cancel();
                     match picked {
                         Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
-                            app.stop_browser_preview(cx);
-                            let files = &mut app.browser.files;
-                            files.root = paths.pop();
-                            files.scope = None;
-                            files.rows.clear();
-                            files.expanded.clear();
-                            files.selected = None;
-                            files.selected_ix = None;
-                            files.clear_source();
-                            app.scan_browser_files(window, cx);
+                            if let Some(path) = paths.pop() {
+                                let files = &mut app.browser.files;
+                                let ix = files
+                                    .locations
+                                    .iter()
+                                    .position(|row| *row.path == path)
+                                    .or_else(|| {
+                                        files.locations.iter().position(|row| {
+                                            matches!(row.location, Some(Location::Chosen))
+                                        })
+                                    });
+                                let ix = if let Some(ix) = ix {
+                                    if *files.locations[ix].path != path {
+                                        files.locations[ix] =
+                                            FileRow::directory(path, Location::Chosen);
+                                    }
+                                    ix
+                                } else {
+                                    let ix = files.locations.len();
+                                    files
+                                        .locations
+                                        .push(FileRow::directory(path, Location::Chosen));
+                                    ix
+                                };
+                                app.activate_browser_location(ix, false, window, cx);
+                            }
                         }
                         Ok(Ok(_)) => {}
                         Ok(Err(error)) => {
@@ -489,7 +593,9 @@ impl FoilApp {
                         Ok(scan) => {
                             files.root = Some(scan.root);
                             files.rows = scan.rows;
-                            files.selected_ix = files.selected.as_ref().and_then(|path| files.rows.iter().position(|row| row.path == *path));
+                            files.selected_ix = files.selected.as_ref().and_then(|path| {
+                                (0..files.len()).position(|ix| files.row(ix).is_some_and(|row| row.path == *path))
+                            });
                             if files.selected_ix.is_none() {
                                 files.clear_source();
                                 app.stop_browser_preview(cx);
@@ -508,6 +614,37 @@ impl FoilApp {
         cx.notify();
     }
 
+    fn activate_browser_location(
+        &mut self,
+        ix: usize,
+        toggle: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop_browser_preview(cx);
+        let files = &mut self.browser.files;
+        let path = Arc::clone(&files.locations[ix].path);
+        let open = !(toggle && files.active_location == Some(ix));
+        files.scan.cancel();
+        files.scan_error = None;
+        files.active_location = open.then_some(ix);
+        files.root = open.then(|| path.to_path_buf());
+        files.scope = None;
+        files.rows.clear();
+        files.expanded.clear();
+        files.selected = Some(path);
+        files.selected_ix = Some(ix);
+        files.clear_source();
+        self.browser.tabs[BrowserTab::Files as usize]
+            .scroll
+            .scroll_to_item(ix, ScrollStrategy::Nearest);
+        if open {
+            self.scan_browser_files(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     fn refresh_browser_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_browser_preview(cx);
         self.browser.files.clear_source();
@@ -515,15 +652,21 @@ impl FoilApp {
     }
 
     fn open_browser_parent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let files = &mut self.browser.files;
-        if let Some(scope) = files.scope.take() {
-            files.expanded.retain(|path| !path.starts_with(&scope));
-            files.scope = scope
-                .parent()
-                .filter(|parent| Some(*parent) != files.root.as_deref())
-                .map(Path::to_path_buf);
-            self.scan_browser_files(window, cx);
+        if let Some(parent) = self.browser.files.scope.as_deref().and_then(Path::parent) {
+            self.open_browser_ancestor(parent.to_path_buf(), window, cx);
         }
+    }
+
+    fn open_browser_ancestor(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let files = &mut self.browser.files;
+        files.expanded.retain(|expanded| path.starts_with(expanded));
+        files.scope = (Some(path.as_path()) != files.root.as_deref()).then_some(path);
+        self.scan_browser_files(window, cx);
     }
 
     fn fold_browser_folder(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
@@ -569,14 +712,14 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) {
         let files = &self.browser.files;
-        let last = files.rows.len().saturating_sub(1);
+        let last = files.len().saturating_sub(1);
         let index = match direction {
             FileMove::First => 0,
             FileMove::Last => last,
             FileMove::Next => files.selected_ix.map_or(0, |ix| (ix + 1).min(last)),
             FileMove::Previous => files.selected_ix.map_or(last, |ix| ix.saturating_sub(1)),
         };
-        if let Some(row) = files.rows.get(index) {
+        if let Some(row) = files.row(index) {
             let path = Arc::clone(&row.path);
             self.browser.tabs[BrowserTab::Files as usize]
                 .scroll
@@ -589,10 +732,22 @@ impl FoilApp {
         let Some(row) = self.browser.files.selected() else {
             return;
         };
+        if row.location.is_some() {
+            let index = self
+                .browser
+                .files
+                .locations
+                .iter()
+                .position(|location| location.path == row.path);
+            if let Some(ix) = index {
+                self.activate_browser_location(ix, true, window, cx);
+            }
+            return;
+        }
         match row.kind {
             Kind::Directory => self.fold_browser_folder(&Arc::clone(&row.path), window, cx),
             Kind::Wav => self.play_browser_preview(window, cx),
-            Kind::Midi => {}
+            Kind::Midi => self.place_browser_file(window, cx),
         }
     }
 
@@ -829,34 +984,47 @@ impl FoilApp {
         let files = &self.browser.files;
         let scope = files.scope.as_deref().or(files.root.as_deref());
         let p = palette(cx);
-        let searching = !self.browser.tabs[BrowserTab::Files as usize]
-            .query
-            .is_empty();
         let tab = &self.browser.tabs[BrowserTab::Files as usize];
+        let searching = !tab.query.is_empty();
         let view = cx.weak_entity();
-        let list = uniform_list(
-            "browser-file-results",
-            files.rows.len(),
-            move |range, _, cx| {
-                let Some(entity) = view.upgrade() else {
-                    return Vec::new();
-                };
-                let app = entity.read(cx);
-                range
-                    .filter_map(|ix| {
-                        app.browser
-                            .files
-                            .rows
-                            .get(ix)
-                            .map(|row| app.browser_file_row(ix, row, &view))
-                    })
-                    .collect()
-            },
-        )
+        let list = uniform_list("browser-file-results", files.len(), move |range, _, cx| {
+            let Some(entity) = view.upgrade() else {
+                return Vec::new();
+            };
+            let app = entity.read(cx);
+            range
+                .filter_map(|ix| {
+                    app.browser
+                        .files
+                        .row(ix)
+                        .map(|row| app.browser_file_row(ix, row, &view, cx))
+                })
+                .collect()
+        })
         .size_full()
         .track_scroll(&tab.scroll);
         let scroll = tab.scroll.0.borrow().base_handle.clone();
-        let place = files.selected().filter(|row| row.kind != Kind::Directory);
+        let status = if let Some(error) = &files.scan_error {
+            Some(("browser-folder-error", error.render(cx)))
+        } else if files.scan.task.is_some() {
+            Some(("browser-folder-loading", copy::LOADING.text(cx).into()))
+        } else if files.rows.is_empty() {
+            scope
+                .map(|path| {
+                    (
+                        "browser-folder-empty",
+                        copy::empty(Locale::get(cx), path, searching).into(),
+                    )
+                })
+                .or_else(|| {
+                    files
+                        .locations
+                        .is_empty()
+                        .then(|| ("browser-folder-empty", copy::CHOOSE_HINT.text(cx).into()))
+                })
+        } else {
+            None
+        };
         column()
             .id("browser-files")
             .key_context("FoilBrowserFiles")
@@ -865,73 +1033,10 @@ impl FoilApp {
             )
             .flex_1()
             .min_h_0()
-            .gap_1()
-            .child(
-                row()
-                    .px(unit(BROWSER_INSET))
-                    .gap_1()
-                    .child(
-                        button("browser-choose-folder", copy::CHOOSE.text(cx))
-                            .xsmall()
-                            .disabled(self.browser_picker_open() || self.import.busy())
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.choose_browser_root(window, cx)
-                            })),
-                    )
-                    .child(
-                        button("browser-refresh-folder", copy::REFRESH.text(cx))
-                            .xsmall()
-                            .disabled(files.root.is_none() || self.browser_picker_open())
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.refresh_browser_files(window, cx)
-                            })),
-                    )
-                    .when(files.scope.is_some(), |row| {
-                        row.child(
-                            button("browser-parent-folder", copy::UP.text(cx))
-                                .xsmall()
-                                .on_click(cx.listener(|app, _, window, cx| {
-                                    app.open_browser_parent(window, cx)
-                                })),
-                        )
-                    }),
-            )
-            .when_some(scope, |d, path| {
-                let name: SharedString = display_path(path).to_string().into();
-                d.child(
-                    div()
-                        .px(unit(BROWSER_INSET))
-                        .text_size(BAR_CAPTION_SIZE)
-                        .text_color(p.caption)
-                        .truncate()
-                        .child(name),
-                )
+            .child(self.browser_file_breadcrumb(cx))
+            .when(self.browser.search_visible(BrowserTab::Files), |panel| {
+                panel.child(self.browser_search(BrowserTab::Files, cx))
             })
-            .when_some(files.scan_error.as_ref(), |d, error| {
-                d.child(
-                    status_label("browser-folder-error", error.render(cx), p.text)
-                        .mx(unit(BROWSER_INSET)),
-                )
-            })
-            .when(files.scan.task.is_some(), |d| {
-                d.child(
-                    status_label("browser-folder-loading", copy::LOADING.text(cx), p.caption)
-                        .mx(unit(BROWSER_INSET)),
-                )
-            })
-            .when(
-                files.rows.is_empty() && files.scan.task.is_none() && files.scan_error.is_none(),
-                |d| {
-                    let message = scope.map_or_else(
-                        || copy::CHOOSE_HINT.text(cx).into(),
-                        |path| copy::empty(Locale::get(cx), path, searching),
-                    );
-                    d.child(
-                        status_label("browser-folder-empty", message, p.caption)
-                            .mx(unit(BROWSER_INSET)),
-                    )
-                },
-            )
             .child(
                 column()
                     .id("browser-file-list")
@@ -939,7 +1044,8 @@ impl FoilApp {
                     .track_focus(&files.focus)
                     .focus_visible(move |d| d.border_color(p.accent))
                     .border_1()
-                    .border_color(p.panel)
+                    .border_color(p.browser_tree)
+                    .bg(p.browser_tree)
                     .on_action(cx.listener(|app, _: &PreviousFile, window, cx| {
                         app.navigate_browser_files(FileMove::Previous, window, cx)
                     }))
@@ -958,50 +1064,168 @@ impl FoilApp {
                     .relative()
                     .min_h_0()
                     .flex_1()
+                    .when_some(status, |tree, (id, message)| {
+                        tree.child(status_label(id, message, p.secondary).mx(unit(BROWSER_INSET)))
+                    })
                     .child(list)
                     .vertical_scrollbar(&scroll),
             )
-            .when(place.is_some(), |d| {
+            .child(self.browser_file_detail(cx))
+    }
+
+    fn browser_file_breadcrumb(&self, cx: &Context<Self>) -> Div {
+        let files = &self.browser.files;
+        let p = palette(cx);
+        let mut crumb = row().min_w_0().flex_1().gap_1().child(copy::FILES.text(cx));
+        if let (Some(ix), Some(root)) = (files.active_location, &files.root) {
+            let location = &files.locations[ix];
+            let mut parts = files
+                .scope
+                .as_deref()
+                .and_then(|scope| scope.strip_prefix(root).ok())
+                .into_iter()
+                .flat_map(Path::components)
+                .peekable();
+            let mut path = root.clone();
+            let mut name = location.label(cx);
+            loop {
+                crumb = crumb.child(
+                    StudioIcon::ScrollRight
+                        .icon()
+                        .size(unit(10.))
+                        .text_color(p.ink),
+                );
+                let Some(part) = parts.next() else {
+                    crumb = crumb.child(div().min_w_0().truncate().child(name));
+                    break;
+                };
+                let target = path.clone();
+                let tooltip = display_path(&target).to_string();
+                crumb = crumb.child(
+                    button(
+                        SharedString::from(format!("browser-crumb-{}", path.display())),
+                        "",
+                    )
+                    .h_5()
+                    .min_w_0()
+                    .flex_shrink_1()
+                    .accessibility_label(name.clone())
+                    .tooltip(tooltip)
+                    .child(div().min_w_0().truncate().child(name))
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.open_browser_ancestor(target.clone(), window, cx)
+                    })),
+                );
+                path.push(part);
+                name = part.as_os_str().to_string_lossy().into_owned().into();
+            }
+        }
+        browser_bar(cx)
+            .child(crumb.overflow_hidden())
+            .child(
+                browser_icon_button("browser-choose-folder", copy::CHOOSE.text(cx), cx)
+                    .child(StudioIcon::Folder.icon().size(unit(16.)))
+                    .disabled(self.browser_picker_open() || self.import.busy())
+                    .on_click(
+                        cx.listener(|app, _, window, cx| app.choose_browser_root(window, cx)),
+                    ),
+            )
+            .when(files.root.is_some(), |bar| {
+                bar.child(
+                    browser_icon_button("browser-refresh-folder", copy::REFRESH.text(cx), cx)
+                        .icon(IconName::RefreshCw)
+                        .disabled(self.browser_picker_open())
+                        .on_click(
+                            cx.listener(|app, _, window, cx| app.refresh_browser_files(window, cx)),
+                        ),
+                )
+            })
+            .when(files.scope.is_some(), |bar| {
+                bar.child(
+                    browser_icon_button("browser-parent-folder", copy::UP.text(cx), cx)
+                        .icon(IconName::ArrowUp)
+                        .on_click(
+                            cx.listener(|app, _, window, cx| app.open_browser_parent(window, cx)),
+                        ),
+                )
+            })
+            .child(self.browser_search_button(BrowserTab::Files, cx))
+    }
+
+    fn browser_file_detail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let files = &self.browser.files;
+        let p = palette(cx);
+        let selected = files.selected();
+        let (icon, title, path) = selected.map_or_else(
+            || {
+                (
+                    StudioIcon::Folder,
+                    copy::FILES.text(cx).into(),
+                    format!("/{}", copy::FILES.text(cx)).into(),
+                )
+            },
+            |file| (file.icon(), file.label(cx), file.title.clone()),
+        );
+        let mut details = vec![path];
+        if let Some(file) = selected {
+            details.extend(
+                match file.kind {
+                    Kind::Directory => Some(copy::FOLDER),
+                    Kind::Wav => None,
+                    Kind::Midi => Some(copy::MIDI),
+                }
+                .map(|format| format.text(cx).into()),
+            );
+        }
+        let wav = selected.is_some_and(|row| row.kind == Kind::Wav);
+        browser_detail(
+            "browser-file-detail",
+            if wav {
+                BROWSER_WAV_INFO_HEIGHT
+            } else {
+                BROWSER_INFO_HEIGHT
+            },
+            cx,
+        )
+        .when(wav, |d| d.max_h(relative(0.62)))
+        .child(browser_info(icon, title, details, cx))
+        .when(wav, |d| d.child(self.browser_preview_controls(cx)))
+        .when_some(
+            selected.filter(|file| file.kind != Kind::Directory),
+            |d, file| {
+                let target = self.browser_file_target(&file.path);
+                let caption = self.file_drop_conflict(target, &[&file.path]).map_or_else(
+                    || target.caption(&self.session, cx),
+                    |reason| reason.text(cx),
+                );
                 d.child(
                     row()
-                        .px(unit(BROWSER_INSET))
+                        .flex_none()
                         .gap_2()
                         .child(
                             button("browser-place-file", copy::ADD.text(cx))
-                                .xsmall()
                                 .disabled(!self.allows_import())
                                 .on_click(cx.listener(|app, _, window, cx| {
                                     app.place_browser_file(window, cx)
                                 })),
                         )
-                        .when_some(place, |row, file| {
-                            let target = self.browser_file_target(&file.path);
-                            let caption =
-                                self.file_drop_conflict(target, &[&file.path]).map_or_else(
-                                    || target.caption(&self.session, cx),
-                                    |reason| reason.text(cx),
-                                );
-                            let label = m::import::drop_preview(
-                                Locale::get(cx),
-                                *self.session.tempo(),
-                                target.beat(),
-                                1,
-                                caption,
-                            );
-                            row.child(
-                                div()
-                                    .text_size(BAR_CAPTION_SIZE)
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(p.caption)
-                                    .child(label),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .text_size(BAR_CAPTION_SIZE)
+                                .min_w_0()
+                                .truncate()
+                                .text_color(p.caption)
+                                .child(m::import::drop_preview(
+                                    Locale::get(cx),
+                                    *self.session.tempo(),
+                                    target.beat(),
+                                    1,
+                                    caption,
+                                )),
+                        ),
                 )
-            })
-            .when(place.is_some_and(|row| row.kind == Kind::Wav), |d| {
-                d.child(self.browser_preview_controls(cx))
-            })
+            },
+        )
     }
 
     fn browser_file_row(
@@ -1009,22 +1233,32 @@ impl FoilApp {
         index: usize,
         file: &FileRow,
         view: &WeakEntity<Self>,
+        cx: &App,
     ) -> impl IntoElement + use<> {
+        let files = &self.browser.files;
         let directory = file.kind == Kind::Directory;
-        let expanded = directory && self.browser.files.expanded.contains(file.path.as_ref());
-        let prefix = if directory {
-            if expanded { "▾" } else { "▸" }
+        let expanded = directory.then(|| {
+            if file.location.is_some() {
+                files
+                    .active_location
+                    .is_some_and(|ix| files.locations[ix].path == file.path)
+            } else {
+                files.expanded.contains(file.path.as_ref())
+            }
+        });
+        let selected = files.selected.as_ref() == Some(&file.path);
+        let label = file.label(cx);
+        let accessible = if matches!(
+            file.location,
+            Some(Location::Desktop | Location::Documents | Location::Music)
+        ) {
+            label.clone()
         } else {
-            ""
+            file.title.clone()
         };
-        let selected = self.browser.files.selected.as_ref() == Some(&file.path);
         let path = Arc::clone(&file.path);
         let view = view.clone();
-        let mut item = div()
-            .id(Arc::clone(&file.path))
-            .w_full()
-            .px(unit(BROWSER_INSET))
-            .pl(unit(BROWSER_INSET + file.depth.min(10) as f32 * 12.));
+        let mut item = div().id(Arc::clone(&file.path)).w_full();
         if !directory && self.allows_import() {
             item = item.on_drag(
                 ExternalPaths([file.path.to_path_buf()].into_iter().collect()),
@@ -1032,22 +1266,17 @@ impl FoilApp {
             );
         }
         item.child(
-            button("browser-file-row", "")
-                .xsmall()
-                .w_full()
-                .h(unit(BROWSER_ROW_HEIGHT))
-                .justify_start()
-                .selected(selected)
-                .accessibility_label(file.title.clone())
+            browser_row("browser-file-row", selected, cx)
+                .when_some(expanded, |row, expanded| row.aria_expanded(expanded))
+                .accessibility_label(accessible)
                 .tooltip(file.title.clone())
-                .child(
-                    row()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .child(div().w_3().flex_none().child(prefix))
-                        .child(div().min_w_0().truncate().child(file.name.clone())),
-                )
+                .child(browser_tree_item(
+                    file.depth.min(8),
+                    expanded,
+                    file.icon(),
+                    label,
+                    cx,
+                ))
                 .on_click(move |event, window, cx| {
                     view.update(cx, |app, cx| {
                         app.select_browser_row(Arc::clone(&path), index, window, cx);
@@ -1100,7 +1329,7 @@ impl FoilApp {
                     .map(|error| SharedString::from(error.as_ref()))
             });
         column()
-            .px(unit(BROWSER_INSET))
+            .flex_none()
             .py_1()
             .gap_1()
             .border_t_1()

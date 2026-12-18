@@ -1,7 +1,11 @@
 use super::super::*;
 use super::ruler_at_beat;
+use crate::layout::{
+    PANEL_HEADER_HEIGHT, PIANO_CONTROLLER_FRACTION, PIANO_CONTROLLER_HEIGHT,
+    PIANO_CONTROLLER_TAB_HEIGHT, PIANO_KEY_ROW, PIANO_KEY_WIDTH,
+};
 use foil_project::{session::midi::MidiPhrase, time::MIDI_PPQ};
-use gpui_kit::{Modifiers, test::ClickOptions};
+use gpui_kit::{Bounds, Modifiers, test::ClickOptions};
 
 fn phrase(app: &FoilApp) -> &MidiPhrase {
     let clip = app.selected_clip().expect("MIDI clip is selected");
@@ -15,18 +19,26 @@ fn add_from_browser(w: &mut Window, cx: &mut App) {
     show_browser(w, cx);
     assert!(w.find("browser-foil-piano").visible());
     w.click("browser-foil-piano", cx);
+    w.press("enter", cx);
 }
 
 fn roll_position(w: &Window, pulse: u64, pitch: u8, span: f32) -> Point<Pixels> {
     let grid = w.find("piano-grid").bounds();
     let scale = w.rem_size() / px(16.);
-    let gutter = px(76. * scale);
+    let gutter = px(PIANO_KEY_WIDTH * scale);
     let width = grid.size.width - gutter;
-    let grid_middle = (grid.top() + px(24. * scale) + grid.bottom() - px(32. * scale)) / 2.;
+    let notes_top = grid.top() + px(PANEL_HEADER_HEIGHT * scale);
+    let notes_bottom =
+        grid.bottom() - controller_height(grid, scale) - px(PIANO_CONTROLLER_TAB_HEIGHT * scale);
+    let grid_middle = (notes_top + notes_bottom) / 2.;
     point(
         grid.left() + gutter + width * (pulse as f32 / MIDI_PPQ as f32 / span),
-        grid_middle - px((f32::from(pitch) - 60.) * 16. * scale),
+        grid_middle - px((f32::from(pitch) - 60.) * PIANO_KEY_ROW * scale),
     )
+}
+
+fn controller_height(grid: Bounds<Pixels>, scale: f32) -> Pixels {
+    px(PIANO_CONTROLLER_HEIGHT * scale).min(grid.size.height * PIANO_CONTROLLER_FRACTION)
 }
 
 fn add_note(w: &mut Window, cx: &mut App, pulse: u64, pitch: u8, span: f32) {
@@ -76,7 +88,15 @@ async fn piano_browser_to_chord_cc_history_and_mix(cx: &mut TestAppContext) {
                 .collect::<Vec<_>>(),
             [(960, 57, 240, 96), (960, 60, 240, 96), (960, 63, 480, 97)]
         );
-        w.click("piano-cc-lane", cx);
+        let tab = w.find("piano-velocity-lane");
+        assert_eq!(tab.selected(), Some(true));
+        assert!(tab.bounds().center().y > w.find("piano-grid").bounds().center().y);
+        w.click("piano-velocity-lane", cx);
+        w.press("right", cx);
+        assert_eq!(w.find("piano-velocity-lane").selected(), Some(true));
+        w.press("enter", cx);
+        assert_eq!(w.find("piano-cc-lane").selected(), Some(true));
+        assert_eq!(w.find("piano-velocity-lane").selected(), Some(false));
         w.click("piano-add-cc", cx);
         assert!(w.find("midi-numeric-dialog").visible());
         set_field(w, "midi-number-2", "90", cx);
@@ -234,8 +254,9 @@ async fn piano_box_copy_resize_and_velocity_drag(cx: &mut TestAppContext) {
         assert_eq!(view.read(cx).session.revision(), revision + 1);
         assert_eq!(phrase(view.read(cx)).notes()[0].duration_pulses, 480);
 
-        let lane_bottom = w.find("piano-grid").bounds().bottom();
-        let lane_height = w.rem_size() * 2.;
+        let grid = w.find("piano-grid").bounds();
+        let lane_bottom = grid.bottom();
+        let lane_height = controller_height(grid, w.rem_size() / px(16.));
         let stem = point(
             roll_position(w, 960, 60, 8.).x + px(1.),
             lane_bottom - lane_height * (96. / 127.),
@@ -389,6 +410,11 @@ async fn piano_paint_and_eraser_only_commit_at_release(cx: &mut TestAppContext) 
         add_from_browser(w, cx);
         w.press("f2", cx);
         w.press("3", cx);
+        assert_eq!(w.find("piano-tool-paint").checked(), Some(true));
+        w.press("1", cx);
+        assert_eq!(w.find("piano-tool").checked(), Some(true));
+        w.click("piano-tool-paint", cx);
+        assert_eq!(w.find("piano-grid").focused(), Some(true));
         let at = roll_position(w, 480, 60, 8.);
         let end = roll_position(w, 960, 61, 8.);
         let rev = view.read(cx).session.revision();
@@ -417,7 +443,8 @@ async fn piano_paint_and_eraser_only_commit_at_release(cx: &mut TestAppContext) 
         assert_eq!(original[1].velocity, 96);
         let start = roll_position(w, 300, 60, 8.);
         let end = roll_position(w, 2500, 60, 8.);
-        w.press("4", cx);
+        w.click("piano-tool-eraser", cx);
+        assert_eq!(w.find("piano-tool-eraser").checked(), Some(true));
         w.pointer_down(start, MouseButton::Left, cx);
         w.pointer_move(end, Some(MouseButton::Left), cx);
         assert_eq!(phrase(view.read(cx)).notes(), original);
@@ -497,16 +524,45 @@ async fn piano_scroll_axes_and_clip_position_share_pointer_mapping(cx: &mut Test
         assert_eq!(clip.pulse_range().unwrap().start, expected_start);
         w.press("f2", cx);
         let grid = w.find("piano-grid").bounds();
-        let width = grid.size.width - w.rem_size() * (76. / 16.);
+        let scale = w.rem_size() / px(16.);
+        let width = grid.size.width - px(PIANO_KEY_WIDTH * scale);
         w.scroll(
             "piano-grid",
-            ScrollDelta::Pixels(point(-width / 2., -w.rem_size() * 10.)),
+            ScrollDelta::Pixels(point(-width / 2., px(-PIANO_KEY_ROW * scale * 10.))),
             cx,
         );
         // The screen coordinates of C4 at beat 1 now address D3 at clip beat 5.
         add_note(w, cx, 960, 60, 8.);
         let note = phrase(view.read(cx)).notes()[0];
         assert_eq!((note.start_pulse, note.pitch), (4800, 50));
+        let zoom = w.find("piano-zoom-slider").bounds();
+        w.click_at(
+            "piano-zoom-slider",
+            point(zoom.size.width / 2., zoom.size.height / 2.),
+            cx,
+        );
+        w.press("end", cx);
+        w.press("left", cx);
+        let scroll = w.find("piano-scroll").bounds();
+        w.click_at(
+            "piano-scroll",
+            point(scroll.size.width - px(5.), scroll.size.height / 2.),
+            cx,
+        );
+        let range = view
+            .read(cx)
+            .selected_clip()
+            .unwrap()
+            .pulse_range()
+            .unwrap();
+        let length = range.end - range.start;
+        let revision = view.read(cx).session.revision();
+        add_note(w, cx, MIDI_PPQ / 4, 60, 0.5);
+        assert_eq!(view.read(cx).session.revision(), revision + 1);
+        assert_eq!(
+            phrase(view.read(cx)).notes()[1].start_pulse,
+            length - MIDI_PPQ / 4
+        );
         assert_eq!(
             view.read(cx)
                 .selected_clip()
@@ -526,10 +582,8 @@ async fn piano_input_composition_space_and_panic(cx: &mut TestAppContext) {
         add_from_browser(w, cx);
         w.press("f2", cx);
         w.press("enter", cx);
-        if w.try_find("search").is_none() {
-            w.press("f5", cx);
-        }
-        w.click("search", cx);
+        show_browser(w, cx);
+        focus_browser_search(w, cx);
         let input = view.read(cx).browser.input.clone();
         let bounds = w.find("search").bounds();
         let preedit = |w: &mut Window, cx: &mut App| {

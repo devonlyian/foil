@@ -19,6 +19,10 @@ pub(crate) const SHOW_CHANNEL_STRIP: Message =
     Message::new("Show channel strip", "채널 스트립 표시");
 pub(crate) const SINGLE_CHANNEL: Message = Message::new("Single channel", "단일 채널");
 pub(crate) const SELECT_CHANNEL: Message = Message::new("Select channel", "채널 선택");
+pub(crate) const CHANNELS: Message = Message::new("Channels", "채널");
+pub(crate) const CHANNEL_STRIP: Message = Message::new("Channel strip", "채널 스트립");
+pub(crate) const AUDIO_CHANNEL: Message = Message::new("Audio channel", "오디오 채널");
+pub(crate) const INSTRUMENT_CHANNEL: Message = Message::new("Instrument channel", "악기 채널");
 pub(crate) const NO_CHANNEL_SELECTED: Message =
     Message::new("No channel selected", "선택된 채널 없음");
 pub(crate) const NO_TRACK_SELECTED: Message =

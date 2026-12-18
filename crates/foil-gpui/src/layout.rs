@@ -31,13 +31,29 @@ pub(crate) const TOOLBAR_SNAP_BUTTON_WIDTH: f32 = 30.;
 pub(crate) const TOOLBAR_GRID_MIN_WIDTH: f32 = 64.;
 /// Header rows of the side panel and mixer.
 pub(crate) const PANEL_HEADER_HEIGHT: f32 = 30.;
+/// The editor's track rail, waveform scale and default ruler interval in Studio Pro.
+pub(crate) const EDITOR_TRACK_WIDTH: f32 = 220.;
+pub(crate) const EDITOR_TRACK_MIN_WIDTH: f32 = 112.;
+pub(crate) const EDITOR_TRACK_MARK_WIDTH: f32 = 13.;
+pub(crate) const EDITOR_LEVEL_WIDTH: f32 = 30.;
+pub(crate) const EDITOR_BEAT_WIDTH: f32 = 50.;
+pub(crate) const PIANO_KEY_WIDTH: f32 = 90.;
+pub(crate) const PIANO_KEY_ROW: f32 = 8.;
+pub(crate) const PIANO_CONTROLLER_HEIGHT: f32 = 60.;
+pub(crate) const PIANO_CONTROLLER_FRACTION: f32 = 0.24;
+pub(crate) const PIANO_CONTROLLER_TAB_HEIGHT: f32 = 18.;
 pub(crate) const BROWSER_TAB_WIDTH: f32 = 33.5;
 pub(crate) const BROWSER_TAB_GAP: f32 = 5.5;
-pub(crate) const BROWSER_SEARCH_HEIGHT: f32 = 31.;
-pub(crate) const BROWSER_INSET: f32 = 10.;
-pub(crate) const BROWSER_ROW_HEIGHT: f32 = 26.;
-pub(crate) const BROWSER_DETAIL_ROW_HEIGHT: f32 = 38.;
-pub(crate) const BROWSER_EFFECT_ROW_HEIGHT: f32 = 56.;
+pub(crate) const BROWSER_SEARCH_HEIGHT: f32 = 28.;
+pub(crate) const BROWSER_INSET: f32 = 8.;
+pub(crate) const BROWSER_BAR_HEIGHT: f32 = 22.;
+pub(crate) const BROWSER_ROW_HEIGHT: f32 = 22.;
+pub(crate) const BROWSER_TREE_INDENT: f32 = 12.;
+pub(crate) const BROWSER_INFO_HEIGHT: f32 = 140.;
+pub(crate) const BROWSER_POOL_INFO_HEIGHT: f32 = 130.;
+pub(crate) const BROWSER_WAV_INFO_HEIGHT: f32 = 208.;
+pub(crate) const BROWSER_CARD_HEIGHT: f32 = 60.;
+pub(crate) const BROWSER_CARD_GAP: f32 = 10.;
 /// Loop strip, ticks and the 2 pt rule that separates the time header from the lanes.
 /// Studio Pro's vertical lane scroller between the timeline and the arrange frame.
 pub(crate) const LANE_SCROLL_WIDTH: f32 = 16.;
@@ -50,6 +66,11 @@ pub(crate) const ARRANGE_STRIP_HEIGHT: f32 = 17.;
 pub(crate) const MIN_MIX_STRIPS: f32 = 208.;
 pub(crate) const MIX_STRIP_WIDTH: f32 = 88.;
 pub(crate) const MIX_OVERVIEW_HEIGHT: f32 = 32.;
+/// Studio console's channel list, excluding the unsupported I/O and instrument panes.
+pub(crate) const MIX_CHANNEL_LIST_WIDTH: f32 = 198.;
+pub(crate) const MIX_RACK_HEADER: f32 = 24.;
+pub(crate) const MIX_NAME_HEIGHT: f32 = 18.;
+pub(crate) const INSPECTOR_CHANNEL_HEIGHT: f32 = 320.;
 const CONTENT_TOP: f32 = TITLE_HEIGHT + TOOLBAR_HEIGHT + GUTTER;
 const CONTENT_BOTTOM: f32 = TRANSPORT_HEIGHT + GUTTER;
 const STUDIO_MIN_WIDTH: f32 = 1000.;

@@ -4,10 +4,10 @@ use foil_audio::{BufferChoice, EngineStatus, MonitoringMode, PlaybackState};
 
 pub(crate) const OPEN: Message = Message::new("Audio output…", "오디오 출력…");
 pub(crate) const TITLE: Message = Message::new("Audio output", "오디오 출력");
-pub(crate) const DEVICE: Message = Message::new("Device", "장치");
+pub(crate) const DEVICE: Message = Message::new("Playback device", "재생 장치");
 pub(crate) const RATE: Message = Message::new("Sample rate", "샘플 레이트");
-pub(crate) const BUFFER: Message = Message::new("Buffer size", "버퍼 크기");
-pub(crate) const PROCESSING: Message = Message::new("Processing", "처리");
+pub(crate) const BUFFER: Message = Message::new("Device buffer size", "장치 버퍼 사이즈");
+pub(crate) const PROCESSING: Message = Message::new("Processing", "프로세싱");
 pub(crate) const PROCESS_BLOCK: Message = Message::new("Process block", "처리 블록");
 pub(crate) const MONITOR_MODE: Message = Message::new("Monitoring", "모니터링");
 pub(crate) const NATIVE_INSTRUMENTS: Message =
@@ -43,7 +43,6 @@ pub(crate) fn effect_delay(locale: Locale, frames: u64) -> String {
     )
 }
 pub(crate) const REFRESH: Message = Message::new("Refresh", "새로 고침");
-pub(crate) const APPLY: Message = Message::new("Apply", "적용");
 pub(crate) const RETRY: Message = Message::new("Retry", "다시 시도");
 pub(crate) const DETAILS: Message = Message::new("Show details", "상세 보기");
 pub(crate) const HIDE_DETAILS: Message = Message::new("Hide details", "상세 숨기기");
@@ -123,7 +122,21 @@ pub(crate) fn summary(locale: Locale, status: &EngineStatus, has_error: bool) ->
     )
 }
 
-pub(crate) fn telemetry(locale: Locale, status: &EngineStatus) -> [String; 4] {
+pub(crate) const ACTIVE_OUTPUT: Message = Message::new("Active output", "활성 출력");
+pub(crate) const MEASURED_BLOCK: Message = Message::new("Measured block", "측정 블록");
+pub(crate) const ESTIMATED_BLOCK: Message = Message::new("Estimated block", "추정 블록");
+pub(crate) const INPUT_LATENCY: Message = Message::new("Input latency", "입력 레이턴시");
+pub(crate) const ESTIMATED_INPUT_LATENCY: Message =
+    Message::new("Estimated input latency", "추정 입력 레이턴시");
+pub(crate) const OUTPUT_LATENCY: Message = Message::new("Output latency", "출력 레이턴시");
+pub(crate) const ESTIMATED_OUTPUT_LATENCY: Message =
+    Message::new("Estimated output latency", "추정 출력 레이턴시");
+pub(crate) const STREAM_HEALTH: Message = Message::new("Stream status", "스트림 상태");
+
+pub(crate) fn telemetry(
+    locale: Locale,
+    status: &EngineStatus,
+) -> [(&'static str, Message, String); 5] {
     let actual = status.actual.as_ref().map_or_else(
         || UNCONNECTED.in_locale(locale).into(),
         |output| {
@@ -138,54 +151,57 @@ pub(crate) fn telemetry(locale: Locale, status: &EngineStatus) -> [String; 4] {
             )
         },
     );
-    let block = if let Some(frames) = status.observed_block_frames {
-        sentence!(
-            locale,
-            "Measured block: {frames} frames",
-            "측정 블록: {frames}프레임"
-        )
+    let (block_label, block) = if let Some(frames) = status.observed_block_frames {
+        (MEASURED_BLOCK, Some(frames))
     } else if let Some(frames) = status.estimated_block_frames {
-        sentence!(
-            locale,
-            "Estimated block: {frames} frames",
-            "추정 블록: {frames}프레임"
-        )
+        (ESTIMATED_BLOCK, Some(frames))
     } else {
-        {
-            let unavailable = UNAVAILABLE.in_locale(locale);
-            sentence!(
-                locale,
-                "Measured block: {unavailable}",
-                "측정 블록: {unavailable}"
-            )
-        }
+        (MEASURED_BLOCK, None)
     };
-    let latency = status.estimated_latency.map_or_else(
-        || UNAVAILABLE.in_locale(locale).to_owned(),
-        |latency| format!("{:.1} ms", latency.as_secs_f64() * 1000.),
-    );
+    let latency = |value: Option<std::time::Duration>| {
+        value.map_or_else(
+            || UNAVAILABLE.in_locale(locale).to_owned(),
+            |value| format!("{:.1} ms", value.as_secs_f64() * 1000.),
+        )
+    };
     [
-        actual,
-        block,
-        if status.output_timing_estimated {
+        ("active-output", ACTIVE_OUTPUT, actual),
+        (
+            "output-device-block",
+            block_label,
+            block.map_or_else(
+                || UNAVAILABLE.in_locale(locale).to_owned(),
+                |frames| buffer(locale, BufferChoice::Fixed(frames)),
+            ),
+        ),
+        (
+            "input-latency",
+            if status.input_timing_estimated {
+                ESTIMATED_INPUT_LATENCY
+            } else {
+                INPUT_LATENCY
+            },
+            latency(status.input_latency),
+        ),
+        (
+            "output-latency",
+            if status.output_timing_estimated {
+                ESTIMATED_OUTPUT_LATENCY
+            } else {
+                OUTPUT_LATENCY
+            },
+            latency(status.estimated_latency),
+        ),
+        (
+            "output-stream-status",
+            STREAM_HEALTH,
             sentence!(
                 locale,
-                "Estimated output latency: {latency}",
-                "추정 출력 지연 시간: {latency}"
-            )
-        } else {
-            sentence!(
-                locale,
-                "Output latency: {latency}",
-                "출력 지연 시간: {latency}"
-            )
-        },
-        sentence!(
-            locale,
-            "{} dropouts · {} xruns",
-            "끊김 {}회 · 버퍼 오류 {}회",
-            status.dropouts,
-            status.xruns
+                "{} dropouts · {} xruns",
+                "끊김 {}회 · 버퍼 오류 {}회",
+                status.dropouts,
+                status.xruns
+            ),
         ),
     ]
 }

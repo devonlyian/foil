@@ -1,222 +1,31 @@
 use std::{ops::Range, sync::Arc};
 
 use foil_project::{
-    session::{Clip, Command, Material, Note, midi::MidiPhrase},
-    time::MIDI_PPQ,
+    session::{Clip, Material, Note, midi::MidiPhrase},
+    time::{MIDI_PPQ, TempoMap},
 };
 
-use gpui_kit::{component::Disableable as _, prelude::*, *};
+use gpui_kit::{prelude::*, *};
 
 use crate::{
-    arrange::{FoilApp, button, column, row},
-    layout::Layout,
+    arrange::FoilApp,
     messages::editor as m,
-    theme::{LABEL_SIZE, MONO, Palette, TITLE, palette, unit},
-    timeline::TimeAxis,
+    theme::{CAPTION_SIZE, LABEL_SIZE, MONO, Palette, RULER_TEXT_SIZE, palette, unit},
+    timeline::{Grid, TimeAxis},
     waveforms::WaveSpan,
 };
 
 pub(crate) mod fades;
 pub(crate) mod piano;
+mod shell;
 pub(crate) mod takes;
 
-impl FoilApp {
-    pub(crate) fn editor(
-        &self,
-        l: Layout,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let colors = palette(cx);
-        let dock = column()
-            .id("clip-editor")
-            .w(unit(l.dock_width))
-            .h(unit(l.dock))
-            .flex_none()
-            .overflow_hidden()
-            .bg(colors.panel);
-        let dock = if self.has_selected_takes() {
-            dock.child(self.editor_tabs(cx))
-        } else {
-            dock
-        };
-        if self.showing_takes() {
-            return dock
-                .child(self.takes_editor(l, window, cx))
-                .into_any_element();
-        }
-        let Some(clip) = self.selected_clip() else {
-            return dock
-                .child(
-                    row()
-                        .id("edit-empty")
-                        .test_support()
-                        .role(Role::Label)
-                        .aria_label(m::SELECT_CLIP.text(cx))
-                        .flex_1()
-                        .justify_center()
-                        .text_color(colors.secondary)
-                        .child(m::SELECT_CLIP.text(cx)),
-                )
-                .into_any_element();
-        };
-
-        let param = clip.param();
-        let Some(value) = self.value(param) else {
-            return dock.into_any_element();
-        };
-        let name = SharedString::from(clip.shared_name());
-        let (min, max) = param.bounds();
-        let (kind, label, formatted, lower, higher) = if clip.is_audio() {
-            (
-                m::WAVEFORM.text(cx),
-                m::CLIP_GAIN.text(cx),
-                m::clip_gain(value),
-                m::LOWER_GAIN.text(cx),
-                m::RAISE_GAIN.text(cx),
-            )
-        } else {
-            (
-                m::PIANO_ROLL.text(cx),
-                m::VELOCITY_SCALE.text(cx),
-                m::velocity_scale(value),
-                m::LOWER_VELOCITY.text(cx),
-                m::RAISE_VELOCITY.text(cx),
-            )
-        };
-        let step = |id, glyph, name, direction: f32, disabled| {
-            button(id, glyph)
-                .accessibility_label(name)
-                .tooltip(name)
-                .disabled(disabled)
-                .on_click(cx.listener(move |app, event: &ClickEvent, window, cx| {
-                    let step = if event.modifiers().shift && !param.integral() {
-                        0.1
-                    } else {
-                        1.
-                    };
-                    if let Some(value) = app.value(param) {
-                        let next = (value + direction * step).clamp(min, max);
-                        app.execute(Command::Set(param, next), window, cx);
-                    }
-                }))
-        };
-        let decrease = step("edit-decrease", "−", lower, -1., value <= min);
-        let increase = step("edit-increase", "+", higher, 1., value >= max);
-        let formatted = SharedString::from(formatted);
-        let measure = div()
-            .id("edit-value")
-            .role(Role::Status)
-            .aria_label(formatted.clone())
-            .font_family(MONO)
-            .w(unit(72.))
-            .text_center()
-            .children(
-                self.readout(crate::adjustment::Site::Editor, param, value, cx)
-                    .map(|button| button.w_full()),
-            );
-        #[cfg(test)]
-        let measure = gpui_kit::test::TestSupportExt::test_support(measure);
-        let controls = row()
-            .flex_none()
-            .gap_1()
-            .child(div().pr_1().text_color(colors.secondary).child(label))
-            .child(decrease)
-            .child(div().w(unit(152.)).h_6().child(self.slider(
-                crate::adjustment::Site::Editor,
-                param,
-                false,
-                cx,
-            )))
-            .child(measure)
-            .child(increase);
-
-        let beats = clip.beat_range(self.session.tempo());
-        let midi = matches!(clip.material(), Material::Midi(_));
-        let wave_handles = self.fade_handles(
-            clip,
-            beats.clone(),
-            l.dock_width - gutter(l.dock_width),
-            [0.; 2],
-            &cx.weak_entity(),
-            cx,
-        );
-        let device_width = f64::from(
-            f32::from(unit(l.dock_width - gutter(l.dock_width)).to_pixels(window.rem_size()))
-                * window.scale_factor(),
-        );
-        let wav = WaveSpan::new(clip, &beats, beats.clone(), device_width);
-        let status = wav
-            .as_ref()
-            .and_then(|span| self.waveform_feedback(span, cx));
-        let playhead = Some(self.transport.beat);
-        let material = if midi {
-            self.piano_roll(clip, value, cx)
-        } else if let Some(span) = wav {
-            wav_material(Arc::clone(clip), beats, value, span, 0., playhead, cx)
-        } else {
-            clip_material(Arc::clone(clip), beats, value, playhead, colors, None)
-        };
-        dock.child(
-            row()
-                .h_8()
-                .flex_none()
-                .px_3()
-                .gap_2()
-                .border_b_1()
-                .border_color(colors.hairline)
-                .text_size(LABEL_SIZE)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .font_family(TITLE)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text)
-                        .child(name.clone()),
-                )
-                .child(div().flex_none().text_color(colors.secondary).child(kind))
-                .children(status)
-                .child(controls),
-        )
-        .child(
-            div()
-                .id("edit-material")
-                .relative()
-                .when(!midi, |d| {
-                    d.role(Role::Image)
-                        .aria_label(m::material_name(&name, kind))
-                })
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .overflow_hidden()
-                .child(material)
-                .children(wave_handles.map(|handles| {
-                    div()
-                        .absolute()
-                        .left(unit(gutter(l.dock_width)))
-                        .right_0()
-                        .top(unit(24.))
-                        .bottom_0()
-                        .child(handles)
-                })),
-        )
-        .into_any_element()
-    }
-}
+pub(crate) use shell::gutter;
 
 /// Fill the parent's content box with the full clip. Arrange owns the clip bed,
 /// name and any viewport cropping; Edit adds scales and separate data lanes.
 pub(crate) fn material(clip: Arc<Clip>, beats: Range<f64>, value: f32, cx: &App) -> AnyElement {
     clip_material(clip, beats, value, None, palette(cx), None)
-}
-
-pub(crate) fn gutter(width: f32) -> f32 {
-    76_f32.min(width / 4.)
 }
 
 /// `zoom_db` scales only the drawn waveform (Studio Pro's Data Zoom), never the clip gain.
@@ -265,7 +74,7 @@ fn clip_material(
                 rem,
                 pixel,
             };
-            painter.clip(&plot, &clip, &beats, value, editing, locale);
+            painter.clip(&plot, &clip, value, editing, locale);
             if let Some((span, zoom_db, view)) = &wave
                 && let Some(view) = view.upgrade()
             {
@@ -292,7 +101,7 @@ fn clip_material(
                         point(plot.x(beat), bounds.top()),
                         size(pixel, bounds.size.height),
                     ),
-                    colors.text,
+                    colors.playhead,
                 ));
             }
         },
@@ -335,8 +144,6 @@ fn paint_wav(
 }
 
 struct Plot {
-    bounds: Bounds<Pixels>,
-    grid: Bounds<Pixels>,
     notes: Bounds<Pixels>,
     velocity: Option<Bounds<Pixels>>,
     volume: Option<Bounds<Pixels>>,
@@ -351,55 +158,46 @@ impl Plot {
         editing: bool,
         rem: Pixels,
     ) -> Self {
-        let (ruler, gutter, velocity, volume) = if editing {
-            let row = unit(32.).to_pixels(rem);
-            let ruler = unit(24.).to_pixels(rem).min(bounds.size.height / 4.);
-            let gutter = unit(76.).to_pixels(rem).min(bounds.size.width / 4.);
-            let lane = row.min((bounds.size.height - ruler) / 4.);
-            (
-                ruler,
-                gutter,
-                if clip.is_audio() { px(0.) } else { lane },
-                if clip.volume().is_empty() {
-                    px(0.)
-                } else {
-                    lane
-                },
-            )
+        let lane = data_lane_height(bounds.size.height, rem);
+        let velocity = if editing && !clip.is_audio() {
+            lane
         } else {
-            (px(0.), px(0.), px(0.), px(0.))
+            Pixels::ZERO
         };
-        let grid = Bounds::new(
-            bounds.origin + point(gutter, ruler),
-            size(bounds.size.width - gutter, bounds.size.height - ruler),
-        );
+        let volume = if editing && !clip.volume().is_empty() {
+            lane
+        } else {
+            Pixels::ZERO
+        };
         let notes = Bounds::new(
-            grid.origin,
-            size(grid.size.width, grid.size.height - velocity - volume),
+            bounds.origin,
+            size(bounds.size.width, bounds.size.height - velocity - volume),
         );
         Self {
-            bounds,
-            grid,
             notes,
-            velocity: (velocity > px(0.))
-                .then(|| Bounds::new(notes.bottom_left(), size(grid.size.width, velocity))),
-            volume: (volume > px(0.)).then(|| {
+            velocity: (velocity > Pixels::ZERO)
+                .then(|| Bounds::new(notes.bottom_left(), size(bounds.size.width, velocity))),
+            volume: (volume > Pixels::ZERO).then(|| {
                 Bounds::new(
-                    point(grid.left(), grid.bottom() - volume),
-                    size(grid.size.width, volume),
+                    point(bounds.left(), bounds.bottom() - volume),
+                    size(bounds.size.width, volume),
                 )
             }),
             axis: TimeAxis::new(
                 beats.start,
                 beats.end - beats.start,
-                f32::from(grid.size.width),
+                f32::from(bounds.size.width),
             ),
         }
     }
 
     fn x(&self, beat: f64) -> Pixels {
-        self.grid.left() + px(self.axis.x(beat))
+        self.notes.left() + px(self.axis.x(beat))
     }
+}
+
+fn data_lane_height(height: Pixels, rem: Pixels) -> Pixels {
+    unit(32.).to_pixels(rem).min(height / 4.)
 }
 
 struct Painter<'a> {
@@ -416,16 +214,13 @@ impl Painter<'_> {
         &mut self,
         plot: &Plot,
         clip: &Clip,
-        beats: &Range<f64>,
         value: f32,
         editing: bool,
         locale: crate::messages::Locale,
     ) {
-        let bounds = plot.bounds;
         let (detail, bed) = self.colors.track(clip.channel());
         if editing {
-            self.window.paint_quad(fill(bounds, self.colors.panel));
-            self.window.paint_quad(fill(plot.notes, bed));
+            self.window.paint_quad(fill(plot.notes, bed.opacity(0.55)));
             for (lane, label) in [
                 (plot.velocity, m::VELOCITY.in_locale(locale)),
                 (plot.volume, m::VOLUME.in_locale(locale)),
@@ -439,12 +234,11 @@ impl Painter<'_> {
                     );
                     self.label(
                         label,
-                        point(bounds.left() + unit(8.).to_pixels(self.rem), lane.top()),
+                        point(lane.left() + unit(8.).to_pixels(self.rem), lane.top()),
                         lane.size.height,
                     );
                 }
             }
-            self.ruler(plot, beats);
         }
         match clip.material() {
             Material::Audio(peaks) => self.waveform(plot.notes, peaks, value, detail),
@@ -461,46 +255,73 @@ impl Painter<'_> {
         }
     }
 
-    fn ruler(&mut self, plot: &Plot, beats: &Range<f64>) {
-        let unit_width = plot.axis.x(beats.start + 1.);
-        let min_spacing = f32::from(unit(8.).to_pixels(self.rem));
-        let step = if unit_width >= min_spacing {
-            1
-        } else {
-            // Use bar multiples, growing by powers of two as the clip gets longer.
-            ((min_spacing / (unit_width * 4.)).ceil() as u64)
-                .max(1)
-                .next_power_of_two()
-                * 4
-        };
-        let ruler = plot.grid.top() - plot.bounds.top();
-        let label_space = f32::from(unit(24.).to_pixels(self.rem));
-        let first = (beats.start.ceil() as u64).next_multiple_of(step);
-        for beat in (first..beats.end.ceil() as u64).step_by(step as usize) {
-            let bar = beat % 4 == 0;
-            let x = plot.x(beat as f64);
+    fn time_grid(&mut self, bounds: Bounds<Pixels>, axis: TimeAxis, grid: Grid) {
+        let bar = f64::from(TempoMap::BEATS_PER_BAR);
+        let spacing = f64::from(f32::from(unit(8.).to_pixels(self.rem)));
+        let step = axis.grid_step(grid.beats(), spacing);
+        for beat in axis
+            .grid_ticks(step)
+            .filter(|beat| beat % bar != 0.)
+            .chain(axis.grid_ticks(axis.grid_step(bar, spacing)))
+        {
+            let color = if beat % bar == 0. {
+                self.colors.grid_bar
+            } else if beat.fract() == 0. {
+                self.colors.grid_beat
+            } else {
+                self.colors.grid_subdivision
+            };
             self.rect(
-                point(x, plot.grid.top()),
-                size(self.pixel, plot.grid.size.height),
-                if bar {
-                    self.colors.outline.opacity(0.8)
-                } else {
-                    self.colors.outline.opacity(0.38)
-                },
+                point(bounds.left() + px(axis.x(beat)), bounds.top()),
+                size(self.pixel, bounds.size.height),
+                color,
             );
-            if bar && unit_width * (step.max(4) as f32) >= label_space {
-                self.label(
-                    format!("{}", beat / 4 + 1),
-                    point(x + unit(4.).to_pixels(self.rem), plot.bounds.top()),
-                    ruler,
-                );
-            }
         }
-        self.rect(
-            plot.grid.origin,
-            size(plot.grid.size.width, self.pixel),
-            self.colors.hairline,
-        );
+    }
+
+    fn ruler_ticks(&mut self, bounds: Bounds<Pixels>, axis: TimeAxis, grid: Grid) {
+        let bar = f64::from(TempoMap::BEATS_PER_BAR);
+        let spacing = |units| f64::from(f32::from(unit(units).to_pixels(self.rem)));
+        let tick_step = axis.grid_step(grid.beats(), spacing(8.));
+        let bar_step = axis.grid_step(bar, spacing(40.));
+        let label_beats = axis.grid_step(1., spacing(36.)) == 1.;
+        for beat in axis
+            .grid_ticks(tick_step)
+            .filter(|beat| beat % bar != 0.)
+            .chain(axis.grid_ticks(axis.grid_step(bar, spacing(8.))))
+        {
+            let x = bounds.left() + px(axis.x(beat));
+            let length = unit(if beat % bar == 0. {
+                8.
+            } else if beat.fract() == 0. {
+                4.
+            } else {
+                2.
+            })
+            .to_pixels(self.rem);
+            self.rect(
+                point(x, bounds.bottom() - length),
+                size(self.pixel, length),
+                self.colors.secondary,
+            );
+        }
+        for beat in axis.grid_ticks(if label_beats { 1. } else { bar_step }) {
+            let within_bar = beat % bar;
+            let bar_number = (beat / bar) as u64 + 1;
+            let (label, text_size) = if within_bar == 0. {
+                (bar_number.to_string(), RULER_TEXT_SIZE)
+            } else {
+                (
+                    format!("{bar_number}.{}", within_bar as u64 + 1),
+                    CAPTION_SIZE,
+                )
+            };
+            let origin = point(
+                bounds.left() + px(axis.x(beat)) + unit(4.).to_pixels(self.rem),
+                bounds.top(),
+            );
+            self.paint_label(label, origin, bounds.size.height, text_size);
+        }
     }
 
     fn waveform(&mut self, bounds: Bounds<Pixels>, peaks: &[(f32, f32)], db: f32, detail: Hsla) {
@@ -580,28 +401,27 @@ impl Painter<'_> {
         let pitch_height = plot.notes.size.height / f32::from(highest - lowest + 1);
         let pitch_top = |pitch| plot.notes.top() + pitch_height * f32::from(highest - pitch);
         if editing {
-            let gutter = plot.grid.left() - plot.bounds.left();
             let label_height = unit(16.).to_pixels(self.rem);
             for pitch in lowest..=highest {
                 let y = pitch_top(pitch);
                 if matches!(pitch % 12, 1 | 3 | 6 | 8 | 10) {
                     self.rect(
-                        point(plot.bounds.left(), y),
-                        size(gutter, pitch_height),
-                        self.colors.well,
+                        point(plot.notes.left(), y),
+                        size(plot.notes.size.width, pitch_height),
+                        self.colors.well.opacity(0.3),
                     );
                 }
                 if pitch % 12 == 0 {
                     self.rect(
-                        point(plot.bounds.left(), y),
-                        size(gutter + plot.grid.size.width, self.pixel),
+                        point(plot.notes.left(), y),
+                        size(plot.notes.size.width, self.pixel),
                         self.colors.secondary.opacity(0.22),
                     );
                     if pitch_height * 12. >= label_height && y + label_height <= plot.notes.bottom()
                     {
                         self.label(
                             format!("C{}", i16::from(pitch / 12) - 1),
-                            point(plot.bounds.left() + unit(8.).to_pixels(self.rem), y),
+                            point(plot.notes.left() + unit(8.).to_pixels(self.rem), y),
                             label_height,
                         );
                     }
@@ -669,19 +489,38 @@ impl Painter<'_> {
     }
 
     fn label(&mut self, text: impl Into<SharedString>, origin: Point<Pixels>, height: Pixels) {
+        self.paint_label(text, origin, height, LABEL_SIZE);
+    }
+
+    fn paint_label(
+        &mut self,
+        text: impl Into<SharedString>,
+        origin: Point<Pixels>,
+        height: Pixels,
+        text_size: Rems,
+    ) {
+        self.paint_label_color(text, origin, height, text_size, self.colors.secondary);
+    }
+
+    fn paint_label_color(
+        &mut self,
+        text: impl Into<SharedString>,
+        origin: Point<Pixels>,
+        height: Pixels,
+        text_size: Rems,
+        color: Hsla,
+    ) {
         let text = text.into();
         let run = TextRun {
             len: text.len(),
             font: font(MONO),
-            color: self.colors.secondary,
+            color,
             ..TextRun::default()
         };
-        let line = self.window.text_system().shape_line(
-            text,
-            LABEL_SIZE.to_pixels(self.rem),
-            &[run],
-            None,
-        );
+        let line =
+            self.window
+                .text_system()
+                .shape_line(text, text_size.to_pixels(self.rem), &[run], None);
         if let Err(error) = line.paint(origin, height, TextAlign::Left, None, self.window, self.cx)
         {
             eprintln!("Could not draw an Edit scale label; reopen Edit to retry: {error}");
@@ -779,12 +618,15 @@ mod tests {
             .iter()
             .find(|note| note.pitch == 62 && note.start == 16.)
             .unwrap();
-        assert_eq!(plot.x(d4.start), px(252.));
-        assert_eq!(plot.x(d4.start + d4.duration), px(262.));
+        assert_eq!(
+            plot.x(clip.beat_range(session.tempo()).start),
+            plot.notes.left()
+        );
+        assert!(plot.x(d4.start + d4.duration) > plot.x(d4.start));
         let volume = clip
             .volume()
             .iter()
-            .find(|&&(beat, _)| plot.x(beat) == px(252.))
+            .find(|&&(beat, _)| plot.x(beat) == plot.x(d4.start))
             .unwrap();
         assert_eq!(*volume, (16., -1.));
         assert_eq!(plot.velocity.unwrap().left(), plot.volume.unwrap().left());

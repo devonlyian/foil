@@ -23,6 +23,12 @@ fn select_file(w: &mut Window, cx: &mut App, label: &str) {
 async fn browse(cx: &mut TestAppContext, h: AnyWindowHandle, root: &Path, first: &str) {
     act(cx, h, |w, cx| {
         w.press("f9", cx);
+        assert!(w.try_find("search").is_none());
+        assert_eq!(w.find("browser-search").focused(), Some(true));
+        let choose = w.find("browser-choose-folder").bounds();
+        let search = w.find("browser-search").bounds();
+        assert_eq!(choose.center().y, search.center().y);
+        assert!(choose.right() <= search.left());
         w.click("browser-choose-folder", cx);
     });
     assert!(cx.did_prompt_for_paths());
@@ -62,8 +68,14 @@ async fn browser_local_search_keeps_path_identity_and_preview_is_explicit(cx: &m
     cx.wait_for(h, TIMEOUT, |w, _| w.try_find_by_label(&second).is_some())
         .await;
     act(cx, h, |w, cx| {
-        w.click("browser-parent-folder", cx);
-        w.click("search", cx);
+        w.click(
+            format!(
+                "browser-crumb-{}",
+                dir.path().canonicalize().unwrap().display()
+            ),
+            cx,
+        );
+        focus_browser_search(w, cx);
         w.input("한글.wav", cx);
     });
     cx.wait_for(h, TIMEOUT, |w, _| {
@@ -131,7 +143,11 @@ async fn browser_local_search_keeps_path_identity_and_preview_is_explicit(cx: &m
     });
     cx.wait_for(h, TIMEOUT, |w, _| w.try_find_by_label(&bad).is_some())
         .await;
-    act(cx, h, |w, cx| select_file(w, cx, &bad));
+    act(cx, h, |w, cx| {
+        assert!(w.try_find("search").is_none());
+        assert_eq!(w.find("browser-search").focused(), Some(true));
+        select_file(w, cx, &bad);
+    });
     cx.wait_for(h, TIMEOUT, |w, _| {
         w.try_find("browser-file-error").is_some()
     })

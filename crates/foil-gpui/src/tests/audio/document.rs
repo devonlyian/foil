@@ -326,7 +326,7 @@ async fn save_shortcut_does_not_interrupt_browser_ime(cx: &mut TestAppContext) {
     let (h, view) = open(cx).await;
     act(cx, h, |w, cx| {
         show_browser(w, cx);
-        w.click("search", cx);
+        focus_browser_search(w, cx);
         let input = view.read(cx).browser.input.clone();
         let bounds = w.find("search").bounds();
         TestInput::new(ElementInputHandler::new(bounds, input.clone()), w).compose_text(
@@ -338,6 +338,12 @@ async fn save_shortcut_does_not_interrupt_browser_ime(cx: &mut TestAppContext) {
         assert!(input.read(cx).is_composing());
         w.press(SAVE, cx);
         assert!(w.try_find("project-progress").is_none());
+        w.press("escape", cx);
+        assert!(!input.read(cx).is_composing());
+        assert_eq!(w.find("search").focused(), Some(true));
+        w.press("escape", cx);
+        assert!(w.try_find("search").is_none());
+        assert_eq!(w.find("browser-search").focused(), Some(true));
     });
     assert!(!cx.did_prompt_for_new_path());
 }

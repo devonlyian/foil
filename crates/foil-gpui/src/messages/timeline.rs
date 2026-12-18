@@ -48,6 +48,8 @@ pub(crate) const MONITOR_UNAVAILABLE: Message = Message::new(
 pub(crate) const MUTE: Message = Message::new("Mute", "음소거");
 pub(crate) const SOLO: Message = Message::new("Solo", "솔로");
 pub(crate) const GAIN: Message = Message::new("Track gain", "트랙 게인");
+pub(crate) const AUDIO_TRACK: Message = Message::new("Audio track", "오디오 트랙");
+pub(crate) const INSTRUMENT_TRACK: Message = Message::new("Instrument track", "악기 트랙");
 pub(crate) const CLIP_EDIT: Message = Message::new(
     "Double-click or press Enter to open Edit",
     "더블클릭하거나 Enter를 눌러 편집을 여세요",

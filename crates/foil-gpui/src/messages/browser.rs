@@ -5,7 +5,36 @@ use super::{Locale, Message, display_path, sentence};
 pub(crate) const INSTRUMENTS: Message = Message::new("Instruments", "악기");
 pub(crate) const EFFECTS: Message = Message::new("Effects", "이펙트");
 pub(crate) const FILES: Message = Message::new("Files", "파일");
-pub(crate) const POOL: Message = Message::new("Pool", "풀");
+pub(crate) const POOL: Message = Message::new("Pool", "풀(Pool)");
+pub(crate) const HOME: Message = Message::new("Home", "홈");
+pub(crate) const INSTRUMENTS_CARD: Message =
+    Message::new("Browse playable instruments", "사용 가능한 악기 표시");
+pub(crate) const EFFECTS_CARD: Message =
+    Message::new("Browse installed effects", "설치된 이펙트 표시");
+pub(crate) const FILES_CARD: Message = Message::new("Browse files and folders", "파일과 폴더 탐색");
+pub(crate) const POOL_CARD: Message = Message::new(
+    "View files used in this session",
+    "이 세션에서 사용되는 파일 표시",
+);
+pub(crate) const SORT: Message = Message::new("Sort:", "정렬:");
+pub(crate) const ALL: Message = Message::new("All", "전체");
+pub(crate) const VENDOR: Message = Message::new("Vendor", "제조사");
+pub(crate) const TYPE: Message = Message::new("Type", "타입");
+pub(crate) const TRACK: Message = Message::new("Track", "트랙");
+pub(crate) const LOCATION: Message = Message::new("Location", "위치");
+pub(crate) const TAKE: Message = Message::new("Take", "테이크");
+pub(crate) const RECORDING_SORT: Message = Message::new("Recording", "레코딩");
+pub(crate) const BUILT_IN: Message = Message::new("Built-in", "내장");
+pub(crate) const SONG_INSTRUMENTS: Message = Message::new("Song instruments", "곡 악기");
+pub(crate) const SONG_EFFECTS: Message = Message::new("Song effects", "곡 이펙트");
+pub(crate) const AUDIO_EFFECT: Message = Message::new("Audio effect", "오디오 이펙트");
+pub(crate) const MUSIC_EFFECT: Message = Message::new("Music effect", "뮤직 이펙트");
+pub(crate) const EFFECT_DESTINATION: Message = Message::new("Add effect to…", "이펙트 추가 위치…");
+pub(crate) const FOLDER: Message = Message::new("Folder", "폴더");
+pub(crate) const DESKTOP: Message = Message::new("Desktop", "데스크톱");
+pub(crate) const DOCUMENTS: Message = Message::new("Documents", "도큐먼트");
+pub(crate) const MUSIC: Message = Message::new("Music", "뮤직");
+pub(crate) const MIDI: Message = Message::new("MIDI file", "MIDI 파일");
 pub(crate) const SEARCH_INSTRUMENTS: Message = Message::new("Search instruments", "악기 검색");
 pub(crate) const SEARCH_EFFECTS: Message = Message::new("Search effects", "이펙트 검색");
 pub(crate) const SEARCH_FILES: Message = Message::new("Search this folder", "현재 폴더 검색");
@@ -59,6 +88,10 @@ pub(crate) const OUTPUT_FAILED: Message = Message::new(
 pub(crate) const PREVIEW_FAILED: Message =
     Message::new("Couldn’t preview WAV", "WAV 미리 듣기 실패");
 pub(crate) const ADD: Message = Message::new("Place file", "파일 배치");
+
+pub(crate) fn take(locale: Locale, ordinal: usize) -> String {
+    sentence!(locale, "Take {}", "테이크 {}", ordinal)
+}
 
 pub(crate) fn empty(locale: Locale, path: &Path, searching: bool) -> String {
     let path = display_path(path);

@@ -85,60 +85,24 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let channel_id = channel.id();
-        let (rack, count, kind, target) = if sends {
+        let (rack, count, target) = if sends {
             (
                 m::SENDS,
                 channel.sends().len(),
-                OverlayKind::Sends,
                 EffectDestination::Send(channel_id),
             )
         } else {
             (
                 m::INSERTS,
                 channel.inserts().len(),
-                OverlayKind::Inserts,
                 EffectDestination::Insert(channel_id),
             )
         };
-        let id: SharedString = format!(
-            "{}-{}-{channel_id:?}",
-            site.prefix(),
-            if sends { "sends" } else { "inserts" }
-        )
-        .into();
-        let focus = keyed_focus(id.clone(), true, window, cx);
-        let fallback = owner.clone();
-        let label = if site == DeviceSite::Strip {
-            format!("{}{count}", if sends { 'S' } else { 'I' })
-        } else {
-            format!("{} {count}", rack.text(cx))
-        };
-        let description =
-            m::slot_list_name(messages::Locale::get(cx), channel.name(), !sends, count);
-        let active = self.mixer.shows(channel_id, kind);
         let trigger = if count == 0 {
             self.rack_add(site, channel_id, sends, cx)
                 .into_any_element()
         } else {
-            button(id, label)
-                .xsmall()
-                .h_6()
-                .px_1()
-                .track_focus(&focus)
-                .accessibility_label(description.clone())
-                .tooltip(description)
-                .aria_expanded(active)
-                .open(active)
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    app.open_mixer(
-                        channel_id,
-                        kind,
-                        focus.clone(),
-                        Some(fallback.clone()),
-                        window,
-                        cx,
-                    );
-                }))
+            self.rack_list_button(site, channel, sends, owner, window, cx)
                 .into_any_element()
         };
         self.effect_drop_region(
@@ -157,6 +121,58 @@ impl FoilApp {
             target,
             cx,
         )
+    }
+
+    pub(super) fn rack_list_button(
+        &self,
+        site: DeviceSite,
+        channel: &Channel,
+        sends: bool,
+        owner: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let channel_id = channel.id();
+        let (rack, count, kind) = if sends {
+            (m::SENDS, channel.sends().len(), OverlayKind::Sends)
+        } else {
+            (m::INSERTS, channel.inserts().len(), OverlayKind::Inserts)
+        };
+        let id: SharedString = format!(
+            "{}-{}-{channel_id:?}",
+            site.prefix(),
+            if sends { "sends" } else { "inserts" }
+        )
+        .into();
+        let focus = keyed_focus(id.clone(), true, window, cx);
+        let fallback = owner.clone();
+        let label = if site == DeviceSite::Strip {
+            format!("{}{count}", if sends { 'S' } else { 'I' })
+        } else {
+            format!("{} {count}", rack.text(cx))
+        };
+        let description =
+            m::slot_list_name(messages::Locale::get(cx), channel.name(), !sends, count);
+        let active = self.mixer.shows(channel_id, kind);
+        button(id, label)
+            .xsmall()
+            .h_6()
+            .px_1()
+            .track_focus(&focus)
+            .accessibility_label(description.clone())
+            .tooltip(description)
+            .aria_expanded(active)
+            .open(active)
+            .on_click(cx.listener(move |app, _, window, cx| {
+                app.open_mixer(
+                    channel_id,
+                    kind,
+                    focus.clone(),
+                    Some(fallback.clone()),
+                    window,
+                    cx,
+                );
+            }))
     }
 
     pub(super) fn au_insert_row(
@@ -433,11 +449,7 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) -> Div {
         let target = destination.id();
-        let adjustment = match site {
-            DeviceSite::Inspector => Site::Inspector,
-            DeviceSite::Slots => Site::Slots,
-            _ => Site::Strip,
-        };
+        let adjustment = site.adjustment();
         let id = format!("{}-send-detail-{source:?}-{target:?}", site.prefix());
         let focus = keyed_focus(id.clone().into(), true, window, cx);
         let fallback = owner.clone();
@@ -459,6 +471,21 @@ impl FoilApp {
             .on_click(cx.listener(move |app, _, window, cx| {
                 app.open_send_details(source, target, focus.clone(), fallback.clone(), window, cx);
             }));
+        let value = self
+            .value(param)
+            .and_then(|value| self.readout(adjustment, param, value, cx))
+            .map(|button| button.px_0());
+        if site == DeviceSite::Inspector {
+            return column().flex_none().min_w_0().child(label).child(
+                row()
+                    .flex_none()
+                    .min_w_0()
+                    .px_1()
+                    .gap_1()
+                    .child(self.inline_slider(adjustment, param, cx))
+                    .children(value),
+            );
+        }
         row()
             .min_w_0()
             .h_6()
@@ -472,11 +499,7 @@ impl FoilApp {
                     .flex_none()
                     .w(unit(28.)),
             )
-            .children(
-                self.value(param)
-                    .and_then(|value| self.readout(adjustment, param, value, cx))
-                    .map(|button| button.px_0()),
-            )
+            .children(value)
     }
 
     fn open_send_details(

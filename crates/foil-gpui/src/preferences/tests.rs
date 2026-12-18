@@ -132,7 +132,7 @@ async fn preferences_preview_cancel_apply_and_reload(cx: &mut TestAppContext) {
     menu(cx, handle, "settings-language", "한국어");
     menu(cx, handle, "settings-theme", "밝게");
     cx.update_window(handle, |_, window, cx| {
-        assert_eq!(window.find("settings-dialog").label(), Some("설정"));
+        assert_eq!(window.find("settings-dialog").label(), Some("환경설정"));
         assert!(!theme::dark(cx));
         window.click("settings-language", cx);
         window.press("escape", cx);
@@ -161,10 +161,17 @@ async fn preferences_preview_cancel_apply_and_reload(cx: &mut TestAppContext) {
     menu(cx, handle, "settings-theme", "밝게");
     cx.update_window(handle, |_, window, cx| window.click("settings-apply", cx))
         .unwrap();
-    cx.wait_for(handle, Duration::from_secs(1), |window, _| {
-        window.try_find("settings-dialog").is_none()
+    cx.wait_for(handle, Duration::from_secs(1), |_, cx| {
+        cx.global::<Preferences>().saved.theme == ThemeMode::Light
     })
     .await;
+    cx.update_window(handle, |_, window, cx| {
+        assert!(window.find("settings-dialog").visible());
+        window.click("settings-cancel", cx);
+        assert!(window.try_find("settings-dialog").is_none());
+        assert!(!theme::dark(cx));
+    })
+    .unwrap();
     let reloaded = Preferences::load(Some(path.clone()), Some("en-US"));
     assert_eq!(
         reloaded.saved,
@@ -216,7 +223,7 @@ async fn preferences_save_failure_preserves_draft_and_saved_settings(cx: &mut Te
     .unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), original);
     std::fs::set_permissions(&path, permissions).unwrap();
-    cx.update_window(handle, |_, window, cx| window.click("settings-apply", cx))
+    cx.update_window(handle, |_, window, cx| window.click("settings-confirm", cx))
         .unwrap();
     cx.wait_for(handle, Duration::from_secs(1), |window, _| {
         window.try_find("settings-dialog").is_none()
@@ -281,7 +288,7 @@ async fn preferences_system_appearance_keeps_input_and_panic(cx: &mut TestAppCon
     let input = cx
         .update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            window.click("search", cx);
+            window.click("browser-search", cx);
             window.input("Track", cx);
             let input = view.read(cx).browser.input.clone();
             let bounds = window.find("search").bounds();

@@ -1,8 +1,12 @@
-use super::{BrowserTab, FoilApp, Side, button, column, row};
+use super::{
+    BrowserRow, BrowserTab, FoilApp, Group, GroupName, InsertEffect, Side, Sort, StudioIcon,
+    TabState, browser_breadcrumb, browser_detail, browser_info, browser_row, browser_tree_item,
+    button, column, copy, row,
+};
 use crate::{
-    layout::{BROWSER_EFFECT_ROW_HEIGHT, BROWSER_INSET, BROWSER_ROW_HEIGHT},
+    layout::{BROWSER_INFO_HEIGHT, BROWSER_INSET, BROWSER_ROW_HEIGHT},
     messages::{Notice, mixer as m},
-    theme::{BAR_CAPTION_SIZE, palette, unit},
+    theme::{palette, unit},
 };
 use foil_audio::{
     EffectFailureKind,
@@ -66,19 +70,22 @@ impl Render for EffectDrag {
 
 struct Entry {
     key: EffectKey,
+    id: SharedString,
     name: SharedString,
-    manufacturer: String,
+    manufacturer: SharedString,
     stereo: bool,
     search: String,
 }
 
 impl From<ComponentInfo> for Entry {
     fn from(info: ComponentInfo) -> Self {
+        let key = EffectKey(info.description, info.version);
         Self {
-            key: EffectKey(info.description, info.version),
+            key,
+            id: key.id(),
             search: format!("{} {}", info.name, info.manufacturer_name).to_lowercase(),
             name: info.name.into(),
-            manufacturer: info.manufacturer_name,
+            manufacturer: info.manufacturer_name.into(),
             stereo: info.stereo,
         }
     }
@@ -113,7 +120,7 @@ struct Probe {
 pub(super) struct Effects {
     serial: u64,
     entries: Vec<Entry>,
-    visible: Vec<usize>,
+    visible: Vec<BrowserRow>,
     failures: HashMap<EffectKey, ProbeFailure>,
     scanned: bool,
     scan: Option<Request>,
@@ -122,14 +129,54 @@ pub(super) struct Effects {
 }
 
 impl Effects {
-    pub(super) fn filter(&mut self, query: &str) {
-        self.visible.clear();
-        self.visible.extend(
+    pub(super) fn filter(&mut self, tab: &TabState) {
+        self.visible = tab.tree(
             self.entries
                 .iter()
                 .enumerate()
-                .filter_map(|(ix, item)| item.search.contains(query).then_some(ix)),
+                .filter(|(_, entry)| entry.search.contains(&tab.query))
+                .map(|(ix, entry)| (ix, entry.group(tab.sort))),
+            false,
         );
+    }
+}
+
+impl Entry {
+    fn group(&self, sort: Sort) -> Option<Group> {
+        let description = self.key.0;
+        match sort {
+            Sort::Vendor => Some(Group {
+                id: format!("browser-group-vendor-{:08x}", description.manufacturer).into(),
+                name: GroupName::Text(self.manufacturer.clone()),
+            }),
+            Sort::Type => Some(Group {
+                id: format!("browser-group-type-{:08x}", description.component_type).into(),
+                name: GroupName::Message(if description.component_type.to_be_bytes() == *b"aumf" {
+                    copy::MUSIC_EFFECT
+                } else {
+                    copy::AUDIO_EFFECT
+                }),
+            }),
+            _ => None,
+        }
+    }
+
+    fn metadata(&self, cx: &App) -> SharedString {
+        let version = self.key.1;
+        format!(
+            "{} · {}.{}.{} · {}",
+            self.manufacturer,
+            version >> 16,
+            (version >> 8) & 255,
+            version & 255,
+            if self.stereo {
+                m::STEREO
+            } else {
+                m::STEREO_UNCONFIRMED
+            }
+            .text(cx),
+        )
+        .into()
     }
 }
 
@@ -221,7 +268,7 @@ impl FoilApp {
                         effects
                             .failures
                             .retain(|key, _| effects.entries.iter().any(|entry| entry.key == *key));
-                        effects.filter(&app.browser.tabs[BrowserTab::Effects as usize].query);
+                        effects.filter(&app.browser.tabs[BrowserTab::Effects as usize]);
                     }
                     Err(error) => effects.scan_error = Some(Notice::detail(m::SCAN_FAILED, error)),
                 }
@@ -300,7 +347,7 @@ impl FoilApp {
             return;
         };
         let name = entry.name.clone();
-        self.browser.tabs[BrowserTab::Effects as usize].selected = Some(key.id());
+        self.browser.tabs[BrowserTab::Effects as usize].selected = Some(entry.id.clone());
         let stamp = self.effect_stamp();
         let browser_scoped = self.effects_shown(window);
         self.browser.effects.serial += 1;
@@ -517,7 +564,14 @@ impl FoilApp {
                 let effects = &app.browser.effects;
                 range
                     .filter_map(|ix| effects.visible.get(ix))
-                    .map(|&ix| app.effect_row(&effects.entries[ix], &weak, cx))
+                    .map(|entry| match entry {
+                        BrowserRow::Group { group, expanded } => app
+                            .browser_group_row(BrowserTab::Effects, group, *expanded, &weak, cx)
+                            .into_any_element(),
+                        BrowserRow::Item { index, nested } => app
+                            .effect_row(&effects.entries[*index], *nested, &weak, cx)
+                            .into_any_element(),
+                    })
                     .collect()
             },
         )
@@ -527,41 +581,39 @@ impl FoilApp {
         column()
             .flex_1()
             .min_h_0()
-            .gap_1()
             .child(
-                row().px(unit(BROWSER_INSET)).child(
-                    button("effects-rescan", m::RESCAN.text(cx))
-                        .disabled(effects.scan.is_some())
-                        .on_click(cx.listener(|app, _, window, cx| app.scan_effects(window, cx))),
-                ),
+                browser_breadcrumb(BrowserTab::Effects, cx)
+                    .child(div().flex_1())
+                    .child(
+                        button("effects-rescan", m::RESCAN.text(cx))
+                            .h_5()
+                            .disabled(effects.scan.is_some())
+                            .on_click(
+                                cx.listener(|app, _, window, cx| app.scan_effects(window, cx)),
+                            ),
+                    ),
             )
-            .when_some(status, |panel, status| {
-                panel.child(
-                    div()
-                        .px(unit(BROWSER_INSET))
-                        .text_color(colors.caption)
-                        .child(status),
-                )
-            })
             .child(
                 column()
                     .relative()
                     .flex_1()
                     .min_h_0()
+                    .bg(colors.browser_tree)
+                    .when_some(status, |panel, status| {
+                        panel.child(
+                            div()
+                                .p(unit(BROWSER_INSET))
+                                .text_color(colors.secondary)
+                                .child(status),
+                        )
+                    })
                     .child(list)
                     .vertical_scrollbar(&scroll),
             )
+            .child(self.effects_detail(cx))
     }
 
-    fn effect_row(
-        &self,
-        entry: &Entry,
-        view: &WeakEntity<Self>,
-        cx: &App,
-    ) -> impl IntoElement + use<> {
-        let colors = palette(cx);
-        let key = entry.key;
-        let id = key.id();
+    fn effect_status(&self, key: EffectKey, cx: &App) -> Option<SharedString> {
         let failure = self.browser.effects.failures.get(&key);
         let pending = self
             .browser
@@ -569,46 +621,83 @@ impl FoilApp {
             .probe
             .as_ref()
             .is_some_and(|probe| probe.key == key);
-        let status = if pending {
-            m::PROBING.text(cx).into()
-        } else if let Some(failure) = failure {
-            if failure.skipped {
-                m::SKIPPED.text(cx).into()
-            } else {
-                format!(
-                    "{} · {}",
-                    m::effect_failure(failure.kind).text(cx),
-                    failure.reason
-                )
-            }
+        if pending {
+            Some(m::PROBING.text(cx).into())
         } else {
-            String::new()
+            failure.map(|failure| {
+                if failure.skipped {
+                    m::SKIPPED.text(cx).into()
+                } else {
+                    format!(
+                        "{} · {}",
+                        m::effect_failure(failure.kind).text(cx),
+                        failure.reason
+                    )
+                    .into()
+                }
+            })
+        }
+    }
+
+    fn effects_detail(&self, cx: &App) -> impl IntoElement {
+        let effects = &self.browser.effects;
+        let selected = self.browser.tabs[BrowserTab::Effects as usize]
+            .selected
+            .as_ref();
+        let entry = selected.and_then(|id| effects.entries.iter().find(|entry| entry.id == *id));
+        let info = if let Some(entry) = entry {
+            browser_info(
+                StudioIcon::Effects,
+                entry.name.clone(),
+                std::iter::once(entry.metadata(cx)).chain(self.effect_status(entry.key, cx)),
+                cx,
+            )
+        } else {
+            let group = selected.and_then(|id| {
+                effects.visible.iter().find_map(|row| match row {
+                    BrowserRow::Group { group, .. } if group.id == *id => Some(group),
+                    _ => None,
+                })
+            });
+            let label = copy::EFFECTS.text(cx);
+            let title = group.map_or_else(|| label.into(), |group| group.label(cx));
+            let path = group.map_or_else(|| format!("/{label}"), |_| format!("/{label}/{title}"));
+            browser_info(StudioIcon::Folder, title, [path.into()], cx)
         };
-        let metadata = format!(
-            "{} · {}.{}.{} · {}",
-            entry.manufacturer,
-            key.1 >> 16,
-            (key.1 >> 8) & 255,
-            key.1 & 255,
-            if entry.stereo {
-                m::STEREO
-            } else {
-                m::STEREO_UNCONFIRMED
-            }
-            .text(cx)
-        );
-        let view = view.clone();
+        browser_detail("browser-effects-detail", BROWSER_INFO_HEIGHT, cx).child(info)
+    }
+
+    fn effect_row(
+        &self,
+        entry: &Entry,
+        nested: bool,
+        view: &WeakEntity<Self>,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
+        let colors = palette(cx);
+        let key = entry.key;
+        let id = entry.id.clone();
+        let failure = self.browser.effects.failures.get(&key);
         let selected = self.browser.tabs[BrowserTab::Effects as usize]
             .selected
             .as_ref()
             == Some(&id);
-        let action = button((id.clone(), 0), entry.name.clone())
-            .justify_start()
-            .w_full()
+        let view = view.clone();
+        let select_view = view.clone();
+        let selected_id = id.clone();
+        let label = copy::EFFECT_DESTINATION.text(cx);
+        let action = button((id.clone(), 0), "")
             .h(unit(BROWSER_ROW_HEIGHT))
-            .tab_stop(true)
-            .toggled(selected)
-            .tooltip(entry.name.clone())
+            .w_6()
+            .flex_none()
+            .child(
+                StudioIcon::Overflow
+                    .icon()
+                    .size(unit(14.))
+                    .text_color(colors.secondary),
+            )
+            .accessibility_label(format!("{} · {label}", entry.name))
+            .tooltip(label)
             .disabled(self.browser.effects.probe.is_some())
             .dropdown_menu(move |mut menu, _, cx| {
                 let Some(app) = view.upgrade() else {
@@ -671,14 +760,14 @@ impl FoilApp {
                 }
                 menu
             });
-        column()
-            .id(id)
+        row()
+            .id(id.clone())
             .test_support()
             .role(Role::Group)
             .aria_label(entry.name.clone())
-            .h(unit(BROWSER_EFFECT_ROW_HEIGHT))
-            .px(unit(BROWSER_INSET))
+            .h(unit(BROWSER_ROW_HEIGHT))
             .min_w_0()
+            .when(selected, |row| row.bg(colors.selected))
             .when(
                 !failure.is_some_and(|failure| failure.skipped)
                     && self.browser.effects.probe.is_none(),
@@ -693,24 +782,74 @@ impl FoilApp {
                     )
                 },
             )
-            .child(action)
             .child(
                 div()
-                    .px_1()
-                    .text_size(BAR_CAPTION_SIZE)
-                    .truncate()
-                    .text_color(colors.caption)
-                    .child(metadata),
+                    .id((id.clone(), 2))
+                    .key_context("FoilBrowserEffect")
+                    .on_action({
+                        let view = select_view.clone();
+                        move |_: &InsertEffect, window, cx| {
+                            view.update(cx, |app, cx| {
+                                app.probe_effect(
+                                    key,
+                                    EffectDestination::Insert(app.selected),
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .ok();
+                        }
+                    })
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        browser_row((id, 1), selected, cx)
+                            .when(selected, |row| row.track_focus(&self.browser.effect_focus))
+                            .accessibility_label(entry.name.clone())
+                            .tooltip(entry.name.clone())
+                            .child(
+                                browser_tree_item(
+                                    usize::from(nested),
+                                    None,
+                                    StudioIcon::Effects,
+                                    entry.name.clone(),
+                                    cx,
+                                )
+                                .when(
+                                    self.effect_status(key, cx).is_some(),
+                                    |row| {
+                                        row.child(
+                                            StudioIcon::Alert
+                                                .icon()
+                                                .size(unit(12.))
+                                                .text_color(colors.secondary),
+                                        )
+                                    },
+                                ),
+                            )
+                            .on_click(move |event, window, cx| {
+                                select_view
+                                    .update(cx, |app, cx| {
+                                        app.browser.tabs[BrowserTab::Effects as usize].selected =
+                                            Some(selected_id.clone());
+                                        if matches!(event, ClickEvent::Keyboard(_))
+                                            || event.click_count() == 2
+                                        {
+                                            app.probe_effect(
+                                                key,
+                                                EffectDestination::Insert(app.selected),
+                                                window,
+                                                cx,
+                                            );
+                                        } else {
+                                            app.browser.effect_focus.focus(window, cx);
+                                        }
+                                        cx.notify();
+                                    })
+                                    .ok();
+                            }),
+                    ),
             )
-            .when(!status.is_empty(), |entry| {
-                entry.child(
-                    div()
-                        .px_1()
-                        .text_size(BAR_CAPTION_SIZE)
-                        .truncate()
-                        .text_color(colors.caption)
-                        .child(status),
-                )
-            })
+            .child(action)
     }
 }

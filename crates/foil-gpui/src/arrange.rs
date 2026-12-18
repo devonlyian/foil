@@ -23,7 +23,7 @@ use crate::{
     },
     messages as m,
     mixer::Mixer,
-    output::{ApplyOutput, AudioWindow, OpenOutput},
+    output::{AudioWindow, OpenOutput},
     preferences::{ApplyPreferences, OpenPreferences, Preferences, SettingsWindow},
     recording::{
         AddAudioTrack, ApplyRecordingSetup, CancelRecordingSetup, RecordingSetup, RecordingState,
@@ -92,7 +92,6 @@ pub(crate) fn bind_keys(cx: &mut App) {
     crate::preferences::bind_keys(cx);
     crate::editor::takes::bind_keys(cx);
     cx.bind_keys([
-        KeyBinding::new("enter", ApplyOutput, Some("FoilOutput")),
         KeyBinding::new("enter", ApplyRecordingSetup, Some("FoilRecordingSetup")),
         KeyBinding::new("escape", CancelRecordingSetup, Some("FoilRecordingSetup")),
         KeyBinding::new(
@@ -1176,7 +1175,7 @@ impl FoilApp {
             self.assistant_opened(cx);
         }
         if side == Some(Side::Browser) {
-            self.browser.input.focus_handle(cx).focus(window, cx);
+            self.browser.focus(window, cx);
         } else {
             self.focus.focus(window, cx);
         }
@@ -2289,7 +2288,6 @@ impl Render for FoilApp {
                     && !a.close_missing_media(w, cx)
                     && !a.close_link_tracks(w, cx)
                     && !a.close_export(w, cx)
-                    && !a.close_audio_output(w, cx)
                     && !a.close_recording_overlay(w, cx)
                     && !(a.import.modal() && a.cancel_import(w, cx))
                     && !a.close_piano_form(w, cx)
@@ -2445,8 +2443,8 @@ impl Render for FoilApp {
                 app.open_preferences(Some(app.settings.trigger.clone()), w, cx);
             }))
             .on_action(cx.listener(|app, _: &ApplyPreferences, w, cx| {
-                if app.settings.trap.is_focused(w) {
-                    app.apply_preferences(cx);
+                if app.settings.trap.is_focused(w) && !app.composing(cx) {
+                    app.apply_preferences(w, cx);
                 } else {
                     cx.propagate();
                 }
@@ -2474,7 +2472,6 @@ impl Render for FoilApp {
             .children(self.numeric_overlay(window, cx))
             .children(self.piano_overlay(cx))
             .children(self.import_overlay(cx))
-            .children(self.output_overlay(cx))
             .children(self.recording_overlay(cx))
             .children(self.replace_overlay(cx))
             .children(self.missing_overlay(cx))

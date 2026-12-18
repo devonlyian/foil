@@ -16,6 +16,7 @@ use foil_project::{
 use gpui_kit::{
     component::{
         Disableable, Selectable,
+        button::Button,
         menu::{ContextMenuExt, DropdownMenu as _, PopupMenuItem},
         scroll::Scrollbar,
     },
@@ -24,6 +25,8 @@ use gpui_kit::{
 };
 
 use crate::{
+    adjustment::Site,
+    app_assets::StudioIcon,
     arrange::{FoilApp, button, column, row},
     browser::InstrumentDrag,
     clip_edit::{ToggleClipSelection, Tool, menu::tool_menu},
@@ -47,6 +50,62 @@ mod gesture;
 const BEATS_PER_BAR: f64 = 4.;
 const DETAIL_END: f64 = 16. * BEATS_PER_BAR;
 const SONG_END: f64 = BARS as f64 * BEATS_PER_BAR;
+
+const HEADER_STRIPE_WIDTH: f32 = 10.;
+const HEADER_NUMBER_WIDTH: f32 = 25.;
+const HEADER_CONTROL_WIDTH: f32 = 23.;
+const HEADER_ROW_HEIGHT: f32 = 22.;
+const HEADER_ROUTING_WIDTH: f32 = 132.;
+const HEADER_INLINE_MIN_WIDTH: f32 = 208.;
+
+#[derive(Clone, Copy)]
+struct TrackHeaderLayout {
+    width: f32,
+    inline: bool,
+    compact: bool,
+    details: bool,
+    top_inset: f32,
+    slider: bool,
+    routing: bool,
+}
+
+impl TrackHeaderLayout {
+    fn new(layout: Layout) -> Self {
+        let [_, overview, tiny, small, _, medium, ..] = Panels::LANE_HEIGHTS;
+        let inline = layout.header >= HEADER_INLINE_MIN_WIDTH;
+        Self {
+            width: layout.header,
+            inline,
+            compact: layout.lane < overview || !inline && layout.lane < tiny,
+            details: layout.lane >= small || inline && layout.lane >= tiny,
+            top_inset: if layout.lane >= overview { 2. } else { 0. },
+            slider: layout.lane >= small,
+            routing: layout.lane >= medium,
+        }
+    }
+
+    fn detail_inset(self) -> f32 {
+        if self.inline { HEADER_NUMBER_WIDTH } else { 4. }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HeaderToggle {
+    active: bool,
+    disabled: bool,
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn header_control_segment(control: Button, separator: bool, p: Palette) -> AnyElement {
+    div()
+        .h_full()
+        .w(unit(HEADER_CONTROL_WIDTH))
+        .flex_none()
+        .when(separator, |d| d.border_l_1().border_color(p.header_edge))
+        .child(control.w_full().min_w_0().h_full().px_0().rounded_none())
+        .into_any_element()
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Grid {
     Whole,
@@ -2552,6 +2611,9 @@ impl FoilApp {
             .into_any_element()
     }
 
+    // Keep the rows behind type-erasure boundaries: in debug builds the nested
+    // GPUI builders otherwise exhaust the stack while Arrange and Edit render.
+    #[cfg_attr(debug_assertions, inline(never))]
     fn timeline_header(
         &self,
         layout: Layout,
@@ -2560,29 +2622,197 @@ impl FoilApp {
         mark: Option<Row>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let layout = TrackHeaderLayout::new(layout);
+        let body = self.timeline_header_body(layout, channel, track, mark, cx);
         let p = palette(cx);
         let id = channel.id();
-        let width = layout.header;
-        let channel_name = SharedString::from(channel.shared_name());
-        let selected = self.selected == id;
         let (color, _) = p.track(id);
-        let name = button(timeline_id("header-name", id), channel_name.clone())
+        row()
+            .id(timeline_id("timeline-header", id))
+            .test_support()
+            .items_stretch()
+            .w(unit(layout.width))
+            .h_full()
+            .flex_none()
+            .bg(if self.selected == id {
+                p.track_header_selected
+            } else {
+                p.track_header
+            })
+            .border_r_1()
+            .border_color(p.hairline)
+            .child(div().w(unit(HEADER_STRIPE_WIDTH)).flex_none().bg(color))
+            .child(body)
+            .into_any_element()
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn timeline_header_body(
+        &self,
+        layout: TrackHeaderLayout,
+        channel: &Channel,
+        track: &TrackView,
+        mark: Option<Row>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = channel.id();
+        let controls = self.timeline_header_controls(channel, track, layout.compact, cx);
+        let (leading, wrapped) = if layout.inline || layout.compact {
+            (Some(controls), None)
+        } else {
+            (None, Some(controls))
+        };
+        let review = mark
+            .filter(|_| !layout.compact)
+            .map(|mark| self.timeline_header_review(id, mark, layout.width, cx));
+        let (detail_review, wrapped_review) = if layout.details {
+            (review, None)
+        } else {
+            (None, review)
+        };
+        let peak = if layout.compact {
+            None
+        } else {
+            self.timeline_header_input_peak(channel, cx)
+        };
+        let gain = if layout.slider {
+            self.timeline_header_gain(id, cx)
+        } else {
+            None
+        };
+        let (title_peak, detail_peak) = if layout.details {
+            (None, peak)
+        } else {
+            (peak, None)
+        };
+        let title = self.timeline_header_title(channel, track, leading, title_peak, cx);
+        let mut body = column()
+            .flex_1()
+            .min_w_0()
+            .pr(unit(if layout.inline { 18. } else { 4. }))
+            .pt(unit(layout.top_inset))
+            .child(title);
+        let inset = layout.detail_inset();
+        if let Some(controls) = wrapped {
+            body = body.child(Self::timeline_header_wrapped(
+                controls,
+                wrapped_review,
+                inset,
+            ));
+        }
+        if layout.details {
+            body = body.child(Self::timeline_header_details(
+                gain,
+                detail_peak,
+                detail_review,
+                inset,
+            ));
+        }
+        if layout.routing {
+            body = body.child(self.timeline_header_routing(channel, inset, cx));
+        }
+        body.into_any_element()
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn timeline_header_title(
+        &self,
+        channel: &Channel,
+        track: &TrackView,
+        leading: Option<AnyElement>,
+        value: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = channel.id();
+        let p = palette(cx);
+        let fg = if self.selected == id {
+            p.value
+        } else {
+            p.secondary
+        };
+        let number = self.timeline_header_number(id, fg);
+        let name = self.timeline_header_name(channel, track, fg, cx);
+        let kind = Self::timeline_header_kind(channel, fg, cx);
+        row()
+            .h(unit(HEADER_ROW_HEIGHT))
+            .flex_none()
+            .children(number)
+            .children(leading.map(|controls| div().flex_none().mr_1().child(controls)))
+            .child(name)
+            .children(value)
+            .child(kind)
+            .into_any_element()
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn timeline_header_wrapped(
+        controls: AnyElement,
+        review: Option<AnyElement>,
+        inset: f32,
+    ) -> AnyElement {
+        row()
+            .h(unit(HEADER_ROW_HEIGHT))
+            .flex_none()
+            .pl(unit(inset))
+            .gap_1()
+            .child(controls)
+            .children(review)
+            .into_any_element()
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn timeline_header_details(
+        gain: Option<AnyElement>,
+        peak: Option<AnyElement>,
+        review: Option<AnyElement>,
+        inset: f32,
+    ) -> AnyElement {
+        row()
+            .h_4()
+            .flex_none()
+            .pl(unit(inset))
+            .gap_1()
+            .children(gain)
+            .children(peak)
+            .children(review)
+            .into_any_element()
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn timeline_header_name(
+        &self,
+        channel: &Channel,
+        track: &TrackView,
+        fg: Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = channel.id();
+        let channel_name = SharedString::from(channel.shared_name());
+        let name = button(timeline_id("header-name", id), "")
             .track_focus(&track.name_focus)
             .w_full()
-            .justify_start()
-            .font_weight(if selected {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::MEDIUM
-            })
-            .tooltip(channel_name)
+            .min_w_0()
+            .h(unit(HEADER_ROW_HEIGHT))
+            .px_0()
+            .accessibility_label(channel_name.clone())
+            .tooltip(channel_name.clone())
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_ellipsis()
+                    .text_xs()
+                    .text_color(fg)
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(channel_name),
+            )
             .on_click(cx.listener(move |app, _, w, cx| {
                 app.select_channel(id, w, cx);
                 app.focus_timeline_channel(id, w, cx);
                 app.refresh_waveforms(w);
                 cx.notify();
             }));
-        let name = div()
+        div()
             .id(timeline_id("header-nav", id))
             .flex_1()
             .min_w_0()
@@ -2607,305 +2837,435 @@ impl FoilApp {
                 }
                 app.show_edit(w, cx);
             }))
-            .child(name);
-        let mapping = self.recording.track(id);
-        let armed =
-            mapping.is_some_and(|track| track.is_armed()) || self.recording.midi_arm() == Some(id);
-        let monitored =
-            mapping.is_some_and(|track| track.is_monitored()) || self.midi_monitored(id);
-        let recording_disabled = !channel.is_audio_track() && !channel.is_instrument();
-        let arm_label = rec::track_toggle(
-            crate::messages::Locale::get(cx),
-            m::ARM.text(cx),
-            channel.name(),
-            armed,
-        );
-        let monitor_label = rec::track_toggle(
-            crate::messages::Locale::get(cx),
-            m::MONITOR.text(cx),
-            channel.name(),
-            monitored,
-        );
-        if layout.lane < 48. {
-            let app = cx.weak_entity();
-            let armed_disabled = recording_disabled || self.recording_busy();
-            let monitored_disabled = recording_disabled
-                || self.recording_busy() && (!monitored || channel.is_instrument());
-            let muted = self.session.muted(id);
-            let solo = self.session.solo(id);
-            let focus = track.name_focus.clone();
-            let menu = button(timeline_id("header-actions", id), "…")
-                .accessibility_label(edit_copy::TRACK_ACTIONS.text(cx))
-                .tooltip(edit_copy::TRACK_ACTIONS.text(cx))
-                .dropdown_menu(move |menu, _, cx| {
-                    let labels = [
-                        m::ARM.text(cx),
-                        m::MONITOR.text(cx),
-                        m::MUTE.text(cx),
-                        m::SOLO.text(cx),
-                    ];
-                    [armed, monitored, muted, solo]
-                        .into_iter()
-                        .enumerate()
-                        .fold(
-                            menu.action_context(focus.clone()),
-                            |menu, (index, checked)| {
-                                let app = app.clone();
-                                menu.item(
-                                    PopupMenuItem::new(labels[index])
-                                        .checked(checked)
-                                        .disabled(
-                                            [armed_disabled, monitored_disabled, false, false]
-                                                [index],
-                                        )
-                                        .on_click(move |_, w, cx| {
-                                            let app = app.clone();
-                                            w.defer(cx, move |w, cx| {
-                                                app.update(cx, |app, cx| match index {
-                                                    0 => app.toggle_track_arm(id, w, cx),
-                                                    1 => app.toggle_track_monitor(id, w, cx),
-                                                    2 => app.execute(Command::Mute(id), w, cx),
-                                                    _ => app.execute(Command::Solo(id), w, cx),
-                                                })
-                                                .ok();
-                                            });
-                                        }),
-                                )
-                            },
-                        )
-                });
-            return row()
-                .id(timeline_id("timeline-header", id))
-                .test_support()
-                .w(unit(width))
-                .h_full()
-                .flex_none()
-                .px_1()
-                .border_r_1()
-                .border_color(p.hairline)
-                .bg(if selected { p.selected } else { p.panel })
-                .child(
-                    div()
-                        .w(unit(3.))
-                        .h(unit(12.))
-                        .flex_none()
-                        .rounded_sm()
-                        .bg(color),
-                )
-                .child(name)
-                .child(menu)
-                .into_any_element();
-        }
-        let controls = row()
-            .h_6()
-            .flex_none()
-            .child(
-                button(timeline_id("header-arm", id), "R")
-                    .tab_stop(true)
-                    .disabled(recording_disabled || self.recording_busy())
-                    .selected(armed)
-                    .toggled(armed)
-                    // Match the M/S toggles: the selected-row background hides the default style.
-                    .when(armed, |b| {
-                        b.bg(p.danger)
-                            .text_color(p.on_danger)
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .accessibility_label(arm_label.clone())
-                    .tooltip(if recording_disabled {
-                        m::RECORD_UNAVAILABLE.text(cx).into()
-                    } else if channel.is_instrument() {
-                        rec::MIDI_ARM_COMMAND.text(cx).into()
-                    } else {
-                        SharedString::from(arm_label)
-                    })
-                    .on_click(cx.listener(move |app, _, w, cx| app.toggle_track_arm(id, w, cx))),
-            )
-            .child(
-                button(timeline_id("header-monitor", id), "I")
-                    .tab_stop(true)
-                    .disabled(
-                        recording_disabled
-                            || self.recording_busy() && (!monitored || channel.is_instrument()),
-                    )
-                    .selected(monitored)
-                    .toggled(monitored)
-                    .when(monitored, |b| {
-                        b.bg(p.accent)
-                            .text_color(p.on_accent)
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .accessibility_label(monitor_label.clone())
-                    .tooltip(if recording_disabled {
-                        m::MONITOR_UNAVAILABLE.text(cx).into()
-                    } else if channel.is_instrument() {
-                        rec::MIDI_MONITOR_COMMAND.text(cx).into()
-                    } else {
-                        SharedString::from(monitor_label)
-                    })
-                    .on_click(
-                        cx.listener(move |app, _, w, cx| app.toggle_track_monitor(id, w, cx)),
-                    ),
-            )
-            .child(self.channel_toggle("header", channel, false, cx))
-            .child(self.channel_toggle("header", channel, true, cx));
-        let source_name = if channel.instrument().is_some() && mark.is_some() {
-            "MIDI"
-        } else {
-            channel.input()
-        };
-        let source_name = mapping.map_or_else(
-            || SharedString::from(source_name),
-            |track| rec::route(crate::messages::Locale::get(cx), track.route()).into(),
-        );
-        let input_peak = self.audio.as_ref().and_then(|audio| {
-            let meter = audio
-                .status
-                .input_meters
-                .iter()
-                .find(|meter| meter.track == id)?;
-            let db = foil_audio::peak_db(meter.peak[0].max(meter.peak[1]));
-            let peak = rec::input_peak(crate::messages::Locale::get(cx), db);
-            Some(
-                div()
-                    .id(timeline_id("header-input-peak", id))
-                    .test_support()
-                    .role(Role::Label)
-                    .aria_label(rec::input_peak_description(
-                        crate::messages::Locale::get(cx),
-                        &peak,
-                        channel.name(),
-                        meter.overloads,
-                    ))
-                    .font_family(MONO)
-                    .text_color(p.secondary)
-                    .flex_none()
-                    .child(
-                        row()
-                            .gap_1()
-                            .child(peak)
-                            .when(meter.overloads > 0, |level| {
-                                level.child(div().size_1().bg(p.danger))
-                            }),
-                    )
-                    .into_any_element(),
-            )
-        });
-        let param = Param::Gain(id);
-        let gain = input_peak.or_else(|| {
-            self.value(param)
-                .map(|value| self.timeline_gain(id, param, value, cx))
-        });
-        let (top, bottom) = if width >= 184. {
-            (
-                Some(controls.into_any_element()),
-                row()
-                    .h_6()
-                    .flex_none()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(p.secondary)
-                            .child(source_name),
-                    )
-                    .children(gain),
-            )
-        } else {
-            (gain, controls)
-        };
-        let bottom = bottom.when_some(mark, |r, mark| {
-            let label = if width < 160. {
-                if mark.status == Status::Applied {
-                    "✓".into()
-                } else {
-                    "Δ".into()
-                }
-            } else {
-                m::review_value(crate::messages::Locale::get(cx), mark, true)
-            };
-            let color = if mark.active { p.ink } else { p.secondary };
-            r.child(
-                div()
-                    .id(timeline_id("header-review", id))
-                    .test_support()
-                    .flex_1()
-                    .min_w_0()
-                    .rounded_sm()
-                    .truncate()
-                    .text_center()
-                    .text_xs()
-                    .role(Role::Note)
-                    .aria_label(m::review_description(
-                        crate::messages::Locale::get(cx),
-                        mark,
-                    ))
-                    .font_family(MONO)
-                    .text_color(color)
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.outline)
-                    .when(mark.status == Status::Pending, |d| d.border_dashed())
-                    .child(label),
-            )
-        });
-        column()
-            .id(timeline_id("timeline-header", id))
-            .test_support()
-            .flex_none()
-            .w(unit(width))
-            .h_full()
-            .px_1()
-            .justify_center()
-            .overflow_hidden()
-            .bg(if selected { p.selected } else { p.panel })
-            .border_r_1()
-            .border_color(p.hairline)
-            .child(
-                row()
-                    .h_6()
-                    .flex_none()
-                    .child(
-                        div()
-                            .w(unit(3.))
-                            .h(unit(12.))
-                            .flex_none()
-                            .rounded_sm()
-                            .bg(color),
-                    )
-                    .child(name)
-                    .children(top),
-            )
-            .child(bottom)
+            .child(name)
             .into_any_element()
     }
 
-    fn timeline_gain(
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn timeline_header_number(&self, id: ChannelId, fg: Hsla) -> Option<AnyElement> {
+        let index = self.time.track_index(id)?;
+        let number = SharedString::from((index + 1).to_string());
+        Some(
+            div()
+                .id(timeline_id("header-number", id))
+                .test_support()
+                .role(Role::Label)
+                .aria_label(number.clone())
+                .w(unit(HEADER_NUMBER_WIDTH))
+                .flex_none()
+                .text_center()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .child(number)
+                .into_any_element(),
+        )
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn timeline_header_kind(channel: &Channel, fg: Hsla, cx: &App) -> AnyElement {
+        let (icon, kind) = if channel.is_instrument() {
+            (StudioIcon::Instruments, m::INSTRUMENT_TRACK)
+        } else {
+            (StudioIcon::AudioTrack, m::AUDIO_TRACK)
+        };
+        div()
+            .id(timeline_id("header-type", channel.id()))
+            .test_support()
+            .role(Role::Label)
+            .aria_label(kind.text(cx))
+            .flex_none()
+            .child(icon.icon().size(unit(16.)).text_color(fg))
+            .into_any_element()
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn timeline_header_controls(
         &self,
-        id: ChannelId,
-        param: Param,
-        value: f32,
+        channel: &Channel,
+        track: &TrackView,
+        compact: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let gain = m::db(value);
-        div()
-            .id(timeline_id("header-gain", id))
-            .test_support()
-            .w(unit(48.))
+        let id = channel.id();
+        let mapping = self.recording.track(id);
+        let monitored =
+            mapping.is_some_and(|track| track.is_monitored()) || self.midi_monitored(id);
+        let recording_disabled = !channel.is_audio_track() && !channel.is_instrument();
+        let busy = self.recording_busy();
+        let arm = HeaderToggle {
+            active: mapping.is_some_and(|track| track.is_armed())
+                || self.recording.midi_arm() == Some(id),
+            disabled: recording_disabled || busy,
+        };
+        let monitor = HeaderToggle {
+            active: monitored,
+            disabled: recording_disabled || busy && (!monitored || channel.is_instrument()),
+        };
+        if compact {
+            return self.timeline_header_menu(id, &track.name_focus, arm, monitor, cx);
+        }
+        let p = palette(cx);
+        let arm = Self::timeline_header_arm(channel, arm, recording_disabled, p, cx);
+        let monitor = Self::timeline_header_monitor(channel, monitor, recording_disabled, p, cx);
+        let mute = self.timeline_header_mix_toggle(channel, false, p, cx);
+        let solo = self.timeline_header_mix_toggle(channel, true, p, cx);
+        row()
+            .h(unit(HEADER_ROW_HEIGHT))
             .flex_none()
-            .font_family(MONO)
-            .text_xs()
-            .text_right()
-            .text_color(palette(cx).secondary)
-            .role(Role::Label)
-            .aria_label(m::GAIN.text(cx))
-            .aria_value(gain)
-            .children(
-                self.readout(crate::adjustment::Site::Header, param, value, cx)
-                    .map(|button| button.px_0().w_full()),
-            )
+            .rounded_sm()
+            .border_1()
+            .border_color(p.header_rule)
+            .overflow_hidden()
+            .bg(if self.selected == id {
+                p.track_header_button_selected
+            } else {
+                p.track_header_button
+            })
+            .child(mute)
+            .child(solo)
+            .child(arm)
+            .child(monitor)
             .into_any_element()
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn timeline_header_menu(
+        &self,
+        id: ChannelId,
+        focus: &FocusHandle,
+        arm: HeaderToggle,
+        monitor: HeaderToggle,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let app = cx.weak_entity();
+        let muted = self.session.muted(id);
+        let solo = self.session.solo(id);
+        let focus = focus.clone();
+        button(timeline_id("header-actions", id), "…")
+            .h(unit(HEADER_ROW_HEIGHT))
+            .accessibility_label(edit_copy::TRACK_ACTIONS.text(cx))
+            .tooltip(edit_copy::TRACK_ACTIONS.text(cx))
+            .dropdown_menu(move |menu, _, cx| {
+                let labels = [
+                    m::MUTE.text(cx),
+                    m::SOLO.text(cx),
+                    m::ARM.text(cx),
+                    m::MONITOR.text(cx),
+                ];
+                [muted, solo, arm.active, monitor.active]
+                    .into_iter()
+                    .enumerate()
+                    .fold(
+                        menu.action_context(focus.clone()),
+                        |menu, (index, checked)| {
+                            let app = app.clone();
+                            menu.item(
+                                PopupMenuItem::new(labels[index])
+                                    .checked(checked)
+                                    .disabled([false, false, arm.disabled, monitor.disabled][index])
+                                    .on_click(move |_, w, cx| {
+                                        let app = app.clone();
+                                        w.defer(cx, move |w, cx| {
+                                            app.update(cx, |app, cx| match index {
+                                                0 => app.execute(Command::Mute(id), w, cx),
+                                                1 => app.execute(Command::Solo(id), w, cx),
+                                                2 => app.toggle_track_arm(id, w, cx),
+                                                _ => app.toggle_track_monitor(id, w, cx),
+                                            })
+                                            .ok();
+                                        });
+                                    }),
+                            )
+                        },
+                    )
+            })
+            .into_any_element()
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn timeline_header_mix_toggle(
+        &self,
+        channel: &Channel,
+        solo: bool,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        header_control_segment(self.channel_toggle("header", channel, solo, cx), solo, p)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn timeline_header_arm(
+        channel: &Channel,
+        arm: HeaderToggle,
+        recording_disabled: bool,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = channel.id();
+        let locale = crate::messages::Locale::get(cx);
+        let label = SharedString::from(rec::track_toggle(
+            locale,
+            m::ARM.text(cx),
+            channel.name(),
+            arm.active,
+        ));
+        let ink = if arm.active {
+            p.on_danger
+        } else if arm.disabled {
+            p.faint
+        } else {
+            p.track_header_button_idle
+        };
+        let tooltip = if recording_disabled {
+            m::RECORD_UNAVAILABLE.text(cx).into()
+        } else if channel.is_instrument() {
+            rec::MIDI_ARM_COMMAND.text(cx).into()
+        } else {
+            label.clone()
+        };
+        let control = button(timeline_id("header-arm", id), "")
+            .tab_stop(true)
+            .disabled(arm.disabled)
+            .selected(arm.active)
+            .toggled(arm.active)
+            .when(arm.active, |b| b.bg(p.danger))
+            .child(StudioIcon::Record.icon().size(unit(11.)).text_color(ink))
+            .accessibility_label(label)
+            .tooltip(tooltip)
+            .on_click(cx.listener(move |app, _, w, cx| app.toggle_track_arm(id, w, cx)));
+        header_control_segment(control, true, p)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn timeline_header_monitor(
+        channel: &Channel,
+        monitor: HeaderToggle,
+        recording_disabled: bool,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = channel.id();
+        let locale = crate::messages::Locale::get(cx);
+        let label = SharedString::from(rec::track_toggle(
+            locale,
+            m::MONITOR.text(cx),
+            channel.name(),
+            monitor.active,
+        ));
+        let ink = if monitor.active {
+            p.on_accent
+        } else if monitor.disabled {
+            p.faint
+        } else {
+            p.track_header_button_idle
+        };
+        let tooltip = if recording_disabled {
+            m::MONITOR_UNAVAILABLE.text(cx).into()
+        } else if channel.is_instrument() {
+            rec::MIDI_MONITOR_COMMAND.text(cx).into()
+        } else {
+            label.clone()
+        };
+        let control = button(timeline_id("header-monitor", id), "")
+            .tab_stop(true)
+            .disabled(monitor.disabled)
+            .selected(monitor.active)
+            .toggled(monitor.active)
+            .when(monitor.active, |b| b.bg(p.accent))
+            .child(
+                StudioIcon::TrackMonitor
+                    .icon()
+                    .size(unit(11.))
+                    .text_color(ink),
+            )
+            .accessibility_label(label)
+            .tooltip(tooltip)
+            .on_click(cx.listener(move |app, _, w, cx| app.toggle_track_monitor(id, w, cx)));
+        header_control_segment(control, true, p)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn timeline_header_input_peak(&self, channel: &Channel, cx: &App) -> Option<AnyElement> {
+        let p = palette(cx);
+        let id = channel.id();
+        let meter = self
+            .audio
+            .as_ref()?
+            .status
+            .input_meters
+            .iter()
+            .find(|meter| meter.track == id)?;
+        let db = foil_audio::peak_db(meter.peak[0].max(meter.peak[1]));
+        let locale = crate::messages::Locale::get(cx);
+        let peak = rec::input_peak(locale, db);
+        Some(
+            row()
+                .id(timeline_id("header-input-peak", id))
+                .test_support()
+                .role(Role::Label)
+                .aria_label(rec::input_peak_description(
+                    locale,
+                    &peak,
+                    channel.name(),
+                    meter.overloads,
+                ))
+                .font_family(MONO)
+                .text_xs()
+                .text_color(p.secondary)
+                .max_w(unit(40.))
+                .min_w_0()
+                .gap_1()
+                .child(div().min_w_0().text_ellipsis().child(peak))
+                .when(meter.overloads > 0, |level| {
+                    level.child(div().size_1().flex_none().bg(p.danger))
+                })
+                .into_any_element(),
+        )
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn timeline_header_review(&self, id: ChannelId, mark: Row, width: f32, cx: &App) -> AnyElement {
+        let p = palette(cx);
+        let locale = crate::messages::Locale::get(cx);
+        let compact = width < 160.;
+        let label = if compact {
+            if mark.status == Status::Applied {
+                "✓".into()
+            } else {
+                "Δ".into()
+            }
+        } else {
+            m::review_value(locale, mark, true)
+        };
+        div()
+            .id(timeline_id("header-review", id))
+            .test_support()
+            .when(compact, |note| note.flex_none().w_4())
+            .when(!compact, |note| note.flex_1())
+            .min_w_0()
+            .rounded_sm()
+            .truncate()
+            .text_center()
+            .text_xs()
+            .role(Role::Note)
+            .aria_label(m::review_description(locale, mark))
+            .font_family(MONO)
+            .text_color(if mark.active { p.ink } else { p.secondary })
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.outline)
+            .when(mark.status == Status::Pending, |d| d.border_dashed())
+            .child(label)
+            .into_any_element()
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn timeline_header_routing(
+        &self,
+        channel: &Channel,
+        inset: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let input = (!self.session.is_demo()).then(|| self.timeline_header_input(channel, cx));
+        let instrument = channel
+            .instrument()
+            .map(|name| Self::timeline_header_instrument(channel.id(), name, cx));
+        column()
+            .flex_none()
+            .max_w(unit(HEADER_ROUTING_WIDTH))
+            .gap(unit(2.))
+            .mt_1()
+            .ml(unit(inset))
+            .children(input)
+            .children(instrument)
+            .into_any_element()
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn timeline_header_input(&self, channel: &Channel, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let id = channel.id();
+        let locale = crate::messages::Locale::get(cx);
+        let (input_label, input): (_, SharedString) = if channel.is_instrument() {
+            (
+                rec::MIDI_INPUT.text(cx),
+                self.midi_route()
+                    .filter(|route| route.track == id)
+                    .map_or_else(
+                        || SharedString::from(rec::NO_ROUTE.text(cx)),
+                        |route| {
+                            SharedString::from(rec::midi_source(locale, &route.source).to_owned())
+                        },
+                    ),
+            )
+        } else {
+            (
+                rec::RECORDING_INPUT.text(cx),
+                self.recording.track(id).map_or_else(
+                    || rec::NO_ROUTE.text(cx).into(),
+                    |mapping| rec::route(locale, mapping.route()).into(),
+                ),
+            )
+        };
+        let label = format!("{input_label} · {input}");
+        button(timeline_id("header-input", id), "")
+            .h_4()
+            .bg(p.track_header_route)
+            .border_1()
+            .border_color(p.header_edge)
+            .tab_stop(true)
+            .disabled(self.recording_busy())
+            .accessibility_label(label.clone())
+            .tooltip(label)
+            .child(div().flex_1().min_w_0().text_ellipsis().child(input))
+            .child(StudioIcon::Caret.icon().size(unit(9.)))
+            .on_click(cx.listener(move |app, _, w, cx| {
+                app.open_recording_setup(Some(id), w, cx);
+            }))
+            .into_any_element()
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn timeline_header_instrument(id: ChannelId, instrument: &'static str, cx: &App) -> AnyElement {
+        let p = palette(cx);
+        row()
+            .id(timeline_id("header-instrument", id))
+            .test_support()
+            .role(Role::Label)
+            .aria_label(instrument)
+            .h_4()
+            .gap_1()
+            .px_1()
+            .rounded_sm()
+            .bg(p.track_header_route)
+            .border_1()
+            .border_color(p.header_edge)
+            .text_xs()
+            .child(StudioIcon::Instruments.icon().size(unit(10.)))
+            .child(div().min_w_0().text_ellipsis().child(instrument))
+            .into_any_element()
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn timeline_header_gain(&self, id: ChannelId, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let param = Param::Gain(id);
+        let value = self.value(param)?;
+        let slider = self.slider(Site::Header, param, false, cx);
+        Some(
+            row()
+                .id(timeline_id("header-gain", id))
+                .test_support()
+                .flex_1()
+                .h_full()
+                .min_w_0()
+                .max_w(unit(HEADER_ROUTING_WIDTH))
+                .role(Role::Label)
+                .aria_label(m::GAIN.text(cx))
+                .aria_value(m::db(value))
+                .child(slider)
+                .into_any_element(),
+        )
     }
 
     fn timeline_lane(

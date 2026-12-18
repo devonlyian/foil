@@ -305,6 +305,21 @@ mod tests {
             assert!(w.try_find("single-channel-panel").is_none());
         })
         .unwrap();
+
+        cx.simulate_window_resize(h, size(px(1628.), px(1044.)));
+        cx.update_window(h, |_, w, cx| {
+            w.render_frame(cx);
+            let master = w.find("mix-channel-Master").bounds();
+            w.click("mix-list-channel-Delay", cx);
+            assert_eq!(view.read(cx).selected, ChannelId::Delay);
+            assert!(w.find("mix-channel-Delay").visible());
+            assert_eq!(master, w.find("mix-channel-Master").bounds());
+            assert!(
+                w.find("mix-channel-list").bounds().right()
+                    <= w.find("mix-strip-Delay").bounds().left()
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -663,7 +678,14 @@ mod tests {
             let pan = "slider-inspector-vocal-pan";
             let inserts = "inspector-device-Vocal-Eq";
             assert!(w.find(event).visible());
-            assert!(w.find(gain).visible() && w.find(pan).visible());
+            let fader = w.find(gain);
+            let pan_control = w.find(pan);
+            assert!(fader.visible() && pan_control.visible());
+            let fader = fader.bounds();
+            let rack = w.find("inspector-insert-rack-Vocal").bounds();
+            assert!(fader.size.height > fader.size.width);
+            assert!(pan_control.bounds().bottom() <= fader.top());
+            assert!(fader.right() <= rack.left());
             assert_eq!(w.find("inspector-show-event").checked(), Some(true));
             assert_eq!(w.find("inspector-show-channel").checked(), Some(true));
 
@@ -688,7 +710,10 @@ mod tests {
             }
             w.click("history", cx);
             w.press("f5", cx);
-            w.click("search", cx);
+            assert!(w.try_find("search").is_none());
+            assert_eq!(w.find("browser-search").focused(), Some(true));
+            w.press("enter", cx);
+            assert_eq!(w.find("search").focused(), Some(true));
             w.input("piano", cx);
         })
         .unwrap();
@@ -710,6 +735,21 @@ mod tests {
             assert_eq!(view.read(cx).panels.side, Some(Side::History));
             w.press("f5", cx);
             assert_eq!(w.find("search").value(), Some("piano"));
+            assert_eq!(w.find("search").focused(), Some(true));
+            w.click("browser-tab-effects", cx);
+            assert_eq!(w.find("search").focused(), Some(true));
+            assert!(
+                w.find("browser-sort-all").bounds().bottom() <= w.find("search").bounds().top()
+            );
+            w.click("browser-tab-home", cx);
+            assert_eq!(w.find("browser-home-instruments").focused(), Some(true));
+            w.press("enter", cx);
+            assert_eq!(w.find("search").value(), Some("piano"));
+            w.press("escape", cx);
+            assert!(w.try_find("search").is_none());
+            assert_eq!(w.find("browser-search").focused(), Some(true));
+            w.press("enter", cx);
+            assert!(w.find("search").value().unwrap_or_default().is_empty());
             w.click("instrument-Piano", cx);
             assert_eq!(view.read(cx).selected, ChannelId::Piano);
             w.click("return-timeline", cx);

@@ -45,7 +45,7 @@ studio_icons! {
     ScrollRight => "scroll-right",
     ScrollUp => "scroll-up",
     ScrollDown => "scroll-down",
-    LaneHeight => "lane-height",
+    TrackHeight => "track-height",
     Overflow => "overflow",
     Inspector => "inspector",
     Midi => "midi",

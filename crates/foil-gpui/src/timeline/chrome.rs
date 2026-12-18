@@ -18,6 +18,7 @@ use crate::{
 const ARROW_WIDTH: f32 = 22.;
 const ZOOM_WIDTH: f32 = 102.;
 const TRACK_SIZE_WIDTH: f32 = 72.;
+const TRACK_SLIDER_BUTTON_WIDTH: f32 = 18.;
 const GLOBAL_SWITCH_WIDTH: f32 = 48.;
 const LANE_ARROW_HEIGHT: f32 = 14.;
 const LANE_THUMB_WIDTH: f32 = 5.;
@@ -258,48 +259,61 @@ impl FoilApp {
                     .child(self.global_switch(false, cx))
                     .child(self.global_switch(true, cx))
                     .child(div().flex_1().min_w_0())
-                    .when(self.clip_edit.is_some(), |r| {
+                    .when_some(self.clip_edit.as_ref(), |r, editing| {
                         r.child(self.track_height_menu(l, cx))
+                            .child(self.track_height_slider(editing, cx))
                     }),
             )
             .child(arrow(false, cx))
             .child(self.arrange_range(Control::Scroll, window, cx))
             .child(arrow(true, cx))
             .child(self.arrange_range(Control::Zoom, window, cx))
-            .when_some(self.clip_edit.as_ref(), |r, editing| {
-                let slider = editing.lane_slider.clone();
-                let label = edit_copy::TRACK_HEIGHT.text(cx);
-                r.child(
-                    Popover::new("track-height-slider")
-                        .anchor(Anchor::BottomRight)
-                        .trigger(
-                            strip_button("track-height-adjust", p.toolbar_caret, p, cx)
-                                .w(unit(LANE_SCROLL_WIDTH))
-                                .h(unit(ARRANGE_STRIP_HEIGHT))
-                                .child(StudioIcon::LaneHeight.icon().size(unit(14.)))
-                                .tooltip(label)
-                                .accessibility_label(label),
-                        )
-                        .content(move |_, _, cx| {
-                            let index = (slider.read(cx).value().end() as usize)
-                                .min(edit_copy::TRACK_SIZES.len() - 1);
-                            let value = edit_copy::track_height(
-                                Locale::get(cx),
-                                edit_copy::TRACK_SIZES[index].text(cx),
-                            );
-                            column()
-                                .items_center()
-                                .gap_2()
-                                .child(div().font_family(MONO).text_xs().child(value.clone()))
-                                .child(
-                                    Slider::new(&slider)
-                                        .vertical()
-                                        .h_32()
-                                        .tab_stop(true)
-                                        .accessibility_label(value),
-                                )
-                        }),
-                )
+            .child(
+                div()
+                    .w(unit(LANE_SCROLL_WIDTH))
+                    .flex_none()
+                    .border_l_1()
+                    .border_color(p.arrange_strip_divider),
+            )
+    }
+
+    /// Studio Pro's ≡ beside the size menu pops up one slider for every track's height.
+    fn track_height_slider(
+        &self,
+        editing: &crate::clip_edit::ClipEditing,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = palette(cx);
+        let slider = editing.lane_slider.clone();
+        let label = edit_copy::TRACK_HEIGHT.text(cx);
+        Popover::new("track-height-slider")
+            .anchor(Anchor::BottomLeft)
+            .trigger(
+                strip_button("track-height-adjust", p.toolbar_caret, p, cx)
+                    .w(unit(TRACK_SLIDER_BUTTON_WIDTH))
+                    .h(unit(ARRANGE_STRIP_HEIGHT))
+                    .child(StudioIcon::TrackHeight.icon().size(unit(10.)))
+                    .tooltip(label)
+                    .accessibility_label(label),
+            )
+            .content(move |_, _, cx| {
+                let index =
+                    (slider.read(cx).value().end() as usize).min(edit_copy::TRACK_SIZES.len() - 1);
+                let value = edit_copy::track_height(
+                    Locale::get(cx),
+                    edit_copy::TRACK_SIZES[index].text(cx),
+                );
+                column()
+                    .items_center()
+                    .gap_2()
+                    .child(div().font_family(MONO).text_xs().child(value.clone()))
+                    .child(
+                        Slider::new(&slider)
+                            .vertical()
+                            .h_32()
+                            .tab_stop(true)
+                            .accessibility_label(value),
+                    )
             })
     }
 

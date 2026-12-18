@@ -22,6 +22,10 @@ const TRACK_SLIDER_BUTTON_WIDTH: f32 = 18.;
 const GLOBAL_SWITCH_WIDTH: f32 = 48.;
 const LANE_ARROW_HEIGHT: f32 = 14.;
 const LANE_THUMB_WIDTH: f32 = 5.;
+/// Studio Pro's Data Zoom: waveform display gain steps, about ×1 to ×8.
+const WAVEFORM_ZOOM_DB: [f32; 7] = [0., 3.5, 6., 9.5, 12., 15.5, 18.];
+/// Vertical drag distance per waveform zoom step.
+const WAVEFORM_ZOOM_STEP: f32 = 12.;
 const MIN_SCROLL_THUMB_WIDTH: f32 = 30.;
 
 #[derive(Clone, Copy)]
@@ -164,11 +168,19 @@ struct Grab {
     last_x: Pixels,
 }
 
+struct WaveformGrab {
+    start_y: Pixels,
+    start_index: usize,
+}
+
 pub(super) struct ArrangeStrip {
     height_menu: FocusHandle,
     scroll: Track,
     zoom: Track,
     grab: Option<Grab>,
+    waveform_focus: FocusHandle,
+    waveform_zoom: usize,
+    waveform_grab: Option<WaveformGrab>,
 }
 
 impl ArrangeStrip {
@@ -182,7 +194,14 @@ impl ArrangeStrip {
             scroll: track(),
             zoom: track(),
             grab: None,
+            waveform_focus: cx.focus_handle().tab_stop(true),
+            waveform_zoom: 0,
+            waveform_grab: None,
         }
+    }
+
+    pub(super) fn waveform_zoom_db(&self) -> f32 {
+        WAVEFORM_ZOOM_DB[self.waveform_zoom]
     }
 
     fn track(&self, control: Control) -> &Track {
@@ -268,13 +287,109 @@ impl FoilApp {
             .child(self.arrange_range(Control::Scroll, window, cx))
             .child(arrow(true, cx))
             .child(self.arrange_range(Control::Zoom, window, cx))
-            .child(
-                div()
-                    .w(unit(LANE_SCROLL_WIDTH))
-                    .flex_none()
-                    .border_l_1()
-                    .border_color(p.arrange_strip_divider),
+            .child(self.waveform_zoom_control(cx))
+    }
+
+    /// Studio Pro's Data Zoom under the lane scroller: drag vertically to enlarge waveforms.
+    fn waveform_zoom_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let index = self.time.chrome.waveform_zoom;
+        let zoomed = index > 0;
+        let focus = self.time.chrome.waveform_focus.clone();
+        let label = m::WAVEFORM_ZOOM.text(cx);
+        let value = format!("×{:.1}", 10_f32.powf(WAVEFORM_ZOOM_DB[index] / 20.));
+        let step = |delta: isize| {
+            let view = cx.weak_entity();
+            move |_: Option<&gpui_kit::accesskit::ActionData>, _: &mut Window, cx: &mut App| {
+                view.update(cx, |app, cx| app.step_waveform_zoom(delta, cx))
+                    .ok();
+            }
+        };
+        div()
+            .id("waveform-zoom")
+            .test_support()
+            .relative()
+            .w(unit(LANE_SCROLL_WIDTH))
+            .h_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .border_l_1()
+            .border_color(p.arrange_strip_divider)
+            .text_color(if zoomed { p.solo } else { p.toolbar_caret })
+            .role(Role::Slider)
+            .aria_label(label)
+            .aria_value(value.clone())
+            .aria_description(m::WAVEFORM_ZOOM_DRAG.text(cx))
+            .aria_orientation(Orientation::Vertical)
+            .track_focus(&focus)
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(value.clone()).build(window, cx)
+            })
+            .hover(move |d| d.bg(p.hover.opacity(0.35)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, event: &MouseDownEvent, w, cx| {
+                    app.time.chrome.waveform_focus.focus(w, cx);
+                    app.time.chrome.waveform_grab = Some(WaveformGrab {
+                        start_y: event.position.y,
+                        start_index: app.time.chrome.waveform_zoom,
+                    });
+                    cx.stop_propagation();
+                }),
             )
+            .on_key_down(cx.listener(|app, event: &KeyDownEvent, _, cx| {
+                let delta = match event.keystroke.key.as_str() {
+                    "up" => 1,
+                    "down" => -1,
+                    _ => return,
+                };
+                if !event.keystroke.modifiers.modified() {
+                    app.step_waveform_zoom(delta, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_a11y_action(AccessibleAction::Increment, step(1))
+            .on_a11y_action(AccessibleAction::Decrement, step(-1))
+            .child(StudioIcon::WaveformZoom.icon().size(unit(12.)))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| paint_focus(bounds, &focus, p, window),
+                )
+                .absolute()
+                .inset_0(),
+            )
+    }
+
+    fn step_waveform_zoom(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let index = self
+            .time
+            .chrome
+            .waveform_zoom
+            .saturating_add_signed(delta)
+            .min(WAVEFORM_ZOOM_DB.len() - 1);
+        self.set_waveform_zoom(index, cx);
+    }
+
+    fn set_waveform_zoom(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.time.chrome.waveform_zoom != index {
+            self.time.chrome.waveform_zoom = index;
+            cx.notify();
+        }
+    }
+
+    fn move_waveform_grab(&mut self, y: Pixels, cx: &mut Context<Self>) {
+        let Some(grab) = &self.time.chrome.waveform_grab else {
+            return;
+        };
+        let steps = (f32::from(grab.start_y - y) / WAVEFORM_ZOOM_STEP).trunc() as isize;
+        let index = grab
+            .start_index
+            .saturating_add_signed(steps)
+            .min(WAVEFORM_ZOOM_DB.len() - 1);
+        self.set_waveform_zoom(index, cx);
     }
 
     /// Studio Pro's ≡ beside the size menu pops up one slider for every track's height.
@@ -656,28 +771,46 @@ impl FoilApp {
     pub(super) fn monitor_arrange_strip(window: &mut Window, app: WeakEntity<Self>) {
         let moving = app.clone();
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, w, cx| {
-            if phase == DispatchPhase::Capture
-                && let Some(view) = moving.upgrade()
-                && view.read(cx).time.chrome.grab.is_some()
-            {
-                view.update(cx, |app, cx| {
-                    if event.pressed_button == Some(MouseButton::Left) {
-                        app.move_arrange_grab(event.position.x, w, cx);
-                    } else {
-                        app.time.chrome.grab = None;
-                    }
-                });
+            if phase != DispatchPhase::Capture {
+                return;
             }
+            let Some(view) = moving.upgrade() else {
+                return;
+            };
+            let chrome = &view.read(cx).time.chrome;
+            let (strip, waveform) = (chrome.grab.is_some(), chrome.waveform_grab.is_some());
+            if !strip && !waveform {
+                return;
+            }
+            view.update(cx, |app, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    app.time.chrome.grab = None;
+                    app.time.chrome.waveform_grab = None;
+                } else if strip {
+                    app.move_arrange_grab(event.position.x, w, cx);
+                } else {
+                    app.move_waveform_grab(event.position.y, cx);
+                }
+            });
         });
         window.on_mouse_event(move |event: &MouseUpEvent, phase, w, cx| {
-            if phase == DispatchPhase::Capture
-                && event.button == MouseButton::Left
-                && let Some(view) = app.upgrade()
-                && view.read(cx).time.chrome.grab.is_some()
-            {
+            if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                return;
+            }
+            let Some(view) = app.upgrade() else {
+                return;
+            };
+            let chrome = &view.read(cx).time.chrome;
+            let (strip, waveform) = (chrome.grab.is_some(), chrome.waveform_grab.is_some());
+            if strip {
                 view.update(cx, |app, cx| {
                     app.move_arrange_grab(event.position.x, w, cx);
                     app.time.chrome.grab = None;
+                });
+            } else if waveform {
+                view.update(cx, |app, cx| {
+                    app.move_waveform_grab(event.position.y, cx);
+                    app.time.chrome.waveform_grab = None;
                 });
             }
         });

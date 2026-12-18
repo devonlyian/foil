@@ -3111,6 +3111,7 @@ impl FoilApp {
                 visible_start..visible_end,
                 value,
                 span,
+                self.time.chrome.waveform_zoom_db(),
                 None,
                 cx,
             )

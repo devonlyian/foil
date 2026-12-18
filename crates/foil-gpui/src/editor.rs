@@ -153,7 +153,7 @@ impl FoilApp {
         let material = if midi {
             self.piano_roll(clip, value, cx)
         } else if let Some(span) = wav {
-            wav_material(Arc::clone(clip), beats, value, span, playhead, cx)
+            wav_material(Arc::clone(clip), beats, value, span, 0., playhead, cx)
         } else {
             clip_material(Arc::clone(clip), beats, value, playhead, colors, None)
         };
@@ -219,11 +219,13 @@ pub(crate) fn gutter(width: f32) -> f32 {
     76_f32.min(width / 4.)
 }
 
+/// `zoom_db` scales only the drawn waveform (Studio Pro's Data Zoom), never the clip gain.
 pub(crate) fn wav_material(
     clip: Arc<Clip>,
     beats: Range<f64>,
     value: f32,
     span: WaveSpan,
+    zoom_db: f32,
     playhead: Option<f64>,
     cx: &Context<FoilApp>,
 ) -> AnyElement {
@@ -233,7 +235,7 @@ pub(crate) fn wav_material(
         value,
         playhead,
         palette(cx),
-        Some((span, cx.weak_entity())),
+        Some((span, zoom_db, cx.weak_entity())),
     )
 }
 
@@ -243,7 +245,7 @@ fn clip_material(
     value: f32,
     playhead: Option<f64>,
     colors: Palette,
-    wave: Option<(WaveSpan, WeakEntity<FoilApp>)>,
+    wave: Option<(WaveSpan, f32, WeakEntity<FoilApp>)>,
 ) -> AnyElement {
     canvas(
         |_, _, _| (),
@@ -264,7 +266,7 @@ fn clip_material(
                 pixel,
             };
             painter.clip(&plot, &clip, &beats, value, editing, locale);
-            if let Some((span, view)) = &wave
+            if let Some((span, zoom_db, view)) = &wave
                 && let Some(view) = view.upgrade()
             {
                 let app = view.read(cx);
@@ -278,7 +280,7 @@ fn clip_material(
                         pixel,
                         colors.secondary,
                         detail,
-                        value,
+                        value + zoom_db,
                         |ix, len| span.peak(ix, len, waves).map(|peak| (peak.min, peak.max)),
                     );
                 }

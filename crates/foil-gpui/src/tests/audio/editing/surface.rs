@@ -153,6 +153,20 @@ async fn track_column_releases_mute_and_lane_arrows_scroll(cx: &mut TestAppConte
         assert!(!app.session.any_source_muted());
         assert_eq!(app.session.history().past().len(), edits + 1);
     });
+    act(cx, h, |w, cx| {
+        let revision = view.read(cx).session.revision();
+        let control = w.find("waveform-zoom").bounds();
+        assert_eq!(w.find("waveform-zoom").value(), Some("×1.0"));
+        w.drag(
+            control.center(),
+            point(control.center().x, control.center().y - px(30.)),
+            cx,
+        );
+        assert_eq!(w.find("waveform-zoom").value(), Some("×2.0"));
+        w.press("down", cx);
+        assert_eq!(w.find("waveform-zoom").value(), Some("×1.5"));
+        assert_eq!(view.read(cx).session.revision(), revision);
+    });
 }
 
 fn assert_near_beat(actual: f64, expected: f64, span: f64, width: Pixels) {

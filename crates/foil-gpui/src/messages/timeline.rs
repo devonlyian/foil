@@ -14,6 +14,11 @@ pub(crate) const TRACKS_UP: Message = Message::new("Scroll tracks up", "트랙 �
 pub(crate) const TRACKS_DOWN: Message = Message::new("Scroll tracks down", "트랙 아래로 스크롤");
 pub(crate) const UNMUTE_ALL: Message = Message::new("Unmute all tracks", "모든 트랙 뮤트 해제");
 pub(crate) const UNSOLO_ALL: Message = Message::new("Unsolo all tracks", "모든 트랙 솔로 해제");
+pub(crate) const WAVEFORM_ZOOM: Message = Message::new("Waveform zoom", "파형 확대");
+pub(crate) const WAVEFORM_ZOOM_DRAG: Message = Message::new(
+    "Drag up or down to enlarge waveforms without changing the audio",
+    "위아래로 끌어 오디오는 그대로 두고 파형만 키웁니다",
+);
 pub(crate) const ZOOM: Message = Message::new("Timeline zoom", "타임라인 확대/축소");
 pub(crate) const OVERVIEW: Message = Message::new("Arrangement Overview", "편곡 개요");
 pub(crate) const OVERVIEW_PAN: Message = Message::new(

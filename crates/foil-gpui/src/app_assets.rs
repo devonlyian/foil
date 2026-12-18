@@ -46,6 +46,7 @@ studio_icons! {
     ScrollUp => "scroll-up",
     ScrollDown => "scroll-down",
     TrackHeight => "track-height",
+    WaveformZoom => "waveform-zoom",
     Overflow => "overflow",
     Inspector => "inspector",
     Midi => "midi",

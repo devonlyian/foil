@@ -11,6 +11,7 @@ use std::{
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::automation::{AutomationPoint, Envelope, Interpolation};
 use super::midi::{MidiCc, MidiNote, MidiTake, MidiTakeClip};
 use super::versions::{Counters, SongSnapshot, VersionBook};
 use super::*;
@@ -20,7 +21,7 @@ pub const EXTENSION: &str = "foil";
 pub const RECOVERY_EXTENSION: &str = "foil-recovery";
 pub const MEDIA_DIR: &str = "media";
 const FORMAT: &str = "foil-project";
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION: u32 = 5;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const RECORDINGS_DIR: &str = "recordings";
@@ -297,6 +298,66 @@ struct TrackEntry {
         skip_serializing_if = "Option::is_none"
     )]
     instrument: Option<Option<InstrumentEntry>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    gain_automation: Option<EnvelopeEntry>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pan_automation: Option<EnvelopeEntry>,
+}
+
+impl TrackEntry {
+    fn has_automation(&self) -> bool {
+        self.gain_automation.is_some() || self.pan_automation.is_some()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvelopeEntry {
+    enabled: bool,
+    points: Vec<PointEntry>,
+}
+
+impl EnvelopeEntry {
+    fn capture(envelope: &Envelope) -> Self {
+        Self {
+            enabled: envelope.enabled(),
+            points: envelope
+                .points()
+                .iter()
+                .map(|point| PointEntry {
+                    pulse: point.pulse(),
+                    value: point.value(),
+                    interpolation: point.interpolation(),
+                })
+                .collect(),
+        }
+    }
+
+    fn restore(self, param: Param, tempo: TempoMap) -> Result<Envelope, StorageError> {
+        let points = self
+            .points
+            .into_iter()
+            .map(|point| AutomationPoint::new(point.pulse, point.value, point.interpolation))
+            .collect();
+        Envelope::from_points(param, self.enabled, points, tempo)
+            .map_err(|_| StorageError::Invalid("invalid track automation"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PointEntry {
+    pulse: u64,
+    value: f32,
+    interpolation: Interpolation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,10 +462,8 @@ impl MidiTakeEntry {
                     "invalid MIDI take source ID or track",
                 ));
             }
-            if !valid_param(
-                Param::Velocity(ClipId::Project(clip.id)),
-                f32::from(clip.velocity_percent),
-            ) {
+            if !Param::Velocity(ClipId::Project(clip.id)).accepts(f32::from(clip.velocity_percent))
+            {
                 return Err(StorageError::Invalid(
                     "MIDI take source velocity out of range",
                 ));
@@ -615,14 +674,18 @@ impl SongSnapshot {
                 let ChannelId::Track(id) = channel.id() else {
                     return None;
                 };
+                let gain = Param::Gain(channel.id());
+                let pan = Param::Pan(channel.id());
                 Some(TrackEntry {
                     id,
                     name: channel.name().to_owned(),
-                    gain_db: value(Param::Gain(channel.id())),
-                    pan: value(Param::Pan(channel.id())),
+                    gain_db: value(gain),
+                    pan: value(pan),
                     muted: self.muted(channel.id()),
                     solo: self.solo(channel.id()),
                     instrument: Some(channel.is_instrument().then_some(InstrumentEntry::Piano)),
+                    gain_automation: self.envelope(gain).map(EnvelopeEntry::capture),
+                    pan_automation: self.envelope(pan).map(EnvelopeEntry::capture),
                 })
             })
             .collect();
@@ -842,7 +905,7 @@ impl ProjectWire {
                 }
                 recorded_media.insert(take.media);
             }
-            if !valid_param(Param::ClipGain(ClipId::Project(0)), take.gain_db) {
+            if !Param::ClipGain(ClipId::Project(0)).accepts(take.gain_db) {
                 return Err(StorageError::Invalid("take gain out of range"));
             }
             if !fits_source(
@@ -968,6 +1031,14 @@ impl ProjectWire {
                 .map(InstrumentEntry::display_name);
             channels.insert(ix, channel);
             mix.restore_channel(id, track.gain_db, track.pan, track.muted);
+            for (param, entry) in [
+                (Param::Gain(id), track.gain_automation),
+                (Param::Pan(id), track.pan_automation),
+            ] {
+                if let Some(entry) = entry {
+                    mix.envelopes.insert(param, entry.restore(param, tempo)?);
+                }
+            }
             if track.solo {
                 mix.solo.insert(id);
             }
@@ -1110,11 +1181,6 @@ fn fits_source(
         })
 }
 
-fn valid_param(param: Param, value: f32) -> bool {
-    let (min, max) = param.bounds();
-    (min..=max).contains(&value) && (!param.integral() || value.fract() == 0.)
-}
-
 impl ProjectWire {
     fn ensure_versions(&mut self) {
         self.versions.get_or_insert_with(|| {
@@ -1158,6 +1224,17 @@ impl ProjectWire {
         {
             return Err(StorageError::Invalid("legacy project contains FX routing"));
         }
+        if self.format_version < 5
+            && (self.tracks.iter().any(TrackEntry::has_automation)
+                || self
+                    .versions
+                    .as_ref()
+                    .is_some_and(VersionWire::has_track_automation))
+        {
+            return Err(StorageError::Invalid(
+                "legacy project contains track automation",
+            ));
+        }
         if self.format_version == 1 {
             if self.takes.is_some()
                 || self.next_take_id.is_some()
@@ -1185,11 +1262,11 @@ impl ProjectWire {
                     track.instrument = Some(None);
                 }
             }
-            3 | FORMAT_VERSION => {}
+            3 | 4 | FORMAT_VERSION => {}
             version if version > FORMAT_VERSION => return Err(StorageError::NewerFormat(version)),
             _ => return Err(StorageError::Invalid("unsupported format version")),
         }
-        if self.format_version == 3 {
+        if self.format_version < FORMAT_VERSION {
             self.format_version = FORMAT_VERSION;
         }
         if self.fx.as_ref().is_some_and(FxWire::is_empty) {
@@ -1225,17 +1302,16 @@ impl ProjectWire {
 
     fn validate_mix(&self) -> Result<(), StorageError> {
         let master = ChannelId::Master;
-        if valid_param(Param::Gain(master), self.master.gain_db)
-            && valid_param(Param::Pan(master), self.master.pan)
+        if Param::Gain(master).accepts(self.master.gain_db)
+            && Param::Pan(master).accepts(self.master.pan)
             && self.tracks.iter().all(|track| {
                 let id = ChannelId::Track(track.id);
-                valid_param(Param::Gain(id), track.gain_db)
-                    && valid_param(Param::Pan(id), track.pan)
+                Param::Gain(id).accepts(track.gain_db) && Param::Pan(id).accepts(track.pan)
             })
             && self
                 .clips
                 .iter()
-                .all(|clip| valid_param(Param::ClipGain(ClipId::Project(clip.id)), clip.gain_db))
+                .all(|clip| Param::ClipGain(ClipId::Project(clip.id)).accepts(clip.gain_db))
             && self
                 .midi_clips
                 .iter()
@@ -1603,7 +1679,7 @@ fn preserve_legacy(path: &Path) -> Result<(), StorageError> {
         return Ok(());
     };
     match version {
-        1..=3 => {}
+        1..=4 => {}
         newer if newer > FORMAT_VERSION => return Err(StorageError::NewerFormat(newer)),
         _ => return Ok(()),
     }

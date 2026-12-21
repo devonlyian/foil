@@ -3,6 +3,7 @@ use std::{fs, path::Path};
 use foil_dsp::wav::{SampleFormat, WavInfo, WavReader};
 use foil_project::session::{
     ChannelId, Command, CompSelection, Param, PcmFormat, Placement, RecordedPass, RecordedTrack,
+    automation::{AutomationOp, AutomationPoint, Interpolation},
     midi::{MidiClipInput, NoteInput},
     storage::{read_project, write_recovery},
 };
@@ -134,6 +135,58 @@ fn float_export_matches_playback_at_44_1_and_48_khz() {
         assert_eq!(summary.frame_count, frames);
         assert!(!summary.clipped());
         assert_audio(&exported, &render_from(&session, hz, 0));
+    }
+}
+
+#[test]
+fn automation_float_exports_match_pcm_and_hold_the_prepared_curve_at_both_rates() {
+    let dir = tempfile::tempdir().unwrap();
+    for hz in [44_100, 48_000] {
+        let (mut session, track) = automation_stereo_project(dir.path(), hz);
+        let (first, last) = (u64::from(hz / 4), u64::from(hz * 3 / 4));
+        let at = |frame| Time::from_frames(frame, hz).unwrap();
+        let full = job(&session, &settings(None, hz, ExportDepth::Float32));
+        let excerpt = job(
+            &session,
+            &settings(Some(at(first)..at(last)), hz, ExportDepth::Float32),
+        );
+
+        edit_automation(
+            &mut session,
+            Param::Gain(track),
+            AutomationOp::Replace {
+                pulse: 1920,
+                point: AutomationPoint::new(1920, -24., Interpolation::Linear),
+            },
+        );
+        let changed = job(
+            &session,
+            &settings(Some(at(first)..at(last)), hz, ExportDepth::Float32),
+        );
+
+        let expected: Vec<_> = (0..2 * u64::from(hz))
+            .map(|frame| automation_stereo_pcm(frame, hz))
+            .collect();
+        for (name, export, pcm) in [
+            ("full", full, expected.as_slice()),
+            ("excerpt", excerpt, &expected[first as usize..last as usize]),
+        ] {
+            let path = dir.path().join(format!("automation-{name}-{hz}.wav"));
+            let summary = run(export, &path).unwrap();
+            let (info, actual) = read_wav(&path);
+            assert_eq!(info.sample_rate_hz, hz);
+            assert_eq!(info.sample_format, SampleFormat::Float32);
+            assert_eq!(summary.frame_count, pcm.len() as u64);
+            assert_audio(&actual, pcm);
+        }
+        let path = dir.path().join(format!("automation-changed-{hz}.wav"));
+        run(changed, &path).unwrap();
+        // At the 0.5 s midpoint the two gain points now interpolate to −18 dB.
+        let midpoint = ((last - first) / 2) as usize;
+        assert_audio(
+            &read_wav(&path).1[midpoint..midpoint + 1],
+            &[[0.25 * 10_f32.powf(-18. / 20.); 2]],
+        );
     }
 }
 

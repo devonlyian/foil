@@ -376,7 +376,9 @@ impl FoilApp {
             ViewIntent::LaneHeight(height) => self.change_lane_height(height, w, cx),
         }
         let editing = self.clip_edit.as_ref().expect("audio editing is enabled");
-        self.timeline_action_target(editing, w, cx).focus(w, cx);
+        if !self.automation_focused(w, cx) {
+            self.timeline_action_target(editing, w, cx).focus(w, cx);
+        }
     }
 
     fn timeline_action_target(&self, editing: &ClipEditing, w: &Window, cx: &App) -> FocusHandle {
@@ -416,6 +418,9 @@ impl FoilApp {
     }
 
     fn edit_clips(&mut self, intent: EditIntent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.automation_focused(w, cx) {
+            return;
+        }
         if !self.clip_actions_allowed(w, cx) {
             cx.propagate();
             return;
@@ -591,6 +596,9 @@ impl FoilApp {
     }
 
     fn extend_range(&mut self, direction: Direction, w: &mut Window, cx: &mut Context<Self>) {
+        if self.automation_focused(w, cx) {
+            return;
+        }
         if !self.clip_actions_allowed(w, cx) || !self.time.ruler_focus().is_focused(w) {
             cx.propagate();
             return;

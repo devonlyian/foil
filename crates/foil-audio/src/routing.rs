@@ -564,6 +564,10 @@ impl Chain {
         )
     }
 
+    pub fn latency_frames(&self) -> u64 {
+        self.latency as u64
+    }
+
     fn reset(&mut self) {
         self.dry.reset();
         if let Some(Processor::Live(live)) = &mut self.processor {

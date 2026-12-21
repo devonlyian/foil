@@ -1,3 +1,4 @@
+pub(crate) const AUTOMATION_LANE_HEIGHT: f32 = 96.;
 pub(crate) const WINDOW_WIDTH: f32 = 1280.;
 pub(crate) const WINDOW_HEIGHT: f32 = 800.;
 pub(crate) const MIN_WINDOW_WIDTH: f32 = 640.;

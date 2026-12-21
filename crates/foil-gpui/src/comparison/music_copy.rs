@@ -4,7 +4,7 @@ use foil_project::{
         CcProperty, ChangeSide, ChannelProperty, ClipProperty, ClipSource, MusicChangeKey,
         MusicChangeKind, MusicValue, NoteProperty, TakeProperty,
     },
-    session::{Param, TakeKind},
+    session::{Param, TakeKind, automation::Interpolation},
     time::{TempoMap, Time},
 };
 use std::ops::Range;
@@ -169,6 +169,13 @@ pub(super) fn property(key: MusicChangeKey) -> Message {
             ChannelProperty::InsertState(_) => Message::new("Insert settings", "인서트 설정"),
             ChannelProperty::SendMode(_) => Message::new("Send mode", "센드 모드"),
             ChannelProperty::Value(value) => param(value),
+            ChannelProperty::Automation(Param::Gain(_)) => {
+                Message::new("Volume automation", "볼륨 자동화")
+            }
+            ChannelProperty::Automation(Param::Pan(_)) => {
+                Message::new("Pan automation", "팬 자동화")
+            }
+            ChannelProperty::Automation(_) => Message::new("Automation", "자동화"),
             ChannelProperty::Mute => messages::timeline::MUTE,
             ChannelProperty::Solo => messages::timeline::SOLO,
         },
@@ -295,6 +302,46 @@ pub(super) fn value(
             }
             _ => messages::comparison::db(*value),
         },
+        MusicValue::Automation {
+            enabled,
+            points,
+            changed,
+        } => {
+            let read = if *enabled {
+                Message::new("Read on", "읽기 켜짐")
+            } else {
+                Message::new("Read off", "읽기 꺼짐")
+            }
+            .in_locale(locale);
+            let point_unit = if *points == 1 { "point" } else { "points" };
+            if let Some(point) = changed {
+                let pulse = point.pulse();
+                let value = if matches!(
+                    key,
+                    MusicChangeKey::Channel(_, ChannelProperty::Automation(Param::Pan(_)))
+                ) {
+                    format!("{:+.0}", point.value())
+                } else {
+                    messages::comparison::db(point.value())
+                };
+                let shape = match point.interpolation() {
+                    Interpolation::Linear => Message::new("Linear", "직선"),
+                    Interpolation::Smooth => Message::new("Smooth", "부드럽게"),
+                }
+                .in_locale(locale);
+                sentence!(
+                    locale,
+                    "{read} · {points} {point_unit} · Pulse {pulse}: {value} · {shape}",
+                    "{read} · 점 {points}개 · {pulse}펄스: {value} · {shape}"
+                )
+            } else {
+                sentence!(
+                    locale,
+                    "{read} · {points} {point_unit}",
+                    "{read} · 점 {points}개"
+                )
+            }
+        }
         MusicValue::Toggle(on) => if *on {
             Message::new("On", "켜짐")
         } else {

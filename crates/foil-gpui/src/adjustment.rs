@@ -10,9 +10,9 @@ use foil_project::{
     time::Time,
 };
 use gpui_kit::{
-    base::{FocusTrapElement as _, Slider, SliderIndicator, SliderThumb, SliderTrack},
+    base::{ElementExt as _, FocusTrapElement as _, Slider, SliderTrack},
     component::{
-        Sizable,
+        Disableable, Sizable,
         button::{Button, ButtonVariants as _},
         input::{Escape as InputEscape, InputEvent, InputState},
         slider::{SliderEvent, SliderState, ValueMapping},
@@ -174,9 +174,16 @@ fn suffix(param: Param) -> &'static str {
 
 fn readout_text(param: Param, value: f32, units: bool) -> String {
     match param {
-        Param::Pan(_) | Param::SendPan(..) if value < 0. => format!("L{:.0}", -value),
-        Param::Pan(_) | Param::SendPan(..) if value > 0. => format!("R{value:.0}"),
-        Param::Pan(_) | Param::SendPan(..) => "C".into(),
+        Param::Pan(_) | Param::SendPan(..) => {
+            let rounded = value.round();
+            if rounded < 0. {
+                format!("L{:.0}", -rounded)
+            } else if rounded > 0. {
+                format!("R{rounded:.0}")
+            } else {
+                "C".into()
+            }
+        }
         _ if param.is_silent_send(value) => if units { "−∞ dB" } else { "−∞" }.into(),
         Param::Velocity(_) => format!("{value:.0}%"),
         _ => {
@@ -543,7 +550,24 @@ impl FoilApp {
             .map(|live| (live.control.0, live.value))
     }
 
+    pub(crate) fn reads_automation(&self, param: Param) -> bool {
+        matches!(
+            param,
+            Param::Gain(ChannelId::Track(_)) | Param::Pan(ChannelId::Track(_))
+        ) && self
+            .session
+            .envelope(param)
+            .is_some_and(|curve| curve.enabled())
+    }
+
     pub(crate) fn value(&self, param: Param) -> Option<f32> {
+        if self.reads_automation(param) {
+            return self.session.effective_value(param, self.transport.beat);
+        }
+        self.manual_value(param)
+    }
+
+    fn manual_value(&self, param: Param) -> Option<f32> {
         let committed = self.session.value(param)?;
         Some(
             self.adjustments
@@ -556,31 +580,60 @@ impl FoilApp {
 
     pub(crate) fn reconcile_adjustment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.end_adjustment_drag(window, cx);
-        if self
-            .adjustments
-            .entry
-            .as_ref()
-            .is_some_and(|entry| {
-                matches!(entry.target, NumericTarget::Parameter(control) if !self.adjustments.controls.contains_key(&control))
-                    || matches!(entry.target, NumericTarget::Fade(_, revision) if revision != self.session.revision())
-            })
-        {
-            self.adjustments.entry = None;
-            self.focus.focus(window, cx);
+        match self.adjustments.entry.as_ref().map(|entry| entry.target) {
+            Some(NumericTarget::Parameter(control)) if self.reads_automation(control.0) => {
+                self.close_numeric(window, cx);
+            }
+            Some(NumericTarget::Parameter(control))
+                if !self.adjustments.controls.contains_key(&control) =>
+            {
+                self.adjustments.entry = None;
+                self.focus.focus(window, cx);
+            }
+            Some(NumericTarget::Fade(_, revision)) if revision != self.session.revision() => {
+                self.adjustments.entry = None;
+                self.focus.focus(window, cx);
+            }
+            _ => {}
         }
     }
 
-    pub(crate) fn sync_adjustments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let adjusted_param_changed = self
-            .adjustments
-            .live
+    fn reject_automation_input(
+        &mut self,
+        param: Param,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.reads_automation(param) {
+            return false;
+        }
+        let a = &self.adjustments;
+        if a.pointer
             .as_ref()
-            .is_some_and(|live| self.session.value(live.control.0) != Some(live.original));
+            .is_some_and(|drag| drag.control.0 == param)
+            || a.releasing.is_some_and(|id| id.0 == param)
+            || a.live.as_ref().is_some_and(|live| live.control.0 == param)
+            || matches!(a.entry.as_ref().map(|entry| entry.target),
+                Some(NumericTarget::Parameter(id)) if id.0 == param)
+        {
+            self.reconcile_adjustment(window, cx);
+            cx.notify();
+        }
+        true
+    }
+
+    pub(crate) fn sync_adjustments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let adjusted_param_changed = self.adjustments.live.as_ref().is_some_and(|live| {
+            self.reads_automation(live.control.0)
+                || self.session.value(live.control.0) != Some(live.original)
+        });
         if adjusted_param_changed {
             self.end_adjustment_drag(window, cx);
         }
         for (id, control) in &self.adjustments.controls {
-            if let Some(value) = self.value(id.0) {
+            // Keep the input state on the base (or manual preview), not the
+            // playback curve, so disabling read restores the editable value.
+            if let Some(value) = self.manual_value(id.0) {
                 Adjustments::set_control_value(control, value, window, cx);
             }
         }
@@ -593,7 +646,7 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.recording_busy() {
+        if self.reject_automation_input(id.0, window, cx) || self.recording_busy() {
             return;
         }
         match event {
@@ -682,7 +735,10 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.version_pending() || self.version_dialog_open() || self.refuse_during_recording(cx)
+        if self.reject_automation_input(id.0, window, cx)
+            || self.version_pending()
+            || self.version_dialog_open()
+            || self.refuse_during_recording(cx)
         {
             return;
         }
@@ -723,6 +779,9 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.reject_automation_input(id.0, window, cx) {
+            return;
+        }
         let Some(pointer) = self
             .adjustments
             .pointer
@@ -763,6 +822,7 @@ impl FoilApp {
             .pointer
             .as_ref()
             .is_some_and(|p| p.control == id)
+            || self.reject_automation_input(id.0, window, cx)
         {
             return;
         }
@@ -794,8 +854,17 @@ impl FoilApp {
         } else {
             Axis::Horizontal
         };
-        let fraction = state.read(cx).percentage().end;
+        let automation = if self.reads_automation(param) {
+            self.session.effective_value(param, self.transport.beat)
+        } else {
+            None
+        };
         let pan = matches!(param, Param::Pan(_) | Param::SendPan(..));
+        let fraction = match automation {
+            Some(value) if pan => (value + 100.) / 200.,
+            Some(value) => ratio(value),
+            None => state.read(cx).percentage().end,
+        };
         let channel_strip = matches!(site, Site::Strip | Site::Inspector);
         let console_pan = channel_strip && !vertical && matches!(param, Param::Pan(_));
         let console_fader = channel_strip && vertical && matches!(param, Param::Gain(_));
@@ -833,11 +902,9 @@ impl FoilApp {
                     .border_color(p.gutter_edge)
             })
             .when(header_gain, |d| d.mt(unit(-2.5)).h(unit(5.)).rounded_full());
-        let thumb = SliderThumb::new(state)
-            .axis(axis)
-            // GPUI's native drag lifecycle is retained on the outer hit area;
-            // position is fed to Base after applying the product's Shift policy.
-            .disabled(true)
+        let thumb = div()
+            .id(("slider-thumb", 0_u32))
+            .test_support()
             .absolute()
             .rounded_sm()
             .bg(p.control)
@@ -846,7 +913,7 @@ impl FoilApp {
             .flex()
             .items_center()
             .justify_center()
-            .hover(|d| d.bg(p.hover))
+            .when(automation.is_none(), |d| d.hover(|d| d.bg(p.hover)))
             .when(vertical, |d| {
                 d.w_6()
                     .h_3()
@@ -887,13 +954,23 @@ impl FoilApp {
                     .bg(p.console_pan_marker)
             })
             .when(header_gain, |d| {
-                d.w_1()
-                    .ml(unit(-2.))
-                    .h(unit(5.))
-                    .mt(unit(-2.5))
-                    .border_0()
-                    .rounded_full()
-                    .bg(p.fader_cap)
+                d.border_0().rounded_full().when_else(
+                    automation.is_some(),
+                    |d| {
+                        d.size_3()
+                            .ml(unit(-6.))
+                            .mt(unit(-6.))
+                            .bg(p.panel)
+                            .child(automation_icon())
+                    },
+                    |d| {
+                        d.w_1()
+                            .ml(unit(-2.))
+                            .h(unit(5.))
+                            .mt(unit(-2.5))
+                            .bg(p.fader_cap)
+                    },
+                )
             })
             .when(!console_pan && !header_gain, |d| {
                 d.child(
@@ -909,57 +986,85 @@ impl FoilApp {
                         .when(!vertical, |d| d.w(unit(1.)).h_2()),
                 )
             });
+        let indicator = div()
+            .absolute()
+            .when(vertical, |d| {
+                d.top(unit(END_INSET))
+                    .bottom(unit(END_INSET))
+                    .left_0()
+                    .right_0()
+            })
+            .when(!vertical, |d| {
+                d.left(unit(END_INSET))
+                    .right(unit(END_INSET))
+                    .top_0()
+                    .bottom_0()
+            })
+            .child(rail)
+            .when(!vertical && !console_pan, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(relative(0.5))
+                        .mt(unit(-2.))
+                        .h_1()
+                        .left(relative(bar_start))
+                        .right(relative(1. - bar_end))
+                        .bg(p.secondary)
+                        .when(header_gain, |d| {
+                            d.mt(unit(-2.5)).h(unit(5.)).rounded_full().bg(p.fader_cap)
+                        }),
+                )
+            })
+            .when(pan, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(relative(0.5))
+                        .mt(unit(-4.))
+                        .w(unit(1.))
+                        .h_2()
+                        .left(relative(0.5))
+                        .bg(p.outline),
+                )
+            })
+            .child(thumb);
+        let focus = control.focus.clone();
+        if let Some(value) = automation {
+            let help = self.automation_read_status(param, cx);
+            let label = div()
+                .id(control.slider_id.clone())
+                .test_support()
+                .role(Role::Label)
+                .aria_label(control.name.clone())
+                .aria_value(readout_text(param, value, true))
+                .aria_description(help.clone())
+                .track_focus(&focus)
+                .size_full()
+                .relative()
+                .when(console_fader, |d| d.overflow_hidden())
+                .tooltip(move |w, cx| Tooltip::new(help.clone()).build(w, cx))
+                .child(indicator);
+            return SliderFocus {
+                focus,
+                slider: label.into_any_element(),
+            }
+            .into_any_element();
+        }
         let track = SliderTrack::new(state)
             .axis(axis)
             .disabled(true)
             .relative()
             .size_full()
             .when(console_fader, |d| d.overflow_hidden())
-            .child(
-                SliderIndicator::new(state)
-                    .absolute()
-                    .when(vertical, |d| {
-                        d.top(unit(END_INSET))
-                            .bottom(unit(END_INSET))
-                            .left_0()
-                            .right_0()
-                    })
-                    .when(!vertical, |d| {
-                        d.left(unit(END_INSET))
-                            .right(unit(END_INSET))
-                            .top_0()
-                            .bottom_0()
-                    })
-                    .child(rail)
-                    .when(!vertical && !console_pan, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(relative(0.5))
-                                .mt(unit(-2.))
-                                .h_1()
-                                .left(relative(bar_start))
-                                .right(relative(1. - bar_end))
-                                .bg(p.secondary)
-                                .when(header_gain, |d| {
-                                    d.mt(unit(-2.5)).h(unit(5.)).rounded_full().bg(p.fader_cap)
-                                }),
-                        )
-                    })
-                    .when(pan, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(relative(0.5))
-                                .mt(unit(-4.))
-                                .w(unit(1.))
-                                .h_2()
-                                .left(relative(0.5))
-                                .bg(p.outline),
-                        )
-                    })
-                    .child(thumb),
-            );
+            .child(indicator.id("slider-bar").on_prepaint({
+                let state = state.clone();
+                move |bounds, _, cx| {
+                    if state.read(cx).bounds() != bounds {
+                        state.update(cx, |state, _| state.set_bounds(bounds));
+                    }
+                }
+            }));
         let body = Slider::new(state)
             .axis(axis)
             .disabled(self.recording_busy())
@@ -978,7 +1083,7 @@ impl FoilApp {
                 let keys = &event.keystroke;
                 let mut m = keys.modifiers;
                 m.shift = false;
-                if m.modified() {
+                if m.modified() || app.reject_automation_input(param, w, cx) {
                     return;
                 }
                 if let Some(next) = app
@@ -1046,6 +1151,32 @@ impl FoilApp {
     ) -> Option<Button> {
         let id = ControlId(param, site);
         let control = self.adjustments.controls.get(&id)?;
+        if self.reads_automation(param) {
+            let help = self.automation_read_status(param, cx);
+            let label = m::parameter(&control.name, &readout_text(param, value, true));
+            let units = matches!(site, Site::Inspector | Site::Editor | Site::Slots)
+                || site == Site::Strip && matches!(param, Param::Gain(_));
+            return Some(
+                Button::new(control.readout_id.clone())
+                    .ghost()
+                    .xsmall()
+                    .compact()
+                    .h_6()
+                    .min_w_6()
+                    .px_1()
+                    .font_family(MONO)
+                    .text_color(palette(cx).text)
+                    .disabled(true)
+                    .accessibility_label(label)
+                    .tooltip(help)
+                    .child(
+                        row()
+                            .gap(unit(2.))
+                            .child(automation_icon())
+                            .child(readout_text(param, value, units)),
+                    ),
+            );
+        }
         let label = SharedString::from(m::edit(
             crate::messages::Locale::get(cx),
             &control.name,
@@ -1090,8 +1221,19 @@ impl FoilApp {
         )
     }
 
+    fn automation_read_status(&self, param: Param, cx: &App) -> SharedString {
+        let base = self
+            .session
+            .value(param)
+            .expect("automation has a base value");
+        m::reading_automation(Locale::get(cx), &readout_text(param, base, true)).into()
+    }
+
     fn open_numeric(&mut self, control: ControlId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.version_pending() || self.version_dialog_open() || self.refuse_during_recording(cx)
+        if self.reject_automation_input(control.0, window, cx)
+            || self.version_pending()
+            || self.version_dialog_open()
+            || self.refuse_during_recording(cx)
         {
             return;
         }
@@ -1192,6 +1334,12 @@ impl FoilApp {
     }
 
     fn confirm_numeric(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(NumericTarget::Parameter(control)) =
+            self.adjustments.entry.as_ref().map(|entry| entry.target)
+            && self.reject_automation_input(control.0, window, cx)
+        {
+            return;
+        }
         let Some(entry) = &mut self.adjustments.entry else {
             return;
         };
@@ -1484,6 +1632,10 @@ impl FoilApp {
     }
 }
 
+fn automation_icon() -> impl IntoElement {
+    StudioIcon::Automation.icon().size(unit(12.))
+}
+
 #[derive(IntoElement)]
 struct SliderFocus {
     focus: FocusHandle,
@@ -1514,7 +1666,7 @@ impl RenderOnce for SliderFocus {
 mod tests {
     use super::{
         ChannelId, ClipId, ControlId, Param, PointerDrag, Site, gain_at, keyboard_value,
-        parse_value, ratio,
+        parse_value, ratio, readout_text,
     };
     use gpui_kit::{Axis, Bounds, point, px, size};
 
@@ -1574,6 +1726,14 @@ mod tests {
         assert!((ratio(-3.) - 0.68).abs() < 0.0001);
         assert!((gain_at(0.89) - 3.).abs() < 0.0001);
         assert_eq!(ratio(f32::NEG_INFINITY), 0.);
+    }
+
+    #[test]
+    fn automation_pan_readout_rounds_before_choosing_direction() {
+        let pan = Param::Pan(ChannelId::Track(0));
+        for (value, expected) in [(-0.5, "L1"), (-0.49, "C"), (0.49, "C"), (0.5, "R1")] {
+            assert_eq!(readout_text(pan, value, false), expected);
+        }
     }
 
     #[test]

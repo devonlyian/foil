@@ -14,6 +14,7 @@ use crate::{
     session::{
         Channel, ChannelId, Clip, ClipId, Crossfade, DeviceId, Material, MediaId, MediaSource,
         Param, PcmFormat, SourceInfo, Take, TakeId, TakeKind,
+        automation::{AutomationPoint, Envelope},
         midi::{EventId, MidiCc, MidiNote, MidiPhrase, MidiTake},
         routing::SendMode,
         versions::{BranchId, CheckpointId, SongSnapshot},
@@ -33,6 +34,7 @@ pub enum ChannelProperty {
     InsertState(DeviceId),
     SendMode(ChannelId),
     Value(Param),
+    Automation(Param),
     Mute,
     Solo,
 }
@@ -199,6 +201,12 @@ pub enum MusicValue {
         mode: SendMode,
     },
     Level(f32),
+    Automation {
+        enabled: bool,
+        points: usize,
+        /// The point at the first differing index, if present on this side.
+        changed: Option<AutomationPoint>,
+    },
     Toggle(bool),
     /// Placement is carried by the side's track and absolute range.
     Position,
@@ -467,6 +475,33 @@ impl<'a> Rows<'a> {
     fn level(&mut self, key: MusicChangeKey, values: [Option<f32>; 2]) {
         if values[0] != values[1] {
             self.row(key, values.map(|level| level.map(MusicValue::Level)));
+        }
+    }
+
+    fn automation(&mut self, key: MusicChangeKey, envelopes: [Option<&Envelope>; 2]) {
+        let [before, after] = envelopes.map(|envelope| envelope.map_or(&[][..], Envelope::points));
+        let changed_ix = if std::ptr::eq(before, after) {
+            None
+        } else {
+            before
+                .iter()
+                .zip(after)
+                .position(|(old, new)| old != new)
+                .or_else(|| (before.len() != after.len()).then(|| before.len().min(after.len())))
+        };
+        let [before_enabled, after_enabled] =
+            envelopes.map(|envelope| envelope.map(Envelope::enabled));
+        if changed_ix.is_some() || before_enabled != after_enabled {
+            self.row(
+                key,
+                envelopes.map(|envelope| {
+                    envelope.map(|envelope| MusicValue::Automation {
+                        enabled: envelope.enabled(),
+                        points: envelope.points().len(),
+                        changed: changed_ix.and_then(|ix| envelope.points().get(ix).copied()),
+                    })
+                }),
+            );
         }
     }
 
@@ -748,6 +783,12 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
         }
         for param in [Param::Gain(id), Param::Pan(id)] {
             out.level(key(P::Value(param)), songs.map(|song| song.value(param)));
+            if id.is_source() {
+                out.automation(
+                    key(P::Automation(param)),
+                    songs.map(|song| song.envelope(param)),
+                );
+            }
         }
         pair(
             old.sends().iter().copied(),

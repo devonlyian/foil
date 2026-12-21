@@ -1,3 +1,4 @@
+mod automation;
 mod gestures;
 mod peaks;
 mod piano;

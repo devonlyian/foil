@@ -1213,6 +1213,8 @@ fn music_diff_row(
     let locate_view = view.clone();
     column()
         .id(music_id("music-change", key))
+        .w_full()
+        .min_w_0()
         .h_16()
         .justify_center()
         .px_1()

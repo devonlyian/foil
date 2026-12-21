@@ -16,7 +16,8 @@ use foil_audio::{
 };
 use foil_project::{
     session::{
-        Command, ImportBatch, PcmFormat, Placement, Session, SourceInfo,
+        Command, ImportBatch, Param, PcmFormat, Placement, Session, SourceInfo,
+        automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
         editing::{ClipEdit, Edge, Operation, Selection},
         midi::{MidiClipInput, MidiEdit, MidiOp, NoteInput},
         routing::{AuKey, AuState, RoutingEdit, RoutingOp},
@@ -308,6 +309,7 @@ fn production_callback_does_not_allocate_reallocate_or_free() {
 
     audition_callbacks(&directory, &mut engine, &mut device, &mut out);
     arrangement_callbacks(&directory, &mut engine, &mut device, &mut out);
+    automation_callbacks(&directory, &mut engine, &mut device, &mut out);
     fade_callbacks(&directory, &mut engine, &mut device, &mut out);
     live_midi_callbacks(&mut engine, &mut device, &mut out);
     midi_recording_callbacks(&directory, &mut engine, &mut device, &mut out);
@@ -734,6 +736,92 @@ fn arrangement_callbacks(
     }
 }
 
+fn automation_callbacks(
+    directory: &tempfile::TempDir,
+    engine: &mut AudioEngine,
+    device: &mut ManualOutput,
+    out: &mut [f32],
+) {
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        directory.path().join("automation.wav"),
+        48_000,
+    );
+    session.execute(Command::SetTempo(120)).unwrap();
+    let track = session.clips()[0].channel();
+    let gain = Param::Gain(track);
+    let pan = Param::Pan(track);
+    session.execute(Command::Set(gain, -18.)).unwrap();
+    for (param, first, last) in [(gain, -12., 0.), (pan, -100., 100.)] {
+        for (pulse, value) in [(0, first), (1920, last)] {
+            let op =
+                AutomationOp::Insert(AutomationPoint::new(pulse, value, Interpolation::Linear));
+            let edit = AutomationEdit::new(&session, param, op);
+            session.execute(Command::Automation(edit)).unwrap();
+        }
+    }
+
+    let check_audio = |pcm: &[f32], at: usize, auto_gain: bool| {
+        for (frame, &[left, right, third, fourth]) in (at..).zip(pcm.as_chunks::<4>().0) {
+            let t = frame as f32 / 48_000.;
+            let db = if auto_gain { -12. + 12. * t } else { -18. };
+            let pan = -1. + 2. * t;
+            let amplitude = 0.25 * 10_f32.powf(db / 20.);
+            assert!(
+                (left - amplitude * (1. - pan.max(0.))).abs() < 1e-5,
+                "left at {frame}"
+            );
+            assert!(
+                (right - amplitude * (1. + pan.min(0.))).abs() < 1e-5,
+                "right at {frame}"
+            );
+            assert_eq!([third, fourth], [0.; 2]);
+        }
+    };
+
+    for frames in FRAME_COUNTS {
+        engine.stop();
+        callback(device, &mut out[..4], 4);
+        engine.set_project(&session).unwrap();
+        engine.set_loop(None).unwrap();
+        engine.seek(Time::ZERO);
+        engine.play().unwrap();
+
+        let queued = std::iter::from_fn(|| device.pump().then_some(2048)).sum::<usize>();
+        assert!(queued >= 2048);
+        let before = engine.poll();
+        let edit = AutomationEdit::new(&session, gain, AutomationOp::SetEnabled(false));
+        session.execute(Command::Automation(edit)).unwrap();
+        engine.apply_arrangement(&session, None).unwrap();
+
+        // Leave one old sample at the boundary whenever this callback can span it.
+        let old_tail = usize::from(frames > 1);
+        let boundary = queued - old_tail;
+        let mut at = 0;
+        while at < boundary {
+            let count = (boundary - at).min(out.len() / 4);
+            let block = &mut out[..count * 4];
+            callback(device, block, 4);
+            check_audio(block, at, true);
+            at += count;
+            while device.pump() {}
+        }
+        let block = &mut out[..frames * 4];
+        measure("automation arrangement boundary", frames, || {
+            device.render(block, 4)
+        });
+        check_audio(&block[..old_tail * 4], boundary, true);
+        check_audio(&block[old_tail * 4..], queued, false);
+        let status = engine.poll();
+        assert_eq!(status.epoch, before.epoch);
+        assert_eq!(status.dropouts, before.dropouts);
+        assert_eq!(status.position_frames, Some((boundary + frames) as u64));
+
+        session.execute(Command::Undo).unwrap();
+    }
+}
+
 fn midi_recording_callbacks(
     directory: &tempfile::TempDir,
     engine: &mut AudioEngine,
@@ -838,6 +926,11 @@ fn recording_callbacks(
     let mut session = Session::empty();
     session.execute(Command::AddAudioTrack).unwrap();
     let track = session.channels()[0].id();
+    for (param, value) in [(Param::Gain(track), -6.), (Param::Pan(track), -100.)] {
+        let op = AutomationOp::Insert(AutomationPoint::new(0, value, Interpolation::Linear));
+        let edit = AutomationEdit::new(&session, param, op);
+        session.execute(Command::Automation(edit)).unwrap();
+    }
     engine.set_project(&session).unwrap();
     let catalog = engine.poll().input_catalog;
     let choice = InputChoice::new(catalog.devices[0].id.clone(), 1, BufferChoice::Default);
@@ -859,7 +952,7 @@ fn recording_callbacks(
     capture_callback(device, &input[..128], 0);
     capture_callback(device, &input[..128], 128);
     let mut heard_monitor = false;
-    let mono = 0.25 * std::f32::consts::FRAC_1_SQRT_2;
+    let mono = 0.25 * 10_f32.powf(-6. / 20.);
     for frames in FRAME_COUNTS {
         io_callbacks(
             device,
@@ -871,7 +964,8 @@ fn recording_callbacks(
         heard_monitor |= out[..frames * 4]
             .as_chunks::<4>()
             .0
-            .contains(&[mono, mono, 0., 0.]);
+            .iter()
+            .any(|&[l, r, a, b]| (l - mono).abs() < 1e-6 && [r, a, b] == [0.; 3]);
         frame += frames as u64;
     }
     assert!(heard_monitor);

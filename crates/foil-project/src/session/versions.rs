@@ -185,6 +185,9 @@ impl SongSnapshot {
     pub fn approvals(&self) -> &[Arc<proposal::ApprovalRecord>] {
         &self.0.approvals
     }
+    pub fn envelope(&self, param: Param) -> Option<&automation::Envelope> {
+        self.0.mix.envelopes.get(&param)
+    }
     pub fn value(&self, param: Param) -> Option<f32> {
         self.0.mix.values.get(&param).copied()
     }

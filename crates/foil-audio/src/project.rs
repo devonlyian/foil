@@ -18,7 +18,7 @@ use foil_project::{
 use crate::{
     AudioError, ClipPlan, ClipSource, FadePlan, INVALID_SOURCE_RANGE, MAX_TRACKS, MasterMix,
     MediaKey, MixSlot, MixState, ProjectPlan, SourceChannels, SourceError, SourceOpener,
-    SourceReader, StructureKey, TrackKind, TrackMix, TrackPlan,
+    SourceReader, StructureKey, TrackAutomation, TrackKind, TrackMix, TrackPlan,
     piano::PianoScore,
     routing::{Insert, Return, RoutingPlan, Send},
 };
@@ -245,10 +245,31 @@ impl SessionMix {
                 });
             }
         }
+        let enabled = |param| {
+            session
+                .envelope(param)
+                .filter(|curve| curve.enabled())
+                .cloned()
+        };
+        let mut automation = Vec::new();
+        for (slot, &id) in tracks.iter().enumerate() {
+            let entry = TrackAutomation {
+                gain: enabled(Param::Gain(id)),
+                pan: enabled(Param::Pan(id)),
+            };
+            if entry.is_active() {
+                if automation.is_empty() {
+                    automation.reserve_exact(count);
+                    automation.resize_with(count, TrackAutomation::default);
+                }
+                automation[slot] = entry;
+            }
+        }
         let mut binding = Self {
             mix: MixState {
                 structure,
                 tracks: vec![TrackMix::default(); tracks.len()],
+                automation,
                 clip_gains_db: vec![0.; clip_count],
                 master: MasterMix::default(),
                 tempo_bpm: Some(session.tempo().bpm()),
@@ -309,9 +330,11 @@ impl SessionMix {
                     }
                     _ => None,
                 };
-                slot.map(|slot| (slot, value)).ok_or(AudioError::Plan(
-                    "The live adjustment is not an audio parameter in this project.",
-                ))
+                slot.filter(|&slot| !self.mix.automation_reads(slot))
+                    .map(|slot| (slot, value))
+                    .ok_or(AudioError::Plan(
+                        "The live adjustment is not an audio parameter in this project.",
+                    ))
             })
             .transpose()
     }
@@ -319,10 +342,19 @@ impl SessionMix {
     pub(crate) fn read_values(&mut self, session: &Session) {
         let master = ChannelId::Master;
         let value = |param| session.value(param).unwrap_or_default();
-        for (&id, track) in self.tracks.iter().zip(&mut self.mix.tracks) {
+        for (slot, (&id, track)) in self.tracks.iter().zip(&mut self.mix.tracks).enumerate() {
+            let automation = self.mix.automation.get(slot);
             *track = TrackMix {
-                gain_db: value(Param::Gain(id)),
-                pan_percent: value(Param::Pan(id)),
+                gain_db: if automation.is_some_and(|entry| entry.gain.is_some()) {
+                    0.
+                } else {
+                    value(Param::Gain(id))
+                },
+                pan_percent: if automation.is_some_and(|entry| entry.pan.is_some()) {
+                    0.
+                } else {
+                    value(Param::Pan(id))
+                },
                 audible: session.source_audible(id),
             };
         }

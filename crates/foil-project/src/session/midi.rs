@@ -630,11 +630,19 @@ impl Clip {
     }
 }
 
-fn tempo(bpm: u16) -> Result<TempoMap, EditError> {
+fn tempo(session: &Session, bpm: u16) -> Result<TempoMap, EditError> {
     if bpm == 0 {
         return Err(EditError::InvalidMidi);
     }
-    Ok(TempoMap::with_bpm(bpm))
+    let tempo = TempoMap::with_bpm(bpm);
+    for envelope in session.mix.envelopes.values() {
+        if let Some(last) = envelope.points().last() {
+            tempo
+                .time_at_pulse(last.pulse())
+                .map_err(|_| EditError::InvalidMidi)?;
+        }
+    }
+    Ok(tempo)
 }
 
 impl Session {
@@ -675,7 +683,7 @@ impl Session {
                         && self.takes.is_empty()
                         && self.midi_takes.is_empty() =>
                 {
-                    prepared.delta.after_tempo = tempo(*bpm)?
+                    prepared.delta.after_tempo = tempo(self, *bpm)?
                 }
                 MidiOp::SetTempo(_) => return Err(EditError::InvalidMidi),
                 MidiOp::AddTrack { name, clips } => {
@@ -710,7 +718,7 @@ impl Session {
             return Err(EditError::Unavailable);
         }
         let mut delta = MidiDelta::new(self);
-        delta.after_tempo = tempo(bpm)?;
+        delta.after_tempo = tempo(self, bpm)?;
         if delta.before_tempo != delta.after_tempo {
             for take in self.midi_takes.iter() {
                 let range = take.pulse_range();

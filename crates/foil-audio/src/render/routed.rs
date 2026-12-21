@@ -157,6 +157,36 @@ struct SendRamp {
     locked: bool,
 }
 
+impl SendRamp {
+    fn signal(
+        &mut self,
+        audible: bool,
+        stereo: [f32; 2],
+        mono: [f32; 2],
+        post: [f32; 2],
+        [a, b, c, d, fader]: [f32; 5],
+    ) -> [f32; 2] {
+        let [gain, l, r, x, y] = self.ramp.next();
+        if !audible || gain == 0. {
+            [0.; 2]
+        } else if self.locked {
+            scaled(
+                if self.pre {
+                    pan(stereo, mono, [a, b, c, d])
+                } else {
+                    post
+                },
+                gain,
+            )
+        } else {
+            scaled(
+                pan(stereo, mono, [l, r, x, y]),
+                if self.pre { gain } else { gain * fader },
+            )
+        }
+    }
+}
+
 struct PathRamp<const N: usize> {
     target: [f32; N],
     ramp: Ramp<N>,
@@ -347,33 +377,26 @@ impl RoutedMix {
                     }
                 }
             }
+            let mut automation =
+                FaderCursor::new(&block, slot, mixing.rate_hz, path.chain.latency_frames());
+            let pre = &mut self.pre[slot].ramp;
+            if path.sends.is_empty() {
+                pre.advance(len as u32);
+            }
             for frame in 0..len {
                 let stereo = stereo[frame];
                 let mono = mono[frame];
-                let post = pan(stereo, mono, track.fader.next());
-                let [a, b, c, d, fader] = self.pre[slot].ramp.next();
+                let (post, [l, r, x, y], gain) = automation.next(frame, track.fader.next());
+                let post = pan(stereo, mono, post);
                 meters.readings[slot].sample(post, meters.serial);
                 add(&mut mixed[frame], path.dry.tick(post));
+                if path.sends.is_empty() {
+                    continue;
+                }
+                let [a, b, c, d, fader] = pre.next();
+                let pre = [a * l, b * r, c * x, d * y, fader * gain];
                 for send_index in path.sends.clone() {
-                    let coeffs = &mut self.sends[send_index];
-                    let [gain, l, r, x, y] = coeffs.ramp.next();
-                    let signal = if !audible || gain == 0. {
-                        [0.; 2]
-                    } else if coeffs.locked {
-                        scaled(
-                            if coeffs.pre {
-                                pan(stereo, mono, [a, b, c, d])
-                            } else {
-                                post
-                            },
-                            gain,
-                        )
-                    } else {
-                        scaled(
-                            pan(stereo, mono, [l, r, x, y]),
-                            if coeffs.pre { gain } else { gain * fader },
-                        )
-                    };
+                    let signal = self.sends[send_index].signal(audible, stereo, mono, post, pre);
                     let send = &mut self.graph.sends[send_index];
                     add(
                         &mut self.graph.returns[send.target].samples[frame],
@@ -476,4 +499,35 @@ fn add(to: &mut [f32; 2], input: [f32; 2]) {
 }
 fn pan(stereo: [f32; 2], mono: [f32; 2], [a, b, c, d]: TrackCoeffs) -> [f32; 2] {
     [stereo[0] * a + mono[0] * c, stereo[1] * b + mono[1] * d]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automation_send_taps_use_only_the_selected_axes() {
+        let stereo = [8., 16.];
+        let mono = [4., 8.];
+        // Pan has produced [5, 16] before the source's 1/8 gain.
+        let pre = [0.5, 0.75, 0.25, 0.5, 0.125];
+        let post = [0.625, 2.];
+        // An unlocked send's own pan produces [2, 10]. Its first level step is 1/4.
+        for (pre_fader, locked, expected) in [
+            (true, true, [1.25, 4.]),
+            (false, true, [0.15625, 0.5]),
+            (true, false, [0.5, 2.5]),
+            (false, false, [0.0625, 0.3125]),
+        ] {
+            let mut send = SendRamp {
+                pre: pre_fader,
+                locked,
+                ..Default::default()
+            };
+            send.ramp.retarget([0., 0.125, 0.5, 0.25, 0.25], 0);
+            send.ramp.retarget([0.5, 0.125, 0.5, 0.25, 0.25], 2);
+            assert_eq!(send.signal(true, stereo, mono, post, pre), expected);
+            assert_eq!(send.signal(false, stereo, mono, post, pre), [0.; 2]);
+        }
+    }
 }

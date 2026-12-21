@@ -222,6 +222,7 @@ pub(crate) struct MusicLocation {
 }
 
 pub(crate) struct BranchLocation {
+    automation: Option<crate::timeline::AutomationLocation>,
     selected: ChannelId,
     clips: BTreeMap<ChannelId, ClipId>,
     selection: Option<Selection>,
@@ -507,6 +508,7 @@ impl FoilApp {
 
     pub(crate) fn branch_location(&self) -> BranchLocation {
         BranchLocation {
+            automation: self.time.automation_location(),
             selected: self.selected,
             clips: self.last_clips.clone(),
             selection: self
@@ -598,6 +600,8 @@ impl FoilApp {
         self.time = Timeline::new(layout.wide_axis, layout.timeline, false, cx);
         if let Some(location) = &location {
             self.time.restore(location.viewport);
+            self.time
+                .restore_automation(location.automation, &self.session);
             self.time.refresh_adaptive_grid(layout.timeline);
         }
         self.time.connect(&self.session, window, cx);
@@ -807,6 +811,7 @@ impl FoilApp {
         let inline_error = matches!(
             command,
             Command::AddAudioTrack
+                | Command::Automation(_)
                 | Command::EditClips(_)
                 | Command::RecordPass(_)
                 | Command::RecordCombined(..)
@@ -955,6 +960,7 @@ impl FoilApp {
                     | ProjectEdit::Tempo(_)
                     | ProjectEdit::Value { .. },
                 ) => AudioStructureChange::Clips,
+                Some(ProjectEdit::Automation(_)) => AudioStructureChange::Arrangement,
                 Some(ProjectEdit::Routing(_)) => AudioStructureChange::Routing,
                 Some(ProjectEdit::Midi(_) | ProjectEdit::ApprovedMidi(_)) => {
                     if midi.is_some_and(|delta| delta.channels().is_empty()) {
@@ -995,7 +1001,7 @@ impl FoilApp {
                 }
             } else if let Some(track) = added_track {
                 self.select_channel(track, window, cx);
-            } else {
+            } else if !matches!(applied, Some(ProjectEdit::Automation(_))) {
                 self.reconcile_clip_selection(delta, basis.undo, lost_channel, window, cx);
             }
             self.sync_adjustments(window, cx);
@@ -1676,6 +1682,7 @@ impl FoilApp {
         self.reconcile_piano();
         self.resize_timeline(window);
         self.time.restore(song.viewport);
+        self.time.restore_automation(song.automation, &self.session);
         self.time
             .refresh_adaptive_grid(self.layout(window).timeline);
         self.lanes.set_offset(song.lane_offset);
@@ -1713,6 +1720,18 @@ impl FoilApp {
             }
         }
         match key {
+            MusicChangeKey::Channel(_, ChannelProperty::Automation(param)) if track.is_some() => {
+                if let foil_project::review::music::MusicValue::Automation {
+                    changed: Some(point),
+                    ..
+                } = &side.value
+                {
+                    let beat = point.pulse() as f64 / foil_project::time::MIDI_PPQ as f64;
+                    self.time.locate(beat, beat + 1.);
+                }
+                self.show_automation_lane(Some(param), window, cx);
+                return;
+            }
             MusicChangeKey::Note(..) | MusicChangeKey::Cc(..) if clip.is_some() => {
                 self.show_edit(window, cx);
                 self.locate_piano_change(&side.value, window, cx);

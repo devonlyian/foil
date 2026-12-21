@@ -270,6 +270,16 @@ fn clip_name(session: &Session, id: ClipId) -> Cow<'_, str> {
 pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> String {
     let name = |id| channel_name(session, id);
     match edit {
+        Edit::Automation(delta) => match delta.param() {
+            Param::Gain(id) => sentence!(
+                locale,
+                "{} · Volume automation",
+                "{} · 볼륨 자동화",
+                name(id)
+            ),
+            Param::Pan(id) => sentence!(locale, "{} · Pan automation", "{} · 팬 자동화", name(id)),
+            _ => unreachable!("only source faders support automation"),
+        },
         Edit::Value { param, after, .. } => match *param {
             Param::Gain(id) => sentence!(
                 locale,

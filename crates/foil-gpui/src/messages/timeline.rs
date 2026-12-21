@@ -50,6 +50,46 @@ pub(crate) const SOLO: Message = Message::new("Solo", "솔로");
 pub(crate) const GAIN: Message = Message::new("Track gain", "트랙 게인");
 pub(crate) const TRACK_OPTIONS: Message = Message::new("Track settings", "트랙 설정");
 pub(crate) const TRACK_LIST: Message = Message::new("Track list", "트랙 목록");
+pub(crate) const AUTOMATION: Message = Message::new("Automation", "자동화");
+pub(crate) const VOLUME_AUTOMATION: Message = Message::new("Volume automation", "볼륨 자동화");
+pub(crate) const PAN_AUTOMATION: Message = Message::new("Pan automation", "팬 자동화");
+pub(crate) const SELECT_AUTOMATION_TRACK: Message = Message::new(
+    "Select an audio or instrument track first.",
+    "먼저 오디오 또는 악기 트랙을 선택하세요.",
+);
+pub(crate) const INVALID_AUTOMATION: Message = Message::new(
+    "Check point order and value.",
+    "점의 순서와 값을 확인하세요.",
+);
+pub(crate) const AUTOMATION_READ: Message = Message::new("Read", "읽기");
+pub(crate) const AUTOMATION_READ_ON: Message = Message::new("Read on", "읽기 켜짐");
+pub(crate) const AUTOMATION_READ_OFF: Message = Message::new("Read off", "읽기 꺼짐");
+pub(crate) const AUTOMATION_EMPTY: Message =
+    Message::new("Add a point first.", "먼저 점을 추가하세요.");
+pub(crate) const AUTOMATION_UNAVAILABLE: Message = Message::new(
+    "Finish the current action before editing automation.",
+    "현재 작업을 마친 뒤 자동화를 편집하세요.",
+);
+pub(crate) const AUTOMATION_SHAPE: Message = Message::new("Interpolation", "보간");
+pub(crate) const AUTOMATION_SHAPE_SHORT: Message = Message::new("Shape", "보간");
+pub(crate) const AUTOMATION_NO_SEGMENT: Message = Message::new(
+    "Select a point with a following segment.",
+    "다음 점이 있는 구간을 선택하세요.",
+);
+pub(crate) const AUTOMATION_LINEAR: Message = Message::new("Linear", "직선");
+pub(crate) const AUTOMATION_SMOOTH: Message = Message::new("Smooth", "부드럽게");
+pub(crate) const AUTOMATION_CLOSE: Message =
+    Message::new("Close automation lane", "자동화 레인 닫기");
+pub(crate) const AUTOMATION_PARAM: Message =
+    Message::new("Automation parameter", "자동화 파라미터");
+pub(crate) const AUTOMATION_BASE: Message = Message::new("Base", "기본값");
+pub(crate) const AUTOMATION_ADD_POINT: Message = Message::new("Add point", "점 추가");
+pub(crate) const AUTOMATION_DELETE_POINT: Message = Message::new("Delete point", "점 삭제");
+pub(crate) const AUTOMATION_KEYS: Message = Message::new(
+    "Double-click or press Enter to add a point. Left/Right and Home/End select points. Alt+Left/Right moves the selected point; Up/Down changes its value (Shift for fine gain). Delete removes it. Esc cancels, clears selection, or returns to the track. Shift+F10 opens point commands.",
+    "더블클릭하거나 Enter를 눌러 점을 추가합니다. 좌우 방향키와 Home/End로 점을 선택합니다. Alt+좌우 방향키로 점을 옮기고, 상하 방향키로 값을 바꿉니다(볼륨 미세 조정은 Shift). Delete로 점을 삭제합니다. Esc로 취소하거나 선택을 해제하거나 트랙으로 돌아갑니다. Shift+F10으로 점 메뉴를 엽니다.",
+);
+
 pub(crate) const NO_SOURCE_TRACKS: Message =
     Message::new("No tracks to select", "선택할 트랙이 없습니다");
 pub(crate) const AUDIO_TRACK: Message = Message::new("Audio track", "오디오 트랙");
@@ -137,6 +177,10 @@ pub(crate) fn preview_invalid(
 ) -> String {
     let error = super::clip_edit::edit_error(locale, error);
     format!("{action} · {error} · {}", snap_label(locale, snapped))
+}
+
+pub(crate) fn automation_pulse(locale: Locale, pulse: u64) -> String {
+    sentence!(locale, "Pulse {pulse}", "펄스 {pulse}")
 }
 
 pub(crate) fn db(value: f32) -> String {

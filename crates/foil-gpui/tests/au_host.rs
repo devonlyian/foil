@@ -19,6 +19,7 @@ use foil_dsp::wav::{SampleFormat, WavReader, WavSpec, WavWriter};
 use foil_project::{
     session::{
         ChannelId, Command as Edit, DeviceId, ImportBatch, Param, Placement, Session,
+        automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
         routing::{AuKey, AuState, RoutingEdit, RoutingOp},
     },
     time::Time,
@@ -791,6 +792,176 @@ fn playback_insert_matches_offline_range_and_explicit_bypass_is_dry() {
         engine.poll().effect_slots[0].state,
         foil_audio::EffectSlotState::Bypassed
     );
+}
+
+#[test]
+fn automation_insert_and_send_timing() {
+    au::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
+    let components = au::enumerate().unwrap();
+    let filter = find(&components, &[*b"lpas", *b"hpas"]);
+    let mut editor = ChainWorker::prepare(&[unit(filter, Arc::from([]))], config(false)).unwrap();
+    set(&mut editor, FILTER_CUTOFF, 2600.);
+    let state = editor.state(0).unwrap();
+    editor.close().unwrap();
+
+    let signal: Vec<_> = (0..4096)
+        .map(|frame| {
+            let t = frame as f32 * TAU / RATE as f32;
+            [0.2 * (1500. * t).sin(), 0.15 * (4200. * t).cos()]
+        })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    session.execute(Edit::SetTempo(120)).unwrap();
+    let track = add_wav(&mut session, &dir.path().join("source.wav"), &signal);
+    session.execute(Edit::Set(Param::Gain(track), -9.)).unwrap();
+    session.execute(Edit::Set(Param::Pan(track), 50.)).unwrap();
+    routing(
+        &mut session,
+        RoutingOp::Insert {
+            channel: track,
+            index: 0,
+            unit: au_state(filter, Arc::clone(&state)),
+        },
+    );
+    routing(
+        &mut session,
+        RoutingOp::AddReturn {
+            source: Some(track),
+            unit: au_state(filter, Arc::clone(&state)),
+        },
+    );
+    let bus = session
+        .channels()
+        .iter()
+        .find(|channel| matches!(channel.id(), ChannelId::Fx(_)))
+        .unwrap()
+        .id();
+    session
+        .execute(Edit::Set(Param::SendPan(track, bus), -40.))
+        .unwrap();
+    for (param, points) in [
+        (Param::Gain(track), [(32, -24.), (112, 0.)]),
+        (Param::Pan(track), [(32, -100.), (112, 100.)]),
+    ] {
+        for (pulse, value) in points {
+            let edit = AutomationEdit::new(
+                &session,
+                param,
+                AutomationOp::Insert(AutomationPoint::new(pulse, value, Interpolation::Linear)),
+            );
+            session.execute(Edit::Automation(edit)).unwrap();
+        }
+    }
+
+    // Run the actual AU independently of the mix graph. Align each chain before
+    // constructing the analytically weighted send and summing its return with dry.
+    let filter_pcm = |input: &[[f32; 2]]| {
+        let mut worker =
+            ChainWorker::prepare(&[unit(filter, Arc::clone(&state))], config(true)).unwrap();
+        let latency = (worker.units()[0].latency_seconds * f64::from(RATE)).round() as usize;
+        let frames = (input.len() + latency).next_multiple_of(BLOCK);
+        let mut result = vec![[0.; 2]; frames];
+        for (i, out) in result.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
+            let first = i * BLOCK;
+            let mut block = [[0.; 2]; BLOCK];
+            if first < input.len() {
+                let n = BLOCK.min(input.len() - first);
+                block[..n].copy_from_slice(&input[first..first + n]);
+            }
+            worker
+                .process(
+                    0,
+                    first as u64,
+                    first as u64,
+                    block.as_flattened(),
+                    out.as_flattened_mut(),
+                )
+                .unwrap();
+        }
+        worker.close().unwrap();
+        result.copy_within(latency..latency + input.len(), 0);
+        result.truncate(input.len());
+        result
+    };
+    let filtered = filter_pcm(&signal);
+    let fader = |frame: usize| {
+        // At 120 BPM and 48 kHz, 32..112 pulses correspond to frames 800..2800.
+        let t = ((frame as f32 - 800.) / 2000.).clamp(0., 1.);
+        let pan = t * 2. - 1.;
+        (
+            [1. - pan.max(0.), 1. + pan.min(0.)],
+            10_f32.powf((-24. + 24. * t) / 20.),
+        )
+    };
+    let first = 777;
+    let end = 3501;
+    let range = Time::from_frames(first as u64, RATE).unwrap()
+        ..Time::from_frames(end as u64, RATE).unwrap();
+    for (pre_fader, pan_locked) in [(true, true), (false, true), (true, false), (false, false)] {
+        routing(
+            &mut session,
+            RoutingOp::SendMode {
+                source: track,
+                target: bus,
+                enabled: true,
+                pre_fader,
+                pan_locked,
+            },
+        );
+
+        let send: Vec<_> = filtered
+            .iter()
+            .enumerate()
+            .map(|(frame, &[l, r])| {
+                let (pan, gain) = fader(frame);
+                let [a, b] = if pan_locked { pan } else { [1., 0.6] };
+                let level = if pre_fader { 1. } else { gain };
+                [l * a * level, r * b * level]
+            })
+            .collect();
+        let wet = filter_pcm(&send);
+        let expected = (first..end).map(|frame| {
+            let (pan, gain) = fader(frame);
+            [
+                filtered[frame][0] * pan[0] * gain + wet[frame][0],
+                filtered[frame][1] * pan[1] * gain + wet[frame][1],
+            ]
+        });
+
+        let excerpt = export(
+            &session,
+            &dir.path()
+                .join(format!("excerpt-{pre_fader}-{pan_locked}.wav")),
+            export_settings(Some(range.clone())),
+        );
+        let (mut engine, mut output) = playback();
+        engine.set_project(&session).unwrap();
+        engine.play().unwrap();
+        while output.pump() {}
+        let status = engine.poll();
+        assert_eq!(status.effects_error, None);
+        let latency = status.effects_latency_frames as usize;
+        // The source and return each incur a two-quantum live-worker latency.
+        assert!(latency >= 4 * BLOCK);
+        let mut live = vec![[0.; 2]; latency + end];
+        render(&mut output, &mut live, 0);
+        assert_eq!(excerpt.len(), end - first);
+        for (i, ((expected, offline), realtime)) in expected
+            .zip(excerpt)
+            .zip(&live[latency + first..])
+            .enumerate()
+        {
+            for channel in 0..2 {
+                assert!(
+                    (expected[channel] - offline[channel]).abs() < 0.000_02
+                        && (offline[channel] - realtime[channel]).abs() < 0.000_02,
+                    "pre={pre_fader} locked={pan_locked} frame={}: expected {expected:?}, offline {offline:?}, live {realtime:?}",
+                    first + i
+                );
+            }
+        }
+    }
 }
 
 #[test]

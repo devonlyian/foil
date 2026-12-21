@@ -12,9 +12,10 @@ use crate::{
 use foil_project::session::{Session, midi::PIANO_NAME};
 use gpui_kit::{
     component::{
-        Selectable, Sizable,
+        Disableable, Selectable, Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants},
         input::{InputEvent, InputState},
+        menu::{DropdownMenu, PopupMenuItem},
     },
     prelude::*,
     *,
@@ -357,7 +358,11 @@ pub(crate) struct BrowserState {
 
 impl BrowserState {
     pub fn new(session: &Session, window: &mut Window, cx: &mut Context<FoilApp>) -> Self {
-        let active = BrowserTab::Instruments;
+        let active = if session.is_demo() {
+            BrowserTab::Instruments
+        } else {
+            BrowserTab::Home
+        };
         let tabs = BrowserTab::CONTENTS.map(|tab| {
             let placeholder = tab.search().text(cx);
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
@@ -409,7 +414,7 @@ impl BrowserState {
             }
         });
         let mut browser = Self {
-            input: tabs[active as usize].input.clone(),
+            input: tabs[BrowserTab::Instruments as usize].input.clone(),
             active,
             tabs,
             home_focus: cx.focus_handle().tab_stop(true),
@@ -418,7 +423,7 @@ impl BrowserState {
             effect_focus: cx.focus_handle().tab_stop(true),
             catalogue: Catalogue::default(),
             files: Files::new(window, cx),
-            effects: Effects::default(),
+            effects: Effects::new(cx),
         };
         browser.reconcile(session);
         browser
@@ -439,7 +444,9 @@ impl BrowserState {
 
     fn search_visible(&self, tab: BrowserTab) -> bool {
         tab == BrowserTab::Effects
-            || (tab.collapsible_search() && self.tabs[tab as usize].search_open)
+            || (tab.collapsible_search()
+                && self.tabs[tab as usize].search_open
+                && (tab != BrowserTab::Files || self.files.folder_search_focus().is_none()))
     }
 
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -447,6 +454,11 @@ impl BrowserState {
             self.home_focus.focus(window, cx);
         } else if self.search_visible(self.active) {
             self.input.focus_handle(cx).focus(window, cx);
+        } else if self.active == BrowserTab::Files
+            && self.tabs[BrowserTab::Files as usize].search_open
+            && let Some(folder) = self.files.folder_search_focus()
+        {
+            folder.focus(window, cx);
         } else {
             self.search_focus.focus(window, cx);
         }
@@ -528,7 +540,9 @@ impl FoilApp {
             .min_h_0()
             .text_color(p.text)
             .text_size(BODY_SIZE);
-        if !active.sort_modes().is_empty() {
+        if active == BrowserTab::Home {
+            panel = panel.child(self.browser_home_search(cx));
+        } else if !active.sort_modes().is_empty() {
             panel = panel.child(self.browser_sort_row(active, cx));
         }
         if active != BrowserTab::Files && self.browser.search_visible(active) {
@@ -555,9 +569,8 @@ impl FoilApp {
             .aria_expanded(state.search_open)
             .child(StudioIcon::Search.icon().size(unit(14.)))
             .on_click(cx.listener(move |app, _, window, cx| {
-                let state = &mut app.browser.tabs[tab as usize];
-                state.search_open = true;
-                state.input.focus_handle(cx).focus(window, cx);
+                app.browser.tabs[tab as usize].search_open = true;
+                app.browser.focus(window, cx);
                 cx.notify();
             }))
     }
@@ -610,13 +623,13 @@ impl FoilApp {
     }
 
     fn refresh_browser_contents(&mut self, tab: BrowserTab) {
-        let state = &self.browser.tabs[tab as usize];
         if tab == BrowserTab::Effects && !self.session.is_demo() {
-            self.browser.effects.filter(state);
+            self.refresh_effect_results();
         } else if matches!(
             tab,
             BrowserTab::Instruments | BrowserTab::Effects | BrowserTab::Pool
         ) {
+            let state = &self.browser.tabs[tab as usize];
             self.browser.catalogue.filter(tab, state);
         }
     }
@@ -624,6 +637,9 @@ impl FoilApp {
     fn browser_sort_row(&self, tab: BrowserTab, cx: &Context<Self>) -> Div {
         let p = palette(cx);
         let active = self.browser.tabs[tab as usize].sort;
+        let sort_locked = tab == BrowserTab::Effects
+            && !self.session.is_demo()
+            && self.browser.effects.recent_first();
         row()
             .min_h(unit(BROWSER_BAR_HEIGHT))
             .flex_none()
@@ -644,8 +660,15 @@ impl FoilApp {
                             .xsmall()
                             .p_1()
                             .toggled(selected)
+                            .disabled(sort_locked)
                             .text_color(if selected { p.text } else { p.caption })
                             .on_click(cx.listener(move |app, _, _, cx| {
+                                if tab == BrowserTab::Effects
+                                    && !app.session.is_demo()
+                                    && app.browser.effects.recent_first()
+                                {
+                                    return;
+                                }
                                 let state = &mut app.browser.tabs[tab as usize];
                                 state.sort = sort;
                                 state.scroll.scroll_to_item(0, ScrollStrategy::Nearest);
@@ -695,6 +718,40 @@ impl FoilApp {
             })
     }
 
+    fn browser_home_search(&self, cx: &Context<Self>) -> impl IntoElement {
+        let app = cx.weak_entity();
+        let title = copy::SEARCH_IN.text(cx);
+        row().h_8().flex_none().px(unit(BROWSER_CARD_GAP)).child(
+            Button::new("browser-home-search")
+                .ghost()
+                .small()
+                .icon(StudioIcon::Search.icon())
+                .label(title)
+                .dropdown_menu(move |menu, _, cx| {
+                    BrowserTab::CONTENTS.into_iter().fold(menu, |menu, tab| {
+                        let app = app.clone();
+                        menu.item(PopupMenuItem::new(tab.label().text(cx)).on_click(
+                            move |_, window, cx| {
+                                let app = app.clone();
+                                window.defer(cx, move |window, cx| {
+                                    app.update(cx, |app, cx| {
+                                        if app.browser.active != BrowserTab::Home {
+                                            return;
+                                        }
+                                        if tab.collapsible_search() {
+                                            app.browser.tabs[tab as usize].search_open = true;
+                                        }
+                                        app.set_browser_tab(tab, window, cx);
+                                    })
+                                    .ok();
+                                });
+                            },
+                        ))
+                    })
+                }),
+        )
+    }
+
     fn browser_home(&self, cx: &Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         column()
@@ -702,7 +759,6 @@ impl FoilApp {
             .overflow_y_scroll()
             .flex_1()
             .min_h_0()
-            .pt_8()
             .px(unit(BROWSER_CARD_GAP))
             .gap(unit(BROWSER_CARD_GAP))
             .children(

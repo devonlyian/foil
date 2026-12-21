@@ -360,6 +360,16 @@ async fn export_controls_stay_inside_supported_window_widths(cx: &mut TestAppCon
         assert_inside(w, "export-start");
         w.press("escape", cx);
     });
+    let name = "여름밤의 기타와 피아노 녹음 세션 - 마지막 후렴과 긴 아웃트로 편집본";
+    act(cx, h, |w, cx| {
+        assert_eq!(label(w, "project-title"), view.read(cx).project_title(cx));
+        w.press(SAVE, cx);
+    });
+    choose_save_path(cx, &dir.path().join(name));
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.find("project-title").label() == Some(name)
+    })
+    .await;
     // Compare against the refusal's natural width with ample space in the title bar.
     let mut whole_refusal = None;
     // Each width starts its own export: window resizes may run it to completion.
@@ -374,6 +384,10 @@ async fn export_controls_stay_inside_supported_window_widths(cx: &mut TestAppCon
         });
         act(cx, h, |w, cx| {
             assert_progress_fits(w);
+            assert_eq!(label(w, "project-title"), name);
+            let title = w.find("project-title").bounds();
+            assert!(title.size.width > px(0.) && title.size.height > px(0.));
+            assert!(title.right() <= w.find("export-progress").bounds().left());
             w.press(NEW, cx);
         });
         act(cx, h, |w, _| {

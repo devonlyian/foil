@@ -13,7 +13,12 @@ use gpui_kit::{
     *,
 };
 
-use crate::{arrange::FoilApp, layout::Panels, messages::clip_edit as m, timeline::Grid};
+use crate::{
+    arrange::FoilApp,
+    layout::Panels,
+    messages::clip_edit as m,
+    timeline::{Grid, RulerUnit},
+};
 
 pub(crate) mod menu;
 mod replace;
@@ -164,6 +169,18 @@ pub(crate) struct SetGrid {
 
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = foil_clip, no_json)]
+pub(crate) struct SetRulerUnit {
+    pub(crate) unit: RulerUnit,
+}
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = foil_clip, no_json)]
+pub(crate) struct SetAdaptiveSnap {
+    pub(crate) enabled: bool,
+}
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = foil_clip, no_json)]
 pub(crate) struct SetLaneHeight {
     pub(crate) height: f32,
 }
@@ -230,6 +247,8 @@ enum ViewIntent {
     Tool(Tool),
     Snap,
     Grid(Grid),
+    RulerUnit(RulerUnit),
+    Adaptive(bool),
     Zoom(i32),
     StepHeight(bool),
     LaneHeight(f32),
@@ -266,6 +285,12 @@ impl FoilApp {
         .on_action(handle!(ToggleSnap, edit_view, ViewIntent::Snap))
         .on_action(cx.listener(|app, action: &SetGrid, w, cx| {
             app.edit_view(ViewIntent::Grid(action.grid), w, cx)
+        }))
+        .on_action(cx.listener(|app, action: &SetRulerUnit, w, cx| {
+            app.edit_view(ViewIntent::RulerUnit(action.unit), w, cx)
+        }))
+        .on_action(cx.listener(|app, action: &SetAdaptiveSnap, w, cx| {
+            app.edit_view(ViewIntent::Adaptive(action.enabled), w, cx)
         }))
         .on_action(handle!(ZoomIn, edit_view, ViewIntent::Zoom(1)))
         .on_action(handle!(ZoomOut, edit_view, ViewIntent::Zoom(-1)))
@@ -343,7 +368,9 @@ impl FoilApp {
                 }
             }
             ViewIntent::Snap => self.toggle_snap(cx),
-            ViewIntent::Grid(grid) => self.set_grid(grid, cx),
+            ViewIntent::Grid(grid) => self.set_grid(grid, w, cx),
+            ViewIntent::RulerUnit(unit) => self.set_ruler_unit(unit, cx),
+            ViewIntent::Adaptive(enabled) => self.set_adaptive_snap(enabled, w, cx),
             ViewIntent::Zoom(direction) => self.zoom_timeline(direction, w, cx),
             ViewIntent::StepHeight(taller) => self.step_lane_height(taller, w, cx),
             ViewIntent::LaneHeight(height) => self.change_lane_height(height, w, cx),
@@ -509,7 +536,7 @@ impl FoilApp {
         let tempo = self.session.tempo();
         if view.snap_enabled {
             tempo
-                .time_at(view.grid.next_beat(tempo.beat_at(at), later))
+                .time_at(view.arrange_grid().next_beat(tempo.beat_at(at), later))
                 .map_err(|_| EditError::ClipBounds)
         } else if midi {
             let pulse = tempo.pulse_at(at).map_err(|_| EditError::ClipBounds)?;

@@ -7,6 +7,7 @@ pub(crate) const EFFECTS: Message = Message::new("Effects", "이펙트");
 pub(crate) const FILES: Message = Message::new("Files", "파일");
 pub(crate) const POOL: Message = Message::new("Pool", "풀(Pool)");
 pub(crate) const HOME: Message = Message::new("Home", "홈");
+pub(crate) const SEARCH_IN: Message = Message::new("Search in", "검색 위치");
 pub(crate) const INSTRUMENTS_CARD: Message =
     Message::new("Browse playable instruments", "사용 가능한 악기 표시");
 pub(crate) const EFFECTS_CARD: Message =
@@ -29,7 +30,6 @@ pub(crate) const SONG_INSTRUMENTS: Message = Message::new("Song instruments", "�
 pub(crate) const SONG_EFFECTS: Message = Message::new("Song effects", "곡 이펙트");
 pub(crate) const AUDIO_EFFECT: Message = Message::new("Audio effect", "오디오 이펙트");
 pub(crate) const MUSIC_EFFECT: Message = Message::new("Music effect", "뮤직 이펙트");
-pub(crate) const EFFECT_DESTINATION: Message = Message::new("Add effect to…", "이펙트 추가 위치…");
 pub(crate) const FOLDER: Message = Message::new("Folder", "폴더");
 pub(crate) const DESKTOP: Message = Message::new("Desktop", "데스크톱");
 pub(crate) const DOCUMENTS: Message = Message::new("Documents", "도큐먼트");

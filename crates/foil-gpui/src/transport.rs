@@ -5,11 +5,12 @@ use std::{
 
 use gpui_kit::{
     App, BoxShadow, Context, Div, FontWeight, KeyBinding, NoAction, ParentElement, Role,
-    SharedString, Styled, TestSupportExt, Window, actions,
+    SharedString, Styled, TestSupportExt, TextRun, Window, actions,
     base::TestTextExt as _,
     component::{
         Disableable as _, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
+        tooltip::Tooltip,
     },
     div, point,
     prelude::{FluentBuilder as _, InteractiveElement as _, StatefulInteractiveElement as _},
@@ -35,7 +36,6 @@ use foil_project::{session::RANGE, time::Time};
 
 const TICK: Duration = Duration::from_millis(33);
 const BEATS_PER_BAR: usize = 4;
-const SIXTEENTHS_PER_BEAT: usize = 4;
 const DETAIL_END: f64 = (16 * BEATS_PER_BAR) as f64;
 
 actions!(
@@ -125,18 +125,9 @@ impl Transport {
         self.playing &= self.beat < DETAIL_END;
     }
 
-    fn position(&self) -> String {
-        let step_ix = (self.beat * SIXTEENTHS_PER_BEAT as f64) as usize;
-        let beat_ix = step_ix / SIXTEENTHS_PER_BEAT;
-        m::bar_position(
-            beat_ix / BEATS_PER_BAR + 1,
-            beat_ix % BEATS_PER_BAR + 1,
-            step_ix % SIXTEENTHS_PER_BEAT + 1,
-        )
-    }
-
     fn elapsed_time(&self, bpm: u16) -> String {
-        m::elapsed_time(Duration::from_secs_f64(self.beat * 60. / f64::from(bpm)))
+        Duration::try_from_secs_f64(self.beat * 60. / f64::from(bpm))
+            .map_or_else(|_| "—".into(), m::elapsed_time)
     }
 }
 
@@ -197,7 +188,7 @@ impl FoilApp {
                 && let Some(engine) = &mut audio.engine
             {
                 let result = engine.play();
-                audio.follow = result.is_ok();
+                audio.follow = result.is_ok() && audio.follow_enabled;
                 audio.record(result);
                 self.sync_audio_status(cx);
                 self.ensure_audio_clock(cx);
@@ -503,7 +494,12 @@ impl FoilApp {
         cx.notify();
     }
 
-    pub(crate) fn transport_controls(&self, l: Layout, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn transport_controls(
+        &self,
+        l: Layout,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let demo = self.session.is_demo();
         let empty = !demo && self.play_end_beat() == 0.;
         let p = palette(cx);
@@ -544,7 +540,9 @@ impl FoilApp {
         } else {
             m::loop_bounds(locale, tempo, range.start, range.end)
         };
-        let position = SharedString::from(self.transport.position());
+        let position = m::musical_position(tempo, self.transport.beat)
+            .map_or_else(|| "—".into(), SharedString::from);
+        let position_size = fit_position(&position, window);
         let elapsed = SharedString::from(self.transport.elapsed_time(tempo.bpm()));
         let playback_status = if let Some(audio) = &self.audio {
             if audio.status.panic_latched {
@@ -622,19 +620,25 @@ impl FoilApp {
                     .aria_label(position.clone())
                     .aria_value(position.clone())
                     .aria_description(playback_status)
+                    .tooltip({
+                        let title = position.clone();
+                        move |w, cx| Tooltip::new(title.clone()).build(w, cx)
+                    })
                     .w(unit(TRANSPORT_POSITION_WIDTH))
+                    .flex_none()
                     .items_center()
                     .font(numeric_font())
-                    .child(
-                        div()
-                            .max_w_full()
-                            .text_ellipsis()
-                            .text_size(DISPLAY_SIZE)
-                            .line_height(unit(27.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(p.toolbar_icon)
-                            .child(position.clone().test_text(position)),
-                    )
+                    .when_some(position_size, |d, size| {
+                        d.child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_size(size)
+                                .line_height(unit(27.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.toolbar_icon)
+                                .child(position.clone().test_text(position)),
+                        )
+                    })
                     .child(
                         row()
                             .max_w_full()
@@ -750,8 +754,12 @@ impl FoilApp {
             )
             .when(show_locators, |d| {
                 let locator = |id: &'static str, letter, label, beat| {
-                    let position =
-                        m::subgrid_time(tempo, beat).unwrap_or_else(|| m::loop_position(beat));
+                    let position = m::musical_position(tempo, beat)
+                        .map_or_else(|| "—".into(), SharedString::from);
+                    let tooltip = m::subgrid_time(tempo, beat).map_or_else(
+                        || position.clone(),
+                        |time| format!("{position} ({time})").into(),
+                    );
                     row()
                         .id(id)
                         .test_support()
@@ -759,8 +767,10 @@ impl FoilApp {
                         .role(Role::Label)
                         .aria_label(label)
                         .aria_value(position.clone())
+                        .tooltip(move |w, cx| Tooltip::new(tooltip.clone()).build(w, cx))
                         .child(
                             div()
+                                .flex_none()
                                 .text_size(CAPTION_SIZE)
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(p.caption)
@@ -768,6 +778,8 @@ impl FoilApp {
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .text_ellipsis()
                                 .font(numeric_font())
                                 .text_size(VALUE_SIZE)
                                 .text_color(p.value)
@@ -776,6 +788,7 @@ impl FoilApp {
                 };
                 d.child(
                     column()
+                        .max_w(unit(TRANSPORT_POSITION_WIDTH))
                         .line_height(unit(15.))
                         .child(locator(
                             "loop-start-position",
@@ -845,6 +858,30 @@ impl FoilApp {
     }
 }
 
+fn fit_position(position: &SharedString, window: &Window) -> Option<gpui_kit::Pixels> {
+    let rem = window.rem_size();
+    let width = unit(TRANSPORT_POSITION_WIDTH).to_pixels(rem);
+    let size = DISPLAY_SIZE.to_pixels(rem);
+    let run = TextRun {
+        len: position.len(),
+        font: gpui_kit::Font {
+            weight: FontWeight::BOLD,
+            ..numeric_font()
+        },
+        ..TextRun::default()
+    };
+    let measured = window
+        .text_system()
+        .layout_line(position.clone(), size, &[run], None)
+        .width;
+    if measured <= width {
+        return Some(size);
+    }
+    // Keep all five bar digits and up to three pulse digits even with a wider
+    // fallback face. Larger bar numbers have already exhausted zero padding.
+    (position.len() <= "00001.01.01.239".len()).then(|| size * (width / measured))
+}
+
 // Studio Pro centres values 15.75 pt above their captions inside the 39 pt group.
 pub(crate) const FOOTER_VALUE_LINE: f32 = 16.;
 const FOOTER_CAPTION_LINE: f32 = 15.5;
@@ -892,7 +929,7 @@ fn transport_button(id: &'static str, label: &'static str, width: f32) -> Button
 
 #[cfg(test)]
 mod tests {
-    use super::Transport;
+    use super::{Transport, m::musical_position};
     use foil_project::time::TempoMap;
     use std::time::Duration;
 
@@ -902,7 +939,10 @@ mod tests {
     fn opening_position_is_frozen_until_play() {
         let mut transport = Transport::default();
         transport.advance(Duration::from_secs(3), DEMO_BPM);
-        assert_eq!(transport.position(), "005.03.01");
+        assert_eq!(
+            musical_position(TempoMap::demo(), transport.beat).as_deref(),
+            Some("00005.03.01.00")
+        );
         assert_eq!(transport.elapsed_time(DEMO_BPM), "00:11.739");
         transport.playing = true;
         transport.advance(Duration::from_secs(3), DEMO_BPM);
@@ -929,7 +969,10 @@ mod tests {
         };
         transport.seek(9.);
         transport.advance(Duration::from_secs(15), DEMO_BPM);
-        assert_eq!(transport.position(), "005.01.01");
+        assert_eq!(
+            musical_position(TempoMap::demo(), transport.beat).as_deref(),
+            Some("00005.01.01.00")
+        );
         assert!(transport.playing);
     }
 
@@ -940,7 +983,10 @@ mod tests {
             ..Transport::default()
         };
         transport.seek(32.);
-        assert_eq!(transport.position(), "009.01.01");
+        assert_eq!(
+            musical_position(TempoMap::demo(), transport.beat).as_deref(),
+            Some("00009.01.01.00")
+        );
         transport.advance(Duration::from_secs(3), DEMO_BPM);
         assert!((transport.beat - 36.6).abs() < 1e-9);
     }
@@ -957,7 +1003,10 @@ mod tests {
         assert!(transport.beat > 32. && transport.playing);
         transport.seek(63.75);
         transport.advance(Duration::from_secs(1), DEMO_BPM);
-        assert_eq!(transport.position(), "017.01.01");
+        assert_eq!(
+            musical_position(TempoMap::demo(), transport.beat).as_deref(),
+            Some("00017.01.01.00")
+        );
         assert!(!transport.playing);
         transport.advance(Duration::from_secs(1), DEMO_BPM);
         assert_eq!(transport.beat, 64.);

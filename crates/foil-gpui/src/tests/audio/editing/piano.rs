@@ -17,6 +17,7 @@ fn phrase(app: &FoilApp) -> &MidiPhrase {
 
 fn add_from_browser(w: &mut Window, cx: &mut App) {
     show_browser(w, cx);
+    w.click("browser-tab-instruments", cx);
     assert!(w.find("browser-foil-piano").visible());
     w.click("browser-foil-piano", cx);
     w.press("enter", cx);
@@ -272,7 +273,16 @@ async fn piano_half_strength_quantize_rounds_ties_forward_without_shortening(
     cx: &mut TestAppContext,
 ) {
     let (h, view) = open(cx).await;
+    cx.simulate_window_resize(h, size(px(1628.), px(1044.)));
+    super::surface::choose_arrange_option(cx, h, "arrange-snap-mode", "Adaptive").await;
     act(cx, h, |w, cx| {
+        super::surface::zoom_before_adaptive_eighth(w, cx, &view);
+        super::seek_beat(w, cx, &view, 0.);
+        w.press("w", cx);
+        assert_eq!(
+            view.read(cx).time.viewport().arrange_grid(),
+            crate::timeline::Grid::Eighth,
+        );
         add_from_browser(w, cx);
         w.press("f2", cx);
         w.press("n", cx);
@@ -293,6 +303,10 @@ async fn piano_half_strength_quantize_rounds_ties_forward_without_shortening(
         w.click("piano-quantize", cx);
         assert_eq!(view.read(cx).session.revision(), revision);
         assert_eq!(phrase(view.read(cx)).notes(), &[note]);
+
+        w.press("alt-q", cx);
+        let note = phrase(view.read(cx)).notes()[0];
+        assert_eq!((note.start_pulse, note.duration_pulses), (1170, 240));
     });
 }
 
@@ -466,6 +480,7 @@ async fn piano_browser_drop_cancel_and_new_clip(cx: &mut TestAppContext) {
     let (h, view) = open(cx).await;
     act(cx, h, |w, cx| {
         show_browser(w, cx);
+        w.click("browser-tab-instruments", cx);
         let from = w.find("browser-foil-piano").bounds().center();
         let add = w.find("add-lane").bounds();
         let to = point(ruler_at_beat(w, view.read(cx), 8.0625).x, add.center().y);
@@ -508,6 +523,224 @@ async fn piano_browser_drop_cancel_and_new_clip(cx: &mut TestAppContext) {
         assert_eq!(view.read(cx).session.clips().len(), 2);
         w.press(UNDO, cx);
         assert_eq!(view.read(cx).session.clips().len(), 1);
+    });
+}
+
+#[gpui_kit::test]
+async fn piano_draw_defaults_apply_to_new_notes_and_survive_dock_changes(cx: &mut TestAppContext) {
+    let (h, view) = open(cx).await;
+    let revision = act(cx, h, |w, cx| {
+        add_from_browser(w, cx);
+        w.press("f2", cx);
+        let revision = view.read(cx).session.revision();
+        w.click("piano-default-velocity", cx);
+        for invalid in ["0", "128"] {
+            set_field(w, "midi-number-0", invalid, cx);
+            w.click("midi-numeric-confirm", cx);
+            assert_eq!(w.find("midi-number-0").value(), Some(invalid));
+        }
+        set_field(w, "midi-number-0", "72", cx);
+        w.click("midi-numeric-confirm", cx);
+        w.click("piano-draw-length", cx);
+        revision
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_some())
+        .await;
+    act(cx, h, |w, cx| {
+        crate::tests::responsive::select_menu_item(w, cx, "1/8")
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_none())
+        .await;
+    act(cx, h, |w, cx| {
+        assert_eq!(view.read(cx).session.revision(), revision);
+        assert_eq!(
+            view.read(cx).time.viewport().grid,
+            crate::timeline::Grid::Sixteenth
+        );
+        w.press("f3", cx);
+        w.press("f2", cx);
+        add_note(w, cx, 480, 60, 8.);
+        let cursor = roll_position(w, 1200, 60, 8.);
+        w.pointer_down(cursor, MouseButton::Left, cx);
+        w.pointer_up(cursor, MouseButton::Left, cx);
+        w.press("enter", cx);
+
+        w.press("3", cx);
+        let paint = roll_position(w, 1920, 60, 8.);
+        w.pointer_down(paint, MouseButton::Left, cx);
+        w.pointer_up(paint, MouseButton::Left, cx);
+        let start = roll_position(w, 2640, 60, 8.);
+        let end = roll_position(w, 3360, 61, 8.);
+        w.drag(start, end, cx);
+        let notes = phrase(view.read(cx)).notes();
+        assert_eq!(
+            notes
+                .iter()
+                .map(|n| (n.start_pulse, n.duration_pulses, n.velocity))
+                .collect::<Vec<_>>(),
+            [
+                (480, 480, 72),
+                (1200, 480, 72),
+                (1920, 480, 72),
+                (2640, 720, 80)
+            ]
+        );
+        w.click("piano-draw-length", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_some())
+        .await;
+    act(cx, h, |w, cx| {
+        crate::tests::responsive::select_menu_item(w, cx, "Follow grid");
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_none())
+        .await;
+    act(cx, h, |w, cx| {
+        let paint = roll_position(w, 3840, 60, 8.);
+        w.pointer_down(paint, MouseButton::Left, cx);
+        w.pointer_up(paint, MouseButton::Left, cx);
+        let note = *phrase(view.read(cx)).notes().last().unwrap();
+        assert_eq!(
+            (note.start_pulse, note.duration_pulses, note.velocity),
+            (3840, 240, 72)
+        );
+
+        w.click("piano-edit-event", cx);
+        set_field(w, "midi-number-2", "30721", cx);
+        w.click("midi-numeric-confirm", cx);
+        assert_eq!(w.find("midi-number-2").value(), Some("30721"));
+        assert_eq!(phrase(view.read(cx)).notes().last(), Some(&note));
+        w.press("escape", cx);
+    });
+}
+
+#[gpui_kit::test]
+async fn piano_overlap_rejects_changed_notes_without_rewriting_existing_overlaps(
+    cx: &mut TestAppContext,
+) {
+    use crate::messages::editor::NOTE_OVERLAP;
+
+    let (h, view, _output) = open_manual(cx).await;
+    act(cx, h, |w, cx| {
+        add_from_browser(w, cx);
+        w.press("f2", cx);
+        add_note(w, cx, 240, 60, 8.);
+        add_note(w, cx, 720, 60, 8.);
+        w.click("piano-prevent-overlap", cx);
+        assert_eq!(w.find("piano-prevent-overlap").checked(), Some(true));
+        let original = phrase(view.read(cx)).notes().to_vec();
+        let revision = view.read(cx).session.revision();
+        w.click("piano-edit-event", cx);
+        set_field(w, "midi-number-1", "479", cx);
+        w.click("midi-numeric-confirm", cx);
+        assert_eq!(w.find("midi-number-1").value(), Some("479"));
+        assert_eq!(
+            view.read(cx).error.as_ref().unwrap().render(cx).to_string(),
+            NOTE_OVERLAP.text(cx)
+        );
+        assert_eq!(phrase(view.read(cx)).notes(), original);
+        assert_eq!(view.read(cx).session.revision(), revision);
+        set_field(w, "midi-number-1", "480", cx);
+        w.click("midi-numeric-confirm", cx);
+        assert_eq!(phrase(view.read(cx)).notes()[1].start_pulse, 480);
+        assert_eq!(view.read(cx).session.revision(), revision + 1);
+
+        let second = roll_position(w, 600, 60, 8.);
+        let inside_first = roll_position(w, 360, 60, 8.);
+        w.drag(second, inside_first, cx);
+        assert_eq!(phrase(view.read(cx)).notes()[1].start_pulse, 480);
+        assert_eq!(view.read(cx).session.revision(), revision + 1);
+        assert_eq!(
+            view.read(cx).error.as_ref().unwrap().render(cx).to_string(),
+            NOTE_OVERLAP.text(cx)
+        );
+        w.press("n", cx);
+        w.press("left", cx);
+        assert_eq!(phrase(view.read(cx)).notes()[1].start_pulse, 480);
+        assert_eq!(view.read(cx).session.revision(), revision + 1);
+
+        w.press("space", cx);
+        assert!(view.read(cx).transport.playing);
+        let outside = roll_position(w, 960, 60, 8.);
+        w.pointer_down(second, MouseButton::Left, cx);
+        w.pointer_move(outside, Some(MouseButton::Left), cx);
+        let app = view.read(cx);
+        let preview = app.piano_projection(app.selected_clip().unwrap());
+        let Material::Midi(preview) = preview.material() else {
+            unreachable!()
+        };
+        assert_eq!(preview.notes()[1].start_pulse, 840);
+        assert_eq!(phrase(app).notes()[1].start_pulse, 480);
+        w.press("escape", cx);
+        w.pointer_up(outside, MouseButton::Left, cx);
+        assert_eq!(view.read(cx).session.revision(), revision + 1);
+        assert_eq!(phrase(view.read(cx)).notes()[1].start_pulse, 480);
+        w.press("space", cx);
+
+        w.click("piano-prevent-overlap", cx);
+        w.click("piano-edit-event", cx);
+        set_field(w, "midi-number-1", "479", cx);
+        w.click("midi-numeric-confirm", cx);
+        w.click("piano-prevent-overlap", cx);
+        w.click("piano-edit-event", cx);
+        set_field(w, "midi-number-3", "70", cx);
+        w.click("midi-numeric-confirm", cx);
+        let second = phrase(view.read(cx)).notes()[1];
+        assert_eq!((second.start_pulse, second.velocity), (479, 70));
+    });
+}
+
+#[gpui_kit::test]
+async fn piano_modulation_drag_and_keys_leave_other_selected_controllers_alone(
+    cx: &mut TestAppContext,
+) {
+    let (h, view) = open(cx).await;
+    act(cx, h, |w, cx| {
+        add_from_browser(w, cx);
+        w.press("f2", cx);
+        w.click("piano-modulation-lane", cx);
+        w.click("piano-add-cc", cx);
+        assert_eq!(w.find("midi-number-0").value(), Some("1"));
+        set_field(w, "midi-number-1", "960", cx);
+        set_field(w, "midi-number-2", "40", cx);
+        w.click("midi-numeric-confirm", cx);
+        assert_eq!(w.find("piano-modulation-lane").selected(), Some(true));
+        w.click("piano-add-cc", cx);
+        set_field(w, "midi-number-0", "64", cx);
+        set_field(w, "midi-number-2", "100", cx);
+        w.click("midi-numeric-confirm", cx);
+        assert_eq!(w.find("piano-cc-lane").selected(), Some(true));
+
+        let grid = w.find("piano-grid").bounds();
+        let lane = controller_height(grid, w.rem_size() / px(16.));
+        let x = roll_position(w, 960, 60, 8.).x;
+        let stem = |value: u8| point(x, grid.bottom() - lane * (f32::from(value) / 127.));
+        let pick = |w: &mut Window, cx: &mut App, at| {
+            w.pointer_down(at, MouseButton::Left, cx);
+            w.pointer_up(at, MouseButton::Left, cx);
+        };
+        pick(w, cx, stem(100));
+        w.change_modifiers(Modifiers::shift(), cx);
+        pick(w, cx, stem(40));
+        w.change_modifiers(Modifiers::default(), cx);
+        w.click("piano-modulation-lane", cx);
+
+        let original = phrase(view.read(cx)).cc().to_vec();
+        let revision = view.read(cx).session.revision();
+        w.drag(stem(40), stem(70), cx);
+        assert_eq!(view.read(cx).session.revision(), revision + 1);
+        let edited = phrase(view.read(cx)).cc();
+        assert_eq!((edited[0].controller, edited[0].value), (1, 70));
+        assert_eq!(edited[1], original[1]);
+        w.press(UNDO, cx);
+        assert_eq!(phrase(view.read(cx)).cc(), original);
+        w.press("shift-up", cx);
+        assert_eq!(phrase(view.read(cx)).cc()[0].value, 41);
+        assert_eq!(phrase(view.read(cx)).cc()[1], original[1]);
+
+        w.click("piano-cc-lane", cx);
+        pick(w, cx, stem(100));
+        w.press("shift-down", cx);
+        assert_eq!(phrase(view.read(cx)).cc()[1].value, 99);
     });
 }
 

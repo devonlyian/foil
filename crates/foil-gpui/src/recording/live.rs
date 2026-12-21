@@ -1031,7 +1031,7 @@ impl FoilApp {
                     finishing: false,
                     stop_requested: false,
                 });
-                audio.follow = true;
+                audio.follow = audio.follow_enabled;
                 if midi_track == Some(self.selected) && self.keyboard_performance() {
                     self.focus_performance(window, cx);
                 }

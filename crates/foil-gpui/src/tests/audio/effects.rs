@@ -177,6 +177,164 @@ async fn routing_slot_moves_bypasses_and_removes_with_one_undo_each(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+async fn mixer_filter_preserves_channel_identity_through_resize_and_undo(cx: &mut TestAppContext) {
+    use crate::messages::mixer as m;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = wav(dir.path(), "Twin.wav", 48_000, 4_800);
+    let (h, view, _) = open_manual(cx).await;
+    cx.simulate_window_resize(h, size(px(1628.), px(1044.)));
+    act(cx, h, |w, cx| {
+        drop_files(w, cx, ruler_at(w, 0.), vec![path.clone(), path]);
+    });
+    wait_for_placement(cx, h).await;
+    act(cx, h, |w, cx| w.press("enter", cx));
+    wait_for_clips(cx, h, &view, 2).await;
+
+    let (origin, mut fixture) = cx.update(|cx| {
+        let session = &view.read(cx).session;
+        (
+            session.origin(),
+            serde_json::to_value(session.to_project_file().unwrap()).unwrap(),
+        )
+    });
+    // Import disambiguates labels, but a saved project can have duplicate names.
+    for track in fixture["tracks"].as_array_mut().unwrap() {
+        track["name"] = serde_json::json!("Twin");
+    }
+    fixture.as_object_mut().unwrap().remove("versions");
+    let file = dir.path().join("Twins.foil");
+    std::fs::write(&file, serde_json::to_vec(&fixture).unwrap()).unwrap();
+    act(cx, h, |w, cx| w.press(super::document::OPEN, cx));
+    cx.simulate_prompt_answer(
+        crate::messages::project::DONT_SAVE.in_locale(crate::messages::Locale::En),
+    );
+    cx.run_until_parked();
+    super::document::choose_open_path(cx, &file);
+    cx.wait_for(h, TIMEOUT, |_, cx| view.read(cx).session.origin() != origin)
+        .await;
+
+    let (first, second, bus, clip, revision, beat) = act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            app.routing_edit(
+                RoutingOp::AddReturn {
+                    source: None,
+                    unit: unit("Twin return"),
+                },
+                w,
+                cx,
+            );
+            let clips = app.session.clips();
+            let bus = app
+                .session
+                .channels()
+                .iter()
+                .find(|channel| matches!(channel.id(), ChannelId::Fx(_)))
+                .unwrap()
+                .id();
+            (
+                clips[0].channel(),
+                clips[1].channel(),
+                bus,
+                clips[1].id(),
+                app.session.revision(),
+                app.transport.beat,
+            )
+        })
+    });
+    let row = |id: ChannelId| format!("mix-list-channel-{id:?}");
+    let master = act(cx, h, |w, cx| {
+        show_mix(w, cx);
+        w.press("f4", cx);
+        assert!(w.find("inspector-heading").visible());
+        let master = w.find("mix-strip-Master").bounds();
+        let audio = m::FILTER_AUDIO.text(cx);
+        choose(w, cx, "mix-filter-kind", audio);
+        w.click("mix-filter", cx);
+        w.input(" tWIN ", cx);
+        master
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        let first_row = w.find(row(first));
+        let second_row = w.find(row(second));
+        assert_eq!(first_row.label(), second_row.label());
+        assert!(first_row.bounds().top() < second_row.bounds().top());
+        assert!(w.try_find(row(bus)).is_none());
+        let first_strip = w.find(format!("mix-strip-{first:?}")).bounds();
+        let second_strip = w.find(format!("mix-strip-{second:?}")).bounds();
+        let bus_strip = w.find(format!("mix-strip-{bus:?}")).bounds();
+        assert!(
+            first_strip.right() <= second_strip.left() && second_strip.right() <= bus_strip.left()
+        );
+        assert_eq!(w.find("mix-strip-Master").bounds(), master);
+        w.press("enter", cx);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(view.read(cx).selected, first));
+    act(cx, h, |w, cx| {
+        w.click(row(second), cx);
+        let app = view.read(cx);
+        assert_eq!(app.selected, second);
+        assert_eq!(app.clip_id(), Some(clip));
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.transport.beat, beat);
+        assert!(!app.transport.playing);
+        assert!(w.find(format!("inspector-channel-{second:?}")).visible());
+        assert!(w.find("inspector-recording-setup").visible());
+        assert!(w.find("inspector-clip-start").visible());
+        let ChannelId::Track(number) = second else {
+            unreachable!();
+        };
+        assert!(
+            w.find(format!("slider-strip-audio-{number}-gain"))
+                .visible()
+        );
+    });
+
+    cx.simulate_window_resize(h, size(px(640.), px(480.)));
+    act(cx, h, |w, cx| {
+        show_mix(w, cx);
+        assert!(w.try_find("mix-filter").is_none());
+    });
+    cx.simulate_window_resize(h, size(px(1628.), px(1044.)));
+    act(cx, h, |w, cx| {
+        assert_eq!(w.find("mix-filter").value(), Some(" tWIN "));
+        assert!(w.find(row(second)).visible());
+        assert!(w.try_find(row(bus)).is_none());
+        assert_eq!(view.read(cx).selected, second);
+        let fx = m::FX.text(cx);
+        choose(w, cx, "mix-filter-kind", fx);
+        w.click("mix-filter", cx);
+        w.press("enter", cx);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert_eq!(view.read(cx).selected, bus);
+        assert!(view.read(cx).clip_id().is_none());
+        assert!(w.try_find("inspector-clip-start").is_none());
+        w.click("undo", cx);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        let app = view.read(cx);
+        let selected = app.selected;
+        assert!(app.session.channel(bus).is_none());
+        assert!(app.session.channel(selected).is_some());
+        assert!(w.find("mix-no-matches").visible());
+        assert_eq!(w.find("mix-strip-Master").bounds(), master);
+        w.click("mix-filter", cx);
+        w.press("enter", cx);
+        assert_eq!(view.read(cx).selected, selected);
+        w.click("mix-clear-filter", cx);
+        assert_eq!(w.find("mix-filter").focused(), Some(true));
+        assert_eq!(w.find("mix-filter").value(), Some(""));
+        assert!(w.find(row(first)).visible());
+        assert!(w.find(row(second)).visible());
+    });
+}
+
+#[gpui_kit::test]
 async fn fx_return_and_send_controls_share_project_values_and_history(cx: &mut TestAppContext) {
     let (h, view) = unavailable_audio(cx).await;
     let track = add_track(cx, h, &view);
@@ -383,6 +541,7 @@ async fn save_is_blocked_when_editor_state_cannot_be_flushed(cx: &mut TestAppCon
 #[gpui_kit::test]
 #[ignore = "real AU host: run with FOIL_AU_HOST_EXE=<path to target/debug/foil-app> -- --ignored"]
 async fn real_au_routing_scan_add_drop_reorder_and_reopen(cx: &mut TestAppContext) {
+    use crate::messages::{browser as copy, mixer as m};
     use foil_audio::au;
     const HOST: &str =
         "real AU host: run with FOIL_AU_HOST_EXE=<path to target/debug/foil-app> -- --ignored";
@@ -405,27 +564,115 @@ async fn real_au_routing_scan_add_drop_reorder_and_reopen(cx: &mut TestAppContex
             })
         })
         .expect("No supported Apple AU filter was enumerated");
-    let key = filter.description;
-    let row_id = format!(
-        "au-{:08x}-{:08x}-{:08x}-{}",
-        key.component_type, key.subtype, key.manufacturer, filter.version
-    );
+    let send_effect = components
+        .iter()
+        .find(|component| {
+            component.description
+                == au::ComponentDescription::new(
+                    u32::from_be_bytes(*b"aufx"),
+                    u32::from_be_bytes(*b"dely"),
+                    u32::from_be_bytes(*b"appl"),
+                )
+        })
+        .unwrap_or(filter);
+    let row_id_for = |info: &au::ComponentInfo| {
+        let key = info.description;
+        format!(
+            "au-{:08x}-{:08x}-{:08x}-{}",
+            key.component_type, key.subtype, key.manufacturer, info.version
+        )
+    };
+    let row_id = row_id_for(filter);
+    let effect_option = (SharedString::from(row_id.clone()), 0usize);
+    let effect_row = (SharedString::from(row_id.clone()), 1usize);
     let choice = format!("{} · {}", filter.name, filter.manufacturer_name);
     let (h, view, _) = open_manual(cx).await;
+    cx.simulate_window_resize(h, size(px(1628.), px(1044.)));
     let track = add_track(cx, h, &view);
     act(cx, h, |w, cx| {
         show_mix(w, cx);
         show_browser(w, cx);
-        w.click("browser-tab-effects", cx);
-        w.click("search", cx);
-        w.input(&filter.name, cx);
+        choose(w, cx, "browser-home-search", copy::EFFECTS.text(cx));
     });
     let timeout = Duration::from_secs(12);
+    cx.wait_for(h, timeout, |w, _| {
+        w.try_find("search")
+            .is_some_and(|search| search.focused() == Some(true))
+    })
+    .await;
+    act(cx, h, |w, cx| w.input(&filter.name, cx));
     cx.wait_for(h, timeout, |w, _| {
         w.try_find(row_id.clone()).is_some_and(|row| row.visible())
     })
     .await;
+    let revision = cx.update(|cx| view.read(cx).session.revision());
     act(cx, h, |w, cx| {
+        w.click("effects-filters", cx);
+        let kind = ("effects-type", u64::from(filter.description.component_type));
+        let vendor = ("effects-vendor", u64::from(filter.description.manufacturer));
+        w.click(kind, cx);
+        let vendor_bounds = w.find(vendor).bounds();
+        let options_bounds = w.find("effects-filter-options").bounds();
+        if vendor_bounds.bottom() > options_bounds.bottom() {
+            w.scroll(
+                "effects-filter-options",
+                gpui_kit::ScrollDelta::Pixels(point(
+                    px(0.),
+                    options_bounds.bottom() - vendor_bounds.bottom() - px(4.),
+                )),
+                cx,
+            );
+        }
+        w.click(vendor, cx);
+        assert_eq!(w.find(kind).checked(), Some(true));
+        assert_eq!(w.find(vendor).checked(), Some(true));
+        w.click("effects-filters", cx);
+        assert!(w.find(row_id.clone()).visible());
+
+        w.click(effect_row.clone(), cx);
+        w.click("search", cx);
+        w.press("secondary-a", cx);
+        w.input("No matching unit 192f1f3", cx);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        w.press("enter", cx);
+        assert!(w.try_find(row_id.clone()).is_none());
+        assert_eq!(view.read(cx).session.revision(), revision);
+        w.press("secondary-a", cx);
+        w.input(&filter.name, cx);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        choose(w, cx, effect_option.clone(), m::FAVORITE_EFFECT.text(cx));
+    });
+    act(cx, h, |w, cx| {
+        choose(w, cx, "effects-collection", m::EFFECT_RECENT.text(cx));
+    });
+    act(cx, h, |w, cx| {
+        assert!(w.try_find(row_id.clone()).is_none());
+        choose(w, cx, "effects-collection", m::EFFECT_FAVORITES.text(cx));
+    });
+    act(cx, h, |w, cx| {
+        assert!(w.find(row_id.clone()).visible());
+        w.click("effects-collection", cx);
+        w.press("escape", cx);
+        assert!(w.find(row_id.clone()).visible());
+        w.click("effects-rescan", cx);
+    });
+    cx.wait_for(h, timeout, |w, _| {
+        w.find("effects-rescan").disabled().is_none()
+            && w.try_find(row_id.clone()).is_some_and(|row| row.visible())
+    })
+    .await;
+    act(cx, h, |w, cx| {
+        w.click("effects-rescan", cx);
+        w.press("f5", cx);
+        assert!(w.try_find("effects-rescan").is_none());
+        show_browser(w, cx);
+        assert!(w.find(row_id.clone()).visible());
+        assert_eq!(w.find("search").value(), Some(filter.name.as_str()));
+        assert_eq!(view.read(cx).session.revision(), revision);
         choose(w, cx, format!("overview-add-insert-{track:?}"), &choice)
     });
     cx.wait_for(h, timeout, |_, cx| {
@@ -440,7 +687,15 @@ async fn real_au_routing_scan_add_drop_reorder_and_reopen(cx: &mut TestAppContex
     .await;
     let first = inserts(cx, &view, track)[0];
     act(cx, h, |w, cx| {
-        w.click((SharedString::from(row_id.clone()), 1usize), cx);
+        choose(w, cx, "effects-collection", m::EFFECT_RECENT.text(cx));
+    });
+    act(cx, h, |w, cx| {
+        assert!(w.find(row_id.clone()).visible());
+        assert_eq!(w.find("browser-sort-vendor").disabled(), Some(true));
+        choose(w, cx, "effects-collection", m::EFFECT_FAVORITES.text(cx));
+    });
+    act(cx, h, |w, cx| {
+        w.click(effect_row, cx);
         assert_eq!(
             view.read(cx).session.channel(track).unwrap().inserts(),
             [first]
@@ -489,22 +744,77 @@ async fn real_au_routing_scan_add_drop_reorder_and_reopen(cx: &mut TestAppContex
         w.press(UNDO, cx);
     });
     assert_eq!(inserts(cx, &view, track), [first, second]);
+    let send_row = row_id_for(send_effect);
     act(cx, h, |w, cx| {
-        w.drag_to(row_id, format!("overview-send-rack-{track:?}"), cx)
+        choose(w, cx, effect_option, m::UNFAVORITE_EFFECT.text(cx));
+    });
+    act(cx, h, |w, cx| {
+        assert!(w.try_find(row_id.clone()).is_none());
+        assert_eq!(w.find("effects-filters").focused(), Some(true));
+        w.click("effects-reset-conditions", cx);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| w.input(&send_effect.name, cx));
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        w.drag_to(send_row, format!("overview-send-rack-{track:?}"), cx)
     });
     cx.wait_for(h, timeout, |_, cx| {
         view.read(cx).session.channel(track).unwrap().sends().len() == 1
     })
     .await;
-    let bus = cx.update(|cx| view.read(cx).session.channel(track).unwrap().sends()[0].0);
+    let (bus, delay) = cx.update(|cx| {
+        let session = &view.read(cx).session;
+        let bus = session.channel(track).unwrap().sends()[0].0;
+        let delay = session.channel(bus).unwrap().inserts()[0];
+        let desc = send_effect.description;
+        let state = session.au_state(delay).unwrap();
+        assert_eq!(
+            state.key(),
+            AuKey::new(desc.component_type, desc.subtype, desc.manufacturer),
+        );
+        assert_eq!(state.version(), send_effect.version);
+        (bus, delay)
+    });
     act(cx, h, |w, cx| {
-        w.click(format!("mix-channel-{track:?}"), cx);
-        w.press(UNDO, cx);
+        w.click("search", cx);
+        w.press("secondary-a", cx);
+        w.press("backspace", cx);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        choose(w, cx, "effects-collection", m::EFFECT_RECENT.text(cx));
+    });
+    act(cx, h, |w, cx| {
+        if send_effect.description != filter.description {
+            let newest = w.find(row_id_for(send_effect));
+            let older = w.find(row_id.clone());
+            assert!(newest.bounds().top() < older.bounds().top());
+        }
+        w.click(format!("mix-channel-{bus:?}"), cx);
+        if w.try_find(format!("inspector-channel-{bus:?}")).is_none() {
+            w.press("f4", cx);
+        }
+        assert!(w.find(format!("inspector-channel-{bus:?}")).visible());
+        assert!(w.find(format!("mix-strip-{bus:?}")).visible());
+        w.click("single-channel", cx);
+        assert!(w.find("single-channel-panel").visible());
+        assert!(
+            w.find(format!("overview-insert-commands-{bus:?}-{delay:?}"))
+                .visible()
+        );
+        w.click(format!("overview-remove-return-{bus:?}"), cx);
     });
     cx.update(|cx| {
         let session = &view.read(cx).session;
         assert!(session.channel(bus).is_none());
         assert!(session.channel(track).unwrap().sends().is_empty());
+    });
+    act(cx, h, |w, cx| w.click("undo", cx));
+    cx.update(|cx| {
+        let session = &view.read(cx).session;
+        assert_eq!(session.channel(track).unwrap().sends()[0].0, bus);
+        assert_eq!(session.channel(bus).unwrap().inserts(), [delay]);
         assert!(session.bypassed(track, second));
     });
     let dir = tempfile::tempdir().unwrap();
@@ -515,5 +825,28 @@ async fn real_au_routing_scan_add_drop_reorder_and_reopen(cx: &mut TestAppContex
     cx.wait_for(h, timeout, |_, cx| view.read(cx).session.origin() != origin)
         .await;
     assert_eq!(inserts(cx, &view, track), [first, second]);
-    cx.update(|cx| assert!(view.read(cx).session.bypassed(track, second)));
+    cx.update(|cx| {
+        let session = &view.read(cx).session;
+        assert!(session.bypassed(track, second));
+        assert_eq!(session.channel(track).unwrap().sends()[0].0, bus);
+    });
+    act(cx, h, |w, cx| {
+        show_browser(w, cx);
+        assert_eq!(
+            w.find("effects-collection").label(),
+            Some(
+                format!(
+                    "{}: {}",
+                    m::EFFECT_COLLECTION.text(cx),
+                    m::EFFECT_RECENT.text(cx),
+                )
+                .as_str()
+            ),
+        );
+        assert!(w.find(row_id_for(send_effect)).visible());
+    });
+    eprintln!(
+        "Real Audio Units: insert {}, send {}",
+        filter.name, send_effect.name
+    );
 }

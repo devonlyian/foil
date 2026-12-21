@@ -822,6 +822,18 @@ mod tests {
                 let ruler = window.find("timeline-ruler").bounds();
                 assert!(ruler.bottom() < position.top());
                 assert!(window.find("play").bounds().top() >= position.top());
+                assert_eq!(window.find("position").value(), Some("00005.03.01.00"));
+                assert!(
+                    gpui_kit::base::test_support::texts(window)
+                        .iter()
+                        .any(|text| text.text() == "00005.03.01.00")
+                );
+                window.click("return", cx);
+                assert_eq!(window.find("position").value(), Some("00001.01.01.00"));
+                assert_eq!(
+                    window.find("timeline-ruler").value(),
+                    Some("00001.01.01.00")
+                );
                 window.click("play", cx);
                 assert!(view.read(cx).transport.playing);
                 window.click("stop", cx);

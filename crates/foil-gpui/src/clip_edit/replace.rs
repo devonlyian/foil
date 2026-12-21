@@ -77,6 +77,15 @@ impl FoilApp {
         if !self.clip_pointer_allowed(w, cx) || self.time.gesturing() {
             return;
         }
+        self.submit_clip_edit(edit, w, cx);
+    }
+
+    pub(super) fn submit_clip_edit(
+        &mut self,
+        edit: ClipEdit,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match self.session.preview_clips(&edit) {
             Ok(preview) if preview.is_empty() => {}
             Ok(preview)
@@ -106,7 +115,21 @@ impl FoilApp {
         else {
             return false;
         };
+        let reenabled = pending
+            .restore
+            .as_ref()
+            .filter(|focus| !focus.is_rendered(w))
+            .cloned();
         self.restore_replace_focus(pending.restore, w, cx);
+        if let Some(restore) = reenabled {
+            // A disabled trigger can rejoin the focus tree as the dialog closes.
+            let fallback = w.focused(cx);
+            w.on_next_frame(move |w, cx| {
+                if w.focused(cx) == fallback && restore.is_rendered(w) {
+                    restore.focus(w, cx);
+                }
+            });
+        }
         cx.notify();
         true
     }

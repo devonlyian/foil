@@ -12,7 +12,12 @@ pub(crate) const INSERTS: Message = Message::new("Inserts", "인서트");
 pub(crate) const SENDS: Message = Message::new("Sends", "센드");
 pub(crate) const OUTPUT_BUS: Message = Message::new("Stereo out", "스테레오 출력");
 pub(crate) const TRACK: Message = Message::new("Track", "트랙");
+pub(crate) const INPUT: Message = Message::new("Input", "입력");
+pub(crate) const INSPECTOR_OUTPUT: Message = Message::new("Output", "출력");
+pub(crate) const MASTER: Message = Message::new("Master", "마스터");
 pub(crate) const CLIP: Message = Message::new("Clip", "클립");
+pub(crate) const CLIP_START: Message = Message::new("Start", "시작");
+pub(crate) const CLIP_END: Message = Message::new("End", "끝");
 pub(crate) const SHOW_EVENT_INSPECTOR: Message =
     Message::new("Show event inspector", "이벤트 인스펙터 표시");
 pub(crate) const SHOW_CHANNEL_STRIP: Message =
@@ -20,6 +25,12 @@ pub(crate) const SHOW_CHANNEL_STRIP: Message =
 pub(crate) const SINGLE_CHANNEL: Message = Message::new("Single channel", "단일 채널");
 pub(crate) const SELECT_CHANNEL: Message = Message::new("Select channel", "채널 선택");
 pub(crate) const CHANNELS: Message = Message::new("Channels", "채널");
+pub(crate) const FILTER_CHANNELS: Message = Message::new("Filter channels", "채널 필터");
+pub(crate) const FILTER_KIND: Message = Message::new("Channel type", "채널 종류");
+pub(crate) const FILTER_AUDIO: Message = Message::new("Audio", "오디오");
+pub(crate) const NO_MATCHING_CHANNELS: Message =
+    Message::new("No matching channels", "일치하는 채널이 없습니다");
+pub(crate) const CLEAR_CHANNEL_FILTER: Message = Message::new("Clear filters", "필터 지우기");
 pub(crate) const CHANNEL_STRIP: Message = Message::new("Channel strip", "채널 스트립");
 pub(crate) const AUDIO_CHANNEL: Message = Message::new("Audio channel", "오디오 채널");
 pub(crate) const INSTRUMENT_CHANNEL: Message = Message::new("Instrument channel", "악기 채널");
@@ -79,6 +90,33 @@ pub(crate) const ADD_SEND: Message = Message::new("Add send…", "센드 추가�
 pub(crate) const ADD_FX: Message = Message::new("Add FX return…", "FX 리턴 추가…");
 pub(crate) const BROWSE_EFFECTS: Message = Message::new("Browse effects…", "이펙트 찾아보기…");
 pub(crate) const RESCAN: Message = Message::new("Rescan Audio Units", "Audio Unit 다시 검색");
+pub(crate) const RESCAN_SHORT: Message = Message::new("Rescan", "다시 검색");
+pub(crate) const EFFECT_FILTERS: Message = Message::new("Local filters", "로컬 필터");
+pub(crate) const NO_EFFECT_FILTERS: Message =
+    Message::new("No filters available", "사용 가능한 필터가 없습니다");
+pub(crate) const EFFECT_TYPE: Message = Message::new("Type", "종류");
+pub(crate) const EFFECT_MANUFACTURER: Message = Message::new("Manufacturer", "제조사");
+pub(crate) const CLEAR_EFFECT_FILTERS: Message = Message::new("Clear filters", "필터 지우기");
+pub(crate) const RESET_EFFECT_SEARCH: Message =
+    Message::new("Show all effects", "모든 이펙트 보기");
+pub(crate) const EFFECT_COLLECTION: Message = Message::new("Effect collection", "이펙트 모음");
+pub(crate) const EFFECT_FAVORITES: Message = Message::new("Favorites", "즐겨찾기");
+pub(crate) const EFFECT_RECENT: Message = Message::new("Recent", "최근 사용");
+pub(crate) const EFFECT_COLLECTION_SCOPE: Message =
+    Message::new("Kept in this window only", "이 창에서만 유지");
+pub(crate) const EFFECT_RECENT_ORDER: Message = Message::new("Most recent first", "최근 사용순");
+pub(crate) const FAVORITE_EFFECT: Message = Message::new("Add to favorites", "즐겨찾기에 추가");
+pub(crate) const UNFAVORITE_EFFECT: Message =
+    Message::new("Remove from favorites", "즐겨찾기에서 제거");
+pub(crate) const EFFECT_OPTIONS: Message = Message::new("Effect options", "이펙트 옵션");
+pub(crate) const NO_EFFECT_FAVORITES: Message = Message::new(
+    "No favorite effects.",
+    "즐겨찾기에 추가한 이펙트가 없습니다.",
+);
+pub(crate) const NO_RECENT_EFFECTS: Message = Message::new(
+    "No recently added effects.",
+    "최근 추가한 이펙트가 없습니다.",
+);
 pub(crate) const SCANNING: Message = Message::new("Scanning Audio Units…", "Audio Unit 검색 중…");
 pub(crate) const SCAN_FAILED: Message = Message::new(
     "Couldn’t scan Audio Units.",

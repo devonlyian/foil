@@ -1,3 +1,5 @@
+mod audio;
+
 use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -9,6 +11,7 @@ use crate::{
     app_assets::StudioIcon,
     arrange::{button, chrome_group, column, row, toolbar_button, toolbar_icon_button},
     layout::{Layout, TOOLBAR_GRID_MIN_WIDTH, TOOLBAR_SNAP_BUTTON_WIDTH},
+    messages::{Locale, transport::FOLLOW},
     theme::{BODY_SIZE, CAPTION_SIZE, Palette, palette, unit},
 };
 
@@ -19,6 +22,7 @@ impl FoilApp {
         };
         let viewport = self.time.viewport();
         let inline_snap = l.inline_snap();
+        let inline_time_options = l.output_summary();
         let inline_tools = l.inline_tools();
         let compact_menu = l.height < 600.;
         let disabled = !l.show_arrange || editing.pending.is_some() || self.time.gesturing();
@@ -33,7 +37,7 @@ impl FoilApp {
             let label = m::compact_tool(
                 crate::messages::Locale::get(cx),
                 tool.label(cx),
-                snap.then_some(viewport.grid),
+                snap.then_some(viewport.arrange_grid()),
             );
             toolbar_button(button("clip-actions", label))
                 .child(
@@ -127,7 +131,8 @@ impl FoilApp {
                 } else {
                     move_trim(menu, cx)
                 };
-                menu.separator()
+                let menu = menu
+                    .separator()
                     .menu_with_check(
                         m::SNAP.text(cx),
                         viewport.snap_enabled,
@@ -135,8 +140,21 @@ impl FoilApp {
                     )
                     .submenu(m::GRID_SIZE.text(cx), w, cx, move |menu, _, _| {
                         grid_menu(menu, viewport.grid)
+                    });
+                let menu = if inline_time_options {
+                    menu
+                } else {
+                    menu.submenu(m::RULER_UNIT.text(cx), w, cx, move |menu, _, cx| {
+                        ruler_menu(menu, viewport.ruler_unit, cx)
                     })
-                    .menu_with_enable(m::ZOOM_IN.text(cx), Box::new(ZoomIn), zoom[1])
+                    .submenu(
+                        m::SNAP_MODE.text(cx),
+                        w,
+                        cx,
+                        move |menu, _, cx| snap_mode_menu(menu, viewport.adaptive_grid, cx),
+                    )
+                };
+                menu.menu_with_enable(m::ZOOM_IN.text(cx), Box::new(ZoomIn), zoom[1])
                     .menu_with_enable(m::ZOOM_OUT.text(cx), Box::new(ZoomOut), zoom[0])
                     .menu_with_enable(m::RESET_ZOOM.text(cx), Box::new(ResetZoom), zoom[2])
             });
@@ -220,7 +238,14 @@ impl FoilApp {
             let grid_view = view.clone();
             edit_group = edit_group
                 .child(grid_dropdown(
-                    toolbar_grid_trigger(viewport.grid, disabled, cx),
+                    toolbar_value_trigger(
+                        "arrange-grid",
+                        m::GRID_SIZE.text(cx),
+                        crate::messages::editor::QUANTIZE.text(cx),
+                        viewport.grid.label(),
+                        disabled,
+                        cx,
+                    ),
                     viewport.grid,
                     move |w, cx| {
                         let app = grid_view.upgrade()?;
@@ -228,6 +253,9 @@ impl FoilApp {
                         Some(app.timeline_action_target(app.clip_edit.as_ref()?, w, cx))
                     },
                 ))
+                .when(inline_time_options, |group| {
+                    group.children(self.arrange_time_options(&view, disabled, cx))
+                })
                 .child(
                     selected_tool(
                         toolbar_icon_button("snap-grid", StudioIcon::Snap, m::SNAP.text(cx), cx)
@@ -237,7 +265,24 @@ impl FoilApp {
                         colors,
                     )
                     .on_click(timeline_action(&view, ToggleSnap)),
-                );
+                )
+                .when(self.audio.is_some(), |group| {
+                    group.child(
+                        selected_tool(
+                            toolbar_icon_button(
+                                "arrange-follow",
+                                StudioIcon::Follow,
+                                FOLLOW.text(cx),
+                                cx,
+                            )
+                            .tab_stop(true),
+                            self.follow_active(),
+                            disabled || !self.can_toggle_follow(cx),
+                            colors,
+                        )
+                        .on_click(cx.listener(|app, _, w, cx| app.toggle_follow(w, cx))),
+                    )
+                });
         }
         controls.push(edit_group.into_any_element());
         if inline_snap {
@@ -295,6 +340,47 @@ impl FoilApp {
         }
         controls
     }
+
+    fn arrange_time_options(
+        &self,
+        view: &WeakEntity<Self>,
+        disabled: bool,
+        cx: &App,
+    ) -> [AnyElement; 2] {
+        let viewport = self.time.viewport();
+        let ruler = m::RULER_UNIT.text(cx);
+        let mode = m::SNAP_MODE.text(cx);
+        [
+            arrange_dropdown(
+                toolbar_value_trigger(
+                    "arrange-timebase",
+                    ruler,
+                    ruler,
+                    ruler_unit_label(viewport.ruler_unit, cx),
+                    disabled,
+                    cx,
+                ),
+                view.clone(),
+                |menu, app, cx| ruler_menu(menu, app.time.viewport().ruler_unit, cx),
+            ),
+            arrange_dropdown(
+                toolbar_value_trigger(
+                    "arrange-snap-mode",
+                    mode,
+                    mode,
+                    m::snap_mode(
+                        Locale::get(cx),
+                        viewport.adaptive_grid.is_some(),
+                        viewport.arrange_grid(),
+                    ),
+                    disabled,
+                    cx,
+                ),
+                view.clone(),
+                |menu, app, cx| snap_mode_menu(menu, app.time.viewport().adaptive_grid, cx),
+            ),
+        ]
+    }
 }
 
 pub(crate) fn tool_menu(mut menu: PopupMenu, current: Tool, cx: &App) -> PopupMenu {
@@ -336,13 +422,78 @@ pub(crate) fn grid_button(
     )
 }
 
-fn toolbar_grid_trigger(grid: Grid, disabled: bool, cx: &App) -> Button {
+fn ruler_unit_label(unit: RulerUnit, cx: &App) -> &'static str {
+    match unit {
+        RulerUnit::Bars => m::BARS.text(cx),
+        RulerUnit::Seconds => m::SECONDS.text(cx),
+    }
+}
+
+fn ruler_menu(mut menu: PopupMenu, current: RulerUnit, cx: &App) -> PopupMenu {
+    for unit in [RulerUnit::Bars, RulerUnit::Seconds] {
+        menu = menu.menu_with_check(
+            ruler_unit_label(unit, cx),
+            unit == current,
+            Box::new(SetRulerUnit { unit }),
+        );
+    }
+    menu
+}
+
+fn snap_mode_menu(menu: PopupMenu, adaptive: Option<Grid>, cx: &App) -> PopupMenu {
+    let adaptive_title = adaptive.map_or_else(
+        || SharedString::from(m::ADAPTIVE.text(cx)),
+        |grid| m::snap_mode(Locale::get(cx), true, grid).into(),
+    );
+    menu.menu_with_check(
+        m::GRID.text(cx),
+        adaptive.is_none(),
+        Box::new(SetAdaptiveSnap { enabled: false }),
+    )
+    .menu_with_check(
+        adaptive_title,
+        adaptive.is_some(),
+        Box::new(SetAdaptiveSnap { enabled: true }),
+    )
+}
+
+fn arrange_dropdown(
+    trigger: Button,
+    view: WeakEntity<FoilApp>,
+    items: impl Fn(PopupMenu, &FoilApp, &App) -> PopupMenu + 'static,
+) -> AnyElement {
+    trigger
+        .dropdown_menu(move |menu, window, cx| {
+            let Some(app) = view.upgrade() else {
+                return menu;
+            };
+            let app = app.read(cx);
+            let Some(editing) = &app.clip_edit else {
+                return menu;
+            };
+            items(
+                menu.action_context(app.timeline_action_target(editing, window, cx)),
+                app,
+                cx,
+            )
+        })
+        .into_any_element()
+}
+
+fn toolbar_value_trigger(
+    id: &'static str,
+    label: &'static str,
+    caption: &'static str,
+    value: impl Into<SharedString>,
+    disabled: bool,
+    cx: &App,
+) -> Button {
     let p = palette(cx);
-    let label = m::GRID_SIZE.text(cx);
-    let caption = crate::messages::editor::QUANTIZE.text(cx);
+    let value: SharedString = value.into();
     let opacity = if disabled { 0.5 } else { 1. };
-    toolbar_button(Button::new("arrange-grid").ghost().xsmall())
+    toolbar_button(Button::new(id).ghost().xsmall())
         .min_w(unit(TOOLBAR_GRID_MIN_WIDTH))
+        .tab_stop(true)
         .accessibility_label(label)
         .tooltip(label)
         .disabled(disabled)
@@ -362,9 +513,10 @@ fn toolbar_grid_trigger(grid: Grid, disabled: bool, cx: &App) -> Button {
                         .relative()
                         .w_full()
                         .justify_center()
+                        .px_2()
                         .text_size(BODY_SIZE)
                         .text_color(p.value.opacity(opacity))
-                        .child(grid.label())
+                        .child(value)
                         .child(
                             div().absolute().right_0().child(
                                 StudioIcon::Caret

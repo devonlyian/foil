@@ -4,6 +4,7 @@ use foil_project::session::{TakeKind, midi::MidiNote};
 
 fn add_piano(w: &mut Window, cx: &mut App) {
     show_browser(w, cx);
+    w.click("browser-tab-instruments", cx);
     w.click("browser-foil-piano", cx);
     w.press("enter", cx);
     w.press("f2", cx);

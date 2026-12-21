@@ -31,7 +31,7 @@ pub(crate) const BODY_SIZE: Rems = unit(12.);
 /// Bottom bar values (4/4, 120.00, 44.1 kHz, locators).
 pub(crate) const VALUE_SIZE: Rems = unit(13.);
 /// Main transport time display.
-pub(crate) const DISPLAY_SIZE: Rems = unit(26.);
+pub(crate) const DISPLAY_SIZE: Rems = unit(18.);
 pub(crate) const TOOLBAR_ICON_SIZE: Rems = unit(18.);
 pub(crate) const TOOLBAR_CONTROL_RADIUS: Rems = unit(6.);
 pub(crate) const BROWSER_TITLE_SIZE: Rems = unit(15.);

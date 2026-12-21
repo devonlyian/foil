@@ -3,18 +3,56 @@ use super::Message;
 pub(crate) const SELECT_TRACK: Message =
     Message::new("Select a track to edit", "편집할 트랙을 선택하세요");
 pub(crate) const EDITOR_TOOLS: Message = Message::new("Editor tools", "편집기 도구");
+pub(crate) const AUDIO_ACTIONS: Message = Message::new("Actions", "작업");
+pub(crate) const SELECT_ONE_WAV: Message = Message::new(
+    "Select one WAV clip to edit.",
+    "편집할 WAV 클립을 하나 선택하세요.",
+);
+pub(crate) const LOCATE_WAV_FIRST: Message = Message::new(
+    "Locate this WAV file first.",
+    "먼저 이 WAV 파일을 찾으세요.",
+);
+pub(crate) const CURSOR_INSIDE_WAV: Message = Message::new(
+    "Move the cursor inside the clip.",
+    "커서를 클립 안으로 옮기세요.",
+);
+pub(crate) const FINISH_AUDIO_EDIT: Message = Message::new(
+    "Finish the current edit first.",
+    "현재 편집을 먼저 마치세요.",
+);
 pub(crate) const CLOSE_EDITOR: Message = Message::new("Close editor", "편집기 닫기");
 pub(crate) const EDITOR_RULER: Message = Message::new("Editor ruler", "편집기 눈금자");
 pub(crate) const EDITOR_LANE: Message = Message::new("Editor lane", "편집기 레인");
 pub(crate) const WAVEFORM_LEVEL: Message =
     Message::new("Waveform level (dBFS)", "파형 레벨 (dBFS)");
 pub(crate) const WAVEFORM: Message = Message::new("Waveform", "파형");
+pub(crate) const AUDIO_SCROLL: Message =
+    Message::new("Audio editor scroll", "오디오 편집기 스크롤");
+pub(crate) const AUDIO_ZOOM: Message = Message::new("Audio editor zoom", "오디오 편집기 확대/축소");
+pub(crate) const FIT_AUDIO: Message = Message::new("Fit clip", "클립 전체 보기");
 pub(crate) const PIANO_ROLL: Message = Message::new("Piano roll", "피아노 롤");
 pub(crate) const CLIP_GAIN: Message = Message::new("Clip gain", "클립 게인");
 pub(crate) const VELOCITY_SCALE: Message = Message::new("Velocity scale", "벨로시티 배율");
 pub(crate) const INSTRUMENT: Message = Message::new("Instrument", "악기");
 pub(crate) const NOTE_CONTROLLERS: Message = Message::new("Note controllers", "노트 컨트롤러");
 pub(crate) const CONTROLLER_LANES: Message = Message::new("Controller lanes", "컨트롤러 레인");
+pub(crate) const MODULATION: Message = Message::new("Modulation", "모듈레이션");
+pub(crate) const DEFAULT_VELOCITY: Message = Message::new("Default velocity", "기본 벨로시티");
+pub(crate) const DEFAULT_VELOCITY_HELP: Message = Message::new(
+    "Enter a whole number from 1 to 127.",
+    "1부터 127까지의 정수를 입력하세요.",
+);
+pub(crate) const DRAW_LENGTH: Message = Message::new("Length", "길이");
+pub(crate) const FOLLOW_GRID: Message = Message::new("Follow grid", "격자 따르기");
+pub(crate) const PREVENT_OVERLAPS: Message = Message::new("Prevent overlaps", "겹침 방지");
+pub(crate) const PREVENT_OVERLAPS_HELP: Message = Message::new(
+    "Edits are rejected if they make notes overlap on the same channel and pitch.",
+    "같은 채널과 음높이에서 편집한 음이 겹치면 적용하지 않습니다.",
+);
+pub(crate) const NOTE_OVERLAP: Message = Message::new(
+    "Notes overlap. Change the position or length.",
+    "음이 겹칩니다. 위치나 길이를 바꾸세요.",
+);
 pub(crate) const SELECT_EDITOR_TRACK: Message = Message::new("Editor track", "편집기 트랙");
 pub(crate) const VELOCITY: Message = Message::new("Velocity", "벨로시티");
 pub(crate) const VOLUME: Message = Message::new("Volume", "볼륨");

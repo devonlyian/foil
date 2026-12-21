@@ -2,10 +2,7 @@ use std::{cell::Cell, ops::Range, sync::Arc};
 
 use foil_project::session::{Channel, Clip, Command, Material};
 use gpui_kit::{
-    component::{
-        Disableable as _, Selectable as _,
-        menu::{DropdownMenu as _, PopupMenuItem},
-    },
+    component::{Disableable as _, Selectable as _, menu::DropdownMenu as _},
     prelude::*,
     *,
 };
@@ -23,7 +20,7 @@ use crate::{
     },
     messages::{clip_edit as edit, editor as m},
     theme::{CAPTION_SIZE, LABEL_SIZE, MONO, Palette, palette, unit},
-    timeline::TimeAxis,
+    timeline::{TimeAxis, source_track_menu},
     waveforms::WaveSpan,
 };
 
@@ -78,8 +75,16 @@ impl FoilApp {
         {
             let tools = self.piano_toolbar(cx);
             let rail = self
-                .editor_track(track, Some(clip), None, l.dock_width, cx)
-                .child(self.editor_adjustment(clip, value, cx));
+                .editor_track(track, Some(clip), None, l.dock_width, window, cx)
+                .child(
+                    column()
+                        .id("piano-properties")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(self.editor_adjustment(clip, value, cx).flex_none())
+                        .child(self.piano_draw_settings(cx)),
+                );
             return dock
                 .child(self.editor_toolbar(tabs.into_iter().chain(tools), cx))
                 .child(
@@ -89,15 +94,22 @@ impl FoilApp {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .child(self.piano_roll(clip, value, window, cx)),
+                            .child(self.piano_roll(
+                                clip,
+                                value,
+                                l.dock_width - track_width(l.dock_width),
+                                window,
+                                cx,
+                            )),
                     ),
                 )
                 .into_any_element();
         }
 
-        let ruler = window.use_keyed_state("edit-ruler", cx, |_, cx| Ruler {
+        let ruler_focus = self.audio_editor_ruler_focus();
+        let ruler = window.use_keyed_state("edit-ruler", cx, move |_, _| Ruler {
             bounds: Cell::default(),
-            focus: cx.focus_handle().tab_stop(true),
+            focus: ruler_focus,
         });
         let has_level = track.is_some_and(|track| !track.is_instrument());
         let width = l.dock_width
@@ -107,19 +119,24 @@ impl FoilApp {
                 track_width(l.dock_width)
             };
         let viewport = self.time.viewport();
-        let beats = clip.map_or_else(
+        let full = clip.map_or_else(
             || viewport.first..viewport.first + f64::from(width / EDITOR_BEAT_WIDTH),
             |clip| clip.beat_range(self.session.tempo()),
         );
-        let span = clip.and_then(|clip| {
+        let audio = clip.filter(|clip| matches!(clip.material(), Material::Wav(_)));
+        let beats = audio.map_or_else(
+            || full.clone(),
+            |clip| self.audio_view.visible(clip.id(), full.clone()),
+        );
+        let span = audio.and_then(|clip| {
             let device_width = f64::from(unit(width).to_pixels(window.rem_size()))
                 * f64::from(window.scale_factor());
-            WaveSpan::new(clip, &beats, beats.clone(), device_width)
+            WaveSpan::new(clip, &full, beats.clone(), device_width)
         });
         let status = span
             .as_ref()
             .and_then(|span| self.waveform_feedback(span, cx));
-        let rail = self.editor_track(track, clip, status, l.dock_width, cx);
+        let rail = self.editor_track(track, clip, status, l.dock_width, window, cx);
         let focus = ruler.read(cx).focus.clone();
         let settings = chrome_group(p)
             .child(grid_button(
@@ -142,7 +159,7 @@ impl FoilApp {
                         }
                     })),
             );
-        let material = if let Some((clip, value)) = adjust {
+        let material = if let Some((clip, value)) = adjust.filter(|_| !beats.is_empty()) {
             let playhead = Some(self.transport.beat);
             let wave = match span {
                 Some(span) => wav_material(
@@ -150,7 +167,7 @@ impl FoilApp {
                     beats.clone(),
                     value,
                     span,
-                    0.,
+                    self.time.waveform_zoom_db(),
                     playhead,
                     cx,
                 ),
@@ -180,6 +197,9 @@ impl FoilApp {
         let transport = self.transport.beat;
         let clip_is_empty = material.is_none();
         let ruler_element = self.editor_ruler(ruler, beats.clone(), cx);
+        let navigation = (audio.is_some() && !beats.is_empty())
+            .then(|| self.audio_navigation(full, beats.clone(), l.dock_width - width, window, cx));
+        let strip_monitor = (audio.is_some() && !l.show_arrange).then(|| cx.weak_entity());
         let surface = column().flex_1().min_w_0().child(ruler_element).child(
             div()
                 .id("edit-lane")
@@ -195,6 +215,9 @@ impl FoilApp {
                     canvas(
                         |_, _, _| (),
                         move |bounds, _, window, cx| {
+                            if let Some(view) = &strip_monitor {
+                                Self::monitor_arrange_strip(window, view.clone());
+                            }
                             let axis = axis_for(&beats, bounds);
                             let mut painter = painter(window, cx, p);
                             painter.time_grid(bounds, axis, viewport.grid);
@@ -218,11 +241,17 @@ impl FoilApp {
             self.editor_toolbar(
                 tabs.into_iter()
                     .chain([settings.into_any_element()])
+                    .chain(
+                        (!self.session.is_demo()
+                            && track.is_none_or(|track| !track.is_instrument()))
+                        .then(|| self.audio_edit_tools(window, cx)),
+                    )
                     .chain(adjustment.map(IntoElement::into_any_element)),
                 cx,
             ),
         )
         .child(body.child(rail).children(level).child(surface))
+        .children(navigation)
         .into_any_element()
     }
 
@@ -273,6 +302,7 @@ impl FoilApp {
         clip: Option<&Arc<Clip>>,
         status: Option<AnyElement>,
         width: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let p = palette(cx);
@@ -281,9 +311,16 @@ impl FoilApp {
             |track| SharedString::from(track.shared_name()),
         );
         let view = cx.weak_entity();
+        let picker = window
+            .use_keyed_state("edit-track-select-focus", cx, |_, cx| {
+                cx.focus_handle().tab_stop(true)
+            })
+            .read(cx)
+            .clone();
         let track_choice = button("edit-track-select", SharedString::default())
             .w_full()
             .h_full()
+            .track_focus(&picker)
             .dropdown_caret(true)
             .accessibility_label(name.clone())
             .tooltip(m::SELECT_EDITOR_TRACK.text(cx))
@@ -294,36 +331,8 @@ impl FoilApp {
                     .text_size(LABEL_SIZE)
                     .child(name.clone()),
             )
-            .dropdown_menu(move |mut menu, _, cx| {
-                let Some(app) = view.upgrade() else {
-                    return menu;
-                };
-                let state = app.read(cx);
-                for channel in state
-                    .session
-                    .channels()
-                    .iter()
-                    .filter(|c| c.id().is_source())
-                {
-                    let id = channel.id();
-                    let view = view.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(SharedString::from(channel.shared_name()))
-                            .checked(state.selected == id)
-                            .on_click(move |_, window, cx| {
-                                view.update(cx, |app, cx| {
-                                    if app.music_pointer_allowed(cx) {
-                                        app.select_channel(id, window, cx);
-                                        app.reveal_timeline_channel(id, window);
-                                        app.refresh_waveforms(window);
-                                        cx.notify();
-                                    }
-                                })
-                                .ok();
-                            }),
-                    );
-                }
-                menu.scrollable(true)
+            .dropdown_menu(move |menu, _, cx| {
+                source_track_menu(menu.action_context(picker.clone()), view.clone(), cx)
             });
         let rail = column()
             .w(unit(track_width(width)))
@@ -546,16 +555,19 @@ impl FoilApp {
             .test_support()
             .role(Role::Slider)
             .aria_label(m::EDITOR_RULER.text(cx))
-            .aria_value(format!("{beat:.2}"))
+            .aria_value(
+                crate::messages::transport::musical_position(*self.session.tempo(), beat)
+                    .map_or_else(|| "—".into(), SharedString::from),
+            )
             .track_focus(&focus)
             .focus_visible(|d| d.bg(p.selected))
             .h(unit(PANEL_HEADER_HEIGHT))
             .flex_none()
             .overflow_hidden()
             .bg(p.ruler)
-            .on_action(cx.listener(|app, action: &SetGrid, _, cx| {
+            .on_action(cx.listener(|app, action: &SetGrid, window, cx| {
                 if app.music_pointer_allowed(cx) {
-                    app.set_grid(action.grid, cx);
+                    app.set_grid(action.grid, window, cx);
                 }
                 cx.stop_propagation();
             }))
@@ -566,8 +578,14 @@ impl FoilApp {
                         let bounds = ruler.read(cx).bounds.get();
                         let at = axis_for(&visible, bounds)
                             .beat_at(f32::from(event.position.x - bounds.left()));
+                        let view = app.time.viewport();
+                        let at = if view.snap_enabled && !event.modifiers.alt {
+                            view.grid.snap_beat(at)
+                        } else {
+                            at
+                        };
                         on_press_focus.focus(window, cx);
-                        app.seek(app.time.viewport().snap_beat(at, event.modifiers.alt), cx);
+                        app.seek(at, cx);
                     }
                 }),
             )

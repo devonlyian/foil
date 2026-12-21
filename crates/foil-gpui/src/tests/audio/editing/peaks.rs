@@ -137,7 +137,7 @@ fn assert_waveform(w: &Window, app: &FoilApp, id: ClipId, surface: Surface, expe
             assert!(w.find("edit-value").visible());
             assert_eq!(app.clip_id(), Some(id));
             (
-                beats.clone(),
+                app.audio_view.visible(id, beats.clone()),
                 f32::from(unit(l.dock_width - gutter(l.dock_width)).to_pixels(w.rem_size()))
                     * w.scale_factor(),
             )
@@ -173,6 +173,93 @@ fn assert_waveform(w: &Window, app: &FoilApp, id: ClipId, surface: Surface, expe
         }
     }
     level
+}
+
+#[gpui_kit::test]
+async fn wav_navigation_keeps_peaks_fades_and_ruler_on_the_visible_range(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = impulse_wav(dir.path(), 48_000, 192_000, 24_000, 144_000);
+    let (h, view, _) = open_manual(cx).await;
+    import_at_start(cx, h, &view, source).await;
+    let (id, full) = cx.update(|cx| {
+        let app = view.read(cx);
+        let clip = &app.session.clips()[0];
+        (clip.id(), clip.beat_range(app.session.tempo()))
+    });
+    let length = full.end - full.start;
+    let left_fade = format!("fade-handle-In({id:?})");
+    let right_fade = format!("fade-handle-Out({id:?})");
+    act(cx, h, |w, cx| {
+        w.double_click(clip_target(id), cx);
+        w.click_at("edit-ruler", point(px(1.), px(8.)), cx);
+    });
+    wait_for_waveforms(cx, h).await;
+    let unchanged = |app: &FoilApp| {
+        (
+            app.session.revision(),
+            app.session.history().past().len(),
+            app.transport.beat,
+            app.audio_loop(),
+        )
+    };
+    let before = cx.update(|cx| unchanged(view.read(cx)));
+    act(cx, h, |w, cx| {
+        assert_waveform(w, view.read(cx), id, Surface::Edit, IMPULSES);
+        assert!(w.within("edit-lane").find(left_fade.clone()).visible());
+        w.click("audio-edit-zoom-in", cx);
+        w.click("audio-edit-scroll", cx);
+        w.press("home", cx);
+        let rail = w.find("audio-edit-scroll").bounds();
+        w.drag(
+            point(rail.left() + rail.size.width / 4., rail.center().y),
+            point(rail.right() - px(1.), rail.center().y),
+            cx,
+        );
+        w.press("left", cx);
+        assert_eq!(
+            view.read(cx).audio_view.visible(id, full.clone()),
+            (full.start + length * 0.375)..(full.start + length * 0.875),
+        );
+        w.press("end", cx);
+        w.press("f2", cx);
+        assert!(w.try_find("audio-edit-scroll").is_none());
+        w.press("f2", cx);
+        assert_eq!(unchanged(view.read(cx)), before);
+        assert!(w.within("edit-lane").try_find(left_fade.clone()).is_none());
+        assert!(w.within("edit-lane").find(right_fade.clone()).visible());
+    });
+    cx.simulate_window_resize(h, size(px(640.), px(480.)));
+    wait_for_waveforms(cx, h).await;
+    act(cx, h, |w, cx| {
+        assert!(!view.read(cx).layout(w).show_arrange);
+        assert_waveform(
+            w,
+            view.read(cx),
+            id,
+            Surface::Edit,
+            Peak { min: -0.5, max: 0. },
+        );
+
+        let vertical = w.find("edit-waveform-zoom");
+        let position = vertical.bounds().center();
+        let vertical_before = view.read(cx).time.waveform_zoom_db();
+        w.drag(position, position - point(px(0.), px(24.)), cx);
+        assert!(view.read(cx).time.waveform_zoom_db() > vertical_before);
+        let after_drag = view.read(cx).time.waveform_zoom_db();
+        w.press("down", cx);
+        assert!(view.read(cx).time.waveform_zoom_db() < after_drag);
+        assert_eq!(unchanged(view.read(cx)), before);
+
+        w.click("edit-ruler", cx);
+        assert!((view.read(cx).transport.beat - (full.start + length * 0.75)).abs() < 0.125);
+        w.click("audio-edit-fit", cx);
+        assert!(w.within("edit-lane").find(left_fade.clone()).visible());
+        assert_eq!(view.read(cx).audio_view.visible(id, full.clone()), full);
+    });
+    wait_for_waveforms(cx, h).await;
+    act(cx, h, |w, cx| {
+        assert_waveform(w, view.read(cx), id, Surface::Edit, IMPULSES);
+    });
 }
 
 #[gpui_kit::test]

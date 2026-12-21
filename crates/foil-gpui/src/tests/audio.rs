@@ -290,7 +290,7 @@ async fn picker_cancellation_and_invalid_batch_leave_the_empty_project_unchanged
         assert_eq!(app.transport.beat, 0.);
         assert_eq!(app.session.tempo().bpm(), 120);
         assert!(!app.transport.looping && !app.transport.playing);
-        assert!(w.find("browser-foil-piano").visible());
+        assert!(w.find("browser-home-instruments").visible());
         assert_eq!(w.find("play").disabled(), Some(true));
         assert_eq!(w.find("loop").disabled(), Some(true));
         w.press(
@@ -769,8 +769,11 @@ async fn footer_locators_follow_the_loop_range_even_when_loop_is_off(cx: &mut Te
     )
     .await;
     act(cx, h, |w, cx| {
-        assert_eq!(w.find("loop-start-position").value(), Some("001.01.01"));
-        assert_eq!(w.find("loop-end-position").value(), Some("002.01.01"));
+        assert_eq!(
+            w.find("loop-start-position").value(),
+            Some("00001.01.01.00")
+        );
+        assert_eq!(w.find("loop-end-position").value(), Some("00002.01.01.00"));
         w.click("play", cx);
     });
     assert!(render(&mut output, 24_000) > 0.);
@@ -779,8 +782,11 @@ async fn footer_locators_follow_the_loop_range_even_when_loop_is_off(cx: &mut Te
     choose_view(cx, h, "Set loop start").await;
     act(cx, h, |w, cx| {
         assert!(!view.read(cx).transport.looping);
-        assert_eq!(w.find("loop-start-position").value(), Some("001.02.01"));
-        assert_eq!(w.find("loop-end-position").value(), Some("002.01.01"));
+        assert_eq!(
+            w.find("loop-start-position").value(),
+            Some("00001.02.01.00")
+        );
+        assert_eq!(w.find("loop-end-position").value(), Some("00002.01.01.00"));
     });
 }
 
@@ -798,6 +804,8 @@ async fn audio_cursor_follows_consumed_frames_and_stop_keeps_position(cx: &mut T
     awaiting_playback(cx, h, &view, 1.).await;
     act(cx, h, |w, cx| {
         assert_eq!(w.find("elapsed-time").label(), Some("00:00.500"));
+        assert_eq!(w.find("position").value(), Some("00001.02.01.00"));
+        assert_eq!(w.find("timeline-ruler").value(), Some("00001.02.01.00"));
         w.click("stop", cx);
     });
     assert_eq!(render(&mut output, 1024), 0.);
@@ -1382,6 +1390,104 @@ async fn output_panel_applies_only_after_confirmation_and_does_not_resume_playba
 }
 
 #[gpui_kit::test]
+async fn korean_arrange_keeps_track_and_ruler_edges_aligned_across_docks(cx: &mut TestAppContext) {
+    use gpui_kit::component::Theme;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    std::fs::write(
+        &path,
+        r#"{"version":2,"language":"ko","theme":"dark","light":"light","dark":"dark"}"#,
+    )
+    .unwrap();
+    cx.update(|cx| {
+        cx.set_global(crate::preferences::Preferences::load(
+            Some(path),
+            Some("ko"),
+        ))
+    });
+    let (h, view, _) = open_manual(cx).await;
+    cx.simulate_window_resize(h, size(px(1628.), px(1044.)));
+    let (track, revision) = act(cx, h, |w, cx| {
+        assert_eq!(w.find("project-title").label(), Some("제목 없음"));
+        assert!(w.find("browser-home-instruments").visible());
+        for _ in 0..3 {
+            w.click("add-audio-track", cx);
+        }
+        let app = view.read(cx);
+        let third = app
+            .session
+            .channels()
+            .iter()
+            .filter(|c| c.id().is_source())
+            .nth(2)
+            .unwrap()
+            .id();
+        assert_eq!(app.selected, third);
+        (third, app.session.revision())
+    });
+    act(cx, h, |w, cx| {
+        w.click("track-height", cx);
+        super::responsive::select_menu_item(w, cx, "극소");
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_none())
+        .await;
+    act(cx, h, |w, cx| {
+        w.press("f4", cx);
+        assert!(w.find(format!("inspector-channel-{track:?}")).visible());
+        w.press("f3", cx);
+        assert!(w.find("mixer-bank").visible());
+        w.press("f2", cx);
+        assert!(w.find("edit-track-select").visible());
+        assert!(w.try_find("audio-edit-zoom").is_none());
+        w.press("f2", cx);
+    });
+    for (scale, rem, dark) in [
+        (1., 16., true),
+        (2., 18., false),
+        (2., 16., true),
+        (1., 18., false),
+    ] {
+        cx.simulate_window_scale_factor_change(h, scale);
+        cx.update(|cx| {
+            crate::theme::change(dark, cx);
+            Theme::update(cx, |theme| theme.font_size = px(rem));
+        });
+        for (width, height) in [(640., 480.), (1280., 800.), (1628., 1044.)] {
+            cx.simulate_window_resize(h, size(px(width), px(height)));
+            act(cx, h, |w, cx| {
+                let app = view.read(cx);
+                assert_eq!(app.selected, track);
+                assert_eq!(app.session.revision(), revision);
+                let ruler = w.find("timeline-ruler").bounds();
+                let lane = w.find(format!("timeline-lane-{track:?}")).bounds();
+                let header = w.find(format!("timeline-header-{track:?}")).bounds();
+                assert_eq!(ruler.left(), lane.left());
+                assert_eq!(ruler.right(), lane.right());
+                assert_eq!(header.right(), lane.left());
+                let options = w.find("arrange-track-options").bounds();
+                let list = w.find("arrange-track-list").bounds();
+                let add = w.find("add-audio-track").bounds();
+                assert!(options.right() <= list.left() && list.right() <= add.left());
+                assert!(add.right() <= ruler.left());
+                assert!(w.try_find("panic").is_none());
+                assert!(w.try_find("resume-output").is_none());
+                for id in ["view", "project-menu", "import-wav"] {
+                    let command = w.find(id);
+                    assert!(
+                        command.visible() && command.bounds().right() <= px(width),
+                        "{id}"
+                    );
+                }
+                if app.layout(w).inline_snap() {
+                    assert!(w.find("arrange-follow").visible());
+                }
+            });
+        }
+    }
+}
+
+#[gpui_kit::test]
 async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
     cx: &mut TestAppContext,
 ) {
@@ -1445,7 +1551,8 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
                 w.click("loop", cx);
                 assert!(!view.read(cx).transport.looping);
                 w.click("play", cx);
-                w.click("panic", cx);
+                w.press("ctrl-shift-.", cx);
+                assert!(w.try_find("panic").is_none());
                 assert!(view.read(cx).audio.as_ref().unwrap().status.panic_latched);
                 assert!(!view.read(cx).transport.playing);
                 for id in [
@@ -1457,7 +1564,6 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
                     "record",
                     "loop",
                     "tempo",
-                    "panic",
                     "resume-output",
                 ] {
                     let button = w.find(id);
@@ -2117,8 +2223,36 @@ async fn paging_past_a_focused_clip_keeps_shortcuts_and_manual_pan_suspends_foll
             w.find("timeline-overview").value(),
             Some(first_page.as_str())
         );
-        w.press("space", cx);
+        let state = |cx: &App| {
+            let app = view.read(cx);
+            (
+                app.transport.beat,
+                app.loop_region(),
+                app.session.history().past().len(),
+            )
+        };
+        let before = state(cx);
+        assert!(!view.read(cx).follow_active());
+        w.click("arrange-follow", cx);
+        assert!(view.read(cx).follow_active());
+        assert_eq!(
+            w.find("timeline-overview").value(),
+            Some(next_page.as_str())
+        );
+        w.click("arrange-follow", cx);
+        assert!(!view.read(cx).follow_active());
+        assert_eq!(state(cx), before);
+        w.click("stop", cx);
         assert!(!view.read(cx).transport.playing);
+        assert!(!view.read(cx).follow_active());
+        w.click("play", cx);
+        assert!(!view.read(cx).follow_active());
+        w.click("stop", cx);
+        w.click("arrange-follow", cx);
+        assert!(view.read(cx).follow_active());
+        assert_eq!(state(cx), before);
+        tab_to(w, cx, "timeline-ruler");
+        w.press("pageup", cx);
     });
     assert_eq!(render(&mut output, 1024), 0.);
     act(cx, h, |w, cx| w.press("space", cx));

@@ -306,6 +306,7 @@ pub(super) struct Files {
     selected_ix: Option<usize>,
     visible: bool,
     focus: FocusHandle,
+    choose_folder_focus: FocusHandle,
     scan: Job,
     probe: Job,
     picker: Job,
@@ -373,6 +374,7 @@ impl Files {
             selected_ix: None,
             visible: false,
             focus: cx.focus_handle().tab_stop(true),
+            choose_folder_focus: cx.focus_handle().tab_stop(true),
             scan: Job::default(),
             probe: Job::default(),
             picker: Job::default(),
@@ -408,6 +410,10 @@ impl Files {
 
     fn selected(&self) -> Option<&FileRow> {
         self.selected_ix.and_then(|ix| self.row(ix))
+    }
+
+    pub(super) fn folder_search_focus(&self) -> Option<&FocusHandle> {
+        self.root.is_none().then_some(&self.choose_folder_focus)
     }
 
     fn clear_source(&mut self) {
@@ -479,7 +485,10 @@ impl FoilApp {
     pub(crate) fn replace_browser_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hide_browser_files(cx);
         self.reset_effects_project();
-        self.browser.files.clear_source();
+        let files = &mut self.browser.files;
+        files.selected = None;
+        files.selected_ix = None;
+        files.clear_source();
         for tab in &mut self.browser.tabs {
             tab.selected = None;
         }
@@ -623,6 +632,8 @@ impl FoilApp {
     ) {
         self.stop_browser_preview(cx);
         let files = &mut self.browser.files;
+        let resume_search =
+            files.root.is_none() && self.browser.tabs[BrowserTab::Files as usize].search_open;
         let path = Arc::clone(&files.locations[ix].path);
         let open = !(toggle && files.active_location == Some(ix));
         files.scan.cancel();
@@ -640,6 +651,9 @@ impl FoilApp {
             .scroll_to_item(ix, ScrollStrategy::Nearest);
         if open {
             self.scan_browser_files(window, cx);
+            if resume_search {
+                self.browser.focus(window, cx);
+            }
         } else {
             cx.notify();
         }
@@ -1124,6 +1138,7 @@ impl FoilApp {
             .child(crumb.overflow_hidden())
             .child(
                 browser_icon_button("browser-choose-folder", copy::CHOOSE.text(cx), cx)
+                    .track_focus(&files.choose_folder_focus)
                     .child(StudioIcon::Folder.icon().size(unit(16.)))
                     .disabled(self.browser_picker_open() || self.import.busy())
                     .on_click(

@@ -276,6 +276,15 @@ impl ManualOutput {
             .input_open_fails = fails;
     }
 
+    /// Hot-unplugs the alternate synthetic output and publishes the new device catalog.
+    pub fn disconnect_secondary_output(&mut self) {
+        let mut control = self.control.lock().unwrap_or_else(|err| err.into_inner());
+        control.backend.catalog.devices.truncate(1);
+        let request = self.mailbox.read(|request| request.clone());
+        control.refresh(u64::MAX);
+        control.observe(&request, None);
+    }
+
     #[cfg(test)]
     pub(crate) fn disconnect_output(&mut self) {
         let control = self.control.lock().unwrap_or_else(|err| err.into_inner());

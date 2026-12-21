@@ -669,10 +669,15 @@ impl FoilApp {
             geometry.wave.size.width.into(),
         );
         let beat = axis.beat_at((position.x - geometry.wave.left()).into());
-        let snapped = geometry.view.snap_beat(beat, bypass).max(0.);
+        let view = geometry.view;
+        let snapped = if view.snap_enabled && !bypass {
+            view.grid.snap_beat(beat)
+        } else {
+            beat
+        };
         self.session
             .tempo()
-            .time_at(snapped)
+            .time_at(snapped.max(0.))
             .ok()
             .map(|time| time.clamp(take.start, take.end))
     }
@@ -1121,7 +1126,7 @@ impl FoilApp {
                     .key_context("FoilTakes")
                     .on_action(cx.listener(|app, grid: &SetGrid, window, cx| {
                         if app.music_pointer_allowed(cx) {
-                            app.set_grid(grid.grid, cx);
+                            app.set_grid(grid.grid, window, cx);
                             app.takes.focus.focus(window, cx);
                         }
                         cx.stop_propagation();

@@ -42,6 +42,7 @@ pub(crate) const PIANO_KEY_ROW: f32 = 8.;
 pub(crate) const PIANO_CONTROLLER_HEIGHT: f32 = 60.;
 pub(crate) const PIANO_CONTROLLER_FRACTION: f32 = 0.24;
 pub(crate) const PIANO_CONTROLLER_TAB_HEIGHT: f32 = 18.;
+pub(crate) const PIANO_LANE_TABS_MIN_WIDTH: f32 = 360.;
 pub(crate) const BROWSER_TAB_WIDTH: f32 = 33.5;
 pub(crate) const BROWSER_TAB_GAP: f32 = 5.5;
 pub(crate) const BROWSER_SEARCH_HEIGHT: f32 = 28.;

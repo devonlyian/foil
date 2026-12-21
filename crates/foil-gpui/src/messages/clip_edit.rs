@@ -13,6 +13,12 @@ pub(crate) const SPLIT: Message = Message::new("Split", "나누기");
 pub(crate) const ERASER: Message = Message::new("Eraser", "지우개");
 pub(crate) const PAINT: Message = Message::new("Paint", "그리기");
 pub(crate) const GRID_SIZE: Message = Message::new("Grid size", "그리드 간격");
+pub(crate) const RULER_UNIT: Message = Message::new("Ruler", "눈금자");
+pub(crate) const BARS: Message = Message::new("Bars", "마디");
+pub(crate) const SECONDS: Message = Message::new("Seconds", "초");
+pub(crate) const SNAP_MODE: Message = Message::new("Snap mode", "스냅 기준");
+pub(crate) const GRID: Message = Message::new("Grid", "격자");
+pub(crate) const ADAPTIVE: Message = Message::new("Adaptive", "어댑티브");
 pub(crate) const TRACK_HEIGHT: Message = Message::new("Track height", "트랙 높이");
 pub(crate) const TRACK_ACTIONS: Message = Message::new("Track actions", "트랙 작업");
 pub(crate) const SPLIT_AT_CURSOR: Message = Message::new("Split at cursor", "커서 위치에서 나누기");
@@ -65,6 +71,15 @@ pub(crate) fn track_height(locale: Locale, size: &str) -> String {
 
 pub(crate) fn actions(locale: Locale, tool: &str) -> String {
     sentence!(locale, "Clip actions · {tool}", "클립 작업 · {tool}")
+}
+
+pub(crate) fn snap_mode(locale: Locale, adaptive: bool, grid: Grid) -> String {
+    let fraction = grid.label();
+    if adaptive {
+        sentence!(locale, "Adaptive · {fraction}", "어댑티브 · {fraction}")
+    } else {
+        sentence!(locale, "Grid · {fraction}", "격자 · {fraction}")
+    }
 }
 
 pub(crate) fn compact_tool(locale: Locale, tool: &str, snap: Option<Grid>) -> String {

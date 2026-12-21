@@ -78,6 +78,8 @@ studio_icons! {
     AudioTrack => "audio-track",
     TrackMonitor => "track-monitor",
     Settings => "settings",
+    Follow => "follow",
+    TrackList => "track-list",
 }
 
 pub(crate) struct FoilAssets;

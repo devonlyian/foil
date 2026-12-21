@@ -338,12 +338,20 @@ impl FoilApp {
         self.recording.draft = None;
         self.recording.monitor = None;
         self.recording.report_open = false;
-        let restore = self
-            .recording
-            .restore
-            .take()
-            .filter(|focus| focus.is_rendered(window));
-        restore.as_ref().unwrap_or(&self.focus).focus(window, cx);
+        match self.recording.restore.take() {
+            Some(restore) if restore.is_rendered(window) => restore.focus(window, cx),
+            Some(restore) => {
+                // The output button is disabled while recording setup is open.
+                self.focus.focus(window, cx);
+                let fallback = self.focus.clone();
+                window.on_next_frame(move |window, cx| {
+                    if fallback.is_focused(window) && restore.is_rendered(window) {
+                        restore.focus(window, cx);
+                    }
+                });
+            }
+            None => self.focus.focus(window, cx),
+        }
         cx.notify();
         true
     }

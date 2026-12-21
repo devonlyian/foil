@@ -1,23 +1,24 @@
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 use foil_project::{
     review::{Row, Status},
     session::{BARS, Channel, ChannelId, Clip, ClipId, Command, Material, Param, RANGE, Session},
-    time::{MIDI_PPQ, Time},
+    time::{MIDI_PPQ, TICKS_PER_SECOND, TempoMap, Time},
 };
 
 use gpui_kit::{
     component::{
         Disableable, Selectable,
         button::Button,
-        menu::{ContextMenuExt, DropdownMenu as _, PopupMenuItem},
+        menu::{ContextMenuExt, DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::Scrollbar,
     },
     prelude::*,
@@ -27,7 +28,7 @@ use gpui_kit::{
 use crate::{
     adjustment::Site,
     app_assets::StudioIcon,
-    arrange::{FoilApp, button, column, row},
+    arrange::{FoilApp, Inspector, Overview, button, column, row, toolbar_icon_button},
     browser::InstrumentDrag,
     clip_edit::{ToggleClipSelection, Tool, menu::tool_menu},
     editor::material,
@@ -37,9 +38,10 @@ use crate::{
         RULER_STRIP_HEIGHT, RULER_TICKS_HEIGHT,
     },
     messages::{
-        clip_edit as edit_copy, editor as piano_copy, import as import_copy, recording as rec,
-        timeline as m,
+        self, clip_edit as edit_copy, editor as piano_copy, import as import_copy,
+        recording as rec, timeline as m, transport::elapsed_time,
     },
+    recording::RecordingSetup,
     theme::{CAPTION_SIZE, MONO, Palette, RULER_TEXT_SIZE, palette, unit},
     waveforms::WaveSpan,
 };
@@ -57,6 +59,59 @@ const HEADER_CONTROL_WIDTH: f32 = 23.;
 const HEADER_ROW_HEIGHT: f32 = 22.;
 const HEADER_ROUTING_WIDTH: f32 = 132.;
 const HEADER_INLINE_MIN_WIDTH: f32 = 208.;
+
+pub(crate) fn source_track_menu(
+    mut menu: PopupMenu,
+    view: WeakEntity<FoilApp>,
+    cx: &App,
+) -> PopupMenu {
+    let Some(app) = view.upgrade() else {
+        return menu;
+    };
+    let app = app.read(cx);
+    let channels = app.session.channels();
+    let mut names = HashMap::new();
+    for channel in channels.iter().filter(|channel| channel.id().is_source()) {
+        *names.entry(channel.name()).or_insert(0usize) += 1;
+    }
+    if names.is_empty() {
+        return menu.item(PopupMenuItem::new(m::NO_SOURCE_TRACKS.text(cx)).disabled(true));
+    }
+
+    let origin = app.session.origin();
+    for (ix, channel) in channels.iter().enumerate() {
+        let id = channel.id();
+        if !id.is_source() {
+            continue;
+        }
+        let name = if names[channel.name()] > 1 {
+            format!("{} · {}", ix + 1, channel.name()).into()
+        } else {
+            SharedString::from(channel.shared_name())
+        };
+        let view = view.clone();
+        menu = menu.item(
+            PopupMenuItem::new(name)
+                .checked(app.selected == id)
+                .on_click(move |_, window, cx| {
+                    view.update(cx, |app, cx| {
+                        if app.session.origin() == origin
+                            && app.session.channel(id).is_some()
+                            && (app.session.is_demo() || app.music_pointer_allowed(cx))
+                        {
+                            app.select_channel(id, window, cx);
+                            app.reveal_timeline_channel(id, window);
+                            app.reveal_mix_channel(id, window);
+                            app.refresh_waveforms(window);
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                }),
+        );
+    }
+    menu.scrollable(true)
+}
 
 #[derive(Clone, Copy)]
 struct TrackHeaderLayout {
@@ -147,6 +202,11 @@ impl Grid {
             Self::ThirtySecond => "1/32",
             Self::SixtyFourth => "1/64",
         }
+    }
+
+    pub(crate) fn snap_beat(self, beat: f64) -> f64 {
+        let step = self.beats();
+        (beat / step + 0.5).floor() * step
     }
 
     pub(crate) fn snap_pulse(self, absolute: i128) -> i128 {
@@ -250,12 +310,21 @@ impl TimeAxis {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RulerUnit {
+    #[default]
+    Bars,
+    Seconds,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Viewport {
     pub(crate) first: f64,
     pub(crate) span: f64,
     pub(crate) snap_enabled: bool,
     pub(crate) grid: Grid,
+    pub(crate) ruler_unit: RulerUnit,
+    pub(crate) adaptive_grid: Option<Grid>,
     zoomed: bool,
     manual: bool,
     demo: bool,
@@ -280,6 +349,8 @@ impl Viewport {
             },
             snap_enabled: true,
             grid: Grid::default(),
+            ruler_unit: RulerUnit::default(),
+            adaptive_grid: None,
             zoomed: false,
             manual: false,
             demo,
@@ -303,10 +374,28 @@ impl Viewport {
         if self.demo { SONG_END } else { self.pan_end() }
     }
 
+    pub(crate) fn arrange_grid(self) -> Grid {
+        self.adaptive_grid.unwrap_or(self.grid)
+    }
+
+    fn refresh_adaptive_grid(&mut self, width: f32) {
+        if self.adaptive_grid.is_some() {
+            self.adaptive_grid = Some(
+                Grid::ALL
+                    .into_iter()
+                    .rev()
+                    .find(|grid| {
+                        grid.pulses() >= self.grid.pulses()
+                            && grid.beats() * f64::from(width) / self.span >= 8.
+                    })
+                    .unwrap_or(Grid::Whole),
+            );
+        }
+    }
+
     pub(crate) fn snap_beat(self, beat: f64, bypass: bool) -> f64 {
         if self.snap_enabled && !bypass {
-            let step = self.grid.beats();
-            (beat / step + 0.5).floor() * step
+            self.arrange_grid().snap_beat(beat)
         } else {
             beat
         }
@@ -318,7 +407,7 @@ impl Viewport {
 
     fn step_cursor(self, beat: f64, later: bool) -> f64 {
         let next = if self.snap_enabled {
-            self.grid.next_beat(beat, later)
+            self.arrange_grid().next_beat(beat, later)
         } else {
             beat + if later { 1. } else { -1. } / MIDI_PPQ as f64
         };
@@ -335,6 +424,7 @@ impl Viewport {
             self.first = default.first;
             self.span = default.span;
         }
+        self.refresh_adaptive_grid(width);
     }
 
     pub(crate) fn zoom_available(self, direction: i32) -> bool {
@@ -667,6 +757,10 @@ impl Timeline {
         }
     }
 
+    pub(crate) fn waveform_zoom_db(&self) -> f32 {
+        self.chrome.waveform_zoom_db()
+    }
+
     pub(crate) fn tracks(&self) -> &[ChannelId] {
         &self.order
     }
@@ -746,6 +840,10 @@ impl Timeline {
 
     pub(crate) fn resize(&mut self, wide: bool, width: f32) {
         self.viewport.resize(wide, width);
+    }
+
+    pub(crate) fn refresh_adaptive_grid(&mut self, width: f32) {
+        self.viewport.refresh_adaptive_grid(width);
     }
 
     pub(crate) fn viewport(&self) -> Viewport {
@@ -911,10 +1009,38 @@ impl FoilApp {
         self.snap_changed(cx);
     }
 
-    pub(crate) fn set_grid(&mut self, grid: Grid, cx: &mut Context<Self>) {
+    pub(crate) fn set_grid(&mut self, grid: Grid, window: &Window, cx: &mut Context<Self>) {
         if self.time.viewport.grid != grid {
             self.time.viewport.grid = grid;
+            self.refresh_arrange_snap(window);
             self.snap_changed(cx);
+        }
+    }
+
+    pub(crate) fn set_ruler_unit(&mut self, unit: RulerUnit, cx: &mut Context<Self>) {
+        if self.time.viewport.ruler_unit != unit {
+            self.time.viewport.ruler_unit = unit;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_adaptive_snap(
+        &mut self,
+        enabled: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.time.viewport.adaptive_grid.is_some() != enabled {
+            self.time.viewport.adaptive_grid = enabled.then_some(self.time.viewport.grid);
+            self.refresh_arrange_snap(window);
+            self.snap_changed(cx);
+        }
+    }
+
+    fn refresh_arrange_snap(&mut self, window: &Window) {
+        if self.time.viewport.adaptive_grid.is_some() {
+            self.time
+                .refresh_adaptive_grid(self.layout(window).timeline);
         }
     }
 
@@ -968,6 +1094,7 @@ impl FoilApp {
     }
 
     fn timeline_zoom_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.refresh_arrange_snap(window);
         let notified = self.cancel_clip_gesture(cx);
         if let Some(audio) = &mut self.audio {
             audio.follow = false;
@@ -1172,7 +1299,8 @@ impl FoilApp {
                         let beat = drag.axis.beat_at(
                             (event.position.x - app.time.ruler_bounds.get().left()).into(),
                         );
-                        app.seek(app.time.viewport.snapped(beat), cx);
+                        let beat = drag.viewport.snap_beat(beat, event.modifiers.alt);
+                        app.seek(beat.clamp(0., drag.viewport.pan_end()), cx);
                     }
                     cx.stop_propagation();
                 });
@@ -1551,12 +1679,16 @@ impl FoilApp {
         if l.show_dock && self.panels.dock == Some(crate::layout::Dock::Edit) {
             if self.showing_takes() {
                 self.demand_take_waveforms(l, window, &mut views);
-            } else if let Some(clip) = self.selected_clip() {
-                let beats = clip.beat_range(tempo);
+            } else if let Some(clip) = self
+                .selected_clip()
+                .filter(|clip| matches!(clip.material(), Material::Wav(_)))
+            {
+                let full = clip.beat_range(tempo);
+                let visible = self.audio_view.visible(clip.id(), full.clone());
                 views.extend(WaveSpan::new(
                     clip,
-                    &beats,
-                    beats.clone(),
+                    &full,
+                    visible,
                     to_device(l.dock_width - crate::editor::gutter(l.dock_width)),
                 ));
             }
@@ -1646,6 +1778,77 @@ impl FoilApp {
         }
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn arrange_track_controls(
+        &self,
+        layout: Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let demo = self.session.is_demo();
+        let busy = self.recording_busy();
+        let view = cx.weak_entity();
+        let picker = window
+            .use_keyed_state("arrange-track-list-focus", cx, |_, cx| {
+                cx.focus_handle().tab_stop(true)
+            })
+            .read(cx)
+            .clone();
+        let settings = toolbar_icon_button(
+            "arrange-track-options",
+            StudioIcon::Settings,
+            m::TRACK_OPTIONS.text(cx),
+            cx,
+        )
+        .h_6()
+        .tab_stop(true)
+        .dropdown_menu(move |menu, _, cx| {
+            let menu = menu
+                .menu_with_check(
+                    messages::INSPECTOR.text(cx),
+                    layout.show_inspector,
+                    Box::new(Inspector),
+                )
+                .menu_with_check(
+                    messages::OVERVIEW.text(cx),
+                    layout.overview > 0.,
+                    Box::new(Overview),
+                );
+            if demo {
+                menu
+            } else {
+                menu.menu_with_enable(rec::SETUP.text(cx), Box::new(RecordingSetup), !busy)
+            }
+        });
+        row()
+            .flex_1()
+            .min_h_0()
+            .justify_between()
+            .px_1()
+            .bg(palette(cx).header)
+            .child(settings)
+            .child(
+                row()
+                    .flex_none()
+                    .gap_1()
+                    .child(
+                        toolbar_icon_button(
+                            "arrange-track-list",
+                            StudioIcon::TrackList,
+                            m::TRACK_LIST.text(cx),
+                            cx,
+                        )
+                        .h_6()
+                        .track_focus(&picker)
+                        .dropdown_menu(move |menu, _, cx| {
+                            source_track_menu(menu.action_context(picker.clone()), view.clone(), cx)
+                        }),
+                    )
+                    .when(!demo, |r| r.child(self.arrange_add_track(cx))),
+            )
+            .into_any_element()
+    }
+
     pub(crate) fn timeline(
         &self,
         l: Layout,
@@ -1671,15 +1874,7 @@ impl FoilApp {
                     .border_r_1()
                     .border_color(p.gutter_edge)
                     .child(div().h(px(1.)).flex_none().bg(p.header_edge))
-                    .child(
-                        row()
-                            .flex_1()
-                            .min_h_0()
-                            .justify_end()
-                            .px_1()
-                            .bg(p.header)
-                            .when(!demo, |r| r.child(self.arrange_add_track(cx))),
-                    )
+                    .child(self.arrange_track_controls(l, window, cx))
                     .child(
                         div()
                             .h(unit(RULER_RULE_HEIGHT))
@@ -2440,31 +2635,52 @@ impl FoilApp {
                     .child(title)
             });
         let demo = self.session.is_demo();
+        let tempo = *self.session.tempo();
+        let seconds = self.time.viewport.ruler_unit == RulerUnit::Seconds;
         let step = axis.bar_step(demo);
         let leading_bar = (axis.first / step).floor() * step;
         let partial_demo_bar = (demo && leading_bar < axis.first).then_some(leading_bar);
-        let numbers = partial_demo_bar
+        let bars = (!seconds)
+            .then(|| partial_demo_bar.into_iter().chain(axis.grid_ticks(step)))
             .into_iter()
-            .chain(axis.grid_ticks(step))
+            .flatten()
             .map(|beat| {
-                let (left, width) =
-                    axis.interval(beat.max(axis.first), (beat + step).min(axis.last()));
-                let bar = (beat / BEATS_PER_BAR) as u64;
-                div()
-                    .absolute()
-                    .left(left)
-                    .w(width)
-                    .h_full()
-                    .pl_1()
-                    .pt(unit(RULER_TEXT_TOP))
-                    .overflow_hidden()
-                    .text_size(RULER_TEXT_SIZE)
-                    .text_color(p.text)
-                    .child((bar + 1).to_string())
+                (
+                    beat.max(axis.first),
+                    (beat + step).min(axis.last()),
+                    ((beat / BEATS_PER_BAR) as u64 + 1).to_string(),
+                )
             });
+        let clock = seconds
+            .then(|| seconds_ticks(axis, tempo))
+            .into_iter()
+            .flatten()
+            .map(|(beat, next, millis)| {
+                (
+                    beat,
+                    next.min(axis.last()),
+                    elapsed_time(Duration::from_millis(millis)),
+                )
+            });
+        let numbers = bars.chain(clock).map(|(first, last, label)| {
+            let (left, width) = axis.interval(first, last);
+            div()
+                .absolute()
+                .left(left)
+                .w(width)
+                .h_full()
+                .pl_1()
+                .pt(unit(RULER_TEXT_TOP))
+                .overflow_hidden()
+                .text_size(RULER_TEXT_SIZE)
+                .text_color(p.text)
+                .child(label)
+        });
         // Studio Pro labels every beat as `bar.beat` once a beat is wide enough to hold it.
         let beat_width = f64::from(axis.width) / axis.span;
-        let beat_labels = (!demo && step == BEATS_PER_BAR && beat_width >= RULER_BEAT_LABEL_MIN)
+        let show_beat_labels =
+            !seconds && !demo && step == BEATS_PER_BAR && beat_width >= RULER_BEAT_LABEL_MIN;
+        let beat_labels = show_beat_labels
             .then(|| {
                 axis.grid_ticks(1.)
                     .filter(|beat| beat % BEATS_PER_BAR != 0.)
@@ -2491,7 +2707,17 @@ impl FoilApp {
         let focus = self.time.ruler.clone();
         let loop_beats = self.loop_beats();
         let beat = self.transport.beat;
+        let position = crate::messages::transport::musical_position(*self.session.tempo(), beat)
+            .map_or_else(|| "—".into(), SharedString::from);
         let view = self.time.viewport;
+        let position = if seconds {
+            tempo.time_at(beat).ok().map_or_else(
+                || "—".into(),
+                |time| elapsed_time(Duration::from_secs_f64(time.seconds())).into(),
+            )
+        } else {
+            position
+        };
         column()
             .w_full()
             .h(unit(RULER_HEIGHT))
@@ -2524,7 +2750,7 @@ impl FoilApp {
                     .role(Role::Slider)
                     .aria_label(m::RULER.text(cx))
                     .aria_description(m::RULER_SEEK.text(cx))
-                    .aria_value(format!("{beat:.2}"))
+                    .aria_value(position)
                     .on_action(cx.listener(|app, _: &SeekEarlier, _, cx| {
                         app.seek(app.time.viewport.step_cursor(app.transport.beat, false), cx)
                     }))
@@ -2562,9 +2788,23 @@ impl FoilApp {
                             move |bounds, _, _| measured.set(bounds),
                             move |bounds, _, window, _| {
                                 paint_grid(bounds, view, loop_beats.as_ref(), true, p, window);
-                                let axis = axis.for_bounds(bounds);
+                                let painted_axis = axis.for_bounds(bounds);
+                                let h = f32::from(bounds.size.height);
+                                if seconds {
+                                    for (tick, _, _) in seconds_ticks(axis, tempo) {
+                                        rect(
+                                            window,
+                                            bounds,
+                                            painted_axis.x(tick),
+                                            h - 8.,
+                                            1.,
+                                            8.,
+                                            p.secondary,
+                                        );
+                                    }
+                                }
+                                let axis = painted_axis;
                                 if axis.contains(beat) {
-                                    let h = f32::from(bounds.size.height);
                                     rect(
                                         window,
                                         bounds,
@@ -3283,8 +3523,9 @@ impl FoilApp {
             .id(timeline_id("timeline-lane", id))
             .test_support()
             .relative()
-            .min_w_0()
-            .flex_1()
+            // Use the ruler's width rather than the rounded remainder of a scroll row.
+            .w(unit(axis.width))
+            .flex_none()
             .h_full()
             .overflow_hidden()
             .when(self.selected == id, |d| d.bg(p.selected.opacity(0.18)))
@@ -3471,7 +3712,7 @@ impl FoilApp {
                 visible_start..visible_end,
                 value,
                 span,
-                self.time.chrome.waveform_zoom_db(),
+                self.time.waveform_zoom_db(),
                 None,
                 cx,
             )
@@ -3732,6 +3973,44 @@ fn rect(window: &mut Window, bounds: Bounds<Pixels>, x: f32, y: f32, w: f32, h: 
     }
 }
 
+/// Tick labels and paint share the same zero-based clock grid.
+fn seconds_ticks(axis: TimeAxis, tempo: TempoMap) -> impl Iterator<Item = (f64, f64, u64)> {
+    const TICKS_PER_MILLISECOND: u64 = TICKS_PER_SECOND / 1000;
+    const MIN_TIME_TICK_SPACING: f64 = 80.;
+
+    let range = (|| {
+        if axis.width <= 0. {
+            return None;
+        }
+        let first = tempo.time_at(axis.first).ok()?.ticks();
+        let end = tempo.time_at(axis.last()).ok()?.ticks();
+        if first >= end {
+            return None;
+        }
+        let needed_ms = (end - first) as f64 / TICKS_PER_MILLISECOND as f64 * MIN_TIME_TICK_SPACING
+            / f64::from(axis.width);
+        let base = 10_f64.powf(needed_ms.max(1.).log10().floor());
+        let step_ms = [1., 2., 5., 10.]
+            .into_iter()
+            .map(|multiple| multiple * base)
+            .find(|&interval| interval >= needed_ms)? as u64;
+        let first_ms = first.div_ceil(TICKS_PER_MILLISECOND);
+        let end_ms = end.div_ceil(TICKS_PER_MILLISECOND);
+        Some((
+            first_ms.div_ceil(step_ms)..end_ms.div_ceil(step_ms),
+            step_ms,
+        ))
+    })();
+    range.into_iter().flat_map(move |(ticks, step_ms)| {
+        ticks.filter_map(move |index| {
+            let millis = index * step_ms;
+            let beat = tempo.beat_at(Time::from_ticks(millis * TICKS_PER_MILLISECOND));
+            let next = beat + step_ms as f64 / 1000. * f64::from(tempo.bpm()) / 60.;
+            axis.contains(beat).then_some((beat, next, millis))
+        })
+    })
+}
+
 fn paint_grid(
     bounds: Bounds<Pixels>,
     view: Viewport,
@@ -3741,11 +4020,6 @@ fn paint_grid(
     window: &mut Window,
 ) {
     let axis = view.axis(bounds.size.width.into());
-    let tick_step = if view.demo {
-        view.grid.beats().min(1.)
-    } else {
-        axis.grid_step(view.grid.beats(), 8.)
-    };
     let h = f32::from(bounds.size.height);
     if let Some(range) = loop_beats.filter(|range| axis.intersects(range.start, range.end)) {
         let start = axis.x(range.start.max(axis.first));
@@ -3777,6 +4051,15 @@ fn paint_grid(
             }
         }
     }
+    if ruler && view.ruler_unit == RulerUnit::Seconds {
+        return;
+    }
+    let grid = view.arrange_grid().beats();
+    let tick_step = if view.demo {
+        grid.min(1.)
+    } else {
+        axis.grid_step(grid, 8.)
+    };
     for beat in axis
         .grid_ticks(tick_step)
         .filter(|beat| beat % BEATS_PER_BAR != 0.)
@@ -3926,7 +4209,7 @@ fn paint_overview(app: &FoilApp, bounds: Bounds<Pixels>, p: Palette, window: &mu
 
 #[cfg(test)]
 mod tests {
-    use super::{DETAIL_END, Grid, TimeAxis, Viewport, wheel_zoom_steps};
+    use super::{DETAIL_END, Grid, TempoMap, TimeAxis, Viewport, seconds_ticks, wheel_zoom_steps};
 
     #[test]
     fn loop_and_playhead_share_the_axis_at_both_opening_sizes() {
@@ -4031,7 +4314,7 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_grid_stays_on_song_origin_without_changing_snap() {
+    fn display_grid_stays_on_song_origin_without_coarsening_fixed_snap() {
         let mut view = Viewport::for_mode(false, false, 1600.);
         view.play_end = 1000.;
         view.zoom_at(0., 512.);
@@ -4053,6 +4336,50 @@ mod tests {
         assert_eq!(view.snap_beat(8.125, true), 8.125);
         assert_eq!(view.snapped(-0.125), 0.);
         assert_eq!(view.snapped(view.pan_end() + 3.), view.pan_end());
+    }
+
+    #[test]
+    fn adaptive_snap_coarsens_at_zoom_without_overwriting_manual_grid() {
+        let mut view = Viewport::for_mode(false, false, 800.);
+        view.adaptive_grid = Some(view.grid);
+        view.resize(false, 800.);
+        assert_eq!(view.snap_beat(0.24, false), 0.25);
+
+        view.zoom_at(0., 40.);
+        view.refresh_adaptive_grid(800.);
+        assert_eq!(view.snap_beat(0.24, false), 0.);
+        assert_eq!(view.step_cursor(0., true), 0.5);
+        assert_eq!(view.snap_beat(0.24, true), 0.24);
+        assert_eq!(view.grid.snap_beat(0.24), 0.25);
+
+        view.grid = Grid::Quarter;
+        view.refresh_adaptive_grid(800.);
+        assert_eq!(view.step_cursor(0., true), 1.);
+        view.refresh_adaptive_grid(1.);
+        assert_eq!(view.step_cursor(0., true), 4.);
+        view.adaptive_grid = None;
+        assert_eq!(view.step_cursor(0., true), 1.);
+    }
+
+    #[test]
+    fn clock_ticks_are_anchored_to_zero_and_exclude_the_right_edge() {
+        let tempo = TempoMap::audio();
+        let axis = TimeAxis::new(1.5, 4.5, 225.);
+        let ticks: Vec<_> = seconds_ticks(axis, tempo)
+            .map(|(beat, _, millis)| (beat, millis))
+            .collect();
+        assert_eq!(ticks, [(2., 1000), (4., 2000)]);
+        assert_eq!(axis.x(ticks[0].0), 25.);
+        let narrow = TimeAxis::new(1.5, 4.5, 100.);
+        assert_eq!(seconds_ticks(narrow, tempo).next(), Some((4., 8., 2000)));
+        let zoomed = TimeAxis::new(0., 0.004, 1600.);
+        assert_eq!(seconds_ticks(zoomed, tempo).count(), 2);
+        for axis in [
+            TimeAxis::new(1.5, 4.5, 0.),
+            TimeAxis::new(f64::MAX, 1., 200.),
+        ] {
+            assert!(seconds_ticks(axis, tempo).next().is_none());
+        }
     }
 
     #[test]

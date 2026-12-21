@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     layout::{BROWSER_INFO_HEIGHT, BROWSER_INSET, BROWSER_ROW_HEIGHT},
-    messages::{Notice, mixer as m},
+    messages::{Message, Notice, mixer as m},
     theme::{palette, unit},
 };
 use foil_audio::{
@@ -26,7 +26,37 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    sync::Arc,
+};
+
+mod filters;
+#[cfg(test)]
+mod tests;
+
+const EFFECT_TYPES: [u32; 2] = [u32::from_be_bytes(*b"aufx"), u32::from_be_bytes(*b"aumf")];
+const RECENT_LIMIT: usize = 16;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum EffectCollection {
+    #[default]
+    All,
+    Favorites,
+    Recent,
+}
+
+impl EffectCollection {
+    const ALL: [Self; 3] = [Self::All, Self::Favorites, Self::Recent];
+
+    fn label(self) -> Message {
+        match self {
+            Self::All => copy::ALL,
+            Self::Favorites => m::EFFECT_FAVORITES,
+            Self::Recent => m::EFFECT_RECENT,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EffectDestination {
@@ -83,7 +113,7 @@ impl From<ComponentInfo> for Entry {
         Self {
             key,
             id: key.id(),
-            search: format!("{} {}", info.name, info.manufacturer_name).to_lowercase(),
+            search: info.name.to_lowercase(),
             name: info.name.into(),
             manufacturer: info.manufacturer_name.into(),
             stereo: info.stereo,
@@ -116,7 +146,6 @@ struct Probe {
     request: Request,
 }
 
-#[derive(Default)]
 pub(super) struct Effects {
     serial: u64,
     entries: Vec<Entry>,
@@ -126,18 +155,122 @@ pub(super) struct Effects {
     scan: Option<Request>,
     scan_error: Option<Notice>,
     probe: Option<Probe>,
+    types: BTreeSet<u32>,
+    vendors: BTreeSet<u32>,
+    type_options: Vec<u32>,
+    vendor_options: Vec<(u32, SharedString)>,
+    filters_open: bool,
+    filter_focus: FocusHandle,
+    filter_scroll: ScrollHandle,
+    favorites: HashSet<EffectKey>,
+    recent: VecDeque<EffectKey>,
+    collection: EffectCollection,
 }
 
 impl Effects {
-    pub(super) fn filter(&mut self, tab: &TabState) {
-        self.visible = tab.tree(
-            self.entries
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| entry.search.contains(&tab.query))
-                .map(|(ix, entry)| (ix, entry.group(tab.sort))),
-            false,
-        );
+    pub(super) fn new(cx: &App) -> Self {
+        Self {
+            serial: 0,
+            entries: Vec::new(),
+            visible: Vec::new(),
+            failures: HashMap::new(),
+            scanned: false,
+            scan: None,
+            scan_error: None,
+            probe: None,
+            types: BTreeSet::new(),
+            vendors: BTreeSet::new(),
+            type_options: Vec::new(),
+            vendor_options: Vec::new(),
+            filters_open: false,
+            filter_focus: cx.focus_handle().tab_stop(true),
+            filter_scroll: ScrollHandle::new(),
+            favorites: HashSet::new(),
+            recent: VecDeque::new(),
+            collection: EffectCollection::default(),
+        }
+    }
+
+    pub(super) fn recent_first(&self) -> bool {
+        self.collection == EffectCollection::Recent
+    }
+
+    fn install_catalog(&mut self, entries: Vec<Entry>) {
+        let mut vendors = BTreeMap::new();
+        let mut types = BTreeSet::new();
+        let keys: HashSet<_> = entries
+            .iter()
+            .map(|entry| {
+                let description = entry.key.0;
+                types.insert(description.component_type);
+                vendors
+                    .entry(description.manufacturer)
+                    .or_insert_with(|| entry.manufacturer.clone());
+                entry.key
+            })
+            .collect();
+        self.types.retain(|kind| types.contains(kind));
+        self.vendors.retain(|vendor| vendors.contains_key(vendor));
+        self.type_options = EFFECT_TYPES
+            .into_iter()
+            .filter(|kind| types.contains(kind))
+            .collect();
+        self.vendor_options = vendors.into_iter().collect();
+        self.vendor_options
+            .sort_by(|left, right| left.1.cmp(&right.1));
+        self.favorites.retain(|key| keys.contains(key));
+        self.recent.retain(|key| keys.contains(key));
+        self.failures.retain(|key, _| keys.contains(key));
+        self.entries = entries;
+    }
+
+    fn matches(&self, entry: &Entry, query: &str) -> bool {
+        let description = entry.key.0;
+        entry.search.contains(query)
+            && (self.types.is_empty() || self.types.contains(&description.component_type))
+            && (self.vendors.is_empty() || self.vendors.contains(&description.manufacturer))
+            && (self.collection != EffectCollection::Favorites
+                || self.favorites.contains(&entry.key))
+    }
+
+    fn filter(&mut self, tab: &TabState) {
+        self.visible = if self.recent_first() {
+            tab.tree(
+                self.recent.iter().filter_map(|key| {
+                    let ix = self.entries.iter().position(|entry| entry.key == *key)?;
+                    self.matches(&self.entries[ix], &tab.query)
+                        .then_some((ix, None))
+                }),
+                false,
+            )
+        } else {
+            let expand = self.collection == EffectCollection::Favorites
+                || !self.types.is_empty()
+                || !self.vendors.is_empty();
+            tab.tree(
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| self.matches(entry, &tab.query))
+                    .map(|(ix, entry)| (ix, entry.group(tab.sort))),
+                expand,
+            )
+        };
+    }
+
+    fn visible_entry(&self, key: EffectKey) -> Option<&Entry> {
+        self.visible.iter().find_map(|row| match row {
+            BrowserRow::Item { index, .. } if self.entries[*index].key == key => {
+                Some(&self.entries[*index])
+            }
+            _ => None,
+        })
+    }
+
+    fn remember_insertion(&mut self, key: EffectKey) {
+        self.recent.retain(|old| *old != key);
+        self.recent.push_front(key);
+        self.recent.truncate(RECENT_LIMIT);
     }
 }
 
@@ -151,11 +284,7 @@ impl Entry {
             }),
             Sort::Type => Some(Group {
                 id: format!("browser-group-type-{:08x}", description.component_type).into(),
-                name: GroupName::Message(if description.component_type.to_be_bytes() == *b"aumf" {
-                    copy::MUSIC_EFFECT
-                } else {
-                    copy::AUDIO_EFFECT
-                }),
+                name: GroupName::Message(effect_type_label(description.component_type)),
             }),
             _ => None,
         }
@@ -180,7 +309,29 @@ impl Entry {
     }
 }
 
+fn effect_type_label(kind: u32) -> Message {
+    if kind == EFFECT_TYPES[1] {
+        copy::MUSIC_EFFECT
+    } else {
+        copy::AUDIO_EFFECT
+    }
+}
+
 impl FoilApp {
+    pub(super) fn refresh_effect_results(&mut self) {
+        let tab = &mut self.browser.tabs[BrowserTab::Effects as usize];
+        let effects = &mut self.browser.effects;
+        effects.filter(tab);
+        if tab.selected.as_ref().is_some_and(|id| {
+            !effects.visible.iter().any(|row| match row {
+                BrowserRow::Group { group, .. } => group.id == *id,
+                BrowserRow::Item { index, .. } => effects.entries[*index].id == *id,
+            })
+        }) {
+            tab.selected = None;
+        }
+    }
+
     fn effects_shown(&self, window: &Window) -> bool {
         !self.session.is_demo()
             && self.browser.active == BrowserTab::Effects
@@ -239,7 +390,11 @@ impl FoilApp {
                 .into_iter()
                 .map(Entry::from)
                 .collect();
-            entries.sort_by(|left, right| left.search.cmp(&right.search));
+            entries.sort_by(|left, right| {
+                left.search
+                    .cmp(&right.search)
+                    .then_with(|| left.manufacturer.cmp(&right.manufacturer))
+            });
             Ok::<_, au::Error>(entries)
         });
         let task = cx.spawn_in(window, async move |view, cx| {
@@ -260,17 +415,27 @@ impl FoilApp {
                     app.scan_effects(window, cx);
                     return;
                 }
-                let effects = &mut app.browser.effects;
-                effects.scanned = true;
+                app.browser.effects.scanned = true;
                 match result {
                     Ok(entries) => {
-                        effects.entries = entries;
-                        effects
-                            .failures
-                            .retain(|key, _| effects.entries.iter().any(|entry| entry.key == *key));
-                        effects.filter(&app.browser.tabs[BrowserTab::Effects as usize]);
+                        let was_focused = app.browser.effect_focus.is_focused(window);
+                        app.browser.effects.install_catalog(entries);
+                        app.refresh_effect_results();
+                        if was_focused
+                            && app.browser.tabs[BrowserTab::Effects as usize]
+                                .selected
+                                .is_none()
+                        {
+                            if app.browser.effects.type_options.is_empty() {
+                                app.browser.focus(window, cx);
+                            } else {
+                                app.browser.effects.filter_focus.focus(window, cx);
+                            }
+                        }
                     }
-                    Err(error) => effects.scan_error = Some(Notice::detail(m::SCAN_FAILED, error)),
+                    Err(error) => {
+                        app.browser.effects.scan_error = Some(Notice::detail(m::SCAN_FAILED, error))
+                    }
                 }
                 cx.notify();
             })
@@ -316,8 +481,20 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.effect_stamp() == drag.stamp && self.effects_shown(window) {
-            self.probe_effect(drag.key, destination, window, cx);
+        if self.effect_stamp() == drag.stamp {
+            self.probe_visible_effect(drag.key, destination, window, cx);
+        }
+    }
+
+    fn probe_visible_effect(
+        &mut self,
+        key: EffectKey,
+        destination: EffectDestination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.effects_shown(window) && self.browser.effects.visible_entry(key).is_some() {
+            self.probe_effect(key, destination, window, cx);
         }
     }
 
@@ -347,7 +524,9 @@ impl FoilApp {
             return;
         };
         let name = entry.name.clone();
-        self.browser.tabs[BrowserTab::Effects as usize].selected = Some(entry.id.clone());
+        if self.browser.effects.visible_entry(key).is_some() {
+            self.browser.tabs[BrowserTab::Effects as usize].selected = Some(entry.id.clone());
+        }
         let stamp = self.effect_stamp();
         let browser_scoped = self.effects_shown(window);
         self.browser.effects.serial += 1;
@@ -375,7 +554,15 @@ impl FoilApp {
                     return;
                 }
                 app.browser.effects.probe = None;
-                if app.effect_stamp() != stamp || !app.allows_effect_destination(destination) {
+                if app.effect_stamp() != stamp
+                    || !app.allows_effect_destination(destination)
+                    || !app
+                        .browser
+                        .effects
+                        .entries
+                        .iter()
+                        .any(|entry| entry.key == key)
+                {
                     cx.notify();
                     return;
                 }
@@ -419,7 +606,16 @@ impl FoilApp {
                     },
                     EffectDestination::Return => RoutingOp::AddReturn { source: None, unit },
                 };
+                let (origin, revision) = app.effect_stamp();
                 app.routing_edit(op, window, cx);
+                let (next_origin, next_revision) = app.effect_stamp();
+                if next_origin == origin && next_revision > revision {
+                    app.browser.effects.remember_insertion(key);
+                    if app.browser.effects.recent_first() {
+                        app.refresh_effect_results();
+                    }
+                }
+                cx.notify();
             })
             .ok();
         });
@@ -543,6 +739,12 @@ impl FoilApp {
             Some(
                 if effects.entries.is_empty() {
                     m::NO_AUDIO_UNITS
+                } else if effects.collection == EffectCollection::Favorites
+                    && effects.favorites.is_empty()
+                {
+                    m::NO_EFFECT_FAVORITES
+                } else if effects.recent_first() && effects.recent.is_empty() {
+                    m::NO_RECENT_EFFECTS
                 } else {
                     m::NO_MATCHING_UNITS
                 }
@@ -581,12 +783,20 @@ impl FoilApp {
         column()
             .flex_1()
             .min_h_0()
+            .child(self.effect_filter_bar(cx))
+            .when(
+                effects.filters_open && !effects.type_options.is_empty(),
+                |panel| panel.child(self.effect_filter_options(cx)),
+            )
             .child(
                 browser_breadcrumb(BrowserTab::Effects, cx)
-                    .child(div().flex_1())
+                    .child(self.effect_collection_menu(cx))
+                    .child(div().flex_1().min_w_0())
                     .child(
-                        button("effects-rescan", m::RESCAN.text(cx))
+                        button("effects-rescan", m::RESCAN_SHORT.text(cx))
                             .h_5()
+                            .accessibility_label(m::RESCAN.text(cx))
+                            .tooltip(m::RESCAN.text(cx))
                             .disabled(effects.scan.is_some())
                             .on_click(
                                 cx.listener(|app, _, window, cx| app.scan_effects(window, cx)),
@@ -607,6 +817,25 @@ impl FoilApp {
                                 .child(status),
                         )
                     })
+                    .when(
+                        effects.visible.is_empty() && self.effect_conditions(),
+                        |panel| {
+                            panel.child(
+                                div().px(unit(BROWSER_INSET)).child(
+                                    button(
+                                        "effects-reset-conditions",
+                                        m::RESET_EFFECT_SEARCH.text(cx),
+                                    )
+                                    .xsmall()
+                                    .on_click(cx.listener(
+                                        |app, _, window, cx| {
+                                            app.reset_effect_conditions(window, cx);
+                                        },
+                                    )),
+                                ),
+                            )
+                        },
+                    )
                     .child(list)
                     .vertical_scrollbar(&scroll),
             )
@@ -685,7 +914,7 @@ impl FoilApp {
         let view = view.clone();
         let select_view = view.clone();
         let selected_id = id.clone();
-        let label = copy::EFFECT_DESTINATION.text(cx);
+        let label = m::EFFECT_OPTIONS.text(cx);
         let action = button((id.clone(), 0), "")
             .h(unit(BROWSER_ROW_HEIGHT))
             .w_6()
@@ -705,6 +934,28 @@ impl FoilApp {
                 };
                 let app = app.read(cx);
                 let channel = app.selected;
+                let favorite = app.browser.effects.favorites.contains(&key);
+                menu = menu
+                    .item(
+                        PopupMenuItem::new(
+                            if favorite {
+                                m::UNFAVORITE_EFFECT
+                            } else {
+                                m::FAVORITE_EFFECT
+                            }
+                            .text(cx),
+                        )
+                        .on_click({
+                            let view = view.clone();
+                            move |_, window, cx| {
+                                view.update(cx, |app, cx| {
+                                    app.toggle_effect_favorite(key, window, cx)
+                                })
+                                .ok();
+                            }
+                        }),
+                    )
+                    .separator();
                 let destinations = [
                     (EffectDestination::Insert(channel), m::ADD_INSERT),
                     (EffectDestination::Send(channel), m::ADD_SEND),
@@ -726,8 +977,10 @@ impl FoilApp {
                         )
                     };
                     menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                        view.update(cx, |app, cx| app.probe_effect(key, destination, window, cx))
-                            .ok();
+                        view.update(cx, |app, cx| {
+                            app.probe_visible_effect(key, destination, window, cx)
+                        })
+                        .ok();
                     }));
                 }
                 if let Some(failure) = app.browser.effects.failures.get(&key) {
@@ -737,7 +990,7 @@ impl FoilApp {
                         move |_, window, cx| {
                             retry
                                 .update(cx, |app, cx| {
-                                    app.probe_effect(key, destination, window, cx)
+                                    app.probe_visible_effect(key, destination, window, cx)
                                 })
                                 .ok();
                         },
@@ -790,7 +1043,7 @@ impl FoilApp {
                         let view = select_view.clone();
                         move |_: &InsertEffect, window, cx| {
                             view.update(cx, |app, cx| {
-                                app.probe_effect(
+                                app.probe_visible_effect(
                                     key,
                                     EffectDestination::Insert(app.selected),
                                     window,
@@ -830,6 +1083,11 @@ impl FoilApp {
                             .on_click(move |event, window, cx| {
                                 select_view
                                     .update(cx, |app, cx| {
+                                        if !app.effects_shown(window)
+                                            || app.browser.effects.visible_entry(key).is_none()
+                                        {
+                                            return;
+                                        }
                                         app.browser.tabs[BrowserTab::Effects as usize].selected =
                                             Some(selected_id.clone());
                                         if matches!(event, ClickEvent::Keyboard(_))

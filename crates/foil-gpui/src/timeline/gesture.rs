@@ -329,7 +329,7 @@ impl Gesture {
                     start: anchor.min(end),
                     end: if end == anchor {
                         anchor
-                            .checked_add(view.grid.pulses())
+                            .checked_add(view.arrange_grid().pulses())
                             .ok_or(EditError::ClipBounds)?
                     } else {
                         anchor.max(end)

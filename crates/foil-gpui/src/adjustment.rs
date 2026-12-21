@@ -799,6 +799,7 @@ impl FoilApp {
         let channel_strip = matches!(site, Site::Strip | Site::Inspector);
         let console_pan = channel_strip && !vertical && matches!(param, Param::Pan(_));
         let console_fader = channel_strip && vertical && matches!(param, Param::Gain(_));
+        let master_fader = console_fader && param == Param::Gain(ChannelId::Master);
         let header_gain = site == Site::Header && !vertical && matches!(param, Param::Gain(_));
         let bar_start = if pan { fraction.min(0.5) } else { 0. };
         let bar_end = if pan { fraction.max(0.5) } else { fraction };
@@ -868,11 +869,14 @@ impl FoilApp {
                     .h(unit(26.))
                     .mb(unit(-13.))
                     .border_color(p.gutter_edge)
-                    .bg(linear_gradient(
-                        180.,
-                        linear_color_stop(p.fader_grip, 0.),
-                        linear_color_stop(p.fader_cap, 1.),
-                    ))
+            })
+            .when(master_fader, |d| d.bg(p.tool_selected))
+            .when(console_fader && !master_fader, |d| {
+                d.bg(linear_gradient(
+                    180.,
+                    linear_color_stop(p.fader_grip, 0.),
+                    linear_color_stop(p.fader_cap, 1.),
+                ))
             })
             .when(console_pan, |d| {
                 d.w(unit(2.))
@@ -894,7 +898,9 @@ impl FoilApp {
             .when(!console_pan && !header_gain, |d| {
                 d.child(
                     div()
-                        .bg(if console_fader {
+                        .bg(if master_fader {
+                            p.tool_selected_icon
+                        } else if console_fader {
                             p.fader_grip
                         } else {
                             p.secondary

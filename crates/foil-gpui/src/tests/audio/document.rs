@@ -326,6 +326,7 @@ async fn save_shortcut_does_not_interrupt_browser_ime(cx: &mut TestAppContext) {
     let (h, view) = open(cx).await;
     act(cx, h, |w, cx| {
         show_browser(w, cx);
+        w.click("browser-tab-instruments", cx);
         focus_browser_search(w, cx);
         let input = view.read(cx).browser.input.clone();
         let bounds = w.find("search").bounds();

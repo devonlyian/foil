@@ -20,6 +20,7 @@ use gpui_kit::{
     component::{
         Disableable, Selectable, Sizable,
         button::{Button, ButtonVariants},
+        input::{InputEvent, InputState},
         menu::{DropdownMenu, PopupMenuItem},
         scroll::ScrollableElement,
         tooltip::Tooltip,
@@ -117,6 +118,38 @@ struct Overlay {
     return_send: Option<FocusHandle>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChannelFilter {
+    All,
+    Audio,
+    Instrument,
+    Fx,
+}
+
+impl ChannelFilter {
+    const ALL: [Self; 4] = [Self::All, Self::Audio, Self::Instrument, Self::Fx];
+
+    fn label(self) -> messages::Message {
+        match self {
+            Self::All => messages::browser::ALL,
+            Self::Audio => m::FILTER_AUDIO,
+            Self::Instrument => editor::INSTRUMENT,
+            Self::Fx => m::FX,
+        }
+    }
+
+    fn accepts(self, channel: &Channel) -> bool {
+        let id = channel.id();
+        id != ChannelId::Master
+            && match self {
+                Self::All => true,
+                Self::Audio => id.is_source() && channel.instrument().is_none(),
+                Self::Instrument => id.is_source() && channel.instrument().is_some(),
+                Self::Fx => !id.is_source(),
+            }
+    }
+}
+
 pub(crate) struct Mixer {
     first: usize,
     wheel: f32,
@@ -126,10 +159,39 @@ pub(crate) struct Mixer {
     pub(crate) single_channel: bool,
     pub(crate) master_selected: bool,
     overlay: Option<Overlay>,
+    filter: Entity<InputState>,
+    // Marked IME text is not a query until committed.
+    filter_value: SharedString,
+    kind: ChannelFilter,
+    matches: Option<Vec<usize>>,
+    list_scroll: UniformListScrollHandle,
+    _filter_subscription: Subscription,
 }
 
-impl Default for Mixer {
-    fn default() -> Self {
+impl Mixer {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<FoilApp>) -> Self {
+        let filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder(m::FILTER_CHANNELS.text(cx)));
+        let subscription = cx.subscribe_in(
+            &filter,
+            window,
+            |app, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    app.mixer.filter_value = input.read(cx).value();
+                    app.channel_filter_changed(cx);
+                }
+                InputEvent::Blur => {
+                    app.mixer.cancel_filter_composition(window, cx);
+                }
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                } if app.mixer.filter_typing(window, cx) && !input.read(cx).is_composing() => {
+                    app.confirm_channel_filter(window, cx);
+                }
+                _ => {}
+            },
+        );
         Self {
             first: 0,
             wheel: 0.,
@@ -139,11 +201,54 @@ impl Default for Mixer {
             single_channel: false,
             master_selected: false,
             overlay: None,
+            filter,
+            filter_value: SharedString::default(),
+            kind: ChannelFilter::All,
+            matches: None,
+            list_scroll: UniformListScrollHandle::new(),
+            _filter_subscription: subscription,
         }
     }
-}
 
-impl Mixer {
+    pub(crate) fn filter_typing(&self, window: &Window, cx: &App) -> bool {
+        let focus = self.filter.focus_handle(cx);
+        focus.is_rendered(window) && focus.is_focused(window)
+    }
+
+    pub(crate) fn filter_composing(&self, cx: &App) -> bool {
+        self.filter.read(cx).is_composing()
+    }
+
+    fn cancel_filter_composition(&self, window: &mut Window, cx: &mut Context<FoilApp>) -> bool {
+        if !self.filter_composing(cx) {
+            return false;
+        }
+        let value = self.filter_value.clone();
+        self.filter
+            .update(cx, |input, cx| input.set_value(value, window, cx));
+        true
+    }
+
+    pub(crate) fn relocalize(&self, window: &mut Window, cx: &mut Context<FoilApp>) {
+        let placeholder = m::FILTER_CHANNELS.text(cx);
+        self.filter.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx);
+        });
+    }
+
+    fn channel_count(&self, total: usize) -> usize {
+        self.matches
+            .as_ref()
+            .map_or(total.saturating_sub(1), Vec::len)
+    }
+
+    fn channel_index(&self, row_ix: usize) -> Option<usize> {
+        match &self.matches {
+            Some(matches) => matches.get(row_ix).copied(),
+            None => Some(row_ix),
+        }
+    }
+
     pub(crate) fn bank_start(&self) -> usize {
         self.first
     }
@@ -207,6 +312,78 @@ impl DeviceSite {
 }
 
 impl FoilApp {
+    pub(crate) fn refresh_channel_filter(&mut self, _cx: &App) {
+        let mixer = &mut self.mixer;
+        let query = mixer.filter_value.trim();
+        let kind = mixer.kind;
+        if kind == ChannelFilter::All && query.is_empty() {
+            mixer.matches = None;
+            return;
+        }
+        let query = query.to_lowercase();
+        let matches = mixer.matches.get_or_insert_default();
+        matches.clear();
+        matches.extend(
+            self.session
+                .channels()
+                .iter()
+                .enumerate()
+                .filter_map(|(ix, channel)| {
+                    (kind.accepts(channel)
+                        && (query.is_empty() || channel.name().to_lowercase().contains(&query)))
+                    .then_some(ix)
+                }),
+        );
+    }
+
+    fn channel_filter_changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_channel_filter(cx);
+        if self.mixer.channel_count(self.session.channels().len()) != 0 {
+            self.mixer
+                .list_scroll
+                .scroll_to_item(0, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
+    fn set_channel_filter(&mut self, kind: ChannelFilter, cx: &mut Context<Self>) {
+        if self.mixer.kind != kind {
+            self.mixer.kind = kind;
+            self.channel_filter_changed(cx);
+        }
+    }
+
+    fn clear_channel_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mixer.kind = ChannelFilter::All;
+        self.mixer.filter_value = SharedString::default();
+        self.mixer
+            .filter
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.channel_filter_changed(cx);
+    }
+
+    pub(crate) fn dismiss_channel_filter_composition(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.mixer.filter_typing(window, cx) && self.mixer.cancel_filter_composition(window, cx)
+    }
+
+    pub(crate) fn dismiss_channel_filter(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.mixer.filter_typing(window, cx)
+            || (self.mixer.kind == ChannelFilter::All && self.mixer.filter_value.is_empty())
+        {
+            return false;
+        }
+        self.clear_channel_filter(window, cx);
+        true
+    }
+
     pub(crate) fn reveal_mix_channel(&mut self, id: ChannelId, window: &Window) {
         let Some(index) = self
             .session
@@ -1028,11 +1205,17 @@ impl FoilApp {
         panel
             .child(
                 row()
+                    .id("inspector-identity")
                     .flex_none()
                     .h_6()
                     .px_3()
-                    .gap_2()
-                    .child(div().flex_none().w(unit(2.)).h_4().bg(colors.track(id).0))
+                    .gap_1()
+                    .when(id != ChannelId::Master, |header| {
+                        header
+                            .child(div().flex_none().w(unit(2.)).h_4().bg(colors.track(id).0))
+                            .child(strip::track_number(number, colors))
+                            .child(strip::strip_glyph(channel, colors, cx))
+                    })
                     .child(
                         div()
                             .id(name_id)
@@ -1084,30 +1267,91 @@ impl FoilApp {
                     .children(self.route_destination(id, cx)),
             );
         }
+        use messages::{Locale, output, recording as rec};
+
+        let locale = Locale::get(cx);
+        let output: SharedString = if id != ChannelId::Master {
+            m::MASTER.text(cx).into()
+        } else {
+            match self.audio.as_ref().filter(|audio| audio.engine.is_some()) {
+                Some(audio) => match &audio.status.actual {
+                    Some(connection) => audio
+                        .status
+                        .catalog
+                        .label(&connection.choice.id)
+                        .map_or_else(|| output::UNAVAILABLE.text(cx).into(), Into::into),
+                    None if audio.status.state != foil_audio::PlaybackState::Fault => {
+                        output::UNCONNECTED.text(cx).into()
+                    }
+                    None => output::UNAVAILABLE.text(cx).into(),
+                },
+                None => output::UNAVAILABLE.text(cx).into(),
+            }
+        };
+
         settings
-            .child(
-                div()
-                    .text_color(colors.secondary)
-                    .child(self.audio_route(channel)),
-            )
-            .when(channel.is_audio_track(), |settings| {
-                use crate::messages::recording as rec;
-                let route = self.recording.track(id).map_or_else(
-                    || rec::NO_ROUTE.text(cx).to_owned(),
-                    |mapping| rec::route(crate::messages::Locale::get(cx), mapping.route()),
+            .when(id.is_source(), |settings| {
+                let route: SharedString = if channel.is_instrument() {
+                    self.midi_route()
+                        .filter(|route| route.track == id)
+                        .map_or_else(
+                            || rec::NO_ROUTE.text(cx).into(),
+                            |route| rec::midi_source(locale, &route.source).to_owned().into(),
+                        )
+                } else {
+                    self.recording.track(id).map_or_else(
+                        || rec::NO_ROUTE.text(cx).into(),
+                        |mapping| rec::route(locale, mapping.route()).into(),
+                    )
+                };
+                let input = m::INPUT.text(cx);
+                let name = format!("{input} · {route}");
+                let unavailable = if self.recording_busy() {
+                    Some(rec::STOP_FIRST)
+                } else if self.transport.playing {
+                    Some(rec::STOP_SETUP)
+                } else {
+                    None
+                };
+                let tooltip: SharedString = unavailable.map_or_else(
+                    || format!("{name} · {}", rec::SETUP.text(cx)).into(),
+                    |reason| reason.text(cx).into(),
                 );
                 settings.child(
-                    section(rec::RECORDING_INPUT.text(cx), colors)
-                        .child(div().text_color(colors.secondary).child(route))
+                    row()
+                        .gap_2()
+                        .child(div().text_color(colors.secondary).flex_none().child(input))
                         .child(
-                            button("inspector-recording-setup", rec::SETUP.text(cx))
+                            button("inspector-recording-setup", "")
+                                .flex_1()
+                                .min_w_0()
+                                .justify_end()
                                 .tab_stop(true)
-                                .disabled(self.recording_busy())
+                                .disabled(unavailable.is_some())
+                                .accessibility_label(name)
+                                .tooltip(tooltip)
+                                .child(div().min_w_0().truncate().child(route))
                                 .on_click(cx.listener(move |app, _, w, cx| {
                                     app.open_recording_setup(Some(id), w, cx)
                                 })),
                         ),
                 )
+            })
+            .child(inspector_value(
+                "inspector-output",
+                m::INSPECTOR_OUTPUT.text(cx),
+                output,
+                colors,
+                false,
+            ))
+            .when_some(channel.instrument(), |settings, instrument| {
+                settings.child(inspector_value(
+                    "inspector-instrument",
+                    editor::INSTRUMENT.text(cx),
+                    instrument,
+                    colors,
+                    false,
+                ))
             })
     }
 
@@ -1150,6 +1394,22 @@ impl FoilApp {
                             m::clip_bars(beats.start, beats.end)
                         ),
                         colors,
+                    ))
+                    .child(inspector_value(
+                        "inspector-clip-start",
+                        m::CLIP_START.text(cx),
+                        messages::transport::musical_position(*self.session.tempo(), beats.start)
+                            .unwrap_or_else(|| m::EMPTY.text(cx).into()),
+                        colors,
+                        true,
+                    ))
+                    .child(inspector_value(
+                        "inspector-clip-end",
+                        m::CLIP_END.text(cx),
+                        messages::transport::musical_position(*self.session.tempo(), beats.end)
+                            .unwrap_or_else(|| m::EMPTY.text(cx).into()),
+                        colors,
+                        true,
                     ))
                     .when_some(
                         match clip_selection {
@@ -1953,6 +2213,34 @@ fn empty_slot(colors: Palette, cx: &App) -> Div {
     div().text_color(colors.secondary).child(m::EMPTY.text(cx))
 }
 
+fn inspector_value(
+    id: &'static str,
+    label: &'static str,
+    value: impl Into<SharedString>,
+    colors: Palette,
+    numeric: bool,
+) -> Div {
+    let value = value.into();
+    let full: SharedString = format!("{label} · {value}").into();
+    row()
+        .gap_2()
+        .justify_between()
+        .child(div().flex_none().text_color(colors.secondary).child(label))
+        .child(
+            div()
+                .id(id)
+                .test_support()
+                .role(Role::Label)
+                .aria_label(full.clone())
+                .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                .min_w_0()
+                .text_right()
+                .truncate()
+                .when(numeric, |v| v.font(crate::theme::numeric_font()))
+                .child(value),
+        )
+}
+
 fn key_value(
     label: impl Into<SharedString>,
     value: impl Into<SharedString>,
@@ -2079,6 +2367,50 @@ fn meter_fill(start: f32, end: f32, color: Hsla) -> Div {
 #[cfg(test)]
 mod tests {
     use super::{Bank, ChannelId, meter_bands, ratio};
+
+    #[gpui_kit::test]
+    async fn mixer_filter_escape_cancels_preedit_before_clearing_filters(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{
+            AppContext, ElementInputHandler,
+            test::{TestInput, TestWindowExt},
+        };
+
+        cx.update(crate::initialize).unwrap();
+        let (handle, view) = crate::tests::open(cx, 1920., 1044.).await;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            if window.try_find("mix-filter").is_none() {
+                window.press("f3", cx);
+            }
+            window.click("mix-filter", cx);
+            window.input("Drum", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            let bounds = window.find("mix-filter").bounds();
+            let input = view.read(cx).mixer.filter.clone();
+            window.press("secondary-a", cx);
+            TestInput::new(ElementInputHandler::new(bounds, input.clone()), window).compose_text(
+                None,
+                "한",
+                Some(1..1),
+                cx,
+            );
+            assert!(input.read(cx).is_composing());
+            window.press("escape", cx);
+            assert!(!input.read(cx).is_composing());
+            assert_eq!(window.find("mix-filter").value(), Some("Drum"));
+            assert_eq!(window.find("mix-filter").focused(), Some(true));
+            window.press("escape", cx);
+            assert_eq!(window.find("mix-filter").value(), Some(""));
+            assert!(!view.read(cx).transport.playing);
+        })
+        .unwrap();
+    }
 
     #[test]
     fn banking_reaches_last_channel_with_or_without_the_navigation_list() {

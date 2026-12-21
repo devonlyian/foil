@@ -1,7 +1,7 @@
 use super::super::*;
-use super::{beat_fraction, seek_beat};
+use super::{assert_clip, beat_fraction, clip_target, seek_beat};
 use foil_project::{session::editing::Selection, time::TempoMap};
-use gpui_kit::Modifiers;
+use gpui_kit::{Modifiers, test::ClickOptions};
 
 const COPY: &str = if cfg!(target_os = "macos") {
     "cmd-c"
@@ -331,7 +331,7 @@ async fn zoom_keeps_its_input_anchor_and_survives_relayout(cx: &mut TestAppConte
         w.click("overview-toggle", cx);
         assert_eq!(view.read(cx).time.viewport(), vp);
         show_browser(w, cx);
-        assert!(w.find("browser-search").visible());
+        assert!(w.find("browser-home-search").visible());
         w.click("return-timeline", cx);
         assert_eq!(view.read(cx).time.viewport(), vp);
         assert_eq!(view.read(cx).clip_id(), clip);
@@ -520,6 +520,176 @@ async fn free_grid_aligns_the_ruler_range_loop_and_wav_drop_after_zoom(cx: &mut 
     });
 }
 
+pub(super) async fn choose_arrange_option(
+    cx: &mut TestAppContext,
+    h: AnyWindowHandle,
+    id: &'static str,
+    item: &'static str,
+) {
+    act(cx, h, |w, cx| w.click(id, cx));
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_some())
+        .await;
+    act(cx, h, |w, cx| {
+        crate::tests::responsive::select_menu_item(w, cx, item);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_none())
+        .await;
+}
+
+/// Establish 32–64 logical units per beat; one zoom-out brings this to 16–32.
+pub(super) fn zoom_before_adaptive_eighth(w: &mut Window, cx: &mut App, view: &Entity<FoilApp>) {
+    seek_beat(w, cx, view, 0.);
+    let width = view.read(cx).layout(w).timeline;
+    let steps = (width / 32.).log2().floor() as u32;
+    w.click("timeline-zoom-slider", cx);
+    w.press("end", cx);
+    for _ in 0..steps {
+        w.press("left", cx);
+    }
+    assert_eq!(view.read(cx).time.viewport().span, 2_f64.powi(steps as i32));
+}
+
+#[gpui_kit::test]
+async fn clock_ruler_and_adaptive_snap_share_arrange_coordinates(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    cx.simulate_window_resize(h, size(px(1628.), px(1044.)));
+    let revision = act(cx, h, |w, cx| {
+        seek_beat(w, cx, &view, 2.);
+        assert_eq!(w.find("timeline-ruler").value(), Some("00001.03.01.00"));
+        view.read(cx).session.revision()
+    });
+
+    choose_arrange_option(cx, h, "arrange-timebase", "Seconds").await;
+    act(cx, h, |w, cx| {
+        assert_eq!(w.find("timeline-ruler").value(), Some("00:01.000"));
+        seek_beat(w, cx, &view, 4.);
+        assert_eq!(w.find("timeline-ruler").value(), Some("00:02.000"));
+    });
+    choose_arrange_option(cx, h, "arrange-timebase", "Bars").await;
+    act(cx, h, |w, cx| {
+        seek_beat(w, cx, &view, 4.);
+        assert_eq!(w.find("timeline-ruler").value(), Some("00002.01.01.00"));
+    });
+
+    choose_arrange_option(cx, h, "arrange-snap-mode", "Adaptive").await;
+    let drop_beat = act(cx, h, |w, cx| {
+        zoom_before_adaptive_eighth(w, cx, &view);
+        seek_beat(w, cx, &view, 4.18);
+        assert_eq!(view.read(cx).transport.beat, 4.25);
+        w.press("w", cx);
+        assert_eq!(
+            view.read(cx).time.viewport().arrange_grid(),
+            crate::timeline::Grid::Eighth,
+        );
+        seek_beat(w, cx, &view, 4.18);
+        assert_eq!(view.read(cx).transport.beat, 4.);
+        w.press("right", cx);
+        assert_eq!(view.read(cx).transport.beat, 4.5);
+
+        let app = view.read(cx);
+        let fraction = beat_fraction(app, 4.18);
+        let span = app.time.viewport().span;
+        let ruler_width = w.find("timeline-ruler").bounds().size.width;
+        w.click_with_options(
+            "timeline-ruler",
+            ClickOptions::new()
+                .with_offset(point(ruler_width * fraction, px(10.)))
+                .with_modifiers(Modifiers {
+                    alt: true,
+                    ..Default::default()
+                }),
+            cx,
+        );
+        assert_near_beat(view.read(cx).transport.beat, 4.18, span, ruler_width);
+        w.press("n", cx);
+        seek_beat(w, cx, &view, 4.18);
+        assert_near_beat(view.read(cx).transport.beat, 4.18, span, ruler_width);
+        w.press("n", cx);
+
+        seek_beat(w, cx, &view, 4.44);
+        let app = view.read(cx);
+        let beat = app.transport.beat;
+        assert_eq!(beat, 4.5);
+        assert_eq!(app.session.revision(), revision);
+        let drop = ruler_at(w, beat_fraction(app, 4.44));
+        drop_files(
+            w,
+            cx,
+            drop,
+            vec![wav(dir.path(), "Adaptive.wav", 48_000, 48_000)],
+        );
+        beat
+    });
+
+    wait_for_clips(cx, h, &view, 1).await;
+    act(cx, h, |w, cx| {
+        let app = view.read(cx);
+        let clip = &app.session.clips()[0];
+        let id = clip.id();
+        let range = clip.beat_range(app.session.tempo());
+        assert_eq!(range, drop_beat..drop_beat + 2.);
+        w.click(format!("timeline-clip-{id:?}"), cx);
+        w.press("alt-left", cx);
+        let app = view.read(cx);
+        assert_eq!(
+            app.session
+                .clip(id)
+                .unwrap()
+                .beat_range(app.session.tempo()),
+            4. ..6.
+        );
+    });
+
+    cx.simulate_window_resize(h, size(px(640.), px(480.)));
+    act(cx, h, |w, cx| {
+        assert!(w.try_find("arrange-timebase").is_none());
+        assert!(w.try_find("arrange-snap-mode").is_none());
+        w.click("clip-actions", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_some())
+        .await;
+    act(cx, h, |w, cx| {
+        assert!(
+            w.within("popup-menu")
+                .try_find_by_label("Snap mode")
+                .is_some()
+        );
+        // Selecting the submenu exposes both a trigger and a menu named Ruler.
+        for _ in 0..48 {
+            if w.try_find_by_label("Seconds")
+                .is_some_and(|item| item.visible())
+            {
+                break;
+            }
+            w.press("down", cx);
+        }
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.try_find_by_label("Seconds")
+            .is_some_and(|item| item.visible())
+    })
+    .await;
+    act(cx, h, |w, cx| {
+        let seconds = w.find_by_label("Seconds").bounds().center();
+        w.pointer_down(seconds, MouseButton::Left, cx);
+        w.pointer_up(seconds, MouseButton::Left, cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_none())
+        .await;
+    cx.simulate_window_resize(h, size(px(1628.), px(1044.)));
+    act(cx, h, |w, cx| {
+        seek_beat(w, cx, &view, 4.18);
+        assert_eq!(view.read(cx).transport.beat, 4.);
+        assert_eq!(w.find("timeline-ruler").value(), Some("00:02.000"));
+    });
+    choose_arrange_option(cx, h, "arrange-snap-mode", "Grid").await;
+    act(cx, h, |w, cx| {
+        seek_beat(w, cx, &view, 4.18);
+        assert_eq!(view.read(cx).transport.beat, 4.25);
+    });
+}
+
 #[gpui_kit::test]
 async fn clip_toolbar_and_menu_are_reachable_in_both_themes(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -541,6 +711,7 @@ async fn clip_toolbar_and_menu_are_reachable_in_both_themes(cx: &mut TestAppCont
             (1120., 800.),
             (1280., 800.),
             (1440., 900.),
+            (1628., 1044.),
             (1920., 1080.),
             (1080., 1920.),
         ] {
@@ -554,7 +725,6 @@ async fn clip_toolbar_and_menu_are_reachable_in_both_themes(cx: &mut TestAppCont
                     "position",
                     "play",
                     "stop",
-                    "panic",
                 ] {
                     let item = w.find(id);
                     assert!(
@@ -567,6 +737,9 @@ async fn clip_toolbar_and_menu_are_reachable_in_both_themes(cx: &mut TestAppCont
                 for id in [
                     "overview-toggle",
                     "snap-grid",
+                    "arrange-follow",
+                    "arrange-timebase",
+                    "arrange-snap-mode",
                     "zoom-out",
                     "zoom-in",
                     "toolbar-audio-output",
@@ -637,6 +810,7 @@ async fn inline_clip_controls_take_timeline_focus_from_browser_search(cx: &mut T
         let app = view.read(cx);
         let before = (app.time.viewport(), app.session.revision(), app.clip_id());
         show_browser(w, cx);
+        w.click("browser-tab-instruments", cx);
         focus_browser_search(w, cx);
         w.input("Toolbar", cx);
         for key in ["2", "n", "=", "d", "delete"] {
@@ -715,6 +889,265 @@ async fn inline_clip_controls_take_timeline_focus_from_browser_search(cx: &mut T
     });
 }
 
+#[gpui_kit::test]
+async fn audio_editor_splits_the_zoomed_wav_and_restores_it_in_one_undo(cx: &mut TestAppContext) {
+    use crate::editor::fades::FadeTarget;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _) = open_manual(cx).await;
+    let path = wav(dir.path(), "Zoomed.wav", 48_000, 48_000 * 4);
+    let track = import_at_start(cx, h, &view, path.clone()).await;
+    let id = act(cx, h, |w, cx| {
+        let id = view.read(cx).session.clips()[0].id();
+        w.click(clip_target(id), cx);
+        w.press("f2", cx);
+        id
+    });
+
+    for show_arrange in [true, false] {
+        if !show_arrange {
+            cx.simulate_window_resize(h, size(px(640.), px(480.)));
+        }
+        act(cx, h, |w, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.layout(w).show_arrange, show_arrange);
+            assert_eq!(app.session.tempo().bpm(), 120);
+            let revision = app.session.revision();
+            let beat = app.transport.beat;
+            let fade_in = format!("fade-handle-{:?}", FadeTarget::In(id));
+            let fade_out = format!("fade-handle-{:?}", FadeTarget::Out(id));
+            {
+                let edit = w.within("edit-material");
+                assert!(edit.find(fade_in.clone()).visible());
+                assert!(edit.find(fade_out.clone()).visible());
+            }
+
+            w.click("audio-edit-zoom-in", cx);
+            w.click("audio-edit-scroll", cx);
+            w.press("end", cx);
+            assert_eq!(view.read(cx).session.revision(), revision);
+            assert_eq!(view.read(cx).transport.beat, beat);
+            {
+                let edit = w.within("edit-material");
+                assert!(edit.try_find(fade_in).is_none());
+                assert!(edit.find(fade_out).visible());
+            }
+
+            w.click("edit-ruler", cx);
+            assert_eq!(view.read(cx).transport.beat, 6.);
+            w.click("edit-split", cx);
+            let app = view.read(cx);
+            let [left, right] = app.session.clips() else {
+                panic!("split should result in two clips");
+            };
+            assert_eq!(left.id(), id);
+            assert_eq!(left.material(), right.material());
+            assert_clip(app, left.id(), track, 0. ..3., 0. ..3.);
+            assert_clip(app, right.id(), track, 3. ..4., 3. ..4.);
+            assert_eq!(app.session.media_sources().len(), 1);
+            assert_eq!(
+                app.session.media_sources()[0]
+                    .fingerprint()
+                    .path()
+                    .file_name(),
+                path.file_name()
+            );
+            assert_eq!(app.session.revision(), revision + 1);
+            assert_eq!(w.find("edit-split").disabled(), Some(true));
+            if show_arrange {
+                w.click_with_modifiers(clip_target(left.id()), Modifiers::shift(), cx);
+                assert_eq!(w.find("edit-split").disabled(), Some(true));
+                assert_eq!(w.find("edit-actions").disabled(), Some(true));
+            } else {
+                assert_eq!(w.find("edit-ruler").focused(), Some(true));
+            }
+
+            w.press(UNDO, cx);
+            let app = view.read(cx);
+            assert_eq!(app.session.clips().len(), 1);
+            assert_clip(app, id, track, 0. ..4., 0. ..4.);
+            w.click("audio-edit-fit", cx);
+        });
+    }
+}
+
+#[gpui_kit::test]
+async fn audio_editor_menu_commands_target_only_the_displayed_clip(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    let track = import_at_start(cx, h, &view, wav(dir.path(), "Menu.wav", 48_000, 48_000)).await;
+    let id = act(cx, h, |w, cx| {
+        let id = view.read(cx).session.clips()[0].id();
+        w.click(clip_target(id), cx);
+        id
+    });
+    cx.simulate_window_resize(h, size(px(640.), px(480.)));
+    act(cx, h, |w, cx| {
+        w.press("f2", cx);
+        assert!(!view.read(cx).layout(w).show_arrange);
+    });
+
+    choose_audio_edit_action(cx, h, "Duplicate").await;
+    let copy = act(cx, h, |w, cx| {
+        let app = view.read(cx);
+        let copy = app.clip_id().expect("duplicate is selected");
+        assert_ne!(copy, id);
+        assert_clip(app, id, track, 0. ..1., 0. ..1.);
+        assert_clip(app, copy, track, 1. ..2., 0. ..1.);
+        w.click("edit-ruler", cx);
+        copy
+    });
+    choose_audio_edit_action(cx, h, "Trim end to cursor").await;
+    act(cx, h, |_, cx| {
+        assert_clip(view.read(cx), copy, track, 1. ..1.5, 0. ..0.5);
+    });
+    choose_audio_edit_action(cx, h, "Delete").await;
+    act(cx, h, |w, cx| {
+        assert!(view.read(cx).session.clip(copy).is_none());
+        assert_clip(view.read(cx), id, track, 0. ..1., 0. ..1.);
+        assert_eq!(w.find("edit-ruler").focused(), Some(true));
+        w.press(UNDO, cx);
+        assert_clip(view.read(cx), copy, track, 1. ..1.5, 0. ..0.5);
+    });
+}
+
+async fn choose_audio_edit_action(cx: &mut TestAppContext, h: AnyWindowHandle, label: &str) {
+    act(cx, h, |w, cx| w.click("edit-actions", cx));
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_some())
+        .await;
+    act(cx, h, |w, cx| {
+        crate::tests::responsive::select_menu_item(w, cx, label);
+    });
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+async fn audio_editor_trim_confirmation_preserves_the_clip_and_returns_focus_on_cancel(
+    cx: &mut TestAppContext,
+) {
+    use foil_project::{
+        session::editing::{ClipEdit, Operation},
+        time::Time,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _) = open_manual(cx).await;
+    let track = import_at_start(
+        cx,
+        h,
+        &view,
+        wav(dir.path(), "Fades.wav", 48_000, 48_000 * 4),
+    )
+    .await;
+    let (id, fades) = act(cx, h, |w, cx| {
+        let id = view.read(cx).session.clips()[0].id();
+        let fades = (
+            view.read(cx).session.tempo().time_at(2.).unwrap(),
+            Time::ZERO,
+        );
+        view.update(cx, |app, cx| {
+            let edit = ClipEdit::new(
+                &app.session,
+                Operation::SetFades {
+                    clip: id,
+                    fade_in: fades.0,
+                    fade_out: fades.1,
+                },
+            );
+            app.execute(Command::EditClips(edit), w, cx);
+        });
+        assert_eq!(view.read(cx).session.clip(id).unwrap().fades(), Some(fades));
+        w.click(clip_target(id), cx);
+        w.press("f2", cx);
+        (id, fades)
+    });
+
+    for show_arrange in [true, false] {
+        if !show_arrange {
+            cx.simulate_window_resize(h, size(px(640.), px(480.)));
+        }
+        let revision = act(cx, h, |w, cx| {
+            assert_eq!(view.read(cx).layout(w).show_arrange, show_arrange);
+            let bounds = w.find("edit-ruler").bounds();
+            w.click_at("edit-ruler", point(px(1.), bounds.size.height / 2.), cx);
+            assert_eq!(w.find("edit-split").disabled(), Some(true));
+            w.click("edit-ruler", cx);
+            assert_eq!(view.read(cx).transport.beat, 4.);
+            view.read(cx).session.revision()
+        });
+        choose_audio_edit_action(cx, h, "Trim start to cursor").await;
+        act(cx, h, |w, cx| {
+            assert_eq!(w.find("confirm-replace").label(), Some("Apply edit"));
+            assert_eq!(view.read(cx).session.revision(), revision);
+            w.press("escape", cx);
+            super::next_frame(w, cx);
+            assert!(w.try_find("confirm-replace").is_none());
+            assert_eq!(w.find("edit-actions").focused(), Some(true));
+            assert_eq!(view.read(cx).session.revision(), revision);
+            assert_clip(view.read(cx), id, track, 0. ..4., 0. ..4.);
+            assert_eq!(view.read(cx).session.clip(id).unwrap().fades(), Some(fades));
+        });
+        choose_audio_edit_action(cx, h, "Trim start to cursor").await;
+        act(cx, h, |w, cx| {
+            w.click("confirm-replace", cx);
+            assert_clip(view.read(cx), id, track, 2. ..4., 2. ..4.);
+            if !show_arrange {
+                assert_eq!(w.find("edit-ruler").focused(), Some(true));
+            }
+            w.press(UNDO, cx);
+            assert_clip(view.read(cx), id, track, 0. ..4., 0. ..4.);
+            assert_eq!(view.read(cx).session.clip(id).unwrap().fades(), Some(fades));
+        });
+    }
+}
+
+#[gpui_kit::test]
+async fn audio_editor_leaves_empty_and_offline_clips_uneditable(cx: &mut TestAppContext) {
+    use super::super::document::{NEW, OPEN, choose_open_path, save_untitled};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    act(cx, h, |w, cx| {
+        w.press("f2", cx);
+        assert_eq!(w.find("edit-split").disabled(), Some(true));
+        assert_eq!(w.find("edit-actions").disabled(), Some(true));
+        w.press("f2", cx);
+    });
+
+    let path = wav(dir.path(), "Offline.wav", 48_000, 48_000);
+    import_at_start(cx, h, &view, path.clone()).await;
+    let project = save_untitled(cx, h, dir.path()).await;
+    std::fs::remove_file(&path).unwrap();
+    act(cx, h, |w, cx| {
+        w.press(NEW, cx);
+        w.press(OPEN, cx);
+    });
+    choose_open_path(cx, &project);
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.try_find("missing-media-dialog").is_some()
+    })
+    .await;
+
+    act(cx, h, |w, cx| {
+        w.press("escape", cx);
+        let app = view.read(cx);
+        let clip = app.session.clips()[0].id();
+        let media = app.session.media_sources()[0].id();
+        let revision = app.session.revision();
+        w.click(clip_target(clip), cx);
+        w.press("f2", cx);
+        w.click("edit-ruler", cx);
+        assert_eq!(w.find("edit-split").disabled(), Some(true));
+        assert_eq!(w.find("edit-actions").disabled(), Some(true));
+        assert!(
+            w.within("clip-editor")
+                .find(format!("media-locate-{media:?}"))
+                .visible()
+        );
+        assert_eq!(view.read(cx).session.revision(), revision);
+    });
+}
+
 fn editing_shortcuts(w: &mut Window, cx: &mut App) {
     for key in ["1", "2", "3", "n", "d", "backspace", "delete", COPY, PASTE] {
         w.press(key, cx);
@@ -764,6 +1197,7 @@ async fn clip_shortcuts_stay_outside_text_and_modal_scopes(cx: &mut TestAppConte
         w.press(COPY, cx);
         w.click(format!("timeline-clip-{target:?}"), cx);
         show_browser(w, cx);
+        w.click("browser-tab-instruments", cx);
         focus_browser_search(w, cx);
         w.input("Target", cx);
         assert_eq!(w.find("search").value(), Some("Target"));

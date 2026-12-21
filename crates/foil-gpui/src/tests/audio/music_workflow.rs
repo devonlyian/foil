@@ -563,6 +563,7 @@ async fn music_workflow_offline_keyboard_roll_branch_and_export(cx: &mut TestApp
     cx.simulate_window_resize(h, size(px(1440.), px(1000.)));
     act(cx, h, |w, cx| {
         show_browser(w, cx);
+        w.click("browser-tab-instruments", cx);
         w.click("browser-foil-piano", cx);
         w.press("enter", cx);
         w.press("f2", cx);

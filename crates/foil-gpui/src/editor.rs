@@ -1,7 +1,7 @@
 use std::{ops::Range, sync::Arc};
 
 use foil_project::{
-    session::{Clip, Material, Note, midi::MidiPhrase},
+    session::{Clip, ClipId, Material, Note, midi::MidiPhrase},
     time::{MIDI_PPQ, TempoMap},
 };
 
@@ -15,12 +15,91 @@ use crate::{
     waveforms::WaveSpan,
 };
 
+mod audio;
 pub(crate) mod fades;
 pub(crate) mod piano;
 mod shell;
 pub(crate) mod takes;
 
+pub(crate) use audio::AudioNavigationTarget;
 pub(crate) use shell::gutter;
+
+const MIN_AUDIO_SPAN: f64 = 0.25;
+
+/// WAV navigation is relative to the selected clip, independent of the song view.
+#[derive(Default, PartialEq)]
+pub(crate) struct AudioView {
+    clip: Option<ClipId>,
+    first: f64,
+    span: Option<f64>,
+}
+
+impl AudioView {
+    pub(crate) fn visible(&self, clip: ClipId, full: Range<f64>) -> Range<f64> {
+        if self.clip != Some(clip) || self.span.is_none() {
+            return full;
+        }
+        let length = full.end - full.start;
+        let clamped = Self::new(clip, length, self.first, self.span);
+        match clamped.span {
+            Some(span) => {
+                let first = full.start + clamped.first;
+                let end = if clamped.first == length - span {
+                    full.end
+                } else {
+                    (first + span).min(full.end)
+                };
+                first..end
+            }
+            None => full,
+        }
+    }
+
+    fn new(clip: ClipId, length: f64, first: f64, span: Option<f64>) -> Self {
+        let Some(span) = span.filter(|_| length > 0.) else {
+            return Self::default();
+        };
+        let span = span.clamp(MIN_AUDIO_SPAN.min(length), length);
+        if span == length {
+            return Self::default();
+        }
+        Self {
+            clip: Some(clip),
+            first: first.clamp(0., length - span),
+            span: Some(span),
+        }
+    }
+}
+
+impl FoilApp {
+    pub(crate) fn reconcile_audio_view(&mut self) {
+        let Some(id) = self.audio_view.clip else {
+            return;
+        };
+        self.audio_view = self
+            .selected_clip()
+            .filter(|clip| clip.id() == id && matches!(clip.material(), Material::Wav(_)))
+            .map_or_else(AudioView::default, |clip| {
+                let full = clip.beat_range(self.session.tempo());
+                AudioView::new(
+                    id,
+                    full.end - full.start,
+                    self.audio_view.first,
+                    self.audio_view.span,
+                )
+            });
+    }
+}
+
+fn navigation_thumb(width: Pixels, rem: Pixels, visible_fraction: Option<f64>) -> (Pixels, Pixels) {
+    let inset = unit(4.).to_pixels(rem);
+    let width = (width - inset * 2.).max(Pixels::ZERO);
+    let minimum = unit(8.).to_pixels(rem).min(width);
+    let thumb = visible_fraction.map_or(minimum, |fraction| {
+        (width * fraction.clamp(0., 1.) as f32).max(minimum)
+    });
+    (thumb, inset)
+}
 
 /// Fill the parent's content box with the full clip. Arrange owns the clip bed,
 /// name and any viewport cropping; Edit adds scales and separate data lanes.

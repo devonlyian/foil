@@ -477,6 +477,8 @@ async fn take_gestures_cancel_on_escape_focus_and_stale_revision_and_survive_cli
         assert!(!view.read(cx).layout(w).show_arrange);
         assert!(w.find("active-comp").visible());
         assert!(w.find(format!("take-lane-{}", a1.get())).visible());
+        assert!(w.try_find("edit-split").is_none());
+        assert!(w.try_find("edit-actions").is_none());
         assert!(w.find("use-whole-take").visible());
         w.press("up", cx);
         w.press("shift-right", cx);

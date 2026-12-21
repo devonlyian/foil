@@ -10,7 +10,7 @@ use gpui_kit::{
     *,
 };
 
-use super::{AudioTab, Draft, Language, Page, Preferences, ThemeMode};
+use super::{AudioTab, Draft, GeneralTab, Language, Page, Preferences, ThemeMode};
 use crate::{
     app_assets::StudioIcon,
     arrange::{FoilApp, button, column, row},
@@ -130,6 +130,27 @@ fn tab(id: &'static str, label: &'static str, selected: bool, disabled: bool, p:
         })
 }
 
+fn page_tab(
+    id: &'static str,
+    label: &'static str,
+    selected: bool,
+    disabled: bool,
+    p: Palette,
+) -> Tab {
+    let ink = if disabled {
+        p.faint
+    } else if selected {
+        p.settings_selection_text
+    } else {
+        p.text
+    };
+    tab(id, label, selected, disabled, p)
+        .h_8()
+        .px_3()
+        .bg(p.settings_page)
+        .child(Label::new(label).id("caption").text_color(ink))
+}
+
 fn category(
     id: &'static str,
     label: &'static str,
@@ -196,74 +217,108 @@ fn choices<T: Copy + PartialEq, const N: usize>(
 }
 
 impl FoilApp {
+    fn general_preferences_tabs(
+        &self,
+        selected: GeneralTab,
+        blocked: bool,
+        cx: &Context<Self>,
+    ) -> Tabs {
+        let p = palette(cx);
+        Tabs::new("settings-general-tabs")
+            .flex()
+            .flex_none()
+            .gap_0p5()
+            .children(
+                [
+                    (GeneralTab::General, "settings-general-main", m::GENERAL),
+                    (GeneralTab::Display, "settings-display", m::DISPLAY),
+                ]
+                .map(|(page, id, label)| {
+                    page_tab(id, label.text(cx), selected == page, blocked, p).on_click(
+                        cx.listener(move |app, _, _, cx| {
+                            if let Some(draft) = &mut app.settings.draft {
+                                draft.general_tab = page;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                }),
+            )
+    }
+
     fn general_preferences_content(&self, draft: &Draft, cx: &Context<Self>) -> Div {
         let p = palette(cx);
-        let (language_value, languages) = choices(
-            [
-                (Language::System, m::SYSTEM),
-                (Language::Ko, m::KOREAN),
-                (Language::En, m::ENGLISH),
-            ],
-            draft.settings.language,
-            cx,
-        );
-        let (theme_value, themes) = choices(
-            [
-                (ThemeMode::Dark, m::DARK),
-                (ThemeMode::Light, m::LIGHT),
-                (ThemeMode::System, m::SYSTEM),
-            ],
-            draft.settings.theme,
-            cx,
-        );
         let saving = draft.request.is_some();
-        column()
-            .gap_3()
-            .child(
-                settings_group(p)
-                    .child(settings_choice(
+        let content = match draft.general_tab {
+            GeneralTab::General => {
+                let (value, languages) = choices(
+                    [
+                        (Language::System, m::SYSTEM),
+                        (Language::Ko, m::KOREAN),
+                        (Language::En, m::ENGLISH),
+                    ],
+                    draft.settings.language,
+                    cx,
+                );
+                column()
+                    .gap_3()
+                    .child(settings_group(p).child(settings_choice(
                         "settings-language",
                         m::LANGUAGE.text(cx),
-                        language_value,
+                        value,
                         languages,
                         saving,
                         language,
                         cx,
-                    ))
-                    .child(settings_choice(
+                    )))
+                    .child(
+                        settings_group(p).child(
+                            row().child(
+                                button("settings-connections", connections::OPEN.text(cx))
+                                    .outline()
+                                    .track_focus(&self.settings.connections_trigger)
+                                    .disabled(saving)
+                                    .on_click(cx.listener(|app, _, window, cx| {
+                                        app.open_connections(window, cx)
+                                    })),
+                            ),
+                        ),
+                    )
+            }
+            GeneralTab::Display => {
+                let (value, themes) = choices(
+                    [
+                        (ThemeMode::Dark, m::DARK),
+                        (ThemeMode::Light, m::LIGHT),
+                        (ThemeMode::System, m::SYSTEM),
+                    ],
+                    draft.settings.theme,
+                    cx,
+                );
+                column()
+                    .gap_3()
+                    .child(settings_group(p).child(settings_choice(
                         "settings-theme",
                         m::THEME.text(cx),
-                        theme_value,
+                        value,
                         themes,
                         saving,
                         theme,
                         cx,
-                    )),
+                    )))
+            }
+        };
+        content.when_some(Preferences::problem_label(cx), |body, text| {
+            body.child(
+                div()
+                    .id("settings-problem")
+                    .role(Role::Alert)
+                    .test_support()
+                    .aria_label(text.clone())
+                    .text_color(p.secondary)
+                    .child(text),
             )
-            .child(
-                settings_group(p).child(
-                    row().child(
-                        button("settings-connections", connections::OPEN.text(cx))
-                            .outline()
-                            .track_focus(&self.settings.connections_trigger)
-                            .disabled(saving)
-                            .on_click(
-                                cx.listener(|app, _, window, cx| app.open_connections(window, cx)),
-                            ),
-                    ),
-                ),
-            )
-            .when_some(Preferences::problem_label(cx), |body, text| {
-                body.child(
-                    div()
-                        .id("settings-problem")
-                        .role(Role::Alert)
-                        .test_support()
-                        .aria_label(text.clone())
-                        .text_color(p.secondary)
-                        .child(text),
-                )
-            })
+        })
     }
 
     fn audio_preferences_tabs(&self, processing: bool, blocked: bool, cx: &Context<Self>) -> Div {
@@ -278,26 +333,15 @@ impl FoilApp {
                 ),
             ]
             .map(|(page, id, label)| {
-                let label = label.text(cx);
                 let selected = (page == AudioTab::Processing) == processing;
-                let ink = if blocked {
-                    p.faint
-                } else if selected {
-                    p.settings_selection_text
-                } else {
-                    p.text
-                };
-                tab(id, label, selected, blocked, p)
-                    .h_8()
-                    .px_3()
-                    .bg(p.settings_page)
-                    .child(Label::new(label).id("caption").text_color(ink))
-                    .on_click(cx.listener(move |app, _, _, cx| {
+                page_tab(id, label.text(cx), selected, blocked, p).on_click(cx.listener(
+                    move |app, _, _, cx| {
                         if let Some(draft) = &mut app.settings.draft {
                             draft.audio_tab = page;
                             cx.notify();
                         }
-                    }))
+                    },
+                ))
             }),
         );
         row()
@@ -435,8 +479,12 @@ impl FoilApp {
                         .min_h_0()
                         .px(INSET)
                         .pt(INSET)
-                        .when(audio_page, |page| {
-                            page.child(self.audio_preferences_tabs(processing, blocked, cx))
+                        .child(if audio_page {
+                            self.audio_preferences_tabs(processing, blocked, cx)
+                                .into_any_element()
+                        } else {
+                            self.general_preferences_tabs(draft.general_tab, blocked, cx)
+                                .into_any_element()
                         })
                         .child(
                             div()

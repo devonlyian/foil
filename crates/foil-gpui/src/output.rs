@@ -58,6 +58,7 @@ pub(crate) struct AudioWindow {
     pub(crate) engine: Option<AudioEngine>,
     pub(crate) status: EngineStatus,
     pub(crate) follow: bool,
+    pub(crate) follow_enabled: bool,
     pub(crate) project_ready: bool,
     pub(crate) window: AnyWindowHandle,
     error: Option<Notice>,
@@ -109,6 +110,7 @@ impl AudioWindow {
             engine: None,
             status: EngineStatus::default(),
             follow: false,
+            follow_enabled: true,
             project_ready: false,
             window: window.window_handle(),
             error: None,
@@ -782,14 +784,14 @@ impl FoilApp {
         }
         let locale = Locale::get(cx);
         let p = palette(cx);
-        let label = if expanded {
-            m::summary(locale, &audio.status, fault)
-        } else {
-            m::FAULT.text(cx).into()
-        };
+        let label = m::summary(locale, &audio.status, fault);
+        let warning = m::summary_warning(&audio.status, fault);
         let focus = audio.summary.clone();
         let actual = audio.status.actual.as_ref();
-        let frames = audio.status.observed_block_frames;
+        let frames = audio
+            .status
+            .observed_block_frames
+            .filter(|_| warning.is_none() && actual.is_some());
         Some(
             Button::new("output-summary")
                 .ghost()
@@ -805,10 +807,12 @@ impl FoilApp {
                 })
                 .when(expanded, |b| {
                     b.h(unit(37.))
-                        .child(if let Some(actual) = actual {
+                        .child(if let Some(message) = warning {
+                            footer_value_caption(message.text(cx), m::TITLE.text(cx), p)
+                        } else if let Some(actual) = actual {
                             footer_value_caption(
                                 m::rate(actual.choice.rate_hz),
-                                m::RATE.text(cx),
+                                m::latency(locale, audio.status.estimated_latency, None),
                                 p,
                             )
                         } else {
@@ -833,37 +837,24 @@ impl FoilApp {
         )
     }
 
-    pub(crate) fn panic_controls(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let audio = self.audio.as_ref()?;
+    pub(crate) fn resume_output_control(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.audio.as_ref()?.status.panic_latched {
+            return None;
+        }
         let p = palette(cx);
+        let label = format!("{} · {}", m::MUTED.text(cx), m::RESUME.text(cx));
         Some(
-            chrome_group(p)
-                .child(
-                    button("panic", m::PANIC.text(cx))
-                        .h_7()
-                        .px_2()
-                        .tab_stop(true)
-                        .outline()
-                        .border_color(p.danger)
-                        .tooltip(m::PANIC_SHORTCUT.text(cx))
-                        .on_click(cx.listener(|app, _, window, cx| app.panic_audio(window, cx))),
-                )
-                .when(audio.status.panic_latched, |d| {
-                    let label = format!("{} · {}", m::MUTED.text(cx), m::RESUME.text(cx));
-                    d.child(
-                        Button::new("resume-output")
-                            .ghost()
-                            .small()
-                            .size_6()
-                            .p_0()
-                            .child(StudioIcon::Power.icon().size(unit(16.)))
-                            .text_color(p.toolbar_icon)
-                            .tab_stop(true)
-                            .accessibility_label(label)
-                            .tooltip(m::MUTED.text(cx))
-                            .on_click(cx.listener(|app, _, _, cx| app.resume_audio(cx))),
-                    )
-                }),
+            chrome_group(p).child(
+                button("resume-output", m::RESUME.text(cx))
+                    .h_7()
+                    .px_2()
+                    .tab_stop(true)
+                    .outline()
+                    .border_color(p.danger)
+                    .accessibility_label(label.clone())
+                    .tooltip(label)
+                    .on_click(cx.listener(|app, _, _, cx| app.resume_audio(cx))),
+            ),
         )
     }
 
@@ -1023,6 +1014,7 @@ impl FoilApp {
         let record =
             draft.and_then(|draft| catalog.devices.iter().find(|record| record.id == draft.id));
         let disabled = saving || dialog.pending.is_some();
+        let recording_blocked = self.recording_setup_blocked(cx);
         let device_items = catalog
             .devices
             .iter()
@@ -1117,6 +1109,35 @@ impl FoilApp {
                         set_output_draft,
                         cx,
                     ))
+                    .child(settings_readout(
+                        "recording-device",
+                        m::RECORDING_DEVICE.text(cx),
+                        m::recording_device(locale, &audio.status),
+                        p,
+                    ))
+                    .child(
+                        row().child(
+                            button("settings-recording-setup", m::OPEN_RECORDING_SETUP.text(cx))
+                                .outline()
+                                .tab_stop(true)
+                                .disabled(recording_blocked.is_some())
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.open_recording_from_preferences(window, cx)
+                                })),
+                        ),
+                    )
+                    .when_some(recording_blocked, |group, reason| {
+                        let reason = reason.text(cx);
+                        group.child(
+                            div()
+                                .id("settings-recording-reason")
+                                .role(Role::Status)
+                                .test_support()
+                                .aria_label(reason)
+                                .text_color(p.secondary)
+                                .child(reason),
+                        )
+                    })
                     .child(settings_choice(
                         "output-rate",
                         m::RATE.text(cx),

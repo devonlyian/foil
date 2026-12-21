@@ -231,7 +231,7 @@ async fn comparison_silent_a_uses_latest_range_and_panic_never_resumes(cx: &mut 
     });
     pump(&mut output);
     output.render(&mut block, 2);
-    act(cx, h, |w, cx| w.click("panic", cx));
+    act(cx, h, |w, cx| w.press("ctrl-shift-.", cx));
     output.render(&mut block, 2);
     assert!(block.iter().all(|&sample| sample == 0.));
     act(cx, h, |w, cx| {

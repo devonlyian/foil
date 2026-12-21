@@ -340,6 +340,14 @@ async fn selection_split_duplicate_and_move_keep_arrange_inspector_browser_and_f
             w.find("inspector-clip-source").label(),
             Some("Clip 00:01.000 · Source 00:01.000–00:02.000")
         );
+        assert_eq!(
+            w.find("inspector-clip-start").label(),
+            Some("Start · 00001.03.01.00")
+        );
+        assert_eq!(
+            w.find("inspector-clip-end").label(),
+            Some("End · 00002.01.01.00")
+        );
         w.press("f2", cx);
         w.click(clip_target(right), cx);
         w.press("d", cx);
@@ -485,6 +493,8 @@ async fn keyboard_range_copy_split_and_confirm_paste_preserve_gaps_and_undo_in_o
             Some("Time range · 3 tracks · 00:00.250–00:01.250")
         );
         assert!(w.try_find("inspector-clip-source").is_none());
+        assert!(w.try_find("inspector-clip-start").is_none());
+        assert!(w.try_find("inspector-clip-end").is_none());
         assert!(view.read(cx).clip_id().is_none());
         assert_eq!(view.read(cx).transport.beat, 0.5);
         w.press(COPY, cx);

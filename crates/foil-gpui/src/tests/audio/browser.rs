@@ -41,6 +41,96 @@ async fn browse(cx: &mut TestAppContext, h: AnyWindowHandle, root: &Path, first:
 }
 
 #[gpui_kit::test]
+async fn browser_home_keyboard_opens_instruments_and_inserts_once(cx: &mut TestAppContext) {
+    let (h, view) = open(cx).await;
+    assert!(!cx.did_prompt_for_paths());
+    act(cx, h, |w, cx| {
+        assert!(w.find("browser-home-instruments").visible());
+        assert!(w.try_find("browser-foil-piano").is_none());
+        let before = &view.read(cx).session;
+        let channel_count = before.channels().len();
+        let revision = before.revision();
+
+        w.press("f5", cx);
+        w.press("f5", cx);
+        assert_eq!(w.find("browser-home-instruments").focused(), Some(true));
+        w.press("enter", cx);
+        assert!(w.find("browser-foil-piano").visible());
+        assert_eq!(view.read(cx).session.revision(), revision);
+
+        for _ in 0..8 {
+            if w.find("browser-foil-piano").focused() == Some(true) {
+                break;
+            }
+            w.press("tab", cx);
+        }
+        assert_eq!(w.find("browser-foil-piano").focused(), Some(true));
+        assert_eq!(view.read(cx).session.revision(), revision);
+        w.press("enter", cx);
+        let app = view.read(cx);
+        assert_eq!(app.session.channels().len(), channel_count + 1);
+        assert_eq!(app.session.revision(), revision + 1);
+        assert!(
+            app.session
+                .channel(app.selected)
+                .unwrap()
+                .instrument()
+                .is_some()
+        );
+    });
+}
+
+#[gpui_kit::test]
+async fn browser_home_file_search_waits_for_a_folder_and_restores_search(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let wanted = label(&wav(dir.path(), "한글.wav", 48_000, 960));
+    let other = label(&wav(dir.path(), "Other.wav", 48_000, 960));
+    let (h, view) = open(cx).await;
+    act(cx, h, |w, cx| {
+        w.click("browser-home-search", cx);
+        let files = crate::messages::browser::FILES.text(cx);
+        crate::tests::responsive::select_menu_item(w, cx, files);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.try_find("browser-choose-folder")
+            .is_some_and(|choose| choose.focused() == Some(true))
+    })
+    .await;
+    assert!(!cx.did_prompt_for_paths());
+    act(cx, h, |w, cx| {
+        assert!(w.try_find("search").is_none());
+        w.press("enter", cx);
+    });
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert!(view.read(cx).browser_root().is_none());
+        assert!(w.try_find("search").is_none());
+        assert_eq!(w.find("browser-choose-folder").focused(), Some(true));
+        w.press("enter", cx);
+    });
+    cx.simulate_path_prompt_response(|_| Some(vec![dir.path().to_path_buf()]));
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.try_find("search")
+            .is_some_and(|search| search.focused() == Some(true))
+            && w.try_find_by_label(&other).is_some()
+    })
+    .await;
+    act(cx, h, |w, cx| w.input("한글", cx));
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.try_find_by_label(&wanted).is_some() && w.try_find_by_label(&other).is_none()
+    })
+    .await;
+    act(cx, h, |w, cx| {
+        w.press("f5", cx);
+        w.press("f5", cx);
+        assert_eq!(w.find("search").value(), Some("한글"));
+        assert_eq!(w.find("search").focused(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
 async fn browser_local_search_keeps_path_identity_and_preview_is_explicit(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let nested = dir.path().join("소리");

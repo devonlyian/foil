@@ -49,6 +49,7 @@ use gpui_kit::{
         input::{Input, InputState},
         menu::DropdownMenu,
         resizable::resize_handle,
+        tooltip::Tooltip,
     },
     prelude::*,
     *,
@@ -61,6 +62,7 @@ actions!(
         Arrange,
         Inspector,
         Overview,
+        ToggleFollow,
         ChannelOverview,
         SingleChannel,
         Edit,
@@ -119,6 +121,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("space", NoAction, Some("Input")),
         KeyBinding::new("escape", Dismiss, Some("Foil")),
         KeyBinding::new("escape", Dismiss, Some("FoilModal")),
+        KeyBinding::new("escape", Dismiss, Some("FoilMixFilter > Input")),
     ]);
     if cfg!(target_os = "macos") {
         cx.bind_keys([KeyBinding::new("cmd-y", RedoEdit, Some("Foil"))]);
@@ -256,6 +259,7 @@ pub(crate) struct FoilApp {
     pub(crate) clip_edit: Option<ClipEditing>,
     pub(crate) takes: TakesState,
     pub(crate) piano: PianoState,
+    pub(crate) audio_view: crate::editor::AudioView,
     pub(crate) recording: RecordingState,
     _activation: Option<Subscription>,
     pub(crate) waveforms: Option<Waveforms>,
@@ -396,7 +400,7 @@ impl FoilApp {
             audio,
             browser: BrowserState::new(&session, window, cx),
             adjustments: Adjustments::new(&session, window, cx),
-            mixer: Mixer::default(),
+            mixer: Mixer::new(window, cx),
             comparison: Comparison::new(window, cx),
             assistant: AssistantState::new(&session, 0, window, cx),
             located: None,
@@ -406,6 +410,7 @@ impl FoilApp {
             clip_edit: (!demo).then(|| ClipEditing::new(window, cx)),
             takes: TakesState::new(window, cx),
             piano: PianoState::new(window, cx),
+            audio_view: Default::default(),
             recording: RecordingState::new(cx),
             _activation: activation,
             waveforms: (!demo).then(|| Waveforms::new(window, cx)),
@@ -570,13 +575,14 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.mixer = Mixer::default();
+        self.mixer = Mixer::new(window, cx);
         self.located = None;
         self.previous_location = None;
         self.adjustments = Adjustments::new(&self.session, window, cx);
         self.import.reset();
         self.clip_edit = Some(ClipEditing::new(window, cx));
         self.piano = PianoState::new(window, cx);
+        self.audio_view = Default::default();
         self.takes.reset();
         self.selected = self
             .session
@@ -592,6 +598,7 @@ impl FoilApp {
         self.time = Timeline::new(layout.wide_axis, layout.timeline, false, cx);
         if let Some(location) = &location {
             self.time.restore(location.viewport);
+            self.time.refresh_adaptive_grid(layout.timeline);
         }
         self.time.connect(&self.session, window, cx);
         self.browser.reconcile(&self.session);
@@ -1047,6 +1054,8 @@ impl FoilApp {
         self.adjustments.reconcile(&self.session, window, cx);
         self.reconcile_adjustment(window, cx);
         self.reconcile_mixer(window, cx);
+        self.refresh_channel_filter(cx);
+        self.reconcile_audio_view();
         self.browser.reconcile(&self.session);
         self.revise_browser_project(window, cx);
         self.last_clips.retain(|channel, clip| {
@@ -1093,6 +1102,7 @@ impl FoilApp {
     }
     pub(crate) fn typing(&self, w: &Window, cx: &App) -> bool {
         self.adjustments.editing()
+            || self.mixer.filter_typing(w, cx)
             || [&self.browser.input, &self.draft]
                 .iter()
                 .any(|i| i.focus_handle(cx).is_focused(w))
@@ -1104,6 +1114,7 @@ impl FoilApp {
     }
     pub(crate) fn composing(&self, cx: &App) -> bool {
         self.adjustments.composing(cx)
+            || self.mixer.filter_composing(cx)
             || self.browser.input.read(cx).is_composing()
             || self.draft.read(cx).is_composing()
             || self.assistant.composing(cx)
@@ -1208,6 +1219,39 @@ impl FoilApp {
         self.refresh_waveforms(window);
         cx.notify();
     }
+
+    pub(crate) fn follow_active(&self) -> bool {
+        self.audio.as_ref().is_some_and(|audio| {
+            if self.transport.playing {
+                audio.follow
+            } else {
+                audio.follow_enabled
+            }
+        })
+    }
+
+    pub(crate) fn can_toggle_follow(&self, cx: &App) -> bool {
+        self.music_pointer_allowed(cx) && !self.time.gesturing()
+    }
+
+    pub(crate) fn toggle_follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_toggle_follow(cx) {
+            return;
+        }
+        let enabled = !self.follow_active();
+        let Some(audio) = &mut self.audio else {
+            return;
+        };
+        audio.follow_enabled = enabled;
+        if self.transport.playing {
+            audio.follow = enabled;
+            if enabled && self.time.follow(self.transport.beat) {
+                self.refresh_waveforms(window);
+            }
+        }
+        cx.notify();
+    }
+
     fn toolbar(&self, l: Layout, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let has_takes = self.has_selected_takes();
@@ -1218,6 +1262,10 @@ impl FoilApp {
         let edit = l.show_dock && self.panels.dock == Some(Dock::Edit);
         let browser = l.show_side && self.panels.side == Some(Side::Browser);
         let show_overview = l.overview > 0.;
+        let follow = self
+            .audio
+            .as_ref()
+            .map(|_| (self.follow_active(), self.can_toggle_follow(cx)));
         let history = self.session.history();
         let demo = self.session.is_demo();
         let import_enabled = self.allows_import();
@@ -1326,6 +1374,14 @@ impl FoilApp {
                 menu.menu(m::ARRANGE.text(cx), Box::new(Arrange))
                     .menu_with_check(m::INSPECTOR.text(cx), inspector, Box::new(Inspector))
                     .menu_with_check(m::OVERVIEW.text(cx), show_overview, Box::new(Overview))
+                    .when_some(follow, |menu, (active, enabled)| {
+                        menu.menu_with_check_and_disabled(
+                            m::transport::FOLLOW.text(cx),
+                            active,
+                            Box::new(ToggleFollow),
+                            !enabled,
+                        )
+                    })
                     .separator()
                     .menu_with_check(m::EDIT.text(cx), edit, Box::new(Edit))
                     .menu_with_enable(m::takes::SHOW.text(cx), Box::new(ShowTakes), has_takes)
@@ -1620,6 +1676,8 @@ impl FoilApp {
         self.reconcile_piano();
         self.resize_timeline(window);
         self.time.restore(song.viewport);
+        self.time
+            .refresh_adaptive_grid(self.layout(window).timeline);
         self.lanes.set_offset(song.lane_offset);
         if !self.transport.playing && !self.recording_busy() && !self.recording_modal() {
             self.seek(song.beat, cx);
@@ -1738,6 +1796,8 @@ impl FoilApp {
         self.panels.set_dock(prior.dock);
         self.panels.arrange();
         self.time.restore(prior.viewport);
+        self.time
+            .refresh_adaptive_grid(self.layout(window).timeline);
         self.lanes.set_offset(prior.offset);
         if let Some(focus) = prior.focus.filter(|f| f.is_rendered(window)) {
             focus.focus(window, cx);
@@ -1998,10 +2058,11 @@ impl FoilApp {
     }
 
     fn title_identity(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        // The project name and branch fill the space left by export controls, not vice versa.
+        // Keep long names out of the native title bar's intrinsic minimum width.
         row()
-            .absolute()
-            .inset_0()
+            .w_0()
+            .flex_grow(1.)
+            .min_w_0()
             .gap_3()
             .overflow_hidden()
             .child(
@@ -2026,29 +2087,43 @@ impl FoilApp {
             })
             .when(!self.session.is_demo(), |r| {
                 let branch = self.version_branch_name();
+                let title = SharedString::from(self.project_title(cx));
                 r.child(
-                    div()
+                    row()
+                        .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .font_family(TITLE)
-                        .text_sm()
-                        .child(self.project_title(cx)),
-                )
-                .child(
-                    div()
-                        .id("active-branch")
-                        .role(Role::Label)
-                        .test_support()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(p.secondary)
-                        .aria_label(branch.clone())
-                        .child(branch),
+                        .gap_3()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("project-title")
+                                .role(Role::Label)
+                                .test_support()
+                                .flex_none()
+                                .max_w_full()
+                                .truncate()
+                                .font_family(TITLE)
+                                .text_sm()
+                                .aria_label(title.clone())
+                                .child(title.clone())
+                                .tooltip(move |w, cx| Tooltip::new(title.clone()).build(w, cx)),
+                        )
+                        .child(
+                            div()
+                                .id("active-branch")
+                                .role(Role::Label)
+                                .test_support()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(p.secondary)
+                                .aria_label(branch.clone())
+                                .child(branch),
+                        ),
                 )
             })
     }
 
-    fn footer(&self, l: Layout, cx: &mut Context<Self>) -> Div {
+    fn footer(&self, l: Layout, window: &Window, cx: &mut Context<Self>) -> Div {
         use crate::layout::{FOOTER_GROUP_GAP, FOOTER_MARGIN};
 
         let p = palette(cx);
@@ -2101,8 +2176,8 @@ impl FoilApp {
                     .h_full()
                     .flex_none()
                     .gap(gap)
-                    .child(self.transport_controls(l, cx))
-                    .children(self.panic_controls(cx))
+                    .child(self.transport_controls(l, window, cx))
+                    .children(self.resume_output_control(cx))
                     .children(self.transport_settings(l, cx))
                     .when(l.inline_views(), |d| {
                         let output = if l.inline_audio_output() && !l.compact_transport() && !demo {
@@ -2180,16 +2255,10 @@ impl Render for FoilApp {
                 row()
                     .flex_1()
                     .min_w_0()
+                    .w_0()
                     .gap_3()
                     .px_3()
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(self.title_identity(p, cx)),
-                    )
+                    .child(self.title_identity(p, cx))
                     .children(self.export_feedback(l.width < 768., cx))
                     .child(m::ARRANGE.text(cx)),
             );
@@ -2277,6 +2346,9 @@ impl Render for FoilApp {
                 cx.listener(|a, _: &RedoEdit, w, cx| a.navigate_history(Command::Redo, w, cx)),
             )
             .on_action(cx.listener(|a, _: &Dismiss, w, cx| {
+                if a.dismiss_channel_filter_composition(w, cx) {
+                    return;
+                }
                 if a.composing(cx) {
                     cx.propagate();
                     return;
@@ -2293,6 +2365,7 @@ impl Render for FoilApp {
                     && !a.close_piano_form(w, cx)
                     && !a.cancel_adjustment(w, cx)
                     && !a.dismiss_mixer(w, cx)
+                    && !a.dismiss_channel_filter(w, cx)
                     && !a.cancel_import(w, cx)
                     && !a.cancel_instrument_drop(w, cx)
                     && !a.clear_drop_preview(cx)
@@ -2407,6 +2480,7 @@ impl Render for FoilApp {
                 }
             }))
             .on_action(cx.listener(|a, _: &Overview, w, cx| a.toggle_overview(w, cx)))
+            .on_action(cx.listener(|a, _: &ToggleFollow, w, cx| a.toggle_follow(w, cx)))
             .on_action(
                 cx.listener(|a, _: &ChannelOverview, w, cx| a.toggle_channel_overview(w, cx)),
             )
@@ -2466,7 +2540,7 @@ impl Render for FoilApp {
             .child(title)
             .child(self.toolbar(l, cx))
             .child(self.body(l, window, cx))
-            .child(self.footer(l, cx))
+            .child(self.footer(l, window, cx))
             .children(self.mixer_overlay(window, cx))
             .children(self.fade_events(cx))
             .children(self.numeric_overlay(window, cx))

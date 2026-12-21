@@ -13,7 +13,7 @@ use crate::{
     arrange::FoilApp,
     connections::{ConnectionSelector, ConnectionService},
     import::RequestFocus,
-    messages::{self, Locale, preferences as m},
+    messages::{self, Locale, Message, output, preferences as m, project, recording},
     theme,
 };
 
@@ -434,6 +434,7 @@ struct Draft {
     restore: RequestFocus,
     request: Option<SaveRequest>,
     page: Page,
+    general_tab: GeneralTab,
     audio_tab: AudioTab,
 }
 
@@ -446,6 +447,12 @@ struct SaveRequest {
 enum Page {
     General,
     Audio,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GeneralTab {
+    General,
+    Display,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -520,6 +527,7 @@ impl FoilApp {
             self.settings.locale = locale;
             self.adjustments.relocalize(&self.session, cx);
             self.browser.relocalize(window, cx);
+            self.mixer.relocalize(window, cx);
             self.draft.update(cx, |input, cx| {
                 input.set_placeholder(messages::DRAFT.text(cx), window, cx)
             });
@@ -592,6 +600,7 @@ impl FoilApp {
             restore: RequestFocus(restore),
             request: None,
             page,
+            general_tab: GeneralTab::General,
             audio_tab: AudioTab::Device,
         });
         cx.global_mut::<Preferences>().owner = Some(window.window_handle().window_id());
@@ -600,6 +609,64 @@ impl FoilApp {
         }
         self.settings.trap.focus(window, cx);
         cx.notify();
+    }
+
+    pub(crate) fn recording_setup_blocked(&self, cx: &App) -> Option<Message> {
+        let draft = self.settings.draft.as_ref()?;
+        if draft.request.is_some() {
+            Some(m::SAVING)
+        } else if matches!(self.document.busy, Some(crate::document::Busy::Saving)) {
+            Some(project::SAVING)
+        } else if self.exporting() {
+            Some(project::EXPORTING)
+        } else if self.output_applying() {
+            Some(output::APPLYING)
+        } else if self
+            .audio
+            .as_ref()
+            .is_some_and(|audio| audio.task_pending())
+        {
+            Some(output::REFRESHING)
+        } else if self.composing(cx) {
+            Some(m::FINISH_TYPING)
+        } else if self.recording_busy()
+            || self.recording_permission_pending()
+            || self.recording_modal()
+            || self.document.busy.is_some()
+        {
+            Some(recording::BUSY)
+        } else if self.transport.playing {
+            Some(recording::STOP_SETUP)
+        } else if self.general_preferences_changed(draft, cx) || self.output_draft_changed() {
+            Some(m::APPLY_OR_CANCEL)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn open_recording_from_preferences(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .settings
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.page == Page::Audio && draft.audio_tab == AudioTab::Device)
+            || self.recording_setup_blocked(cx).is_some()
+        {
+            return;
+        }
+        let track = self
+            .session
+            .channel(self.selected)
+            .into_iter()
+            .chain(self.session.channels())
+            .find(|channel| channel.is_audio_track())
+            .map(foil_project::session::Channel::id);
+        self.close_preferences(window, cx);
+        self.open_recording_setup(track, window, cx);
     }
 
     fn close_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {

@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    arrange::text_input,
     layout::{INSPECTOR_CHANNEL_HEIGHT, MIX_CHANNEL_LIST_WIDTH, MIX_NAME_HEIGHT, MIX_RACK_HEADER},
     messages::{Message, recording as rec},
     theme::{BODY_SIZE, CAPTION_SIZE, LABEL_SIZE, numeric_font},
@@ -9,55 +10,56 @@ impl FoilApp {
     pub(super) fn channel_list(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let colors = palette(cx);
         let view = cx.weak_entity();
-        let list = uniform_list(
-            "mix-channel-list-rows",
-            self.session.channels().len().saturating_sub(1),
-            move |range, _, cx| {
-                let Some(view) = view.upgrade() else {
-                    return Vec::new();
-                };
-                let app = view.read(cx);
-                range
-                    .filter_map(|ix| app.session.channels().get(ix).map(|channel| (ix, channel)))
-                    .map(|(ix, channel)| {
-                        let id = channel.id();
-                        let selected = app.selected == id;
-                        let label = SharedString::from(channel.shared_name());
-                        let view = view.downgrade();
-                        Button::new(channel_id("mix-list-channel", id))
-                            .ghost()
-                            .xsmall()
-                            .compact()
-                            .h_6()
-                            .w_full()
-                            .px_1()
-                            .selected(selected)
-                            .when(selected, |b| b.bg(colors.console_strip_selected))
-                            .accessibility_label(label.clone())
-                            .tooltip(label.clone())
-                            .child(
-                                row()
-                                    .w_full()
-                                    .gap_1()
-                                    .child(track_number(id.is_source().then_some(ix + 1), colors))
-                                    .child(strip_glyph(channel, colors, cx))
-                                    .child(div().w_1().h_4().flex_none().bg(colors.track(id).0))
-                                    .child(div().flex_1().truncate().child(label)),
-                            )
-                            .on_click(move |_, window, cx| {
-                                if let Some(view) = view.upgrade() {
-                                    view.update(cx, |app, cx| {
-                                        app.select_mix_channel(id, window, cx);
-                                        app.reveal_mix_channel(id, window);
-                                    });
-                                }
-                            })
-                    })
-                    .collect()
-            },
-        )
+        let count = self.mixer.channel_count(self.session.channels().len());
+        let list = uniform_list("mix-channel-list-rows", count, move |range, _, cx| {
+            let Some(view) = view.upgrade() else {
+                return Vec::new();
+            };
+            let app = view.read(cx);
+            range
+                .filter_map(|row_ix| {
+                    let ix = app.mixer.channel_index(row_ix)?;
+                    app.session.channels().get(ix).map(|channel| (ix, channel))
+                })
+                .map(|(ix, channel)| {
+                    let id = channel.id();
+                    let selected = app.selected == id;
+                    let label = SharedString::from(channel.shared_name());
+                    let view = view.downgrade();
+                    Button::new(channel_id("mix-list-channel", id))
+                        .ghost()
+                        .xsmall()
+                        .compact()
+                        .h_6()
+                        .w_full()
+                        .px_1()
+                        .selected(selected)
+                        .when(selected, |b| b.bg(colors.console_strip_selected))
+                        .accessibility_label(label.clone())
+                        .tooltip(label.clone())
+                        .child(
+                            row()
+                                .w_full()
+                                .gap_1()
+                                .child(track_number(id.is_source().then_some(ix + 1), colors))
+                                .child(strip_glyph(channel, colors, cx))
+                                .child(div().w_1().h_4().flex_none().bg(colors.track(id).0))
+                                .child(div().flex_1().truncate().child(label)),
+                        )
+                        .on_click(move |_, window, cx| {
+                            if let Some(view) = view.upgrade() {
+                                view.update(cx, |app, cx| {
+                                    app.choose_list_channel(id, window, cx);
+                                });
+                            }
+                        })
+                })
+                .collect()
+        })
+        .track_scroll(&self.mixer.list_scroll)
         .flex_1()
         .min_h_0();
+        let no_matches = m::NO_MATCHING_CHANNELS.text(cx);
         column()
             .id("mix-channel-list")
             .test_support()
@@ -77,7 +79,116 @@ impl FoilApp {
                     .text_size(BODY_SIZE)
                     .child(m::CHANNELS.text(cx)),
             )
-            .child(list)
+            .when(count != 0, |pane| pane.child(list))
+            .when(count == 0, |pane| {
+                pane.child(
+                    column()
+                        .flex_1()
+                        .min_h_0()
+                        .items_start()
+                        .justify_center()
+                        .px_2()
+                        .gap_1()
+                        .child(
+                            div()
+                                .id("mix-no-matches")
+                                .test_support()
+                                .role(Role::Status)
+                                .aria_label(no_matches)
+                                .text_size(BODY_SIZE)
+                                .text_color(colors.secondary)
+                                .child(no_matches),
+                        )
+                        .child(
+                            button("mix-clear-filter", m::CLEAR_CHANNEL_FILTER.text(cx))
+                                .tab_stop(true)
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.clear_channel_filter(window, cx);
+                                    app.mixer.filter.focus_handle(cx).focus(window, cx);
+                                })),
+                        ),
+                )
+            })
+            .child(self.channel_filter_controls(cx))
+    }
+
+    fn channel_filter_controls(&self, cx: &Context<Self>) -> Div {
+        let colors = palette(cx);
+        let view = cx.weak_entity();
+        let filter = m::FILTER_CHANNELS.text(cx);
+        let kind = m::FILTER_KIND.text(cx);
+        row()
+            .key_context("FoilMixFilter")
+            .flex_none()
+            .gap_1()
+            .px_1()
+            .py_1()
+            .border_t_1()
+            .border_color(colors.gutter)
+            .child(
+                div().min_w_0().flex_1().child(
+                    text_input(&self.mixer.filter, cx)
+                        .id("mix-filter")
+                        .accessibility_id("mix-filter")
+                        .aria_label(filter)
+                        .xsmall()
+                        .h_6()
+                        .w_full()
+                        .bg(colors.control)
+                        .border_color(colors.outline)
+                        .text_size(BODY_SIZE),
+                ),
+            )
+            .child(
+                button("mix-filter-kind", self.mixer.kind.label().text(cx))
+                    .flex_none()
+                    .tab_stop(true)
+                    .dropdown_caret(true)
+                    .accessibility_label(format!("{kind}: {}", self.mixer.kind.label().text(cx)))
+                    .tooltip(kind)
+                    .dropdown_menu(move |menu, _, cx| {
+                        let Some(app) = view.upgrade() else {
+                            return menu;
+                        };
+                        let selected = app.read(cx).mixer.kind;
+                        ChannelFilter::ALL.into_iter().fold(menu, |menu, kind| {
+                            let view = view.clone();
+                            menu.item(
+                                PopupMenuItem::new(kind.label().text(cx))
+                                    .checked(kind == selected)
+                                    .on_click(move |_, _, cx| {
+                                        view.update(cx, |app, cx| app.set_channel_filter(kind, cx))
+                                            .ok();
+                                    }),
+                            )
+                        })
+                    }),
+            )
+    }
+
+    pub(super) fn confirm_channel_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mixer.channel_count(self.session.channels().len()) == 0 {
+            return;
+        }
+        let Some(id) = self
+            .mixer
+            .channel_index(0)
+            .and_then(|ix| self.session.channels().get(ix))
+            .map(Channel::id)
+        else {
+            return;
+        };
+        self.choose_list_channel(id, window, cx);
+        self.mixer
+            .list_scroll
+            .scroll_to_item(0, ScrollStrategy::Nearest);
+    }
+
+    fn choose_list_channel(&mut self, id: ChannelId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.channel(id).is_some() {
+            self.select_mix_channel(id, window, cx);
+            self.reveal_mix_channel(id, window);
+        }
     }
 
     fn select_mix_channel(&mut self, id: ChannelId, window: &mut Window, cx: &mut Context<Self>) {
@@ -824,7 +935,7 @@ fn track_rule(colors: Palette, id: ChannelId) -> Div {
     div().h(unit(3.)).flex_none().bg(colors.track(id).0)
 }
 
-fn track_number(number: Option<usize>, colors: Palette) -> Div {
+pub(super) fn track_number(number: Option<usize>, colors: Palette) -> Div {
     div()
         .w_4()
         .flex_none()
@@ -835,7 +946,11 @@ fn track_number(number: Option<usize>, colors: Palette) -> Div {
         .children(number.map(|n| n.to_string()))
 }
 
-fn strip_glyph(channel: &Channel, colors: Palette, cx: &App) -> impl IntoElement + use<> {
+pub(super) fn strip_glyph(
+    channel: &Channel,
+    colors: Palette,
+    cx: &App,
+) -> impl IntoElement + use<> {
     let glyph = if channel.is_instrument() {
         StudioIcon::Instruments
     } else if channel.id().is_source() {

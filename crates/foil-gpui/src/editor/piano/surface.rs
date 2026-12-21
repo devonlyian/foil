@@ -5,6 +5,8 @@ use gpui_kit::{
     component::{
         Disableable as _, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
+        menu::{DropdownMenu as _, PopupMenuItem},
     },
     prelude::*,
 };
@@ -16,8 +18,8 @@ use crate::{
     clip_edit::{SetGrid, menu::grid_button},
     layout::{
         PANEL_HEADER_HEIGHT, PIANO_CONTROLLER_FRACTION, PIANO_CONTROLLER_HEIGHT,
-        PIANO_CONTROLLER_TAB_HEIGHT, PIANO_KEY_ROW, PIANO_KEY_WIDTH, TOOLBAR_GRID_MIN_WIDTH,
-        TOOLBAR_ICON_BUTTON_WIDTH,
+        PIANO_CONTROLLER_TAB_HEIGHT, PIANO_KEY_ROW, PIANO_KEY_WIDTH, PIANO_LANE_TABS_MIN_WIDTH,
+        TOOLBAR_GRID_MIN_WIDTH, TOOLBAR_ICON_BUTTON_WIDTH,
     },
     theme::{BODY_SIZE, CAPTION_SIZE, Palette, TOOLBAR_ICON_SIZE, palette, unit},
     timeline::{Grid, TimeAxis, pointer_sweeps},
@@ -55,14 +57,13 @@ impl ViewControl {
         view: &Viewport,
         rem: Pixels,
     ) -> (Pixels, Pixels, f64) {
-        let inset = unit(4.).to_pixels(rem);
-        let width = (bounds.size.width - inset * 2.).max(Pixels::ZERO);
-        let min = unit(8.).to_pixels(rem).min(width);
-        let thumb = match self {
-            Self::Scroll if length > view.span => (width * (view.span / length) as f32).max(min),
-            Self::Scroll => width,
-            Self::Zoom => min,
+        let visible_fraction = match self {
+            Self::Scroll if length > view.span => Some(view.span / length),
+            Self::Scroll => Some(1.),
+            Self::Zoom => None,
         };
+        let (thumb, inset) =
+            crate::editor::navigation_thumb(bounds.size.width, rem, visible_fraction);
         (thumb, inset, self.fraction(length, view.first, view.span))
     }
 
@@ -410,7 +411,7 @@ pub(super) struct Gesture {
     dragged: bool,
     scroller_pending: bool,
     delta: Option<(i64, i16)>,
-    invalid: Option<EditError>,
+    invalid: Option<PianoEditError>,
 }
 
 impl Gesture {
@@ -451,14 +452,8 @@ impl FoilApp {
         let Some((clip, event)) = comparison_event(value) else {
             return;
         };
-        let mut cursor = self.piano.cursor;
-        cursor.pulse = event.pulse();
-        if let Event::Note(note) = event {
-            cursor.pitch = note.pitch;
-        } else {
-            self.piano.lane = Lane::Cc;
-        }
-        self.piano.cursor = cursor;
+        self.piano.locate(event);
+        let cursor = self.piano.cursor;
         if let Some(event) = self
             .session
             .clip(clip)
@@ -486,6 +481,7 @@ impl FoilApp {
         &self,
         clip: &Arc<Clip>,
         value: f32,
+        width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -551,7 +547,7 @@ impl FoilApp {
             .key_context("FoilPiano FoilPerformance")
             .on_action(cx.listener(|app, grid: &SetGrid, window, cx| {
                 if app.music_pointer_allowed(cx) {
-                    app.set_grid(grid.grid, cx);
+                    app.set_grid(grid.grid, window, cx);
                     app.piano.focus(window, cx);
                 }
                 cx.stop_propagation();
@@ -622,7 +618,7 @@ impl FoilApp {
                             .right_0()
                             .h(unit(PIANO_CONTROLLER_HEIGHT))
                             .max_h(relative(PIANO_CONTROLLER_FRACTION))
-                            .child(self.piano_lane_tabs(colors, cx)),
+                            .child(self.piano_lane_tabs(width - PIANO_KEY_WIDTH, colors, cx)),
                     ),
             )
             .child(self.piano_event_list(clip, colors, cx))
@@ -749,8 +745,106 @@ impl FoilApp {
         [tools, quantize_settings].map(IntoElement::into_any_element)
     }
 
-    fn piano_lane_tabs(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    pub(in crate::editor) fn piano_draw_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let disabled = !self.music_pointer_allowed(cx);
+        let velocity = m::DEFAULT_VELOCITY.text(cx);
+        let length = m::DRAW_LENGTH.text(cx);
+        let follow_grid = m::FOLLOW_GRID.text(cx);
+        let draw_length = self.piano.draw_grid.map_or(follow_grid, Grid::label);
+        let default_velocity = self.piano.default_velocity;
+        let view = cx.weak_entity();
+        let field = |label, control: AnyElement| {
+            column()
+                .flex_none()
+                .gap_1()
+                .child(div().text_color(p.caption).child(label))
+                .child(control)
+        };
+        let overlap_help = m::PREVENT_OVERLAPS_HELP.text(cx);
+        column()
+            .flex_none()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .border_t_1()
+            .border_color(p.hairline)
+            .text_size(CAPTION_SIZE)
+            .child(field(
+                velocity,
+                button("piano-default-velocity", default_velocity.to_string())
+                    .w_full()
+                    .accessibility_label(format!("{velocity}: {default_velocity}"))
+                    .bg(p.control)
+                    .disabled(disabled)
+                    .on_click(cx.listener(|app, _, w, cx| app.open_default_velocity(w, cx)))
+                    .into_any_element(),
+            ))
+            .child(field(
+                length,
+                button("piano-draw-length", draw_length)
+                    .w_full()
+                    .accessibility_label(format!("{length}: {draw_length}"))
+                    .bg(p.control)
+                    .dropdown_caret(true)
+                    .disabled(disabled)
+                    .dropdown_menu(move |mut menu, _, cx| {
+                        let Some(app) = view.upgrade() else {
+                            return menu;
+                        };
+                        let selected = app.read(cx).piano.draw_grid;
+                        for grid in std::iter::once(None).chain(Grid::ALL.map(Some)) {
+                            let view = view.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(grid.map_or(follow_grid, Grid::label))
+                                    .checked(grid == selected)
+                                    .on_click(move |_, _, cx| {
+                                        view.update(cx, |app, cx| {
+                                            if app.music_pointer_allowed(cx) {
+                                                app.cancel_piano_gesture(cx);
+                                                app.piano.draw_grid = grid;
+                                                cx.notify();
+                                            }
+                                        })
+                                        .ok();
+                                    }),
+                            );
+                        }
+                        menu.scrollable(true)
+                    })
+                    .into_any_element(),
+            ))
+            .child(
+                Checkbox::new("piano-prevent-overlap")
+                    .small()
+                    .min_h_6()
+                    .label(m::PREVENT_OVERLAPS.text(cx))
+                    .tooltip(overlap_help)
+                    .checked(self.piano.prevent_overlap)
+                    .disabled(disabled)
+                    .on_change(cx.listener(|app, checked: &bool, _, cx| {
+                        if app.music_pointer_allowed(cx) {
+                            app.cancel_piano_gesture(cx);
+                            app.piano.prevent_overlap = *checked;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn set_piano_lane(&mut self, lane: Lane, cx: &mut Context<Self>) {
+        if self.music_pointer_allowed(cx) && self.piano.lane != lane {
+            self.cancel_piano_gesture(cx);
+            self.piano.lane = lane;
+            cx.notify();
+        }
+    }
+
+    fn piano_lane_tabs(&self, width: f32, p: Palette, cx: &mut Context<Self>) -> Div {
         let lane = self.piano.lane;
+        let wide = width >= PIANO_LANE_TABS_MIN_WIDTH;
+        let view = cx.weak_entity();
         row()
             .absolute()
             .bottom(relative(1.))
@@ -758,18 +852,20 @@ impl FoilApp {
             .right_0()
             .h(unit(PIANO_CONTROLLER_TAB_HEIGHT))
             .bg(p.arrange_strip)
-            .child(
-                Tabs::new("piano-controller-tabs")
-                    .aria_label(m::CONTROLLER_LANES.text(cx))
-                    .flex()
-                    .gap_1()
-                    .px_1()
-                    .children(
-                        [
-                            (Lane::Velocity, "piano-velocity-lane", m::VELOCITY),
-                            (Lane::Cc, "piano-cc-lane", m::NOTE_CONTROLLERS),
-                        ]
-                        .map(|(choice, id, label)| {
+            .when(wide, |bar| {
+                bar.child(
+                    Tabs::new("piano-controller-tabs")
+                        .aria_label(m::CONTROLLER_LANES.text(cx))
+                        .flex()
+                        .gap_1()
+                        .px_1()
+                        .children(Lane::CHOICES.map(|choice| {
+                            let id = match choice {
+                                Lane::Velocity => "piano-velocity-lane",
+                                Lane::Cc => "piano-cc-lane",
+                                Lane::Modulation => "piano-modulation-lane",
+                            };
+                            let label = choice.label();
                             Tab::new(id)
                                 .accessibility_label(label.text(cx))
                                 .h(unit(PIANO_CONTROLLER_TAB_HEIGHT))
@@ -788,13 +884,45 @@ impl FoilApp {
                                 .focus_visible(move |b| b.border_color(p.accent))
                                 .child(label.text(cx))
                                 .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.piano.lane = choice;
-                                    cx.notify();
+                                    app.set_piano_lane(choice, cx);
                                 }))
+                        })),
+                )
+            })
+            .when(!wide, |bar| {
+                bar.child(
+                    button("piano-controller-lanes", lane.label().text(cx))
+                        .h(unit(PIANO_CONTROLLER_TAB_HEIGHT))
+                        .text_size(CAPTION_SIZE)
+                        .accessibility_label(format!(
+                            "{}: {}",
+                            m::CONTROLLER_LANES.text(cx),
+                            lane.label().text(cx)
+                        ))
+                        .dropdown_caret(true)
+                        .dropdown_menu(move |mut menu, _, cx| {
+                            let Some(app) = view.upgrade() else {
+                                return menu;
+                            };
+                            let current = app.read(cx).piano.lane;
+                            for choice in Lane::CHOICES {
+                                let view = view.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(choice.label().text(cx))
+                                        .checked(choice == current)
+                                        .on_click(move |_, _, cx| {
+                                            view.update(cx, |app, cx| {
+                                                app.set_piano_lane(choice, cx)
+                                            })
+                                            .ok();
+                                        }),
+                                );
+                            }
+                            menu
                         }),
-                    ),
-            )
-            .when(lane == Lane::Cc, |tabs| {
+                )
+            })
+            .when(lane != Lane::Velocity, |tabs| {
                 tabs.child(
                     button("piano-add-cc", m::ADD_CC.text(cx))
                         .h(unit(PIANO_CONTROLLER_TAB_HEIGHT))
@@ -1252,7 +1380,7 @@ impl FoilApp {
                         .copied()
                         .map(MidiChange::Delete)
                         .collect();
-                    self.apply_piano_changes(Ok(changes), window, cx);
+                    self.apply_piano_changes(Ok(changes), false, window, cx);
                 }
                 ("left" | "right", shift) => {
                     let pulse = self.piano_step(key == "right", shift);
@@ -1317,12 +1445,20 @@ impl FoilApp {
                 cx.notify();
             }
         } else {
-            let changes = self.piano_event_changes(|event| direction.change(event));
-            if self.apply_piano_changes(changes, window, cx)
+            let value_change = matches!(direction, MoveEvent::Value(_));
+            let lane = self.piano.lane;
+            let changes = self.piano_event_changes(|event| {
+                if value_change && !lane.accepts(event) {
+                    return Ok(None);
+                }
+                direction.change(event)
+            });
+            if self.apply_piano_changes(changes, !value_change, window, cx)
                 && let Some(id) = self.piano.active
                 && let Some(event) = self
                     .piano_clip()
                     .and_then(|clip| events(phrase(clip)?).find(|event| event.id() == id))
+                    .filter(|event| !value_change || lane.accepts(*event))
             {
                 self.reveal_event(event, &map);
                 cx.notify();
@@ -1470,11 +1606,12 @@ impl FoilApp {
                     .copied()
                     .map(Event::Note)
                     .find_nearest(at, &map, percent, px_tolerance),
-                Lane::Cc => map
+                Lane::Cc | Lane::Modulation => map
                     .points_in_view(phrase)
                     .iter()
                     .copied()
                     .map(Event::Cc)
+                    .filter(|event| self.piano.lane.accepts(*event))
                     .find_nearest(at, &map, percent, px_tolerance),
             };
             stems.map(|event| (event, Drag::Value))
@@ -1510,10 +1647,7 @@ impl FoilApp {
                 }
             } else {
                 self.piano.active = Some(event_at.id());
-                self.piano.cursor.pulse = event_at.pulse();
-                if let Event::Note(note) = event_at {
-                    self.piano.cursor.pitch = note.pitch;
-                }
+                self.piano.locate(event_at);
             }
             mode
         } else {
@@ -1669,11 +1803,11 @@ impl FoilApp {
                     .copied()
                     .map(MidiChange::Delete)
                     .collect();
-                gesture.invalid = self.preview_piano_changes(Ok(changes), false).err();
+                gesture.invalid = self.preview_piano_changes(Ok(changes), false, false).err();
                 cx.notify();
             }
         } else if let Drag::Paint { start, pitch } = gesture.mode {
-            let grid_end = start + view.grid.pulses() as i64;
+            let grid_end = start + self.piano.draw_pulses(view.grid) as i64;
             let end = if gesture.dragged && delta.x >= threshold {
                 let end = map.relative_pulse(pointer.x, grid);
                 if end > start { end } else { grid_end }
@@ -1687,8 +1821,8 @@ impl FoilApp {
             };
             if gesture.delta != Some((end, dv)) {
                 gesture.delta = Some((end, dv));
-                let velocity =
-                    (i16::from(DEFAULT_VELOCITY) + dv.clamp(-127, 127)).clamp(1, 127) as u8;
+                let velocity = (i16::from(self.piano.default_velocity) + dv.clamp(-127, 127))
+                    .clamp(1, 127) as u8;
                 let changes = u64::try_from(start)
                     .map_err(|_| EditError::ClipBounds)
                     .map(|at| {
@@ -1700,7 +1834,7 @@ impl FoilApp {
                             velocity,
                         ))]
                     });
-                gesture.invalid = self.preview_piano_changes(changes, true).err();
+                gesture.invalid = self.preview_piano_changes(changes, true, true).err();
                 cx.notify();
             }
         } else if gesture.dragged {
@@ -1773,17 +1907,14 @@ impl FoilApp {
                         _ => unreachable!(),
                     };
                     let changes = self.piano_event_changes(|event| {
-                        if matches!(gesture.mode, Drag::Value)
-                            && matches!(
-                                (self.piano.lane, event),
-                                (Lane::Velocity, Event::Cc(_)) | (Lane::Cc, Event::Note(_))
-                            )
-                        {
+                        if matches!(gesture.mode, Drag::Value) && !self.piano.lane.accepts(event) {
                             return Ok(None);
                         }
                         change.change(event)
                     });
-                    gesture.invalid = self.preview_piano_changes(changes, false).err();
+                    gesture.invalid = self
+                        .preview_piano_changes(changes, false, !matches!(gesture.mode, Drag::Value))
+                        .err();
                 }
                 cx.notify();
             }
@@ -1795,12 +1926,19 @@ impl FoilApp {
         &mut self,
         changes: Result<Vec<MidiChange>, EditError>,
         inserted: bool,
-    ) -> Result<(), EditError> {
+        note_geometry_may_change: bool,
+    ) -> Result<(), PianoEditError> {
         self.piano.draft = None;
-        let Some(edit) = self.piano_edit(changes?) else {
+        let changes = changes?;
+        let check_overlap =
+            self.piano.prevent_overlap && note_geometry_may_change && changes_notes(&changes);
+        let Some(edit) = self.piano_edit(changes) else {
             return Ok(());
         };
         let delta = self.session.preview_midi(&edit)?;
+        if check_overlap {
+            Self::validate_piano_overlap(&delta)?;
+        }
         if let Some(clip) = delta.after().first()
             && let Some(phrase) = phrase(clip)
         {
@@ -1824,11 +1962,11 @@ impl FoilApp {
             self.commit_piano_edit(draft.edit, draft.inserted, window, cx);
         } else if let Some(error) = gesture.invalid.clone() {
             gesture.restore_selection(&mut self.piano);
-            self.piano_error(error, cx);
+            self.report_piano_edit_error(error, cx);
         } else if !gesture.dragged
             && let Some(id) = gesture.delete_on_click
         {
-            self.apply_piano_changes(Ok(vec![MidiChange::Delete(id)]), window, cx);
+            self.apply_piano_changes(Ok(vec![MidiChange::Delete(id)]), false, window, cx);
         }
         cx.notify();
     }
@@ -2020,12 +2158,16 @@ impl super::super::Painter<'_> {
                     }
                 }
             }
-            if piano.lane == Lane::Velocity && note.start_pulse >= start {
+            if piano.lane.accepts(Event::Note(*note)) && note.start_pulse >= start {
                 self.roll_stem(map, note.start_pulse, velocity, selected, detail);
             }
         }
-        if piano.lane == Lane::Cc {
-            for cc in map.points_in_view(phrase) {
+        if piano.lane != Lane::Velocity {
+            for cc in map
+                .points_in_view(phrase)
+                .iter()
+                .filter(|&&cc| piano.lane.accepts(Event::Cc(cc)))
+            {
                 self.roll_stem(
                     map,
                     cc.pulse,
@@ -2048,7 +2190,7 @@ impl super::super::Painter<'_> {
                         map.notes,
                     )
                 }
-                Event::Cc(cc) => {
+                Event::Cc(cc) if piano.lane.accepts(mark.event) => {
                     let stem = point(
                         map.beat_x(mark.beats.start),
                         map.lane.bottom() - map.lane.size.height * (f32::from(cc.value) / 127.),
@@ -2059,6 +2201,7 @@ impl super::super::Painter<'_> {
                         map.lane,
                     )
                 }
+                Event::Cc(_) => continue,
             };
             if let Some(border) = intersection(bounds, area) {
                 self.window

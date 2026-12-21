@@ -617,7 +617,7 @@ impl FoilApp {
             .ok()
             .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
             .map(|time| {
-                time.to_zoned(jiff::tz::TimeZone::UTC)
+                time.to_zoned_datetime(jiff::tz::TimeZone::UTC)
                     .strftime("%Y-%m-%d %H:%M UTC")
                     .to_string()
             })

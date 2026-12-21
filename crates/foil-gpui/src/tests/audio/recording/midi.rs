@@ -299,6 +299,206 @@ async fn midi_record_focus_ime_gutter_and_panic(cx: &mut TestAppContext) {
     assert!(cx.update(|cx| notes(view.read(cx)).is_empty()));
 }
 
+fn gutter_key(w: &Window) -> Point<Pixels> {
+    let grid = w.find("piano-grid").bounds();
+    point(grid.left() + w.rem_size() * 0.75, grid.center().y)
+}
+
+fn midi_preview_block(output: &mut ManualOutput) -> [f32; 512] {
+    pump(output);
+    let mut pcm = [f32::NAN; 512];
+    output.render(&mut pcm, 2);
+    pcm
+}
+
+#[gpui_kit::test]
+async fn au_instrument_preview_gutter_releases_without_arming_or_changing_route(
+    cx: &mut TestAppContext,
+) {
+    let (h, view, mut output) = open_manual(cx).await;
+    cx.simulate_window_resize(h, size(px(1628.), px(1044.)));
+    act(cx, h, |w, _| w.activate_window());
+    cx.run_until_parked();
+    let revision = act(cx, h, |w, cx| {
+        add_piano(w, cx);
+        let at = gutter_key(w);
+        w.pointer_down(at, MouseButton::Left, cx);
+        w.pointer_up(at, MouseButton::Left, cx);
+        assert!(
+            w.find("midi-source").visible(),
+            "OFF keeps recording setup available"
+        );
+        w.press("escape", cx);
+        assert!(w.try_find("midi-source").is_none());
+        if !w.find("piano-preview-notes").visible() {
+            w.scroll(
+                "edit-increase",
+                ScrollDelta::Pixels(point(px(0.), px(-300.))),
+                cx,
+            );
+        }
+        w.click("piano-preview-notes", cx);
+        assert_eq!(w.find("piano-preview-notes").checked(), Some(true));
+        view.read(cx).session.revision()
+    });
+    assert_eq!(midi_preview_block(&mut output), [0.; 512]);
+
+    act(cx, h, |w, cx| {
+        show_browser(w, cx);
+        focus_browser_search(w, cx);
+        let input = view.read(cx).browser.input.clone();
+        let bounds = w.find("search").bounds();
+        TestInput::new(ElementInputHandler::new(bounds, input.clone()), w).compose_text(
+            None,
+            "한",
+            Some(1..1),
+            cx,
+        );
+        w.key_down("a", false, cx);
+        w.key_up("a", cx);
+        let at = gutter_key(w);
+        w.pointer_down(at, MouseButton::Left, cx);
+        w.pointer_up(at, MouseButton::Left, cx);
+        assert!(input.read(cx).is_composing());
+        assert_eq!(w.find("search").focused(), Some(true));
+    });
+    assert_eq!(midi_preview_block(&mut output), [0.; 512]);
+    assert_eq!(output.output_starts(), 0);
+    act(cx, h, |w, cx| {
+        let input = view.read(cx).browser.input.clone();
+        let bounds = w.find("search").bounds();
+        TestInput::new(ElementInputHandler::new(bounds, input), w).unmark_text(cx);
+    });
+
+    for release in [
+        "mouse-up",
+        "mouse-exit",
+        "button-lost",
+        "escape",
+        "deactivate",
+        "panic",
+    ] {
+        let at = act(cx, h, |w, cx| {
+            let at = gutter_key(w);
+            w.pointer_down(at, MouseButton::Left, cx);
+            assert_eq!(w.find("piano-grid").focused(), Some(true));
+            assert!(w.try_find("midi-source").is_none());
+            at
+        });
+        assert!(
+            midi_preview_block(&mut output)
+                .iter()
+                .any(|sample| sample.abs() > 1e-5),
+            "held preview must sound before {release}"
+        );
+        if release == "deactivate" {
+            VisualTestContext::from_window(h, cx).deactivate_window();
+            cx.run_until_parked();
+        } else {
+            act(cx, h, |w, cx| match release {
+                "mouse-up" => w.pointer_up(at, MouseButton::Left, cx),
+                "mouse-exit" => {
+                    w.dispatch_event(
+                        PlatformInput::MouseExited(gpui_kit::MouseExitEvent {
+                            position: at,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                }
+                "button-lost" => w.pointer_move(at + point(px(1.), px(0.)), None, cx),
+                "escape" => w.press("escape", cx),
+                "panic" => w.press("ctrl-shift-.", cx),
+                _ => unreachable!(),
+            });
+        }
+        let mut pcm = [f32::NAN; 512];
+        output.render(&mut pcm, 2);
+        assert_eq!(pcm, [0.; 512], "{release} must gate already queued audio");
+        act(cx, h, |w, cx| {
+            w.pointer_up(at, MouseButton::Left, cx);
+            if release == "deactivate" {
+                w.activate_window();
+            }
+            if release == "panic" {
+                assert!(view.read(cx).audio.as_ref().unwrap().status.panic_latched);
+                w.click("resume-output", cx);
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(midi_preview_block(&mut output), [0.; 512]);
+    }
+    assert_eq!(output.input_starts(), 0);
+    cx.update(|cx| {
+        let app = view.read(cx);
+        assert_eq!(app.session.revision(), revision);
+        assert!(notes(app).is_empty());
+        assert!(app.midi_route().is_none());
+        assert!(app.recording.midi_arm().is_none());
+        assert!(!app.recording_busy());
+    });
+}
+
+#[gpui_kit::test]
+async fn au_instrument_preview_gutter_keeps_monitored_recording_on_one_path(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, output) = open_recording(cx, dir.path()).await;
+    cx.simulate_window_resize(h, size(px(1628.), px(1044.)));
+    act(cx, h, |w, _| w.activate_window());
+    cx.run_until_parked();
+    open_keys(cx, h);
+    let (route, track) = act(cx, h, |w, cx| {
+        if !w.find("piano-preview-notes").visible() {
+            w.scroll(
+                "edit-increase",
+                ScrollDelta::Pixels(point(px(0.), px(-300.))),
+                cx,
+            );
+        }
+        w.click("piano-preview-notes", cx);
+        assert_eq!(w.find("piano-preview-notes").checked(), Some(true));
+        let app = view.read(cx);
+        let route = app.midi_route().unwrap().clone();
+        let track = app.selected;
+        assert!(route.monitor && app.keyboard_performance());
+        assert_eq!(app.recording.midi_arm(), Some(track));
+        w.click("record", cx);
+        (route, track)
+    });
+    let mut drive = MidiDrive { output, frame: 0 };
+    drive.advance(256);
+    let at = act(cx, h, |w, cx| {
+        let at = gutter_key(w);
+        w.pointer_down(at, MouseButton::Left, cx);
+        at
+    });
+    assert!(
+        drive.advance(1024),
+        "the armed keyboard route monitors the held gutter key"
+    );
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| app.audio_update(w, cx));
+        let app = view.read(cx);
+        assert!(app.audio.as_ref().unwrap().status.preview.is_none());
+        assert_eq!(app.midi_route(), Some(&route));
+        assert_eq!(app.recording.midi_arm(), Some(track));
+        w.pointer_up(at, MouseButton::Left, cx);
+    });
+    drive.advance(2048);
+    act(cx, h, |w, cx| w.click("stop", cx));
+    pump_record(&mut drive.output);
+    wait_finished(cx, h, &view).await;
+    assert_eq!(drive.output.input_starts(), 0);
+    cx.update(|cx| {
+        let captured = notes(view.read(cx));
+        assert_eq!(captured.len(), 1, "a gutter press records a single note");
+        assert_eq!(captured[0].velocity, 96);
+        assert!(captured[0].duration_pulses > 0);
+    });
+}
+
 #[gpui_kit::test]
 async fn midi_record_port_reconnect_requires_explicit_reselection(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

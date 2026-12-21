@@ -74,6 +74,10 @@ impl FoilApp {
             adjust.filter(|(clip, _)| matches!(clip.material(), Material::Midi(_)))
         {
             let tools = self.piano_toolbar(cx);
+            let properties_scroll = window
+                .use_keyed_state("piano-properties-scroll", cx, |_, _| ScrollHandle::new())
+                .read(cx)
+                .clone();
             let rail = self
                 .editor_track(track, Some(clip), None, l.dock_width, window, cx)
                 .child(
@@ -82,26 +86,32 @@ impl FoilApp {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
+                        .track_scroll(&properties_scroll)
                         .child(self.editor_adjustment(clip, value, cx).flex_none())
-                        .child(self.piano_draw_settings(cx)),
+                        .child(self.piano_draw_settings(properties_scroll, window, cx)),
                 );
             return dock
                 .child(self.editor_toolbar(tabs.into_iter().chain(tools), cx))
                 .child(
-                    body.child(rail).child(
-                        column()
-                            .id("edit-material")
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .child(self.piano_roll(
-                                clip,
-                                value,
-                                l.dock_width - track_width(l.dock_width),
-                                window,
-                                cx,
-                            )),
-                    ),
+                    // Enter the roll first, then visit its properties before
+                    // leaving the editor. Keep the properties on the left.
+                    body.tab_group()
+                        .flex_row_reverse()
+                        .child(
+                            column()
+                                .id("edit-material")
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .child(self.piano_roll(
+                                    clip,
+                                    value,
+                                    l.dock_width - track_width(l.dock_width),
+                                    window,
+                                    cx,
+                                )),
+                        )
+                        .child(rail),
                 )
                 .into_any_element();
         }

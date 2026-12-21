@@ -412,6 +412,9 @@ pub(super) struct Gesture {
     scroller_pending: bool,
     delta: Option<(i64, i16)>,
     invalid: Option<PianoEditError>,
+    move_note: Option<MidiNote>,
+    preview_key: Option<(u8, u8)>,
+    preview_generation: Option<u64>,
 }
 
 impl Gesture {
@@ -495,7 +498,8 @@ impl FoilApp {
         let lane = self.piano.lane;
         let state = RollPaint {
             focus: self.piano.focus.clone(),
-            pressed_keys: self.piano.performance.pitches(),
+            pressed_keys: self.piano.performance.pitches()
+                | self.piano.preview_pitch.map_or(0, |pitch| 1 << pitch),
             index: self
                 .piano
                 .draft
@@ -745,7 +749,12 @@ impl FoilApp {
         [tools, quantize_settings].map(IntoElement::into_any_element)
     }
 
-    pub(in crate::editor) fn piano_draw_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::editor) fn piano_draw_settings(
+        &self,
+        scroll: ScrollHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = palette(cx);
         let disabled = !self.music_pointer_allowed(cx);
         let velocity = m::DEFAULT_VELOCITY.text(cx);
@@ -762,6 +771,19 @@ impl FoilApp {
                 .child(control)
         };
         let overlap_help = m::PREVENT_OVERLAPS_HELP.text(cx);
+        let preview_help = m::PREVIEW_NOTES_HELP.text(cx);
+        let preview_group = window
+            .use_keyed_state("piano-preview-focus-group", cx, |window, cx| {
+                let group = cx.focus_handle();
+                let reveal = cx.on_focus_in(&group, window, move |_, _, cx| {
+                    scroll.scroll_to_bottom();
+                    cx.notify();
+                });
+                (group, reveal)
+            })
+            .read(cx)
+            .0
+            .clone();
         column()
             .flex_none()
             .gap_2()
@@ -829,6 +851,25 @@ impl FoilApp {
                             cx.notify();
                         }
                     })),
+            )
+            .child(
+                div()
+                    .track_focus(&preview_group)
+                    // Space activates the checkbox, not Foil's transport.
+                    .key_context("Input")
+                    .child(
+                        Checkbox::new("piano-preview-notes")
+                            .small()
+                            .min_h_6()
+                            .label(m::PREVIEW_NOTES.text(cx))
+                            .aria_description(preview_help)
+                            .tooltip(preview_help)
+                            .checked(self.piano.preview_notes)
+                            .disabled(disabled)
+                            .on_change(cx.listener(|app, checked: &bool, _, cx| {
+                                app.set_piano_note_preview(*checked, cx);
+                            })),
+                    ),
             )
             .into_any_element()
     }
@@ -1453,6 +1494,7 @@ impl FoilApp {
                 }
                 direction.change(event)
             });
+            let revision = self.session.revision();
             if self.apply_piano_changes(changes, !value_change, window, cx)
                 && let Some(id) = self.piano.active
                 && let Some(event) = self
@@ -1461,6 +1503,12 @@ impl FoilApp {
                     .filter(|event| !value_change || lane.accepts(*event))
             {
                 self.reveal_event(event, &map);
+                if self.session.revision() != revision
+                    && matches!(direction, MoveEvent::Position { pitch, .. } if pitch != 0)
+                    && let Event::Note(note) = event
+                {
+                    self.preview_piano_note(note.channel, note.pitch, note.velocity, false, cx);
+                }
                 cx.notify();
             }
         }
@@ -1680,6 +1728,16 @@ impl FoilApp {
                 }
             }
         };
+        let move_note = match (hit, mode) {
+            (Some((Event::Note(note), _)), Drag::Move) => Some(note),
+            _ => None,
+        };
+        if tool == PianoTool::Pointer
+            && delete_on_click.is_none()
+            && let Some(note) = move_note
+        {
+            self.preview_piano_note(note.channel, note.pitch, note.velocity, false, cx);
+        }
         self.piano.gesture = Some(Gesture {
             identity: (self.session.origin(), self.session.revision()),
             bounds: map.bounds,
@@ -1706,8 +1764,11 @@ impl FoilApp {
             scroller_pending: false,
             delta: None,
             invalid: None,
+            move_note,
+            preview_key: move_note.map(|note| (note.channel, note.pitch)),
+            preview_generation: None,
         });
-        self.update_piano_gesture(at, window, cx);
+        self.update_piano_gesture(at, window, true, cx);
         cx.notify();
     }
 
@@ -1716,27 +1777,26 @@ impl FoilApp {
         window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
             if phase == DispatchPhase::Capture
                 && let Some(view) = leaving.upgrade()
-                && view.read(cx).piano.performance.pointer_held()
+                && view.read(cx).piano_pointer_held()
             {
-                view.update(cx, |app, cx| app.release_performance_notes(cx));
+                view.update(cx, |app, cx| app.cancel_performance_pointer(cx));
             }
         });
         let moving = app.clone();
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
             if phase == DispatchPhase::Capture
                 && let Some(view) = moving.upgrade()
-                && (view.read(cx).piano.gesture.is_some()
-                    || view.read(cx).piano.performance.pointer_held())
+                && (view.read(cx).piano.gesture.is_some() || view.read(cx).piano_pointer_held())
             {
                 view.update(cx, |app, cx| {
                     if event.dragging() {
-                        app.update_piano_gesture(event.position, window, cx);
-                        app.schedule_piano_scroll(window, cx);
+                        if app.piano.gesture.is_some() {
+                            app.update_piano_gesture(event.position, window, true, cx);
+                            app.schedule_piano_scroll(window, cx);
+                        }
                     } else {
                         app.cancel_piano_gesture(cx);
-                        if app.piano.performance.pointer_held() {
-                            app.release_performance_notes(cx);
-                        }
+                        app.cancel_performance_pointer(cx);
                     }
                 });
             }
@@ -1745,23 +1805,30 @@ impl FoilApp {
             if phase == DispatchPhase::Capture
                 && event.button == MouseButton::Left
                 && let Some(view) = app.upgrade()
-                && (view.read(cx).piano.gesture.is_some()
-                    || view.read(cx).piano.performance.pointer_held())
+                && (view.read(cx).piano.gesture.is_some() || view.read(cx).piano_pointer_held())
             {
                 view.update(cx, |app, cx| {
-                    app.release_piano(event, window, cx);
+                    if app.piano.gesture.is_some() {
+                        app.release_piano(event, window, cx);
+                    }
                     app.release_performance_pointer(cx);
                 });
             }
         });
     }
 
+    fn piano_pointer_held(&self) -> bool {
+        self.piano.preview_held || self.piano.performance.pointer_held()
+    }
+
+    /// With audition deferred, report a new preview key to play after commit.
     fn update_piano_gesture(
         &mut self,
         pointer: Point<Pixels>,
         window: &Window,
+        audition: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let map = self.piano_map(window);
         let valid = self.piano.gesture.as_ref().is_some_and(|gesture| {
             gesture.identity == (self.session.origin(), self.session.revision())
@@ -1771,10 +1838,10 @@ impl FoilApp {
         });
         if !valid || !self.music_pointer_allowed(cx) || !self.piano.focus.is_focused(window) {
             self.cancel_piano_gesture(cx);
-            return;
+            return false;
         }
         let (Some(mut gesture), Some(map)) = (self.piano.gesture.take(), map) else {
-            return;
+            return false;
         };
         let previous = std::mem::replace(&mut gesture.pointer, pointer);
         let delta = pointer - gesture.origin_pointer;
@@ -1782,6 +1849,7 @@ impl FoilApp {
         gesture.dragged |= delta.x.abs().max(delta.y.abs()) >= threshold;
         let view = self.time.viewport();
         let grid = view.snap_enabled.then_some(view.grid);
+        let mut preview = None;
         if matches!(gesture.mode, Drag::Erase) {
             let before = gesture.erased.len();
             if let Some(phrase) = self.piano_clip().and_then(|clip| phrase(clip)) {
@@ -1835,6 +1903,9 @@ impl FoilApp {
                         ))]
                     });
                 gesture.invalid = self.preview_piano_changes(changes, true, true).err();
+                if self.piano.draft.is_some() {
+                    preview = Some((0, pitch, velocity));
+                }
                 cx.notify();
             }
         } else if gesture.dragged {
@@ -1915,11 +1986,35 @@ impl FoilApp {
                     gesture.invalid = self
                         .preview_piano_changes(changes, false, !matches!(gesture.mode, Drag::Value))
                         .err();
+                    if gesture.invalid.is_none()
+                        && let Some(note) = gesture.move_note
+                        && let Ok(pitch) = u8::try_from(i32::from(note.pitch) + i32::from(y))
+                    {
+                        preview = Some((note.channel, pitch, note.velocity));
+                    }
                 }
                 cx.notify();
             }
         }
+        let mut preview_on_commit = false;
+        if self.piano.preview_notes
+            && let Some((channel, pitch, velocity)) = preview
+            && gesture.preview_key != Some((channel, pitch))
+        {
+            gesture.preview_key = Some((channel, pitch));
+            if audition {
+                let previous = self.piano.preview_generation;
+                self.preview_piano_note(channel, pitch, velocity, false, cx);
+                gesture.preview_generation = self
+                    .piano
+                    .preview_generation
+                    .filter(|generation| Some(*generation) != previous);
+            } else {
+                preview_on_commit = true;
+            }
+        }
         self.piano.gesture = Some(gesture);
+        preview_on_commit
     }
 
     fn preview_piano_changes(
@@ -1953,22 +2048,61 @@ impl FoilApp {
     }
 
     fn release_piano(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.update_piano_gesture(event.position, window, cx);
+        let preview_on_commit = self.update_piano_gesture(event.position, window, false, cx);
         let Some(gesture) = self.piano.gesture.take() else {
             return;
         };
         cx.stop_propagation();
         if let Some(draft) = self.piano.draft.take() {
-            self.commit_piano_edit(draft.edit, draft.inserted, window, cx);
+            let pending_generation = gesture.preview_generation.filter(|&generation| {
+                self.piano.preview_generation == Some(generation)
+                    && self.piano_preview_pending(generation)
+            });
+            let revision = self.session.revision();
+            if self.commit_piano_edit(draft.edit, draft.inserted, window, cx)
+                && self.session.revision() != revision
+            {
+                let unheard = pending_generation
+                    .is_some_and(|generation| self.piano_preview_pending(generation));
+                if (preview_on_commit || unheard)
+                    && let Some(note) = self
+                        .piano_active_note()
+                        .filter(|note| gesture.preview_key == Some((note.channel, note.pitch)))
+                {
+                    self.preview_piano_note(note.channel, note.pitch, note.velocity, false, cx);
+                }
+            } else if gesture.preview_generation == self.piano.preview_generation {
+                self.stop_piano_preview(cx);
+            }
         } else if let Some(error) = gesture.invalid.clone() {
+            if gesture.preview_generation == self.piano.preview_generation {
+                self.stop_piano_preview(cx);
+            }
             gesture.restore_selection(&mut self.piano);
             self.report_piano_edit_error(error, cx);
         } else if !gesture.dragged
             && let Some(id) = gesture.delete_on_click
         {
             self.apply_piano_changes(Ok(vec![MidiChange::Delete(id)]), false, window, cx);
+        } else if !gesture.dragged
+            && self.piano.preview_notes
+            && self.piano.tool == PianoTool::Pointer
+            && matches!(gesture.mode, Drag::Left | Drag::Right | Drag::Value)
+            && let Some(note) = self.piano_active_note()
+        {
+            // A click on a handle selects a note; dragging the handle is silent.
+            self.preview_piano_note(note.channel, note.pitch, note.velocity, false, cx);
         }
         cx.notify();
+    }
+
+    fn piano_active_note(&self) -> Option<MidiNote> {
+        let id = self.piano.active?;
+        phrase(self.piano_clip()?)?
+            .notes()
+            .iter()
+            .find(|note| note.id == id)
+            .copied()
     }
 
     fn schedule_piano_scroll(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -2025,7 +2159,7 @@ impl FoilApp {
                     return;
                 };
                 if app.piano.view.pan(x, y, &map) {
-                    app.update_piano_gesture(pointer, window, cx);
+                    app.update_piano_gesture(pointer, window, true, cx);
                     cx.notify();
                     app.schedule_piano_scroll(window, cx);
                 }

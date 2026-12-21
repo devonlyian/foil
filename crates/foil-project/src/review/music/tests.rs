@@ -9,8 +9,9 @@ use crate::{
         media::{MediaRelink, RelinkAction},
         midi::{
             CcInput, MidiChange, MidiClipInput, MidiEdit, MidiOp, MidiRecordMode, MidiRecordedPass,
-            NoteInput,
+            NoteInput, PIANO_NAME,
         },
+        routing::{AuKey, AuState, RoutingEdit, RoutingOp},
     },
     time::TICKS_PER_SECOND,
 };
@@ -177,6 +178,13 @@ fn music_added_instrument_includes_clip_and_notes_and_pure_tempo_edit_is_global(
             .all(|row| row.kind() == MusicChangeKind::Added && row.before().is_none())
     );
     assert_eq!(
+        changes[0].after().unwrap().value,
+        MusicValue::Channel {
+            name: Arc::from("Piano"),
+            instrument: Some(Arc::from(PIANO_NAME)),
+        }
+    );
+    assert_eq!(
         range(changes[1].after()),
         &pulses(session.tempo(), 960, 1920)
     );
@@ -203,6 +211,99 @@ fn music_added_instrument_includes_clip_and_notes_and_pure_tempo_edit_is_global(
     assert_eq!(range(row.before()).time, Time::ZERO..seconds(1));
     assert_eq!(range(row.after()).time, Time::ZERO..seconds(2));
     assert_eq!(affected(&changes).tracks, BTreeSet::from([track]));
+}
+
+#[test]
+fn au_instrument_diff_distinguishes_replacement_from_settings() {
+    let mut session = Session::empty();
+    midi(
+        &mut session,
+        vec![piano_clip(
+            960,
+            vec![note(0, 84)],
+            vec![CcInput::new(0, 64, 0, 127)],
+        )],
+    );
+    let track = session.clips()[0].channel();
+    let piano = session.song_snapshot();
+    let key = AuKey::new(
+        u32::from_be_bytes(*b"aumu"),
+        u32::from_be_bytes(*b"test"),
+        u32::from_be_bytes(*b"foil"),
+    );
+    let unit = |version| AuState::new(key, "Synth", version, Arc::from([0, 255, 1]));
+    let route = |session: &mut Session, op| {
+        session
+            .execute(Command::Routing(RoutingEdit::new(session, op)))
+            .unwrap();
+    };
+    let replace = |session: &mut Session, unit| {
+        route(
+            session,
+            RoutingOp::SetInstrument {
+                channel: track,
+                unit,
+            },
+        );
+    };
+    let assert_diff = |before: &SongSnapshot, after: &SongSnapshot, old, new, state_changed| {
+        let changes = compare(before, after);
+        let [row] = changes.as_slice() else {
+            panic!("one instrument row: {changes:?}");
+        };
+        assert_eq!(
+            row.key(),
+            MusicChangeKey::Channel(track, ChannelProperty::Instrument)
+        );
+        assert_eq!(row.kind(), MusicChangeKind::Changed);
+        for (side, name) in [(row.before(), old), (row.after(), new)] {
+            assert_eq!(range(side), &pulses(&TempoMap::audio(), 960, 1920));
+            let side = side.unwrap();
+            assert_eq!(side.track, Some(track));
+            assert_eq!(
+                side.value,
+                MusicValue::Instrument {
+                    name: Some(Arc::from(name)),
+                    state_changed,
+                },
+            );
+        }
+    };
+
+    replace(&mut session, Some(unit(1)));
+    let original = session.song_snapshot();
+    let device = session.channel(track).unwrap().instrument_device().unwrap();
+    assert_diff(&piano, &original, PIANO_NAME, "Synth (v1)", false);
+
+    route(
+        &mut session,
+        RoutingOp::State {
+            channel: track,
+            device,
+            state: Arc::from([0, 255, 2]),
+        },
+    );
+    let edited = session.song_snapshot();
+    assert_diff(&original, &edited, "Synth (v1)", "Synth (v1)", true);
+
+    replace(&mut session, None);
+    replace(&mut session, Some(unit(1)));
+    assert_diff(
+        &original,
+        &session.song_snapshot(),
+        "Synth (v1)",
+        "Synth (v1)",
+        false,
+    );
+
+    replace(&mut session, Some(unit(2)));
+    assert_diff(
+        &original,
+        &session.song_snapshot(),
+        "Synth (v1)",
+        "Synth (v2)",
+        false,
+    );
 }
 
 #[test]

@@ -6,13 +6,19 @@ use std::{
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::super::{Block, Error, MAX_CONTROL_BYTES};
+use super::super::{Block, Error, InstrumentEvent, MAX_CONTROL_BYTES};
+use crate::MidiMessage;
 
 pub(super) const TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL: u8 = 1;
 const INPUT_PCM: u8 = 2;
 const OUTPUT_PCM: u8 = 3;
+const INPUT_MIDI: u8 = 4;
 const PCM_HEADER: usize = 28;
+const MIDI_HEADER: usize = PCM_HEADER + 4;
+const MIDI_EVENT_BYTES: usize = 7;
+const MAX_MIDI_EVENTS: usize = 4096;
+pub(super) const MAX_MIDI_BYTES: usize = midi_len(MAX_MIDI_EVENTS);
 
 #[derive(Serialize)]
 pub(super) struct Request<P> {
@@ -112,11 +118,19 @@ pub(super) const fn pcm_len(frames: u32) -> usize {
     PCM_HEADER + frames as usize * 8
 }
 
-pub(super) fn write_pcm(bytes: &mut [u8], block: Block, input: &[f32]) {
+const fn midi_len(events: usize) -> usize {
+    MIDI_HEADER + events * MIDI_EVENT_BYTES
+}
+
+fn write_block(bytes: &mut [u8], block: Block) {
     bytes[0..8].copy_from_slice(&block.generation.to_le_bytes());
     bytes[8..16].copy_from_slice(&block.sequence.to_le_bytes());
     bytes[16..24].copy_from_slice(&block.first_frame.to_le_bytes());
     bytes[24..28].copy_from_slice(&block.frames.to_le_bytes());
+}
+
+pub(super) fn write_pcm(bytes: &mut [u8], block: Block, input: &[f32]) {
+    write_block(bytes, block);
     for (chunk, sample) in bytes[PCM_HEADER..]
         .as_chunks_mut::<4>()
         .0
@@ -127,8 +141,47 @@ pub(super) fn write_pcm(bytes: &mut [u8], block: Block, input: &[f32]) {
     }
 }
 
+pub(super) fn write_midi<'a>(
+    buffer: &'a mut [u8],
+    block: Block,
+    events: &[InstrumentEvent],
+) -> Result<&'a [u8], Error> {
+    if events.len() > MAX_MIDI_EVENTS {
+        return Err(Error::Invalid(
+            "an Audio Unit block allows at most 4096 MIDI events",
+        ));
+    }
+    let bytes = &mut buffer[..midi_len(events.len())];
+    let mut previous = 0;
+    for (record, event) in bytes[MIDI_HEADER..]
+        .as_chunks_mut::<MIDI_EVENT_BYTES>()
+        .0
+        .iter_mut()
+        .zip(events)
+    {
+        if event.offset >= block.frames || event.offset < previous {
+            return Err(Error::Invalid("invalid Audio Unit MIDI event offset"));
+        }
+        let message = [
+            event.message.status,
+            event.message.data1,
+            event.message.data2,
+        ];
+        if MidiMessage::from_bytes(&message).is_none() {
+            return Err(Error::Invalid("invalid Audio Unit MIDI event message"));
+        }
+        record[..4].copy_from_slice(&event.offset.to_le_bytes());
+        record[4..].copy_from_slice(&message);
+        previous = event.offset;
+    }
+    write_block(bytes, block);
+    bytes[PCM_HEADER..MIDI_HEADER].copy_from_slice(&(events.len() as u32).to_le_bytes());
+    Ok(bytes)
+}
+
 pub(super) fn read_pcm(bytes: &[u8], block: Block, output: &mut [f32]) -> Result<(), Error> {
     if bytes.len() != pcm_len(block.frames)
+        || output.len() != block.frames as usize * 2
         || bytes[0..8] != block.generation.to_le_bytes()
         || bytes[8..16] != block.sequence.to_le_bytes()
         || bytes[16..24] != block.first_frame.to_le_bytes()
@@ -218,6 +271,10 @@ impl<'a> Wire<'a> {
         self.send(INPUT_PCM, bytes)
     }
 
+    pub fn send_midi(&self, bytes: &[u8]) -> io::Result<()> {
+        self.send(INPUT_MIDI, bytes)
+    }
+
     pub fn incoming(&self, pcm_capacity: usize) -> Result<Incoming, Error> {
         let mut length = [0; 4];
         self.read(&mut length)?;
@@ -242,8 +299,96 @@ impl<'a> Wire<'a> {
 mod tests {
     use super::*;
 
+    fn midi_event(offset: u32, [status, data1, data2]: [u8; 3]) -> InstrumentEvent {
+        InstrumentEvent::new(
+            offset,
+            MidiMessage {
+                status,
+                data1,
+                data2,
+            },
+        )
+    }
+
     #[test]
-    fn stale_and_nonfinite_pcm_never_replace_output() {
+    fn au_instrument_midi_wire_preserves_header_lengths_and_event_order() {
+        let block = Block {
+            generation: 9,
+            sequence: 3,
+            first_frame: 12_345,
+            frames: 256,
+        };
+        let mut bytes = vec![0; MAX_MIDI_BYTES];
+        let empty = write_midi(&mut bytes, block, &[]).unwrap();
+        assert_eq!(empty.len(), 32);
+        assert_eq!(&empty[28..], &[0; 4]);
+
+        let events = [
+            midi_event(0, [0xb3, 64, 127]),
+            midi_event(255, [0x83, 60, 0]),
+            midi_event(255, [0x93, 60, 100]),
+        ];
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        Wire::new(&sender)
+            .send_midi(write_midi(&mut bytes, block, &events).unwrap())
+            .unwrap();
+
+        let mut frame = [0; 5 + 32 + 3 * 7];
+        Wire::new(&receiver).read(&mut frame).unwrap();
+        assert_eq!(&frame[..5], &[54, 0, 0, 0, 4]);
+        assert_eq!(&frame[5..13], &9_u64.to_le_bytes());
+        assert_eq!(&frame[13..21], &3_u64.to_le_bytes());
+        assert_eq!(&frame[21..29], &12_345_u64.to_le_bytes());
+        assert_eq!(&frame[29..33], &256_u32.to_le_bytes());
+        assert_eq!(&frame[33..37], &3_u32.to_le_bytes());
+        assert_eq!(
+            &frame[37..],
+            &[
+                0, 0, 0, 0, 0xb3, 64, 127, 255, 0, 0, 0, 0x83, 60, 0, 255, 0, 0, 0, 0x93, 60, 100,
+            ]
+        );
+    }
+
+    #[test]
+    fn au_instrument_midi_rejects_over_limit_and_malformed_events() {
+        let block = Block {
+            generation: 9,
+            sequence: 3,
+            first_frame: 128,
+            frames: 2,
+        };
+        let mut bytes = vec![0; MAX_MIDI_BYTES];
+        let first = midi_event(0, [0x90, 60, 100]);
+        let last = midi_event(1, [0x8f, 60, 0]);
+        let mut events = vec![last; 4097];
+        let written = write_midi(&mut bytes, block, &events[..4096]).unwrap();
+        assert_eq!(written.len(), 32 + 7 * 4096);
+        assert_eq!(&written[28..32], &4096_u32.to_le_bytes());
+        assert_eq!(&written[written.len() - 7..], &[1, 0, 0, 0, 0x8f, 60, 0]);
+        assert!(matches!(
+            write_midi(&mut bytes, block, &events),
+            Err(Error::Invalid(_))
+        ));
+
+        events.truncate(2);
+        for (one, two) in [
+            (last, first),
+            (first, midi_event(2, [0x80, 60, 0])),
+            (first, midi_event(1, [0xc0, 60, 0])),
+            (first, midi_event(1, [0x90, 128, 100])),
+            (first, midi_event(1, [0xb0, 64, 128])),
+        ] {
+            events[0] = one;
+            events[1] = two;
+            assert!(matches!(
+                write_midi(&mut bytes, block, &events),
+                Err(Error::Invalid(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn au_instrument_truncated_stale_and_nonfinite_pcm_never_replace_output() {
         let block = Block {
             generation: 9,
             sequence: 3,
@@ -252,10 +397,22 @@ mod tests {
         };
         let mut bytes = [0; pcm_len(2)];
         let mut out = [0.25; 4];
+        assert!(matches!(
+            read_pcm(&bytes[..PCM_HEADER - 1], block, &mut out),
+            Err(Error::Protocol(_))
+        ));
+        assert_eq!(out, [0.25; 4]);
         for (sent, data) in [
             (
                 Block {
                     generation: 8,
+                    ..block
+                },
+                [0., 1., 0., 1.],
+            ),
+            (
+                Block {
+                    sequence: 2,
                     ..block
                 },
                 [0., 1., 0., 1.],

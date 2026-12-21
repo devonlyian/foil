@@ -16,6 +16,8 @@ pub(crate) const BUFFER: Message = Message::new("Device buffer size", "장치 �
 pub(crate) const PROCESSING: Message = Message::new("Processing", "프로세싱");
 pub(crate) const PROCESS_BLOCK: Message = Message::new("Process block", "처리 블록");
 pub(crate) const MONITOR_MODE: Message = Message::new("Monitoring", "모니터링");
+pub(crate) const STANDARD_MONITORING: Message =
+    Message::new("Standard monitoring", "표준 모니터링");
 pub(crate) const NATIVE_INSTRUMENTS: Message =
     Message::new("Low-latency instruments", "악기 저지연 모니터링");
 pub(crate) const DIRECT_NEEDS_MONITOR: Message = Message::new(

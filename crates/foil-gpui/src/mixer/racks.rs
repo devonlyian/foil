@@ -1,7 +1,8 @@
 use super::*;
 use crate::browser::{EffectDestination, EffectDrag};
-use foil_audio::EffectSlotState;
+use foil_audio::{EffectFailureKind, EffectSlotState};
 use foil_project::session::routing::RoutingOp;
+use gpui_kit::component::menu::PopupMenu;
 
 const SLOT_MENU: &str = "FoilAuSlot";
 actions!(foil_mixer, [OpenAuSlot]);
@@ -35,6 +36,15 @@ enum SendToggle {
     Enable,
     PreFader,
     FollowPan,
+}
+
+#[derive(Clone, Copy)]
+enum InstrumentCommand {
+    OpenEditor(DeviceId),
+    CloseEditor(DeviceId),
+    Presets,
+    Replace,
+    Retry,
 }
 
 impl FoilApp {
@@ -173,6 +183,218 @@ impl FoilApp {
                     cx,
                 );
             }))
+    }
+
+    pub(crate) fn instrument_slot_detail(
+        &self,
+        channel: &Channel,
+        name: &str,
+        cx: &App,
+    ) -> (SharedString, bool) {
+        let Some(device) = channel.instrument_device() else {
+            return (SharedString::from(name.to_owned()), false);
+        };
+        if !cfg!(target_os = "macos") {
+            return (
+                m::panel_title(name, m::INSTRUMENT_UNSUPPORTED.text(cx)).into(),
+                true,
+            );
+        }
+        let slot = self.audio.as_ref().and_then(|audio| audio.au_slot(device));
+        let (summary, failed) = match slot.map(|slot| slot.state) {
+            Some(EffectSlotState::Preparing) => (m::PREPARING, false),
+            Some(EffectSlotState::Prepared) => (m::PREPARED, false),
+            Some(EffectSlotState::Failed | EffectSlotState::AutoBypassed) => {
+                (m::INSTRUMENT_FAILED, true)
+            }
+            Some(EffectSlotState::Bypassed) | None => (m::INSTRUMENT_UNCHECKED, false),
+        };
+        let mut detail = m::panel_title(name, summary.text(cx));
+        if let Some(slot) = slot {
+            if let Some(kind) = slot
+                .failure
+                .filter(|kind| *kind != EffectFailureKind::Render)
+            {
+                detail.push_str(" · ");
+                detail.push_str(m::effect_failure(kind).text(cx));
+            }
+            if let Some(reason) = &slot.reason {
+                detail.push_str(": ");
+                detail.push_str(reason);
+            }
+        }
+        (detail.into(), failed)
+    }
+
+    pub(super) fn instrument_slot_button(
+        &self,
+        site: DeviceSite,
+        channel: &Channel,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let track = channel.id();
+        let key = channel_id(
+            match site {
+                DeviceSite::Inspector => "inspector-instrument",
+                _ => "overview-instrument",
+            },
+            track,
+        );
+        let id = if site == DeviceSite::Inspector {
+            SharedString::from("inspector-instrument")
+        } else {
+            key.clone()
+        };
+        let focus = keyed_focus(key, true, window, cx);
+        let view = cx.weak_entity();
+        let colors = palette(cx);
+        let (detail, failed) = self.instrument_slot_detail(channel, name, cx);
+        let device = channel
+            .instrument_device()
+            .filter(|_| cfg!(target_os = "macos"));
+        let tooltip = if device.is_some() {
+            SharedString::from(format!("{detail} · {} F11", m::OPEN_EDITOR.text(cx)))
+        } else {
+            detail.clone()
+        };
+        column()
+            .id(channel_id("instrument-slot", track))
+            .min_w_0()
+            .when(site == DeviceSite::Inspector, |row| row.flex_1())
+            .when(site == DeviceSite::Overview, |row| {
+                row.max_w_40().flex_none()
+            })
+            .key_context(SLOT_MENU)
+            .on_action(cx.listener(move |app, _: &OpenAuSlot, window, cx| {
+                if let Some(device) = device
+                    && !app.composing(cx)
+                    && !app.typing(window, cx)
+                {
+                    app.open_au_editor(device, cx);
+                }
+            }))
+            .child(
+                button(id, "")
+                    .small()
+                    .h_6()
+                    .px_1()
+                    .w_full()
+                    .min_w_0()
+                    .track_focus(&focus)
+                    .accessibility_label(detail)
+                    .tooltip(tooltip)
+                    .child(div().flex_1().min_w_0().truncate().child(name.to_owned()))
+                    .when(failed, |button| {
+                        button.child(div().flex_none().text_color(colors.danger).child("!"))
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(StudioIcon::Caret.icon().size(unit(10.))),
+                    )
+                    .dropdown_menu(move |menu, _, cx| {
+                        let Some(app) = view.upgrade() else {
+                            return menu;
+                        };
+                        app.read(cx)
+                            .instrument_slot_menu(menu, track, &focus, &view, cx)
+                    }),
+            )
+    }
+
+    pub(crate) fn instrument_slot_menu(
+        &self,
+        mut menu: PopupMenu,
+        track: ChannelId,
+        focus: &FocusHandle,
+        view: &WeakEntity<Self>,
+        cx: &App,
+    ) -> PopupMenu {
+        let Some(channel) = self
+            .session
+            .channel(track)
+            .filter(|_| !self.session.is_demo())
+        else {
+            return menu;
+        };
+        let Some(name) = channel.instrument() else {
+            return menu;
+        };
+        let (detail, failed) = self.instrument_slot_detail(channel, name, cx);
+        menu = menu.label(detail).action_context(focus.clone());
+
+        use InstrumentCommand::*;
+        let device = channel
+            .instrument_device()
+            .filter(|_| cfg!(target_os = "macos"));
+        let (editor, presets, retry) = if let Some(device) = device {
+            let open = self
+                .audio
+                .as_ref()
+                .is_some_and(|audio| audio.au_editor_open(device));
+            let editor = if open {
+                (m::CLOSE_EDITOR, CloseEditor(device))
+            } else {
+                (m::OPEN_EDITOR, OpenEditor(device))
+            };
+            (
+                Some(editor),
+                Some((m::FACTORY_PRESETS, Presets)),
+                failed.then_some((m::RETRY, Retry)),
+            )
+        } else {
+            (None, None, None)
+        };
+        let origin = self.session.origin();
+        let expected = channel.instrument_device();
+        for (label, command) in [
+            editor,
+            presets,
+            Some((m::REPLACE_INSTRUMENT, Replace)),
+            retry,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let view = view.clone();
+            let focus = focus.clone();
+            menu = menu.item(
+                PopupMenuItem::new(label.text(cx)).on_click(move |_, window, cx| {
+                    let view = view.clone();
+                    let focus = focus.clone();
+                    window.defer(cx, move |window, cx| {
+                        view.update(cx, |app, cx| {
+                            if app.session.origin() != origin
+                                || !app.session.channel(track).is_some_and(|channel| {
+                                    channel.is_instrument()
+                                        && channel.instrument_device() == expected
+                                })
+                            {
+                                return;
+                            }
+                            match command {
+                                OpenEditor(device) => app.open_au_editor(device, cx),
+                                CloseEditor(device) => app.close_au_editor(device, window, cx),
+                                Presets | Replace => {
+                                    app.choose_instrument(
+                                        track,
+                                        matches!(command, Presets),
+                                        focus,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                Retry => app.retry_au(window, cx),
+                            }
+                        })
+                        .ok();
+                    });
+                }),
+            );
+        }
+        menu
     }
 
     pub(super) fn au_insert_row(

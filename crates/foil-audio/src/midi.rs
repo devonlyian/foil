@@ -20,6 +20,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::{
     AudioError,
+    instrument::{EventKind, EventLayer, SourceEvent},
     recording::StopCause,
     render::{BLOCK_FRAMES, Signals},
 };
@@ -77,7 +78,7 @@ impl MidiMessage {
         self.status & 15
     }
 
-    const fn bytes(self) -> [u8; 3] {
+    pub(crate) const fn bytes(self) -> [u8; 3] {
         [self.status, self.data1, self.data2]
     }
 }
@@ -143,7 +144,7 @@ impl Default for MidiSignals {
 
 #[derive(Clone, Copy)]
 pub(crate) struct RenderRoute {
-    sequence: u64,
+    pub(crate) sequence: u64,
     pub(crate) track: u64,
     pub(crate) monitor: bool,
 }
@@ -918,9 +919,11 @@ pub(crate) struct MidiRenderer {
     route: Option<RenderRoute>,
     committed: usize,
     events: [RenderEvent; MIDI_BLOCK_EVENTS],
+    instrument_events: [SourceEvent; MIDI_BLOCK_EVENTS],
     overdubs: BinaryHeap<Reverse<(u64, u64, MidiPlaybackEvent)>>,
     next_order: u64,
     clock_offset_ns: i64,
+    instrument: bool,
     piano: Piano,
     voices: VoiceBank,
     samples: [f32; BLOCK_FRAMES],
@@ -933,6 +936,14 @@ pub(crate) struct MidiBlock {
     pub rate_hz: u32,
     pub len: usize,
     pub monitor: bool,
+    pub instrument: bool,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MidiOutput<'a> {
+    Piano(&'a [f32]),
+    Instrument(&'a [SourceEvent]),
 }
 
 impl MidiRenderer {
@@ -948,9 +959,15 @@ impl MidiRenderer {
             route: None,
             committed: 0,
             events: [RenderEvent::EMPTY; MIDI_BLOCK_EVENTS],
+            instrument_events: [SourceEvent {
+                offset: 0,
+                source: EventLayer::Live,
+                event: EventKind::Release,
+            }; MIDI_BLOCK_EVENTS],
             overdubs: BinaryHeap::with_capacity(if overdub { MIDI_QUEUE_CAPACITY } else { 0 }),
             next_order: 0,
             clock_offset_ns,
+            instrument: false,
             piano: Piano::new(NonZeroU32::new(rate_hz).expect("valid output rate")),
             voices: VoiceBank::default(),
             samples: [0.; BLOCK_FRAMES],
@@ -972,24 +989,24 @@ impl MidiRenderer {
         block: MidiBlock,
         budget: &mut usize,
         overdub: Option<&mut Consumer<MidiPlaybackEvent>>,
-    ) -> Option<&[f32]> {
-        let generation = signals.generation.load(Acquire);
+    ) -> Option<MidiOutput<'_>> {
+        let generation = block.generation;
         if signals.fault_since(generation).is_some() {
-            let queued = self.input.slots();
-            if let Ok(chunk) = self.input.read_chunk(queued) {
-                chunk.commit_all();
-                signals.dropped.fetch_add(queued as u64, Relaxed);
-            }
+            let dropped = self.discard_input(generation);
+            signals.dropped.fetch_add(dropped as u64, Relaxed);
             self.clear();
             return None;
         }
         if self.route.is_none_or(|old| old.sequence != route.sequence) {
             self.clear();
+        } else if self.instrument != block.instrument {
+            self.voices.clear();
         } else if self.generation != generation {
             self.voices.clear_live();
         }
         self.generation = generation;
         self.route = Some(route);
+        self.instrument = block.instrument;
         self.committed = 0;
         let limit = *budget;
         let mut len = 0;
@@ -1013,6 +1030,10 @@ impl MidiRenderer {
         for _ in 0..available {
             let Ok(&event) = self.input.peek() else { break };
             if event.generation != generation {
+                // A reset after the block's snapshot may already have new input queued.
+                if event.generation > generation {
+                    break;
+                }
                 let _stale = self.input.pop();
                 continue;
             }
@@ -1071,6 +1092,23 @@ impl MidiRenderer {
         let events = &mut self.events[..len];
         // Keep producer order for coincident Note On/Off and controller changes.
         events.sort_unstable_by_key(|event| (event.offset, event.order));
+        if block.instrument {
+            let mut output = 0;
+            for event in events {
+                let source = match event.source {
+                    EventSource::Live(_) if block.monitor => EventLayer::Live,
+                    EventSource::Live(_) => continue,
+                    EventSource::Overdub(layer) => EventLayer::Overdub(layer),
+                };
+                self.instrument_events[output] = SourceEvent {
+                    offset: event.offset as u32,
+                    source,
+                    event: EventKind::Message(event.message),
+                };
+                output += 1;
+            }
+            return Some(MidiOutput::Instrument(&self.instrument_events[..output]));
+        }
         let samples = &mut self.samples[..block.len];
         samples.fill(0.);
         let mut at = 0;
@@ -1114,14 +1152,24 @@ impl MidiRenderer {
             block.voice_frame + at as u64,
             &mut samples[at..],
         );
-        Some(samples)
+        Some(MidiOutput::Piano(samples))
+    }
+
+    fn discard_input(&mut self, generation: u64) -> usize {
+        let mut dropped = 0;
+        for _ in 0..self.input.slots() {
+            let Ok(event) = self.input.peek() else { break };
+            if event.generation > generation {
+                break;
+            }
+            let _discarded = self.input.pop();
+            dropped += 1;
+        }
+        dropped
     }
 
     fn drop_block(&mut self, signals: &MidiSignals, count: usize) {
-        let queued = self.input.slots();
-        if let Ok(chunk) = self.input.read_chunk(queued) {
-            chunk.commit_all();
-        }
+        let queued = self.discard_input(self.generation);
         signals.overflow(self.generation, count + queued);
         self.clear();
     }

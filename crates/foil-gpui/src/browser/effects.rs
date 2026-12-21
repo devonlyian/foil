@@ -1,7 +1,7 @@
 use super::{
-    BrowserRow, BrowserTab, FoilApp, Group, GroupName, InsertEffect, Side, Sort, StudioIcon,
-    TabState, browser_breadcrumb, browser_detail, browser_info, browser_row, browser_tree_item,
-    button, column, copy, row,
+    AuKeyId, AuRequest, BrowserRow, BrowserTab, FoilApp, Group, GroupName, InsertEffect, Side,
+    Sort, StudioIcon, TabState, browser_breadcrumb, browser_detail, browser_info, browser_row,
+    browser_tree_item, button, column, copy, row,
 };
 use crate::{
     layout::{BROWSER_INFO_HEIGHT, BROWSER_INSET, BROWSER_ROW_HEIGHT},
@@ -10,7 +10,7 @@ use crate::{
 };
 use foil_audio::{
     EffectFailureKind,
-    au::{self, ChainConfig, ComponentDescription, ComponentInfo, UnitSpec},
+    au::{self, ChainConfig, ComponentInfo, UnitSpec},
 };
 use foil_project::session::{
     ChannelId, Command,
@@ -65,23 +65,9 @@ pub(crate) enum EffectDestination {
     Return,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct EffectKey(ComponentDescription, u32);
-
-impl EffectKey {
-    fn id(self) -> SharedString {
-        let Self(desc, version) = self;
-        format!(
-            "au-{:08x}-{:08x}-{:08x}-{version}",
-            desc.component_type, desc.subtype, desc.manufacturer
-        )
-        .into()
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct EffectDrag {
-    key: EffectKey,
+    key: AuKeyId,
     name: SharedString,
     stamp: (u64, u64),
 }
@@ -99,7 +85,7 @@ impl Render for EffectDrag {
 }
 
 struct Entry {
-    key: EffectKey,
+    key: AuKeyId,
     id: SharedString,
     name: SharedString,
     manufacturer: SharedString,
@@ -109,7 +95,7 @@ struct Entry {
 
 impl From<ComponentInfo> for Entry {
     fn from(info: ComponentInfo) -> Self {
-        let key = EffectKey(info.description, info.version);
+        let key = AuKeyId(info.description, info.version);
         Self {
             key,
             id: key.id(),
@@ -128,31 +114,19 @@ struct ProbeFailure {
     skipped: bool,
 }
 
-struct Request {
-    serial: u64,
-    cancel: au::Cancellation,
-    _task: Task<()>,
-}
-
-impl Drop for Request {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-    }
-}
-
 struct Probe {
-    key: EffectKey,
+    key: AuKeyId,
     browser_scoped: bool,
-    request: Request,
+    request: AuRequest,
 }
 
 pub(super) struct Effects {
     serial: u64,
     entries: Vec<Entry>,
     visible: Vec<BrowserRow>,
-    failures: HashMap<EffectKey, ProbeFailure>,
+    failures: HashMap<AuKeyId, ProbeFailure>,
     scanned: bool,
-    scan: Option<Request>,
+    scan: Option<AuRequest>,
     scan_error: Option<Notice>,
     probe: Option<Probe>,
     types: BTreeSet<u32>,
@@ -162,8 +136,8 @@ pub(super) struct Effects {
     filters_open: bool,
     filter_focus: FocusHandle,
     filter_scroll: ScrollHandle,
-    favorites: HashSet<EffectKey>,
-    recent: VecDeque<EffectKey>,
+    favorites: HashSet<AuKeyId>,
+    recent: VecDeque<AuKeyId>,
     collection: EffectCollection,
 }
 
@@ -258,7 +232,7 @@ impl Effects {
         };
     }
 
-    fn visible_entry(&self, key: EffectKey) -> Option<&Entry> {
+    fn visible_entry(&self, key: AuKeyId) -> Option<&Entry> {
         self.visible.iter().find_map(|row| match row {
             BrowserRow::Item { index, .. } if self.entries[*index].key == key => {
                 Some(&self.entries[*index])
@@ -267,7 +241,7 @@ impl Effects {
         })
     }
 
-    fn remember_insertion(&mut self, key: EffectKey) {
+    fn remember_insertion(&mut self, key: AuKeyId) {
         self.recent.retain(|old| *old != key);
         self.recent.push_front(key);
         self.recent.truncate(RECENT_LIMIT);
@@ -442,7 +416,7 @@ impl FoilApp {
             .ok();
         });
         self.browser.effects.scan_error = None;
-        self.browser.effects.scan = Some(Request {
+        self.browser.effects.scan = Some(AuRequest {
             serial,
             cancel,
             _task: task,
@@ -488,7 +462,7 @@ impl FoilApp {
 
     fn probe_visible_effect(
         &mut self,
-        key: EffectKey,
+        key: AuKeyId,
         destination: EffectDestination,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -500,7 +474,7 @@ impl FoilApp {
 
     fn probe_effect(
         &mut self,
-        key: EffectKey,
+        key: AuKeyId,
         destination: EffectDestination,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -622,7 +596,7 @@ impl FoilApp {
         self.browser.effects.probe = Some(Probe {
             key,
             browser_scoped,
-            request: Request {
+            request: AuRequest {
                 serial,
                 cancel,
                 _task: task,
@@ -842,7 +816,7 @@ impl FoilApp {
             .child(self.effects_detail(cx))
     }
 
-    fn effect_status(&self, key: EffectKey, cx: &App) -> Option<SharedString> {
+    fn effect_status(&self, key: AuKeyId, cx: &App) -> Option<SharedString> {
         let failure = self.browser.effects.failures.get(&key);
         let pending = self
             .browser

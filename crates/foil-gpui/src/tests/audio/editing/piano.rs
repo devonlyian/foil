@@ -808,6 +808,280 @@ async fn piano_scroll_axes_and_clip_position_share_pointer_mapping(cx: &mut Test
     });
 }
 
+fn select_roll_note(
+    w: &mut Window,
+    cx: &mut App,
+    pulse_inside_note: u64,
+    pitch: u8,
+) -> Point<Pixels> {
+    let at = roll_position(w, pulse_inside_note, pitch, 8.);
+    w.pointer_down(at, MouseButton::Left, cx);
+    w.pointer_up(at, MouseButton::Left, cx);
+    at
+}
+
+fn audition_attack(output: &mut ManualOutput) -> [f32; 512] {
+    pump(output);
+    let mut samples = [0.; 512];
+    output.render(&mut samples, 2);
+    assert!(samples.iter().any(|sample| sample.abs() > 1e-5));
+    samples
+}
+
+fn assert_quiet(output: &mut ManualOutput) {
+    pump(output);
+    let mut samples = [f32::NAN; 512];
+    output.render(&mut samples, 2);
+    assert_eq!(samples, [0.; 512]);
+}
+
+fn audition_generation(cx: &mut TestAppContext, h: AnyWindowHandle, view: &Entity<FoilApp>) -> u64 {
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            app.audio_update(w, cx);
+            app.audio.as_ref().unwrap().status.preview_generation
+        })
+    })
+}
+
+#[gpui_kit::test]
+async fn au_instrument_preview_selection_respects_opt_in_and_clip_velocity(
+    cx: &mut TestAppContext,
+) {
+    use crate::tests::audio::document::save_untitled;
+    use foil_project::session::ClipId;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, mut output) = open_manual(cx).await;
+    cx.simulate_window_resize(h, size(px(1628.), px(1044.)));
+    act(cx, h, |w, cx| {
+        w.activate_window();
+        add_from_browser(w, cx);
+        w.press("f2", cx);
+        add_note(w, cx, 960, 60, 8.);
+        w.click("piano-default-velocity", cx);
+        set_field(w, "midi-number-0", "48", cx);
+        w.click("midi-numeric-confirm", cx);
+        add_note(w, cx, 1920, 60, 8.);
+        assert_eq!(
+            phrase(view.read(cx))
+                .notes()
+                .iter()
+                .map(|n| n.velocity)
+                .collect::<Vec<_>>(),
+            [96, 48]
+        );
+    });
+    save_untitled(cx, h, dir.path()).await;
+
+    let (revision, history, beat, track) = act(cx, h, |w, cx| {
+        let app = view.read(cx);
+        assert!(!app.session.dirty());
+        let before = (
+            app.session.revision(),
+            app.session.history().past().len(),
+            app.transport.beat,
+            app.selected,
+        );
+        assert_eq!(w.find("piano-preview-notes").checked(), Some(false));
+        select_roll_note(w, cx, 1080, 60);
+        assert_eq!(w.find("piano-grid").focused(), Some(true));
+        before
+    });
+    assert_quiet(&mut output);
+    assert_eq!(output.output_starts(), 0, "OFF must not open output");
+
+    act(cx, h, |w, cx| {
+        if !w.find("piano-preview-notes").visible() {
+            w.scroll(
+                "edit-increase",
+                ScrollDelta::Pixels(point(px(0.), px(-300.))),
+                cx,
+            );
+        }
+        tab_to(w, cx, "piano-preview-notes");
+        w.press("space", cx);
+        assert_eq!(w.find("piano-preview-notes").checked(), Some(true));
+        assert_eq!(w.find("piano-preview-notes").focused(), Some(true));
+        assert!(!view.read(cx).transport.playing);
+        select_roll_note(w, cx, 2040, 60);
+    });
+    let at_unity = audition_attack(&mut output);
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| app.audio_update(w, cx));
+        let app = view.read(cx);
+        let audio = app.audio.as_ref().unwrap();
+        let preview = audio.status.preview.as_ref().unwrap();
+        assert_eq!(preview.note_track, Some(track));
+        assert_eq!(preview.total_frames, 14_400);
+        assert_eq!(app.transport.beat, beat);
+        assert!(!app.transport.playing);
+        assert!(audio.status.meters.as_ref().is_none_or(|meters| {
+            meters.master().peak == [0.; 2]
+                && meters.tracks().iter().all(|track| track.peak == [0.; 2])
+        }));
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session.history().past().len(), history);
+        assert!(!app.session.dirty());
+        assert!(app.midi_route().is_none());
+        assert!(app.recording.midi_arm().is_none());
+    });
+    assert_eq!(output.input_starts(), 0);
+
+    // Equal pitch and effective velocity must produce the same piano attack even
+    // when the stored velocities differ. This detects both ignored and double scaling.
+    let _ = render(&mut output, 14_400);
+    assert_quiet(&mut output);
+    act(cx, h, |w, cx| {
+        let ClipId::Project(id) = view.read(cx).clip_id().unwrap() else {
+            panic!("expected a project MIDI clip");
+        };
+        let readout = format!("readout-editor-clip-{id}-velocity");
+        if !w.find(readout.clone()).visible() {
+            w.scroll(
+                "piano-preview-notes",
+                ScrollDelta::Pixels(point(px(0.), px(300.))),
+                cx,
+            );
+        }
+        w.click(readout, cx);
+        set_field(w, "adjustment-input", "50", cx);
+        w.click("adjustment-confirm", cx);
+        assert_eq!(
+            view.read(cx)
+                .session
+                .value(Param::Velocity(ClipId::Project(id))),
+            Some(50.)
+        );
+        select_roll_note(w, cx, 1080, 60);
+    });
+    let at_half = audition_attack(&mut output);
+    assert!(
+        at_unity
+            .iter()
+            .zip(at_half)
+            .all(|(a, b)| (a - b).abs() < 1e-6),
+        "96 at 50% should sound like 48 at 100%"
+    );
+}
+
+#[gpui_kit::test]
+async fn au_instrument_preview_gestures_do_not_retrigger_or_add_history(cx: &mut TestAppContext) {
+    let (h, view, mut output) = open_manual(cx).await;
+    cx.simulate_window_resize(h, size(px(1628.), px(1044.)));
+    act(cx, h, |w, cx| {
+        w.activate_window();
+        add_from_browser(w, cx);
+        w.press("f2", cx);
+        if !w.find("piano-preview-notes").visible() {
+            w.scroll(
+                "edit-increase",
+                ScrollDelta::Pixels(point(px(0.), px(-300.))),
+                cx,
+            );
+        }
+        w.click("piano-preview-notes", cx);
+        w.click("piano-tool-paint", cx);
+        assert_eq!(w.find("piano-grid").focused(), Some(true));
+    });
+    let (longer, revision) = act(cx, h, |w, cx| {
+        let start = roll_position(w, 480, 60, 8.);
+        let longer = roll_position(w, 1200, 60, 8.);
+        w.pointer_down(start, MouseButton::Left, cx);
+        assert!(phrase(view.read(cx)).notes().is_empty());
+        (longer, view.read(cx).session.revision())
+    });
+    let draft = audition_generation(cx, h, &view);
+    assert_ne!(draft, 0);
+    act(cx, h, |w, cx| {
+        w.pointer_move(longer, Some(MouseButton::Left), cx)
+    });
+    assert_eq!(audition_generation(cx, h, &view), draft);
+    act(cx, h, |w, cx| w.pointer_up(longer, MouseButton::Left, cx));
+    // Release invalidates the draft even if no callback was ready to play it yet.
+    assert_ne!(audition_generation(cx, h, &view), draft);
+    let c4 = audition_attack(&mut output);
+    let _ = render(&mut output, 14_400);
+    assert_quiet(&mut output);
+
+    let (same_pitch, higher_pitch, history) = act(cx, h, |w, cx| {
+        let app = view.read(cx);
+        assert_eq!(app.session.revision(), revision + 1);
+        let n = phrase(app).notes()[0];
+        assert_eq!((n.start_pulse, n.pitch, n.duration_pulses), (480, 60, 720));
+        let history = app.session.history().past().len();
+        w.click("piano-tool", cx);
+        let center = roll_position(w, 840, 60, 8.);
+        w.pointer_down(center, MouseButton::Left, cx);
+        (
+            roll_position(w, 1320, 60, 8.),
+            roll_position(w, 1320, 62, 8.),
+            history,
+        )
+    });
+    audition_attack(&mut output);
+    let selection = audition_generation(cx, h, &view);
+    act(cx, h, |w, cx| {
+        w.pointer_move(same_pitch, Some(MouseButton::Left), cx)
+    });
+    assert_eq!(audition_generation(cx, h, &view), selection);
+    let _ = render(&mut output, 14_400);
+    act(cx, h, |w, cx| {
+        w.pointer_move(higher_pitch, Some(MouseButton::Left), cx)
+    });
+    let d4 = audition_attack(&mut output);
+    assert!(c4.iter().zip(d4).any(|(a, b)| (a - b).abs() > 1e-4));
+    let transposed = audition_generation(cx, h, &view);
+    assert_ne!(transposed, selection);
+    act(cx, h, |w, cx| {
+        assert_eq!(view.read(cx).session.history().past().len(), history);
+        w.pointer_move(
+            higher_pitch + point(px(1.), px(0.)),
+            Some(MouseButton::Left),
+            cx,
+        );
+    });
+    assert_eq!(audition_generation(cx, h, &view), transposed);
+    act(cx, h, |w, cx| {
+        w.pointer_up(higher_pitch, MouseButton::Left, cx)
+    });
+    assert_quiet(&mut output);
+    act(cx, h, |w, cx| {
+        let app = view.read(cx);
+        let note = phrase(app).notes()[0];
+        assert_eq!((note.start_pulse, note.pitch), (960, 62));
+        assert_eq!(app.session.history().past().len(), history + 1);
+        w.press("right", cx);
+    });
+    assert_quiet(&mut output);
+    act(cx, h, |w, cx| w.press("up", cx));
+    audition_attack(&mut output);
+    act(cx, h, |w, cx| {
+        assert_eq!(phrase(view.read(cx)).notes()[0].pitch, 63);
+        w.press(UNDO, cx);
+        w.press(UNDO, cx);
+        w.press(UNDO, cx);
+        assert_eq!(phrase(view.read(cx)).notes()[0].pitch, 60);
+    });
+    assert_quiet(&mut output);
+
+    act(cx, h, |w, cx| {
+        let empty = roll_position(w, 2400, 64, 8.);
+        w.pointer_down(empty, MouseButton::Left, cx);
+        w.pointer_up(empty, MouseButton::Left, cx);
+    });
+    assert_quiet(&mut output); // Merely placing the insertion cursor is silent.
+    act(cx, h, |w, cx| w.press("enter", cx));
+    audition_attack(&mut output);
+    act(cx, h, |w, cx| {
+        let note = phrase(view.read(cx)).notes()[1];
+        assert_eq!((note.start_pulse, note.pitch), (2400, 64));
+        w.press("shift-right", cx);
+        assert!(phrase(view.read(cx)).notes()[1].duration_pulses > note.duration_pulses);
+    });
+    assert_quiet(&mut output);
+}
+
 #[gpui_kit::test]
 async fn piano_input_composition_space_and_panic(cx: &mut TestAppContext) {
     let (h, view, mut output) = open_manual(cx).await;

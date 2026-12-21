@@ -1,7 +1,7 @@
 //! Isolated stereo Audio Unit hosting. Every operation, including `Drop`, can block and belongs
 //! on a control or chain worker, never on the audio callback. No AU code runs in the parent.
 
-use std::sync::Arc;
+use std::{collections::HashSet, slice, sync::Arc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,10 @@ use platform::{Connection, EditorConnection};
 
 const MAX_CONTROL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STATE_BYTES: usize = MAX_CONTROL_BYTES / 4 * 3 - 1024;
+const MAX_PRESET_STATE_BYTES: usize = 32 * 1024 * 1024;
+const MUSIC_DEVICE: u32 = u32::from_be_bytes(*b"aumu");
+const EFFECT: u32 = u32::from_be_bytes(*b"aufx");
+const MUSIC_EFFECT: u32 = u32::from_be_bytes(*b"aumf");
 const MAX_FRAMES: u32 = 65_536;
 const EXACT_FRAME_LIMIT: u64 = 1 << 53;
 
@@ -146,6 +150,27 @@ impl UnitInfo {
     }
 }
 
+/// A three-byte MIDI 1.0 event at a sample offset within one instrument block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InstrumentEvent {
+    pub offset: u32,
+    pub message: crate::MidiMessage,
+}
+
+impl InstrumentEvent {
+    pub fn new(offset: u32, message: crate::MidiMessage) -> Self {
+        Self { offset, message }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FactoryPreset {
+    pub number: i64,
+    pub name: String,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct ParameterInfo {
     pub address: u64,
@@ -218,16 +243,25 @@ pub enum Error {
 }
 
 pub fn enumerate() -> Result<Vec<ComponentInfo>, Error> {
-    enumerate_inner(None)
+    enumerate_inner("enumerate", None)
 }
 
 pub fn enumerate_cancellable(cancel: &Cancellation) -> Result<Vec<ComponentInfo>, Error> {
-    enumerate_inner(Some(cancel))
+    enumerate_inner("enumerate", Some(cancel))
 }
 
-fn enumerate_inner(cancel: Option<&Cancellation>) -> Result<Vec<ComponentInfo>, Error> {
-    let mut connection = Connection::spawn(0, cancel)?;
-    let components = connection.request("enumerate", ())?;
+pub fn enumerate_instruments_cancellable(
+    cancel: &Cancellation,
+) -> Result<Vec<ComponentInfo>, Error> {
+    enumerate_inner("enumerate_instruments", Some(cancel))
+}
+
+fn enumerate_inner(
+    op: &'static str,
+    cancel: Option<&Cancellation>,
+) -> Result<Vec<ComponentInfo>, Error> {
+    let mut connection = Connection::spawn(0, cancel, false)?;
+    let components = connection.request(op, ())?;
     connection.close()?;
     Ok(components)
 }
@@ -250,13 +284,39 @@ struct Preparation {
     units: Vec<UnitWire>,
 }
 
+fn validate_units(units: &[UnitSpec]) -> Result<bool, Error> {
+    let mut instrument = false;
+    for (index, unit) in units.iter().enumerate() {
+        let description = unit.description;
+        if !matches!(
+            description.component_type,
+            EFFECT | MUSIC_EFFECT | MUSIC_DEVICE
+        ) || description.subtype == 0
+            || description.manufacturer == 0
+        {
+            return Err(Error::Unit {
+                unit: Some(index),
+                detail: "Invalid Audio Unit description, version, or state".into(),
+            });
+        }
+        instrument |= description.component_type == MUSIC_DEVICE;
+    }
+    if instrument && units.len() != 1 {
+        return Err(Error::Invalid(
+            "An Audio Unit instrument must be prepared on its own",
+        ));
+    }
+    Ok(instrument)
+}
+
 fn probe_inner(
     unit: &UnitSpec,
     config: ChainConfig,
     cancel: Option<&Cancellation>,
 ) -> Result<UnitInfo, Error> {
     config.validate()?;
-    let mut connection = Connection::spawn(0, cancel)?;
+    let instrument = validate_units(slice::from_ref(unit))?;
+    let mut connection = Connection::spawn(0, cancel, instrument)?;
     let info: UnitInfo = connection.request(
         "probe",
         Preparation {
@@ -277,7 +337,15 @@ struct Block {
     frames: u32,
 }
 
+enum WorkerMode {
+    Effects,
+    Instrument,
+    InstrumentRendering,
+    InstrumentPresets,
+}
+
 pub struct ChainWorker {
+    mode: WorkerMode,
     connection: Connection,
     editor: Option<ChainEditor>,
     units: Vec<UnitInfo>,
@@ -305,7 +373,8 @@ impl ChainWorker {
         cancel: Option<&Cancellation>,
     ) -> Result<Self, Error> {
         config.validate()?;
-        let mut connection = Connection::spawn(config.max_frames, cancel)?;
+        let instrument = validate_units(units)?;
+        let mut connection = Connection::spawn(config.max_frames, cancel, instrument)?;
         let infos: Vec<UnitInfo> = connection.request(
             "prepare",
             Preparation {
@@ -323,6 +392,11 @@ impl ChainWorker {
             .take_editor()
             .ok_or(Error::Protocol("missing editor socket"))?;
         Ok(Self {
+            mode: if instrument {
+                WorkerMode::Instrument
+            } else {
+                WorkerMode::Effects
+            },
             connection,
             editor: Some(ChainEditor { connection: editor }),
             units: infos,
@@ -344,17 +418,63 @@ impl ChainWorker {
         input: &[f32],
         output: &mut [f32],
     ) -> Result<(), Error> {
-        if input.len() != output.len()
-            || input.is_empty()
-            || !input.len().is_multiple_of(2)
-            || input.len() / 2 > self.max_frames as usize
-            || input.iter().any(|sample| !sample.is_finite())
-        {
+        if !matches!(self.mode, WorkerMode::Effects) {
+            return Err(Error::Invalid(
+                "PCM input requires an Audio Unit effect chain",
+            ));
+        }
+        let block = self.block(generation, sequence, first_frame, output.len())?;
+        if input.len() != output.len() || input.iter().any(|sample| !sample.is_finite()) {
             return Err(Error::Invalid(
                 "invalid interleaved stereo Audio Unit block",
             ));
         }
-        let frames = (input.len() / 2) as u32;
+        self.generation = Some(generation);
+        self.sequence = Some(sequence);
+        self.connection.pcm(block, input, output)
+    }
+
+    /// Render an instrument block, including tails when `events` is empty.
+    pub fn process_instrument(
+        &mut self,
+        generation: u64,
+        sequence: u64,
+        first_frame: u64,
+        events: &[InstrumentEvent],
+        output: &mut [f32],
+    ) -> Result<(), Error> {
+        if !matches!(
+            self.mode,
+            WorkerMode::Instrument | WorkerMode::InstrumentRendering
+        ) {
+            return Err(Error::Invalid(
+                "MIDI input requires a renderable Audio Unit instrument",
+            ));
+        }
+        let block = self.block(generation, sequence, first_frame, output.len())?;
+        let result = self.connection.midi(block, events, output);
+        // Only local event validation returns Invalid; the host has not seen that block.
+        if !matches!(result, Err(Error::Invalid(_))) {
+            self.mode = WorkerMode::InstrumentRendering;
+            self.generation = Some(generation);
+            self.sequence = Some(sequence);
+        }
+        result
+    }
+
+    fn block(
+        &self,
+        generation: u64,
+        sequence: u64,
+        first_frame: u64,
+        samples: usize,
+    ) -> Result<Block, Error> {
+        if samples == 0 || !samples.is_multiple_of(2) || samples / 2 > self.max_frames as usize {
+            return Err(Error::Invalid(
+                "invalid interleaved stereo Audio Unit block",
+            ));
+        }
+        let frames = (samples / 2) as u32;
         if first_frame > EXACT_FRAME_LIMIT - u64::from(frames)
             || self.generation.is_some_and(|current| current != generation)
             || self.sequence.is_some_and(|previous| sequence <= previous)
@@ -363,18 +483,12 @@ impl ChainWorker {
                 "invalid Audio Unit block position or generation",
             ));
         }
-        self.generation = Some(generation);
-        self.sequence = Some(sequence);
-        self.connection.pcm(
-            Block {
-                generation,
-                sequence,
-                first_frame,
-                frames,
-            },
-            input,
-            output,
-        )
+        Ok(Block {
+            generation,
+            sequence,
+            first_frame,
+            frames,
+        })
     }
 
     pub fn reset(&mut self, generation: u64) -> Result<(), Error> {
@@ -436,6 +550,37 @@ impl ChainWorker {
             "parameter",
             json!({ "unit": unit, "address": address, "value": value }),
         )
+    }
+
+    /// List factory presets on a temporary instrument worker that has not rendered.
+    /// This worker cannot be used for rendering after requesting presets.
+    pub fn factory_presets(&mut self) -> Result<Vec<FactoryPreset>, Error> {
+        self.preset_editor()?.factory_presets()
+    }
+
+    /// Apply a factory preset on a temporary instrument worker and capture its document state.
+    /// Restore the returned bytes in a separate worker to render the preset.
+    pub fn select_factory_preset(&mut self, number: i64) -> Result<Arc<[u8]>, Error> {
+        if number < 0 {
+            return Err(Error::Invalid(
+                "Audio Unit factory preset number must be nonnegative",
+            ));
+        }
+        self.preset_editor()?.select_factory_preset(number)
+    }
+
+    fn preset_editor(&mut self) -> Result<&mut ChainEditor, Error> {
+        if !matches!(
+            self.mode,
+            WorkerMode::Instrument | WorkerMode::InstrumentPresets
+        ) || self.editor.is_none()
+        {
+            return Err(Error::Invalid(
+                "Factory presets require an Audio Unit instrument that has not rendered",
+            ));
+        }
+        self.mode = WorkerMode::InstrumentPresets;
+        self.editor()
     }
 
     pub fn state(&mut self, unit: usize) -> Result<Arc<[u8]>, Error> {
@@ -515,6 +660,35 @@ pub(crate) struct ChainEditor {
 }
 
 impl ChainEditor {
+    fn factory_presets(&mut self) -> Result<Vec<FactoryPreset>, Error> {
+        let presets: Vec<FactoryPreset> = self
+            .connection
+            .request("factory_presets", json!({ "unit": 0 }))?;
+        let mut numbers = HashSet::with_capacity(presets.len());
+        if presets
+            .iter()
+            .any(|preset| preset.number < 0 || !numbers.insert(preset.number))
+        {
+            return Err(Error::Protocol("invalid Audio Unit factory preset number"));
+        }
+        Ok(presets)
+    }
+
+    fn select_factory_preset(&mut self, number: i64) -> Result<Arc<[u8]>, Error> {
+        let state: String = self.connection.request(
+            "select_factory_preset",
+            json!({ "unit": 0, "number": number }),
+        )?;
+        if state.len() > MAX_PRESET_STATE_BYTES.div_ceil(3) * 4 {
+            return Err(Error::Protocol("oversized Audio Unit factory preset state"));
+        }
+        let state = decode_state(&state)?;
+        if state.is_empty() || state.len() > MAX_PRESET_STATE_BYTES {
+            return Err(Error::Protocol("invalid Audio Unit factory preset state"));
+        }
+        Ok(state)
+    }
+
     pub(crate) fn set_state(&mut self, unit: usize, state: &[u8]) -> Result<UnitInfo, Error> {
         let info: UnitInfo = self.connection.request(
             "state",

@@ -266,6 +266,15 @@ impl SidePlan {
             slot += 1;
             keep
         });
+        slot = 0;
+        plan.mix.routing.instruments.retain(|_| {
+            let keep = remap[slot].is_some();
+            slot += 1;
+            keep
+        });
+        if plan.mix.routing.instruments.iter().all(Option::is_none) {
+            plan.mix.routing.instruments.clear();
+        }
         plan.mix.routing.sends.retain_mut(|send| {
             if let Some(slot) = remap[send.source] {
                 send.source = slot;
@@ -274,7 +283,7 @@ impl SidePlan {
                 false
             }
         });
-        let needs_history = plan.mix.routing.has_active_inserts();
+        let needs_history = plan.mix.routing.has_active_devices();
         let mut relevant_media = HashSet::new();
         for track in &plan.tracks {
             let mut incoming = 0;
@@ -310,7 +319,7 @@ impl SidePlan {
             && self.plan.mix.automation == other.plan.mix.automation
             && (self.plan.mix.tempo_bpm == other.plan.mix.tempo_bpm
                 || (self.plan.mix.automation.is_empty()
-                    && !self.plan.mix.routing.has_active_inserts()))
+                    && !self.plan.mix.routing.has_active_devices()))
             && self.plan.tracks == other.plan.tracks
             && self.relevant_media == other.relevant_media
             && self

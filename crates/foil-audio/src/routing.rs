@@ -8,6 +8,7 @@ use foil_project::session::{
 use crate::{
     MAX_TRACKS, TrackMix,
     au::{Cancellation, ChainConfig, ChainWorker, ComponentDescription, UnitSpec},
+    instrument::{INSTRUMENT_OVERFLOW, InstrumentEvents, MAX_INSTRUMENT_EVENTS, SourceEvent},
     render::BLOCK_FRAMES,
 };
 
@@ -64,6 +65,8 @@ impl Send {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct RoutingPlan {
     pub sources: Vec<Vec<Insert>>,
+    /// Empty when no source has an Audio Unit instrument; otherwise indexed by source slot.
+    pub instruments: Vec<Option<Insert>>,
     pub master: Vec<Insert>,
     pub returns: Vec<Return>,
     pub sends: Vec<Send>,
@@ -71,15 +74,16 @@ pub(crate) struct RoutingPlan {
 
 impl RoutingPlan {
     pub fn is_empty(&self) -> bool {
-        self.returns.is_empty() && !self.has_active_inserts()
+        self.returns.is_empty() && !self.has_active_devices()
     }
 
-    pub fn has_active_inserts(&self) -> bool {
-        self.inserts().any(|insert| !insert.bypassed)
+    pub fn has_active_devices(&self) -> bool {
+        self.devices().any(|insert| !insert.bypassed)
     }
 
     pub fn same_graph(&self, other: &Self) -> bool {
         self.sources == other.sources
+            && self.instruments == other.instruments
             && self.master == other.master
             && self.returns.len() == other.returns.len()
             && self
@@ -96,42 +100,68 @@ impl RoutingPlan {
     }
 
     pub fn native(
-        &self,
+        self,
         rate_hz: u32,
         device_frames: u32,
+        instruments: bool,
         cancel: &Cancellation,
     ) -> Result<(Self, Vec<ChainStatus>), String> {
-        let mut plan = self.clone();
-        let mut exclusions = Vec::new();
         let config = ChainConfig::new(rate_hz, device_frames, false);
-        for insert in plan
-            .sources
-            .iter_mut()
-            .flatten()
-            .chain(plan.master.iter_mut())
-            .filter(|unit| !unit.bypassed)
-        {
-            let reason: Arc<str> =
-                match crate::au::probe_cancellable(&insert.spec(), config, cancel) {
+        self.native_with(instruments, |insert| {
+            crate::au::probe_cancellable(&insert.spec(), config, cancel)
+                .map(|info| info.latency_seconds)
+        })
+    }
+
+    fn native_with(
+        mut self,
+        instruments: bool,
+        mut probe: impl FnMut(&Insert) -> Result<f64, crate::au::Error>,
+    ) -> Result<(Self, Vec<ChainStatus>), String> {
+        let mut exclusions = Vec::new();
+        let mut exclude = |insert: &Insert, instrument: bool| -> Result<bool, String> {
+            let reason: Arc<str> = if instrument && !instruments {
+                Arc::from("Low-latency instrument monitoring is disabled.")
+            } else {
+                match probe(insert) {
                     Err(crate::au::Error::Cancelled) => {
                         return Err(crate::au::Error::Cancelled.to_string());
                     }
-                    Ok(info) if native_latency(info.latency_seconds) => continue,
-                    Ok(_) => Arc::from(
-                        "Reported latency exceeds 3 ms; excluded from Native Direct only.",
-                    ),
+                    Ok(seconds) if native_latency(seconds) => return Ok(false),
+                    Ok(_) => Arc::from(NATIVE_LATENCY_EXCLUSION),
                     Err(error) => {
                         format!("Native Direct could not validate this Audio Unit: {error}").into()
                     }
-                };
-            insert.bypassed = true;
+                }
+            };
             exclusions.push(ChainStatus {
                 units: Arc::from(insert.unit.name()),
                 dropouts: 0,
                 error: Some(reason),
+                standard_monitoring: instrument,
             });
+            Ok(true)
+        };
+        for insert in self
+            .sources
+            .iter_mut()
+            .flatten()
+            .chain(self.master.iter_mut())
+            .filter(|unit| !unit.bypassed)
+        {
+            insert.bypassed = exclude(insert, false)?;
         }
-        Ok((plan, exclusions))
+        for slot in &mut self.instruments {
+            if let Some(insert) = slot.as_ref()
+                && exclude(insert, true)?
+            {
+                *slot = None;
+            }
+        }
+        if self.instruments.iter().all(Option::is_none) {
+            self.instruments.clear();
+        }
+        Ok((self, exclusions))
     }
 
     pub fn inserts(&self) -> impl Iterator<Item = &Insert> + Clone {
@@ -142,24 +172,34 @@ impl RoutingPlan {
             .chain(&self.master)
     }
 
+    pub fn devices(&self) -> impl Iterator<Item = &Insert> + Clone {
+        self.inserts().chain(self.instruments.iter().flatten())
+    }
+
     pub fn editor_state_only(
         &self,
         next: &Self,
         applied: impl Fn(DeviceId, &[u8]) -> bool,
     ) -> bool {
-        let same_chain = |a: &[Insert], b: &[Insert]| {
-            a.len() == b.len()
-                && a.iter().zip(b).all(|(a, b)| {
-                    a == b
-                        || a.device == b.device
-                            && a.bypassed == b.bypassed
-                            && a.unit.key() == b.unit.key()
-                            && a.unit.version() == b.unit.version()
-                            && a.unit.name() == b.unit.name()
-                            && applied(b.device, b.unit.state())
-                })
+        let same_device = |a: &Insert, b: &Insert| {
+            a == b
+                || a.device == b.device
+                    && a.bypassed == b.bypassed
+                    && a.unit.key() == b.unit.key()
+                    && a.unit.version() == b.unit.version()
+                    && a.unit.name() == b.unit.name()
+                    && applied(b.device, b.unit.state())
         };
-        self.sources.len() == next.sources.len()
+        let same_chain = |a: &[Insert], b: &[Insert]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_device(a, b))
+        };
+        self.instruments.len() == next.instruments.len()
+            && self
+                .instruments
+                .iter()
+                .zip(&next.instruments)
+                .all(|(a, b)| same_chain(a.as_slice(), b.as_slice()))
+            && self.sources.len() == next.sources.len()
             && self
                 .sources
                 .iter()
@@ -184,6 +224,19 @@ impl RoutingPlan {
         let mut previous_source = None;
         let mut destinations = [0_u64; MAX_TRACKS.div_ceil(64)];
         (self.sources.len() == tracks || self.is_empty() && self.sources.is_empty())
+            && (self.instruments.is_empty()
+                || self.instruments.len() == self.sources.len()
+                    && self.instruments.iter().any(Option::is_some)
+                    && self.instruments.iter().flatten().all(|insert| {
+                        !insert.bypassed
+                            && insert.unit.key().component_type.to_be_bytes() == *b"aumu"
+                    }))
+            && self.inserts().all(|insert| {
+                matches!(
+                    &insert.unit.key().component_type.to_be_bytes(),
+                    b"aufx" | b"aumf"
+                )
+            })
             && self.returns.len() <= MAX_TRACKS
             && self.returns.iter().enumerate().all(|(i, bus)| {
                 matches!(bus.id, ChannelId::Fx(_))
@@ -211,6 +264,9 @@ impl RoutingPlan {
     }
 }
 
+const NATIVE_LATENCY_EXCLUSION: &str =
+    "Reported latency exceeds 3 ms; excluded from Native Direct only.";
+
 fn native_latency(seconds: f64) -> bool {
     (0.0..=0.003).contains(&seconds)
 }
@@ -226,6 +282,75 @@ mod tests {
         assert!(!native_latency(145. * sample));
         assert!(!native_latency(f64::NAN));
         assert!(!native_latency(f64::INFINITY));
+    }
+
+    #[test]
+    fn au_instrument_native_excludes_only_unsupported_slots_and_keeps_primary() {
+        use foil_project::session::routing::AuKey;
+
+        let instrument = |name| Insert {
+            device: DeviceId::AudioUnit("b7ede567-f6a5-48fd-8bf5-80f719efc3e9".parse().unwrap()),
+            unit: AuState::new(
+                AuKey::new(u32::from_be_bytes(*b"aumu"), 1, 1),
+                name,
+                1,
+                Arc::from([]),
+            ),
+            bypassed: false,
+        };
+        let plan = RoutingPlan {
+            sources: vec![vec![]; 4],
+            instruments: vec![
+                Some(instrument("Eligible")),
+                None,
+                Some(instrument("Too slow")),
+                Some(instrument("Unsupported")),
+            ],
+            ..RoutingPlan::default()
+        };
+        let (direct, exclusions) = plan
+            .clone()
+            .native_with(true, |slot| match slot.unit.name() {
+                "Eligible" => Ok(0.003),
+                "Too slow" => Ok(0.004),
+                "Unsupported" => Err(crate::au::Error::Invalid("unsupported device block")),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(
+            direct
+                .instruments
+                .iter()
+                .map(|slot| slot.as_ref().map(|i| i.unit.name()))
+                .collect::<Vec<_>>(),
+            [Some("Eligible"), None, None, None]
+        );
+        assert_eq!(plan.instruments.iter().flatten().count(), 3);
+        assert_eq!(exclusions.len(), 2);
+        assert!(exclusions.iter().all(|slot| slot.standard_monitoring));
+        assert_eq!(
+            exclusions[0].error.as_deref(),
+            Some(NATIVE_LATENCY_EXCLUSION)
+        );
+        assert!(
+            exclusions[1]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("unsupported device block")
+        );
+
+        let (direct, exclusions) = plan
+            .clone()
+            .native_with(false, |_| panic!("Disabled instrument must not be probed"))
+            .unwrap();
+        assert!(direct.is_empty());
+        assert_eq!(exclusions.len(), 3);
+        assert!(exclusions.iter().all(|slot| slot.standard_monitoring));
+        assert!(
+            plan.native_with(true, |_| Err(crate::au::Error::Cancelled))
+                .is_err()
+        );
     }
 
     #[test]
@@ -395,16 +520,58 @@ impl Processing {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChainRole {
+    Insert,
+    Return,
+    Instrument,
+}
+
+impl ChainRole {
+    fn silent_on_failure(self) -> bool {
+        self != Self::Insert
+    }
+}
+
+struct OfflineChain {
+    worker: ChainWorker,
+    clock: Option<TransportClock>,
+    generation: u64,
+    reset_pending: bool,
+    instrument: Option<InstrumentEvents>,
+}
+
+impl OfflineChain {
+    fn reset(&mut self) {
+        self.clock = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.reset_pending = true;
+        if let Some(events) = &mut self.instrument {
+            events.reset();
+        }
+    }
+
+    fn update(&mut self, clock: TransportClock) -> Result<(), crate::au::Error> {
+        if self.reset_pending {
+            self.worker.reset(self.generation)?;
+            self.reset_pending = false;
+        }
+        if let Some(transport) = clock.update(self.clock) {
+            self.worker.set_transport(Some(transport))?;
+        }
+        self.clock = Some(clock);
+        Ok(())
+    }
+}
+
 enum Processor {
-    Offline {
-        worker: Box<ChainWorker>,
-        clock: Option<TransportClock>,
-    },
+    Offline(Box<OfflineChain>),
     Live(Box<LiveChain>),
     Failed,
 }
 
 pub(crate) struct Chain {
+    role: ChainRole,
     processor: Option<Processor>,
     dry: Delay,
     latency: usize,
@@ -416,7 +583,7 @@ impl Chain {
     fn prepare(
         inserts: &[Insert],
         processing: Processing,
-        bus: bool,
+        role: ChainRole,
         budget: &mut usize,
         preparation: &Cancellation,
     ) -> Result<Self, String> {
@@ -447,7 +614,7 @@ impl Chain {
             if matches!(worker, Err(crate::au::Error::Cancelled)) {
                 return Err(crate::au::Error::Cancelled.to_string());
             }
-            if worker.is_err() && !offline && !bus && specs.len() > 1 {
+            if worker.is_err() && !offline && role == ChainRole::Insert && specs.len() > 1 {
                 // A failed source insert must not disable unrelated inserts. Probe only
                 // on prepare failure; the successful path loads just one child per chain.
                 let mut index = 0;
@@ -468,7 +635,7 @@ impl Chain {
                             let fault = Arc::new(Fault::new(
                                 Arc::from(names[i]),
                                 Arc::from([devices[i]]),
-                                false,
+                                role,
                                 None,
                             ));
                             fault.fail((&error).into(), error.to_string());
@@ -496,6 +663,7 @@ impl Chain {
                     worker = ChainWorker::prepare_cancellable(&specs, config, preparation);
                 } else if specs.is_empty() {
                     return Ok(Self {
+                        role,
                         processor: Some(Processor::Failed),
                         dry: Delay::default(),
                         latency,
@@ -504,53 +672,116 @@ impl Chain {
                     });
                 }
             }
-            match worker {
-                Ok(mut worker) => {
-                    for info in worker.units() {
+            let worker = match worker {
+                Ok(worker)
+                    if processing.direct
+                        && role == ChainRole::Instrument
+                        && !native_latency(worker.units()[0].latency_seconds) =>
+                {
+                    Err(crate::au::Error::Invalid(NATIVE_LATENCY_EXCLUSION))
+                }
+                Ok(worker) => {
+                    let frames = worker.units().iter().try_fold(0_usize, |acc, info| {
                         let frames = (info.latency_seconds * f64::from(rate_hz)).round();
                         if !(0.0..=(32 * 1024 * 1024) as f64).contains(&frames) {
-                            return Err(format!("{units}: invalid plug-in latency."));
+                            return Err(crate::au::Error::Invalid("Invalid plug-in latency."));
                         }
-                        latency = usize::checked_add(latency, frames as usize)
-                            .ok_or("Plug-in latency overflow.")?;
+                        acc.checked_add(frames as usize)
+                            .ok_or(crate::au::Error::Invalid("Plug-in latency overflow."))
+                    });
+                    match frames {
+                        Ok(frames) => Ok((worker, frames)),
+                        Err(error) if !offline && role == ChainRole::Instrument => Err(error),
+                        Err(error) => return Err(format!("{units}: {error}")),
                     }
+                }
+                Err(error) => Err(error),
+            };
+            match worker {
+                Ok((mut worker, frames)) => {
+                    latency = frames;
                     if offline {
-                        Some(Processor::Offline {
-                            worker: Box::new(worker),
+                        Some(Processor::Offline(Box::new(OfflineChain {
+                            worker,
                             clock: None,
-                        })
+                            generation: 0,
+                            reset_pending: false,
+                            instrument: (role == ChainRole::Instrument).then(InstrumentEvents::new),
+                        })))
                     } else {
                         latency = latency
                             .checked_add(2 * quantum)
                             .ok_or("Plug-in latency overflow.")?;
+                        let devices: Arc<[_]> = devices.into();
                         let fault = Arc::new(Fault::new(
                             Arc::clone(&units),
-                            devices.into(),
-                            bus,
+                            Arc::clone(&devices),
+                            role,
                             Some(!processing.direct),
                         ));
-                        statuses.push(Arc::clone(&fault));
                         let lifetime = Cancellation::default();
-                        worker.adopt(&lifetime).map_err(|error| error.to_string())?;
-                        Some(Processor::Live(Box::new(LiveChain::new(
-                            worker, quantum, fault, lifetime, manual,
-                        )?)))
+                        let live = match worker.adopt(&lifetime) {
+                            Ok(()) => LiveChain::new(
+                                worker,
+                                quantum,
+                                Arc::clone(&fault),
+                                lifetime,
+                                manual,
+                            )
+                            .map_err(|reason| (EffectFailureKind::Render, reason)),
+                            Err(error @ crate::au::Error::Cancelled) => {
+                                return Err(error.to_string());
+                            }
+                            Err(error) => Err(((&error).into(), error.to_string())),
+                        };
+                        match live {
+                            Ok(live) => {
+                                statuses.push(fault);
+                                Some(Processor::Live(Box::new(live)))
+                            }
+                            Err((kind, reason)) if role == ChainRole::Instrument => {
+                                statuses.push(Arc::new(Fault::preparation_failed(
+                                    Arc::clone(&units),
+                                    devices,
+                                    role,
+                                    processing.direct,
+                                    kind,
+                                    reason,
+                                )));
+                                latency = 0;
+                                Some(Processor::Failed)
+                            }
+                            Err((_, reason)) => return Err(reason),
+                        }
                     }
                 }
                 Err(error) if offline || matches!(error, crate::au::Error::Cancelled) => {
                     return Err(format!("{units}: {error}"));
                 }
                 Err(error) => {
-                    let fault = Arc::new(Fault::new(Arc::clone(&units), devices.into(), bus, None));
-                    fault.fail((&error).into(), error.to_string());
-                    statuses.push(fault);
+                    statuses.push(Arc::new(Fault::preparation_failed(
+                        Arc::clone(&units),
+                        devices.into(),
+                        role,
+                        processing.direct,
+                        (&error).into(),
+                        error.to_string(),
+                    )));
                     Some(Processor::Failed)
                 }
             }
         };
         Ok(Self {
+            role,
             processor,
-            dry: Delay::new(if bus || offline { 0 } else { latency }, budget)?,
+            dry: Delay::new(
+                if offline || role.silent_on_failure() {
+                    0
+                } else {
+                    latency
+                },
+                budget,
+            )?,
             latency,
             units,
             statuses,
@@ -560,18 +791,25 @@ impl Chain {
     pub fn is_active(&self) -> bool {
         matches!(
             self.processor,
-            Some(Processor::Live(_) | Processor::Offline { .. })
+            Some(Processor::Live(_) | Processor::Offline(_))
         )
-    }
-
-    pub fn latency_frames(&self) -> u64 {
-        self.latency as u64
     }
 
     fn reset(&mut self) {
         self.dry.reset();
-        if let Some(Processor::Live(live)) = &mut self.processor {
-            live.reset();
+        match &mut self.processor {
+            Some(Processor::Live(live)) => live.reset(),
+            Some(Processor::Offline(offline)) => offline.reset(),
+            _ => {}
+        }
+    }
+
+    fn render_error(&self, clock: TransportClock, frames: usize, reason: String) -> RenderError {
+        RenderError {
+            units: Arc::clone(&self.units),
+            first_frame: clock.timeline,
+            end_frame: clock.timeline + frames as u64,
+            reason,
         }
     }
 
@@ -579,40 +817,87 @@ impl Chain {
         &mut self,
         clock: TransportClock,
         block: &mut [[f32; 2]],
-        bus: bool,
         wet: Option<&mut [bool]>,
     ) -> Result<(), RenderError> {
+        debug_assert!(self.role != ChainRole::Instrument);
         match &mut self.processor {
             None => {}
-            Some(Processor::Failed) if bus => block.fill([0.; 2]),
+            Some(Processor::Failed) if self.role.silent_on_failure() => block.fill([0.; 2]),
             Some(Processor::Failed) => {}
-            Some(Processor::Offline {
-                worker,
-                clock: previous,
-            }) => {
+            Some(Processor::Offline(offline)) => {
                 let mut out = [[0.; 2]; BLOCK_FRAMES];
                 let render = (|| {
-                    if let Some(transport) = clock.update(*previous) {
-                        worker.set_transport(Some(transport))?;
-                    }
-                    *previous = Some(clock);
-                    worker.process(
-                        0,
+                    offline.update(clock)?;
+                    offline.worker.process(
+                        offline.generation,
                         clock.sample,
                         clock.sample,
                         block.as_flattened(),
                         out[..block.len()].as_flattened_mut(),
                     )
                 })();
-                render.map_err(|error| RenderError {
-                    units: Arc::clone(&self.units),
-                    first_frame: clock.timeline,
-                    end_frame: clock.timeline + block.len() as u64,
-                    reason: error.to_string(),
-                })?;
+                render.map_err(|error| self.render_error(clock, block.len(), error.to_string()))?;
                 block.copy_from_slice(&out[..block.len()]);
             }
-            Some(Processor::Live(live)) => live.process(clock, block, &mut self.dry, bus, wet),
+            Some(Processor::Live(live)) => live.process(clock, block, &mut self.dry, wet),
+        }
+        Ok(())
+    }
+
+    pub fn process_instrument(
+        &mut self,
+        clock: TransportClock,
+        events: &[SourceEvent],
+        block: &mut [[f32; 2]],
+    ) -> Result<(), RenderError> {
+        debug_assert!(self.role == ChainRole::Instrument);
+        match self
+            .processor
+            .as_mut()
+            .expect("instrument chain always has a processor")
+        {
+            Processor::Failed => block.fill([0.; 2]),
+            Processor::Live(live) => live.process_instrument(clock, events, block),
+            Processor::Offline(offline) => {
+                let frames = block.len();
+                let render = (|| {
+                    if events.len() > MAX_INSTRUMENT_EVENTS {
+                        return Err(crate::au::Error::Invalid(INSTRUMENT_OVERFLOW));
+                    }
+                    offline.update(clock)?;
+                    let events = offline
+                        .instrument
+                        .as_mut()
+                        .unwrap()
+                        .translate(events)
+                        .map_err(crate::au::Error::Invalid)?;
+                    offline.worker.process_instrument(
+                        offline.generation,
+                        clock.sample,
+                        clock.sample,
+                        events,
+                        block.as_flattened_mut(),
+                    )
+                })();
+                render.map_err(|error| self.render_error(clock, frames, error.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn instrument_overflow(
+        &self,
+        clock: TransportClock,
+        frames: usize,
+    ) -> Result<(), RenderError> {
+        debug_assert!(self.role == ChainRole::Instrument);
+        if matches!(self.processor, Some(Processor::Offline(_))) {
+            return Err(self.render_error(clock, frames, INSTRUMENT_OVERFLOW.into()));
+        }
+        if let Some(fault) = self.statuses.first()
+            && !fault.is_stopped()
+        {
+            fault.instrument_overflow();
         }
         Ok(())
     }
@@ -620,9 +905,20 @@ impl Chain {
 
 pub(crate) struct SourcePath {
     pub chain: Chain,
+    pub instrument: Option<Chain>,
+    pub score_allowed: bool,
+    pub live_route: Option<(u64, u64)>,
+    pub overdub_allowed: bool,
     pub dry: Delay,
     pub mono_fallback: Delay,
     pub sends: Range<usize>,
+    latency: usize,
+}
+
+impl SourcePath {
+    pub fn latency_frames(&self) -> u64 {
+        self.latency as u64
+    }
 }
 
 pub(crate) struct SendPath {
@@ -661,29 +957,49 @@ impl Graph {
         // Bound all compensation and fallback lines together, not per plug-in.
         let mut budget = 256 * 1024 * 1024 / size_of::<[f32; 2]>();
         let direct = processing.direct;
-        let mut prepare = |inserts: &[Insert], bus| {
-            Chain::prepare(inserts, processing, bus, &mut budget, preparation)
+        let mut prepare = |inserts: &[Insert], role| {
+            Chain::prepare(inserts, processing, role, &mut budget, preparation)
         };
-        let source_chains = plan
-            .sources
-            .iter()
-            .map(|chain| prepare(chain, false))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut sources = Vec::with_capacity(plan.sources.len());
+        let mut summed = 0;
+        for (slot, chain) in plan.sources.iter().enumerate() {
+            let instrument = plan
+                .instruments
+                .get(slot)
+                .and_then(Option::as_ref)
+                .map(|unit| prepare(std::slice::from_ref(unit), ChainRole::Instrument))
+                .transpose()?;
+            let chain = prepare(chain, ChainRole::Insert)?;
+            let instrument_latency = instrument
+                .as_ref()
+                .map_or(0, |instrument| instrument.latency);
+            let latency = chain
+                .latency
+                .checked_add(instrument_latency)
+                .ok_or("Plug-in latency overflow.")?;
+            summed = summed.max(latency);
+            sources.push(SourcePath {
+                chain,
+                instrument,
+                score_allowed: false,
+                live_route: None,
+                overdub_allowed: false,
+                dry: Delay::default(),
+                mono_fallback: Delay::default(),
+                sends: 0..0,
+                latency,
+            });
+        }
         let return_chains = plan
             .returns
             .iter()
-            .map(|bus| prepare(&bus.chain, true))
+            .map(|bus| prepare(&bus.chain, ChainRole::Return))
             .collect::<Result<Vec<_>, _>>()?;
-        let master = prepare(&plan.master, false)?;
+        let master = prepare(&plan.master, ChainRole::Insert)?;
         let mut arrivals = vec![0; return_chains.len()];
         for send in &plan.sends {
-            arrivals[send.target] = arrivals[send.target].max(source_chains[send.source].latency);
+            arrivals[send.target] = arrivals[send.target].max(sources[send.source].latency);
         }
-        let mut summed = source_chains
-            .iter()
-            .map(|source| source.latency)
-            .max()
-            .unwrap_or(0);
         for (arrival, chain) in arrivals.iter().zip(&return_chains) {
             summed = summed.max(
                 arrival
@@ -695,28 +1011,29 @@ impl Graph {
             .checked_add(master.latency)
             .ok_or("Plug-in latency overflow.")?;
         let mut next_send = 0;
-        let mut sources = Vec::with_capacity(source_chains.len());
         let mut sends = Vec::with_capacity(plan.sends.len());
-        for (slot, chain) in source_chains.into_iter().enumerate() {
+        for (slot, source) in sources.iter_mut().enumerate() {
             let first = next_send;
             while let Some(send) = plan.sends.get(next_send).filter(|send| send.source == slot) {
                 sends.push(SendPath {
                     target: send.target,
-                    delay: Delay::new(arrivals[send.target] - chain.latency, &mut budget)?,
+                    delay: Delay::new(arrivals[send.target] - source.latency, &mut budget)?,
                 });
                 next_send += 1;
             }
-            let dry = Delay::new(if direct { 0 } else { summed - chain.latency }, &mut budget)?;
-            let mono_fallback = Delay::new(
-                if processing.offline { 0 } else { chain.latency },
+            source.sends = first..next_send;
+            source.dry = Delay::new(
+                if direct { 0 } else { summed - source.latency },
                 &mut budget,
             )?;
-            sources.push(SourcePath {
-                chain,
-                dry,
-                mono_fallback,
-                sends: first..next_send,
-            });
+            source.mono_fallback = Delay::new(
+                if processing.offline || source.instrument.is_some() {
+                    0
+                } else {
+                    source.chain.latency
+                },
+                &mut budget,
+            )?;
         }
         let returns = return_chains
             .into_iter()
@@ -747,27 +1064,47 @@ impl Graph {
         })))
     }
 
+    fn live_chains(&mut self) -> impl Iterator<Item = &mut LiveChain> {
+        self.sources
+            .iter_mut()
+            .flat_map(|source| source.instrument.iter_mut().chain([&mut source.chain]))
+            .chain(self.returns.iter_mut().map(|bus| &mut bus.chain))
+            .chain(std::iter::once(&mut self.master))
+            .filter_map(|chain| match &mut chain.processor {
+                Some(Processor::Live(worker)) => Some(worker.as_mut()),
+                _ => None,
+            })
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn pump(&mut self) -> bool {
         let mut work = false;
-        for chain in self
-            .sources
-            .iter_mut()
-            .map(|source| &mut source.chain)
-            .chain(self.returns.iter_mut().map(|bus| &mut bus.chain))
-            .chain(std::iter::once(&mut self.master))
-        {
-            if let Some(Processor::Live(worker)) = &mut chain.processor {
-                work |= worker.pump();
-            }
+        for worker in self.live_chains() {
+            work |= worker.pump();
         }
         work
+    }
+
+    pub(crate) fn prime_frames(&mut self) -> usize {
+        // All live chains in this graph share a quantum and advance in lockstep.
+        self.live_chains()
+            .find_map(|worker| worker.frames_until_submit())
+            .map_or(BLOCK_FRAMES, |frames| frames.min(BLOCK_FRAMES))
+    }
+
+    pub(crate) fn finish_prime(
+        &mut self,
+        deadline: std::time::Instant,
+        wanted: &impl Fn() -> bool,
+    ) -> bool {
+        self.live_chains()
+            .all(|worker| worker.finish_prime(deadline, wanted))
     }
 
     pub fn faults(&self) -> impl Iterator<Item = Arc<Fault>> + '_ {
         self.sources
             .iter()
-            .map(|source| &source.chain)
+            .flat_map(|source| source.instrument.iter().chain([&source.chain]))
             .chain(self.returns.iter().map(|bus| &bus.chain))
             .chain(std::iter::once(&self.master))
             .flat_map(|chain| chain.statuses.iter().cloned())
@@ -776,6 +1113,12 @@ impl Graph {
     pub fn reset(&mut self) {
         self.frame = None;
         for source in &mut self.sources {
+            if let Some(instrument) = &mut source.instrument {
+                instrument.reset();
+            }
+            source.score_allowed = false;
+            source.live_route = None;
+            source.overdub_allowed = false;
             source.chain.reset();
             source.dry.reset();
             source.mono_fallback.reset();
@@ -788,5 +1131,71 @@ impl Graph {
             bus.delay.reset();
         }
         self.master.reset();
+    }
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod instrument_tests {
+    use super::*;
+    use foil_project::session::routing::AuKey;
+
+    #[test]
+    fn au_instrument_render_unavailable_slot_is_silent_only_in_live_mix() {
+        let device = DeviceId::AudioUnit("b7ede567-f6a5-48fd-8bf5-80f719efc3e9".parse().unwrap());
+        let key = AuKey::new(
+            u32::from_be_bytes(*b"aumu"),
+            u32::from_be_bytes(*b"test"),
+            u32::from_be_bytes(*b"foil"),
+        );
+        let plan = RoutingPlan {
+            sources: vec![vec![], vec![]],
+            instruments: vec![
+                Some(Insert {
+                    device,
+                    unit: AuState::new(key, "Test instrument", 1, Arc::from([])),
+                    bypassed: false,
+                }),
+                None,
+            ],
+            ..RoutingPlan::default()
+        };
+        let cancel = Cancellation::default();
+        let mut live = Graph::prepare(&plan, Processing::live(48_000, 256, true), &cancel)
+            .unwrap()
+            .unwrap();
+        let status = live.faults().find_map(|fault| fault.slot(device)).unwrap();
+        assert_eq!(status.state, EffectSlotState::Failed);
+        assert_eq!(status.failure, Some(EffectFailureKind::Unavailable));
+
+        let clock = TransportClock {
+            sample: 0,
+            timeline: 0,
+            rate_hz: 48_000,
+            bpm: 120,
+            moving: true,
+            recording: false,
+            cycle: None,
+        };
+        let mut samples = [[0.5, -0.5]; 64];
+        live.sources[0]
+            .instrument
+            .as_mut()
+            .unwrap()
+            .process_instrument(clock, &[], &mut samples)
+            .unwrap();
+        assert_eq!(samples, [[0.; 2]; 64]);
+
+        samples.fill([0.5, -0.5]);
+        live.sources[1]
+            .chain
+            .process(clock, &mut samples, None)
+            .unwrap();
+        assert_eq!(samples, [[0.5, -0.5]; 64]);
+
+        let error = Graph::prepare(&plan, Processing::offline(48_000), &cancel)
+            .err()
+            .unwrap();
+        assert!(error.contains("Test instrument"), "{error}");
+        assert!(error.contains("unavailable"), "{error}");
     }
 }

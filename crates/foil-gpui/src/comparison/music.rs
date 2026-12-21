@@ -488,10 +488,11 @@ impl FoilApp {
         if self.listen_blocked().is_some() {
             return;
         }
-        let state = &mut self.comparison.audition;
-        let Some(pair) = state.pair().cloned() else {
+        let Some(pair) = self.comparison.audition.pair().cloned() else {
             return;
         };
+        self.stop_piano_preview(cx);
+        let state = &mut self.comparison.audition;
         let Some(engine) = self.audio.as_mut().and_then(|audio| audio.engine.as_mut()) else {
             return;
         };

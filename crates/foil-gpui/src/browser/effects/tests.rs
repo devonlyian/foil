@@ -1,4 +1,4 @@
-use super::{EFFECT_TYPES, EffectCollection, EffectKey, Effects, Entry, RECENT_LIMIT};
+use super::{AuKeyId, EFFECT_TYPES, EffectCollection, Effects, Entry, RECENT_LIMIT};
 use foil_audio::au::{ComponentDescription, ComponentInfo};
 use gpui_kit::{SharedString, TestAppContext};
 
@@ -91,7 +91,7 @@ fn recent_insertions_move_to_the_front_without_duplicates_and_evict_the_oldest(
     cx.update(|cx| {
         let mut effects = Effects::new(cx);
         let keys = (0..=(RECENT_LIMIT as u32))
-            .map(|subtype| EffectKey(ComponentDescription::new(EFFECT_TYPES[0], subtype, 1), 1))
+            .map(|subtype| AuKeyId(ComponentDescription::new(EFFECT_TYPES[0], subtype, 1), 1))
             .collect::<Vec<_>>();
         for &key in &keys {
             effects.remember_insertion(key);

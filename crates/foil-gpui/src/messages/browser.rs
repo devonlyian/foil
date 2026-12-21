@@ -26,6 +26,98 @@ pub(crate) const LOCATION: Message = Message::new("Location", "위치");
 pub(crate) const TAKE: Message = Message::new("Take", "테이크");
 pub(crate) const RECORDING_SORT: Message = Message::new("Recording", "레코딩");
 pub(crate) const BUILT_IN: Message = Message::new("Built-in", "내장");
+pub(crate) const AUDIO_UNIT: Message = Message::new("Audio Unit", "Audio Unit");
+pub(crate) const RESCAN_INSTRUMENTS: Message = Message::new("Rescan", "다시 검색");
+pub(crate) const SCANNING_INSTRUMENTS: Message =
+    Message::new("Scanning instruments…", "악기 검색 중…");
+pub(crate) const NO_AU_INSTRUMENTS: Message = Message::new(
+    "No Audio Unit instruments found.",
+    "설치된 Audio Unit 악기가 없습니다.",
+);
+pub(crate) const AU_SCAN_FAILED: Message =
+    Message::new("Couldn’t scan instruments.", "악기를 검색하지 못했습니다.");
+pub(crate) const AU_INSTRUMENTS_UNAVAILABLE: Message = Message::new(
+    "Audio Unit instruments require macOS.",
+    "Audio Unit 악기는 macOS에서 사용할 수 있습니다.",
+);
+pub(crate) const CANCEL_INSTRUMENT: Message = Message::new("Cancel", "취소");
+pub(crate) const REPLACE_INSTRUMENT: Message = Message::new("Replace", "교체");
+pub(crate) const APPLY_PRESET: Message = Message::new("Apply preset", "프리셋 적용");
+pub(crate) const FACTORY_PRESETS: Message = Message::new("Factory presets", "기본 프리셋");
+pub(crate) const NO_FACTORY_PRESETS: Message =
+    Message::new("No factory presets", "제공된 기본 프리셋 없음");
+pub(crate) const PICK_REPLACEMENT: Message = Message::new(
+    "Choose an instrument to replace this slot.",
+    "이 슬롯에 넣을 악기를 선택하세요.",
+);
+pub(crate) const PREPARING_INSTRUMENT: Message =
+    Message::new("Preparing instrument…", "악기 준비 중…");
+pub(crate) const READING_PRESETS: Message =
+    Message::new("Reading factory presets…", "기본 프리셋 읽는 중…");
+pub(crate) const PREPARING_PRESET: Message = Message::new("Preparing preset…", "프리셋 준비 중…");
+pub(crate) const INSTRUMENT_PREPARATION_FAILED: Message = Message::new(
+    "Couldn’t prepare instrument.",
+    "악기를 준비하지 못했습니다.",
+);
+pub(crate) const PRESETS_FAILED: Message = Message::new(
+    "Couldn’t read factory presets.",
+    "기본 프리셋을 읽지 못했습니다.",
+);
+pub(crate) const PRESET_FAILED: Message =
+    Message::new("Couldn’t prepare preset.", "프리셋을 준비하지 못했습니다.");
+pub(crate) const AWAITING_AUTHORIZATION: Message =
+    Message::new("Awaiting authorization", "인증 대기 중");
+pub(crate) const AUTHORIZE_INSTRUMENT: Message = Message::new(
+    "Authorize the instrument with its manufacturer, then retry or skip.",
+    "제조사에서 악기를 인증한 다음 다시 시도하거나 건너뛰세요.",
+);
+pub(crate) const QUARANTINED_INSTRUMENT: Message = Message::new(
+    "Quarantined after a host crash",
+    "호스트 비정상 종료로 격리됨",
+);
+pub(crate) const INSTRUMENT_TARGET_CHANGED: Message = Message::new(
+    "The project changed. Open the instrument slot again.",
+    "곡이 변경되었습니다. 악기 슬롯을 다시 여세요.",
+);
+pub(crate) const STOP_INSTRUMENT_RECORDING: Message = Message::new(
+    "Stop recording to change instruments.",
+    "악기를 바꾸려면 녹음을 중지하세요.",
+);
+pub(crate) const CLOSE_INSTRUMENT_COMPARISON: Message = Message::new(
+    "Close A/B comparison to change instruments.",
+    "악기를 바꾸려면 A/B 비교를 닫으세요.",
+);
+pub(crate) const RESUME_INSTRUMENT_OUTPUT: Message = Message::new(
+    "Resume output to change instruments.",
+    "악기를 바꾸려면 출력을 재개하세요.",
+);
+
+pub(crate) fn instrument_version(locale: Locale, vendor: &str, version: u32) -> String {
+    let major = version >> 16;
+    let minor = (version >> 8) & 255;
+    let patch = version & 255;
+    sentence!(
+        locale,
+        "{vendor} · Version {major}.{minor}.{patch}",
+        "{vendor} · 버전 {major}.{minor}.{patch}"
+    )
+}
+
+pub(crate) fn replace_instrument_target(locale: Locale, track: &str, instrument: &str) -> String {
+    sentence!(
+        locale,
+        "Replace {instrument} on {track}",
+        "{track} 트랙의 {instrument} 교체"
+    )
+}
+
+pub(crate) fn factory_preset_target(locale: Locale, track: &str, instrument: &str) -> String {
+    sentence!(
+        locale,
+        "Factory presets for {instrument} on {track}",
+        "{track} 트랙의 {instrument} 기본 프리셋"
+    )
+}
 pub(crate) const SONG_INSTRUMENTS: Message = Message::new("Song instruments", "곡 악기");
 pub(crate) const SONG_EFFECTS: Message = Message::new("Song effects", "곡 이펙트");
 pub(crate) const AUDIO_EFFECT: Message = Message::new("Audio effect", "오디오 이펙트");

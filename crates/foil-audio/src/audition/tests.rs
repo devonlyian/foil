@@ -4,6 +4,7 @@ use foil_project::session::{
     Command, Param, Placement,
     automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
     midi::{MidiClipInput, MidiEdit, MidiOp, MidiRecordMode, NoteInput},
+    routing::{RoutingEdit, RoutingOp},
 };
 
 use super::*;
@@ -11,7 +12,9 @@ use crate::{
     AudioEngine, BufferChoice, ExportDepth, ExportJob, ExportSettings, InputChoice, InputRoute,
     InputSetup, ManualOutput, MidiInputRoute, MidiInputSource, PlaybackState, RecordSchedule,
     RecordingDestination, RecordingPlan, TrackInput,
-    project::tests::{assert_audio, import, time, write_wav},
+    project::tests::{
+        add_piano, add_unavailable_instrument, assert_audio, import, time, write_wav,
+    },
 };
 
 const RATE: u32 = 48_000;
@@ -327,6 +330,63 @@ fn automation_audition_cache_tracks_curve_edits_and_wav_tempo() {
     session.execute(Command::SetTempo(60)).unwrap();
     let slower = listen(&session, &mut cache);
     assert_audio(&[audition_first_frame(&slower)], &expected(-10.5));
+}
+
+#[test]
+fn au_instrument_render_audition_remaps_later_slots_without_preparing_excluded_units() {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let instrument = add_unavailable_instrument(&mut session);
+    add_piano(
+        &mut session,
+        MidiClipInput::new(
+            "Guide",
+            0,
+            1920,
+            vec![NoteInput::new(0, 60, 0, 960, 100)],
+            vec![],
+        ),
+    );
+    let piano = session.clips().last().unwrap().channel();
+    let (external, _) = SidePlan::prepare(&session, &(32..128), RATE, Some(instrument)).unwrap();
+    let [Some(slot)] = &external.plan.mix.routing.instruments[..] else {
+        panic!("the retained instrument must be in the compressed slot");
+    };
+    assert_eq!(
+        Some(slot.device),
+        session.channel(instrument).unwrap().instrument_device()
+    );
+
+    let pair = AuditionJob::prepare(&session, &session, time(32)..time(128), RATE, Some(piano))
+        .unwrap()
+        .render(&mut AuditionCache::default(), || false, |_, _| {})
+        .unwrap();
+    assert!(
+        audition_first_frame(&pair)
+            .into_iter()
+            .any(|sample| sample != 0.)
+    );
+}
+
+#[test]
+fn au_instrument_render_audition_invalidates_same_named_settings_changes() {
+    let mut session = Session::empty();
+    let track = add_unavailable_instrument(&mut session);
+    let device = session.channel(track).unwrap().instrument_device().unwrap();
+    let prepare = |session: &Session| SidePlan::prepare(session, &(0..128), RATE, None).unwrap().0;
+    let original = prepare(&session);
+    let edit = RoutingEdit::new(
+        &session,
+        RoutingOp::State {
+            channel: track,
+            device,
+            state: Arc::from([1]),
+        },
+    );
+    session.execute(Command::Routing(edit)).unwrap();
+    let edited = prepare(&session);
+    assert!(!original.same_mix(&edited));
+    assert!(edited.same_mix(&prepare(&session)));
 }
 
 #[test]

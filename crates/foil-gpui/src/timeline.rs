@@ -20,6 +20,7 @@ use gpui_kit::{
         button::Button,
         menu::{ContextMenuExt, DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::Scrollbar,
+        tooltip::Tooltip,
     },
     prelude::*,
     *,
@@ -539,6 +540,7 @@ struct TrackView {
     _automation_blur: Subscription,
     row_focus: FocusHandle,
     name_focus: FocusHandle,
+    actions_focus: FocusHandle,
     overview_detail: Vec<(f64, f64)>,
     clips: Vec<ClipId>,
     _focus: Subscription,
@@ -598,7 +600,7 @@ pub(crate) struct Timeline {
     pending_clip_focus: Cell<Option<ClipId>>,
     gesture: Option<gesture::Gesture>,
     drop_preview: Option<DropPreview>,
-    instrument_drop: Option<InstrumentDrop>,
+    instrument_drop: Option<(InstrumentDrag, InstrumentDrop)>,
     keyboard_drop: Option<ExternalPaths>,
     window_bounds: Rc<Cell<Bounds<Pixels>>>,
     lane_geometry: Rc<Cell<Option<LaneGeometry>>>,
@@ -734,6 +736,7 @@ impl Timeline {
                     TrackView {
                         row_focus,
                         name_focus: cx.focus_handle().tab_stop(true),
+                        actions_focus: cx.focus_handle().tab_stop(true),
                         automation_group: cx.focus_handle(),
                         automation_focus,
                         _automation_blur: blur,
@@ -1477,6 +1480,13 @@ impl FoilApp {
         true
     }
 
+    pub(crate) fn owns_header_actions(&self, id: ChannelId, focus: &FocusHandle) -> bool {
+        self.time
+            .tracks
+            .get(&id)
+            .is_some_and(|track| &track.actions_focus == focus)
+    }
+
     pub(crate) fn focus_timeline_channel(
         &self,
         id: ChannelId,
@@ -1547,13 +1557,20 @@ impl FoilApp {
         Some(ImportTarget::drop_at(tempo.beat_at(at), channel))
     }
 
-    fn instrument_drop_at(&self, window: &Window) -> Option<InstrumentDrop> {
+    fn instrument_drop_at(
+        &self,
+        drag: &InstrumentDrag,
+        window: &Window,
+        cx: &App,
+    ) -> Option<InstrumentDrop> {
         let layout = self.layout(window);
         let rem = window.rem_size();
         let at = window.mouse_position();
         let ruler = self.time.ruler_bounds.get();
         let scroll = self.lanes.bounds();
-        if !self.allows_midi_creation()
+        if drag.stamp != (self.session.origin(), self.session.revision())
+            || !self.allows_midi_creation()
+            || self.composing(cx)
             || !layout.show_arrange
             || !scroll.contains(&at)
             || at.x < ruler.left()
@@ -1580,24 +1597,40 @@ impl FoilApp {
 
     pub(crate) fn preview_instrument_drop(
         &mut self,
-        _: &DragMoveEvent<InstrumentDrag>,
+        event: &DragMoveEvent<InstrumentDrag>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let drag = event.drag(cx);
         let target = self
-            .instrument_drop_at(window)
+            .instrument_drop_at(drag, window, cx)
             .unwrap_or(InstrumentDrop::Outside);
-        if Some(target) != self.time.instrument_drop {
-            self.time.instrument_drop = Some(target);
+        if self
+            .time
+            .instrument_drop
+            .as_ref()
+            .is_none_or(|(previous, old_target)| {
+                *old_target != target
+                    || previous.stamp != drag.stamp
+                    || previous.key != drag.key
+                    || previous.name != drag.name
+            })
+        {
+            self.time.instrument_drop = Some((drag.clone(), target));
             cx.notify();
         }
     }
 
-    fn finish_instrument_drop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.instrument_drop_at(window);
+    fn finish_instrument_drop(
+        &mut self,
+        drag: &InstrumentDrag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.instrument_drop_at(drag, window, cx);
         self.time.instrument_drop = None;
         if let Some(InstrumentDrop::Empty(beat)) = target {
-            self.add_instrument_track(Some(beat), window, cx);
+            self.drop_instrument(drag, beat, window, cx);
         } else if target == Some(InstrumentDrop::Occupied) {
             self.error = Some(piano_copy::DROP_INSTRUMENT.into());
         }
@@ -2292,9 +2325,7 @@ impl FoilApp {
             .when(!demo, |d| {
                 d.on_drag_move::<ExternalPaths>(cx.listener(FoilApp::preview_drop))
                     .on_drop::<ExternalPaths>(cx.listener(FoilApp::submit_drop))
-                    .on_drop::<InstrumentDrag>(
-                        cx.listener(|app, _, window, cx| app.finish_instrument_drop(window, cx)),
-                    )
+                    .on_drop::<InstrumentDrag>(cx.listener(Self::finish_instrument_drop))
                     .on_click(cx.listener(move |app, event: &ClickEvent, w, cx| {
                         if !app.clip_pointer_allowed(w, cx) {
                             return;
@@ -2363,9 +2394,13 @@ impl FoilApp {
                         && let Some(view) = drop_view.upgrade()
                         && view.read(cx).time.instrument_drop.is_some()
                     {
-                        if window.last_input_was_keyboard() && cx.has_active_drag() {
-                            cx.stop_active_drag(window);
-                            view.update(cx, |app, cx| app.finish_instrument_drop(window, cx));
+                        if window.last_input_was_keyboard() && cx.stop_active_drag(window) {
+                            // The capture path consumes the drag before the native drop can run.
+                            view.update(cx, |app, cx| {
+                                if let Some((drag, _)) = app.time.instrument_drop.take() {
+                                    app.finish_instrument_drop(&drag, window, cx);
+                                }
+                            });
                             cx.stop_propagation();
                         } else {
                             window.defer(cx, move |_, cx| {
@@ -2454,23 +2489,28 @@ impl FoilApp {
             .child(monitor.absolute().inset_0())
             .children(self.clip_gesture_status(l, p, cx))
             .when_some(
-                self.time
-                    .instrument_drop
-                    .filter(|drop| *drop != InstrumentDrop::Outside && cx.has_active_drag()),
-                |timeline, drop| {
-                    let (beat, caption): (_, SharedString) = match drop {
+                self.time.instrument_drop.as_ref().filter(|(drag, target)| {
+                    *target != InstrumentDrop::Outside
+                        && cx.has_active_drag()
+                        && drag.stamp == (self.session.origin(), self.session.revision())
+                }),
+                |timeline, (drag, target)| {
+                    let (beat, caption): (_, SharedString) = match *target {
                         InstrumentDrop::Empty(beat) => (
                             Some(beat),
                             format!(
-                                "{} · {}",
+                                "{} · {} · {}",
                                 piano_copy::DROP_NEW_TRACK.text(cx),
+                                drag.name,
                                 import_copy::project_position(beat)
                             )
                             .into(),
                         ),
-                        InstrumentDrop::Occupied => {
-                            (None, piano_copy::DROP_INSTRUMENT.text(cx).into())
-                        }
+                        InstrumentDrop::Occupied => (
+                            None,
+                            format!("{} · {}", drag.name, piano_copy::DROP_INSTRUMENT.text(cx))
+                                .into(),
+                        ),
                         InstrumentDrop::Outside => unreachable!("outside the instrument drop area"),
                     };
                     timeline
@@ -3224,7 +3264,9 @@ impl FoilApp {
         let (leading, wrapped) = if layout.inline || layout.compact {
             (Some(controls), None)
         } else {
-            (None, Some(controls))
+            let actions = (!self.session.is_demo() && channel.is_instrument())
+                .then(|| self.timeline_header_menu(channel, &track.actions_focus, None, cx));
+            (actions, Some(controls))
         };
         let review = mark
             .filter(|_| !layout.compact)
@@ -3296,7 +3338,7 @@ impl FoilApp {
         };
         let number = self.timeline_header_number(id, fg);
         let name = self.timeline_header_name(channel, track, fg, cx);
-        let kind = Self::timeline_header_kind(channel, fg, cx);
+        let kind = self.timeline_header_kind(channel, fg, cx);
         row()
             .h(unit(HEADER_ROW_HEIGHT))
             .flex_none()
@@ -3427,19 +3469,33 @@ impl FoilApp {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
-    fn timeline_header_kind(channel: &Channel, fg: Hsla, cx: &App) -> AnyElement {
+    fn timeline_header_kind(&self, channel: &Channel, fg: Hsla, cx: &App) -> AnyElement {
         let (icon, kind) = if channel.is_instrument() {
             (StudioIcon::Instruments, m::INSTRUMENT_TRACK)
         } else {
             (StudioIcon::AudioTrack, m::AUDIO_TRACK)
         };
+        let (detail, failed) = channel.instrument().map_or_else(
+            || (SharedString::from(kind.text(cx)), false),
+            |name| self.instrument_slot_detail(channel, name, cx),
+        );
         div()
             .id(timeline_id("header-type", channel.id()))
             .test_support()
             .role(Role::Label)
-            .aria_label(kind.text(cx))
+            .aria_label(if channel.is_instrument() {
+                SharedString::from(format!("{} · {detail}", kind.text(cx)))
+            } else {
+                detail.clone()
+            })
             .flex_none()
+            .when(channel.is_instrument(), |element| {
+                element.tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
+            })
             .child(icon.icon().size(unit(16.)).text_color(fg))
+            .when(failed, |element| {
+                element.child(div().text_color(palette(cx).danger).child("!"))
+            })
             .into_any_element()
     }
 
@@ -3467,7 +3523,12 @@ impl FoilApp {
             disabled: recording_disabled || busy && (!monitored || channel.is_instrument()),
         };
         if compact {
-            return self.timeline_header_menu(id, &track.name_focus, arm, monitor, cx);
+            return self.timeline_header_menu(
+                channel,
+                &track.actions_focus,
+                Some((arm, monitor)),
+                cx,
+            );
         }
         let p = palette(cx);
         let arm = Self::timeline_header_arm(channel, arm, recording_disabled, p, cx);
@@ -3496,53 +3557,61 @@ impl FoilApp {
     #[cfg_attr(debug_assertions, inline(never))]
     fn timeline_header_menu(
         &self,
-        id: ChannelId,
+        channel: &Channel,
         focus: &FocusHandle,
-        arm: HeaderToggle,
-        monitor: HeaderToggle,
+        toggles: Option<(HeaderToggle, HeaderToggle)>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let app = cx.weak_entity();
+        let id = channel.id();
         let muted = self.session.muted(id);
         let solo = self.session.solo(id);
+        let instrument = !self.session.is_demo() && channel.is_instrument();
         let focus = focus.clone();
         button(timeline_id("header-actions", id), "…")
+            .track_focus(&focus)
             .h(unit(HEADER_ROW_HEIGHT))
             .accessibility_label(edit_copy::TRACK_ACTIONS.text(cx))
             .tooltip(edit_copy::TRACK_ACTIONS.text(cx))
-            .dropdown_menu(move |menu, _, cx| {
-                let labels = [
-                    m::MUTE.text(cx),
-                    m::SOLO.text(cx),
-                    m::ARM.text(cx),
-                    m::MONITOR.text(cx),
-                ];
-                [muted, solo, arm.active, monitor.active]
-                    .into_iter()
-                    .enumerate()
-                    .fold(
-                        menu.action_context(focus.clone()),
-                        |menu, (index, checked)| {
-                            let app = app.clone();
-                            menu.item(
-                                PopupMenuItem::new(labels[index])
-                                    .checked(checked)
-                                    .disabled([false, false, arm.disabled, monitor.disabled][index])
-                                    .on_click(move |_, w, cx| {
-                                        let app = app.clone();
-                                        w.defer(cx, move |w, cx| {
-                                            app.update(cx, |app, cx| match index {
-                                                0 => app.execute(Command::Mute(id), w, cx),
-                                                1 => app.execute(Command::Solo(id), w, cx),
-                                                2 => app.toggle_track_arm(id, w, cx),
-                                                _ => app.toggle_track_monitor(id, w, cx),
-                                            })
-                                            .ok();
-                                        });
-                                    }),
-                            )
-                        },
-                    )
+            .dropdown_menu(move |mut menu, _, cx| {
+                if let Some((arm, monitor)) = toggles {
+                    let labels = [
+                        (m::MUTE.text(cx), muted, false),
+                        (m::SOLO.text(cx), solo, false),
+                        (m::ARM.text(cx), arm.active, arm.disabled),
+                        (m::MONITOR.text(cx), monitor.active, monitor.disabled),
+                    ];
+                    menu = menu.action_context(focus.clone());
+                    for (index, (label, checked, disabled)) in labels.into_iter().enumerate() {
+                        let app = app.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(label)
+                                .checked(checked)
+                                .disabled(disabled)
+                                .on_click(move |_, w, cx| {
+                                    let app = app.clone();
+                                    w.defer(cx, move |w, cx| {
+                                        app.update(cx, |app, cx| match index {
+                                            0 => app.execute(Command::Mute(id), w, cx),
+                                            1 => app.execute(Command::Solo(id), w, cx),
+                                            2 => app.toggle_track_arm(id, w, cx),
+                                            _ => app.toggle_track_monitor(id, w, cx),
+                                        })
+                                        .ok();
+                                    });
+                                }),
+                        );
+                    }
+                }
+                if instrument && let Some(view) = app.upgrade() {
+                    if toggles.is_some() {
+                        menu = menu.separator();
+                    }
+                    view.read(cx)
+                        .instrument_slot_menu(menu, id, &focus, &app, cx)
+                } else {
+                    menu
+                }
             })
             .into_any_element()
     }
@@ -3734,7 +3803,7 @@ impl FoilApp {
         let input = (!self.session.is_demo()).then(|| self.timeline_header_input(channel, cx));
         let instrument = channel
             .instrument()
-            .map(|name| Self::timeline_header_instrument(channel.id(), name, cx));
+            .map(|name| self.timeline_header_instrument(channel, name, cx));
         column()
             .flex_none()
             .max_w(unit(HEADER_ROUTING_WIDTH))
@@ -3791,13 +3860,20 @@ impl FoilApp {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
-    fn timeline_header_instrument(id: ChannelId, instrument: &'static str, cx: &App) -> AnyElement {
+    fn timeline_header_instrument(
+        &self,
+        channel: &Channel,
+        instrument: &str,
+        cx: &App,
+    ) -> AnyElement {
+        let (detail, failed) = self.instrument_slot_detail(channel, instrument, cx);
         let p = palette(cx);
         row()
-            .id(timeline_id("header-instrument", id))
+            .id(timeline_id("header-instrument", channel.id()))
             .test_support()
             .role(Role::Label)
-            .aria_label(instrument)
+            .aria_label(detail.clone())
+            .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
             .h_4()
             .gap_1()
             .px_1()
@@ -3807,7 +3883,10 @@ impl FoilApp {
             .border_color(p.header_edge)
             .text_xs()
             .child(StudioIcon::Instruments.icon().size(unit(10.)))
-            .child(div().min_w_0().text_ellipsis().child(instrument))
+            .child(div().min_w_0().text_ellipsis().child(instrument.to_owned()))
+            .when(failed, |row| {
+                row.child(div().flex_none().text_color(p.danger).child("!"))
+            })
             .into_any_element()
     }
 

@@ -10,9 +10,11 @@ use std::{
 
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
+use uuid::{Variant, Version};
 
 use super::automation::{AutomationPoint, Envelope, Interpolation};
 use super::midi::{MidiCc, MidiNote, MidiTake, MidiTakeClip};
+use super::routing::AuKey;
 use super::versions::{Counters, SongSnapshot, VersionBook};
 use super::*;
 use crate::time::SUPPORTED_SAMPLE_RATES_HZ;
@@ -21,14 +23,14 @@ pub const EXTENSION: &str = "foil";
 pub const RECOVERY_EXTENSION: &str = "foil-recovery";
 pub const MEDIA_DIR: &str = "media";
 const FORMAT: &str = "foil-project";
-const FORMAT_VERSION: u32 = 5;
+const FORMAT_VERSION: u32 = 6;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const RECORDINGS_DIR: &str = "recordings";
 
 mod fx;
 mod versions;
-use fx::FxWire;
+use fx::{EncodedState, FxWire};
 use versions::{CapturedVersions, VersionWire};
 
 /// A cheap in-memory capture, or a decoded project file awaiting media resolution.
@@ -313,6 +315,10 @@ struct TrackEntry {
 }
 
 impl TrackEntry {
+    fn has_au_instrument(&self) -> bool {
+        matches!(&self.instrument, Some(Some(InstrumentEntry::AudioUnit(_))))
+    }
+
     fn has_automation(&self) -> bool {
         self.gain_automation.is_some() || self.pan_automation.is_some()
     }
@@ -360,18 +366,75 @@ struct PointEntry {
     interpolation: Interpolation,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 enum InstrumentEntry {
     #[serde(rename = "foil.piano")]
     Piano,
+    #[serde(rename = "au")]
+    AudioUnit(InstrumentUnitEntry),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstrumentUnitEntry {
+    id: Uuid,
+    component_type: u32,
+    subtype: u32,
+    manufacturer: u32,
+    name: String,
+    version: u32,
+    state_base64: EncodedState,
 }
 
 impl InstrumentEntry {
-    const fn display_name(self) -> &'static str {
-        match self {
-            Self::Piano => PIANO_NAME,
-        }
+    fn capture(song: &SongSnapshot, channel: &Channel) -> Option<Self> {
+        let Some(device) = channel.instrument_device() else {
+            return channel.is_instrument().then_some(Self::Piano);
+        };
+        let DeviceId::AudioUnit(id) = device else {
+            unreachable!("project instrument device ID");
+        };
+        let unit = song.au_state(device).expect("stored Audio Unit instrument");
+        let key = unit.key();
+        Some(Self::AudioUnit(InstrumentUnitEntry {
+            id,
+            component_type: key.component_type,
+            subtype: key.subtype,
+            manufacturer: key.manufacturer,
+            name: unit.name().to_owned(),
+            version: unit.version(),
+            state_base64: EncodedState::encode(unit.state()),
+        }))
     }
+
+    fn restore(self, mix: &mut Mix, ids: &mut HashSet<Uuid>) -> Result<Instrument, StorageError> {
+        let Self::AudioUnit(entry) = self else {
+            return Ok(Instrument::BuiltIn(PIANO_NAME));
+        };
+        const INVALID: StorageError = StorageError::Invalid("invalid Audio Unit instrument");
+        if !add_id(ids, entry.id) {
+            return Err(INVALID);
+        }
+        let unit = AuState::new(
+            AuKey::new(entry.component_type, entry.subtype, entry.manufacturer),
+            entry.name,
+            entry.version,
+            entry.state_base64.decode()?,
+        );
+        unit.validate_instrument().map_err(|_| INVALID)?;
+        let slot = Instrument::AudioUnit {
+            id: entry.id,
+            name: unit.shared_name(),
+        };
+        mix.units.insert(entry.id, unit);
+        Ok(slot)
+    }
+}
+
+fn add_id(ids: &mut HashSet<Uuid>, id: Uuid) -> bool {
+    id.get_version() == Some(Version::Random)
+        && id.get_variant() == Variant::RFC4122
+        && ids.insert(id)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -683,7 +746,7 @@ impl SongSnapshot {
                     pan: value(pan),
                     muted: self.muted(channel.id()),
                     solo: self.solo(channel.id()),
-                    instrument: Some(channel.is_instrument().then_some(InstrumentEntry::Piano)),
+                    instrument: Some(InstrumentEntry::capture(self, channel)),
                     gain_automation: self.envelope(gain).map(EnvelopeEntry::capture),
                     pan_automation: self.envelope(pan).map(EnvelopeEntry::capture),
                 })
@@ -842,9 +905,14 @@ impl ProjectWire {
         let tracks: HashMap<_, _> = file
             .tracks
             .iter()
-            .map(|track| (track.id, track.instrument.flatten()))
+            .map(|track| {
+                (
+                    track.id,
+                    track.instrument.as_ref().is_some_and(Option::is_some),
+                )
+            })
             .collect();
-        let is_audio_track = |id| tracks.get(&id) == Some(&None);
+        let is_audio_track = |id| tracks.get(&id) == Some(&false);
         let mut clip_ids: HashSet<_> = file.clips.iter().map(|clip| clip.id).collect();
         let media: HashMap<_, _> = file.media.iter().map(|entry| (entry.id, entry)).collect();
         if tracks.len() != file.tracks.len()
@@ -951,7 +1019,7 @@ impl ProjectWire {
                 take.id == 0
                     || take.id >= next_take
                     || takes.binary_search_by_key(&take.id, |take| take.id).is_ok()
-                    || tracks.get(&take.track) != Some(&Some(InstrumentEntry::Piano))
+                    || tracks.get(&take.track) != Some(&true)
             })
         {
             return Err(StorageError::Invalid("invalid MIDI take ID or track"));
@@ -973,7 +1041,7 @@ impl ProjectWire {
             {
                 return Err(StorageError::Invalid("invalid MIDI clip or event ID"));
             }
-            if tracks.get(&clip.track) != Some(&Some(InstrumentEntry::Piano)) {
+            if tracks.get(&clip.track) != Some(&true) {
                 return Err(StorageError::Invalid(
                     "MIDI clip requires an instrument track",
                 ));
@@ -1022,13 +1090,13 @@ impl ProjectWire {
         let channels = Arc::make_mut(&mut session.channels);
         channels.reserve(file.tracks.len());
         let mix = Arc::make_mut(&mut session.mix);
+        let mut device_ids = HashSet::new();
         for (ix, track) in file.tracks.into_iter().enumerate() {
             let id = ChannelId::Track(track.id);
             let mut channel = Channel::plain(id, Arc::from(track.name));
-            channel.instrument = track
-                .instrument
-                .flatten()
-                .map(InstrumentEntry::display_name);
+            if let Some(instrument) = track.instrument.flatten() {
+                channel.instrument = Some(instrument.restore(mix, &mut device_ids)?);
+            }
             channels.insert(ix, channel);
             mix.restore_channel(id, track.gain_db, track.pan, track.muted);
             for (param, entry) in [
@@ -1050,7 +1118,7 @@ impl ProjectWire {
             file.master.muted,
         );
         if let Some(fx) = file.fx.take() {
-            fx.restore(channels, mix)?;
+            fx.restore(channels, mix, &mut device_ids)?;
         }
         let clips = Arc::make_mut(&mut session.clips);
         clips.reserve(file.clips.len() + midi_clips.len());
@@ -1235,6 +1303,17 @@ impl ProjectWire {
                 "legacy project contains track automation",
             ));
         }
+        if self.format_version < 6
+            && (self.tracks.iter().any(TrackEntry::has_au_instrument)
+                || self
+                    .versions
+                    .as_ref()
+                    .is_some_and(VersionWire::has_au_instruments))
+        {
+            return Err(StorageError::Invalid(
+                "legacy project contains Audio Unit instruments",
+            ));
+        }
         if self.format_version == 1 {
             if self.takes.is_some()
                 || self.next_take_id.is_some()
@@ -1262,7 +1341,7 @@ impl ProjectWire {
                     track.instrument = Some(None);
                 }
             }
-            3 | 4 | FORMAT_VERSION => {}
+            3 | 4 | 5 | FORMAT_VERSION => {}
             version if version > FORMAT_VERSION => return Err(StorageError::NewerFormat(version)),
             _ => return Err(StorageError::Invalid("unsupported format version")),
         }
@@ -1679,7 +1758,7 @@ fn preserve_legacy(path: &Path) -> Result<(), StorageError> {
         return Ok(());
     };
     match version {
-        1..=4 => {}
+        1..=5 => {}
         newer if newer > FORMAT_VERSION => return Err(StorageError::NewerFormat(newer)),
         _ => return Ok(()),
     }

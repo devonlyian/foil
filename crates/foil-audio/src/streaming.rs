@@ -14,6 +14,7 @@ use crate::{
     ClipSource, MAX_TRACKS, MediaKey, SourceChannels, SourceOpener, SourceReader, TrackPlan,
     audition::AuditionRead,
     frame_at,
+    instrument::{EventKind, EventLayer, InstrumentScore, SourceEvent},
     piano::PreparedScore,
     render::{Coefficients, Gate, RenderPipe, Signals},
     signed_frame_at,
@@ -21,6 +22,7 @@ use crate::{
 
 pub(crate) const PAGE_FRAMES: usize = 2048;
 pub(crate) const PAGE_COUNT: usize = 8;
+pub(crate) const MAX_INSTRUMENT_PAGE_EVENTS: usize = 32768;
 const PREROLL: usize = 4;
 const CACHE_PAGES: usize = (64 * 1024 * 1024) / size_of::<[[f32; 2]; PAGE_FRAMES]>();
 const READER_LIMIT: usize = 128;
@@ -61,10 +63,16 @@ pub(crate) struct Page {
     pub auxiliary_samples: Vec<[f32; 2]>,
     pub spans: Vec<Span>,
     pub span_starts: [usize; MAX_TRACKS + 1],
+    instrument_events: Vec<SourceEvent>,
+    instrument_starts: [usize; MAX_TRACKS + 1],
+    instrument_overflow: [u64; 2],
+    recovery_events: Vec<SourceEvent>,
+    recovery_starts: [usize; MAX_TRACKS + 1],
+    recovery_overflow: [u64; 2],
 }
 
 impl Page {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             epoch: 0,
             audition: false,
@@ -85,6 +93,12 @@ impl Page {
             auxiliary_samples: Vec::new(),
             spans: Vec::new(),
             span_starts: [0; MAX_TRACKS + 1],
+            instrument_events: Vec::new(),
+            instrument_starts: [0; MAX_TRACKS + 1],
+            instrument_overflow: [0; 2],
+            recovery_events: Vec::new(),
+            recovery_starts: [0; MAX_TRACKS + 1],
+            recovery_overflow: [0; 2],
         }
     }
 
@@ -98,15 +112,133 @@ impl Page {
         }
         self.first + offset as u64
     }
+
+    pub(crate) fn instrument_events(&self, slot: usize) -> Option<&[SourceEvent]> {
+        if self.instrument_overflow[slot / 64] & (1 << (slot % 64)) != 0 {
+            return None;
+        }
+        Some(
+            &self.instrument_events[self.instrument_starts[slot]..self.instrument_starts[slot + 1]],
+        )
+    }
+
+    /// Replaces the ordinary offset-zero events after a dropout. An empty slice
+    /// means this page already chases at entry (or has no Score for the slot).
+    pub(crate) fn instrument_recovery(&self, slot: usize) -> Option<&[SourceEvent]> {
+        if self.recovery_overflow[slot / 64] & (1 << (slot % 64)) != 0 {
+            return None;
+        }
+        Some(&self.recovery_events[self.recovery_starts[slot]..self.recovery_starts[slot + 1]])
+    }
+
+    fn clear_instruments(&mut self) {
+        self.instrument_events.clear();
+        self.instrument_starts.fill(0);
+        self.instrument_overflow.fill(0);
+        self.recovery_events.clear();
+        self.recovery_starts.fill(0);
+        self.recovery_overflow.fill(0);
+    }
+
+    fn fill_recovery(&mut self, slot: usize, score: &InstrumentScore) {
+        // Prepare even while Running: a page can already be queued when the
+        // callback closes the gate, and the callback must not chase the score.
+        let snapshot = score.chase(self.first);
+        let start = self.recovery_events.len();
+        let limit = start + crate::instrument::MAX_INSTRUMENT_EVENTS;
+        if snapshot.len() < limit - start {
+            self.recovery_events.push(SourceEvent {
+                offset: 0,
+                source: EventLayer::Score,
+                event: EventKind::Release,
+            });
+            self.recovery_events.extend(snapshot);
+            if score.append_chased(
+                self.first..self.first + 1,
+                0,
+                &mut self.recovery_events,
+                limit,
+            ) {
+                return;
+            }
+        }
+        self.recovery_events.truncate(start);
+        self.recovery_overflow[slot / 64] |= 1 << (slot % 64);
+    }
+
+    fn fill_instrument(
+        &mut self,
+        slot: usize,
+        score: &InstrumentScore,
+        chase: &InstrumentChase,
+        mut entry: InstrumentEntry,
+        prepare_recovery: bool,
+    ) {
+        let needs_recovery =
+            prepare_recovery && self.len != 0 && matches!(entry, InstrumentEntry::Continue);
+        let start = self.instrument_events.len();
+        let limit = start + MAX_INSTRUMENT_PAGE_EVENTS;
+        let mut offset = 0;
+        while offset < self.len {
+            let at = self.position(offset);
+            let len = self.loop_range.as_ref().map_or(self.len - offset, |range| {
+                (self.len - offset).min((range.end - at) as usize)
+            });
+            let snapshot = match entry {
+                InstrumentEntry::Wrap => chase.looping.as_deref().unwrap_or(&chase.entry),
+                InstrumentEntry::First | InstrumentEntry::Replace => &chase.entry,
+                InstrumentEntry::Continue => &[],
+            };
+            let release = matches!(entry, InstrumentEntry::Wrap | InstrumentEntry::Replace);
+            let events = &mut self.instrument_events;
+            if snapshot.len() + usize::from(release) > limit - events.len() {
+                break;
+            }
+            if release {
+                events.push(SourceEvent {
+                    offset: offset as u32,
+                    source: EventLayer::Score,
+                    event: EventKind::Release,
+                });
+            }
+            events.extend(snapshot.iter().map(|&event| SourceEvent {
+                offset: offset as u32,
+                ..event
+            }));
+            let range = at..at + len as u64;
+            let appended = match entry {
+                InstrumentEntry::Continue => score.append(range, offset as u32, events, limit),
+                _ => score.append_chased(range, offset as u32, events, limit),
+            };
+            if !appended {
+                break;
+            }
+            offset += len;
+            entry = InstrumentEntry::Wrap;
+        }
+        if offset != self.len {
+            self.instrument_events.truncate(start);
+            self.instrument_overflow[slot / 64] |= 1 << (slot % 64);
+        } else if needs_recovery {
+            self.fill_recovery(slot, score);
+        }
+    }
 }
 
 pub(crate) struct LayoutChange {
     pub from: u64,
+    pub expected: u64,
+    pub primed_at: Option<u64>,
     pub slots: [u8; MAX_TRACKS],
 }
 
 impl LayoutChange {
-    fn new(before: &Coefficients, after: &Coefficients) -> Self {
+    fn new(
+        before: &Coefficients,
+        after: &Coefficients,
+        expected: u64,
+        primed_at: Option<u64>,
+    ) -> Self {
         let mut slots = [u8::MAX; MAX_TRACKS];
         for (ix, id) in after.layout.tracks.iter().enumerate() {
             if let Some(old_ix) = before.layout.tracks.iter().position(|old| old == id) {
@@ -115,6 +247,8 @@ impl LayoutChange {
         }
         Self {
             from: before.layout.id,
+            expected,
+            primed_at,
             slots,
         }
     }
@@ -194,6 +328,7 @@ struct Blend {
 
 pub(crate) struct Prepared {
     tracks: Vec<Vec<Clip>>,
+    instruments: Vec<Option<InstrumentScore>>,
     piano: Option<Piano>,
     pub end: u64,
     pub rate_hz: u32,
@@ -224,7 +359,18 @@ impl Prepared {
         let mut slot = 0;
         let mut piano = None;
         let mut prepared = Vec::with_capacity(tracks.len());
-        for track in tracks {
+        let mut instruments = Vec::new();
+        for (track_slot, track) in tracks.iter().enumerate() {
+            if controls.is_au_instrument(track_slot) {
+                if instruments.is_empty() {
+                    instruments.resize_with(tracks.len(), || None);
+                }
+                instruments[track_slot] =
+                    Some(InstrumentScore::prepare(&track.clips, rate_hz, &wanted)?);
+                slot += track.clips.len();
+                prepared.push(Vec::new());
+                continue;
+            }
             let mut clips = Vec::with_capacity(track.clips.len());
             for clip in &track.clips {
                 if !wanted() {
@@ -269,7 +415,7 @@ impl Prepared {
                             tail: None,
                         })
                     }
-                    ClipSource::Piano(score) => {
+                    ClipSource::Midi(score) => {
                         if start == end || score.phrase.notes().is_empty() {
                             continue;
                         }
@@ -331,6 +477,7 @@ impl Prepared {
         }
         Some(Self {
             tracks: prepared,
+            instruments,
             piano,
             end: Self::end_frame(tracks, rate_hz),
             rate_hz,
@@ -358,11 +505,29 @@ pub(crate) struct ReadRequest {
     pub routing: Option<crate::render::EffectGraphs>,
 }
 
+struct InstrumentChase {
+    entry: Vec<SourceEvent>,
+    // If the entry frame and loop start coincide, they share a snapshot.
+    looping: Option<Vec<SourceEvent>>,
+}
+
+#[derive(Clone, Copy)]
+enum InstrumentEntry {
+    First,
+    Replace,
+    Continue,
+    Wrap,
+}
+
 struct Cursor {
     request: ReadRequest,
     at: u64,
     at_end: bool,
     produced: usize,
+    consumed: u64,
+    instrument_entry: InstrumentEntry,
+    chase: Vec<Option<InstrumentChase>>,
+    prepare_recovery: bool,
     indices: [usize; MAX_TRACKS],
     scanned_until: [u64; MAX_TRACKS],
 }
@@ -374,11 +539,31 @@ impl Cursor {
         for (index, track) in indices.iter_mut().zip(&request.plan.tracks) {
             *index = track.partition_point(|clip| clip.output.end <= at);
         }
+        let loop_start = request
+            .loop_range
+            .as_ref()
+            .filter(|range| at < range.end && at != range.start)
+            .map(|range| range.start);
+        let chase = request
+            .plan
+            .instruments
+            .iter()
+            .map(|score| {
+                score.as_ref().map(|score| InstrumentChase {
+                    entry: score.chase(at),
+                    looping: loop_start.map(|start| score.chase(start)),
+                })
+            })
+            .collect();
         Self {
             request,
             at,
             at_end: false,
             produced: 0,
+            consumed: 0,
+            instrument_entry: InstrumentEntry::First,
+            chase,
+            prepare_recovery: true,
             indices,
             scanned_until: [at; MAX_TRACKS],
         }
@@ -389,6 +574,69 @@ impl Cursor {
         page: &mut Page,
         cache: &mut Cache,
         signals: &Signals,
+    ) -> Result<(), ReadFailure> {
+        self.fill_limit(page, cache, signals, PAGE_FRAMES)
+    }
+
+    fn audible_at(&self) -> u64 {
+        let delay = match self.request.end {
+            ReadEnd::Until(end) => end.saturating_sub(self.request.plan.end),
+            _ => 0,
+        };
+        let at = self.request.at + self.consumed.saturating_sub(delay);
+        if let Some(range) = &self.request.loop_range
+            && self.request.at < range.end
+            && at >= range.end
+        {
+            return range.start + (at - range.start) % (range.end - range.start);
+        }
+        at
+    }
+
+    fn fill_candidate(
+        &mut self,
+        page: &mut Page,
+        cache: &mut Cache,
+        signals: &Signals,
+        prime: bool,
+    ) -> Result<(), ReadFailure> {
+        // Advance the new graph's delay lines before publishing its first audible page.
+        // The callback must not repeat the guide while the new instrument starts.
+        if prime && let Some(mut graphs) = self.request.routing.take() {
+            let mut remaining = graphs.latency();
+            while remaining != 0 {
+                if signals.arrangement.load(Acquire) != self.request.plan.controls.layout.id {
+                    return Err(ReadFailure::Superseded);
+                }
+                self.fill_limit(
+                    page,
+                    cache,
+                    signals,
+                    remaining.min(PAGE_FRAMES as u64) as usize,
+                )?;
+                if page.len == 0 {
+                    break;
+                }
+                if !graphs.prime(page, self.request.plan.rate_hz, || {
+                    signals.can_read(self.request.epoch)
+                        && signals.arrangement.load(Acquire) == self.request.plan.controls.layout.id
+                }) {
+                    self.request.routing = Some(graphs);
+                    return Err(ReadFailure::Superseded);
+                }
+                remaining -= page.len as u64;
+            }
+            self.request.routing = Some(graphs);
+        }
+        self.fill(page, cache, signals)
+    }
+
+    fn fill_limit(
+        &mut self,
+        page: &mut Page,
+        cache: &mut Cache,
+        signals: &Signals,
+        max_frames: usize,
     ) -> Result<(), ReadFailure> {
         let req = &self.request;
         let looping = req.loop_range.as_ref().filter(|range| self.at < range.end);
@@ -405,9 +653,13 @@ impl Cursor {
         let (first_len, second_len, len) = if let Some(range) = repeating {
             let length = (range.end - range.start) as usize;
             let tail = (range.end - self.at) as usize;
-            (tail, length - tail, PAGE_FRAMES)
+            (
+                tail.min(max_frames),
+                length.min(max_frames).saturating_sub(tail),
+                max_frames,
+            )
         } else {
-            let length = (limit.saturating_sub(self.at)).min(PAGE_FRAMES as u64) as usize;
+            let length = (limit.saturating_sub(self.at)).min(max_frames as u64) as usize;
             (length, 0, length)
         };
         page.epoch = req.epoch;
@@ -438,10 +690,29 @@ impl Cursor {
         page.samples.fill([0.0; 2]);
         page.spans.clear();
         page.auxiliary_samples.clear();
+        page.clear_instruments();
         cache.checked.clear();
         let track_count = req.plan.tracks.len();
         for track in 0..track_count {
             page.span_starts[track] = page.spans.len();
+            page.instrument_starts[track] = page.instrument_events.len();
+            page.recovery_starts[track] = page.recovery_events.len();
+            if let Some(Some(score)) = req.plan.instruments.get(track) {
+                if !signals.can_read(req.epoch) {
+                    return Err(ReadFailure::Superseded);
+                }
+                let chase = self.chase[track]
+                    .as_ref()
+                    .expect("prepared instrument chase");
+                page.fill_instrument(
+                    track,
+                    score,
+                    chase,
+                    self.instrument_entry,
+                    self.prepare_recovery,
+                );
+                continue;
+            }
             let samples = &mut page.samples[track * PAGE_FRAMES..][..PAGE_FRAMES];
             let mut read = TrackPage {
                 clips: &req.plan.tracks[track],
@@ -496,7 +767,17 @@ impl Cursor {
             }
         }
         page.span_starts[track_count] = page.spans.len();
+        page.instrument_starts[track_count..].fill(page.instrument_events.len());
+        page.recovery_starts[track_count..].fill(page.recovery_events.len());
+        // A wrap at the page boundary needs chasing on the next page, even for a
+        // one-frame loop whose first and last positions are identical.
+        self.instrument_entry = if len != 0 && page.position(len - 1) + 1 != page.next {
+            InstrumentEntry::Wrap
+        } else {
+            InstrumentEntry::Continue
+        };
         page.routing = self.request.routing.take();
+        self.consumed += len as u64;
         self.at = page.next;
         self.at_end = page.eof;
         Ok(())
@@ -959,6 +1240,7 @@ impl DiskPump {
             return Ok(false);
         };
         while let Ok(mut page) = pipe.recycle.pop() {
+            page.clear_instruments();
             page.retired_controls = None;
             page.retired_routing = None;
             page.routing = None;
@@ -975,6 +1257,7 @@ impl DiskPump {
                 && !read.at_end
                 && let Some(mut page) = pipe.free.pop_front()
             {
+                page.clear_instruments();
                 let result = read.fill(&mut page);
                 if result.is_err() || !self.signals.can_read(epoch) {
                     pipe.free.push_back(page);
@@ -1016,10 +1299,17 @@ impl DiskPump {
             {
                 let generation = request.plan.controls.layout.id;
                 if self.signals.arrangement.load(Acquire) == generation {
-                    request.at = cursor.at;
+                    let prime = request.routing.is_some()
+                        && (!request.plan.instruments.is_empty()
+                            || !cursor.request.plan.instruments.is_empty());
+                    let primed_at = prime.then(|| cursor.audible_at());
+                    request.at = primed_at.unwrap_or(cursor.at);
                     let mut candidate = Cursor::new(request);
+                    // Clip-only edits can reuse the graph and its currently held Score notes.
+                    candidate.instrument_entry = InstrumentEntry::Replace;
                     let mut page = pipe.free.pop_front().expect("the pool has a free page");
-                    match candidate.fill(&mut page, &mut self.cache, &self.signals) {
+                    match candidate.fill_candidate(&mut page, &mut self.cache, &self.signals, prime)
+                    {
                         Ok(())
                             if self.signals.can_read(epoch)
                                 && self.signals.arrangement.load(Acquire) == generation =>
@@ -1027,6 +1317,8 @@ impl DiskPump {
                             page.layout_change = Some(LayoutChange::new(
                                 &cursor.request.plan.controls,
                                 &candidate.request.plan.controls,
+                                cursor.at,
+                                primed_at,
                             ));
                             // It is SPSC: the checked slot can't disappear while filling.
                             match pipe.ready.push(page) {
@@ -1124,18 +1416,20 @@ impl PageReader {
         // This reader owns its gate, so nothing else can supersede or stop the epoch.
         let signals = Signals::default();
         signals.request(1, Gate::Running);
+        let mut cursor = Cursor::new(ReadRequest {
+            epoch: 1,
+            end: ReadEnd::Until(frames.end),
+            routing: None,
+            plan,
+            opener,
+            at: frames.start,
+            loop_range: None,
+            repeat_short: false,
+            tempo_bpm,
+        });
+        cursor.prepare_recovery = false;
         Self {
-            cursor: Cursor::new(ReadRequest {
-                epoch: 1,
-                end: ReadEnd::Until(frames.end),
-                routing: None,
-                plan,
-                opener,
-                at: frames.start,
-                loop_range: None,
-                repeat_short: false,
-                tempo_bpm,
-            }),
+            cursor,
             cache: Cache::new(),
             signals,
             page: Box::new(Page::new()),
@@ -1170,7 +1464,12 @@ pub(crate) fn is_prereading(gate: Gate) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ClipPlan, MixState, SourceError, TICKS_PER_SECOND, TrackMix};
+    use crate::{ClipPlan, MixState, SourceError, TICKS_PER_SECOND, TrackMix, project::SessionMix};
+    use foil_project::session::{
+        Command, Session,
+        midi::{CcInput, MidiClipInput, MidiEdit, NoteInput},
+        routing::{AuKey, AuState},
+    };
 
     struct Silence;
 
@@ -1189,6 +1488,270 @@ mod tests {
             out.fill([0.0; 2]);
             Ok(out.len())
         }
+    }
+
+    const RATE: u32 = 48_000;
+
+    fn instrument_plan(clips: impl IntoIterator<Item = MidiClipInput>) -> Arc<Prepared> {
+        let mut session = Session::empty();
+        let unit = AuState::new(
+            AuKey::new(u32::from_be_bytes(*b"aumu"), 1, 1),
+            "Instrument",
+            1,
+            Arc::from([]),
+        );
+        for clip in clips {
+            session
+                .execute(Command::Midi(MidiEdit::new_au_track(
+                    &session,
+                    unit.clone(),
+                    clip,
+                )))
+                .unwrap();
+        }
+        let (_, plan, _) = SessionMix::prepare(&session).unwrap();
+        Arc::new(Prepared::new(
+            &plan.tracks,
+            RATE,
+            Arc::new(Coefficients::new(&plan.mix)),
+        ))
+    }
+
+    fn instrument_request(
+        plan: Arc<Prepared>,
+        at: u64,
+        loop_range: Option<Range<u64>>,
+    ) -> ReadRequest {
+        ReadRequest {
+            epoch: 1,
+            end: ReadEnd::Song,
+            routing: None,
+            plan,
+            opener: Arc::new(Silence),
+            at,
+            repeat_short: loop_range.is_some(),
+            loop_range,
+            tempo_bpm: Some(120),
+        }
+    }
+
+    fn event_bytes(events: &[SourceEvent]) -> Vec<(u32, Option<[u8; 3]>)> {
+        events
+            .iter()
+            .map(|event| {
+                assert!(matches!(event.source, EventLayer::Score));
+                let message = match event.event {
+                    EventKind::Message(message) => Some(message.bytes()),
+                    EventKind::Release => None,
+                };
+                (event.offset, message)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn au_instrument_score_pages_chase_seek_but_not_ordinary_page_boundaries() {
+        let prepared = instrument_plan([MidiClipInput::new(
+            "Held and sustained",
+            0,
+            400,
+            vec![
+                NoteInput::new(0, 60, 0, 60, 100),
+                NoteInput::new(0, 61, 0, 12, 101),
+                NoteInput::new(0, 62, 40, 80, 102),
+                NoteInput::new(1, 65, 1, 39, 91),
+                NoteInput::new(1, 65, 2, 58, 92),
+            ],
+            vec![
+                CcInput::new(0, 64, 5, 127),
+                CcInput::new(0, 74, 19, 37),
+                CcInput::new(0, 1, 130, 94),
+            ],
+        )]);
+        let mut reader = PageReader::range(
+            Arc::clone(&prepared),
+            Arc::new(Silence),
+            1000..4000,
+            Some(120),
+        );
+        let first = reader.next_page().unwrap().unwrap();
+        assert!(
+            first.spans.is_empty(),
+            "the AU track must not render piano PCM"
+        );
+        let events = event_bytes(first.instrument_events(0).unwrap());
+        let at_start = |message| {
+            events
+                .iter()
+                .position(|event| *event == (0, Some(message)))
+                .unwrap()
+        };
+        let pedal = at_start([0xb0, 64, 127]);
+        let sustained_on = at_start([0x90, 61, 101]);
+        let sustained_off = at_start([0x80, 61, 0]);
+        let starting = at_start([0x90, 62, 102]);
+        assert!(pedal < sustained_on && sustained_on < sustained_off && sustained_off < starting);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| **event == events[starting])
+                .count(),
+            1
+        );
+        assert!(events.contains(&(0, Some([0x90, 60, 100]))));
+        assert!(events.contains(&(0, Some([0xb0, 74, 37]))));
+        assert!(events.contains(&(500, Some([0x80, 60, 0]))));
+        assert!(events.contains(&(0, Some([0x91, 65, 92]))));
+        assert!(!events.contains(&(0, Some([0x81, 65, 0]))));
+        assert!(events.contains(&(500, Some([0x81, 65, 0]))));
+        let second = reader.next_page().unwrap().unwrap();
+        assert_eq!(second.first, 3048);
+        assert_eq!(
+            event_bytes(second.instrument_events(0).unwrap()),
+            [(202, Some([0xb0, 1, 94]))]
+        );
+        assert!(second.instrument_recovery(0).unwrap().is_empty());
+
+        let mut initial = instrument_request(Arc::clone(&prepared), 0, None);
+        initial.end = ReadEnd::Until(1000);
+        let signals = Arc::new(Signals::default());
+        let mut disk = DiskPump::new(Arc::clone(&signals));
+        let (pipe, mut render) = pipes();
+        disk.set_pipe(Some(pipe));
+        disk.set_request(Some(initial));
+        signals.request(1, Gate::Waiting);
+        assert!(disk.pump().unwrap());
+        assert_eq!(render.ready.pop().unwrap().next, 1000);
+        disk.reserve(instrument_request(prepared, 0, None));
+        assert!(disk.pump().unwrap());
+        let candidate = render.ready.pop().unwrap();
+        assert_eq!(candidate.first, 1000);
+        let replacement = event_bytes(candidate.instrument_events(0).unwrap());
+        assert_eq!(replacement[0], (0, None));
+        assert_eq!(&replacement[1..], events.as_slice());
+    }
+
+    #[test]
+    fn au_instrument_score_short_loop_chases_each_wrap_at_its_page_offset() {
+        let prepared = instrument_plan([MidiClipInput::new(
+            "Loop",
+            0,
+            80,
+            vec![
+                NoteInput::new(0, 60, 0, 20, 100),
+                NoteInput::new(0, 62, 4, 4, 102),
+            ],
+            vec![CcInput::new(0, 74, 2, 37)],
+        )]);
+        let signals = Signals::default();
+        signals.request(1, Gate::Running);
+        let mut page = Page::new();
+        let mut cache = Cache::new();
+        let mut cursor = Cursor::new(instrument_request(Arc::clone(&prepared), 0, Some(100..300)));
+        assert!(cursor.fill(&mut page, &mut cache, &signals).is_ok());
+        assert_eq!((page.first, page.len, page.next), (0, 300, 100));
+        assert_eq!(
+            event_bytes(page.instrument_events(0).unwrap()),
+            [
+                (0, Some([0x90, 60, 100])),
+                (50, Some([0xb0, 74, 37])),
+                (100, Some([0x90, 62, 102])),
+                (200, Some([0x80, 62, 0])),
+            ]
+        );
+
+        assert!(cursor.fill(&mut page, &mut cache, &signals).is_ok());
+        assert_eq!((page.first, page.len, page.next), (100, PAGE_FRAMES, 148));
+        assert!(page.instrument_recovery(0).unwrap().is_empty());
+        let events = event_bytes(page.instrument_events(0).unwrap());
+        let mut events = events.as_slice();
+        for offset in (0..PAGE_FRAMES as u32).step_by(200) {
+            assert_eq!(page.position(offset as usize), 100);
+            let count = events.partition_point(|event| event.0 == offset);
+            assert_eq!(
+                &events[..count],
+                [
+                    (offset, None),
+                    (offset, Some([0xb0, 74, 37])),
+                    (offset, Some([0x90, 60, 100])),
+                    (offset, Some([0x90, 62, 102])),
+                ]
+            );
+            events = &events[count..];
+            if offset + 100 < PAGE_FRAMES as u32 {
+                assert_eq!(events[0], (offset + 100, Some([0x80, 62, 0])));
+                events = &events[1..];
+            }
+        }
+        assert!(events.is_empty());
+
+        assert!(cursor.fill(&mut page, &mut cache, &signals).is_ok());
+        let events = event_bytes(page.instrument_events(0).unwrap());
+        assert_eq!(events[0], (52, Some([0x80, 62, 0])));
+        assert_eq!(events[1], (152, None));
+        assert_eq!(
+            event_bytes(page.instrument_recovery(0).unwrap()),
+            [
+                (0, None),
+                (0, Some([0xb0, 74, 37])),
+                (0, Some([0x90, 60, 100])),
+                (0, Some([0x90, 62, 102])),
+            ]
+        );
+
+        let mut exact = Cursor::new(instrument_request(prepared, 100, Some(100..356)));
+        assert!(exact.fill(&mut page, &mut cache, &signals).is_ok());
+        assert_eq!(page.next, 100);
+        assert_eq!(
+            event_bytes(page.instrument_events(0).unwrap())[0],
+            (0, Some([0xb0, 74, 37]))
+        );
+        assert!(exact.fill(&mut page, &mut cache, &signals).is_ok());
+        assert_eq!(
+            event_bytes(page.instrument_events(0).unwrap())[0],
+            (0, None)
+        );
+    }
+
+    #[test]
+    fn au_instrument_score_page_overflow_is_per_slot_and_cleared_on_reuse() {
+        let controls = |name, count: u8| {
+            MidiClipInput::new(
+                name,
+                0,
+                100,
+                vec![],
+                (20..20 + count)
+                    .map(|cc| CcInput::new(0, cc, 0, 90))
+                    .collect(),
+            )
+        };
+        let prepared = instrument_plan([controls("Too dense", 16), controls("At limit", 15)]);
+        let mut cursor = Cursor::new(instrument_request(Arc::clone(&prepared), 1, Some(1..2)));
+        let mut page = Page::new();
+        let mut cache = Cache::new();
+        let signals = Signals::default();
+        signals.request(1, Gate::Running);
+        assert!(cursor.fill(&mut page, &mut cache, &signals).is_ok());
+        assert!(page.instrument_events(0).is_none());
+        let first = page.instrument_events(1).unwrap();
+        assert_eq!(first.len(), MAX_INSTRUMENT_PAGE_EVENTS - 1);
+        assert_eq!(event_bytes(&first[..1]), [(0, Some([0xb0, 20, 90]))]);
+
+        assert!(cursor.fill(&mut page, &mut cache, &signals).is_ok());
+        assert!(page.instrument_events(0).is_none());
+        let next = page.instrument_events(1).unwrap();
+        assert_eq!(next.len(), MAX_INSTRUMENT_PAGE_EVENTS);
+        assert_eq!(event_bytes(&next[..1]), [(0, None)]);
+
+        let mut straight = Cursor::new(instrument_request(prepared, 0, None));
+        assert!(straight.fill(&mut page, &mut cache, &signals).is_ok());
+        let first = page.instrument_events(0).unwrap();
+        assert_eq!(first.len(), 16);
+        assert_eq!(event_bytes(&first[..1]), [(0, Some([0xb0, 20, 90]))]);
+        let second = page.instrument_events(1).unwrap();
+        assert_eq!(second.len(), 15);
+        assert_eq!(event_bytes(&second[..1]), [(0, Some([0xb0, 20, 90]))]);
     }
 
     #[test]

@@ -2,8 +2,11 @@ use super::*;
 use crate::{
     review::music::{ChannelProperty, MusicChangeKey, compare},
     session::{
+        automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
         fixtures::{add, source},
-        midi::{MidiEdit, MidiOp},
+        midi::{
+            CcInput, MidiClipInput, MidiEdit, MidiOp, MidiRecordMode, MidiRecordedPass, NoteInput,
+        },
     },
 };
 
@@ -366,4 +369,276 @@ fn imports_and_midi_insert_before_fx_without_consuming_source_or_return_slots() 
         Err(EditError::ReturnLimit(MAX_FX_RETURNS))
     );
     assert_eq!(session.channels()[MAX_SOURCE_TRACKS].id(), first_fx);
+}
+
+fn synth(version: u32, state: Arc<[u8]>) -> AuState {
+    AuState::new(
+        AuKey::new(
+            u32::from_be_bytes(*b"aumu"),
+            u32::from_be_bytes(*b"samp"),
+            u32::from_be_bytes(*b"appl"),
+        ),
+        "Sampler",
+        version,
+        state,
+    )
+}
+
+fn piano_track(session: &mut Session) -> ChannelId {
+    let track_index = session.source_count();
+    let edit = MidiEdit::new(
+        session,
+        vec![MidiOp::AddTrack {
+            name: "Keyboard".into(),
+            clips: vec![MidiClipInput::new(
+                "Phrase",
+                0,
+                MIDI_PPQ,
+                vec![NoteInput::new(0, 60, 0, 240, 96)],
+                vec![CcInput::new(0, 64, 0, 127)],
+            )],
+        }],
+    );
+    session.execute(Command::Midi(edit)).unwrap();
+    session.channels()[track_index].id()
+}
+
+fn set_instrument(
+    session: &mut Session,
+    channel: ChannelId,
+    unit: Option<AuState>,
+) -> Result<(), EditError> {
+    route(session, RoutingOp::SetInstrument { channel, unit })
+}
+
+#[test]
+fn au_instrument_replacement_and_state_undo_preserve_track_content() {
+    let mut session = Session::empty();
+    let track = piano_track(&mut session);
+    let take = MidiEdit::new(
+        &session,
+        vec![MidiOp::Record {
+            track,
+            mode: MidiRecordMode::Takes,
+            pass: MidiRecordedPass::new(
+                MIDI_PPQ,
+                MIDI_PPQ,
+                vec![NoteInput::new(0, 62, 0, 240, 80)],
+                vec![],
+            )
+            .with_activation(false),
+        }],
+    );
+    session.execute(Command::Midi(take)).unwrap();
+    route(
+        &mut session,
+        RoutingOp::Insert {
+            channel: track,
+            index: 0,
+            unit: unit(),
+        },
+    )
+    .unwrap();
+    route(
+        &mut session,
+        RoutingOp::AddReturn {
+            source: Some(track),
+            unit: unit(),
+        },
+    )
+    .unwrap();
+    let ret = session.channels()[1].id();
+    session
+        .execute(Command::Set(Param::Send(track, ret), -12.))
+        .unwrap();
+    let automation = AutomationEdit::new(
+        &session,
+        Param::Gain(track),
+        AutomationOp::Insert(AutomationPoint::new(0, -8., Interpolation::Linear)),
+    );
+    session.execute(Command::Automation(automation)).unwrap();
+
+    let piano = session.song_snapshot();
+    let structure = session.structure_revision();
+    let first = synth(1, Arc::from([1, 2]));
+    set_instrument(&mut session, track, Some(first.clone())).unwrap();
+    let channel = session.channel(track).unwrap();
+    assert_eq!(channel.instrument(), Some("Sampler"));
+    let device = channel.instrument_device().unwrap();
+    assert_eq!(session.au_state(device), Some(&first));
+    assert!(!channel.inserts().contains(&device));
+    assert!(session.structure_revision() > structure);
+    let installed = session.song_snapshot();
+    let rows = compare(&piano, &installed);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].key(),
+        MusicChangeKey::Channel(track, ChannelProperty::Instrument)
+    );
+
+    let structure = session.structure_revision();
+    let state = Arc::<[u8]>::from([3, 4]);
+    route(
+        &mut session,
+        RoutingOp::State {
+            channel: track,
+            device,
+            state: Arc::clone(&state),
+        },
+    )
+    .unwrap();
+    assert_eq!(session.structure_revision(), structure);
+    assert_eq!(
+        session.channel(track).unwrap().instrument_device(),
+        Some(device)
+    );
+    assert_eq!(session.au_state(device).unwrap().state(), &state);
+    assert!(matches!(
+        session.history().past().last(),
+        Some(Edit::Routing(delta)) if delta.is_instrument_state()
+    ));
+    let edited = session.song_snapshot();
+
+    let stamp = (session.revision(), session.history().head());
+    route(
+        &mut session,
+        RoutingOp::State {
+            channel: track,
+            device,
+            state: Arc::clone(&state),
+        },
+    )
+    .unwrap();
+    set_instrument(
+        &mut session,
+        track,
+        Some(AuState::new(
+            first.key(),
+            "Sampler (renamed)",
+            first.version(),
+            Arc::clone(&state),
+        )),
+    )
+    .unwrap();
+    assert_eq!(stamp, (session.revision(), session.history().head()));
+
+    set_instrument(&mut session, track, Some(synth(2, state))).unwrap();
+    let new = session.channel(track).unwrap().instrument_device().unwrap();
+    assert_ne!(device, new);
+    assert!(session.au_state(device).is_none());
+    let replacement = session.song_snapshot();
+    set_instrument(&mut session, track, None).unwrap();
+    assert!(piano.matches(&session));
+    assert!(session.au_state(new).is_none());
+    let stamp = (session.revision(), session.history().head());
+    set_instrument(&mut session, track, None).unwrap();
+    assert_eq!(stamp, (session.revision(), session.history().head()));
+    for snapshot in [&replacement, &edited, &installed, &piano] {
+        session.execute(Command::Undo).unwrap();
+        assert!(snapshot.matches(&session));
+    }
+    for snapshot in [&installed, &edited, &replacement, &piano] {
+        session.execute(Command::Redo).unwrap();
+        assert!(snapshot.matches(&session));
+    }
+}
+
+#[test]
+fn au_instrument_rejects_noninstrument_targets_invalid_units_and_insert_commands() {
+    let mut session = Session::empty();
+    let track = piano_track(&mut session);
+    let other_track = piano_track(&mut session);
+    session.execute(Command::AddAudioTrack).unwrap();
+    let audio = session.channels()[2].id();
+    route(
+        &mut session,
+        RoutingOp::AddReturn {
+            source: None,
+            unit: unit(),
+        },
+    )
+    .unwrap();
+    let ret = session.channels()[3].id();
+    let empty_synth = || synth(1, Arc::from([]));
+    let stale = RoutingEdit::new(
+        &session,
+        RoutingOp::SetInstrument {
+            channel: track,
+            unit: Some(empty_synth()),
+        },
+    );
+    set_instrument(&mut session, track, Some(empty_synth())).unwrap();
+    let device = session.channel(track).unwrap().instrument_device().unwrap();
+    let stamp = (session.revision(), session.history().head());
+    assert_eq!(
+        session.execute(Command::Routing(stale)),
+        Err(EditError::StaleRouting)
+    );
+    for channel in [audio, ret, ChannelId::Master] {
+        for unit in [None, Some(empty_synth())] {
+            assert_eq!(
+                set_instrument(&mut session, channel, unit),
+                Err(EditError::RoutingChannel(channel))
+            );
+        }
+    }
+    assert_eq!(
+        set_instrument(&mut session, track, Some(unit())),
+        Err(EditError::InvalidAudioUnit)
+    );
+    let oversized: Arc<[u8]> = vec![0; MAX_AU_STATE_BYTES + 1].into();
+    for op in [
+        RoutingOp::SetInstrument {
+            channel: track,
+            unit: Some(synth(1, Arc::clone(&oversized))),
+        },
+        RoutingOp::State {
+            channel: track,
+            device,
+            state: oversized,
+        },
+    ] {
+        assert_eq!(route(&mut session, op), Err(EditError::AudioUnitStateSize));
+    }
+    for op in [
+        RoutingOp::Insert {
+            channel: track,
+            index: 0,
+            unit: empty_synth(),
+        },
+        RoutingOp::AddReturn {
+            source: None,
+            unit: empty_synth(),
+        },
+    ] {
+        assert_eq!(route(&mut session, op), Err(EditError::InvalidAudioUnit));
+    }
+    for op in [
+        RoutingOp::Move {
+            channel: track,
+            device,
+            index: 0,
+        },
+        RoutingOp::Remove {
+            channel: track,
+            device,
+        },
+        RoutingOp::State {
+            channel: other_track,
+            device,
+            state: Arc::from([5]),
+        },
+    ] {
+        assert_eq!(route(&mut session, op), Err(EditError::RoutingDevice));
+    }
+    assert_eq!(
+        session.execute(Command::Bypass(track, device)),
+        Err(EditError::Invalid)
+    );
+    assert_eq!(stamp, (session.revision(), session.history().head()));
+
+    session.execute(Command::BypassAllInserts).unwrap();
+    assert!(!session.bypassed(track, device));
+    let effect = session.channel(ret).unwrap().inserts()[0];
+    assert!(session.bypassed(ret, effect));
 }

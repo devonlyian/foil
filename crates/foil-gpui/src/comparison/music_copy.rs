@@ -245,7 +245,21 @@ pub(super) fn value(
         MusicValue::Channel { name, .. }
         | MusicValue::Clip { name, .. }
         | MusicValue::Name(name) => name.to_string(),
-        MusicValue::Instrument(instrument) => instrument.unwrap_or("—").into(),
+        MusicValue::Instrument {
+            name,
+            state_changed,
+        } => {
+            let change = if *state_changed {
+                Message::new("Settings changed", "음색 변경")
+            } else {
+                Message::new("Instrument changed", "악기 교체")
+            };
+            format!(
+                "{} · {}",
+                name.as_deref().unwrap_or("—"),
+                change.in_locale(locale)
+            )
+        }
         MusicValue::Order(order) => (order + 1).to_string(),
         MusicValue::Inserts(inserts) => inserts.join(", "),
         MusicValue::InsertOrder { name, index } => format!("{name} · {}", index + 1),

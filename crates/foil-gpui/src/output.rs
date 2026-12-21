@@ -247,7 +247,7 @@ impl AudioWindow {
         let mut input_error = None;
         if let Some(engine) = &mut self.engine {
             let mut status = engine.poll();
-            changed |= self.effects.poll(engine, now);
+            changed |= self.effects.poll(engine, &status.effect_slots, now);
             if self.status.input_error_serial != status.input_error_serial {
                 input_error = status.input_last_error.clone();
             }
@@ -406,7 +406,18 @@ impl FoilApp {
         };
         let previous_midi_error = audio.status.midi_last_error.clone();
         let previous_effects_error = audio.status.effects_error.clone();
+        let previous_slots = Arc::clone(&audio.status.effect_slots);
         let (changed, clear_monitors, input_error) = audio.poll(cx.background_executor().now());
+        let editor_open_error = audio.effects.take_open_error();
+        let instrument_error = (!Arc::ptr_eq(&previous_slots, &audio.status.effect_slots))
+            .then(|| {
+                effects::instrument_failure(
+                    &self.session,
+                    &previous_slots,
+                    &audio.status.effect_slots,
+                )
+            })
+            .flatten();
         // Editor and graph preparation fail on the engine thread after the request returned.
         let effects_error = audio
             .status
@@ -436,6 +447,14 @@ impl FoilApp {
             self.observe_midi_fault(cx);
         }
         if clear_monitors {
+            if self
+                .audio
+                .as_ref()
+                .and_then(|audio| audio.status.preview.as_ref())
+                .is_some_and(foil_audio::PreviewStatus::is_active)
+            {
+                self.stop_piano_preview(cx);
+            }
             self.release_performance_notes(cx);
             self.clear_input_monitors();
         }
@@ -445,12 +464,20 @@ impl FoilApp {
                 cx,
             );
         }
-        if let Some(error) = effects_error {
+        if let Some(error) = instrument_error {
+            self.show_au_error(error, cx);
+        } else if let Some(error) = editor_open_error {
+            self.show_au_error(
+                Notice::detail(crate::messages::mixer::EDITOR_FAILED, error),
+                cx,
+            );
+        } else if let Some(error) = effects_error {
             self.show_au_error(
                 Notice::detail(crate::messages::mixer::EFFECT_FAILED, error),
                 cx,
             );
         }
+        self.observe_piano_preview(cx);
         self.observe_music_comparison();
         self.update_recording_elapsed();
         self.sync_recording_timeline();
@@ -548,6 +575,7 @@ impl FoilApp {
             }
             self.cancel_clip_gesture(cx);
             self.cancel_piano_gesture(cx);
+            self.stop_piano_preview(cx);
             self.release_performance_notes(cx);
             self.panic_music_comparison(cx);
             cx.notify();
@@ -730,6 +758,7 @@ impl FoilApp {
             self.select_audio_device_preferences(window, cx);
         }
         if accepted && changed {
+            self.stop_piano_preview(cx);
             self.clear_input_monitors();
         }
         self.audio_update(window, cx);
@@ -989,7 +1018,11 @@ impl FoilApp {
                                             )
                                         },
                                     );
-                                div().child(format!("{}: {detail}", effect.units))
+                                div()
+                                    .when(effect.standard_monitoring, |d| {
+                                        d.child(m::STANDARD_MONITORING.text(cx)).child(" · ")
+                                    })
+                                    .child(format!("{}: {detail}", effect.units))
                             }),
                     )
                 },

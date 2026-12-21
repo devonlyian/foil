@@ -511,7 +511,11 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) {
         let structure = self.session.structure_revision();
+        let revision = self.session.revision();
         self.session.rebase_recordings(relocated);
+        if self.session.revision() != revision {
+            self.stop_piano_preview(cx);
+        }
         if self.session.structure_revision() != structure {
             let range = self.audio_loop();
             if let Some(audio) = &mut self.audio {

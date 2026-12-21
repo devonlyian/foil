@@ -3,6 +3,7 @@ use std::{
     sync::Arc,
 };
 
+use foil_audio::{AudioError, MidiMessage, PreviewPhase};
 use foil_project::{
     history::Edit,
     session::{
@@ -10,7 +11,7 @@ use foil_project::{
         editing::Selection,
         midi::{
             CcInput, EventId, MidiCc, MidiChange, MidiClipInput, MidiDelta, MidiEdit, MidiNote,
-            MidiOp, MidiPhrase, NoteInput, PIANO_NAME,
+            MidiOp, MidiPhrase, NoteInput, PIANO_NAME, effective_velocity,
         },
     },
     time::{MIDI_PPQ, TempoMap},
@@ -19,7 +20,7 @@ use gpui_kit::*;
 
 use crate::{
     arrange::FoilApp,
-    messages::{self, Locale, editor as m},
+    messages::{self, Locale, Notice, editor as m},
     timeline::Grid,
 };
 
@@ -270,6 +271,11 @@ pub(crate) struct PianoState {
     default_velocity: u8,
     draw_grid: Option<Grid>,
     prevent_overlap: bool,
+    preview_notes: bool,
+    preview_generation: Option<u64>,
+    preview_held: bool,
+    preview_pitch: Option<u8>,
+    preview_error: Option<Notice>,
     clipboard: Vec<Event>,
     view: surface::Viewport,
     gesture: Option<surface::Gesture>,
@@ -296,6 +302,7 @@ impl PianoState {
         let focus = cx.focus_handle().tab_stop(true);
         let blur = cx.on_focus_out(&focus, window, |app, _, _, cx| {
             app.cancel_piano_gesture(cx);
+            app.stop_piano_preview(cx);
             app.release_performance_notes(cx);
         });
         Self {
@@ -311,6 +318,11 @@ impl PianoState {
             default_velocity: DEFAULT_VELOCITY,
             draw_grid: None,
             prevent_overlap: false,
+            preview_notes: false,
+            preview_generation: None,
+            preview_held: false,
+            preview_pitch: None,
+            preview_error: None,
             clipboard: Vec::new(),
             view: surface::Viewport::new(),
             gesture: None,
@@ -405,14 +417,15 @@ impl PianoState {
 }
 
 impl FoilApp {
-    pub(crate) fn reconcile_piano(&mut self) {
+    pub(crate) fn reconcile_piano(&mut self, cx: &mut Context<Self>) {
         let clip = self
             .clip_id()
             .and_then(|id| self.session.clip(id))
             .filter(|clip| phrase(clip).is_some());
         let id = clip.map(|clip| clip.id());
         let piano = &mut self.piano;
-        if piano.clip != id {
+        let changed = piano.clip != id;
+        if changed {
             piano.clip = id;
             piano.selected = Arc::default();
             piano.active = None;
@@ -421,12 +434,12 @@ impl FoilApp {
             piano.gesture = None;
             piano.draft = None;
         }
-        let Some(clip) = clip else {
+        if clip.is_none() {
             piano.source = None;
             piano.index = surface::NoteIndex::default();
-            return;
-        };
-        if let Material::Midi(phrase) = clip.material()
+        }
+        if let Some(clip) = clip
+            && let Material::Midi(phrase) = clip.material()
             && piano
                 .source
                 .as_ref()
@@ -452,8 +465,11 @@ impl FoilApp {
                 }
             }
         }
-        if let Some(pulses) = clip.pulse_range() {
+        if let Some(pulses) = clip.and_then(|clip| clip.pulse_range()) {
             piano.cursor.pulse = piano.cursor.pulse.min(pulses.end - pulses.start - 1);
+        }
+        if changed {
+            self.stop_piano_preview(cx);
         }
     }
 
@@ -482,8 +498,148 @@ impl FoilApp {
         };
         gesture.restore_selection(&mut self.piano);
         self.piano.draft = None;
+        self.stop_piano_preview(cx);
         cx.notify();
         true
+    }
+
+    pub(crate) fn stop_piano_preview(&mut self, cx: &mut Context<Self>) {
+        let generation = self.clear_piano_preview();
+        let had_error = self.piano.preview_error.take().is_some();
+        if let Some(generation) = generation
+            && let Some(engine) = self.audio.as_mut().and_then(|audio| audio.engine.as_mut())
+        {
+            engine.stop_note_preview(generation);
+        }
+        if generation.is_some() || had_error {
+            cx.notify();
+        }
+    }
+
+    fn clear_piano_preview(&mut self) -> Option<u64> {
+        self.piano.preview_held = false;
+        self.piano.preview_pitch = None;
+        self.piano.preview_generation.take()
+    }
+
+    pub(crate) fn dismiss_piano_preview(&mut self, cx: &mut Context<Self>) -> bool {
+        let active = self.piano.preview_error.is_some()
+            || self
+                .audio
+                .as_ref()
+                .and_then(|audio| audio.status.preview.as_ref())
+                .is_some_and(|status| {
+                    Some(status.generation) == self.piano.preview_generation && status.is_active()
+                });
+        self.stop_piano_preview(cx);
+        active
+    }
+
+    pub(crate) fn piano_preview_feedback(&self) -> Option<&Notice> {
+        self.piano.preview_error.as_ref()
+    }
+
+    fn set_piano_note_preview(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.piano.preview_notes = enabled;
+        if !enabled {
+            self.stop_piano_preview(cx);
+        }
+        cx.notify();
+    }
+
+    fn piano_preview_pending(&self, generation: u64) -> bool {
+        self.audio
+            .as_ref()
+            .and_then(|audio| audio.engine.as_ref())
+            .is_some_and(|engine| engine.note_preview_pending(generation))
+    }
+
+    pub(crate) fn preview_piano_note(
+        &mut self,
+        channel: u8,
+        pitch: u8,
+        velocity: u8,
+        held: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.piano.preview_notes
+            || !self.music_pointer_allowed(cx)
+            || self.recording_permission_pending()
+            || self.piano.performance.pitches() != 0
+            || self
+                .audio
+                .as_ref()
+                .is_some_and(|audio| audio.status.panic_latched || audio.status.audition.is_some())
+        {
+            return;
+        }
+        let Some(clip) = self.piano_clip() else {
+            return;
+        };
+        let track = clip.channel();
+        let percent = self.session.value(clip.param()).unwrap_or(100.).round() as u16;
+        let note = MidiMessage {
+            status: 0x90 | channel,
+            data1: pitch,
+            data2: effective_velocity(velocity, percent),
+        };
+        let result = self
+            .audio
+            .as_mut()
+            .and_then(|audio| audio.engine.as_mut())
+            .ok_or(AudioError::Plan(
+                "Select an audio output before previewing notes.",
+            ))
+            .and_then(|engine| engine.preview_note(&self.session, track, note, held));
+        match result {
+            Ok(generation) => {
+                self.piano.preview_generation = Some(generation);
+                self.piano.preview_held = held;
+                self.piano.preview_pitch = held.then_some(pitch);
+                self.piano.preview_error = None;
+                self.sync_audio_status(cx);
+                self.ensure_audio_clock(cx);
+                cx.notify();
+            }
+            Err(error) => {
+                self.stop_piano_preview(cx);
+                self.piano.preview_error = Some(Notice::detail(m::NOTE_PREVIEW_FAILED, error));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn observe_piano_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(generation) = self.piano.preview_generation else {
+            return;
+        };
+        let status = self
+            .audio
+            .as_ref()
+            .and_then(|audio| audio.status.preview.as_ref())
+            .filter(|status| status.generation == generation && status.note_track.is_some());
+        match status {
+            Some(status) if status.is_active() => {}
+            Some(status) if status.phase == PreviewPhase::Ended => {
+                // Keep the ended request's identity so a scope change can release
+                // its reusable worker, but the key is no longer sounding.
+                if self.piano.preview_held {
+                    self.piano.preview_held = false;
+                    self.piano.preview_pitch = None;
+                    cx.notify();
+                }
+            }
+            Some(status) => {
+                let error = status.error.clone();
+                self.stop_piano_preview(cx);
+                self.piano.preview_error =
+                    error.map(|error| Notice::detail(m::NOTE_PREVIEW_FAILED, error));
+            }
+            None => {
+                self.clear_piano_preview();
+                cx.notify();
+            }
+        }
     }
 
     pub(crate) fn allows_midi_creation(&self) -> bool {
@@ -506,27 +662,13 @@ impl FoilApp {
         if !self.allows_midi_creation() || self.composing(cx) {
             return;
         }
-        let (start, length) = match (
-            at,
-            self.clip_edit
-                .as_ref()
-                .and_then(|edit| edit.selection.as_ref()),
-        ) {
-            (None, Some(Selection::Range { time, .. })) => {
-                let tempo = self.session.tempo();
-                let (Ok(start), Ok(end)) = (tempo.pulse_at(time.start), tempo.pulse_at(time.end))
-                else {
-                    self.piano_error(EditError::ClipBounds, cx);
-                    return;
-                };
-                (start, end - start)
+        let clip = match self.initial_instrument_clip(at, cx) {
+            Ok(clip) => clip,
+            Err(error) => {
+                self.piano_error(error, cx);
+                return;
             }
-            (at, _) => (
-                self.cursor_pulse(at.unwrap_or(self.transport.beat)),
-                DEFAULT_BARS * BAR,
-            ),
         };
-        let clip = MidiClipInput::new(m::MIDI_CLIP.text(cx), start, length, vec![], vec![]);
         self.create_midi_clip(
             MidiOp::AddTrack {
                 name: PIANO_NAME.into(),
@@ -535,6 +677,41 @@ impl FoilApp {
             window,
             cx,
         );
+    }
+
+    pub(crate) fn initial_instrument_clip(
+        &self,
+        at: Option<f64>,
+        cx: &App,
+    ) -> Result<MidiClipInput, EditError> {
+        let (start, length) = match (
+            at,
+            self.clip_edit
+                .as_ref()
+                .and_then(|edit| edit.selection.as_ref()),
+        ) {
+            (None, Some(Selection::Range { time, .. })) => {
+                let tempo = self.session.tempo();
+                let start = tempo
+                    .pulse_at(time.start)
+                    .map_err(|_| EditError::ClipBounds)?;
+                let end = tempo
+                    .pulse_at(time.end)
+                    .map_err(|_| EditError::ClipBounds)?;
+                (start, end - start)
+            }
+            (at, _) => (
+                self.cursor_pulse(at.unwrap_or(self.transport.beat)),
+                DEFAULT_BARS * BAR,
+            ),
+        };
+        Ok(MidiClipInput::new(
+            m::MIDI_CLIP.text(cx),
+            start,
+            length,
+            vec![],
+            vec![],
+        ))
     }
 
     pub(crate) fn midi_paint_op(track: ChannelId, start: u64, end: u64, cx: &App) -> MidiOp {
@@ -550,12 +727,18 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let edit = MidiEdit::new(&self.session, vec![operation]);
+        self.create_midi_edit(edit, window, cx)
+    }
+
+    pub(crate) fn create_midi_edit(
+        &mut self,
+        edit: MidiEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let revision = self.session.revision();
-        self.execute(
-            Command::Midi(MidiEdit::new(&self.session, vec![operation])),
-            window,
-            cx,
-        );
+        self.execute(Command::Midi(edit), window, cx);
         if self.session.revision() == revision {
             return false;
         }
@@ -713,20 +896,25 @@ impl FoilApp {
         } else {
             Ok(cursor.pulse)
         };
-        self.apply_piano_changes(
+        let revision = self.session.revision();
+        let velocity = self.piano.default_velocity;
+        if self.apply_piano_changes(
             start.map(|start| {
                 vec![MidiChange::InsertNote(NoteInput::new(
                     0,
                     cursor.pitch,
                     start,
                     self.piano.draw_pulses(view.grid),
-                    self.piano.default_velocity,
+                    velocity,
                 ))]
             }),
             true,
             window,
             cx,
-        );
+        ) && self.session.revision() != revision
+        {
+            self.preview_piano_note(0, cursor.pitch, velocity, false, cx);
+        }
     }
 
     fn copy_piano_events(&mut self) {

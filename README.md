@@ -12,7 +12,10 @@ You can write and record a song, branch it into alternative versions, ask an AI 
 
 - Arrange, Mix and Edit views of one project, with a mixer, inspector and Browser.
 - **Foil Piano**, a built-in instrument that needs no sample library.
+- On macOS, choose a single-stereo-output **Audio Unit instrument** in Browser → Instruments to add a MIDI track. Use the track’s instrument slot to replace it, open its editor or choose a factory preset. The project saves the sound with the track.
+- If an instrument is unavailable, including on Windows, Foil keeps its settings and silences that instrument rather than substituting a piano. Restore the matching version or explicitly replace it with Foil Piano before exporting the mix.
 - Piano roll for notes, velocity and controller (CC) data, with snap, quantize, clipboard and full keyboard editing.
+- Turn on **Preview notes** in the piano roll to hear the track’s instrument while selecting, drawing or moving notes. It starts off and never records the preview or sends it through the mixer.
 - MIDI recording from a MIDI keyboard or the computer keyboard, in Merge, Takes or Replace mode.
 - Multitrack audio recording with count-in, loop takes, punch in/out and a click.
 - Take lanes and comping, with non-destructive fades and equal-power crossfades.

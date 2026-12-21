@@ -59,7 +59,7 @@ impl FoilApp {
         editing.primary = next_primary;
         editing.range = range;
         self.selected = channel;
-        self.reconcile_piano();
+        self.reconcile_piano(cx);
         self.sync_take_track();
         self.refresh_music_comparison(cx);
     }

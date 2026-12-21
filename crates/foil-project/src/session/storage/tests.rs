@@ -160,9 +160,164 @@ fn legacy_v3_history_still_hashes_and_backup_preserves_original() {
     save_project(capture, SaveTarget::Existing(path.clone())).unwrap();
     assert_eq!(fs::read(&backup).unwrap(), bytes);
     let upgraded: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert_eq!(upgraded["format_version"], 4);
+    assert_eq!(upgraded["format_version"], FORMAT_VERSION);
     assert!(upgraded.get("fx").is_none());
     assert!(upgraded["versions"]["songs"].get(&digest).is_some());
+}
+
+#[test]
+fn automation_legacy_backup_and_branch_recovery() {
+    use crate::session::automation::{
+        AutomationEdit, AutomationOp, AutomationPoint, Interpolation,
+    };
+
+    let folder = tempdir().unwrap();
+    let path = folder.path().join("song.foil");
+    let backup = folder.path().join("song.foil.v4.bak");
+    let recovery = folder.path().join("recovery.foil");
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let gain = Param::Gain(session.channels()[0].id());
+    let pan = Param::Pan(instrument(&mut session, 60).0);
+    session.execute(Command::Set(gain, -3.)).unwrap();
+    session.execute(Command::Set(pan, 12.)).unwrap();
+    let original = checkpoint(&mut session, "Base");
+    let main = session.versions().active_branch();
+    let mut legacy = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
+    legacy["format_version"] = 4.into();
+    assert!(legacy["tracks"][0].get("gain_automation").is_none());
+    let bytes = serde_json::to_vec_pretty(&legacy).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let open = |file: &Path| {
+        read_project(file)
+            .unwrap()
+            .open(file.parent(), |_| None)
+            .unwrap()
+    };
+    let mut song = open(&path);
+    let branch = fork(&mut song, "Curves", original);
+    for (param, values) in [(gain, [-12., 0.]), (pan, [-100., 100.])] {
+        for (pulse, value, interpolation) in [
+            (0, values[0], Interpolation::Smooth),
+            (1920, values[1], Interpolation::Linear),
+        ] {
+            let op = AutomationOp::Insert(AutomationPoint::new(pulse, value, interpolation));
+            song.execute(Command::Automation(AutomationEdit::new(&song, param, op)))
+                .unwrap();
+        }
+    }
+    let active = checkpoint(&mut song, "Active");
+    song.execute(Command::Automation(AutomationEdit::new(
+        &song,
+        pan,
+        AutomationOp::SetEnabled(false),
+    )))
+    .unwrap();
+    let disabled = checkpoint(&mut song, "Pan off");
+    let capture = song.to_project_file().unwrap();
+    fs::write(&backup, b"keep").unwrap();
+    assert!(matches!(
+        save_project(capture.clone(), SaveTarget::Existing(path.clone())),
+        Err(StorageError::UpgradeBackupConflict(_))
+    ));
+    assert_eq!(fs::read(&backup).unwrap(), b"keep");
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    fs::remove_file(&backup).unwrap();
+    save_project(capture, SaveTarget::Existing(path.clone())).unwrap();
+    assert_eq!(fs::read(backup).unwrap(), bytes);
+    let wire: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(wire["format_version"], 5);
+    assert_eq!(
+        wire["tracks"][0]["gain_automation"]["points"][0]["interpolation"],
+        "smooth"
+    );
+    assert_eq!(wire["tracks"][1]["pan_automation"]["enabled"], false);
+    let mut reopened = open(&path);
+    version(&mut reopened, VersionOp::Switch(main));
+    assert!(reopened.envelope(gain).is_none());
+    write_recovery(
+        reopened.to_project_file().unwrap(),
+        &recovery,
+        path.parent(),
+    )
+    .unwrap();
+    let mut restored = open(&recovery);
+    version(&mut restored, VersionOp::Switch(branch));
+    for param in [gain, pan] {
+        assert_eq!(restored.value(param), song.value(param));
+        assert_eq!(restored.envelope(param), song.envelope(param));
+        for id in [active, disabled] {
+            let snapshot = restored.versions().checkpoint(id).unwrap().song();
+            assert_eq!(
+                snapshot.envelope(param),
+                song.versions()
+                    .checkpoint(id)
+                    .unwrap()
+                    .song()
+                    .envelope(param)
+            );
+        }
+    }
+}
+
+#[test]
+fn automation_invalid_wire_and_legacy_history_are_rejected() {
+    use serde_json::json;
+    let folder = tempdir().unwrap();
+    let path = folder.path().join("song.foil");
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    checkpoint(&mut session, "Base");
+    let mut wire = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
+    let point = json!({"pulse":10,"value":0.0,"interpolation":"linear"});
+    let valid = json!({"enabled":true,"points":[point]});
+    let load = |wire: &serde_json::Value| {
+        fs::write(&path, serde_json::to_vec(wire).unwrap()).unwrap();
+        read_project(&path)?.open(path.parent(), |_| None)
+    };
+    wire["format_version"] = 4.into();
+    let mut history = wire.clone();
+    let track = history["versions"]["objects"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .find(|obj| obj["kind"] == "track")
+        .unwrap();
+    track["record"]["pan_automation"] = valid.clone();
+    wire["tracks"][0]["gain_automation"] = valid.clone();
+    for legacy in [&wire, &history] {
+        assert!(matches!(
+            load(legacy),
+            Err(StorageError::Invalid(
+                "legacy project contains track automation"
+            ))
+        ));
+    }
+    wire["format_version"] = 5.into();
+    for invalid in [
+        json!(null),
+        json!({"points":[point]}),
+        json!({"enabled":true,"points":[]}),
+        json!({"enabled":null,"points":[point]}),
+        json!({"enabled":false,"points":[point,point]}),
+        json!({"enabled":true,"points":[point,{"pulse":0,"value":0,"interpolation":"linear"}]}),
+        json!({"enabled":true,"points":[point],"extra":1}),
+    ] {
+        wire["tracks"][0]["gain_automation"] = invalid;
+        assert!(load(&wire).is_err());
+    }
+    for (key, value) in [
+        ("pulse", json!(u64::MAX)),
+        ("value", json!(7)),
+        ("interpolation", json!("hold")),
+        ("value", json!(null)),
+        ("extra", json!(1)),
+    ] {
+        let mut invalid = valid.clone();
+        invalid["points"][0][key] = value;
+        wire["tracks"][0]["gain_automation"] = invalid;
+        assert!(load(&wire).is_err());
+    }
 }
 
 #[test]

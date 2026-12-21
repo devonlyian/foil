@@ -21,6 +21,8 @@ use crate::{
     streaming::{PAGE_COUNT, PAGE_FRAMES, Page, is_prereading},
 };
 
+mod automation;
+use automation::{AutomationClock, AutomationTables, FaderCursor};
 mod routed;
 pub(crate) use routed::RoutedMix;
 use routed::RoutingCoefficients;
@@ -54,6 +56,7 @@ impl Gate {
 
 #[derive(Default)]
 pub(crate) struct Signals {
+    pub(crate) automation_anchor_ticks: AtomicU64,
     gate: AtomicU64,
     pub(crate) committing_epoch: AtomicU64,
     pub panic: AtomicBool,
@@ -402,6 +405,8 @@ pub(crate) struct RenderLayout {
 }
 
 pub(crate) struct Coefficients {
+    automation: Box<[crate::TrackAutomation]>,
+    tables: Option<&'static AutomationTables>,
     channels: Arc<ChannelCoefficients>,
     clips: Box<[AtomicU32]>,
     pub layout: Arc<RenderLayout>,
@@ -434,12 +439,20 @@ impl Coefficients {
         Self {
             channels,
             layout,
+            automation: mix.automation.as_slice().into(),
+            tables: (!mix.automation.is_empty()).then(AutomationTables::get),
             clips: mix
                 .clip_gains_db
                 .iter()
                 .map(|&db| AtomicU32::new(gain(db).to_bits()))
                 .collect(),
         }
+    }
+
+    fn automated_axes(&self, slot: usize) -> (bool, bool) {
+        self.automation.get(slot).map_or((false, false), |track| {
+            (track.gain.is_some(), track.pan.is_some())
+        })
     }
 
     /// Only the clip slots change. The device's standby monitor and new pages
@@ -708,6 +721,7 @@ impl TrackRamps {
 }
 
 struct MixBlock<'a> {
+    clock: AutomationClock<'a>,
     page: Option<(&'a Page, usize)>,
     controls: &'a Coefficients,
     live: Option<MonitorBlock<'a>>,
@@ -742,26 +756,29 @@ impl LiveSources<'_> {
 }
 
 fn mix_gap(
-    fader: &mut Ramp<4>,
+    fader: (&mut Ramp<4>, &mut FaderCursor<'_>),
     mixed: &mut [[f32; 2]],
     frames: std::ops::Range<usize>,
     live: LiveSources<'_>,
     meter: &mut MeterReading,
     serial: u64,
 ) {
+    let (base, cursor) = fader;
     if live.audio.is_some() || live.midi.is_some() {
         for frame in frames {
-            let signal = live.add(frame, fader.next(), [0.; 2]);
+            let signal = live.add(frame, cursor.next(frame, base.next()).0, [0.; 2]);
             meter.sample(signal, serial);
             mixed[frame][0] += signal[0];
             mixed[frame][1] += signal[1];
         }
     } else {
-        fader.advance(frames.len() as u32);
+        base.advance(frames.len() as u32);
     }
 }
 
 struct Mixing {
+    rate_hz: u32,
+    reset_fader: [bool; MAX_TRACKS],
     tracks: [TrackRamps; MAX_TRACKS],
     master: Ramp<2>,
     snapshot: TrackSnapshot,
@@ -773,6 +790,8 @@ struct Mixing {
 impl Mixing {
     fn new(rate_hz: u32) -> Self {
         Self {
+            rate_hz,
+            reset_fader: [false; MAX_TRACKS],
             tracks: [TrackRamps::default(); MAX_TRACKS],
             master: Ramp::default(),
             snapshot: TrackSnapshot::default(),
@@ -782,10 +801,13 @@ impl Mixing {
         }
     }
 
-    fn rearrange(&mut self, slots: Option<&[u8]>) {
-        if let Some(slots) = slots {
+    fn rearrange(&mut self, change: Option<(&[u8], &Coefficients, &Coefficients)>) {
+        if let Some((slots, old, new)) = change {
             let previous = self.tracks;
-            for (track, &old_ix) in self.tracks.iter_mut().zip(slots) {
+            for (slot, (track, &old_ix)) in self.tracks.iter_mut().zip(slots).enumerate() {
+                // An automated axis has a neutral base. Never ramp the old base through the new curve.
+                self.reset_fader[slot] =
+                    old.automated_axes(old_ix.into()) != new.automated_axes(slot);
                 *track = previous
                     .get(usize::from(old_ix))
                     .copied()
@@ -811,13 +833,16 @@ impl Mixing {
         } else {
             0
         };
-        for (track, target) in self
+        for ((track, target), reset) in self
             .tracks
             .iter_mut()
             .zip(self.snapshot.tracks)
+            .zip(&mut self.reset_fader)
             .take(controls.channels.tracks.len())
         {
-            track.fader.retarget(target, frames);
+            track
+                .fader
+                .retarget(target, if std::mem::take(reset) { 0 } else { frames });
         }
         self.master.retarget(self.snapshot.master, frames);
         self.sequence = Some(sequence);
@@ -826,12 +851,13 @@ impl Mixing {
 
     fn mix(&mut self, block: MixBlock<'_>, mixed: &mut [[f32; 2]], meter: &mut MeterFrame) -> bool {
         self.sync(block.controls);
-        // Never emit the default coefficients if the very first snapshot coincides with a writer.
-        if self.sequence.is_none() {
+        // A concurrent writer must not expose uninitialized or previous-layout faders.
+        if self.sequence.is_none() || self.force_snapshot {
             return false;
         }
         mixed.fill([0.0; 2]);
         for (index, track) in self.tracks.iter_mut().enumerate().take(meter.track_count) {
+            let mut cursor = FaderCursor::new(&block, index, self.rate_hz, 0);
             let live = LiveSources {
                 audio: block.live.as_ref().and_then(|live| live.track(index)),
                 midi: block
@@ -853,7 +879,7 @@ impl Mixing {
                     let b = span.end.min(end);
                     if pos < a - offset {
                         mix_gap(
-                            &mut track.fader,
+                            (&mut track.fader, &mut cursor),
                             mixed,
                             pos..a - offset,
                             live,
@@ -885,7 +911,7 @@ impl Mixing {
                         for ((frame, &[l, r]), &[other_l, other_r]) in
                             frames.zip(&input[a..b]).zip(auxiliary)
                         {
-                            let fader = track.fader.next();
+                            let fader = cursor.next(frame, track.fader.next()).0;
                             let [clip] = main.gain.next();
                             let [other_clip] = peer.gain.next();
                             add(
@@ -900,7 +926,7 @@ impl Mixing {
                         }
                     } else {
                         for (frame, &[l, r]) in frames.zip(&input[a..b]) {
-                            let fader = track.fader.next();
+                            let fader = cursor.next(frame, track.fader.next()).0;
                             let [clip] = main.gain.next();
                             add(
                                 frame,
@@ -914,7 +940,7 @@ impl Mixing {
             }
             if pos < mixed.len() {
                 mix_gap(
-                    &mut track.fader,
+                    (&mut track.fader, &mut cursor),
                     mixed,
                     pos..mixed.len(),
                     live,
@@ -1007,6 +1033,12 @@ impl OfflineMix {
         self.meter.track_count = controls.channels.tracks.len();
         for (chunk, samples) in out.chunks_mut(BLOCK_FRAMES).enumerate() {
             let block = MixBlock {
+                clock: AutomationClock::Moving {
+                    page,
+                    anchor: 0,
+                    advanced: page.first + (offset + chunk * BLOCK_FRAMES) as u64,
+                    direct_delay: None,
+                },
                 page: Some((page, offset + chunk * BLOCK_FRAMES)),
                 controls,
                 live: None,
@@ -1829,7 +1861,12 @@ impl Renderer {
                         .as_ref()
                         .filter(|change| change.from == setup.controls.layout.id && reuse)
                         .map(|change| &change.slots[..controls.layout.tracks.len()]);
-                    self.mixing.rearrange(slots);
+                    let change =
+                        slots.map(|slots| (slots, setup.controls.as_ref(), controls.as_ref()));
+                    self.mixing.rearrange(change);
+                    if reuse && setup.graphs.native_monitor {
+                        self.native_mixing.rearrange(change);
+                    }
                     if !reuse && let Some(graphs) = next.routing.take() {
                         next.retired_routing = Some(std::mem::replace(&mut setup.graphs, graphs));
                         self.native_mixing.rearrange(None);
@@ -1990,7 +2027,33 @@ impl Renderer {
                 });
                 let using_midi =
                     midi.is_some() || recording.as_ref().is_some_and(|rec| rec.midi_tap.is_some());
+                let clock = if let Some(page) = page {
+                    AutomationClock::Moving {
+                        page,
+                        anchor: if delay == 0 { position } else { anchor },
+                        advanced: if delay == 0 { 0 } else { advanced },
+                        direct_delay: None,
+                    }
+                } else if controls.automation.is_empty() {
+                    AutomationClock::Held { frame: 0 }
+                } else {
+                    let frame = self
+                        .signals
+                        .position(epoch)
+                        .filter(|&(_, hz)| hz == self.rate_hz)
+                        .map_or_else(
+                            || {
+                                crate::frame_at(
+                                    self.signals.automation_anchor_ticks.load(Acquire),
+                                    self.rate_hz,
+                                )
+                            },
+                            |(frame, _)| frame,
+                        );
+                    AutomationClock::Held { frame }
+                };
                 let mut block = MixBlock {
+                    clock,
                     page: page.map(|page| (page, self.offset)),
                     controls,
                     live,
@@ -2015,6 +2078,20 @@ impl Renderer {
                             direct = Some((
                                 graphs.native.as_deref_mut(),
                                 MixBlock {
+                                    clock: match clock {
+                                        AutomationClock::Moving {
+                                            page,
+                                            anchor,
+                                            advanced,
+                                            ..
+                                        } => AutomationClock::Moving {
+                                            page,
+                                            anchor,
+                                            advanced,
+                                            direct_delay: Some(latency),
+                                        },
+                                        held => held,
+                                    },
                                     page: None,
                                     live: monitor,
                                     midi: native_midi,

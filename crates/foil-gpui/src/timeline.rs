@@ -46,6 +46,9 @@ use crate::{
     waveforms::WaveSpan,
 };
 
+mod automation;
+use automation::AutomationLane;
+pub(crate) use automation::AutomationLocation;
 mod chrome;
 mod gesture;
 
@@ -531,6 +534,9 @@ fn wheel_zoom_steps(remainder: &mut f32, delta: f32) -> i32 {
 }
 
 struct TrackView {
+    automation_group: FocusHandle,
+    automation_focus: FocusHandle,
+    _automation_blur: Subscription,
     row_focus: FocusHandle,
     name_focus: FocusHandle,
     overview_detail: Vec<(f64, f64)>,
@@ -578,6 +584,7 @@ struct RulerDrag {
 }
 
 pub(crate) struct Timeline {
+    automation: AutomationLane,
     viewport: Viewport,
     ruler: FocusHandle,
     overview: FocusHandle,
@@ -618,6 +625,7 @@ impl Timeline {
             } else {
                 Viewport::for_mode(wide, false, width)
             },
+            automation: AutomationLane::default(),
             ruler: cx.focus_handle().tab_stop(true),
             overview: cx.focus_handle().tab_stop(true),
             chrome: chrome::ArrangeStrip::new(cx),
@@ -686,6 +694,19 @@ impl Timeline {
                 .map(Channel::id)
                 .filter(|id| id.is_source()),
         );
+        if self
+            .automation
+            .location
+            .is_some_and(|loc| session.channel(loc.channel()).is_none())
+            && let Some(handle) = window.focused(cx)
+            && self
+                .tracks
+                .values()
+                .any(|track| track.automation_group.contains(&handle, window))
+        {
+            self.focus_ruler(window, cx);
+        }
+        self.restore_automation(self.automation.location, session);
         self.tracks.retain(|id, _| session.channel(*id).is_some());
         for &id in &self.order {
             self.tracks
@@ -698,9 +719,24 @@ impl Timeline {
                             cx.notify();
                         }
                     });
+                    let automation_focus = cx.focus_handle().tab_stop(true);
+                    let blur = cx.on_blur(&automation_focus, window, move |app, _, cx| {
+                        if app.time.automation.drag.is_some()
+                            && app
+                                .time
+                                .automation
+                                .location
+                                .is_some_and(|loc| loc.channel() == id)
+                        {
+                            app.cancel_clip_gesture(cx);
+                        }
+                    });
                     TrackView {
                         row_focus,
                         name_focus: cx.focus_handle().tab_stop(true),
+                        automation_group: cx.focus_handle(),
+                        automation_focus,
+                        _automation_blur: blur,
                         overview_detail: Vec::new(),
                         clips: Vec::new(),
                         _focus: focus,
@@ -787,7 +823,7 @@ impl Timeline {
     }
 
     pub(crate) fn gesturing(&self) -> bool {
-        self.gesture.is_some()
+        self.gesture.is_some() || self.automation.drag.is_some()
     }
 
     pub(crate) fn input_busy(&self) -> bool {
@@ -825,16 +861,57 @@ impl Timeline {
         self.drop_preview.take().is_some()
     }
 
-    fn visible_rows(&self, height: f32, offset: f32, lane: f32) -> Range<usize> {
-        if self.viewport.demo {
-            return 0..self.order.len();
+    pub(crate) fn automation_location(&self) -> Option<AutomationLocation> {
+        self.automation.location
+    }
+
+    pub(crate) fn restore_automation(
+        &mut self,
+        location: Option<AutomationLocation>,
+        session: &Session,
+    ) {
+        self.automation.location = location
+            .filter(|loc| session.channel(loc.channel()).is_some())
+            .map(|mut loc| {
+                loc.selected = loc.selected.filter(|pulse| {
+                    session.envelope(loc.param).is_some_and(|curve| {
+                        curve
+                            .points()
+                            .binary_search_by_key(pulse, |point| point.pulse())
+                            .is_ok()
+                    })
+                });
+                loc
+            });
+        if self.automation.location.is_none() {
+            self.automation.caller = None;
         }
-        let first = ((-offset / lane).floor() as usize)
-            .saturating_sub(1)
-            .min(self.order.len());
-        let end = (((height - offset) / lane).ceil() as usize)
-            .saturating_add(1)
-            .min(self.order.len());
+    }
+
+    fn row_metrics(&self, layout: Layout, rem: Pixels) -> RowMetrics {
+        RowMetrics {
+            lane: unit(layout.lane).to_pixels(rem),
+            expanded: self
+                .automation
+                .location
+                .and_then(|loc| self.track_index(loc.channel())),
+            extra: unit(crate::layout::AUTOMATION_LANE_HEIGHT).to_pixels(rem),
+        }
+    }
+
+    fn visible_rows(&self, height: Pixels, offset: Pixels, metrics: RowMetrics) -> Range<usize> {
+        let count = self.order.len();
+        if self.viewport.demo {
+            return 0..count;
+        }
+        let first = metrics
+            .owner((-offset).max(Pixels::ZERO), count)
+            .unwrap_or(count)
+            .saturating_sub(1);
+        let bottom = height - offset;
+        let end = metrics.owner(bottom, count).map_or(count, |i| {
+            (i + 1 + usize::from(bottom > metrics.top(i))).min(count)
+        });
         first..end.max(first)
     }
 
@@ -907,7 +984,55 @@ actions!(
     ]
 );
 
+impl AutomationLocation {
+    fn channel(self) -> ChannelId {
+        match self.param {
+            Param::Gain(id) | Param::Pan(id) => id,
+            _ => unreachable!("automation is limited to gain and pan"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct RowMetrics {
+    lane: Pixels,
+    expanded: Option<usize>,
+    extra: Pixels,
+}
+
+impl RowMetrics {
+    fn top(self, i: usize) -> Pixels {
+        let top = self.lane * i as f32;
+        if self.expanded.is_some_and(|expanded| i > expanded) {
+            top + self.extra
+        } else {
+            top
+        }
+    }
+
+    fn owner(self, y: Pixels, rows: usize) -> Option<usize> {
+        if y < Pixels::ZERO || self.lane <= Pixels::ZERO || y >= self.top(rows) {
+            return None;
+        }
+        let mut y = y;
+        if let Some(i) = self.expanded {
+            if y >= self.top(i + 1) {
+                y -= self.extra;
+            } else if y >= self.top(i) {
+                return Some(i);
+            }
+        }
+        Some((y / self.lane).floor() as usize)
+    }
+
+    fn hit(self, y: Pixels, rows: usize) -> Option<usize> {
+        let i = self.owner(y, rows)?;
+        (y < self.top(i) + self.lane).then_some(i)
+    }
+}
+
 pub(crate) fn bind_keys(cx: &mut App) {
+    automation::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("left", PanEarlier, Some("FoilOverview")),
         KeyBinding::new("right", PanLater, Some("FoilOverview")),
@@ -1212,17 +1337,21 @@ impl FoilApp {
         }
         self.cancel_clip_gesture(cx);
         let rem = window.rem_size();
-        let old_height = unit(before.lane).to_pixels(rem);
-        let new_height = unit(height).to_pixels(rem);
+        let old = self.time.row_metrics(before, rem);
+        let new = self.time.row_metrics(self.layout(window), rem);
         let offset = self.lanes.offset();
-        // Lane indices follow the same immutable order on both sides of a height change.
-        let top_row_and_fraction = -offset.y / old_height;
-        let total_height = new_height * (self.time.order.len() + 1) as f32;
-        let maximum = (total_height - unit(before.lane_area()).to_pixels(rem)).max(Pixels::ZERO);
-        self.lanes.set_offset(point(
-            offset.x,
-            -(new_height * top_row_and_fraction).min(maximum),
-        ));
+        let rows = self.time.order.len() + 1;
+        let i = old.owner(-offset.y, rows).unwrap_or(0);
+        let within = -offset.y - old.top(i);
+        let top = new.top(i)
+            + if within >= old.lane {
+                new.lane + (within - old.lane)
+            } else {
+                new.lane * (within / old.lane)
+            };
+        let maximum = (new.top(rows) - unit(before.lane_area()).to_pixels(rem)).max(Pixels::ZERO);
+        self.lanes
+            .set_offset(point(offset.x, -top.clamp(Pixels::ZERO, maximum)));
         if let Some(editing) = &self.clip_edit
             && let Some(index) = Panels::LANE_HEIGHTS
                 .iter()
@@ -1332,11 +1461,11 @@ impl FoilApp {
         if !layout.show_arrange {
             return false;
         }
-        let lane = unit(layout.lane).to_pixels(window.rem_size());
+        let metrics = self.time.row_metrics(layout, window.rem_size());
         let visible = unit(layout.lane_area()).to_pixels(window.rem_size());
         let offset = self.lanes.offset();
-        let top = lane * ix as f32;
-        let bottom = top + lane;
+        let top = metrics.top(ix);
+        let bottom = top + metrics.lane;
         let y = if top < -offset.y {
             -top
         } else if bottom > visible - offset.y {
@@ -1396,6 +1525,15 @@ impl FoilApp {
         if !self.allows_import() || !l.show_arrange || !bounds.contains(&cursor) {
             return None;
         }
+        let metrics = self.time.row_metrics(l, window.rem_size());
+        let y = cursor.y - self.lanes.bounds().top() - self.lanes.offset().y;
+        if self.lanes.bounds().contains(&cursor)
+            && metrics
+                .expanded
+                .is_some_and(|i| y >= metrics.top(i) + metrics.lane && y < metrics.top(i + 1))
+        {
+            return None;
+        }
         let ruler = self.time.ruler_bounds.get();
         let x = cursor.x - ruler.left();
         if x < Pixels::ZERO {
@@ -1425,7 +1563,10 @@ impl FoilApp {
         }
         let first_empty = scroll.top()
             + self.lanes.offset().y
-            + unit(layout.lane * self.time.order.len() as f32).to_pixels(rem);
+            + self
+                .time
+                .row_metrics(layout, rem)
+                .top(self.time.order.len());
         if at.y < first_empty {
             return Some(InstrumentDrop::Occupied);
         }
@@ -1496,14 +1637,14 @@ impl FoilApp {
     fn visible_timeline_rows(&self, l: Layout, window: &Window) -> Range<usize> {
         let rem = window.rem_size();
         self.time.visible_rows(
-            unit(l.lane_area()).to_pixels(rem).into(),
-            self.lanes.offset().y.into(),
-            unit(l.lane).to_pixels(rem).into(),
+            unit(l.lane_area()).to_pixels(rem),
+            self.lanes.offset().y,
+            self.time.row_metrics(l, rem),
         )
     }
 
-    fn track_spacer(&self, rows: usize, lane: f32, later: bool) -> Div {
-        let spacer = div().flex_none().h(unit(rows as f32 * lane));
+    fn track_spacer(&self, height: Pixels, later: bool) -> Div {
+        let spacer = div().flex_none().h(height);
         if let Some(continuation) = &self.time.continuation {
             spacer.track_focus(&continuation[usize::from(later)].focus)
         } else {
@@ -1778,6 +1919,132 @@ impl FoilApp {
         }
     }
 
+    pub(crate) fn automation_focused(&self, window: &Window, cx: &App) -> bool {
+        self.time
+            .automation
+            .location
+            .and_then(|loc| self.time.tracks.get(&loc.channel()))
+            .is_some_and(|track| {
+                window
+                    .focused(cx)
+                    .is_some_and(|handle| track.automation_group.contains(&handle, window))
+            })
+    }
+
+    pub(crate) fn show_automation_lane(
+        &mut self,
+        param: Option<Param>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let layout = self.layout(window);
+        if self.session.is_demo() || !layout.show_arrange {
+            return;
+        }
+        let previous = self.time.automation.location;
+        let location = param.map(|param| AutomationLocation {
+            param,
+            selected: None,
+        });
+        if let Some(loc) = location
+            && (!matches!(
+                loc.param,
+                Param::Gain(ChannelId::Track(_)) | Param::Pan(ChannelId::Track(_))
+            ) || self.time.track_index(loc.channel()).is_none()
+                || self.session.value(loc.param).is_none())
+        {
+            return;
+        }
+        self.cancel_clip_gesture(cx);
+        self.time.automation.location = location;
+        let rem = window.rem_size();
+        let metrics = self.time.row_metrics(layout, rem);
+        let height = unit(layout.lane_area()).to_pixels(rem);
+        let offset = self.lanes.offset();
+        let mut scroll = -offset.y;
+        if let Some(i) = metrics.expanded {
+            let top = metrics.top(i) + metrics.lane;
+            scroll = scroll.clamp((metrics.top(i + 1) - height).min(top), top);
+        }
+        let maximum = (metrics.top(self.time.order.len() + 1) - height).max(Pixels::ZERO);
+        self.lanes
+            .set_offset(point(offset.x, -scroll.clamp(Pixels::ZERO, maximum)));
+        if let Some(loc) = location {
+            let focus = &self.time.tracks[&loc.channel()].automation_focus;
+            self.time.pending_header_focus.set(None);
+            self.time.pending_clip_focus.set(None);
+            focus.focus(window, cx);
+        } else if let Some(previous) = previous {
+            if let Some(caller) = self
+                .time
+                .automation
+                .caller
+                .take()
+                .filter(|h| h.is_rendered(window))
+            {
+                caller.focus(window, cx);
+            } else {
+                self.focus_timeline_channel(previous.channel(), window, cx);
+            }
+        }
+        self.refresh_waveforms(window);
+        cx.notify();
+    }
+
+    fn automation_menu(
+        mut menu: PopupMenu,
+        view: WeakEntity<Self>,
+        caller: FocusHandle,
+        cx: &App,
+    ) -> PopupMenu {
+        let Some(owner) = view.upgrade() else {
+            return menu;
+        };
+        let app = owner.read(cx);
+        let id = app.selected;
+        let origin = app.session.origin();
+        let available = app.time.track_index(id).is_some();
+        let active = app.time.automation.location.map(|loc| loc.param);
+        menu = menu.separator();
+        if !available {
+            menu =
+                menu.item(PopupMenuItem::new(m::SELECT_AUTOMATION_TRACK.text(cx)).disabled(true));
+        }
+        for (param, label) in [
+            (Param::Gain(id), m::VOLUME_AUTOMATION),
+            (Param::Pan(id), m::PAN_AUTOMATION),
+        ] {
+            let view = view.clone();
+            let caller = caller.clone();
+            let checked = active == Some(param);
+            menu = menu.item(
+                PopupMenuItem::new(label.text(cx))
+                    .checked(checked)
+                    .disabled(!available)
+                    .on_click(move |_, window, cx| {
+                        let view = view.clone();
+                        let caller = caller.clone();
+                        window.defer(cx, move |window, cx| {
+                            view.update(cx, |app, cx| {
+                                if app.session.origin() == origin
+                                    && app.time.track_index(id).is_some()
+                                {
+                                    app.time.automation.caller = Some(caller);
+                                    app.show_automation_lane(
+                                        (!checked).then_some(param),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            })
+                            .ok();
+                        });
+                    }),
+            );
+        }
+        menu
+    }
+
     #[cfg_attr(debug_assertions, inline(never))]
     fn arrange_track_controls(
         &self,
@@ -1794,6 +2061,13 @@ impl FoilApp {
             })
             .read(cx)
             .clone();
+        let menu_view = view.clone();
+        let options = window
+            .use_keyed_state("arrange-options-focus", cx, |_, cx| {
+                cx.focus_handle().tab_stop(true)
+            })
+            .read(cx)
+            .clone();
         let settings = toolbar_icon_button(
             "arrange-track-options",
             StudioIcon::Settings,
@@ -1801,7 +2075,7 @@ impl FoilApp {
             cx,
         )
         .h_6()
-        .tab_stop(true)
+        .track_focus(&options)
         .dropdown_menu(move |menu, _, cx| {
             let menu = menu
                 .menu_with_check(
@@ -1817,7 +2091,9 @@ impl FoilApp {
             if demo {
                 menu
             } else {
-                menu.menu_with_enable(rec::SETUP.text(cx), Box::new(RecordingSetup), !busy)
+                let menu =
+                    menu.menu_with_enable(rec::SETUP.text(cx), Box::new(RecordingSetup), !busy);
+                Self::automation_menu(menu, menu_view.clone(), options.clone(), cx)
             }
         });
         row()
@@ -1827,6 +2103,42 @@ impl FoilApp {
             .px_1()
             .bg(palette(cx).header)
             .child(settings)
+            .when(!demo && layout.header >= 160., |r| {
+                let id = self.selected;
+                let enabled = self.time.track_index(id).is_some();
+                let opened = self
+                    .time
+                    .automation
+                    .location
+                    .is_some_and(|loc| loc.channel() == id);
+                let focus = window
+                    .use_keyed_state("arrange-automation-focus", cx, |_, cx| {
+                        cx.focus_handle().tab_stop(true)
+                    })
+                    .read(cx)
+                    .clone();
+                let label = if enabled {
+                    m::AUTOMATION
+                } else {
+                    m::SELECT_AUTOMATION_TRACK
+                };
+                r.child(
+                    toolbar_icon_button(
+                        "arrange-automation",
+                        StudioIcon::Automation,
+                        label.text(cx),
+                        cx,
+                    )
+                    .h_6()
+                    .track_focus(&focus)
+                    .selected(opened)
+                    .disabled(!enabled)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.time.automation.caller = Some(focus.clone());
+                        app.show_automation_lane((!opened).then_some(Param::Gain(id)), window, cx);
+                    })),
+                )
+            })
             .child(
                 row()
                     .flex_none()
@@ -1918,17 +2230,18 @@ impl FoilApp {
             );
         let visible = self.visible_timeline_rows(l, window);
         let device_per_unit = (window.rem_size() / 16.) * window.scale_factor();
-        let rows = self.time.order[visible.clone()].iter().filter_map(|&id| {
-            let track = self.session.channel(id)?;
-            let focus = self.time.tracks.get(&id)?;
-            let mark = review.and_then(|review| {
-                review
-                    .rows
-                    .into_iter()
-                    .find(|mark| mark.proposed.channel == id && mark.status != Status::Discarded)
-            });
-            Some(
-                row()
+        let metrics = self.time.row_metrics(l, window.rem_size());
+        let rows = self.time.order[visible.clone()]
+            .iter()
+            .filter_map(|&id| {
+                let track = self.session.channel(id)?;
+                let focus = self.time.tracks.get(&id)?;
+                let mark = review.and_then(|review| {
+                    review.rows.into_iter().find(|mark| {
+                        mark.proposed.channel == id && mark.status != Status::Discarded
+                    })
+                });
+                let source = row()
                     .items_stretch()
                     .w_full()
                     .h(unit(l.lane))
@@ -1947,9 +2260,17 @@ impl FoilApp {
                         },
                     ))
                     .child(self.timeline_header(l, track, focus, mark, cx))
-                    .child(self.timeline_lane(id, axis, focus, mark, device_per_unit.into(), cx)),
-            )
-        });
+                    .child(self.timeline_lane(id, axis, focus, mark, device_per_unit.into(), cx))
+                    .into_any_element();
+                let lane = self
+                    .time
+                    .automation
+                    .location
+                    .filter(|loc| loc.channel() == id)
+                    .map(|_| self.automation_lane(l, axis, id, focus, window, cx));
+                Some(std::iter::once(source).chain(lane))
+            })
+            .flatten();
         let scroller = column()
             .id("timeline-scroll")
             .test_support()
@@ -1959,11 +2280,14 @@ impl FoilApp {
             .overflow_y_scroll()
             .track_scroll(&self.lanes)
             .when(visible.start > 0, |d| {
-                d.child(self.track_spacer(visible.start, l.lane, false))
+                d.child(self.track_spacer(metrics.top(visible.start), false))
             })
             .children(rows)
             .when(visible.end < self.time.order.len(), |d| {
-                d.child(self.track_spacer(self.time.order.len() - visible.end, l.lane, true))
+                d.child(self.track_spacer(
+                    metrics.top(self.time.order.len()) - metrics.top(visible.end),
+                    true,
+                ))
             })
             .when(!demo, |d| {
                 d.on_drag_move::<ExternalPaths>(cx.listener(FoilApp::preview_drop))
@@ -1977,8 +2301,7 @@ impl FoilApp {
                         }
                         let first_empty = app.lanes.bounds().top()
                             + app.lanes.offset().y
-                            + unit(l.lane * (app.time.order.len() + 1) as f32)
-                                .to_pixels(w.rem_size());
+                            + metrics.top(app.time.order.len() + 1);
                         if event.position().y >= first_empty {
                             app.seek_in_lanes(event.position(), w, cx);
                         }
@@ -2153,8 +2476,9 @@ impl FoilApp {
                     timeline
                         .when_some(beat, |d, beat| {
                             let x = axis.x(beat).clamp(0., axis.width);
-                            let y = (self.lanes.offset().y / window.rem_size() * 16.
-                                + l.lane * self.time.order.len() as f32)
+                            let y = ((self.lanes.offset().y + metrics.top(self.time.order.len()))
+                                / window.rem_size()
+                                * 16.)
                                 .max(0.)
                                 + l.overview
                                 + RULER_HEIGHT;

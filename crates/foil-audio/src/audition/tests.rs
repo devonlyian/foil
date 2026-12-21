@@ -2,6 +2,7 @@ use std::{cell::Cell, f32::consts::TAU, path::Path};
 
 use foil_project::session::{
     Command, Param, Placement,
+    automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
     midi::{MidiClipInput, MidiEdit, MidiOp, MidiRecordMode, NoteInput},
 };
 
@@ -238,6 +239,94 @@ fn audition_matches_loudness_without_changing_export_and_reuses_a() {
         .render(&mut cache, || false, |_, _| {}),
         Err(AuditionError::Media(_))
     ));
+}
+
+fn edit_automation(session: &mut Session, param: Param, op: AutomationOp) {
+    session
+        .execute(Command::Automation(AutomationEdit::new(session, param, op)))
+        .unwrap();
+}
+
+fn audition_first_frame(pair: &AuditionPair) -> [f32; 2] {
+    let mut bytes = [0; FRAME_BYTES];
+    pair.audio[0].read(0, &mut bytes).unwrap();
+    let [left, right] = *bytes.as_chunks::<4>().0.first_chunk().unwrap();
+    [f32::from_le_bytes(left), f32::from_le_bytes(right)]
+}
+
+#[test]
+fn automation_audition_keeps_curves_for_original_slots_after_solo_and_mute() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        vec![
+            write_wav(&dir.path().join("first.wav"), RATE, 64, |_| [4096; 2]),
+            write_wav(&dir.path().join("second.wav"), RATE, 64, |_| [8192; 2]),
+        ],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let first = session.channels()[0].id();
+    let second = session.channels()[1].id();
+    for (param, value) in [
+        (Param::Pan(first), -100.),
+        (Param::Pan(second), 100.),
+        (Param::Gain(second), -6.),
+    ] {
+        edit_automation(
+            &mut session,
+            param,
+            AutomationOp::Insert(AutomationPoint::new(0, value, Interpolation::Linear)),
+        );
+    }
+    let expected = [[0., 0.25 * 10_f32.powf(-6. / 20.)]];
+    let mut cache = AuditionCache::default();
+    let listen = |session: &Session, solo, cache: &mut AuditionCache| {
+        AuditionJob::prepare(session, session, Time::ZERO..time(64), RATE, solo)
+            .unwrap()
+            .render(cache, || false, |_, _| {})
+            .unwrap()
+    };
+    let soloed = listen(&session, Some(second), &mut cache);
+    assert_audio(&[audition_first_frame(&soloed)], &expected);
+    session.execute(Command::Mute(first)).unwrap();
+    let muted = listen(&session, None, &mut cache);
+    assert_audio(&[audition_first_frame(&muted)], &expected);
+}
+
+#[test]
+fn automation_audition_cache_tracks_curve_edits_and_wav_tempo() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = wav(&dir.path().join("constant.wav"), 24_064, |_| [8192; 2]);
+    session.execute(Command::SetTempo(120)).unwrap();
+    let param = Param::Gain(session.clips()[0].channel());
+    let point = |pulse, value| AutomationPoint::new(pulse, value, Interpolation::Linear);
+    edit_automation(&mut session, param, AutomationOp::Insert(point(0, -12.)));
+    edit_automation(&mut session, param, AutomationOp::Insert(point(1920, 0.)));
+    let mut cache = AuditionCache::default();
+    let listen = |session: &Session, cache: &mut AuditionCache| {
+        AuditionJob::prepare(session, session, time(24_000)..time(24_064), RATE, None)
+            .unwrap()
+            .render(cache, || false, |_, _| {})
+            .unwrap()
+    };
+    let expected = |db: f32| [[0.25 * 10_f32.powf(db / 20.); 2]];
+    let original = listen(&session, &mut cache);
+    assert_audio(&[audition_first_frame(&original)], &expected(-6.));
+    edit_automation(
+        &mut session,
+        param,
+        AutomationOp::Replace {
+            pulse: 1920,
+            point: point(1920, -6.),
+        },
+    );
+    let edited = listen(&session, &mut cache);
+    assert_audio(&[audition_first_frame(&edited)], &expected(-9.));
+    session.execute(Command::SetTempo(60)).unwrap();
+    let slower = listen(&session, &mut cache);
+    assert_audio(&[audition_first_frame(&slower)], &expected(-10.5));
 }
 
 #[test]

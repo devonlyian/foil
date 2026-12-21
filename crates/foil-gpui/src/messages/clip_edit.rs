@@ -214,6 +214,8 @@ pub(crate) fn edit_error(locale: Locale, error: &foil_project::session::EditErro
         EditError::ProposalLocked => "제안이 잠긴 음악에 영향을 줍니다.".into(),
         EditError::InvalidMidi => "MIDI 이벤트, 클립, 트랙 또는 템포가 올바르지 않습니다.".into(),
         EditError::MidiOverlap => "같은 트랙의 MIDI 클립은 서로 겹칠 수 없습니다.".into(),
+        EditError::StaleAutomation => "프로젝트가 변경되었습니다. 자동화를 다시 편집하세요.".into(),
+        EditError::AutomationReadOnly => "기본값을 편집하려면 자동화 읽기를 끄세요.".into(),
         EditError::StaleRouting => {
             "프로젝트가 변경되었습니다. 라우팅 편집을 다시 준비하세요.".into()
         }

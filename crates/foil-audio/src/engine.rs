@@ -608,6 +608,7 @@ impl Client {
                 || !old.is_some_and(|old| {
                     old.structure.origin == plan.structure.origin
                         && TrackPlan::same_layout(&old.tracks, &plan.tracks)
+                        && self.mix.automation == plan.mix.automation
                 }))
         {
             return Err(AudioError::Plan(
@@ -925,16 +926,21 @@ fn pan_valid(pan: f32) -> bool {
 }
 
 fn live_valid(live: Option<(MixSlot, f32)>, mix: &MixState) -> bool {
-    live.is_none_or(|(slot, value)| match slot {
-        MixSlot::TrackGain(i) => i < mix.tracks.len() && gain_valid(value),
-        MixSlot::TrackPan(i) => i < mix.tracks.len() && pan_valid(value),
-        MixSlot::ClipGain(i) => i < mix.clip_gains_db.len() && gain_valid(value),
-        MixSlot::SendLevel(i) => i < mix.routing.sends.len() && SendRoute::level_valid(value),
-        MixSlot::SendPan(i) => i < mix.routing.sends.len() && pan_valid(value),
-        MixSlot::ReturnGain(i) => i < mix.routing.returns.len() && gain_valid(value),
-        MixSlot::ReturnPan(i) => i < mix.routing.returns.len() && pan_valid(value),
-        MixSlot::MasterGain => gain_valid(value),
-        MixSlot::MasterBalance => pan_valid(value),
+    live.is_none_or(|(slot, value)| {
+        !mix.automation_reads(slot)
+            && match slot {
+                MixSlot::TrackGain(i) => i < mix.tracks.len() && gain_valid(value),
+                MixSlot::TrackPan(i) => i < mix.tracks.len() && pan_valid(value),
+                MixSlot::ClipGain(i) => i < mix.clip_gains_db.len() && gain_valid(value),
+                MixSlot::SendLevel(i) => {
+                    i < mix.routing.sends.len() && SendRoute::level_valid(value)
+                }
+                MixSlot::SendPan(i) => i < mix.routing.sends.len() && pan_valid(value),
+                MixSlot::ReturnGain(i) => i < mix.routing.returns.len() && gain_valid(value),
+                MixSlot::ReturnPan(i) => i < mix.routing.returns.len() && pan_valid(value),
+                MixSlot::MasterGain => gain_valid(value),
+                MixSlot::MasterBalance => pan_valid(value),
+            }
     })
 }
 
@@ -949,6 +955,13 @@ fn validate_mix(
     {
         return Err(AudioError::Plan(
             "Mix slots do not match the current project structure.",
+        ));
+    }
+    if !mix.automation.is_empty()
+        && (mix.automation.len() != tracks || !mix.tempo_bpm.is_some_and(|bpm| bpm > 0))
+    {
+        return Err(AudioError::Plan(
+            "Track automation requires matching mix slots and a positive tempo.",
         ));
     }
     if !live_valid(live, mix)
@@ -3254,6 +3267,9 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             rebase_meter(frame, old_structure, &old_ids, &old_returns, &self.status)
         });
         self.status.position_ticks = request.anchor.resolve(&self.signals);
+        self.signals
+            .automation_anchor_ticks
+            .store(self.status.position_ticks, Release);
         self.status.position_frames = None;
         if let Some(choice) = request.output.as_deref() {
             self.status.selected = Some(choice.clone());

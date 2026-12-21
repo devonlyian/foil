@@ -1,6 +1,7 @@
 use foil_project::{
-    review::music::{MusicChangeKey, NoteProperty},
+    review::music::{ChannelProperty, MusicChangeKey, NoteProperty},
     session::{
+        automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
         editing::Selection,
         midi::{MidiChange, MidiClipInput, MidiEdit, MidiOp, NoteInput},
         versions::{CheckpointId, VersionFrom, VersionOp, VersionReason},
@@ -155,6 +156,94 @@ async fn comparison_history_loop_locate_and_close_restore_the_working_view(
         assert_eq!(app.time.viewport(), viewport);
         assert_eq!(app.transport.beat, time);
         assert!(!app.transport.playing);
+    });
+}
+
+#[gpui_kit::test]
+async fn automation_comparison_locates_the_changed_axis_and_restores_the_prior_lane(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _) = open_manual(cx).await;
+    cx.update(|cx| cx.set_global(RecoveryDir(Some(dir.path().into()))));
+    choose_view(cx, h, "History").await;
+    let track = act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            add_piano(app, w, cx);
+            let track = app.session.clips()[0].channel();
+            app.select_channel(track, w, cx);
+            track
+        })
+    });
+    let gain = Param::Gain(track);
+    let pan = Param::Pan(track);
+    let lane = format!("automation-lane-{track:?}");
+    act(cx, h, |w, cx| w.click("arrange-automation", cx));
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.try_find(lane.clone())
+            .is_some_and(|element| element.focused() == Some(true))
+    })
+    .await;
+    let before = act(cx, h, |w, cx| {
+        w.press("enter", cx);
+        view.update(cx, |app, _| snapshot(app))
+    });
+    const CHANGED_BEAT: u64 = 28;
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            app.execute(
+                Command::Automation(AutomationEdit::new(
+                    &app.session,
+                    pan,
+                    AutomationOp::Insert(AutomationPoint::new(
+                        CHANGED_BEAT * MIDI_PPQ,
+                        -60.,
+                        Interpolation::Linear,
+                    )),
+                )),
+                w,
+                cx,
+            );
+            app.seek(1., cx);
+        });
+        compare(w, cx, before);
+    });
+    let key = MusicChangeKey::Channel(track, ChannelProperty::Automation(pan));
+    ready(cx, h).await;
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.try_find(music_id("music-locate", key)).is_some()
+    })
+    .await;
+    let (viewport, revision) = cx.update(|cx| {
+        let app = view.read(cx);
+        (app.time.viewport(), app.session.revision())
+    });
+    assert!(viewport.first + viewport.span < CHANGED_BEAT as f64);
+    act(cx, h, |w, cx| {
+        let button = w.find(music_id("music-locate", key));
+        assert!(button.visible());
+        assert!(button.bounds().right() <= w.find("music-comparison-close").bounds().right());
+        w.click(music_id("music-locate", key), cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.try_find(lane.clone())
+            .is_some_and(|element| element.focused() == Some(true))
+    })
+    .await;
+    act(cx, h, |w, cx| {
+        let app = view.read(cx);
+        assert_eq!(app.time.automation_location().unwrap().param, pan);
+        let visible = app.time.viewport();
+        assert!((visible.first..=visible.first + visible.span).contains(&(CHANGED_BEAT as f64)));
+        w.click("music-comparison-close", cx);
+        assert_eq!(w.find("history-compare-checkpoint").focused(), Some(true));
+        assert!(w.find(lane).visible());
+        let app = view.read(cx);
+        let restored = app.time.automation_location().unwrap();
+        assert_eq!((restored.param, restored.selected), (gain, Some(0)));
+        assert_eq!(app.time.viewport(), viewport);
+        assert_eq!(app.transport.beat, 1.);
+        assert_eq!(app.session.revision(), revision);
     });
 }
 

@@ -175,12 +175,12 @@ impl FxWire {
     pub(super) fn valid_values(&self) -> bool {
         self.returns.iter().all(|entry| {
             let id = ChannelId::Fx(entry.id);
-            valid_param(Param::Gain(id), entry.gain_db) && valid_param(Param::Pan(id), entry.pan)
+            Param::Gain(id).accepts(entry.gain_db) && Param::Pan(id).accepts(entry.pan)
         }) && self.sends.iter().all(|entry| {
             let source = ChannelId::Track(entry.source);
             let target = ChannelId::Fx(entry.target);
-            valid_param(Param::Send(source, target), entry.level_db)
-                && valid_param(Param::SendPan(source, target), entry.pan)
+            Param::Send(source, target).accepts(entry.level_db)
+                && Param::SendPan(source, target).accepts(entry.pan)
         })
     }
 

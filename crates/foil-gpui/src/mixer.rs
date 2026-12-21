@@ -1479,6 +1479,7 @@ impl FoilApp {
             .gap_1()
             .child(
                 div()
+                    .min_w_0()
                     .text_color(colors.secondary)
                     .text_ellipsis()
                     .child(SharedString::from(label)),
@@ -1486,7 +1487,7 @@ impl FoilApp {
             .child(self.inline_slider(site, param, cx))
             .children(
                 self.readout(site, param, value, cx)
-                    .map(|button| button.px_0()),
+                    .map(|button| button.px_0().flex_none()),
             )
     }
 

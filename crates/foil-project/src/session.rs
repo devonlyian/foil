@@ -19,6 +19,7 @@ use crate::{
     time::{MIDI_PPQ, TICKS_PER_SECOND, TempoMap, Time},
 };
 
+pub mod automation;
 pub mod editing;
 mod fades;
 #[cfg(test)]
@@ -386,6 +387,10 @@ pub enum Param {
     Velocity(ClipId),
 }
 impl Param {
+    pub fn accepts(self, value: f32) -> bool {
+        let (min, max) = self.bounds();
+        (min..=max).contains(&value) && (!self.integral() || value.fract() == 0.)
+    }
     pub fn bounds(self) -> (f32, f32) {
         match self {
             Self::Gain(_) | Self::ClipGain(_) => (-48., 6.),
@@ -413,6 +418,7 @@ pub struct Automation {
 }
 #[derive(Debug, Default, Clone, PartialEq)]
 struct Mix {
+    envelopes: BTreeMap<Param, automation::Envelope>,
     values: BTreeMap<Param, f32>,
     muted: BTreeSet<ChannelId>,
     solo: BTreeSet<ChannelId>,
@@ -898,6 +904,7 @@ impl ImportDelta {
 
 #[derive(Clone, Debug)]
 pub enum Command {
+    Automation(automation::AutomationEdit),
     Set(Param, f32),
     SetTempo(u16),
     Midi(MidiEdit),
@@ -925,6 +932,10 @@ pub enum Command {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum EditError {
+    #[error("The project changed. Edit the automation again.")]
+    StaleAutomation,
+    #[error("Turn off automation read to edit the base value.")]
+    AutomationReadOnly,
     #[error("Invalid edit target or value")]
     Invalid,
     #[error("This edit is unavailable")]
@@ -1098,9 +1109,20 @@ impl Session {
     pub fn execute(&mut self, command: Command) -> Result<(), EditError> {
         use Command::*;
         let edit = match command {
+            Automation(edit) => {
+                let Some(delta) = self.prepare_automation(&edit)? else {
+                    return Ok(());
+                };
+                Edit::Automation(delta)
+            }
             Set(param, after) => {
-                let (min, max) = param.bounds();
-                if !(min..=max).contains(&after) || (param.integral() && after.fract() != 0.) {
+                if self
+                    .envelope(param)
+                    .is_some_and(automation::Envelope::enabled)
+                {
+                    return Err(EditError::AutomationReadOnly);
+                }
+                if !param.accepts(after) {
                     return Err(EditError::Invalid);
                 }
                 let before = self.value(param).ok_or(EditError::Invalid)?;
@@ -1388,6 +1410,7 @@ impl Session {
                 self.write_relink(delta, forward);
                 self.structure_revision += 1;
             }
+            Edit::Automation(delta) => self.write_automation(delta, forward),
             Edit::Routing(delta) => self.write_routing(delta, forward),
             Edit::Restore(delta) => {
                 self.install_song(delta.song(forward));

@@ -646,6 +646,12 @@ impl VersionWire {
                 .any(|object| object.kind() == Kind::Fx)
     }
 
+    pub(super) fn has_track_automation(&self) -> bool {
+        self.objects
+            .values()
+            .any(|object| matches!(object, Object::Track(track) if track.has_automation()))
+    }
+
     pub(super) fn has_recordings(&self) -> bool {
         self.objects.values().any(
             |object| matches!(object, Object::Take(entry) if entry.kind == TakeKindEntry::Recorded),

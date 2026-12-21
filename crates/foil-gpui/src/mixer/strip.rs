@@ -709,9 +709,10 @@ impl FoilApp {
                     .and_then(|value| self.readout(adjustment, gain, value, cx))
                     .map(|b| b.px_0().text_size(BODY_SIZE)),
             )
-            .when(site == DeviceSite::Strip, |v| {
-                v.child(div().text_size(LABEL_SIZE).child(m::GAIN_UNIT.text(cx)))
-            });
+            .when(
+                site == DeviceSite::Strip && !self.reads_automation(gain),
+                |v| v.child(div().text_size(LABEL_SIZE).child(m::GAIN_UNIT.text(cx))),
+            );
         let peak_tip = if demo && master {
             if self.session.bypassed(id, DeviceId::Limiter) {
                 m::LIMITER_BYPASSED

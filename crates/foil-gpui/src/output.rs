@@ -327,13 +327,8 @@ impl AudioWindow {
         session: &Session,
         range: Option<std::ops::Range<Time>>,
     ) {
-        self.meters.retain(|id, _| session.channel(*id).is_some());
         self.effects.retain_devices(session);
-        if let Some(engine) = &mut self.engine {
-            let result = engine.apply_arrangement(session, range);
-            self.project_ready = result.is_ok();
-            self.record(result);
-        }
+        self.install_plan(session, |engine| engine.apply_arrangement(session, range));
     }
 
     fn install_plan(

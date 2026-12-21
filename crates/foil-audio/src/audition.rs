@@ -250,6 +250,17 @@ impl SidePlan {
         plan.mix.tracks.truncate(kept_tracks);
         plan.mix.clip_gains_db.truncate(kept_clips);
         let mut slot = 0;
+        let mut active = false;
+        plan.mix.automation.retain(|curve| {
+            let keep = remap[slot].is_some();
+            slot += 1;
+            active |= keep && curve.is_active();
+            keep
+        });
+        if !active {
+            plan.mix.automation.clear();
+        }
+        slot = 0;
         plan.mix.routing.sources.retain(|_| {
             let keep = remap[slot].is_some();
             slot += 1;
@@ -296,8 +307,10 @@ impl SidePlan {
             && self.plan.mix.tracks == other.plan.mix.tracks
             && self.plan.mix.clip_gains_db == other.plan.mix.clip_gains_db
             && self.plan.mix.routing == other.plan.mix.routing
-            && (!self.plan.mix.routing.has_active_inserts()
-                || self.plan.mix.tempo_bpm == other.plan.mix.tempo_bpm)
+            && self.plan.mix.automation == other.plan.mix.automation
+            && (self.plan.mix.tempo_bpm == other.plan.mix.tempo_bpm
+                || (self.plan.mix.automation.is_empty()
+                    && !self.plan.mix.routing.has_active_inserts()))
             && self.plan.tracks == other.plan.tracks
             && self.relevant_media == other.relevant_media
             && self

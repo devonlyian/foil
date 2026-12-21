@@ -49,6 +49,50 @@ fn versions_restore_preserves_the_checkpoint_tree_and_is_one_edit() {
 }
 
 #[test]
+fn automation_restore_and_undo_move_curve_and_base_together() {
+    use crate::session::automation::{
+        AutomationEdit, AutomationOp, AutomationPoint, Interpolation,
+    };
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let gain = Param::Gain(session.channels()[0].id());
+    session.execute(Command::Set(gain, -3.)).unwrap();
+    let insert = |session: &mut Session, db| {
+        let point = AutomationPoint::new(960, db, Interpolation::Smooth);
+        session
+            .execute(Command::Automation(AutomationEdit::new(
+                session,
+                gain,
+                AutomationOp::Insert(point),
+            )))
+            .unwrap();
+    };
+    insert(&mut session, -12.);
+    apply(
+        &mut session,
+        VersionOp::Checkpoint {
+            label: "Verse".into(),
+            reason: VersionReason::Manual,
+        },
+    );
+    let original = session.versions().current().head().unwrap();
+    session
+        .execute(Command::Automation(AutomationEdit::new(
+            &session,
+            gain,
+            AutomationOp::Remove { pulse: 960 },
+        )))
+        .unwrap();
+    session.execute(Command::Set(gain, -7.)).unwrap();
+    insert(&mut session, 2.);
+    apply(&mut session, VersionOp::Restore(original));
+    assert_eq!(session.value(gain), Some(-3.));
+    assert_eq!(session.effective_value(gain, 1.), Some(-12.));
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.value(gain), Some(-7.));
+    assert_eq!(session.effective_value(gain, 1.), Some(2.));
+}
+#[test]
 fn versions_forks_reuse_the_current_checkpoint_and_reject_duplicate_names() {
     let mut session = Session::empty();
     apply(

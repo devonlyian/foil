@@ -17,6 +17,8 @@ mod streaming;
 
 use std::{error::Error, ops::Range, sync::Arc};
 
+use foil_project::session::automation::Envelope;
+
 pub use cpal::DeviceId;
 
 pub use audition::{
@@ -163,15 +165,45 @@ pub(crate) struct MasterMix {
     pub mute: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TrackAutomation {
+    pub gain: Option<Envelope>,
+    pub pan: Option<Envelope>,
+}
+
+impl TrackAutomation {
+    fn is_active(&self) -> bool {
+        self.gain.is_some() || self.pan.is_some()
+    }
+}
+
 /// Mix for exactly one structure. Use plan track order and flattened (track, clip) order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct MixState {
     pub structure: StructureKey,
     pub tracks: Vec<TrackMix>,
+    /// Empty when no track reads automation; otherwise indexed by track slot.
+    pub automation: Vec<TrackAutomation>,
     pub clip_gains_db: Vec<f32>,
     pub master: MasterMix,
     pub tempo_bpm: Option<u16>,
     pub routing: routing::RoutingPlan,
+}
+
+impl MixState {
+    fn automation_reads(&self, slot: MixSlot) -> bool {
+        match slot {
+            MixSlot::TrackGain(i) => self
+                .automation
+                .get(i)
+                .is_some_and(|entry| entry.gain.is_some()),
+            MixSlot::TrackPan(i) => self
+                .automation
+                .get(i)
+                .is_some_and(|entry| entry.pan.is_some()),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -70,6 +70,14 @@ pub(crate) fn edit(locale: Locale, parameter: &str, value: &str) -> String {
     )
 }
 
+pub(crate) fn reading_automation(locale: Locale, base: &str) -> String {
+    sentence!(
+        locale,
+        "Reading automation · Base {base}",
+        "자동화 읽기 · 기본값 {base}"
+    )
+}
+
 pub(crate) fn allowed(
     locale: Locale,
     min: f32,

@@ -32,6 +32,7 @@ impl DecisionEdit {
 
 #[derive(Debug, Clone)]
 pub enum Edit {
+    Automation(crate::session::automation::AutomationDelta),
     Value {
         param: Param,
         before: f32,

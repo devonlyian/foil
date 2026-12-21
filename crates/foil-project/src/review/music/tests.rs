@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     session::{
         Command, ImportBatch, Placement, RecordedPass, RecordedTrack, Session,
+        automation::{AutomationEdit, AutomationOp, Interpolation},
         editing::{ClipEdit, Operation, Selection},
         media::{MediaRelink, RelinkAction},
         midi::{
@@ -305,6 +306,135 @@ fn music_mixer_gain_and_cross_track_move_report_their_track_scopes() {
         BTreeSet::from([old_track, new_track])
     );
     assert_eq!(affected(&changes).time, Some(Time::ZERO..seconds(5)));
+}
+
+fn automate(session: &mut Session, param: Param, op: AutomationOp) {
+    session
+        .execute(Command::Automation(AutomationEdit::new(session, param, op)))
+        .unwrap();
+}
+
+#[test]
+fn automation_point_value_changes_only_the_matching_track_axis() {
+    let mut session = Session::empty();
+    import(&mut session);
+    let track = session.clips()[0].channel();
+    let gain = Param::Gain(track);
+    let other_axis = Param::Pan(track);
+    let first = AutomationPoint::new(0, -12., Interpolation::Linear);
+    let tail = AutomationPoint::new(960, -3., Interpolation::Smooth);
+    automate(&mut session, gain, AutomationOp::Insert(first));
+    automate(&mut session, gain, AutomationOp::Insert(tail));
+    automate(
+        &mut session,
+        other_axis,
+        AutomationOp::Insert(AutomationPoint::new(0, 50., Interpolation::Linear)),
+    );
+    let before = session.song_snapshot();
+
+    let changed = AutomationPoint::new(tail.pulse(), -6., tail.interpolation());
+    automate(
+        &mut session,
+        gain,
+        AutomationOp::Replace {
+            pulse: tail.pulse(),
+            point: changed,
+        },
+    );
+    let changes = compare(&before, &session.song_snapshot());
+    let [row] = changes.as_slice() else {
+        panic!("one volume automation row, no base value row: {changes:?}");
+    };
+    assert_eq!(
+        row.key(),
+        MusicChangeKey::Channel(track, ChannelProperty::Automation(gain))
+    );
+    assert_eq!(row.kind(), MusicChangeKind::Changed);
+    for (side, changed) in [(row.before(), tail), (row.after(), changed)] {
+        assert_eq!(
+            side.unwrap().value,
+            MusicValue::Automation {
+                enabled: true,
+                points: 2,
+                changed: Some(changed),
+            }
+        );
+        assert_eq!(range(side).time, Time::ZERO..seconds(4));
+    }
+    assert_eq!(affected(&changes).tracks, BTreeSet::from([track]));
+}
+
+#[test]
+fn automation_diffs_keep_empty_tracks_and_distinguish_mode_from_point_changes() {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    let pan = Param::Pan(track);
+    let key = MusicChangeKey::Channel(track, ChannelProperty::Automation(pan));
+    let no_curve = session.song_snapshot();
+    let first = AutomationPoint::new(0, -20., Interpolation::Linear);
+    automate(&mut session, pan, AutomationOp::Insert(first));
+    let single = session.song_snapshot();
+
+    let added = compare(&no_curve, &single);
+    let [row] = added.as_slice() else {
+        panic!("one new pan curve: {added:?}");
+    };
+    assert_eq!(row.key(), key);
+    assert!(row.before().is_none());
+    let side = row.after().unwrap();
+    assert_eq!(side.track, Some(track));
+    assert!(side.range.is_none());
+    assert_eq!(
+        side.value,
+        MusicValue::Automation {
+            enabled: true,
+            points: 1,
+            changed: Some(first),
+        }
+    );
+
+    let tail = AutomationPoint::new(1920, 20., Interpolation::Smooth);
+    automate(&mut session, pan, AutomationOp::Insert(tail));
+    let enabled = session.song_snapshot();
+    let appended = compare(&single, &enabled);
+    let [row] = appended.as_slice() else {
+        panic!("one pan curve with another point: {appended:?}");
+    };
+    assert_eq!(row.key(), key);
+    assert_eq!(
+        row.before().unwrap().value,
+        MusicValue::Automation {
+            enabled: true,
+            points: 1,
+            changed: None,
+        }
+    );
+    assert_eq!(
+        row.after().unwrap().value,
+        MusicValue::Automation {
+            enabled: true,
+            points: 2,
+            changed: Some(tail),
+        }
+    );
+
+    automate(&mut session, pan, AutomationOp::SetEnabled(false));
+    let disabled = compare(&enabled, &session.song_snapshot());
+    let [row] = disabled.as_slice() else {
+        panic!("one pan read state change: {disabled:?}");
+    };
+    assert_eq!(row.key(), key);
+    for (side, enabled) in [(row.before(), true), (row.after(), false)] {
+        assert_eq!(
+            side.unwrap().value,
+            MusicValue::Automation {
+                enabled,
+                points: 2,
+                changed: None,
+            }
+        );
+    }
 }
 
 #[test]

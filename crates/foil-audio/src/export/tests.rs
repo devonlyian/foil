@@ -5,6 +5,7 @@ use foil_project::session::{
     ChannelId, Command, CompSelection, Param, PcmFormat, Placement, RecordedPass, RecordedTrack,
     automation::{AutomationOp, AutomationPoint, Interpolation},
     midi::{MidiClipInput, NoteInput},
+    routing::{RoutingEdit, RoutingOp},
     storage::{read_project, write_recovery},
 };
 
@@ -239,6 +240,31 @@ fn midi_wav_export_uses_the_same_partial_render_and_mix() {
         }
         session.execute(Command::Solo(tracks[1])).unwrap();
     }
+}
+
+#[test]
+fn au_instrument_render_export_keeps_captured_device_and_never_publishes_its_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mix.wav");
+    let mut session = Session::empty();
+    let track = add_unavailable_instrument(&mut session);
+    let settings = settings(Some(time(4097)..time(4609)), RATE_HZ, ExportDepth::Float32);
+    let captured = job(&session, &settings);
+    let edit = RoutingEdit::new(
+        &session,
+        RoutingOp::SetInstrument {
+            channel: track,
+            unit: None,
+        },
+    );
+    session.execute(Command::Routing(edit)).unwrap();
+
+    assert!(matches!(run(captured, &path), Err(ExportError::Effects(_))));
+    assert!(entries(dir.path()).is_empty());
+    run(job(&session, &settings), &path).unwrap();
+    let (_, samples) = read_wav(&path);
+    assert_eq!(samples.len(), 512);
+    assert!(samples.iter().any(|sample| sample[0].abs() > 1e-4));
 }
 
 #[test]

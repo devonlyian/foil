@@ -2,6 +2,7 @@ use super::*;
 use foil_audio::{AuEditorState, AudioError};
 use foil_project::session::{
     DeviceId,
+    midi::{MidiClipInput, MidiEdit},
     routing::{AuKey, AuState, RoutingOp, SEND_SILENCE_DB},
 };
 use gpui_kit::ElementId;
@@ -497,6 +498,213 @@ async fn late_editor_state_cannot_resurrect_a_removed_insert(cx: &mut TestAppCon
         let session = &view.read(cx).session;
         assert!(session.au_state(device).is_none());
         assert_eq!(session.revision(), revision);
+    });
+}
+
+fn add_test_instrument(
+    cx: &mut TestAppContext,
+    h: AnyWindowHandle,
+    view: &Entity<FoilApp>,
+) -> (ChannelId, DeviceId) {
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            let edit = MidiEdit::new_au_track(
+                &app.session,
+                AuState::new(
+                    AuKey::new(
+                        u32::from_be_bytes(*b"aumu"),
+                        u32::from_be_bytes(*b"ftst"),
+                        u32::from_be_bytes(*b"foil"),
+                    ),
+                    "Test instrument",
+                    1,
+                    Arc::from([]),
+                ),
+                MidiClipInput::new("Original clip", 0, 7680, Vec::new(), Vec::new()),
+            );
+            app.execute(Command::Midi(edit), w, cx);
+            let track = app.session.clips()[0].channel();
+            let device = app
+                .session
+                .channel(track)
+                .unwrap()
+                .instrument_device()
+                .unwrap();
+            (track, device)
+        })
+    })
+}
+
+#[gpui_kit::test]
+async fn au_instrument_editor_state_survives_replacement_undo_but_late_events_do_not(
+    cx: &mut TestAppContext,
+) {
+    let (h, view) = unavailable_audio(cx).await;
+    let (track, device) = add_test_instrument(cx, h, &view);
+    editor_event(cx, h, &view, device, b"last editor gesture");
+    let stale = cx.update(|cx| {
+        let app = view.read(cx);
+        assert_eq!(
+            app.session.au_state(device).unwrap().state().as_ref(),
+            b"last editor gesture"
+        );
+        AuEditorState {
+            device,
+            origin: app.session.origin(),
+            revision: app.session.revision(),
+            state: Arc::from(&b"late host update"[..]),
+        }
+    });
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            app.routing_edit(
+                RoutingOp::SetInstrument {
+                    channel: track,
+                    unit: None,
+                },
+                w,
+                cx,
+            );
+            assert!(
+                app.session
+                    .channel(track)
+                    .unwrap()
+                    .instrument_device()
+                    .is_none()
+            );
+        });
+        w.press(UNDO, cx);
+    });
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            let revision = app.session.revision();
+            assert_eq!(
+                app.session.channel(track).unwrap().instrument_device(),
+                Some(device)
+            );
+            let clip = app.session.clips()[0].id();
+            app.audio.as_mut().unwrap().receive_test_au_event(stale);
+            app.audio_update(w, cx);
+            assert_eq!(app.session.revision(), revision);
+            assert_eq!(app.session.clips()[0].id(), clip);
+            assert_eq!(
+                app.session.au_state(device).unwrap().state().as_ref(),
+                b"last editor gesture"
+            );
+        });
+    });
+}
+
+#[gpui_kit::test]
+async fn au_instrument_failed_editor_open_allows_piano_replacement(cx: &mut TestAppContext) {
+    let (h, view, mut output) = open_manual(cx).await;
+    cx.simulate_window_resize(h, size(px(1628.), px(1044.)));
+    let (track, device) = add_test_instrument(cx, h, &view);
+    let (clip, revision) = act(cx, h, |w, cx| {
+        let ids = view.update(cx, |app, cx| {
+            app.open_au_editor(device, cx);
+            (app.session.clips()[0].id(), app.session.revision())
+        });
+        w.render_frame(cx);
+        if w.try_find("inspector-instrument")
+            .is_none_or(|s| !s.visible())
+        {
+            w.press("f4", cx);
+        }
+        assert!(view.read(cx).audio.as_ref().unwrap().au_editor_open(device));
+        choose(w, cx, "inspector-instrument", "Replace instrument…");
+        ids
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert!(view.read(cx).audio.as_ref().unwrap().au_flush_pending());
+        assert!(w.try_find("browser-replace-instrument").is_none());
+    });
+    // Process the actual asynchronous open for an unavailable component.
+    pump(&mut output);
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| app.audio_update(w, cx));
+    });
+    cx.wait_for(h, Duration::from_secs(1), |w, _| {
+        w.try_find("browser-replace-instrument")
+            .is_some_and(|button| button.visible())
+    })
+    .await;
+    act(cx, h, |w, cx| {
+        assert_eq!(view.read(cx).session.revision(), revision);
+        w.click("browser-foil-piano", cx);
+        w.click("browser-replace-instrument", cx);
+    });
+    cx.update(|cx| {
+        let session = &view.read(cx).session;
+        assert_eq!(
+            session.channel(track).unwrap().instrument(),
+            Some("Foil Piano")
+        );
+        assert!(session.au_state(device).is_none());
+        assert_eq!(session.clips()[0].id(), clip);
+        assert_eq!(session.revision(), revision + 1);
+    });
+}
+
+#[gpui_kit::test]
+async fn au_instrument_editor_close_waits_for_host_acknowledgement(cx: &mut TestAppContext) {
+    let (h, view, mut output) = open_manual(cx).await;
+    cx.simulate_window_resize(h, size(px(1628.), px(1044.)));
+    let (track, device) = add_test_instrument(cx, h, &view);
+    // Deliver the application-side event without opening a native host panel.
+    // Flushing succeeds, but there is no editor to acknowledge the pending close.
+    editor_event(cx, h, &view, device, b"captured edit");
+    let revision = cx.update(|cx| view.read(cx).session.revision());
+    let result = std::rc::Rc::new(std::cell::Cell::new(None));
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            let result = result.clone();
+            app.after_au_close(device, w, cx, move |_, close, _, _| {
+                result.set(Some(close.is_ok()));
+            });
+        });
+    });
+    pump(&mut output);
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| app.audio_update(w, cx));
+        assert_eq!(result.get(), None);
+    });
+    pump(&mut output);
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| app.audio_update(w, cx));
+        assert_eq!(result.get(), Some(false));
+        assert!(view.read(cx).audio.as_ref().unwrap().au_editor_open(device));
+        w.render_frame(cx);
+        if w.try_find("inspector-instrument")
+            .is_none_or(|s| !s.visible())
+        {
+            w.press("f4", cx);
+        }
+        choose(w, cx, "inspector-instrument", "Replace instrument…");
+    });
+    cx.run_until_parked();
+    for _ in 0..2 {
+        pump(&mut output);
+        act(cx, h, |w, cx| {
+            view.update(cx, |app, cx| app.audio_update(w, cx));
+        });
+    }
+    act(cx, h, |w, cx| {
+        assert!(w.try_find("browser-replace-instrument").is_none());
+        let app = view.read(cx);
+        let audio = app.audio.as_ref().unwrap();
+        assert!(!audio.au_flush_pending());
+        assert!(audio.au_editor_open(device));
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(
+            app.session.channel(track).unwrap().instrument_device(),
+            Some(device)
+        );
+        assert_eq!(
+            app.session.au_state(device).unwrap().state().as_ref(),
+            b"captured edit"
+        );
     });
 }
 

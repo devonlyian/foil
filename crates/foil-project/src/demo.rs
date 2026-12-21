@@ -21,7 +21,7 @@ pub(crate) fn channels() -> Vec<Channel> {
             &[(17, 33), (41, 61)],
         ),
         Channel {
-            instrument: Some("Studio Grand"),
+            instrument: Some(Instrument::BuiltIn("Studio Grand")),
             ..channel(
                 Piano,
                 &[Eq],

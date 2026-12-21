@@ -4,13 +4,14 @@ use std::{
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering::*},
+        mpsc::{self, Receiver},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 use foil_project::{
-    session::{ChannelId, Param, Session, SourceInfo},
+    session::{ChannelId, DeviceId, Param, Session, SourceInfo},
     time::{TempoMap, Time},
 };
 use rtrb::{Consumer, RingBuffer};
@@ -25,7 +26,7 @@ use crate::{
         MIDI_QUEUE_CAPACITY, MidiControl, MidiInputRoute, MidiInputSource, MidiMessage, MidiPacket,
         MidiPort, MidiRenderer, enqueue_keyboard,
     },
-    preview::{PreviewDisk, PreviewPhase, PreviewRequest, PreviewStatus},
+    preview::{PreviewDisk, PreviewPhase, PreviewRequest, PreviewSource, PreviewStatus},
     project::{self, SessionMix},
     recording::{
         BeatGrid, Capture, InputChoice, InputMeter, InputSetup, RecordingId, RecordingPlan,
@@ -267,7 +268,8 @@ impl Arrangement {
                 RoutedMix::prepare(&routing, Processing::live(rate_hz, quantum, manual), cancel)?;
             let native_monitor = settings.effective(device_frames) == MonitoringMode::NativeDirect;
             let (native, exclusions) = if native_monitor {
-                let (plan, exclusions) = routing.native(rate_hz, device_frames, cancel)?;
+                let (plan, exclusions) =
+                    routing.native(rate_hz, device_frames, settings.instruments, cancel)?;
                 (
                     RoutedMix::prepare(
                         &plan,
@@ -326,20 +328,26 @@ impl Arrangement {
     fn sync_mirrors(&self, previous: &RoutingPlan, next: &RoutingPlan) -> Result<(), AudioError> {
         let telemetry = self.fx.lock().unwrap_or_else(|error| error.into_inner());
         for (a, b) in previous
-            .inserts()
-            .zip(next.inserts())
+            .devices()
+            .zip(next.devices())
             .filter(|(a, b)| a.unit.state() != b.unit.state())
         {
-            for mirror in telemetry
-                .chains
-                .iter()
-                .filter(|fault| !fault.primary)
-                .filter_map(|fault| fault.editor.as_ref())
-                .filter(|editor| editor.contains(a.device))
-            {
-                mirror
-                    .submit(EditorAction::Restore(a.device, Arc::clone(b.unit.state())))
-                    .map_err(AudioError::Plan)?;
+            for fault in telemetry.chains.iter().filter(|fault| !fault.primary) {
+                let Some(mirror) = fault
+                    .editor
+                    .as_ref()
+                    .filter(|editor| editor.contains(a.device))
+                else {
+                    continue;
+                };
+                if let Err(reason) =
+                    mirror.submit(EditorAction::Restore(a.device, Arc::clone(b.unit.state())))
+                {
+                    if !fault.is_instrument_mirror() {
+                        return Err(AudioError::Plan(reason));
+                    }
+                    fault.fail(EffectFailureKind::Render, reason.into());
+                }
             }
         }
         Ok(())
@@ -493,6 +501,13 @@ impl Client {
     fn cancel_preview(&mut self) {
         self.signals.preview.advance();
         self.request.preview = None;
+    }
+
+    fn note_preview(&self) -> Option<&PreviewRequest> {
+        self.request
+            .preview
+            .as_ref()
+            .filter(|request| matches!(request.source, PreviewSource::Note { .. }))
     }
 
     fn position(&self) -> u64 {
@@ -964,8 +979,15 @@ fn validate_mix(
             "Track automation requires matching mix slots and a positive tempo.",
         ));
     }
+    if !mix.routing.valid(tracks) {
+        return Err(AudioError::Plan("Invalid Audio Unit or FX routing slots."));
+    }
+    if !mix.routing.instruments.is_empty() && !mix.tempo_bpm.is_some_and(|bpm| bpm > 0) {
+        return Err(AudioError::Plan(
+            "Audio Unit instruments require a positive tempo.",
+        ));
+    }
     if !live_valid(live, mix)
-        || !mix.routing.valid(tracks)
         || mix
             .routing
             .returns
@@ -1001,7 +1023,19 @@ fn validate_plan(plan: &ProjectPlan) -> Result<(u64, HashSet<MediaKey>), AudioEr
     let mut tracks = HashSet::new();
     let mut clips = HashSet::new();
     let mut sources = HashSet::new();
-    for track in &plan.tracks {
+    for (slot, track) in plan.tracks.iter().enumerate() {
+        if plan
+            .mix
+            .routing
+            .instruments
+            .get(slot)
+            .is_some_and(Option::is_some)
+            && track.kind != crate::TrackKind::Instrument
+        {
+            return Err(AudioError::Plan(
+                "An Audio Unit instrument has no MIDI track.",
+            ));
+        }
         if !tracks.insert(track.id) {
             return Err(AudioError::Plan("Duplicate source track ID."));
         }
@@ -1072,7 +1106,7 @@ fn validate_plan(plan: &ProjectPlan) -> Result<(u64, HashSet<MediaKey>), AudioEr
                         incoming = Some(after);
                     }
                 }
-                (ClipSource::Piano(_), crate::TrackKind::Instrument)
+                (ClipSource::Midi(_), crate::TrackKind::Instrument)
                     if clip.fades.in_ticks == 0
                         && clip.fades.out_ticks == 0
                         && clip.fades.crossfade.is_none() => {}
@@ -1442,27 +1476,111 @@ impl AudioEngine {
         looping: bool,
         gain_db: f32,
     ) -> Result<(), AudioError> {
+        let rate_hz = self.preview_rate()?;
+        validate_preview_gain(gain_db)?;
+        Time::from_frames(source.total_frames(), source.rate_hz())?;
+        self.start_preview_source(
+            PreviewSource::Wav(Arc::new(source)),
+            rate_hz,
+            looping,
+            gain_db,
+        );
+        Ok(())
+    }
+
+    /// Auditions one instrument note without changing the project, playback or MIDI route.
+    pub fn preview_note(
+        &mut self,
+        session: &Session,
+        track: ChannelId,
+        note: MidiMessage,
+        held: bool,
+    ) -> Result<u64, AudioError> {
+        if self.session_mix.as_ref().is_none_or(|binding| {
+            binding.mix.structure != project::structure(session)
+                || binding.revision != session.revision()
+        }) {
+            return Err(AudioError::Plan(
+                "The project changed before previewing the note.",
+            ));
+        }
+        let channel = session
+            .channel(track)
+            .filter(|channel| channel.is_instrument())
+            .ok_or(AudioError::Plan(
+                "Select an instrument track before previewing a note.",
+            ))?;
+        if note.status & 0xf0 != 0x90
+            || note.data2 == 0
+            || MidiMessage::from_bytes(&note.bytes()).is_none()
+        {
+            return Err(AudioError::Plan("Preview requires a valid MIDI Note On."));
+        }
+        let rate_hz = self.preview_rate()?;
+        if !session.is_audible(track) {
+            // A silent note is still the latest preview action, and supersedes any prior source.
+            self.client.cancel_preview();
+            self.publish();
+            return Ok(self.client.signals.preview.generation());
+        }
+        let unit = channel
+            .instrument_device()
+            .map(|device| {
+                session
+                    .au_state(device)
+                    .cloned()
+                    .ok_or(AudioError::Plan("Missing instrument state."))
+            })
+            .transpose()?;
+        Ok(self.start_preview_source(
+            PreviewSource::Note {
+                track,
+                unit,
+                note,
+                held,
+            },
+            rate_hz,
+            false,
+            0.,
+        ))
+    }
+
+    /// Whether the callback has yet to commit audio for this note generation.
+    pub fn note_preview_pending(&self, generation: u64) -> bool {
+        self.client.signals.preview.note_preview_pending(generation)
+    }
+
+    /// Releases only the matching note preview, leaving any newer preview untouched.
+    pub fn stop_note_preview(&mut self, generation: u64) {
+        if self
+            .client
+            .note_preview()
+            .is_some_and(|request| request.generation == generation)
+        {
+            self.stop_preview();
+        }
+    }
+
+    fn preview_rate(&self) -> Result<u32, AudioError> {
         self.require_no_recording()?;
         let signals = &self.client.signals;
         let request = &self.client.request;
         if signals.panic.load(Acquire) {
-            return Err(AudioError::Plan("Resume output before previewing files."));
+            return Err(AudioError::PanicLatched);
         }
         if signals.shutdown.load(Acquire) {
             return Err(AudioError::Plan("The audio output is closing."));
         }
         if request.audition.is_some() {
             return Err(AudioError::Plan(
-                "Close the A/B comparison before previewing files.",
+                "Close the A/B comparison before starting a preview.",
             ));
         }
         if signals.output_generation.load(Acquire) != request.output_generation {
             return Err(AudioError::Plan(
-                "Wait for the selected audio output before previewing files.",
+                "Wait for the selected audio output before starting a preview.",
             ));
         }
-        validate_preview_gain(gain_db)?;
-        Time::from_frames(source.total_frames(), source.rate_hz())?;
         let latest = self
             .client
             .latest
@@ -1473,37 +1591,45 @@ impl AudioEngine {
             .as_deref()
             .or(latest.selected.as_ref())
             .ok_or(AudioError::Plan(
-                "Select an audio output before previewing files.",
+                "Select an audio output before starting a preview.",
             ))?;
         if latest.epoch == request.epoch
             && latest.state == PlaybackState::Fault
             && latest.actual.is_none()
         {
             return Err(AudioError::Plan(
-                "Retry the selected audio output before previewing files.",
+                "Retry the selected audio output before starting a preview.",
             ));
         }
-        let rate_hz = resolve_output(&latest.catalog, choice)?.choice.rate_hz;
-        drop(latest);
-        let generation = signals.preview.advance();
-        signals.preview.set_gain(gain_db);
+        Ok(resolve_output(&latest.catalog, choice)?.choice.rate_hz)
+    }
+
+    fn start_preview_source(
+        &mut self,
+        source: PreviewSource,
+        rate_hz: u32,
+        looping: bool,
+        gain_db: f32,
+    ) -> u64 {
+        let gate = &self.client.signals.preview;
+        let generation = gate.advance();
+        gate.set_gain(gain_db);
         self.client.request.preview = Some(PreviewRequest {
             generation,
-            source: Arc::new(source),
+            source,
             rate_hz,
             start: Time::ZERO,
             looping,
             playing: true,
         });
         self.publish();
-        Ok(())
+        generation
     }
 
     /// Moves only the file cursor. Seeking an ended preview does not restart it.
     pub fn seek_preview(&mut self, at: Time) -> Result<(), AudioError> {
         let status = self
-            .poll()
-            .preview
+            .file_preview_status()
             .ok_or(AudioError::Plan("No file preview is open."))?;
         let request = self
             .client
@@ -1511,7 +1637,10 @@ impl AudioEngine {
             .preview
             .as_mut()
             .ok_or(AudioError::Plan("No file preview is open."))?;
-        let duration = Time::from_frames(request.source.total_frames(), request.source.rate_hz())?;
+        let PreviewSource::Wav(source) = &request.source else {
+            return Err(AudioError::Plan("No file preview is open."));
+        };
+        let duration = Time::from_frames(source.total_frames(), source.rate_hz())?;
         request.start = at.min(duration);
         request.playing = status.is_active();
         request.generation = self.client.signals.preview.advance();
@@ -1523,8 +1652,7 @@ impl AudioEngine {
     pub fn set_preview(&mut self, looping: bool, gain_db: f32) -> Result<(), AudioError> {
         validate_preview_gain(gain_db)?;
         let status = self
-            .poll()
-            .preview
+            .file_preview_status()
             .ok_or(AudioError::Plan("No file preview is open."))?;
         let request = self
             .client
@@ -1532,21 +1660,44 @@ impl AudioEngine {
             .preview
             .as_mut()
             .ok_or(AudioError::Plan("No file preview is open."))?;
-        if request.looping != looping {
+        let changed = request.looping != looping;
+        if changed {
             request.looping = looping;
             request.start = status.position();
             request.playing = status.is_active();
             request.generation = self.client.signals.preview.advance();
-            self.publish();
         }
         self.client.signals.preview.set_gain(gain_db);
+        if changed {
+            self.publish();
+        }
         Ok(())
+    }
+
+    fn file_preview_status(&mut self) -> Option<PreviewStatus> {
+        if self.client.note_preview().is_some() {
+            return None;
+        }
+        self.poll().preview
+    }
+
+    /// Stops only a file preview, even if a note superseded the browser's last status.
+    pub fn stop_file_preview(&mut self) {
+        if self.client.request.preview.is_some() && self.client.note_preview().is_none() {
+            self.stop_preview();
+        }
     }
 
     pub fn stop_preview(&mut self) {
         if self.client.request.preview.is_some() {
             self.client.cancel_preview();
             self.publish();
+        }
+    }
+
+    fn cancel_note_preview(&mut self) {
+        if self.client.note_preview().is_some() {
+            self.stop_preview();
         }
     }
 
@@ -1581,6 +1732,7 @@ impl AudioEngine {
         {
             return self.sync_mix(session, None);
         }
+        self.cancel_note_preview();
         let (binding, plan, opener) = SessionMix::prepare(session)?;
         #[cfg(any(test, feature = "test-support"))]
         let opener = self
@@ -1668,11 +1820,13 @@ impl AudioEngine {
         live: Option<(Param, f32)>,
     ) -> Result<(), AudioError> {
         self.require_no_recording()?;
-        let binding = self.session_mix.as_mut().ok_or(AudioError::Empty)?;
+        let binding = self.session_mix.as_ref().ok_or(AudioError::Empty)?;
         let live = binding.preview(session, live)?;
         if binding.revision == session.revision() {
             return self.client.sync_preview(live);
         }
+        self.cancel_note_preview();
+        let binding = self.session_mix.as_mut().ok_or(AudioError::Empty)?;
         binding.read_values(session);
         let graph_change = !binding.mix.routing.same_graph(&self.client.mix.routing);
         self.client.sync_mix(&binding.mix, live)?;
@@ -1691,11 +1845,13 @@ impl AudioEngine {
     }
 
     /// Schedules the native editor on the current playback instance, without opening audio I/O.
+    /// Observe `EffectSlotStatus::editor_open` for acknowledgement. The receipt reports a
+    /// definitive open failure or a clean native close. Disconnection alone proves neither.
     pub fn open_au_editor(
         &mut self,
         device: foil_project::session::DeviceId,
         revision: u64,
-    ) -> Result<(), AudioError> {
+    ) -> Result<Receiver<Result<(), Arc<str>>>, AudioError> {
         self.require_no_recording()?;
         if self
             .session_mix
@@ -1712,7 +1868,7 @@ impl AudioEngine {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if !routing
-            .inserts()
+            .devices()
             .any(|insert| insert.device == device && !insert.bypassed)
         {
             return Err(AudioError::Plan(
@@ -1724,14 +1880,16 @@ impl AudioEngine {
             origin: plan.structure.origin,
             revision,
         };
-        self.submit_au_editor(EditorAction::Open(device, tag))
+        let (receipt, outcome) = mpsc::channel();
+        self.submit_au_editor(EditorAction::Open(device, tag, receipt))?;
+        Ok(outcome)
     }
 
     pub fn close_au_editor(
         &mut self,
         device: foil_project::session::DeviceId,
     ) -> Result<(), AudioError> {
-        self.submit_au_editor(EditorAction::Close(device))
+        self.submit_au_editor(EditorAction::Close(device, None))
     }
 
     fn submit_au_editor(&mut self, action: EditorAction) -> Result<(), AudioError> {
@@ -1763,6 +1921,18 @@ impl AudioEngine {
 
     /// Request a terminal gesture flush; publication must wait for `poll_au_editor_flush`.
     pub fn request_au_editor_flush(&mut self) -> Result<u64, AudioError> {
+        self.request_au_editor_completion(EditorAction::Flush)
+    }
+
+    /// Close the editor and capture its last gesture. Await with `poll_au_editor_flush`.
+    pub fn request_au_editor_close(&mut self, device: DeviceId) -> Result<u64, AudioError> {
+        self.request_au_editor_completion(|serial| EditorAction::Close(device, Some(serial)))
+    }
+
+    fn request_au_editor_completion(
+        &mut self,
+        action: impl FnOnce(u64) -> EditorAction,
+    ) -> Result<u64, AudioError> {
         let plan = self.client.request.plan.as_ref().ok_or(AudioError::Empty)?;
         let mut commands = plan
             .editor
@@ -1775,7 +1945,7 @@ impl AudioEngine {
         }
         commands.serial += 1;
         let serial = commands.serial;
-        commands.pending.push_back(EditorAction::Flush(serial));
+        commands.pending.push_back(action(serial));
         drop(commands);
         self.mailbox.wake();
         Ok(serial)
@@ -1798,8 +1968,20 @@ impl AudioEngine {
         if *submitted != serial {
             return Ok(false);
         }
+        let telemetry = plan.fx.lock().unwrap_or_else(|error| error.into_inner());
         let mut complete = true;
         for editor in editors {
+            if !telemetry
+                .chains
+                .iter()
+                .filter(|fault| fault.primary)
+                .filter_map(|fault| fault.editor.as_ref())
+                .any(|current| Arc::ptr_eq(current, editor))
+            {
+                return Err(AudioError::Plan(
+                    "The Audio Unit changed before publishing its editor state.",
+                ));
+            }
             match editor.flush(serial) {
                 Some(Err(reason)) => return Err(AudioError::Effects(reason.to_string())),
                 Some(Ok(())) => {}
@@ -1905,6 +2087,9 @@ impl AudioEngine {
             if route.monitor && self.client.signals.panic.load(Acquire) {
                 return Err(AudioError::PanicLatched);
             }
+        }
+        if self.midi_input() != route.as_ref() {
+            self.cancel_note_preview();
         }
         self.change_midi_route(route);
         self.publish();
@@ -2136,7 +2321,11 @@ impl AudioEngine {
         result.preview = request
             .preview
             .as_ref()
-            .filter(|preview| preview.generation == preview_generation && !result.panic_latched)
+            .filter(|preview| {
+                preview.generation == preview_generation
+                    && !result.panic_latched
+                    && !self.client.signals.shutdown.load(Acquire)
+            })
             .map(|preview| {
                 result
                     .preview
@@ -2384,7 +2573,10 @@ struct OpenStream {
 enum EffectsDestination {
     Open(Box<OpenStream>),
     Read(ReadRequest),
-    Idle(OutputChoice),
+    Idle {
+        output: OutputChoice,
+        monitoring: MonitoringSettings,
+    },
 }
 
 struct PendingEffects {
@@ -2740,6 +2932,27 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         self.open_stream(request, Some(Arc::clone(plan)), config, recording, read)
     }
 
+    fn take_idle_graphs(
+        &mut self,
+        plan: &Arrangement,
+        output: &OutputChoice,
+    ) -> Option<EffectGraphs> {
+        // apply() already discarded idle graphs with stale monitoring settings.
+        self.idle_effects
+            .take_if(|idle| {
+                idle.arrangement.controls.layout.id == plan.controls.layout.id
+                    && idle.output == *output
+            })
+            .map(|idle| idle.graphs)
+    }
+
+    fn preparing_idle(&self, output: &OutputChoice, settings: MonitoringSettings) -> bool {
+        self.pending_effects.as_ref().is_some_and(|pending| {
+            matches!(&pending.destination, EffectsDestination::Idle { output: pending_output, monitoring }
+                if pending_output == output && *monitoring == settings)
+        })
+    }
+
     fn open_stream(
         &mut self,
         request: &Request,
@@ -2751,14 +2964,19 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         let mut graphs = EffectGraphs::default();
         if let Some(plan) = &arrangement {
             let device_frames = self.device_frames(&config.choice);
-            if self.idle_effects.as_ref().is_some_and(|idle| {
-                Arc::ptr_eq(&idle.arrangement, plan)
-                    && idle.output == config.choice
-                    && idle.monitoring == request.monitoring
-            }) {
-                if let Some(idle) = self.idle_effects.take() {
-                    graphs = idle.graphs;
-                }
+            if let Some(idle) = self.take_idle_graphs(plan, &config.choice) {
+                graphs = idle;
+            } else if self.preparing_idle(&config.choice, request.monitoring) {
+                // Play can arrive while an editor's graph is still being prepared.
+                // Make that same result the stream's graph rather than spawning a second host.
+                self.pending_effects.as_mut().unwrap().destination =
+                    EffectsDestination::Open(Box::new(OpenStream {
+                        arrangement,
+                        config,
+                        recording,
+                        read,
+                    }));
+                return Ok(());
             } else if plan.effects_empty() {
                 graphs = EffectGraphs::new(
                     None,
@@ -2915,7 +3133,10 @@ impl<B: OutputBackend + InputBackend> Control<B> {
     }
 
     fn open_midi_monitor(&mut self, request: &Request) {
-        if self.active.is_some()
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.arrangement.is_some())
             || self.pending_effects.is_some()
             || self.status.last_error.is_some()
             || request.recording.is_some()
@@ -2927,6 +3148,11 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         let Some(plan) = &request.plan else {
             return;
         };
+        // A standalone preview stream has no MIDI renderer. Replace it only when monitoring
+        // was explicitly requested, not just to hear another preview.
+        if self.active.is_some() {
+            self.close_stream();
+        }
         let output = self
             .status
             .selected
@@ -3014,10 +3240,9 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                     || self.midi.active_route().is_some_and(|route| route.monitor);
                 if open.read.is_none()
                     && !monitor
-                    && !request
-                        .preview
-                        .as_ref()
-                        .is_some_and(|preview| preview.playing)
+                    && !request.preview.as_ref().is_some_and(|preview| {
+                        preview.playing && preview.generation == self.signals.preview.generation()
+                    })
                 {
                     return;
                 }
@@ -3027,44 +3252,48 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                     if let Some(recording) = &request.recording {
                         recording.run.fail(StopCause::Output, &error);
                     }
-                    if let Some(preview) = &request.preview {
+                    if let Some(preview) = request
+                        .preview
+                        .as_ref()
+                        .filter(|preview| preview.generation == self.signals.preview.generation())
+                    {
                         self.status.preview = Some(preview.failed(error.clone()));
                     }
                     self.fault(request.epoch, error.into());
                 }
             }
-            EffectsDestination::Read(mut read) => match result {
+            EffectsDestination::Read(read) => match result {
                 Ok(graphs) if self.signals.can_read(request.epoch) => {
-                    let latency = graphs.latency();
-                    if latency != 0 {
-                        read.end = ReadEnd::Until(read.plan.end.saturating_add(latency));
-                    }
-                    read.routing = Some(graphs);
-                    self.disk
-                        .publish(|update| update.request = Some(Some(DiskRead::Song(read))));
+                    self.install_fx_read(read, graphs);
                 }
                 Ok(_) => {}
                 Err(error) => {
                     self.fault(request.epoch, error.into());
                 }
             },
-            EffectsDestination::Idle(output) => {
+            EffectsDestination::Idle { output, monitoring } => {
                 if let Some(plan) = &request.plan {
                     match result {
                         Ok(graphs) => {
                             self.idle_effects = Some(IdleEffects {
                                 arrangement: Arc::clone(plan),
                                 output,
-                                monitoring: request.monitoring,
+                                monitoring,
                                 graphs,
                             })
                         }
                         Err(error) => {
                             let mut editor = plan.editor.lock().unwrap_or_else(|e| e.into_inner());
-                            editor
-                                .pending
-                                .retain(|action| !matches!(action, EditorAction::Open(..)));
-                            self.editor_error = Some((plan.controls.layout.id, error.into()));
+                            let reason: Arc<str> = error.into();
+                            editor.pending.retain(|action| {
+                                if let EditorAction::Open(_, _, receipt) = action {
+                                    let _ = receipt.send(Err(reason.clone()));
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                            self.editor_error = Some((plan.controls.layout.id, reason));
                         }
                     }
                 }
@@ -3073,9 +3302,8 @@ impl<B: OutputBackend + InputBackend> Control<B> {
     }
 
     fn apply(&mut self, request: &Request) {
-        if self.preparing.as_ref().is_some_and(|preparing| {
-            self.signals.state().0 != preparing.epoch
-                || request.epoch != preparing.epoch
+        if let Some(preparing) = &mut self.preparing {
+            let stale = self.signals.state().0 != request.epoch
                 || request
                     .plan
                     .as_ref()
@@ -3084,10 +3312,18 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 || request
                     .recording
                     .as_ref()
-                    .is_some_and(|recording| recording.run.cause().is_some())
-        }) {
-            self.preparing = None;
-            self.pending_effects = None;
+                    .is_some_and(|recording| recording.run.cause().is_some());
+            let idle_matches = self.pending_effects.as_ref().is_some_and(|pending| {
+                matches!(&pending.destination, EffectsDestination::Idle { output, monitoring }
+                    if request.output.as_deref().or(self.status.selected.as_ref()) == Some(output)
+                        && *monitoring == request.monitoring)
+            });
+            if stale || preparing.epoch != request.epoch && !idle_matches {
+                self.preparing = None;
+                self.pending_effects = None;
+            } else {
+                preparing.epoch = request.epoch;
+            }
         }
         let stale_idle =
             self.idle_effects.as_ref().is_some_and(|idle| {
@@ -3145,7 +3381,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             && preview.playing
             && previous.is_none_or(PreviewStatus::is_active)
         {
-            let opened = self.open_preview_output(request, preview.rate_hz);
+            let opened = self.open_preview_output(request, preview);
             if let Err(error) = opened {
                 self.fault(request.epoch, error.as_str().into());
                 self.status.preview = Some(preview.failed(error));
@@ -3173,7 +3409,11 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         }
     }
 
-    fn open_preview_output(&mut self, request: &Request, rate_hz: u32) -> Result<(), String> {
+    fn open_preview_output(
+        &mut self,
+        request: &Request,
+        preview: &PreviewRequest,
+    ) -> Result<(), String> {
         if let Some(error) = &self.status.last_error {
             return Err(error.to_string());
         }
@@ -3181,11 +3421,16 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             .status
             .selected
             .as_ref()
-            .filter(|choice| choice.rate_hz == rate_hz)
-            .ok_or("Select an audio output before previewing files.")?;
+            .filter(|choice| choice.rate_hz == preview.rate_hz)
+            .ok_or("Select an audio output before starting a preview.")?;
         let output =
             resolve_output(&self.status.catalog, choice).map_err(|error| error.to_string())?;
-        self.open_stream(request, request.plan.clone(), output, None, None)
+        let arrangement = if matches!(&preview.source, PreviewSource::Wav(_)) {
+            request.plan.clone()
+        } else {
+            None
+        };
+        self.open_stream(request, arrangement, output, None, None)
     }
 
     fn apply_request(&mut self, request: &Request) {
@@ -3322,22 +3567,29 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 .arrangement
                 .as_ref()
                 .is_some_and(|current| current.controls.layout.id == plan.controls.layout.id);
-            let rate_hz = active.config.choice.rate_hz;
+            let output = active.config.choice.clone();
             let frames = active
                 .device
                 .telemetry
                 .frames()
                 .or(active.device.estimated_frames)
                 .unwrap_or(256);
-            match self.read(request, plan, rate_hz) {
+            match self.read(request, plan, output.rate_hz) {
                 Some(read) if !same_layout => {
-                    self.queue_effects(
-                        request,
-                        Arc::clone(plan),
-                        rate_hz,
-                        frames,
-                        EffectsDestination::Read(read),
-                    );
+                    if let Some(graphs) = self.take_idle_graphs(plan, &output) {
+                        self.install_fx_read(read, graphs);
+                    } else if self.preparing_idle(&output, request.monitoring) {
+                        self.pending_effects.as_mut().unwrap().destination =
+                            EffectsDestination::Read(read);
+                    } else {
+                        self.queue_effects(
+                            request,
+                            Arc::clone(plan),
+                            output.rate_hz,
+                            frames,
+                            EffectsDestination::Read(read),
+                        );
+                    }
                 }
                 read => self
                     .disk
@@ -3371,6 +3623,16 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 }
             }
         }
+    }
+
+    fn install_fx_read(&self, mut read: ReadRequest, graphs: EffectGraphs) {
+        let latency = graphs.latency();
+        if latency != 0 {
+            read.end = ReadEnd::Until(read.plan.end.saturating_add(latency));
+        }
+        read.routing = Some(graphs);
+        self.disk
+            .publish(|update| update.request = Some(Some(DiskRead::Song(read))));
     }
 
     fn retain_media(&mut self, request: &Request) {
@@ -3448,11 +3710,35 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 .pop_front();
             let Some(action) = action else { break };
             match action {
-                EditorAction::Open(device, tag) => {
+                EditorAction::Open(device, tag, receipt) => {
                     let result = (|| -> Result<bool, String> {
-                        // Telemetry can still reference editors after a stream closes.
-                        // Only a live stream or a retained idle graph owns the instances.
-                        if self.active.is_none() && self.idle_effects.is_none() {
+                        // A candidate's telemetry is populated before its page is audible.
+                        // Do not open an editor until the requested graph actually owns the slot.
+                        let layout = plan.controls.layout.id;
+                        let active_layout = self
+                            .active
+                            .as_ref()
+                            .and_then(|active| active.arrangement.as_ref())
+                            .map(|active| active.controls.layout.id);
+                        if self.active.is_some() && active_layout != Some(layout) {
+                            if request.playing {
+                                if self.signals.arrangement.load(Acquire) == layout
+                                    || self.pending_effects.is_some()
+                                {
+                                    return Ok(false);
+                                }
+                                return Err(
+                                    "The Audio Unit graph is not ready. Retry the slot.".to_owned()
+                                );
+                            }
+                            if request.audition.is_some() {
+                                return Err(
+                                    "Close the comparison before opening an Audio Unit editor."
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                        if active_layout != Some(layout) && self.idle_effects.is_none() {
                             if self.pending_effects.is_none() {
                                 let output = self.status.selected.clone().ok_or(
                                     "Select an output before opening an Audio Unit editor.",
@@ -3465,7 +3751,10 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                                     Arc::clone(plan),
                                     output.rate_hz,
                                     frames,
-                                    EffectsDestination::Idle(output),
+                                    EffectsDestination::Idle {
+                                        output,
+                                        monitoring: request.monitoring,
+                                    },
                                 );
                             }
                             return Ok(false);
@@ -3486,7 +3775,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                             },
                         )?;
                         editor
-                            .submit(EditorAction::Open(device, tag))
+                            .submit(EditorAction::Open(device, tag, receipt.clone()))
                             .map_err(str::to_owned)?;
                         Ok(true)
                     })();
@@ -3495,22 +3784,42 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                             .lock()
                             .unwrap_or_else(|error| error.into_inner())
                             .pending
-                            .push_front(EditorAction::Open(device, tag));
+                            .push_front(EditorAction::Open(device, tag, receipt));
                         break;
                     }
-                    self.editor_error = result
-                        .err()
-                        .map(|error| (plan.controls.layout.id, error.into()));
+                    self.editor_error = result.err().map(|error| {
+                        let reason: Arc<str> = error.into();
+                        let _ = receipt.send(Err(reason.clone()));
+                        (plan.controls.layout.id, reason)
+                    });
                 }
-                EditorAction::Close(device) => {
-                    let result = plan
+                EditorAction::Close(device, serial) => {
+                    let editor = plan
                         .editors()
-                        .iter()
-                        .find(|editor| editor.contains(device))
-                        .map(|editor| editor.submit(EditorAction::Close(device)));
-                    self.editor_error = result
-                        .and_then(Result::err)
-                        .map(|error| (plan.controls.layout.id, error.into()));
+                        .into_iter()
+                        .find(|editor| editor.contains(device));
+                    if let Some(serial) = serial {
+                        let result = editor
+                            .ok_or("The Audio Unit changed before its editor could close.")
+                            .and_then(|editor| {
+                                editor.submit(EditorAction::Close(device, Some(serial)))?;
+                                Ok(editor)
+                            });
+                        let mut commands = plan
+                            .editor
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        match result {
+                            Ok(editor) => commands.flush = Some((serial, vec![editor])),
+                            Err(error) => commands.error = Some((serial, error.into())),
+                        }
+                    } else {
+                        self.editor_error = editor
+                            .and_then(|editor| {
+                                editor.submit(EditorAction::Close(device, None)).err()
+                            })
+                            .map(|error| (plan.controls.layout.id, error.into()));
+                    }
                 }
                 EditorAction::Flush(serial) => {
                     let editors = plan.editors();
@@ -3571,10 +3880,14 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         });
         self.status.low_latency_instruments = request.monitoring.instruments;
         let active = self
-            .active
+            .idle_effects
             .as_ref()
-            .and_then(|active| active.arrangement.as_ref())
-            .or_else(|| self.idle_effects.as_ref().map(|idle| &idle.arrangement));
+            .map(|idle| &idle.arrangement)
+            .or_else(|| {
+                self.active
+                    .as_ref()
+                    .and_then(|active| active.arrangement.as_ref())
+            });
         if let Some(plan) = active {
             let telemetry = plan.fx.lock().unwrap_or_else(|error| error.into_inner());
             self.status.effects_latency_frames = telemetry.latency;
@@ -3615,7 +3928,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 .filter_map(|fault| fault.editor.as_ref())
                 .map(|editor| editor.sequence())
                 .sum();
-            let slots = routing.inserts().map(|insert| {
+            let slots = routing.devices().map(|insert| {
                 let state = if insert.bypassed {
                     EffectSlotState::Bypassed
                 } else if telemetry.error.is_some() {
@@ -3937,6 +4250,9 @@ fn control_main(
 mod midi_record_tests;
 
 #[cfg(test)]
+mod note_preview_tests;
+
+#[cfg(test)]
 mod record_tests;
 
 #[cfg(test)]
@@ -4215,7 +4531,7 @@ mod tests {
         let fault = Arc::new(FxFault::new(
             "Fixture".into(),
             Arc::from([device]),
-            false,
+            crate::routing::ChainRole::Insert,
             Some(true),
         ));
         fault
@@ -4244,6 +4560,164 @@ mod tests {
         );
         driver.render(&mut out, 2);
         pair(&out[510..], [0.25 + 0.25 * 10_f32.powf(-12. / 20.); 2]);
+    }
+
+    #[test]
+    fn au_instrument_editor_state_sync_survives_a_failed_native_mirror() {
+        use foil_project::session::{
+            DeviceId,
+            routing::{AuKey, AuState},
+        };
+
+        let mut plan = session(1, 24_000, SourceChannels::Stereo);
+        plan.tracks.push(TrackPlan {
+            id: 801,
+            kind: crate::TrackKind::Instrument,
+            clips: Vec::new(),
+        });
+        plan.mix.tracks.push(TrackMix::default());
+        let device = DeviceId::AudioUnit("b2083cc5-26a5-4d55-aa1c-a5e7925a9853".parse().unwrap());
+        let state = |bytes: &'static [u8]| {
+            AuState::new(
+                AuKey::new(u32::from_be_bytes(*b"aumu"), 1, 1),
+                "Instrument",
+                1,
+                Arc::from(bytes),
+            )
+        };
+        plan.mix.tempo_bpm = Some(120);
+        plan.mix.routing.sources = vec![vec![], vec![]];
+        plan.mix.routing.instruments = vec![
+            None,
+            Some(crate::routing::Insert {
+                device,
+                unit: state(b"before"),
+                bypassed: false,
+            }),
+        ];
+        let mut mix = plan.mix.clone();
+        let (mut driver, _) = driver(plan, |_, _, _| [0.25; 2], 1);
+        let arrangement = Arc::clone(driver.engine.client.request.plan.as_ref().unwrap());
+        let instrument = |primary| {
+            Arc::new(FxFault::new(
+                "Instrument".into(),
+                Arc::from([device]),
+                crate::routing::ChainRole::Instrument,
+                Some(primary),
+            ))
+        };
+        let primary = instrument(true);
+        let mirror = instrument(false);
+        primary
+            .editor
+            .as_ref()
+            .unwrap()
+            .acknowledge_state(device, Arc::from(&b"after"[..]));
+        mirror.fail(EffectFailureKind::Render, "Mirror stopped".into());
+        arrangement
+            .fx
+            .lock()
+            .unwrap()
+            .chains
+            .extend([Arc::clone(&primary), Arc::clone(&mirror)]);
+
+        mix.routing.instruments[1].as_mut().unwrap().unit = state(b"after");
+        driver.sync_mix(&mix, None).unwrap();
+        assert!(Arc::ptr_eq(
+            driver.engine.client.request.plan.as_ref().unwrap(),
+            &arrangement
+        ));
+        assert!(arrangement.routing.lock().unwrap().same_graph(&mix.routing));
+        assert!(!primary.is_stopped());
+        assert_eq!(mirror.status().error.as_deref(), Some("Mirror stopped"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn au_instrument_arrangement_swap_and_undo_keep_the_loop_and_unrelated_audio() {
+        use foil_project::session::{
+            DeviceId,
+            routing::{AuKey, AuState},
+        };
+
+        let initial = session(1, 3, SourceChannels::Stereo);
+        let mut with_au = initial.clone();
+        with_au.structure.structure_revision += 1;
+        with_au.mix.structure = with_au.structure;
+        with_au.tracks.push(TrackPlan {
+            id: 801,
+            kind: crate::TrackKind::Instrument,
+            clips: Vec::new(),
+        });
+        with_au.mix.tracks.push(TrackMix::default());
+        with_au.mix.tempo_bpm = Some(120);
+        with_au.mix.routing.sources = vec![vec![], vec![]];
+        let device = DeviceId::AudioUnit("daae03be-195f-4057-91af-501fb9176623".parse().unwrap());
+        with_au.mix.routing.instruments = vec![
+            None,
+            Some(crate::routing::Insert {
+                device,
+                unit: AuState::new(
+                    AuKey::new(u32::from_be_bytes(*b"aumu"), 1, 1),
+                    "Unavailable instrument",
+                    1,
+                    Arc::from([]),
+                ),
+                bypassed: false,
+            }),
+        ];
+
+        let waveform = |_: u64, frame: u64, _: u32| [0.125 + frame as f32 / 16., 0.];
+        let mut undo = initial.clone();
+        undo.structure.structure_revision += 2;
+        undo.mix.structure = undo.structure;
+        let (mut driver, _) = driver(initial, waveform, 1);
+        driver.set_loop(0..3 * FRAME).unwrap();
+        driver.play().unwrap();
+        pump(&mut driver);
+        let mut out = [0.; 128 * 2];
+        driver.render(&mut out, 2);
+        let epoch = driver.poll().epoch;
+        let mut position = 128;
+        for (plan, has_au) in [(with_au, true), (undo, false)] {
+            let structure = plan.structure;
+            let loop_range = driver.engine.client.request.loop_range.clone();
+            driver
+                .engine
+                .client
+                .set_plan(
+                    plan,
+                    Arc::clone(&driver.opener),
+                    InstallMode::Arrangement(loop_range),
+                )
+                .unwrap();
+            driver.engine.publish();
+            for _ in 0..(PAGE_COUNT + 2) * PAGE_FRAMES / 128 {
+                pump(&mut driver);
+                driver.render(&mut out, 2);
+                for stereo in out.as_chunks::<2>().0 {
+                    pair(stereo, waveform(1, position % 3, HZ));
+                    position += 1;
+                }
+                if driver.poll().structure == Some(structure) {
+                    break;
+                }
+            }
+            let status = driver.poll();
+            assert_eq!(status.structure, Some(structure));
+            assert_eq!(status.position_frames, Some(position % 3));
+            assert_eq!(status.epoch, epoch);
+            assert_eq!(status.state, PlaybackState::Playing);
+            assert_eq!(
+                status
+                    .effect_slots
+                    .iter()
+                    .find(|slot| slot.device == device)
+                    .map(|slot| slot.state),
+                has_au.then_some(EffectSlotState::Failed)
+            );
+        }
+        assert_eq!(driver.output.output_starts(), 1);
     }
 
     #[test]

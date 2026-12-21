@@ -1,4 +1,4 @@
-use super::{EffectCollection, EffectKey, FoilApp, effect_type_label, m};
+use super::{AuKeyId, EffectCollection, FoilApp, effect_type_label, m};
 use crate::{
     app_assets::StudioIcon,
     browser::{BrowserTab, browser_bar, button, column},
@@ -104,7 +104,7 @@ impl FoilApp {
 
     pub(super) fn toggle_effect_favorite(
         &mut self,
-        key: EffectKey,
+        key: AuKeyId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {

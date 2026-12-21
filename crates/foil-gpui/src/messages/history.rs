@@ -378,6 +378,10 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 RoutingAction::Insert => Message::new("Add insert", "인서트 추가"),
                 RoutingAction::Remove => Message::new("Remove insert", "인서트 제거"),
                 RoutingAction::Move => Message::new("Move insert", "인서트 이동"),
+                RoutingAction::SetInstrument => Message::new("Change instrument", "악기 교체"),
+                RoutingAction::State if delta.is_instrument_state() => {
+                    Message::new("Edit instrument settings", "악기 설정 편집")
+                }
                 RoutingAction::State => Message::new("Edit insert settings", "인서트 설정 편집"),
                 RoutingAction::AddReturn => Message::new("Add FX return", "FX 리턴 추가"),
                 RoutingAction::RemoveReturn => Message::new("Remove FX return", "FX 리턴 제거"),

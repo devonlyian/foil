@@ -9,6 +9,7 @@ use crate::{
     messages::{self as m, browser as copy},
     theme::{BAR_CAPTION_SIZE, BODY_SIZE, BROWSER_TITLE_SIZE, LABEL_SIZE, palette, unit},
 };
+use foil_audio::au::{Cancellation, ComponentDescription};
 use foil_project::session::{Session, midi::PIANO_NAME};
 use gpui_kit::{
     component::{
@@ -27,6 +28,7 @@ use collection::Catalogue;
 
 mod effects;
 mod files;
+mod instruments;
 use effects::Effects;
 pub(crate) use effects::{EffectDestination, EffectDrag};
 use files::Files;
@@ -169,7 +171,7 @@ actions!(
         LastFile,
         OpenFile,
         PlaceFile,
-        InsertPiano,
+        InsertInstrument,
         InsertEffect,
         CloseSearch
     ]
@@ -188,7 +190,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("home", FirstFile, Some("FoilFileList")),
         KeyBinding::new("end", LastFile, Some("FoilFileList")),
         KeyBinding::new("enter", OpenFile, Some("FoilFileList")),
-        KeyBinding::new("enter", InsertPiano, Some("FoilBrowserPiano")),
+        KeyBinding::new("enter", InsertInstrument, Some("FoilBrowserInstrument")),
         KeyBinding::new("enter", InsertEffect, Some("FoilBrowserEffect")),
         KeyBinding::new("escape", CloseSearch, Some("FoilBrowserSearch")),
         KeyBinding::new("escape", CloseSearch, Some("FoilBrowserSearch > Input")),
@@ -328,8 +330,38 @@ impl TabState {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct InstrumentDrag;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct AuKeyId(pub(crate) ComponentDescription, pub(crate) u32);
+
+impl AuKeyId {
+    pub(crate) fn id(self) -> SharedString {
+        let Self(desc, version) = self;
+        format!(
+            "au-{:08x}-{:08x}-{:08x}-{version}",
+            desc.component_type, desc.subtype, desc.manufacturer
+        )
+        .into()
+    }
+}
+
+struct AuRequest {
+    serial: u64,
+    cancel: Cancellation,
+    _task: Task<()>,
+}
+
+impl Drop for AuRequest {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InstrumentDrag {
+    pub(crate) key: Option<AuKeyId>,
+    pub(crate) name: SharedString,
+    pub(crate) stamp: (u64, u64),
+}
 
 impl Render for InstrumentDrag {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -339,7 +371,7 @@ impl Render for InstrumentDrag {
             .h_6()
             .bg(p.control)
             .text_color(p.text)
-            .child(PIANO_NAME)
+            .child(self.name.clone())
     }
 }
 
@@ -349,7 +381,7 @@ pub(crate) struct BrowserState {
     tabs: [TabState; 4],
     home_focus: FocusHandle,
     search_focus: FocusHandle,
-    piano_focus: FocusHandle,
+    instruments: instruments::Instruments,
     effect_focus: FocusHandle,
     catalogue: Catalogue,
     files: Files,
@@ -419,7 +451,7 @@ impl BrowserState {
             tabs,
             home_focus: cx.focus_handle().tab_stop(true),
             search_focus: cx.focus_handle().tab_stop(true),
-            piano_focus: cx.focus_handle().tab_stop(true),
+            instruments: instruments::Instruments::new(cx),
             effect_focus: cx.focus_handle().tab_stop(true),
             catalogue: Catalogue::default(),
             files: Files::new(window, cx),
@@ -439,7 +471,8 @@ impl BrowserState {
     }
 
     pub(crate) fn reconcile(&mut self, session: &Session) {
-        self.catalogue.reconcile(session, &mut self.tabs);
+        self.catalogue
+            .reconcile(session, &mut self.tabs, &self.instruments.entries);
     }
 
     fn search_visible(&self, tab: BrowserTab) -> bool {
@@ -450,6 +483,9 @@ impl BrowserState {
     }
 
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
+        if self.active == BrowserTab::Instruments && self.instruments.focus_choice(window, cx) {
+            return;
+        }
         if self.active == BrowserTab::Home {
             self.home_focus.focus(window, cx);
         } else if self.search_visible(self.active) {
@@ -482,6 +518,9 @@ impl FoilApp {
             if self.browser.active == BrowserTab::Effects {
                 self.hide_effects();
             }
+            if self.browser.active == BrowserTab::Instruments {
+                self.hide_instruments();
+            }
             self.browser.active = tab;
             if tab != BrowserTab::Home {
                 self.browser.input = self.browser.tabs[tab as usize].input.clone();
@@ -494,6 +533,7 @@ impl FoilApp {
         if self.panels.side == Some(Side::Browser) {
             self.hide_browser_files(cx);
             self.hide_effects();
+            self.hide_instruments();
             self.panels.set_side(self.previous_side);
         }
         self.panels.arrange();
@@ -540,12 +580,13 @@ impl FoilApp {
             .min_h_0()
             .text_color(p.text)
             .text_size(BODY_SIZE);
+        let presets = active == BrowserTab::Instruments && self.browser.instruments.presets();
         if active == BrowserTab::Home {
             panel = panel.child(self.browser_home_search(cx));
-        } else if !active.sort_modes().is_empty() {
+        } else if !presets && !active.sort_modes().is_empty() {
             panel = panel.child(self.browser_sort_row(active, cx));
         }
-        if active != BrowserTab::Files && self.browser.search_visible(active) {
+        if !presets && active != BrowserTab::Files && self.browser.search_visible(active) {
             panel = panel.child(self.browser_search(active, cx));
         }
         let return_button = button("return-timeline", m::RETURN_TIMELINE.text(cx))

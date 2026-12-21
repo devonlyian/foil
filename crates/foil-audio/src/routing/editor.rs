@@ -6,6 +6,7 @@ use std::{
             AtomicBool, AtomicU64,
             Ordering::{Acquire, Relaxed, Release},
         },
+        mpsc::Sender,
     },
 };
 
@@ -40,6 +41,7 @@ pub enum EffectFailureKind {
     Crash,
     Render,
     Deadline,
+    InstrumentOverflow,
 }
 
 impl From<&Error> for EffectFailureKind {
@@ -74,8 +76,8 @@ pub(crate) struct EditorTag {
 }
 
 pub(crate) enum EditorAction {
-    Open(DeviceId, EditorTag),
-    Close(DeviceId),
+    Open(DeviceId, EditorTag, Sender<Result<(), Arc<str>>>),
+    Close(DeviceId, Option<u64>),
     Flush(u64),
     Restore(DeviceId, Arc<[u8]>),
 }
@@ -137,7 +139,7 @@ impl EditorControl {
         if self.stopped.load(Acquire) {
             return Err("The Audio Unit editor stopped responding.");
         }
-        if let EditorAction::Open(_, tag) = &action {
+        if let EditorAction::Open(_, tag, _) = &action {
             self.update_revision(tag.revision);
         }
         self.with(|state| {
@@ -158,7 +160,7 @@ impl EditorControl {
             state
                 .flush
                 .as_ref()
-                .filter(|(completed, _)| *completed >= serial)
+                .filter(|(completed, _)| *completed == serial)
                 .map(|(_, result)| result.clone())
         })
         .or_else(|| {
@@ -212,10 +214,16 @@ impl EditorControl {
     }
 }
 
+struct Watch {
+    tag: EditorTag,
+    receipt: Sender<Result<(), Arc<str>>>,
+    captured: bool,
+}
+
 pub(crate) struct EditorWorker {
     control: Arc<EditorControl>,
     host: ChainEditor,
-    watch: Vec<Option<EditorTag>>,
+    watch: Vec<Option<Watch>>,
     latency: Vec<f64>,
 }
 
@@ -225,99 +233,175 @@ impl EditorWorker {
         Self {
             control,
             host,
-            watch: vec![None; len],
+            watch: (0..len).map(|_| None).collect(),
             latency: units.iter().map(|unit| unit.latency_seconds).collect(),
         }
     }
 
-    pub fn pump(&mut self) -> bool {
+    pub fn pump(&mut self, fault: &super::Fault) -> bool {
         if let Some(action) = self.control.with(|state| state.pending.pop_front()) {
             let result = match &action {
-                EditorAction::Open(device, tag) => {
+                EditorAction::Open(device, tag, receipt) => {
                     let index = self.control.devices.iter().position(|id| id == device);
                     index.map_or(Ok(()), |i| {
                         self.host.open_editor(i).map(|()| {
-                            self.watch[i] = Some(*tag);
+                            self.watch[i] = Some(Watch {
+                                tag: *tag,
+                                receipt: receipt.clone(),
+                                captured: false,
+                            });
                         })
                     })
                 }
-                EditorAction::Close(device) => {
+                EditorAction::Close(device, _) => {
                     let index = self.control.devices.iter().position(|id| id == device);
                     index.map_or(Ok(()), |i| {
-                        self.host.close_editor(i).map(|()| {
-                            self.control.with(|state| state.open[i] = false);
-                        })
+                        self.host.close_editor(i)?;
+                        self.drain_host_events()?;
+                        self.watch[i] = None;
+                        Ok(())
                     })
                 }
                 EditorAction::Restore(device, state) => {
                     let index = self.control.devices.iter().position(|id| id == device);
-                    index.map_or(Ok(()), |i| self.host.set_state(i, state).map(|_| ()))
+                    index.map_or(Ok(()), |i| {
+                        let timing = self.host.set_state(i, state)?;
+                        if fault.is_instrument_mirror() && timing.latency_seconds != self.latency[i]
+                        {
+                            return Err(Error::Invalid(
+                                "Native Direct instrument latency changed. Retry the instrument.",
+                            ));
+                        }
+                        Ok(())
+                    })
                 }
-                EditorAction::Flush(_) => self.host.flush().and_then(|()| {
-                    while self.read_event()? {}
-                    Ok(())
-                }),
+                EditorAction::Flush(_) => self.host.flush().and_then(|()| self.drain_host_events()),
             };
-            self.control.with(|state| match action {
-                EditorAction::Flush(serial) => {
-                    state.flush = Some((serial, result.map_err(|error| error.to_string().into())));
+            if matches!(&action, EditorAction::Restore(..))
+                && fault.is_instrument_mirror()
+                && let Err(error) = &result
+            {
+                fault.fail(error.into(), error.to_string());
+            }
+            self.control.with(|state| {
+                match action {
+                    EditorAction::Flush(serial) => {
+                        state.flush =
+                            Some((serial, result.map_err(|error| error.to_string().into())));
+                    }
+                    EditorAction::Close(device, serial) => {
+                        if result.is_ok()
+                            && let Some(i) =
+                                self.control.devices.iter().position(|id| *id == device)
+                        {
+                            state.open[i] = false;
+                        }
+                        state.error = result
+                            .err()
+                            .map(|error| (Some(device), (&error).into(), error.to_string().into()));
+                        if let Some(serial) = serial {
+                            state.flush = Some((
+                                serial,
+                                state
+                                    .error
+                                    .as_ref()
+                                    .map_or(Ok(()), |(_, _, reason)| Err(Arc::clone(reason))),
+                            ));
+                        }
+                    }
+                    EditorAction::Open(device, _, receipt) => {
+                        state.error = result.err().map(|error| {
+                            let reason: Arc<str> = error.to_string().into();
+                            // A rejected request cannot open a panel. Loss of its reply
+                            // cannot prove that and must leave the capture guard intact.
+                            if matches!(error, Error::Unit { .. }) {
+                                let _ = receipt.send(Err(reason.clone()));
+                            }
+                            (Some(device), (&error).into(), reason)
+                        });
+                    }
+                    EditorAction::Restore(device, _) => {
+                        state.error = result
+                            .err()
+                            .map(|error| (Some(device), (&error).into(), error.to_string().into()));
+                    }
                 }
-                EditorAction::Open(device, _)
-                | EditorAction::Close(device)
-                | EditorAction::Restore(device, _) => {
-                    state.error = result
-                        .err()
-                        .map(|error| (Some(device), (&error).into(), error.to_string().into()));
-                }
+                self.control.sequence.fetch_add(1, Release);
             });
-            self.control.sequence.fetch_add(1, Release);
             return true;
         }
         if self.watch.iter().all(Option::is_none) {
             return false;
         }
-        match self.read_event() {
+        let capture_failed = match self.read_event() {
             Ok(true) => return true,
-            Ok(false) => {}
+            Ok(false) => false,
             Err(error) => {
-                self.control.with(|state| {
-                    state.error = Some((None, (&error).into(), error.to_string().into()))
-                });
+                self.record_error(None, &error);
+                true
             }
-        }
-        for (i, watch) in self.watch.iter_mut().enumerate() {
-            if watch.is_none() {
+        };
+        for i in 0..self.watch.len() {
+            if self.watch[i].is_none() {
                 continue;
             }
             let error = match self.host.panel(i) {
                 Ok(EditorPanel::Pending) => continue,
                 Ok(EditorPanel::Open) => {
                     // Publish the AppKit completion, not the IPC acknowledgment.
-                    if self
-                        .control
-                        .with(|state| !std::mem::replace(&mut state.open[i], true))
-                    {
-                        self.control.sequence.fetch_add(1, Release);
-                    }
+                    self.control.with(|state| {
+                        if !std::mem::replace(&mut state.open[i], true) {
+                            self.control.sequence.fetch_add(1, Release);
+                        }
+                    });
                     continue;
                 }
-                Ok(EditorPanel::Closed) => None,
+                Ok(EditorPanel::Closed) => {
+                    // A close can race the initial read above. Capture the last gesture
+                    // before clearing the watch that associates its event with this editor.
+                    if let Err(error) = self.drain_host_events() {
+                        self.record_error(Some(self.control.devices[i]), &error);
+                        continue;
+                    }
+                    None
+                }
                 Err(error) => Some(error),
             };
+            let watch = self.watch[i].take().expect("watched editor");
             self.control.with(|state| {
-                state.open[i] = false;
+                let was_open = std::mem::replace(&mut state.open[i], false);
                 if let Some(error) = error {
-                    state.error = Some((
-                        Some(self.control.devices[i]),
-                        (&error).into(),
-                        error.to_string().into(),
-                    ));
+                    let reason: Arc<str> = error.to_string().into();
+                    if !was_open
+                        && !watch.captured
+                        && !capture_failed
+                        && matches!(error, Error::Unit { .. })
+                    {
+                        let _ = watch.receipt.send(Err(reason.clone()));
+                    }
+                    state.error = Some((Some(self.control.devices[i]), (&error).into(), reason));
+                } else {
+                    let _ = watch.receipt.send(Ok(()));
                 }
+                self.control.sequence.fetch_add(1, Release);
             });
-            self.control.sequence.fetch_add(1, Release);
-            *watch = None;
         }
         false
+    }
+
+    fn record_error(&self, device: Option<DeviceId>, error: &Error) {
+        self.control.with(|state| {
+            let reason = Some((device, error.into(), Arc::from(error.to_string())));
+            if state.error != reason {
+                state.error = reason;
+                self.control.sequence.fetch_add(1, Release);
+            }
+        });
+    }
+
+    fn drain_host_events(&mut self) -> Result<(), Error> {
+        while self.read_event()? {}
+        Ok(())
     }
 
     fn read_event(&mut self) -> Result<bool, Error> {
@@ -329,7 +413,9 @@ impl EditorWorker {
         let Some(event) = self.host.next_state_event()? else {
             return Ok(false);
         };
-        if let Some(tag) = self.watch.get(event.unit).copied().flatten() {
+        if let Some(watch) = self.watch.get_mut(event.unit).and_then(Option::as_mut) {
+            watch.captured = true;
+            let tag = watch.tag;
             let device = self.control.devices[event.unit];
             let changed = self.latency[event.unit] != event.timing.latency_seconds;
             self.control.with(|state| {
@@ -346,9 +432,9 @@ impl EditorWorker {
                     revision: self.control.revision.load(Relaxed).max(tag.revision),
                     state: event.state,
                 });
+                self.control.sequence.fetch_add(1, Release);
             });
         }
-        self.control.sequence.fetch_add(1, Release);
         Ok(true)
     }
 }

@@ -212,27 +212,10 @@ mod tests {
     const SOURCE_LATENCY: u64 = 128;
 
     fn page(transport_loop: Option<Range<u64>>) -> Page {
-        Page {
-            epoch: 0,
-            audition: false,
-            first: 0,
-            next: 0,
-            len: 0,
-            eof: false,
-            loop_range: None,
-            tempo_bpm: Some(120),
-            song_end: 0,
-            transport_loop,
-            controls: None,
-            retired_controls: None,
-            routing: None,
-            retired_routing: None,
-            layout_change: None,
-            samples: Vec::new(),
-            auxiliary_samples: Vec::new(),
-            spans: Vec::new(),
-            span_starts: [0; crate::MAX_TRACKS + 1],
-        }
+        let mut page = Page::new();
+        page.tempo_bpm = Some(120);
+        page.transport_loop = transport_loop;
+        page
     }
 
     fn controls() -> Coefficients {
@@ -266,6 +249,7 @@ mod tests {
             controls,
             live: None,
             midi: None,
+            midi_route: None,
             suppressed: [0; 2],
             click: None,
             bpm: 120,

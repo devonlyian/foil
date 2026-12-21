@@ -124,6 +124,12 @@ pub enum ChangeId {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Instrument {
+    BuiltIn(&'static str),
+    AudioUnit { id: Uuid, name: Arc<str> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Channel {
     pub(crate) id: ChannelId,
@@ -133,7 +139,7 @@ pub struct Channel {
     pub(crate) pan: f32,
     pub(crate) sends: Arc<[(ChannelId, f32)]>,
     pub(crate) peak_dbfs: Option<f32>,
-    pub(crate) instrument: Option<&'static str>,
+    pub(crate) instrument: Option<Instrument>,
     pub(crate) overview: Vec<(f64, f64)>,
 }
 impl Channel {
@@ -175,12 +181,22 @@ impl Channel {
         self.peak_dbfs
     }
 
-    pub const fn instrument(&self) -> Option<&'static str> {
-        self.instrument
+    pub fn instrument(&self) -> Option<&str> {
+        Some(match self.instrument.as_ref()? {
+            Instrument::BuiltIn(name) => name,
+            Instrument::AudioUnit { name, .. } => name,
+        })
+    }
+
+    pub fn instrument_device(&self) -> Option<DeviceId> {
+        match self.instrument {
+            Some(Instrument::AudioUnit { id, .. }) => Some(DeviceId::AudioUnit(id)),
+            _ => None,
+        }
     }
 
     pub fn is_instrument(&self) -> bool {
-        matches!(self.id, ChannelId::Track(_)) && self.instrument == Some(PIANO_NAME)
+        matches!(self.id, ChannelId::Track(_)) && self.instrument.is_some()
     }
 
     pub fn is_audio_track(&self) -> bool {
@@ -194,8 +210,8 @@ impl Channel {
     pub fn levels(&self) -> [Option<f32>; 2] {
         [self.peak_dbfs, self.peak_dbfs.map(|db| db - 2.)]
     }
-    pub fn input(&self) -> &'static str {
-        self.instrument.unwrap_or(match self.id {
+    pub fn input(&self) -> &str {
+        self.instrument().unwrap_or(match self.id {
             ChannelId::Master => "Mix bus",
             ChannelId::Delay | ChannelId::Reverb | ChannelId::Fx(_) => "FX return",
             ChannelId::Vocal => "In 1",

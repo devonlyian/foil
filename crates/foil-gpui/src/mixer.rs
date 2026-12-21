@@ -991,6 +991,15 @@ impl FoilApp {
                         .text_color(colors.secondary)
                         .child(label),
                 )
+                .when_some(channel.instrument(), |row, name| {
+                    row.child(self.instrument_slot_button(
+                        DeviceSite::Overview,
+                        channel,
+                        name,
+                        window,
+                        cx,
+                    ))
+                })
                 .child(self.rack_count(DeviceSite::Overview, channel, false, &owner, window, cx))
                 .when(id.is_source(), |row| {
                     row.child(self.rack_count(
@@ -1011,7 +1020,7 @@ impl FoilApp {
                 .text_color(colors.secondary)
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .child(channel.input()),
+                .child(channel.input().to_owned()),
         );
         for device in channel.inserts().iter().copied() {
             route = route.child(route_arrow(colors)).child(
@@ -1241,7 +1250,11 @@ impl FoilApp {
                     .min_h_0()
                     .overflow_y_scrollbar()
                     .id("inspector-scroll")
-                    .child(self.inspector_track_settings(channel, cx).px_3().py_1())
+                    .child(
+                        self.inspector_track_settings(channel, window, cx)
+                            .px_3()
+                            .py_1(),
+                    )
                     .when(self.mixer.show_event, |body| {
                         body.child(self.inspector_event(cx).px_3().py_1())
                     })
@@ -1254,7 +1267,12 @@ impl FoilApp {
             .into_any_element()
     }
 
-    fn inspector_track_settings(&self, channel: &Channel, cx: &mut Context<Self>) -> Div {
+    fn inspector_track_settings(
+        &self,
+        channel: &Channel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let colors = palette(cx);
         let id = channel.id();
         let settings = column().flex_none().gap_2();
@@ -1262,7 +1280,11 @@ impl FoilApp {
             return settings.child(
                 row()
                     .justify_between()
-                    .child(div().text_color(colors.secondary).child(channel.input()))
+                    .child(
+                        div()
+                            .text_color(colors.secondary)
+                            .child(channel.input().to_owned()),
+                    )
                     .child(route_arrow(colors))
                     .children(self.route_destination(id, cx)),
             );
@@ -1344,14 +1366,24 @@ impl FoilApp {
                 colors,
                 false,
             ))
-            .when_some(channel.instrument(), |settings, instrument| {
-                settings.child(inspector_value(
-                    "inspector-instrument",
-                    editor::INSTRUMENT.text(cx),
-                    instrument,
-                    colors,
-                    false,
-                ))
+            .when_some(channel.instrument(), |settings, name| {
+                settings.child(
+                    row()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(colors.secondary)
+                                .child(editor::INSTRUMENT.text(cx)),
+                        )
+                        .child(self.instrument_slot_button(
+                            DeviceSite::Inspector,
+                            channel,
+                            name,
+                            window,
+                            cx,
+                        )),
+                )
             })
     }
 

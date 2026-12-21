@@ -347,6 +347,7 @@ impl FoilApp {
                 if !w.is_window_active() {
                     app.cancel_clip_gesture(cx);
                     app.cancel_piano_gesture(cx);
+                    app.stop_piano_preview(cx);
                     app.cancel_loop_drag(cx);
                     if app.adjustments.fade_drag.take().is_some() {
                         cx.notify();
@@ -501,6 +502,7 @@ impl FoilApp {
     }
 
     fn clear_song_gestures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_piano_preview(cx);
         self.cancel_clip_gesture(cx);
         self.cancel_replace(window, cx);
         self.cancel_adjustment(window, cx);
@@ -726,6 +728,7 @@ impl FoilApp {
             return;
         }
         if self.selected != id {
+            self.stop_piano_preview(cx);
             self.release_performance_notes(cx);
             self.end_adjustment_drag(window, cx);
         }
@@ -777,7 +780,9 @@ impl FoilApp {
         }
         if matches!(command, Command::Undo | Command::Redo) {
             self.after_au_flush(window, cx, move |app, result, window, cx| match result {
-                Ok(()) => app.apply_project_command(command, window, cx),
+                Ok(()) => {
+                    app.apply_project_command(command, window, cx);
+                }
                 Err(error) => app.show_au_error(error, cx),
             });
         } else {
@@ -794,8 +799,7 @@ impl FoilApp {
         if self.version_pending() || self.replacing() || self.refuse_during_recording(cx) {
             return false;
         }
-        self.apply_project_command(command, window, cx);
-        self.error.is_none()
+        self.apply_project_command(command, window, cx)
     }
 
     fn apply_project_command(
@@ -803,7 +807,7 @@ impl FoilApp {
         command: Command,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let undo = matches!(command, Command::Undo);
         let import = matches!(command, Command::Import(_));
         let relink = matches!(command, Command::RelinkMedia(_));
@@ -833,13 +837,13 @@ impl FoilApp {
                 self.error =
                     Some(m::notice!(m::mixer::routing_error, routing_error = error => ref));
                 cx.notify();
-                return;
+                return false;
             }
             if inline_error {
                 self.error =
                     Some(m::notice!(m::clip_edit::edit_error, captured_error = error => ref));
                 cx.notify();
-                return;
+                return false;
             }
             self.cancel_adjustment(window, cx);
             self.sync_audio_mix(None);
@@ -854,7 +858,7 @@ impl FoilApp {
                 self.error = Some(m::FAILED.into());
             }
             cx.notify();
-            return;
+            return false;
         }
         if revision == self.session.revision() {
             if !inline_error {
@@ -863,11 +867,12 @@ impl FoilApp {
             if had_error {
                 cx.notify();
             }
-            return;
+            return true;
         }
 
         self.finish_edit(basis, window, cx);
         self.schedule_autosave(window, cx);
+        true
     }
 
     /// Only recording results may enter while ordinary project commands are blocked.
@@ -904,6 +909,7 @@ impl FoilApp {
     }
 
     fn finish_edit(&mut self, basis: EditBasis, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_piano_preview(cx);
         self.invalidate_music_comparison(cx);
         self.cancel_clip_gesture(cx);
         self.cancel_piano_gesture(cx);
@@ -1001,7 +1007,10 @@ impl FoilApp {
                 }
             } else if let Some(track) = added_track {
                 self.select_channel(track, window, cx);
-            } else if !matches!(applied, Some(ProjectEdit::Automation(_))) {
+            } else if !matches!(applied, Some(ProjectEdit::Automation(_)))
+                && !matches!(&applied, Some(ProjectEdit::Routing(delta))
+                    if delta.action() == foil_project::session::routing::RoutingAction::SetInstrument)
+            {
                 self.reconcile_clip_selection(delta, basis.undo, lost_channel, window, cx);
             }
             self.sync_adjustments(window, cx);
@@ -1010,8 +1019,9 @@ impl FoilApp {
             }
         } else {
             self.mix_changed(window, cx);
+            self.refresh_instruments(window, cx);
         }
-        self.reconcile_piano();
+        self.reconcile_piano(cx);
         if self.document.modal() && self.missing_media_count() == 0 {
             self.close_missing_media(window, cx);
         }
@@ -1156,6 +1166,7 @@ impl FoilApp {
     ) {
         self.cancel_clip_gesture(cx);
         self.cancel_piano_gesture(cx);
+        self.stop_piano_preview(cx);
         self.takes.clear_selection();
         self.cancel_adjustment(window, cx);
         let same = self.panels.dock == Some(dock)
@@ -1457,8 +1468,8 @@ impl FoilApp {
                         .child(warning.render(cx))
                         .into_any_element()
                 }),
-            self.error
-                .as_ref()
+            self.piano_preview_feedback()
+                .or(self.error.as_ref())
                 .map(|notice| notice.render(cx))
                 .or_else(|| demo.then(|| m::VISUAL.text(cx).into()))
                 .map(|status| {
@@ -1670,6 +1681,7 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<FocusHandle> {
+        self.stop_piano_preview(cx);
         let song = prior.song;
         self.last_clips = song.clips;
         if self.session.channel(song.selected).is_some() {
@@ -1679,7 +1691,7 @@ impl FoilApp {
         self.panels = prior.panels;
         self.mixer.set_bank_start(prior.mixer_first);
         self.piano.restore_location(prior.piano);
-        self.reconcile_piano();
+        self.reconcile_piano(cx);
         self.resize_timeline(window);
         self.time.restore(song.viewport);
         self.time.restore_automation(song.automation, &self.session);
@@ -2365,6 +2377,7 @@ impl Render for FoilApp {
                 cx.listener(|a, _: &RedoEdit, w, cx| a.navigate_history(Command::Redo, w, cx)),
             )
             .on_action(cx.listener(|a, _: &Dismiss, w, cx| {
+                let stopped_note_preview = a.dismiss_piano_preview(cx);
                 if a.dismiss_channel_filter_composition(w, cx) {
                     return;
                 }
@@ -2387,10 +2400,12 @@ impl Render for FoilApp {
                     && !a.dismiss_channel_filter(w, cx)
                     && !a.cancel_import(w, cx)
                     && !a.cancel_instrument_drop(w, cx)
+                    && !a.cancel_instrument_choice(w, cx)
                     && !a.clear_drop_preview(cx)
                     && !a.dismiss_browser_preview(w, cx)
                     && !a.cancel_loop_drag(cx)
                     && !a.cancel_piano_gesture(cx)
+                    && !stopped_note_preview
                     && !a.cancel_clip_gesture(cx)
                     && !(a.layout(w).show_side
                         && a.panels.side == Some(Side::History)

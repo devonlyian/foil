@@ -5,6 +5,7 @@ mod audition;
 mod device;
 mod engine;
 mod export;
+mod instrument;
 mod midi;
 mod piano;
 mod preview;
@@ -97,7 +98,7 @@ pub(crate) enum ClipSource {
         source_start_ticks: u64,
         source_duration_ticks: u64,
     },
-    Piano(Arc<piano::PianoScore>),
+    Midi(Arc<piano::MidiScore>),
 }
 
 const INVALID_SOURCE_RANGE: &str = "A WAV clip exceeds its source range.";

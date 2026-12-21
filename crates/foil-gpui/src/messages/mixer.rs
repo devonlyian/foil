@@ -170,6 +170,14 @@ pub(crate) const EDITOR_NEEDS_OUTPUT: Message = Message::new(
 );
 pub(crate) const OPEN_EDITOR: Message = Message::new("Open editor…", "편집기 열기…");
 pub(crate) const CLOSE_EDITOR: Message = Message::new("Close editor", "편집기 닫기");
+pub(crate) const FACTORY_PRESETS: Message = Message::new("Factory presets…", "기본 프리셋…");
+pub(crate) const REPLACE_INSTRUMENT: Message = Message::new("Replace instrument…", "악기 교체…");
+pub(crate) const INSTRUMENT_FAILED: Message = Message::new("Instrument failed", "악기 오류");
+pub(crate) const INSTRUMENT_UNCHECKED: Message = Message::new("Not checked", "미확인");
+pub(crate) const INSTRUMENT_UNSUPPORTED: Message = Message::new(
+    "Audio Unit instruments aren’t supported on this platform.",
+    "이 플랫폼에서는 Audio Unit 악기를 지원하지 않습니다.",
+);
 pub(crate) const MOVE_UP: Message = Message::new("Move earlier", "앞으로 이동");
 pub(crate) const MOVE_DOWN: Message = Message::new("Move later", "뒤로 이동");
 pub(crate) const REMOVE_INSERT: Message = Message::new("Remove insert", "인서트 제거");
@@ -188,11 +196,15 @@ pub(crate) fn effect_failure(kind: foil_audio::EffectFailureKind) -> Message {
         Unavailable => Message::new("Unavailable", "사용할 수 없음"),
         Missing => Message::new("Not installed", "설치되지 않음"),
         Version => Message::new("Version mismatch", "버전 불일치"),
-        Authorization => Message::new("Awaiting authorization", "인증 대기"),
+        Authorization => Message::new("Awaiting authorization", "인증 대기 중"),
         Timeout => Message::new("Timed out", "응답 시간 초과"),
         Crash => Message::new("Host crashed", "호스트 비정상 종료"),
         Render => EFFECT_FAILED,
         Deadline => Message::new("Missed audio deadline", "오디오 처리 지연"),
+        InstrumentOverflow => Message::new(
+            "Instrument MIDI overflow. Reduce note density and retry.",
+            "악기 MIDI 처리 한도를 초과했습니다. 음표 밀도를 줄이고 다시 시도하세요.",
+        ),
     }
 }
 

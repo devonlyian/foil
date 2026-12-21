@@ -52,6 +52,10 @@ impl AuState {
         &self.name
     }
 
+    pub(super) fn shared_name(&self) -> Arc<str> {
+        Arc::clone(&self.name)
+    }
+
     pub const fn version(&self) -> u32 {
         self.version
     }
@@ -61,10 +65,21 @@ impl AuState {
     }
 
     pub(super) fn validate(&self) -> Result<(), EditError> {
-        if !matches!(&self.key.component_type.to_be_bytes(), b"aufx" | b"aumf")
-            || self.key.subtype == 0
-            || self.key.manufacturer == 0
-            || !versions::valid_name(self.name())
+        if !matches!(&self.key.component_type.to_be_bytes(), b"aufx" | b"aumf") {
+            return Err(EditError::InvalidAudioUnit);
+        }
+        self.validate_common()
+    }
+
+    pub(super) fn validate_instrument(&self) -> Result<(), EditError> {
+        if self.key.component_type.to_be_bytes() != *b"aumu" {
+            return Err(EditError::InvalidAudioUnit);
+        }
+        self.validate_common()
+    }
+
+    fn validate_common(&self) -> Result<(), EditError> {
+        if self.key.subtype == 0 || self.key.manufacturer == 0 || !versions::valid_name(self.name())
         {
             return Err(EditError::InvalidAudioUnit);
         }
@@ -128,6 +143,10 @@ pub enum RoutingOp {
         device: DeviceId,
         state: Arc<[u8]>,
     },
+    SetInstrument {
+        channel: ChannelId,
+        unit: Option<AuState>,
+    },
     AddReturn {
         source: Option<ChannelId>,
         unit: AuState,
@@ -183,6 +202,7 @@ pub enum RoutingAction {
     Remove,
     Move,
     State,
+    SetInstrument,
     AddReturn,
     RemoveReturn,
     Connect,
@@ -197,6 +217,7 @@ impl From<&RoutingOp> for RoutingAction {
             RoutingOp::Remove { .. } => Self::Remove,
             RoutingOp::Move { .. } => Self::Move,
             RoutingOp::State { .. } => Self::State,
+            RoutingOp::SetInstrument { .. } => Self::SetInstrument,
             RoutingOp::AddReturn { .. } => Self::AddReturn,
             RoutingOp::RemoveReturn(_) => Self::RemoveReturn,
             RoutingOp::Connect { .. } => Self::Connect,
@@ -226,6 +247,12 @@ pub struct RoutingDelta {
 impl RoutingDelta {
     pub const fn action(&self) -> RoutingAction {
         self.action
+    }
+
+    pub fn is_instrument_state(&self) -> bool {
+        self.action == RoutingAction::State
+            && self.device.is_some()
+            && self.channel().instrument_device() == self.device
     }
 
     pub fn channel(&self) -> &Channel {
@@ -312,21 +339,21 @@ impl Channel {
     }
 }
 
+pub(super) fn next_id(channels: &[Channel], mix: &Mix) -> Uuid {
+    loop {
+        let id = Uuid::new_v4();
+        if !mix.units.contains_key(&id) && !channels.iter().any(|row| row.id == ChannelId::Fx(id)) {
+            return id;
+        }
+    }
+}
+
 impl RoutingState {
     fn channel_index(&self, channel: ChannelId) -> Result<usize, EditError> {
         self.channels
             .iter()
             .position(|row| row.id == channel)
             .ok_or(EditError::RoutingChannel(channel))
-    }
-
-    fn next_id(&self) -> Uuid {
-        loop {
-            let id = Uuid::new_v4();
-            if !self.mix.units.contains_key(&id) && self.channel_index(ChannelId::Fx(id)).is_err() {
-                return id;
-            }
-        }
     }
 
     fn device_index(
@@ -361,7 +388,7 @@ impl RoutingState {
     }
 
     fn insert(&mut self, channel_ix: usize, index: usize, unit: AuState) -> DeviceId {
-        let id = self.next_id();
+        let id = next_id(&self.channels, &self.mix);
         let device = DeviceId::AudioUnit(id);
         let channel = &mut Arc::make_mut(&mut self.channels)[channel_ix];
         let mut inserts = channel.inserts.to_vec();
@@ -460,7 +487,14 @@ impl Session {
                 state,
             } => {
                 let channel_ix = after.channel_index(channel)?;
-                let (_, id) = after.device_index(channel_ix, device)?;
+                let id = match device {
+                    DeviceId::AudioUnit(id)
+                        if self.channels[channel_ix].instrument_device() == Some(device) =>
+                    {
+                        id
+                    }
+                    _ => after.device_index(channel_ix, device)?.1,
+                };
                 validate_state(&state)?;
                 if self.mix.units[&id].state == state {
                     return Ok(None);
@@ -468,9 +502,45 @@ impl Session {
                 Arc::make_mut(&mut after.mix)
                     .units
                     .get_mut(&id)
-                    .expect("registered insert")
+                    .expect("registered Audio Unit")
                     .state = state;
                 (channel, Some(device), None)
+            }
+            RoutingOp::SetInstrument { channel, unit } => {
+                let channel_ix = after.channel_index(channel)?;
+                let row = &self.channels[channel_ix];
+                if !row.is_instrument() {
+                    return Err(EditError::RoutingChannel(channel));
+                }
+                let previous = row.instrument_device();
+                let instrument = if let Some(unit) = unit {
+                    unit.validate_instrument()?;
+                    if previous
+                        .and_then(|device| self.au_state(device))
+                        .is_some_and(|old| {
+                            old.key == unit.key
+                                && old.version == unit.version
+                                && old.state == unit.state
+                        })
+                    {
+                        return Ok(None);
+                    }
+                    let id = next_id(&after.channels, &after.mix);
+                    let name = unit.shared_name();
+                    Arc::make_mut(&mut after.mix).units.insert(id, unit);
+                    Instrument::AudioUnit { id, name }
+                } else {
+                    if matches!(row.instrument, Some(Instrument::BuiltIn(PIANO_NAME))) {
+                        return Ok(None);
+                    }
+                    Instrument::BuiltIn(PIANO_NAME)
+                };
+                if let Some(DeviceId::AudioUnit(id)) = previous {
+                    Arc::make_mut(&mut after.mix).units.remove(&id);
+                }
+                let row = &mut Arc::make_mut(&mut after.channels)[channel_ix];
+                row.instrument = Some(instrument);
+                (channel, row.instrument_device().or(previous), None)
             }
             RoutingOp::AddReturn { source, unit } => {
                 let source_ix = source
@@ -481,10 +551,10 @@ impl Session {
                     return Err(EditError::ReturnLimit(MAX_FX_RETURNS));
                 }
                 unit.validate()?;
-                let id = ChannelId::Fx(after.next_id());
+                let id = ChannelId::Fx(next_id(&after.channels, &after.mix));
                 let index = self.channels.len() - 1;
                 Arc::make_mut(&mut after.channels)
-                    .insert(index, Channel::plain(id, Arc::clone(&unit.name)));
+                    .insert(index, Channel::plain(id, unit.shared_name()));
                 let mix = Arc::make_mut(&mut after.mix);
                 mix.values.insert(Param::Gain(id), 0.);
                 mix.values.insert(Param::Pan(id), 0.);

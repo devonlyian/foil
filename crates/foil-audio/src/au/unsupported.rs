@@ -3,7 +3,7 @@ use std::path::Path;
 
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::{Block, Error};
+use super::{Block, Error, InstrumentEvent};
 
 #[derive(Clone, Default)]
 pub struct Cancellation {}
@@ -30,7 +30,7 @@ impl EditorConnection {
 }
 
 impl Connection {
-    pub(super) fn spawn(_: u32, _: Option<&Cancellation>) -> Result<Self, Error> {
+    pub(super) fn spawn(_: u32, _: Option<&Cancellation>, _: bool) -> Result<Self, Error> {
         Err(Error::Unavailable)
     }
 
@@ -43,6 +43,15 @@ impl Connection {
     }
 
     pub(super) fn pcm(&mut self, _: Block, _: &[f32], _: &mut [f32]) -> Result<(), Error> {
+        match *self {}
+    }
+
+    pub(super) fn midi(
+        &mut self,
+        _: Block,
+        _: &[InstrumentEvent],
+        _: &mut [f32],
+    ) -> Result<(), Error> {
         match *self {}
     }
 

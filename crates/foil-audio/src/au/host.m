@@ -13,9 +13,10 @@
 #include <unistd.h>
 
 enum {
-    Control = 1, InputPCM = 2, OutputPCM = 3,
-    ControlLimit = 64 * 1024 * 1024, StateLimit = ControlLimit / 4 * 3 - 1024,
-    PCMHeader = 28, FrameLimit = 65536, ProtocolVersion = 2,
+    Control = 1, InputPCM = 2, OutputPCM = 3, InputMIDI = 4,
+    ControlLimit = 64 * 1024 * 1024, StateLimit = ControlLimit / 4 * 3 - 1024, PresetStateLimit = 32 * 1024 * 1024,
+    PCMHeader = 28, MIDIHeader = PCMHeader + 4, MIDIEventSize = 7, MIDIEventLimit = 4096,
+    FrameLimit = 65536, ProtocolVersion = 3,
 };
 static const uint64_t ExactFrameLimit = UINT64_C(1) << 53;
 
@@ -132,7 +133,7 @@ static BOOL read_description(id object, AudioComponentDescription *description) 
     if (![object isKindOfClass:NSDictionary.class]) return NO;
     uint64_t type, subtype, maker;
     if (!uint_value(object[@"component_type"], &type) ||
-        (type != kAudioUnitType_Effect && type != kAudioUnitType_MusicEffect) ||
+        (type != kAudioUnitType_Effect && type != kAudioUnitType_MusicEffect && type != kAudioUnitType_MusicDevice) ||
         !uint_value(object[@"subtype"], &subtype) || !subtype || subtype > UINT32_MAX ||
         !uint_value(object[@"manufacturer"], &maker) || !maker || maker > UINT32_MAX) return NO;
     *description = (AudioComponentDescription){(UInt32)type, (UInt32)subtype, (UInt32)maker, 0, 0};
@@ -149,18 +150,23 @@ static NSString *describe(AudioComponentDescription description) {
                                       description.componentSubType, description.componentManufacturer];
 }
 
-static NSArray *enumerate(void) {
+static void enumerate_type(OSType type, UInt32 inputChannels, NSMutableArray *items) {
     AVAudioUnitComponentManager *manager = AVAudioUnitComponentManager.sharedAudioUnitComponentManager;
+    AudioComponentDescription query = {.componentType = type};
+    for (AVAudioUnitComponent *component in [manager componentsMatchingDescription:query]) {
+        [items addObject:@{@"description": wire_description(component.audioComponentDescription),
+                           @"name": component.name ?: @"", @"manufacturer_name": component.manufacturerName ?: @"",
+                           @"version": @(component.version),
+                           @"stereo": @([component supportsNumberInputChannels:inputChannels outputChannels:2])}];
+    }
+}
+
+static NSArray *enumerate(BOOL instrument) {
     NSMutableArray *items = [NSMutableArray array];
-    const OSType types[] = {kAudioUnitType_Effect, kAudioUnitType_MusicEffect};
-    for (size_t i = 0; i < sizeof(types) / sizeof(*types); ++i) {
-        AudioComponentDescription query = {.componentType = types[i]};
-        for (AVAudioUnitComponent *component in [manager componentsMatchingDescription:query]) {
-            [items addObject:@{@"description": wire_description(component.audioComponentDescription),
-                               @"name": component.name ?: @"", @"manufacturer_name": component.manufacturerName ?: @"",
-                               @"version": @(component.version),
-                               @"stereo": @([component supportsNumberInputChannels:2 outputChannels:2])}];
-        }
+    if (instrument) enumerate_type(kAudioUnitType_MusicDevice, 0, items);
+    else {
+        enumerate_type(kAudioUnitType_Effect, 2, items);
+        enumerate_type(kAudioUnitType_MusicEffect, 2, items);
     }
     return items;
 }
@@ -288,9 +294,15 @@ static NSData *state_bytes(NSDictionary *state) {
 static void *StateObservation = &StateObservation;
 static void *TreeObservation = &TreeObservation;
 
+typedef enum { InstrumentUnused, InstrumentRendering, InstrumentPresets } InstrumentUsage;
+
 @interface FoilUnit : NSObject <NSWindowDelegate>
 @property(nonatomic) AUAudioUnit *audio;
 @property(nonatomic, copy) AURenderBlock render;
+@property(nonatomic, copy) AUScheduleMIDIEventBlock scheduleMIDI;
+@property(nonatomic) BOOL instrument;
+// The render and editor sockets race to claim a previously unused instrument.
+@property(nonatomic) InstrumentUsage instrumentUsage;
 @property(nonatomic) NSUInteger index;
 @property(nonatomic, copy) NSString *name;
 @property(nonatomic, weak) FoilEvents *events;
@@ -298,9 +310,9 @@ static void *TreeObservation = &TreeObservation;
 @property(nonatomic) NSDictionary *baseline;
 @property(nonatomic) AVAudioFormat *format;
 @property(nonatomic) AUAudioFrameCount maxFrames;
+// The native view stays mounted until the instance is retired. Some AUs
+// return the controller only once, and reparenting it can corrupt its UI.
 @property(nonatomic) NSPanel *panel;
-// Some Audio Units hand out their view controller only once per instance.
-@property(nonatomic) NSViewController *nativeEditor;
 @property(nonatomic) NSTimer *timer;
 @property(nonatomic) NSMutableSet<NSNumber *> *touches;
 @property(nonatomic) AUParameterTree *tree;
@@ -493,27 +505,26 @@ static NSArray *parameters(AUAudioUnit *unit) {
 }
 
 - (BOOL)windowShouldClose:(NSWindow *)window __unused {
-    self.snapshotError = [self capture];
-    return self.snapshotError == nil;
-}
-
-- (void)windowWillClose:(NSNotification *)notification {
-    [self stopObserving];
-    self.sliders = nil;
-    self.labels = nil;
-    self.panel.contentViewController = nil;
-    self.panel = nil;
-    @synchronized (self) {
-        self.panelStatus = @"closed";
-    }
-    for (NSWindow *window in NSApp.windows) {
-        if (window != notification.object && window.isVisible) return;
-    }
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    [self closeEditor];
+    return NO;
 }
 
 - (void)closeEditor {
-    [self.panel performClose:nil];
+    BOOL visible = self.panel.isVisible;
+    if (visible) {
+        self.snapshotError = [self capture];
+        if (self.snapshotError) return;
+    }
+    [self stopObserving];
+    [self.panel orderOut:nil];
+    @synchronized (self) {
+        self.panelStatus = @"closed";
+    }
+    if (!visible) return;
+    for (NSWindow *window in NSApp.windows) {
+        if (window.isVisible) return;
+    }
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
 }
 
 - (void)moveSlider:(FoilSlider *)sender {
@@ -582,21 +593,26 @@ static NSArray *parameters(AUAudioUnit *unit) {
 
 - (void)showEditor:(NSViewController *)controller {
     [self beginObserving];
-    controller = controller ?: [self genericEditor];
-    NSSize size = controller.preferredContentSize;
-    if (size.width <= 0 || size.height <= 0) size = controller.view.fittingSize;
-    if (size.width <= 0 || size.height <= 0) size = NSMakeSize(400, 380);
-    self.panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, size.width, size.height)
-                                           styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
-                                             backing:NSBackingStoreBuffered defer:NO];
-    self.panel.title = self.name;
-    self.panel.releasedWhenClosed = NO;
-    self.panel.floatingPanel = YES;
-    self.panel.hidesOnDeactivate = NO;
-    self.panel.delegate = self;
-    self.panel.contentViewController = controller;
+    if (!self.panel) {
+        controller = controller ?: [self genericEditor];
+        NSSize size = controller.preferredContentSize;
+        if (size.width <= 0 || size.height <= 0) size = controller.view.fittingSize;
+        if (size.width <= 0 || size.height <= 0) size = NSMakeSize(400, 380);
+        self.panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, size.width, size.height)
+                                               styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
+                                                 backing:NSBackingStoreBuffered defer:NO];
+        self.panel.title = self.name;
+        self.panel.releasedWhenClosed = NO;
+        self.panel.floatingPanel = YES;
+        self.panel.hidesOnDeactivate = NO;
+        self.panel.delegate = self;
+        self.panel.contentViewController = controller;
+        [self.panel center];
+    } else if (self.sliders && !self.panel.isVisible) {
+        // Refresh our own controls, which may have changed while hidden.
+        self.panel.contentViewController = [self genericEditor];
+    }
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-    [self.panel center];
     [self.panel makeKeyAndOrderFront:nil];
     [NSApp activate];
 }
@@ -608,14 +624,40 @@ static BOOL format_matches(AUAudioUnitBus *bus, AVAudioFormat *format) {
            actual.commonFormat == AVAudioPCMFormatFloat32 && !actual.interleaved;
 }
 
+static BOOL stereo_busses_match(AUAudioUnitBusArray *busses, AVAudioFormat *format) {
+    if (!busses.count || !format_matches(busses[0], format)) return NO;
+    for (NSUInteger i = 1; i < busses.count; ++i) if (busses[i].enabled) return NO;
+    return YES;
+}
+
+static NSString *instrument_bus_problem(AUAudioUnitBusArray *inputs, AUAudioUnitBusArray *outputs) {
+    if (inputs.count) return @"Audio Unit instruments must have no input buses";
+    if (outputs.count != 1) return @"Audio Unit instruments must have exactly one output bus";
+    return nil;
+}
+
 static BOOL render_format_matches(FoilUnit *unit) {
     AUAudioUnit *audio = unit.audio;
     if (!audio.renderResourcesAllocated || audio.maximumFramesToRender < unit.maxFrames) return NO;
-    for (AUAudioUnitBusArray *busses in @[audio.inputBusses, audio.outputBusses]) {
-        if (!busses.count || !format_matches(busses[0], unit.format)) return NO;
-        for (NSUInteger i = 1; i < busses.count; ++i) if (busses[i].enabled) return NO;
+    AUAudioUnitBusArray *inputs = audio.inputBusses, *outputs = audio.outputBusses;
+    if (unit.instrument) {
+        return !instrument_bus_problem(inputs, outputs) && outputs[0].enabled && format_matches(outputs[0], unit.format);
     }
-    return YES;
+    return stereo_busses_match(inputs, unit.format) && stereo_busses_match(outputs, unit.format);
+}
+
+static NSDictionary *configure_busses(FoilUnit *unit, AUAudioUnitBusArray *busses, AVAudioFormat *format) {
+    for (NSUInteger i = 1; i < busses.count; ++i) {
+        busses[i].enabled = NO;
+        if (busses[i].enabled) return unit_failure(@"The Audio Unit requires an additional bus", unit.index);
+    }
+    AUAudioUnitBus *bus = busses[0];
+    bus.enabled = YES;
+    NSError *error = nil;
+    if (![bus setFormat:format error:&error] || !format_matches(bus, format)) {
+        return plugin_error(error, @"Audio Unit does not support stereo float32 at the selected sample rate", unit.index);
+    }
+    return nil;
 }
 
 static NSDictionary *configure(FoilUnit *unit, AVAudioFormat *format, uint32_t maxFrames,
@@ -628,19 +670,16 @@ static NSDictionary *configure(FoilUnit *unit, AVAudioFormat *format, uint32_t m
         audio.fullStateForDocument = state;
     }
     AUAudioUnitBusArray *inputs = audio.inputBusses, *outputs = audio.outputBusses;
-    if (!inputs.count || !outputs.count) return unit_failure(@"The Audio Unit must have stereo input and output", unit.index);
-    for (AUAudioUnitBusArray *busses in @[inputs, outputs]) {
-        for (NSUInteger i = 1; i < busses.count; ++i) {
-            busses[i].enabled = NO;
-            if (busses[i].enabled) return unit_failure(@"The Audio Unit requires an additional bus", unit.index);
-        }
-        AUAudioUnitBus *bus = busses[0];
-        bus.enabled = YES;
-        NSError *error = nil;
-        if (![bus setFormat:format error:&error] || !format_matches(bus, format)) {
-            return plugin_error(error, @"Audio Unit does not support stereo float32 at the selected sample rate", unit.index);
-        }
+    if (unit.instrument) {
+        NSString *problem = instrument_bus_problem(inputs, outputs);
+        if (problem) return unit_failure(problem, unit.index);
+    } else {
+        if (!inputs.count || !outputs.count) return unit_failure(@"The Audio Unit must have stereo input and output", unit.index);
+        NSDictionary *error = configure_busses(unit, inputs, format);
+        if (error) return error;
     }
+    NSDictionary *busError = configure_busses(unit, outputs, format);
+    if (busError) return busError;
     audio.maximumFramesToRender = maxFrames;
     audio.renderingOffline = offline;
     install_context(audio, context);
@@ -651,10 +690,15 @@ static NSDictionary *configure(FoilUnit *unit, AVAudioFormat *format, uint32_t m
     unit.format = format;
     unit.maxFrames = maxFrames;
     if (!render_format_matches(unit)) {
-        return unit_failure(@"The Audio Unit changed the negotiated render format", unit.index);
+        NSString *problem = unit.instrument ? instrument_bus_problem(audio.inputBusses, audio.outputBusses) : nil;
+        return unit_failure(problem ?: @"The Audio Unit changed the negotiated render format", unit.index);
     }
     unit.render = audio.renderBlock;
     if (!unit.render || !timing(audio)) return unit_failure(@"Audio Unit returned an invalid render block, latency, or tail time", unit.index);
+    if (unit.instrument) {
+        unit.scheduleMIDI = audio.scheduleMIDIEventBlock;
+        if (!unit.scheduleMIDI) return unit_failure(@"Audio Unit instrument does not support MIDI event scheduling", unit.index);
+    }
     return nil;
 }
 
@@ -709,6 +753,7 @@ static FoilUnit *instantiate(id spec, NSUInteger index, FoilEvents *events, NSDi
     }
     FoilUnit *unit = [[FoilUnit alloc] init];
     unit.audio = audio;
+    unit.instrument = description.componentType == kAudioUnitType_MusicDevice;
     unit.index = index;
     unit.events = events;
     unit.name = name;
@@ -739,27 +784,63 @@ static AURenderPullInputBlock make_pull(RenderContext *context) {
 
 typedef struct { UInt32 mNumberBuffers; AudioBuffer mBuffers[2]; } StereoBuffers;
 
+static BOOL read_midi_count(const uint8_t *bytes, uint32_t length, uint32_t frames, uint32_t *count) {
+    if (length < MIDIHeader) return NO;
+    uint32_t size = OSReadLittleInt32(bytes, PCMHeader);
+    if (size > MIDIEventLimit || length != MIDIHeader + MIDIEventSize * size) return NO;
+    uint32_t previous = 0;
+    const uint8_t *event = bytes + MIDIHeader;
+    for (uint32_t i = 0; i < size; ++i, event += MIDIEventSize) {
+        uint32_t offset = OSReadLittleInt32(event, 0);
+        uint8_t status = event[4] & 0xf0;
+        if (offset < previous || offset >= frames || (status != 0x80 && status != 0x90 && status != 0xb0) ||
+            event[5] >= 128 || event[6] >= 128) return NO;
+        previous = offset;
+    }
+    *count = size;
+    return YES;
+}
+
+static BOOL claim_instrument(FoilUnit *unit, InstrumentUsage usage) {
+    @synchronized (unit) {
+        if (unit.instrumentUsage == InstrumentUnused) unit.instrumentUsage = usage;
+        return unit.instrumentUsage == usage;
+    }
+}
+
 static NSDictionary *render_pcm(NSArray<FoilUnit *> *units, AURenderPullInputBlock pull, RenderContext *context,
-                                uint8_t *bytes, uint32_t frames, uint64_t firstFrame) {
+                                uint8_t *bytes, uint32_t frames, uint64_t firstFrame, uint32_t midiCount) {
     context->position = (double)firstFrame;
     context->frames = frames;
     uint8_t *pcm = bytes + PCMHeader;
-    for (uint32_t frame = 0; frame < frames; ++frame) {
-        for (unsigned channel = 0; channel < 2; ++channel) {
-            uint32_t bits = OSReadLittleInt32(pcm, (frame * 2 + channel) * 4);
-            float sample;
-            memcpy(&sample, &bits, sizeof(sample));
-            if (!isfinite(sample)) return failure(@"request", @"Non-finite input PCM", nil);
-            context->planes[0][channel][frame] = sample;
+    if (pull) {
+        for (uint32_t frame = 0; frame < frames; ++frame) {
+            for (unsigned channel = 0; channel < 2; ++channel) {
+                uint32_t bits = OSReadLittleInt32(pcm, (frame * 2 + channel) * 4);
+                float sample;
+                memcpy(&sample, &bits, sizeof(sample));
+                if (!isfinite(sample)) return failure(@"request", @"Non-finite input PCM", nil);
+                context->planes[0][channel][frame] = sample;
+            }
         }
     }
     AudioTimeStamp stamp = {.mSampleTime = context->position, .mFlags = kAudioTimeStampSampleTimeValid};
     unsigned input = 0;
     uint32_t length = frames * sizeof(float);
     for (FoilUnit *unit in units) {
-        unsigned output = 1 - input;
-        context->input[0] = context->planes[input][0];
-        context->input[1] = context->planes[input][1];
+        unsigned output = pull ? 1 - input : 0;
+        if (pull) {
+            context->input[0] = context->planes[input][0];
+            context->input[1] = context->planes[input][1];
+        } else {
+            memset(context->planes[output][0], 0, length);
+            memset(context->planes[output][1], 0, length);
+            AUScheduleMIDIEventBlock schedule = unit.scheduleMIDI;
+            const uint8_t *event = bytes + MIDIHeader;
+            for (uint32_t i = 0; i < midiCount; ++i, event += MIDIEventSize) {
+                schedule((AUEventSampleTime)(firstFrame + OSReadLittleInt32(event, 0)), 0, 3, event + 4);
+            }
+        }
         StereoBuffers buffers = {2, {{1, length, context->planes[output][0]}, {1, length, context->planes[output][1]}}};
         AudioUnitRenderActionFlags flags = 0;
         AUAudioUnitStatus status = unit.render(&flags, &stamp, frames, 0, (AudioBufferList *)&buffers, pull);
@@ -774,8 +855,11 @@ static NSDictionary *render_pcm(NSArray<FoilUnit *> *units, AURenderPullInputBlo
             if (buffer.mNumberChannels != 1 || buffer.mDataByteSize < length || !buffer.mData) {
                 return unit_failure(@"Audio Unit changed the stereo output format", unit.index);
             }
-            if (flags & kAudioUnitRenderAction_OutputIsSilence) memset(samples, 0, length);
-            else if (buffer.mData != samples) memmove(samples, buffer.mData, length);
+            if (flags & kAudioUnitRenderAction_OutputIsSilence) {
+                memset(samples, 0, length);
+                continue;
+            }
+            if (buffer.mData != samples) memmove(samples, buffer.mData, length);
             for (uint32_t frame = 0; frame < frames; ++frame) {
                 if (!isfinite(samples[frame])) return unit_failure(@"Audio Unit produced non-finite samples", unit.index);
             }
@@ -802,7 +886,55 @@ static NSDictionary *flush(NSArray<FoilUnit *> *units) {
     return nil;
 }
 
+static id factory_presets(FoilUnit *unit, NSNumber *selection, NSDictionary **error) {
+    NSArray<AUAudioUnitPreset *> *presets = unit.audio.factoryPresets;
+    NSMutableArray *items = selection ? nil : [NSMutableArray arrayWithCapacity:presets.count];
+    NSMutableSet *numbers = presets.count ? [NSMutableSet setWithCapacity:presets.count] : nil;
+    AUAudioUnitPreset *selected = nil;
+    for (AUAudioUnitPreset *preset in presets) {
+        NSNumber *number = @(preset.number);
+        if (preset.number < 0 || [numbers containsObject:number]) {
+            *error = unit_failure(@"Audio Unit returned a negative or duplicate factory preset number", unit.index);
+            return nil;
+        }
+        [numbers addObject:number];
+        if (!selection) [items addObject:@{@"number": number, @"name": preset.name ?: @""}];
+        else if ([number isEqualToNumber:selection]) selected = preset;
+    }
+    if (!selection) return items;
+    if (!selected) {
+        *error = unit_failure(@"Audio Unit factory preset was not found", unit.index);
+        return nil;
+    }
+    unit.audio.currentPreset = selected;
+    AUAudioUnitPreset *current = unit.audio.currentPreset;
+    if (!current || current.number != selection.longLongValue) {
+        *error = unit_failure(@"Audio Unit did not select the requested factory preset", unit.index);
+        return nil;
+    }
+    if (!render_format_matches(unit) || !timing(unit.audio)) {
+        *error = unit_failure(@"Factory preset changed the negotiated Audio Unit render format or timing", unit.index);
+        return nil;
+    }
+    NSDictionary *state = unit.audio.fullStateForDocument;
+    NSData *bytes = [state isKindOfClass:NSDictionary.class] ? state_bytes(state) : nil;
+    if (!bytes.length || bytes.length > PresetStateLimit) {
+        *error = unit_failure(@"Factory preset has no restorable Audio Unit document state within the 32 MiB limit", unit.index);
+        return nil;
+    }
+    return [bytes base64EncodedStringWithOptions:0];
+}
+
 static id edit_unit(NSString *op, NSDictionary *args, FoilUnit *unit, NSDictionary **error) {
+    if ([op isEqualToString:@"factory_presets"]) return factory_presets(unit, nil, error);
+    if ([op isEqualToString:@"select_factory_preset"]) {
+        uint64_t number;
+        if (!uint_value(args[@"number"], &number) || number > INT64_MAX) {
+            *error = unit_failure(@"Invalid Audio Unit factory preset number", unit.index);
+            return nil;
+        }
+        return factory_presets(unit, @(number), error);
+    }
     if ([op isEqualToString:@"parameter"]) {
         if (!args[@"address"]) return parameters(unit.audio);
         uint64_t address;
@@ -880,19 +1012,14 @@ static void open_editor(FoilUnit *unit) {
             if (unit.panelTicket != ticket) return;
         }
         if (NSProcessInfo.processInfo.systemUptime >= deadline) {
+            BOOL visible = unit.panel.isVisible;
             @synchronized (unit) {
-                unit.panelStatus = unit.panel ? @"open" : @"closed";
+                unit.panelStatus = visible ? @"open" : @"closed";
                 unit.panelError = failure(@"timeout", @"Audio Unit editor did not open in time", @(unit.index));
             }
             return;
         }
-        if (unit.panel) {
-            [unit.panel makeKeyAndOrderFront:nil];
-            [NSApp activate];
-        } else {
-            unit.nativeEditor = controller;
-            [unit showEditor:controller];
-        }
+        [unit showEditor:controller];
         BOOL shown = unit.panel.isVisible;
         @synchronized (unit) {
             if (unit.panelTicket != ticket) shown = NO;
@@ -901,13 +1028,13 @@ static void open_editor(FoilUnit *unit) {
                 if (!shown) unit.panelError = unit_failure(@"Audio Unit editor window could not be shown", unit.index);
             }
         }
-        if (!shown) [unit.panel close];
+        if (!shown) [unit closeEditor];
     };
     dispatch_async(dispatch_get_main_queue(), ^{
         @synchronized (unit) {
             if (unit.panelTicket != ticket) return;
         }
-        if (unit.panel || unit.nativeEditor || NSProcessInfo.processInfo.systemUptime >= deadline) finish(unit.nativeEditor);
+        if (unit.panel || NSProcessInfo.processInfo.systemUptime >= deadline) finish(nil);
         else [unit.audio requestViewControllerWithCompletionHandler:^(NSViewController *controller) {
             dispatch_async(dispatch_get_main_queue(), ^{ finish(controller); });
         }];
@@ -915,9 +1042,10 @@ static void open_editor(FoilUnit *unit) {
 }
 
 static void close_editor(FoilUnit *unit) {
+    BOOL visible = unit.panel.isVisible;
     @synchronized (unit) {
         ++unit.panelTicket;
-        unit.panelStatus = unit.panel ? @"open" : @"closed";
+        unit.panelStatus = visible ? @"open" : @"closed";
         unit.panelError = nil;
     }
     [unit closeEditor];
@@ -986,6 +1114,10 @@ static void serve_editor(int fd, NSArray<FoilUnit *> *units, FoilEvents *events)
                         error = unit.panelError;
                     }
                 } else error = failure(@"request", @"Unknown Audio Unit editor operation", nil);
+            } else if ([op isEqualToString:@"factory_presets"] || [op isEqualToString:@"select_factory_preset"]) {
+                if (units.count != 1 || !unit.instrument || !claim_instrument(unit, InstrumentPresets)) {
+                    error = unit_failure(@"Factory presets require a single Audio Unit instrument that has not started rendering", unit.index);
+                } else dispatch_sync(dispatch_get_main_queue(), ^{ result = edit_unit(op, args, unit, &error); });
             } else if ([op isEqualToString:@"parameter"] || [op isEqualToString:@"state"]) {
                 dispatch_sync(dispatch_get_main_queue(), ^{ result = edit_unit(op, args, unit, &error); });
             } else error = failure(@"request", @"Unexpected Audio Unit editor operation", nil);
@@ -999,9 +1131,10 @@ static void release_units(NSMutableArray<FoilUnit *> *units) {
     dispatch_sync(dispatch_get_main_queue(), ^{
         for (FoilUnit *unit in units) {
             close_editor(unit);
-            [unit.panel close];
-            unit.nativeEditor = nil;
             [unit stopObserving];
+            unit.panel.delegate = nil;
+            [unit.panel close];
+            unit.panel = nil;
             [unit.audio deallocateRenderResources];
             unit.audio.musicalContextBlock = nil;
             unit.audio.transportStateBlock = nil;
@@ -1016,28 +1149,42 @@ static void serve(int fd, int editor) {
     FoilEvents *events = [[FoilEvents alloc] init];
     RenderContext context = {0};
     AURenderPullInputBlock pull = make_pull(&context);
-    uint32_t capacity = 0;
+    uint32_t capacity = 0, bufferLength = 0;
     uint8_t *pcm = NULL;
     float *planar = NULL;
     BOOL prepared = NO, generationKnown = NO, sequenceKnown = NO, configured = NO;
+    BOOL instrument = NO, instrumentStarted = NO;
     uint64_t generation = 0, sequence = 0, previousRequest = 1;
     BOOL done = NO;
     while (!done) @autoreleasepool {
         uint8_t kind;
         uint32_t length;
         if (!receive_header(fd, &kind, &length)) break;
-        if (kind == InputPCM) {
-            if (!prepared || length < PCMHeader || length > PCMHeader + 8 * capacity || !transfer(fd, pcm, length, NO)) break;
+        if (kind == InputPCM || kind == InputMIDI) {
+            if (!prepared || length < PCMHeader || length > bufferLength || !transfer(fd, pcm, length, NO)) break;
             uint64_t nextGeneration = OSReadLittleInt64(pcm, 0), nextSequence = OSReadLittleInt64(pcm, 8);
             uint64_t firstFrame = OSReadLittleInt64(pcm, 16);
             uint32_t frames = OSReadLittleInt32(pcm, 24);
-            if (!frames || frames > capacity || length != PCMHeader + 8 * frames || firstFrame > ExactFrameLimit - frames ||
+            if (!frames || frames > capacity || firstFrame > ExactFrameLimit - frames ||
                 (generationKnown && generation != nextGeneration) || (sequenceKnown && sequence >= nextSequence)) break;
-            generation = nextGeneration;
-            sequence = nextSequence;
-            generationKnown = sequenceKnown = YES;
-            NSDictionary *error = render_pcm(units, pull, &context, pcm, frames, firstFrame);
-            if (!(error ? send_control(fd, @"pcm", @0, nil, error) : send_frame(fd, OutputPCM, pcm, length))) break;
+            uint32_t outputLength = PCMHeader + 8 * frames, midiCount = 0;
+            NSDictionary *error = nil;
+            if (instrument != (kind == InputMIDI)) {
+                error = failure(@"request", @"Render input does not match the Audio Unit chain type", nil);
+            } else if (instrument && !read_midi_count(pcm, length, frames, &midiCount)) {
+                error = failure(@"request", @"Invalid Audio Unit MIDI event block", nil);
+            } else if (!instrument && length != outputLength) {
+                error = failure(@"request", @"Invalid Audio Unit PCM block size", nil);
+            } else if (instrument && !instrumentStarted && !claim_instrument(units[0], InstrumentRendering)) {
+                error = unit_failure(@"A factory preset worker cannot render Audio Unit instruments", 0);
+            } else {
+                instrumentStarted = instrument;
+                generation = nextGeneration;
+                sequence = nextSequence;
+                generationKnown = sequenceKnown = YES;
+                error = render_pcm(units, instrument ? (AURenderPullInputBlock)nil : pull, &context, pcm, frames, firstFrame, midiCount);
+            }
+            if (!(error ? send_control(fd, @"pcm", @0, nil, error) : send_frame(fd, OutputPCM, pcm, outputLength))) break;
             continue;
         }
         if (kind != Control) break;
@@ -1049,9 +1196,10 @@ static void serve(int fd, int editor) {
         id args = request[@"args"];
         __block NSDictionary *error = nil;
         __block id result = nil;
-        if ([op isEqualToString:@"enumerate"] && !configured) {
+        if (([op isEqualToString:@"enumerate"] || [op isEqualToString:@"enumerate_instruments"]) && !configured) {
             configured = YES;
-            dispatch_sync(dispatch_get_main_queue(), ^{ result = enumerate(); });
+            BOOL listInstruments = [op isEqualToString:@"enumerate_instruments"];
+            dispatch_sync(dispatch_get_main_queue(), ^{ result = enumerate(listInstruments); });
         } else if (([op isEqualToString:@"prepare"] || [op isEqualToString:@"probe"]) && !configured) {
             configured = YES;
             BOOL probe = [op isEqualToString:@"probe"];
@@ -1064,12 +1212,26 @@ static void serve(int fd, int editor) {
                 !uint_value(config[@"max_frames"], &maxFrames) || !maxFrames || maxFrames > FrameLimit || !is_bool(config[@"offline"])) {
                 error = failure(@"request", @"Invalid Audio Unit render configuration", nil);
             } else {
+                NSUInteger index = 0;
+                for (id spec in specs) {
+                    AudioComponentDescription description;
+                    if ([spec isKindOfClass:NSDictionary.class] && read_description(spec[@"description"], &description) &&
+                        description.componentType == kAudioUnitType_MusicDevice) {
+                        instrument = YES;
+                        if ([specs count] != 1) error = unit_failure(@"An Audio Unit instrument must be the only unit in its chain", index);
+                        break;
+                    }
+                    ++index;
+                }
                 capacity = (uint32_t)maxFrames;
-                if (!probe) {
-                    pcm = malloc(PCMHeader + 8 * capacity);
-                    planar = calloc(4 * capacity, sizeof(float));
+                if (!probe && !error) {
+                    unsigned planes = instrument ? 2 : 4;
+                    bufferLength = PCMHeader + 8 * capacity;
+                    if (instrument) bufferLength = MAX(bufferLength, MIDIHeader + MIDIEventSize * MIDIEventLimit);
+                    pcm = malloc(bufferLength);
+                    planar = calloc(planes * capacity, sizeof(float));
                     if (!pcm || !planar) error = failure(@"request", @"Could not allocate Audio Unit render buffers", nil);
-                    else for (unsigned i = 0; i < 4; ++i) context.planes[i / 2][i % 2] = planar + i * capacity;
+                    else for (unsigned i = 0; i < planes; ++i) context.planes[i / 2][i % 2] = planar + i * capacity;
                 }
                 context.rate = (double)rate;
                 context.discontinuity = YES;

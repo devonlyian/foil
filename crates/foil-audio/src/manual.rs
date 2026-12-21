@@ -306,6 +306,16 @@ impl ManualOutput {
             .input_starts
     }
 
+    /// Service playback workers without refilling disk pages, to isolate a disk underrun.
+    pub fn pump_effects(&mut self) -> bool {
+        self.control
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .active
+            .as_mut()
+            .is_some_and(|active| active.device._stream.pump_effects())
+    }
+
     /// Applies pending commands and prepares at most one page. False means full, stopped, or EOF.
     pub fn pump(&mut self) -> bool {
         let mut control = self.control.lock().unwrap_or_else(|err| err.into_inner());

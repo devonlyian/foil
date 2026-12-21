@@ -1,4 +1,5 @@
 use super::*;
+use crate::instrument::{EventKind, EventLayer, MAX_INSTRUMENT_EVENTS, SourceEvent};
 use crate::routing::{Graph, Processing, RenderError, RoutingPlan, Send, TransportClock};
 use foil_project::session::routing::SEND_SILENCE_DB;
 
@@ -202,7 +203,8 @@ impl<const N: usize> Default for PathRamp<N> {
 }
 
 pub(crate) struct RoutedMix {
-    graph: Box<Graph>,
+    events: Vec<SourceEvent>,
+    pub(super) graph: Box<Graph>,
     pre: Vec<PathRamp<5>>,
     sends: Vec<SendRamp>,
     returns: Vec<PathRamp<2>>,
@@ -218,7 +220,13 @@ impl RoutedMix {
         let Some(graph) = Graph::prepare(plan, processing, cancel)? else {
             return Ok(None);
         };
+        let events = if plan.instruments.is_empty() {
+            Vec::new()
+        } else {
+            Vec::with_capacity(MAX_INSTRUMENT_EVENTS)
+        };
         Ok(Some(Box::new(Self {
+            events,
             graph,
             pre: (0..plan.sources.len())
                 .map(|_| PathRamp::default())
@@ -229,6 +237,14 @@ impl RoutedMix {
                 .collect(),
             sequence: None,
         })))
+    }
+
+    pub(super) fn has_instrument(&self, slot: usize) -> bool {
+        self.graph
+            .sources
+            .get(slot)
+            .and_then(|path| path.instrument.as_ref())
+            .is_some_and(crate::routing::Chain::is_active)
     }
 
     pub fn latency(&self) -> u64 {
@@ -293,6 +309,17 @@ impl RoutedMix {
         mixed: &mut [[f32; 2]],
         meters: &mut MeterFrame,
     ) -> Result<bool, RenderError> {
+        self.mix_recovering(mixing, block, mixed, meters, false)
+    }
+
+    pub(super) fn mix_recovering(
+        &mut self,
+        mixing: &mut Mixing,
+        block: MixBlock<'_>,
+        mixed: &mut [[f32; 2]],
+        meters: &mut MeterFrame,
+        recover_score: bool,
+    ) -> Result<bool, RenderError> {
         mixing.sync(block.controls);
         let Some(sequence) = mixing.sequence else {
             return Ok(false);
@@ -326,14 +353,64 @@ impl RoutedMix {
             let track = &mut mixing.tracks[slot];
             let mut stereo = [[0.; 2]; BLOCK_FRAMES];
             let mut mono = [[0.; 2]; BLOCK_FRAMES];
-            clip_input(
-                track,
-                &block,
-                slot,
-                &mut stereo[..len],
-                &mut mono[..len],
-                mixing.ramp_frames,
-            );
+            let audible = self.pre[slot].ramp.target[4] != 0.;
+            if let Some(instrument) = &mut path.instrument {
+                let score = block
+                    .page
+                    .filter(|_| audible && !MonitorMask::contains(block.suppressed, slot));
+                let live = match block.midi {
+                    Some((target, crate::midi::MidiOutput::Instrument(events)))
+                        if audible && target == slot =>
+                    {
+                        Some(events)
+                    }
+                    _ => None,
+                };
+                let route = live.and(block.midi_route);
+                let overdub = live.is_some() && block.recording;
+                let events = &mut self.events;
+                events.clear();
+                for (source, release) in [
+                    (EventLayer::Score, path.score_allowed && score.is_none()),
+                    (
+                        EventLayer::Live,
+                        path.live_route.is_some() && path.live_route != route,
+                    ),
+                    (EventLayer::AllOverdubs, path.overdub_allowed && !overdub),
+                ] {
+                    if release {
+                        events.push(SourceEvent {
+                            offset: 0,
+                            source,
+                            event: EventKind::Release,
+                        });
+                    }
+                }
+                path.score_allowed = score.is_some();
+                path.live_route = route;
+                path.overdub_allowed = overdub;
+                if collect_events(
+                    events,
+                    score,
+                    slot,
+                    len,
+                    live.unwrap_or_default(),
+                    recover_score,
+                ) {
+                    instrument.process_instrument(clock, &self.events, &mut stereo[..len])?;
+                } else {
+                    instrument.instrument_overflow(clock, len)?;
+                }
+            } else {
+                clip_input(
+                    track,
+                    &block,
+                    slot,
+                    &mut stereo[..len],
+                    &mut mono[..len],
+                    mixing.ramp_frames,
+                );
+            }
             if let Some(audio) = block.live.as_ref().and_then(|live| live.track(slot)) {
                 for frame in 0..len {
                     let (input, is_mono) = audio.input(frame);
@@ -347,13 +424,14 @@ impl RoutedMix {
                     );
                 }
             }
-            if let Some((_, samples)) = block.midi.filter(|(index, _)| *index == slot) {
+            if let Some((_, crate::midi::MidiOutput::Piano(samples))) =
+                block.midi.filter(|(index, _)| *index == slot)
+            {
                 for (mono, &sample) in mono.iter_mut().zip(samples) {
                     add(mono, [sample; 2]);
                 }
             }
             // A muted source cannot excite a plug-in; its existing tail still advances.
-            let audible = self.pre[slot].ramp.target[4] != 0.;
             let mut wet = [true; BLOCK_FRAMES];
             if path.chain.is_active() {
                 for (stereo, mono) in stereo[..len].iter_mut().zip(&mut mono[..len]) {
@@ -366,7 +444,7 @@ impl RoutedMix {
                     }
                 }
                 path.chain
-                    .process(clock, &mut stereo[..len], false, Some(&mut wet[..len]))?;
+                    .process(clock, &mut stereo[..len], Some(&mut wet[..len]))?;
                 for (stereo, (mono, &wet)) in
                     stereo[..len].iter_mut().zip(mono.iter_mut().zip(&wet))
                 {
@@ -378,7 +456,7 @@ impl RoutedMix {
                 }
             }
             let mut automation =
-                FaderCursor::new(&block, slot, mixing.rate_hz, path.chain.latency_frames());
+                FaderCursor::new(&block, slot, mixing.rate_hz, path.latency_frames());
             let pre = &mut self.pre[slot].ramp;
             if path.sends.is_empty() {
                 pre.advance(len as u32);
@@ -407,7 +485,7 @@ impl RoutedMix {
         }
         for (slot, bus) in self.graph.returns.iter_mut().enumerate() {
             let buffer = &mut bus.samples[..len];
-            bus.chain.process(clock, buffer, true, None)?;
+            bus.chain.process(clock, buffer, None)?;
             for (frame, &input) in buffer.iter().enumerate() {
                 let [l, r] = self.returns[slot].ramp.next();
                 let signal = [input[0] * l, input[1] * r];
@@ -415,7 +493,7 @@ impl RoutedMix {
                 add(&mut mixed[frame], bus.delay.tick(signal));
             }
         }
-        self.graph.master.process(clock, mixed, false, None)?;
+        self.graph.master.process(clock, mixed, None)?;
         let master = &mut meters.readings[meters.track_count];
         for (frame, sample) in mixed.iter_mut().enumerate() {
             let [l, r] = mixing.master.next();
@@ -426,6 +504,62 @@ impl RoutedMix {
         self.graph.frame = Some(first + len as u64);
         Ok(true)
     }
+}
+
+fn collect_events(
+    out: &mut Vec<SourceEvent>,
+    score: Option<(&Page, usize)>,
+    slot: usize,
+    len: usize,
+    live: &[SourceEvent],
+    recover_score: bool,
+) -> bool {
+    let (score, base) = if let Some((page, offset)) = score {
+        let Some(events) = page.instrument_events(slot) else {
+            return false;
+        };
+        let mut skip_zero = false;
+        if recover_score && offset == 0 {
+            let Some(recovery) = page.instrument_recovery(slot) else {
+                return false;
+            };
+            if recovery.len() > out.capacity() - out.len() {
+                return false;
+            }
+            out.extend_from_slice(recovery);
+            skip_zero = !recovery.is_empty();
+        }
+        let start = offset as u32;
+        let first = events.partition_point(|e| e.offset < start + u32::from(skip_zero));
+        let end = events.partition_point(|e| e.offset < start + len as u32);
+        (&events[first..end], start)
+    } else {
+        (&[][..], 0)
+    };
+    merge_events(out, score, base, live)
+}
+
+fn merge_events(
+    out: &mut Vec<SourceEvent>,
+    score: &[SourceEvent],
+    base: u32,
+    mut live: &[SourceEvent],
+) -> bool {
+    if score.len() + live.len() > out.capacity() - out.len() {
+        return false;
+    }
+    for event in score {
+        let offset = event.offset - base;
+        while let Some((first, tail)) = live.split_first()
+            && first.offset < offset
+        {
+            out.push(*first);
+            live = tail;
+        }
+        out.push(SourceEvent { offset, ..*event });
+    }
+    out.extend_from_slice(live);
+    true
 }
 
 fn clip_input(
@@ -504,6 +638,175 @@ fn pan(stereo: [f32; 2], mono: [f32; 2], [a, b, c, d]: TrackCoeffs) -> [f32; 2] 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn au_instrument_render_merges_after_release_and_never_truncates_offs() {
+        let event = |offset, source| SourceEvent {
+            offset,
+            source,
+            event: EventKind::Release,
+        };
+        let mut out = Vec::with_capacity(6);
+        out.push(event(0, EventLayer::Live));
+        let score = [event(256, EventLayer::Score), event(270, EventLayer::Score)];
+        let live = [
+            event(0, EventLayer::Live),
+            event(4, EventLayer::Overdub(1)),
+            event(14, EventLayer::Live),
+        ];
+        assert!(merge_events(&mut out, &score, 256, &live));
+        assert_eq!(
+            out,
+            [
+                live[0],
+                event(0, EventLayer::Score),
+                live[0],
+                live[1],
+                event(14, EventLayer::Score),
+                live[2]
+            ]
+        );
+        assert!(!merge_events(&mut out, &score, 256, &live));
+    }
+
+    #[test]
+    fn au_instrument_render_starvation_chases_an_already_queued_page_once() {
+        use crate::{
+            MediaKey, MidiMessage, SourceError, SourceOpener, SourceReader,
+            project::SessionMix,
+            streaming::{DiskPump, Prepared, ReadEnd, ReadRequest, pipes},
+        };
+        use foil_project::session::{
+            Command, Session,
+            midi::{CcInput, MidiClipInput, MidiEdit, NoteInput},
+            routing::{AuKey, AuState},
+        };
+
+        struct MidiOnly;
+        impl SourceOpener for MidiOnly {
+            fn validate(&self, _: MediaKey) -> Result<(), SourceError> {
+                unreachable!("the song has no audio media")
+            }
+
+            fn open(&self, _: MediaKey, _: u32) -> Result<Box<dyn SourceReader>, SourceError> {
+                unreachable!("the song has no audio media")
+            }
+        }
+
+        let mut session = Session::empty();
+        let unit = AuState::new(
+            AuKey::new(u32::from_be_bytes(*b"aumu"), 1, 1),
+            "Instrument",
+            1,
+            Arc::from([]),
+        );
+        let clip = MidiClipInput::new(
+            "Through the dropout",
+            0,
+            500,
+            vec![
+                NoteInput::new(1, 60, 4, 80, 90),
+                NoteInput::new(1, 60, 6, 108, 91),
+                NoteInput::new(0, 61, 8, 4, 100),
+                NoteInput::new(0, 62, 84, 30, 102),
+            ],
+            vec![
+                CcInput::new(0, 64, 5, 127),
+                CcInput::new(0, 74, 19, 37),
+                CcInput::new(0, 1, 85, 94),
+            ],
+        );
+        session
+            .execute(Command::Midi(MidiEdit::new_au_track(&session, unit, clip)))
+            .unwrap();
+        let (_, plan, _) = SessionMix::prepare(&session).unwrap();
+        let plan = Arc::new(Prepared::new(
+            &plan.tracks,
+            48_000,
+            Arc::new(Coefficients::new(&plan.mix)),
+        ));
+        let signals = Arc::new(Signals::default());
+        let mut disk = DiskPump::new(Arc::clone(&signals));
+        let (pipe, mut render) = pipes();
+        disk.set_pipe(Some(pipe));
+        disk.set_request(Some(ReadRequest {
+            epoch: 1,
+            plan,
+            opener: Arc::new(MidiOnly),
+            at: 52,
+            loop_range: None,
+            repeat_short: false,
+            tempo_bpm: Some(120),
+            end: ReadEnd::Song,
+            routing: None,
+        }));
+        signals.request(1, Gate::Running);
+        assert!(disk.pump().unwrap());
+        assert!(disk.pump().unwrap());
+        let _first = render.ready.pop().unwrap();
+        let queued = render.ready.pop().unwrap();
+        assert_eq!(queued.first, 2100); // Pulse 84 at 120 BPM and 48 kHz.
+        assert!(signals.transition(1, Gate::Running, Gate::Starved));
+        signals.open(1);
+
+        let live = [SourceEvent {
+            offset: 0,
+            source: EventLayer::Live,
+            event: EventKind::Message(MidiMessage::from_bytes(&[0x90, 67, 82]).unwrap()),
+        }];
+        let mut out = Vec::with_capacity(MAX_INSTRUMENT_EVENTS);
+        let mut collect = |offset, len, recovered| {
+            out.clear();
+            assert!(collect_events(
+                &mut out,
+                Some((&queued, offset)),
+                0,
+                len,
+                &live,
+                recovered,
+            ));
+            out.iter()
+                .map(|event| {
+                    let message = match event.event {
+                        EventKind::Message(message) => Some(message.bytes()),
+                        EventKind::Release => None,
+                    };
+                    (event.offset, event.source, message)
+                })
+                .collect::<Vec<_>>()
+        };
+        use EventLayer::{Live, Score};
+        assert_eq!(
+            collect(0, 32, false),
+            [
+                (0, Score, Some([0x81, 60, 0])),
+                (0, Score, Some([0x90, 62, 102])),
+                (0, Live, Some([0x90, 67, 82])),
+                (25, Score, Some([0xb0, 1, 94])),
+            ]
+        );
+        assert_eq!(
+            collect(0, 32, true),
+            [
+                (0, Score, None),
+                (0, Score, Some([0xb0, 64, 127])),
+                (0, Score, Some([0xb0, 74, 37])),
+                (0, Score, Some([0x90, 61, 100])),
+                (0, Score, Some([0x80, 61, 0])),
+                (0, Score, Some([0x91, 60, 91])),
+                (0, Score, Some([0x90, 62, 102])),
+                (0, Live, Some([0x90, 67, 82])),
+                (25, Score, Some([0xb0, 1, 94])),
+            ]
+        );
+        assert_eq!(
+            collect(1, 31, true),
+            [
+                (0, Live, Some([0x90, 67, 82])),
+                (24, Score, Some([0xb0, 1, 94]))
+            ]
+        );
+    }
 
     #[test]
     fn automation_send_taps_use_only_the_selected_axes() {

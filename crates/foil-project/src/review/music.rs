@@ -174,14 +174,18 @@ pub enum MusicValue {
     Tempo(TempoMap),
     Channel {
         name: Arc<str>,
-        instrument: Option<&'static str>,
+        instrument: Option<Arc<str>>,
     },
     Clip {
         name: Arc<str>,
         source: ClipSource,
     },
     Name(Arc<str>),
-    Instrument(Option<&'static str>),
+    Instrument {
+        name: Option<Arc<str>>,
+        /// Only the settings of the same device changed.
+        state_changed: bool,
+    },
     Order(usize),
     Inserts(Arc<[Arc<str>]>),
     InsertOrder {
@@ -681,7 +685,7 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
                 entries.map(|entry| {
                     entry.map(|(_, channel)| MusicValue::Channel {
                         name: channel.shared_name(),
-                        instrument: channel.instrument(),
+                        instrument: channel.instrument().map(Arc::from),
                     })
                 }),
             );
@@ -693,11 +697,32 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
                 [old, new].map(|ch| Some(MusicValue::Name(ch.shared_name()))),
             );
         }
-        out.property(
-            key(P::Instrument),
-            [old.instrument(), new.instrument()],
-            MusicValue::Instrument,
-        );
+        let channels = [old, new];
+        let devices = channels.map(Channel::instrument_device);
+        let names = channels.map(Channel::instrument);
+        let units = std::array::from_fn::<_, 2, _>(|ix| {
+            devices[ix].and_then(|device| songs[ix].au_state(device))
+        });
+        let components = units.map(|unit| unit.map(|unit| (unit.key(), unit.version())));
+        let replaced =
+            devices[0] != devices[1] || names[0] != names[1] || components[0] != components[1];
+        let state_changed = !replaced
+            && matches!(units, [Some(old), Some(new)]
+                if !Arc::ptr_eq(old.state(), new.state()) && old.state() != new.state());
+        if replaced || state_changed {
+            out.row(
+                key(P::Instrument),
+                std::array::from_fn(|ix| {
+                    Some(MusicValue::Instrument {
+                        name: names[ix].map(|name| match units[ix] {
+                            Some(unit) => Arc::from(format!("{name} (v{})", unit.version())),
+                            None => Arc::from(name),
+                        }),
+                        state_changed,
+                    })
+                }),
+            );
+        }
         let chains = [old.inserts(), new.inserts()];
         let name = |ix: usize, device| songs[ix].device_name(device).expect("snapshot insert name");
         let names_changed = !chains[0]

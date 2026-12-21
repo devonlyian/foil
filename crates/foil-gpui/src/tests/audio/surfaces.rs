@@ -309,6 +309,71 @@ async fn audio_editor_keeps_the_selected_track_frame_without_a_clip(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+async fn au_instrument_preview_checkbox_stays_reachable_in_the_korean_editor(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        cx.set_global(crate::preferences::Preferences::load(None, Some("ko")));
+    });
+    let (h, view, output) = open_manual(cx).await;
+    cx.simulate_window_resize(h, size(px(1628.), px(1044.)));
+    let revision = act(cx, h, |w, cx| {
+        w.click("browser-tab-instruments", cx);
+        w.click("browser-foil-piano", cx);
+        w.press("enter", cx);
+        if w.try_find("return-timeline")
+            .is_some_and(|button| button.visible())
+        {
+            w.click("return-timeline", cx);
+        }
+        w.press("f2", cx);
+        assert_eq!(w.find("piano-grid").focused(), Some(true));
+        view.read(cx).session.revision()
+    });
+    let mut enabled = false;
+    for (width, height, dark) in [(1628., 1044., true), (640., 480., false)] {
+        cx.update(|cx| crate::theme::change(dark, cx));
+        cx.simulate_window_resize(h, size(px(width), px(height)));
+        act(cx, h, |w, cx| {
+            let id = "piano-preview-notes";
+            if !w.find(id).visible() {
+                w.scroll(
+                    "edit-increase",
+                    ScrollDelta::Pixels(point(px(0.), px(-300.))),
+                    cx,
+                );
+            }
+            reaches(w, id);
+            let preview = w.find(id);
+            assert_eq!(preview.label(), Some("음표 미리 듣기"));
+            assert_eq!(preview.checked(), Some(enabled));
+            tab_to(w, cx, id);
+            w.press("space", cx);
+            enabled = !enabled;
+            assert_eq!(w.find(id).checked(), Some(enabled));
+            assert_eq!(w.find(id).focused(), Some(true));
+            assert!(
+                !view.read(cx).transport.playing,
+                "Space belongs to the checkbox"
+            );
+
+            // Leave the properties focus on a hidden control and reopen by keyboard.
+            w.press("f2", cx);
+            assert!(w.try_find(id).is_none());
+            w.press("f2", cx);
+            assert_eq!(w.find("piano-grid").focused(), Some(true));
+            assert_eq!(w.find(id).checked(), Some(enabled));
+            assert_eq!(view.read(cx).session.revision(), revision);
+        });
+    }
+    assert_eq!(
+        output.output_starts(),
+        0,
+        "changing the option alone plays nothing"
+    );
+}
+
+#[gpui_kit::test]
 async fn responsive_piano_history_connections_and_comp_keep_commands_reachable(
     cx: &mut TestAppContext,
 ) {

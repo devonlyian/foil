@@ -22,7 +22,7 @@ pub(crate) struct RangeRender {
     frames: Range<u64>,
     at: u64,
     latency: u64,
-    has_effects: bool,
+    has_routing: bool,
     peak: f32,
     rate_hz: u32,
 }
@@ -45,7 +45,7 @@ impl RangeRender {
         };
         let mix = OfflineMix::new(rate_hz, &plan.mix).map_err(|error| {
             RangeError::Effects(format!(
-                "Could not prepare effects for frames {}–{}: {error}",
+                "Could not prepare Audio Unit routing for frames {}–{}: {error}",
                 frames.start, frames.end
             ))
         })?;
@@ -53,9 +53,9 @@ impl RangeRender {
             return Ok(None);
         }
         let latency = mix.latency();
-        let has_effects = !plan.mix.routing.is_empty();
-        // Stateful effects can retain history even when their declared latency is zero.
-        let start = if plan.mix.routing.has_active_inserts() {
+        let has_routing = !plan.mix.routing.is_empty();
+        // Instruments and effects can retain history even when their latency is zero.
+        let start = if plan.mix.routing.has_active_devices() {
             0
         } else {
             frames.start
@@ -71,7 +71,7 @@ impl RangeRender {
             at: frames.start,
             frames,
             latency,
-            has_effects,
+            has_routing,
             peak: 0.,
             rate_hz,
         }))
@@ -117,7 +117,7 @@ impl RangeRender {
                     seconds: (self.at + index as u64) as f64 / f64::from(self.rate_hz),
                 });
             }
-            if self.has_effects {
+            if self.has_routing {
                 self.peak = self.peak.max(l.abs()).max(r.abs());
             }
         }
@@ -126,7 +126,7 @@ impl RangeRender {
     }
 
     pub fn peak(&self) -> f32 {
-        if self.has_effects {
+        if self.has_routing {
             self.peak
         } else {
             self.mix.peak()

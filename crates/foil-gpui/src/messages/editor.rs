@@ -49,6 +49,13 @@ pub(crate) const PREVENT_OVERLAPS_HELP: Message = Message::new(
     "Edits are rejected if they make notes overlap on the same channel and pitch.",
     "같은 채널과 음높이에서 편집한 음이 겹치면 적용하지 않습니다.",
 );
+pub(crate) const PREVIEW_NOTES: Message = Message::new("Preview notes", "음표 미리 듣기");
+pub(crate) const PREVIEW_NOTES_HELP: Message = Message::new(
+    "Hear notes as you select, draw, or change their pitch. The piano roll keys can preview notes without recording.",
+    "음표를 선택하거나 그리거나 음높이를 바꿀 때 소리를 듣습니다. 피아노 롤 건반은 녹음 없이 미리 들을 수 있습니다.",
+);
+pub(crate) const NOTE_PREVIEW_FAILED: Message =
+    Message::new("Could not preview note", "음표를 미리 들을 수 없습니다");
 pub(crate) const NOTE_OVERLAP: Message = Message::new(
     "Notes overlap. Change the position or length.",
     "음이 겹칩니다. 위치나 길이를 바꾸세요.",

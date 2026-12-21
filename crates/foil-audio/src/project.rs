@@ -19,7 +19,7 @@ use crate::{
     AudioError, ClipPlan, ClipSource, FadePlan, INVALID_SOURCE_RANGE, MAX_TRACKS, MasterMix,
     MediaKey, MixSlot, MixState, ProjectPlan, SourceChannels, SourceError, SourceOpener,
     SourceReader, StructureKey, TrackAutomation, TrackKind, TrackMix, TrackPlan,
-    piano::PianoScore,
+    piano::MidiScore,
     routing::{Insert, Return, RoutingPlan, Send},
 };
 
@@ -146,7 +146,7 @@ impl SessionMix {
                     let pulses = clip
                         .pulse_range()
                         .ok_or(AudioError::Plan("A MIDI clip has no musical range."))?;
-                    ClipSource::Piano(Arc::new(PianoScore {
+                    ClipSource::Midi(Arc::new(MidiScore {
                         phrase: Arc::clone(phrase),
                         start_pulse: pulses.start,
                         tempo: *session.tempo(),
@@ -222,7 +222,22 @@ impl SessionMix {
                         mix: TrackMix::default(),
                     });
                 }
-                _ if id.is_source() => routing.sources.push(chain),
+                _ if id.is_source() => {
+                    if let Some(device) = channel.instrument_device() {
+                        let unit = session
+                            .au_state(device)
+                            .ok_or(AudioError::Plan("Missing instrument state."))?;
+                        if routing.instruments.is_empty() {
+                            routing.instruments.resize_with(count, || None);
+                        }
+                        routing.instruments[routing.sources.len()] = Some(Insert {
+                            device,
+                            unit: unit.clone(),
+                            bypassed: false,
+                        });
+                    }
+                    routing.sources.push(chain);
+                }
                 _ => {}
             }
         }
@@ -358,14 +373,20 @@ impl SessionMix {
                 audible: session.source_audible(id),
             };
         }
+        let refresh_state = |insert: &mut Insert| {
+            if let Some(unit) = session.au_state(insert.device)
+                && &insert.unit != unit
+            {
+                insert.unit = unit.clone();
+            }
+        };
+        for instrument in self.mix.routing.instruments.iter_mut().flatten() {
+            refresh_state(instrument);
+        }
         let refresh = |id, chain: &mut Vec<Insert>| {
             for insert in chain {
                 insert.bypassed = session.bypassed(id, insert.device);
-                if let Some(unit) = session.au_state(insert.device)
-                    && &insert.unit != unit
-                {
-                    insert.unit = unit.clone();
-                }
+                refresh_state(insert);
             }
         };
         for (&id, chain) in self.tracks.iter().zip(&mut self.mix.routing.sources) {
@@ -391,7 +412,7 @@ impl SessionMix {
                 send.locked = mode.pan_locked;
             }
         }
-        // Piano clip slots stay at unity; velocity is compiled into their score.
+        // MIDI clip slots stay at unity; velocity is compiled into their score.
         for (&id, &slot) in &self.wav_slots {
             self.mix.clip_gains_db[slot] = value(Param::ClipGain(id));
         }

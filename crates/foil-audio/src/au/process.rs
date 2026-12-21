@@ -12,12 +12,12 @@ use std::{
 
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::{Block, Error};
+use super::{Block, Error, InstrumentEvent};
 #[path = "protocol.rs"]
 mod protocol;
 use protocol::{Incoming, Request, Wire};
 
-const PROTOCOL_VERSION: u32 = 2;
+const PROTOCOL_VERSION: u32 = 3;
 const REAP_GRACE: Duration = Duration::from_millis(150);
 
 #[derive(Default)]
@@ -122,7 +122,11 @@ pub(super) struct Connection {
 }
 
 impl Connection {
-    pub(super) fn spawn(max_frames: u32, cancel: Option<&Cancellation>) -> Result<Self, Error> {
+    pub(super) fn spawn(
+        max_frames: u32,
+        cancel: Option<&Cancellation>,
+        instrument: bool,
+    ) -> Result<Self, Error> {
         let (parent, child) = UnixStream::pair()?;
         let (editor, child_editor) = UnixStream::pair()?;
         let socket = Arc::new(parent);
@@ -139,6 +143,12 @@ impl Connection {
             .env_clear()
             .current_dir("/")
             .spawn()?;
+        let pcm_capacity = protocol::pcm_len(max_frames);
+        let io_capacity = if instrument {
+            pcm_capacity.max(protocol::MAX_MIDI_BYTES)
+        } else {
+            pcm_capacity
+        };
         let mut connection = Self {
             socket,
             editor: Some(EditorConnection {
@@ -149,7 +159,7 @@ impl Connection {
             cancellation: cancel.cloned(),
             child,
             request_id: 0,
-            io_buffer: vec![0; protocol::pcm_len(max_frames)],
+            io_buffer: vec![0; io_capacity],
             closed: false,
         };
         let version: u32 = connection.request("hello", PROTOCOL_VERSION)?;
@@ -204,13 +214,38 @@ impl Connection {
         input: &[f32],
         output: &mut [f32],
     ) -> Result<(), Error> {
+        self.render(block, output, |wire, buffer| {
+            let bytes = &mut buffer[..protocol::pcm_len(block.frames)];
+            protocol::write_pcm(bytes, block, input);
+            wire.send_pcm(bytes)?;
+            Ok(())
+        })
+    }
+
+    pub(super) fn midi(
+        &mut self,
+        block: Block,
+        events: &[InstrumentEvent],
+        output: &mut [f32],
+    ) -> Result<(), Error> {
+        self.render(block, output, |wire, buffer| {
+            let bytes = protocol::write_midi(buffer, block, events)?;
+            wire.send_midi(bytes)?;
+            Ok(())
+        })
+    }
+
+    fn render(
+        &mut self,
+        block: Block,
+        output: &mut [f32],
+        send: impl FnOnce(&Wire<'_>, &mut [u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         self.ensure_open()?;
         let result = (|| {
             let wire = Wire::new(&self.socket);
-            let bytes = &mut self.io_buffer[..protocol::pcm_len(block.frames)];
-            protocol::write_pcm(bytes, block, input);
-            wire.send_pcm(bytes)?;
-            match wire.incoming(self.io_buffer.len())? {
+            send(&wire, &mut self.io_buffer)?;
+            match wire.incoming(protocol::pcm_len(block.frames))? {
                 Incoming::Pcm(length) => {
                     let bytes = &mut self.io_buffer[..length];
                     wire.read(bytes)?;

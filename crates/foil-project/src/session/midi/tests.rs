@@ -7,6 +7,8 @@ use super::*;
 use crate::session::{
     editing::{ClipEdit, Edge, Operation, Selection},
     fixtures::{NEW_TRACK, add, at, source},
+    proposal::{EditScope, ProposalOperation, RequestScope},
+    routing::{AuKey, MAX_AU_STATE_BYTES},
     storage::{SaveTarget, read_project, save_project, write_recovery},
 };
 
@@ -34,6 +36,142 @@ fn run(session: &mut Session, operations: Vec<MidiOp>) -> Result<(), EditError> 
 
 fn edit(session: &mut Session, operation: Operation) -> Result<(), EditError> {
     session.execute(Command::EditClips(ClipEdit::new(session, operation)))
+}
+
+fn au_unit(component_type: [u8; 4], state: Arc<[u8]>) -> AuState {
+    AuState::new(
+        AuKey::new(
+            u32::from_be_bytes(component_type),
+            u32::from_be_bytes(*b"keys"),
+            u32::from_be_bytes(*b"test"),
+        ),
+        "Test Keys",
+        1,
+        state,
+    )
+}
+
+fn keys_clip() -> MidiClipInput {
+    input(
+        0,
+        MIDI_PPQ,
+        vec![NoteInput::new(0, 60, 0, 480, 90)],
+        vec![CcInput::new(0, 64, 240, 127)],
+    )
+}
+
+#[test]
+fn au_instrument_track_clip_and_device_share_one_undo_and_redo() {
+    let mut session = Session::empty();
+    run(&mut session, vec![piano(vec![keys_clip()])]).unwrap();
+    let piano_clip = Arc::clone(&session.clips()[0]);
+    let piano_track = session.channel(piano_clip.channel()).unwrap();
+    assert_eq!(piano_track.instrument(), Some(PIANO_NAME));
+    assert_eq!(piano_track.instrument_device(), None);
+
+    let unit = au_unit(*b"aumu", Arc::from([0, 23, 255]));
+    let create = |session: &Session| {
+        Command::Midi(MidiEdit::new_au_track(session, unit.clone(), keys_clip()))
+    };
+    session.execute(create(&session)).unwrap();
+    let first = Arc::clone(&session.clips()[1]);
+    let track = session.channel(first.channel()).unwrap();
+    assert_eq!(track.name(), unit.name());
+    assert_eq!(track.instrument(), Some(unit.name()));
+    assert!(track.inserts().is_empty());
+    let device = track.instrument_device().unwrap();
+    assert_eq!(session.au_state(device), Some(&unit));
+    assert_eq!(first.time_range(), Some(Time::ZERO..session.end_time()));
+    assert_eq!(session.end_time().ticks(), TICKS_PER_SECOND / 2);
+    let note = phrase(&first).notes()[0];
+    assert_eq!(note, NoteInput::new(0, 60, 0, 480, 90).with_id(note.id));
+    let cc = phrase(&first).cc()[0];
+    assert_eq!(cc, CcInput::new(0, 64, 240, 127).with_id(cc.id));
+
+    session.execute(create(&session)).unwrap();
+    let second = Arc::clone(&session.clips()[2]);
+    let second_device = session
+        .channel(second.channel())
+        .unwrap()
+        .instrument_device()
+        .unwrap();
+    assert_ne!(device, second_device);
+    assert_eq!(session.au_state(second_device), Some(&unit));
+
+    session.execute(Command::Undo).unwrap();
+    assert!(session.clip(second.id()).is_none());
+    assert!(session.channel(second.channel()).is_none());
+    assert!(session.au_state(second_device).is_none());
+    assert_eq!(session.au_state(device), Some(&unit));
+    session.execute(Command::Undo).unwrap();
+    assert!(session.clip(first.id()).is_none());
+    assert!(session.channel(first.channel()).is_none());
+    assert!(session.au_state(device).is_none());
+    assert_eq!(session.clip(piano_clip.id()), Some(&piano_clip));
+
+    for (clip, device) in [(&first, device), (&second, second_device)] {
+        session.execute(Command::Redo).unwrap();
+        assert_eq!(session.clip(clip.id()), Some(clip));
+        let track = session.channel(clip.channel()).unwrap();
+        assert_eq!(track.instrument_device(), Some(device));
+        assert_eq!(session.au_state(device), Some(&unit));
+    }
+}
+
+#[test]
+fn au_instrument_track_rejects_invalid_unit_or_clip_and_stale_edit_atomically() {
+    let mut session = Session::empty();
+    for (unit, clip, error) in [
+        (
+            au_unit(*b"aumf", Arc::from([])),
+            keys_clip(),
+            EditError::InvalidAudioUnit,
+        ),
+        (
+            au_unit(*b"aumu", vec![0; MAX_AU_STATE_BYTES + 1].into()),
+            keys_clip(),
+            EditError::AudioUnitStateSize,
+        ),
+        (
+            au_unit(*b"aumu", Arc::from([])),
+            input(0, 1, vec![NoteInput::new(0, 60, 0, 2, 90)], vec![]),
+            EditError::InvalidMidi,
+        ),
+    ] {
+        let edit = MidiEdit::new_au_track(&session, unit, clip);
+        assert_eq!(session.execute(Command::Midi(edit)), Err(error));
+        assert_eq!(session.revision(), 0);
+        assert_eq!(session.source_count(), 0);
+        assert!(session.clips().is_empty());
+        assert!(session.mix.units.is_empty());
+    }
+
+    let stale = MidiEdit::new_au_track(&session, au_unit(*b"aumu", Arc::from([])), keys_clip());
+    run(&mut session, vec![piano(vec![keys_clip()])]).unwrap();
+    assert_eq!(
+        session.execute(Command::Midi(stale)),
+        Err(EditError::StaleMidiEdit)
+    );
+    assert_eq!(session.revision(), 1);
+    assert_eq!(session.source_count(), 1);
+    assert!(session.mix.units.is_empty());
+}
+
+#[test]
+fn au_instrument_track_is_refused_by_proposal_even_with_creation_permission() {
+    let session = Session::empty();
+    let scope = EditScope::new(
+        RequestScope::new(&session, Uuid::new_v4(), Time::ZERO, 0..MIDI_PPQ),
+        [ProposalOperation::CreateInstrument],
+    );
+    let piano = MidiEdit::new(&session, vec![piano(vec![keys_clip()])]);
+    session.propose_midi(&scope, piano).unwrap();
+
+    let edit = MidiEdit::new_au_track(&session, au_unit(*b"aumu", Arc::from([])), keys_clip());
+    assert_eq!(
+        session.propose_midi(&scope, edit).unwrap_err(),
+        EditError::Unavailable
+    );
 }
 
 #[test]

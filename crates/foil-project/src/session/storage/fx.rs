@@ -1,8 +1,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use uuid::{Uuid, Variant, Version};
 
 use super::*;
-use crate::session::routing::{AuKey, MAX_AU_STATE_BYTES, MAX_FX_RETURNS};
+use crate::session::routing::{MAX_AU_STATE_BYTES, MAX_FX_RETURNS};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,7 +54,7 @@ struct InsertEntry {
 }
 
 #[derive(Clone, PartialEq)]
-struct EncodedState(Arc<str>);
+pub(super) struct EncodedState(Arc<str>);
 
 impl std::fmt::Debug for EncodedState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -76,7 +75,11 @@ impl<'de> Deserialize<'de> for EncodedState {
 }
 
 impl EncodedState {
-    fn decode(&self) -> Result<Arc<[u8]>, StorageError> {
+    pub(super) fn encode(state: &[u8]) -> Self {
+        Self(STANDARD.encode(state).into())
+    }
+
+    pub(super) fn decode(&self) -> Result<Arc<[u8]>, StorageError> {
         const INVALID_STATE: StorageError =
             StorageError::Invalid("invalid Audio Unit state or size");
         if self.0.len() > MAX_AU_STATE_BYTES.div_ceil(3) * 4 {
@@ -160,7 +163,7 @@ impl FxWire {
                     manufacturer: key.manufacturer,
                     name: unit.name().to_owned(),
                     version: unit.version(),
-                    state_base64: EncodedState(STANDARD.encode(unit.state()).into()),
+                    state_base64: EncodedState::encode(unit.state()),
                     bypassed: song.bypassed(id, device),
                 });
             }
@@ -188,23 +191,18 @@ impl FxWire {
         self,
         channels: &mut Vec<Channel>,
         mix: &mut Mix,
+        ids: &mut HashSet<Uuid>,
     ) -> Result<(), StorageError> {
         const INVALID_RETURN: StorageError = StorageError::Invalid("invalid FX return");
         const INVALID_INSERT: StorageError = StorageError::Invalid("invalid Audio Unit insert");
         const INVALID_SEND: StorageError = StorageError::Invalid("invalid or duplicate send link");
-        fn add_id(ids: &mut HashSet<Uuid>, id: Uuid) -> bool {
-            id.get_version() == Some(Version::Random)
-                && id.get_variant() == Variant::RFC4122
-                && ids.insert(id)
-        }
         if self.returns.len() > MAX_FX_RETURNS {
             return Err(StorageError::Invalid("too many FX returns"));
         }
-        let mut ids = HashSet::new();
         let master_ix = channels.len() - 1;
         channels.reserve(self.returns.len());
         for (index, entry) in self.returns.into_iter().enumerate() {
-            if !add_id(&mut ids, entry.id) || !super::super::versions::valid_name(&entry.name) {
+            if !add_id(ids, entry.id) || !super::super::versions::valid_name(&entry.name) {
                 return Err(INVALID_RETURN);
             }
             let id = ChannelId::Fx(entry.id);
@@ -219,7 +217,7 @@ impl FxWire {
         let mut inserts = HashMap::<ChannelId, Vec<DeviceId>>::new();
         for entry in self.inserts {
             let channel = entry.channel.id();
-            if !indices.contains_key(&channel) || !add_id(&mut ids, entry.id) {
+            if !indices.contains_key(&channel) || !add_id(ids, entry.id) {
                 return Err(INVALID_INSERT);
             }
             let unit = AuState::new(

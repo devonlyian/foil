@@ -10,6 +10,7 @@ use foil_project::session::{
     editing::{ClipEdit, Edge, Operation, Selection},
     media::{MediaRelink, RelinkAction},
     midi::{CcInput, MidiClipInput, MidiEdit, MidiOp, NoteInput},
+    routing::{AuKey, AuState, RoutingEdit, RoutingOp},
     storage::{SaveTarget, read_project, save_project},
 };
 
@@ -500,6 +501,92 @@ pub(crate) fn add_piano(session: &mut Session, clip: MidiClipInput) {
         }],
     );
     session.execute(Command::Midi(command)).unwrap();
+}
+
+pub(crate) fn add_unavailable_instrument(session: &mut Session) -> ChannelId {
+    let unit = AuState::new(
+        AuKey::new(u32::from_be_bytes(*b"aumu"), u32::MAX, u32::MAX),
+        "Unavailable instrument",
+        1,
+        Arc::from([]),
+    );
+    let clip = MidiClipInput::new(
+        "AU score",
+        0,
+        1920,
+        vec![NoteInput::new(0, 69, 0, 1440, 100)],
+        vec![CcInput::new(0, 64, 0, 127)],
+    );
+    let edit = MidiEdit::new_au_track(session, unit, clip);
+    session.execute(Command::Midi(edit)).unwrap();
+    session.clips().last().unwrap().channel()
+}
+
+#[test]
+fn au_instrument_render_plan_keeps_device_slots_and_refreshes_editor_state() {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = add_unavailable_instrument(&mut session);
+    add_piano(
+        &mut session,
+        MidiClipInput::new(
+            "Piano",
+            0,
+            1920,
+            vec![NoteInput::new(0, 60, 0, 960, 100)],
+            vec![],
+        ),
+    );
+    let device = session.channel(track).unwrap().instrument_device().unwrap();
+    let (mut binding, plan, _) = SessionMix::prepare(&session).unwrap();
+    let routing = &plan.mix.routing;
+    assert_eq!(plan.tracks[1].kind, TrackKind::Instrument);
+    assert!(matches!(
+        plan.tracks[1].clips[0].source,
+        ClipSource::Midi(_)
+    ));
+    assert!(routing.valid(plan.tracks.len()));
+    assert!(routing.has_active_devices());
+    assert_eq!(routing.inserts().next().map(|insert| insert.device), None);
+    assert!(routing.devices().map(|insert| insert.device).eq([device]));
+    let [None, Some(slot), None] = &routing.instruments[..] else {
+        panic!("the instrument must occupy the middle source slot");
+    };
+    assert_eq!(slot.device, device);
+    assert!(!slot.bypassed);
+
+    let state: Arc<[u8]> = Arc::from([5, 3, 8]);
+    let edit = RoutingEdit::new(
+        &session,
+        RoutingOp::State {
+            channel: track,
+            device,
+            state: Arc::clone(&state),
+        },
+    );
+    session.execute(Command::Routing(edit)).unwrap();
+    binding.read_values(&session);
+    let updated = &binding.mix.routing;
+    assert!(!routing.same_graph(updated));
+    assert!(!routing.editor_state_only(updated, |_, _| false));
+    assert!(routing.editor_state_only(updated, |id, bytes| id == device && bytes == &*state));
+
+    let mut moved = updated.clone();
+    moved.instruments.swap(1, 2);
+    assert!(!updated.same_graph(&moved));
+    assert!(!updated.editor_state_only(&moved, |_, _| true));
+    moved.instruments.pop();
+    assert!(!moved.valid(plan.tracks.len()));
+
+    let mut invalid = updated.clone();
+    let instrument = invalid.instruments[1].as_mut().unwrap();
+    instrument.bypassed = true;
+    assert!(!invalid.valid(plan.tracks.len()));
+    let mut invalid = updated.clone();
+    let instrument = invalid.instruments[1].take().unwrap();
+    invalid.instruments.clear();
+    invalid.sources[1].push(instrument);
+    assert!(!invalid.valid(plan.tracks.len()));
 }
 
 #[test]

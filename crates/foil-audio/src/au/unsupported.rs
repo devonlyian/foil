@@ -6,7 +6,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use super::{Block, Error};
 
 #[derive(Clone, Default)]
-pub struct Cancellation;
+pub struct Cancellation {}
 
 impl Cancellation {
     pub fn cancel(&self) {}

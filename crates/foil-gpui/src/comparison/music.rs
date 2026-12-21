@@ -1226,7 +1226,7 @@ fn music_diff_row(
                 .min_w_0()
                 .child(
                     Checkbox::new(music_id("music-check", key))
-                        .small()
+                        .xsmall()
                         .size_6()
                         .flex_none()
                         .items_center()

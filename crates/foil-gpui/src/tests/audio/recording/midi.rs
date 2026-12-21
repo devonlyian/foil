@@ -3,8 +3,10 @@ use foil_audio::{MidiInputSource, MidiPort};
 use foil_project::session::{TakeKind, midi::MidiNote};
 
 fn add_piano(w: &mut Window, cx: &mut App) {
-    w.press("f5", cx);
+    show_browser(w, cx);
+    w.click("browser-tab-instruments", cx);
     w.click("browser-foil-piano", cx);
+    w.press("enter", cx);
     w.press("f2", cx);
 }
 
@@ -242,10 +244,8 @@ async fn midi_record_focus_ime_gutter_and_panic(cx: &mut TestAppContext) {
     act(cx, h, |w, cx| w.key_down("a", false, cx));
     assert!(drive.advance(1024));
     act(cx, h, |w, cx| {
-        if w.try_find("search").is_none() {
-            w.press("f5", cx);
-        }
-        w.click("search", cx);
+        show_browser(w, cx);
+        focus_browser_search(w, cx);
         let input = view.read(cx).browser.input.clone();
         let bounds = w.find("search").bounds();
         TestInput::new(ElementInputHandler::new(bounds, input.clone()), w).compose_text(

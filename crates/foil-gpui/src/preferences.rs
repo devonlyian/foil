@@ -6,24 +6,22 @@ use std::{
 };
 
 use foil_ai::provider::{ConnectionId, ConnectionProfile, PublishProfiles, SettingsPublishError};
-use gpui_kit::{
-    base::FocusTrapElement as _,
-    component::{Disableable as _, button::ButtonVariants as _},
-    prelude::*,
-    *,
-};
+use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    arrange::{FoilApp, button, column, row},
+    arrange::FoilApp,
     connections::{ConnectionSelector, ConnectionService},
-    import::{RequestFocus, import_backdrop, import_card},
-    messages::{self, Locale, Message, preferences as m},
-    output::choice_row,
+    import::RequestFocus,
+    messages::{self, Locale, Message, output, preferences as m, project, recording},
     theme,
 };
 
 actions!(foil, [OpenPreferences, ApplyPreferences]);
+
+mod panel;
+
+pub(crate) use panel::{settings_choice, settings_group, settings_readout};
 
 #[cfg(test)]
 mod tests;
@@ -434,7 +432,33 @@ impl Preferences {
 struct Draft {
     settings: Settings,
     restore: RequestFocus,
-    request: Option<u64>,
+    request: Option<SaveRequest>,
+    page: Page,
+    general_tab: GeneralTab,
+    audio_tab: AudioTab,
+}
+
+struct SaveRequest {
+    id: u64,
+    close: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    General,
+    Audio,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GeneralTab {
+    General,
+    Display,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AudioTab {
+    Device,
+    Processing,
 }
 
 pub(crate) struct SettingsWindow {
@@ -495,41 +519,6 @@ impl SettingsWindow {
     }
 }
 
-fn choose_language(
-    app: &mut FoilApp,
-    language: Language,
-    _: &mut Window,
-    cx: &mut Context<FoilApp>,
-) {
-    app.preview_preferences(cx, |settings| settings.language = language);
-}
-
-fn choose_theme(app: &mut FoilApp, theme: ThemeMode, _: &mut Window, cx: &mut Context<FoilApp>) {
-    app.preview_preferences(cx, |settings| settings.theme = theme);
-}
-
-type Choices<T> = (&'static str, Vec<(String, bool, Option<T>)>);
-
-fn choices<T: Copy + PartialEq, const N: usize>(
-    choices: [(T, Message); N],
-    selected: T,
-    cx: &App,
-) -> Choices<T> {
-    let mut label = "";
-    let entries = choices
-        .into_iter()
-        .map(|(choice, message)| {
-            let text = message.text(cx);
-            let checked = choice == selected;
-            if checked {
-                label = text;
-            }
-            (text.to_owned(), checked, Some(choice))
-        })
-        .collect();
-    (label, entries)
-}
-
 impl FoilApp {
     fn preferences_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_assistant_authority(cx);
@@ -537,14 +526,8 @@ impl FoilApp {
         if self.settings.locale != locale {
             self.settings.locale = locale;
             self.adjustments.relocalize(&self.session, cx);
-            let search = if self.session.is_demo() {
-                messages::SEARCH.text(cx)
-            } else {
-                messages::import::MEDIA_SEARCH.text(cx)
-            };
-            self.browser
-                .input
-                .update(cx, |input, cx| input.set_placeholder(search, window, cx));
+            self.browser.relocalize(window, cx);
+            self.mixer.relocalize(window, cx);
             self.draft.update(cx, |input, cx| {
                 input.set_placeholder(messages::DRAFT.text(cx), window, cx)
             });
@@ -554,12 +537,16 @@ impl FoilApp {
         if let (Some(draft), Some((id, ok))) = (
             &mut self.settings.draft,
             cx.global::<Preferences>().completed,
-        ) && draft.request == Some(id)
+        ) && draft
+            .request
+            .as_ref()
+            .is_some_and(|request| request.id == id)
+            && let Some(request) = draft.request.take()
         {
             if ok {
-                self.close_preferences(window, cx);
+                self.finish_preferences(request.close, window, cx);
             } else {
-                draft.request = None;
+                self.select_general_preferences(window, cx);
             }
         }
         cx.notify();
@@ -571,11 +558,24 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.begin_preferences(Page::General, restore, window, cx);
+    }
+
+    pub(crate) fn open_audio_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_preferences(Page::Audio, window.focused(cx), window, cx);
+    }
+
+    fn begin_preferences(
+        &mut self,
+        page: Page,
+        restore: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let preferences = cx.global::<Preferences>();
         if preferences.owner.is_some()
             || preferences.pending.is_some()
             || preferences.writing.is_some()
-            || self.settings.is_open()
             || self.composing(cx)
             || self.audio_modal()
             || self.recording_modal()
@@ -599,31 +599,129 @@ impl FoilApp {
             settings,
             restore: RequestFocus(restore),
             request: None,
+            page,
+            general_tab: GeneralTab::General,
+            audio_tab: AudioTab::Device,
         });
-        let preferences = cx.global_mut::<Preferences>();
-        preferences.owner = Some(window.window_handle().window_id());
-        preferences.preview = Some(settings);
+        cx.global_mut::<Preferences>().owner = Some(window.window_handle().window_id());
+        if page == Page::Audio {
+            self.ensure_output_draft(window, cx);
+        }
         self.settings.trap.focus(window, cx);
         cx.notify();
     }
 
-    pub(crate) fn close_preferences(
+    pub(crate) fn recording_setup_blocked(&self, cx: &App) -> Option<Message> {
+        let draft = self.settings.draft.as_ref()?;
+        if draft.request.is_some() {
+            Some(m::SAVING)
+        } else if matches!(self.document.busy, Some(crate::document::Busy::Saving)) {
+            Some(project::SAVING)
+        } else if self.exporting() {
+            Some(project::EXPORTING)
+        } else if self.output_applying() {
+            Some(output::APPLYING)
+        } else if self
+            .audio
+            .as_ref()
+            .is_some_and(|audio| audio.task_pending())
+        {
+            Some(output::REFRESHING)
+        } else if self.composing(cx) {
+            Some(m::FINISH_TYPING)
+        } else if self.recording_busy()
+            || self.recording_permission_pending()
+            || self.recording_modal()
+            || self.document.busy.is_some()
+        {
+            Some(recording::BUSY)
+        } else if self.transport.playing {
+            Some(recording::STOP_SETUP)
+        } else if self.general_preferences_changed(draft, cx) || self.output_draft_changed() {
+            Some(m::APPLY_OR_CANCEL)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn open_recording_from_preferences(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
+        if !self
+            .settings
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.page == Page::Audio && draft.audio_tab == AudioTab::Device)
+            || self.recording_setup_blocked(cx).is_some()
+        {
+            return;
+        }
+        let track = self
+            .session
+            .channel(self.selected)
+            .into_iter()
+            .chain(self.session.channels())
+            .find(|channel| channel.is_audio_track())
+            .map(foil_project::session::Channel::id);
+        self.close_preferences(window, cx);
+        self.open_recording_setup(track, window, cx);
+    }
+
+    fn close_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.output_applying() {
+            return true;
+        }
         let Some(draft) = self.settings.draft.take() else {
             return false;
         };
+        let used_audio = self.audio_modal();
+        self.discard_output_draft();
         self.settings.connections = None;
         let preferences = cx.global_mut::<Preferences>();
         preferences.owner = None;
         if preferences.preview.take().is_some() {
             Preferences::sync(cx);
         }
-        draft.restore.restore(&self.settings.trigger, window, cx);
+        let fallback = if used_audio {
+            &self.focus
+        } else {
+            &self.settings.trigger
+        };
+        draft.restore.restore(fallback, window, cx);
         cx.notify();
         true
+    }
+
+    fn ensure_output_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.audio_modal() {
+            self.begin_output_draft(window, cx);
+        }
+    }
+
+    fn select_general_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(draft) = &mut self.settings.draft
+            && draft.page != Page::General
+        {
+            draft.page = Page::General;
+            self.settings.trap.focus(window, cx);
+        }
+    }
+
+    pub(crate) fn select_audio_device_preferences(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(draft) = &mut self.settings.draft
+            && (draft.page != Page::Audio || draft.audio_tab != AudioTab::Device)
+        {
+            draft.page = Page::Audio;
+            draft.audio_tab = AudioTab::Device;
+            self.settings.trap.focus(window, cx);
+            cx.notify();
+        }
     }
 
     fn open_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -670,19 +768,58 @@ impl FoilApp {
         cx.notify();
     }
 
-    pub(crate) fn apply_preferences(&mut self, cx: &mut Context<Self>) {
-        if self.settings.connections.is_some() {
+    pub(crate) fn apply_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_preferences(true, window, cx);
+    }
+
+    fn submit_preferences(&mut self, close: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.connections.is_some() || self.composing(cx) {
             cx.propagate();
             return;
         }
-        if let Some(draft) = self
-            .settings
-            .draft
-            .as_mut()
-            .filter(|draft| draft.request.is_none())
-        {
-            draft.request = Some(Preferences::request(draft.settings, cx));
+        let Some(draft) = self.settings.draft.as_ref() else {
+            return;
+        };
+        if draft.request.is_some() || self.output_applying() {
+            return;
+        }
+        if !self.output_commit_ready(draft.page == Page::Audio) {
+            self.select_audio_device_preferences(window, cx);
+            return;
+        }
+        if self.general_preferences_changed(draft, cx) {
+            let id = Preferences::request(draft.settings, cx);
+            if let Some(draft) = &mut self.settings.draft {
+                draft.request = Some(SaveRequest { id, close });
+            }
             cx.notify();
+        } else {
+            self.finish_preferences(close, window, cx);
+        }
+    }
+
+    fn general_preferences_changed(&self, draft: &Draft, cx: &App) -> bool {
+        let preferences = cx.global::<Preferences>();
+        draft.settings != preferences.saved
+            || (draft.page == Page::General && preferences.problem.is_some())
+    }
+
+    fn finish_preferences(&mut self, close: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.output_draft_changed() {
+            self.commit_output_draft(close, window, cx);
+        } else {
+            self.finish_output_preferences(close, window, cx);
+        }
+    }
+
+    pub(crate) fn finish_output_preferences(
+        &mut self,
+        close: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if close {
+            self.close_preferences(window, cx);
         }
     }
 
@@ -698,187 +835,5 @@ impl FoilApp {
             ThemeMode::Dark
         };
         Preferences::request(settings, cx);
-    }
-
-    pub(crate) fn preferences_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let draft = self.settings.draft.as_ref()?;
-        let p = theme::palette(cx);
-        let saving = draft.request.is_some();
-        let preferences = cx.global::<Preferences>();
-        let problem = preferences
-            .problem
-            .as_ref()
-            .map(|error| error.label(preferences.writer.path.as_deref(), Locale::get(cx)));
-        let connections = self.settings.connections.as_ref();
-        if let Some(selector) = connections {
-            let title = messages::connections::TITLE.text(cx);
-            return Some(
-                import_backdrop(p)
-                    .id("settings-dialog")
-                    .role(Role::Dialog)
-                    .test_support()
-                    .aria_label(title)
-                    .child(
-                        import_card(p)
-                            .max_h_full()
-                            .focus_trap("settings-dialog", &self.settings.trap)
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(title),
-                            )
-                            .child(selector.clone())
-                            .child(
-                                row()
-                                    .flex_none()
-                                    .gap_2()
-                                    .justify_end()
-                                    .child(
-                                        button(
-                                            "connections-back",
-                                            messages::connections::BACK.text(cx),
-                                        )
-                                        .tab_stop(true)
-                                        .on_click(
-                                            cx.listener(|app, _, window, cx| {
-                                                app.back_from_connections(window, cx)
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        button("settings-cancel", messages::import::CLOSE.text(cx))
-                                            .tab_stop(true)
-                                            .on_click(cx.listener(|app, _, window, cx| {
-                                                app.close_preferences(window, cx);
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .into_any_element(),
-            );
-        }
-        let (language, languages) = choices(
-            [
-                (Language::System, m::SYSTEM),
-                (Language::Ko, m::KOREAN),
-                (Language::En, m::ENGLISH),
-            ],
-            draft.settings.language,
-            cx,
-        );
-        let (theme, themes) = choices(
-            [
-                (ThemeMode::Dark, m::DARK),
-                (ThemeMode::Light, m::LIGHT),
-                (ThemeMode::System, m::SYSTEM),
-            ],
-            draft.settings.theme,
-            cx,
-        );
-        Some(
-            import_backdrop(p)
-                .id("settings-dialog")
-                .role(Role::Dialog)
-                .test_support()
-                .aria_label(m::TITLE.text(cx))
-                .child(
-                    import_card(p)
-                        .max_h_full()
-                        .key_context("FoilSettings")
-                        .focus_trap("settings-dialog", &self.settings.trap)
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(m::TITLE.text(cx)),
-                        )
-                        .child(
-                            column()
-                                .id("settings-body")
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .gap_2()
-                                .p_1()
-                                .child(choice_row(
-                                    "settings-language",
-                                    m::LANGUAGE.text(cx),
-                                    language.to_owned(),
-                                    languages,
-                                    saving,
-                                    choose_language,
-                                    cx,
-                                ))
-                                .child(choice_row(
-                                    "settings-theme",
-                                    m::THEME.text(cx),
-                                    theme.to_owned(),
-                                    themes,
-                                    saving,
-                                    choose_theme,
-                                    cx,
-                                ))
-                                .child(
-                                    button(
-                                        "settings-connections",
-                                        messages::connections::OPEN.text(cx),
-                                    )
-                                    .track_focus(&self.settings.connections_trigger)
-                                    .disabled(saving)
-                                    .on_click(cx.listener(
-                                        |app, _, window, cx| app.open_connections(window, cx),
-                                    )),
-                                )
-                                .when_some(problem, |body, text| {
-                                    body.child(
-                                        div()
-                                            .id("settings-problem")
-                                            .role(Role::Alert)
-                                            .test_support()
-                                            .aria_label(text.clone())
-                                            .text_color(p.secondary)
-                                            .child(text),
-                                    )
-                                }),
-                        )
-                        .child(
-                            row()
-                                .flex_none()
-                                .gap_2()
-                                .justify_end()
-                                .child(
-                                    button(
-                                        "settings-cancel",
-                                        if saving {
-                                            messages::import::CLOSE
-                                        } else {
-                                            m::CANCEL
-                                        }
-                                        .text(cx),
-                                    )
-                                    .tab_stop(true)
-                                    .on_click(cx.listener(
-                                        |app, _, window, cx| {
-                                            app.close_preferences(window, cx);
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    button(
-                                        "settings-apply",
-                                        if saving { m::SAVING } else { m::APPLY }.text(cx),
-                                    )
-                                    .primary()
-                                    .tab_stop(true)
-                                    .disabled(saving)
-                                    .on_click(
-                                        cx.listener(|app, _, _, cx| app.apply_preferences(cx)),
-                                    ),
-                                ),
-                        ),
-                )
-                .into_any_element(),
-        )
     }
 }

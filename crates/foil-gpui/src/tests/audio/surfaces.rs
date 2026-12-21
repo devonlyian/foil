@@ -37,7 +37,7 @@ fn reaches(w: &Window, id: impl Into<ElementId>) {
 }
 
 fn transport_reaches(w: &Window) {
-    for id in ["return", "play", "stop", "record", "loop", "tempo", "panic"] {
+    for id in ["return", "play", "stop", "record", "loop", "tempo"] {
         reaches(w, id);
     }
 }
@@ -47,7 +47,7 @@ fn resize_surfaces(
     h: AnyWindowHandle,
     mut assert_surface: impl FnMut(&mut Window, &mut App),
 ) {
-    for (width, height) in SUPPORTED_SIZES {
+    for &(width, height) in SUPPORTED_SIZES.iter().chain(SUPPORTED_SIZES.iter().rev()) {
         cx.simulate_window_resize(h, size(px(width), px(height)));
         act(cx, h, &mut assert_surface);
     }
@@ -65,6 +65,250 @@ fn resize_surfaces(
 }
 
 #[gpui_kit::test]
+async fn empty_session_opens_browser_and_switches_the_shared_dock(cx: &mut TestAppContext) {
+    let (h, view, _) = open_manual(cx).await;
+    act(cx, h, |w, cx| {
+        w.click("browser-home-instruments", cx);
+        assert!(w.find("browser-foil-piano").visible());
+        w.click("browser-group-foil", cx);
+        assert!(w.try_find("browser-foil-piano").is_none());
+        w.press("enter", cx);
+        assert!(w.find("browser-foil-piano").visible());
+        assert!(w.find("timeline-ruler").visible());
+        for id in [
+            "inspector-heading",
+            "edit-empty",
+            "mixer-bank",
+            "single-channel-panel",
+        ] {
+            assert!(w.try_find(id).is_none(), "{id} visible on startup");
+        }
+        let controls = ["edit", "single-channel", "mix", "browser-toggle"];
+        for buttons in controls.windows(2) {
+            assert!(w.find(buttons[0]).bounds().right() <= w.find(buttons[1]).bounds().left());
+        }
+        w.press("f2", cx);
+        assert!(w.find("edit-empty").visible());
+        for id in [
+            "editor-toolbar",
+            "edit-track-heading",
+            "edit-ruler",
+            "edit-lane",
+        ] {
+            assert!(w.find(id).visible());
+        }
+        w.click("single-channel", cx);
+        assert!(w.find("single-channel-empty").visible());
+        assert!(w.find("single-channel-select").visible());
+        assert!(w.try_find("edit-empty").is_none());
+        assert!(w.find("browser-foil-piano").visible());
+        w.press("f3", cx);
+        assert!(w.find("mix-channel-Master").visible());
+        assert!(w.try_find("single-channel-panel").is_none());
+        w.press("f3", cx);
+        assert!(w.try_find("mixer-bank").is_none());
+    });
+    cx.simulate_window_resize(h, size(px(640.), px(480.)));
+    act(cx, h, |w, cx| {
+        w.press("f2", cx);
+        assert!(w.find("edit-empty").visible());
+        assert!(w.try_find("timeline-ruler").is_none());
+        w.press("escape", cx);
+        assert!(w.find("timeline-ruler").visible());
+        assert!(w.try_find("panic").is_none());
+        assert_eq!(view.read(cx).transport.beat, 0.);
+        assert!(!view.read(cx).session.dirty());
+    });
+}
+
+#[gpui_kit::test]
+async fn source_track_pickers_keep_duplicate_names_distinct_across_panels(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, output) = open_manual(cx).await;
+    cx.simulate_window_resize(h, size(px(1628.), px(1044.)));
+    act(cx, h, |w, cx| {
+        w.click("arrange-track-list", cx);
+        assert_eq!(
+            w.within("popup-menu")
+                .find_by_label("No tracks to select")
+                .disabled(),
+            Some(true)
+        );
+        w.press("escape", cx);
+        reaches(w, "add-audio-track");
+    });
+    let wav_track =
+        import_at_start(cx, h, &view, wav(dir.path(), "Lead.wav", 48_000, 48_000)).await;
+    let (empty_track, fixture) = act(cx, h, |w, cx| {
+        w.click("add-audio-track", cx);
+        let app = view.read(cx);
+        let mut file = serde_json::to_value(app.session.to_project_file().unwrap()).unwrap();
+        // An opened project can contain names that the track creation UI would disambiguate.
+        for track in file["tracks"].as_array_mut().unwrap() {
+            track["name"] = json!("동명");
+        }
+        file.as_object_mut().unwrap().remove("versions");
+        (app.selected, file)
+    });
+    let file = dir.path().join("Duplicate names.foil");
+    std::fs::write(&file, serde_json::to_vec(&fixture).unwrap()).unwrap();
+    let origin = cx.update(|cx| view.read(cx).session.origin());
+    act(cx, h, |w, cx| w.press(document::OPEN, cx));
+    cx.simulate_prompt_answer(
+        crate::messages::project::DONT_SAVE.in_locale(crate::messages::Locale::En),
+    );
+    cx.run_until_parked();
+    document::choose_open_path(cx, &file);
+    cx.wait_for(h, TIMEOUT, |_, cx| view.read(cx).session.origin() != origin)
+        .await;
+
+    let revision = cx.update(|cx| view.read(cx).session.revision());
+    act(cx, h, |w, cx| {
+        w.click("arrange-track-options", cx);
+        crate::tests::responsive::select_menu_item(w, cx, "Inspector");
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.try_find("inspector-panel")
+            .is_some_and(|panel| panel.visible())
+    })
+    .await;
+    act(cx, h, |w, cx| {
+        let clip = view.read(cx).session.clips()[0].id();
+        w.click(format!("timeline-clip-{clip:?}"), cx);
+        assert_eq!(view.read(cx).selected, wav_track);
+        assert_eq!(w.find("inspector-output").label(), Some("Output · Master"));
+        assert!(w.find("inspector-clip-source").visible());
+        w.click("arrange-track-list", cx);
+        assert_eq!(
+            w.within("popup-menu").find_by_label("1 · 동명").checked(),
+            Some(true)
+        );
+        crate::tests::responsive::select_menu_item(w, cx, "2 · 동명");
+        assert_eq!(view.read(cx).selected, empty_track);
+        assert!(w.try_find("inspector-clip-source").is_none());
+        assert_eq!(view.read(cx).session.revision(), revision);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_none())
+        .await;
+
+    act(cx, h, |w, cx| {
+        w.click("inspector-recording-setup", cx);
+        w.click("recording-cancel", cx);
+        assert_eq!(output.input_starts(), 0);
+        w.press("f2", cx);
+        w.click("edit-track-select", cx);
+        assert_eq!(
+            w.within("popup-menu").find_by_label("2 · 동명").checked(),
+            Some(true)
+        );
+        crate::tests::responsive::select_menu_item(w, cx, "1 · 동명");
+        assert_eq!(view.read(cx).selected, wav_track);
+        assert!(w.find("edit-ruler").visible());
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_none())
+        .await;
+    act(cx, h, |w, cx| {
+        w.press("enter", cx);
+        assert_eq!(
+            w.within("popup-menu").find_by_label("1 · 동명").checked(),
+            Some(true)
+        );
+        w.press("escape", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_none())
+        .await;
+    act(cx, h, |w, cx| {
+        w.press("f3", cx);
+        let name = format!("inspector-channel-{wav_track:?}");
+        assert_eq!(w.find(name).label(), Some("동명"));
+        assert!(w.find(format!("mix-strip-{wav_track:?}")).visible());
+        w.click("mix-channel-Master", cx);
+        assert_eq!(view.read(cx).selected, ChannelId::Master);
+        assert!(w.try_find("inspector-recording-setup").is_none());
+        assert!(w.try_find("inspector-clip-source").is_none());
+        assert_eq!(view.read(cx).session.revision(), revision);
+        w.press("f3", cx);
+    });
+
+    cx.simulate_window_resize(h, size(px(640.), px(480.)));
+    act(cx, h, |w, cx| {
+        for id in [
+            "arrange-track-options",
+            "arrange-track-list",
+            "add-audio-track",
+        ] {
+            reaches(w, id);
+        }
+        w.click("arrange-track-list", cx);
+        crate::tests::responsive::select_menu_item(w, cx, "2 · 동명");
+        assert_eq!(view.read(cx).selected, empty_track);
+        assert_eq!(view.read(cx).session.revision(), revision);
+    });
+}
+
+#[gpui_kit::test]
+async fn audio_editor_keeps_the_selected_track_frame_without_a_clip(cx: &mut TestAppContext) {
+    let (h, view, _) = open_manual(cx).await;
+    choose_view(cx, h, "Add audio track").await;
+    let (audio, name) = act(cx, h, |w, cx| {
+        let app = view.read(cx);
+        let track = app.session.channel(app.selected).unwrap();
+        let id = track.id();
+        let name = track.name().to_owned();
+        assert!(app.clip_id().is_none());
+        w.press("f2", cx);
+        assert_eq!(w.find("edit-track-heading").label(), Some(name.as_str()));
+        assert!(w.try_find("edit-empty").is_none());
+        assert!(w.try_find("edit-material").is_none());
+
+        let ruler = w.find("edit-ruler").bounds();
+        let lane = w.find("edit-lane").bounds();
+        let level = w.find("edit-level").bounds();
+        assert_eq!(ruler.bottom(), lane.top());
+        assert_eq!(ruler.left(), lane.left());
+        assert_eq!(level.right(), lane.left());
+        assert_eq!(level.top(), lane.top());
+        let revision = view.read(cx).session.revision();
+
+        w.click_at("edit-ruler", point(px(39.), px(12.)), cx);
+        let snapped = view.read(cx).transport.beat;
+        assert!(snapped > 0.);
+        assert!(w.find("edit-ruler").focused().unwrap_or(false));
+        w.click("edit-snap", cx);
+        w.click_at("edit-ruler", point(px(39.), px(12.)), cx);
+        assert_ne!(view.read(cx).transport.beat, snapped);
+        assert_eq!(view.read(cx).session.revision(), revision);
+
+        w.click("edit-close", cx);
+        assert!(w.try_find("edit-ruler").is_none());
+        assert!(w.find("timeline-ruler").visible());
+        assert_eq!(view.read(cx).selected, id);
+        (id, name)
+    });
+    act(cx, h, |w, cx| {
+        w.click("browser-tab-instruments", cx);
+        assert!(w.find("browser-foil-piano").visible());
+        w.click("browser-foil-piano", cx);
+        w.press("enter", cx);
+        w.press("f2", cx);
+        assert!(w.find("piano-grid").visible());
+        w.click("edit-track-select", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_some())
+        .await;
+    act(cx, h, |w, cx| {
+        crate::tests::responsive::select_menu_item(w, cx, &name);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_none())
+        .await;
+    act(cx, h, |w, cx| {
+        assert_eq!(view.read(cx).selected, audio);
+        assert!(w.find("edit-ruler").visible());
+        assert!(w.try_find("piano-grid").is_none());
+    });
+}
+
+#[gpui_kit::test]
 async fn responsive_piano_history_connections_and_comp_keep_commands_reachable(
     cx: &mut TestAppContext,
 ) {
@@ -73,9 +317,16 @@ async fn responsive_piano_history_connections_and_comp_keep_commands_reachable(
     let folder = tempfile::tempdir().unwrap();
     let (h, view, _) = open_manual(cx).await;
     act(cx, h, |w, cx| {
-        w.press("f5", cx);
+        w.click("browser-tab-instruments", cx);
+        assert!(w.find("browser-foil-piano").visible());
         w.click("browser-foil-piano", cx);
+        w.press("enter", cx);
         w.press("f2", cx);
+        let app = view.read(cx);
+        let track = app.session.channel(app.selected).unwrap();
+        let heading = w.find("edit-track-heading");
+        assert_eq!(heading.label(), Some(track.name()));
+        assert_eq!(heading.bounds().top(), w.find("piano-grid").bounds().top());
         w.press("enter", cx);
         w.click("piano-zoom-in", cx);
         w.click("loop", cx);
@@ -89,7 +340,15 @@ async fn responsive_piano_history_connections_and_comp_keep_commands_reachable(
     assert!(!original.is_empty());
     resize_surfaces(cx, h, |w, cx| {
         transport_reaches(w);
-        for id in ["piano-grid", "piano-zoom-in", "piano-edit-event"] {
+        for id in [
+            "piano-grid",
+            "piano-tool",
+            "piano-tool-paint",
+            "piano-tool-eraser",
+            "piano-zoom-in",
+            "piano-zoom-slider",
+            "piano-edit-event",
+        ] {
             reaches(w, id);
         }
         let app = view.read(cx);

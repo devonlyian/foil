@@ -18,6 +18,10 @@ use crate::{
     assistant::tests::{Fixture, reveal, tool_reply},
     comparison::music_id,
     document::RecoveryDir,
+    layout::{
+        PANEL_HEADER_HEIGHT, PIANO_CONTROLLER_FRACTION, PIANO_CONTROLLER_HEIGHT,
+        PIANO_CONTROLLER_TAB_HEIGHT, PIANO_KEY_ROW, PIANO_KEY_WIDTH,
+    },
     messages::{Locale, midi_file},
 };
 
@@ -558,8 +562,10 @@ async fn music_workflow_offline_keyboard_roll_branch_and_export(cx: &mut TestApp
     set_tempo(cx, h, &view);
     cx.simulate_window_resize(h, size(px(1440.), px(1000.)));
     act(cx, h, |w, cx| {
-        w.press("f5", cx);
+        show_browser(w, cx);
+        w.click("browser-tab-instruments", cx);
         w.click("browser-foil-piano", cx);
+        w.press("enter", cx);
         w.press("f2", cx);
         w.press("r", cx);
         menu_item(w, cx, "midi-source", "Computer keyboard");
@@ -599,12 +605,17 @@ async fn music_workflow_offline_keyboard_roll_branch_and_export(cx: &mut TestApp
         for (pulse, pitch) in ballad().into_iter().skip(1) {
             let grid = w.find("piano-grid").bounds();
             let scale = w.rem_size() / px(16.);
-            let gutter = px(76. * scale);
+            let gutter = px(PIANO_KEY_WIDTH * scale);
             let body = grid.size.width - gutter;
-            let middle = (grid.size.height + px((24. - 32.) * scale)) / 2.;
+            let lane = px(PIANO_CONTROLLER_HEIGHT * scale)
+                .min(grid.size.height * PIANO_CONTROLLER_FRACTION);
+            let middle = (grid.size.height
+                + px((PANEL_HEADER_HEIGHT - PIANO_CONTROLLER_TAB_HEIGHT) * scale)
+                - lane)
+                / 2.;
             let offset = point(
                 gutter + body * (pulse as f32 / END as f32),
-                middle - px((f32::from(pitch) - 60.) * 16. * scale),
+                middle - px((f32::from(pitch) - 60.) * PIANO_KEY_ROW * scale),
             );
             w.click_with_options(
                 "piano-grid",

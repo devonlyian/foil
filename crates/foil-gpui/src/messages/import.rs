@@ -27,24 +27,17 @@ pub(crate) const EDIT_CANCELLED: Message = Message::new(
 );
 pub(crate) const PLACE_TITLE: Message = Message::new("Place WAV files", "WAV 파일 배치");
 pub(crate) const NEW_TRACK: Message = Message::new("New track", "새 트랙");
-pub(crate) const OCCUPIED: Message = Message::new(
-    "Occupied · Import to a new track",
-    "이미 오디오가 있음 · 새 트랙으로 가져오기",
+pub(crate) const OCCUPIED: Message = Message::new("Overlaps existing audio", "기존 오디오와 겹침");
+pub(crate) const AUDIO_TRACK_REQUIRED: Message = Message::new(
+    "Choose an audio track or empty space",
+    "오디오 트랙 또는 빈 공간 선택",
 );
 pub(crate) const SEPARATE: Message = Message::new("Separate tracks", "각각 별도 트랙");
 pub(crate) const SEQUENCE: Message = Message::new("One track in sequence", "한 트랙에 순서대로");
 pub(crate) const IMPORT: Message = Message::new("Import", "가져오기");
-pub(crate) const MEDIA_SEARCH: Message = Message::new(
-    "Search instruments, files and tracks",
-    "악기, 파일 및 트랙 검색",
-);
 pub(crate) const MEDIA_EMPTY: Message = Message::new(
     "No WAV files in this project",
     "이 프로젝트에는 WAV 파일이 없습니다",
-);
-pub(crate) const MEDIA_NO_RESULTS: Message = Message::new(
-    "No matching files or tracks. Try another name.",
-    "일치하는 파일이나 트랙이 없습니다. 다른 이름으로 검색하세요.",
 );
 pub(crate) const BUILDING: Message = Message::new("Building waveform…", "파형 생성 중…");
 pub(crate) const UNAVAILABLE: Message =

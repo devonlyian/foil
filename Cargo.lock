@@ -2272,7 +2272,9 @@ name = "foil-audio"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "base64 0.22.1",
  "block2 0.6.2",
+ "cc",
  "cpal",
  "foil-dsp",
  "foil-project",
@@ -2331,6 +2333,7 @@ dependencies = [
 name = "foil-project"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "midly",
  "serde",
  "serde_json",

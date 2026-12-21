@@ -32,7 +32,7 @@ fn field(id: &'static str, label: Message, input: &Entity<InputState>, cx: &App)
 
 fn caption(text: impl Into<SharedString>, cx: &App) -> Div {
     div()
-        .text_sm()
+        .text_xs()
         .text_color(theme::palette(cx).secondary)
         .child(text.into())
 }

@@ -11,7 +11,7 @@ use foil_project::{
 };
 
 use super::super::*;
-use super::{COPY, PASTE, clip_target, latest_edit, next_frame};
+use super::{COPY, PASTE, clip_target, latest_edit, next_frame, seek_beat};
 use crate::{editor::gutter, theme::unit, timeline::TimeAxis, waveforms::WaveSpan};
 
 const SILENCE: Peak = Peak { min: 0., max: 0. };
@@ -48,9 +48,22 @@ fn source_steps(app: &FoilApp, id: ClipId) -> usize {
         .source_steps(media_id(app, id))
 }
 
-fn seek_beat(w: &mut Window, cx: &mut App, app: &Entity<FoilApp>, beat: f64) {
-    let vp = app.read(cx).time.viewport();
-    seek_ruler(w, cx, ((beat - vp.first) / vp.span) as f32);
+fn zoom_out_to_coarse_arrange(w: &mut Window, cx: &mut App, view: &Entity<FoilApp>, id: ClipId) {
+    seek_beat(w, cx, view, 0.);
+    let app = view.read(cx);
+    let clip = app.session.clip(id).unwrap();
+    let beats = clip.beat_range(app.session.tempo());
+    let frames = clip.source_frame_bounds().unwrap();
+    let frames_per_beat = (frames.end - frames.start) / (beats.end - beats.start);
+    let ruler_pixels = f64::from(f32::from(w.find("timeline-ruler").bounds().size.width))
+        * f64::from(w.scale_factor());
+    while level_for_frames_per_pixel(
+        frames_per_beat * view.read(cx).time.viewport().span / ruler_pixels,
+    ) == 0
+    {
+        assert!(view.read(cx).time.viewport().zoom_available(-1));
+        w.press("-", cx);
+    }
 }
 
 fn open_edit_at_frame_zoom(w: &mut Window, cx: &mut App, app: &Entity<FoilApp>, id: ClipId) {
@@ -124,8 +137,9 @@ fn assert_waveform(w: &Window, app: &FoilApp, id: ClipId, surface: Surface, expe
             assert!(w.find("edit-value").visible());
             assert_eq!(app.clip_id(), Some(id));
             (
-                beats.clone(),
-                f32::from(unit(l.work - gutter(l.work)).to_pixels(w.rem_size())) * w.scale_factor(),
+                app.audio_view.visible(id, beats.clone()),
+                f32::from(unit(l.dock_width - gutter(l.dock_width)).to_pixels(w.rem_size()))
+                    * w.scale_factor(),
             )
         }
     };
@@ -162,6 +176,93 @@ fn assert_waveform(w: &Window, app: &FoilApp, id: ClipId, surface: Surface, expe
 }
 
 #[gpui_kit::test]
+async fn wav_navigation_keeps_peaks_fades_and_ruler_on_the_visible_range(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = impulse_wav(dir.path(), 48_000, 192_000, 24_000, 144_000);
+    let (h, view, _) = open_manual(cx).await;
+    import_at_start(cx, h, &view, source).await;
+    let (id, full) = cx.update(|cx| {
+        let app = view.read(cx);
+        let clip = &app.session.clips()[0];
+        (clip.id(), clip.beat_range(app.session.tempo()))
+    });
+    let length = full.end - full.start;
+    let left_fade = format!("fade-handle-In({id:?})");
+    let right_fade = format!("fade-handle-Out({id:?})");
+    act(cx, h, |w, cx| {
+        w.double_click(clip_target(id), cx);
+        w.click_at("edit-ruler", point(px(1.), px(8.)), cx);
+    });
+    wait_for_waveforms(cx, h).await;
+    let unchanged = |app: &FoilApp| {
+        (
+            app.session.revision(),
+            app.session.history().past().len(),
+            app.transport.beat,
+            app.audio_loop(),
+        )
+    };
+    let before = cx.update(|cx| unchanged(view.read(cx)));
+    act(cx, h, |w, cx| {
+        assert_waveform(w, view.read(cx), id, Surface::Edit, IMPULSES);
+        assert!(w.within("edit-lane").find(left_fade.clone()).visible());
+        w.click("audio-edit-zoom-in", cx);
+        w.click("audio-edit-scroll", cx);
+        w.press("home", cx);
+        let rail = w.find("audio-edit-scroll").bounds();
+        w.drag(
+            point(rail.left() + rail.size.width / 4., rail.center().y),
+            point(rail.right() - px(1.), rail.center().y),
+            cx,
+        );
+        w.press("left", cx);
+        assert_eq!(
+            view.read(cx).audio_view.visible(id, full.clone()),
+            (full.start + length * 0.375)..(full.start + length * 0.875),
+        );
+        w.press("end", cx);
+        w.press("f2", cx);
+        assert!(w.try_find("audio-edit-scroll").is_none());
+        w.press("f2", cx);
+        assert_eq!(unchanged(view.read(cx)), before);
+        assert!(w.within("edit-lane").try_find(left_fade.clone()).is_none());
+        assert!(w.within("edit-lane").find(right_fade.clone()).visible());
+    });
+    cx.simulate_window_resize(h, size(px(640.), px(480.)));
+    wait_for_waveforms(cx, h).await;
+    act(cx, h, |w, cx| {
+        assert!(!view.read(cx).layout(w).show_arrange);
+        assert_waveform(
+            w,
+            view.read(cx),
+            id,
+            Surface::Edit,
+            Peak { min: -0.5, max: 0. },
+        );
+
+        let vertical = w.find("edit-waveform-zoom");
+        let position = vertical.bounds().center();
+        let vertical_before = view.read(cx).time.waveform_zoom_db();
+        w.drag(position, position - point(px(0.), px(24.)), cx);
+        assert!(view.read(cx).time.waveform_zoom_db() > vertical_before);
+        let after_drag = view.read(cx).time.waveform_zoom_db();
+        w.press("down", cx);
+        assert!(view.read(cx).time.waveform_zoom_db() < after_drag);
+        assert_eq!(unchanged(view.read(cx)), before);
+
+        w.click("edit-ruler", cx);
+        assert!((view.read(cx).transport.beat - (full.start + length * 0.75)).abs() < 0.125);
+        w.click("audio-edit-fit", cx);
+        assert!(w.within("edit-lane").find(left_fade.clone()).visible());
+        assert_eq!(view.read(cx).audio_view.visible(id, full.clone()), full);
+    });
+    wait_for_waveforms(cx, h).await;
+    act(cx, h, |w, cx| {
+        assert_waveform(w, view.read(cx), id, Surface::Edit, IMPULSES);
+    });
+}
+
+#[gpui_kit::test]
 async fn short_waveform_does_not_starve_other_tracks_at_maximum_zoom_out(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let impulses = impulse_wav(dir.path(), 48_000, 2_048, 16, 2_000);
@@ -170,7 +271,7 @@ async fn short_waveform_does_not_starve_other_tracks_at_maximum_zoom_out(cx: &mu
     cx.simulate_window_scale_factor_change(h, 2.);
     act(cx, h, |w, cx| {
         seek_ruler(w, cx, 0.);
-        for _ in 0..4 {
+        while view.read(cx).time.viewport().zoom_available(-1) {
             w.press("-", cx);
         }
         assert_eq!(view.read(cx).time.viewport().span, 512.);
@@ -305,10 +406,7 @@ async fn coarse_arrange_edges_are_shared_by_pasted_clips_without_rescanning_othe
         let clips = view.read(cx).session.clips();
         (clips[0].id(), clips[1].id())
     });
-    act(cx, h, |w, cx| {
-        seek_ruler(w, cx, 0.);
-        w.press("-", cx);
-    });
+    act(cx, h, |w, cx| zoom_out_to_coarse_arrange(w, cx, &view, id));
     wait_for_waveforms(cx, h).await;
     act(cx, h, |w, cx| {
         assert!(assert_waveform(w, view.read(cx), id, Surface::Arrange, IMPULSES) > 0);
@@ -333,9 +431,8 @@ async fn coarse_arrange_edges_are_shared_by_pasted_clips_without_rescanning_othe
                 max: 0.25,
             },
         );
-        seek_ruler(w, cx, 0.);
         w.press("0", cx);
-        w.press("-", cx);
+        zoom_out_to_coarse_arrange(w, cx, &view, id);
         w.press("n", cx);
     });
     wait_for_waveforms(cx, h).await;

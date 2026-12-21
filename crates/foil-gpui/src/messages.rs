@@ -1,5 +1,6 @@
 pub(crate) mod adjustment;
 pub(crate) mod assistant;
+pub(crate) mod browser;
 pub(crate) mod clip_edit;
 pub(crate) mod comparison;
 pub(crate) mod connections;
@@ -182,10 +183,6 @@ pub const VISUAL: Message = Message::new(
     "화면 데모 · 오디오 재생 및 저장 없음",
 );
 pub const CAPTURE: Message = Message::new("Captured meters", "캡처된 미터");
-pub const UNSUPPORTED: Message = Message::new(
-    "Unavailable in this visual prototype",
-    "화면 데모에서는 사용할 수 없습니다",
-);
 pub const SAVED: Message = Message::new("Saved", "저장됨");
 pub const DIRTY: Message = Message::new("Unsaved", "저장되지 않음");
 pub const VIEW: Message = Message::new("View", "보기");
@@ -203,7 +200,6 @@ pub const REDO: Message = Message::new("Redo", "다시 실행");
 pub const CLOSE_PANEL: Message = Message::new("Close panel", "패널 닫기");
 pub const DARK: Message = Message::new("Dark theme", "어두운 테마");
 pub const LIGHT: Message = Message::new("Light theme", "밝은 테마");
-pub const SEARCH: Message = Message::new("Search instruments and effects", "악기 및 이펙트 검색");
 pub const RETURN_TIMELINE: Message = Message::new("Return to timeline", "타임라인으로 돌아가기");
 pub const NO_RESULTS: Message = Message::new(
     "No matching devices. Try another device or track name.",
@@ -213,9 +209,6 @@ pub fn device_result(device: &str, channel: &str) -> String {
     format!("{device} · {channel}")
 }
 pub const DRAFT: Message = Message::new("Local draft · Not sent", "로컬 초안 · 전송하지 않음");
-pub const SNAP: Message = Message::new("Snap 1/16", "스냅 1/16");
-pub const WORKSPACES: Message = Message::new("Mix   Master   Live", "믹스   마스터   라이브");
-pub const TOOLS: Message = Message::new("Range   Split   Quantize", "범위   나누기   퀀타이즈");
 pub const FAILED: Message = Message::new(
     "Edit unavailable. Check the selected targets and ranges.",
     "편집할 수 없습니다. 선택한 대상과 범위를 확인하세요.",

@@ -764,9 +764,8 @@ impl Session {
                 self.init_track_values(channel);
             }
             if !delta.channels.is_empty() {
-                let channels = Arc::make_mut(&mut self.channels);
-                let ix = channels.len() - 1;
-                channels.splice(ix..ix, delta.channels.iter().cloned());
+                let ix = self.source_count();
+                Arc::make_mut(&mut self.channels).splice(ix..ix, delta.channels.iter().cloned());
             }
             self.next_clip = self.next_clip.max(delta.next_clip);
             self.next_event = self.next_event.max(delta.next_event);
@@ -782,9 +781,8 @@ impl Session {
                 takes.truncate(takes.len() - delta.takes.len());
             }
             if !delta.channels.is_empty() {
-                let channels = Arc::make_mut(&mut self.channels);
-                let end = channels.len() - 1;
-                channels.drain(end - delta.channels.len()..end);
+                let end = self.source_count();
+                Arc::make_mut(&mut self.channels).drain(end - delta.channels.len()..end);
             }
             for channel in &delta.channels {
                 self.remove_track_values(channel.id);

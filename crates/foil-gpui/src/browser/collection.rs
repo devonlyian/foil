@@ -1,0 +1,502 @@
+use std::{cmp::Ordering, time::Duration};
+
+use foil_project::session::{ChannelId, ClipId, Material, MediaId, Session, TakeKind};
+use gpui_kit::{
+    component::{Disableable, scroll::ScrollableElement},
+    prelude::*,
+    *,
+};
+
+use super::{
+    BROWSER_INFO_HEIGHT, BrowserRow, BrowserTab, FoilApp, Group, GroupName, InsertPiano,
+    InstrumentDrag, PIANO_NAME, Sort, StudioIcon, TabState, browser_breadcrumb, browser_detail,
+    browser_info, browser_row, browser_tree_item, button, column, copy, m, palette, row, unit,
+};
+use crate::layout::{BROWSER_INSET, BROWSER_POOL_INFO_HEIGHT};
+
+const PIANO_ROW: &str = "browser-foil-piano";
+
+struct MediaItem {
+    clip: ClipId,
+    source: MediaId,
+    name: SharedString,
+    start: SharedString,
+    track: SharedString,
+    location: SharedString,
+    take: Option<usize>,
+    recorded: bool,
+    offline: bool,
+}
+
+enum Kind {
+    Piano,
+    SongDevice(ChannelId),
+    Media(MediaItem),
+}
+
+struct Item {
+    id: SharedString,
+    label: SharedString,
+    search: String,
+    kind: Kind,
+}
+
+#[derive(Default)]
+pub(super) struct Catalogue {
+    items: [Vec<Item>; 4],
+    rows: [Vec<BrowserRow>; 4],
+}
+
+fn elapsed(seconds: f64) -> String {
+    m::transport::elapsed_time(Duration::from_secs_f64(seconds))
+}
+
+impl Catalogue {
+    pub(super) fn reconcile(&mut self, session: &Session, tabs: &mut [TabState; 4]) {
+        for items in &mut self.items {
+            items.clear();
+        }
+        for clip in session.clips() {
+            let Material::Wav(media) = clip.material() else {
+                continue;
+            };
+            let (Some(source), Some(track), Some(time)) = (
+                session.media(*media),
+                session.channel(clip.channel()),
+                clip.time_range(),
+            ) else {
+                continue;
+            };
+            let path = source.fingerprint().path();
+            let label = m::import::file_name(path);
+            let location = m::display_path(path).to_string();
+            let start = elapsed(time.start.seconds());
+            let search = format!(
+                "{label} {} {} {location} {start}",
+                track.name(),
+                clip.name()
+            )
+            .to_lowercase();
+            let take = clip.take_id();
+            self.items[BrowserTab::Pool as usize].push(Item {
+                id: format!("media-clip-{:?}", clip.id()).into(),
+                label: label.into(),
+                search,
+                kind: Kind::Media(MediaItem {
+                    clip: clip.id(),
+                    source: *media,
+                    name: clip.shared_name().into(),
+                    start: start.into(),
+                    track: track.name().to_owned().into(),
+                    location: location.into(),
+                    take: take.and_then(|id| session.take_ordinal(id)),
+                    recorded: take
+                        .and_then(|id| session.take(id))
+                        .is_some_and(|take| take.kind() == TakeKind::Recorded),
+                    offline: source.is_offline(),
+                }),
+            });
+        }
+        if session.is_demo() {
+            for channel in session.channels() {
+                let mut add = |tab: BrowserTab, name: &str, key: String| {
+                    let label = m::device_result(name, channel.name());
+                    self.items[tab as usize].push(Item {
+                        id: key.into(),
+                        search: format!("{label} foil").to_lowercase(),
+                        label: label.into(),
+                        kind: Kind::SongDevice(channel.id()),
+                    });
+                };
+                if let Some(name) = channel.instrument() {
+                    add(
+                        BrowserTab::Instruments,
+                        name,
+                        format!("instrument-{:?}", channel.id()),
+                    );
+                }
+                for &device in channel.inserts() {
+                    if let Some(name) = session.device_name(device) {
+                        add(
+                            BrowserTab::Effects,
+                            name,
+                            format!("effect-{:?}-{device:?}", channel.id()),
+                        );
+                    }
+                }
+            }
+        } else {
+            self.items[BrowserTab::Instruments as usize].push(Item {
+                id: PIANO_ROW.into(),
+                label: PIANO_NAME.into(),
+                search: PIANO_NAME.to_lowercase(),
+                kind: Kind::Piano,
+            });
+        }
+        for tab in [
+            BrowserTab::Instruments,
+            BrowserTab::Effects,
+            BrowserTab::Pool,
+        ] {
+            if tab == BrowserTab::Effects && !session.is_demo() {
+                continue;
+            }
+            let state = &mut tabs[tab as usize];
+            if state.selected.as_ref().is_some_and(|id| {
+                !id.starts_with("browser-group-")
+                    && !self.items[tab as usize].iter().any(|item| &item.id == id)
+            }) {
+                state.selected = None;
+            }
+            self.filter(tab, state);
+        }
+    }
+
+    pub(super) fn filter(&mut self, tab: BrowserTab, state: &TabState) {
+        let items = &self.items[tab as usize];
+        let mut entries: Vec<_> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.search.contains(&state.query))
+            .collect();
+        entries.sort_by(|(_, left), (_, right)| {
+            let by_field =
+                if let (Kind::Media(left), Kind::Media(right)) = (&left.kind, &right.kind) {
+                    match state.sort {
+                        Sort::Track => left.track.as_str().cmp(right.track.as_str()),
+                        Sort::Location => left.location.as_str().cmp(right.location.as_str()),
+                        Sort::Take => left
+                            .take
+                            .unwrap_or(usize::MAX)
+                            .cmp(&right.take.unwrap_or(usize::MAX)),
+                        Sort::Recording => right.recorded.cmp(&left.recorded),
+                        _ => Ordering::Equal,
+                    }
+                } else {
+                    Ordering::Equal
+                };
+            by_field.then_with(|| left.search.cmp(&right.search))
+        });
+        self.rows[tab as usize] = state.tree(
+            entries.into_iter().map(|(index, item)| {
+                let group = match state.sort {
+                    Sort::Vendor => Some(Group {
+                        id: "browser-group-foil".into(),
+                        name: GroupName::Text("Foil".into()),
+                    }),
+                    Sort::Type => {
+                        let (id, name) = match (&item.kind, tab) {
+                            (Kind::Piano, _) => ("browser-group-builtin", copy::BUILT_IN),
+                            (_, BrowserTab::Instruments) => {
+                                ("browser-group-song-instruments", copy::SONG_INSTRUMENTS)
+                            }
+                            _ => ("browser-group-song-effects", copy::SONG_EFFECTS),
+                        };
+                        Some(Group {
+                            id: id.into(),
+                            name: GroupName::Message(name),
+                        })
+                    }
+                    _ => None,
+                };
+                (index, group)
+            }),
+            true,
+        );
+    }
+}
+
+impl FoilApp {
+    pub(super) fn browser_catalogue(&self, cx: &mut Context<Self>) -> Div {
+        let tab = self.browser.active;
+        let state = &self.browser.tabs[tab as usize];
+        let p = palette(cx);
+        let catalogue = &self.browser.catalogue;
+        let rows = &catalogue.rows[tab as usize];
+        let weak = cx.weak_entity();
+        let list = uniform_list("browser-catalogue", rows.len(), move |range, _, cx| {
+            let Some(entity) = weak.upgrade() else {
+                return Vec::new();
+            };
+            let app = entity.read(cx);
+            let catalogue = &app.browser.catalogue;
+            range
+                .filter_map(|ix| catalogue.rows[tab as usize].get(ix))
+                .map(|entry| match entry {
+                    BrowserRow::Group { group, expanded } => app
+                        .browser_group_row(tab, group, *expanded, &weak, cx)
+                        .into_any_element(),
+                    BrowserRow::Item { index, nested } => app.catalogue_row(
+                        tab,
+                        &catalogue.items[tab as usize][*index],
+                        *nested,
+                        &weak,
+                        cx,
+                    ),
+                })
+                .collect()
+        })
+        .size_full()
+        .track_scroll(&state.scroll);
+        let scroll = state.scroll.0.borrow().base_handle.clone();
+        let empty = if tab == BrowserTab::Pool {
+            if state.query.is_empty() {
+                m::import::MEDIA_EMPTY
+            } else {
+                copy::NO_POOL_MATCH
+            }
+        } else if tab == BrowserTab::Effects && state.query.is_empty() {
+            copy::NO_EFFECTS
+        } else {
+            m::NO_RESULTS
+        };
+        column()
+            .min_h_0()
+            .flex_1()
+            .when(tab != BrowserTab::Pool, |panel| {
+                panel.child(browser_breadcrumb(tab, cx).when(
+                    tab == BrowserTab::Instruments && !self.session.is_demo(),
+                    |bar| {
+                        let label = m::editor::ADD_INSTRUMENT.text(cx);
+                        bar.child(div().flex_1()).child(
+                            button("browser-add-instrument", "")
+                                .h_5()
+                                .w_6()
+                                .child(StudioIcon::AddTrack.icon().size(unit(16.)))
+                                .tooltip(label)
+                                .accessibility_label(label)
+                                .disabled(!self.allows_midi_creation())
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.add_instrument_track(None, window, cx)
+                                })),
+                        )
+                    },
+                ))
+            })
+            .child(
+                column()
+                    .relative()
+                    .min_h_0()
+                    .flex_1()
+                    .bg(if tab == BrowserTab::Pool {
+                        p.browser_pool
+                    } else {
+                        p.browser_tree
+                    })
+                    .when(rows.is_empty(), |list| {
+                        list.child(
+                            div()
+                                .p(unit(BROWSER_INSET))
+                                .text_color(p.secondary)
+                                .child(empty.text(cx)),
+                        )
+                    })
+                    .child(list)
+                    .vertical_scrollbar(&scroll),
+            )
+            .child(self.catalogue_detail(tab, cx))
+    }
+
+    fn catalogue_detail(&self, tab: BrowserTab, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self.browser.tabs[tab as usize].selected.as_ref();
+        let items = &self.browser.catalogue.items[tab as usize];
+        let rows = &self.browser.catalogue.rows[tab as usize];
+        let mut detail = browser_detail(
+            "browser-catalogue-detail",
+            if tab == BrowserTab::Pool {
+                BROWSER_POOL_INFO_HEIGHT
+            } else {
+                BROWSER_INFO_HEIGHT
+            },
+            cx,
+        );
+        let item = selected.and_then(|id| items.iter().find(|item| item.id == *id));
+        if let Some(item) = item {
+            let (title, details) = match &item.kind {
+                Kind::Media(media) => {
+                    let locale = m::Locale::get(cx);
+                    let mut lines = vec![
+                        m::device_result(&media.name, &media.track).into(),
+                        media.location.clone(),
+                    ];
+                    if let Some(source) = self.session.media(media.source) {
+                        let source = source.fingerprint();
+                        lines.push(
+                            copy::format(
+                                locale,
+                                source.channels(),
+                                source.rate_hz(),
+                                &elapsed(
+                                    source.total_frames() as f64 / f64::from(source.rate_hz()),
+                                ),
+                            )
+                            .into(),
+                        );
+                    }
+                    if let Some(take) = media.take {
+                        lines.push(copy::take(locale, take).into());
+                    }
+                    (media_label(item, media, cx), lines)
+                }
+                Kind::Piano => (item.label.clone(), vec![copy::BUILT_IN.text(cx).into()]),
+                Kind::SongDevice(_) => (item.label.clone(), Vec::new()),
+            };
+            detail = detail.child(browser_info(tab.icon(), title, details, cx));
+        } else if tab != BrowserTab::Pool {
+            let group = selected.and_then(|id| {
+                rows.iter().find_map(|row| match row {
+                    BrowserRow::Group { group, .. } if group.id == *id => Some(group),
+                    _ => None,
+                })
+            });
+            let label = tab.label().text(cx);
+            let title = group.map_or_else(|| label.into(), |group| group.label(cx));
+            let path = group.map_or_else(|| format!("/{label}"), |_| format!("/{label}/{title}"));
+            detail = detail.child(browser_info(StudioIcon::Folder, title, [path.into()], cx));
+        }
+        detail.when(
+            matches!(tab, BrowserTab::Pool | BrowserTab::Instruments) && !self.session.is_demo(),
+            |detail| {
+                detail.child(
+                    row()
+                        .flex_none()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(self.import_button(
+                            "browser-import-wav",
+                            m::import::IMPORT_WAV.text(cx),
+                            false,
+                        ))
+                        .child(self.import_button(
+                            "browser-add-to-track",
+                            m::import::ADD_TO_TRACK.text(cx),
+                            true,
+                        )),
+                )
+            },
+        )
+    }
+
+    fn catalogue_row(
+        &self,
+        tab: BrowserTab,
+        item: &Item,
+        nested: bool,
+        view: &WeakEntity<Self>,
+        cx: &App,
+    ) -> AnyElement {
+        let id = item.id.clone();
+        let selected = self.browser.tabs[tab as usize].selected.as_ref() == Some(&id);
+        let media = match &item.kind {
+            Kind::Media(media) => Some(media),
+            _ => None,
+        };
+        let label = media.map_or_else(|| item.label.clone(), |media| media_label(item, media, cx));
+        let accessible: SharedString = media.map_or_else(
+            || label.clone(),
+            |media| {
+                m::import::media_clip(
+                    m::Locale::get(cx),
+                    &m::device_result(&label, &media.track),
+                    &media.name,
+                    &media.start,
+                )
+                .into()
+            },
+        );
+        let clip_selected = media.is_some_and(|media| self.clip_selected(media.clip));
+        let content = browser_tree_item(usize::from(nested), None, tab.icon(), label, cx)
+            .when_some(media, |row, media| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_color(palette(cx).secondary)
+                        .child(media.start.clone()),
+                )
+            });
+        let action = browser_row(id.clone(), selected || clip_selected, cx)
+            .when(media.is_some(), |row| row.toggled(clip_selected))
+            .accessibility_label(accessible.clone())
+            .tooltip(accessible)
+            .child(content);
+        let view = view.clone();
+        match item.kind {
+            Kind::Piano => div()
+                .id("browser-piano-instrument")
+                .key_context("FoilBrowserPiano")
+                .on_action({
+                    let view = view.clone();
+                    move |_: &InsertPiano, window, cx| {
+                        view.update(cx, |app, cx| app.insert_browser_piano(window, cx))
+                            .ok();
+                    }
+                })
+                .w_full()
+                .when(self.allows_midi_creation(), |d| {
+                    d.on_drag(InstrumentDrag, |drag, _, _, cx| cx.new(|_| *drag))
+                })
+                .child(action.track_focus(&self.browser.piano_focus).on_click(
+                    move |event, window, cx| {
+                        view.update(cx, |app, cx| {
+                            app.browser.tabs[tab as usize].selected = Some(id.clone());
+                            if matches!(event, ClickEvent::Keyboard(_)) || event.click_count() == 2
+                            {
+                                app.insert_browser_piano(window, cx);
+                            } else {
+                                app.browser.piano_focus.focus(window, cx);
+                            }
+                            cx.notify();
+                        })
+                        .ok();
+                    },
+                ))
+                .into_any_element(),
+            _ => {
+                let clip = media.map(|media| media.clip);
+                let channel = match item.kind {
+                    Kind::SongDevice(channel) => Some(channel),
+                    _ => clip
+                        .and_then(|clip| self.session.clip(clip))
+                        .map(|clip| clip.channel()),
+                };
+                action
+                    .on_click(move |_, window, cx| {
+                        view.update(cx, |app, cx| {
+                            app.browser.tabs[tab as usize].selected = Some(id.clone());
+                            if let Some(clip) = clip {
+                                app.select_clip(clip, window, cx);
+                                if let Some(clip) = app.selected_clip() {
+                                    app.reveal_beat(clip.beat_range(app.session.tempo()).start);
+                                }
+                            } else if let Some(channel) = channel {
+                                app.select_channel(channel, window, cx);
+                            }
+                            if let Some(channel) = channel {
+                                app.reveal_timeline_channel(channel, window);
+                            }
+                            app.refresh_waveforms(window);
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                    .into_any_element()
+            }
+        }
+    }
+}
+
+impl FoilApp {
+    fn insert_browser_piano(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.allows_midi_creation() {
+            self.add_instrument_track(None, window, cx);
+        }
+    }
+}
+
+fn media_label(item: &Item, media: &MediaItem, cx: &App) -> SharedString {
+    if media.offline {
+        m::project::missing_label(m::Locale::get(cx), &item.label).into()
+    } else {
+        item.label.clone()
+    }
+}

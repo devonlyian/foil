@@ -197,7 +197,7 @@ async fn history_checkpoint_branch_switch_restores_view_and_preserves_draft(
             app.assistant.draft().read(cx).value().as_ref(),
             "Keep the ending"
         );
-        w.click("panic", cx);
+        w.press("ctrl-shift-.", cx);
         pick_branch(w, cx, "main");
     });
     cx.run_until_parked();

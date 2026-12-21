@@ -261,6 +261,61 @@ impl FoilApp {
         }
     }
 
+    pub(crate) fn direct_monitor_button(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::component::button::Button> {
+        use foil_audio::MonitoringMode;
+        use gpui_kit::{Styled as _, component::Disableable as _};
+        let audio = self.audio.as_ref()?;
+        let status = &audio.status;
+        let mode = status.monitoring_mode;
+        let process = status.processing_block_frames;
+        let device = crate::output::monitor_device_block(status);
+        let enabled_monitor = status.monitoring
+            || status
+                .midi_input
+                .as_ref()
+                .is_some_and(|route| route.monitor);
+        let available = enabled_monitor && process.zip(device).is_some_and(|(p, d)| p > d);
+        let locale = crate::messages::Locale::get(cx);
+        let colors = crate::theme::palette(cx);
+        let tooltip = if !enabled_monitor {
+            crate::messages::output::DIRECT_NEEDS_MONITOR.in_locale(locale)
+        } else if !available {
+            crate::messages::output::DIRECT_NEEDS_BLOCK.in_locale(locale)
+        } else {
+            crate::messages::output::monitor_mode(locale, mode)
+        };
+        let active = mode != MonitoringMode::Standard && enabled_monitor;
+        let mut button = crate::arrange::button("mix-direct-monitor", "D")
+            .accessibility_label(tooltip)
+            .tooltip(tooltip)
+            .tab_stop(true)
+            .disabled(!available || self.recording_busy() || status.panic_latched)
+            .toggled(active);
+        if active {
+            button = button
+                .bg(if mode == MonitoringMode::HardwareDirect {
+                    colors.accent
+                } else {
+                    colors.ok
+                })
+                .text_color(colors.on_signal);
+        }
+        let instruments = status.low_latency_instruments;
+        Some(button.on_click(cx.listener(move |app, _, _, cx| {
+            if let Some(frames) = process {
+                let next = if active {
+                    MonitoringMode::Standard
+                } else {
+                    MonitoringMode::NativeDirect
+                };
+                app.set_monitor_processing(next, frames, instruments, cx);
+            }
+        })))
+    }
+
     pub(crate) fn recording_busy(&self) -> bool {
         self.recording.run.is_some()
     }
@@ -976,7 +1031,7 @@ impl FoilApp {
                     finishing: false,
                     stop_requested: false,
                 });
-                audio.follow = true;
+                audio.follow = audio.follow_enabled;
                 if midi_track == Some(self.selected) && self.keyboard_performance() {
                     self.focus_performance(window, cx);
                 }

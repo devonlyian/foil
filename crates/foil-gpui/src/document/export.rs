@@ -26,10 +26,6 @@ const DEFAULT_RATE_HZ: u32 = 48_000;
 const STEP_SECONDS: u64 = 10;
 /// Room for the progress action and file name before the name is shortened.
 const EXPORT_NAME_WIDTH: f32 = 200.;
-/// Flex shrink weight of the export text against the other toolbar statuses (weight 1).
-/// Shrinking is proportional, so the weight must be small enough that the text loses no
-/// visible width while any neighbour can still give some; a single lost pixel cuts a letter.
-const EXPORT_TEXT_SHRINK: f32 = 0.001;
 
 /// Where running exports are recorded, so the next launch can remove what a killed one left.
 /// `None` keeps no records, as in tests.
@@ -151,6 +147,18 @@ impl FoilApp {
     }
 
     fn confirm_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.after_au_flush(window, cx, |app, result, window, cx| match result {
+            Ok(()) => app.confirm_export_after_flush(window, cx),
+            Err(error) => {
+                if let Some(dialog) = &mut app.document.export.dialog {
+                    dialog.error = Some(error);
+                    cx.notify();
+                }
+            }
+        });
+    }
+
+    fn confirm_export_after_flush(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dialog) = self.document.export.dialog.as_ref().filter(|d| !d.picking) else {
             return;
         };
@@ -389,9 +397,7 @@ impl FoilApp {
         }
     }
 
-    /// Toolbar items for the export. They are direct toolbar children: a nested row would keep
-    /// its unwrapped text width as its minimum and push the percentage and Cancel out of a
-    /// narrow window. `compact` drops the file name.
+    /// Title-bar status and actions. At narrow widths, the filename gives way to progress.
     pub(crate) fn export_feedback(&self, compact: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let export = &self.document.export;
         let p = palette(cx);
@@ -423,9 +429,8 @@ impl FoilApp {
             } else {
                 m::exporting_file(crate::messages::Locale::get(cx), &running.file).into()
             };
-            // Neighbouring statuses shrink first; this text gives way only once they are gone.
-            // The percentage and Cancel never shrink. Narrow windows cut the text, so hovering
-            // shows it whole.
+            // Preserve the percentage and Cancel. Filenames can truncate, but the refusal
+            // explains a blocked action and must remain readable.
             let tip: SharedString = if running.canceling || running.refused {
                 action.clone()
             } else {
@@ -438,11 +443,13 @@ impl FoilApp {
                     .test_support()
                     .aria_label(label)
                     .min_w_0()
-                    .flex_shrink(EXPORT_TEXT_SHRINK)
-                    .when(!running.refused, |action| {
-                        action.max_w(unit(EXPORT_NAME_WIDTH))
+                    .map(|action| {
+                        if running.refused {
+                            action.flex_none()
+                        } else {
+                            action.max_w(unit(EXPORT_NAME_WIDTH)).truncate()
+                        }
                     })
-                    .truncate()
                     .text_color(p.secondary)
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .child(action)
@@ -461,7 +468,7 @@ impl FoilApp {
                 );
             }
             items.push(
-                // A labelled button does not fit beside the percentage at 640 wide.
+                // Reserve space for the status and percentage in narrow windows.
                 if compact {
                     icon_button("export-cancel", IconName::Close, m::EXPORT_CANCEL.text(cx))
                 } else {

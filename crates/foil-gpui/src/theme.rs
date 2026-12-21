@@ -1,10 +1,13 @@
-use std::{borrow::Cow, sync::LazyLock};
+use std::{
+    borrow::Cow,
+    sync::{Arc, LazyLock},
+};
 
 use anyhow::Context as _;
 use gpui_kit::{
-    App, Font, FontFallbacks, Hsla, Rems,
+    App, Background, Font, FontFallbacks, FontFeatures, Hsla, Rems,
     component::{Colorize as _, Theme, ThemeMode},
-    font, px, rems, rgb,
+    font, linear_color_stop, linear_gradient, px, rems, rgb,
 };
 
 use foil_project::session::ChannelId;
@@ -15,8 +18,23 @@ pub(crate) const TITLE: &str = "Plus Jakarta Sans";
 pub(crate) const KOREAN: &str = "Wanted Sans";
 pub(crate) const MONO: &str = "JetBrains Mono";
 
-pub(crate) const LABEL_SIZE: Rems = unit(12.);
-pub(crate) const BODY_SIZE: Rems = unit(14.);
+// Text sizes measured from Studio Pro 8.1.1 (ink heights of Hangul and Latin digits at 2x).
+/// Captions above toolbar values and ruler beat numbers.
+pub(crate) const CAPTION_SIZE: Rems = unit(10.);
+/// Ruler bar numbers.
+pub(crate) const RULER_TEXT_SIZE: Rems = unit(11.);
+/// Captions under bottom bar values (박자, 템포, 퍼포먼스).
+pub(crate) const BAR_CAPTION_SIZE: Rems = unit(11.5);
+pub(crate) const LABEL_SIZE: Rems = unit(11.);
+/// Panel, list, button and menu text.
+pub(crate) const BODY_SIZE: Rems = unit(12.);
+/// Bottom bar values (4/4, 120.00, 44.1 kHz, locators).
+pub(crate) const VALUE_SIZE: Rems = unit(13.);
+/// Main transport time display.
+pub(crate) const DISPLAY_SIZE: Rems = unit(18.);
+pub(crate) const TOOLBAR_ICON_SIZE: Rems = unit(18.);
+pub(crate) const TOOLBAR_CONTROL_RADIUS: Rems = unit(6.);
+pub(crate) const BROWSER_TITLE_SIZE: Rems = unit(15.);
 const CONTROL_RADIUS: Rems = unit(4.);
 const OVERLAY_RADIUS: Rems = unit(8.);
 
@@ -30,6 +48,17 @@ pub(crate) fn body_font() -> Font {
     Font {
         fallbacks: Some(FALLBACKS.clone()),
         ..font(BODY)
+    }
+}
+
+/// Body font with tabular figures: Studio Pro shows positions and tempo in its proportional UI face,
+/// and fixed-width digits keep running counters from shifting.
+pub(crate) fn numeric_font() -> Font {
+    static FEATURES: LazyLock<FontFeatures> =
+        LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
+    Font {
+        features: FEATURES.clone(),
+        ..body_font()
     }
 }
 
@@ -81,8 +110,48 @@ pub(crate) struct Palette {
     pub(crate) hairline: Hsla,
     pub(crate) outline: Hsla,
     pub(crate) text: Hsla,
+    /// Bright value text in the toolbar and bottom bar.
+    pub(crate) value: Hsla,
+    /// Captions under or above values.
+    pub(crate) caption: Hsla,
     pub(crate) secondary: Hsla,
     pub(crate) faint: Hsla,
+    pub(crate) header: Hsla,
+    pub(crate) browser_tab_rule: Hsla,
+    pub(crate) browser_tab_highlight: Hsla,
+    pub(crate) browser_tab_separator: Hsla,
+    pub(crate) ruler: Hsla,
+    pub(crate) ruler_rule: Hsla,
+    pub(crate) overview: Hsla,
+    pub(crate) overview_edge: Hsla,
+    pub(crate) header_edge: Hsla,
+    pub(crate) header_rule: Hsla,
+    pub(crate) arrange_strip: Hsla,
+    pub(crate) arrange_strip_divider: Hsla,
+    pub(crate) arrange_scroll_thumb: Hsla,
+    pub(crate) arrange_zoom_track: Hsla,
+    pub(crate) lane: Hsla,
+    pub(crate) grid_subdivision: Hsla,
+    pub(crate) grid_beat: Hsla,
+    pub(crate) grid_bar: Hsla,
+    pub(crate) playhead: Hsla,
+    pub(crate) tool_selected: Hsla,
+    pub(crate) toolbar_icon: Hsla,
+    pub(crate) tool_selected_icon: Hsla,
+    pub(crate) toolbar_caret: Hsla,
+    pub(crate) gutter: Hsla,
+    pub(crate) gutter_edge: Hsla,
+    pub(crate) gutter_grip: Hsla,
+    pub(crate) footer: Hsla,
+    /// Fill and bottom highlight of toolbar and bottom bar groups.
+    pub(crate) group: Hsla,
+    pub(crate) group_highlight: Hsla,
+    pub(crate) transport: Hsla,
+    pub(crate) transport_gradient: Background,
+    pub(crate) transport_highlight: Hsla,
+    pub(crate) stopped: Hsla,
+    pub(crate) console: Hsla,
+    pub(crate) main_strip: Hsla,
     pub(crate) accent: Hsla,
     pub(crate) on_accent: Hsla,
     pub(crate) ink: Hsla,
@@ -93,6 +162,40 @@ pub(crate) struct Palette {
     pub(crate) on_signal: Hsla,
     pub(crate) on_danger: Hsla,
     tracks: &'static [(Hsla, Hsla); 8],
+    pub(crate) browser_tree: Hsla,
+    pub(crate) browser_pool: Hsla,
+    pub(crate) browser_card: Hsla,
+    pub(crate) console_strip_selected: Hsla,
+    pub(crate) console_pan_well: Hsla,
+    pub(crate) console_pan_marker: Hsla,
+    pub(crate) fader_grip: Hsla,
+    pub(crate) fader_cap: Hsla,
+    pub(crate) fader_track: Hsla,
+    pub(crate) track_header: Hsla,
+    pub(crate) track_header_selected: Hsla,
+    pub(crate) track_header_button: Hsla,
+    pub(crate) track_header_button_selected: Hsla,
+    pub(crate) track_header_button_idle: Hsla,
+    pub(crate) track_header_route: Hsla,
+    pub(crate) editor_track_header: Hsla,
+    pub(crate) editor_scale: Hsla,
+    pub(crate) settings_chrome: Hsla,
+    pub(crate) settings_page: Hsla,
+    pub(crate) settings_group: Hsla,
+    pub(crate) settings_field: Hsla,
+    pub(crate) settings_readout: Hsla,
+    pub(crate) settings_selection: Hsla,
+    pub(crate) settings_selection_text: Hsla,
+    pub(crate) piano_background: Hsla,
+    pub(crate) piano_part: Hsla,
+    pub(crate) piano_part_stripe: Hsla,
+    pub(crate) piano_controller_part: Hsla,
+    pub(crate) piano_natural_key: Hsla,
+    pub(crate) piano_accidental_key: Hsla,
+    pub(crate) piano_key_line: Hsla,
+    pub(crate) piano_key_label: Hsla,
+    pub(crate) settings_button: Hsla,
+    pub(crate) settings_button_disabled: Hsla,
 }
 
 impl Palette {
@@ -107,7 +210,7 @@ impl Palette {
             ChannelId::Pad => 6,
             ChannelId::Harmony => 7,
             ChannelId::Track(id) => (id % 8) as usize,
-            ChannelId::Reverb | ChannelId::Delay | ChannelId::Master => {
+            ChannelId::Reverb | ChannelId::Delay | ChannelId::Master | ChannelId::Fx(_) => {
                 return (self.secondary, self.panel);
             }
         };
@@ -148,17 +251,58 @@ static LIGHT_TRACKS: LazyLock<[(Hsla, Hsla); 8]> = LazyLock::new(|| {
 });
 
 static DARK: LazyLock<Palette> = LazyLock::new(|| Palette {
-    bg: color(0x111318),
-    panel: color(0x161920),
-    control: color(0x1D2129),
-    hover: color(0x252A34),
-    selected: color(0x303746),
-    well: color(0x0C0E12),
-    hairline: color(0x232732),
-    outline: color(0x323846),
-    text: color(0xE6E8EC),
-    secondary: color(0x9AA1AE),
-    faint: color(0x646B7A),
+    bg: color(0x373A3D),
+    panel: color(0x373A3D),
+    control: color(0x313436),
+    hover: color(0x424649),
+    selected: color(0x484D50),
+    well: color(0x232629),
+    hairline: color(0x292D2F),
+    outline: color(0x292D2F),
+    text: color(0xD7D8D9),
+    value: color(0xF0F2F2),
+    caption: color(0xBDBFC1),
+    secondary: color(0xA5A6A7),
+    faint: color(0x777B7F),
+    header: color(0x272A2D),
+    browser_tab_rule: color(0x3B3F42),
+    browser_tab_highlight: color(0x4C5156),
+    browser_tab_separator: color(0x212325),
+    ruler: color(0x2B2D2F),
+    ruler_rule: color(0x1E2023),
+    overview: color(0x3B3F43),
+    overview_edge: color(0x43464B),
+    header_edge: color(0x323438),
+    header_rule: color(0x0F0F0F),
+    arrange_strip: color(0x26282B),
+    arrange_strip_divider: color(0x222426),
+    arrange_scroll_thumb: color(0x5B5E62),
+    arrange_zoom_track: color(0x6B6E71),
+    lane: color(0x26282A),
+    grid_subdivision: color(0x2E3133),
+    grid_beat: color(0x36393C),
+    grid_bar: color(0x414447),
+    playhead: color(0xB2B2B2),
+    tool_selected: color(0x0069CC),
+    toolbar_icon: color(0xCBCBCB),
+    tool_selected_icon: color(0xFFFFFF),
+    toolbar_caret: color(0x8E8F91),
+    gutter: color(0x212325),
+    gutter_edge: color(0x0A0C0D),
+    gutter_grip: color(0x3C678E),
+    footer: color(0x373A3D),
+    group: color(0x323538),
+    group_highlight: color(0x585B5D),
+    transport: color(0x1A1D23),
+    transport_gradient: linear_gradient(
+        180.,
+        linear_color_stop(color(0x14161A), 0.),
+        linear_color_stop(color(0x1C2025), 1.),
+    ),
+    transport_highlight: color(0x5A5E61),
+    stopped: color(0x339CFF),
+    console: color(0x26282B),
+    main_strip: color(0x2E3236),
     accent: color(0x5B9DFF),
     on_accent: color(0x111318),
     ink: color(0x72ACFF),
@@ -169,6 +313,40 @@ static DARK: LazyLock<Palette> = LazyLock::new(|| Palette {
     on_signal: color(0x111318),
     on_danger: color(0x111318),
     tracks: &DARK_TRACKS,
+    browser_tree: color(0x26282B),
+    browser_pool: color(0x2B2D2F),
+    browser_card: color(0x34383B),
+    console_strip_selected: color(0x5F656B),
+    console_pan_well: color(0x1C1C1C),
+    console_pan_marker: color(0x68C2E5),
+    fader_grip: color(0x55595D),
+    fader_cap: color(0xCAD0D3),
+    fader_track: color(0x53565A),
+    track_header: color(0x3B3F43),
+    track_header_selected: color(0x565B61),
+    track_header_button: color(0x4D4F53),
+    track_header_button_selected: color(0x3B3E42),
+    track_header_button_idle: color(0x25282B),
+    track_header_route: color(0x494D53),
+    editor_track_header: color(0x222325),
+    editor_scale: color(0x151718),
+    settings_chrome: color(0x1B1E20),
+    settings_page: color(0x2B2D2F),
+    settings_group: color(0x333639),
+    settings_field: color(0x2B2E30),
+    settings_readout: color(0x3D3F42),
+    settings_selection: color(0x0069CC),
+    settings_selection_text: color(0xFFFFFF),
+    piano_background: color(0x212325),
+    piano_part: color(0x292D31),
+    piano_part_stripe: color(0x232527),
+    piano_controller_part: color(0x26282B),
+    piano_natural_key: color(0xEEF0F1),
+    piano_accidental_key: color(0x272B2D),
+    piano_key_line: color(0xA1A6AA),
+    piano_key_label: color(0x202428),
+    settings_button: color(0x3B3F43),
+    settings_button_disabled: color(0x35373A),
 });
 
 static LIGHT: LazyLock<Palette> = LazyLock::new(|| Palette {
@@ -181,8 +359,49 @@ static LIGHT: LazyLock<Palette> = LazyLock::new(|| Palette {
     hairline: color(0xCDD1D9),
     outline: color(0xB4BAC6),
     text: color(0x1B1E26),
+    value: color(0x111318),
+    caption: color(0x3D4352),
     secondary: color(0x525969),
     faint: color(0x8A91A0),
+    header: color(0xE6E8EC),
+    browser_tab_rule: color(0xB4BAC6),
+    browser_tab_highlight: color(0xF7F8F9),
+    browser_tab_separator: color(0x9CA3B0),
+    ruler: color(0xE6E8EC),
+    ruler_rule: color(0xCDD1D9),
+    overview: color(0xD5D9E0),
+    overview_edge: color(0xE6E8EC),
+    header_edge: color(0xF2F3F5),
+    header_rule: color(0xB4BAC6),
+    arrange_strip: color(0xE6E8EC),
+    arrange_strip_divider: color(0xCDD1D9),
+    arrange_scroll_thumb: color(0x8A91A0),
+    arrange_zoom_track: color(0x727A89),
+    lane: color(0xF2F3F5),
+    grid_subdivision: color(0xE6E8EC),
+    grid_beat: color(0xCDD1D9),
+    grid_bar: color(0xB4BAC6),
+    playhead: color(0x1B1E26),
+    tool_selected: color(0xD0D5DE),
+    toolbar_icon: color(0x3D4352),
+    tool_selected_icon: color(0x111318),
+    toolbar_caret: color(0x525969),
+    gutter: color(0xD5D9E0),
+    gutter_edge: color(0xB4BAC6),
+    gutter_grip: color(0x525969),
+    footer: color(0xE6E8EC),
+    group: color(0xF7F8F9),
+    group_highlight: color(0xFFFFFF),
+    transport: color(0xD5D9E0),
+    transport_gradient: linear_gradient(
+        180.,
+        linear_color_stop(color(0xF7F8F9), 0.),
+        linear_color_stop(color(0xE0E3E8), 1.),
+    ),
+    transport_highlight: color(0xFFFFFF),
+    stopped: color(0x245FCA),
+    console: color(0xE6E8EC),
+    main_strip: color(0xD5D9E0),
     accent: color(0x245FCA),
     on_accent: color(0xF7F8F9),
     ink: color(0x174DA6),
@@ -193,6 +412,40 @@ static LIGHT: LazyLock<Palette> = LazyLock::new(|| Palette {
     on_signal: color(0x111318),
     on_danger: color(0xF7F8F9),
     tracks: &LIGHT_TRACKS,
+    browser_tree: color(0xF2F3F5),
+    browser_pool: color(0xF7F8F9),
+    browser_card: color(0xE6E8EC),
+    console_strip_selected: color(0xC5CAD3),
+    console_pan_well: color(0xD5D9E0),
+    console_pan_marker: color(0x245FCA),
+    fader_grip: color(0x727883),
+    fader_cap: color(0xF7F8F9),
+    fader_track: color(0xB4BAC6),
+    track_header: color(0xE6E8EC),
+    track_header_selected: color(0xD0D5DE),
+    track_header_button: color(0xF7F8F9),
+    track_header_button_selected: color(0xE6E8EC),
+    track_header_button_idle: color(0x525969),
+    track_header_route: color(0xF7F8F9),
+    editor_track_header: color(0xE6E8EC),
+    editor_scale: color(0xD5D9E0),
+    settings_chrome: color(0xF2F3F5),
+    settings_page: color(0xE6E8EC),
+    settings_group: color(0xF7F8F9),
+    settings_field: color(0xF2F3F5),
+    settings_readout: color(0xE1E4E9),
+    settings_selection: color(0x245FCA),
+    settings_selection_text: color(0xFFFFFF),
+    piano_background: color(0xE5E8EB),
+    piano_part: color(0xF7F8F9),
+    piano_part_stripe: color(0xE8EDF2),
+    piano_controller_part: color(0xF2F4F6),
+    piano_natural_key: color(0xF7F8F9),
+    piano_accidental_key: color(0x343942),
+    piano_key_line: color(0x9EA6AE),
+    piano_key_label: color(0x1B1E26),
+    settings_button: color(0xDCE0E5),
+    settings_button_disabled: color(0xE6E8EC),
 });
 
 pub(crate) fn dark(cx: &App) -> bool {
@@ -256,7 +509,7 @@ pub(crate) fn change(dark: bool, cx: &mut App) {
 
         colors.title_bar = p.panel;
         colors.title_bar_border = p.hairline;
-        colors.status_bar = p.panel;
+        colors.status_bar = p.footer;
         colors.status_bar_border = p.hairline;
         colors.sidebar = p.panel;
         colors.sidebar_border = p.hairline;

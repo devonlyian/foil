@@ -7,7 +7,21 @@ use foil_project::{
 
 use super::clip_edit::{REPLACE, SNAP};
 
-pub(crate) const TRACKS: Message = Message::new("Tracks", "트랙");
+pub(crate) const SCROLL: Message = Message::new("Timeline scroll", "타임라인 스크롤");
+pub(crate) const PAN_EARLIER: Message = Message::new("Scroll left", "왼쪽으로 스크롤");
+pub(crate) const PAN_LATER: Message = Message::new("Scroll right", "오른쪽으로 스크롤");
+pub(crate) const TRACKS_UP: Message = Message::new("Scroll tracks up", "트랙 위로 스크롤");
+pub(crate) const TRACKS_DOWN: Message = Message::new("Scroll tracks down", "트랙 아래로 스크롤");
+pub(crate) const GLOBAL_MUTE: Message = Message::new("Global mute", "전체 뮤트");
+pub(crate) const GLOBAL_SOLO: Message = Message::new("Global solo", "전체 솔로");
+pub(crate) const ACTIVATE_ALL_INSERTS: Message =
+    Message::new("Activate all inserts", "모든 인서트 활성화");
+pub(crate) const WAVEFORM_ZOOM: Message = Message::new("Waveform zoom", "파형 확대");
+pub(crate) const WAVEFORM_ZOOM_DRAG: Message = Message::new(
+    "Drag up or down to enlarge waveforms without changing the audio",
+    "위아래로 끌어 오디오는 그대로 두고 파형만 키웁니다",
+);
+pub(crate) const ZOOM: Message = Message::new("Timeline zoom", "타임라인 확대/축소");
 pub(crate) const OVERVIEW: Message = Message::new("Arrangement Overview", "편곡 개요");
 pub(crate) const OVERVIEW_PAN: Message = Message::new(
     "Drag or use Left and Right to pan without moving the playhead",
@@ -15,8 +29,8 @@ pub(crate) const OVERVIEW_PAN: Message = Message::new(
 );
 pub(crate) const RULER: Message = Message::new("Time ruler", "시간 눈금자");
 pub(crate) const RULER_SEEK: Message = Message::new(
-    "Click to seek or use Left and Right to move by a sixteenth note",
-    "클릭하거나 방향키를 눌러 재생 위치를 이동하세요.",
+    "Click to seek, use Left and Right to step, or drag vertically to zoom",
+    "클릭이나 좌우 방향키로 재생 위치를 옮기고, 위아래로 드래그해 확대하거나 축소합니다.",
 );
 pub(crate) const INTRO: Message = Message::new("Intro", "인트로");
 pub(crate) const VERSE: Message = Message::new("Verse", "벌스");
@@ -34,6 +48,12 @@ pub(crate) const MONITOR_UNAVAILABLE: Message = Message::new(
 pub(crate) const MUTE: Message = Message::new("Mute", "음소거");
 pub(crate) const SOLO: Message = Message::new("Solo", "솔로");
 pub(crate) const GAIN: Message = Message::new("Track gain", "트랙 게인");
+pub(crate) const TRACK_OPTIONS: Message = Message::new("Track settings", "트랙 설정");
+pub(crate) const TRACK_LIST: Message = Message::new("Track list", "트랙 목록");
+pub(crate) const NO_SOURCE_TRACKS: Message =
+    Message::new("No tracks to select", "선택할 트랙이 없습니다");
+pub(crate) const AUDIO_TRACK: Message = Message::new("Audio track", "오디오 트랙");
+pub(crate) const INSTRUMENT_TRACK: Message = Message::new("Instrument track", "악기 트랙");
 pub(crate) const CLIP_EDIT: Message = Message::new(
     "Double-click or press Enter to open Edit",
     "더블클릭하거나 Enter를 눌러 편집을 여세요",
@@ -47,6 +67,23 @@ pub(crate) const SELECT_RANGE: Message = Message::new("Select range", "범위 �
 pub(crate) const MOVE_CLIPS: Message = Message::new("Move", "이동");
 pub(crate) const TRIM_CLIP: Message = Message::new("Trim", "트리밍");
 pub(crate) const SPLIT_CLIPS: Message = Message::new("Split", "나누기");
+pub(crate) const PAINT_CLIP: Message = Message::new("Draw MIDI clip", "MIDI 클립 그리기");
+pub(crate) const PAINT_NEEDS_INSTRUMENT: Message = Message::new(
+    "Draw on an instrument track. Record or import clips on audio tracks.",
+    "악기 트랙에 그릴 수 있습니다. 오디오 트랙에서는 녹음하거나 파일을 가져오세요.",
+);
+pub(crate) const PAINT_OCCUPIED: Message = Message::new(
+    "Draw in an empty part of this track.",
+    "트랙의 빈 구간에 그리세요.",
+);
+pub(crate) const PAINT_SAME_TRACK: Message = Message::new(
+    "Finish drawing on the track where you started.",
+    "그리기를 시작한 트랙에서 마치세요.",
+);
+
+pub(crate) fn eraser_preview(locale: Locale, count: usize) -> String {
+    sentence!(locale, "Erase clips · {count}", "클립 지우기 · {count}개")
+}
 
 fn snap_label(locale: Locale, snapped: bool) -> &'static str {
     if snapped {

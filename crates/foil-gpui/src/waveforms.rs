@@ -11,6 +11,7 @@ use std::{
 };
 
 use async_channel::{Receiver, Sender};
+use foil_audio::pcm_format;
 use foil_dsp::{
     peaks::{
         Peak, PeakBuilder, PeakCache, PeakKey, PeakTile, TILE_BUCKETS, TileAddress,
@@ -27,7 +28,6 @@ use gpui_kit::{
 
 use crate::{
     arrange::{FoilApp, button, row},
-    import::pcm_format,
     messages::{Message, Notice, import as m, notice, project},
     theme::palette,
 };

@@ -1,13 +1,18 @@
+mod audio;
+
 use gpui_kit::component::{
-    Disableable as _, Selectable as _,
+    Disableable as _, Selectable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
     menu::{DropdownMenu as _, PopupMenu},
 };
 
 use super::*;
 use crate::{
-    arrange::{button, row},
-    layout::Layout,
-    theme::{palette, unit},
+    app_assets::StudioIcon,
+    arrange::{button, chrome_group, column, row, toolbar_button, toolbar_icon_button},
+    layout::{Layout, TOOLBAR_GRID_MIN_WIDTH, TOOLBAR_SNAP_BUTTON_WIDTH},
+    messages::{Locale, transport::FOLLOW},
+    theme::{BODY_SIZE, CAPTION_SIZE, Palette, palette, unit},
 };
 
 impl FoilApp {
@@ -16,24 +21,35 @@ impl FoilApp {
             return Vec::new();
         };
         let viewport = self.time.viewport();
-        let inline_snap = l.width >= 1120.;
-        let inline_tools = l.width >= 1440.;
+        let inline_snap = l.inline_snap();
+        let inline_time_options = l.output_summary();
+        let inline_tools = l.inline_tools();
         let compact_menu = l.height < 600.;
         let disabled = !l.show_arrange || editing.pending.is_some() || self.time.gesturing();
         let tool = editing.tool;
         let snap = viewport.snap_enabled;
         let accessible = m::actions(crate::messages::Locale::get(cx), tool.label(cx));
-        let label = if inline_snap {
-            SharedString::from(tool.label(cx))
-        } else {
-            m::compact_tool(crate::messages::Locale::get(cx), tool.label(cx), snap).into()
-        };
         let view = cx.weak_entity();
         let menu_view = view.clone();
-        let menu = button("clip-actions", label)
-            .accessibility_label(accessible.clone())
+        let trigger = if inline_snap {
+            toolbar_icon_button("clip-actions", StudioIcon::Overflow, accessible.clone(), cx)
+        } else {
+            let label = m::compact_tool(
+                crate::messages::Locale::get(cx),
+                tool.label(cx),
+                snap.then_some(viewport.arrange_grid()),
+            );
+            toolbar_button(button("clip-actions", label))
+                .child(
+                    StudioIcon::Caret
+                        .icon()
+                        .size(unit(8.))
+                        .text_color(palette(cx).toolbar_caret),
+                )
+                .accessibility_label(accessible.clone())
+        };
+        let menu = trigger
             .tooltip(m::ACTIONS_TOOLTIP.text(cx))
-            .dropdown_caret(true)
             .disabled(disabled)
             .dropdown_menu(move |menu, w, cx| {
                 let Some(view) = menu_view.upgrade() else {
@@ -74,52 +90,40 @@ impl FoilApp {
                         trim,
                     )
                 };
-                let menu = menu
-                    .accessibility_label(accessible.clone())
-                    .action_context(app.timeline_action_target(editing, w, cx))
-                    .scrollable(true)
-                    .menu_with_check(
-                        m::POINTER.text(cx),
-                        current_tool == Tool::Pointer,
-                        Box::new(PointerTool),
-                    )
-                    .menu_with_check(
-                        m::RANGE.text(cx),
-                        current_tool == Tool::Range,
-                        Box::new(RangeTool),
-                    )
-                    .menu_with_check(
-                        m::SPLIT.text(cx),
-                        current_tool == Tool::Split,
-                        Box::new(SplitTool),
-                    )
-                    .separator()
-                    .menu_with_enable(
-                        if matches!(editing.selection, Some(Selection::Range { .. })) {
-                            m::SPLIT_RANGE.text(cx)
-                        } else {
-                            m::SPLIT_AT_CURSOR.text(cx)
-                        },
-                        Box::new(SplitClips),
-                        selection.is_some(),
-                    )
-                    .menu_with_enable(
-                        m::DUPLICATE.text(cx),
-                        Box::new(DuplicateClips),
-                        selection.is_some(),
-                    )
-                    .menu_with_enable(m::COPY.text(cx), Box::new(CopyClips), selection.is_some())
-                    .menu_with_enable(
-                        m::PASTE.text(cx),
-                        Box::new(PasteClips),
-                        app.paste_content().is_some(),
-                    )
-                    .menu_with_enable(
-                        m::DELETE.text(cx),
-                        Box::new(DeleteClips),
-                        selection.is_some(),
-                    )
-                    .separator();
+                let menu = tool_menu(
+                    menu.accessibility_label(accessible.clone())
+                        .action_context(app.timeline_action_target(editing, w, cx))
+                        .scrollable(true),
+                    current_tool,
+                    cx,
+                )
+                .separator()
+                .menu_with_enable(
+                    if matches!(editing.selection, Some(Selection::Range { .. })) {
+                        m::SPLIT_RANGE.text(cx)
+                    } else {
+                        m::SPLIT_AT_CURSOR.text(cx)
+                    },
+                    Box::new(SplitClips),
+                    selection.is_some(),
+                )
+                .menu_with_enable(
+                    m::DUPLICATE.text(cx),
+                    Box::new(DuplicateClips),
+                    selection.is_some(),
+                )
+                .menu_with_enable(m::COPY.text(cx), Box::new(CopyClips), selection.is_some())
+                .menu_with_enable(
+                    m::PASTE.text(cx),
+                    Box::new(PasteClips),
+                    app.paste_content().is_some(),
+                )
+                .menu_with_enable(
+                    m::DELETE.text(cx),
+                    Box::new(DeleteClips),
+                    selection.is_some(),
+                )
+                .separator();
                 let menu = if compact_menu {
                     menu.submenu(m::MOVE_TRIM.text(cx), w, cx, move |menu, _, cx| {
                         move_trim(menu.scrollable(true), cx)
@@ -127,91 +131,181 @@ impl FoilApp {
                 } else {
                     move_trim(menu, cx)
                 };
-                menu.separator()
+                let menu = menu
+                    .separator()
                     .menu_with_check(
                         m::SNAP.text(cx),
                         viewport.snap_enabled,
                         Box::new(ToggleSnap),
                     )
-                    .menu_with_enable(m::ZOOM_IN.text(cx), Box::new(ZoomIn), zoom[1])
+                    .submenu(m::GRID_SIZE.text(cx), w, cx, move |menu, _, _| {
+                        grid_menu(menu, viewport.grid)
+                    });
+                let menu = if inline_time_options {
+                    menu
+                } else {
+                    menu.submenu(m::RULER_UNIT.text(cx), w, cx, move |menu, _, cx| {
+                        ruler_menu(menu, viewport.ruler_unit, cx)
+                    })
+                    .submenu(
+                        m::SNAP_MODE.text(cx),
+                        w,
+                        cx,
+                        move |menu, _, cx| snap_mode_menu(menu, viewport.adaptive_grid, cx),
+                    )
+                };
+                menu.menu_with_enable(m::ZOOM_IN.text(cx), Box::new(ZoomIn), zoom[1])
                     .menu_with_enable(m::ZOOM_OUT.text(cx), Box::new(ZoomOut), zoom[0])
                     .menu_with_enable(m::RESET_ZOOM.text(cx), Box::new(ResetZoom), zoom[2])
             });
 
-        let mut controls = Vec::with_capacity(1 + usize::from(editing.selection.is_some()));
-        let mut group = row()
-            .gap_2()
-            .flex_none()
-            .capture_any_mouse_down(cx.listener(|app, event: &MouseDownEvent, w, cx| {
-                // The button can take focus before GPUI draws its next focus frame.
-                if event.button == MouseButton::Left
-                    && let Some(editing) = &mut app.clip_edit
-                    && let Some(focus) = w
-                        .focused(cx)
-                        .filter(|focus| editing.timeline_focus.contains(focus, w))
-                {
-                    editing.last_timeline_focus = Some(focus.downgrade());
-                }
-            }))
-            .child(menu);
+        let mut controls = Vec::with_capacity(
+            1 + usize::from(inline_tools)
+                + usize::from(inline_snap)
+                + usize::from(editing.selection.is_some()),
+        );
+        let colors = palette(cx);
+        let group = || {
+            chrome_group(colors).capture_any_mouse_down(cx.listener(
+                |app, event: &MouseDownEvent, w, cx| {
+                    // The button can take focus before GPUI draws its next focus frame.
+                    if event.button == MouseButton::Left
+                        && let Some(editing) = &mut app.clip_edit
+                        && let Some(focus) = w
+                            .focused(cx)
+                            .filter(|focus| editing.timeline_focus.contains(focus, w))
+                    {
+                        editing.last_timeline_focus = Some(focus.downgrade());
+                    }
+                },
+            ))
+        };
         if inline_tools {
-            group = group.children([
-                tool_button(
-                    &view,
-                    "pointer-tool",
-                    Tool::Pointer,
-                    tool,
-                    PointerTool,
-                    disabled,
-                    cx,
-                ),
-                tool_button(
-                    &view,
-                    "range-tool",
-                    Tool::Range,
-                    tool,
-                    RangeTool,
-                    disabled,
-                    cx,
-                ),
-                tool_button(
-                    &view,
-                    "split-tool",
-                    Tool::Split,
-                    tool,
-                    SplitTool,
-                    disabled,
-                    cx,
-                ),
-            ]);
-        }
-        if inline_snap {
-            group = group.children([
-                button("snap-grid", m::SNAP.text(cx))
-                    .selected(snap)
-                    .toggled(snap)
-                    .disabled(disabled)
-                    .on_click(timeline_action(&view, ToggleSnap))
+            controls.push(
+                group()
+                    .child(row().children([
+                        tool_button(
+                            &view,
+                            "range-tool",
+                            Tool::Range,
+                            tool,
+                            RangeTool,
+                            disabled,
+                            cx,
+                        ),
+                        tool_button(
+                            &view,
+                            "pointer-tool",
+                            Tool::Pointer,
+                            tool,
+                            PointerTool,
+                            disabled,
+                            cx,
+                        ),
+                        tool_button(
+                            &view,
+                            "split-tool",
+                            Tool::Split,
+                            tool,
+                            SplitTool,
+                            disabled,
+                            cx,
+                        ),
+                        tool_button(
+                            &view,
+                            "eraser-tool",
+                            Tool::Eraser,
+                            tool,
+                            EraserTool,
+                            disabled,
+                            cx,
+                        ),
+                        tool_button(
+                            &view,
+                            "paint-tool",
+                            Tool::Paint,
+                            tool,
+                            PaintTool,
+                            disabled,
+                            cx,
+                        ),
+                    ]))
                     .into_any_element(),
-                zoom_button(
-                    &view,
-                    "zoom-out",
-                    "−",
-                    m::ZOOM_OUT.text(cx),
-                    ZoomOut,
-                    disabled || !viewport.zoom_available(-1),
-                ),
-                zoom_button(
-                    &view,
-                    "zoom-in",
-                    "+",
-                    m::ZOOM_IN.text(cx),
-                    ZoomIn,
-                    disabled || !viewport.zoom_available(1),
-                ),
-            ]);
+            );
         }
-        controls.push(group.into_any_element());
+        let mut edit_group = group().child(menu);
+        if inline_snap {
+            let grid_view = view.clone();
+            edit_group = edit_group
+                .child(grid_dropdown(
+                    toolbar_value_trigger(
+                        "arrange-grid",
+                        m::GRID_SIZE.text(cx),
+                        crate::messages::editor::QUANTIZE.text(cx),
+                        viewport.grid.label(),
+                        disabled,
+                        cx,
+                    ),
+                    viewport.grid,
+                    move |w, cx| {
+                        let app = grid_view.upgrade()?;
+                        let app = app.read(cx);
+                        Some(app.timeline_action_target(app.clip_edit.as_ref()?, w, cx))
+                    },
+                ))
+                .when(inline_time_options, |group| {
+                    group.children(self.arrange_time_options(&view, disabled, cx))
+                })
+                .child(
+                    selected_tool(
+                        toolbar_icon_button("snap-grid", StudioIcon::Snap, m::SNAP.text(cx), cx)
+                            .w(unit(TOOLBAR_SNAP_BUTTON_WIDTH)),
+                        snap,
+                        disabled,
+                        colors,
+                    )
+                    .on_click(timeline_action(&view, ToggleSnap)),
+                )
+                .when(self.audio.is_some(), |group| {
+                    group.child(
+                        selected_tool(
+                            toolbar_icon_button(
+                                "arrange-follow",
+                                StudioIcon::Follow,
+                                FOLLOW.text(cx),
+                                cx,
+                            )
+                            .tab_stop(true),
+                            self.follow_active(),
+                            disabled || !self.can_toggle_follow(cx),
+                            colors,
+                        )
+                        .on_click(cx.listener(|app, _, w, cx| app.toggle_follow(w, cx))),
+                    )
+                });
+        }
+        controls.push(edit_group.into_any_element());
+        if inline_snap {
+            controls.push(
+                group()
+                    .child(
+                        toolbar_icon_button(
+                            "zoom-out",
+                            StudioIcon::ZoomOut,
+                            m::ZOOM_OUT.text(cx),
+                            cx,
+                        )
+                        .disabled(disabled || !viewport.zoom_available(-1))
+                        .on_click(timeline_action(&view, ZoomOut)),
+                    )
+                    .child(
+                        toolbar_icon_button("zoom-in", StudioIcon::ZoomIn, m::ZOOM_IN.text(cx), cx)
+                            .disabled(disabled || !viewport.zoom_available(1))
+                            .on_click(timeline_action(&view, ZoomIn)),
+                    )
+                    .into_any_element(),
+            );
+        }
         if let Some(selection) = &editing.selection {
             let summary = match selection {
                 Selection::Clips(ids) => {
@@ -225,22 +319,227 @@ impl FoilApp {
                 ),
             };
             controls.push(
-                div()
-                    .id("clip-selection-summary")
-                    .test_support()
-                    .role(Role::Status)
-                    .aria_label(summary.clone())
+                chrome_group(colors)
                     .min_w_0()
-                    .max_w(unit(224.))
-                    .truncate()
-                    .text_xs()
-                    .text_color(palette(cx).secondary)
-                    .child(summary)
+                    .flex_shrink_1()
+                    .child(
+                        div()
+                            .id("clip-selection-summary")
+                            .test_support()
+                            .role(Role::Status)
+                            .aria_label(summary.clone())
+                            .min_w_0()
+                            .max_w(unit(224.))
+                            .truncate()
+                            .text_size(BODY_SIZE)
+                            .text_color(colors.secondary)
+                            .child(summary),
+                    )
                     .into_any_element(),
             );
         }
         controls
     }
+
+    fn arrange_time_options(
+        &self,
+        view: &WeakEntity<Self>,
+        disabled: bool,
+        cx: &App,
+    ) -> [AnyElement; 2] {
+        let viewport = self.time.viewport();
+        let ruler = m::RULER_UNIT.text(cx);
+        let mode = m::SNAP_MODE.text(cx);
+        [
+            arrange_dropdown(
+                toolbar_value_trigger(
+                    "arrange-timebase",
+                    ruler,
+                    ruler,
+                    ruler_unit_label(viewport.ruler_unit, cx),
+                    disabled,
+                    cx,
+                ),
+                view.clone(),
+                |menu, app, cx| ruler_menu(menu, app.time.viewport().ruler_unit, cx),
+            ),
+            arrange_dropdown(
+                toolbar_value_trigger(
+                    "arrange-snap-mode",
+                    mode,
+                    mode,
+                    m::snap_mode(
+                        Locale::get(cx),
+                        viewport.adaptive_grid.is_some(),
+                        viewport.arrange_grid(),
+                    ),
+                    disabled,
+                    cx,
+                ),
+                view.clone(),
+                |menu, app, cx| snap_mode_menu(menu, app.time.viewport().adaptive_grid, cx),
+            ),
+        ]
+    }
+}
+
+pub(crate) fn tool_menu(mut menu: PopupMenu, current: Tool, cx: &App) -> PopupMenu {
+    let tools: [(Tool, Box<dyn Action>); 5] = [
+        (Tool::Pointer, Box::new(PointerTool)),
+        (Tool::Range, Box::new(RangeTool)),
+        (Tool::Split, Box::new(SplitTool)),
+        (Tool::Eraser, Box::new(EraserTool)),
+        (Tool::Paint, Box::new(PaintTool)),
+    ];
+    for (tool, action) in tools {
+        menu = menu.menu_with_check(tool.label(cx), tool == current, action);
+    }
+    menu
+}
+
+fn grid_menu(mut menu: PopupMenu, current: Grid) -> PopupMenu {
+    for grid in Grid::ALL {
+        menu = menu.menu_with_check(grid.label(), grid == current, Box::new(SetGrid { grid }));
+    }
+    menu
+}
+
+pub(crate) fn grid_button(
+    id: &'static str,
+    grid: Grid,
+    disabled: bool,
+    focus: impl Fn(&Window, &App) -> Option<FocusHandle> + 'static,
+    cx: &App,
+) -> impl IntoElement {
+    grid_dropdown(
+        button(id, grid.label())
+            .accessibility_label(m::GRID_SIZE.text(cx))
+            .tooltip(m::GRID_SIZE.text(cx))
+            .dropdown_caret(true)
+            .disabled(disabled),
+        grid,
+        focus,
+    )
+}
+
+fn ruler_unit_label(unit: RulerUnit, cx: &App) -> &'static str {
+    match unit {
+        RulerUnit::Bars => m::BARS.text(cx),
+        RulerUnit::Seconds => m::SECONDS.text(cx),
+    }
+}
+
+fn ruler_menu(mut menu: PopupMenu, current: RulerUnit, cx: &App) -> PopupMenu {
+    for unit in [RulerUnit::Bars, RulerUnit::Seconds] {
+        menu = menu.menu_with_check(
+            ruler_unit_label(unit, cx),
+            unit == current,
+            Box::new(SetRulerUnit { unit }),
+        );
+    }
+    menu
+}
+
+fn snap_mode_menu(menu: PopupMenu, adaptive: Option<Grid>, cx: &App) -> PopupMenu {
+    let adaptive_title = adaptive.map_or_else(
+        || SharedString::from(m::ADAPTIVE.text(cx)),
+        |grid| m::snap_mode(Locale::get(cx), true, grid).into(),
+    );
+    menu.menu_with_check(
+        m::GRID.text(cx),
+        adaptive.is_none(),
+        Box::new(SetAdaptiveSnap { enabled: false }),
+    )
+    .menu_with_check(
+        adaptive_title,
+        adaptive.is_some(),
+        Box::new(SetAdaptiveSnap { enabled: true }),
+    )
+}
+
+fn arrange_dropdown(
+    trigger: Button,
+    view: WeakEntity<FoilApp>,
+    items: impl Fn(PopupMenu, &FoilApp, &App) -> PopupMenu + 'static,
+) -> AnyElement {
+    trigger
+        .dropdown_menu(move |menu, window, cx| {
+            let Some(app) = view.upgrade() else {
+                return menu;
+            };
+            let app = app.read(cx);
+            let Some(editing) = &app.clip_edit else {
+                return menu;
+            };
+            items(
+                menu.action_context(app.timeline_action_target(editing, window, cx)),
+                app,
+                cx,
+            )
+        })
+        .into_any_element()
+}
+
+fn toolbar_value_trigger(
+    id: &'static str,
+    label: &'static str,
+    caption: &'static str,
+    value: impl Into<SharedString>,
+    disabled: bool,
+    cx: &App,
+) -> Button {
+    let p = palette(cx);
+    let value: SharedString = value.into();
+    let opacity = if disabled { 0.5 } else { 1. };
+    toolbar_button(Button::new(id).ghost().xsmall())
+        .min_w(unit(TOOLBAR_GRID_MIN_WIDTH))
+        .tab_stop(true)
+        .accessibility_label(label)
+        .tooltip(label)
+        .disabled(disabled)
+        .child(
+            column()
+                .w_full()
+                .items_center()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_size(CAPTION_SIZE)
+                        .text_color(p.caption.opacity(opacity))
+                        .child(caption),
+                )
+                .child(
+                    row()
+                        .relative()
+                        .w_full()
+                        .justify_center()
+                        .px_2()
+                        .text_size(BODY_SIZE)
+                        .text_color(p.value.opacity(opacity))
+                        .child(value)
+                        .child(
+                            div().absolute().right_0().child(
+                                StudioIcon::Caret
+                                    .icon()
+                                    .size(unit(8.))
+                                    .text_color(p.toolbar_caret.opacity(opacity)),
+                            ),
+                        ),
+                ),
+        )
+}
+
+fn grid_dropdown(
+    trigger: Button,
+    grid: Grid,
+    focus: impl Fn(&Window, &App) -> Option<FocusHandle> + 'static,
+) -> impl IntoElement {
+    trigger.dropdown_menu(move |menu, w, cx| {
+        let Some(focus) = focus(w, cx) else {
+            return menu;
+        };
+        grid_menu(menu.action_context(focus), grid)
+    })
 }
 
 fn timeline_action(
@@ -273,26 +572,34 @@ fn tool_button(
     disabled: bool,
     cx: &App,
 ) -> AnyElement {
-    button(id, tool.label(cx))
-        .selected(tool == current)
-        .toggled(tool == current)
-        .disabled(disabled)
-        .on_click(timeline_action(view, action))
-        .into_any_element()
+    let icon = match tool {
+        Tool::Range => StudioIcon::Range,
+        Tool::Pointer => StudioIcon::Pointer,
+        Tool::Split => StudioIcon::Split,
+        Tool::Eraser => StudioIcon::Eraser,
+        Tool::Paint => StudioIcon::Pencil,
+    };
+    selected_tool(
+        toolbar_icon_button(id, icon, tool.label(cx), cx),
+        tool == current,
+        disabled,
+        palette(cx),
+    )
+    .on_click(timeline_action(view, action))
+    .into_any_element()
 }
 
-fn zoom_button(
-    view: &WeakEntity<FoilApp>,
-    id: &'static str,
-    symbol: &'static str,
-    label: &'static str,
-    action: impl Action,
-    disabled: bool,
-) -> AnyElement {
-    button(id, symbol)
-        .accessibility_label(label)
-        .tooltip(label)
+fn selected_tool(button: Button, selected: bool, disabled: bool, colors: Palette) -> Button {
+    button
+        .selected(selected)
+        .toggled(selected)
         .disabled(disabled)
-        .on_click(timeline_action(view, action))
-        .into_any_element()
+        .when(selected, |button| {
+            let opacity = if disabled { 0.5 } else { 1. };
+            button
+                .bg(colors.tool_selected.opacity(opacity))
+                .when(!disabled, |button| {
+                    button.text_color(colors.tool_selected_icon)
+                })
+        })
 }

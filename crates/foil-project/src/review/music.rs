@@ -15,6 +15,7 @@ use crate::{
         Channel, ChannelId, Clip, ClipId, Crossfade, DeviceId, Material, MediaId, MediaSource,
         Param, PcmFormat, SourceInfo, Take, TakeId, TakeKind,
         midi::{EventId, MidiCc, MidiNote, MidiPhrase, MidiTake},
+        routing::SendMode,
         versions::{BranchId, CheckpointId, SongSnapshot},
     },
     time::{TempoMap, Time},
@@ -27,6 +28,10 @@ pub enum ChannelProperty {
     Instrument,
     Order,
     Inserts,
+    InsertOrder(DeviceId),
+    InsertBypass(DeviceId),
+    InsertState(DeviceId),
+    SendMode(ChannelId),
     Value(Param),
     Mute,
     Solo,
@@ -176,7 +181,23 @@ pub enum MusicValue {
     Name(Arc<str>),
     Instrument(Option<&'static str>),
     Order(usize),
-    Inserts(&'static [DeviceId]),
+    Inserts(Arc<[Arc<str>]>),
+    InsertOrder {
+        name: Arc<str>,
+        index: usize,
+    },
+    InsertBypass {
+        name: Arc<str>,
+        bypassed: bool,
+    },
+    InsertState {
+        name: Arc<str>,
+        updated: bool,
+    },
+    SendMode {
+        target: Arc<str>,
+        mode: SendMode,
+    },
     Level(f32),
     Toggle(bool),
     /// Placement is carried by the side's track and absolute range.
@@ -642,11 +663,83 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
             [old.instrument(), new.instrument()],
             MusicValue::Instrument,
         );
-        out.property(
-            key(P::Inserts),
-            [old.inserts, new.inserts],
-            MusicValue::Inserts,
-        );
+        let chains = [old.inserts(), new.inserts()];
+        let name = |ix: usize, device| songs[ix].device_name(device).expect("snapshot insert name");
+        let names_changed = !chains[0]
+            .iter()
+            .map(|&device| name(0, device))
+            .eq(chains[1].iter().map(|&device| name(1, device)));
+        if names_changed {
+            out.row(
+                key(P::Inserts),
+                std::array::from_fn(|ix| {
+                    Some(MusicValue::Inserts(
+                        chains[ix]
+                            .iter()
+                            .map(|&device| Arc::from(name(ix, device)))
+                            .collect(),
+                    ))
+                }),
+            );
+        }
+        let rank = (chains[0] != chains[1]).then(|| {
+            let device_sets = chains.map(|chain| chain.iter().copied().collect::<BTreeSet<_>>());
+            std::array::from_fn::<_, 2, _>(|ix| {
+                chains[ix]
+                    .iter()
+                    .copied()
+                    .filter(|id| device_sets[1 - ix].contains(id))
+                    .enumerate()
+                    .map(|(rank, id)| (id, rank))
+                    .collect::<HashMap<_, _>>()
+            })
+        });
+        let [old_order, new_order] =
+            chains.map(|chain| chain.iter().copied().enumerate().map(|(ix, id)| (id, ix)));
+        pair(old_order, new_order, |device, positions| {
+            let reordered = rank
+                .as_ref()
+                .is_some_and(|rank| rank[0].get(&device) != rank[1].get(&device))
+                && positions[0] != positions[1];
+            if reordered || (!names_changed && (positions[0].is_none() || positions[1].is_none())) {
+                out.row(
+                    key(P::InsertOrder(device)),
+                    std::array::from_fn(|ix| {
+                        positions[ix].map(|index| MusicValue::InsertOrder {
+                            name: Arc::from(name(ix, device)),
+                            index,
+                        })
+                    }),
+                );
+            }
+            if positions.iter().any(Option::is_none) {
+                return;
+            }
+            let bypassed = songs.map(|song| song.bypassed(id, device));
+            if bypassed[0] != bypassed[1] {
+                out.row(
+                    key(P::InsertBypass(device)),
+                    std::array::from_fn(|ix| {
+                        Some(MusicValue::InsertBypass {
+                            name: Arc::from(name(ix, device)),
+                            bypassed: bypassed[ix],
+                        })
+                    }),
+                );
+            }
+            let states = songs.map(|song| song.au_state(device).map(|unit| unit.state()));
+            if states[0] != states[1] {
+                out.row(
+                    key(P::InsertState(device)),
+                    std::array::from_fn(|ix| {
+                        Some(MusicValue::InsertState {
+                            name: Arc::from(name(ix, device)),
+                            updated: ix == 1,
+                        })
+                    }),
+                );
+            }
+        });
         if old_ix != new_ix && ranks[0][&id] != ranks[1][&id] {
             out.row(
                 key(P::Order),
@@ -660,8 +753,27 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
             old.sends().iter().copied(),
             new.sends().iter().copied(),
             |target, _| {
-                let param = Param::Send(id, target);
-                out.level(key(P::Value(param)), songs.map(|song| song.value(param)));
+                for param in [Param::Send(id, target), Param::SendPan(id, target)] {
+                    out.level(key(P::Value(param)), songs.map(|song| song.value(param)));
+                }
+                let modes = songs.map(|song| song.send_mode(id, target));
+                if modes[0] != modes[1] {
+                    out.row(
+                        key(P::SendMode(target)),
+                        std::array::from_fn(|ix| {
+                            modes[ix].and_then(|mode| {
+                                songs[ix]
+                                    .channels()
+                                    .iter()
+                                    .find(|channel| channel.id() == target)
+                                    .map(|channel| MusicValue::SendMode {
+                                        target: channel.shared_name(),
+                                        mode,
+                                    })
+                            })
+                        }),
+                    );
+                }
             },
         );
         out.property(

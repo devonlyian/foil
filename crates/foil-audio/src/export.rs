@@ -63,6 +63,8 @@ pub enum ExportError {
     Empty,
     #[error("The export range is empty")]
     EmptyRange,
+    #[error("The export was cancelled.")]
+    Cancelled,
     #[error("Unsupported export sample rate: {0} Hz")]
     Rate(u32),
     #[error("Media is missing ({count}). Locate it from the Project menu before exporting")]
@@ -77,6 +79,8 @@ pub enum ExportError {
     SourceMedia,
     #[error("{0}")]
     Media(String),
+    #[error("{0}")]
+    Effects(String),
     #[error("The mix is not a finite number at {seconds:.3} s. Lower the gain and export again")]
     NonFinite { seconds: f64 },
     #[error(transparent)]
@@ -88,7 +92,9 @@ pub enum ExportError {
 impl From<RangeError> for ExportError {
     fn from(error: RangeError) -> Self {
         match error {
+            RangeError::Cancelled => Self::Cancelled,
             RangeError::Media(message) => Self::Media(message),
+            RangeError::Effects(message) => Self::Effects(message),
             RangeError::NonFinite { seconds } => Self::NonFinite { seconds },
         }
     }
@@ -178,6 +184,10 @@ impl ExportJob {
         {
             return Err(ExportError::SourceMedia);
         }
+        let total_frames = self.frame_count();
+        let render =
+            RangeRender::prepare(&self.plan, self.opener, self.frames, self.rate_hz, || true)?
+                .ok_or(ExportError::Cancelled)?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let name = destination.file_name().ok_or_else(|| {
             io::Error::new(
@@ -216,16 +226,13 @@ impl ExportJob {
         let spec = WavSpec {
             sample_rate_hz: self.rate_hz,
             sample_format: self.depth.sample_format(),
-            frame_count: self.frame_count(),
+            frame_count: total_frames,
         };
         // A failed header write drops the sink, closing the file before removal.
         let writer = match WavWriter::new(BufWriter::new(file), spec) {
             Ok(writer) => writer,
             Err(error) => return Err(temp.remove(error.into())),
         };
-        let render =
-            RangeRender::prepare(&self.plan, self.opener, self.frames, self.rate_hz, || true)
-                .expect("export preparation cannot cancel");
         Ok(ExportRun {
             writer,
             temp,
@@ -278,7 +285,7 @@ impl ExportRun {
 
     fn write_until(&mut self, target: u64) -> Result<(), ExportError> {
         while self.done_frames() < target {
-            let Some(block) = self.render.next()? else {
+            let Some(block) = self.render.next(|| true)? else {
                 break;
             };
             // PCM clips at full scale like the output callback; float keeps the overshoot.

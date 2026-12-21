@@ -1,0 +1,291 @@
+use std::{
+    io::{self, Read, Write},
+    os::unix::net::UnixStream,
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use super::super::{Block, Error, MAX_CONTROL_BYTES};
+
+pub(super) const TIMEOUT: Duration = Duration::from_secs(10);
+const CONTROL: u8 = 1;
+const INPUT_PCM: u8 = 2;
+const OUTPUT_PCM: u8 = 3;
+const PCM_HEADER: usize = 28;
+
+#[derive(Serialize)]
+pub(super) struct Request<P> {
+    pub op: &'static str,
+    pub request_id: u64,
+    pub args: P,
+}
+
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+struct Response<'a, T> {
+    op: &'a str,
+    request_id: u64,
+    #[serde(default = "missing_result", deserialize_with = "present_result")]
+    result: Option<T>,
+    error: Option<RemoteError>,
+}
+
+fn missing_result<T>() -> Option<T> {
+    None
+}
+
+fn present_result<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+struct RemoteError {
+    code: String,
+    unit: Option<usize>,
+    detail: String,
+}
+
+impl From<RemoteError> for Error {
+    fn from(error: RemoteError) -> Self {
+        match error.code.as_str() {
+            "missing" => Self::Missing(error.detail),
+            "version" => Self::VersionMismatch(error.detail),
+            "timeout" => Self::Timeout,
+            "authorization" => Self::AwaitingAuthorization(error.detail),
+            "unit" => Self::Unit {
+                unit: error.unit,
+                detail: error.detail,
+            },
+            "request" => Self::Unit {
+                unit: None,
+                detail: error.detail,
+            },
+            _ => Self::Protocol("unknown host error"),
+        }
+    }
+}
+
+struct LimitedJson(Vec<u8>);
+
+impl Write for LimitedJson {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_CONTROL_BYTES - 1 - self.0.len() {
+            return Err(io::Error::other("oversized control message"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn control_bytes<P: Serialize>(request: Request<P>) -> Result<Vec<u8>, Error> {
+    let mut bytes = LimitedJson(Vec::new());
+    serde_json::to_writer(&mut bytes, &request)
+        .map_err(|_| Error::Invalid("Audio Unit control message exceeds 64 MiB"))?;
+    Ok(bytes.0)
+}
+
+pub(super) fn control_response<T: DeserializeOwned>(
+    bytes: &[u8],
+    expected_op: &str,
+    expected_id: u64,
+) -> Result<T, Error> {
+    let reply: Response<'_, T> =
+        serde_json::from_slice(bytes).map_err(|_| Error::Protocol("malformed control response"))?;
+    if reply.request_id != expected_id {
+        return Err(Error::Protocol("reply has the wrong request ID"));
+    }
+    match (reply.op, reply.error, reply.result) {
+        ("error", Some(error), None) => Err(error.into()),
+        (op, None, Some(result)) if op == expected_op => Ok(result),
+        _ => Err(Error::Protocol("unexpected host response")),
+    }
+}
+
+pub(super) const fn pcm_len(frames: u32) -> usize {
+    PCM_HEADER + frames as usize * 8
+}
+
+pub(super) fn write_pcm(bytes: &mut [u8], block: Block, input: &[f32]) {
+    bytes[0..8].copy_from_slice(&block.generation.to_le_bytes());
+    bytes[8..16].copy_from_slice(&block.sequence.to_le_bytes());
+    bytes[16..24].copy_from_slice(&block.first_frame.to_le_bytes());
+    bytes[24..28].copy_from_slice(&block.frames.to_le_bytes());
+    for (chunk, sample) in bytes[PCM_HEADER..]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(input)
+    {
+        *chunk = sample.to_le_bytes();
+    }
+}
+
+pub(super) fn read_pcm(bytes: &[u8], block: Block, output: &mut [f32]) -> Result<(), Error> {
+    if bytes.len() != pcm_len(block.frames)
+        || bytes[0..8] != block.generation.to_le_bytes()
+        || bytes[8..16] != block.sequence.to_le_bytes()
+        || bytes[16..24] != block.first_frame.to_le_bytes()
+        || bytes[24..28] != block.frames.to_le_bytes()
+    {
+        return Err(Error::Protocol(
+            "PCM block does not match the render request",
+        ));
+    }
+    let samples = bytes[PCM_HEADER..].as_chunks::<4>().0;
+    if samples
+        .iter()
+        .any(|&chunk| !f32::from_le_bytes(chunk).is_finite())
+    {
+        return Err(Error::Protocol("host returned non-finite PCM"));
+    }
+    for (sample, &chunk) in output.iter_mut().zip(samples) {
+        *sample = f32::from_le_bytes(chunk);
+    }
+    Ok(())
+}
+
+pub(super) struct Wire<'a> {
+    socket: &'a UnixStream,
+    deadline: Instant,
+}
+
+pub(super) enum Incoming {
+    Control(usize),
+    Pcm(usize),
+}
+
+impl<'a> Wire<'a> {
+    pub fn new(socket: &'a UnixStream) -> Self {
+        Self {
+            socket,
+            deadline: Instant::now() + TIMEOUT,
+        }
+    }
+
+    fn remaining(&self) -> io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|time| !time.is_zero())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
+    }
+
+    pub fn read(&self, mut bytes: &mut [u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            self.socket.set_read_timeout(Some(self.remaining()?))?;
+            match (&*self.socket).read(bytes) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                Ok(n) => bytes = &mut bytes[n..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&self, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            self.socket.set_write_timeout(Some(self.remaining()?))?;
+            match (&*self.socket).write(bytes) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                Ok(n) => bytes = &bytes[n..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn send(&self, kind: u8, bytes: &[u8]) -> io::Result<()> {
+        let mut header = [0; 5];
+        header[..4].copy_from_slice(&((bytes.len() + 1) as u32).to_le_bytes());
+        header[4] = kind;
+        self.write(&header)?;
+        self.write(bytes)
+    }
+
+    pub fn send_control(&self, bytes: &[u8]) -> io::Result<()> {
+        self.send(CONTROL, bytes)
+    }
+
+    pub fn send_pcm(&self, bytes: &[u8]) -> io::Result<()> {
+        self.send(INPUT_PCM, bytes)
+    }
+
+    pub fn incoming(&self, pcm_capacity: usize) -> Result<Incoming, Error> {
+        let mut length = [0; 4];
+        self.read(&mut length)?;
+        let length = u32::from_le_bytes(length) as usize;
+        if !(2..=MAX_CONTROL_BYTES).contains(&length) {
+            return Err(Error::Protocol("invalid frame length"));
+        }
+        let mut kind = [0];
+        self.read(&mut kind)?;
+        let length = length - 1;
+        match kind[0] {
+            CONTROL => Ok(Incoming::Control(length)),
+            OUTPUT_PCM if (PCM_HEADER..=pcm_capacity).contains(&length) => {
+                Ok(Incoming::Pcm(length))
+            }
+            _ => Err(Error::Protocol("invalid message type or PCM size")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_and_nonfinite_pcm_never_replace_output() {
+        let block = Block {
+            generation: 9,
+            sequence: 3,
+            first_frame: 128,
+            frames: 2,
+        };
+        let mut bytes = [0; pcm_len(2)];
+        let mut out = [0.25; 4];
+        for (sent, data) in [
+            (
+                Block {
+                    generation: 8,
+                    ..block
+                },
+                [0., 1., 0., 1.],
+            ),
+            (block, [0., 1., f32::INFINITY, 1.]),
+        ] {
+            write_pcm(&mut bytes, sent, &data);
+            assert!(matches!(
+                read_pcm(&bytes, block, &mut out),
+                Err(Error::Protocol(_))
+            ));
+            assert_eq!(out, [0.25; 4]);
+        }
+    }
+
+    #[test]
+    fn control_reply_must_match_the_pending_operation_and_id() {
+        let response = br#"{"op":"reset","request_id":7,"result":null}"#;
+        assert!(matches!(
+            control_response::<()>(response, "reset", 8),
+            Err(Error::Protocol(_))
+        ));
+        assert!(matches!(
+            control_response::<()>(response, "close", 7),
+            Err(Error::Protocol(_))
+        ));
+        let response = br#"{"op":"error","request_id":7,"error":{"code":"authorization","detail":"Authorization required"}}"#;
+        assert!(matches!(
+            control_response::<()>(response, "reset", 7),
+            Err(Error::AwaitingAuthorization(_))
+        ));
+    }
+}

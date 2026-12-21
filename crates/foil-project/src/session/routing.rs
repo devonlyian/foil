@@ -1,0 +1,587 @@
+use std::fmt;
+
+use super::*;
+
+pub const MAX_FX_RETURNS: usize = MAX_SOURCE_TRACKS;
+/// The finite stored endpoint of an FX send. This value represents silence, not −96 dB of gain.
+pub const SEND_SILENCE_DB: f32 = -96.;
+// Leave room within the project size limit for Base64 expansion and the rest of the document.
+pub const MAX_AU_STATE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct AuKey {
+    pub component_type: u32,
+    pub subtype: u32,
+    pub manufacturer: u32,
+}
+
+impl AuKey {
+    pub const fn new(component_type: u32, subtype: u32, manufacturer: u32) -> Self {
+        Self {
+            component_type,
+            subtype,
+            manufacturer,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuState {
+    key: AuKey,
+    name: Arc<str>,
+    version: u32,
+    state: Arc<[u8]>,
+}
+
+impl AuState {
+    pub fn new(key: AuKey, name: impl Into<Arc<str>>, version: u32, state: Arc<[u8]>) -> Self {
+        Self {
+            key,
+            name: name.into(),
+            version,
+            state,
+        }
+    }
+
+    pub const fn key(&self) -> AuKey {
+        self.key
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub const fn version(&self) -> u32 {
+        self.version
+    }
+
+    pub const fn state(&self) -> &Arc<[u8]> {
+        &self.state
+    }
+
+    pub(super) fn validate(&self) -> Result<(), EditError> {
+        if !matches!(&self.key.component_type.to_be_bytes(), b"aufx" | b"aumf")
+            || self.key.subtype == 0
+            || self.key.manufacturer == 0
+            || !versions::valid_name(self.name())
+        {
+            return Err(EditError::InvalidAudioUnit);
+        }
+        validate_state(&self.state)
+    }
+}
+
+impl fmt::Debug for AuState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuState")
+            .field("key", &self.key)
+            .field("name", &self.name)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
+fn validate_state(state: &[u8]) -> Result<(), EditError> {
+    if state.len() > MAX_AU_STATE_BYTES {
+        return Err(EditError::AudioUnitStateSize);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SendMode {
+    pub enabled: bool,
+    pub pre_fader: bool,
+    pub pan_locked: bool,
+}
+
+impl Default for SendMode {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            pre_fader: false,
+            pan_locked: true,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum RoutingOp {
+    Insert {
+        channel: ChannelId,
+        index: usize,
+        unit: AuState,
+    },
+    Remove {
+        channel: ChannelId,
+        device: DeviceId,
+    },
+    Move {
+        channel: ChannelId,
+        device: DeviceId,
+        index: usize,
+    },
+    State {
+        channel: ChannelId,
+        device: DeviceId,
+        state: Arc<[u8]>,
+    },
+    AddReturn {
+        source: Option<ChannelId>,
+        unit: AuState,
+    },
+    RemoveReturn(ChannelId),
+    Connect {
+        source: ChannelId,
+        target: ChannelId,
+    },
+    Disconnect {
+        source: ChannelId,
+        target: ChannelId,
+    },
+    SendMode {
+        source: ChannelId,
+        target: ChannelId,
+        enabled: bool,
+        pre_fader: bool,
+        pan_locked: bool,
+    },
+}
+
+#[derive(Clone)]
+pub struct RoutingEdit {
+    origin: u64,
+    revision: u64,
+    operation: RoutingOp,
+}
+
+impl RoutingEdit {
+    pub fn new(session: &Session, operation: RoutingOp) -> Self {
+        Self {
+            origin: session.origin(),
+            revision: session.revision(),
+            operation,
+        }
+    }
+}
+
+impl fmt::Debug for RoutingEdit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RoutingEdit")
+            .field("origin", &self.origin)
+            .field("revision", &self.revision)
+            .field("action", &RoutingAction::from(&self.operation))
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutingAction {
+    Insert,
+    Remove,
+    Move,
+    State,
+    AddReturn,
+    RemoveReturn,
+    Connect,
+    Disconnect,
+    SendMode,
+}
+
+impl From<&RoutingOp> for RoutingAction {
+    fn from(value: &RoutingOp) -> Self {
+        match value {
+            RoutingOp::Insert { .. } => Self::Insert,
+            RoutingOp::Remove { .. } => Self::Remove,
+            RoutingOp::Move { .. } => Self::Move,
+            RoutingOp::State { .. } => Self::State,
+            RoutingOp::AddReturn { .. } => Self::AddReturn,
+            RoutingOp::RemoveReturn(_) => Self::RemoveReturn,
+            RoutingOp::Connect { .. } => Self::Connect,
+            RoutingOp::Disconnect { .. } => Self::Disconnect,
+            RoutingOp::SendMode { .. } => Self::SendMode,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RoutingState {
+    channels: Arc<Vec<Channel>>,
+    mix: Arc<Mix>,
+}
+
+/// An atomic routing change. Both sides share immutable channels and AU document state.
+#[derive(Debug, Clone)]
+pub struct RoutingDelta {
+    before: RoutingState,
+    after: RoutingState,
+    action: RoutingAction,
+    channel: ChannelId,
+    device: Option<DeviceId>,
+    target: Option<ChannelId>,
+}
+
+impl RoutingDelta {
+    pub const fn action(&self) -> RoutingAction {
+        self.action
+    }
+
+    pub fn channel(&self) -> &Channel {
+        self.find_channel(self.channel)
+            .expect("routing edit subject exists on at least one side")
+    }
+
+    pub fn target(&self) -> Option<&Channel> {
+        self.target.and_then(|id| self.find_channel(id))
+    }
+
+    pub fn device_name(&self) -> Option<&str> {
+        self.device.and_then(|device| self.find_device_name(device))
+    }
+
+    pub fn find_device_name(&self, device: DeviceId) -> Option<&str> {
+        self.after
+            .mix
+            .device_name(device)
+            .or_else(|| self.before.mix.device_name(device))
+    }
+
+    pub fn find_channel(&self, id: ChannelId) -> Option<&Channel> {
+        self.after
+            .channels
+            .iter()
+            .chain(self.before.channels.iter())
+            .find(|channel| channel.id == id)
+    }
+}
+
+impl Mix {
+    pub(super) fn au_state(&self, device: DeviceId) -> Option<&AuState> {
+        let DeviceId::AudioUnit(id) = device else {
+            return None;
+        };
+        self.units.get(&id)
+    }
+
+    pub(super) fn device_name(&self, device: DeviceId) -> Option<&str> {
+        device
+            .demo_name()
+            .or_else(|| self.au_state(device).map(AuState::name))
+    }
+
+    pub(super) fn send_mode(&self, source: ChannelId, target: ChannelId) -> Option<SendMode> {
+        self.send_modes.get(&(source, target)).copied()
+    }
+
+    pub(super) fn set_send(
+        &mut self,
+        source: ChannelId,
+        target: ChannelId,
+        level_db: f32,
+        pan: f32,
+        mode: SendMode,
+    ) {
+        self.values.insert(Param::Send(source, target), level_db);
+        self.values.insert(Param::SendPan(source, target), pan);
+        self.send_modes.insert((source, target), mode);
+    }
+
+    fn remove_send(&mut self, source: ChannelId, target: ChannelId) {
+        self.values.remove(&Param::Send(source, target));
+        self.values.remove(&Param::SendPan(source, target));
+        self.send_modes.remove(&(source, target));
+    }
+}
+
+impl Channel {
+    pub(super) fn add_send(&mut self, target: ChannelId) {
+        let mut sends = self.sends.to_vec();
+        sends.push((target, 0.));
+        self.sends = sends.into();
+    }
+
+    fn remove_send(&mut self, target: ChannelId) {
+        self.sends = self
+            .sends
+            .iter()
+            .copied()
+            .filter(|&(id, _)| id != target)
+            .collect();
+    }
+}
+
+impl RoutingState {
+    fn channel_index(&self, channel: ChannelId) -> Result<usize, EditError> {
+        self.channels
+            .iter()
+            .position(|row| row.id == channel)
+            .ok_or(EditError::RoutingChannel(channel))
+    }
+
+    fn next_id(&self) -> Uuid {
+        loop {
+            let id = Uuid::new_v4();
+            if !self.mix.units.contains_key(&id) && self.channel_index(ChannelId::Fx(id)).is_err() {
+                return id;
+            }
+        }
+    }
+
+    fn device_index(
+        &self,
+        channel_ix: usize,
+        device: DeviceId,
+    ) -> Result<(usize, Uuid), EditError> {
+        let DeviceId::AudioUnit(id) = device else {
+            return Err(EditError::RoutingDevice);
+        };
+        let index = self.channels[channel_ix]
+            .inserts
+            .iter()
+            .position(|&slot| slot == device)
+            .ok_or(EditError::RoutingDevice)?;
+        Ok((index, id))
+    }
+
+    fn source_index(&self, source: ChannelId) -> Result<usize, EditError> {
+        if !matches!(source, ChannelId::Track(_)) {
+            return Err(EditError::InvalidSend);
+        }
+        self.channel_index(source)
+    }
+
+    fn route_source(&self, source: ChannelId, target: ChannelId) -> Result<usize, EditError> {
+        if !matches!(target, ChannelId::Fx(_)) {
+            return Err(EditError::InvalidSend);
+        }
+        self.channel_index(target)?;
+        self.source_index(source)
+    }
+
+    fn insert(&mut self, channel_ix: usize, index: usize, unit: AuState) -> DeviceId {
+        let id = self.next_id();
+        let device = DeviceId::AudioUnit(id);
+        let channel = &mut Arc::make_mut(&mut self.channels)[channel_ix];
+        let mut inserts = channel.inserts.to_vec();
+        inserts.insert(index, device);
+        channel.inserts = inserts.into();
+        Arc::make_mut(&mut self.mix).units.insert(id, unit);
+        device
+    }
+
+    fn connect(&mut self, source_ix: usize, target: ChannelId) {
+        let channel = &mut Arc::make_mut(&mut self.channels)[source_ix];
+        channel.add_send(target);
+        Arc::make_mut(&mut self.mix).set_send(channel.id, target, 0., 0., SendMode::default());
+    }
+}
+
+impl Session {
+    pub fn au_state(&self, device: DeviceId) -> Option<&AuState> {
+        self.mix.au_state(device)
+    }
+
+    pub fn device_name(&self, device: DeviceId) -> Option<&str> {
+        self.mix.device_name(device)
+    }
+
+    pub fn send_mode(&self, source: ChannelId, target: ChannelId) -> Option<SendMode> {
+        self.mix.send_mode(source, target)
+    }
+
+    pub(super) fn prepare_routing(
+        &self,
+        edit: RoutingEdit,
+    ) -> Result<Option<RoutingDelta>, EditError> {
+        if self.origin != edit.origin || self.revision != edit.revision {
+            return Err(EditError::StaleRouting);
+        }
+        if self.is_demo() {
+            return Err(EditError::Unavailable);
+        }
+        let before = RoutingState {
+            channels: Arc::clone(&self.channels),
+            mix: Arc::clone(&self.mix),
+        };
+        let mut after = before.clone();
+        let action = RoutingAction::from(&edit.operation);
+        let (channel, device, target) = match edit.operation {
+            RoutingOp::Insert {
+                channel,
+                index,
+                unit,
+            } => {
+                let channel_ix = after.channel_index(channel)?;
+                if index > self.channels[channel_ix].inserts.len() {
+                    return Err(EditError::RoutingIndex);
+                }
+                unit.validate()?;
+                (channel, Some(after.insert(channel_ix, index, unit)), None)
+            }
+            RoutingOp::Remove { channel, device } => {
+                let channel_ix = after.channel_index(channel)?;
+                let (old_ix, id) = after.device_index(channel_ix, device)?;
+                let row = &mut Arc::make_mut(&mut after.channels)[channel_ix];
+                let mut inserts = row.inserts.to_vec();
+                inserts.remove(old_ix);
+                row.inserts = inserts.into();
+                let mix = Arc::make_mut(&mut after.mix);
+                mix.units.remove(&id);
+                mix.bypassed.remove(&(channel, device));
+                (channel, Some(device), None)
+            }
+            RoutingOp::Move {
+                channel,
+                device,
+                index,
+            } => {
+                let channel_ix = after.channel_index(channel)?;
+                let (old_ix, _) = after.device_index(channel_ix, device)?;
+                if index >= self.channels[channel_ix].inserts.len() {
+                    return Err(EditError::RoutingIndex);
+                }
+                if old_ix == index {
+                    return Ok(None);
+                }
+                let inserts =
+                    Arc::make_mut(&mut Arc::make_mut(&mut after.channels)[channel_ix].inserts);
+                if old_ix < index {
+                    inserts[old_ix..=index].rotate_left(1);
+                } else {
+                    inserts[index..=old_ix].rotate_right(1);
+                }
+                (channel, Some(device), None)
+            }
+            RoutingOp::State {
+                channel,
+                device,
+                state,
+            } => {
+                let channel_ix = after.channel_index(channel)?;
+                let (_, id) = after.device_index(channel_ix, device)?;
+                validate_state(&state)?;
+                if self.mix.units[&id].state == state {
+                    return Ok(None);
+                }
+                Arc::make_mut(&mut after.mix)
+                    .units
+                    .get_mut(&id)
+                    .expect("registered insert")
+                    .state = state;
+                (channel, Some(device), None)
+            }
+            RoutingOp::AddReturn { source, unit } => {
+                let source_ix = source
+                    .map(|source| after.source_index(source))
+                    .transpose()?;
+                let return_count = self.channels.len() - self.source_count() - 1;
+                if return_count >= MAX_FX_RETURNS {
+                    return Err(EditError::ReturnLimit(MAX_FX_RETURNS));
+                }
+                unit.validate()?;
+                let id = ChannelId::Fx(after.next_id());
+                let index = self.channels.len() - 1;
+                Arc::make_mut(&mut after.channels)
+                    .insert(index, Channel::plain(id, Arc::clone(&unit.name)));
+                let mix = Arc::make_mut(&mut after.mix);
+                mix.values.insert(Param::Gain(id), 0.);
+                mix.values.insert(Param::Pan(id), 0.);
+                let device = after.insert(index, 0, unit);
+                if let Some(source_ix) = source_ix {
+                    after.connect(source_ix, id);
+                }
+                (id, Some(device), None)
+            }
+            RoutingOp::RemoveReturn(channel) => {
+                if !matches!(channel, ChannelId::Fx(_)) {
+                    return Err(EditError::RoutingChannel(channel));
+                }
+                let index = after.channel_index(channel)?;
+                let channels = Arc::make_mut(&mut after.channels);
+                let removed = channels.remove(index);
+                let mix = Arc::make_mut(&mut after.mix);
+                for device in removed.inserts.iter().copied() {
+                    if let DeviceId::AudioUnit(id) = device {
+                        mix.units.remove(&id);
+                    }
+                    mix.bypassed.remove(&(channel, device));
+                }
+                for source in channels
+                    .iter_mut()
+                    .take_while(|source| source.id.is_source())
+                {
+                    if mix.send_mode(source.id, channel).is_some() {
+                        source.remove_send(channel);
+                        mix.remove_send(source.id, channel);
+                    }
+                }
+                mix.muted.remove(&channel);
+                mix.values.remove(&Param::Gain(channel));
+                mix.values.remove(&Param::Pan(channel));
+                (channel, None, None)
+            }
+            RoutingOp::Connect { source, target } => {
+                let source_ix = after.route_source(source, target)?;
+                if self.send_mode(source, target).is_some() {
+                    return Err(EditError::DuplicateSend);
+                }
+                after.connect(source_ix, target);
+                (source, None, Some(target))
+            }
+            RoutingOp::Disconnect { source, target } => {
+                let source_ix = after.route_source(source, target)?;
+                self.send_mode(source, target)
+                    .ok_or(EditError::MissingSend)?;
+                Arc::make_mut(&mut after.channels)[source_ix].remove_send(target);
+                Arc::make_mut(&mut after.mix).remove_send(source, target);
+                (source, None, Some(target))
+            }
+            RoutingOp::SendMode {
+                source,
+                target,
+                enabled,
+                pre_fader,
+                pan_locked,
+            } => {
+                after.route_source(source, target)?;
+                let before = self
+                    .send_mode(source, target)
+                    .ok_or(EditError::MissingSend)?;
+                let mode = SendMode {
+                    enabled,
+                    pre_fader,
+                    pan_locked,
+                };
+                if before == mode {
+                    return Ok(None);
+                }
+                Arc::make_mut(&mut after.mix)
+                    .send_modes
+                    .insert((source, target), mode);
+                (source, None, Some(target))
+            }
+        };
+        Ok(Some(RoutingDelta {
+            before,
+            after,
+            action,
+            channel,
+            device,
+            target,
+        }))
+    }
+
+    pub(super) fn write_routing(&mut self, delta: &RoutingDelta, forward: bool) {
+        let state = if forward { &delta.after } else { &delta.before };
+        self.channels = Arc::clone(&state.channels);
+        self.mix = Arc::clone(&state.mix);
+        if !matches!(delta.action, RoutingAction::State | RoutingAction::SendMode) {
+            self.structure_revision += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -246,6 +246,12 @@ struct SongEntry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     approvals: Vec<Key>,
     media: Vec<Key>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    fx: Option<Key>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -264,6 +270,7 @@ enum Object {
     Crossfade(CrossfadeEntry),
     Approval(super::super::proposal::ApprovalRecord),
     Media(MediaEntry),
+    Fx(FxWire),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -276,6 +283,7 @@ enum Kind {
     Crossfade,
     Approval,
     Media,
+    Fx,
 }
 
 impl Object {
@@ -289,6 +297,7 @@ impl Object {
             Self::Crossfade(_) => Kind::Crossfade,
             Self::Approval(_) => Kind::Approval,
             Self::Media(_) => Kind::Media,
+            Self::Fx(_) => Kind::Fx,
         }
     }
     fn media(&self) -> Option<&MediaEntry> {
@@ -301,7 +310,7 @@ impl Object {
 }
 
 impl SongEntry {
-    fn lists(&self) -> [(Kind, &[Key]); 8] {
+    fn lists(&self) -> [(Kind, &[Key]); 9] {
         [
             (Kind::Track, &self.tracks),
             (Kind::Clip, &self.clips),
@@ -311,6 +320,7 @@ impl SongEntry {
             (Kind::Crossfade, &self.crossfades),
             (Kind::Approval, &self.approvals),
             (Kind::Media, &self.media),
+            (Kind::Fx, self.fx.as_slice()),
         ]
     }
 
@@ -347,6 +357,12 @@ impl SongEntry {
             midi_takes: Some(entries!(midi_takes, MidiTake)),
             crossfades: Some(entries!(crossfades, Crossfade)),
             approvals: Some(entries!(approvals, Approval)),
+            fx: self.fx.as_ref().map(|key| {
+                let Object::Fx(fx) = &objects[key] else {
+                    unreachable!("validated FX object kind");
+                };
+                fx.clone()
+            }),
             versions: None,
         }
     }
@@ -379,6 +395,10 @@ impl Encoder {
             crossfades: self.intern(song.crossfades.unwrap_or_default(), Object::Crossfade)?,
             approvals: self.intern(song.approvals.unwrap_or_default(), Object::Approval)?,
             media: self.intern(song.media, Object::Media)?,
+            fx: song
+                .fx
+                .map(|fx| self.intern_one(Object::Fx(fx)))
+                .transpose()?,
         };
         let (key, bytes) = digest(&entry)?;
         if let std::collections::btree_map::Entry::Vacant(slot) = self.songs.entry(key.clone()) {
@@ -396,21 +416,22 @@ impl Encoder {
     ) -> Result<Vec<Key>, StorageError> {
         entries
             .into_iter()
-            .map(|entry| {
-                let object = object(entry);
-                let (key, bytes) = digest(&object)?;
-                match self.objects.entry(key.clone()) {
-                    std::collections::btree_map::Entry::Vacant(slot) => {
-                        add_size(&mut self.encoded_bytes, bytes + 64, MAX_PROJECT_BYTES)?;
-                        slot.insert(object);
-                    }
-                    std::collections::btree_map::Entry::Occupied(mut slot) => {
-                        merge_fingerprints(slot.get_mut(), object)
-                    }
-                }
-                Ok(key)
-            })
+            .map(|entry| self.intern_one(object(entry)))
             .collect()
+    }
+
+    fn intern_one(&mut self, object: Object) -> Result<Key, StorageError> {
+        let (key, bytes) = digest(&object)?;
+        match self.objects.entry(key.clone()) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                add_size(&mut self.encoded_bytes, bytes + 64, MAX_PROJECT_BYTES)?;
+                slot.insert(object);
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                merge_fingerprints(slot.get_mut(), object);
+            }
+        }
+        Ok(key)
     }
 }
 
@@ -568,6 +589,9 @@ impl VersionWire {
         }
         let mut bytes_by_object = HashMap::new();
         for (key, object) in &self.objects {
+            if matches!(object, Object::Fx(fx) if fx.is_empty()) {
+                return Err(INVALID);
+            }
             let (actual, bytes) = digest(object)?;
             if *key != actual {
                 return Err(INVALID);
@@ -612,6 +636,14 @@ impl VersionWire {
 
     pub(super) fn media_entries(&self) -> impl Iterator<Item = &MediaEntry> {
         self.objects.values().filter_map(Object::media)
+    }
+
+    pub(super) fn has_fx(&self) -> bool {
+        self.songs.values().any(|song| song.fx.is_some())
+            || self
+                .objects
+                .values()
+                .any(|object| object.kind() == Kind::Fx)
     }
 
     pub(super) fn has_recordings(&self) -> bool {

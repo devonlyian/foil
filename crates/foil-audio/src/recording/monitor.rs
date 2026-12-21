@@ -87,13 +87,19 @@ pub(crate) struct LiveTrack<'a> {
 }
 
 impl LiveTrack<'_> {
-    pub(crate) fn mix(self, frame: usize, fader: [f32; 4]) -> [f32; 2] {
+    pub(crate) fn input(self, frame: usize) -> ([f32; 2], bool) {
         let pos = frame * self.channels;
         let left = self.samples[pos + self.route.left];
         match self.route.right {
-            Some(right) => [left * fader[0], self.samples[pos + right] * fader[1]],
-            None => [left * fader[2], left * fader[3]],
+            Some(right) => ([left, self.samples[pos + right]], false),
+            None => ([left; 2], true),
         }
+    }
+
+    pub(crate) fn mix(self, frame: usize, fader: [f32; 4]) -> [f32; 2] {
+        let ([left, right], mono) = self.input(frame);
+        let side = if mono { 2 } else { 0 };
+        [left * fader[side], right * fader[side + 1]]
     }
 }
 

@@ -1,4 +1,5 @@
 use crate::{
+    app_assets::StudioIcon,
     arrange::{FoilApp, button, column, row, text_input},
     editor::fades::{FadeDrag, FadeTarget, milliseconds},
     messages::{Locale, adjustment as m, transport},
@@ -71,6 +72,7 @@ pub(crate) enum Site {
     Inspector,
     Editor,
     Slots,
+    Transport,
     Header,
 }
 
@@ -81,6 +83,7 @@ impl Site {
             Self::Inspector => "inspector",
             Self::Editor => "editor",
             Self::Slots => "slots",
+            Self::Transport => "transport",
             Self::Header => "header",
         }
     }
@@ -105,12 +108,16 @@ impl ControlId {
                 ChannelId::Delay => "delay",
                 ChannelId::Master => "master",
                 ChannelId::Track(id) => return Cow::Owned(format!("audio-{id}")),
+                ChannelId::Fx(id) => return Cow::Owned(format!("fx-{id}")),
             })
         }
         let site = self.1.key();
         let id = match self.0 {
             Param::Gain(c) => format!("{kind}-{site}-{}-gain", channel(c)),
             Param::Send(c, to) => format!("{kind}-{site}-{}-send-{}", channel(c), channel(to)),
+            Param::SendPan(c, to) => {
+                format!("{kind}-{site}-{}-send-pan-{}", channel(c), channel(to))
+            }
             Param::Pan(c) => format!("{kind}-{site}-{}-pan", channel(c)),
             Param::ClipGain(c) | Param::Velocity(c) => {
                 let clip = match c {
@@ -147,6 +154,10 @@ fn name(session: &Session, param: Param, cx: &App) -> Option<String> {
                 session.channel(to)?.name(),
             ),
         ),
+        Param::SendPan(c, to) => m::parameter(
+            session.channel(c)?.name(),
+            &m::send_pan(Locale::get(cx), session.channel(to)?.name()),
+        ),
         Param::Pan(c) => m::parameter(session.channel(c)?.name(), m::PAN.text(cx)),
         Param::ClipGain(c) => m::parameter(session.clip(c)?.name(), m::CLIP_GAIN.text(cx)),
         Param::Velocity(c) => m::parameter(session.clip(c)?.name(), m::VELOCITY.text(cx)),
@@ -155,7 +166,7 @@ fn name(session: &Session, param: Param, cx: &App) -> Option<String> {
 
 fn suffix(param: Param) -> &'static str {
     match param {
-        Param::Pan(_) => "",
+        Param::Pan(_) | Param::SendPan(..) => "",
         Param::Velocity(_) => "%",
         _ => " dB",
     }
@@ -163,9 +174,10 @@ fn suffix(param: Param) -> &'static str {
 
 fn readout_text(param: Param, value: f32, units: bool) -> String {
     match param {
-        Param::Pan(_) if value < 0. => format!("L{:.0}", -value),
-        Param::Pan(_) if value > 0. => format!("R{value:.0}"),
-        Param::Pan(_) => "C".into(),
+        Param::Pan(_) | Param::SendPan(..) if value < 0. => format!("L{:.0}", -value),
+        Param::Pan(_) | Param::SendPan(..) if value > 0. => format!("R{value:.0}"),
+        Param::Pan(_) | Param::SendPan(..) => "C".into(),
+        _ if param.is_silent_send(value) => if units { "−∞ dB" } else { "−∞" }.into(),
         Param::Velocity(_) => format!("{value:.0}%"),
         _ => {
             let sign = if value < 0. {
@@ -183,6 +195,10 @@ fn readout_text(param: Param, value: f32, units: bool) -> String {
 
 fn parse_value(param: Param, text: &str) -> Option<f32> {
     let text = text.trim();
+    let (min, max) = param.bounds();
+    if matches!(text, "−∞" | "-∞") && param.is_silent_send(min) {
+        return Some(min);
+    }
     let value: f64 = if let Some(magnitude) = text.strip_prefix('−') {
         if magnitude.starts_with(['-', '+']) {
             return None;
@@ -191,7 +207,6 @@ fn parse_value(param: Param, text: &str) -> Option<f32> {
     } else {
         text.parse().ok()?
     };
-    let (min, max) = param.bounds();
     ((f64::from(min)..=f64::from(max)).contains(&value)
         && (!param.integral() || value.fract() == 0.))
         .then_some(value as f32)
@@ -456,6 +471,9 @@ impl Adjustments {
             add(Param::Pan(c.id()), &[Strip, Inspector]);
             for &(to, _) in c.sends() {
                 add(Param::Send(c.id(), to), &[Strip, Inspector, Slots]);
+                if matches!(to, ChannelId::Fx(_)) {
+                    add(Param::SendPan(c.id(), to), &[Slots]);
+                }
             }
         }
         for clip in session.clips() {
@@ -777,7 +795,12 @@ impl FoilApp {
             Axis::Horizontal
         };
         let fraction = state.read(cx).percentage().end;
-        let pan = matches!(param, Param::Pan(_));
+        let pan = matches!(param, Param::Pan(_) | Param::SendPan(..));
+        let channel_strip = matches!(site, Site::Strip | Site::Inspector);
+        let console_pan = channel_strip && !vertical && matches!(param, Param::Pan(_));
+        let console_fader = channel_strip && vertical && matches!(param, Param::Gain(_));
+        let master_fader = console_fader && param == Param::Gain(ChannelId::Master);
+        let header_gain = site == Site::Header && !vertical && matches!(param, Param::Gain(_));
         let bar_start = if pan { fraction.min(0.5) } else { 0. };
         let bar_end = if pan { fraction.max(0.5) } else { fraction };
         let rail = div()
@@ -789,7 +812,27 @@ impl FoilApp {
             })
             .when(!vertical, |d| {
                 d.top(relative(0.5)).mt(unit(-2.)).left_0().right_0().h_1()
-            });
+            })
+            .when(console_fader, |d| {
+                d.w(unit(14.)).ml(unit(-7.)).bg(p.fader_track).child(
+                    div()
+                        .absolute()
+                        .left(relative(0.5))
+                        .ml(unit(-1.))
+                        .top_0()
+                        .bottom_0()
+                        .w(unit(2.))
+                        .bg(p.well),
+                )
+            })
+            .when(console_pan, |d| {
+                d.mt(unit(-8.))
+                    .h_4()
+                    .bg(p.console_pan_well)
+                    .border_1()
+                    .border_color(p.gutter_edge)
+            })
+            .when(header_gain, |d| d.mt(unit(-2.5)).h(unit(5.)).rounded_full());
         let thumb = SliderThumb::new(state)
             .axis(axis)
             // GPUI's native drag lifecycle is retained on the outer hit area;
@@ -820,17 +863,58 @@ impl FoilApp {
                     .left(relative(fraction))
                     .ml(unit(-6.))
             })
-            .child(
-                div()
-                    .bg(p.secondary)
-                    .when(vertical, |d| d.w_4().h(unit(1.)))
-                    .when(!vertical, |d| d.w(unit(1.)).h_2()),
-            );
+            .when(console_fader, |d| {
+                d.w(unit(18.))
+                    .ml(unit(-9.))
+                    .h(unit(26.))
+                    .mb(unit(-13.))
+                    .border_color(p.gutter_edge)
+            })
+            .when(master_fader, |d| d.bg(p.tool_selected))
+            .when(console_fader && !master_fader, |d| {
+                d.bg(linear_gradient(
+                    180.,
+                    linear_color_stop(p.fader_grip, 0.),
+                    linear_color_stop(p.fader_cap, 1.),
+                ))
+            })
+            .when(console_pan, |d| {
+                d.w(unit(2.))
+                    .ml(unit(-1.))
+                    .h(unit(14.))
+                    .mt(unit(-7.))
+                    .border_0()
+                    .bg(p.console_pan_marker)
+            })
+            .when(header_gain, |d| {
+                d.w_1()
+                    .ml(unit(-2.))
+                    .h(unit(5.))
+                    .mt(unit(-2.5))
+                    .border_0()
+                    .rounded_full()
+                    .bg(p.fader_cap)
+            })
+            .when(!console_pan && !header_gain, |d| {
+                d.child(
+                    div()
+                        .bg(if master_fader {
+                            p.tool_selected_icon
+                        } else if console_fader {
+                            p.fader_grip
+                        } else {
+                            p.secondary
+                        })
+                        .when(vertical, |d| d.w_4().h(unit(1.)))
+                        .when(!vertical, |d| d.w(unit(1.)).h_2()),
+                )
+            });
         let track = SliderTrack::new(state)
             .axis(axis)
             .disabled(true)
             .relative()
             .size_full()
+            .when(console_fader, |d| d.overflow_hidden())
             .child(
                 SliderIndicator::new(state)
                     .absolute()
@@ -847,7 +931,7 @@ impl FoilApp {
                             .bottom_0()
                     })
                     .child(rail)
-                    .when(!vertical, |d| {
+                    .when(!vertical && !console_pan, |d| {
                         d.child(
                             div()
                                 .absolute()
@@ -856,7 +940,10 @@ impl FoilApp {
                                 .h_1()
                                 .left(relative(bar_start))
                                 .right(relative(1. - bar_end))
-                                .bg(p.secondary),
+                                .bg(p.secondary)
+                                .when(header_gain, |d| {
+                                    d.mt(unit(-2.5)).h(unit(5.)).rounded_full().bg(p.fader_cap)
+                                }),
                         )
                     })
                     .when(pan, |d| {
@@ -966,7 +1053,10 @@ impl FoilApp {
         ));
         use foil_project::review::music::{ChannelProperty, ClipProperty, MusicChangeKey};
         let key = match param {
-            Param::Gain(track) | Param::Pan(track) | Param::Send(track, _) => {
+            Param::Gain(track)
+            | Param::Pan(track)
+            | Param::Send(track, _)
+            | Param::SendPan(track, _) => {
                 MusicChangeKey::Channel(track, ChannelProperty::Value(param))
             }
             Param::ClipGain(clip) | Param::Velocity(clip) => {
@@ -1011,7 +1101,11 @@ impl FoilApp {
         };
         self.begin_numeric(
             NumericTarget::Parameter(control),
-            value.to_string(),
+            if control.0.is_silent_send(value) {
+                "−∞".into()
+            } else {
+                value.to_string()
+            },
             window,
             cx,
         );
@@ -1171,22 +1265,35 @@ impl FoilApp {
     }
 
     pub(crate) fn tempo_field(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::{layout::FOOTER_TEMPO_WIDTH, theme::VALUE_SIZE};
+
         let bpm = self.session.tempo().bpm();
-        let display = format!("{bpm} BPM");
+        let display = format!("{bpm}.00");
         let colors = palette(cx);
+        let width = unit(FOOTER_TEMPO_WIDTH);
+        let tempo_value = |text: String, foreground| {
+            row()
+                .justify_center()
+                .gap_1()
+                .text_color(foreground)
+                .child(StudioIcon::Tempo.icon().size(unit(16.)))
+                .child(div().text_size(VALUE_SIZE).text_ellipsis().child(text))
+        };
         if self.session.is_demo() {
             return div()
                 .id("tempo")
                 .test_support()
                 .role(Role::Label)
                 .aria_label(transport::TEMPO.text(cx))
-                .aria_value(display.clone())
-                .font_family(MONO)
-                .text_color(colors.secondary)
-                .child(display)
+                .aria_value(format!("{bpm} BPM"))
+                .w(width)
+                .text_center()
+                .font(crate::theme::numeric_font())
+                .text_size(VALUE_SIZE)
+                .line_height(unit(crate::transport::FOOTER_VALUE_LINE))
+                .child(tempo_value(display, colors.value))
                 .into_any_element();
         }
-        let width = unit(88.);
         if let Some(entry) = self.adjustments.entry.as_ref()
             && entry.target == NumericTarget::Tempo
         {
@@ -1203,7 +1310,7 @@ impl FoilApp {
                         .id("tempo-input")
                         .accessibility_id("tempo-input")
                         .aria_label(transport::TEMPO.text(cx))
-                        .small()
+                        .xsmall()
                         .h_6()
                         .font_family(MONO)
                         .suffix(
@@ -1232,16 +1339,20 @@ impl FoilApp {
         }
         let label = SharedString::from(label);
         let marked = mark.is_some();
-        button("tempo", mark.unwrap_or(display))
-            .outline()
+        Button::new("tempo")
+            .ghost()
+            .small()
+            .h_6()
+            .child(tempo_value(
+                mark.unwrap_or(display),
+                if marked { colors.ink } else { colors.value },
+            ))
             .when(marked, |b| {
-                b.border_dashed()
-                    .border_color(colors.ink)
-                    .text_color(colors.ink)
+                b.outline().border_dashed().border_color(colors.ink)
             })
             .w(width)
             .track_focus(&self.adjustments.tempo_focus)
-            .font_family(MONO)
+            .font(crate::theme::numeric_font())
             .accessibility_label(label.clone())
             .tooltip(label)
             .on_click(cx.listener(|app, _, w, cx| app.open_tempo(w, cx)))
@@ -1261,14 +1372,18 @@ impl FoilApp {
                 let (min, max) = param.bounds();
                 (
                     self.adjustments.controls[&control].name.clone(),
-                    m::allowed(
-                        locale,
-                        min,
-                        max,
-                        suffix(param),
-                        param.integral(),
-                        entry.invalid,
-                    ),
+                    if param.is_silent_send(min) {
+                        m::allowed_send(locale, min, max, entry.invalid)
+                    } else {
+                        m::allowed(
+                            locale,
+                            min,
+                            max,
+                            suffix(param),
+                            param.integral(),
+                            entry.invalid,
+                        )
+                    },
                 )
             }
             NumericTarget::Fade(target, _) => {

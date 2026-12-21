@@ -1,9 +1,13 @@
 use crate::{
     adjustment::{Site, ratio},
-    arrange::{FoilApp, button, column, row},
-    layout::Layout,
+    app_assets::StudioIcon,
+    arrange::{FoilApp, button, chrome_group, column, row, toolbar_icon_button},
+    layout::{
+        Dock, FOOTER_OUTPUT_WIDTH, FOOTER_OUTPUT_WITH_BUTTON_WIDTH, Layout, MIN_MIX_STRIPS,
+        MIX_CHANNEL_LIST_WIDTH, MIX_OVERVIEW_HEIGHT, MIX_STRIP_WIDTH, PANEL_HEADER_HEIGHT,
+    },
     messages::{self, editor, mixer as m, timeline as track_copy},
-    theme::{MONO, Palette, TITLE, palette, unit},
+    theme::{CAPTION_SIZE, MONO, Palette, TITLE, palette, unit},
 };
 use foil_project::{
     review::{Block, ReviewState, Row, Status},
@@ -16,6 +20,8 @@ use gpui_kit::{
     component::{
         Disableable, Selectable, Sizable,
         button::{Button, ButtonVariants},
+        input::{InputEvent, InputState},
+        menu::{DropdownMenu, PopupMenuItem},
         scroll::ScrollableElement,
         tooltip::Tooltip,
     },
@@ -23,12 +29,13 @@ use gpui_kit::{
     *,
 };
 
-const MIN_STRIP_WIDTH: f32 = 88.;
-const MAX_STRIP_WIDTH: f32 = 112.;
+mod racks;
+mod strip;
+pub(crate) use racks::bind_keys;
+
+use crate::browser::EffectDestination;
+
 const BANK_BUTTON: f32 = 32.;
-const OVERVIEW: f32 = 32.;
-const SLOT: f32 = 24.;
-const MIN_STRIP_HEIGHT: f32 = 208.;
 const THUMB_INSET: f32 = 6.;
 const SCALE: [(f32, &str); 6] = [
     (-48., "−48"),
@@ -43,59 +50,51 @@ const SCALE: [(f32, &str); 6] = [
 enum Density {
     Compact,
     Standard,
-    Expanded,
+    Expanded(bool),
 }
 
 impl Density {
-    fn for_height(height: f32) -> Self {
+    fn for_height(height: f32, inline_sends: bool) -> Self {
         if height < 264. {
             Self::Compact
-        } else if height < 336. {
+        } else if height < 352. {
             Self::Standard
         } else {
-            Self::Expanded
+            Self::Expanded(inline_sends)
         }
-    }
-
-    fn inline_slots(self) -> usize {
-        match self {
-            Self::Compact => 0,
-            Self::Standard => 1,
-            Self::Expanded => 2,
-        }
-    }
-
-    fn fader_height(self, height: f32) -> f32 {
-        // Name, pan, peak, gain and M/S, then one row per inline slot type.
-        height - (5 + 2 * self.inline_slots()) as f32 * SLOT
     }
 }
 
 struct Bank {
-    strip_width: f32,
     first: usize,
     visible: usize,
     last: usize,
+    show_list: bool,
 }
 
 impl Bank {
     fn new(width: f32, ordinary: usize, remembered_first: usize) -> Self {
-        // Widen strips only once the whole bank and pinned Master fit.
-        let strip_width = (width / (ordinary + 1) as f32)
-            .floor()
-            .clamp(MIN_STRIP_WIDTH, MAX_STRIP_WIDTH);
-        let room = width - strip_width;
-        let visible = if room >= ordinary as f32 * strip_width {
+        let show_list = ordinary != 0 && width >= MIX_CHANNEL_LIST_WIDTH + 8. * MIX_STRIP_WIDTH;
+        let room = width
+            - MIX_STRIP_WIDTH
+            - if show_list {
+                MIX_CHANNEL_LIST_WIDTH
+            } else {
+                0.
+            };
+        let visible = if room >= ordinary as f32 * MIX_STRIP_WIDTH {
             ordinary
         } else {
-            ((room - 2. * BANK_BUTTON) / strip_width).floor().max(1.) as usize
+            ((room - 2. * BANK_BUTTON) / MIX_STRIP_WIDTH)
+                .floor()
+                .max(0.) as usize
         };
         let last = ordinary - visible;
         Self {
-            strip_width,
             first: remembered_first.min(last),
             visible,
             last,
+            show_list,
         }
     }
 }
@@ -104,6 +103,7 @@ impl Bank {
 enum OverlayKind {
     Inserts,
     Sends,
+    Send(ChannelId),
     Device(DeviceId),
 }
 
@@ -115,22 +115,147 @@ struct Overlay {
     fallback: Option<FocusHandle>,
     // Opening an editor from the list replaces the surface, not its navigation path.
     return_slot: Option<(DeviceId, FocusHandle)>,
+    return_send: Option<FocusHandle>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChannelFilter {
+    All,
+    Audio,
+    Instrument,
+    Fx,
+}
+
+impl ChannelFilter {
+    const ALL: [Self; 4] = [Self::All, Self::Audio, Self::Instrument, Self::Fx];
+
+    fn label(self) -> messages::Message {
+        match self {
+            Self::All => messages::browser::ALL,
+            Self::Audio => m::FILTER_AUDIO,
+            Self::Instrument => editor::INSTRUMENT,
+            Self::Fx => m::FX,
+        }
+    }
+
+    fn accepts(self, channel: &Channel) -> bool {
+        let id = channel.id();
+        id != ChannelId::Master
+            && match self {
+                Self::All => true,
+                Self::Audio => id.is_source() && channel.instrument().is_none(),
+                Self::Instrument => id.is_source() && channel.instrument().is_some(),
+                Self::Fx => !id.is_source(),
+            }
+    }
+}
+
 pub(crate) struct Mixer {
     first: usize,
+    wheel: f32,
     overview_folded: bool,
+    show_event: bool,
+    show_channel: bool,
+    pub(crate) single_channel: bool,
+    pub(crate) master_selected: bool,
     overlay: Option<Overlay>,
+    filter: Entity<InputState>,
+    // Marked IME text is not a query until committed.
+    filter_value: SharedString,
+    kind: ChannelFilter,
+    matches: Option<Vec<usize>>,
+    list_scroll: UniformListScrollHandle,
+    _filter_subscription: Subscription,
 }
 
 impl Mixer {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<FoilApp>) -> Self {
+        let filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder(m::FILTER_CHANNELS.text(cx)));
+        let subscription = cx.subscribe_in(
+            &filter,
+            window,
+            |app, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    app.mixer.filter_value = input.read(cx).value();
+                    app.channel_filter_changed(cx);
+                }
+                InputEvent::Blur => {
+                    app.mixer.cancel_filter_composition(window, cx);
+                }
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                } if app.mixer.filter_typing(window, cx) && !input.read(cx).is_composing() => {
+                    app.confirm_channel_filter(window, cx);
+                }
+                _ => {}
+            },
+        );
+        Self {
+            first: 0,
+            wheel: 0.,
+            overview_folded: false,
+            show_event: true,
+            show_channel: true,
+            single_channel: false,
+            master_selected: false,
+            overlay: None,
+            filter,
+            filter_value: SharedString::default(),
+            kind: ChannelFilter::All,
+            matches: None,
+            list_scroll: UniformListScrollHandle::new(),
+            _filter_subscription: subscription,
+        }
+    }
+
+    pub(crate) fn filter_typing(&self, window: &Window, cx: &App) -> bool {
+        let focus = self.filter.focus_handle(cx);
+        focus.is_rendered(window) && focus.is_focused(window)
+    }
+
+    pub(crate) fn filter_composing(&self, cx: &App) -> bool {
+        self.filter.read(cx).is_composing()
+    }
+
+    fn cancel_filter_composition(&self, window: &mut Window, cx: &mut Context<FoilApp>) -> bool {
+        if !self.filter_composing(cx) {
+            return false;
+        }
+        let value = self.filter_value.clone();
+        self.filter
+            .update(cx, |input, cx| input.set_value(value, window, cx));
+        true
+    }
+
+    pub(crate) fn relocalize(&self, window: &mut Window, cx: &mut Context<FoilApp>) {
+        let placeholder = m::FILTER_CHANNELS.text(cx);
+        self.filter.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx);
+        });
+    }
+
+    fn channel_count(&self, total: usize) -> usize {
+        self.matches
+            .as_ref()
+            .map_or(total.saturating_sub(1), Vec::len)
+    }
+
+    fn channel_index(&self, row_ix: usize) -> Option<usize> {
+        match &self.matches {
+            Some(matches) => matches.get(row_ix).copied(),
+            None => Some(row_ix),
+        }
+    }
+
     pub(crate) fn bank_start(&self) -> usize {
         self.first
     }
 
     pub(crate) fn set_bank_start(&mut self, first: usize) {
         self.first = first;
+        self.wheel = 0.;
     }
 
     pub(crate) fn overlay_open(&self) -> bool {
@@ -176,9 +301,89 @@ impl DeviceSite {
             Self::Dialog => "device",
         }
     }
+
+    fn adjustment(self) -> Site {
+        match self {
+            Self::Inspector => Site::Inspector,
+            Self::Slots => Site::Slots,
+            _ => Site::Strip,
+        }
+    }
 }
 
 impl FoilApp {
+    pub(crate) fn refresh_channel_filter(&mut self, _cx: &App) {
+        let mixer = &mut self.mixer;
+        let query = mixer.filter_value.trim();
+        let kind = mixer.kind;
+        if kind == ChannelFilter::All && query.is_empty() {
+            mixer.matches = None;
+            return;
+        }
+        let query = query.to_lowercase();
+        let matches = mixer.matches.get_or_insert_default();
+        matches.clear();
+        matches.extend(
+            self.session
+                .channels()
+                .iter()
+                .enumerate()
+                .filter_map(|(ix, channel)| {
+                    (kind.accepts(channel)
+                        && (query.is_empty() || channel.name().to_lowercase().contains(&query)))
+                    .then_some(ix)
+                }),
+        );
+    }
+
+    fn channel_filter_changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_channel_filter(cx);
+        if self.mixer.channel_count(self.session.channels().len()) != 0 {
+            self.mixer
+                .list_scroll
+                .scroll_to_item(0, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
+    fn set_channel_filter(&mut self, kind: ChannelFilter, cx: &mut Context<Self>) {
+        if self.mixer.kind != kind {
+            self.mixer.kind = kind;
+            self.channel_filter_changed(cx);
+        }
+    }
+
+    fn clear_channel_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mixer.kind = ChannelFilter::All;
+        self.mixer.filter_value = SharedString::default();
+        self.mixer
+            .filter
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.channel_filter_changed(cx);
+    }
+
+    pub(crate) fn dismiss_channel_filter_composition(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.mixer.filter_typing(window, cx) && self.mixer.cancel_filter_composition(window, cx)
+    }
+
+    pub(crate) fn dismiss_channel_filter(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.mixer.filter_typing(window, cx)
+            || (self.mixer.kind == ChannelFilter::All && self.mixer.filter_value.is_empty())
+        {
+            return false;
+        }
+        self.clear_channel_filter(window, cx);
+        true
+    }
+
     pub(crate) fn reveal_mix_channel(&mut self, id: ChannelId, window: &Window) {
         let Some(index) = self
             .session
@@ -190,7 +395,7 @@ impl FoilApp {
             return;
         };
         let bank = Bank::new(
-            self.layout(window).work,
+            self.layout(window).dock_width,
             self.session.channels().len() - 1,
             self.mixer.first,
         );
@@ -199,12 +404,27 @@ impl FoilApp {
         }
     }
 
+    pub(crate) fn console_visible(&self, layout: Layout) -> bool {
+        layout.show_dock && self.panels.dock == Some(Dock::Mix) && !self.mixer.single_channel
+    }
+
+    pub(crate) fn single_channel_visible(&self, layout: Layout) -> bool {
+        layout.show_dock && self.panels.dock == Some(Dock::Mix) && self.mixer.single_channel
+    }
+
+    fn selected_mixer_channel(&self) -> Option<&Channel> {
+        (self.selected != ChannelId::Master || self.mixer.master_selected)
+            .then(|| self.session.channel(self.selected))
+            .flatten()
+    }
+
     pub(crate) fn channel_overview_open(&self, layout: Layout) -> bool {
-        !self.mixer.overview_folded && layout.dock >= MIN_STRIP_HEIGHT + OVERVIEW
+        self.console_visible(layout) && !self.mixer.overview_folded && layout.routing_row_fits()
     }
 
     pub(crate) fn toggle_channel_overview(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.layout(window).dock >= MIN_STRIP_HEIGHT + OVERVIEW {
+        let layout = self.layout(window);
+        if self.console_visible(layout) && layout.routing_row_fits() {
             self.mixer.overview_folded = !self.mixer.overview_folded;
             cx.notify();
         }
@@ -217,45 +437,398 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = palette(cx);
+        if layout.dock < MIN_MIX_STRIPS {
+            return row()
+                .h_full()
+                .px_2()
+                .bg(colors.console)
+                .child(if self.mixer.single_channel {
+                    m::SINGLE_CHANNEL.text(cx)
+                } else {
+                    messages::MIX.text(cx)
+                })
+                .into_any_element();
+        }
+        if self.mixer.single_channel {
+            return self.single_mixer_channel(window, cx);
+        }
         let overview = self.channel_overview_open(layout);
-        let height = layout.dock - if overview { OVERVIEW } else { 0. };
-        let density = Density::for_height(height);
+        let height = layout.dock - if overview { MIX_OVERVIEW_HEIGHT } else { 0. };
         let channels = self.session.channels();
-        let bank = Bank::new(layout.work, channels.len() - 1, self.mixer.first);
+        let density = Density::for_height(height, channels.iter().any(|c| !c.sends().is_empty()));
+        let bank = Bank::new(layout.dock_width, channels.len() - 1, self.mixer.first);
         let review = self.session.review(self.transport.beat);
-        let strip_size = size(bank.strip_width, height);
-        let mut strips = row().items_stretch().flex_1().min_h_0();
+        let mut strips = row().items_stretch().flex_1().min_h_0().min_w_0();
         if bank.last != 0 {
             strips = strips.child(self.bank_button(&bank, false, cx));
         }
-        for channel in channels
+        for (ix, channel) in channels
             .iter()
-            .filter(|channel| channel.id() != ChannelId::Master)
+            .enumerate()
             .skip(bank.first)
             .take(bank.visible)
         {
-            strips =
-                strips.child(self.channel_strip(channel, density, strip_size, review, window, cx));
+            let number = channel.id().is_source().then_some(ix + 1);
+            strips = strips.child(self.channel_strip(channel, number, density, review, window, cx));
         }
-        strips = strips.child(div().flex_1().min_w_0());
+        let gap = div().flex_1().min_w_0();
+        strips = strips.child(
+            self.effect_drop_region(
+                gap.id("mix-empty-bank")
+                    .test_support()
+                    .role(Role::Group)
+                    .aria_label(m::ADD_FX.text(cx)),
+                EffectDestination::Return,
+                cx,
+            ),
+        );
         if bank.last != 0 {
             strips = strips.child(self.bank_button(&bank, true, cx));
         }
         if let Some(master) = self.session.channel(ChannelId::Master) {
-            strips =
-                strips.child(self.channel_strip(master, density, strip_size, review, window, cx));
+            strips = strips.child(self.channel_strip(master, None, density, review, window, cx));
         }
+        let strips = strips.when(bank.last != 0, |v| {
+            v.on_scroll(cx.listener(move |app, event: &ScrollEvent, window, cx| {
+                let step = unit(MIX_STRIP_WIDTH).to_pixels(window.rem_size());
+                let delta = event.delta.pixel_delta(step);
+                let delta = if delta.x.abs() > delta.y.abs() {
+                    delta.x
+                } else {
+                    delta.y
+                };
+                app.mixer.wheel -= delta / step;
+                let shifts = app.mixer.wheel.trunc();
+                app.mixer.wheel -= shifts;
+                if shifts != 0. {
+                    let first = bank
+                        .first
+                        .saturating_add_signed(shifts as isize)
+                        .min(bank.last);
+                    if first != bank.first {
+                        app.cancel_adjustment(window, cx);
+                        app.mixer.first = first;
+                        cx.notify();
+                    }
+                }
+                cx.stop_propagation();
+            }))
+        });
         column()
             .id("mixer-bank")
             .test_support()
             .role(Role::Group)
             .aria_label(messages::MIX.text(cx))
             .size_full()
-            .bg(colors.panel)
+            .bg(colors.console)
             .when(overview, |v| {
                 v.child(self.channel_overview(review, window, cx))
             })
-            .child(strips)
+            .child(
+                row()
+                    .items_stretch()
+                    .flex_1()
+                    .min_h_0()
+                    .when(bank.show_list, |v| v.child(self.channel_list(cx)))
+                    .child(strips),
+            )
+            .into_any_element()
+    }
+
+    pub(crate) fn master_transport(
+        &self,
+        output: Option<Button>,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let channel = self.session.channel(ChannelId::Master)?;
+        let colors = palette(cx);
+        let (levels, description) = if let Some(audio) = &self.audio {
+            let meter = audio.meter(ChannelId::Master);
+            let connected = audio.status.actual.is_some();
+            (
+                meter.sides.map(|side| m::finite_db(side.level_db)),
+                m::sample_meter_description(
+                    messages::Locale::get(cx),
+                    channel.name(),
+                    meter.sides.map(|side| m::finite_db(side.hold_db)),
+                    connected,
+                    meter.clipped,
+                ),
+            )
+        } else {
+            let levels = channel.levels();
+            (
+                levels,
+                m::meter_description(messages::Locale::get(cx), channel.name(), levels),
+            )
+        };
+        let rail = |level: Option<f32>| {
+            div()
+                .relative()
+                .h_1()
+                .w_full()
+                .bg(colors.well)
+                .when_some(level, |rail, db| {
+                    let [green, amber, red] = meter_bands(db);
+                    let band = |start, end, color| {
+                        div()
+                            .absolute()
+                            .h_full()
+                            .left(relative(start))
+                            .w(relative(end - start))
+                            .bg(color)
+                    };
+                    rail.child(band(0., green, colors.ok))
+                        .when(amber > green, |rail| {
+                            rail.child(band(green, amber, colors.warn))
+                        })
+                        .when(red > amber, |rail| {
+                            rail.child(band(amber, red, colors.danger))
+                        })
+                })
+        };
+        let gain = Param::Gain(ChannelId::Master);
+        Some(
+            chrome_group(colors).child(
+                column()
+                    .w(unit(if output.is_some() {
+                        FOOTER_OUTPUT_WITH_BUTTON_WIDTH
+                    } else {
+                        FOOTER_OUTPUT_WIDTH
+                    }))
+                    .gap(unit(2.))
+                    .child(
+                        column()
+                            .id("master-output-meter")
+                            .role(Role::Group)
+                            .aria_label(description)
+                            .gap(unit(1.))
+                            .child(rail(levels[0]))
+                            .child(rail(levels[1])),
+                    )
+                    .child(
+                        row()
+                            .gap_1()
+                            .child(self.inline_slider(Site::Transport, gain, cx))
+                            .children(
+                                self.value(gain).and_then(|value| {
+                                    self.readout(Site::Transport, gain, value, cx)
+                                }),
+                            )
+                            .children(output),
+                    ),
+            ),
+        )
+    }
+
+    fn single_mixer_channel(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let colors = palette(cx);
+        let selected = self.selected_mixer_channel();
+        let name = selected.map_or_else(
+            || m::SELECT_CHANNEL.text(cx).into(),
+            |channel| SharedString::from(channel.shared_name()),
+        );
+        let view = cx.weak_entity();
+        let selector = button("single-channel-select", name)
+            .tab_stop(true)
+            .dropdown_caret(true)
+            .tooltip(m::SELECT_CHANNEL.text(cx))
+            .dropdown_menu(move |mut menu, _, cx| {
+                let Some(app) = view.upgrade() else {
+                    return menu;
+                };
+                let state = app.read(cx);
+                let selected = state.selected_mixer_channel().map(Channel::id);
+                for channel in state.session.channels() {
+                    let id = channel.id();
+                    let view = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(SharedString::from(channel.shared_name()))
+                            .checked(selected == Some(id))
+                            .on_click(move |_, window, cx| {
+                                view.update(cx, |app, cx| {
+                                    app.select_channel(id, window, cx);
+                                    app.reveal_timeline_channel(id, window);
+                                    app.reveal_mix_channel(id, window);
+                                    app.refresh_waveforms(window);
+                                    cx.notify();
+                                })
+                                .ok();
+                            }),
+                    );
+                }
+                menu.scrollable(true)
+            });
+        let empty = m::NO_CHANNEL_SELECTED.text(cx);
+        let content = selected.map_or_else(
+            || {
+                row()
+                    .id("single-channel-empty")
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(empty)
+                    .flex_1()
+                    .justify_center()
+                    .text_color(colors.secondary)
+                    .child(empty)
+                    .into_any_element()
+            },
+            |channel| {
+                let id = channel.id();
+                let owner = keyed_focus(channel_id("single-channel-owner", id), false, window, cx);
+                let mut inserts = section(m::INSERTS.text(cx), colors).flex_1().min_w_0();
+                let review = eq_row(self.session.review(self.transport.beat), id);
+                let demo = self.session.is_demo();
+                for device in channel.inserts().iter().copied() {
+                    if !demo {
+                        inserts = inserts.child(self.au_insert_row(
+                            DeviceSite::Overview,
+                            channel,
+                            device,
+                            Some(&owner),
+                            window,
+                            cx,
+                        ));
+                        continue;
+                    }
+                    inserts = inserts.child(
+                        row()
+                            .gap_1()
+                            .child(self.device_button(
+                                DeviceSlot {
+                                    site: DeviceSite::Overview,
+                                    channel,
+                                    device,
+                                    eq: review.filter(|_| device == DeviceId::Eq),
+                                    room_for_value: true,
+                                },
+                                Some(&owner),
+                                window,
+                                cx,
+                            ))
+                            .child(self.bypass_button(DeviceSite::Overview, channel, device, cx)),
+                    );
+                }
+                let mut sends = section(m::SENDS.text(cx), colors).flex_1().min_w_0();
+                for &(target, _) in channel.sends() {
+                    if let Some(destination) = self.session.channel(target) {
+                        sends = if demo {
+                            sends.child(self.parameter_row(
+                                Site::Strip,
+                                Param::Send(id, target),
+                                destination.name(),
+                                cx,
+                            ))
+                        } else {
+                            sends.child(self.au_send_row(
+                                DeviceSite::Overview,
+                                id,
+                                destination,
+                                &owner,
+                                window,
+                                cx,
+                            ))
+                        };
+                    }
+                }
+                if !demo {
+                    inserts = self.effect_drop_region(
+                        inserts.child(self.rack_add(DeviceSite::Overview, id, false, cx)),
+                        EffectDestination::Insert(id),
+                        cx,
+                    );
+                    if id.is_source() {
+                        sends = self.effect_drop_region(
+                            sends.child(self.rack_add(DeviceSite::Overview, id, true, cx)),
+                            EffectDestination::Send(id),
+                            cx,
+                        );
+                    }
+                }
+                let levels = self.audio.as_ref().map_or_else(
+                    || channel.levels(),
+                    |audio| {
+                        audio
+                            .meter(id)
+                            .sides
+                            .map(|side| m::finite_db(side.level_db))
+                    },
+                );
+                row()
+                    .id("single-channel-scroll")
+                    .items_start()
+                    .track_focus(&owner)
+                    .gap_3()
+                    .p_2()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(
+                        section(m::TRACK.text(cx), colors)
+                            .w(unit(192.))
+                            .flex_none()
+                            .child(self.parameter_row(
+                                Site::Strip,
+                                Param::Gain(id),
+                                m::GAIN.text(cx),
+                                cx,
+                            ))
+                            .child(self.parameter_row(
+                                Site::Strip,
+                                Param::Pan(id),
+                                m::PAN.text(cx),
+                                cx,
+                            ))
+                            .child(
+                                row()
+                                    .gap_1()
+                                    .child(self.channel_toggle(
+                                        "single-channel",
+                                        channel,
+                                        false,
+                                        cx,
+                                    ))
+                                    .when(id.is_source(), |r| {
+                                        r.child(self.channel_toggle(
+                                            "single-channel",
+                                            channel,
+                                            true,
+                                            cx,
+                                        ))
+                                    })
+                                    .child(div().h_8().child(meter(levels, [None; 2], colors))),
+                            ),
+                    )
+                    .child(inserts.when(demo && channel.inserts().is_empty(), |v| {
+                        v.child(empty_slot(colors, cx))
+                    }))
+                    .when(demo || id.is_source(), |r| {
+                        r.child(sends.when(demo && channel.sends().is_empty(), |v| {
+                            v.child(empty_slot(colors, cx))
+                        }))
+                    })
+                    .when(matches!(id, ChannelId::Fx(_)), |r| {
+                        r.child(self.remove_return(DeviceSite::Overview, id, cx))
+                    })
+                    .into_any_element()
+            },
+        );
+        column()
+            .id("single-channel-panel")
+            .test_support()
+            .role(Role::Group)
+            .aria_label(m::SINGLE_CHANNEL.text(cx))
+            .size_full()
+            .bg(colors.console)
+            .child(content)
+            .child(
+                row()
+                    .h(unit(PANEL_HEADER_HEIGHT))
+                    .px_2()
+                    .flex_none()
+                    .bg(colors.main_strip)
+                    .child(selector),
+            )
             .into_any_element()
     }
 
@@ -286,328 +859,10 @@ impl FoilApp {
                     .disabled(target == bank.first)
                     .on_click(cx.listener(move |app, _, window, cx| {
                         app.cancel_adjustment(window, cx);
-                        app.mixer.first = target;
+                        app.mixer.set_bank_start(target);
                         cx.notify();
                     })),
             )
-    }
-
-    fn channel_strip(
-        &self,
-        channel: &Channel,
-        density: Density,
-        strip_size: Size<f32>,
-        review: Option<ReviewState>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let id = channel.id();
-        let colors = palette(cx);
-        let selected = self.selected == id;
-        let eq = eq_row(review, id);
-        let gain = Param::Gain(id);
-        let pan = Param::Pan(id);
-        let master = id == ChannelId::Master;
-        let name_id = channel_id("mix-channel", id);
-        let owner = keyed_focus(name_id.clone(), true, window, cx);
-        let label = SharedString::from(channel.shared_name());
-        let name = Button::new(name_id)
-            .ghost()
-            .xsmall()
-            .compact()
-            .h_6()
-            .w_full()
-            .px_1()
-            .accessibility_label(label.clone())
-            .tooltip(label.clone())
-            .track_focus(&owner)
-            .selected(selected)
-            .when(selected || master, |b| b.font_weight(FontWeight::SEMIBOLD))
-            .when(selected, |b| b.border_1().border_color(colors.secondary))
-            .child(
-                row()
-                    .gap_1()
-                    .min_w_0()
-                    .when(id.is_source(), |r| {
-                        r.child(
-                            div()
-                                .size_1()
-                                .flex_none()
-                                .rounded_full()
-                                .bg(colors.track(id).0),
-                        )
-                    })
-                    .when(!id.is_source() && !master, |r| {
-                        r.child(div().text_color(colors.secondary).child(m::FX.text(cx)))
-                    })
-                    .child(div().text_ellipsis().child(label)),
-            )
-            .on_click(cx.listener(move |app, _, window, cx| {
-                app.cancel_adjustment(window, cx);
-                app.select_channel(id, window, cx);
-                app.reveal_timeline_channel(id, window);
-                app.refresh_waveforms(window);
-                cx.notify();
-            }));
-        let mut strip = column()
-            .id(channel_id("mix-strip", id))
-            .test_support()
-            .w(unit(strip_size.width))
-            .h_full()
-            .flex_none()
-            .px(unit(2. + (strip_size.width - MIN_STRIP_WIDTH) / 4.))
-            .border_r_1()
-            .border_color(colors.hairline)
-            .when(id == ChannelId::Reverb || master, |v| {
-                v.border_l_1().border_color(colors.outline)
-            })
-            .when(master, |v| v.border_r_0())
-            .child(name);
-
-        let demo = self.session.is_demo();
-        if !demo {
-            strip = strip.child(self.parameter_row(Site::Strip, pan, m::PAN.text(cx), cx));
-        } else if density == Density::Compact {
-            strip = strip.child(
-                insert_row(colors, true)
-                    .child(self.slot_button(
-                        channel,
-                        SlotList::Inserts(eq),
-                        None,
-                        &owner,
-                        window,
-                        cx,
-                    ))
-                    .child(self.slot_button(channel, SlotList::Sends, None, &owner, window, cx))
-                    .children(
-                        self.value(pan)
-                            .and_then(|value| self.readout(Site::Strip, pan, value, cx))
-                            .map(|button| button.px_0().flex_1()),
-                    ),
-            );
-        } else {
-            let slots = density.inline_slots();
-            for ix in 0..slots {
-                let more = (ix + 1 == slots && channel.inserts().len() > slots)
-                    .then(|| channel.inserts().len() - slots);
-                strip = strip.child(insert_row(colors, ix == 0).when_some(
-                    channel.inserts().get(ix).copied(),
-                    |r, device| {
-                        r.child(self.device_button(
-                            DeviceSlot {
-                                site: DeviceSite::Strip,
-                                channel,
-                                device,
-                                eq: eq.filter(|_| device == DeviceId::Eq),
-                                room_for_value: more.is_none(),
-                            },
-                            Some(&owner),
-                            window,
-                            cx,
-                        ))
-                        .child(self.bypass_button(DeviceSite::Strip, channel, device, cx))
-                        .when_some(more, |r, count| {
-                            r.child(self.slot_button(
-                                channel,
-                                SlotList::Inserts(None),
-                                Some(count),
-                                &owner,
-                                window,
-                                cx,
-                            ))
-                        })
-                    },
-                ));
-            }
-            for ix in 0..slots {
-                let more = (ix + 1 == slots && channel.sends().len() > slots)
-                    .then(|| channel.sends().len() - slots);
-                strip = strip.child(
-                    row().h_6().flex_none().when_some(
-                        channel
-                            .sends()
-                            .get(ix)
-                            .and_then(|&(id, _)| self.session.channel(id)),
-                        |r, destination| {
-                            let send = Param::Send(id, destination.id());
-                            r.child(
-                                div()
-                                    .text_color(colors.secondary)
-                                    .child(SharedString::from(m::send_short(destination))),
-                            )
-                            .child(if more.is_some() {
-                                div().flex_1().into_any_element()
-                            } else {
-                                self.inline_slider(Site::Strip, send, cx).into_any_element()
-                            })
-                            .children(
-                                self.value(send)
-                                    .and_then(|value| self.readout(Site::Strip, send, value, cx))
-                                    .map(|button| button.px_0()),
-                            )
-                            .when_some(more, |r, count| {
-                                r.child(self.slot_button(
-                                    channel,
-                                    SlotList::Sends,
-                                    Some(count),
-                                    &owner,
-                                    window,
-                                    cx,
-                                ))
-                            })
-                        },
-                    ),
-                );
-            }
-            strip = strip.child(self.parameter_row(Site::Strip, pan, m::PAN.text(cx), cx));
-        }
-        let (levels, holds, peak, description, connected, clipped) =
-            if let Some(audio) = &self.audio {
-                let meter = audio.meter(id);
-                let levels = meter.sides.map(|side| m::finite_db(side.level_db));
-                let holds = meter.sides.map(|side| m::finite_db(side.hold_db));
-                let connected = audio.status.actual.is_some();
-                (
-                    levels,
-                    holds,
-                    m::sample_peak(
-                        crate::messages::Locale::get(cx),
-                        connected,
-                        meter.number_db(),
-                    ),
-                    m::sample_meter_description(
-                        crate::messages::Locale::get(cx),
-                        channel.name(),
-                        holds,
-                        connected,
-                        meter.clipped,
-                    ),
-                    connected,
-                    meter.clipped,
-                )
-            } else {
-                let levels = channel.levels();
-                (
-                    levels,
-                    levels,
-                    channel
-                        .peak_dbfs()
-                        .map_or_else(|| m::SILENCE.text(cx).into(), m::peak),
-                    m::meter_description(crate::messages::Locale::get(cx), channel.name(), levels),
-                    true,
-                    false,
-                )
-            };
-        let limiter_bypassed = demo && master && self.session.bypassed(id, DeviceId::Limiter);
-        let peak_row = row()
-            .id(channel_id("mix-peak", id))
-            .test_support()
-            .role(Role::Group)
-            .aria_label(description)
-            .h_6()
-            .flex_none()
-            .justify_end()
-            .gap_1()
-            .child(div().font_family(MONO).text_color(colors.text).child(peak))
-            .when(connected, |d| {
-                d.child(div().text_color(colors.secondary).child(if demo && master {
-                    if limiter_bypassed {
-                        m::LIMITER_BYPASSED.text(cx)
-                    } else {
-                        m::LIMITER_SHORT.text(cx)
-                    }
-                } else {
-                    m::LEVEL_UNIT.text(cx)
-                }))
-            })
-            .when(demo, |d| {
-                d.child(
-                    div()
-                        .size_2()
-                        .flex_none()
-                        .border_1()
-                        .border_color(colors.outline)
-                        .bg(colors.well),
-                )
-            })
-            .when(!demo, |d| {
-                let label =
-                    m::clip_latch(crate::messages::Locale::get(cx), channel.name(), clipped);
-                let latch_id = channel_id("mix-clip-latch", id);
-                let focus = keyed_focus(latch_id.clone(), true, window, cx);
-                d.child(
-                    button(latch_id, if clipped { "!" } else { " " })
-                        .outline()
-                        .track_focus(&focus)
-                        .w_6()
-                        .flex_none()
-                        .accessibility_label(label.clone())
-                        .tooltip(label)
-                        .toggled(clipped)
-                        .bg(if clipped { colors.danger } else { colors.well })
-                        .text_color(if clipped {
-                            colors.on_danger
-                        } else {
-                            colors.secondary
-                        })
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            focus.focus(window, cx);
-                            app.reset_meter(id, cx);
-                        })),
-                )
-            });
-        strip
-            .child(peak_row)
-            .child(
-                row()
-                    .items_stretch()
-                    .h(unit(if demo {
-                        density.fader_height(strip_size.height)
-                    } else {
-                        strip_size.height - 5. * SLOT
-                    }))
-                    .flex_none()
-                    .child(div().w(unit(28.)).flex_none().child(self.slider(
-                        Site::Strip,
-                        gain,
-                        true,
-                        cx,
-                    )))
-                    .child(scale_labels(density, colors))
-                    .child(meter(levels, holds, colors)),
-            )
-            .child(
-                row()
-                    .h_6()
-                    .flex_none()
-                    .justify_center()
-                    .children(
-                        self.value(gain)
-                            .and_then(|value| self.readout(Site::Strip, gain, value, cx))
-                            .map(|button| {
-                                button.when(selected || master, |b| {
-                                    b.font_weight(FontWeight::SEMIBOLD)
-                                })
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_color(colors.secondary)
-                            .child(m::GAIN_UNIT.text(cx)),
-                    ),
-            )
-            .child(
-                row()
-                    .h_6()
-                    .flex_none()
-                    .justify_center()
-                    .gap_1()
-                    .child(self.channel_toggle("mix", channel, false, cx).xsmall())
-                    .when(id.is_source(), |r| {
-                        r.child(self.channel_toggle("mix", channel, true, cx).xsmall())
-                    }),
-            )
-            .into_any_element()
     }
 
     pub(crate) fn channel_toggle(
@@ -689,6 +944,7 @@ impl FoilApp {
             return div();
         };
         if !self.session.is_demo() {
+            let owner = keyed_focus(channel_id("overview-route", id), false, window, cx);
             let route = self.audio_route(channel);
             let label = if let Some(clip) = self.selected_clip()
                 && let Some(gain) = self.value(clip.param())
@@ -705,7 +961,7 @@ impl FoilApp {
                 route
             };
             return row()
-                .h(unit(OVERVIEW))
+                .h(unit(MIX_OVERVIEW_HEIGHT))
                 .flex_none()
                 .px_2()
                 .gap_2()
@@ -727,13 +983,25 @@ impl FoilApp {
                     div()
                         .id("audio-channel-route")
                         .test_support()
+                        .track_focus(&owner)
                         .role(Role::Label)
                         .aria_label(label.clone())
                         .min_w_0()
                         .truncate()
                         .text_color(colors.secondary)
                         .child(label),
-                );
+                )
+                .child(self.rack_count(DeviceSite::Overview, channel, false, &owner, window, cx))
+                .when(id.is_source(), |row| {
+                    row.child(self.rack_count(
+                        DeviceSite::Overview,
+                        channel,
+                        true,
+                        &owner,
+                        window,
+                        cx,
+                    ))
+                });
         }
         let owner_id = channel_id("overview-channel", id);
         let owner = keyed_focus(owner_id.clone(), false, window, cx);
@@ -767,7 +1035,7 @@ impl FoilApp {
         let tag =
             eq.and_then(|row| track_copy::review_block(crate::messages::Locale::get(cx), row));
         row()
-            .h(unit(OVERVIEW))
+            .h(unit(MIX_OVERVIEW_HEIGHT))
             .flex_none()
             .px_2()
             .gap_2()
@@ -848,92 +1116,248 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = palette(cx);
-        let id = self.selected;
-        let Some(channel) = self.session.channel(id) else {
-            return div().into_any_element();
+        let event_toggle = inspector_toggle(
+            "inspector-show-event",
+            StudioIcon::InspectorEvent,
+            m::SHOW_EVENT_INSPECTOR.text(cx),
+            self.mixer.show_event,
+            cx,
+        )
+        .on_click(cx.listener(|app, _, _, cx| {
+            app.mixer.show_event = !app.mixer.show_event;
+            cx.notify();
+        }));
+        let channel_toggle = inspector_toggle(
+            "inspector-show-channel",
+            StudioIcon::InspectorChannel,
+            m::SHOW_CHANNEL_STRIP.text(cx),
+            self.mixer.show_channel,
+            cx,
+        )
+        .on_click(cx.listener(|app, _, _, cx| {
+            app.mixer.show_channel = !app.mixer.show_channel;
+            cx.notify();
+        }));
+        let panel = column()
+            .id("inspector-panel")
+            .test_support()
+            .size_full()
+            .min_h_0()
+            .bg(colors.panel)
+            .border_r_1()
+            .border_color(colors.hairline)
+            .child(
+                row()
+                    .flex_none()
+                    .h(unit(PANEL_HEADER_HEIGHT))
+                    .px_3()
+                    .gap_2()
+                    .justify_between()
+                    .bg(colors.header)
+                    .border_b_1()
+                    .border_color(colors.hairline)
+                    .child(
+                        div()
+                            .id("inspector-heading")
+                            .test_support()
+                            .role(Role::Heading)
+                            .aria_label(messages::INSPECTOR.text(cx))
+                            .min_w_0()
+                            .truncate()
+                            .font_family(TITLE)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(messages::INSPECTOR.text(cx)),
+                    )
+                    .child(
+                        row()
+                            .flex_none()
+                            .gap_1()
+                            .child(event_toggle)
+                            .child(channel_toggle),
+                    ),
+            );
+
+        let Some(channel) = self.selected_mixer_channel() else {
+            return panel
+                .child(
+                    div()
+                        .p_3()
+                        .text_center()
+                        .text_color(colors.secondary)
+                        .child(m::NO_TRACK_SELECTED.text(cx)),
+                )
+                .into_any_element();
         };
-        let eq = eq_row(self.session.review(self.transport.beat), id);
+        let id = channel.id();
+        let number = id
+            .is_source()
+            .then(|| {
+                self.session
+                    .channels()
+                    .iter()
+                    .position(|track| track.id() == id)
+                    .map(|ix| ix + 1)
+            })
+            .flatten();
         let name_id = channel_id("inspector-channel", id);
         let owner = keyed_focus(name_id.clone(), false, window, cx);
         let name = SharedString::from(channel.shared_name());
-        let mut routing = section(m::INSERTS.text(cx), colors);
-        for (ix, device) in channel.inserts().iter().copied().enumerate() {
-            routing = routing.child(
+        panel
+            .child(
                 row()
+                    .id("inspector-identity")
+                    .flex_none()
                     .h_6()
+                    .px_3()
                     .gap_1()
-                    .child(slot_number(ix, colors))
-                    .child(self.device_button(
-                        DeviceSlot {
-                            site: DeviceSite::Inspector,
-                            channel,
-                            device,
-                            eq: None,
-                            room_for_value: true,
-                        },
-                        Some(&owner),
-                        window,
-                        cx,
-                    ))
-                    .child(self.bypass_button(DeviceSite::Inspector, channel, device, cx)),
-            );
-            if let Some(change) = eq.filter(|_| device == DeviceId::Eq) {
-                routing = routing.child(self.eq_summary(change, colors, cx));
-            }
-        }
-        let mut sends = section(m::SENDS.text(cx), colors);
-        for &(destination, _) in channel.sends() {
-            if let Some(destination) = self.session.channel(destination) {
-                sends = sends.child(self.parameter_row(
-                    Site::Inspector,
-                    Param::Send(id, destination.id()),
-                    destination.name(),
-                    cx,
-                ));
-            }
-        }
-        let mut content = column().gap_2().px_3().py_1();
+                    .when(id != ChannelId::Master, |header| {
+                        header
+                            .child(div().flex_none().w(unit(2.)).h_4().bg(colors.track(id).0))
+                            .child(strip::track_number(number, colors))
+                            .child(strip::strip_glyph(channel, colors, cx))
+                    })
+                    .child(
+                        div()
+                            .id(name_id)
+                            .test_support()
+                            .track_focus(&owner)
+                            .focus_visible(|d| d.bg(colors.selected).text_color(colors.ink))
+                            .role(Role::Label)
+                            .aria_label(name.clone())
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_xs()
+                            .tooltip({
+                                let name = name.clone();
+                                move |window, cx| Tooltip::new(name.clone()).build(window, cx)
+                            })
+                            .child(name),
+                    ),
+            )
+            .child(
+                column()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .id("inspector-scroll")
+                    .child(self.inspector_track_settings(channel, cx).px_3().py_1())
+                    .when(self.mixer.show_event, |body| {
+                        body.child(self.inspector_event(cx).px_3().py_1())
+                    })
+                    .when(self.mixer.show_channel, |body| {
+                        body.child(div().flex_1()).child(
+                            self.inspector_channel_strip(channel, number, &owner, window, cx),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn inspector_track_settings(&self, channel: &Channel, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let id = channel.id();
+        let settings = column().flex_none().gap_2();
         if self.session.is_demo() {
-            content = content
-                .child(
-                    row()
-                        .justify_between()
-                        .child(div().text_color(colors.secondary).child(channel.input()))
-                        .child(route_arrow(colors))
-                        .children(self.route_destination(id, cx)),
-                )
-                .child(routing.when(channel.inserts().is_empty(), |v| {
-                    v.child(empty_slot(colors, cx))
-                }))
-                .child(sends.when(channel.sends().is_empty(), |v| {
-                    v.child(empty_slot(colors, cx))
-                }));
-        } else {
-            content = content.child(
-                div()
-                    .text_color(colors.secondary)
-                    .child(self.audio_route(channel)),
+            return settings.child(
+                row()
+                    .justify_between()
+                    .child(div().text_color(colors.secondary).child(channel.input()))
+                    .child(route_arrow(colors))
+                    .children(self.route_destination(id, cx)),
             );
-            if channel.is_audio_track() {
-                use crate::messages::recording as rec;
-                let route = self.recording.track(id).map_or_else(
-                    || rec::NO_ROUTE.text(cx).to_owned(),
-                    |mapping| rec::route(crate::messages::Locale::get(cx), mapping.route()),
+        }
+        use messages::{Locale, output, recording as rec};
+
+        let locale = Locale::get(cx);
+        let output: SharedString = if id != ChannelId::Master {
+            m::MASTER.text(cx).into()
+        } else {
+            match self.audio.as_ref().filter(|audio| audio.engine.is_some()) {
+                Some(audio) => match &audio.status.actual {
+                    Some(connection) => audio
+                        .status
+                        .catalog
+                        .label(&connection.choice.id)
+                        .map_or_else(|| output::UNAVAILABLE.text(cx).into(), Into::into),
+                    None if audio.status.state != foil_audio::PlaybackState::Fault => {
+                        output::UNCONNECTED.text(cx).into()
+                    }
+                    None => output::UNAVAILABLE.text(cx).into(),
+                },
+                None => output::UNAVAILABLE.text(cx).into(),
+            }
+        };
+
+        settings
+            .when(id.is_source(), |settings| {
+                let route: SharedString = if channel.is_instrument() {
+                    self.midi_route()
+                        .filter(|route| route.track == id)
+                        .map_or_else(
+                            || rec::NO_ROUTE.text(cx).into(),
+                            |route| rec::midi_source(locale, &route.source).to_owned().into(),
+                        )
+                } else {
+                    self.recording.track(id).map_or_else(
+                        || rec::NO_ROUTE.text(cx).into(),
+                        |mapping| rec::route(locale, mapping.route()).into(),
+                    )
+                };
+                let input = m::INPUT.text(cx);
+                let name = format!("{input} · {route}");
+                let unavailable = if self.recording_busy() {
+                    Some(rec::STOP_FIRST)
+                } else if self.transport.playing {
+                    Some(rec::STOP_SETUP)
+                } else {
+                    None
+                };
+                let tooltip: SharedString = unavailable.map_or_else(
+                    || format!("{name} · {}", rec::SETUP.text(cx)).into(),
+                    |reason| reason.text(cx).into(),
                 );
-                content = content.child(
-                    section(rec::RECORDING_INPUT.text(cx), colors)
-                        .child(div().text_color(colors.secondary).child(route))
+                settings.child(
+                    row()
+                        .gap_2()
+                        .child(div().text_color(colors.secondary).flex_none().child(input))
                         .child(
-                            button("inspector-recording-setup", rec::SETUP.text(cx))
+                            button("inspector-recording-setup", "")
+                                .flex_1()
+                                .min_w_0()
+                                .justify_end()
                                 .tab_stop(true)
-                                .disabled(self.recording_busy())
+                                .disabled(unavailable.is_some())
+                                .accessibility_label(name)
+                                .tooltip(tooltip)
+                                .child(div().min_w_0().truncate().child(route))
                                 .on_click(cx.listener(move |app, _, w, cx| {
                                     app.open_recording_setup(Some(id), w, cx)
                                 })),
                         ),
-                );
-            }
-        }
+                )
+            })
+            .child(inspector_value(
+                "inspector-output",
+                m::INSPECTOR_OUTPUT.text(cx),
+                output,
+                colors,
+                false,
+            ))
+            .when_some(channel.instrument(), |settings, instrument| {
+                settings.child(inspector_value(
+                    "inspector-instrument",
+                    editor::INSTRUMENT.text(cx),
+                    instrument,
+                    colors,
+                    false,
+                ))
+            })
+    }
+
+    fn inspector_event(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let content = column().flex_none().gap_2();
         let clip_selection = self
             .clip_edit
             .as_ref()
@@ -941,7 +1365,7 @@ impl FoilApp {
         if let Some(Selection::Range { tracks, time }) = clip_selection {
             let (count, bounds) =
                 m::time_range(crate::messages::Locale::get(cx), tracks.len(), time);
-            content = content.child(
+            content.child(
                 section(m::TIME_RANGE.text(cx), colors).child(
                     column()
                         .id("inspector-time-range")
@@ -952,7 +1376,7 @@ impl FoilApp {
                         .child(count)
                         .child(div().font_family(MONO).child(bounds)),
                 ),
-            );
+            )
         } else if let Some(clip) = self.selected_clip() {
             let beats = clip.beat_range(self.session.tempo());
             let value = if clip.is_audio() {
@@ -960,7 +1384,7 @@ impl FoilApp {
             } else {
                 editor::VELOCITY_SCALE.text(cx)
             };
-            content = content.child(
+            content.child(
                 section(m::CLIP.text(cx), colors)
                     .child(key_value(
                         clip.shared_name(),
@@ -970,6 +1394,22 @@ impl FoilApp {
                             m::clip_bars(beats.start, beats.end)
                         ),
                         colors,
+                    ))
+                    .child(inspector_value(
+                        "inspector-clip-start",
+                        m::CLIP_START.text(cx),
+                        messages::transport::musical_position(*self.session.tempo(), beats.start)
+                            .unwrap_or_else(|| m::EMPTY.text(cx).into()),
+                        colors,
+                        true,
+                    ))
+                    .child(inspector_value(
+                        "inspector-clip-end",
+                        m::CLIP_END.text(cx),
+                        messages::transport::musical_position(*self.session.tempo(), beats.end)
+                            .unwrap_or_else(|| m::EMPTY.text(cx).into()),
+                        colors,
+                        true,
                     ))
                     .when_some(
                         match clip_selection {
@@ -1018,86 +1458,14 @@ impl FoilApp {
                     })
                     .child(self.parameter_row(Site::Inspector, clip.param(), value, cx))
                     .children(self.fade_properties(clip, &cx.weak_entity(), cx)),
-            );
+            )
         } else {
-            let label = if self.time.first_clip(id).is_some() {
-                m::NO_CLIP_SELECTED.text(cx)
-            } else {
-                m::NO_CLIP.text(cx)
-            };
-            content = content.child(
-                section(m::CLIP.text(cx), colors)
-                    .child(div().text_color(colors.secondary).child(label)),
-            );
+            content.child(
+                div()
+                    .text_color(colors.secondary)
+                    .child(m::NO_EVENT_SELECTED.text(cx)),
+            )
         }
-        column()
-            .size_full()
-            .min_h_0()
-            .bg(colors.panel)
-            .border_r_1()
-            .border_color(colors.hairline)
-            .child(
-                row()
-                    .flex_none()
-                    .h_8()
-                    .px_3()
-                    .gap_2()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(colors.hairline)
-                    .child(
-                        div()
-                            .id("inspector-heading")
-                            .test_support()
-                            .role(Role::Heading)
-                            .aria_label(messages::INSPECTOR.text(cx))
-                            .flex_none()
-                            .font_family(TITLE)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(messages::INSPECTOR.text(cx)),
-                    )
-                    .child(
-                        div()
-                            .id(name_id)
-                            .test_support()
-                            .track_focus(&owner)
-                            .focus_visible(|d| d.bg(colors.selected).text_color(colors.ink))
-                            .role(Role::Label)
-                            .aria_label(name.clone())
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_sm()
-                            .tooltip({
-                                let name = name.clone();
-                                move |window, cx| Tooltip::new(name.clone()).build(window, cx)
-                            })
-                            .child(name),
-                    ),
-            )
-            .child(
-                content
-                    .child(
-                        column()
-                            .child(self.parameter_row(
-                                Site::Inspector,
-                                Param::Gain(id),
-                                m::GAIN.text(cx),
-                                cx,
-                            ))
-                            .child(self.parameter_row(
-                                Site::Inspector,
-                                Param::Pan(id),
-                                m::PAN.text(cx),
-                                cx,
-                            )),
-                    )
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .id("inspector-scroll"),
-            )
-            .into_any_element()
     }
 
     fn parameter_row(&self, site: Site, param: Param, label: &str, cx: &mut Context<Self>) -> Div {
@@ -1140,7 +1508,6 @@ impl FoilApp {
         &self,
         channel: &Channel,
         list: SlotList,
-        extra: Option<usize>,
         fallback: &FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1170,9 +1537,7 @@ impl FoilApp {
             Some(Status::Pending) => "Δ",
             _ => "",
         };
-        let label = if let Some(count) = extra {
-            format!("+{count}")
-        } else if inserts {
+        let label = if inserts {
             format!("I{count}{tag}")
         } else {
             format!("S{count}")
@@ -1240,13 +1605,17 @@ impl FoilApp {
             keyed_focus(button_id.clone(), true, window, cx)
         };
         let opened = self.mixer.shows(id, kind);
-        let accessible = m::open_device(crate::messages::Locale::get(cx), channel.name(), device);
+        let name = self
+            .session
+            .device_name(device)
+            .unwrap_or_else(|| m::MISSING_DEVICE.text(cx));
+        let accessible = m::open_device(crate::messages::Locale::get(cx), channel.name(), name);
         let label = if let Some(change) = eq {
             m::eq_short(change, room_for_value)
         } else if site == DeviceSite::Strip {
-            m::device_short(device).into()
+            m::device_short(device, name).into()
         } else {
-            format!("{}…", device.name())
+            format!("{name}…")
         };
         let tooltip = eq.map_or_else(
             || accessible.clone(),
@@ -1268,7 +1637,9 @@ impl FoilApp {
             .open(opened)
             .when(site != DeviceSite::Overview, |b| b.flex_1().min_w_6());
         review_border(b, eq, palette(cx)).on_click(cx.listener(move |app, _, window, cx| {
-            if site == DeviceSite::Slots {
+            if matches!(device, DeviceId::AudioUnit(_)) {
+                app.open_au_editor(device, cx);
+            } else if site == DeviceSite::Slots {
                 let Some(overlay) = &mut app.mixer.overlay else {
                     return;
                 };
@@ -1295,7 +1666,9 @@ impl FoilApp {
         let accessible = m::device_action(
             crate::messages::Locale::get(cx),
             channel.name(),
-            device,
+            self.session
+                .device_name(device)
+                .unwrap_or_else(|| m::MISSING_DEVICE.text(cx)),
             bypassed,
         );
         let icon = if bypassed {
@@ -1307,7 +1680,7 @@ impl FoilApp {
         let b = match site {
             DeviceSite::Strip | DeviceSite::Overview => Button::new(button_id)
                 .ghost()
-                .small()
+                .xsmall()
                 .compact()
                 .size_6()
                 .px_0()
@@ -1408,16 +1781,19 @@ impl FoilApp {
             })
     }
 
-    pub(crate) fn reconcile_mixer(&mut self) {
+    pub(crate) fn reconcile_mixer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let bank_len = self.session.channels().len().saturating_sub(1);
         self.mixer.first = self.mixer.first.min(bank_len.saturating_sub(1));
-        if self
-            .mixer
-            .overlay
-            .as_ref()
-            .is_some_and(|overlay| self.session.channel(overlay.channel).is_none())
-        {
-            self.mixer.overlay = None;
+        if let Some(overlay) = &mut self.mixer.overlay {
+            if self.session.channel(overlay.channel).is_none() {
+                overlay.return_send = None;
+                overlay.return_slot = None;
+                self.dismiss_mixer(window, cx);
+            } else if let OverlayKind::Send(target) = overlay.kind
+                && self.session.send_mode(overlay.channel, target).is_none()
+            {
+                self.dismiss_mixer(window, cx);
+            }
         }
     }
 
@@ -1441,6 +1817,7 @@ impl FoilApp {
             trigger,
             fallback,
             return_slot: None,
+            return_send: None,
         });
         cx.notify();
     }
@@ -1454,13 +1831,16 @@ impl FoilApp {
         {
             overlay.kind = OverlayKind::Inserts;
             slot.focus(window, cx);
+        } else if let Some(send) = overlay.return_send.take() {
+            overlay.kind = OverlayKind::Sends;
+            send.focus(window, cx);
         } else {
             let overlay = self.mixer.overlay.take().expect("open mixer overlay");
             if overlay.trigger.is_rendered(window) {
                 overlay.trigger.focus(window, cx);
             } else if let Some(fallback) = overlay.fallback.filter(|h| h.is_rendered(window)) {
                 fallback.focus(window, cx);
-            } else if self.layout(window).show_arrange {
+            } else if overlay.channel.is_source() && self.layout(window).show_arrange {
                 self.focus_timeline_channel(overlay.channel, window, cx);
             } else {
                 self.focus.focus(window, cx);
@@ -1485,6 +1865,17 @@ impl FoilApp {
         let title = match overlay.kind {
             OverlayKind::Inserts => {
                 for (ix, device) in channel.inserts().iter().copied().enumerate() {
+                    if matches!(device, DeviceId::AudioUnit(_)) {
+                        body = body.child(self.au_insert_row(
+                            DeviceSite::Slots,
+                            channel,
+                            device,
+                            None,
+                            window,
+                            cx,
+                        ));
+                        continue;
+                    }
                     body = body.child(
                         row()
                             .h_8()
@@ -1509,20 +1900,54 @@ impl FoilApp {
                             .child(self.bypass_button(DeviceSite::Slots, channel, device, cx)),
                     );
                 }
+                if !self.session.is_demo() {
+                    body = self
+                        .effect_drop_region(
+                            body.child(self.rack_add(DeviceSite::Slots, id, false, cx)),
+                            EffectDestination::Insert(id),
+                            cx,
+                        )
+                        .when(matches!(id, ChannelId::Fx(_)), |body| {
+                            body.child(self.remove_return(DeviceSite::Slots, id, cx))
+                        });
+                }
                 m::panel_title(channel.name(), m::INSERTS.text(cx))
             }
             OverlayKind::Sends => {
                 for &(destination, _) in channel.sends() {
                     if let Some(destination) = self.session.channel(destination) {
-                        body = body.child(self.parameter_row(
-                            Site::Slots,
-                            Param::Send(id, destination.id()),
-                            destination.name(),
-                            cx,
-                        ));
+                        body = if self.session.is_demo() {
+                            body.child(self.parameter_row(
+                                Site::Slots,
+                                Param::Send(id, destination.id()),
+                                destination.name(),
+                                cx,
+                            ))
+                        } else {
+                            body.child(self.au_send_row(
+                                DeviceSite::Slots,
+                                id,
+                                destination,
+                                &overlay.focus,
+                                window,
+                                cx,
+                            ))
+                        };
                     }
                 }
+                if !self.session.is_demo() {
+                    body = self.effect_drop_region(
+                        body.child(self.rack_add(DeviceSite::Slots, id, true, cx)),
+                        EffectDestination::Send(id),
+                        cx,
+                    );
+                }
                 m::panel_title(channel.name(), m::SENDS.text(cx))
+            }
+            OverlayKind::Send(target) => {
+                let destination = self.session.channel(target)?;
+                body = body.child(self.send_detail(id, target, cx)?);
+                m::panel_title(channel.name(), destination.name())
             }
             OverlayKind::Device(device) => {
                 let bypassed = self.session.bypassed(id, device);
@@ -1553,7 +1978,12 @@ impl FoilApp {
                         .text_color(colors.secondary)
                         .child(m::VISUAL_DEVICE.text(cx)),
                 );
-                m::device_name(channel.name(), device)
+                m::panel_title(
+                    channel.name(),
+                    self.session
+                        .device_name(device)
+                        .unwrap_or_else(|| m::MISSING_DEVICE.text(cx)),
+                )
             }
         };
         let back = matches!(overlay.kind, OverlayKind::Device(_)) && overlay.return_slot.is_some();
@@ -1561,6 +1991,8 @@ impl FoilApp {
             "mixer-overlay-close",
             if back {
                 m::BACK_TO_INSERTS.text(cx)
+            } else if overlay.return_send.is_some() {
+                m::BACK_TO_SENDS.text(cx)
             } else {
                 m::CLOSE.text(cx)
             },
@@ -1578,6 +2010,7 @@ impl FoilApp {
             })
             .w(unit(344.))
             .max_w_full()
+            .max_h_full()
             .gap_3()
             .p_4()
             .bg(colors.panel)
@@ -1593,7 +2026,11 @@ impl FoilApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             )
-            .child(body)
+            .child(
+                body.id("mixer-overlay-body")
+                    .min_h_0()
+                    .overflow_y_scrollbar(),
+            )
             .child(row().justify_end().child(close));
         Some(
             div()
@@ -1722,6 +2159,28 @@ pub(crate) fn icon_button(
         .tooltip(name)
 }
 
+fn inspector_toggle(
+    id: &'static str,
+    icon: StudioIcon,
+    label: &'static str,
+    show: bool,
+    cx: &App,
+) -> Button {
+    let colors = palette(cx);
+    toolbar_icon_button(id, icon, label, cx)
+        .size_6()
+        .p_0()
+        .bg(colors.header)
+        .tab_stop(true)
+        .selected(show)
+        .toggled(show)
+        .text_color(if show {
+            colors.tool_selected_icon
+        } else {
+            colors.secondary
+        })
+}
+
 fn route_arrow(colors: Palette) -> Div {
     div().flex_none().text_color(colors.secondary).child("→")
 }
@@ -1740,25 +2199,6 @@ fn section(title: &'static str, colors: Palette) -> Div {
         )
 }
 
-fn insert_row(colors: Palette, first: bool) -> Div {
-    // Keep the dividers inside the slot without shrinking either 24-unit hit target.
-    let divider = || {
-        div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .h(unit(1.))
-            .bg(colors.outline)
-    };
-    row()
-        .relative()
-        .h_6()
-        .flex_none()
-        .bg(colors.control)
-        .when(first, |r| r.child(divider().top_0()))
-        .child(divider().bottom_0())
-}
-
 fn slot_number(ix: usize, colors: Palette) -> Div {
     div()
         .w_4()
@@ -1771,6 +2211,34 @@ fn slot_number(ix: usize, colors: Palette) -> Div {
 
 fn empty_slot(colors: Palette, cx: &App) -> Div {
     div().text_color(colors.secondary).child(m::EMPTY.text(cx))
+}
+
+fn inspector_value(
+    id: &'static str,
+    label: &'static str,
+    value: impl Into<SharedString>,
+    colors: Palette,
+    numeric: bool,
+) -> Div {
+    let value = value.into();
+    let full: SharedString = format!("{label} · {value}").into();
+    row()
+        .gap_2()
+        .justify_between()
+        .child(div().flex_none().text_color(colors.secondary).child(label))
+        .child(
+            div()
+                .id(id)
+                .test_support()
+                .role(Role::Label)
+                .aria_label(full.clone())
+                .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                .min_w_0()
+                .text_right()
+                .truncate()
+                .when(numeric, |v| v.font(crate::theme::numeric_font()))
+                .child(value),
+        )
 }
 
 fn key_value(
@@ -1815,6 +2283,7 @@ fn scale_labels(density: Density, colors: Palette) -> Div {
                     .child(
                         div()
                             .font_family(MONO)
+                            .text_size(CAPTION_SIZE)
                             .text_color(if unity { colors.text } else { colors.secondary })
                             .child(label),
                     )
@@ -1847,8 +2316,9 @@ fn meter(levels: [Option<f32>; 2], holds: [Option<f32>; 2], colors: Palette) -> 
         .items_stretch()
         .flex_none()
         .w(unit(16.))
-        .justify_end()
-        .gap(unit(2.))
+        .justify_center()
+        .gap(unit(1.))
+        .px(unit(2.))
         .child(meter_rail(levels[0], holds[0], colors))
         .child(meter_rail(levels[1], holds[1], colors))
 }
@@ -1859,6 +2329,7 @@ fn meter_rail(level: Option<f32>, hold: Option<f32>, colors: Palette) -> Div {
         .w_1()
         .flex_none()
         .my(unit(THUMB_INSET))
+        .rounded_sm()
         .bg(colors.well)
         .when_some(level, |rail, db| {
             let [green, amber, red] = meter_bands(db);
@@ -1895,25 +2366,64 @@ fn meter_fill(start: f32, end: f32, color: Hsla) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bank, ChannelId, Density, meter_bands, ratio};
+    use super::{Bank, ChannelId, meter_bands, ratio};
 
-    #[test]
-    fn dock_density_keeps_faders_at_their_minimum_when_entering_a_tier() {
-        for (height, fader) in [(208., 88.), (264., 96.), (336., 120.)] {
-            assert_eq!(Density::for_height(height).fader_height(height), fader);
-        }
+    #[gpui_kit::test]
+    async fn mixer_filter_escape_cancels_preedit_before_clearing_filters(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{
+            AppContext, ElementInputHandler,
+            test::{TestInput, TestWindowExt},
+        };
+
+        cx.update(crate::initialize).unwrap();
+        let (handle, view) = crate::tests::open(cx, 1920., 1044.).await;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            if window.try_find("mix-filter").is_none() {
+                window.press("f3", cx);
+            }
+            window.click("mix-filter", cx);
+            window.input("Drum", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            let bounds = window.find("mix-filter").bounds();
+            let input = view.read(cx).mixer.filter.clone();
+            window.press("secondary-a", cx);
+            TestInput::new(ElementInputHandler::new(bounds, input.clone()), window).compose_text(
+                None,
+                "한",
+                Some(1..1),
+                cx,
+            );
+            assert!(input.read(cx).is_composing());
+            window.press("escape", cx);
+            assert!(!input.read(cx).is_composing());
+            assert_eq!(window.find("mix-filter").value(), Some("Drum"));
+            assert_eq!(window.find("mix-filter").focused(), Some(true));
+            window.press("escape", cx);
+            assert_eq!(window.find("mix-filter").value(), Some(""));
+            assert!(!view.read(cx).transport.playing);
+        })
+        .unwrap();
     }
 
     #[test]
-    fn banking_reaches_delay_without_replacing_the_pinned_master_or_cropping_a_strip() {
+    fn banking_reaches_last_channel_with_or_without_the_navigation_list() {
         let default = Bank::new(944., 10, 0);
-        assert_eq!(default.first..default.first + default.visible, 0..9);
-        let shifted = Bank::new(944., 10, default.first + 1);
-        assert_eq!(shifted.first..shifted.first + shifted.visible, 1..10);
+        assert!(default.show_list);
+        assert!(default.visible < 10);
+        let shifted = Bank::new(944., 10, usize::MAX);
+        assert_eq!(shifted.first + shifted.visible, 10);
         let wide = Bank::new(1488., 10, shifted.first);
         assert_eq!(wide.first..wide.first + wide.visible, 0..10);
-        let minimum = Bank::new(640., 10, 10);
-        assert_eq!(minimum.first..minimum.first + minimum.visible, 5..10);
+        let minimum = Bank::new(640., 10, usize::MAX);
+        assert!(!minimum.show_list);
+        assert_eq!(minimum.first + minimum.visible, 10);
     }
 
     #[test]

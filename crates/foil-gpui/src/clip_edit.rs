@@ -7,11 +7,20 @@ use foil_project::{
     },
     time::{TICKS_PER_SECOND, Time},
 };
-use gpui_kit::{prelude::*, *};
+use gpui_kit::{
+    component::slider::{SliderEvent, SliderState, SliderValue},
+    prelude::*,
+    *,
+};
 
-use crate::{arrange::FoilApp, messages::clip_edit as m, timeline::SNAP};
+use crate::{
+    arrange::FoilApp,
+    layout::Panels,
+    messages::clip_edit as m,
+    timeline::{Grid, RulerUnit},
+};
 
-mod menu;
+pub(crate) mod menu;
 mod replace;
 mod selection;
 
@@ -26,6 +35,8 @@ pub(crate) enum Tool {
     Pointer,
     Range,
     Split,
+    Eraser,
+    Paint,
 }
 
 impl Tool {
@@ -34,6 +45,8 @@ impl Tool {
             Self::Pointer => m::POINTER.text(cx),
             Self::Range => m::RANGE.text(cx),
             Self::Split => m::SPLIT.text(cx),
+            Self::Eraser => m::ERASER.text(cx),
+            Self::Paint => m::PAINT.text(cx),
         }
     }
 }
@@ -51,11 +64,13 @@ pub(crate) struct ClipEditing {
     pub(crate) range: Option<RangeEnds>,
     pub(crate) pending: Option<PendingReplace>,
     pub(crate) timeline_focus: FocusHandle,
+    pub(crate) lane_slider: Entity<SliderState>,
     clipboard: Option<Arc<ClipClipboard>>,
     last_timeline_focus: Option<WeakFocusHandle>,
     replace_trap: FocusHandle,
     replace_cancel: FocusHandle,
     _timeline_blur: Subscription,
+    _lane_slider_change: Subscription,
 }
 
 impl ClipEditing {
@@ -69,6 +84,20 @@ impl ClipEditing {
                 }
             }
         });
+        let lane_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max((Panels::LANE_HEIGHTS.len() - 1) as f32)
+                .step(1.)
+                .default_value(Panels::DEFAULT_LANE_HEIGHT_INDEX as f32)
+        });
+        let lane_slider_change = cx.subscribe_in(&lane_slider, window, |app, _, event, w, cx| {
+            if let SliderEvent::Change(SliderValue::Single(index)) = event
+                && let Some(&height) = Panels::LANE_HEIGHTS.get(*index as usize)
+            {
+                app.change_lane_height(height, w, cx);
+            }
+        });
         Self {
             tool: Tool::default(),
             selection: None,
@@ -76,11 +105,13 @@ impl ClipEditing {
             range: None,
             pending: None,
             timeline_focus,
+            lane_slider,
             clipboard: None,
             last_timeline_focus: None,
             replace_trap: cx.focus_handle(),
             replace_cancel: cx.focus_handle().tab_stop(true),
             _timeline_blur: timeline_blur,
+            _lane_slider_change: lane_slider_change,
         }
     }
 
@@ -103,9 +134,13 @@ actions!(
         PointerTool,
         RangeTool,
         SplitTool,
+        EraserTool,
+        PaintTool,
         ToggleSnap,
         ZoomIn,
         ZoomOut,
+        TallerTracks,
+        ShorterTracks,
         ResetZoom,
         CopyClips,
         PasteClips,
@@ -126,6 +161,30 @@ actions!(
     ]
 );
 
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = foil_clip, no_json)]
+pub(crate) struct SetGrid {
+    pub(crate) grid: Grid,
+}
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = foil_clip, no_json)]
+pub(crate) struct SetRulerUnit {
+    pub(crate) unit: RulerUnit,
+}
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = foil_clip, no_json)]
+pub(crate) struct SetAdaptiveSnap {
+    pub(crate) enabled: bool,
+}
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = foil_clip, no_json)]
+pub(crate) struct SetLaneHeight {
+    pub(crate) height: f32,
+}
+
 pub(crate) fn bind_keys(cx: &mut App) {
     let (copy, paste) = if cfg!(target_os = "macos") {
         ("cmd-c", "cmd-v")
@@ -136,7 +195,13 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("1", PointerTool, Some(TIMELINE)),
         KeyBinding::new("2", RangeTool, Some(TIMELINE)),
         KeyBinding::new("3", SplitTool, Some(TIMELINE)),
+        KeyBinding::new("4", EraserTool, Some(TIMELINE)),
+        KeyBinding::new("5", PaintTool, Some(TIMELINE)),
         KeyBinding::new("n", ToggleSnap, Some(TIMELINE)),
+        KeyBinding::new("e", ZoomIn, Some(TIMELINE)),
+        KeyBinding::new("w", ZoomOut, Some(TIMELINE)),
+        KeyBinding::new("shift-e", TallerTracks, Some(TIMELINE)),
+        KeyBinding::new("shift-w", ShorterTracks, Some(TIMELINE)),
         KeyBinding::new("=", ZoomIn, Some(TIMELINE)),
         KeyBinding::new("-", ZoomOut, Some(TIMELINE)),
         KeyBinding::new("0", ResetZoom, Some(TIMELINE)),
@@ -181,7 +246,12 @@ enum EditIntent {
 enum ViewIntent {
     Tool(Tool),
     Snap,
+    Grid(Grid),
+    RulerUnit(RulerUnit),
+    Adaptive(bool),
     Zoom(i32),
+    StepHeight(bool),
+    LaneHeight(f32),
 }
 
 #[derive(Clone, Copy)]
@@ -206,10 +276,38 @@ impl FoilApp {
         ))
         .on_action(handle!(RangeTool, edit_view, ViewIntent::Tool(Tool::Range)))
         .on_action(handle!(SplitTool, edit_view, ViewIntent::Tool(Tool::Split)))
+        .on_action(handle!(
+            EraserTool,
+            edit_view,
+            ViewIntent::Tool(Tool::Eraser)
+        ))
+        .on_action(handle!(PaintTool, edit_view, ViewIntent::Tool(Tool::Paint)))
         .on_action(handle!(ToggleSnap, edit_view, ViewIntent::Snap))
+        .on_action(cx.listener(|app, action: &SetGrid, w, cx| {
+            app.edit_view(ViewIntent::Grid(action.grid), w, cx)
+        }))
+        .on_action(cx.listener(|app, action: &SetRulerUnit, w, cx| {
+            app.edit_view(ViewIntent::RulerUnit(action.unit), w, cx)
+        }))
+        .on_action(cx.listener(|app, action: &SetAdaptiveSnap, w, cx| {
+            app.edit_view(ViewIntent::Adaptive(action.enabled), w, cx)
+        }))
         .on_action(handle!(ZoomIn, edit_view, ViewIntent::Zoom(1)))
         .on_action(handle!(ZoomOut, edit_view, ViewIntent::Zoom(-1)))
         .on_action(handle!(ResetZoom, edit_view, ViewIntent::Zoom(0)))
+        .on_action(handle!(
+            TallerTracks,
+            edit_view,
+            ViewIntent::StepHeight(true)
+        ))
+        .on_action(handle!(
+            ShorterTracks,
+            edit_view,
+            ViewIntent::StepHeight(false)
+        ))
+        .on_action(cx.listener(|app, action: &SetLaneHeight, w, cx| {
+            app.edit_view(ViewIntent::LaneHeight(action.height), w, cx)
+        }))
         .on_action(handle!(CopyClips, edit_clips, EditIntent::Copy))
         .on_action(handle!(PasteClips, edit_clips, EditIntent::Paste))
         .on_action(handle!(DuplicateClips, edit_clips, EditIntent::Duplicate))
@@ -270,7 +368,12 @@ impl FoilApp {
                 }
             }
             ViewIntent::Snap => self.toggle_snap(cx),
+            ViewIntent::Grid(grid) => self.set_grid(grid, w, cx),
+            ViewIntent::RulerUnit(unit) => self.set_ruler_unit(unit, cx),
+            ViewIntent::Adaptive(enabled) => self.set_adaptive_snap(enabled, w, cx),
             ViewIntent::Zoom(direction) => self.zoom_timeline(direction, w, cx),
+            ViewIntent::StepHeight(taller) => self.step_lane_height(taller, w, cx),
+            ViewIntent::LaneHeight(height) => self.change_lane_height(height, w, cx),
         }
         let editing = self.clip_edit.as_ref().expect("audio editing is enabled");
         self.timeline_action_target(editing, w, cx).focus(w, cx);
@@ -428,15 +531,25 @@ impl FoilApp {
         }
     }
 
-    fn edit_step(&self) -> u64 {
-        if self.time.viewport().snap_enabled {
-            self.session
-                .tempo()
-                .time_at(SNAP)
-                .expect("a sixteenth note fits in project time")
-                .ticks()
+    fn step_edit_time(&self, at: Time, later: bool, midi: bool) -> Result<Time, EditError> {
+        let view = self.time.viewport();
+        let tempo = self.session.tempo();
+        if view.snap_enabled {
+            tempo
+                .time_at(view.arrange_grid().next_beat(tempo.beat_at(at), later))
+                .map_err(|_| EditError::ClipBounds)
+        } else if midi {
+            let pulse = tempo.pulse_at(at).map_err(|_| EditError::ClipBounds)?;
+            let next = pulse
+                .checked_add_signed(if later { 1 } else { -1 })
+                .ok_or(EditError::ClipBounds)?;
+            tempo.time_at_pulse(next).map_err(|_| EditError::ClipBounds)
         } else {
-            TICKS_PER_SECOND / 1_000
+            let step = (TICKS_PER_SECOND / 1_000) as i64;
+            at.ticks()
+                .checked_add_signed(if later { step } else { -step })
+                .map(Time::from_ticks)
+                .ok_or(EditError::ClipBounds)
         }
     }
 
@@ -447,24 +560,21 @@ impl FoilApp {
     ) -> Result<(Time, ChannelId), EditError> {
         let rows = self.time.tracks();
         let (at, top) = match direction {
-            Direction::Earlier => (
-                Time::from_ticks(
+            Direction::Earlier | Direction::Later => {
+                let midi = rows[group.top..=group.bottom].iter().all(|id| {
+                    self.session
+                        .channel(*id)
+                        .is_some_and(foil_project::session::Channel::is_instrument)
+                });
+                let at =
+                    self.step_edit_time(group.start, matches!(direction, Direction::Later), midi)?;
+                if at > group.start {
                     group
-                        .start
-                        .ticks()
-                        .checked_sub(self.edit_step())
-                        .ok_or(EditError::ClipBounds)?,
-                ),
-                group.top,
-            ),
-            Direction::Later => {
-                let step = self.edit_step();
-                group
-                    .end
-                    .ticks()
-                    .checked_add(step)
-                    .ok_or(EditError::ClipBounds)?;
-                (Time::from_ticks(group.start.ticks() + step), group.top)
+                        .end
+                        .checked_add(Time::from_ticks(at.ticks() - group.start.ticks()))
+                        .map_err(|_| EditError::ClipBounds)?;
+                }
+                (at, group.top)
             }
             Direction::Up => (
                 group.start,
@@ -513,17 +623,20 @@ impl FoilApp {
         let (track, time) = ends.active;
         match direction {
             Direction::Earlier | Direction::Later => {
-                let step = self.edit_step();
                 let end = self
                     .session
                     .tempo()
                     .time_at(self.time.viewport().pan_end())
                     .unwrap_or(Time::from_ticks(u64::MAX));
-                let next = match direction {
-                    Direction::Earlier => time.ticks().saturating_sub(step),
-                    _ => time.ticks().saturating_add(step),
-                };
-                ends.active.1 = Time::from_ticks(next).min(end);
+                let later = matches!(direction, Direction::Later);
+                let midi = self
+                    .session
+                    .channel(track)
+                    .is_some_and(foil_project::session::Channel::is_instrument);
+                ends.active.1 = self
+                    .step_edit_time(time, later, midi)
+                    .unwrap_or(if later { end } else { Time::ZERO })
+                    .min(end);
             }
             Direction::Up | Direction::Down if ends.anchor.1 != time => {
                 active = match direction {

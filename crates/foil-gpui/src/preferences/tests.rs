@@ -130,10 +130,14 @@ async fn preferences_preview_cancel_apply_and_reload(cx: &mut TestAppContext) {
     let (handle, _) = open_mode(cx, 640., 480., SessionMode::Demo).await;
     menu(cx, handle, "view", "Settings…");
     menu(cx, handle, "settings-language", "한국어");
+    cx.update_window(handle, |_, window, cx| window.click("settings-display", cx))
+        .unwrap();
     menu(cx, handle, "settings-theme", "밝게");
     cx.update_window(handle, |_, window, cx| {
-        assert_eq!(window.find("settings-dialog").label(), Some("설정"));
+        assert_eq!(window.find("settings-dialog").label(), Some("환경설정"));
+        assert_eq!(window.find("settings-display").selected(), Some(true));
         assert!(!theme::dark(cx));
+        window.click("settings-general-main", cx);
         window.click("settings-language", cx);
         window.press("escape", cx);
     })
@@ -158,13 +162,22 @@ async fn preferences_preview_cancel_apply_and_reload(cx: &mut TestAppContext) {
     .unwrap();
     menu(cx, handle, "view", "Settings…");
     menu(cx, handle, "settings-language", "한국어");
+    cx.update_window(handle, |_, window, cx| window.click("settings-display", cx))
+        .unwrap();
     menu(cx, handle, "settings-theme", "밝게");
     cx.update_window(handle, |_, window, cx| window.click("settings-apply", cx))
         .unwrap();
-    cx.wait_for(handle, Duration::from_secs(1), |window, _| {
-        window.try_find("settings-dialog").is_none()
+    cx.wait_for(handle, Duration::from_secs(1), |_, cx| {
+        cx.global::<Preferences>().saved.theme == ThemeMode::Light
     })
     .await;
+    cx.update_window(handle, |_, window, cx| {
+        assert!(window.find("settings-dialog").visible());
+        window.click("settings-cancel", cx);
+        assert!(window.try_find("settings-dialog").is_none());
+        assert!(!theme::dark(cx));
+    })
+    .unwrap();
     let reloaded = Preferences::load(Some(path.clone()), Some("en-US"));
     assert_eq!(
         reloaded.saved,
@@ -174,6 +187,13 @@ async fn preferences_preview_cancel_apply_and_reload(cx: &mut TestAppContext) {
         }
     );
     assert_eq!(read_settings(&path).unwrap().version, VERSION);
+    menu(cx, handle, "view", "설정…");
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(window.find("settings-general-main").selected(), Some(true));
+        window.click("settings-display", cx);
+        assert_eq!(window.find("settings-theme").label(), Some("테마: 밝게"));
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -192,6 +212,8 @@ async fn preferences_save_failure_preserves_draft_and_saved_settings(cx: &mut Te
     readonly.set_readonly(true);
     std::fs::set_permissions(&path, readonly).unwrap();
     menu(cx, handle, "view", "Settings…");
+    cx.update_window(handle, |_, window, cx| window.click("settings-display", cx))
+        .unwrap();
     menu(cx, handle, "settings-theme", "Light");
     cx.update_window(handle, |_, window, cx| {
         assert!(!theme::dark(cx));
@@ -212,11 +234,15 @@ async fn preferences_save_failure_preserves_draft_and_saved_settings(cx: &mut Te
                 .unwrap()
                 .contains(&display_path(&path).to_string())
         );
+        window.click("settings-general-main", cx);
+        assert!(window.find("settings-problem").visible());
+        window.click("settings-display", cx);
+        assert_eq!(window.find("settings-theme").label(), Some("Theme: Light"));
     })
     .unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), original);
     std::fs::set_permissions(&path, permissions).unwrap();
-    cx.update_window(handle, |_, window, cx| window.click("settings-apply", cx))
+    cx.update_window(handle, |_, window, cx| window.click("settings-confirm", cx))
         .unwrap();
     cx.wait_for(handle, Duration::from_secs(1), |window, _| {
         window.try_find("settings-dialog").is_none()
@@ -278,10 +304,11 @@ async fn preferences_system_appearance_keeps_input_and_panic(cx: &mut TestAppCon
     let (engine, mut output) = AudioEngine::with_manual_output(48_000).unwrap();
     let (handle, view) =
         open_mode(cx, 1280., 800., SessionMode::ManualAudio(Box::new(engine))).await;
-    menu(cx, handle, "view", "브라우저");
     let input = cx
         .update_window(handle, |_, window, cx| {
-            window.click("search", cx);
+            window.render_frame(cx);
+            window.click("browser-tab-instruments", cx);
+            window.click("browser-search", cx);
             window.input("Track", cx);
             let input = view.read(cx).browser.input.clone();
             let bounds = window.find("search").bounds();

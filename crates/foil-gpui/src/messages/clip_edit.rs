@@ -5,11 +5,22 @@ use std::{ops::Range, time::Duration};
 use foil_project::time::{TempoMap, Time};
 
 use super::transport::{bar_position, elapsed_time};
-use crate::timeline;
+use crate::timeline::Grid;
 
 pub(crate) const POINTER: Message = Message::new("Pointer", "포인터");
 pub(crate) const RANGE: Message = Message::new("Range", "범위");
 pub(crate) const SPLIT: Message = Message::new("Split", "나누기");
+pub(crate) const ERASER: Message = Message::new("Eraser", "지우개");
+pub(crate) const PAINT: Message = Message::new("Paint", "그리기");
+pub(crate) const GRID_SIZE: Message = Message::new("Grid size", "그리드 간격");
+pub(crate) const RULER_UNIT: Message = Message::new("Ruler", "눈금자");
+pub(crate) const BARS: Message = Message::new("Bars", "마디");
+pub(crate) const SECONDS: Message = Message::new("Seconds", "초");
+pub(crate) const SNAP_MODE: Message = Message::new("Snap mode", "스냅 기준");
+pub(crate) const GRID: Message = Message::new("Grid", "격자");
+pub(crate) const ADAPTIVE: Message = Message::new("Adaptive", "어댑티브");
+pub(crate) const TRACK_HEIGHT: Message = Message::new("Track height", "트랙 높이");
+pub(crate) const TRACK_ACTIONS: Message = Message::new("Track actions", "트랙 작업");
 pub(crate) const SPLIT_AT_CURSOR: Message = Message::new("Split at cursor", "커서 위치에서 나누기");
 pub(crate) const SPLIT_RANGE: Message = Message::new("Split range", "범위 경계에서 나누기");
 pub(crate) const DUPLICATE: Message = Message::new("Duplicate", "복제");
@@ -24,7 +35,7 @@ pub(crate) const MOVE_BELOW: Message = Message::new("Move to track below", "아�
 pub(crate) const TRIM_START: Message =
     Message::new("Trim start to cursor", "시작을 커서까지 자르기");
 pub(crate) const TRIM_END: Message = Message::new("Trim end to cursor", "끝을 커서까지 자르기");
-pub(crate) const SNAP: Message = Message::new("Snap 1/16", "스냅 1/16");
+pub(crate) const SNAP: Message = Message::new("Snap", "스냅");
 pub(crate) const ZOOM_IN: Message = Message::new("Zoom in", "확대");
 pub(crate) const ZOOM_OUT: Message = Message::new("Zoom out", "축소");
 pub(crate) const RESET_ZOOM: Message = Message::new("Reset zoom", "확대/축소 초기화");
@@ -42,13 +53,38 @@ pub(crate) const REPLACE_RANGE: Message = Message::new(
 pub(crate) const CANCEL: Message = Message::new("Cancel", "취소");
 pub(crate) const REPLACE: Message = Message::new("Replace", "교체");
 
+/// Track size names in `Panels::LANE_HEIGHTS` order, as in Studio Pro.
+pub(crate) const TRACK_SIZES: [Message; 8] = [
+    Message::new("Minimal", "미니멀"),
+    Message::new("Overview", "오버뷰"),
+    Message::new("Tiny", "극소"),
+    Message::new("Small", "스몰"),
+    Message::new("Normal", "노멀"),
+    Message::new("Medium", "중간"),
+    Message::new("Large", "라지"),
+    Message::new("X-Large", "X-라지"),
+];
+
+pub(crate) fn track_height(locale: Locale, size: &str) -> String {
+    sentence!(locale, "Track height · {size}", "트랙 높이 · {size}")
+}
+
 pub(crate) fn actions(locale: Locale, tool: &str) -> String {
     sentence!(locale, "Clip actions · {tool}", "클립 작업 · {tool}")
 }
 
-pub(crate) fn compact_tool(locale: Locale, tool: &str, snap: bool) -> String {
-    if snap {
-        format!("{tool} · 1/16")
+pub(crate) fn snap_mode(locale: Locale, adaptive: bool, grid: Grid) -> String {
+    let fraction = grid.label();
+    if adaptive {
+        sentence!(locale, "Adaptive · {fraction}", "어댑티브 · {fraction}")
+    } else {
+        sentence!(locale, "Grid · {fraction}", "격자 · {fraction}")
+    }
+}
+
+pub(crate) fn compact_tool(locale: Locale, tool: &str, snap: Option<Grid>) -> String {
+    if let Some(grid) = snap {
+        format!("{tool} · {}", grid.label())
     } else {
         sentence!(locale, "{tool} · Free", "{tool} · 스냅 끔")
     }
@@ -88,9 +124,10 @@ pub(crate) fn destination_time(locale: Locale, range: &Range<Time>, tempo: &Temp
 pub(crate) fn time_bounds(range: &Range<Time>, tempo: &TempoMap) -> String {
     let position = |time: Time| {
         let beat = tempo.beat_at(time);
-        let steps = (beat / timeline::SNAP).round() as usize;
+        let position_unit = Grid::Sixteenth.beats();
+        let steps = (beat / position_unit).round() as usize;
         let bar = bar_position(steps / 16 + 1, steps / 4 % 4 + 1, steps % 4 + 1);
-        if tempo.time_at(steps as f64 * timeline::SNAP) == Ok(time) {
+        if tempo.time_at(steps as f64 * position_unit) == Ok(time) {
             bar
         } else {
             let elapsed = elapsed_time(Duration::from_secs_f64(time.seconds()));
@@ -177,6 +214,22 @@ pub(crate) fn edit_error(locale: Locale, error: &foil_project::session::EditErro
         EditError::ProposalLocked => "제안이 잠긴 음악에 영향을 줍니다.".into(),
         EditError::InvalidMidi => "MIDI 이벤트, 클립, 트랙 또는 템포가 올바르지 않습니다.".into(),
         EditError::MidiOverlap => "같은 트랙의 MIDI 클립은 서로 겹칠 수 없습니다.".into(),
+        EditError::StaleRouting => {
+            "프로젝트가 변경되었습니다. 라우팅 편집을 다시 준비하세요.".into()
+        }
+        EditError::RoutingChannel(_) => "선택한 라우팅 채널을 사용할 수 없습니다.".into(),
+        EditError::RoutingDevice => "선택한 채널에 해당 인서트가 없습니다.".into(),
+        EditError::RoutingIndex => "채널 안에서 인서트 위치를 선택하세요.".into(),
+        EditError::InvalidAudioUnit => "Audio Unit 식별 정보나 이름이 올바르지 않습니다.".into(),
+        EditError::AudioUnitStateSize => {
+            "Audio Unit 설정이 지원되는 저장 크기를 초과합니다.".into()
+        }
+        EditError::ReturnLimit(limit) => {
+            format!("FX 리턴은 최대 {limit}개까지 추가할 수 있습니다.")
+        }
+        EditError::InvalidSend => "센드는 소스 트랙에서 FX 리턴으로만 연결할 수 있습니다.".into(),
+        EditError::DuplicateSend => "이미 연결된 센드입니다.".into(),
+        EditError::MissingSend => "해당 센드가 더 이상 연결되어 있지 않습니다.".into(),
         EditError::StaleRelink => "프로젝트가 변경되었습니다. 파일을 다시 찾으세요.".into(),
         EditError::ClipboardUnavailable => {
             "복사한 오디오를 사용할 수 없습니다. 가져온 파일을 복원하거나 다시 복사하세요.".into()

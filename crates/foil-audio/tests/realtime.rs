@@ -1,5 +1,4 @@
 use std::{
-    alloc::System,
     io,
     sync::{
         Arc,
@@ -8,6 +7,7 @@ use std::{
     time::SystemTime,
 };
 
+use foil_audio::CallbackAllocator;
 use foil_audio::{
     AudioEngine, AudioError, AuditionCache, AuditionJob, AuditionSide, BufferChoice, InputChoice,
     InputRoute, InputSetup, ManualOutput, MediaKey, PlaybackState, RecordSchedule,
@@ -24,10 +24,9 @@ use foil_project::{
     },
     time::Time,
 };
-use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
 #[global_allocator]
-static ALLOCATOR: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
+static ALLOCATOR: CallbackAllocator = CallbackAllocator;
 
 const FRAME_COUNTS: [usize; 5] = [1, 63, 128, 257, 4097];
 const RATE: u32 = 48_000;
@@ -89,11 +88,8 @@ fn import(session: &mut Session, path: std::path::PathBuf, frames: u64) {
 
 #[track_caller]
 fn measure(label: &str, frames: usize, callback: impl FnOnce()) {
-    let region = Region::new(ALLOCATOR);
-    callback();
-    let stats = region.change();
     assert_eq!(
-        (stats.allocations, stats.reallocations, stats.deallocations),
+        ALLOCATOR.measure(callback),
         (0, 0, 0),
         "{label}, {frames} frames (allocations, reallocations, deallocations)"
     );
@@ -119,6 +115,31 @@ fn capture_callback(device: &mut ManualOutput, input: &[f32], frame: u64) {
     let capture_ns = ns(frame);
     measure("input", input.len(), || {
         device.capture_at(input, 1, capture_ns)
+    });
+}
+
+#[test]
+fn callback_measurement_excludes_concurrent_worker_heap_operations() {
+    let start = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            while !start.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            ALLOCATOR.measure(|| {
+                let mut bytes = std::hint::black_box(Vec::<u8>::with_capacity(1));
+                bytes.reserve_exact(1024);
+                drop(std::hint::black_box(bytes));
+            })
+        });
+        let callback_ops = ALLOCATOR.measure(|| {
+            start.store(true, std::sync::atomic::Ordering::Release);
+            while !worker.is_finished() {
+                std::thread::yield_now();
+            }
+        });
+        assert_eq!(worker.join().unwrap(), (1, 1, 1));
+        assert_eq!(callback_ops, (0, 0, 0));
     });
 }
 

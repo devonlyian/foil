@@ -10,7 +10,7 @@ use std::{
 };
 
 use foil_project::{
-    session::{ChannelId, Param, Session},
+    session::{ChannelId, Param, Session, SourceInfo},
     time::{TempoMap, Time},
 };
 use rtrb::{Consumer, RingBuffer};
@@ -25,13 +25,22 @@ use crate::{
         MIDI_QUEUE_CAPACITY, MidiControl, MidiInputRoute, MidiInputSource, MidiMessage, MidiPacket,
         MidiPort, MidiRenderer, enqueue_keyboard,
     },
+    preview::{PreviewDisk, PreviewPhase, PreviewRequest, PreviewStatus},
     project::{self, SessionMix},
     recording::{
         BeatGrid, Capture, InputChoice, InputMeter, InputSetup, RecordingId, RecordingPlan,
         RecordingResult, RecordingRun, RecordingStatus, StopCause,
     },
-    render::{Coefficients, Gate, RenderLayout, RenderRecording, RenderSetup, Renderer, Signals},
+    render::{
+        Coefficients, EffectGraphs, Gate, RenderLayout, RenderRecording, RenderSetup, Renderer,
+        RoutedMix, Signals,
+    },
     resolve_output,
+    routing::{
+        AuEditorState, ChainStatus, EditorAction, EditorControl, EditorTag, EffectFailureKind,
+        EffectSlotState, EffectSlotStatus, Fault as FxFault, Processing, RoutingPlan,
+        Send as SendRoute,
+    },
     streaming::{DiskPipe, DiskPump, Prepared, ReadEnd, ReadRequest, is_prereading, pipes},
     ticks_at,
 };
@@ -70,8 +79,21 @@ pub struct EngineStatus {
     pub epoch: u64,
     pub panic_latched: bool,
     pub audition: Option<AuditionStatus>,
+    pub preview: Option<PreviewStatus>,
+    /// Invalidates pending file actions even when no preview stream is open.
+    pub preview_generation: u64,
     pub structure: Option<StructureKey>,
     pub track_ids: Arc<[u64]>,
+    pub return_ids: Arc<[foil_project::session::ChannelId]>,
+    pub effects: Arc<[ChainStatus]>,
+    pub effect_slots: Arc<[EffectSlotStatus]>,
+    pub au_editor_sequence: u64,
+    pub effects_latency_frames: u64,
+    pub effects_error: Option<Arc<str>>,
+    pub monitoring_mode: MonitoringMode,
+    pub processing_block_frames: Option<u32>,
+    pub low_latency_instruments: bool,
+    pub hardware_monitoring_unavailable: Option<Arc<str>>,
     pub position_ticks: u64,
     pub position_frames: Option<u64>,
     pub catalog: Arc<DeviceCatalog>,
@@ -134,10 +156,81 @@ fn state_for_gate(gate: Gate, panic: bool, consumed: bool) -> PlaybackState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MonitoringMode {
+    #[default]
+    Standard,
+    NativeDirect,
+    HardwareDirect,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct MonitoringSettings {
+    mode: MonitoringMode,
+    process_frames: Option<u32>,
+    instruments: bool,
+}
+
+impl MonitoringSettings {
+    fn effective(self, device_frames: u32) -> MonitoringMode {
+        if self.mode == MonitoringMode::NativeDirect && self.block(device_frames) > device_frames {
+            MonitoringMode::NativeDirect
+        } else {
+            MonitoringMode::Standard
+        }
+    }
+
+    fn block(self, device_frames: u32) -> u32 {
+        self.process_frames
+            .filter(|&frames| Self::valid_block(device_frames, frames))
+            .unwrap_or_else(|| {
+                if device_frames <= 2048 {
+                    device_frames * 2
+                } else {
+                    device_frames.min(4096)
+                }
+            })
+    }
+
+    fn valid_block(device_frames: u32, frames: u32) -> bool {
+        frames <= 4096
+            && device_frames != 0
+            && frames.is_multiple_of(device_frames)
+            && matches!(frames / device_frames, 1 | 2 | 4 | 8)
+    }
+}
+
+fn device_block(status: &EngineStatus) -> Option<u32> {
+    status
+        .observed_block_frames
+        .or(status.estimated_block_frames)
+        .or_else(|| match status.selected.as_ref()?.buffer {
+            crate::BufferChoice::Default => None,
+            crate::BufferChoice::Fixed(frames) => Some(frames),
+        })
+}
+
+#[derive(Default)]
+struct FxTelemetry {
+    latency: u64,
+    chains: Vec<Arc<FxFault>>,
+    exclusions: Vec<ChainStatus>,
+    error: Option<Arc<str>>,
+}
+
 enum InstallMode {
     Stop,
     Edit(Option<LoopRange>),
     Arrangement(Option<LoopRange>),
+    RetryEffects,
+}
+
+#[derive(Default)]
+struct EditorRequests {
+    pending: std::collections::VecDeque<EditorAction>,
+    serial: u64,
+    flush: Option<(u64, Vec<Arc<EditorControl>>)>,
+    error: Option<(u64, Arc<str>)>,
 }
 
 struct Arrangement {
@@ -148,10 +241,117 @@ struct Arrangement {
     media: Arc<HashSet<MediaKey>>,
     end_ticks: u64,
     controls: Arc<Coefficients>,
+    routing: Mutex<RoutingPlan>,
+    fx: Mutex<FxTelemetry>,
+    editor: Arc<Mutex<EditorRequests>>,
     prepared: Mutex<Option<Arc<Prepared>>>,
 }
 
 impl Arrangement {
+    fn prepare_fx(
+        &self,
+        rate_hz: u32,
+        device_frames: u32,
+        settings: MonitoringSettings,
+        manual: bool,
+        cancel: &crate::au::Cancellation,
+    ) -> Result<EffectGraphs, String> {
+        let quantum = settings.block(device_frames);
+        let routing = self
+            .routing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let result = (|| {
+            let playback =
+                RoutedMix::prepare(&routing, Processing::live(rate_hz, quantum, manual), cancel)?;
+            let native_monitor = settings.effective(device_frames) == MonitoringMode::NativeDirect;
+            let (native, exclusions) = if native_monitor {
+                let (plan, exclusions) = routing.native(rate_hz, device_frames, cancel)?;
+                (
+                    RoutedMix::prepare(
+                        &plan,
+                        Processing::live(rate_hz, device_frames, manual).direct(),
+                        cancel,
+                    )?,
+                    exclusions,
+                )
+            } else {
+                (None, Vec::new())
+            };
+            Ok::<_, String>((
+                EffectGraphs::new(playback, native, native_monitor, settings.instruments)?,
+                exclusions,
+            ))
+        })();
+        let mut telemetry = self.fx.lock().unwrap_or_else(|error| error.into_inner());
+        if cancel.cancelled() {
+            return Err(crate::au::Error::Cancelled.to_string());
+        }
+        match result {
+            Ok((graphs, exclusions)) => {
+                *telemetry = FxTelemetry {
+                    latency: graphs.latency(),
+                    exclusions,
+                    ..FxTelemetry::default()
+                };
+                telemetry.chains.extend(graphs.faults());
+                Ok(graphs)
+            }
+            Err(error) => {
+                telemetry.error = Some(error.as_str().into());
+                Err(error)
+            }
+        }
+    }
+
+    fn effects_empty(&self) -> bool {
+        self.routing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty()
+    }
+
+    fn editors(&self) -> Vec<Arc<EditorControl>> {
+        self.fx
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .chains
+            .iter()
+            .filter(|fault| fault.primary)
+            .filter_map(|fault| fault.editor.clone())
+            .collect()
+    }
+
+    fn sync_mirrors(&self, previous: &RoutingPlan, next: &RoutingPlan) -> Result<(), AudioError> {
+        let telemetry = self.fx.lock().unwrap_or_else(|error| error.into_inner());
+        for (a, b) in previous
+            .inserts()
+            .zip(next.inserts())
+            .filter(|(a, b)| a.unit.state() != b.unit.state())
+        {
+            for mirror in telemetry
+                .chains
+                .iter()
+                .filter(|fault| !fault.primary)
+                .filter_map(|fault| fault.editor.as_ref())
+                .filter(|editor| editor.contains(a.device))
+            {
+                mirror
+                    .submit(EditorAction::Restore(a.device, Arc::clone(b.unit.state())))
+                    .map_err(AudioError::Plan)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn latency(&self) -> u64 {
+        self.fx
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .latency
+    }
+
     fn prepare(&self, rate_hz: u32, wanted: impl Fn() -> bool) -> Option<Arc<Prepared>> {
         if let Some(plan) = self
             .prepared
@@ -184,6 +384,7 @@ struct Request {
     output: Option<Arc<OutputChoice>>,
     output_generation: u64,
     audition: Option<Arc<AuditionRequest>>,
+    preview: Option<PreviewRequest>,
     refresh: u64,
     input_refresh: u64,
     input_generation: u64,
@@ -193,6 +394,7 @@ struct Request {
     midi_refresh: u64,
     recording: Option<Arc<RecordingRequest>>,
     tempo_bpm: Option<u16>,
+    monitoring: MonitoringSettings,
     // This plan can replace the clip layout in a compatible stream, even if a
     // later transport request reaches the control thread before the edit does.
     clip_edit: bool,
@@ -288,6 +490,11 @@ impl Client {
         }
     }
 
+    fn cancel_preview(&mut self) {
+        self.signals.preview.advance();
+        self.request.preview = None;
+    }
+
     fn position(&self) -> u64 {
         if self.request.audition.is_some() {
             return self.request.anchor.resolve(&self.signals);
@@ -376,8 +583,13 @@ impl Client {
         opener: Arc<dyn SourceOpener>,
         mode: InstallMode,
     ) -> Result<(), AudioError> {
+        let same_fx = self.mix.routing.same_graph(&plan.mix.routing);
         let clip_edit = matches!(mode, InstallMode::Edit(_));
-        let arrangement_edit = matches!(mode, InstallMode::Arrangement(_));
+        let retry_effects = matches!(mode, InstallMode::RetryEffects);
+        let arrangement_edit = matches!(
+            mode,
+            InstallMode::Arrangement(_) | InstallMode::RetryEffects
+        );
         let old = self.request.plan.as_ref();
         if arrangement_edit && !old.is_some_and(|old| old.structure.origin == plan.structure.origin)
         {
@@ -392,21 +604,22 @@ impl Client {
             return Err(AudioError::ArrangementMonitoring);
         }
         if clip_edit
-            && !old.is_some_and(|old| {
-                old.structure.origin == plan.structure.origin
-                    && TrackPlan::same_layout(&old.tracks, &plan.tracks)
-            })
+            && (!same_fx
+                || !old.is_some_and(|old| {
+                    old.structure.origin == plan.structure.origin
+                        && TrackPlan::same_layout(&old.tracks, &plan.tracks)
+                }))
         {
             return Err(AudioError::Plan(
                 "Clip edits require the same project and tracks.",
             ));
         }
-        if old.is_some_and(|old| old.structure == plan.structure) {
+        if !retry_effects && same_fx && old.is_some_and(|old| old.structure == plan.structure) {
             return self.sync_mix(&plan.mix, None);
         }
         let (end_ticks, media) = validate_plan(&plan)?;
         let mut loop_range = match mode {
-            InstallMode::Stop => self.request.loop_range.clone(),
+            InstallMode::Stop | InstallMode::RetryEffects => self.request.loop_range.clone(),
             InstallMode::Edit(range) | InstallMode::Arrangement(range) => range,
         };
         if end_ticks == 0 {
@@ -432,6 +645,7 @@ impl Client {
                     Arc::new(RenderLayout {
                         id: self.layout_generation,
                         tracks: Arc::clone(&track_ids),
+                        returns: plan.mix.routing.returns.iter().map(|bus| bus.id).collect(),
                         ..RenderLayout::default()
                     }),
                 )
@@ -445,6 +659,23 @@ impl Client {
             media: Arc::new(media),
             end_ticks,
             controls: Arc::new(controls),
+            routing: Mutex::new(plan.mix.routing.clone()),
+            editor: old
+                .filter(|_| clip_edit)
+                .map_or_else(Arc::default, |old| Arc::clone(&old.editor)),
+            fx: Mutex::new(if clip_edit {
+                old.map_or_else(FxTelemetry::default, |old| {
+                    let old = old.fx.lock().unwrap_or_else(|error| error.into_inner());
+                    FxTelemetry {
+                        latency: old.latency,
+                        chains: old.chains.clone(),
+                        exclusions: old.exclusions.clone(),
+                        error: old.error.clone(),
+                    }
+                })
+            } else {
+                FxTelemetry::default()
+            }),
             prepared: Mutex::default(),
         });
 
@@ -520,7 +751,53 @@ impl Client {
             self.mix.clip_gains_db.len(),
             live,
         )?;
+        let changed_graph = !self.mix.routing.same_graph(&mix.routing);
+        if changed_graph {
+            let editors = plan.editors();
+            if self
+                .mix
+                .routing
+                .editor_state_only(&mix.routing, |device, bytes| {
+                    editors
+                        .iter()
+                        .any(|editor| editor.already_applied(device, bytes))
+                })
+            {
+                plan.sync_mirrors(&self.mix.routing, &mix.routing)?;
+                plan.routing
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone_from(&mix.routing);
+            } else {
+                let opener = Arc::clone(&plan.opener);
+                let tracks = plan.tracks.clone();
+                self.set_plan(
+                    ProjectPlan {
+                        structure: mix.structure,
+                        tracks,
+                        mix: mix.clone(),
+                    },
+                    opener,
+                    InstallMode::Arrangement(self.request.loop_range.clone()),
+                )?;
+                return self.sync_preview(live);
+            }
+        }
         plan.controls.publish(&self.mix, self.live, mix, live);
+        if changed_graph {
+            self.mix.routing.clone_from(&mix.routing);
+        } else {
+            for (before, after) in self
+                .mix
+                .routing
+                .returns
+                .iter_mut()
+                .zip(&mix.routing.returns)
+            {
+                before.mix = after.mix;
+            }
+            self.mix.routing.sends.copy_from_slice(&mix.routing.sends);
+        }
         if self.mix.tracks != mix.tracks {
             self.mix.tracks.copy_from_slice(&mix.tracks);
         }
@@ -534,7 +811,7 @@ impl Client {
 
     fn sync_preview(&mut self, live: Option<(MixSlot, f32)>) -> Result<(), AudioError> {
         let plan = self.request.plan.as_ref().ok_or(AudioError::Empty)?;
-        if !live_valid(live, self.mix.tracks.len(), self.mix.clip_gains_db.len()) {
+        if !live_valid(live, &self.mix) {
             return Err(AudioError::Plan(
                 "The live adjustment is outside its supported range.",
             ));
@@ -633,15 +910,29 @@ fn valid_loop(range: &LoopRange, end_ticks: u64) -> bool {
 fn gain_valid(db: f32) -> bool {
     (-48.0..=6.0).contains(&db)
 }
+fn validate_preview_gain(db: f32) -> Result<(), AudioError> {
+    if (-60.0..=6.0).contains(&db) {
+        Ok(())
+    } else {
+        Err(AudioError::Plan(
+            "Preview level must be between −60 and +6 dB.",
+        ))
+    }
+}
+
 fn pan_valid(pan: f32) -> bool {
     (-100.0..=100.0).contains(&pan)
 }
 
-fn live_valid(live: Option<(MixSlot, f32)>, tracks: usize, clips: usize) -> bool {
+fn live_valid(live: Option<(MixSlot, f32)>, mix: &MixState) -> bool {
     live.is_none_or(|(slot, value)| match slot {
-        MixSlot::TrackGain(i) => i < tracks && gain_valid(value),
-        MixSlot::TrackPan(i) => i < tracks && pan_valid(value),
-        MixSlot::ClipGain(i) => i < clips && gain_valid(value),
+        MixSlot::TrackGain(i) => i < mix.tracks.len() && gain_valid(value),
+        MixSlot::TrackPan(i) => i < mix.tracks.len() && pan_valid(value),
+        MixSlot::ClipGain(i) => i < mix.clip_gains_db.len() && gain_valid(value),
+        MixSlot::SendLevel(i) => i < mix.routing.sends.len() && SendRoute::level_valid(value),
+        MixSlot::SendPan(i) => i < mix.routing.sends.len() && pan_valid(value),
+        MixSlot::ReturnGain(i) => i < mix.routing.returns.len() && gain_valid(value),
+        MixSlot::ReturnPan(i) => i < mix.routing.returns.len() && pan_valid(value),
         MixSlot::MasterGain => gain_valid(value),
         MixSlot::MasterBalance => pan_valid(value),
     })
@@ -660,7 +951,18 @@ fn validate_mix(
             "Mix slots do not match the current project structure.",
         ));
     }
-    if !live_valid(live, tracks, clips)
+    if !live_valid(live, mix)
+        || !mix.routing.valid(tracks)
+        || mix
+            .routing
+            .returns
+            .iter()
+            .any(|bus| !gain_valid(bus.mix.gain_db) || !pan_valid(bus.mix.pan_percent))
+        || mix
+            .routing
+            .sends
+            .iter()
+            .any(|send| !SendRoute::level_valid(send.level_db) || !pan_valid(send.pan))
         || !gain_valid(mix.master.gain_db)
         || !pan_valid(mix.master.balance_percent)
         || mix
@@ -786,17 +1088,19 @@ fn read_request(
     let rate_hz = plan.rate_hz;
     if let Some(recording) = &request.recording {
         let schedule = &recording.run.schedule;
+        let delay = arrangement.latency();
         return ReadRequest {
             epoch: request.epoch,
             plan,
+            routing: None,
             opener: Arc::clone(&arrangement.opener),
             at: schedule.start_frame(),
             loop_range: schedule.loop_range(),
             repeat_short: false,
             tempo_bpm: request.tempo_bpm,
-            end: schedule
-                .stop_frame()
-                .map_or(ReadEnd::OpenEnded, ReadEnd::Until),
+            end: schedule.stop_frame().map_or(ReadEnd::OpenEnded, |end| {
+                ReadEnd::Until(end.saturating_add(delay))
+            }),
         };
     }
     let at = frame_at(position_ticks, rate_hz).min(plan.end);
@@ -807,15 +1111,21 @@ fn read_request(
         repeat_short = b.saturating_sub(a) < crate::streaming::PAGE_FRAMES as u64;
         (a < b).then_some(a..b)
     });
+    let end = if arrangement.latency() == 0 {
+        ReadEnd::Song
+    } else {
+        ReadEnd::Until(plan.end.saturating_add(arrangement.latency()))
+    };
     ReadRequest {
         epoch: request.epoch,
         plan,
+        routing: None,
         opener: Arc::clone(&arrangement.opener),
         at,
         loop_range,
         repeat_short,
         tempo_bpm: request.tempo_bpm,
-        end: ReadEnd::Song,
+        end,
     }
 }
 
@@ -872,34 +1182,122 @@ struct DiskUpdate {
     pipe: Option<Option<DiskPipe>>,
     request: Option<Option<DiskRead>>,
     swap: Option<PrepareSwap>,
+    fx: Option<PrepareEffects>,
     ready_swap: Option<ReadRequest>,
     retain: Option<Retain>,
     shutdown: bool,
 }
 
+type EffectsResult = Arc<Mutex<Option<Result<EffectGraphs, String>>>>;
+
+struct PrepareEffects {
+    arrangement: Arc<Arrangement>,
+    rate_hz: u32,
+    device_frames: u32,
+    monitoring: MonitoringSettings,
+    manual: bool,
+    cancel: crate::au::Cancellation,
+    result: EffectsResult,
+}
+
+impl PrepareEffects {
+    fn prepare(self) {
+        if self.cancel.cancelled() {
+            return;
+        }
+        let result = self.arrangement.prepare_fx(
+            self.rate_hz,
+            self.device_frames,
+            self.monitoring,
+            self.manual,
+            &self.cancel,
+        );
+        *self
+            .result
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(result);
+    }
+}
+
 struct PrepareSwap {
     request: Request,
     arrangement: Arc<Arrangement>,
+    previous: Option<Arc<Arrangement>>,
     rate_hz: u32,
+    device_frames: u32,
+    manual: bool,
+    cancel: crate::au::Cancellation,
 }
 
 impl PrepareSwap {
     fn prepare(self, signals: &Signals) -> Option<ReadRequest> {
         let wanted = || {
-            signals.can_read(self.request.epoch)
+            !self.cancel.cancelled()
+                && signals.can_read(self.request.epoch)
                 && signals.arrangement.load(Acquire) == self.arrangement.controls.layout.id
         };
         if !wanted() {
             return None;
         }
         let plan = self.arrangement.prepare(self.rate_hz, wanted)?;
-        wanted().then(|| read_request(&self.request, &self.arrangement, plan, 0))
+        let routing = match prepare_fx_change(
+            &self.arrangement,
+            self.previous.as_deref(),
+            self.rate_hz,
+            self.device_frames,
+            self.request.monitoring,
+            self.manual,
+            &self.cancel,
+        ) {
+            Ok(routing) => routing,
+            Err(_) => {
+                if wanted()
+                    && signals
+                        .arrangement
+                        .compare_exchange(
+                            self.arrangement.controls.layout.id,
+                            self.previous
+                                .as_ref()
+                                .map_or(0, |plan| plan.controls.layout.id),
+                            AcqRel,
+                            Acquire,
+                        )
+                        .is_ok()
+                    && signals.state() == (self.request.epoch, Gate::Waiting)
+                {
+                    signals.transition(self.request.epoch, Gate::Waiting, Gate::Ended);
+                }
+                return None;
+            }
+        };
+        wanted().then(|| {
+            let mut read = read_request(&self.request, &self.arrangement, plan, 0);
+            read.routing = routing;
+            read
+        })
     }
+}
+
+fn prepare_fx_change(
+    plan: &Arrangement,
+    previous: Option<&Arrangement>,
+    rate_hz: u32,
+    device_frames: u32,
+    settings: MonitoringSettings,
+    manual: bool,
+    cancel: &crate::au::Cancellation,
+) -> Result<Option<EffectGraphs>, String> {
+    if previous.is_some_and(|old| old.controls.layout.id == plan.controls.layout.id) {
+        return Ok(None);
+    }
+    plan.prepare_fx(rate_hz, device_frames, settings, manual, cancel)
+        .map(Some)
 }
 
 #[derive(Default)]
 struct PrepUpdate {
     swap: Option<PrepareSwap>,
+    fx: Option<PrepareEffects>,
     stop: bool,
 }
 
@@ -946,6 +1344,9 @@ fn disk_main(
         }
         if let Some(swap) = update.swap.take() {
             preparation.publish(|update| update.swap = Some(swap));
+        }
+        if let Some(fx) = update.fx.take() {
+            preparation.publish(|update| update.fx = Some(fx));
         }
         update.apply(&mut disk);
         match disk.pump() {
@@ -1017,7 +1418,123 @@ impl AudioEngine {
     }
 
     pub fn set_project(&mut self, session: &Session) -> Result<(), AudioError> {
+        self.stop_preview();
         self.install_project(session, InstallMode::Stop)
+    }
+
+    /// Auditions a checked WAV on the selected output, without moving the song cursor.
+    pub fn start_preview(
+        &mut self,
+        source: SourceInfo,
+        looping: bool,
+        gain_db: f32,
+    ) -> Result<(), AudioError> {
+        self.require_no_recording()?;
+        let signals = &self.client.signals;
+        let request = &self.client.request;
+        if signals.panic.load(Acquire) {
+            return Err(AudioError::Plan("Resume output before previewing files."));
+        }
+        if signals.shutdown.load(Acquire) {
+            return Err(AudioError::Plan("The audio output is closing."));
+        }
+        if request.audition.is_some() {
+            return Err(AudioError::Plan(
+                "Close the A/B comparison before previewing files.",
+            ));
+        }
+        if signals.output_generation.load(Acquire) != request.output_generation {
+            return Err(AudioError::Plan(
+                "Wait for the selected audio output before previewing files.",
+            ));
+        }
+        validate_preview_gain(gain_db)?;
+        Time::from_frames(source.total_frames(), source.rate_hz())?;
+        let latest = self
+            .client
+            .latest
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let choice = request
+            .output
+            .as_deref()
+            .or(latest.selected.as_ref())
+            .ok_or(AudioError::Plan(
+                "Select an audio output before previewing files.",
+            ))?;
+        if latest.epoch == request.epoch
+            && latest.state == PlaybackState::Fault
+            && latest.actual.is_none()
+        {
+            return Err(AudioError::Plan(
+                "Retry the selected audio output before previewing files.",
+            ));
+        }
+        let rate_hz = resolve_output(&latest.catalog, choice)?.choice.rate_hz;
+        drop(latest);
+        let generation = signals.preview.advance();
+        signals.preview.set_gain(gain_db);
+        self.client.request.preview = Some(PreviewRequest {
+            generation,
+            source: Arc::new(source),
+            rate_hz,
+            start: Time::ZERO,
+            looping,
+            playing: true,
+        });
+        self.publish();
+        Ok(())
+    }
+
+    /// Moves only the file cursor. Seeking an ended preview does not restart it.
+    pub fn seek_preview(&mut self, at: Time) -> Result<(), AudioError> {
+        let status = self
+            .poll()
+            .preview
+            .ok_or(AudioError::Plan("No file preview is open."))?;
+        let request = self
+            .client
+            .request
+            .preview
+            .as_mut()
+            .ok_or(AudioError::Plan("No file preview is open."))?;
+        let duration = Time::from_frames(request.source.total_frames(), request.source.rate_hz())?;
+        request.start = at.min(duration);
+        request.playing = status.is_active();
+        request.generation = self.client.signals.preview.advance();
+        self.publish();
+        Ok(())
+    }
+
+    /// Adjusts the preview output only; the song mix and current file position are unchanged.
+    pub fn set_preview(&mut self, looping: bool, gain_db: f32) -> Result<(), AudioError> {
+        validate_preview_gain(gain_db)?;
+        let status = self
+            .poll()
+            .preview
+            .ok_or(AudioError::Plan("No file preview is open."))?;
+        let request = self
+            .client
+            .request
+            .preview
+            .as_mut()
+            .ok_or(AudioError::Plan("No file preview is open."))?;
+        if request.looping != looping {
+            request.looping = looping;
+            request.start = status.position();
+            request.playing = status.is_active();
+            request.generation = self.client.signals.preview.advance();
+            self.publish();
+        }
+        self.client.signals.preview.set_gain(gain_db);
+        Ok(())
+    }
+
+    pub fn stop_preview(&mut self) {
+        if self.client.request.preview.is_some() {
+            self.client.cancel_preview();
+            self.publish();
+        }
     }
 
     /// Installs a clip-only change and its updated loop without changing the output selection.
@@ -1144,12 +1661,139 @@ impl AudioEngine {
             return self.client.sync_preview(live);
         }
         binding.read_values(session);
+        let graph_change = !binding.mix.routing.same_graph(&self.client.mix.routing);
         self.client.sync_mix(&binding.mix, live)?;
         binding.revision = session.revision();
+        if let Some(plan) = &self.client.request.plan {
+            for editor in plan.editors() {
+                editor.update_revision(binding.revision);
+            }
+        }
         if self.client.request.audition.is_some() {
             self.stop();
+        } else if graph_change {
+            self.publish();
         }
         Ok(())
+    }
+
+    /// Schedules the native editor on the current playback instance, without opening audio I/O.
+    pub fn open_au_editor(
+        &mut self,
+        device: foil_project::session::DeviceId,
+        revision: u64,
+    ) -> Result<(), AudioError> {
+        self.require_no_recording()?;
+        if self
+            .session_mix
+            .as_ref()
+            .is_some_and(|binding| binding.revision != revision)
+        {
+            return Err(AudioError::Plan(
+                "The project changed before the Audio Unit editor could open.",
+            ));
+        }
+        let plan = self.client.request.plan.as_ref().ok_or(AudioError::Empty)?;
+        let routing = plan
+            .routing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !routing
+            .inserts()
+            .any(|insert| insert.device == device && !insert.bypassed)
+        {
+            return Err(AudioError::Plan(
+                "Enable the Audio Unit before opening its editor.",
+            ));
+        }
+        drop(routing);
+        let tag = EditorTag {
+            origin: plan.structure.origin,
+            revision,
+        };
+        self.submit_au_editor(EditorAction::Open(device, tag))
+    }
+
+    pub fn close_au_editor(
+        &mut self,
+        device: foil_project::session::DeviceId,
+    ) -> Result<(), AudioError> {
+        self.submit_au_editor(EditorAction::Close(device))
+    }
+
+    fn submit_au_editor(&mut self, action: EditorAction) -> Result<(), AudioError> {
+        let plan = self.client.request.plan.as_ref().ok_or(AudioError::Empty)?;
+        let mut commands = plan
+            .editor
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if commands.pending.len() >= MAX_TRACKS {
+            return Err(AudioError::Plan(
+                "Audio Unit editor commands are busy. Try again.",
+            ));
+        }
+        commands.pending.push_back(action);
+        drop(commands);
+        self.mailbox.wake();
+        Ok(())
+    }
+
+    pub fn drain_au_state_events(&mut self) -> Vec<AuEditorState> {
+        let mut events = Vec::new();
+        if let Some(plan) = &self.client.request.plan {
+            for editor in plan.editors() {
+                editor.drain(&mut events);
+            }
+        }
+        events
+    }
+
+    /// Request a terminal gesture flush; publication must wait for `poll_au_editor_flush`.
+    pub fn request_au_editor_flush(&mut self) -> Result<u64, AudioError> {
+        let plan = self.client.request.plan.as_ref().ok_or(AudioError::Empty)?;
+        let mut commands = plan
+            .editor
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if commands.pending.len() >= MAX_TRACKS {
+            return Err(AudioError::Plan(
+                "Audio Unit editor commands are busy. Try again.",
+            ));
+        }
+        commands.serial += 1;
+        let serial = commands.serial;
+        commands.pending.push_back(EditorAction::Flush(serial));
+        drop(commands);
+        self.mailbox.wake();
+        Ok(serial)
+    }
+
+    pub fn poll_au_editor_flush(&self, serial: u64) -> Result<bool, AudioError> {
+        let plan = self.client.request.plan.as_ref().ok_or(AudioError::Empty)?;
+        let commands = plan
+            .editor
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some((failed, reason)) = &commands.error
+            && *failed == serial
+        {
+            return Err(AudioError::Effects(reason.to_string()));
+        }
+        let Some((submitted, editors)) = &commands.flush else {
+            return Ok(false);
+        };
+        if *submitted != serial {
+            return Ok(false);
+        }
+        let mut complete = true;
+        for editor in editors {
+            match editor.flush(serial) {
+                Some(Err(reason)) => return Err(AudioError::Effects(reason.to_string())),
+                Some(Ok(())) => {}
+                None => complete = false,
+            }
+        }
+        Ok(complete)
     }
 
     /// Revalidates a failed playback attempt from the stopped frame without changing the selection.
@@ -1160,6 +1804,31 @@ impl AudioEngine {
             self.stop();
             self.refresh_outputs();
             return Ok(());
+        }
+        let retry_effects = self
+            .client
+            .latest
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .effects_error
+            .is_some()
+            || self.client.request.plan.as_ref().is_some_and(|plan| {
+                plan.fx
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .chains
+                    .iter()
+                    .any(|chain| chain.is_stopped())
+            });
+        if retry_effects && let Some(plan) = &self.client.request.plan {
+            let retry = ProjectPlan {
+                structure: plan.structure,
+                tracks: plan.tracks.clone(),
+                mix: self.client.mix.clone(),
+            };
+            let opener = Arc::clone(&plan.opener);
+            self.client
+                .set_plan(retry, opener, InstallMode::RetryEffects)?;
         }
         if self.client.signals.state().1 == Gate::Fault {
             self.client.play()?;
@@ -1272,6 +1941,48 @@ impl AudioEngine {
         self.client.signals.midi.clear();
     }
 
+    /// Selects the processing policy without enabling, arming or requesting access to any input.
+    pub fn set_monitoring_mode(
+        &mut self,
+        mode: MonitoringMode,
+        process_frames: u32,
+        instruments: bool,
+    ) -> Result<(), AudioError> {
+        self.require_no_recording()?;
+        let status = self.poll();
+        let device_frames = device_block(&status).ok_or(AudioError::Plan(
+            "Select an output with a known device buffer before changing monitoring processing.",
+        ))?;
+        if !MonitoringSettings::valid_block(device_frames, process_frames) {
+            return Err(AudioError::Plan(
+                "The processing block must be one, two, four or eight device blocks and no larger than 4096 frames.",
+            ));
+        }
+        if mode == MonitoringMode::NativeDirect && process_frames <= device_frames {
+            return Err(AudioError::Plan(
+                "Native Direct requires a processing block larger than the device block.",
+            ));
+        }
+        if mode == MonitoringMode::HardwareDirect {
+            return Err(AudioError::Plan(
+                "Hardware Direct is not safe on the selected device. Use Native Direct.",
+            ));
+        }
+        let settings = MonitoringSettings {
+            mode,
+            process_frames: Some(process_frames),
+            instruments,
+        };
+        if self.client.request.monitoring != settings {
+            let playing = self.client.is_playing();
+            let at = self.client.close_at_position();
+            self.client.request.monitoring = settings;
+            self.client.change(at, playing);
+            self.publish();
+        }
+        Ok(())
+    }
+
     /// Commits an exact device/rate/buffer. Rejected choices leave the previous stream unchanged.
     /// Changing it stops playback without opening a stream until the next Play.
     pub fn select_output(&mut self, choice: OutputChoice) -> Result<(), AudioError> {
@@ -1292,9 +2003,11 @@ impl AudioEngine {
             return Ok(());
         }
         drop(latest);
+        self.client.cancel_preview();
         self.clear_midi_notes();
         self.client.stop();
         self.client.request.output = Some(Arc::new(choice));
+        self.client.request.monitoring = MonitoringSettings::default();
         self.client.request.output_generation += 1;
         self.client.signals.monitor_mask.set([0; 2]);
         self.client.request.input_generation += 1;
@@ -1304,6 +2017,7 @@ impl AudioEngine {
 
     pub fn panic_output(&self) {
         self.client.panic_output();
+        self.client.signals.preview.advance();
         self.clear_midi_notes();
         self.client.signals.monitor_mask.set([0; 2]);
         if let Some(recording) = &self.client.request.recording {
@@ -1346,6 +2060,7 @@ impl AudioEngine {
         let latest_epoch = result.epoch;
         let latest_structure = result.structure;
         let mut latest_ids = None;
+        let mut latest_returns = None;
         if result.epoch != request.epoch {
             let reuse_output = latest_structure
                 .is_some_and(|structure| request.reuses_structure(structure, &result.track_ids));
@@ -1357,6 +2072,12 @@ impl AudioEngine {
                     .plan
                     .as_ref()
                     .map_or_else(Arc::default, |plan| Arc::clone(&plan.track_ids)),
+            ));
+            latest_returns = Some(std::mem::replace(
+                &mut result.return_ids,
+                request.plan.as_ref().map_or_else(Arc::default, |plan| {
+                    Arc::clone(&plan.controls.layout.returns)
+                }),
             ));
             result.last_error = request.edit_fault.clone();
             result.state = if result.last_error.is_some() {
@@ -1397,6 +2118,19 @@ impl AudioEngine {
             }
         }
         result.panic_latched = self.client.signals.panic.load(Acquire);
+        let preview_generation = self.client.signals.preview.generation();
+        result.preview_generation = preview_generation;
+        result.preview = request
+            .preview
+            .as_ref()
+            .filter(|preview| preview.generation == preview_generation && !result.panic_latched)
+            .map(|preview| {
+                result
+                    .preview
+                    .take()
+                    .filter(|status| status.generation == preview.generation)
+                    .unwrap_or_else(|| preview.status())
+            });
         result.audition =
             audition::status(request, &self.client.signals, result.last_error.clone());
         if result.audition.is_some() {
@@ -1409,6 +2143,7 @@ impl AudioEngine {
                     frame,
                     latest_structure,
                     latest_ids.as_deref().unwrap_or(&result.track_ids),
+                    latest_returns.as_deref().unwrap_or(&result.return_ids),
                     &result,
                 )
             });
@@ -1442,6 +2177,7 @@ impl AudioEngine {
 
     pub fn shutdown(&self) {
         self.client.signals.shutdown.store(true, Release);
+        self.client.signals.preview.advance();
         self.clear_midi_notes();
         self.client.signals.close();
         if let Some(recording) = &self.client.request.recording {
@@ -1483,6 +2219,7 @@ fn rebase_meter(
     frame: MeterFrame,
     structure: Option<StructureKey>,
     ids: &[u64],
+    returns: &[foil_project::session::ChannelId],
     status: &EngineStatus,
 ) -> Option<MeterFrame> {
     if frame.epoch == status.epoch && structure == status.structure && !status.panic_latched {
@@ -1497,6 +2234,7 @@ fn rebase_meter(
     let mut rebased = MeterFrame {
         epoch: status.epoch,
         track_count: status.track_ids.len(),
+        return_count: status.return_ids.len(),
         ..MeterFrame::default()
     };
     for (slot, id) in status.track_ids.iter().enumerate() {
@@ -1507,6 +2245,16 @@ fn rebase_meter(
         };
         if let Some(reading) = old.and_then(|index| frame.tracks().get(index)) {
             rebased.readings[slot].overload_serial = reading.overload_serial;
+            rebased.serial = rebased.serial.max(reading.overload_serial);
+        }
+    }
+    for (slot, id) in status.return_ids.iter().enumerate() {
+        if let Some(reading) = returns
+            .iter()
+            .position(|old| old == id)
+            .and_then(|index| frame.returns().get(index))
+        {
+            rebased.returns[slot].overload_serial = reading.overload_serial;
             rebased.serial = rebased.serial.max(reading.overload_serial);
         }
     }
@@ -1590,6 +2338,45 @@ struct ActiveStream<S> {
     config: OutputConfig,
     meters: Consumer<MeterFrame>,
     heartbeat: Heartbeat,
+    preview: PreviewDisk,
+    monitoring: MonitoringSettings,
+}
+
+struct IdleEffects {
+    arrangement: Arc<Arrangement>,
+    output: OutputChoice,
+    monitoring: MonitoringSettings,
+    graphs: EffectGraphs,
+}
+
+struct Preparing {
+    epoch: u64,
+    layout: u64,
+    cancel: crate::au::Cancellation,
+}
+
+impl Drop for Preparing {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+struct OpenStream {
+    arrangement: Option<Arc<Arrangement>>,
+    config: OutputConfig,
+    recording: Option<RenderRecording>,
+    read: Option<DiskRead>,
+}
+
+enum EffectsDestination {
+    Open(Box<OpenStream>),
+    Read(ReadRequest),
+    Idle(OutputChoice),
+}
+
+struct PendingEffects {
+    result: EffectsResult,
+    destination: EffectsDestination,
 }
 
 struct Control<B: OutputBackend + InputBackend> {
@@ -1600,6 +2387,10 @@ struct Control<B: OutputBackend + InputBackend> {
     disk: Arc<Mailbox<DiskUpdate>>,
     status: EngineStatus,
     active: Option<ActiveStream<B::Stream>>,
+    idle_effects: Option<IdleEffects>,
+    preparing: Option<Preparing>,
+    pending_effects: Option<PendingEffects>,
+    editor_error: Option<(u64, Arc<str>)>,
     active_input: Option<DeviceStream<B::InputStream>>,
     midi: MidiControl,
     input_connection: Option<InputConnection>,
@@ -1611,6 +2402,7 @@ struct Control<B: OutputBackend + InputBackend> {
     last_recording: Option<RecordingId>,
     closing_meter: Option<MeterFrame>,
     meter_notice_pending: bool,
+    preview_notice_pending: bool,
     xruns_closed: u64,
     epoch: Option<u64>,
     scheduled: Option<u64>,
@@ -1618,6 +2410,8 @@ struct Control<B: OutputBackend + InputBackend> {
     last_input_refresh: Option<u64>,
     cache_scope: Option<(StructureKey, Option<u32>)>,
     last_notice: Instant,
+    play_through_scope: Option<(Option<crate::DeviceId>, Option<crate::DeviceId>)>,
+    last_device_block: Option<(OutputChoice, u32)>,
 }
 
 impl<B: OutputBackend + InputBackend> Control<B> {
@@ -1631,6 +2425,8 @@ impl<B: OutputBackend + InputBackend> Control<B> {
     ) -> Self {
         Self {
             last_notice: backend.now(),
+            play_through_scope: None,
+            last_device_block: None,
             backend,
             signals,
             latest,
@@ -1638,6 +2434,10 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             disk,
             status: EngineStatus::default(),
             active: None,
+            idle_effects: None,
+            preparing: None,
+            pending_effects: None,
+            editor_error: None,
             active_input: None,
             midi: MidiControl::new(midi_input),
             input_connection: None,
@@ -1649,6 +2449,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             last_recording: None,
             closing_meter: None,
             meter_notice_pending: false,
+            preview_notice_pending: false,
             xruns_closed: 0,
             epoch: None,
             scheduled: None,
@@ -1669,12 +2470,18 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 let layout = &arrangement.controls.layout;
                 layout
                     .overloads
-                    .take(self.status.epoch, layout.id, arrangement.track_ids.len())
+                    .take(
+                        self.status.epoch,
+                        layout.id,
+                        arrangement.track_ids.len(),
+                        layout.returns.len(),
+                    )
                     .and_then(|frame| {
                         rebase_meter(
                             frame,
                             Some(arrangement.structure),
                             &arrangement.track_ids,
+                            &layout.returns,
                             &self.status,
                         )
                     })
@@ -1750,7 +2557,13 @@ impl<B: OutputBackend + InputBackend> Control<B> {
     fn emit(&mut self, meter: Option<MeterFrame>) {
         let mut latest = self.latest.lock().unwrap_or_else(|err| err.into_inner());
         let pending = latest.meters.take().and_then(|frame| {
-            rebase_meter(frame, latest.structure, &latest.track_ids, &self.status)
+            rebase_meter(
+                frame,
+                latest.structure,
+                &latest.track_ids,
+                &latest.return_ids,
+                &self.status,
+            )
         });
         let audition_notice = |status: &EngineStatus| {
             status
@@ -1760,6 +2573,15 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         };
         let immediate = latest.epoch != self.status.epoch
             || audition_notice(&latest) != audition_notice(&self.status)
+            || latest
+                .preview
+                .as_ref()
+                .map(|preview| (preview.generation, preview.phase))
+                != self
+                    .status
+                    .preview
+                    .as_ref()
+                    .map(|preview| (preview.generation, preview.phase))
             || latest.state != self.status.state
             || latest.structure != self.status.structure
             || latest.panic_latched != self.status.panic_latched
@@ -1777,6 +2599,11 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             || latest.actual_input != self.status.actual_input
             || latest.selected_input != self.status.selected_input
             || latest.monitoring != self.status.monitoring
+            || latest.monitoring_mode != self.status.monitoring_mode
+            || latest.effects != self.status.effects
+            || latest.effect_slots != self.status.effect_slots
+            || latest.au_editor_sequence != self.status.au_editor_sequence
+            || latest.effects_error != self.status.effects_error
             || latest.recording.id != self.status.recording.id
             || latest.recording.phase != self.status.recording.phase
             || latest.recording.directory != self.status.recording.directory
@@ -1788,14 +2615,21 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             || latest.dropouts != self.status.dropouts
             || latest.realtime_denied != self.status.realtime_denied;
         self.meter_notice_pending |= meter.is_some();
+        self.preview_notice_pending |= latest.preview != self.status.preview;
         let now = self.backend.now();
         let changed = immediate
             || (now.duration_since(self.last_notice) >= Duration::from_millis(33)
-                && (*latest != self.status || self.meter_notice_pending));
+                && (*latest != self.status
+                    || self.meter_notice_pending
+                    || self.preview_notice_pending));
         if changed {
             self.last_notice = now;
             self.meter_notice_pending = false;
+            self.preview_notice_pending = false;
             latest.clone_from(&self.status);
+        } else if self.preview_notice_pending {
+            // Seeking and loop changes use the last consumed frame even between UI notices.
+            latest.preview.clone_from(&self.status.preview);
         }
         latest.meters = match (pending, meter) {
             (Some(mut previous), Some(next)) => {
@@ -1824,6 +2658,23 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             self.status.catalog = Arc::new(catalog);
             self.last_refresh = Some(sequence);
             let epoch = self.status.epoch;
+            if self
+                .status
+                .preview
+                .as_ref()
+                .is_some_and(PreviewStatus::is_active)
+                && self.active.as_ref().is_some_and(|active| {
+                    resolve_output(&self.status.catalog, &active.config.choice).is_err()
+                })
+            {
+                let error = Arc::<str>::from("The selected audio output is no longer available.");
+                if let Some(preview) = &mut self.status.preview {
+                    preview.phase = PreviewPhase::Fault;
+                    preview.error = Some(Arc::clone(&error));
+                }
+                self.fault(epoch, error);
+                self.close_stream();
+            }
             if epoch != 0
                 && self.signals.audition_epoch.load(Acquire) == epoch
                 && self.active.as_ref().is_some_and(|active| {
@@ -1884,8 +2735,70 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         recording: Option<RenderRecording>,
         read: Option<DiskRead>,
     ) -> Result<(), String> {
+        let mut graphs = EffectGraphs::default();
+        if let Some(plan) = &arrangement {
+            let device_frames = self.device_frames(&config.choice);
+            if self.idle_effects.as_ref().is_some_and(|idle| {
+                Arc::ptr_eq(&idle.arrangement, plan)
+                    && idle.output == config.choice
+                    && idle.monitoring == request.monitoring
+            }) {
+                if let Some(idle) = self.idle_effects.take() {
+                    graphs = idle.graphs;
+                }
+            } else if plan.effects_empty() {
+                graphs = EffectGraphs::new(
+                    None,
+                    None,
+                    request.monitoring.effective(device_frames) == MonitoringMode::NativeDirect,
+                    request.monitoring.instruments,
+                )?;
+            } else {
+                let plan = Arc::clone(plan);
+                let rate_hz = config.choice.rate_hz;
+                let open = OpenStream {
+                    arrangement,
+                    config,
+                    recording,
+                    read,
+                };
+                self.queue_effects(
+                    request,
+                    plan,
+                    rate_hz,
+                    device_frames,
+                    EffectsDestination::Open(Box::new(open)),
+                );
+                return Ok(());
+            }
+        }
+        self.finish_open_stream(
+            request,
+            OpenStream {
+                arrangement,
+                config,
+                recording,
+                read,
+            },
+            graphs,
+        )
+    }
+
+    fn finish_open_stream(
+        &mut self,
+        request: &Request,
+        open: OpenStream,
+        graphs: EffectGraphs,
+    ) -> Result<(), String> {
+        let OpenStream {
+            arrangement,
+            config,
+            recording,
+            mut read,
+        } = open;
+        let needs_read = read.is_some();
         let allowed = |signals: &Signals| {
-            (read.is_none() || signals.can_read(request.epoch))
+            (!needs_read || signals.can_read(request.epoch))
                 && !signals.panic.load(Acquire)
                 && !signals.shutdown.load(Acquire)
         };
@@ -1896,6 +2809,8 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         let (pipe, render_pipe) = pipes();
         let (meter_tx, meters) = RingBuffer::new(METER_CAPACITY);
         let mut renderer = Renderer::new(render_pipe, meter_tx, Arc::clone(&self.signals), rate_hz);
+        let (preview, preview_render) = PreviewDisk::new(self.backend.manual_recording());
+        renderer.set_preview(preview_render);
         let (clock_origin, monitor) = self
             .input_connection
             .as_mut()
@@ -1903,6 +2818,22 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 (connection.clock_origin, connection.monitor.take())
             });
         if let Some(arrangement) = &arrangement {
+            if let Some(DiskRead::Song(read)) = &mut read {
+                let latency = graphs.latency();
+                read.end = if let Some(recording) = &request.recording {
+                    recording
+                        .run
+                        .schedule
+                        .stop_frame()
+                        .map_or(ReadEnd::OpenEnded, |end| {
+                            ReadEnd::Until(end.saturating_add(latency))
+                        })
+                } else if latency == 0 {
+                    ReadEnd::Song
+                } else {
+                    ReadEnd::Until(read.plan.end.saturating_add(latency))
+                };
+            }
             // The same running device can gain its first instrument at a layout boundary.
             let midi = Box::new(MidiRenderer::new(
                 self.midi.open_output(&self.signals.midi),
@@ -1914,6 +2845,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             ));
             renderer.configure(RenderSetup {
                 controls: Arc::clone(&arrangement.controls),
+                graphs,
                 midi,
                 monitor,
                 recording,
@@ -1942,6 +2874,8 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             config,
             meters,
             heartbeat: Heartbeat::new(self.backend.now()),
+            preview,
+            monitoring: request.monitoring,
         });
         self.disk.publish(|update| {
             update.pipe = Some(Some(pipe));
@@ -1969,6 +2903,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
 
     fn open_midi_monitor(&mut self, request: &Request) {
         if self.active.is_some()
+            || self.pending_effects.is_some()
             || self.status.last_error.is_some()
             || request.recording.is_some()
             || self.signals.panic.load(Acquire)
@@ -1999,13 +2934,245 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         }
     }
 
+    fn preparation(&mut self, epoch: u64, layout: u64) -> crate::au::Cancellation {
+        self.preparing
+            .get_or_insert_with(|| Preparing {
+                epoch,
+                layout,
+                cancel: crate::au::Cancellation::default(),
+            })
+            .cancel
+            .clone()
+    }
+
+    fn queue_effects(
+        &mut self,
+        request: &Request,
+        arrangement: Arc<Arrangement>,
+        rate_hz: u32,
+        device_frames: u32,
+        destination: EffectsDestination,
+    ) {
+        if self.pending_effects.is_some() {
+            self.preparing = None;
+        }
+        let cancel = self.preparation(request.epoch, arrangement.controls.layout.id);
+        let result = EffectsResult::default();
+        let job = PrepareEffects {
+            arrangement,
+            rate_hz,
+            device_frames,
+            monitoring: request.monitoring,
+            manual: self.backend.manual_recording(),
+            cancel,
+            result: Arc::clone(&result),
+        };
+        self.pending_effects = Some(PendingEffects {
+            result,
+            destination,
+        });
+        self.disk.publish(|update| update.fx = Some(job));
+    }
+
+    fn finish_effects(&mut self, request: &Request) {
+        let Some(result) = self.pending_effects.as_ref().and_then(|pending| {
+            pending
+                .result
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+        }) else {
+            return;
+        };
+        let Some(pending) = self.pending_effects.take() else {
+            return;
+        };
+        match pending.destination {
+            EffectsDestination::Open(open) => {
+                if open.recording.is_some()
+                    && request
+                        .recording
+                        .as_ref()
+                        .is_some_and(|recording| recording.run.cause().is_some())
+                {
+                    return;
+                }
+                let monitor = self.input_connection.is_some()
+                    || self.midi.active_route().is_some_and(|route| route.monitor);
+                if open.read.is_none()
+                    && !monitor
+                    && !request
+                        .preview
+                        .as_ref()
+                        .is_some_and(|preview| preview.playing)
+                {
+                    return;
+                }
+                if let Err(error) =
+                    result.and_then(|graphs| self.finish_open_stream(request, *open, graphs))
+                {
+                    if let Some(recording) = &request.recording {
+                        recording.run.fail(StopCause::Output, &error);
+                    }
+                    if let Some(preview) = &request.preview {
+                        self.status.preview = Some(preview.failed(error.clone()));
+                    }
+                    self.fault(request.epoch, error.into());
+                }
+            }
+            EffectsDestination::Read(mut read) => match result {
+                Ok(graphs) if self.signals.can_read(request.epoch) => {
+                    let latency = graphs.latency();
+                    if latency != 0 {
+                        read.end = ReadEnd::Until(read.plan.end.saturating_add(latency));
+                    }
+                    read.routing = Some(graphs);
+                    self.disk
+                        .publish(|update| update.request = Some(Some(DiskRead::Song(read))));
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    self.fault(request.epoch, error.into());
+                }
+            },
+            EffectsDestination::Idle(output) => {
+                if let Some(plan) = &request.plan {
+                    match result {
+                        Ok(graphs) => {
+                            self.idle_effects = Some(IdleEffects {
+                                arrangement: Arc::clone(plan),
+                                output,
+                                monitoring: request.monitoring,
+                                graphs,
+                            })
+                        }
+                        Err(error) => {
+                            let mut editor = plan.editor.lock().unwrap_or_else(|e| e.into_inner());
+                            editor
+                                .pending
+                                .retain(|action| !matches!(action, EditorAction::Open(..)));
+                            self.editor_error = Some((plan.controls.layout.id, error.into()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn apply(&mut self, request: &Request) {
+        if self.preparing.as_ref().is_some_and(|preparing| {
+            self.signals.state().0 != preparing.epoch
+                || request.epoch != preparing.epoch
+                || request
+                    .plan
+                    .as_ref()
+                    .is_none_or(|plan| plan.controls.layout.id != preparing.layout)
+                || self.signals.panic.load(Acquire)
+                || request
+                    .recording
+                    .as_ref()
+                    .is_some_and(|recording| recording.run.cause().is_some())
+        }) {
+            self.preparing = None;
+            self.pending_effects = None;
+        }
+        let stale_idle =
+            self.idle_effects.as_ref().is_some_and(|idle| {
+                !request.plan.as_ref().is_some_and(|plan| {
+                    plan.controls.layout.id == idle.arrangement.controls.layout.id
+                }) || request
+                    .output
+                    .as_ref()
+                    .is_some_and(|output| **output != idle.output)
+                    || request.monitoring != idle.monitoring
+            });
+        if stale_idle {
+            self.idle_effects = None;
+            self.editor_error = None;
+        } else if let (Some(idle), Some(plan)) = (&mut self.idle_effects, &request.plan) {
+            idle.arrangement = Arc::clone(plan);
+        }
         self.apply_request(request);
         if self.epoch == Some(request.epoch) {
+            self.finish_effects(request);
+            self.apply_editor_requests(request);
+            self.apply_preview(request);
             self.signals
                 .output_generation
                 .store(request.output_generation, Release);
         }
+    }
+
+    fn apply_preview(&mut self, request: &Request) {
+        let preview = request.preview.as_ref().filter(|preview| {
+            preview.generation == self.signals.preview.generation()
+                && !self.signals.panic.load(Acquire)
+                && request.recording.is_none()
+                && request.audition.is_none()
+        });
+        let Some(preview) = preview else {
+            if let Some(active) = &mut self.active {
+                active.preview.apply(&self.signals.preview, None);
+            }
+            self.status.preview = None;
+            return;
+        };
+        if self.status.preview.as_ref().is_some_and(|status| {
+            status.generation == preview.generation && status.phase == PreviewPhase::Fault
+        }) {
+            return;
+        }
+        let previous = self
+            .status
+            .preview
+            .as_ref()
+            .filter(|status| status.generation == preview.generation);
+        if self.active.is_none()
+            && self.pending_effects.is_none()
+            && preview.playing
+            && previous.is_none_or(PreviewStatus::is_active)
+        {
+            let opened = self.open_preview_output(request, preview.rate_hz);
+            if let Err(error) = opened {
+                self.fault(request.epoch, error.as_str().into());
+                self.status.preview = Some(preview.failed(error));
+                return;
+            }
+        }
+        if let Some(active) = &mut self.active {
+            let continuation = self
+                .status
+                .preview
+                .as_ref()
+                .filter(|status| {
+                    active.preview.generation() != preview.generation
+                        && status.generation == preview.generation
+                })
+                .map(|status| PreviewRequest {
+                    start: status.position(),
+                    playing: status.is_active(),
+                    ..preview.clone()
+                });
+            active.preview.apply(
+                &self.signals.preview,
+                continuation.as_ref().or(Some(preview)),
+            );
+        }
+    }
+
+    fn open_preview_output(&mut self, request: &Request, rate_hz: u32) -> Result<(), String> {
+        if let Some(error) = &self.status.last_error {
+            return Err(error.to_string());
+        }
+        let choice = self
+            .status
+            .selected
+            .as_ref()
+            .filter(|choice| choice.rate_hz == rate_hz)
+            .ok_or("Select an audio output before previewing files.")?;
+        let output =
+            resolve_output(&self.status.catalog, choice).map_err(|error| error.to_string())?;
+        self.open_stream(request, request.plan.clone(), output, None, None)
     }
 
     fn apply_request(&mut self, request: &Request) {
@@ -2030,12 +3197,26 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 && let (Some(active), Some(plan)) = (&self.active, &request.plan)
                 && self.scheduled != Some(plan.controls.layout.id)
             {
-                self.scheduled = Some(plan.controls.layout.id);
+                let layout = plan.controls.layout.id;
+                let previous = active.arrangement.clone();
+                let rate_hz = active.config.choice.rate_hz;
+                let device_frames = active
+                    .device
+                    .telemetry
+                    .frames()
+                    .or(active.device.estimated_frames)
+                    .unwrap_or(256);
+                self.scheduled = Some(layout);
+                let cancel = self.preparation(request.epoch, layout);
                 self.disk.publish(|update| {
                     update.swap = Some(PrepareSwap {
                         request: request.clone(),
                         arrangement: Arc::clone(plan),
-                        rate_hz: active.config.choice.rate_hz,
+                        previous,
+                        rate_hz,
+                        device_frames,
+                        manual: self.backend.manual_recording(),
+                        cancel,
                     })
                 });
             }
@@ -2063,10 +3244,15 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 .as_ref()
                 .map_or_else(Arc::default, |plan| Arc::clone(&plan.track_ids)),
         );
-        self.closing_meter = self
-            .closing_meter
-            .take()
-            .and_then(|frame| rebase_meter(frame, old_structure, &old_ids, &self.status));
+        let old_returns = std::mem::replace(
+            &mut self.status.return_ids,
+            request.plan.as_ref().map_or_else(Arc::default, |plan| {
+                Arc::clone(&plan.controls.layout.returns)
+            }),
+        );
+        self.closing_meter = self.closing_meter.take().and_then(|frame| {
+            rebase_meter(frame, old_structure, &old_ids, &old_returns, &self.status)
+        });
         self.status.position_ticks = request.anchor.resolve(&self.signals);
         self.status.position_frames = None;
         if let Some(choice) = request.output.as_deref() {
@@ -2083,6 +3269,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             active.arrangement.as_ref().is_none_or(|arrangement| {
                 !request.reuses_structure(arrangement.structure, &arrangement.track_ids)
             }) || self.status.selected.as_ref() != Some(&active.config.choice)
+                || active.monitoring != request.monitoring
         });
         let monitor_needs_layout = !request.playing
             && (self.input_connection.is_some()
@@ -2100,7 +3287,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             }
         } else if let (Some(active), Some(plan)) = (&mut self.active, &request.plan)
             && let Some(arrangement) = &mut active.arrangement
-            && !Arc::ptr_eq(arrangement, plan)
+            && arrangement.controls.layout.id == plan.controls.layout.id
         {
             *arrangement = Arc::clone(plan);
         }
@@ -2115,10 +3302,31 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             return;
         }
         if let (Some(active), Some(plan)) = (&self.active, &request.plan) {
-            let read = self
-                .read(request, plan, active.config.choice.rate_hz)
-                .map(DiskRead::Song);
-            self.disk.publish(|update| update.request = Some(read));
+            let same_layout = active
+                .arrangement
+                .as_ref()
+                .is_some_and(|current| current.controls.layout.id == plan.controls.layout.id);
+            let rate_hz = active.config.choice.rate_hz;
+            let frames = active
+                .device
+                .telemetry
+                .frames()
+                .or(active.device.estimated_frames)
+                .unwrap_or(256);
+            match self.read(request, plan, rate_hz) {
+                Some(read) if !same_layout => {
+                    self.queue_effects(
+                        request,
+                        Arc::clone(plan),
+                        rate_hz,
+                        frames,
+                        EffectsDestination::Read(read),
+                    );
+                }
+                read => self
+                    .disk
+                    .publish(|update| update.request = Some(read.map(DiskRead::Song))),
+            }
         } else if let Some(plan) = &request.plan {
             let output = self
                 .status
@@ -2192,15 +3400,239 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                     merge_meter(&mut aggregate, frame);
                 }
             }
-            if let Some(frame) =
-                layout
-                    .overloads
-                    .take(self.status.epoch, layout.id, arrangement.track_ids.len())
-            {
+            if let Some(frame) = layout.overloads.take(
+                self.status.epoch,
+                layout.id,
+                arrangement.track_ids.len(),
+                layout.returns.len(),
+            ) {
                 merge_meter(&mut aggregate, frame);
             }
         }
         aggregate
+    }
+
+    fn device_frames(&self, choice: &OutputChoice) -> u32 {
+        self.last_device_block
+            .as_ref()
+            .filter(|(known, _)| known == choice)
+            .map(|(_, frames)| *frames)
+            .or_else(|| device::preferred_device_block(choice))
+            .unwrap_or(256)
+    }
+
+    fn apply_editor_requests(&mut self, request: &Request) {
+        let Some(plan) = &request.plan else { return };
+        loop {
+            let action = plan
+                .editor
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .pending
+                .pop_front();
+            let Some(action) = action else { break };
+            match action {
+                EditorAction::Open(device, tag) => {
+                    let result = (|| -> Result<bool, String> {
+                        // Telemetry can still reference editors after a stream closes.
+                        // Only a live stream or a retained idle graph owns the instances.
+                        if self.active.is_none() && self.idle_effects.is_none() {
+                            if self.pending_effects.is_none() {
+                                let output = self.status.selected.clone().ok_or(
+                                    "Select an output before opening an Audio Unit editor.",
+                                )?;
+                                resolve_output(&self.status.catalog, &output)
+                                    .map_err(|error| error.to_string())?;
+                                let frames = self.device_frames(&output);
+                                self.queue_effects(
+                                    request,
+                                    Arc::clone(plan),
+                                    output.rate_hz,
+                                    frames,
+                                    EffectsDestination::Idle(output),
+                                );
+                            }
+                            return Ok(false);
+                        }
+                        let editors = plan.editors();
+                        let editor = editors.iter().find(|editor| editor.contains(device)).ok_or_else(
+                            || {
+                                plan.fx
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .chains
+                                    .iter()
+                                    .find_map(|chain| chain.slot(device)?.reason)
+                                    .map_or_else(
+                                        || "The Audio Unit is not ready to open. Check its slot and retry.".to_owned(),
+                                        |reason| reason.to_string(),
+                                    )
+                            },
+                        )?;
+                        editor
+                            .submit(EditorAction::Open(device, tag))
+                            .map_err(str::to_owned)?;
+                        Ok(true)
+                    })();
+                    if matches!(result, Ok(false)) {
+                        plan.editor
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .pending
+                            .push_front(EditorAction::Open(device, tag));
+                        break;
+                    }
+                    self.editor_error = result
+                        .err()
+                        .map(|error| (plan.controls.layout.id, error.into()));
+                }
+                EditorAction::Close(device) => {
+                    let result = plan
+                        .editors()
+                        .iter()
+                        .find(|editor| editor.contains(device))
+                        .map(|editor| editor.submit(EditorAction::Close(device)));
+                    self.editor_error = result
+                        .and_then(Result::err)
+                        .map(|error| (plan.controls.layout.id, error.into()));
+                }
+                EditorAction::Flush(serial) => {
+                    let editors = plan.editors();
+                    let result = editors
+                        .iter()
+                        .try_for_each(|editor| editor.submit(EditorAction::Flush(serial)));
+                    let mut commands = plan
+                        .editor
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    match result {
+                        Ok(()) => commands.flush = Some((serial, editors)),
+                        Err(error) => commands.error = Some((serial, error.into())),
+                    }
+                }
+                EditorAction::Restore(..) => {
+                    unreachable!("state restores go straight to monitor mirrors")
+                }
+            }
+        }
+    }
+
+    fn observe_fx(&mut self, request: &Request) {
+        let scope = (
+            self.status
+                .selected_input
+                .as_ref()
+                .map(|input| input.id().clone()),
+            self.status
+                .selected
+                .as_ref()
+                .map(|output| output.id.clone()),
+        );
+        if self.play_through_scope.as_ref() != Some(&scope) {
+            self.status.hardware_monitoring_unavailable = Some(
+                device::hardware_direct_unavailable(scope.0.as_ref(), scope.1.as_ref()).into(),
+            );
+            self.play_through_scope = Some(scope);
+        }
+        if self.status.estimated_block_frames.is_none()
+            && let Some(choice) = &self.status.selected
+        {
+            if !self
+                .last_device_block
+                .as_ref()
+                .is_some_and(|(known, _)| known == choice)
+            {
+                self.last_device_block =
+                    device::preferred_device_block(choice).map(|frames| (choice.clone(), frames));
+            }
+            self.status.estimated_block_frames =
+                self.last_device_block.as_ref().map(|(_, frames)| *frames);
+        }
+        let block = device_block(&self.status);
+        self.status.processing_block_frames = block.map(|frames| request.monitoring.block(frames));
+        self.status.monitoring_mode = block.map_or(MonitoringMode::Standard, |frames| {
+            request.monitoring.effective(frames)
+        });
+        self.status.low_latency_instruments = request.monitoring.instruments;
+        let active = self
+            .active
+            .as_ref()
+            .and_then(|active| active.arrangement.as_ref())
+            .or_else(|| self.idle_effects.as_ref().map(|idle| &idle.arrangement));
+        if let Some(plan) = active {
+            let telemetry = plan.fx.lock().unwrap_or_else(|error| error.into_inner());
+            self.status.effects_latency_frames = telemetry.latency;
+            let snapshot = telemetry
+                .chains
+                .iter()
+                .map(|fault| fault.status())
+                .chain(telemetry.exclusions.iter().cloned());
+            if !snapshot.clone().eq(self.status.effects.iter().cloned()) {
+                self.status.effects = snapshot.collect();
+            }
+        } else {
+            self.status.effects_latency_frames = 0;
+            self.status.effects = Arc::default();
+        }
+        if let Some(plan) = request.plan.as_ref() {
+            let routing = plan
+                .routing
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let telemetry = plan.fx.lock().unwrap_or_else(|error| error.into_inner());
+            self.status.effects_error = self
+                .editor_error
+                .as_ref()
+                .filter(|(layout, _)| *layout == plan.controls.layout.id)
+                .map(|(_, error)| Arc::clone(error))
+                .or_else(|| telemetry.error.clone())
+                .or_else(|| {
+                    telemetry
+                        .chains
+                        .iter()
+                        .filter(|fault| fault.primary)
+                        .find_map(|fault| fault.editor.as_ref()?.last_error())
+                });
+            self.status.au_editor_sequence = telemetry
+                .chains
+                .iter()
+                .filter_map(|fault| fault.editor.as_ref())
+                .map(|editor| editor.sequence())
+                .sum();
+            let slots = routing.inserts().map(|insert| {
+                let state = if insert.bypassed {
+                    EffectSlotState::Bypassed
+                } else if telemetry.error.is_some() {
+                    EffectSlotState::Failed
+                } else {
+                    EffectSlotState::Preparing
+                };
+                let fallback = || EffectSlotStatus {
+                    device: insert.device,
+                    state,
+                    editor_open: false,
+                    reason: telemetry.error.clone(),
+                    failure: telemetry.error.as_ref().map(|_| EffectFailureKind::Render),
+                    dropouts: 0,
+                };
+                if insert.bypassed {
+                    fallback()
+                } else {
+                    telemetry
+                        .chains
+                        .iter()
+                        .find_map(|fault| fault.slot(insert.device))
+                        .unwrap_or_else(fallback)
+                }
+            });
+            if !slots.clone().eq(self.status.effect_slots.iter().cloned()) {
+                self.status.effect_slots = slots.collect();
+            }
+        } else {
+            self.status.effect_slots = Arc::default();
+            self.status.au_editor_sequence = 0;
+            self.status.effects_error = None;
+        }
     }
 
     fn observe(&mut self, request: &Request, error: Option<(u64, String)>) {
@@ -2218,8 +3650,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             return;
         }
         let position = self.signals.position(epoch);
-        if request.seamless
-            && let (Some(active), Some(plan)) = (&mut self.active, &request.plan)
+        if let (Some(active), Some(plan)) = (&mut self.active, &request.plan)
             && let Some(arrangement) = &mut active.arrangement
             && arrangement.controls.layout.id != plan.controls.layout.id
             && self.signals.rendered_layout.load(Acquire) == plan.controls.layout.id
@@ -2227,6 +3658,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             *arrangement = Arc::clone(plan);
             self.status.structure = Some(plan.structure);
             self.status.track_ids = Arc::clone(&plan.track_ids);
+            self.status.return_ids = Arc::clone(&plan.controls.layout.returns);
             self.closing_meter = None;
             self.retain_media(request);
         }
@@ -2248,6 +3680,11 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                     telemetry,
                     is_prereading(gate)
                         || self.status.monitoring
+                        || self
+                            .status
+                            .preview
+                            .as_ref()
+                            .is_some_and(PreviewStatus::is_active)
                         || self.midi.active_route().is_some_and(|route| route.monitor),
                 );
             let fault = telemetry.fault().or(if timeout {
@@ -2256,6 +3693,13 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 None
             });
             if let Some(fault) = fault {
+                if let Some(preview) = request
+                    .preview
+                    .as_ref()
+                    .filter(|preview| preview.generation == self.signals.preview.generation())
+                {
+                    self.status.preview = Some(preview.failed(fault));
+                }
                 if self.fault(epoch, fault.into()) {
                     self.close_stream();
                     self.signals.midi.clear();
@@ -2266,6 +3710,19 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 });
                 self.status.estimated_block_frames = active.device.estimated_frames;
                 self.status.observed_block_frames = telemetry.frames();
+                if let Some(frames) = self
+                    .status
+                    .observed_block_frames
+                    .or(active.device.estimated_frames)
+                    && !self
+                        .last_device_block
+                        .as_ref()
+                        .is_some_and(|(choice, old)| {
+                            choice == &active.config.choice && *old == frames
+                        })
+                {
+                    self.last_device_block = Some((active.config.choice.clone(), frames));
+                }
                 self.status.estimated_latency = telemetry.latency();
                 self.status.output_timing_estimated = telemetry.timing_estimated();
                 self.status.realtime_denied = telemetry.realtime_denied.load(Relaxed);
@@ -2287,11 +3744,26 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         if self.status.panic_latched {
             self.status.state = PlaybackState::Stopped;
         }
+        if let Some(preview) = request.preview.as_ref().filter(|preview| {
+            preview.generation == self.signals.preview.generation() && !self.status.panic_latched
+        }) && !self
+            .status
+            .preview
+            .as_ref()
+            .is_some_and(|status| status.generation == preview.generation && !status.is_active())
+        {
+            self.status.preview = Some(
+                self.active
+                    .as_ref()
+                    .map_or_else(|| preview.status(), |active| active.preview.status(preview)),
+            );
+        }
         self.status.dropouts = self.signals.dropouts.load(Relaxed);
         self.status.non_finite_samples = self.signals.non_finite.load(Relaxed);
         self.observe_input();
         self.observe_recording(request);
         self.observe_monitor(request);
+        self.observe_fx(request);
         self.midi.forward(&self.signals);
         if self.status.midi_input.as_ref() != self.midi.active_route() {
             self.status.midi_input = self.midi.active_route().cloned();
@@ -2330,6 +3802,7 @@ fn control_main(
     let prep_mailbox = Arc::clone(&preparation);
     let prep_signals = Arc::clone(&signals);
     let prep_disk = Arc::clone(&disk);
+    let prep_requests = Arc::clone(&requests);
     let preparer = thread::Builder::new()
         .name("foil-audio-disk-prepare".into())
         .spawn(move || {
@@ -2340,6 +3813,10 @@ fn control_main(
                 }
                 if let Some(read) = update.swap.and_then(|swap| swap.prepare(&prep_signals)) {
                     prep_disk.publish(|update: &mut DiskUpdate| update.ready_swap = Some(read));
+                }
+                if let Some(fx) = update.fx {
+                    fx.prepare();
+                    prep_requests.wake();
                 }
                 prep_mailbox.wait(None);
             }
@@ -2406,6 +3883,7 @@ fn control_main(
         }
         requests.wait(
             (control.active.is_some()
+                || control.idle_effects.is_some()
                 || control.active_input.is_some()
                 || control.recording.is_some()
                 || control.midi.needs_poll()
@@ -2414,8 +3892,11 @@ fn control_main(
         );
     }
     signals.close();
+    control.preparing = None;
+    control.pending_effects = None;
     control.close_input();
     control.close_stream();
+    control.idle_effects = None;
     let record = control.shutdown_recording();
     control.disk.publish(|update| update.shutdown = true);
     preparation.publish(|update| update.stop = true);
@@ -2432,6 +3913,7 @@ fn control_main(
             control.emit(None);
         })
         .and(preparation)
+        .and(crate::render::drain_retired_graphs().map_err(AudioError::Effects))
         .map(|()| record)
 }
 
@@ -2558,6 +4040,7 @@ mod tests {
                 tracks: vec![TrackMix::default(); count],
                 clip_gains_db: vec![0.0; count],
                 master: MasterMix::default(),
+                ..MixState::default()
             },
         }
     }
@@ -2666,6 +4149,85 @@ mod tests {
     fn pair(actual: &[f32], expected: [f32; 2]) {
         near(actual[0], expected[0]);
         near(actual[1], expected[1]);
+    }
+
+    #[test]
+    fn editor_state_sync_also_publishes_routing_values() {
+        use foil_project::session::{
+            ChannelId, DeviceId,
+            routing::{AuKey, AuState},
+        };
+
+        let mut plan = session(1, 24_000, SourceChannels::Stereo);
+        let device = DeviceId::AudioUnit("00000000-0000-0000-0000-000000000001".parse().unwrap());
+        let state = |bytes: &'static [u8]| {
+            AuState::new(
+                AuKey::new(u32::from_be_bytes(*b"aufx"), 1, 1),
+                "Fixture",
+                1,
+                Arc::from(bytes),
+            )
+        };
+        plan.mix.routing.sources = vec![vec![crate::routing::Insert {
+            device,
+            unit: state(b"old"),
+            bypassed: true,
+        }]];
+        plan.mix.routing.returns = vec![crate::routing::Return {
+            id: ChannelId::Fx("00000000-0000-0000-0000-000000000002".parse().unwrap()),
+            chain: Vec::new(),
+            mix: TrackMix {
+                audible: true,
+                ..TrackMix::default()
+            },
+        }];
+        plan.mix.routing.sends = vec![crate::routing::Send {
+            enabled: true,
+            locked: true,
+            ..crate::routing::Send::default()
+        }];
+        let mut mix = plan.mix.clone();
+        let (mut driver, _) = driver(plan, |_, _, _| [0.25; 2], 1);
+        driver.play().unwrap();
+        pump(&mut driver);
+        let mut out = [0.; 512];
+        driver.render(&mut out, 2);
+        pair(&out[510..], [0.5; 2]);
+
+        let arrangement = driver.engine.client.request.plan.as_ref().unwrap();
+        let layout = arrangement.controls.layout.id;
+        let fault = Arc::new(FxFault::new(
+            "Fixture".into(),
+            Arc::from([device]),
+            false,
+            Some(true),
+        ));
+        fault
+            .editor
+            .as_ref()
+            .unwrap()
+            .acknowledge_state(device, Arc::from(&b"new"[..]));
+        arrangement.fx.lock().unwrap().chains.push(fault);
+        mix.routing.sources[0][0].unit = state(b"new");
+        mix.routing.sends[0].level_db = -6.;
+        mix.routing.returns[0].mix.gain_db = -6.;
+        driver.sync_mix(&mix, None).unwrap();
+
+        assert_eq!(
+            driver
+                .engine
+                .client
+                .request
+                .plan
+                .as_ref()
+                .unwrap()
+                .controls
+                .layout
+                .id,
+            layout
+        );
+        driver.render(&mut out, 2);
+        pair(&out[510..], [0.25 + 0.25 * 10_f32.powf(-12. / 20.); 2]);
     }
 
     #[test]

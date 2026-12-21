@@ -1,4 +1,7 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 use foil_project::{
     history::Edit,
@@ -6,8 +9,8 @@ use foil_project::{
         Channel, ChannelId, Clip, ClipId, Command, EditError, Material,
         editing::Selection,
         midi::{
-            CcInput, EventId, MidiCc, MidiChange, MidiClipInput, MidiEdit, MidiNote, MidiOp,
-            MidiPhrase, NoteInput, PIANO_NAME,
+            CcInput, EventId, MidiCc, MidiChange, MidiClipInput, MidiDelta, MidiEdit, MidiNote,
+            MidiOp, MidiPhrase, NoteInput, PIANO_NAME,
         },
     },
     time::{MIDI_PPQ, TempoMap},
@@ -17,6 +20,7 @@ use gpui_kit::*;
 use crate::{
     arrange::FoilApp,
     messages::{self, Locale, editor as m},
+    timeline::Grid,
 };
 
 mod form;
@@ -25,11 +29,11 @@ mod surface;
 
 actions!(foil_piano, [ToggleKeyboardPerformance]);
 
-const GRID: u64 = MIDI_PPQ / 4;
 const BAR: u64 = MIDI_PPQ * TempoMap::BEATS_PER_BAR as u64;
 const DEFAULT_BARS: u64 = 8;
 const MIDDLE_C: u8 = 60;
 const DEFAULT_VELOCITY: u8 = 96;
+const MODULATION_CC: u8 = 1;
 
 // Pulses originate at the clip except at the shared display axis and at numeric entry.
 #[derive(Clone, Copy)]
@@ -141,14 +145,114 @@ fn cc_input(c: MidiCc) -> CcInput {
     CcInput::new(c.channel, c.controller, c.pulse, c.value)
 }
 
+fn changes_notes(changes: &[MidiChange]) -> bool {
+    changes.iter().any(|change| {
+        matches!(
+            change,
+            MidiChange::InsertNote(_) | MidiChange::UpdateNote(..)
+        )
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lane {
     Velocity,
     Cc,
+    Modulation,
+}
+
+impl Lane {
+    const CHOICES: [Self; 3] = [Self::Velocity, Self::Cc, Self::Modulation];
+
+    fn label(self) -> messages::Message {
+        match self {
+            Self::Velocity => m::VELOCITY,
+            Self::Cc => m::NOTE_CONTROLLERS,
+            Self::Modulation => m::MODULATION,
+        }
+    }
+
+    fn accepts(self, event: Event) -> bool {
+        match (self, event) {
+            (Self::Velocity, Event::Note(_)) | (Self::Cc, Event::Cc(_)) => true,
+            (Self::Modulation, Event::Cc(cc)) => cc.controller == MODULATION_CC,
+            _ => false,
+        }
+    }
+
+    fn reveal_cc(&mut self, cc: MidiCc) {
+        if !self.accepts(Event::Cc(cc)) {
+            *self = Self::Cc;
+        }
+    }
+}
+
+#[derive(Clone)]
+enum PianoEditError {
+    Project(EditError),
+    Overlap,
+}
+
+impl From<EditError> for PianoEditError {
+    fn from(error: EditError) -> Self {
+        Self::Project(error)
+    }
+}
+
+fn note_geometry(note: &MidiNote) -> (u8, u8, u64, u64) {
+    (
+        note.channel,
+        note.pitch,
+        note.start_pulse,
+        note.duration_pulses,
+    )
+}
+
+fn overlaps_after_edit(before: &MidiPhrase, after: &MidiPhrase) -> bool {
+    let before: HashMap<_, _> = before.notes().iter().map(|note| (note.id, note)).collect();
+    let mut ends = HashMap::<(u8, u8), (u64, u64)>::new();
+    for note in after.notes() {
+        let start = note.start_pulse;
+        let end = start + note.duration_pulses;
+        let changed = before
+            .get(&note.id)
+            .is_none_or(|old| note_geometry(old) != note_geometry(note));
+        // Compare each interval with the furthest previous end, distinguishing
+        // legacy overlaps from pairs involving a newly placed or changed note.
+        let (any_end, changed_end) = ends.entry((note.channel, note.pitch)).or_default();
+        if start < *changed_end || changed && start < *any_end {
+            return true;
+        }
+        *any_end = (*any_end).max(end);
+        if changed {
+            *changed_end = (*changed_end).max(end);
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PianoTool {
+    #[default]
+    Pointer,
+    Paint,
+    Eraser,
+}
+
+impl PianoTool {
+    fn label(self, cx: &App) -> &'static str {
+        let message = match self {
+            Self::Pointer => messages::clip_edit::POINTER,
+            Self::Paint => messages::clip_edit::PAINT,
+            Self::Eraser => messages::clip_edit::ERASER,
+        };
+        message.text(cx)
+    }
 }
 
 struct Draft {
     edit: MidiEdit,
+    inserted: bool,
     clip: Arc<Clip>,
     index: surface::NoteIndex,
 }
@@ -161,7 +265,11 @@ pub(crate) struct PianoState {
     active: Option<EventId>,
     cursor: Cursor,
     lane: Lane,
+    tool: PianoTool,
     strength: u8,
+    default_velocity: u8,
+    draw_grid: Option<Grid>,
+    prevent_overlap: bool,
     clipboard: Vec<Event>,
     view: surface::Viewport,
     gesture: Option<surface::Gesture>,
@@ -198,7 +306,11 @@ impl PianoState {
             active: None,
             cursor: Cursor::default(),
             lane: Lane::Velocity,
+            tool: PianoTool::default(),
             strength: 100,
+            default_velocity: DEFAULT_VELOCITY,
+            draw_grid: None,
+            prevent_overlap: false,
             clipboard: Vec::new(),
             view: surface::Viewport::new(),
             gesture: None,
@@ -251,6 +363,18 @@ impl PianoState {
         }
     }
 
+    fn draw_pulses(&self, grid: Grid) -> u64 {
+        self.draw_grid.unwrap_or(grid).pulses()
+    }
+
+    fn locate(&mut self, event: Event) {
+        self.cursor.pulse = event.pulse();
+        match event {
+            Event::Note(note) => self.cursor.pitch = note.pitch,
+            Event::Cc(cc) => self.lane.reveal_cc(cc),
+        }
+    }
+
     fn select(&mut self, event: Event, extend: bool) {
         let selected = Arc::make_mut(&mut self.selected);
         if !extend {
@@ -262,11 +386,7 @@ impl PianoState {
             return;
         }
         self.active = Some(event.id());
-        self.cursor.pulse = event.pulse();
-        match event {
-            Event::Note(note) => self.cursor.pitch = note.pitch,
-            Event::Cc(_) => self.lane = Lane::Cc,
-        }
+        self.locate(event);
     }
 
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -417,7 +537,14 @@ impl FoilApp {
         );
     }
 
-    fn create_midi_clip(
+    pub(crate) fn midi_paint_op(track: ChannelId, start: u64, end: u64, cx: &App) -> MidiOp {
+        MidiOp::AddClip {
+            track,
+            clip: MidiClipInput::new(m::MIDI_CLIP.text(cx), start, end - start, vec![], vec![]),
+        }
+    }
+
+    pub(crate) fn create_midi_clip(
         &mut self,
         operation: MidiOp,
         window: &mut Window,
@@ -462,6 +589,27 @@ impl FoilApp {
         cx.notify();
     }
 
+    fn report_piano_edit_error(&mut self, error: PianoEditError, cx: &mut Context<Self>) {
+        match error {
+            PianoEditError::Project(error) => self.piano_error(error, cx),
+            PianoEditError::Overlap => {
+                self.error = Some(m::NOTE_OVERLAP.into());
+                cx.notify();
+            }
+        }
+    }
+
+    fn validate_piano_overlap(delta: &MidiDelta) -> Result<(), PianoEditError> {
+        if let (Some(before), Some(after)) = (
+            delta.before().first().and_then(|clip| phrase(clip)),
+            delta.after().first().and_then(|clip| phrase(clip)),
+        ) && overlaps_after_edit(before, after)
+        {
+            return Err(PianoEditError::Overlap);
+        }
+        Ok(())
+    }
+
     fn piano_clip(&self) -> Option<&Arc<Clip>> {
         self.session
             .clip(self.piano.clip?)
@@ -482,6 +630,7 @@ impl FoilApp {
     fn apply_piano_changes(
         &mut self,
         changes: Result<Vec<MidiChange>, EditError>,
+        note_geometry_may_change: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -495,9 +644,31 @@ impl FoilApp {
         let inserted = changes
             .iter()
             .any(|change| matches!(change, MidiChange::InsertNote(_) | MidiChange::InsertCc(_)));
+        let check_overlap =
+            self.piano.prevent_overlap && note_geometry_may_change && changes_notes(&changes);
         let Some(edit) = self.piano_edit(changes) else {
             return true;
         };
+        if check_overlap
+            && let Err(error) = self
+                .session
+                .preview_midi(&edit)
+                .map_err(PianoEditError::from)
+                .and_then(|delta| Self::validate_piano_overlap(&delta))
+        {
+            self.report_piano_edit_error(error, cx);
+            return false;
+        }
+        self.commit_piano_edit(edit, inserted, window, cx)
+    }
+
+    fn commit_piano_edit(
+        &mut self,
+        edit: MidiEdit,
+        inserted: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let revision = self.session.revision();
         self.execute(Command::Midi(edit), window, cx);
         if self.session.revision() == revision {
@@ -516,6 +687,9 @@ impl FoilApp {
                 .filter(|id| previous.is_none_or(|previous| previous < *id))
                 .collect();
             self.piano.active = added.last().copied();
+            if let Some(event) = events(after).find(|event| Some(event.id()) == self.piano.active) {
+                self.piano.locate(event);
+            }
             self.piano.selected = Arc::new(added);
             cx.notify();
         }
@@ -524,14 +698,32 @@ impl FoilApp {
 
     fn insert_piano_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cursor = self.piano.cursor;
+        let view = self.time.viewport();
+        let Some(clip_start) = self
+            .piano_clip()
+            .and_then(|clip| clip.pulse_range())
+            .map(|range| range.start)
+        else {
+            return;
+        };
+        let start = if view.snap_enabled {
+            let absolute = i128::from(clip_start + cursor.pulse);
+            u64::try_from(view.grid.snap_pulse(absolute) - i128::from(clip_start))
+                .map_err(|_| EditError::ClipBounds)
+        } else {
+            Ok(cursor.pulse)
+        };
         self.apply_piano_changes(
-            Ok(vec![MidiChange::InsertNote(NoteInput::new(
-                0,
-                cursor.pitch,
-                cursor.pulse,
-                GRID,
-                DEFAULT_VELOCITY,
-            ))]),
+            start.map(|start| {
+                vec![MidiChange::InsertNote(NoteInput::new(
+                    0,
+                    cursor.pitch,
+                    start,
+                    self.piano.draw_pulses(view.grid),
+                    self.piano.default_velocity,
+                ))]
+            }),
+            true,
             window,
             cx,
         );
@@ -558,7 +750,7 @@ impl FoilApp {
             .iter()
             .map(|event| event.shifted(anchor, self.piano.cursor.pulse))
             .collect();
-        self.apply_piano_changes(changes, window, cx);
+        self.apply_piano_changes(changes, true, window, cx);
     }
 
     fn piano_event_changes(
@@ -575,7 +767,7 @@ impl FoilApp {
             .collect()
     }
 
-    fn quantize_piano(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn quantize_piano(&mut self, strength: u8, window: &mut Window, cx: &mut Context<Self>) {
         if !self.music_pointer_allowed(cx) {
             return;
         }
@@ -586,21 +778,25 @@ impl FoilApp {
         else {
             return;
         };
-        let strength = self.piano.strength;
+        if strength == 0 {
+            return;
+        }
+        let grid = self.time.viewport().grid;
         let changes = self.piano_event_changes(|event| {
             let Event::Note(note) = event else {
                 return Ok(None);
             };
             let absolute = i128::from(start + note.start_pulse);
-            let snapped = (absolute + i128::from(GRID / 2)) / i128::from(GRID) * i128::from(GRID);
+            let snapped = grid.snap_pulse(absolute);
             let position =
                 absolute + ((snapped - absolute) * i128::from(strength) + 50).div_euclid(100);
             let mut input = note_input(note);
             input.start_pulse =
                 u64::try_from(position - i128::from(start)).map_err(|_| EditError::ClipBounds)?;
-            Ok(Some(MidiChange::UpdateNote(note.id, input)))
+            Ok((input.start_pulse != note.start_pulse)
+                .then_some(MidiChange::UpdateNote(note.id, input)))
         });
-        self.apply_piano_changes(changes, window, cx);
+        self.apply_piano_changes(changes, true, window, cx);
     }
 }
 

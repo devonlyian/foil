@@ -42,6 +42,26 @@ pub(crate) fn send(locale: Locale, target: &str) -> String {
     sentence!(locale, "{target} send", "{target} 센드")
 }
 
+pub(crate) fn send_pan(locale: Locale, target: &str) -> String {
+    sentence!(locale, "{target} send pan", "{target} 센드 팬")
+}
+
+pub(crate) fn allowed_send(locale: Locale, min: f32, max: f32, invalid: bool) -> String {
+    if invalid {
+        sentence!(
+            locale,
+            "Enter −∞ or a number from {min} to {max} dB.",
+            "−∞ 또는 {min}~{max} dB 범위의 숫자를 입력하세요."
+        )
+    } else {
+        sentence!(
+            locale,
+            "Range: −∞ or {min} to {max} dB",
+            "범위: −∞ 또는 {min}~{max} dB"
+        )
+    }
+}
+
 pub(crate) fn edit(locale: Locale, parameter: &str, value: &str) -> String {
     sentence!(
         locale,

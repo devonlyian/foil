@@ -19,6 +19,7 @@ use foil_project::{
         Command, ImportBatch, PcmFormat, Placement, Session, SourceInfo,
         editing::{ClipEdit, Edge, Operation, Selection},
         midi::{MidiClipInput, MidiEdit, MidiOp, NoteInput},
+        routing::{AuKey, AuState, RoutingEdit, RoutingOp},
     },
     time::Time,
 };
@@ -133,6 +134,38 @@ fn production_callback_does_not_allocate_reallocate_or_free() {
     engine.play().unwrap();
     while device.pump() {}
     let mut out = [0.0; 4097 * 4];
+    let preview_path = directory.path().join("preview.wav");
+    let mut writer = foil_dsp::wav::WavWriter::new(
+        std::fs::File::create(&preview_path).unwrap(),
+        foil_dsp::wav::WavSpec {
+            sample_rate_hz: RATE,
+            sample_format: foil_dsp::wav::SampleFormat::Float32,
+            frame_count: 17,
+        },
+    )
+    .unwrap();
+    writer.write_frames(&[[0.25; 2]; 17]).unwrap();
+    writer.finish().unwrap();
+    let preview = foil_audio::probe_wav(&preview_path).unwrap();
+    engine.start_preview(preview.clone(), true, 0.).unwrap();
+    device.pump();
+    let first = &mut out[..16];
+    callback(&mut device, first, 4);
+    assert_eq!(first, &[0.5, 0.5, 0., 0.].repeat(4));
+    engine.start_preview(preview, false, 0.).unwrap();
+    // A full, partly consumed preview ring cannot play under the new generation.
+    callback(&mut device, first, 4);
+    assert_eq!(first, &[0.25, 0.25, 0., 0.].repeat(4));
+    device.pump();
+    let ending = &mut out[..24 * 4];
+    callback(&mut device, ending, 4);
+    assert_eq!(&ending[..17 * 4], &[0.5, 0.5, 0., 0.].repeat(17));
+    assert_eq!(&ending[17 * 4..], &[0.25, 0.25, 0., 0.].repeat(7));
+    engine.stop_preview();
+    engine.seek(Time::ZERO);
+    callback(&mut device, &mut out[..4], 4);
+    assert_eq!(out[..4], [0.; 4]);
+    while device.pump() {}
     for frames in FRAME_COUNTS {
         callback(&mut device, &mut out[..frames * 4], 4);
         assert!(
@@ -279,6 +312,73 @@ fn production_callback_does_not_allocate_reallocate_or_free() {
     live_midi_callbacks(&mut engine, &mut device, &mut out);
     midi_recording_callbacks(&directory, &mut engine, &mut device, &mut out);
     recording_callbacks(&directory, &mut engine, &mut device, &mut out);
+    effect_return_callbacks(&directory, &mut out);
+}
+
+fn effect_return_callbacks(directory: &tempfile::TempDir, out: &mut [f32]) {
+    let (mut engine, mut device) =
+        AudioEngine::with_manual_source(RATE, Arc::new(Source::default())).unwrap();
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        directory.path().join("return-source.wav"),
+        32_768,
+    );
+    let source = session.clips()[0].channel();
+    session
+        .execute(Command::Routing(RoutingEdit::new(
+            &session,
+            RoutingOp::AddReturn {
+                source: Some(source),
+                unit: AuState::new(
+                    AuKey::new(u32::from_be_bytes(*b"aufx"), 1, 1),
+                    "Bypassed return",
+                    1,
+                    Arc::from([]),
+                ),
+            },
+        )))
+        .unwrap();
+    let bus = session
+        .channels()
+        .iter()
+        .find(|channel| matches!(channel.id(), foil_project::session::ChannelId::Fx(_)))
+        .unwrap();
+    session
+        .execute(Command::Bypass(bus.id(), bus.inserts()[0]))
+        .unwrap();
+    engine.set_project(&session).unwrap();
+    engine.play().unwrap();
+    while device.pump() {}
+    for frames in FRAME_COUNTS {
+        callback(&mut device, &mut out[..frames * 4], 4);
+        assert!(
+            out[..frames * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|frame| *frame == [0.5, 0.5, 0., 0.])
+        );
+    }
+    let meters = engine.poll().meters.unwrap();
+    assert_eq!(meters.tracks()[0].peak, [0.25; 2]);
+    assert_eq!(meters.returns()[0].peak, [0.25; 2]);
+    assert_eq!(meters.master().peak, [0.5; 2]);
+    let preview = foil_audio::probe_wav(&directory.path().join("preview.wav")).unwrap();
+    engine.start_preview(preview, true, 0.).unwrap();
+    while device.pump() {}
+    callback(&mut device, &mut out[..128 * 4], 4);
+    assert!(
+        out[..128 * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|frame| *frame == [0.75, 0.75, 0., 0.])
+    );
+    engine.stop();
+    engine.stop_preview();
+    callback(&mut device, out, 4);
+    assert!(out.iter().all(|&sample| sample == 0.));
 }
 
 fn audition_callbacks(

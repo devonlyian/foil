@@ -130,7 +130,10 @@ async fn recording_blocks_document_and_music_changes_but_coalesces_save(cx: &mut
     act(cx, h, |w, cx| w.click(format!("header-arm-{track:?}"), cx));
     choose_input(cx, h, false);
     arm(cx, h, track);
-    act(cx, h, |w, cx| w.click("play", cx));
+    act(cx, h, |w, cx| {
+        show_mix(w, cx);
+        w.click("play", cx);
+    });
     act(cx, h, |w, cx| w.click("record", cx));
     assert_feedback(
         cx,
@@ -158,7 +161,14 @@ async fn recording_blocks_document_and_music_changes_but_coalesces_save(cx: &mut
     refused(cx, h, &view, |cx| {
         act(cx, h, |w, cx| w.click("mix-mute-Master", cx))
     });
-    refused(cx, h, &view, |cx| act(cx, h, |w, cx| w.press(UNDO, cx)));
+    refused(cx, h, &view, |cx| {
+        act(cx, h, |w, cx| {
+            let header = format!("header-name-{track:?}");
+            w.click(header.clone(), cx);
+            assert_eq!(w.find(header).focused(), Some(true));
+            w.press(UNDO, cx);
+        })
+    });
     refused(cx, h, &view, |cx| {
         act(cx, h, |w, cx| {
             seek_ruler(w, cx, 0.5);
@@ -167,10 +177,10 @@ async fn recording_blocks_document_and_music_changes_but_coalesces_save(cx: &mut
     });
     refused(cx, h, &view, |cx| {
         act(cx, h, |w, cx| {
-            let marker = w.find("loop-marker").bounds().origin;
+            let marker = w.find("loop-marker").bounds();
             w.drag(
-                marker + point(px(10.), px(8.)),
-                marker + point(px(54.), px(8.)),
+                point(marker.left() + px(10.), marker.center().y),
+                point(marker.left() + px(54.), marker.center().y),
                 cx,
             );
         })
@@ -373,7 +383,7 @@ async fn monitoring_requires_confirmation_and_recording_only_allows_disabling_it
 
     enable_monitor(cx);
     pump_record(&mut output);
-    act(cx, h, |w, cx| w.click("panic", cx));
+    act(cx, h, |w, cx| w.press("ctrl-shift-.", cx));
     assert!(!monitored(cx));
     act(cx, h, |w, cx| w.click("resume-output", cx));
     enable_monitor(cx);
@@ -528,7 +538,7 @@ async fn pick_output_rate(
         menu.click(item, cx);
     });
     cx.run_until_parked();
-    act(cx, h, |w, cx| w.click("output-apply", cx));
+    act(cx, h, |w, cx| w.click("settings-confirm", cx));
     pump_record(output);
     cx.wait_for(h, TIMEOUT, |w, _| w.try_find("output-device").is_none())
         .await;
@@ -577,6 +587,115 @@ async fn setup_links_to_audio_output_when_inputs_cannot_use_its_rate(cx: &mut Te
         );
         assert!(w.find("recording-audio-output").visible());
     });
+}
+
+#[gpui_kit::test]
+async fn preferences_recording_setup_handoff_preserves_focus_and_never_opens_input(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, mut output) = open_recording(cx, dir.path()).await;
+    let first = add_track(cx, h, &view);
+    let selected = add_track(cx, h, &view);
+    assert_ne!(selected, first);
+    act(cx, h, |w, cx| w.click("toolbar-audio-output", cx));
+    pump_record(&mut output);
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.find("settings-recording-setup").disabled().is_none()
+    })
+    .await;
+    act(cx, h, |w, cx| {
+        assert_eq!(
+            w.find("recording-device").value(),
+            Some("No input connected")
+        );
+        w.click("settings-recording-setup", cx);
+        assert!(w.try_find("settings-dialog").is_none());
+        assert!(w.find("apply-recording-setup").visible());
+        let name = view.read(cx).session.channel(selected).unwrap().name();
+        assert!(w.find("input-track").label().unwrap().ends_with(name));
+        w.press("escape", cx);
+        assert!(w.try_find("apply-recording-setup").is_none());
+    });
+    act(cx, h, |w, cx| {
+        w.simulate_next_frame(cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("toolbar-audio-output").focused(), Some(true));
+    });
+
+    dispatch(cx, h, RecordingSetup);
+    pump_record(&mut output);
+    choose_input(cx, h, false);
+    pump_record(&mut output);
+    act(cx, h, |w, cx| w.click("toolbar-audio-output", cx));
+    pump_record(&mut output);
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.find("recording-device")
+            .value()
+            .is_some_and(|value| value == "Manual input (1, 1 ch) · Selected")
+    })
+    .await;
+    assert_eq!(output.input_starts(), 0);
+}
+
+#[gpui_kit::test]
+async fn rejected_output_apply_leaves_recording_setup_closed_and_keeps_panic(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, mut output) = open_recording(cx, dir.path()).await;
+    add_track(cx, h, &view);
+    let previous = act(cx, h, |w, cx| {
+        let previous = view
+            .read(cx)
+            .audio
+            .as_ref()
+            .unwrap()
+            .status
+            .selected
+            .clone()
+            .unwrap();
+        w.press("ctrl-shift-.", cx);
+        w.click("toolbar-audio-output", cx);
+        previous
+    });
+    pump_record(&mut output);
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.find("output-device").disabled().is_none()
+    })
+    .await;
+    act(cx, h, |w, cx| {
+        menu_item(w, cx, "output-device", "Manual output (2, 2 ch)")
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| menu_item(w, cx, "output-rate", "44.1 kHz"));
+    cx.run_until_parked();
+
+    act(cx, h, |w, cx| {
+        assert_eq!(w.find("settings-recording-setup").disabled(), Some(true));
+        assert_eq!(
+            w.find("settings-recording-reason").label(),
+            Some("Apply or cancel your changes first.")
+        );
+        assert_eq!(w.find("output-latency").value(), Some("Unavailable"));
+        assert!(w.find("settings-apply").disabled().is_none());
+        // The alternate device disappears after choosing a draft, before Apply reaches the engine.
+        output.disconnect_secondary_output();
+        w.click("settings-apply", cx);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert!(w.find("settings-dialog").visible());
+        assert!(w.find("output-details").visible());
+        assert!(w.find("output-rate").label().unwrap().ends_with("44.1 kHz"));
+        assert_eq!(w.find("output-latency").value(), Some("Unavailable"));
+        assert_eq!(w.find("settings-recording-setup").disabled(), Some(true));
+        assert!(w.try_find("apply-recording-setup").is_none());
+        let status = &view.read(cx).audio.as_ref().unwrap().status;
+        assert_eq!(status.selected.as_ref(), Some(&previous));
+        assert!(status.panic_latched);
+    });
+    assert_eq!(output.input_starts(), 0);
 }
 
 #[gpui_kit::test]

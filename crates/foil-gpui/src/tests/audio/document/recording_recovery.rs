@@ -189,7 +189,7 @@ async fn dirty_confirmation_preserves_the_current_document_until_recovery_succee
         .map(|file| (fs::read(&file.path).unwrap(), file.path))
         .collect();
     let (h, view, _) = open_manual(cx).await;
-    act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
+    act(cx, h, mute_master);
     let origin = cx.update(|cx| view.read(cx).session.origin());
 
     startup(cx, h, &view, &root);

@@ -231,6 +231,18 @@ impl FoilApp {
         if self.version_pending() || self.version_composing(cx) {
             return;
         }
+        self.after_au_flush(window, cx, |app, result, window, cx| match result {
+            Ok(()) => app.submit_version_after_flush(window, cx),
+            Err(error) => {
+                if let Some(dialog) = &mut app.comparison.versions.dialog {
+                    dialog.error = Some(error);
+                    cx.notify();
+                }
+            }
+        });
+    }
+
+    fn submit_version_after_flush(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mut dialog) = self.comparison.versions.dialog.take() else {
             return;
         };
@@ -320,9 +332,13 @@ impl FoilApp {
         else {
             return;
         };
-        if let Err(error) = self.request_version(VersionOp::Switch(id), window, cx) {
-            self.version_failed(error, cx);
-        }
+        self.after_au_flush(window, cx, move |app, result, window, cx| {
+            if let Err(error) =
+                result.and_then(|()| app.request_version(VersionOp::Switch(id), window, cx))
+            {
+                app.version_failed(error, cx);
+            }
+        });
     }
 
     pub(super) fn version_history(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -612,7 +628,7 @@ impl FoilApp {
         let view = view.clone();
         Button::new(("history-checkpoint-row", id.get()))
             .ghost()
-            .small()
+            .xsmall()
             .tab_stop(false)
             .role(Role::ListBoxOption)
             .selected(self.comparison.versions.checkpoint == Some(id))

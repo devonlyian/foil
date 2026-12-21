@@ -1,15 +1,18 @@
 //! Disk-streamed stereo playback, mixing, offline WAV export, and output device control.
 
+pub mod au;
 mod audition;
 mod device;
 mod engine;
 mod export;
 mod midi;
 mod piano;
+mod preview;
 mod project;
 mod range_render;
 pub mod recording;
 mod render;
+mod routing;
 mod streaming;
 
 use std::{error::Error, ops::Range, sync::Arc};
@@ -27,12 +30,14 @@ pub use device::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use engine::ManualOutput;
-pub use engine::{AudioEngine, EngineStatus, PlaybackState};
+pub use engine::{AudioEngine, EngineStatus, MonitoringMode, PlaybackState};
 pub use export::{
     EXPORT_RATES_HZ, ExportDepth, ExportError, ExportJob, ExportJournal, ExportRun, ExportSettings,
     ExportSummary, LeftoverExport,
 };
 pub use midi::{MidiInputRoute, MidiInputSource, MidiMessage, MidiPort};
+pub use preview::{PreviewPhase, PreviewStatus};
+pub use project::{pcm_format, probe_wav};
 pub use recording::{
     FrameSchedule, InputAccess, InputAccessError, InputChoice, InputConfig, InputMeter, InputRoute,
     InputSelectionError, InputSetup, RecordSchedule, RecordingDestination, RecordingEnd,
@@ -40,6 +45,9 @@ pub use recording::{
     request_input_access, resolve_input,
 };
 pub use render::{MeterBallistics, MeterFrame, MeterReading, MeterSide, peak_db};
+pub use routing::{
+    AuEditorState, ChainStatus, EffectFailureKind, EffectSlotState, EffectSlotStatus,
+};
 
 pub use foil_project::time::TICKS_PER_SECOND;
 pub const MAX_TRACKS: usize = foil_project::session::MAX_SOURCE_TRACKS;
@@ -162,6 +170,8 @@ pub(crate) struct MixState {
     pub tracks: Vec<TrackMix>,
     pub clip_gains_db: Vec<f32>,
     pub master: MasterMix,
+    pub tempo_bpm: Option<u16>,
+    pub routing: routing::RoutingPlan,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -169,6 +179,10 @@ pub(crate) enum MixSlot {
     TrackGain(usize),
     TrackPan(usize),
     ClipGain(usize),
+    SendLevel(usize),
+    SendPan(usize),
+    ReturnGain(usize),
+    ReturnPan(usize),
     MasterGain,
     MasterBalance,
 }
@@ -203,6 +217,8 @@ pub trait SourceReader: Send {
 pub enum AudioError {
     #[error("{0}")]
     Plan(&'static str),
+    #[error("{0}")]
+    Effects(String),
     #[error(transparent)]
     Time(#[from] foil_project::time::TimeError),
     #[error("{count} source tracks are required; Foil supports up to {MAX_TRACKS}")]

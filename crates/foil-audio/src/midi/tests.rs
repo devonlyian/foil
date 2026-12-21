@@ -319,10 +319,10 @@ fn midi_live_reuses_the_output_and_never_enters_offline_mix() {
         Arc::new(Coefficients::new(&plan.mix)),
     ));
     let end = prepared.end;
-    let mut reader = PageReader::range(prepared, opener, 0..end);
+    let mut reader = PageReader::range(prepared, opener, 0..end, plan.mix.tempo_bpm);
     let page = reader.next_page().unwrap().unwrap();
-    let mut mix = OfflineMix::new(RATE);
-    assert!(mix.mix(page, 0, &mut pcm));
+    let mut mix = OfflineMix::new(RATE, &plan.mix).unwrap();
+    assert!(mix.mix(page, 0, &mut pcm).unwrap());
     assert!(silent(&pcm));
     output.render(pcm.as_flattened_mut(), 2);
     assert!(
@@ -452,7 +452,7 @@ fn midi_record_overdub_recurs_without_reentering_the_tap_or_releasing_live_keys(
             );
             assert_eq!(&pcm[32..], &live[32..]);
         }
-        assert_eq!(renderer.tap().count(), usize::from(i == 0));
+        assert_eq!(renderer.tap(0).count(), usize::from(i == 0));
     }
     signals.clear();
     let reset = MidiBlock {
@@ -475,5 +475,5 @@ fn midi_record_overdub_recurs_without_reentering_the_tap_or_releasing_live_keys(
         .unwrap();
     assert!(pcm[..32].iter().any(|&sample| sample != 0.0));
     assert!(pcm[32..].iter().all(|&sample| sample == 0.0));
-    assert_eq!(renderer.tap().count(), 0);
+    assert_eq!(renderer.tap(0).count(), 0);
 }

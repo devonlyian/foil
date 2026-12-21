@@ -276,6 +276,15 @@ impl ManualOutput {
             .input_open_fails = fails;
     }
 
+    /// Hot-unplugs the alternate synthetic output and publishes the new device catalog.
+    pub fn disconnect_secondary_output(&mut self) {
+        let mut control = self.control.lock().unwrap_or_else(|err| err.into_inner());
+        control.backend.catalog.devices.truncate(1);
+        let request = self.mailbox.read(|request| request.clone());
+        control.refresh(u64::MAX);
+        control.observe(&request, None);
+    }
+
     #[cfg(test)]
     pub(crate) fn disconnect_output(&mut self) {
         let control = self.control.lock().unwrap_or_else(|err| err.into_inner());
@@ -301,6 +310,8 @@ impl ManualOutput {
     pub fn pump(&mut self) -> bool {
         let mut control = self.control.lock().unwrap_or_else(|err| err.into_inner());
         if control.signals.shutdown.load(Acquire) {
+            control.preparing = None;
+            control.pending_effects = None;
             control.close_input();
             control.close_stream();
             let record = control.shutdown_recording();
@@ -312,18 +323,32 @@ impl ManualOutput {
         let request = self.mailbox.read(|request| request.clone());
         control.refresh(request.refresh);
         control.apply(&request);
-        let mut update = control.disk.read(std::mem::take);
-        update.ready_swap = update
-            .swap
-            .take()
-            .and_then(|swap| swap.prepare(&control.signals));
-        update.apply(&mut self.disk);
+        loop {
+            let mut update = control.disk.read(std::mem::take);
+            let fx = update.fx.take();
+            update.ready_swap = update
+                .swap
+                .take()
+                .and_then(|swap| swap.prepare(&control.signals));
+            update.apply(&mut self.disk);
+            let Some(fx) = fx else { break };
+            fx.prepare();
+            control.apply(&request);
+        }
         let (wrote, error) = match self.disk.pump() {
             Ok(wrote) => (wrote, None),
             Err(error) => (false, Some(error)),
         };
+        let processed = control
+            .active
+            .as_mut()
+            .is_some_and(|active| active.device._stream.pump_effects());
+        let idle = control
+            .idle_effects
+            .as_mut()
+            .is_some_and(|idle| idle.graphs.pump());
         control.observe(&request, error);
-        wrote
+        wrote || processed || idle
     }
 
     /// Calls the same callback renderer as CPAL. Does not pump disk or apply control commands.
@@ -366,6 +391,8 @@ impl ManualOutput {
         control.refresh(request.refresh);
         control.apply(&request);
         if control.signals.shutdown.load(Acquire) {
+            control.preparing = None;
+            control.pending_effects = None;
             control.close_input();
             control.close_stream();
             let record = control.shutdown_recording();

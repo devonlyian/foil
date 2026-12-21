@@ -28,6 +28,7 @@ enum Target {
     Event(Event),
     InsertCc,
     Strength,
+    DefaultVelocity,
 }
 
 impl Target {
@@ -41,6 +42,7 @@ impl Target {
                 &[m::MIDI_CC_NUMBER, m::MIDI_START, m::MIDI_CC_VALUE]
             }
             Self::Strength => &[m::QUANTIZE_STRENGTH],
+            Self::DefaultVelocity => &[m::DEFAULT_VELOCITY],
         }
     }
 
@@ -50,6 +52,7 @@ impl Target {
             Self::Event(_) => m::EDIT_EVENT,
             Self::InsertCc => m::ADD_CC,
             Self::Strength => m::QUANTIZE_STRENGTH,
+            Self::DefaultVelocity => m::DEFAULT_VELOCITY,
         }
     }
 }
@@ -182,13 +185,31 @@ impl FoilApp {
         );
     }
 
+    pub(super) fn open_default_velocity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_piano_form(
+            Target::DefaultVelocity,
+            &[u64::from(self.piano.default_velocity)],
+            window,
+            cx,
+        );
+    }
+
     pub(super) fn open_insert_cc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pulses) = self.piano_clip().and_then(|clip| clip.pulse_range()) else {
             return;
         };
+        let controller = if self.piano.lane == Lane::Modulation {
+            MODULATION_CC
+        } else {
+            64
+        };
         self.open_piano_form(
             Target::InsertCc,
-            &[64, pulses.start + self.piano.cursor.pulse, 127],
+            &[
+                u64::from(controller),
+                pulses.start + self.piano.cursor.pulse,
+                127,
+            ],
             window,
             cx,
         );
@@ -244,6 +265,7 @@ impl FoilApp {
             self.piano_error(EditError::StaleMidiEdit, cx);
             return;
         }
+        self.error = None;
         let count = entry.target.labels().len();
         let mut values = [0; 4];
         let valid =
@@ -309,6 +331,10 @@ impl FoilApp {
                     self.piano.strength = strength;
                     true
                 }),
+            Target::DefaultVelocity => seven_bit(first, 1).is_ok_and(|velocity| {
+                self.piano.default_velocity = velocity;
+                true
+            }),
             target => {
                 let change = (|| match target {
                     Target::Event(Event::Note(note)) => Ok(MidiChange::UpdateNote(
@@ -336,12 +362,24 @@ impl FoilApp {
                         relative(second)?,
                         seven_bit(third, 0)?,
                     ))),
-                    Target::Clip(_) | Target::Strength => unreachable!(),
+                    Target::Clip(_) | Target::Strength | Target::DefaultVelocity => unreachable!(),
                 })();
-                let applied =
-                    self.apply_piano_changes(change.map(|change| vec![change]), window, cx);
-                if applied && matches!(target, Target::InsertCc) {
-                    self.piano.lane = Lane::Cc;
+                let note_geometry_may_change = match (target, &change) {
+                    (Target::Event(Event::Note(note)), Ok(MidiChange::UpdateNote(_, input))) => {
+                        (note.pitch, note.start_pulse, note.duration_pulses)
+                            != (input.pitch, input.start_pulse, input.duration_pulses)
+                    }
+                    _ => false,
+                };
+                let applied = self.apply_piano_changes(
+                    change.map(|change| vec![change]),
+                    note_geometry_may_change,
+                    window,
+                    cx,
+                );
+                if applied && let Target::Event(Event::Cc(mut cc)) = target {
+                    cc.controller = first as u8;
+                    self.piano.lane.reveal_cc(cc);
                 }
                 applied
             }
@@ -361,7 +399,9 @@ impl FoilApp {
         let entry = self.piano.form.entry.as_ref()?;
         let p = palette(cx);
         let title = entry.target.title().text(cx);
-        let feedback = if entry.invalid {
+        let feedback = if matches!(entry.target, Target::DefaultVelocity) {
+            m::DEFAULT_VELOCITY_HELP.text(cx).into()
+        } else if entry.invalid {
             self.error.as_ref().map_or_else(
                 || m::INVALID_MIDI_FIELDS.text(cx).into(),
                 |error| error.render(cx),

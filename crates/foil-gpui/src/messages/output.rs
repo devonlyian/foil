@@ -1,14 +1,54 @@
+use std::time::Duration;
+
 use super::{Locale, Message, sentence};
 
-use foil_audio::{BufferChoice, EngineStatus, PlaybackState};
+use foil_audio::{BufferChoice, EngineStatus, MonitoringMode, PlaybackState};
 
 pub(crate) const OPEN: Message = Message::new("Audio output…", "오디오 출력…");
 pub(crate) const TITLE: Message = Message::new("Audio output", "오디오 출력");
-pub(crate) const DEVICE: Message = Message::new("Device", "장치");
+pub(crate) const DEVICE: Message = Message::new("Playback device", "재생 장치");
+pub(crate) const RECORDING_DEVICE: Message = Message::new("Recording device", "녹음 장치");
+pub(crate) const OPEN_RECORDING_SETUP: Message =
+    Message::new("Open recording setup…", "녹음 설정 열기…");
+const INPUT_UNCONNECTED: Message = Message::new("No input connected", "연결된 입력 없음");
 pub(crate) const RATE: Message = Message::new("Sample rate", "샘플 레이트");
-pub(crate) const BUFFER: Message = Message::new("Buffer size", "버퍼 크기");
+pub(crate) const BUFFER: Message = Message::new("Device buffer size", "장치 버퍼 사이즈");
+pub(crate) const PROCESSING: Message = Message::new("Processing", "프로세싱");
+pub(crate) const PROCESS_BLOCK: Message = Message::new("Process block", "처리 블록");
+pub(crate) const MONITOR_MODE: Message = Message::new("Monitoring", "모니터링");
+pub(crate) const NATIVE_INSTRUMENTS: Message =
+    Message::new("Low-latency instruments", "악기 저지연 모니터링");
+pub(crate) const DIRECT_NEEDS_MONITOR: Message = Message::new(
+    "Enable a track monitor before switching monitoring mode.",
+    "모니터링 방식을 전환하려면 트랙 모니터를 먼저 켜세요.",
+);
+pub(crate) const DIRECT_NEEDS_BLOCK: Message = Message::new(
+    "Native Direct needs a process block larger than the device block.",
+    "네이티브 직접 모니터링에는 장치 블록보다 큰 처리 블록이 필요합니다.",
+);
+pub(crate) const HARDWARE_UNAVAILABLE: Message = Message::new(
+    "Hardware Direct unavailable",
+    "하드웨어 직접 모니터링 사용 불가",
+);
+pub(crate) const EFFECTS: Message = Message::new("Audio Unit processing", "Audio Unit 처리");
+
+pub(crate) fn monitor_mode(locale: Locale, mode: MonitoringMode) -> &'static str {
+    match mode {
+        MonitoringMode::Standard => Message::new("Standard", "표준"),
+        MonitoringMode::NativeDirect => Message::new("Native Direct", "네이티브 직접 모니터링"),
+        MonitoringMode::HardwareDirect => Message::new("Hardware Direct", "하드웨어 직접 모니터링"),
+    }
+    .in_locale(locale)
+}
+
+pub(crate) fn effect_delay(locale: Locale, frames: u64) -> String {
+    sentence!(
+        locale,
+        "Playback effect delay: {frames} frames",
+        "재생 효과 지연: {frames}프레임"
+    )
+}
 pub(crate) const REFRESH: Message = Message::new("Refresh", "새로 고침");
-pub(crate) const APPLY: Message = Message::new("Apply", "적용");
 pub(crate) const RETRY: Message = Message::new("Retry", "다시 시도");
 pub(crate) const DETAILS: Message = Message::new("Show details", "상세 보기");
 pub(crate) const HIDE_DETAILS: Message = Message::new("Hide details", "상세 숨기기");
@@ -28,11 +68,6 @@ pub(crate) const APPLY_STOPS: Message = Message::new(
 );
 pub(crate) const FAULT: Message =
     Message::new("Audio output needs attention", "오디오 출력을 확인하세요");
-pub(crate) const PANIC: Message = Message::new("Panic", "긴급 음소거");
-pub(crate) const PANIC_SHORTCUT: Message = Message::new(
-    "Mute audio output immediately (Ctrl+Shift+.)",
-    "오디오 출력 즉시 음소거 (Ctrl+Shift+.)",
-);
 pub(crate) const MUTED: Message = Message::new("Output muted", "출력 음소거됨");
 pub(crate) const RESUME: Message = Message::new("Resume output", "출력 재개");
 
@@ -62,33 +97,102 @@ pub(crate) fn buffer(locale: Locale, choice: BufferChoice) -> String {
     }
 }
 
-pub(crate) fn summary(locale: Locale, status: &EngineStatus, has_error: bool) -> String {
+pub(crate) fn summary_warning(status: &EngineStatus, has_error: bool) -> Option<Message> {
     if status.panic_latched {
-        return MUTED.in_locale(locale).into();
+        Some(MUTED)
+    } else if has_error || status.state == PlaybackState::Fault {
+        Some(FAULT)
+    } else {
+        None
     }
-    if has_error {
-        return FAULT.in_locale(locale).into();
+}
+
+pub(crate) fn summary(locale: Locale, status: &EngineStatus, has_error: bool) -> String {
+    if let Some(message) = summary_warning(status, has_error) {
+        return message.in_locale(locale).into();
     }
-    let state = state(locale, status.state);
     let Some(actual) = &status.actual else {
-        return state.into();
+        return UNCONNECTED.in_locale(locale).into();
     };
+    let state = state(locale, status.state);
     let device = status.catalog.label(&actual.choice.id);
     let block = status.observed_block_frames.map_or_else(
         || UNAVAILABLE.in_locale(locale).to_owned(),
         |frames| sentence!(locale, "{frames} frames", "{frames}프레임"),
     );
+    let latency_label = output_latency_label(status).in_locale(locale);
+    let latency = latency(
+        locale,
+        status.estimated_latency,
+        Some(actual.choice.rate_hz),
+    );
     sentence!(
         locale,
-        "{state} · {} · {} · {block} · {} dropouts",
-        "{state} · {} · {} · {block} · 끊김 {}회",
+        "{state} · {} · {} · {latency_label}: {latency} · {block} · {} dropouts",
+        "{state} · {} · {} · {latency_label}: {latency} · {block} · 끊김 {}회",
         device.as_deref().unwrap_or(UNAVAILABLE.in_locale(locale)),
         rate(actual.choice.rate_hz),
         status.dropouts
     )
 }
 
-pub(crate) fn telemetry(locale: Locale, status: &EngineStatus) -> [String; 4] {
+pub(crate) const ACTIVE_OUTPUT: Message = Message::new("Active output", "활성 출력");
+pub(crate) const MEASURED_BLOCK: Message = Message::new("Measured block", "측정 블록");
+pub(crate) const ESTIMATED_BLOCK: Message = Message::new("Estimated block", "추정 블록");
+pub(crate) const INPUT_LATENCY: Message = Message::new("Input latency", "입력 레이턴시");
+pub(crate) const ESTIMATED_INPUT_LATENCY: Message =
+    Message::new("Estimated input latency", "추정 입력 레이턴시");
+pub(crate) const OUTPUT_LATENCY: Message = Message::new("Output latency", "출력 레이턴시");
+pub(crate) const ESTIMATED_OUTPUT_LATENCY: Message =
+    Message::new("Estimated output latency", "추정 출력 레이턴시");
+pub(crate) const STREAM_HEALTH: Message = Message::new("Stream status", "스트림 상태");
+
+fn output_latency_label(status: &EngineStatus) -> Message {
+    if status.output_timing_estimated {
+        ESTIMATED_OUTPUT_LATENCY
+    } else {
+        OUTPUT_LATENCY
+    }
+}
+
+pub(crate) fn recording_device(locale: Locale, status: &EngineStatus) -> String {
+    if let Some(actual) = &status.actual_input {
+        return status
+            .input_catalog
+            .label(actual.choice().id())
+            .unwrap_or_else(|| UNAVAILABLE.in_locale(locale).into());
+    }
+    let Some(selected) = &status.selected_input else {
+        return INPUT_UNCONNECTED.in_locale(locale).into();
+    };
+    let Some(name) = status.input_catalog.label(selected.id()) else {
+        return UNAVAILABLE.in_locale(locale).into();
+    };
+    sentence!(locale, "{name} · Selected", "{name} · 선택됨")
+}
+
+pub(crate) fn latency(locale: Locale, duration: Option<Duration>, rate_hz: Option<u32>) -> String {
+    let Some(duration) = duration else {
+        return UNAVAILABLE.in_locale(locale).into();
+    };
+    let seconds = duration.as_secs_f64();
+    let ms = seconds * 1000.;
+    if let Some(rate_hz) = rate_hz {
+        let samples = (seconds * f64::from(rate_hz)).round() as u64;
+        sentence!(
+            locale,
+            "{ms:.1} ms / {samples} samples",
+            "{ms:.1} ms / {samples} 샘플"
+        )
+    } else {
+        format!("{ms:.1} ms")
+    }
+}
+
+pub(crate) fn telemetry(
+    locale: Locale,
+    status: &EngineStatus,
+) -> [(&'static str, Message, String); 5] {
     let actual = status.actual.as_ref().map_or_else(
         || UNCONNECTED.in_locale(locale).into(),
         |output| {
@@ -103,46 +207,55 @@ pub(crate) fn telemetry(locale: Locale, status: &EngineStatus) -> [String; 4] {
             )
         },
     );
-    let block = if let Some(frames) = status.observed_block_frames {
-        sentence!(
-            locale,
-            "Measured block: {frames} frames",
-            "측정 블록: {frames}프레임"
-        )
+    let (block_label, block) = if let Some(frames) = status.observed_block_frames {
+        (MEASURED_BLOCK, Some(frames))
     } else if let Some(frames) = status.estimated_block_frames {
-        sentence!(
-            locale,
-            "Estimated block: {frames} frames",
-            "추정 블록: {frames}프레임"
-        )
+        (ESTIMATED_BLOCK, Some(frames))
     } else {
-        {
-            let unavailable = UNAVAILABLE.in_locale(locale);
+        (MEASURED_BLOCK, None)
+    };
+    [
+        ("active-output", ACTIVE_OUTPUT, actual),
+        (
+            "output-device-block",
+            block_label,
+            block.map_or_else(
+                || UNAVAILABLE.in_locale(locale).to_owned(),
+                |frames| buffer(locale, BufferChoice::Fixed(frames)),
+            ),
+        ),
+        (
+            "input-latency",
+            if status.input_timing_estimated {
+                ESTIMATED_INPUT_LATENCY
+            } else {
+                INPUT_LATENCY
+            },
+            latency(
+                locale,
+                status.input_latency,
+                status.actual_input.as_ref().map(|input| input.rate_hz()),
+            ),
+        ),
+        (
+            "output-latency",
+            output_latency_label(status),
+            latency(
+                locale,
+                status.estimated_latency,
+                status.actual.as_ref().map(|output| output.choice.rate_hz),
+            ),
+        ),
+        (
+            "output-stream-status",
+            STREAM_HEALTH,
             sentence!(
                 locale,
-                "Measured block: {unavailable}",
-                "측정 블록: {unavailable}"
-            )
-        }
-    };
-    let latency = status.estimated_latency.map_or_else(
-        || UNAVAILABLE.in_locale(locale).to_owned(),
-        |latency| format!("{:.1} ms", latency.as_secs_f64() * 1000.),
-    );
-    [
-        actual,
-        block,
-        sentence!(
-            locale,
-            "Estimated output latency: {latency}",
-            "추정 출력 지연 시간: {latency}"
-        ),
-        sentence!(
-            locale,
-            "{} dropouts · {} xruns",
-            "끊김 {}회 · 버퍼 오류 {}회",
-            status.dropouts,
-            status.xruns
+                "{} dropouts · {} xruns",
+                "끊김 {}회 · 버퍼 오류 {}회",
+                status.dropouts,
+                status.xruns
+            ),
         ),
     ]
 }
@@ -192,5 +305,82 @@ pub(crate) fn audio_error(error: foil_audio::AudioError) -> super::Notice {
             Notice::detail(recording::FINISH_ERROR, error)
         }
         _ => Notice::detail(FAULT, error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use foil_audio::{AudioEngine, InputChoice, resolve_input, resolve_output};
+
+    #[test]
+    fn telemetry_uses_each_actual_stream_rate_and_unrounded_duration() {
+        let (mut engine, _output) = AudioEngine::with_manual_output(48_000).unwrap();
+        let mut status = engine.poll();
+        let choice = status.selected.clone().unwrap();
+        status.actual = Some(resolve_output(&status.catalog, &choice).unwrap());
+        let selected = InputChoice::new(choice.id.clone(), 2, BufferChoice::Default);
+        status.selected = Some(foil_audio::OutputChoice {
+            rate_hz: 44_100,
+            ..choice
+        });
+        status.actual_input = Some(resolve_input(&status.catalog, &selected, 44_100).unwrap());
+        status.input_latency = Some(Duration::from_millis(10));
+        status.estimated_latency = Some(Duration::from_millis(10));
+        status.input_timing_estimated = true;
+
+        let [_, _, (_, input_label, input), (_, output_label, output), _] =
+            telemetry(Locale::Ko, &status);
+        assert_eq!(input_label, ESTIMATED_INPUT_LATENCY);
+        assert_eq!(input, "10.0 ms / 441 샘플");
+        assert_eq!(output_label, OUTPUT_LATENCY);
+        assert_eq!(output, "10.0 ms / 480 샘플");
+
+        status.actual_input = None;
+        status.selected_input = Some(selected);
+        status.estimated_latency = Some(Duration::from_micros(10_049));
+        status.output_timing_estimated = true;
+        let [_, _, (_, _, input), (_, _, output), _] = telemetry(Locale::En, &status);
+        assert_eq!(input, "10.0 ms");
+        assert_eq!(output, "10.0 ms / 482 samples");
+        let text = summary(Locale::En, &status, false);
+        assert!(text.contains("Estimated output latency: 10.0 ms / 482 samples"));
+
+        status.panic_latched = true;
+        assert_eq!(summary(Locale::En, &status, true), "Output muted");
+        status.panic_latched = false;
+        assert_eq!(
+            summary(Locale::En, &status, true),
+            "Audio output needs attention"
+        );
+        status.actual = None;
+        assert_eq!(summary(Locale::En, &status, false), "No output connected");
+        status.estimated_latency = None;
+        assert_eq!(telemetry(Locale::En, &status)[3].2, "Unavailable");
+    }
+
+    #[test]
+    fn recording_readout_prefers_the_actual_device_and_explains_selection() {
+        let (mut engine, _output) = AudioEngine::with_manual_output(48_000).unwrap();
+        let mut status = engine.poll();
+        assert_eq!(recording_device(Locale::En, &status), "No input connected");
+
+        status.input_catalog = status.catalog.clone();
+        let first = &status.catalog.devices[0].id;
+        let second = &status.catalog.devices[1].id;
+        status.selected_input = Some(InputChoice::new(first.clone(), 2, BufferChoice::Default));
+        assert_eq!(
+            recording_device(Locale::Ko, &status),
+            "Manual output (1, 2 ch) · 선택됨"
+        );
+        let actual = InputChoice::new(second.clone(), 2, BufferChoice::Default);
+        status.actual_input = Some(resolve_input(&status.input_catalog, &actual, 48_000).unwrap());
+        assert_eq!(
+            recording_device(Locale::En, &status),
+            "Manual output (2, 2 ch)"
+        );
+
+        status.input_catalog = Default::default();
+        assert_eq!(recording_device(Locale::En, &status), "Unavailable");
     }
 }

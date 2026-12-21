@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -10,6 +10,7 @@ use std::{
 };
 
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::{
     demo,
@@ -26,6 +27,7 @@ mod import;
 pub mod media;
 pub mod midi;
 pub(crate) mod proposal;
+pub mod routing;
 pub mod storage;
 mod takes;
 pub mod versions;
@@ -34,6 +36,7 @@ use editing::ClipEdit;
 pub use fades::Crossfade;
 use media::MediaRelink;
 use midi::{MidiEdit, MidiPhrase, PIANO_NAME};
+use routing::{AuState, RoutingEdit, SEND_SILENCE_DB, SendMode};
 pub use takes::{CompSelection, RecordDelta, RecordedPass, RecordedTrack, Take, TakeId, TakeKind};
 
 pub const SONG: &str = "밤의 편지";
@@ -57,10 +60,14 @@ pub enum ChannelId {
     Delay,
     Master,
     Track(u64),
+    Fx(Uuid),
 }
 impl ChannelId {
     pub fn is_source(self) -> bool {
-        !matches!(self, Self::Reverb | Self::Delay | Self::Master)
+        !matches!(
+            self,
+            Self::Reverb | Self::Delay | Self::Master | Self::Fx(_)
+        )
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -94,17 +101,19 @@ pub enum DeviceId {
     Plate,
     Tape,
     Limiter,
+    AudioUnit(Uuid),
 }
 impl DeviceId {
-    pub fn name(self) -> &'static str {
-        match self {
+    fn demo_name(self) -> Option<&'static str> {
+        Some(match self {
             Self::Eq => "EQ",
             Self::Comp => "Compressor",
             Self::Glue => "Glue",
             Self::Plate => "Plate",
             Self::Tape => "Tape",
             Self::Limiter => "Limiter",
-        }
+            Self::AudioUnit(_) => return None,
+        })
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -118,10 +127,10 @@ pub enum ChangeId {
 pub struct Channel {
     pub(crate) id: ChannelId,
     pub(crate) name: Arc<str>,
-    pub(crate) inserts: &'static [DeviceId],
+    pub(crate) inserts: Arc<[DeviceId]>,
     pub(crate) gain_db: f32,
     pub(crate) pan: f32,
-    pub(crate) sends: &'static [(ChannelId, f32)],
+    pub(crate) sends: Arc<[(ChannelId, f32)]>,
     pub(crate) peak_dbfs: Option<f32>,
     pub(crate) instrument: Option<&'static str>,
     pub(crate) overview: Vec<(f64, f64)>,
@@ -131,10 +140,10 @@ impl Channel {
         Self {
             id,
             name,
-            inserts: &[],
+            inserts: Arc::default(),
             gain_db: 0.,
             pan: 0.,
-            sends: &[],
+            sends: Arc::default(),
             peak_dbfs: None,
             instrument: None,
             overview: Vec::new(),
@@ -153,12 +162,12 @@ impl Channel {
         Arc::clone(&self.name)
     }
 
-    pub const fn inserts(&self) -> &[DeviceId] {
-        self.inserts
+    pub fn inserts(&self) -> &[DeviceId] {
+        &self.inserts
     }
 
-    pub const fn sends(&self) -> &[(ChannelId, f32)] {
-        self.sends
+    pub fn sends(&self) -> &[(ChannelId, f32)] {
+        &self.sends
     }
 
     pub const fn peak_dbfs(&self) -> Option<f32> {
@@ -187,7 +196,7 @@ impl Channel {
     pub fn input(&self) -> &'static str {
         self.instrument.unwrap_or(match self.id {
             ChannelId::Master => "Mix bus",
-            ChannelId::Delay | ChannelId::Reverb => "FX return",
+            ChannelId::Delay | ChannelId::Reverb | ChannelId::Fx(_) => "FX return",
             ChannelId::Vocal => "In 1",
             ChannelId::Harmony => "In 2",
             ChannelId::Guitar => "In 3",
@@ -371,6 +380,7 @@ impl Clip {
 pub enum Param {
     Gain(ChannelId),
     Send(ChannelId, ChannelId),
+    SendPan(ChannelId, ChannelId),
     Pan(ChannelId),
     ClipGain(ClipId),
     Velocity(ClipId),
@@ -379,13 +389,17 @@ impl Param {
     pub fn bounds(self) -> (f32, f32) {
         match self {
             Self::Gain(_) | Self::ClipGain(_) => (-48., 6.),
+            Self::Send(_, ChannelId::Fx(_)) => (SEND_SILENCE_DB, 10.),
             Self::Send(..) => (-48., 0.),
-            Self::Pan(_) => (-100., 100.),
+            Self::Pan(_) | Self::SendPan(..) => (-100., 100.),
             Self::Velocity(_) => (1., 200.),
         }
     }
     pub fn integral(self) -> bool {
-        matches!(self, Self::Pan(_) | Self::Velocity(_))
+        matches!(self, Self::Pan(_) | Self::SendPan(..) | Self::Velocity(_))
+    }
+    pub fn is_silent_send(self, db: f32) -> bool {
+        matches!(self, Self::Send(_, ChannelId::Fx(_))) && db == SEND_SILENCE_DB
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -404,6 +418,8 @@ struct Mix {
     solo: BTreeSet<ChannelId>,
     bypassed: BTreeSet<(ChannelId, DeviceId)>,
     eq: BTreeMap<ChangeId, Automation>,
+    units: BTreeMap<Uuid, AuState>,
+    send_modes: BTreeMap<(ChannelId, ChannelId), SendMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -480,7 +496,7 @@ impl Session {
         for c in &channels {
             saved.values.insert(Param::Gain(c.id), c.gain_db);
             saved.values.insert(Param::Pan(c.id), c.pan);
-            for &(target, db) in c.sends {
+            for &(target, db) in c.sends() {
                 saved.values.insert(Param::Send(c.id, target), db);
             }
         }
@@ -612,18 +628,67 @@ impl Session {
     pub fn reset_value(&self, p: Param) -> Option<f32> {
         match p {
             Param::Velocity(ClipId::Project(_)) => self.mix.values.contains_key(&p).then_some(100.),
-            Param::Send(..) | Param::Velocity(_) => self.saved.values.get(&p).copied(),
+            Param::Send(source, target) => self
+                .channel(source)?
+                .sends()
+                .iter()
+                .find_map(|&(id, initial)| (id == target).then_some(initial)),
+            Param::Velocity(_) => self.saved.values.get(&p).copied(),
             _ => self.mix.values.contains_key(&p).then_some(0.),
         }
     }
     pub fn muted(&self, id: ChannelId) -> bool {
         self.mix.muted.contains(&id)
     }
+    pub fn any_source_muted(&self) -> bool {
+        self.mix.muted.iter().any(|id| id.is_source())
+    }
+    pub fn muted_sources(&self) -> Vec<ChannelId> {
+        self.switched_sources(&self.mix.muted).collect()
+    }
     pub fn solo(&self, id: ChannelId) -> bool {
         self.mix.solo.contains(&id)
     }
+    pub fn any_source_solo(&self) -> bool {
+        self.mix.solo.iter().any(|id| id.is_source())
+    }
+    pub fn soloed_sources(&self) -> Vec<ChannelId> {
+        self.switched_sources(&self.mix.solo).collect()
+    }
+    fn switched_sources(&self, switched: &BTreeSet<ChannelId>) -> impl Iterator<Item = ChannelId> {
+        self.channels()
+            .iter()
+            .map(Channel::id)
+            .filter(move |id| id.is_source() && switched.contains(id))
+    }
     pub fn bypassed(&self, id: ChannelId, d: DeviceId) -> bool {
         self.mix.bypassed.contains(&(id, d))
+    }
+    pub fn has_inserts(&self) -> bool {
+        self.channels().iter().any(|c| !c.inserts().is_empty())
+    }
+    pub fn active_inserts(&self) -> Vec<(ChannelId, DeviceId)> {
+        self.active_insert_ids().collect()
+    }
+    fn active_insert_ids(&self) -> impl Iterator<Item = (ChannelId, DeviceId)> {
+        self.channels().iter().flat_map(move |c| {
+            let id = c.id();
+            c.inserts()
+                .iter()
+                .copied()
+                .filter(move |&d| !self.bypassed(id, d))
+                .map(move |d| (id, d))
+        })
+    }
+    fn switch_state(&self, switch: Switch) -> Option<bool> {
+        match switch {
+            Switch::Mute(c) if self.channel(c).is_some() => Some(self.muted(c)),
+            Switch::Solo(c) if c.is_source() && self.channel(c).is_some() => Some(self.solo(c)),
+            Switch::Bypass(c, d) if self.channel(c).is_some_and(|c| c.inserts().contains(&d)) => {
+                Some(self.bypassed(c, d))
+            }
+            _ => None,
+        }
     }
     pub fn dirty(&self) -> bool {
         if self.is_demo() {
@@ -839,7 +904,12 @@ pub enum Command {
     ApproveMidi(proposal::Approval),
     Mute(ChannelId),
     Solo(ChannelId),
+    ClearMute,
+    ClearSolo,
     Bypass(ChannelId, DeviceId),
+    BypassAllInserts,
+    SetSwitches(Arc<[Switch]>, bool),
+    Routing(RoutingEdit),
     ApplySelected,
     Discard,
     Import(ImportBatch),
@@ -913,6 +983,26 @@ pub enum EditError {
     InvalidMidi,
     #[error("MIDI clips on the same track must not overlap")]
     MidiOverlap,
+    #[error("The project changed. Prepare the routing edit again.")]
+    StaleRouting,
+    #[error("The routing channel {0:?} is unavailable.")]
+    RoutingChannel(ChannelId),
+    #[error("The insert is no longer on the selected channel.")]
+    RoutingDevice,
+    #[error("Choose an existing insert position in this channel.")]
+    RoutingIndex,
+    #[error("Invalid Audio Unit identity or display name.")]
+    InvalidAudioUnit,
+    #[error("The Audio Unit document state exceeds the supported size.")]
+    AudioUnitStateSize,
+    #[error("The project can contain at most {0} FX returns.")]
+    ReturnLimit(usize),
+    #[error("Sends must connect an existing source track to an existing FX return.")]
+    InvalidSend,
+    #[error("These channels are already connected.")]
+    DuplicateSend,
+    #[error("The send is no longer connected.")]
+    MissingSend,
     #[error("The project changed. Locate the files again.")]
     StaleRelink,
     #[error("{} has a different length, sample rate or channel count than the original", .0.display())]
@@ -1040,21 +1130,59 @@ impl Session {
             ApproveMidi(approval) => {
                 Edit::ApprovedMidi(Arc::new(self.prepare_approved_midi(&approval)?))
             }
-            Mute(c) if self.channel(c).is_some() => Edit::Toggle {
-                switch: Switch::Mute(c),
-                before: self.muted(c),
-            },
-            Solo(c) if c.is_source() && self.channel(c).is_some() => Edit::Toggle {
-                switch: Switch::Solo(c),
-                before: self.solo(c),
-            },
-            Bypass(c, d) if self.channel(c).is_some_and(|c| c.inserts.contains(&d)) => {
-                Edit::Toggle {
-                    switch: Switch::Bypass(c, d),
-                    before: self.bypassed(c, d),
-                }
+            Mute(_) | Solo(_) | Bypass(..) => {
+                let switch = match command {
+                    Mute(c) => Switch::Mute(c),
+                    Solo(c) => Switch::Solo(c),
+                    Bypass(c, d) => Switch::Bypass(c, d),
+                    _ => unreachable!(),
+                };
+                let before = self.switch_state(switch).ok_or(EditError::Invalid)?;
+                Edit::Toggle { switch, before }
             }
-            Mute(_) | Solo(_) | Bypass(..) => return Err(EditError::Invalid),
+            ClearMute => {
+                let switches: Vec<_> = self
+                    .switched_sources(&self.mix.muted)
+                    .map(Switch::Mute)
+                    .collect();
+                return self.execute_switches(switches, false);
+            }
+            ClearSolo => {
+                let switches: Vec<_> = self
+                    .switched_sources(&self.mix.solo)
+                    .map(Switch::Solo)
+                    .collect();
+                return self.execute_switches(switches, false);
+            }
+            BypassAllInserts => {
+                let switches: Vec<_> = self
+                    .active_insert_ids()
+                    .map(|(c, d)| Switch::Bypass(c, d))
+                    .collect();
+                return self.execute_switches(switches, true);
+            }
+            SetSwitches(switches, on) => {
+                let mut seen = HashSet::new();
+                let mut changes =
+                    |switch| self.switch_state(switch) == Some(!on) && seen.insert(switch);
+                let mut remaining = switches.iter().copied();
+                // Reuse the supplied slice when every switch changes.
+                if let Some(first_skipped) = remaining.position(|switch| !changes(switch)) {
+                    let switches: Vec<_> = switches[..first_skipped]
+                        .iter()
+                        .copied()
+                        .chain(remaining.filter(|&switch| changes(switch)))
+                        .collect();
+                    return self.execute_switches(switches, on);
+                }
+                return self.execute_switches(switches, on);
+            }
+            Routing(edit) => {
+                let Some(delta) = self.prepare_routing(edit)? else {
+                    return Ok(());
+                };
+                Edit::Routing(Arc::new(delta))
+            }
             Import(batch) => Edit::Import(Arc::new(self.prepare_import(batch)?)),
             AddAudioTrack => Edit::AddAudioTrack(Arc::new(self.prepare_audio_track()?)),
             RecordPass(pass) => Edit::RecordPass(Arc::new(self.prepare_record_pass(pass)?)),
@@ -1132,6 +1260,22 @@ impl Session {
                 }
             }
         };
+        self.push_edit(edit)
+    }
+    fn execute_switches(
+        &mut self,
+        switches: impl AsRef<[Switch]> + Into<Arc<[Switch]>>,
+        on: bool,
+    ) -> Result<(), EditError> {
+        if switches.as_ref().is_empty() {
+            return Ok(());
+        }
+        self.push_edit(Edit::Switches {
+            switches: switches.into(),
+            on,
+        })
+    }
+    fn push_edit(&mut self, edit: Edit) -> Result<(), EditError> {
         let revision = self.revision.checked_add(1).ok_or(EditError::Exhausted)?;
         self.write(&edit, true);
         self.history.push(edit);
@@ -1139,13 +1283,21 @@ impl Session {
         Ok(())
     }
     fn write(&mut self, edit: &Edit, forward: bool) {
-        fn set<T: Ord>(set: &mut BTreeSet<T>, key: T, on: bool) {
-            if on {
-                set.insert(key);
-            } else {
-                set.remove(&key);
+        fn set_switch(mix: &mut Mix, switch: Switch, on: bool) {
+            fn set<T: Ord>(set: &mut BTreeSet<T>, key: T, on: bool) {
+                if on {
+                    set.insert(key);
+                } else {
+                    set.remove(&key);
+                }
+            }
+            match switch {
+                Switch::Mute(c) => set(&mut mix.muted, c, on),
+                Switch::Solo(c) => set(&mut mix.solo, c, on),
+                Switch::Bypass(c, d) => set(&mut mix.bypassed, (c, d), on),
             }
         }
+
         match edit {
             Edit::Value {
                 param,
@@ -1162,12 +1314,12 @@ impl Session {
                 }
             }
             Edit::Toggle { switch, before } => {
-                let on = forward != *before;
+                set_switch(Arc::make_mut(&mut self.mix), *switch, forward != *before);
+            }
+            Edit::Switches { switches, on } => {
                 let mix = Arc::make_mut(&mut self.mix);
-                match *switch {
-                    Switch::Mute(c) => set(&mut mix.muted, c, on),
-                    Switch::Solo(c) => set(&mut mix.solo, c, on),
-                    Switch::Bypass(c, d) => set(&mut mix.bypassed, (c, d), on),
+                for &switch in switches.iter() {
+                    set_switch(mix, switch, forward == *on);
                 }
             }
             Edit::Batch { status, changes } => {
@@ -1236,6 +1388,7 @@ impl Session {
                 self.write_relink(delta, forward);
                 self.structure_revision += 1;
             }
+            Edit::Routing(delta) => self.write_routing(delta, forward),
             Edit::Restore(delta) => {
                 self.install_song(delta.song(forward));
                 self.structure_revision += 1;

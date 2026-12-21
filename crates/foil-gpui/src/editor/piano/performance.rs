@@ -1,12 +1,21 @@
 use foil_audio::{MidiInputSource, MidiMessage};
 use gpui_kit::{
-    component::{Disableable as _, Selectable as _},
+    component::{
+        Disableable as _, Selectable as _, Sizable as _,
+        button::{Button, ButtonVariants as _},
+    },
     prelude::*,
     *,
 };
 
 use super::{FoilApp, MIDDLE_C};
-use crate::{arrange::button, messages::recording as m};
+use crate::{
+    app_assets::StudioIcon,
+    arrange::column,
+    messages::recording as m,
+    theme::{palette, unit},
+    transport::footer_caption,
+};
 
 const KEY_NAMES: [&str; 13] = [
     "a", "w", "s", "e", "d", "f", "t", "g", "y", "h", "u", "j", "k",
@@ -114,7 +123,9 @@ impl FoilApp {
 
     pub(crate) fn performance_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.keyboard_performance();
-        div()
+        let p = palette(cx);
+        column()
+            .items_center()
             .id("performance-controls")
             .track_focus(&self.piano.performance.focus)
             .key_context("FoilPerformance")
@@ -123,7 +134,17 @@ impl FoilApp {
             }))
             .on_key_up(cx.listener(Self::performance_key_up))
             .child(
-                button("piano-performance", m::MIDI_PLAY_KEYS.text(cx))
+                Button::new("piano-performance")
+                    .ghost()
+                    .small()
+                    .h_6()
+                    .w_8()
+                    .p_0()
+                    .child(StudioIcon::Midi.icon().size(unit(23.)))
+                    .text_color(p.toolbar_icon)
+                    .when(active, |b| {
+                        b.bg(p.tool_selected).text_color(p.tool_selected_icon)
+                    })
                     .accessibility_label(
                         if active {
                             m::MIDI_STOP_KEYS
@@ -139,6 +160,7 @@ impl FoilApp {
                     .tooltip(m::MIDI_KEYS_HINT.text(cx))
                     .on_click(cx.listener(|app, _, window, cx| app.toggle_performance(window, cx))),
             )
+            .child(footer_caption("MIDI", p))
     }
 
     fn performance_has_focus(&self, window: &Window, cx: &App) -> bool {

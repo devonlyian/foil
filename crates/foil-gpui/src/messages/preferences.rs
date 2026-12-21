@@ -3,7 +3,20 @@ use std::path::Path;
 use super::{Locale, Message, display_path};
 
 pub(crate) const OPEN: Message = Message::new("Settings…", "설정…");
-pub(crate) const TITLE: Message = Message::new("Settings", "설정");
+pub(crate) const TITLE: Message = Message::new("Preferences", "환경설정");
+pub(crate) const GENERAL: Message = Message::new("General", "일반");
+pub(crate) const DISPLAY: Message = Message::new("Display", "화면");
+pub(crate) const APPLY_OR_CANCEL: Message = Message::new(
+    "Apply or cancel your changes first.",
+    "먼저 적용하거나 취소하세요.",
+);
+pub(crate) const FINISH_TYPING: Message = Message::new(
+    "Finish entering text first.",
+    "텍스트 입력을 먼저 마치세요.",
+);
+pub(crate) const AUDIO: Message = Message::new("Audio setup", "오디오 설정");
+pub(crate) const AUDIO_DEVICE: Message = Message::new("Audio device", "오디오 장치");
+pub(crate) const CONFIRM: Message = Message::new("OK", "확인");
 pub(crate) const LANGUAGE: Message = Message::new("Language", "언어");
 pub(crate) const THEME: Message = Message::new("Theme", "테마");
 pub(crate) const SYSTEM: Message = Message::new("System", "시스템 설정 따르기");

@@ -1,25 +1,34 @@
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, ScrollDelta, TestAppContext, Window, point, px, size,
-    test::{TestAppContextExt, TestWindowExt},
+    AnyWindowHandle, App, AppContext, MouseButton, ScrollDelta, TestAppContext, Window, point, px,
+    size,
+    test::{TestAppContextExt, TestEventExt, TestWindowExt},
 };
 
 use super::open;
 use crate::{initialize, theme};
 
+/// Moves the keyboard selection to `label` so a long menu scrolls it into view, as a user would.
+pub(super) fn select_menu_item(window: &mut Window, cx: &mut App, label: &str) {
+    let mut menu = window.within("popup-menu");
+    for _ in 0..48 {
+        if let Some(item) = menu.try_find_by_label(label)
+            && item.selected() == Some(true)
+        {
+            assert!(item.visible(), "keyboard-selected {label} is clipped");
+            menu.press("enter", cx);
+            return;
+        }
+        menu.press("down", cx);
+    }
+    panic!("menu keyboard navigation did not reach {label}");
+}
+
 pub(super) async fn choose_view(cx: &mut TestAppContext, handle: AnyWindowHandle, label: &str) {
     cx.update_window(handle, |_, window, cx| {
         window.click("view", cx);
-        let mut menu = window.within("popup-menu");
-        if label == "Arrange" {
-            menu.press("down", cx);
-            assert_eq!(menu.find_by_label(label).selected(), Some(true));
-            menu.press("enter", cx);
-        } else {
-            let item = menu.find_by_label(label);
-            menu.click(item.path().last().unwrap().clone(), cx);
-        }
+        select_menu_item(window, cx, label);
     })
     .unwrap();
     cx.wait_for(handle, Duration::from_secs(1), |window, _| {
@@ -79,6 +88,44 @@ async fn view_menu_reaches_alternate_workspaces_in_narrow_windows(cx: &mut TestA
     }
 }
 
+#[gpui_kit::test]
+async fn dock_drag_request_survives_clamping_and_restore(cx: &mut TestAppContext) {
+    cx.update(initialize).unwrap();
+    let (h, view) = open(cx, 1628., 1044.).await;
+    let requested = cx
+        .update_window(h, |_, w, cx| {
+            w.render_frame(cx);
+            let before = view.read(cx).layout(w).dock;
+            let grab = w.find("resize-dock").bounds().center();
+            let target = grab - point(px(0.), px(236.));
+            w.pointer_down(grab, MouseButton::Left, cx);
+            w.pointer_move(grab - point(px(0.), px(12.)), Some(MouseButton::Left), cx);
+            w.pointer_move(target, Some(MouseButton::Left), cx);
+            w.pointer_up(target, MouseButton::Left, cx);
+            let layout = view.read(cx).layout(w);
+            assert!(layout.dock > before && layout.show_arrange);
+            let bank = w.find("mixer-bank").bounds();
+            assert!(bank.top() >= w.find("timeline-ruler").bounds().bottom());
+            assert!(bank.bottom() < w.find("position").bounds().top());
+            layout.dock
+        })
+        .unwrap();
+    cx.simulate_window_resize(h, size(px(1000.), px(732.)));
+    cx.update_window(h, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(view.read(cx).layout(w).dock < requested);
+        assert!(visible(w, "position") && visible(w, "mix-channel-Master"));
+    })
+    .unwrap();
+    cx.simulate_window_resize(h, size(px(1628.), px(1044.)));
+    cx.update_window(h, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).layout(w).dock, requested);
+        assert!(visible(w, "timeline-ruler"));
+    })
+    .unwrap();
+}
+
 const DRAFT: &str = "Keep the ending";
 
 fn reveal_comparison_control(window: &mut Window, id: &'static str, cx: &mut App) {
@@ -121,7 +168,7 @@ async fn comparison_survives_band_sidebar_and_theme_changes(cx: &mut TestAppCont
     .unwrap();
 
     choose_view(cx, handle, "Arrange").await;
-    cx.simulate_window_resize(handle, size(px(1080.), px(1920.)));
+    cx.simulate_window_resize(handle, size(px(960.), px(1440.)));
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         for id in ["timeline-ruler", "assistant", "mix-channel-Master"] {
@@ -144,15 +191,24 @@ async fn comparison_survives_band_sidebar_and_theme_changes(cx: &mut TestAppCont
     })
     .unwrap();
 
-    cx.simulate_window_resize(handle, size(px(1280.), px(800.)));
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        let ruler = window.find("timeline-ruler").bounds();
-        let sidebar = window.find("comparison-scroll").bounds();
-        assert!(sidebar.left() >= ruler.right() - px(1.));
-        assert_comparison_preserved(window, cx);
-    })
-    .unwrap();
+    for (width, height) in [
+        (1628., 1044.),
+        (1280., 800.),
+        (1001., 732.),
+        (1000., 732.),
+        (1001., 732.),
+        (1628., 1044.),
+    ] {
+        cx.simulate_window_resize(handle, size(px(width), px(height)));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let ruler = window.find("timeline-ruler").bounds();
+            let sidebar = window.find("comparison-scroll").bounds();
+            assert!(sidebar.left() >= ruler.right());
+            assert_comparison_preserved(window, cx);
+        })
+        .unwrap();
+    }
 
     choose_view(cx, handle, "Dark theme").await;
     cx.update_window(handle, |_, window, cx| {

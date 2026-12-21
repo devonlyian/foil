@@ -75,14 +75,14 @@ fn assert_inside(w: &Window, id: &str) {
     );
 }
 
-/// A narrow toolbar may shorten the status text, but the percentage and Cancel stay whole,
-/// inside the window and in order.
+/// A narrow window may shorten the filename, but the controls stay inside the window in order.
 fn assert_progress_fits(w: &Window) {
-    assert_inside(w, "export-percent");
-    assert_inside(w, "export-cancel");
     let progress = w.find("export-progress").bounds();
     let percent = w.find("export-percent").bounds();
     let cancel = w.find("export-cancel").bounds();
+    assert_inside(w, "export-progress");
+    assert_inside(w, "export-percent");
+    assert_inside(w, "export-cancel");
     assert!(
         progress.right() <= percent.left() && percent.right() <= cancel.left(),
         "export controls overlap: {progress:?} {percent:?} {cancel:?}"
@@ -198,7 +198,7 @@ async fn background_export_pins_the_revision_while_editing_continues(cx: &mut Te
     act(cx, h, |w, cx| {
         // GPUI cannot apply a background step before this foreground update ends.
         view.update(cx, |app, cx| app.render_export(job, path.clone(), w, cx));
-        w.click("mix-mute-Master", cx);
+        mute_master(w, cx);
     });
     act(cx, h, |w, _| {
         assert!(w.try_find("export-dialog").is_none());
@@ -218,10 +218,8 @@ async fn canceling_removes_the_unfinished_file(cx: &mut TestAppContext) {
     let job = whole_job(cx, &view, ExportDepth::Float32);
     let path = dir.path().join("mix.wav");
     act(cx, h, |w, cx| {
-        view.update(cx, |app, cx| {
-            app.render_export(job, path.clone(), w, cx);
-            app.cancel_export(cx);
-        });
+        view.update(cx, |app, cx| app.render_export(job, path.clone(), w, cx));
+        w.click("export-cancel", cx);
     });
     wait_for_status(
         cx,
@@ -271,7 +269,7 @@ async fn export_failures_keep_existing_files(cx: &mut TestAppContext) {
     .await;
     assert_eq!(fs::read(&existing).unwrap(), b"keep me");
 
-    act(cx, h, |w, cx| w.click("mix-mute-Master", cx));
+    act(cx, h, mute_master);
     act(cx, h, |w, cx| w.press(EXPORT, cx));
     act(cx, h, |w, cx| w.click("export-start", cx));
     act(cx, h, |w, _| {
@@ -362,7 +360,17 @@ async fn export_controls_stay_inside_supported_window_widths(cx: &mut TestAppCon
         assert_inside(w, "export-start");
         w.press("escape", cx);
     });
-    // The widest window shows the whole refusal; the default size must show it whole too.
+    let name = "여름밤의 기타와 피아노 녹음 세션 - 마지막 후렴과 긴 아웃트로 편집본";
+    act(cx, h, |w, cx| {
+        assert_eq!(label(w, "project-title"), view.read(cx).project_title(cx));
+        w.press(SAVE, cx);
+    });
+    choose_save_path(cx, &dir.path().join(name));
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.find("project-title").label() == Some(name)
+    })
+    .await;
+    // Compare against the refusal's natural width with ample space in the title bar.
     let mut whole_refusal = None;
     // Each width starts its own export: window resizes may run it to completion.
     for width in [1920., 1280., 1120., 1119., 768., 767., 640.] {
@@ -376,6 +384,10 @@ async fn export_controls_stay_inside_supported_window_widths(cx: &mut TestAppCon
         });
         act(cx, h, |w, cx| {
             assert_progress_fits(w);
+            assert_eq!(label(w, "project-title"), name);
+            let title = w.find("project-title").bounds();
+            assert!(title.size.width > px(0.) && title.size.height > px(0.));
+            assert!(title.right() <= w.find("export-progress").bounds().left());
             w.press(NEW, cx);
         });
         act(cx, h, |w, _| {
@@ -385,12 +397,10 @@ async fn export_controls_stay_inside_supported_window_widths(cx: &mut TestAppCon
             );
             assert_progress_fits(w);
             let refusal = w.find("export-progress").bounds().size.width;
-            match whole_refusal {
-                None => whole_refusal = Some(refusal),
-                Some(whole) if width >= 1280. => {
-                    assert_eq!(refusal, whole, "the refusal is cut at {width} px");
-                }
-                Some(_) => {}
+            if let Some(whole) = whole_refusal {
+                assert_eq!(refusal, whole, "the refusal is cut at {width} px");
+            } else {
+                whole_refusal = Some(refusal);
             }
         });
         cx.wait_for(h, TIMEOUT, |w, _| w.try_find("export-status").is_some())

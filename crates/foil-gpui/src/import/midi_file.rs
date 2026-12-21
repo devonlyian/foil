@@ -36,6 +36,7 @@ impl FoilApp {
         *stage = ImportStage::CheckingMidi;
         let id = request.id;
         let cancel = Arc::clone(&request.cancel);
+        let root = request.local_root.clone();
         let work = cx.background_spawn(async move {
             let mut files = Vec::new();
             let mut tracks = 0;
@@ -43,7 +44,10 @@ impl FoilApp {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(Vec::new());
                 }
-                let data = match read_smf_file(&path) {
+                let data = match check_drop_path(&path, root.as_deref())
+                    .map_err(foil_project::session::midi::smf::MidiFileError::from)
+                    .and_then(|()| read_smf_file(&path))
+                {
                     Ok(data) => data,
                     Err(error) => {
                         return Err(Notice::formatted(move |locale| {

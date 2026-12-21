@@ -1,5 +1,5 @@
 use super::RangeEnds;
-use crate::{arrange::FoilApp, layout::Dock};
+use crate::arrange::FoilApp;
 use foil_project::{
     session::{
         ChannelId, Clip, ClipId,
@@ -48,6 +48,9 @@ impl FoilApp {
             }
             _ => None,
         };
+        if editing.primary != next_primary {
+            self.audio_view = Default::default();
+        }
         if editing.primary != next_primary || self.selected != channel {
             self.end_adjustment_drag(window, cx);
         }
@@ -58,15 +61,7 @@ impl FoilApp {
         self.selected = channel;
         self.reconcile_piano();
         self.sync_take_track();
-        self.close_clip_editor(window);
         self.refresh_music_comparison(cx);
-    }
-
-    fn close_clip_editor(&mut self, window: &Window) {
-        if self.panels.dock == Some(Dock::Edit) && !self.edit_available() {
-            self.panels.set_dock(None);
-            self.resize_timeline(window);
-        }
     }
 
     fn first_selected_clip(&self, ids: &[ClipId]) -> Option<ClipId> {
@@ -276,6 +271,16 @@ impl FoilApp {
         let timeline_focus = window
             .focused(cx)
             .is_some_and(|focus| editing.timeline_focus.contains(&focus, window));
+        let layout = self.layout(window);
+        let editor_focus = (!layout.show_arrange
+            && layout.show_dock
+            && self.panels.dock == Some(crate::layout::Dock::Edit)
+            && !self.showing_takes())
+        .then(|| self.audio_editor_ruler_focus())
+        .filter(|focus| focus.is_rendered(window));
+        let editor_focused = editor_focus
+            .as_ref()
+            .is_some_and(|focus| focus.is_focused(window));
         self.set_clip_selection(selection, prior_primary, window, cx);
         if !should_focus {
             return;
@@ -286,10 +291,15 @@ impl FoilApp {
             || self.import.modal()
             || self.mixer.overlay_open()
             || self.replacing()
-            || ((undo || delta.is_none()) && !timeline_focus && !self.focus.is_focused(window))
+            || ((undo || delta.is_none())
+                && !timeline_focus
+                && !editor_focused
+                && !self.focus.is_focused(window))
         {
             self.reveal_clip_selection(window);
-        } else if focus_header && self.layout(window).show_arrange {
+        } else if let Some(focus) = editor_focus {
+            focus.focus(window, cx);
+        } else if focus_header && layout.show_arrange {
             self.focus_timeline_channel(self.selected, window, cx);
         } else {
             self.focus_clip_selection(window, cx);

@@ -1,5 +1,5 @@
 use super::super::*;
-use super::{COPY, PASTE};
+use super::{COPY, PASTE, ruler_at_beat, seek_beat};
 use foil_project::{
     session::{ClipId, editing::Selection},
     time::{TICKS_PER_SECOND, Time},
@@ -11,12 +11,13 @@ async fn place(
     cx: &mut TestAppContext,
     h: AnyWindowHandle,
     view: &Entity<FoilApp>,
-    at_seconds: f32,
+    at_seconds: f64,
     paths: Vec<PathBuf>,
 ) -> Vec<(ClipId, ChannelId)> {
     let count = paths.len();
     act(cx, h, |w, cx| {
-        let p = ruler_at(w, at_seconds / 16.);
+        let app = view.read(cx);
+        let p = ruler_at_beat(w, app, app.session.tempo().beat_at(time(at_seconds)));
         drop_files(w, cx, p, paths);
     });
     if count > 1 {
@@ -42,15 +43,27 @@ fn clip_bounds(w: &Window, id: ClipId) -> Bounds<Pixels> {
     w.find(clip_key(id)).bounds()
 }
 
-// Time coordinates for the initial 32-beat viewport at 120 BPM.
-fn lane_at(w: &Window, track: ChannelId, seconds: f32) -> Point<Pixels> {
-    let lane = w.find(format!("timeline-lane-{track:?}")).bounds();
-    point(ruler_at(w, seconds / 16.).x, lane.center().y)
+fn lane_y(w: &Window, track: ChannelId) -> Pixels {
+    w.find(format!("timeline-lane-{track:?}"))
+        .bounds()
+        .center()
+        .y
 }
 
-fn shift_x(w: &Window, from: Point<Pixels>, seconds: f32) -> Point<Pixels> {
+fn lane_at(w: &Window, app: &FoilApp, track: ChannelId, seconds: f64) -> Point<Pixels> {
+    let beat = app.session.tempo().beat_at(time(seconds));
+    point(ruler_at_beat(w, app, beat).x, lane_y(w, track))
+}
+
+fn shift_x(w: &Window, app: &FoilApp, from: Point<Pixels>, seconds: f64) -> Point<Pixels> {
     let width = w.find("timeline-ruler").bounds().size.width;
-    from + point(width * (seconds / 16.), px(0.))
+    // The fixture has a constant tempo, so a time displacement maps to a fixed beat delta.
+    let beats = app
+        .session
+        .tempo()
+        .beat_at(time(seconds.abs()))
+        .copysign(seconds);
+    from + point(width * (beats / app.time.viewport().span) as f32, px(0.))
 }
 
 fn press_and_move(w: &mut Window, cx: &mut App, from: Point<Pixels>, to: Point<Pixels>) {
@@ -99,9 +112,15 @@ async fn boxed_clips_follow_scrolled_rows_in_either_direction(cx: &mut TestAppCo
     };
     act(cx, h, |w, cx| {
         w.click(clip_key(rows[0].0), cx);
+        let row_height = w
+            .find(format!("timeline-lane-{:?}", rows[0].1))
+            .bounds()
+            .size
+            .height
+            + px(1.);
         w.scroll(
             "timeline-scroll",
-            ScrollDelta::Pixels(point(px(0.), px(-520.))),
+            ScrollDelta::Pixels(point(px(0.), -(row_height * 11.))),
             cx,
         );
         w.simulate_next_frame(cx);
@@ -109,8 +128,52 @@ async fn boxed_clips_follow_scrolled_rows_in_either_direction(cx: &mut TestAppCo
         assert!(w.try_find(clip_key(rows[0].0)).is_none());
         assert!(w.find(clip_key(a)).visible());
         assert!(w.find(clip_key(b)).visible());
-        let top_left = lane_at(w, upper, 1.5);
-        let bottom_right = lane_at(w, lower, 3.5);
+
+        let offset = view.read(cx).lanes.offset().y / row_height;
+        let anchor = lane_at(w, view.read(cx), upper, 2.5);
+        let (track, beat) = view.read(cx).lane_hit(anchor, w).unwrap();
+        w.pointer_move(anchor, None, cx);
+        w.press("e", cx);
+        let (zoomed_track, zoomed_beat) = view.read(cx).lane_hit(anchor, w).unwrap();
+        assert_eq!(zoomed_track, track);
+        assert!((zoomed_beat - beat).abs() < 1e-5);
+        w.press("shift-e", cx);
+        let grown = w.find(format!("timeline-lane-{upper:?}")).bounds();
+        assert!(grown.size.height > row_height);
+        assert!(
+            (view.read(cx).lanes.offset().y / (grown.size.height + px(1.)) - offset).abs() < 0.05
+        );
+        assert_eq!(
+            view.read(cx)
+                .lane_hit(point(anchor.x, grown.center().y), w)
+                .unwrap()
+                .0,
+            track
+        );
+        w.change_modifiers(
+            Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        w.scroll(
+            format!("timeline-lane-{upper:?}"),
+            ScrollDelta::Lines(point(0., -1.)),
+            cx,
+        );
+        w.change_modifiers(Modifiers::default(), cx);
+        assert_eq!(
+            w.find(format!("timeline-lane-{upper:?}"))
+                .bounds()
+                .size
+                .height
+                + px(1.),
+            row_height
+        );
+        w.press("0", cx);
+        let top_left = lane_at(w, view.read(cx), upper, 1.5);
+        let bottom_right = lane_at(w, view.read(cx), lower, 3.5);
         let revision = view.read(cx).session.revision();
         let cursor = view.read(cx).transport.beat;
 
@@ -138,11 +201,12 @@ async fn boxed_clips_follow_scrolled_rows_in_either_direction(cx: &mut TestAppCo
         }
 
         w.change_modifiers(Modifiers::shift(), cx);
-        w.drag(lane_at(w, next, 3.5), lane_at(w, next, 2.5), cx);
+        let app = view.read(cx);
+        w.drag(lane_at(w, app, next, 3.5), lane_at(w, app, next, 2.5), cx);
         w.change_modifiers(Modifiers::default(), cx);
         assert_eq!(w.find(clip_key(c)).selected(), Some(true));
         let from = clip_bounds(w, b).center();
-        w.drag(from, shift_x(w, from, 2.), cx);
+        w.drag(from, shift_x(w, view.read(cx), from, 2.), cx);
         let app = view.read(cx);
         assert_eq!(app.session.revision(), revision + 1);
         assert_span(app, a, upper, 4.0..5., 0.0..1.);
@@ -152,7 +216,7 @@ async fn boxed_clips_follow_scrolled_rows_in_either_direction(cx: &mut TestAppCo
         assert_eq!(app.transport.beat, cursor);
 
         let from = clip_bounds(w, b).center();
-        let to = shift_x(w, from, 1.);
+        let to = shift_x(w, view.read(cx), from, 1.);
         press_and_move(w, cx, from, to);
         assert_preview(w, &["Move"]);
         w.scroll(
@@ -166,6 +230,54 @@ async fn boxed_clips_follow_scrolled_rows_in_either_direction(cx: &mut TestAppCo
         w.pointer_up(to, MouseButton::Left, cx);
         assert_eq!(view.read(cx).session.revision(), revision + 1);
         assert_span(view.read(cx), b, lower, 4.0..5., 0.0..1.);
+    });
+}
+
+#[gpui_kit::test]
+async fn eraser_previews_group_and_sweep_without_committing_on_cancel(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let stem = wav(dir.path(), "Erase.wav", 48_000, 48_000);
+    let (h, view) = open(cx).await;
+    let rows = place(cx, h, &view, 2., vec![stem; 4]).await;
+    let [(a, track), (b, _), (c, _), (d, _)] = rows[..] else {
+        unreachable!()
+    };
+    act(cx, h, |w, cx| {
+        w.click(clip_key(a), cx);
+        w.change_modifiers(Modifiers::shift(), cx);
+        w.click(clip_key(c), cx);
+        w.change_modifiers(Modifiers::default(), cx);
+        w.press("4", cx);
+
+        let first = clip_bounds(w, a).center();
+        let last = clip_bounds(w, d).center();
+        let revision = view.read(cx).session.revision();
+        w.pointer_down(first, MouseButton::Left, cx);
+        assert_preview(w, &["Erase clips", "2"]);
+        w.pointer_move(last, Some(MouseButton::Left), cx);
+        assert_preview(w, &["Erase clips", "4"]);
+        w.press("escape", cx);
+        w.pointer_up(last, MouseButton::Left, cx);
+        assert_eq!(view.read(cx).session.revision(), revision);
+        assert_eq!(w.find(clip_key(a)).selected(), Some(true));
+        assert_eq!(w.find(clip_key(c)).selected(), Some(true));
+
+        press_and_move(w, cx, first, last);
+        view.update(cx, |app, cx| {
+            app.execute(foil_project::session::Command::Mute(track), w, cx)
+        });
+        w.pointer_up(last, MouseButton::Left, cx);
+        assert_eq!(view.read(cx).session.revision(), revision + 1);
+        assert_eq!(view.read(cx).session.clips().len(), 4);
+
+        w.drag(first, last, cx);
+        let app = view.read(cx);
+        assert!(app.session.clips().is_empty());
+        assert_eq!(app.session.revision(), revision + 2);
+        w.press(UNDO, cx);
+        for id in [a, b, c, d] {
+            assert!(view.read(cx).session.clip(id).is_some());
+        }
     });
 }
 
@@ -191,7 +303,10 @@ async fn overlap_drag_and_history_resume_playback_at_the_consumed_position(
         let revision = view.read(cx).session.revision();
         let history = view.read(cx).session.history().past().len();
         let from = clip_bounds(w, b).center();
-        let to = point(shift_x(w, from, 0.5).x, clip_bounds(w, a).center().y);
+        let to = point(
+            shift_x(w, view.read(cx), from, 0.5).x,
+            clip_bounds(w, a).center().y,
+        );
         press_and_move(w, cx, from, to);
         assert_preview(w, &["Move", "Under", "001.02.01", "003.02.01", "Replace 1"]);
         let app = view.read(cx);
@@ -265,8 +380,8 @@ async fn changed_release_target_needs_confirmation_instead_of_using_old_preview(
         w.click(clip_key(b), cx);
         let revision = view.read(cx).session.revision();
         let from = clip_bounds(w, b).center();
-        let preview = lane_at(w, upper, 2.5);
-        let release = lane_at(w, upper, 2.75);
+        let preview = lane_at(w, view.read(cx), upper, 2.5);
+        let release = lane_at(w, view.read(cx), upper, 2.75);
         for cancel in [true, false] {
             press_and_move(w, cx, from, preview);
             assert_preview(w, &["001.02.01", "Replace 1"]);
@@ -307,7 +422,12 @@ async fn range_edge_adjustment_and_partial_move_share_the_drawn_boundaries(
         seek_ruler(w, cx, 0.);
         w.press("2", cx);
         let revision = view.read(cx).session.revision();
-        w.drag(lane_at(w, tracks[1], 3.), lane_at(w, tracks[0], 1.), cx);
+        let app = view.read(cx);
+        w.drag(
+            lane_at(w, app, tracks[1], 3.),
+            lane_at(w, app, tracks[0], 1.),
+            cx,
+        );
         let selection = |interval| {
             Some(Selection::Range {
                 tracks: tracks.clone(),
@@ -318,8 +438,8 @@ async fn range_edge_adjustment_and_partial_move_share_the_drawn_boundaries(
             view.read(cx).clip_edit.as_ref().unwrap().selection,
             selection(1.0..3.)
         );
-        let end = lane_at(w, tracks[0], 3.) - point(px(1.), px(0.));
-        w.drag(end, shift_x(w, end, 0.5), cx);
+        let end = lane_at(w, view.read(cx), tracks[0], 3.) - point(px(1.), px(0.));
+        w.drag(end, shift_x(w, view.read(cx), end, 0.5), cx);
         let app = view.read(cx);
         assert_eq!(
             app.clip_edit.as_ref().unwrap().selection,
@@ -330,8 +450,8 @@ async fn range_edge_adjustment_and_partial_move_share_the_drawn_boundaries(
         assert_eq!(app.transport.beat, 0.);
 
         w.press("1", cx); // A drawn range remains movable with Pointer.
-        let from = lane_at(w, tracks[0], 2.);
-        let to = lane_at(w, tracks[0], 5.);
+        let from = lane_at(w, view.read(cx), tracks[0], 2.);
+        let to = lane_at(w, view.read(cx), tracks[0], 5.);
         press_and_move(w, cx, from, to);
         assert_preview(w, &["Move", "2 tracks", "Replace 2"]);
         assert_eq!(view.read(cx).session.revision(), revision);
@@ -391,20 +511,26 @@ async fn real_clip_edges_trim_and_shift_temporarily_bypasses_snap(cx: &mut TestA
     act(cx, h, |w, _| w.activate_window());
     cx.run_until_parked();
     act(cx, h, |w, cx| {
+        // Keep both the attempts beyond the source and the later shifted clip on-screen.
+        seek_beat(w, cx, &view, 0.);
+        let last = view.read(cx).session.tempo().beat_at(time(6.75));
+        while view.read(cx).time.viewport().span <= last {
+            w.press("w", cx);
+        }
         let edge = point(px(2.), px(0.));
         let b = clip_bounds(w, id);
         let from = point(b.left(), b.center().y) + edge;
-        w.drag(from, shift_x(w, from, 0.5), cx);
+        w.drag(from, shift_x(w, view.read(cx), from, 0.5), cx);
         assert_span(view.read(cx), id, track, 0.5..6., 0.5..6.);
 
         let b = clip_bounds(w, id);
         let from = point(b.right(), b.center().y) - edge;
-        w.drag(from, shift_x(w, from, -0.5), cx);
+        w.drag(from, shift_x(w, view.read(cx), from, -0.5), cx);
         assert_span(view.read(cx), id, track, 0.5..5.5, 0.5..5.5);
         let revision = view.read(cx).session.revision();
         let b = clip_bounds(w, id);
         let from = point(b.right(), b.center().y) - edge;
-        let past_eof = shift_x(w, from, 1.);
+        let past_eof = shift_x(w, view.read(cx), from, 1.);
         press_and_move(w, cx, from, past_eof);
         assert_preview(w, &["Keep the clip inside the source"]);
         w.pointer_up(past_eof, MouseButton::Left, cx);
@@ -412,7 +538,7 @@ async fn real_clip_edges_trim_and_shift_temporarily_bypasses_snap(cx: &mut TestA
         assert_span(view.read(cx), id, track, 0.5..5.5, 0.5..5.5);
 
         let from = clip_bounds(w, id).center();
-        let to = shift_x(w, from, 1.04);
+        let to = shift_x(w, view.read(cx), from, 1.04);
         w.pointer_down(from, MouseButton::Left, cx);
         w.change_modifiers(Modifiers::shift(), cx);
         w.pointer_move(to, Some(MouseButton::Left), cx);
@@ -433,7 +559,7 @@ async fn real_clip_edges_trim_and_shift_temporarily_bypasses_snap(cx: &mut TestA
 
         // A purely vertical move preserves the off-grid position even with Snap on.
         let from = clip_bounds(w, id).center();
-        let to = point(from.x, lane_at(w, lower, 0.).y);
+        let to = point(from.x, lane_y(w, lower));
         w.drag(from, to, cx);
         let clip = view.read(cx).session.clip(id).unwrap();
         assert_eq!(clip.channel(), lower);
@@ -442,7 +568,7 @@ async fn real_clip_edges_trim_and_shift_temporarily_bypasses_snap(cx: &mut TestA
 
         // Releasing Shift restored the grid without toggling the stored Snap state.
         let from = clip_bounds(w, id).center();
-        w.drag(from, shift_x(w, from, 0.16), cx);
+        w.drag(from, shift_x(w, view.read(cx), from, 0.16), cx);
         assert_span(view.read(cx), id, lower, 1.75..6.75, 0.5..5.5);
         assert_span(view.read(cx), other, lower, 0.0..0.5, 0.0..0.5);
 
@@ -452,7 +578,7 @@ async fn real_clip_edges_trim_and_shift_temporarily_bypasses_snap(cx: &mut TestA
             .find(format!("fade-handle-In({id:?})"))
             .bounds()
             .center();
-        w.drag(from, shift_x(w, from, 0.5), cx);
+        w.drag(from, shift_x(w, view.read(cx), from, 0.5), cx);
         let app = view.read(cx);
         assert_span(app, id, lower, 1.75..6.75, 0.5..5.5);
         let (fade_in, fade_out) = app.session.clip(id).unwrap().fades().unwrap();
@@ -477,7 +603,7 @@ async fn viewport_cutoffs_are_move_surfaces_not_trim_handles(cx: &mut TestAppCon
         let b = clip_bounds(w, id);
         assert!((b.right() - w.find("timeline-ruler").bounds().right()).abs() < px(1.5));
         let from = point(b.right() - px(2.), b.center().y);
-        w.drag(from, shift_x(w, from, -1.), cx);
+        w.drag(from, shift_x(w, view.read(cx), from, -1.), cx);
         assert_span(view.read(cx), id, track, 1.0..21., 0.0..20.);
 
         seek_ruler(w, cx, 0.25);
@@ -486,7 +612,7 @@ async fn viewport_cutoffs_are_move_surfaces_not_trim_handles(cx: &mut TestAppCon
         let b = clip_bounds(w, id);
         assert!((b.left() - w.find("timeline-ruler").bounds().left()).abs() < px(1.5));
         let from = point(b.left() + px(2.), b.center().y);
-        w.drag(from, shift_x(w, from, 1.), cx);
+        w.drag(from, shift_x(w, view.read(cx), from, 1.), cx);
         assert_span(view.read(cx), id, track, 2.0..22., 0.0..20.);
         let current = view.read(cx).time.viewport();
         assert_eq!((current.first, current.span), (page.first, page.span));
@@ -494,13 +620,21 @@ async fn viewport_cutoffs_are_move_surfaces_not_trim_handles(cx: &mut TestAppCon
 
         // Set a range, zoom into its right portion, then move that visible portion.
         w.press("0", cx);
-        seek_ruler(w, cx, 12. / 16.);
+        seek_beat(w, cx, &view, 0.);
+        while view.read(cx).time.viewport().span <= 28. {
+            w.press("w", cx);
+        }
+        seek_beat(w, cx, &view, 24.);
         w.press("2", cx);
-        w.drag(lane_at(w, track, 4.), lane_at(w, track, 14.), cx);
+        let app = view.read(cx);
+        w.drag(lane_at(w, app, track, 4.), lane_at(w, app, track, 14.), cx);
+        w.pointer_move(ruler_at_beat(w, view.read(cx), 24.), None, cx);
         w.press("=", cx);
-        let zoomed = view.read(cx).time.viewport();
-        let from = clip_bounds(w, id).center();
-        let to = point(ruler_at(w, 0.625).x, from.y);
+        let app = view.read(cx);
+        let zoomed = app.time.viewport();
+        assert!((8. ..20.).contains(&zoomed.first));
+        let from = lane_at(w, app, track, 10.);
+        let to = shift_x(w, app, from, 1.);
         press_and_move(w, cx, from, to);
         assert_preview(w, &["Move", "Replace 1"]);
         w.pointer_up(to, MouseButton::Left, cx);
@@ -560,16 +694,33 @@ async fn shift_toggle_keeps_the_current_page_when_the_primary_is_offscreen(
 async fn new_clip_has_keyboard_focus_on_the_first_draw(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (h, view) = open(cx).await;
+    let edge = act(cx, h, |w, cx| {
+        // Zoom from the minimum around beat zero so the page ends on the snap grid.
+        seek_beat(w, cx, &view, 0.);
+        while view.read(cx).time.viewport().zoom_available(1) {
+            w.press("e", cx);
+        }
+        while view.read(cx).time.viewport().span < 16. {
+            w.press("w", cx);
+        }
+        let app = view.read(cx);
+        let vp = app.time.viewport();
+        app.session
+            .tempo()
+            .time_at(vp.first + vp.span)
+            .unwrap()
+            .seconds()
+    });
     let (id, track) = place(
         cx,
         h,
         &view,
-        14.,
+        edge - 2.,
         vec![wav(dir.path(), "Cut.wav", 48_000, 96_000)],
     )
     .await[0];
     act(cx, h, |w, cx| {
-        seek_ruler(w, cx, 15. / 16.);
+        seek_beat(w, cx, &view, (edge - 1.) * 2.);
         w.click(clip_key(id), cx);
         let edit = |w: &mut Window, cx: &mut App, key: &'static str, project| {
             // Unlike press(), raw keydown leaves the post-command draw to the test.
@@ -588,10 +739,12 @@ async fn new_clip_has_keyboard_focus_on_the_first_draw(cx: &mut TestAppContext) 
             assert_eq!(w.find(clip_key(result)).focused(), Some(true));
             w.key_up(key, cx);
         };
-        edit(w, cx, "alt-x", 15.0..16.);
+        edit(w, cx, "alt-x", edge - 1. ..edge);
         // The duplicate touches the prior page's right edge but does not intersect it.
-        edit(w, cx, "d", 16.0..17.);
-        assert!(view.read(cx).time.viewport().first > 0.);
+        let page = view.read(cx).time.viewport();
+        assert_eq!((page.first + page.span) / 2., edge);
+        edit(w, cx, "d", edge..edge + 1.);
+        assert!(view.read(cx).time.viewport().first > page.first);
         w.press(COPY, cx);
         seek_ruler(w, cx, 0.75);
         let cursor = view.read(cx).transport.beat / 2.;
@@ -617,7 +770,7 @@ async fn invalid_destinations_cannot_move_or_seek_the_clip(cx: &mut TestAppConte
         let revision = view.read(cx).session.revision();
         let cursor = view.read(cx).transport.beat;
         let from = clip_bounds(w, id).center();
-        let negative_origin = shift_x(w, from, -1.);
+        let negative_origin = shift_x(w, view.read(cx), from, -1.);
         press_and_move(w, cx, from, negative_origin);
         assert_preview(w, &["after project start"]);
         w.pointer_up(negative_origin, MouseButton::Left, cx);
@@ -650,14 +803,14 @@ async fn escape_resize_lost_button_and_panic_discard_late_drag_releases(cx: &mut
     )
     .await[0];
     let (revision, cursor) = act(cx, h, |w, cx| {
-        seek_ruler(w, cx, 1. / 16.);
+        seek_beat(w, cx, &view, 2.);
         w.click(clip_key(id), cx);
         let app = view.read(cx);
         (app.session.revision(), app.transport.beat)
     });
     let start = |w: &mut Window, cx: &mut App| {
         let from = clip_bounds(w, id).center();
-        let to = shift_x(w, from, 1.);
+        let to = shift_x(w, view.read(cx), from, 1.);
         press_and_move(w, cx, from, to);
         assert_preview(w, &["Move"]);
         to

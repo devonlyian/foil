@@ -28,6 +28,160 @@ pub enum BufferChoice {
     Fixed(u32),
 }
 
+pub(crate) fn preferred_device_block(choice: &OutputChoice) -> Option<u32> {
+    if let BufferChoice::Fixed(frames) = choice.buffer {
+        return Some(frames);
+    }
+    #[cfg(target_os = "macos")]
+    if choice.id.host() == cpal::HostId::CoreAudio {
+        return play_through::buffer_frames(choice.id.id());
+    }
+    None
+}
+
+pub(crate) fn hardware_direct_unavailable(
+    input: Option<&DeviceId>,
+    output: Option<&DeviceId>,
+) -> &'static str {
+    let (Some(input), Some(output)) = (input, output) else {
+        return "Select an input and output on the same audio device for Hardware Direct.";
+    };
+    if input != output {
+        return "Hardware Direct requires input and output on the same audio device.";
+    }
+    #[cfg(target_os = "macos")]
+    if output.host() == cpal::HostId::CoreAudio {
+        return play_through::unavailable(output.id());
+    }
+    "This audio driver does not provide verifiable Hardware Direct monitoring."
+}
+
+#[cfg(target_os = "macos")]
+mod play_through {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Address {
+        selector: u32,
+        scope: u32,
+        element: u32,
+    }
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    unsafe extern "C" {
+        fn AudioObjectGetPropertyData(
+            object: u32,
+            address: *const Address,
+            qualifier_size: u32,
+            qualifier: *const c_void,
+            size: *mut u32,
+            value: *mut c_void,
+        ) -> i32;
+        fn AudioObjectIsPropertySettable(
+            object: u32,
+            address: *const Address,
+            settable: *mut u8,
+        ) -> i32;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithBytes(
+            allocator: *const c_void,
+            bytes: *const u8,
+            length: isize,
+            encoding: u32,
+            external_representation: u8,
+        ) -> *const c_void;
+        fn CFRelease(value: *const c_void);
+    }
+
+    fn property(object: u32, address: &Address, qualifier: Option<&*const c_void>) -> Option<u32> {
+        let mut value = 0_u32;
+        let mut size = size_of::<u32>() as u32;
+        let (qualifier_size, qualifier) = qualifier.map_or((0, std::ptr::null()), |uid| {
+            (size_of_val(uid) as u32, std::ptr::from_ref(uid).cast())
+        });
+        // All pointers are to initialized, correctly sized values for these HAL selectors.
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                object,
+                address,
+                qualifier_size,
+                qualifier,
+                &mut size,
+                std::ptr::from_mut(&mut value).cast(),
+            )
+        };
+        (status == 0 && size == size_of::<u32>() as u32).then_some(value)
+    }
+
+    fn device(uid: &str) -> Option<u32> {
+        let uid = unsafe {
+            CFStringCreateWithBytes(
+                std::ptr::null(),
+                uid.as_ptr(),
+                uid.len() as isize,
+                0x0800_0100,
+                0,
+            )
+        };
+        if uid.is_null() {
+            return None;
+        }
+        let object = property(
+            1,
+            &Address {
+                selector: u32::from_be_bytes(*b"uidd"),
+                scope: u32::from_be_bytes(*b"glob"),
+                element: 0,
+            },
+            Some(&uid),
+        );
+        unsafe { CFRelease(uid) };
+        object.filter(|&id| id != 0)
+    }
+
+    pub(super) fn buffer_frames(uid: &str) -> Option<u32> {
+        property(
+            device(uid)?,
+            &Address {
+                selector: u32::from_be_bytes(*b"fsiz"),
+                scope: u32::from_be_bytes(*b"glob"),
+                element: 0,
+            },
+            None,
+        )
+        .filter(|&frames| frames != 0)
+    }
+
+    pub(super) fn unavailable(uid: &str) -> &'static str {
+        let Some(object) = device(uid) else {
+            return "Core Audio could not resolve the selected input and output device.";
+        };
+        let play_through = Address {
+            selector: u32::from_be_bytes(*b"thru"),
+            scope: u32::from_be_bytes(*b"ptru"),
+            element: 0,
+        };
+        let destination = Address {
+            selector: u32::from_be_bytes(*b"mdds"),
+            ..play_through
+        };
+        let mut settable = 0_u8;
+        if property(object, &play_through, None).is_none()
+            || property(object, &destination, None).is_none()
+            || unsafe { AudioObjectIsPropertySettable(object, &play_through, &mut settable) } != 0
+            || settable == 0
+        {
+            return "The selected Core Audio device has no readable, controllable play-through destination.";
+        }
+        // The HAL switch can acknowledge a write without synchronizing it with the
+        // hardware's audio clock, and exposes no bounded Panic or disconnect mute.
+        "The device reports play-through, but a safe Panic mute and output destination are not guaranteed. Use Native Direct."
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BufferSupport {
     Range { min: u32, max: u32 },

@@ -1,5 +1,86 @@
-const CHROME: f32 = 40. + 40. + 56.; // Title, tools, transport.
+pub(crate) const WINDOW_WIDTH: f32 = 1280.;
+pub(crate) const WINDOW_HEIGHT: f32 = 800.;
+pub(crate) const MIN_WINDOW_WIDTH: f32 = 640.;
+pub(crate) const MIN_WINDOW_HEIGHT: f32 = 480.;
+pub(crate) const TITLE_HEIGHT: f32 = 36.;
+pub(crate) const TOOLBAR_HEIGHT: f32 = 80. - TITLE_HEIGHT;
+pub(crate) const TRANSPORT_HEIGHT: f32 = 48.;
+pub(crate) const FOOTER_MARGIN: f32 = 5.5;
+pub(crate) const FOOTER_GROUP_GAP: f32 = 11.;
+pub(crate) const TRANSPORT_PANEL_HEIGHT: f32 = TRANSPORT_HEIGHT - 4.;
+pub(crate) const TRANSPORT_PANEL_WIDTH: f32 = 474.;
+pub(crate) const TRANSPORT_POSITION_WIDTH: f32 = 148.;
+pub(crate) const TRANSPORT_BUTTON_WIDTH: f32 = 34.;
+pub(crate) const TRANSPORT_COMPACT_BUTTON_WIDTH: f32 = 28.;
+pub(crate) const TRANSPORT_NARROW_BUTTON_WIDTH: f32 = 24.;
+pub(crate) const FOOTER_TEMPO_WIDTH: f32 = 88.;
+pub(crate) const FOOTER_OUTPUT_WIDTH: f32 = 95.;
+pub(crate) const FOOTER_OUTPUT_WITH_BUTTON_WIDTH: f32 = 115.;
+pub(crate) const GUTTER: f32 = 9.;
+/// Studio Pro's gutter before the right-hand browser is 1 pt wider than the others.
+pub(crate) const SIDE_GUTTER: f32 = GUTTER + 1.;
+/// Toolbar and bottom bar groups, excluding the 1 pt highlight below them.
+pub(crate) const GROUP_HEIGHT: f32 = 39.;
+pub(crate) const TOOLBAR_MARGIN: f32 = 5.5;
+pub(crate) const TOOLBAR_GROUP_GAP: f32 = 7.;
+// The group box's 1 pt highlight extends below its layout bounds.
+pub(crate) const TOOLBAR_GROUP_BOTTOM_INSET: f32 = 6.;
+pub(crate) const TOOLBAR_CONTROL_HEIGHT: f32 = 33.;
+pub(crate) const TOOLBAR_ICON_BUTTON_WIDTH: f32 = 32.;
+pub(crate) const TOOLBAR_SNAP_BUTTON_WIDTH: f32 = 30.;
+pub(crate) const TOOLBAR_GRID_MIN_WIDTH: f32 = 64.;
+/// Header rows of the side panel and mixer.
+pub(crate) const PANEL_HEADER_HEIGHT: f32 = 30.;
+/// The editor's track rail, waveform scale and default ruler interval in Studio Pro.
+pub(crate) const EDITOR_TRACK_WIDTH: f32 = 220.;
+pub(crate) const EDITOR_TRACK_MIN_WIDTH: f32 = 112.;
+pub(crate) const EDITOR_TRACK_MARK_WIDTH: f32 = 13.;
+pub(crate) const EDITOR_LEVEL_WIDTH: f32 = 30.;
+pub(crate) const EDITOR_BEAT_WIDTH: f32 = 50.;
+pub(crate) const PIANO_KEY_WIDTH: f32 = 90.;
+pub(crate) const PIANO_KEY_ROW: f32 = 8.;
+pub(crate) const PIANO_CONTROLLER_HEIGHT: f32 = 60.;
+pub(crate) const PIANO_CONTROLLER_FRACTION: f32 = 0.24;
+pub(crate) const PIANO_CONTROLLER_TAB_HEIGHT: f32 = 18.;
+pub(crate) const PIANO_LANE_TABS_MIN_WIDTH: f32 = 360.;
+pub(crate) const BROWSER_TAB_WIDTH: f32 = 33.5;
+pub(crate) const BROWSER_TAB_GAP: f32 = 5.5;
+pub(crate) const BROWSER_SEARCH_HEIGHT: f32 = 28.;
+pub(crate) const BROWSER_INSET: f32 = 8.;
+pub(crate) const BROWSER_BAR_HEIGHT: f32 = 22.;
+pub(crate) const BROWSER_ROW_HEIGHT: f32 = 22.;
+pub(crate) const BROWSER_TREE_INDENT: f32 = 12.;
+pub(crate) const BROWSER_INFO_HEIGHT: f32 = 140.;
+pub(crate) const BROWSER_POOL_INFO_HEIGHT: f32 = 130.;
+pub(crate) const BROWSER_WAV_INFO_HEIGHT: f32 = 208.;
+pub(crate) const BROWSER_CARD_HEIGHT: f32 = 60.;
+pub(crate) const BROWSER_CARD_GAP: f32 = 10.;
+/// Loop strip, ticks and the 2 pt rule that separates the time header from the lanes.
+/// Studio Pro's vertical lane scroller between the timeline and the arrange frame.
+pub(crate) const LANE_SCROLL_WIDTH: f32 = 16.;
+pub(crate) const RULER_HEIGHT: f32 = 32.;
+pub(crate) const RULER_TICKS_HEIGHT: f32 = 24.;
+pub(crate) const RULER_RULE_HEIGHT: f32 = 2.;
+pub(crate) const RULER_STRIP_HEIGHT: f32 = RULER_HEIGHT - RULER_TICKS_HEIGHT - RULER_RULE_HEIGHT;
+/// Fixed strip below the Arrange lanes for track height, scrolling and zoom.
+pub(crate) const ARRANGE_STRIP_HEIGHT: f32 = 17.;
+pub(crate) const MIN_MIX_STRIPS: f32 = 208.;
+pub(crate) const MIX_STRIP_WIDTH: f32 = 88.;
+pub(crate) const MIX_OVERVIEW_HEIGHT: f32 = 32.;
+/// Studio console's channel list, excluding the unsupported I/O and instrument panes.
+pub(crate) const MIX_CHANNEL_LIST_WIDTH: f32 = 198.;
+pub(crate) const MIX_RACK_HEADER: f32 = 24.;
+pub(crate) const MIX_NAME_HEIGHT: f32 = 18.;
+pub(crate) const INSPECTOR_CHANNEL_HEIGHT: f32 = 320.;
+const CONTENT_TOP: f32 = TITLE_HEIGHT + TOOLBAR_HEIGHT + GUTTER;
+const CONTENT_BOTTOM: f32 = TRANSPORT_HEIGHT + GUTTER;
+const STUDIO_MIN_WIDTH: f32 = 1000.;
+const STUDIO_MIN_HEIGHT: f32 = 732.;
+const INSPECTOR_WIDTH: f32 = 200.;
+const TRACK_HEADER_WIDTH: f32 = 255.;
+const BROWSER_WIDTH: f32 = 370.;
 const INLINE_SIDE_WIDTH: f32 = 1120.;
+const COMPACT_TRANSPORT_WIDTH: f32 = 1280.;
 const WIDE_WIDTH: f32 = 1680.;
 const NARROW_HEADER_WIDTH: f32 = 768.;
 const SIDE_BAND_WINDOW_HEIGHT: f32 = 1200.;
@@ -9,25 +90,17 @@ const MIN_TIMELINE: f32 = 400.;
 const MIN_UPPER: f32 = 240.;
 const MIN_INSPECTOR: f32 = 160.;
 const MIN_RIGHT: f32 = 288.;
-const MIN_DOCK: f32 = 240.;
-const MIN_MIX_STRIPS: f32 = 208.;
-const MAX_DOCK: f32 = 480.;
-const WIDE_AXIS_WIDTH: f32 = 1088.;
+const MIN_DOCK: f32 = 23.;
+const DEFAULT_DOCK: f32 = 423.;
+const DOCK_FRACTION: f32 = 0.57;
+const FOIL_MIN_DOCK: f32 = 240.;
+const FOIL_MAX_DOCK: f32 = 480.;
+const WIDE_AXIS_WIDTH: f32 = 1000.;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Dock {
     Mix,
     Edit,
-}
-
-impl Dock {
-    fn resize_min(self) -> f32 {
-        match self {
-            // Mix can fold Channel Overview to keep the whole strip usable.
-            Self::Mix => MIN_MIX_STRIPS,
-            Self::Edit => MIN_DOCK,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,6 +132,7 @@ pub(crate) struct Panels {
     pub(crate) overview: Option<bool>,
     pub(crate) side: Option<Side>,
     pub(crate) dock: Option<Dock>,
+    lane_height: Option<f32>,
     workspace: Workspace,
     inspector_width: Option<f32>,
     side_widths: [Option<f32>; 3],
@@ -68,10 +142,11 @@ pub(crate) struct Panels {
 impl Default for Panels {
     fn default() -> Self {
         Self {
-            inspector: true,
+            inspector: false,
             overview: None,
-            side: Some(Side::Assistant),
-            dock: Some(Dock::Mix),
+            side: Some(Side::Browser),
+            dock: None,
+            lane_height: None,
             workspace: Workspace::Arrange,
             inspector_width: None,
             side_widths: [None; 3],
@@ -94,6 +169,8 @@ pub(crate) struct Layout {
     pub(crate) right: f32,
     pub(crate) band: f32,
     pub(crate) dock: f32,
+    /// Width of the Edit/Mix dock; narrower than `work` while the Inspector runs full height.
+    pub(crate) dock_width: f32,
     pub(crate) lane: f32,
     pub(crate) overview: f32,
     pub(crate) wide_axis: bool,
@@ -101,19 +178,87 @@ pub(crate) struct Layout {
     pub(crate) show_side: bool,
     pub(crate) show_arrange: bool,
     pub(crate) show_inspector: bool,
+    /// The Inspector spans the timeline and the dock, as in Studio Pro.
+    pub(crate) inspector_column: bool,
+    pub(crate) split_dock: bool,
 }
 
 impl Layout {
+    pub(crate) fn lane_area(self) -> f32 {
+        (self.upper - self.overview - RULER_HEIGHT - ARRANGE_STRIP_HEIGHT).max(0.)
+    }
+
     pub(crate) fn output_summary(self) -> bool {
+        self.width > 1440.
+    }
+
+    pub(crate) fn inline_views(self) -> bool {
+        self.width >= STUDIO_MIN_WIDTH
+    }
+
+    pub(crate) fn inline_tools(self) -> bool {
+        self.width >= STUDIO_MIN_WIDTH
+    }
+
+    pub(crate) fn inline_performance(self) -> bool {
+        self.width > INLINE_SIDE_WIDTH
+    }
+
+    pub(crate) fn inline_overview(self) -> bool {
+        self.width > WINDOW_WIDTH
+    }
+
+    pub(crate) fn inline_audio_output(self) -> bool {
         self.width >= INLINE_SIDE_WIDTH
     }
 
+    pub(crate) fn routing_row_fits(self) -> bool {
+        self.dock >= MIN_MIX_STRIPS + MIX_OVERVIEW_HEIGHT
+    }
+
+    pub(crate) fn inline_snap(self) -> bool {
+        self.width > INLINE_SIDE_WIDTH
+    }
+
     pub(crate) fn compact_transport(self) -> bool {
-        self.width < NARROW_HEADER_WIDTH
+        self.width <= COMPACT_TRANSPORT_WIDTH
+    }
+
+    pub(crate) fn transport_click(self) -> bool {
+        self.width >= NARROW_HEADER_WIDTH
+    }
+
+    pub(crate) fn split_size(self, split: Split, x: f32, y: f32) -> f32 {
+        let grip = GUTTER / 2.;
+        match split {
+            Split::Inspector => x - GUTTER - grip,
+            Split::Right => self.width - GUTTER - x - SIDE_GUTTER / 2.,
+            Split::Dock => self.height - CONTENT_BOTTOM - y - grip,
+        }
     }
 }
 
 impl Panels {
+    /// One height per Studio Pro track size, from Minimal to X-Large.
+    pub(crate) const LANE_HEIGHTS: [f32; 8] = [24., 32., 48., 64., 96., 128., 192., 256.];
+    pub(crate) const DEFAULT_LANE_HEIGHT_INDEX: usize = 3;
+
+    pub(crate) fn set_lane_height(&mut self, height: f32) {
+        self.lane_height = Some(height.clamp(
+            Self::LANE_HEIGHTS[0],
+            Self::LANE_HEIGHTS[Self::LANE_HEIGHTS.len() - 1],
+        ));
+    }
+
+    /// The preset whose height is closest to `height`.
+    pub(crate) fn lane_size_index(height: f32) -> usize {
+        Self::LANE_HEIGHTS
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (*a - height).abs().total_cmp(&(*b - height).abs()))
+            .map_or(Self::DEFAULT_LANE_HEIGHT_INDEX, |(index, _)| index)
+    }
+
     pub(crate) fn set_dock(&mut self, dock: Option<Dock>) {
         self.dock = dock;
         if dock.is_some() {
@@ -136,9 +281,8 @@ impl Panels {
         self.workspace = Workspace::Arrange;
     }
 
-    pub(crate) fn toggle_inspector(&mut self, width: f32) {
-        let (header, right) = self.columns(width, false);
-        if width >= INLINE_SIDE_WIDTH && width - header - right - MIN_TIMELINE >= MIN_INSPECTOR {
+    pub(crate) fn toggle_inspector(&mut self, width: f32, height: f32) {
+        if self.columns(width, height).inspector_room >= MIN_INSPECTOR {
             self.inspector = !self.inspector;
             self.arrange();
         } else if self.workspace == Workspace::Inspector {
@@ -148,97 +292,131 @@ impl Panels {
         }
     }
 
-    /// Store the requested size, not the size available in today's window.
-    pub(crate) fn resize(&mut self, split: Split, value: f32) {
+    pub(crate) fn resize(&mut self, split: Split, requested: f32) {
         match split {
-            Split::Inspector => self.inspector_width = Some(value.max(MIN_INSPECTOR)),
+            Split::Inspector => self.inspector_width = Some(requested),
             Split::Right => {
                 if let Some(side) = self.side {
-                    self.side_widths[side as usize] = Some(value.max(MIN_RIGHT));
+                    self.side_widths[side as usize] = Some(requested);
                 }
             }
             Split::Dock => {
                 if let Some(dock) = self.dock {
-                    self.dock_heights[dock as usize] =
-                        Some(value.clamp(dock.resize_min(), MAX_DOCK));
+                    self.dock_heights[dock as usize] = Some(requested);
                 }
             }
         }
     }
 
-    fn columns(&self, width: f32, hybrid: bool) -> (f32, f32) {
-        let (header, right): (f32, f32) = if hybrid {
-            (192., 432.)
+    fn columns(&self, width: f32, height: f32) -> Columns {
+        let studio = width >= STUDIO_MIN_WIDTH && height >= STUDIO_MIN_HEIGHT;
+        let inner = (width - 2. * GUTTER).max(0.);
+        let inline = studio || width >= INLINE_SIDE_WIDTH;
+        let header = if studio {
+            TRACK_HEADER_WIDTH
         } else if width >= WIDE_WIDTH {
-            (208., 400.)
-        } else if width >= INLINE_SIDE_WIDTH {
-            (184., 336.)
+            208.
+        } else if inline {
+            184.
         } else if width >= NARROW_HEADER_WIDTH {
-            (160., 0.)
+            160.
         } else {
-            (128., 0.)
+            128.
+        }
+        .min(inner);
+        let default_inspector = if !studio && width >= WIDE_WIDTH {
+            224.
+        } else {
+            INSPECTOR_WIDTH
         };
-        let header = header.min(width);
-        let right = if right > 0. {
-            self.side.map_or(0., |side| {
-                self.side_widths[side as usize]
-                    .unwrap_or(right)
-                    .min(width - header - MIN_TIMELINE)
-            })
+        let default_right = match self.side {
+            Some(Side::Browser) if studio => BROWSER_WIDTH,
+            _ if width >= WIDE_WIDTH => 400.,
+            _ => 336.,
+        };
+        // The measured desktop fits both fixed panels even when the ruler is narrow.
+        // Dragging either panel wider must not consume that remaining ruler.
+        let fixed = header + LANE_SCROLL_WIDTH;
+        let axis_min = if studio {
+            (inner - fixed - default_right - default_inspector - GUTTER - SIDE_GUTTER)
+                .clamp(0., MIN_TIMELINE)
+        } else {
+            MIN_TIMELINE
+        };
+        let right = self.side.filter(|_| inline).map_or(0., |side| {
+            let room = inner - fixed - axis_min - SIDE_GUTTER;
+            self.side_widths[side as usize]
+                .unwrap_or(default_right)
+                .max(MIN_RIGHT)
+                .min(room.max(0.))
+        });
+        let work = inner - right - if right > 0. { SIDE_GUTTER } else { 0. };
+        let inspector_room = if inline {
+            work - fixed - axis_min - GUTTER
         } else {
             0.
         };
-        (header, right)
+        Columns {
+            studio,
+            inner,
+            work,
+            header,
+            right,
+            inspector_room,
+            default_inspector,
+        }
     }
 
     pub(crate) fn layout(&self, width: f32, height: f32) -> Layout {
-        let body = (height - CHROME).max(0.);
-        let hybrid = (width, height) == (1920., 1080.);
-        let inline = width >= INLINE_SIDE_WIDTH;
-        let (mut header, right) = self.columns(width, hybrid);
-        let work = width - right;
-        let inspector_room = work - header - MIN_TIMELINE;
-        let default_inspector = if hybrid {
-            208.
-        } else if width >= WIDE_WIDTH {
-            224.
-        } else {
-            200.
-        };
-        let mut inspector = if inline && self.inspector && inspector_room >= MIN_INSPECTOR {
+        let body = (height - CONTENT_TOP - CONTENT_BOTTOM).max(0.);
+        let Columns {
+            studio,
+            inner,
+            mut work,
+            mut header,
+            mut right,
+            inspector_room,
+            default_inspector,
+        } = self.columns(width, height);
+        let mut inspector = if self.inspector && inspector_room >= MIN_INSPECTOR {
             self.inspector_width
                 .unwrap_or(default_inspector)
-                .min(inspector_room)
+                .clamp(MIN_INSPECTOR, inspector_room)
         } else {
             0.
         };
-        let mut band = if self.side.is_some() && !inline && height >= SIDE_BAND_WINDOW_HEIGHT {
+        let mut band = if self.side.is_some() && right == 0. && height >= SIDE_BAND_WINDOW_HEIGHT {
             SIDE_BAND_HEIGHT
         } else {
             0.
         };
         let mut dock = self.dock.map_or(0., |dock| {
-            let available = body - band - MIN_UPPER;
-            if let Some(requested) = self.dock_heights[dock as usize] {
-                if available >= dock.resize_min() {
-                    return requested.min(available);
-                }
-            } else {
-                let initial = if hybrid {
-                    368.
+            let room = body - band - GUTTER * if band > 0. { 2. } else { 1. };
+            let requested = self.dock_heights[dock as usize];
+            if studio {
+                let maximum = if requested.is_some() {
+                    room
                 } else {
-                    (body * 0.36).clamp(MIN_DOCK, MAX_DOCK)
+                    room * DOCK_FRACTION
                 };
-                if initial <= available {
-                    return initial;
-                }
+                return requested.unwrap_or(DEFAULT_DOCK).clamp(MIN_DOCK, maximum);
             }
-            0.
+            let minimum = match dock {
+                Dock::Mix => MIN_MIX_STRIPS,
+                Dock::Edit => MIN_DOCK,
+            };
+            let available = room - MIN_UPPER;
+            let initial = (body * 0.36).clamp(FOIL_MIN_DOCK, FOIL_MAX_DOCK);
+            match requested {
+                Some(requested) if available >= minimum => {
+                    requested.clamp(minimum, available.min(FOIL_MAX_DOCK))
+                }
+                None if initial <= available => initial,
+                _ => 0.,
+            }
         });
         let replacement = match self.workspace {
-            Workspace::Inspector if !inline || inspector_room < MIN_INSPECTOR => {
-                Workspace::Inspector
-            }
+            Workspace::Inspector if inspector_room < MIN_INSPECTOR => Workspace::Inspector,
             Workspace::Side if self.side.is_some() && right == 0. && band == 0. => Workspace::Side,
             Workspace::Dock if self.dock.is_some() && dock == 0. => Workspace::Dock,
             _ => Workspace::Arrange,
@@ -247,6 +425,10 @@ impl Panels {
         if !show_arrange {
             header = 0.;
             band = 0.;
+            if replacement == Workspace::Inspector {
+                right = 0.;
+                work = inner;
+            }
             inspector = if replacement == Workspace::Inspector {
                 work
             } else {
@@ -258,31 +440,42 @@ impl Panels {
                 0.
             };
         }
+        let split_dock = show_arrange && dock > 0.;
+        let upper = body
+            - if split_dock { dock + GUTTER } else { dock }
+            - if band > 0. { band + GUTTER } else { 0. };
+        let show_arrange = show_arrange && upper >= RULER_HEIGHT + ARRANGE_STRIP_HEIGHT;
         let timeline = if show_arrange {
-            work - header - inspector
+            work - header - LANE_SCROLL_WIDTH - inspector - if inspector > 0. { GUTTER } else { 0. }
         } else {
             0.
+        };
+        let inspector_column = show_arrange && inspector > 0. && band == 0.;
+        let dock_width = if inspector_column {
+            work - inspector - GUTTER
+        } else {
+            work
         };
         Layout {
             width,
             height,
             body,
             work,
-            upper: body - band - dock,
+            upper,
             inspector,
             header,
             timeline,
             right,
             band,
             dock,
-            lane: if hybrid {
-                62.
-            } else if (width, height) == (1280., 800.) {
-                49.
-            } else {
-                64.
-            },
-            overview: if show_arrange && self.overview.unwrap_or(inline && height >= 800.) {
+            dock_width,
+            lane: self
+                .lane_height
+                .unwrap_or(Self::LANE_HEIGHTS[Self::DEFAULT_LANE_HEIGHT_INDEX]),
+            overview: if show_arrange
+                && upper >= RULER_HEIGHT + ARRANGE_STRIP_HEIGHT + OVERVIEW_HEIGHT
+                && self.overview.unwrap_or(false)
+            {
                 OVERVIEW_HEIGHT
             } else {
                 0.
@@ -291,9 +484,21 @@ impl Panels {
             show_dock: dock > 0.,
             show_side: right > 0. || band > 0. || replacement == Workspace::Side,
             show_arrange,
-            show_inspector: inspector > 0.,
+            show_inspector: inspector > 0. && upper >= RULER_HEIGHT,
+            inspector_column,
+            split_dock,
         }
     }
+}
+
+struct Columns {
+    studio: bool,
+    inner: f32,
+    work: f32,
+    header: f32,
+    right: f32,
+    inspector_room: f32,
+    default_inspector: f32,
 }
 
 #[cfg(test)]
@@ -307,91 +512,90 @@ mod tests {
     #[test]
     fn default_geometry_at_all_target_sizes() {
         let panels = Panels::default();
-        // Width, height, Inspector, headers, timeline, right, band, dock, lane, overview.
-        for (w, h, inspector, header, axis, right, band, dock, lane, overview) in [
-            (640., 480., 0., 128., 512., 0., 0., 0., 64., 0.),
-            (683., 768., 0., 128., 555., 0., 0., 240., 64., 0.),
-            (960., 1080., 0., 160., 800., 0., 0., 339.84, 64., 0.),
-            (1080., 1920., 0., 160., 920., 0., 256., 480., 64., 0.),
-            (1280., 800., 200., 184., 560., 336., 0., 240., 49., 32.),
-            (1366., 768., 200., 184., 646., 336., 0., 240., 64., 0.),
-            (1440., 900., 200., 184., 720., 336., 0., 275.04, 64., 32.),
-            (1920., 1080., 208., 192., 1088., 432., 0., 368., 62., 32.),
-            (2560., 1440., 224., 208., 1728., 400., 0., 469.44, 64., 32.),
+        for (w, h) in [
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
+            (999., STUDIO_MIN_HEIGHT),
+            (STUDIO_MIN_WIDTH, STUDIO_MIN_HEIGHT),
+            (STUDIO_MIN_WIDTH, 731.),
+            (1120., 768.),
+            (1280., 800.),
+            (1440., 900.),
+            (1628., 1044.),
+            (1920., 1080.),
+            (1080., 1920.),
         ] {
             let l = panels.layout(w, h);
-            assert_eq!((l.width, l.height), (w, h));
-            assert_eq!(
-                (l.inspector, l.header, l.timeline, l.right, l.band),
-                (inspector, header, axis, right, band),
-                "{w}×{h}"
+            assert!(l.show_arrange && !l.show_inspector && !l.show_dock);
+            near(
+                l.work + l.right + if l.right > 0. { SIDE_GUTTER } else { 0. },
+                w - 2. * GUTTER,
             );
-            assert_eq!((l.lane, l.overview), (lane, overview));
-            near(l.dock, dock);
-            near(l.body, h - 136.);
-            near(l.upper, h - 136. - band - dock);
-            assert_eq!(l.work, w - right);
-            assert!(l.show_arrange);
-            assert_eq!(l.show_inspector, inspector > 0.);
-            assert_eq!(l.show_side, right > 0. || band > 0.);
-            assert_eq!(l.show_dock, dock > 0.);
-            assert_eq!(l.wide_axis, axis >= 1088.);
+            near(l.header + l.timeline + LANE_SCROLL_WIDTH, l.work);
+            near(l.body + CONTENT_TOP + CONTENT_BOTTOM, h);
+            near(
+                l.upper + if l.band > 0. { l.band + GUTTER } else { 0. },
+                l.body,
+            );
+            assert_eq!(l.show_side, l.right > 0. || l.band > 0.);
         }
+    }
+
+    #[test]
+    fn inspector_spans_timeline_and_dock_like_studio_pro() {
+        let mut panels = Panels::default();
+        panels.toggle_inspector(1628., 1044.);
+        panels.set_dock(Some(Dock::Edit));
+        let l = panels.layout(1628., 1044.);
+        assert!(l.show_inspector && l.show_arrange && l.show_dock && l.inspector_column);
+        // Studio Pro 8.1.1 at 1628×1044: Inspector x 9–209, dock and timeline from x 218.
+        near(l.dock_width, l.work - l.inspector - GUTTER);
+        near(l.dock_width, l.header + l.timeline + LANE_SCROLL_WIDTH);
+        panels.toggle_inspector(1628., 1044.);
+        let closed = panels.layout(1628., 1044.);
+        assert!(!closed.inspector_column);
+        near(closed.dock_width, closed.work);
     }
 
     #[test]
     fn responsive_boundaries_and_overview_override() {
         let mut panels = Panels::default();
-        assert_eq!(panels.layout(767., 800.).header, 128.);
-        assert_eq!(panels.layout(768., 800.).header, 160.);
-        assert_eq!(panels.layout(1119., 1200.).band, 256.);
-        assert_eq!(panels.layout(1119., 1199.).band, 0.);
-        let inline = panels.layout(1120., 1200.);
-        assert_eq!(
-            (inline.timeline, inline.right, inline.band),
-            (400., 336., 0.)
-        );
-        assert_eq!(panels.layout(1679., 800.).header, 184.);
-        assert_eq!(panels.layout(1680., 800.).header, 208.);
-        assert!(!panels.layout(1280., 615.).show_dock);
-        let split = panels.layout(1280., 616.);
-        assert_eq!((split.upper, split.dock), (240., 240.));
-        assert_eq!(panels.layout(1280., 799.).overview, 0.);
-        assert_eq!(panels.layout(1280., 800.).overview, 32.);
+        let narrow = panels.layout(NARROW_HEADER_WIDTH - 1., 800.);
+        let wider = panels.layout(NARROW_HEADER_WIDTH, 800.);
+        assert!(narrow.header < wider.header);
+        let just_short = panels.layout(STUDIO_MIN_WIDTH, STUDIO_MIN_HEIGHT - 1.);
+        assert!(!just_short.show_side && just_short.timeline >= MIN_TIMELINE);
+        let studio = panels.layout(STUDIO_MIN_WIDTH, STUDIO_MIN_HEIGHT);
+        let large = panels.layout(1628., 1044.);
+        assert!(studio.show_side && studio.timeline < large.timeline);
+        assert_eq!((studio.header, studio.right), (large.header, large.right));
+        let band = panels.layout(960., SIDE_BAND_WINDOW_HEIGHT);
+        assert!(band.show_side && band.band > 0. && band.right == 0.);
+        assert!(!panels.layout(960., SIDE_BAND_WINDOW_HEIGHT - 1.).show_side);
         panels.overview = Some(false);
-        assert_eq!(panels.layout(1920., 1080.).overview, 0.);
+        assert_eq!(panels.layout(1628., 1044.).overview, 0.);
         panels.overview = Some(true);
-        assert_eq!(panels.layout(640., 480.).overview, 32.);
+        assert!(panels.layout(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT).overview > 0.);
     }
 
     #[test]
     fn narrow_replacements_are_explicit_and_return_to_arrange() {
         let mut panels = Panels::default();
+        let (w, h) = (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
         panels.set_side(Some(Side::History));
-        let history = panels.layout(640., 480.);
+        let history = panels.layout(w, h);
         assert!(history.show_side && !history.show_arrange && !history.show_dock);
-        assert_eq!((history.right, history.band), (0., 0.));
-        let tall = panels.layout(1080., 1920.);
-        assert!(tall.show_side && tall.show_arrange && tall.show_dock);
-        assert_eq!(tall.band, 256.);
-
         panels.set_dock(Some(Dock::Edit));
-        let edit = panels.layout(640., 480.);
+        let edit = panels.layout(w, h);
         assert!(edit.show_dock && !edit.show_arrange && !edit.show_side);
-        assert_eq!((edit.dock, edit.upper), (edit.body, 0.));
-        let wide_short = panels.layout(1280., 480.);
-        assert!(wide_short.show_side && wide_short.show_dock);
-        assert_eq!((wide_short.right, wide_short.dock), (336., wide_short.body));
-
-        panels.toggle_inspector(640.);
-        let inspector = panels.layout(640., 480.);
+        near(edit.dock, edit.body);
+        let wide_short = panels.layout(1280., h);
+        assert!(wide_short.show_side && wide_short.show_dock && !wide_short.show_arrange);
+        panels.toggle_inspector(w, h);
+        let inspector = panels.layout(w, h);
         assert!(inspector.show_inspector && !inspector.show_arrange);
-        assert_eq!(
-            (inspector.inspector, inspector.upper),
-            (inspector.work, inspector.body)
-        );
-        panels.toggle_inspector(640.);
-        assert!(panels.layout(640., 480.).show_arrange);
+        near(inspector.inspector, inspector.work);
+        panels.toggle_inspector(w, h);
+        assert!(panels.layout(w, h).show_arrange);
         panels.set_side(Some(Side::History));
         panels.arrange();
         let returned = panels.layout(683., 768.);
@@ -400,81 +604,48 @@ mod tests {
             (panels.side, panels.dock),
             (Some(Side::History), Some(Dock::Edit))
         );
-
-        panels.toggle_inspector(1280.);
-        let collapsed = panels.layout(1280., 800.);
-        assert!(!collapsed.show_inspector && collapsed.show_arrange);
-        assert_eq!(collapsed.timeline, 760.);
-        panels.toggle_inspector(1280.);
-        assert!(panels.layout(1280., 800.).show_inspector);
     }
 
     #[test]
     fn width_clamps_preserve_the_axis_and_remember_each_panel() {
         let mut panels = Panels::default();
+        panels.toggle_inspector(1628., 1044.);
         panels.resize(Split::Inspector, 300.);
         panels.resize(Split::Right, 440.);
-        let generous = panels.layout(1440., 900.);
-        assert_eq!((generous.inspector, generous.right), (300., 440.));
+        let generous = panels.layout(1628., 1044.);
         let reduced = panels.layout(1280., 800.);
-        assert_eq!((reduced.inspector, reduced.timeline), (256., 400.));
-        let folded = panels.layout(1120., 800.);
-        assert_eq!(
-            (folded.inspector, folded.right, folded.timeline),
-            (0., 440., 496.)
-        );
-        assert!(folded.show_arrange && !folded.show_inspector);
-        assert_eq!(panels.layout(1440., 900.).inspector, 300.);
-
+        assert!(generous.inspector > reduced.inspector);
+        assert!(reduced.timeline >= MIN_TIMELINE - 1.);
+        let folded = panels.layout(1120., 700.);
+        assert!(folded.show_arrange && !folded.show_inspector && folded.timeline >= MIN_TIMELINE);
         panels.set_side(Some(Side::History));
-        panels.resize(Split::Right, 1000.);
-        let reduced = panels.layout(1280., 800.);
-        assert_eq!((reduced.right, reduced.timeline), (696., 400.));
-        panels.set_side(None);
-        let closed = panels.layout(1280., 800.);
-        assert!(!closed.show_side);
-        assert_eq!((closed.inspector, closed.timeline), (300., 796.));
-        panels.set_side(Some(Side::History));
-        assert_eq!(panels.layout(2560., 1440.).right, 1000.);
-        panels.set_side(Some(Side::Assistant));
-        assert_eq!(panels.layout(1440., 900.).right, 440.);
-
-        panels.resize(Split::Right, 0.);
-        panels.resize(Split::Inspector, 0.);
-        let minima = panels.layout(1120., 800.);
-        assert_eq!(
-            (minima.inspector, minima.right, minima.timeline),
-            (160., 288., 488.)
-        );
+        panels.resize(Split::Right, 700.);
+        assert!(panels.layout(2560., 1440.).right > generous.right);
+        panels.set_side(Some(Side::Browser));
+        let restored = panels.layout(1628., 1044.);
+        near(restored.right, generous.right);
+        near(restored.inspector, generous.inspector);
     }
 
     #[test]
     fn dock_resize_clamps_without_overwriting_other_views() {
         let mut panels = Panels::default();
-        panels.resize(Split::Dock, 450.);
-        let constrained = panels.layout(1280., 800.);
-        assert_eq!((constrained.upper, constrained.dock), (240., 424.));
-        assert_eq!(panels.layout(1920., 1080.).dock, 450.);
-
-        panels.set_dock(Some(Dock::Edit));
-        assert_eq!(panels.layout(1920., 1080.).dock, 368.);
-        panels.resize(Split::Dock, 800.);
-        assert_eq!(panels.layout(1920., 1080.).dock, 480.);
-        panels.set_dock(None);
-        let closed = panels.layout(1280., 800.);
-        assert!(!closed.show_dock);
-        assert_eq!(closed.upper, closed.body);
-        panels.set_dock(Some(Dock::Edit));
-        assert_eq!(panels.layout(1920., 1080.).dock, 480.);
         panels.set_dock(Some(Dock::Mix));
-        assert_eq!(panels.layout(1920., 1080.).dock, 450.);
-
-        panels.resize(Split::Dock, 120.);
-        let compact = panels.layout(1280., 584.);
-        assert!(compact.show_arrange && compact.show_dock);
-        assert_eq!((compact.upper, compact.dock), (240., 208.));
-        let replacement = panels.layout(1280., 583.);
-        assert!(!replacement.show_arrange && replacement.show_dock);
-        assert_eq!(replacement.dock, replacement.body);
+        let default = panels.layout(1628., 1044.).dock;
+        assert!(panels.layout(1280., 800.).dock < default);
+        assert_eq!(panels.layout(1628., 1044.).dock, default);
+        panels.resize(Split::Dock, 680.);
+        let collapsed = panels.layout(1280., 800.);
+        assert!(collapsed.split_dock);
+        near(collapsed.upper, 0.);
+        let restored = panels.layout(1628., 1044.);
+        assert!(restored.dock > collapsed.dock && restored.upper > 0.);
+        panels.set_dock(Some(Dock::Edit));
+        assert_eq!(panels.layout(1628., 1044.).dock, default);
+        panels.resize(Split::Dock, 0.);
+        let folded = panels.layout(1628., 1044.);
+        assert!(folded.split_dock && folded.dock > 0. && folded.dock < default);
+        panels.set_dock(Some(Dock::Mix));
+        assert_eq!(panels.layout(1628., 1044.).dock, restored.dock);
     }
 }

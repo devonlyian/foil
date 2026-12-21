@@ -6,8 +6,9 @@ use foil_project::{
     history::{Edit, Switch},
     review::Status,
     session::{
-        Channel, ChannelId, ClipId, Param, Session,
+        Channel, ChannelId, ClipId, DeviceId, Param, Session,
         editing::ClipAction,
+        routing::RoutingAction,
         versions::{Checkpoint, VersionError, VersionReason},
     },
 };
@@ -167,6 +168,7 @@ fn channel_name(session: &Session, id: ChannelId) -> Cow<'_, str> {
                         delta.channels().iter().find(|channel| channel.id() == id)
                     }
                     Edit::AddAudioTrack(channel) if channel.id() == id => Some(channel.as_ref()),
+                    Edit::Routing(delta) => delta.find_channel(id),
                     Edit::Midi(delta) => delta.channels().iter().find(|channel| channel.id() == id),
                     Edit::ApprovedMidi(delta) => delta
                         .midi()
@@ -176,10 +178,39 @@ fn channel_name(session: &Session, id: ChannelId) -> Cow<'_, str> {
                     _ => None,
                 })
         })
+        .or_else(|| {
+            session
+                .history()
+                .past()
+                .iter()
+                .rev()
+                .find_map(|edit| match edit {
+                    Edit::Routing(delta) => delta.find_channel(id),
+                    _ => None,
+                })
+        })
         .map_or_else(
             || Cow::Owned(format!("{id:?}")),
             |channel| Cow::Borrowed(channel.name()),
         )
+}
+
+fn device_name(session: &Session, device: DeviceId, locale: Locale) -> &str {
+    session
+        .device_name(device)
+        .or_else(|| {
+            let history = session.history();
+            history
+                .past()
+                .iter()
+                .rev()
+                .chain(history.future())
+                .find_map(|edit| match edit {
+                    Edit::Routing(delta) => delta.find_device_name(device),
+                    _ => None,
+                })
+        })
+        .unwrap_or_else(|| super::mixer::MISSING_DEVICE.in_locale(locale))
 }
 
 fn clip_name(session: &Session, id: ClipId) -> Cow<'_, str> {
@@ -252,7 +283,21 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 "{} 팬 · {after:.0}",
                 name(id)
             ),
-            Param::Send(id, to) => format!("{} → {} · {after:.1} dB", name(id), name(to)),
+            Param::Send(id, to) => {
+                let level = if param.is_silent_send(*after) {
+                    "−∞ dB".into()
+                } else {
+                    format!("{after:.1} dB")
+                };
+                format!("{} → {} · {level}", name(id), name(to))
+            }
+            Param::SendPan(id, to) => sentence!(
+                locale,
+                "{} → {} · Send pan {after:.0}",
+                "{} → {} · 센드 팬 {after:.0}",
+                name(id),
+                name(to)
+            ),
             Param::Velocity(clip) => sentence!(
                 locale,
                 "{} velocity · {after:.0}%",
@@ -287,11 +332,23 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                         "{} {} bypass {state}",
                         "{} {} 우회 {state}",
                         name(id),
-                        device.name()
+                        device_name(session, device, locale)
                     )
                 }
             }
         }
+        Edit::Switches { switches, on } => match (switches[0], *on) {
+            (Switch::Mute(_), false) => Message::new("Unmute all tracks", "모든 트랙 뮤트 해제"),
+            (Switch::Mute(_), true) => Message::new("Restore track mutes", "트랙 뮤트 복원"),
+            (Switch::Solo(_), false) => Message::new("Unsolo all tracks", "모든 트랙 솔로 해제"),
+            (Switch::Solo(_), true) => Message::new("Restore track solos", "트랙 솔로 복원"),
+            (Switch::Bypass(..), true) => {
+                Message::new("Deactivate all inserts", "모든 인서트 비활성화")
+            }
+            (Switch::Bypass(..), false) => Message::new("Reactivate inserts", "인서트 다시 활성화"),
+        }
+        .in_locale(locale)
+        .into(),
         Edit::Batch { status, changes } => {
             let verb = if *status == Status::Applied {
                 Message::new("Apply", "적용").in_locale(locale)
@@ -304,6 +361,31 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 .map(|change| name(change.proposal().channel))
                 .collect();
             sentence!(locale, "{verb} {} EQ", "{} EQ {verb}", names.join(" + "))
+        }
+        Edit::Routing(delta) => {
+            let channel = delta.channel().name();
+            let command = match delta.action() {
+                RoutingAction::Insert => Message::new("Add insert", "인서트 추가"),
+                RoutingAction::Remove => Message::new("Remove insert", "인서트 제거"),
+                RoutingAction::Move => Message::new("Move insert", "인서트 이동"),
+                RoutingAction::State => Message::new("Edit insert settings", "인서트 설정 편집"),
+                RoutingAction::AddReturn => Message::new("Add FX return", "FX 리턴 추가"),
+                RoutingAction::RemoveReturn => Message::new("Remove FX return", "FX 리턴 제거"),
+                RoutingAction::Connect => Message::new("Connect send", "센드 연결"),
+                RoutingAction::Disconnect => Message::new("Disconnect send", "센드 연결 해제"),
+                RoutingAction::SendMode => Message::new("Edit send mode", "센드 모드 편집"),
+            }
+            .in_locale(locale);
+            if let Some(target) = delta.target() {
+                format!("{command} · {channel} → {}", target.name())
+            } else if let Some(device) = delta
+                .device_name()
+                .filter(|_| delta.action() != RoutingAction::AddReturn)
+            {
+                format!("{command} · {channel} · {device}")
+            } else {
+                format!("{command} · {channel}")
+            }
         }
         Edit::Restore(delta) => {
             let label = session

@@ -212,7 +212,7 @@ fn expect_phase(
             "Expected {label}; got {:?}",
             status.label(),
         );
-        for id in ["record", "recording-status", "stop", "panic"] {
+        for id in ["record", "recording-status", "stop"] {
             let control = w.find(id);
             assert!(
                 control.visible()
@@ -709,22 +709,16 @@ async fn panic_preserves_input_without_applying_it_and_keeps_safety_controls_vis
         view.update(cx, |app, cx| app.audio_update(w, cx));
         w.render_frame(cx);
         assert!(w.find(format!("recorded-range-{track:?}")).visible());
-        for id in ["record", "recording-status", "stop", "panic"] {
+        for id in ["record", "recording-status", "stop"] {
             let control = w.find(id);
             assert!(
                 control.visible() && control.bounds().right() <= px(640.),
                 "{id} clipped while recording"
             );
         }
-        w.click("panic", cx);
+        w.press("ctrl-shift-.", cx);
         assert!(view.read(cx).recording_busy());
-        for id in [
-            "record",
-            "recording-status",
-            "stop",
-            "panic",
-            "resume-output",
-        ] {
+        for id in ["record", "recording-status", "stop", "resume-output"] {
             let control = w.find(id);
             assert!(
                 control.visible() && control.bounds().right() <= px(640.),

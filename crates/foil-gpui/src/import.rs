@@ -1,4 +1,5 @@
 use std::{
+    io,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -6,9 +7,8 @@ use std::{
     },
 };
 
-use foil_dsp::wav::{SampleFormat, WavInfo, probe};
 use foil_project::{
-    session::{ChannelId, Command, ImportBatch, PcmFormat, Placement, SourceInfo},
+    session::{ChannelId, Command, ImportBatch, Placement, SourceInfo},
     time::Time,
 };
 use gpui_kit::{
@@ -99,6 +99,7 @@ struct Request {
     id: RequestId,
     target: ImportTarget,
     cancel: Arc<AtomicBool>,
+    local_root: Option<PathBuf>,
     trigger: Option<FocusHandle>,
     restore: Option<FocusHandle>,
 }
@@ -196,16 +197,6 @@ impl RequestFocus {
     }
 }
 
-pub(crate) fn pcm_format(info: WavInfo) -> PcmFormat {
-    match info.sample_format {
-        SampleFormat::PcmU8 => PcmFormat::U8,
-        SampleFormat::PcmI16 => PcmFormat::I16,
-        SampleFormat::PcmI24 => PcmFormat::I24,
-        SampleFormat::PcmI32 => PcmFormat::I32,
-        SampleFormat::Float32 => PcmFormat::F32,
-    }
-}
-
 pub(crate) fn import_backdrop(p: Palette) -> Div {
     div()
         .absolute()
@@ -230,30 +221,19 @@ pub(crate) fn import_card(p: Palette) -> Div {
 }
 
 pub(crate) fn check_file(path: &Path) -> anyhow::Result<SourceInfo> {
-    let path = path.canonicalize()?;
-    let before = path.metadata()?;
-    let modified = before.modified()?;
-    let info = probe(&path)?;
-    let after = path.metadata()?;
-    anyhow::ensure!(
-        before.len() == info.file_len_bytes
-            && after.len() == before.len()
-            && after.modified()? == modified,
-        "File changed while it was being checked"
-    );
-    Ok(SourceInfo::new(
-        path,
-        before.len(),
-        modified,
-        info.sample_rate_hz,
-        info.channels,
-        info.frame_count,
-        pcm_format(info),
-    ))
+    foil_audio::probe_wav(path).map_err(anyhow::Error::from_boxed)
+}
+
+fn check_drop_path(path: &Path, local_root: Option<&Path>) -> io::Result<()> {
+    if local_root.is_some_and(|root| path.starts_with(root)) {
+        crate::browser::check_local_file(path)?;
+    }
+    Ok(())
 }
 
 fn check_files(
     paths: Vec<PathBuf>,
+    local_root: Option<&Path>,
     cancelled: &AtomicBool,
 ) -> Result<Vec<CheckedFile>, Vec<Notice>> {
     let mut files = Vec::with_capacity(paths.len());
@@ -262,7 +242,10 @@ fn check_files(
         if cancelled.load(Ordering::Relaxed) {
             break;
         }
-        match check_file(&path) {
+        let checked = check_drop_path(&path, local_root)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| check_file(&path));
+        match checked {
             Ok(source) => files.push(CheckedFile {
                 name: m::file_name(&path),
                 source,
@@ -281,7 +264,7 @@ fn check_files(
 
 impl FoilApp {
     pub(crate) fn allows_import(&self) -> bool {
-        self.allows_document()
+        self.allows_document() && !self.browser_picker_open()
     }
 
     pub(crate) fn import_button(
@@ -307,6 +290,10 @@ impl FoilApp {
         stage: ImportStage,
         trigger: Option<FocusHandle>,
     ) -> RequestId {
+        self.import.cancel();
+        let local_root = (!matches!(stage, ImportStage::Picking))
+            .then(|| self.browser_root().map(Path::to_path_buf))
+            .flatten();
         let id = RequestId {
             number: self.import.next_request,
             origin: self.session.origin(),
@@ -319,6 +306,7 @@ impl FoilApp {
             id,
             target,
             cancel: Arc::new(AtomicBool::new(false)),
+            local_root,
             trigger,
             restore: None,
         };
@@ -454,7 +442,9 @@ impl FoilApp {
         *stage = ImportStage::Checking;
         let id = request.id;
         let cancel = Arc::clone(&request.cancel);
-        let check = cx.background_spawn(async move { check_files(paths, &cancel) });
+        let root = request.local_root.clone();
+        let check =
+            cx.background_spawn(async move { check_files(paths, root.as_deref(), &cancel) });
         self.import.task = Some(cx.spawn_in(window, async move |view, cx| {
             let result = check.await;
             cx.update(|window, cx| {

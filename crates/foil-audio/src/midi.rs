@@ -1126,12 +1126,12 @@ impl MidiRenderer {
         self.clear();
     }
 
-    pub(crate) fn tap(&self) -> impl Iterator<Item = MidiTapEvent> + '_ {
+    pub(crate) fn tap(&self, playback_delay: u64) -> impl Iterator<Item = MidiTapEvent> + '_ {
         self.events[..self.committed]
             .iter()
-            .filter_map(|event| match event.source {
+            .filter_map(move |event| match event.source {
                 EventSource::Live(frame) => Some(MidiTapEvent {
-                    frame,
+                    frame: frame.saturating_sub(playback_delay),
                     message: event.message,
                 }),
                 EventSource::Overdub(_) => None,

@@ -279,7 +279,7 @@ async fn recording_save_rebases_matching_media_but_autosaves_later_edits(cx: &mu
             w.find("project-progress").label(),
             Some(m::SAVING.in_locale(crate::messages::Locale::En))
         );
-        w.click("mix-mute-Master", cx);
+        mute_master(w, cx);
     });
     finish_save(cx, h).await;
     let snapshot = reopen(&saved);

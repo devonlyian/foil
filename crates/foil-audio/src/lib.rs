@@ -2,6 +2,8 @@
 
 pub mod au;
 mod audition;
+#[cfg(feature = "test-support")]
+mod callback_allocator;
 mod device;
 mod engine;
 mod export;
@@ -27,6 +29,8 @@ pub use audition::{
     AuditionSide, AuditionState, AuditionStatus,
 };
 
+#[cfg(feature = "test-support")]
+pub use callback_allocator::CallbackAllocator;
 pub use device::{
     BufferChoice, BufferSupport, DeviceCatalog, DeviceConfig, DeviceRecord, OutputChoice,
     OutputConfig, OutputSelectionError, SampleFormat, default_output, resolve_output,

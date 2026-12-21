@@ -1,14 +1,8 @@
 #![cfg(target_os = "macos")]
 
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-    f32::consts::TAU,
-    path::Path,
-    process::Command,
-    sync::Arc,
-};
+use std::{f32::consts::TAU, path::Path, process::Command, sync::Arc};
 
+use foil_audio::CallbackAllocator;
 use foil_audio::{
     AudioEngine, AuditionCache, AuditionError, AuditionJob, BufferChoice, EffectFailureKind,
     EffectSlotState, EngineStatus, ExportDepth, ExportError, ExportJob, ExportSettings,
@@ -31,53 +25,16 @@ use foil_project::{
     time::Time,
 };
 
-thread_local! {
-    static MEASURED_HEAP_OPS: Cell<Option<usize>> = const { Cell::new(None) };
-}
-
-struct CallbackAllocator;
-
 #[global_allocator]
 static ALLOCATOR: CallbackAllocator = CallbackAllocator;
 
-fn record_heap_operation() {
-    MEASURED_HEAP_OPS
-        .try_with(|counter| {
-            if let Some(count) = counter.get() {
-                counter.set(Some(count + 1));
-            }
-        })
-        .ok();
-}
-
-// Forward the allocator contract unchanged. Only the test's callback thread is measured.
-unsafe impl GlobalAlloc for CallbackAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record_heap_operation();
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record_heap_operation();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        record_heap_operation();
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        record_heap_operation();
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
+#[track_caller]
 fn callback(render: impl FnOnce()) {
-    MEASURED_HEAP_OPS.set(Some(0));
-    render();
-    let ops = MEASURED_HEAP_OPS.replace(None);
-    assert_eq!(ops, Some(0), "callback allocated, grew, or freed memory");
+    assert_eq!(
+        ALLOCATOR.measure(render),
+        (0, 0, 0),
+        "callback allocations, reallocations, deallocations"
+    );
 }
 
 const RATE: u32 = 48_000;

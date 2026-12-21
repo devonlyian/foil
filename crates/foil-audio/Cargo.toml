@@ -32,9 +32,6 @@ objc2-av-foundation.workspace = true
 block2.workspace = true
 objc2.workspace = true
 
-[dev-dependencies]
-stats_alloc.workspace = true
-
 [[test]]
 name = "realtime"
 required-features = ["test-support"]

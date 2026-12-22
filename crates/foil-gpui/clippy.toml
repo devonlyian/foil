@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "Never block the UI dispatcher. Use the GPUI executor timer and the test clock in GPUI tests." },
+]

@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Run from any directory. Only successful, exact application cases issue receipts."""
+import argparse
+import json
+from pathlib import Path
+import platform
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+sys.dont_write_bytecode = True
+from check_regressions import CASES, command_for, pass_line
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PREFIX = "foil-verify-"
+HELP = "Run python3 script/agent-verify --help; check Python 3.11+, rustup and temp permissions."
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        if "--json" in sys.argv:
+            print(json.dumps({"ok": False, "error": message, "help": f"{self.prog} --help"}))
+            self.exit(2)
+        super().error(message)
+
+
+def parse():
+    parser = Parser(
+        description="Verify Foil without project files, hardware or providers. Python 3.11+ and rustup required.",
+        epilog="Example: flow wav --json (launch, doctor, run, check, cleanup). See docs/feature-map.md. "
+               "Each command accepts --json and --dry-run. Exit 0 = success, 1 = verification failed, 2 = usage error.",
+        allow_abbrev=False,
+    )
+    parser.add_argument("--json", action="store_true", help="return one JSON object")
+    parser.add_argument("--dry-run", action="store_true", help="plan only")
+    actions = parser.add_subparsers(dest="action", required=True)
+    for action, help_text in {
+        "flow": "Verify one case in order and clean up its receipt even if checking fails.",
+        "launch": "Start the locked Foil CLI and read its version (not a feature test).",
+        "doctor": "Check pinned rustc and Cargo workspace metadata before driving the app.",
+        "run": "Drive one headless GPUI window or audio journal case. Save a fresh receipt in the OS temp directory.",
+        "check": "Read a receipt; require the requested case, exit 0 and an exact, passing libtest result.",
+        "cleanup": "Delete only the given receipt. Cargo cache and user files are not cleanup targets.",
+    }.items():
+        sub = actions.add_parser(action, help=help_text, description=help_text, allow_abbrev=False)
+        if action in ("flow", "run", "check"):
+            sub.add_argument("case", choices=CASES, help="feature-map case name")
+        if action in ("check", "cleanup"):
+            sub.add_argument("id", help="opaque id from run, not a path")
+        sub.add_argument("--json", action="store_true", help="one JSON object on stdout, including errors")
+        sub.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS, help="print the plan without running Cargo or changing files")
+    return parser.parse_args()
+
+
+def execute(command):
+    result = subprocess.run(command, cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace")
+    if result.returncode:
+        detail = (result.stdout + result.stderr).strip()[-2400:]
+        raise ValueError(f"{' '.join(command)} exited {result.returncode}. Inspect the failing step before retrying:\n{detail}")
+    return result
+
+
+def evidence(case, record):
+    if record.get("case") != case:
+        raise ValueError(f"Receipt is for {record.get('case')}, not {case}. Use the id returned by run {case}.")
+    output = record.get("output")
+    lines = output.splitlines() if isinstance(output, str) else []
+    summaries = [line for line in lines if line.startswith("test result:")]
+    if (record.get("exit") != 0 or lines.count(pass_line(case)) != 1 or len(summaries) != 1
+            or not summaries[0].startswith("test result: ok. 1 passed; 0 failed; 0 ignored;")):
+        raise ValueError(f"Expected one pass for {CASES[case]}, got {summaries}. Check renames, filters and #[ignore].")
+    return {"case": case, "exit": record["exit"], "proof": pass_line(case),
+            "summary": summaries[0], "warnings": record.get("warnings", [])}
+
+
+def verify(action, dry_run, case=None, receipt_id=None):
+    if action == "launch":
+        command = ["cargo", "foil", "--version"]
+        if dry_run:
+            return {"command": command}
+        result = execute(command)
+        return {"version": result.stdout.strip(), "exit": result.returncode}
+    if action == "doctor":
+        pinned = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+        if dry_run:
+            return {"check": "rustc --version and cargo metadata --locked", "pin": pinned}
+        version = execute(["rustc", "--version"]).stdout.strip()
+        if not version.startswith(f"rustc {pinned} "):
+            raise ValueError(f"Found {version}; run rustup toolchain install {pinned} and remove any local override.")
+        data = json.loads(execute(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]).stdout)
+        return {"rustc": version, "members": len(data["workspace_members"]),
+                "platform": sys.platform, "arch": platform.machine()}
+    if action == "run":
+        command = command_for(case)
+        if dry_run:
+            return {"command": command, "write": "temporary receipt on success"}
+        result = execute(command)
+        record = {"case": case, "output": result.stdout, "exit": result.returncode,
+                  "workspace": str(ROOT),
+                  "warnings": [line for line in result.stderr.splitlines() if line.startswith("warning:")]}
+        proof = evidence(case, record)
+        receipt_id = secrets.token_hex(16)
+        path = Path(tempfile.gettempdir()) / (PREFIX + receipt_id)
+        with path.open("x", encoding="utf-8") as file:
+            json.dump(record, file)
+        return {**proof, "id": receipt_id, "command": command}
+    if receipt_id is not None and not re.fullmatch(r"[0-9a-f]{32}", receipt_id):
+        raise ValueError("Expected the 32-character id from run, not a filename or path.")
+    if dry_run:
+        return {"id": receipt_id, "plan": action}
+    path = Path(tempfile.gettempdir()) / (PREFIX + receipt_id)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"No regular receipt for {receipt_id}. Use the id from run in the same temp directory; it may already be cleaned.")
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(record, dict) or record.get("workspace") != str(ROOT):
+        raise ValueError("Not a receipt from this checkout. Return to the original workspace and use its run ID.")
+    if action == "cleanup":
+        path.unlink()
+        return {"removed": receipt_id}
+    return {"id": receipt_id, **evidence(case, record)}
+
+
+def flow(case, dry_run):
+    receipt_id = None
+    steps = []
+
+    def step(action):
+        try:
+            result = verify(action, dry_run, case, receipt_id)
+        except (OSError, ValueError) as error:
+            help_text = (
+                f"If the receipt still exists, retry python3 script/agent-verify cleanup {receipt_id} --json from this checkout."
+                if action == "cleanup"
+                else f"Resolve the error, then run a fresh python3 script/agent-verify flow {case} --json."
+            )
+            result = {"ok": False, "error": str(error), "help": help_text}
+        else:
+            result["ok"] = True
+        result["action"] = action
+        steps.append(result)
+        return result
+
+    try:
+        for action in ("launch", "doctor", "run", "check"):
+            result = step(action)
+            if not result["ok"]:
+                break
+            if action == "run":
+                receipt_id = result.get("id")
+        else:
+            if dry_run:
+                step("cleanup")
+    finally:
+        if receipt_id is not None:
+            step("cleanup")
+
+    report = {"case": case, "steps": steps}
+    failure = next((result for result in steps if not result["ok"]), None)
+    if failure is not None:
+        report.update(ok=False, failed_step=failure["action"], error=failure["error"], help=failure["help"])
+    return report
+
+
+if __name__ == "__main__":
+    try:
+        args = parse()
+        result = (flow(args.case, args.dry_run) if args.action == "flow"
+                  else verify(args.action, args.dry_run, getattr(args, "case", None), getattr(args, "id", None)))
+        report = {"ok": True, "action": args.action, "dry_run": args.dry_run, **result}
+    except (OSError, ValueError) as error:
+        report = {"ok": False, "error": str(error), "help": HELP}
+    if "--json" in sys.argv:
+        print(json.dumps(report))
+    else:
+        for key, value in report.items():
+            print(f"{key}: {value}", file=sys.stdout if report["ok"] else sys.stderr)
+    sys.exit(0 if report["ok"] else 1)

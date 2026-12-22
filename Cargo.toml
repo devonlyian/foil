@@ -8,9 +8,14 @@ edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
 
+[workspace.lints.rust]
+unused_must_use = "forbid"
+unsafe_op_in_unsafe_fn = "forbid"
+
 [workspace.lints.clippy]
 dbg_macro = "deny"
 todo = "deny"
+unimplemented = "deny"
 
 [workspace.dependencies]
 foil-project = { path = "crates/foil-project" }

@@ -568,7 +568,7 @@ async fn history_restores_only_checked_changes_and_keeps_later_work(cx: &mut Tes
         assert_eq!(w.find(RESTORE).disabled(), Some(true));
         // Focus stays in the comparison: the next stop is its first control.
         w.press("tab", cx);
-        assert_eq!(w.find("music-comparison-close").focused(), Some(true));
+        assert_eq!(w.find("history-bring-bars").focused(), Some(true));
         view.update(cx, |app, cx| app.execute(Command::Undo, w, cx));
         assert_eq!(pitches(view.read(cx)), [48, 50]);
     });
@@ -729,5 +729,133 @@ async fn history_plays_the_checked_changes_before_restoring_them(cx: &mut TestAp
         assert_eq!(w.find(PREVIEW).disabled(), Some(true));
         let gain = view.read(cx).session.value(Param::Gain(ChannelId::Master));
         assert_eq!(gain, Some(-6.));
+    });
+}
+
+#[gpui_kit::test]
+async fn history_brings_bars_from_another_tempo_after_showing_where_they_land(
+    cx: &mut TestAppContext,
+) {
+    const OPEN: &str = "history-bring-bars";
+    const CONFIRM: &str = "history-dialog-confirm";
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _) = open_manual(cx).await;
+    cx.update(|cx| cx.set_global(RecoveryDir(Some(dir.path().into()))));
+    // Eight bars at 96 BPM last 20 s.
+    import_at_start(
+        cx,
+        h,
+        &view,
+        signal_wav(dir.path(), "Guitar.wav", 48_000, 48_000 * 20, None),
+    )
+    .await;
+    choose_view(cx, h, "History").await;
+    let before = act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            add_phrase(app, w, cx);
+            app.execute(Command::SetTempo(96), w, cx);
+            let before = snapshot(app);
+            app.execute(Command::SetTempo(92), w, cx);
+            before
+        })
+    });
+    let clips = |app: &FoilApp| -> Vec<_> {
+        app.session
+            .clips()
+            .iter()
+            .map(|clip| (clip.is_audio(), clip.time_range().unwrap()))
+            .collect()
+    };
+    act(cx, h, |w, cx| compare(w, cx, before));
+    ready(cx, h).await;
+    cx.simulate_window_resize(h, size(px(640.), px(480.)));
+    act(cx, h, |w, cx| {
+        let window = w.viewport_size();
+        let original = clips(view.read(cx));
+        tab_to(w, cx, OPEN);
+        w.press("enter", cx);
+        for id in [CONFIRM, "passage-placement"] {
+            assert!(w.find(id).bounds().bottom() <= window.height, "{id}");
+        }
+        // The track of the selected clip is the first choice.
+        let track = |ix: usize| ("passage-track", ix);
+        assert_eq!(w.find(track(0)).checked(), Some(false));
+        assert_eq!(w.find(track(1)).checked(), Some(true));
+        w.click(track(1), cx);
+        assert_eq!(w.find(CONFIRM).disabled(), Some(true));
+        w.click("passage-from", cx);
+        w.press("enter", cx);
+        assert!(w.try_find("history-dialog").is_some());
+        assert_eq!(
+            w.find("passage-placement").label(),
+            Some(
+                "From: bar 1 · 00:00.000–00:02.500 · 96 BPM\n\
+                 To: bar 1 · 00:00.000–00:02.608 · 92 BPM\n\
+                 Choose at least one track."
+            )
+        );
+        w.click(track(0), cx);
+        w.click(track(1), cx);
+        for (id, text) in [
+            ("passage-from", "3"),
+            ("passage-through", "2"),
+            ("passage-at", "9"),
+        ] {
+            w.click(id, cx);
+            w.press("secondary-a", cx);
+            w.input(text, cx);
+        }
+        assert_eq!(
+            w.find("passage-placement").label(),
+            Some("The last bar comes before the first.")
+        );
+        assert_eq!(w.find(CONFIRM).disabled(), Some(true));
+        w.click("passage-from", cx);
+        w.press("secondary-a", cx);
+        w.input("1", cx);
+        assert_eq!(
+            w.find("passage-placement").label(),
+            Some(
+                "From: bars 1–2 · 00:00.000–00:05.000 · 96 BPM\n\
+                 To: bars 9–10 · 00:20.869–00:26.086 · 92 BPM\n\
+                 Audio keeps its length: it ends at 010.04.04, 0.22 s before the bars do."
+            )
+        );
+        assert_eq!(clips(view.read(cx)), original);
+        w.press("escape", cx);
+        assert!(w.try_find("history-dialog").is_none());
+        assert_eq!(w.find(OPEN).focused(), Some(true));
+        assert_eq!(clips(view.read(cx)), original);
+    });
+    act(cx, h, |w, cx| {
+        // The keyboard alone reaches the three fields in order.
+        w.press("enter", cx);
+        for text in ["1", "2", "9"] {
+            w.press("secondary-a", cx);
+            w.input(text, cx);
+            w.press("tab", cx);
+        }
+        w.press("space", cx);
+        tab_to(w, cx, CONFIRM);
+        w.click("passage-at", cx);
+        w.press("enter", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("history-dialog").is_none())
+        .await;
+    act(cx, h, |w, cx| {
+        let brought: Vec<_> = clips(view.read(cx))
+            .into_iter()
+            .filter(|(_, time)| time.start.seconds() > 20.8)
+            .map(|(audio, time)| (audio, time.end.seconds() - time.start.seconds()))
+            .collect();
+        assert_eq!(brought.len(), 2);
+        for (audio, seconds) in brought {
+            // Audio keeps 5 s; the one-bar phrase takes four beats at 92 BPM.
+            let expected = if audio { 5. } else { 4. * 60. / 92. };
+            assert!((seconds - expected).abs() < 1e-3, "{audio}: {seconds}");
+        }
+        assert_eq!(view.read(cx).session.tempo().bpm(), 92);
+        view.update(cx, |app, cx| app.execute(Command::Undo, w, cx));
+        assert_eq!(clips(view.read(cx)).len(), 2);
     });
 }

@@ -25,6 +25,7 @@ use foil_project::{
 mod audition;
 mod music;
 mod music_copy;
+mod passage;
 mod restore;
 mod versions;
 

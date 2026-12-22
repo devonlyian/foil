@@ -45,6 +45,7 @@ pub(super) struct VersionHistory {
     compare_checkpoint_focus: FocusHandle,
     compare_branch_focus: FocusHandle,
     pub(super) restore_changes_focus: FocusHandle,
+    pub(super) passage_focus: FocusHandle,
     trap: FocusHandle,
     input: Entity<InputState>,
     dialog: Option<VersionDialog>,
@@ -73,11 +74,19 @@ pub(super) enum DialogKind {
     },
     Restore(CheckpointId),
     RestoreChanges(Box<restore::RestorePlan>),
+    Passage(Box<passage::PassageForm>),
 }
 
 impl VersionHistory {
     pub(super) fn dialog_kind(&self) -> Option<&DialogKind> {
         self.dialog.as_ref().map(|dialog| &dialog.kind)
+    }
+
+    /// The open dialog's contents, clearing the error that they caused.
+    pub(super) fn edit_dialog(&mut self) -> Option<&mut DialogKind> {
+        let dialog = self.dialog.as_mut()?;
+        dialog.error = None;
+        Some(&mut dialog.kind)
     }
 
     pub(super) fn set_dialog_kind(&mut self, kind: DialogKind) {
@@ -126,6 +135,7 @@ impl VersionHistory {
             compare_checkpoint_focus: cx.focus_handle().tab_stop(true),
             compare_branch_focus: cx.focus_handle().tab_stop(true),
             restore_changes_focus: cx.focus_handle().tab_stop(true),
+            passage_focus: cx.focus_handle().tab_stop(true),
             trap: cx.focus_handle(),
             input,
             dialog: None,
@@ -145,7 +155,11 @@ impl FoilApp {
     }
 
     pub(crate) fn version_composing(&self, cx: &App) -> bool {
-        self.version_dialog_open() && self.comparison.versions.input.read(cx).is_composing()
+        match self.comparison.versions.dialog_kind() {
+            Some(DialogKind::Passage(form)) => form.is_composing(cx),
+            Some(_) => self.comparison.versions.input.read(cx).is_composing(),
+            None => false,
+        }
     }
 
     pub(crate) fn version_blocked(&self, cx: &App) -> Option<Message> {
@@ -237,7 +251,8 @@ impl FoilApp {
             return;
         }
         let ui = &mut self.comparison.versions;
-        match kind {
+        match &kind {
+            DialogKind::Passage(form) => form.focus(window, cx),
             DialogKind::Restore(_) | DialogKind::RestoreChanges(_) => ui.trap.focus(window, cx),
             DialogKind::Checkpoint | DialogKind::Branch { .. } => {
                 ui.input.update(cx, |input, cx| {
@@ -254,7 +269,7 @@ impl FoilApp {
         cx.notify();
     }
 
-    fn submit_version_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn submit_version_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.version_pending() || self.version_composing(cx) {
             return;
         }
@@ -285,11 +300,25 @@ impl FoilApp {
             },
             DialogKind::Restore(id) => VersionOp::Restore(*id),
             DialogKind::RestoreChanges(plan) => VersionOp::RestoreChanges(plan.selection.clone()),
+            DialogKind::Passage(form) => match form.passage(&self.session, cx) {
+                Ok(passage) => VersionOp::BringPassage(passage),
+                Err(error) => {
+                    dialog.error = Some(error);
+                    self.comparison.versions.dialog = Some(dialog);
+                    cx.notify();
+                    return;
+                }
+            },
         };
         let result = self.request_version(op, window, cx);
         let mut unchanged = matches!(result, Ok(false));
         dialog.error = result.err();
-        if unchanged && matches!(dialog.kind, DialogKind::RestoreChanges(_)) {
+        if unchanged
+            && matches!(
+                dialog.kind,
+                DialogKind::RestoreChanges(_) | DialogKind::Passage(_)
+            )
+        {
             dialog.error = Some(music_copy::NO_EFFECT.into());
             unchanged = false;
         }
@@ -704,9 +733,11 @@ impl FoilApp {
             DialogKind::Branch { .. } => h::NEW_BRANCH_TITLE,
             DialogKind::Restore(_) => h::RESTORE_TITLE,
             DialogKind::RestoreChanges(_) => music_copy::RESTORE_CHANGES_TITLE,
+            DialogKind::Passage(_) => music_copy::PASSAGE_TITLE,
         };
         let ready = match &dialog.kind {
             DialogKind::RestoreChanges(plan) => !plan.blocked(),
+            DialogKind::Passage(form) => form.passage(&self.session, cx).is_ok(),
             _ => true,
         };
         let (form, submit) = match &dialog.kind {
@@ -778,6 +809,9 @@ impl FoilApp {
             }
             DialogKind::RestoreChanges(plan) => {
                 (self.restore_changes_form(plan, pending, p, cx), h::RESTORE)
+            }
+            DialogKind::Passage(form) => {
+                (self.passage_dialog(form, pending, p, cx), music_copy::BRING)
             }
             &DialogKind::Restore(id) => {
                 let locale = Locale::get(cx);

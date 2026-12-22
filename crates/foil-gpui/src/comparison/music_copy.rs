@@ -4,8 +4,12 @@ use foil_project::{
         CcProperty, ChangeSide, ChannelProperty, ClipProperty, ClipSource, MusicChangeKey,
         MusicChangeKind, MusicValue, NoteProperty, TakeProperty,
     },
-    session::{Param, TakeKind, automation::Interpolation},
-    time::{TempoMap, Time},
+    session::{
+        Param, Session, TakeKind,
+        automation::Interpolation,
+        versions::{PassagePlacement, SongSnapshot},
+    },
+    time::{MIDI_PPQ, TempoMap, Time},
 };
 use std::ops::Range;
 
@@ -47,8 +51,33 @@ pub(super) const UNCHECK: Message = Message::new(
     "계속하려면 취소한 뒤 해당 변경을 선택 해제하세요.",
 );
 pub(super) const NO_EFFECT: Message = Message::new(
-    "The song already matches these changes. Nothing was restored.",
-    "곡이 이미 이 변경과 일치합니다. 복원한 내용이 없습니다.",
+    "The song already matches. Nothing was changed.",
+    "곡이 이미 일치합니다. 바뀐 내용이 없습니다.",
+);
+pub(super) const BRING_BARS: Message = Message::new("Bring bars…", "마디 가져오기…");
+pub(super) const PASSAGE_TITLE: Message =
+    Message::new("Bring bars from this version", "이 버전에서 마디 가져오기");
+pub(super) const BRING: Message = Message::new("Replace bars", "마디 바꾸기");
+pub(super) const FROM_BAR: Message = Message::new("From bar", "시작 마디");
+pub(super) const THROUGH_BAR: Message = Message::new("Through bar", "끝 마디");
+pub(super) const PLACE_AT_BAR: Message = Message::new("Place at bar", "놓을 마디");
+pub(super) const SAME_BAR: Message = Message::new("Same", "같은 위치");
+pub(super) const PASSAGE_TRACKS: Message = Message::new("Tracks", "트랙");
+pub(super) const PASSAGE_AUTOMATION: Message =
+    Message::new("Volume and pan automation", "볼륨·팬 자동화 포함");
+pub(super) const NO_TRACKS: Message =
+    Message::new("Choose at least one track.", "트랙을 하나 이상 선택하세요.");
+pub(super) const NO_SHARED_TRACKS: Message = Message::new(
+    "The two versions share no tracks.",
+    "두 버전에 공통으로 있는 트랙이 없습니다.",
+);
+pub(super) const INVALID_BAR: Message = Message::new(
+    "Enter bar numbers from 1.",
+    "1 이상의 마디 번호를 입력하세요.",
+);
+pub(super) const REVERSED_BARS: Message = Message::new(
+    "The last bar comes before the first.",
+    "끝 마디가 시작 마디보다 앞에 있습니다.",
 );
 pub(super) const TAKE_ALIGNMENT: Message = Message::new(
     "A take’s position and source change together.",
@@ -82,6 +111,80 @@ pub(super) fn restored(locale: Locale, branch: &str, count: usize) -> String {
         "{branch} + {count} {changes}",
         "{branch} + 변경 {count}개"
     )
+}
+
+pub(super) fn passage_scope(locale: Locale, source: &str, branch: &str) -> String {
+    sentence!(
+        locale,
+        "Replace bars in “{branch}” with bars from “{source}”. Other tracks stay, and one Undo reverses it.",
+        "‘{branch}’의 마디를 ‘{source}’의 마디로 바꿉니다. 다른 트랙은 그대로 두며, 실행 취소 한 번으로 되돌립니다."
+    )
+}
+
+/// Both ranges as bars and elapsed time, each at its own tempo.
+pub(super) fn placement(
+    locale: Locale,
+    source: &SongSnapshot,
+    working: &Session,
+    placement: &PassagePlacement,
+) -> Vec<String> {
+    let bar = MIDI_PPQ * u64::from(TempoMap::BEATS_PER_BAR);
+    let line = |label: Message, time: &Range<Time>, tempo: &TempoMap| {
+        // Both ends come from whole bars, so a pulse lookup recovers them exactly.
+        let edge = |time| tempo.pulse_at(time).unwrap_or_default() / bar;
+        let (first, last) = (edge(time.start) + 1, edge(time.end));
+        let clock = messages::mixer::elapsed;
+        let (start, end, bpm) = (clock(time.start), clock(time.end), tempo.bpm());
+        let label = label.in_locale(locale);
+        let bars = if first == last {
+            sentence!(locale, "bar {first}", "{first}마디")
+        } else {
+            sentence!(locale, "bars {first}–{last}", "{first}–{last}마디")
+        };
+        format!("{label}: {bars} · {start}–{end} · {bpm} BPM")
+    };
+    vec![
+        line(
+            Message::new("From", "원본"),
+            &placement.source,
+            source.tempo(),
+        ),
+        line(
+            Message::new("To", "대상"),
+            &placement.target,
+            working.tempo(),
+        ),
+    ]
+}
+
+/// Where audio ends if that is not the end of the replaced bars.
+pub(super) fn audio_end(
+    locale: Locale,
+    tempo: &TempoMap,
+    placement: &PassagePlacement,
+) -> Option<String> {
+    let (audio, bars) = (
+        placement.audio_end.seconds(),
+        placement.target.end.seconds(),
+    );
+    let seconds = format!("{:.2}", (audio - bars).abs());
+    if seconds == "0.00" {
+        return None;
+    }
+    let position = position(placement.audio_end, tempo);
+    Some(if audio < bars {
+        sentence!(
+            locale,
+            "Audio keeps its length: it ends at {position}, {seconds} s before the bars do.",
+            "오디오는 원래 길이를 유지해 마디 끝보다 {seconds}초 이른 {position}에서 끝납니다."
+        )
+    } else {
+        sentence!(
+            locale,
+            "Audio keeps its length: it ends at {position}, {seconds} s after the bars, and replaces audio there.",
+            "오디오는 원래 길이를 유지해 마디 끝보다 {seconds}초 늦은 {position}에서 끝나며, 그 구간의 오디오도 바꿉니다."
+        )
+    })
 }
 
 /// The effect of taking a change back from A.

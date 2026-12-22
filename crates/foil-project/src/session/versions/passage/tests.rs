@@ -1,0 +1,285 @@
+use super::*;
+use crate::{
+    session::{
+        automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
+        fixtures::{NEW_TRACK, add, at, recording_source, source},
+        midi::{MidiClipInput, MidiEdit, MidiOp, NoteInput},
+        storage::{read_project, write_recovery},
+    },
+    time::MIDI_PPQ,
+};
+
+const BAR: u64 = 4 * MIDI_PPQ;
+/// Bars 49–56, up to but not including bar 57.
+const BARS: Range<u64> = 48 * BAR..56 * BAR;
+
+fn apply(session: &mut Session, op: VersionOp) {
+    let prepared = session.prepare_version(op).unwrap();
+    session.commit_version(prepared).unwrap();
+}
+
+/// Continues from the present song on a new branch and returns the branch left behind.
+fn fork(session: &mut Session) -> RestoreSource {
+    let previous = session.versions().active_branch();
+    apply(
+        session,
+        VersionOp::CreateBranch {
+            name: "Other".into(),
+            from: VersionFrom::Working,
+            switch: true,
+        },
+    );
+    RestoreSource::Branch(previous)
+}
+
+fn add_clip(session: &mut Session, track: ChannelId, start: u64, length: u64, pitch: u8) {
+    let notes = vec![NoteInput::new(0, pitch, 0, MIDI_PPQ, 90)];
+    let clip = MidiClipInput::new("Riff", start, length, notes, vec![]);
+    let edit = MidiEdit::new(session, vec![MidiOp::AddClip { track, clip }]);
+    session.execute(Command::Midi(edit)).unwrap();
+}
+
+/// A piano and an audio track at 96 BPM.
+fn song() -> (Session, ChannelId, ChannelId) {
+    let mut session = Session::empty();
+    let piano = MidiOp::AddTrack {
+        name: "Piano".into(),
+        clips: vec![],
+    };
+    let edit = MidiEdit::new(&session, vec![piano]);
+    session.execute(Command::Midi(edit)).unwrap();
+    add(
+        &mut session,
+        vec![source("guitar.wav", 48_000, 48_000 * 200)],
+        Time::ZERO,
+        NEW_TRACK,
+    );
+    session.execute(Command::SetTempo(96)).unwrap();
+    let [piano, guitar] = [0, 1].map(|ix| session.channels()[ix].id());
+    (session, piano, guitar)
+}
+
+/// The clips on a track as beats for notes and ticks for audio.
+fn spans(session: &Session, track: ChannelId) -> Vec<Range<u64>> {
+    let mut spans: Vec<_> = session
+        .clips()
+        .iter()
+        .filter(|clip| clip.channel() == track)
+        .map(|clip| {
+            clip.pulse_range().unwrap_or_else(|| {
+                let time = clip.time_range().unwrap();
+                time.start.ticks()..time.end.ticks()
+            })
+        })
+        .collect();
+    spans.sort_unstable_by_key(|span| span.start);
+    spans
+}
+
+fn reopen(session: &Session) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("song.recovery");
+    write_recovery(session.to_project_file().unwrap(), &path, None).unwrap();
+    read_project(&path)
+        .and_then(|file| file.open(None, |_| None))
+        .unwrap();
+}
+
+#[test]
+fn bars_from_a_faster_version_keep_beats_for_notes_and_duration_for_audio() {
+    let (mut session, piano, guitar) = song();
+    add_clip(&mut session, piano, BARS.start + MIDI_PPQ, BAR, 60);
+    let source = fork(&mut session);
+    let old = session.clips().last().unwrap().id();
+    session
+        .execute(Command::EditClips(ClipEdit::new(
+            &session,
+            Operation::Delete(Selection::Clips(vec![old])),
+        )))
+        .unwrap();
+    session.execute(Command::SetTempo(92)).unwrap();
+    // One clip reaches into the bars, one starts after them.
+    add_clip(&mut session, piano, 47 * BAR, 2 * BAR, 72);
+    add_clip(&mut session, piano, BARS.end, BAR, 74);
+    let before = session.song_snapshot();
+    let edits = session.history().past().len();
+
+    let passage = Passage::new(&session, source, vec![piano, guitar], BARS, BARS.start);
+    let tempo = [96, 92].map(TempoMap::with_bpm);
+    let placement = passage.placement(&tempo[0], &tempo[1]).unwrap();
+    assert_eq!(placement.source, at(120)..at(140));
+    assert_eq!(placement.target_pulses, BARS);
+    // Eight bars take 20 s at 96 BPM and about 20.87 s at 92 BPM.
+    let start = placement.target.start.ticks();
+    assert_eq!(placement.audio_end.ticks() - start, at(20).ticks());
+    assert!(placement.audio_end < placement.target.end);
+
+    let prepared = session
+        .prepare_version(VersionOp::BringPassage(passage))
+        .unwrap();
+    assert!(before.matches(&session));
+    session.commit_version(prepared).unwrap();
+
+    let note = BARS.start + MIDI_PPQ;
+    assert_eq!(
+        spans(&session, piano),
+        [
+            47 * BAR..BARS.start,
+            note..note + BAR,
+            BARS.end..BARS.end + BAR
+        ]
+    );
+    let end = placement.target.end.ticks();
+    let whole = at(200).ticks();
+    assert_eq!(
+        spans(&session, guitar),
+        [0..start, start..placement.audio_end.ticks(), end..whole]
+    );
+    let brought = session
+        .clips()
+        .iter()
+        .find(|clip| clip.time_range().unwrap().start.ticks() == start && clip.is_audio())
+        .unwrap();
+    assert_eq!(brought.source_time_range(), Some(placement.source));
+    assert_eq!(session.tempo().bpm(), 92);
+    assert_eq!(session.history().past().len(), edits + 1);
+    reopen(&session);
+    session.execute(Command::Undo).unwrap();
+    assert!(before.matches(&session));
+}
+
+fn automate(session: &mut Session, param: Param, points: &[(u64, f32, Interpolation)]) {
+    for &(pulse, value, shape) in points {
+        let op = AutomationOp::Insert(AutomationPoint::new(pulse, value, shape));
+        let edit = AutomationEdit::new(session, param, op);
+        session.execute(Command::Automation(edit)).unwrap();
+    }
+}
+
+#[test]
+fn automation_changes_only_inside_the_bars() {
+    use Interpolation::{Linear, Smooth};
+
+    let (mut session, piano, _) = song();
+    let gain = Param::Gain(piano);
+    automate(
+        &mut session,
+        gain,
+        &[
+            (0, -20., Linear),
+            (50 * BAR, 0., Smooth),
+            (52 * BAR, -10., Linear),
+        ],
+    );
+    let source = fork(&mut session);
+    for pulse in [0, 50 * BAR, 52 * BAR] {
+        let edit = AutomationEdit::new(&session, gain, AutomationOp::Remove { pulse });
+        session.execute(Command::Automation(edit)).unwrap();
+    }
+    automate(
+        &mut session,
+        gain,
+        &[(0, 0., Linear), (100 * BAR, -40., Linear)],
+    );
+    let before = session.envelope(gain).unwrap().clone();
+    let version = session
+        .versions()
+        .song(source)
+        .unwrap()
+        .envelope(gain)
+        .unwrap()
+        .clone();
+    let bring = |session: &Session, pulses: Range<u64>| {
+        let at = pulses.start;
+        VersionOp::BringPassage(
+            Passage::new(session, source, vec![piano], pulses, at).with_automation(true),
+        )
+    };
+
+    let op = bring(&session, BARS);
+    apply(&mut session, op);
+    let after = session.envelope(gain).unwrap();
+    for pulse in (0..120 * BAR).step_by(240) {
+        let expected = if BARS.contains(&pulse) {
+            &version
+        } else {
+            &before
+        };
+        let [actual, expected] = [after, expected].map(|curve| curve.value_at(pulse as f64));
+        assert!(
+            (actual - expected).abs() < 1e-3,
+            "pulse {pulse}: {actual} instead of {expected}"
+        );
+    }
+    reopen(&session);
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.envelope(gain), Some(&before));
+
+    // Bar 52 starts inside the smooth curve, which no single point can continue.
+    let op = bring(&session, 51 * BAR..54 * BAR);
+    assert_eq!(
+        session.prepare_version(op).unwrap_err(),
+        VersionError::Passage(PassageError::Automation(gain))
+    );
+    assert_eq!(session.envelope(gain), Some(&before));
+}
+
+#[test]
+fn a_recording_comes_with_its_file_and_take_or_the_track_is_named() {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let shared = session.channels()[0].id();
+    let base = fork(&mut session);
+    let RestoreSource::Branch(main) = base else {
+        unreachable!()
+    };
+    session.execute(Command::AddAudioTrack).unwrap();
+    let extra = session.channels()[1].id();
+    session
+        .execute(Command::RecordPass(RecordedPass::new(
+            session.origin(),
+            session.revision(),
+            at(2)..at(6),
+            vec![RecordedTrack::new(
+                shared,
+                recording_source("vocal.wav", 48_000 * 10),
+                at(1),
+            )],
+        )))
+        .unwrap();
+    let source = RestoreSource::Branch(session.versions().active_branch());
+    apply(&mut session, VersionOp::Switch(main));
+
+    // Bar 2 at 120 BPM is 2 s to 4 s, the first half of the recording.
+    let bring = |session: &Session, tracks: Vec<ChannelId>| {
+        VersionOp::BringPassage(Passage::new(session, source, tracks, BAR..2 * BAR, 0))
+    };
+    for (tracks, error) in [
+        (vec![shared, extra], PassageError::Track(extra)),
+        (vec![], PassageError::Empty),
+    ] {
+        assert_eq!(
+            session
+                .prepare_version(bring(&session, tracks))
+                .unwrap_err(),
+            VersionError::Passage(error)
+        );
+    }
+    let op = bring(&session, vec![shared]);
+    let stale = op.clone();
+    apply(&mut session, op);
+    let [clip] = session.clips() else {
+        panic!("one clip")
+    };
+    assert_eq!(clip.time_range(), Some(Time::ZERO..at(2)));
+    assert_eq!(clip.source_time_range(), Some(at(1)..at(3)));
+    let take = session.take(clip.take_id().unwrap()).unwrap();
+    assert!(session.media(take.media()).is_some());
+    assert_eq!(
+        session.prepare_version(stale).unwrap_err(),
+        VersionError::Stale
+    );
+    reopen(&session);
+    session.execute(Command::Undo).unwrap();
+    assert!(session.clips().is_empty() && session.takes().is_empty());
+}

@@ -114,7 +114,8 @@ pub struct WavWriter<W> {
     sink: W,
     format: SampleFormat,
     remaining_frames: u64,
-    scratch: [u8; SCRATCH_BYTES],
+    // Boxed because export passes the writer by value on worker threads with small stacks.
+    scratch: Box<[u8; SCRATCH_BYTES]>,
 }
 
 impl<W: Write> WavWriter<W> {
@@ -126,7 +127,7 @@ impl<W: Write> WavWriter<W> {
             sink,
             format: spec.sample_format,
             remaining_frames: spec.frame_count,
-            scratch: [0; SCRATCH_BYTES],
+            scratch: Box::new([0; SCRATCH_BYTES]),
         })
     }
 

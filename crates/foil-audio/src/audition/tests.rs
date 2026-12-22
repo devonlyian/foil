@@ -13,7 +13,8 @@ use crate::{
     InputSetup, ManualOutput, MidiInputRoute, MidiInputSource, PlaybackState, RecordSchedule,
     RecordingDestination, RecordingPlan, TrackInput,
     project::tests::{
-        add_piano, add_unavailable_instrument, assert_audio, import, time, write_wav,
+        add_piano, add_unavailable_instrument, assert_audio, import, on_half_a_worker_stack, time,
+        write_wav,
     },
 };
 
@@ -139,6 +140,14 @@ fn audition_wraps_both_sides_and_retargets_a_five_millisecond_ramp() {
     let audition = status.audition.unwrap();
     assert_eq!(audition.side, AuditionSide::A);
     assert_eq!(audition.offset_frames, (74 + 4097) % 3);
+}
+
+#[test]
+fn piano_audition_leaves_half_of_a_worker_stack_free() {
+    on_half_a_worker_stack(|| {
+        let song = piano();
+        assert_eq!(render(&song, &song, 0..4_800).frame_count(), 4_800);
+    });
 }
 
 #[test]

@@ -192,6 +192,31 @@ fn automation_float_exports_match_pcm_and_hold_the_prepared_curve_at_both_rates(
 }
 
 #[test]
+fn piano_export_leaves_half_of_a_worker_stack_free() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("piano.wav");
+    on_half_a_worker_stack(|| {
+        let mut session = Session::empty();
+        add_piano(
+            &mut session,
+            MidiClipInput::new(
+                "Note",
+                0,
+                960,
+                vec![NoteInput::new(0, 60, 0, 960, 96)],
+                vec![],
+            ),
+        );
+        run(
+            job(&session, &settings(None, 48_000, ExportDepth::Pcm16)),
+            &path,
+        )
+        .unwrap();
+    });
+    assert_eq!(read_wav(&path).0.frame_count, 24_000);
+}
+
+#[test]
 fn midi_wav_export_uses_the_same_partial_render_and_mix() {
     let dir = tempfile::tempdir().unwrap();
     let wav = write_wav(&dir.path().join("guide.wav"), RATE_HZ, RATE_HZ, |_| {

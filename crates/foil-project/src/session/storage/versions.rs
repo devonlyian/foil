@@ -187,6 +187,7 @@ impl CapturedVersions {
             checkpoints,
             songs: encoder.songs,
             objects: encoder.objects,
+            merged: working.0.merged.to_vec(),
         });
         Ok(root)
     }
@@ -206,6 +207,9 @@ pub(super) struct VersionWire {
     songs: BTreeMap<Key, SongEntry>,
     #[serde(deserialize_with = "unique_map")]
     objects: BTreeMap<Key, Object>,
+    /// What the active working copy has merged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    merged: Vec<CheckpointId>,
 }
 
 // serde's standard map deserializer otherwise accepts duplicate JSON keys.
@@ -252,6 +256,9 @@ struct SongEntry {
         skip_serializing_if = "Option::is_none"
     )]
     fx: Option<Key>,
+    // Left out when empty, so that the digests of older songs stay valid.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    merged: Vec<CheckpointId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -399,6 +406,7 @@ impl Encoder {
                 .fx
                 .map(|fx| self.intern_one(Object::Fx(fx)))
                 .transpose()?,
+            merged: snapshot.0.merged.to_vec(),
         };
         let (key, bytes) = digest(&entry)?;
         if let std::collections::btree_map::Entry::Vacant(slot) = self.songs.entry(key.clone()) {
@@ -495,6 +503,7 @@ impl VersionWire {
             checkpoints: Vec::new(),
             songs: BTreeMap::new(),
             objects: BTreeMap::new(),
+            merged: Vec::new(),
         }
     }
 
@@ -547,7 +556,7 @@ impl VersionWire {
                 || branch.head.is_some_and(|head| {
                     checkpoints.get(&head).is_none_or(|point| {
                         Some(head) != branch.base
-                            && (point.branch != branch.id || point.reason != VersionReason::Manual)
+                            && (point.branch != branch.id || !point.reason.moves_head())
                     })
                 })
                 || (branch.base.is_some() && branch.head.is_none())
@@ -570,7 +579,7 @@ impl VersionWire {
             {
                 return Err(INVALID);
             }
-            if checkpoint.reason == VersionReason::Manual {
+            if checkpoint.reason.moves_head() {
                 *expected = Some(checkpoint.id);
             }
             used_songs.insert(&checkpoint.song);
@@ -584,6 +593,24 @@ impl VersionWire {
         }
         if used_songs.len() != self.songs.len()
             || used_songs.iter().any(|key| !self.songs.contains_key(*key))
+        {
+            return Err(INVALID);
+        }
+        let valid_merges = |merged: &[CheckpointId]| {
+            let mut branches = HashSet::new();
+            merged.is_sorted_by(|a, b| a < b)
+                && merged.iter().all(|id| {
+                    checkpoints
+                        .get(id)
+                        .is_some_and(|point| branches.insert(point.branch))
+                })
+        };
+        if !valid_merges(&self.merged)
+            || !self.songs.values().all(|song| valid_merges(&song.merged))
+            || self.checkpoints.iter().any(|checkpoint| {
+                // Sorted, so the last one is the newest.
+                self.songs[&checkpoint.song].merged.last() >= Some(&checkpoint.id)
+            })
         {
             return Err(INVALID);
         }
@@ -650,6 +677,17 @@ impl VersionWire {
         self.objects
             .values()
             .any(|object| matches!(object, Object::Track(track) if track.has_automation()))
+    }
+
+    pub(super) fn has_merges(&self) -> bool {
+        !self.merged.is_empty()
+            || self.songs.values().any(|song| !song.merged.is_empty())
+            || self.checkpoints.iter().any(|checkpoint| {
+                matches!(
+                    checkpoint.reason,
+                    VersionReason::BeforeMerge | VersionReason::MergeSource | VersionReason::Merge
+                )
+            })
     }
 
     pub(super) fn has_au_instruments(&self) -> bool {
@@ -792,7 +830,8 @@ impl VersionWire {
             let sources = song.media.iter().map(|key| resolved[key].clone()).collect();
             let mut wire = song.expand(&self.objects);
             wire.upgrade()?;
-            let arrangement = wire.into_session(project_dir, sources)?;
+            let mut arrangement = wire.into_session(project_dir, sources)?;
+            arrangement.merged = song.merged.as_slice().into();
             loaded.insert(key, arrangement.song_snapshot());
         }
         let book = &mut session.versions;
@@ -832,6 +871,7 @@ impl VersionWire {
             .collect();
         book.mark_loaded();
         self.high_water.install(session);
+        session.merged = self.merged.into();
         Ok(())
     }
 }

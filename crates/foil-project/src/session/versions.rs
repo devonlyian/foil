@@ -39,14 +39,22 @@ pub enum VersionReason {
     BeforeSwitch,
     BeforeRestore,
     BeforeAgent,
+    BeforeMerge,
+    /// The other branch as it was merged.
+    MergeSource,
+    Merge,
 }
 
 impl VersionReason {
     pub(super) const fn is_safety(self) -> bool {
         matches!(
             self,
-            Self::BeforeSwitch | Self::BeforeRestore | Self::BeforeAgent
+            Self::BeforeSwitch | Self::BeforeRestore | Self::BeforeAgent | Self::BeforeMerge
         )
+    }
+
+    pub(super) const fn moves_head(self) -> bool {
+        matches!(self, Self::Manual | Self::Merge)
     }
 }
 
@@ -149,6 +157,7 @@ pub(super) struct Song {
     pub(super) midi_takes: Arc<Vec<midi::MidiTake>>,
     pub(super) crossfades: Arc<[Crossfade]>,
     pub(super) approvals: Arc<Vec<Arc<proposal::ApprovalRecord>>>,
+    pub(super) merged: Arc<[CheckpointId]>,
     pub(super) mix: Arc<Mix>,
     saved: Arc<Mix>,
 }
@@ -233,6 +242,7 @@ impl SongSnapshot {
             && same(&self.0.mix, &session.mix)
             && same(&self.0.crossfades, &session.crossfades)
             && same(&self.0.approvals, &session.approvals)
+            && same(&self.0.merged, &session.merged)
             && same(&self.0.takes, &session.takes)
             && same(&self.0.midi_takes, &session.midi_takes)
             && (Arc::ptr_eq(&self.0.clips, &session.clips)
@@ -488,6 +498,18 @@ impl VersionBook {
                 .ok_or(VersionError::MissingBranch),
         }
     }
+    /// Checkpoints of other branches that this checkpoint added to its parent.
+    pub fn merge_parents(&self, id: CheckpointId) -> Vec<CheckpointId> {
+        let Some(checkpoint) = self.checkpoint(id) else {
+            return Vec::new();
+        };
+        let known = checkpoint
+            .parent
+            .and_then(|parent| self.checkpoint(parent))
+            .map_or(&[][..], |parent| &parent.song.0.merged);
+        let merged = checkpoint.song.0.merged.iter();
+        merged.copied().filter(|id| !known.contains(id)).collect()
+    }
     pub fn current(&self) -> &Branch {
         self.branch(self.active).expect("the active branch exists")
     }
@@ -527,7 +549,7 @@ impl VersionBook {
             request_id: None,
         });
         // A fork may need to point at an uncommitted working copy without moving the source branch's head.
-        if reason == VersionReason::Manual {
+        if reason.moves_head() {
             self.branches[branch].head = Some(id);
         }
         Ok(id)
@@ -549,6 +571,7 @@ impl VersionBook {
                 VersionReason::BeforeSwitch => "Before switch",
                 VersionReason::BeforeRestore => "Before restore",
                 VersionReason::BeforeAgent => "Before agent",
+                VersionReason::BeforeMerge => "Before merge",
                 _ => unreachable!("safety checkpoint reason"),
             };
             self.add_checkpoint(Arc::from(label), reason, song.clone())?;
@@ -744,6 +767,7 @@ impl Session {
             midi_takes: self.midi_takes.clone(),
             crossfades: Arc::clone(&self.crossfades),
             approvals: self.approvals.clone(),
+            merged: Arc::clone(&self.merged),
             mix: self.mix.clone(),
             saved: self.saved.clone(),
         }))
@@ -760,6 +784,7 @@ impl Session {
         self.midi_takes.clone_from(&song.midi_takes);
         self.crossfades = Arc::clone(&song.crossfades);
         self.approvals.clone_from(&song.approvals);
+        self.merged = Arc::clone(&song.merged);
         self.mix.clone_from(&song.mix);
         self.saved.clone_from(&song.saved);
         self.versions.high_water = self

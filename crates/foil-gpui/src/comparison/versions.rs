@@ -709,7 +709,13 @@ impl FoilApp {
                         row()
                             .w_full()
                             .gap_1()
-                            .child(div().flex_1().min_w_0().truncate().child(label.to_owned()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(label.into_owned()),
+                            )
                             .when(unsaved, |d| {
                                 d.child(muted(h::UNSAVED.text(cx), p).flex_none())
                             }),
@@ -785,7 +791,7 @@ impl FoilApp {
                                 d.child(source(
                                     "history-from-checkpoint",
                                     SharedString::from(
-                                        h::checkpoint_label(Locale::get(cx), item).to_owned(),
+                                        h::checkpoint_label(Locale::get(cx), item).into_owned(),
                                     ),
                                     VersionFrom::Checkpoint(item.id()),
                                 ))
@@ -819,12 +825,11 @@ impl FoilApp {
                     .session
                     .versions()
                     .checkpoint(id)
-                    .map(|item| h::checkpoint_label(locale, item))
-                    .unwrap_or("—");
+                    .map_or("—".into(), |item| h::checkpoint_label(locale, item));
                 (
                     column().child(h::restore_scope(
                         locale,
-                        label,
+                        &label,
                         self.session.versions().current().name(),
                     )),
                     h::RESTORE,

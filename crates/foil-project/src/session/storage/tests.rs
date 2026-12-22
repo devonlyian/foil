@@ -2251,3 +2251,118 @@ fn collection_preserves_colliding_names_and_removes_incomplete_copies() {
     assert_eq!(fs::read(&long).unwrap(), b"123");
     assert_eq!(fs::read_dir(&media).unwrap().count(), 2);
 }
+
+/// A main branch whose newest checkpoint has merged "Alternate".
+fn merged_song() -> (Session, BranchId) {
+    let mut session = Session::empty();
+    let main = session.versions().active_branch();
+    let base = checkpoint(&mut session, "Original");
+    let other = fork(&mut session, "Alternate", base);
+    session.execute(Command::Mute(ChannelId::Master)).unwrap();
+    let theirs = checkpoint(&mut session, "Muted");
+    version(&mut session, VersionOp::Switch(main));
+    session.execute(Command::Mute(ChannelId::Master)).unwrap();
+    session.merged = [theirs].into();
+    checkpoint(&mut session, "Alternate");
+    session.versions.checkpoints.last_mut().unwrap().reason = VersionReason::Merge;
+    (session, other)
+}
+
+#[test]
+fn merges_round_trip_in_projects_and_recovery() {
+    let (session, other) = merged_song();
+    let head = session.versions().current().head().unwrap();
+    let parents = session.versions().merge_parents(head);
+    assert_eq!(parents.len(), 1);
+    let working = session.song_snapshot();
+    let branch = session.versions().branch(other).unwrap();
+    let branch = branch.working().unwrap().clone();
+    let dir = tempdir().unwrap();
+    let file = session.to_project_file().unwrap();
+    let path = save_project(file.clone(), SaveTarget::New(dir.path().join("Song"))).unwrap();
+    let recovery = recovery_path(&path);
+    write_recovery(file, &recovery, path.parent()).unwrap();
+
+    for path in [path, recovery] {
+        let mut opened = read_project(&path)
+            .unwrap()
+            .open(path.parent(), |_| None)
+            .unwrap();
+        assert!(working.matches(&opened));
+        assert_eq!(opened.merged, session.merged);
+        assert_eq!(opened.versions().current().head(), Some(head));
+        assert_eq!(opened.versions().merge_parents(head), parents);
+        version(&mut opened, VersionOp::Switch(other));
+        assert!(branch.matches(&opened));
+    }
+}
+
+#[test]
+fn a_v6_project_upgrades_with_a_backup_and_cannot_contain_merges() {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    checkpoint(&mut session, "Original");
+    let mut legacy = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
+    legacy["format_version"] = 6.into();
+    assert!(legacy["versions"].get("merged").is_none());
+    let folder = tempdir().unwrap();
+    let path = folder.path().join("song.foil");
+    let bytes = serde_json::to_vec_pretty(&legacy).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let opened = read_project(&path)
+        .unwrap()
+        .open(path.parent(), |_| None)
+        .unwrap();
+    assert!(session.song_snapshot().matches(&opened));
+    let target = SaveTarget::Existing(path.clone());
+    save_project(opened.to_project_file().unwrap(), target).unwrap();
+    let backup = folder.path().join("song.foil.v6.bak");
+    assert_eq!(fs::read(backup).unwrap(), bytes);
+    let upgraded: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(upgraded["format_version"], FORMAT_VERSION);
+    assert_eq!(upgraded["versions"]["songs"], legacy["versions"]["songs"]);
+
+    let (session, _) = merged_song();
+    let mut merged = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
+    merged["format_version"] = 6.into();
+    fs::write(&path, serde_json::to_vec(&merged).unwrap()).unwrap();
+    let opened = read_project(&path).and_then(|file| file.open(path.parent(), |_| None));
+    assert!(matches!(
+        opened,
+        Err(StorageError::Invalid(
+            "legacy project contains branch merges"
+        ))
+    ));
+}
+
+#[test]
+fn a_project_cannot_name_impossible_merges() {
+    let (session, other) = merged_song();
+    let points = || session.versions().checkpoints();
+    let [first, last] = [points().next(), points().next_back()].map(|point| point.unwrap().id());
+    let theirs = points().find(|point| point.branch() == other).unwrap().id();
+    let rejected = |session: Session| {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("song.foil-recovery");
+        // Writing already refuses it, and so does reading what another program wrote.
+        assert!(write_recovery(session.to_project_file().unwrap(), &path, None).is_err());
+        let wire = serde_json::to_vec(&session.to_project_file().unwrap()).unwrap();
+        fs::write(&path, wire).unwrap();
+        assert!(matches!(read_project(&path), Err(StorageError::Invalid(_))));
+    };
+    for merged in [
+        vec![theirs, first],
+        vec![first, first],
+        vec![first, last],
+        vec![CheckpointId(last.get() + 1)],
+    ] {
+        let (mut session, _) = merged_song();
+        session.merged = merged.into();
+        rejected(session);
+    }
+    // A checkpoint can only have merged older ones.
+    let (mut session, _) = merged_song();
+    let song = &mut session.versions.checkpoints[0].song;
+    Arc::make_mut(&mut song.0).merged = [theirs].into();
+    rejected(session);
+}

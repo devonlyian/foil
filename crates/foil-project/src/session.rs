@@ -469,6 +469,8 @@ pub struct Session {
     midi_takes: Arc<Vec<midi::MidiTake>>,
     crossfades: Arc<[Crossfade]>,
     approvals: Arc<Vec<Arc<proposal::ApprovalRecord>>>,
+    /// Newest checkpoint of each other branch that this music already includes.
+    merged: Arc<[versions::CheckpointId]>,
     proposal_permission_generation: u64,
     tempo: TempoMap,
     end_time: Time,
@@ -536,6 +538,7 @@ impl Session {
             midi_takes: Arc::default(),
             crossfades: Arc::default(),
             approvals: Arc::default(),
+            merged: Arc::default(),
             proposal_permission_generation: 0,
             tempo,
             end_time,

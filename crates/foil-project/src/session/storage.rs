@@ -23,7 +23,7 @@ pub const EXTENSION: &str = "foil";
 pub const RECOVERY_EXTENSION: &str = "foil-recovery";
 pub const MEDIA_DIR: &str = "media";
 const FORMAT: &str = "foil-project";
-const FORMAT_VERSION: u32 = 6;
+const FORMAT_VERSION: u32 = 7;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const RECORDINGS_DIR: &str = "recordings";
@@ -1314,6 +1314,11 @@ impl ProjectWire {
                 "legacy project contains Audio Unit instruments",
             ));
         }
+        if self.format_version < 7 && self.versions.as_ref().is_some_and(VersionWire::has_merges) {
+            return Err(StorageError::Invalid(
+                "legacy project contains branch merges",
+            ));
+        }
         if self.format_version == 1 {
             if self.takes.is_some()
                 || self.next_take_id.is_some()
@@ -1341,7 +1346,7 @@ impl ProjectWire {
                     track.instrument = Some(None);
                 }
             }
-            3 | 4 | 5 | FORMAT_VERSION => {}
+            3..=FORMAT_VERSION => {}
             version if version > FORMAT_VERSION => return Err(StorageError::NewerFormat(version)),
             _ => return Err(StorageError::Invalid("unsupported format version")),
         }
@@ -1758,7 +1763,7 @@ fn preserve_legacy(path: &Path) -> Result<(), StorageError> {
         return Ok(());
     };
     match version {
-        1..=5 => {}
+        1..FORMAT_VERSION => {}
         newer if newer > FORMAT_VERSION => return Err(StorageError::NewerFormat(newer)),
         _ => return Ok(()),
     }

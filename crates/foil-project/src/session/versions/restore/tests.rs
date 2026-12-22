@@ -12,34 +12,41 @@ use crate::{
     },
 };
 
-fn run(session: &mut Session, command: impl FnOnce(&Session) -> Command) {
+pub(in crate::session::versions) fn run(
+    session: &mut Session,
+    command: impl FnOnce(&Session) -> Command,
+) {
     let command = command(session);
     session.execute(command).unwrap();
 }
 
-fn clip_edit(session: &mut Session, operation: Operation) {
+pub(in crate::session::versions) fn clip_edit(session: &mut Session, operation: Operation) {
     run(session, |session| {
         Command::EditClips(ClipEdit::new(session, operation))
     });
 }
 
-fn midi(session: &mut Session, operations: Vec<MidiOp>) {
+pub(in crate::session::versions) fn midi(session: &mut Session, operations: Vec<MidiOp>) {
     run(session, |session| {
         Command::Midi(MidiEdit::new(session, operations))
     });
 }
 
-fn patch(session: &mut Session, clip: ClipId, changes: Vec<MidiChange>) {
+pub(in crate::session::versions) fn patch(
+    session: &mut Session,
+    clip: ClipId,
+    changes: Vec<MidiChange>,
+) {
     midi(session, vec![MidiOp::Patch { clip, changes }]);
 }
 
-fn route(session: &mut Session, op: RoutingOp) {
+pub(in crate::session::versions) fn route(session: &mut Session, op: RoutingOp) {
     run(session, |session| {
         Command::Routing(RoutingEdit::new(session, op))
     });
 }
 
-fn unit(name: &str) -> AuState {
+pub(in crate::session::versions) fn unit(name: &str) -> AuState {
     let key = AuKey::new(
         u32::from_be_bytes(*b"aufx"),
         u32::from_be_bytes(*b"dely"),
@@ -48,11 +55,16 @@ fn unit(name: &str) -> AuState {
     AuState::new(key, name, 1, Arc::from([1, 2]))
 }
 
-fn note(pitch: u8, start: u64) -> NoteInput {
+pub(in crate::session::versions) fn note(pitch: u8, start: u64) -> NoteInput {
     NoteInput::new(0, pitch, start, 240, 90)
 }
 
-fn piano(session: &mut Session, start: u64, notes: Vec<NoteInput>, cc: Vec<CcInput>) -> ClipId {
+pub(in crate::session::versions) fn piano(
+    session: &mut Session,
+    start: u64,
+    notes: Vec<NoteInput>,
+    cc: Vec<CcInput>,
+) -> ClipId {
     let clip = MidiClipInput::new("Phrase", start, 3840, notes, cc);
     midi(
         session,
@@ -64,18 +76,22 @@ fn piano(session: &mut Session, start: u64, notes: Vec<NoteInput>, cc: Vec<CcInp
     session.clips().last().unwrap().id()
 }
 
-fn phrase(clip: &Clip) -> &MidiPhrase {
+pub(in crate::session::versions) fn phrase(clip: &Clip) -> &MidiPhrase {
     match clip.material() {
         Material::Midi(phrase) => phrase,
         _ => panic!("expected a MIDI clip"),
     }
 }
 
-fn note_at(session: &Session, clip: ClipId, ix: usize) -> MidiNote {
+pub(in crate::session::versions) fn note_at(
+    session: &Session,
+    clip: ClipId,
+    ix: usize,
+) -> MidiNote {
     phrase(session.clip(clip).unwrap()).notes()[ix]
 }
 
-fn record(session: &mut Session, track: ChannelId, file: &str) {
+pub(in crate::session::versions) fn record(session: &mut Session, track: ChannelId, file: &str) {
     run(session, |session| {
         Command::RecordPass(RecordedPass::new(
             session.origin(),
@@ -90,7 +106,7 @@ fn record(session: &mut Session, track: ChannelId, file: &str) {
     });
 }
 
-fn checkpoint(session: &mut Session) -> CheckpointId {
+pub(in crate::session::versions) fn checkpoint(session: &mut Session) -> CheckpointId {
     apply(
         session,
         VersionOp::Checkpoint {
@@ -101,7 +117,7 @@ fn checkpoint(session: &mut Session) -> CheckpointId {
     session.versions().current().head().unwrap()
 }
 
-fn apply(session: &mut Session, op: VersionOp) {
+pub(in crate::session::versions) fn apply(session: &mut Session, op: VersionOp) {
     let prepared = session.prepare_version(op).unwrap();
     session.commit_version(prepared).unwrap();
 }
@@ -114,14 +130,20 @@ fn restore(session: &Session, from: CheckpointId, changes: &[Key]) -> VersionOp 
     ))
 }
 
-fn blocked(result: Result<VersionTransition, VersionError>) -> Vec<RestoreIssue> {
+fn blocked(result: Result<VersionTransition, VersionError>) -> Vec<(RestoreReason, BTreeSet<Key>)> {
     match result {
-        Err(VersionError::Blocked(issues)) => issues,
+        Err(VersionError::Blocked(issues)) => issues
+            .into_iter()
+            .map(|issue| (issue.reason, issue.changes))
+            .collect(),
         other => panic!("expected a blocked restore: {other:?}"),
     }
 }
 
-fn keys(before: &SongSnapshot, after: &SongSnapshot) -> BTreeSet<Key> {
+pub(in crate::session::versions) fn keys(
+    before: &SongSnapshot,
+    after: &SongSnapshot,
+) -> BTreeSet<Key> {
     music::compare(before, after)
         .iter()
         .map(MusicChange::key)
@@ -226,22 +248,13 @@ fn missing_track_and_notes_are_reported_and_leave_the_song_unchanged() {
     assert_eq!(
         blocked(session.prepare_version(select(&session, &[presence]))),
         [
-            RestoreIssue {
-                reason: RestoreReason::Track(track),
-                changes: [track_row].into(),
-            },
-            RestoreIssue {
-                reason: RestoreReason::ClipContents(clip),
-                changes: notes.into(),
-            },
+            (RestoreReason::Track(track), [track_row].into()),
+            (RestoreReason::ClipContents(clip), notes.into()),
         ]
     );
     assert_eq!(
         blocked(session.prepare_version(select(&session, &notes[..1]))),
-        [RestoreIssue {
-            reason: RestoreReason::Clip(clip),
-            changes: [presence].into(),
-        }]
+        [(RestoreReason::Clip(clip), [presence].into())]
     );
     assert_eq!(session.revision(), revision);
     assert!(session.clips().is_empty());
@@ -281,10 +294,10 @@ fn a_restored_clip_does_not_overwrite_a_clip_added_in_its_place() {
     );
     assert_eq!(
         blocked(session.prepare_version(op)),
-        [RestoreIssue {
-            reason: RestoreReason::ClipOverlap(old, new),
-            changes: [Key::Clip(new, ClipProperty::Presence)].into(),
-        }]
+        [(
+            RestoreReason::ClipOverlap(old, new),
+            [Key::Clip(new, ClipProperty::Presence)].into(),
+        )]
     );
     assert_eq!(session.clips().len(), 1);
 }
@@ -348,10 +361,7 @@ fn changes_in_a_left_trimmed_clip_keep_their_song_position() {
     let op = restore(&session, base, &[trimmed]);
     assert_eq!(
         blocked(session.prepare_version(op)),
-        [RestoreIssue {
-            reason: RestoreReason::ClipEvents(clip),
-            changes: [position].into(),
-        }]
+        [(RestoreReason::ClipEvents(clip), [position].into())]
     );
 }
 
@@ -375,15 +385,12 @@ fn a_relinked_source_cannot_name_two_files() {
     let op = restore(&session, base, &[Key::Clip(clip, ClipProperty::Source)]);
     assert_eq!(
         blocked(session.prepare_version(op)),
-        [RestoreIssue {
-            reason: RestoreReason::Media(media),
-            changes: BTreeSet::new(),
-        }]
+        [(RestoreReason::Media(media), BTreeSet::new())]
     );
 }
 
 /// Two arrangements that differ in clips, takes, fades, MIDI, routing and automation.
-fn arrangements() -> [SongSnapshot; 2] {
+pub(in crate::session::versions) fn arrangements() -> [SongSnapshot; 2] {
     let mut session = Session::empty();
     for file in ["left.wav", "other.wav"] {
         add(
@@ -522,7 +529,7 @@ fn arrangements() -> [SongSnapshot; 2] {
 }
 
 /// Project loading checks every reference, range, overlap and fade again.
-fn reopen(song: &SongSnapshot) {
+pub(in crate::session::versions) fn reopen(song: &SongSnapshot) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("song.recovery");
     write_recovery(song.open().to_project_file().unwrap(), &path, None).unwrap();

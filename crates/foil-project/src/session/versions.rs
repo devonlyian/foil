@@ -5,9 +5,11 @@ use uuid::Uuid;
 
 use super::{media::MediaChanges, storage::ProjectFile, *};
 
+mod merge;
 mod passage;
 mod restore;
 
+pub use merge::{MergeChoice, MergeConflict, MergePlan, MergeRequest};
 pub use passage::{Passage, PassageError, PassagePlacement};
 pub use restore::{ChangeSelection, RestoreIssue, RestoreReason, RestoreSource};
 
@@ -81,6 +83,8 @@ pub enum VersionOp {
     RestoreChanges(ChangeSelection),
     /// Replaces bars on chosen tracks with bars from another version, as one edit.
     BringPassage(Passage),
+    /// Combines another branch with the working copy, as one edit.
+    Merge(Box<MergePlan>),
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -101,6 +105,8 @@ pub enum VersionError {
     Exhausted,
     #[error("The selected changes depend on or conflict with changes that are not selected")]
     Blocked(Vec<RestoreIssue>),
+    #[error("Choose a version for every conflict")]
+    Unresolved(usize),
     #[error(transparent)]
     Passage(#[from] PassageError),
 }
@@ -290,6 +296,7 @@ pub enum RestoreScope {
     /// The number of selected differences.
     Changes(usize),
     Passage,
+    Merge,
 }
 
 #[derive(Debug, Clone)]
@@ -510,6 +517,12 @@ impl VersionBook {
         let merged = checkpoint.song.0.merged.iter();
         merged.copied().filter(|id| !known.contains(id)).collect()
     }
+    fn newest_checkpoint(&self, branch: BranchId) -> Option<&Checkpoint> {
+        self.checkpoints
+            .iter()
+            .rev()
+            .find(|checkpoint| checkpoint.branch == branch)
+    }
     pub fn current(&self) -> &Branch {
         self.branch(self.active).expect("the active branch exists")
     }
@@ -523,6 +536,7 @@ impl VersionBook {
 
     fn add_checkpoint(
         &mut self,
+        branch: BranchId,
         label: Arc<str>,
         reason: VersionReason,
         song: SongSnapshot,
@@ -532,13 +546,13 @@ impl VersionBook {
             .next_checkpoint
             .checked_add(1)
             .ok_or(VersionError::Exhausted)?;
-        let branch = self
-            .branch_index(self.active)
-            .expect("the active branch exists");
+        let ix = self
+            .branch_index(branch)
+            .ok_or(VersionError::MissingBranch)?;
         self.checkpoints.push(Checkpoint {
             id,
-            branch: self.active,
-            parent: self.branches[branch].head,
+            branch,
+            parent: self.branches[ix].head,
             song,
             label,
             reason,
@@ -550,7 +564,7 @@ impl VersionBook {
         });
         // A fork may need to point at an uncommitted working copy without moving the source branch's head.
         if reason.moves_head() {
-            self.branches[branch].head = Some(id);
+            self.branches[ix].head = Some(id);
         }
         Ok(id)
     }
@@ -574,7 +588,7 @@ impl VersionBook {
                 VersionReason::BeforeMerge => "Before merge",
                 _ => unreachable!("safety checkpoint reason"),
             };
-            self.add_checkpoint(Arc::from(label), reason, song.clone())?;
+            self.add_checkpoint(self.active, Arc::from(label), reason, song.clone())?;
         }
         Ok(())
     }
@@ -898,7 +912,7 @@ impl Session {
                             && checkpoint.song.matches(self)
                     })
                 {
-                    book.add_checkpoint(label, reason, before.clone())?;
+                    book.add_checkpoint(book.active, label, reason, before.clone())?;
                     explicit = !reason.is_safety();
                 }
             }
@@ -932,6 +946,7 @@ impl Session {
                         match matching {
                             Some(id) => id,
                             None => book.add_checkpoint(
+                                book.active,
                                 Arc::from("Branch base"),
                                 VersionReason::BranchBase,
                                 before.clone(),
@@ -990,6 +1005,25 @@ impl Session {
                     passage.source,
                     RestoreScope::Passage,
                 ));
+            }
+            VersionOp::Merge(plan) => {
+                if !plan.is_current(self) {
+                    return Err(VersionError::Stale);
+                }
+                match plan.unresolved() {
+                    0 => {}
+                    count => return Err(VersionError::Unresolved(count)),
+                }
+                if !plan.is_empty() {
+                    song = plan.record(self, &before, &mut book)?;
+                    explicit = true;
+                    kind = TransitionKind::Restore(Arc::new(RestoreDelta {
+                        source: RestoreSource::Branch(plan.branch()),
+                        scope: RestoreScope::Merge,
+                        before: before.clone(),
+                        after: song.clone(),
+                    }));
+                }
             }
         }
         if let Some((after, source, scope)) = restore

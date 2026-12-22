@@ -85,6 +85,8 @@ pub struct RestoreIssue {
     pub reason: RestoreReason,
     /// Unselected rows involved in the problem. Empty when no selection can resolve it.
     pub changes: BTreeSet<Key>,
+    /// Selected rows involved in the problem.
+    pub selected: BTreeSet<Key>,
 }
 
 /// Returns `working` with only the `picked` rows taken from `source`.
@@ -100,6 +102,16 @@ pub(super) fn merge(
     if !picked.iter().all(|key| changed.contains(key)) {
         return Err(VersionError::Stale);
     }
+    merge_rows(source, working, &changed, picked)
+}
+
+/// Like [`merge`], for `picked` rows known to be among the `changed` ones.
+pub(super) fn merge_rows(
+    source: &SongSnapshot,
+    working: &SongSnapshot,
+    changed: &HashSet<Key>,
+    picked: &BTreeSet<Key>,
+) -> Result<SongSnapshot, VersionError> {
     let mut merge = Merge {
         source: &source.0,
         working: &working.0,
@@ -125,9 +137,15 @@ struct Merge<'a> {
     source: &'a Song,
     working: &'a Song,
     picked: &'a BTreeSet<Key>,
-    changed: HashSet<Key>,
-    issues: BTreeMap<RestoreReason, BTreeSet<Key>>,
+    changed: &'a HashSet<Key>,
+    issues: BTreeMap<RestoreReason, Involved>,
     song: Song,
+}
+
+#[derive(Default)]
+struct Involved {
+    open: BTreeSet<Key>,
+    picked: BTreeSet<Key>,
 }
 
 impl Merge<'_> {
@@ -140,8 +158,20 @@ impl Merge<'_> {
     }
 
     fn blame(&mut self, reason: RestoreReason, involved: impl IntoIterator<Item = Key>) {
-        let open: Vec<_> = involved.into_iter().filter(|&key| self.open(key)).collect();
-        self.issues.entry(reason).or_default().extend(open);
+        let issue = self.issues.entry(reason).or_default();
+        for key in involved {
+            if self.picked.contains(&key) {
+                issue.picked.insert(key);
+            } else if self.changed.contains(&key) {
+                issue.open.insert(key);
+            }
+        }
+    }
+
+    /// Reports a problem that no further selection can solve, with the picked rows behind it.
+    fn refuse(&mut self, reason: RestoreReason, involved: impl Fn(&Key) -> bool) {
+        let picked = self.picked;
+        self.blame(reason, picked.iter().copied().filter(involved));
     }
 
     /// Reports a problem only if some of these rows were left out.
@@ -164,13 +194,13 @@ impl Merge<'_> {
     }
 
     /// Two versions can only refer to one file for a media ID.
-    fn check_relinked(&mut self, before: MediaId, after: MediaId) {
+    fn check_relinked(&mut self, before: MediaId, after: MediaId, row: Key) {
         let file = |song: &Song| {
             find(&song.media, before, MediaSource::id)
                 .map(|media| music::WavFingerprint::from(media.fingerprint()))
         };
         if before == after && file(self.source) != file(self.working) {
-            self.blame(RestoreReason::Media(before), []);
+            self.refuse(RestoreReason::Media(before), |&key| key == row);
         }
     }
 
@@ -287,10 +317,16 @@ impl Merge<'_> {
 
         let sources = channels.iter().filter(|row| row.id.is_source()).count();
         if sources > MAX_SOURCE_TRACKS {
-            self.blame(RestoreReason::TrackLimit, []);
+            self.refuse(
+                RestoreReason::TrackLimit,
+                |key| matches!(key, Key::Channel(id, P::Presence) if id.is_source()),
+            );
         }
         if channels.len() - sources - 1 > MAX_FX_RETURNS {
-            self.blame(RestoreReason::ReturnLimit, []);
+            self.refuse(
+                RestoreReason::ReturnLimit,
+                |key| matches!(key, Key::Channel(id, P::Presence) if !id.is_source()),
+            );
         }
         let ids: HashSet<_> = channels.iter().map(Channel::id).collect();
         for channel in &channels {
@@ -339,7 +375,7 @@ impl Merge<'_> {
                 match property {
                     P::Position => (take.track, take.time) = (old.track, old.time.clone()),
                     P::Source => {
-                        self.check_relinked(old.media, take.media);
+                        self.check_relinked(old.media, take.media, key);
                         (take.media, take.source_start) = (old.media, old.source_start);
                     }
                     P::Kind => take.kind = old.kind,
@@ -448,7 +484,7 @@ impl Merge<'_> {
                     if let (Some(old), Some(new)) = (old, new) {
                         let start = |clip: &Clip| clip.source_time_range().map(|time| time.start);
                         if self.has(key(P::Source)) {
-                            self.check_relinked(wav_media(old), wav_media(new));
+                            self.check_relinked(wav_media(old), wav_media(new), key(P::Source));
                         }
                         if start(old) != start(new) || wav_media(old) != wav_media(new) {
                             self.together(
@@ -608,7 +644,10 @@ impl Merge<'_> {
         cc.sort_unstable_by_key(|point| (point.pulse, point.id));
         let phrase = MidiPhrase::from_ordered(notes, cc, length).ok();
         if phrase.is_none() {
-            self.blame(reason, []);
+            self.refuse(reason, |key| {
+                matches!(key, Key::Note(..) | Key::Cc(..))
+                    || matches!(key, Key::Clip(id, _) if *id == clip)
+            });
         }
         phrase
     }
@@ -807,7 +846,11 @@ impl Merge<'_> {
         Err(VersionError::Blocked(
             self.issues
                 .into_iter()
-                .map(|(reason, changes)| RestoreIssue { reason, changes })
+                .map(|(reason, rows)| RestoreIssue {
+                    reason,
+                    changes: rows.open,
+                    selected: rows.picked,
+                })
                 .collect(),
         ))
     }
@@ -1111,4 +1154,4 @@ fn copy_channel(from: &Mix, to: &mut Mix, channel: &Channel) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

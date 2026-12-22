@@ -118,6 +118,10 @@ pub(crate) fn version_error(error: VersionError) -> Notice {
             "The selected changes depend on or conflict with changes you didn’t select.",
             "선택한 변경이 선택하지 않은 다른 변경에 의존하거나 충돌합니다.",
         ),
+        VersionError::Unresolved(_) => Message::new(
+            "Decide every conflict before merging.",
+            "병합하려면 모든 충돌을 결정하세요.",
+        ),
     }
     .into()
 }
@@ -466,6 +470,7 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                         "{label}에서 마디 가져오기"
                     )
                 }
+                RestoreScope::Merge => sentence!(locale, "Merge {label}", "{label} 병합"),
             }
         }
         Edit::Tempo(delta) => {

@@ -1,0 +1,605 @@
+//! Combines another branch's working copy with this one.
+//!
+//! Both are compared with what they last had in common. A difference that only one side made
+//! is settled; one that both made, or that cannot stand next to the other side, is a conflict.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use super::*;
+use crate::review::music::{
+    self, CcProperty, ChannelProperty, ClipProperty, MusicChange, MusicChangeKey as Key,
+    MusicChangeKind, MusicValue, NoteProperty, TakeProperty,
+};
+
+/// The newest checkpoint of each branch that a version includes. It implies all earlier ones.
+type Past = BTreeMap<BranchId, CheckpointId>;
+
+fn include(past: &mut Past, branch: BranchId, id: CheckpointId) {
+    past.entry(branch)
+        .and_modify(|newest| *newest = id.max(*newest))
+        .or_insert(id);
+}
+
+impl VersionBook {
+    fn past(&self, mut queue: Vec<CheckpointId>) -> Past {
+        let mut past = Past::new();
+        let mut visited = HashSet::new();
+        while let Some(id) = queue.pop() {
+            let Some(checkpoint) = self.checkpoint(id).filter(|_| visited.insert(id)) else {
+                continue;
+            };
+            include(&mut past, checkpoint.branch, id);
+            queue.extend(self.branch(checkpoint.branch).and_then(Branch::base));
+            queue.extend_from_slice(&checkpoint.song.0.merged);
+        }
+        past
+    }
+
+    fn working_past(&self, branch: &Branch, song: &SongSnapshot) -> Past {
+        let queue = branch.base.iter().chain(song.0.merged.iter()).copied();
+        let mut past = self.past(queue.collect());
+        // The working copy may have undone a merge that its newest checkpoint records,
+        // so only the position on the branch counts here.
+        if let Some(newest) = self.newest_checkpoint(branch.id) {
+            include(&mut past, branch.id, newest.id);
+        }
+        past
+    }
+
+    /// Usually one song. Branches that merged each other through a third can have several.
+    fn common_ancestors(&self, sides: [(&Branch, &SongSnapshot); 2]) -> Vec<SongSnapshot> {
+        let [theirs, ours] = sides.map(|(branch, song)| self.working_past(branch, song));
+        let shared: Vec<_> = theirs
+            .iter()
+            .filter_map(|(branch, &id)| Some((*branch, id.min(*ours.get(branch)?))))
+            .collect();
+        shared
+            .iter()
+            .filter(|&&(branch, id)| {
+                !shared
+                    .iter()
+                    .filter(|&&(_, other)| other != id)
+                    .any(|&(_, other)| self.past(vec![other]).get(&branch) >= Some(&id))
+            })
+            .filter_map(|&(_, id)| Some(self.checkpoint(id)?.song.clone()))
+            .collect()
+    }
+}
+
+/// Two working copies and their common ancestors, ready to compare on another thread.
+#[derive(Debug, Clone)]
+pub struct MergeRequest {
+    origin: u64,
+    revision: u64,
+    generation: u64,
+    branch: BranchId,
+    ancestors: Vec<SongSnapshot>,
+    songs: [SongSnapshot; 2],
+}
+
+impl Session {
+    /// Starts a merge of an inactive branch into the working copy.
+    pub fn merge_request(&self, branch: BranchId) -> Result<MergeRequest, VersionError> {
+        if self.is_demo() {
+            return Err(VersionError::Demo);
+        }
+        let book = &self.versions;
+        let other = book.branch(branch).ok_or(VersionError::MissingBranch)?;
+        let theirs = other.working().ok_or(VersionError::MissingBranch)?.clone();
+        let ours = self.song_snapshot();
+        Ok(MergeRequest {
+            origin: self.origin,
+            revision: self.revision,
+            generation: book.generation,
+            branch,
+            ancestors: book.common_ancestors([(other, &theirs), (book.current(), &ours)]),
+            songs: [theirs, ours],
+        })
+    }
+}
+
+impl MergeRequest {
+    pub fn plan(self) -> Result<MergePlan, VersionError> {
+        let changed = self.songs.each_ref().map(|song| {
+            let mut changed = HashSet::new();
+            for ancestor in &self.ancestors {
+                for row in music::compare(ancestor, song) {
+                    touch(&row, &mut changed);
+                }
+            }
+            changed
+        });
+        let rows = music::compare(&self.songs[0], &self.songs[1]);
+        let mut plan = MergePlan {
+            origin: self.origin,
+            revision: self.revision,
+            generation: self.generation,
+            branch: self.branch,
+            units: units(&self.songs, &rows, &changed),
+            rows: rows.iter().map(MusicChange::key).collect(),
+            song: self.songs[1].clone(),
+            songs: self.songs,
+        };
+        plan.settle()?;
+        Ok(plan)
+    }
+}
+
+/// One comparison can name an insert chain by its order and another by its devices.
+fn facet(key: Key) -> Key {
+    match key {
+        Key::Channel(id, ChannelProperty::InsertOrder(_)) => {
+            Key::Channel(id, ChannelProperty::Inserts)
+        }
+        key => key,
+    }
+}
+
+/// Adds the changed property and every object it belongs to, so that editing something
+/// one side removed counts as a change to its presence.
+fn touch(row: &MusicChange, changed: &mut HashSet<Key>) {
+    let key = row.key();
+    changed.insert(facet(key));
+    match key {
+        Key::Channel(id, property) => {
+            changed.insert(Key::Channel(id, ChannelProperty::Presence));
+            if let ChannelProperty::InsertBypass(device) | ChannelProperty::InsertState(device) =
+                property
+            {
+                // `facet` never yields this key, which leaves it free to mark the device.
+                changed.insert(Key::Channel(id, ChannelProperty::InsertOrder(device)));
+            }
+        }
+        Key::Clip(id, _) => {
+            changed.insert(Key::Clip(id, ClipProperty::Presence));
+        }
+        Key::Take(id, _) => {
+            changed.insert(Key::Take(id, TakeProperty::Presence));
+        }
+        Key::Note(id, _) => {
+            changed.insert(Key::Note(id, NoteProperty::Presence));
+        }
+        Key::Cc(id, _) => {
+            changed.insert(Key::Cc(id, CcProperty::Presence));
+        }
+        Key::Tempo => return,
+        Key::Crossfade(..) => {}
+    }
+    for side in row.before().into_iter().chain(row.after()) {
+        if let Some(track) = side.track {
+            changed.insert(Key::Channel(track, ChannelProperty::Presence));
+        }
+    }
+    changed.extend(event_clips(row).map(|clip| Key::Clip(clip, ClipProperty::Presence)));
+}
+
+fn event_clips(row: &MusicChange) -> impl Iterator<Item = ClipId> + '_ {
+    let sides = row.before().into_iter().chain(row.after());
+    sides.filter_map(|side| match side.value {
+        MusicValue::Note { clip, .. } | MusicValue::Cc { clip, .. } => Some(clip),
+        _ => None,
+    })
+}
+
+struct Groups(Vec<usize>);
+
+impl Groups {
+    fn new(count: usize) -> Self {
+        Self((0..count).collect())
+    }
+
+    /// The first member of the group.
+    fn first(&mut self, mut ix: usize) -> usize {
+        while self.0[ix] != ix {
+            self.0[ix] = self.0[self.0[ix]];
+            ix = self.0[ix];
+        }
+        ix
+    }
+
+    fn join(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.first(a), self.first(b));
+        self.0[a.max(b)] = a.min(b);
+    }
+}
+
+/// Splits the differences into the smallest parts that can be decided separately.
+fn units(
+    songs: &[SongSnapshot; 2],
+    rows: &[MusicChange],
+    changed: &[HashSet<Key>; 2],
+) -> Vec<MergeConflict> {
+    use ChannelProperty as C;
+
+    let at: HashMap<_, _> = (0..).zip(rows).map(|(ix, row)| (row.key(), ix)).collect();
+    let mut groups = Groups::new(rows.len());
+    let mut chains = HashMap::new();
+    let mut order = None;
+    for (ix, row) in rows.iter().enumerate() {
+        let mut join = |key| {
+            if let Some(&other) = at.get(&key) {
+                groups.join(ix, other);
+            }
+        };
+        let presence = |id| Key::Clip(id, ClipProperty::Presence);
+        match row.key() {
+            Key::Note(_, NoteProperty::Presence) | Key::Cc(_, CcProperty::Presence) => {
+                event_clips(row).map(presence).for_each(join);
+            }
+            Key::Clip(_, ClipProperty::Presence) | Key::Take(_, TakeProperty::Presence) => {
+                let sides = row.before().into_iter().chain(row.after());
+                sides
+                    .filter_map(|side| Some(Key::Channel(side.track?, C::Presence)))
+                    .for_each(join);
+            }
+            Key::Crossfade(left, right) => [left, right].map(presence).into_iter().for_each(join),
+            Key::Clip(id, ClipProperty::Position) => join(Key::Clip(id, ClipProperty::Source)),
+            Key::Take(id, TakeProperty::Position) => join(Key::Take(id, TakeProperty::Source)),
+            Key::Channel(id, C::Inserts | C::InsertOrder(_)) => {
+                groups.join(ix, *chains.entry(id).or_insert(ix));
+            }
+            Key::Channel(
+                id,
+                C::SendMode(target) | C::Value(Param::Send(_, target) | Param::SendPan(_, target)),
+            ) => {
+                join(Key::Channel(target, C::Presence));
+                let mode = Key::Channel(id, C::SendMode(target));
+                if at
+                    .get(&mode)
+                    .is_some_and(|&ix| rows[ix].kind() != MusicChangeKind::Changed)
+                {
+                    join(mode);
+                }
+            }
+            Key::Channel(_, C::Order) => groups.join(ix, *order.get_or_insert(ix)),
+            _ => {}
+        }
+    }
+
+    let mut units = Vec::<(MergeConflict, [bool; 2])>::new();
+    let mut places = HashMap::new();
+    for (ix, row) in rows.iter().enumerate() {
+        let key = row.key();
+        let place = *places.entry(groups.first(ix)).or_insert_with(|| {
+            units.push((MergeConflict::new(), [false; 2]));
+            units.len() - 1
+        });
+        let (unit, sides) = &mut units[place];
+        unit.rows.push(key);
+        for (side, changed) in sides.iter_mut().zip(changed) {
+            *side = *side
+                || changed.contains(&facet(key))
+                || matches!(key, Key::Channel(id, C::Inserts | C::InsertOrder(_))
+                if one_sided_devices(songs, id).any(|device| {
+                    changed.contains(&Key::Channel(id, C::InsertOrder(device)))
+                }));
+        }
+    }
+    units
+        .into_iter()
+        .map(|(unit, sides)| MergeConflict {
+            kind: match sides {
+                [true, false] => Kind::Incoming,
+                [false, true] => Kind::Current,
+                // A difference without a record is not ours to decide.
+                _ => Kind::Conflict,
+            },
+            ..unit
+        })
+        .collect()
+}
+
+fn one_sided_devices(
+    songs: &[SongSnapshot; 2],
+    id: ChannelId,
+) -> impl Iterator<Item = DeviceId> + '_ {
+    let chains = songs.each_ref().map(|song| {
+        let channel = song.channels().iter().find(|channel| channel.id == id);
+        channel.map_or(&[][..], Channel::inserts)
+    });
+    [0, 1].into_iter().flat_map(move |ix| {
+        let kept = chains[1 - ix];
+        chains[ix]
+            .iter()
+            .copied()
+            .filter(move |device| !kept.contains(device))
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeChoice {
+    /// Leave the working copy as it is.
+    Current,
+    /// Take what the other branch has.
+    Incoming,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Incoming,
+    Current,
+    Conflict,
+}
+
+/// Differences that have to be decided together.
+#[derive(Debug, Clone)]
+pub struct MergeConflict {
+    kind: Kind,
+    rows: Vec<Key>,
+    choice: Option<MergeChoice>,
+    reason: Option<RestoreReason>,
+    incoming_blocked: Option<RestoreReason>,
+}
+
+impl MergeConflict {
+    const fn new() -> Self {
+        Self {
+            kind: Kind::Conflict,
+            rows: Vec::new(),
+            choice: None,
+            reason: None,
+            incoming_blocked: None,
+        }
+    }
+
+    /// The rows of the comparison between the other branch and the working copy.
+    pub fn rows(&self) -> &[Key] {
+        &self.rows
+    }
+    pub const fn choice(&self) -> Option<MergeChoice> {
+        self.choice
+    }
+    /// Why both versions cannot stand together, if they did not change the same thing.
+    pub const fn reason(&self) -> Option<RestoreReason> {
+        self.reason
+    }
+    pub const fn incoming_blocked(&self) -> Option<RestoreReason> {
+        self.incoming_blocked
+    }
+
+    fn takes_incoming(&self) -> bool {
+        self.kind == Kind::Incoming || self.choice == Some(MergeChoice::Incoming)
+    }
+}
+
+/// The result of merging a branch, checked against one revision of the working copy.
+#[derive(Debug, Clone)]
+pub struct MergePlan {
+    origin: u64,
+    revision: u64,
+    generation: u64,
+    branch: BranchId,
+    songs: [SongSnapshot; 2],
+    rows: Vec<Key>,
+    units: Vec<MergeConflict>,
+    // Always a result of `restore::merge_rows`, or the unchanged working copy.
+    song: SongSnapshot,
+}
+
+impl MergePlan {
+    pub const fn branch(&self) -> BranchId {
+        self.branch
+    }
+
+    /// The other branch and the working copy.
+    pub const fn songs(&self) -> &[SongSnapshot; 2] {
+        &self.songs
+    }
+
+    /// The music as decided so far. Open conflicts keep the working copy.
+    pub const fn song(&self) -> &SongSnapshot {
+        &self.song
+    }
+
+    fn rows(&self, include: impl Fn(&MergeConflict) -> bool) -> BTreeSet<Key> {
+        let units = self.units.iter().filter(|unit| include(unit));
+        units.flat_map(|unit| &unit.rows).copied().collect()
+    }
+
+    /// Rows that only the other branch changed.
+    pub fn incoming(&self) -> BTreeSet<Key> {
+        self.rows(|unit| unit.kind == Kind::Incoming)
+    }
+
+    /// Rows whose value in the result comes from the other branch.
+    pub fn taken(&self) -> BTreeSet<Key> {
+        self.rows(MergeConflict::takes_incoming)
+    }
+
+    /// Conflicts by the number that [`Self::choose`] expects. Choosing can renumber them.
+    pub fn conflicts(&self) -> impl Iterator<Item = (usize, &MergeConflict)> {
+        self.units
+            .iter()
+            .enumerate()
+            .filter(|(_, unit)| unit.kind == Kind::Conflict)
+    }
+
+    pub fn unresolved(&self) -> usize {
+        self.conflicts()
+            .filter(|(_, conflict)| conflict.choice.is_none())
+            .count()
+    }
+
+    /// Whether the working copy already has everything the other branch changed.
+    pub fn is_empty(&self) -> bool {
+        self.units.iter().all(|unit| unit.kind == Kind::Current)
+    }
+
+    pub fn choose(&mut self, conflict: usize, choice: MergeChoice) -> Result<(), VersionError> {
+        let unit = self
+            .units
+            .get_mut(conflict)
+            .filter(|unit| unit.kind == Kind::Conflict)
+            .ok_or(VersionError::Stale)?;
+        if choice == MergeChoice::Incoming && unit.incoming_blocked.is_some() {
+            return Err(VersionError::Unresolved(1));
+        }
+        unit.choice = Some(choice);
+        self.settle()
+    }
+
+    /// Repeats the choices of an earlier plan for conflicts that still cover the same rows.
+    pub fn adopt(&mut self, earlier: &Self) -> Result<(), VersionError> {
+        let choices: HashMap<BTreeSet<_>, _> = earlier
+            .conflicts()
+            .filter_map(|(_, unit)| Some((unit.rows.iter().copied().collect(), unit.choice?)))
+            .collect();
+        if choices.is_empty() {
+            return Ok(());
+        }
+        for unit in &mut self.units {
+            if unit.kind == Kind::Conflict
+                && let Some(&choice) = choices.get(&unit.rows.iter().copied().collect())
+                && (choice != MergeChoice::Incoming || unit.incoming_blocked.is_none())
+            {
+                unit.choice = Some(choice);
+            }
+        }
+        self.settle()
+    }
+
+    /// Computes the result, turning whatever cannot stand together into conflicts.
+    ///
+    /// Every repetition leaves fewer units, fewer automatic ones or fewer available choices,
+    /// and the unchanged working copy is always valid.
+    fn settle(&mut self) -> Result<(), VersionError> {
+        let changed = self.rows.iter().copied().collect();
+        loop {
+            let picked = self.taken();
+            let [theirs, ours] = &self.songs;
+            if picked.is_empty() {
+                self.song = ours.clone();
+                return Ok(());
+            }
+            match restore::merge_rows(theirs, ours, &changed, &picked) {
+                Ok(song) => {
+                    self.song = song;
+                    return Ok(());
+                }
+                Err(VersionError::Blocked(issues)) => self.dispute(&issues, &picked),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn dispute(&mut self, issues: &[RestoreIssue], picked: &BTreeSet<Key>) {
+        let owners: HashMap<_, _> = (0..)
+            .zip(&self.units)
+            .flat_map(|(ix, unit)| unit.rows.iter().map(move |&row| (row, ix)))
+            .collect();
+        let disputes: Vec<(RestoreReason, BTreeSet<usize>)> = issues
+            .iter()
+            .map(|issue| {
+                // Without a picked row to blame, any of them could be the cause.
+                let fallback = issue.selected.is_empty().then_some(picked);
+                let rows = issue.selected.iter().chain(&issue.changes);
+                let units = rows.chain(fallback.into_iter().flatten());
+                (issue.reason, units.map(|row| owners[row]).collect())
+            })
+            .collect();
+
+        let mut groups = Groups::new(self.units.len());
+        let mut reasons = vec![None; self.units.len()];
+        for (reason, units) in &disputes {
+            let Some(&first) = units.first() else {
+                continue;
+            };
+            if units.len() > 1 || self.units[first].kind == Kind::Incoming {
+                for &ix in units {
+                    groups.join(first, ix);
+                    reasons[ix].get_or_insert(*reason);
+                }
+            }
+        }
+        if reasons.iter().all(Option::is_none) {
+            for (reason, units) in disputes {
+                for ix in units {
+                    let unit = &mut self.units[ix];
+                    unit.incoming_blocked = Some(reason);
+                    unit.choice = None;
+                }
+            }
+            return;
+        }
+
+        let mut joined = Vec::<MergeConflict>::new();
+        let mut places = HashMap::<usize, usize>::new();
+        for (ix, unit) in std::mem::take(&mut self.units).into_iter().enumerate() {
+            let first = groups.first(ix);
+            if let Some(&place) = places.get(&first) {
+                joined[place].rows.extend(unit.rows);
+                continue;
+            }
+            places.insert(first, joined.len());
+            joined.push(match reasons[first] {
+                Some(reason) => MergeConflict {
+                    rows: unit.rows,
+                    reason: Some(reason),
+                    ..MergeConflict::new()
+                },
+                None => unit,
+            });
+        }
+        let order: HashMap<_, usize> = self.rows.iter().zip(0..).collect();
+        for unit in joined.iter_mut().filter(|unit| unit.reason.is_some()) {
+            unit.rows.sort_unstable_by_key(|row| order[row]);
+        }
+        self.units = joined;
+    }
+
+    pub(super) fn is_current(&self, session: &Session) -> bool {
+        (self.origin, self.revision, self.generation)
+            == (
+                session.origin,
+                session.revision,
+                session.versions.generation,
+            )
+    }
+
+    /// Adds the checkpoints of this merge to `book` and returns the song it leaves behind.
+    pub(super) fn record(
+        &self,
+        session: &Session,
+        before: &SongSnapshot,
+        book: &mut VersionBook,
+    ) -> Result<SongSnapshot, VersionError> {
+        let [theirs, _] = &self.songs;
+        let other = book
+            .branch(self.branch)
+            .ok_or(VersionError::MissingBranch)?;
+        let name = Arc::clone(&other.name);
+        let source = book
+            .newest_checkpoint(self.branch)
+            .or_else(|| book.checkpoint(other.base?))
+            .filter(|checkpoint| checkpoint.song.matches(&theirs.open()))
+            .map(Checkpoint::id);
+        let source = match source {
+            Some(id) => id,
+            None => book.add_checkpoint(
+                self.branch,
+                format!("Merged into {}", book.current().name).into(),
+                VersionReason::MergeSource,
+                theirs.clone(),
+            )?,
+        };
+
+        let mut past = Past::new();
+        for &id in self.song.0.merged.iter().chain([&source]) {
+            if let Some(checkpoint) = book.checkpoint(id) {
+                include(&mut past, checkpoint.branch, id);
+            }
+        }
+        let merged: BTreeSet<_> = past.into_values().collect();
+        let song = SongSnapshot(Arc::new(Song {
+            merged: merged.into_iter().collect(),
+            ..Song::clone(&self.song.0)
+        }));
+        book.high_water = book.high_water.max(song.0.counters);
+        book.add_safety(session, VersionReason::BeforeMerge, before)?;
+        book.add_checkpoint(book.active, name, VersionReason::Merge, song.clone())?;
+        Ok(song)
+    }
+}
+
+#[cfg(test)]
+mod tests;

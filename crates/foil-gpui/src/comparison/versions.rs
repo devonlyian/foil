@@ -196,6 +196,7 @@ impl FoilApp {
             *restore = self.comparison.music_focus.clone();
             if let Some(music) = &mut self.comparison.music {
                 music.clear_picks();
+                music.preview = music::RestorePreview::Off;
             }
         }
         self.dismiss_version_dialog(window, cx);

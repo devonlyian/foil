@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
 
+use foil_audio::AuditionSide;
 use foil_project::{
     review::music::{ChannelProperty, ClipProperty, MusicChange, MusicChangeKey, MusicChangeKind},
     session::{
@@ -10,7 +11,12 @@ use foil_project::{
     },
 };
 
-use super::{music::MusicComparison, music_copy as copy, versions::DialogKind, *};
+use super::{
+    music::{MusicComparison, RestorePreview},
+    music_copy as copy,
+    versions::DialogKind,
+    *,
+};
 use crate::messages::{Locale, history as h};
 
 /// What confirming the dialog would do, checked against one revision of the working copy.
@@ -193,6 +199,7 @@ impl FoilApp {
     ) {
         if let Some(music) = &mut self.comparison.music {
             music.pick([key], picked);
+            self.update_restore_preview(cx);
             cx.notify();
         }
     }
@@ -205,8 +212,74 @@ impl FoilApp {
                 let keys: Vec<_> = music.rows().iter().map(MusicChange::key).collect();
                 music.pick(keys, true);
             }
+            self.update_restore_preview(cx);
             cx.notify();
         }
+    }
+
+    fn toggle_restore_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(music) = &mut self.comparison.music else {
+            return;
+        };
+        let on = !music.preview.is_on();
+        music.preview = if on {
+            RestorePreview::Waiting
+        } else {
+            RestorePreview::Off
+        };
+        music.reset_prepared();
+        if on {
+            self.select_audition_side(AuditionSide::B, cx);
+            self.update_restore_preview(cx);
+        } else {
+            self.refresh_music_comparison(cx);
+        }
+        cx.notify();
+    }
+
+    /// Renders the result of the current choice again if the user is listening to it.
+    pub(super) fn update_restore_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(music) = self
+            .comparison
+            .music
+            .as_ref()
+            .filter(|music| music.preview.is_on())
+        else {
+            return;
+        };
+        let preview = if music.is_loading() {
+            RestorePreview::Waiting
+        } else if music.picked().is_empty() {
+            RestorePreview::Off
+        } else {
+            match self.change_selection(music) {
+                Some(selection) => match self
+                    .session
+                    .prepare_version(VersionOp::RestoreChanges(selection))
+                {
+                    Ok(restored) => RestorePreview::Ready(restored.song().clone()),
+                    Err(VersionError::Blocked(_)) => {
+                        RestorePreview::Blocked(copy::PREVIEW_BLOCKED.into())
+                    }
+                    Err(error) => RestorePreview::Blocked(h::version_error(error)),
+                },
+                None => RestorePreview::Waiting,
+            }
+        };
+        if let Some(music) = &mut self.comparison.music {
+            music.preview = preview;
+            music.reset_prepared();
+        }
+        self.refresh_music_comparison(cx);
+    }
+
+    fn change_selection(&self, music: &MusicComparison) -> Option<ChangeSelection> {
+        let source = music.restore_source().filter(|_| music.is_current(self))?;
+        Some(ChangeSelection::new(
+            &self.session,
+            source,
+            music.picked().clone(),
+        ))
     }
 
     pub(super) fn request_change_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -230,16 +303,13 @@ impl FoilApp {
     }
 
     fn restore_plan(&self) -> Result<RestorePlan, messages::Notice> {
-        let stale = || messages::Notice::from(h::STALE);
-        let music = self
+        let (music, selection) = self
             .comparison
             .music
             .as_ref()
-            .filter(|music| music.is_current(self))
-            .ok_or_else(stale)?;
-        let source = music.restore_source().ok_or_else(stale)?;
+            .and_then(|music| Some((music, self.change_selection(music)?)))
+            .ok_or(h::STALE)?;
         let picked = music.picked();
-        let selection = ChangeSelection::new(&self.session, source, picked.clone());
         let issues = match self
             .session
             .prepare_version(VersionOp::RestoreChanges(selection.clone()))
@@ -272,6 +342,7 @@ impl FoilApp {
         if let Some(music) = &mut self.comparison.music {
             music.pick(missing, true);
         }
+        self.update_restore_preview(cx);
         match self.restore_plan() {
             Ok(plan) => self
                 .comparison
@@ -377,7 +448,7 @@ impl FoilApp {
             .child(
                 row()
                     .gap_1()
-                    .justify_between()
+                    .flex_wrap()
                     .child(
                         button(
                             "restore-pick-all",
@@ -391,6 +462,15 @@ impl FoilApp {
                         .outline()
                         .disabled(music.rows().is_empty())
                         .on_click(cx.listener(|app, _, _, cx| app.toggle_all_changes(cx))),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        button("restore-preview", copy::PREVIEW_RESTORE.text(cx))
+                            .outline()
+                            .selected(music.preview.is_on())
+                            .toggled(music.preview.is_on())
+                            .disabled(count == 0 && !music.preview.is_on())
+                            .on_click(cx.listener(|app, _, _, cx| app.toggle_restore_preview(cx))),
                     )
                     .child(
                         button("history-restore-changes", copy::RESTORE_CHANGES.text(cx))

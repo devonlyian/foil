@@ -639,3 +639,95 @@ async fn history_names_missing_changes_before_restoring_a_clip(cx: &mut TestAppC
         assert!(view.read(cx).session.clips().is_empty());
     });
 }
+
+#[gpui_kit::test]
+async fn history_plays_the_checked_changes_before_restoring_them(cx: &mut TestAppContext) {
+    const PREVIEW: &str = "restore-preview";
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, mut output) = open_manual(cx).await;
+    cx.update(|cx| cx.set_global(RecoveryDir(Some(dir.path().into()))));
+    choose_view(cx, h, "History").await;
+    let (before, clip) = act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            add_phrase(app, w, cx);
+            let before = snapshot(app);
+            let clip = app.session.clips()[0].id();
+            let delete = foil_project::session::editing::ClipEdit::new(
+                &app.session,
+                foil_project::session::editing::Operation::Delete(Selection::Clips(vec![clip])),
+            );
+            app.execute(Command::EditClips(delete), w, cx);
+            (before, clip)
+        })
+    });
+    let presence = MusicChangeKey::Clip(clip, ClipProperty::Presence);
+    act(cx, h, |w, cx| compare(w, cx, before));
+    ready(cx, h).await;
+    rows(cx, h, presence).await;
+    let revision = cx.update(|cx| view.read(cx).session.revision());
+    cx.simulate_window_resize(h, size(px(640.), px(480.)));
+    act(cx, h, |w, cx| {
+        assert_eq!(w.find(PREVIEW).disabled(), Some(true));
+        w.click(music_id("music-check", presence), cx);
+        w.click(PREVIEW, cx);
+        // A clip without its notes cannot be restored, so there is nothing to play.
+        let hint = w.find("restore-hint");
+        assert!(hint.label().unwrap().contains("can’t be restored alone"));
+        assert!(hint.visible());
+        assert!(w.try_find("audition-match").is_none());
+        assert_eq!(w.find("audition-listen").disabled(), Some(true));
+        w.click("restore-pick-all", cx);
+        let hint = w.find("restore-hint");
+        assert!(hint.label().unwrap().starts_with("A plays the current"));
+    });
+    cx.simulate_window_resize(h, size(px(1280.), px(800.)));
+    ready(cx, h).await;
+    act(cx, h, |w, cx| {
+        assert_eq!(w.find("audition-title-a").label(), Some("A · main"));
+        assert_eq!(
+            w.find("audition-title-b").label(),
+            Some("B · main + 4 changes")
+        );
+        w.click("audition-a", cx);
+        w.click("audition-listen", cx);
+    });
+    pump(&mut output);
+    let mut block = [0.; 2048];
+    output.render(&mut block, 2);
+    assert!(block.iter().all(|&sample| sample == 0.));
+    act(cx, h, |w, cx| w.click("audition-b", cx));
+    assert!(render(&mut output, 4096).abs() > 0.0001);
+    act(cx, h, |_, cx| {
+        let session = &view.read(cx).session;
+        assert_eq!(session.revision(), revision);
+        assert!(session.clips().is_empty());
+    });
+
+    // An edit renders the result again on top of the new working copy.
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            app.execute(Command::Set(Param::Gain(ChannelId::Master), -6.), w, cx);
+        });
+        assert!(!view.read(cx).music_audition_playing());
+    });
+    ready(cx, h).await;
+    act(cx, h, |w, cx| {
+        assert_eq!(
+            w.find("audition-title-b").label(),
+            Some("B · main + 4 changes")
+        );
+        w.click(RESTORE, cx);
+        w.click("history-dialog-confirm", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.try_find("history-dialog").is_none()
+            && w.find("audition-title-a").label() == Some("A · main · Before")
+    })
+    .await;
+    act(cx, h, |w, cx| {
+        assert_eq!(pitches(view.read(cx)), [60, 62, 64]);
+        assert_eq!(w.find(PREVIEW).disabled(), Some(true));
+        let gain = view.read(cx).session.value(Param::Gain(ChannelId::Master));
+        assert_eq!(gain, Some(-6.));
+    });
+}

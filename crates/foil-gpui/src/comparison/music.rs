@@ -93,6 +93,23 @@ impl ComparisonInput {
     }
 }
 
+/// Listening to the working copy (A) against the result of restoring the picked rows (B).
+#[derive(Default)]
+pub(super) enum RestorePreview {
+    #[default]
+    Off,
+    /// The rows are being compared again after an edit.
+    Waiting,
+    Ready(SongSnapshot),
+    Blocked(Notice),
+}
+
+impl RestorePreview {
+    pub(super) const fn is_on(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 pub(super) struct MusicComparison {
     input: ComparisonInput,
     origin: u64,
@@ -109,6 +126,7 @@ pub(super) struct MusicComparison {
     track_rows: BTreeMap<ChannelId, Vec<usize>>,
     /// Rows the user chose to restore. New differences never join on their own.
     pub(super) restore_picked: BTreeSet<MusicChangeKey>,
+    pub(super) preview: RestorePreview,
     loading_rows: Option<Task<()>>,
     list: UniformListScrollHandle,
 }
@@ -131,6 +149,7 @@ impl MusicComparison {
             prepared: None,
             track_rows,
             restore_picked: BTreeSet::new(),
+            preview: RestorePreview::Off,
             loading_rows: None,
             list: UniformListScrollHandle::new(),
         }
@@ -177,6 +196,33 @@ impl MusicComparison {
         })
     }
 
+    pub(super) fn is_loading(&self) -> bool {
+        self.loading_rows.is_some()
+    }
+
+    /// Forces the next refresh to render the current pair of songs.
+    pub(super) fn reset_prepared(&mut self) {
+        self.prepared = None;
+    }
+
+    /// The songs behind A and B with their names.
+    fn audible(&self, locale: Locale) -> [(&SongSnapshot, SharedString); 2] {
+        let [version, working] = &self.input.songs;
+        let [version_name, working_name] = &self.input.labels;
+        let restored = match &self.preview {
+            RestorePreview::Off => {
+                return [
+                    (version, version_name.clone()),
+                    (working, working_name.clone()),
+                ];
+            }
+            RestorePreview::Ready(song) => song,
+            RestorePreview::Waiting | RestorePreview::Blocked(_) => working,
+        };
+        let name = copy::restored(locale, working_name, self.picked().len());
+        [(working, working_name.clone()), (restored, name.into())]
+    }
+
     /// Whether the listed rows describe the present working copy.
     pub(super) fn is_current(&self, app: &FoilApp) -> bool {
         self.loading_rows.is_none()
@@ -189,7 +235,12 @@ impl MusicComparison {
         if self.history.is_some() {
             app.comparison_selection(self)
                 .or_else(|| app.audio_loop())
-                .unwrap_or_else(|| self.input.key.range.time.clone())
+                .unwrap_or_else(|| match &self.preview {
+                    RestorePreview::Ready(song) => {
+                        Time::ZERO..self.input.songs[1].end_time().max(song.end_time())
+                    }
+                    _ => self.input.key.range.time.clone(),
+                })
         } else {
             self.input.key.range.time.clone()
         }
@@ -310,6 +361,7 @@ impl FoilApp {
                 music.input.rows = rows;
                 music.track_rows = tracks;
                 music.loading_rows = None;
+                app.update_restore_preview(cx);
                 cx.notify();
             });
         }));
@@ -490,6 +542,9 @@ impl FoilApp {
             let current = self.comparison.music.take().expect("active comparison");
             let mut next = MusicComparison::new(input, self);
             next.restore_picked = current.restore_picked;
+            if current.preview.is_on() {
+                next.preview = RestorePreview::Waiting;
+            }
             next.history = current.history;
             next.return_focus = current.return_focus;
             next.located = current.located;
@@ -502,6 +557,17 @@ impl FoilApp {
             return false;
         }
         let music = self.comparison.music.as_ref().expect("active comparison");
+        if matches!(
+            music.preview,
+            RestorePreview::Waiting | RestorePreview::Blocked(_)
+        ) {
+            let changed = self.comparison.audition.has_request();
+            if changed {
+                self.invalidate_music_comparison(cx);
+                cx.notify();
+            }
+            return changed;
+        }
         let range = music.time_range(self);
         let mode = if music.solo && self.selected.is_source() {
             ComparisonMode::Solo(self.selected)
@@ -519,6 +585,14 @@ impl FoilApp {
             key.range = MusicRange::new(prepared.0.clone(), None);
         }
         key.mode = mode;
+        let mut songs = music.input.songs.clone();
+        if let RestorePreview::Ready(song) = &music.preview {
+            // The working copy, the version and the picked rows identify the restored song.
+            key.after = ComparisonSideKey::new(key.before.branch, key.before.version, song);
+            key.before = music.input.key.after.clone();
+            key.checked = music.picked().clone();
+            songs = [songs[1].clone(), song.clone()];
+        }
         self.comparison.range = Some(prepared.0.clone());
         let music = self.comparison.music.as_mut().expect("active comparison");
         music.prepared = Some(prepared);
@@ -526,10 +600,7 @@ impl FoilApp {
         if rate_changed {
             self.comparison.audition.invalidate(cx);
         }
-        let changed = self
-            .comparison
-            .audition
-            .prepare(key, &music.input.songs, rate, cx);
+        let changed = self.comparison.audition.prepare(key, &songs, rate, cx);
         if changed {
             self.stop_music_output(false);
             cx.notify();
@@ -650,7 +721,7 @@ impl FoilApp {
         true
     }
 
-    fn select_audition_side(&mut self, side: AuditionSide, cx: &mut Context<Self>) {
+    pub(super) fn select_audition_side(&mut self, side: AuditionSide, cx: &mut Context<Self>) {
         self.comparison.audition.side = side;
         if let Some(engine) = self.audio.as_ref().and_then(|audio| audio.engine.as_ref()) {
             engine.select_audition(side);
@@ -697,7 +768,9 @@ impl FoilApp {
     }
 
     fn music_marks_visible(&self, music: &MusicComparison) -> bool {
+        // Marks carry the values of the working copy, which is not what a restore preview plays.
         self.comparison.audition.side == AuditionSide::B
+            && !music.preview.is_on()
             && music.origin == self.session.origin()
             && music.revision == self.session.revision()
     }
@@ -914,10 +987,8 @@ impl FoilApp {
             .child(
                 row().gap_2().items_start().children(
                     review
-                        .input
-                        .songs
-                        .iter()
-                        .zip(&review.input.labels)
+                        .audible(locale)
+                        .into_iter()
                         .enumerate()
                         .map(|(ix, (song, title))| {
                             let absent = self.comparison_solo_track().is_some_and(|track| {
@@ -1114,6 +1185,11 @@ impl FoilApp {
         .track_scroll(&music.list);
         let scroll = music.list.0.borrow().base_handle.clone();
         let total = m::selection(Locale::get(cx), music.input.key.checked.len(), count);
+        let columns = if music.preview.is_on() {
+            music.input.labels.join(" / ")
+        } else {
+            "A / B".to_owned()
+        };
         column()
             .flex_1()
             .min_h_0()
@@ -1124,8 +1200,8 @@ impl FoilApp {
                     .items_start()
                     .gap_1()
                     .justify_between()
-                    .child(muted(total, p))
-                    .child(muted("A / B", p)),
+                    .child(muted(total, p).flex_none())
+                    .child(muted(columns, p).min_w_0().truncate()),
             )
             .child(
                 column()
@@ -1139,6 +1215,14 @@ impl FoilApp {
 
     pub(super) fn music_history(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let scroll = &self.comparison.music_scroll;
+        // Kept out of the scrolling measurements so that a reason is visible in any window.
+        let hint = match self.comparison.music.as_ref().map(|music| &music.preview) {
+            Some(RestorePreview::Blocked(reason)) => reason.render(cx),
+            Some(RestorePreview::Ready(_) | RestorePreview::Waiting) => {
+                copy::PREVIEW_CHECKS.text(cx).into()
+            }
+            Some(RestorePreview::Off) | None => copy::HISTORY_CHECKS.text(cx).into(),
+        };
         column()
             .id("music-comparison")
             .flex_1()
@@ -1177,7 +1261,7 @@ impl FoilApp {
                     )
                     .vertical_scrollbar(scroll),
             )
-            .child(muted(copy::HISTORY_CHECKS.text(cx), p))
+            .child(status_label("restore-hint", hint, p.secondary))
             .child(
                 self.music_change_list(
                     p,
@@ -1213,7 +1297,12 @@ fn music_diff_row(
     let key = change.key();
     let checked = music.input.key.checked.contains(&key);
     let projected = music.input.preview_row(change);
-    let preview = app.comparison.audition.side == AuditionSide::B && projected.is_some();
+    let restoring = music.preview.is_on();
+    let preview = app.comparison.audition.side == AuditionSide::B
+        && projected.is_some()
+        && (!restoring || checked && matches!(music.preview, RestorePreview::Ready(_)));
+    // A restore preview plays the version's values as B.
+    let heard = usize::from(!restoring);
     let visible = projected.unwrap_or(change);
     let locale = Locale::get(cx);
     let sides = [visible.before(), visible.after()];
@@ -1256,7 +1345,15 @@ fn music_diff_row(
             }
         })
         .unwrap_or_default();
-    let summary = format!("{label} · {location} · A: {} · B: {}", values[0], values[1]);
+    let [first, second] = if restoring {
+        music.input.labels.each_ref().map(SharedString::as_ref)
+    } else {
+        ["A", "B"]
+    };
+    let summary = format!(
+        "{label} · {location} · {first}: {} · {second}: {}",
+        values[0], values[1]
+    );
     let check_view = view.clone();
     let locate_view = view.clone();
     column()
@@ -1320,7 +1417,7 @@ fn music_diff_row(
                 .pl_7()
                 .min_w_0()
                 .children(values.into_iter().enumerate().map(|(ix, value)| {
-                    let highlighted = ix == 1 && preview;
+                    let highlighted = ix == heard && preview;
                     div()
                         .flex_1()
                         .min_w_0()
@@ -1331,7 +1428,12 @@ fn music_diff_row(
                             d.border_1().border_dashed().border_color(p.ink)
                         })
                         .child(if highlighted {
-                            format!("{} {value}", copy::sign(visible.kind()))
+                            let kind = if restoring {
+                                copy::reversed(visible.kind())
+                            } else {
+                                visible.kind()
+                            };
+                            format!("{} {value}", copy::sign(kind))
                         } else {
                             value
                         })

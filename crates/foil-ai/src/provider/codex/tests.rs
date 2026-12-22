@@ -821,6 +821,17 @@ async fn start_stream_with_type(stream: &mut TcpStream, media_type: Option<&[u8]
     stream.write_all(&headers).await.unwrap();
 }
 
+/// Windows can report a peer's disconnect as aborted rather than reset.
+#[track_caller]
+fn assert_closed(read: std::io::Result<usize>, stream: &str) {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset};
+    match read {
+        Ok(0) => {}
+        Err(error) if matches!(error.kind(), ConnectionAborted | ConnectionReset) => {}
+        other => panic!("{stream} wasn't closed: {other:?}"),
+    }
+}
+
 async fn chunk(stream: &mut TcpStream, data: &[u8]) {
     stream
         .write_all(format!("{:x}\r\n", data.len()).as_bytes())
@@ -1142,11 +1153,10 @@ async fn provider_codex_limits_incomplete_events_and_cancel_do_not_produce_repli
         )
         .await;
         sent.send(()).unwrap();
-        match timeout(WAIT, stream.read(&mut [0u8])).await.unwrap() {
-            Ok(0) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
-            other => panic!("cancelled stream wasn't closed: {other:?}"),
-        }
+        assert_closed(
+            timeout(WAIT, stream.read(&mut [0u8])).await.unwrap(),
+            "cancelled stream",
+        );
     };
     let stop = async {
         waiting.await.unwrap();
@@ -1196,11 +1206,9 @@ async fn provider_codex_distinguishes_first_event_and_idle_timeouts() {
             timeout(WAIT, async {
                 loop {
                     tokio::select! {
-                        read = stream.read(&mut buffer) => match read {
-                            Ok(0) => return,
-                            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => return,
-                            other => panic!("timed-out stream wasn't closed: {other:?}"),
-                        },
+                        read = stream.read(&mut buffer) => {
+                            return assert_closed(read, "timed-out stream");
+                        }
                         () = tokio::time::sleep(Duration::from_millis(25)) => {
                             // Bytes keep arriving, but comments aren't SSE response events.
                             if stream.write_all(b"d\r\n: keepalive\n\n\r\n").await.is_err() {
@@ -1209,7 +1217,9 @@ async fn provider_codex_distinguishes_first_event_and_idle_timeouts() {
                         }
                     }
                 }
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
         };
         let ((), result) = tokio::join!(
             backend,
@@ -1336,11 +1346,10 @@ async fn provider_codex_wall_timer_retains_the_last_event_and_drops_the_stream()
         let (mut stream, _) = accept(&listener).await;
         start_stream(&mut stream).await;
         chunk(&mut stream, b"data: {\"type\":\"response.created\"}\n\n").await;
-        match timeout(WAIT, stream.read(&mut [0])).await.unwrap() {
-            Ok(0) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
-            other => panic!("wall-expired stream wasn't closed: {other:?}"),
-        }
+        assert_closed(
+            timeout(WAIT, stream.read(&mut [0])).await.unwrap(),
+            "wall-expired stream",
+        );
     };
     let monitor = StreamMonitor::new().with_budget(RequestBudget::new(Duration::from_millis(300)));
     let ((), result) = tokio::join!(
@@ -1502,11 +1511,10 @@ async fn stream_fixture(
 }
 
 async fn await_stream_close(mut stream: TcpStream) {
-    match timeout(WAIT, stream.read(&mut [0])).await.unwrap() {
-        Ok(0) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
-        other => panic!("stream not released after the reply: {other:?}"),
-    }
+    assert_closed(
+        timeout(WAIT, stream.read(&mut [0])).await.unwrap(),
+        "replied stream",
+    );
 }
 
 #[tokio::test]

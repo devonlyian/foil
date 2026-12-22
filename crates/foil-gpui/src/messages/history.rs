@@ -10,8 +10,7 @@ use foil_project::{
         editing::ClipAction,
         routing::RoutingAction,
         versions::{
-            Branch, Checkpoint, PassageError, RestoreScope, RestoreSource, VersionError,
-            VersionReason,
+            Checkpoint, PassageError, RestoreScope, RestoreSource, VersionError, VersionReason,
         },
     },
 };
@@ -123,16 +122,21 @@ pub(crate) fn version_error(error: VersionError) -> Notice {
     .into()
 }
 
-pub(crate) fn checkpoint_label(locale: Locale, checkpoint: &Checkpoint) -> &str {
-    match checkpoint.reason() {
-        VersionReason::Manual => checkpoint.label(),
-        VersionReason::BranchBase => Message::new("Branch base", "브랜치 기준").in_locale(locale),
-        VersionReason::BeforeSwitch => Message::new("Before switch", "전환 전").in_locale(locale),
-        VersionReason::BeforeRestore => Message::new("Before restore", "복원 전").in_locale(locale),
-        VersionReason::BeforeAgent => {
-            Message::new("Before Agent", "Agent 실행 전").in_locale(locale)
+pub(crate) fn checkpoint_label(locale: Locale, checkpoint: &Checkpoint) -> Cow<'_, str> {
+    let name = checkpoint.label();
+    let message = match checkpoint.reason() {
+        VersionReason::Manual => return Cow::Borrowed(name),
+        VersionReason::Merge => {
+            return Cow::Owned(sentence!(locale, "Merge {name}", "{name} 병합"));
         }
-    }
+        VersionReason::BranchBase => Message::new("Branch base", "브랜치 기준"),
+        VersionReason::BeforeSwitch => Message::new("Before switch", "전환 전"),
+        VersionReason::BeforeRestore => Message::new("Before restore", "복원 전"),
+        VersionReason::BeforeAgent => Message::new("Before Agent", "Agent 실행 전"),
+        VersionReason::BeforeMerge => Message::new("Before merge", "병합 전"),
+        VersionReason::MergeSource => Message::new("Merged version", "병합한 버전"),
+    };
+    Cow::Borrowed(message.in_locale(locale))
 }
 
 pub(crate) fn checkpoint_parent(locale: Locale, parent: Option<&Checkpoint>) -> String {
@@ -435,9 +439,14 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                         .map(|checkpoint| checkpoint_label(locale, checkpoint)),
                     id.get(),
                 ),
-                RestoreSource::Branch(id) => (versions.branch(id).map(Branch::name), id.get()),
+                RestoreSource::Branch(id) => (
+                    versions
+                        .branch(id)
+                        .map(|branch| Cow::Borrowed(branch.name())),
+                    id.get(),
+                ),
             };
-            let label = label.map_or_else(|| Cow::Owned(format!("#{id}")), Cow::Borrowed);
+            let label = label.unwrap_or_else(|| Cow::Owned(format!("#{id}")));
             match delta.scope() {
                 RestoreScope::Song => sentence!(locale, "Restore {label}", "{label} 복원"),
                 RestoreScope::Changes(1) => sentence!(

@@ -115,17 +115,17 @@ impl FoilApp {
         true
     }
 
-    pub(crate) fn toggle_clip_selection(
+    pub(crate) fn toggle_clip(
         &mut self,
         id: ClipId,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.time.clip(id).is_none() {
-            return;
+            return false;
         }
         let Some(editing) = &mut self.clip_edit else {
-            return;
+            return false;
         };
         let mut ids = match editing.selection.take() {
             Some(Selection::Clips(ids)) => ids,
@@ -142,6 +142,18 @@ impl FoilApp {
             }
         };
         self.set_clip_selection(Some(Selection::Clips(ids)), primary, window, cx);
+        true
+    }
+
+    pub(crate) fn toggle_clip_selection(
+        &mut self,
+        id: ClipId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.toggle_clip(id, window, cx) {
+            return;
+        }
         self.focus_visible_clip_selection(Some(id), window, cx);
         self.refresh_waveforms(window);
         cx.notify();

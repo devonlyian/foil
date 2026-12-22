@@ -1,16 +1,21 @@
 use std::{cmp::Ordering, time::Duration};
 
 use foil_audio::au::ComponentInfo;
-use foil_project::session::{ChannelId, ClipId, Material, MediaId, Session, TakeKind};
+use foil_project::session::{
+    ChannelId, ClipId, Material, MediaId, Session, TakeKind, editing::Selection,
+};
 use gpui_kit::{component::scroll::ScrollableElement, prelude::*, *};
 
 use super::{
-    AuKeyId, BROWSER_INFO_HEIGHT, BrowserRow, BrowserTab, FoilApp, Group, GroupName,
-    InsertInstrument, InstrumentDrag, PIANO_NAME, Sort, StudioIcon, TabState, browser_breadcrumb,
-    browser_detail, browser_info, browser_row, browser_tree_item, column, copy, m, palette, row,
-    unit,
+    AuKeyId, BAR_CAPTION_SIZE, BROWSER_INFO_HEIGHT, BrowserRow, BrowserTab, FoilApp, Group,
+    GroupName, InsertInstrument, InstrumentDrag, PIANO_NAME, Sort, StudioIcon, TabState,
+    browser_breadcrumb, browser_detail, browser_info, browser_row, browser_tree_item, column, copy,
+    m, palette, row, unit,
 };
-use crate::layout::{BROWSER_INSET, BROWSER_POOL_INFO_HEIGHT};
+use crate::{
+    clip_edit::{POOL_CLIP, ToggleClipSelection},
+    layout::{BROWSER_INSET, BROWSER_POOL_INFO_HEIGHT},
+};
 
 const PIANO_ROW: &str = "browser-foil-piano";
 
@@ -356,6 +361,29 @@ impl FoilApp {
             } else {
                 self.catalogue_detail(tab, cx).into_any_element()
             })
+            .when(
+                tab == BrowserTab::Pool && !self.session.is_demo(),
+                |panel| {
+                    panel.child(
+                        row()
+                            .flex_none()
+                            .flex_wrap()
+                            .gap_1()
+                            .px(unit(BROWSER_INSET))
+                            .pb_2()
+                            .child(self.import_button(
+                                "browser-import-wav",
+                                m::import::IMPORT_WAV.text(cx),
+                                false,
+                            ))
+                            .child(self.import_button(
+                                "browser-add-to-track",
+                                m::import::ADD_TO_TRACK.text(cx),
+                                true,
+                            )),
+                    )
+                },
+            )
     }
 
     fn catalogue_detail(&self, tab: BrowserTab, cx: &mut Context<Self>) -> impl IntoElement {
@@ -371,7 +399,31 @@ impl FoilApp {
             },
             cx,
         );
-        let item = selected.and_then(|id| items.iter().find(|item| item.id == *id));
+        let editing = self.clip_edit.as_ref().filter(|_| tab == BrowserTab::Pool);
+        let item = if editing.is_some() {
+            let primary = self.clip_id();
+            items.iter().find(
+                |item| matches!(&item.kind, Kind::Media(media) if Some(media.clip) == primary),
+            )
+        } else {
+            selected.and_then(|id| items.iter().find(|item| item.id == *id))
+        };
+        if let Some(Selection::Clips(ids)) = editing.and_then(|editing| editing.selection.as_ref())
+            && ids.len() > 1
+        {
+            let label: SharedString = m::mixer::primary_clip(m::Locale::get(cx), ids.len()).into();
+            detail = detail.child(
+                div()
+                    .id("browser-pool-selection")
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(label.clone())
+                    .flex_none()
+                    .text_size(BAR_CAPTION_SIZE)
+                    .text_color(palette(cx).secondary)
+                    .child(label),
+            );
+        }
         if let Some(item) = item {
             let (title, details) = match &item.kind {
                 Kind::Media(media) => {
@@ -414,27 +466,7 @@ impl FoilApp {
             let path = group.map_or_else(|| format!("/{label}"), |_| format!("/{label}/{title}"));
             detail = detail.child(browser_info(StudioIcon::Folder, title, [path.into()], cx));
         }
-        detail.when(
-            tab == BrowserTab::Pool && !self.session.is_demo(),
-            |detail| {
-                detail.child(
-                    row()
-                        .flex_none()
-                        .flex_wrap()
-                        .gap_1()
-                        .child(self.import_button(
-                            "browser-import-wav",
-                            m::import::IMPORT_WAV.text(cx),
-                            false,
-                        ))
-                        .child(self.import_button(
-                            "browser-add-to-track",
-                            m::import::ADD_TO_TRACK.text(cx),
-                            true,
-                        )),
-                )
-            },
-        )
+        detail
     }
 
     fn catalogue_row(
@@ -465,6 +497,8 @@ impl FoilApp {
             },
         );
         let clip_selected = media.is_some_and(|media| self.clip_selected(media.clip));
+        let highlighted =
+            clip_selected || selected && (media.is_none() || self.clip_edit.is_none());
         let content = browser_tree_item(usize::from(nested), None, tab.icon(), label, cx)
             .when_some(media, |row, media| {
                 row.child(
@@ -474,7 +508,7 @@ impl FoilApp {
                         .child(media.start.clone()),
                 )
             });
-        let action = browser_row(id.clone(), selected || clip_selected, cx)
+        let action = browser_row(id.clone(), highlighted, cx)
             .when(media.is_some(), |row| row.toggled(clip_selected))
             .accessibility_label(accessible.clone())
             .tooltip(accessible)
@@ -539,27 +573,63 @@ impl FoilApp {
                 .and_then(|clip| self.session.clip(clip))
                 .map(|clip| clip.channel()),
         };
-        action
-            .on_click(move |_, window, cx| {
-                view.update(cx, |app, cx| {
-                    app.browser.tabs[tab as usize].selected = Some(id.clone());
-                    if let Some(clip) = clip {
-                        app.select_clip(clip, window, cx);
-                        if let Some(clip) = app.selected_clip() {
-                            app.reveal_beat(clip.beat_range(app.session.tempo()).start);
-                        }
-                    } else if let Some(channel) = channel {
-                        app.select_channel(channel, window, cx);
+        let toggle = view.clone();
+        let row_id = id.clone();
+        let action = action.on_click(move |event, window, cx| {
+            let modifiers = event.modifiers();
+            let extend = modifiers.shift || modifiers.secondary(cx);
+            view.update(cx, |app, cx| {
+                if extend && let Some(clip) = clip {
+                    app.toggle_pool_clip(clip, window, cx);
+                    return;
+                }
+                app.browser.tabs[tab as usize].selected = Some(id.clone());
+                if let Some(clip) = clip {
+                    app.select_clip(clip, window, cx);
+                    if let Some(clip) = app.selected_clip() {
+                        app.reveal_beat(clip.beat_range(app.session.tempo()).start);
                     }
-                    if let Some(channel) = channel {
-                        app.reveal_timeline_channel(channel, window);
-                    }
-                    app.refresh_waveforms(window);
-                    cx.notify();
-                })
-                .ok();
+                } else if let Some(channel) = channel {
+                    app.select_channel(channel, window, cx);
+                }
+                if let Some(channel) = channel {
+                    app.reveal_timeline_channel(channel, window);
+                }
+                app.refresh_waveforms(window);
+                cx.notify();
             })
+            .ok();
+        });
+        let Some(clip) = clip else {
+            return action.into_any_element();
+        };
+        div()
+            .id((row_id, 2))
+            .key_context(POOL_CLIP)
+            .on_action(move |_: &ToggleClipSelection, window, cx| {
+                toggle
+                    .update(cx, |app, cx| app.toggle_pool_clip(clip, window, cx))
+                    .ok();
+            })
+            .w_full()
+            .child(action)
             .into_any_element()
+    }
+
+    /// Leaves focus on the Pool row, unlike the timeline's toggle.
+    fn toggle_pool_clip(&mut self, id: ClipId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.music_pointer_allowed(cx) || !self.toggle_clip(id, window, cx) {
+            return;
+        }
+        if self.clip_selected(id)
+            && let Some(clip) = self.time.clip(id)
+        {
+            let channel = clip.channel();
+            self.reveal_beat(clip.beat_range(self.session.tempo()).start);
+            self.reveal_timeline_channel(channel, window);
+        }
+        self.refresh_waveforms(window);
+        cx.notify();
     }
 }
 

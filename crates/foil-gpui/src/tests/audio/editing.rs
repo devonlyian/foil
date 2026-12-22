@@ -407,6 +407,99 @@ async fn selection_split_duplicate_and_move_keep_arrange_inspector_browser_and_f
 }
 
 #[gpui_kit::test]
+async fn pool_selection_toggles_clips_and_survives_browser_filtering(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    choose_view(cx, h, "Overview").await;
+    import_at_start(cx, h, &view, wav(dir.path(), "Loop.wav", 48_000, 96_000)).await;
+    let first = cx.update(|cx| view.read(cx).session.clips()[0].id());
+    let second = act(cx, h, |w, cx| {
+        w.press("f4", cx);
+        w.click(clip_target(first), cx);
+        w.press("d", cx);
+        next_frame(w, cx);
+        latest_edit(view.read(cx), 2, ClipAction::Duplicate).result_ids()[0]
+    });
+    let both = |w: &Window, app: &FoilApp, primary: ClipId| {
+        for id in [first, second] {
+            assert_eq!(w.find(media_target(id)).checked(), Some(true));
+            assert_eq!(w.find(clip_target(id)).selected(), Some(true));
+        }
+        assert_eq!(app.clip_id(), Some(primary));
+        for label in ["inspector-clip-selection", "browser-pool-selection"] {
+            assert_eq!(w.find(label).label(), Some("Primary clip · 2 selected"));
+        }
+        assert_eq!(app.session.history().past().len(), 2);
+    };
+    act(cx, h, |w, cx| {
+        show_browser(w, cx);
+        w.click("browser-tab-pool", cx);
+        w.click(media_target(first), cx);
+        assert_eq!(w.find(media_target(second)).checked(), Some(false));
+        assert!(w.try_find("browser-pool-selection").is_none());
+        w.click_with_modifiers(media_target(second), Modifiers::shift(), cx);
+        next_frame(w, cx);
+        both(w, view.read(cx), second);
+        assert_ne!(w.find(clip_target(second)).focused(), Some(true));
+
+        w.click_with_modifiers(media_target(second), Modifiers::secondary_key(cx), cx);
+        next_frame(w, cx);
+        assert_eq!(w.find(media_target(second)).checked(), Some(false));
+        assert_eq!(view.read(cx).clip_id(), Some(first));
+
+        tab_to(w, cx, &media_target(second));
+        w.press("shift-enter", cx);
+        next_frame(w, cx);
+        both(w, view.read(cx), second);
+        assert_eq!(w.find(media_target(second)).focused(), Some(true));
+        w.press("shift-enter", cx);
+        assert_eq!(w.find(media_target(second)).checked(), Some(false));
+        assert_eq!(w.find(media_target(second)).focused(), Some(true));
+        assert!(w.try_find("browser-pool-selection").is_none());
+        w.press("shift-enter", cx);
+        focus_browser_search(w, cx);
+        w.input("00:02.000", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.try_find(media_target(first)).is_none() && w.try_find(media_target(second)).is_some()
+    })
+    .await;
+    act(cx, h, |w, cx| {
+        assert_eq!(view.read(cx).clip_id(), Some(second));
+        assert_eq!(
+            w.find("browser-pool-selection").label(),
+            Some("Primary clip · 2 selected")
+        );
+        w.input("no such clip", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.try_find(media_target(second)).is_none()
+    })
+    .await;
+    act(cx, h, |w, cx| {
+        assert_eq!(view.read(cx).clip_id(), Some(second));
+        assert_eq!(
+            w.find("browser-pool-selection").label(),
+            Some("Primary clip · 2 selected")
+        );
+        for id in [first, second] {
+            assert_eq!(w.find(clip_target(id)).selected(), Some(true));
+        }
+        w.press("escape", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find(media_target(first)).is_some())
+        .await;
+    act(cx, h, |w, cx| {
+        both(w, view.read(cx), second);
+        w.click(media_target(first), cx);
+        assert_eq!(w.find(media_target(first)).checked(), Some(true));
+        assert_eq!(w.find(media_target(second)).checked(), Some(false));
+        assert!(w.try_find("browser-pool-selection").is_none());
+        assert_eq!(view.read(cx).session.history().past().len(), 2);
+    });
+}
+
+#[gpui_kit::test]
 async fn collapsed_range_restarts_at_the_new_ruler_position(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (h, view) = open(cx).await;

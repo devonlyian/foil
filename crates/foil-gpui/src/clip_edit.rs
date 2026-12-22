@@ -29,6 +29,7 @@ use replace::PendingReplace;
 const TIMELINE: &str = "FoilTimeline";
 const RULER: &str = "FoilTimeline > FoilRuler";
 const CLIP: &str = "FoilTimeline > FoilClip";
+pub(crate) const POOL_CLIP: &str = "FoilPoolClip";
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Tool {
     #[default]
@@ -216,6 +217,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-up", MoveUpTrack, Some(TIMELINE)),
         KeyBinding::new("alt-down", MoveDownTrack, Some(TIMELINE)),
         KeyBinding::new("shift-enter", ToggleClipSelection, Some(CLIP)),
+        KeyBinding::new("shift-enter", ToggleClipSelection, Some(POOL_CLIP)),
         KeyBinding::new("shift-left", ExtendRangeLeft, Some(RULER)),
         KeyBinding::new("shift-right", ExtendRangeRight, Some(RULER)),
         KeyBinding::new("shift-up", ExtendRangeUp, Some(RULER)),

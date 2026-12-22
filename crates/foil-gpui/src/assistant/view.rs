@@ -110,7 +110,7 @@ impl FoilApp {
                 }
             } else if self.assistant_owns_comparison() {
                 body = body.child(self.music_audition_controls(p, cx)).child(
-                    self.music_change_list(p, Self::check_assistant_group, cx)
+                    self.music_change_list(p, Some(Self::check_assistant_group), cx)
                         .h_48()
                         .flex_none(),
                 );

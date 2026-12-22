@@ -143,14 +143,24 @@ pub(crate) fn checkpoint_label(locale: Locale, checkpoint: &Checkpoint) -> Cow<'
     Cow::Borrowed(message.in_locale(locale))
 }
 
-pub(crate) fn checkpoint_parent(locale: Locale, parent: Option<&Checkpoint>) -> String {
-    if let Some(parent) = parent {
-        let label = checkpoint_label(locale, parent);
-        sentence!(locale, "Parent: {label}", "상위 체크포인트: {label}")
-    } else {
-        Message::new("No parent", "상위 체크포인트 없음")
+/// The checkpoint before this one and the branches that it merged.
+pub(crate) fn checkpoint_parents<'a>(
+    locale: Locale,
+    parent: Option<&'a Checkpoint>,
+    merged: impl Iterator<Item = &'a str>,
+) -> String {
+    let parent = parent.map(|parent| checkpoint_label(locale, parent));
+    let labels: Vec<_> = parent
+        .into_iter()
+        .chain(merged.map(Cow::Borrowed))
+        .collect();
+    let label = labels.join(" + ");
+    match labels.len() {
+        0 => Message::new("No parent", "상위 체크포인트 없음")
             .in_locale(locale)
-            .into()
+            .into(),
+        1 => sentence!(locale, "Parent: {label}", "상위 체크포인트: {label}"),
+        _ => sentence!(locale, "Parents: {label}", "상위 체크포인트: {label}"),
     }
 }
 

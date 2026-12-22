@@ -44,6 +44,26 @@ pub(super) const RESTORE_CHANGES_TITLE: Message =
 pub(super) const FILTER_CHANGES: Message = Message::new("Filter changes", "변경 필터");
 pub(super) const NO_MATCHES: Message =
     Message::new("No matching changes.", "일치하는 변경이 없습니다.");
+pub(super) const MERGE: Message = Message::new("Merge", "병합");
+pub(super) const MERGE_MENU: Message = Message::new("Merge…", "병합…");
+pub(super) const NO_CONFLICTS: Message = Message::new("No conflicts.", "충돌이 없습니다.");
+pub(super) const NO_INCOMING: Message = Message::new(
+    "No changes come in without a conflict.",
+    "충돌 없이 들어올 변경이 없습니다.",
+);
+pub(super) const KEEP_CURRENT: Message = Message::new("Keep current", "현재 것 유지");
+pub(super) const USE_INCOMING: Message = Message::new("Use incoming", "가져올 것 사용");
+pub(super) const KEEP_BOTH: Message = Message::new("Keep both", "둘 다 유지");
+pub(super) const KEEP_BOTH_HINT: Message = Message::new(
+    "Adds the incoming clips on a new track.",
+    "가져올 클립을 새 트랙에 추가합니다.",
+);
+pub(super) const NOTHING_TO_MERGE: Message =
+    Message::new("Nothing to merge.", "병합할 변경이 없습니다.");
+pub(super) const ONE_UNDO: Message = Message::new(
+    "One Undo reverses the merge.",
+    "실행 취소 한 번으로 되돌릴 수 있습니다.",
+);
 pub(super) const PICK_ALL: Message = Message::new("Select all", "모두 선택");
 pub(super) const CLEAR_PICKS: Message = Message::new("Clear selection", "선택 해제");
 pub(super) const PICK_SHOWN: Message = Message::new("Select shown", "표시된 항목 선택");
@@ -114,6 +134,51 @@ pub(super) fn shown(locale: Locale, selection: &str, count: usize) -> String {
         locale,
         "{selection} · {count} shown",
         "{selection} · {count}개 표시"
+    )
+}
+
+pub(super) fn shown_count(locale: Locale, count: usize) -> String {
+    sentence!(locale, "{count} shown", "{count}개 표시")
+}
+
+pub(super) fn conflicts(locale: Locale, count: usize) -> String {
+    sentence!(locale, "Conflicts · {count}", "충돌 · {count}")
+}
+
+pub(super) fn incoming(locale: Locale, count: usize) -> String {
+    sentence!(locale, "Incoming · {count}", "들어올 변경 · {count}")
+}
+
+pub(super) fn undecided(locale: Locale, count: usize) -> String {
+    let conflicts = if count == 1 { "conflict" } else { "conflicts" };
+    sentence!(
+        locale,
+        "Decide {count} {conflicts} to merge.",
+        "충돌 {count}개를 결정하면 병합할 수 있습니다."
+    )
+}
+
+pub(super) fn merge_into(locale: Locale, branch: &str) -> String {
+    sentence!(locale, "Merge into {branch}", "{branch}에 병합")
+}
+
+pub(super) fn merge_hint(locale: Locale, current: &str, other: &str) -> String {
+    sentence!(
+        locale,
+        "A plays {current}. B adds “{other}”; undecided conflicts keep the current version.",
+        "A는 {current}, B는 ‘{other}’를 병합한 결과입니다. 정하지 않은 충돌은 현재 것을 유지합니다."
+    )
+}
+
+/// Names a group by its most telling row.
+pub(super) fn with_count(locale: Locale, title: String, count: usize) -> String {
+    if count < 2 {
+        return title;
+    }
+    sentence!(
+        locale,
+        "{title} · {count} changes",
+        "{title} · 변경 {count}개"
     )
 }
 

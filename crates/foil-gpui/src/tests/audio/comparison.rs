@@ -973,3 +973,285 @@ async fn history_filter_narrows_the_changes_without_changing_the_restored_ones(
         assert_eq!(w.find("history-compare-checkpoint").focused(), Some(true));
     });
 }
+
+const MERGE: &str = "history-merge";
+const APPLY: &str = "history-merge-apply";
+const STATUS: &str = "merge-status";
+const MASTER: Param = Param::Gain(ChannelId::Master);
+const MASTER_GAIN: MusicChangeKey =
+    MusicChangeKey::Channel(ChannelId::Master, ChannelProperty::Value(MASTER));
+
+/// Main and "Alternate" disagree about the master; only "Alternate" moves the first note.
+fn disagree(app: &mut FoilApp, w: &mut Window, cx: &mut gpui_kit::Context<FoilApp>) {
+    add_phrase(app, w, cx);
+    snapshot(app);
+    let main = app.session.versions().active_branch();
+    let version = |app: &mut FoilApp, op| {
+        let pending = app.session.prepare_version(op).unwrap();
+        app.session.commit_version(pending).unwrap();
+    };
+    version(
+        app,
+        VersionOp::CreateBranch {
+            name: "Alternate".into(),
+            from: VersionFrom::Working,
+            switch: true,
+        },
+    );
+    let lower = |note: foil_project::session::midi::MidiNote| {
+        MidiChange::UpdateNote(
+            note.id,
+            NoteInput::new(0, 48, note.start_pulse, note.duration_pulses, 96),
+        )
+    };
+    change_note(app, 0, lower, w, cx);
+    app.session.execute(Command::Set(MASTER, -6.)).unwrap();
+    version(app, VersionOp::Switch(main));
+    app.execute(Command::Set(MASTER, -3.), w, cx);
+}
+
+async fn review_merge(cx: &mut TestAppContext, h: AnyWindowHandle, status: &'static str) {
+    act(cx, h, |w, cx| {
+        history::pick_branch(w, cx, "Alternate");
+        tab_to(w, cx, MERGE);
+        w.press("enter", cx);
+    });
+    merge_status(cx, h, status).await;
+}
+
+async fn merge_status(cx: &mut TestAppContext, h: AnyWindowHandle, status: &'static str) {
+    cx.wait_for(h, TIMEOUT, move |w, _| {
+        w.try_find(STATUS)
+            .is_some_and(|label| label.label() == Some(status))
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn history_merges_a_branch_after_its_conflict_is_decided(cx: &mut TestAppContext) {
+    const ONE_UNDO: &str = "One Undo reverses the merge.";
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _) = open_manual(cx).await;
+    cx.update(|cx| cx.set_global(RecoveryDir(Some(dir.path().into()))));
+    choose_view(cx, h, "History").await;
+    act(cx, h, |w, cx| {
+        assert!(w.try_find(MERGE).is_none());
+        view.update(cx, |app, cx| disagree(app, w, cx));
+    });
+    let edits = cx.update(|cx| view.read(cx).session.history().past().len());
+    review_merge(cx, h, "Decide 1 conflict to merge.").await;
+    let incoming = music_id("merge-incoming", MASTER_GAIN);
+    let current = music_id("merge-current", MASTER_GAIN);
+    let track = act(cx, h, |w, cx| {
+        assert_eq!(w.find(APPLY).disabled(), Some(true));
+        assert_eq!(w.find("audition-title-a").label(), Some("A · main"));
+        assert_eq!(
+            w.find("audition-title-b").label(),
+            Some("B · main + Alternate")
+        );
+        assert_eq!(
+            w.find("merge-view-conflicts").label(),
+            Some("Conflicts · 1")
+        );
+        assert_eq!(w.find("merge-view-incoming").label(), Some("Incoming · 1"));
+        assert_eq!(
+            w.find(incoming.clone()).label(),
+            Some("Use incoming: Gain · Master · 001.01.01 · −6.0 dB")
+        );
+        // A volume has no clip to put on another track.
+        assert!(w.try_find(music_id("merge-both", MASTER_GAIN)).is_none());
+
+        w.click("merge-view-incoming", cx);
+        let Material::Midi(phrase) = view.read(cx).session.clips()[0].material() else {
+            unreachable!()
+        };
+        let pitch = MusicChangeKey::Note(phrase.notes()[0].id, NoteProperty::Pitch);
+        assert!(w.find(music_id("music-locate", pitch)).visible());
+        assert!(w.try_find(music_id("music-check", pitch)).is_none());
+        w.click("merge-view-conflicts", cx);
+        tab_to(w, cx, &incoming);
+        w.press("enter", cx);
+        assert_eq!(w.find(incoming.clone()).checked(), Some(true));
+        assert_eq!(w.find(incoming.clone()).focused(), Some(true));
+        assert_eq!(w.find(STATUS).label(), Some(ONE_UNDO));
+        view.read(cx).session.clips()[0].channel()
+    });
+
+    // An edit elsewhere compares everything again and keeps the decision.
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            app.execute(Command::Set(Param::Gain(track), -1.), w, cx);
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find(STATUS).label(), Some("Comparing versions…"));
+        assert_eq!(w.find(APPLY).disabled(), Some(true));
+    });
+    merge_status(cx, h, ONE_UNDO).await;
+    act(cx, h, |w, cx| {
+        assert_eq!(w.find(incoming.clone()).checked(), Some(true));
+        assert_eq!(w.find(current).checked(), Some(false));
+        assert_eq!(view.read(cx).session.value(MASTER), Some(-3.));
+        tab_to(w, cx, APPLY);
+        w.press("enter", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.try_find("music-comparison-close").is_none()
+    })
+    .await;
+    act(cx, h, |w, cx| {
+        assert_eq!(w.find("history-branch").focused(), Some(true));
+        let app = view.read(cx);
+        assert_eq!(app.session.value(MASTER), Some(-6.));
+        assert_eq!(app.session.value(Param::Gain(track)), Some(-1.));
+        assert_eq!(pitches(app), [48, 62, 64]);
+        assert_eq!(app.session.history().past().len(), edits + 2);
+        let merged = app.session.versions().current().head().unwrap();
+        let row = w.find(("history-checkpoint-row", merged.get()));
+        let label = row.label().unwrap();
+        assert!(label.starts_with("Merge Alternate · main · Parents: Before + Alternate"));
+        w.press(UNDO, cx);
+        let app = view.read(cx);
+        assert_eq!(app.session.value(MASTER), Some(-3.));
+        assert_eq!(pitches(app), [60, 62, 64]);
+    });
+    // The same branch can be merged again after Undo, and Escape leaves the review.
+    review_merge(cx, h, "Decide 1 conflict to merge.").await;
+    act(cx, h, |w, cx| {
+        w.press("escape", cx);
+        assert!(w.try_find("music-comparison-close").is_none());
+        assert_eq!(w.find(MERGE).focused(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+async fn history_merge_failure_keeps_the_song_and_the_review(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let blocked = dir.path().join("occupied");
+    std::fs::write(&blocked, b"not a folder").unwrap();
+    let (h, view, _) = open_manual(cx).await;
+    cx.update(|cx| cx.set_global(RecoveryDir(Some(blocked))));
+    choose_view(cx, h, "History").await;
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| disagree(app, w, cx));
+    });
+    review_merge(cx, h, "Decide 1 conflict to merge.").await;
+    let before = act(cx, h, |w, cx| {
+        w.click(music_id("merge-current", MASTER_GAIN), cx);
+        w.click(APPLY, cx);
+        view.read(cx).session.revision()
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.try_find("project-status").is_some_and(|status| {
+            status
+                .label()
+                .is_some_and(|text| text.contains("version recovery copy"))
+        })
+    })
+    .await;
+    act(cx, h, |w, cx| {
+        let app = view.read(cx);
+        assert_eq!(app.session.revision(), before);
+        assert_eq!(pitches(app), [60, 62, 64]);
+        let choice = w.find(music_id("merge-current", MASTER_GAIN));
+        assert_eq!(choice.checked(), Some(true));
+        assert_ne!(w.find(APPLY).disabled(), Some(true));
+        w.click("music-comparison-close", cx);
+        assert_eq!(w.find(MERGE).focused(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+async fn history_merge_renders_each_way_to_solve_an_overlap(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _) = open_manual(cx).await;
+    cx.update(|cx| cx.set_global(RecoveryDir(Some(dir.path().into()))));
+    choose_view(cx, h, "History").await;
+    let theirs = act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            add_phrase(app, w, cx);
+            snapshot(app);
+            let track = app.session.clips()[0].channel();
+            let main = app.session.versions().active_branch();
+            let version = |app: &mut FoilApp, op| {
+                let pending = app.session.prepare_version(op).unwrap();
+                app.session.commit_version(pending).unwrap();
+            };
+            let phrase = |app: &FoilApp, name: &str, pitch| {
+                let notes = vec![NoteInput::new(0, pitch, 0, 4 * MIDI_PPQ, 96)];
+                let clip = MidiClipInput::new(name, 4 * MIDI_PPQ, 4 * MIDI_PPQ, notes, vec![]);
+                let add = MidiOp::AddClip { track, clip };
+                Command::Midi(MidiEdit::new(&app.session, vec![add]))
+            };
+            version(
+                app,
+                VersionOp::CreateBranch {
+                    name: "Alternate".into(),
+                    from: VersionFrom::Working,
+                    switch: true,
+                },
+            );
+            let add = phrase(app, "Theirs", 72);
+            app.session.execute(add).unwrap();
+            let theirs = app.session.clips().last().unwrap().id();
+            version(app, VersionOp::Switch(main));
+            let add = phrase(app, "Ours", 60);
+            app.execute(add, w, cx);
+            theirs
+        })
+    });
+    cx.simulate_window_resize(h, size(px(640.), px(480.)));
+    review_merge(cx, h, "Decide 1 conflict to merge.").await;
+    let first = MusicChangeKey::Clip(theirs, ClipProperty::Presence);
+    let id = |choice| music_id(choice, first);
+    act(cx, h, |w, _| {
+        assert_eq!(
+            w.find(id("merge-title")).label(),
+            Some("“Theirs” and “Ours” would overlap.")
+        );
+        let window = w.viewport_size();
+        for choice in ["merge-current", "merge-incoming", "merge-both"] {
+            let button = w.find(id(choice));
+            assert!(button.visible(), "{choice}");
+            assert!(button.bounds().right() <= window.width);
+            assert!(button.bounds().bottom() <= w.find(STATUS).bounds().top());
+        }
+        assert!(w.find(APPLY).bounds().bottom() <= window.height);
+        assert_eq!(
+            w.find(id("merge-current")).label(),
+            Some("Keep current: “Theirs” and “Ours” would overlap. · Ours")
+        );
+    });
+    cx.simulate_window_resize(h, size(px(1280.), px(800.)));
+    ready(cx, h).await;
+    act(cx, h, |w, cx| {
+        w.click(id("merge-locate"), cx);
+        let app = view.read(cx);
+        let located = app.session.clip(app.clip_id().unwrap()).unwrap();
+        assert_eq!(located.name(), "Ours");
+    });
+    ready(cx, h).await;
+    // Both choices take no row from the other branch, but they sound different.
+    for choice in ["merge-both", "merge-current", "merge-both"] {
+        act(cx, h, |w, cx| {
+            w.click(id(choice), cx);
+            assert_eq!(w.find(id(choice)).checked(), Some(true));
+            assert!(view.read(cx).music_comparison_rendering());
+        });
+        ready(cx, h).await;
+    }
+    act(cx, h, |w, cx| w.click(APPLY, cx));
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.try_find("music-comparison-close").is_none()
+    })
+    .await;
+    act(cx, h, |_, cx| {
+        let session = &view.read(cx).session;
+        let names: Vec<_> = session
+            .channels()
+            .iter()
+            .map(|track| track.name())
+            .collect();
+        assert_eq!(names[..2], ["Guitar", "Guitar (Alternate)"]);
+        assert_eq!(session.clips().len(), 3);
+    });
+}

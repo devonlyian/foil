@@ -279,17 +279,23 @@ async fn history_blocks_branch_switch_from_recording_permission_through_result(
     act(cx, h, |w, cx| {
         w.click("record", cx);
         assert!(view.read(cx).recording_permission_pending());
-        assert_eq!(w.find("history-switch").disabled(), Some(true));
-        w.click("history-switch", cx);
+        for id in ["history-switch", "history-merge"] {
+            assert_eq!(w.find(id).disabled(), Some(true), "{id}");
+            w.click(id, cx);
+        }
         assert_eq!(w.find("active-branch").label(), Some("main"));
+        assert!(w.try_find("music-comparison-close").is_none());
     });
     answer.try_send(Ok(InputAccess::Ready)).unwrap();
     cx.run_until_parked();
     act(cx, h, |w, cx| {
         assert!(view.read(cx).recording_busy());
-        assert_eq!(w.find("history-switch").disabled(), Some(true));
-        w.click("history-switch", cx);
+        for id in ["history-switch", "history-merge"] {
+            assert_eq!(w.find(id).disabled(), Some(true), "{id}");
+            w.click(id, cx);
+        }
         assert_eq!(w.find("active-branch").label(), Some("main"));
+        assert!(w.try_find("music-comparison-close").is_none());
     });
     drive(&mut output, 128);
     act(cx, h, |w, cx| {

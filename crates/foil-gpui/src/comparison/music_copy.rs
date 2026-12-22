@@ -41,8 +41,13 @@ pub(super) const PREVIEW_BLOCKED: Message = Message::new(
 pub(super) const RESTORE_CHANGES: Message = Message::new("Restore selected…", "선택한 변경 복원…");
 pub(super) const RESTORE_CHANGES_TITLE: Message =
     Message::new("Restore the selected changes?", "선택한 변경을 복원할까요?");
+pub(super) const FILTER_CHANGES: Message = Message::new("Filter changes", "변경 필터");
+pub(super) const NO_MATCHES: Message =
+    Message::new("No matching changes.", "일치하는 변경이 없습니다.");
 pub(super) const PICK_ALL: Message = Message::new("Select all", "모두 선택");
 pub(super) const CLEAR_PICKS: Message = Message::new("Clear selection", "선택 해제");
+pub(super) const PICK_SHOWN: Message = Message::new("Select shown", "표시된 항목 선택");
+pub(super) const CLEAR_SHOWN: Message = Message::new("Clear shown", "표시된 항목 해제");
 pub(super) const BLOCKED: Message =
     Message::new("Can’t restore these alone", "이 변경만 복원할 수 없음");
 pub(super) const NEEDED: Message = Message::new("Also needed", "함께 필요한 변경");
@@ -103,6 +108,14 @@ pub(super) const TIME_LIMIT: Message = Message::new(
     "Some music would move past the longest supported song.",
     "일부 음악이 지원하는 곡 길이를 벗어납니다.",
 );
+
+pub(super) fn shown(locale: Locale, selection: &str, count: usize) -> String {
+    sentence!(
+        locale,
+        "{selection} · {count} shown",
+        "{selection} · {count}개 표시"
+    )
+}
 
 pub(super) fn restored(locale: Locale, branch: &str, count: usize) -> String {
     let changes = if count == 1 { "change" } else { "changes" };

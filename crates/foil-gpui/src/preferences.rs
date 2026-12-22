@@ -528,6 +528,7 @@ impl FoilApp {
             self.adjustments.relocalize(&self.session, cx);
             self.browser.relocalize(window, cx);
             self.mixer.relocalize(window, cx);
+            self.relocalize_change_filter(window, cx);
             self.draft.update(cx, |input, cx| {
                 input.set_placeholder(messages::DRAFT.text(cx), window, cx)
             });

@@ -182,11 +182,12 @@ fn group_list(
 }
 
 impl MusicComparison {
-    /// Reports whether every row is picked.
-    pub(super) fn all_picked(&self) -> bool {
-        self.rows()
-            .iter()
-            .all(|row| self.restore_picked.contains(&row.key()))
+    /// Reports whether every listed row is picked.
+    fn all_picked(&self) -> bool {
+        self.visible_len() != 0
+            && self
+                .visible_rows()
+                .all(|row| self.restore_picked.contains(&row.key()))
     }
 }
 
@@ -206,11 +207,14 @@ impl FoilApp {
 
     pub(super) fn toggle_all_changes(&mut self, cx: &mut Context<Self>) {
         if let Some(music) = &mut self.comparison.music {
-            if music.all_picked() {
-                music.clear_picks();
+            let picked = !music.all_picked();
+            if picked || music.is_filtered() {
+                // Rows hidden by the filter keep their state.
+                let keys: Vec<_> = music.visible_rows().map(MusicChange::key).collect();
+                music.pick(keys, picked);
             } else {
-                let keys: Vec<_> = music.rows().iter().map(MusicChange::key).collect();
-                music.pick(keys, true);
+                // Also forgets choices that no longer differ.
+                music.clear_picks();
             }
             self.update_restore_preview(cx);
             cx.notify();
@@ -452,15 +456,16 @@ impl FoilApp {
                     .child(
                         button(
                             "restore-pick-all",
-                            if count > 0 && music.all_picked() {
-                                copy::CLEAR_PICKS
-                            } else {
-                                copy::PICK_ALL
+                            match (music.is_filtered(), music.all_picked()) {
+                                (false, false) => copy::PICK_ALL,
+                                (false, true) => copy::CLEAR_PICKS,
+                                (true, false) => copy::PICK_SHOWN,
+                                (true, true) => copy::CLEAR_SHOWN,
                             }
                             .text(cx),
                         )
                         .outline()
-                        .disabled(music.rows().is_empty())
+                        .disabled(music.visible_len() == 0)
                         .on_click(cx.listener(|app, _, _, cx| app.toggle_all_changes(cx))),
                     )
                     .child(div().flex_1())

@@ -122,6 +122,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Dismiss, Some("Foil")),
         KeyBinding::new("escape", Dismiss, Some("FoilModal")),
         KeyBinding::new("escape", Dismiss, Some("FoilMixFilter > Input")),
+        KeyBinding::new("escape", Dismiss, Some("FoilChangeFilter > Input")),
     ]);
     if cfg!(target_os = "macos") {
         cx.bind_keys([KeyBinding::new("cmd-y", RedoEdit, Some("Foil"))]);
@@ -1119,6 +1120,7 @@ impl FoilApp {
     pub(crate) fn typing(&self, w: &Window, cx: &App) -> bool {
         self.adjustments.editing()
             || self.mixer.filter_typing(w, cx)
+            || self.change_filter_typing(w, cx)
             || [&self.browser.input, &self.draft]
                 .iter()
                 .any(|i| i.focus_handle(cx).is_focused(w))
@@ -1131,6 +1133,7 @@ impl FoilApp {
     pub(crate) fn composing(&self, cx: &App) -> bool {
         self.adjustments.composing(cx)
             || self.mixer.filter_composing(cx)
+            || self.change_filter_composing(cx)
             || self.browser.input.read(cx).is_composing()
             || self.draft.read(cx).is_composing()
             || self.assistant.composing(cx)
@@ -2378,7 +2381,9 @@ impl Render for FoilApp {
             )
             .on_action(cx.listener(|a, _: &Dismiss, w, cx| {
                 let stopped_note_preview = a.dismiss_piano_preview(cx);
-                if a.dismiss_channel_filter_composition(w, cx) {
+                if a.dismiss_channel_filter_composition(w, cx)
+                    || a.dismiss_change_filter_composition(w, cx)
+                {
                     return;
                 }
                 if a.composing(cx) {
@@ -2398,6 +2403,7 @@ impl Render for FoilApp {
                     && !a.cancel_adjustment(w, cx)
                     && !a.dismiss_mixer(w, cx)
                     && !a.dismiss_channel_filter(w, cx)
+                    && !a.dismiss_change_filter(w, cx)
                     && !a.cancel_import(w, cx)
                     && !a.cancel_instrument_drop(w, cx)
                     && !a.cancel_instrument_choice(w, cx)

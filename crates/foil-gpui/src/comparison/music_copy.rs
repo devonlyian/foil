@@ -22,9 +22,200 @@ pub(super) const LOOP_HINT: Message = Message::new(
 );
 pub(super) const SOLO: Message = Message::new("Solo track", "트랙만 듣기");
 pub(super) const HISTORY_CHECKS: Message = Message::new(
-    "Checks show changes on the music. B plays the current working mix.",
-    "선택한 변경을 악보에 표시합니다. B는 현재 작업본 믹스를 재생합니다.",
+    "Check the changes to restore from A. B plays the current working mix.",
+    "A에서 복원할 변경을 선택하세요. B는 현재 작업본 믹스를 재생합니다.",
 );
+pub(super) const RESTORE_CHANGES: Message = Message::new("Restore selected…", "선택한 변경 복원…");
+pub(super) const RESTORE_CHANGES_TITLE: Message =
+    Message::new("Restore the selected changes?", "선택한 변경을 복원할까요?");
+pub(super) const PICK_ALL: Message = Message::new("Select all", "모두 선택");
+pub(super) const CLEAR_PICKS: Message = Message::new("Clear selection", "선택 해제");
+pub(super) const BLOCKED: Message =
+    Message::new("Can’t restore these alone", "이 변경만 복원할 수 없음");
+pub(super) const NEEDED: Message = Message::new("Also needed", "함께 필요한 변경");
+pub(super) const UNCHECK: Message = Message::new(
+    "Cancel and uncheck the affected changes to continue.",
+    "계속하려면 취소한 뒤 해당 변경을 선택 해제하세요.",
+);
+pub(super) const NO_EFFECT: Message = Message::new(
+    "The song already matches these changes. Nothing was restored.",
+    "곡이 이미 이 변경과 일치합니다. 복원한 내용이 없습니다.",
+);
+pub(super) const TAKE_ALIGNMENT: Message = Message::new(
+    "A take’s position and source change together.",
+    "테이크의 위치와 소스는 함께 바뀌어야 합니다.",
+);
+pub(super) const NEEDS_TAKE: Message = Message::new(
+    "A clip needs a take that isn’t selected.",
+    "선택하지 않은 테이크를 사용하는 클립이 있습니다.",
+);
+pub(super) const RELINKED: Message = Message::new(
+    "The audio file was relinked, so its earlier link can’t be restored.",
+    "오디오 파일이 다시 연결되어 이전 연결을 복원할 수 없습니다.",
+);
+pub(super) const TRACK_LIMIT: Message = Message::new(
+    "The song would have too many tracks.",
+    "트랙 수가 한도를 넘습니다.",
+);
+pub(super) const RETURN_LIMIT: Message = Message::new(
+    "The song would have too many FX returns.",
+    "FX 리턴 수가 한도를 넘습니다.",
+);
+pub(super) const TIME_LIMIT: Message = Message::new(
+    "Some music would move past the longest supported song.",
+    "일부 음악이 지원하는 곡 길이를 벗어납니다.",
+);
+
+pub(super) fn restore_scope(locale: Locale, source: &str, branch: &str) -> String {
+    sentence!(
+        locale,
+        "Bring these changes from “{source}” into “{branch}”. Everything else stays, and one Undo reverses them all.",
+        "‘{source}’의 아래 변경을 ‘{branch}’로 가져옵니다. 나머지는 그대로 두며, 실행 취소 한 번으로 모두 되돌립니다."
+    )
+}
+
+pub(super) fn change_group(
+    locale: Locale,
+    kind: MusicChangeKind,
+    property: Message,
+    track: Option<&str>,
+    count: usize,
+) -> String {
+    // The comparison runs from A to the working copy; restoring runs the other way.
+    let action = match kind {
+        MusicChangeKind::Added => Message::new("Remove", "제거"),
+        MusicChangeKind::Removed => Message::new("Bring back", "되살리기"),
+        MusicChangeKind::Changed => Message::new("Change back", "되돌리기"),
+    }
+    .in_locale(locale);
+    let mut line = format!("{action} · {}", property.in_locale(locale));
+    if let Some(track) = track {
+        line.push_str(" · ");
+        line.push_str(track);
+    }
+    if count > 1 {
+        line.push_str(&format!(" × {count}"));
+    }
+    line
+}
+
+pub(super) fn include(locale: Locale, count: usize) -> String {
+    if count == 1 {
+        return Message::new("Include 1 more change", "변경 1개 더 포함")
+            .in_locale(locale)
+            .into();
+    }
+    sentence!(
+        locale,
+        "Include {count} more changes",
+        "변경 {count}개 더 포함"
+    )
+}
+
+pub(super) fn without_clips(locale: Locale, track: &str, count: usize) -> String {
+    let clips = if count == 1 { "clip" } else { "clips" };
+    sentence!(
+        locale,
+        "“{track}” returns without {count} {clips} you didn’t select.",
+        "‘{track}’ 트랙은 선택하지 않은 클립 {count}개 없이 복원됩니다."
+    )
+}
+
+pub(super) fn needs_track(locale: Locale, track: &str) -> String {
+    sentence!(
+        locale,
+        "Clips or takes need the track “{track}”.",
+        "‘{track}’ 트랙이 필요한 클립이나 테이크가 있습니다."
+    )
+}
+
+pub(super) fn needs_return(locale: Locale, track: &str) -> String {
+    sentence!(
+        locale,
+        "Sends need the FX return “{track}”.",
+        "‘{track}’ FX 리턴이 필요한 센드가 있습니다."
+    )
+}
+
+pub(super) fn whole_inserts(locale: Locale, track: &str) -> String {
+    sentence!(
+        locale,
+        "The inserts on “{track}” change together.",
+        "‘{track}’의 인서트는 함께 바뀌어야 합니다."
+    )
+}
+
+pub(super) fn whole_send(locale: Locale, source: &str, target: &str) -> String {
+    sentence!(
+        locale,
+        "The send “{source}” → “{target}” changes with its level, pan and mode.",
+        "센드 ‘{source}’ → ‘{target}’의 레벨, 팬, 모드는 함께 바뀌어야 합니다."
+    )
+}
+
+pub(super) fn needs_clip(locale: Locale, clip: &str) -> String {
+    sentence!(
+        locale,
+        "Notes or controllers need the clip “{clip}”.",
+        "‘{clip}’ 클립이 필요한 음표나 컨트롤러가 있습니다."
+    )
+}
+
+pub(super) fn needs_contents(locale: Locale, clip: &str) -> String {
+    sentence!(
+        locale,
+        "“{clip}” would return without all of its notes and controllers.",
+        "‘{clip}’ 클립의 음표나 컨트롤러 일부가 빠집니다."
+    )
+}
+
+pub(super) fn whole_placement(locale: Locale, clip: &str) -> String {
+    sentence!(
+        locale,
+        "The position and source of “{clip}” change together.",
+        "‘{clip}’의 위치와 소스는 함께 바뀌어야 합니다."
+    )
+}
+
+pub(super) fn overlap(locale: Locale, first: &str, second: &str) -> String {
+    sentence!(
+        locale,
+        "“{first}” and “{second}” would overlap.",
+        "‘{first}’ 클립과 ‘{second}’ 클립이 겹칩니다."
+    )
+}
+
+pub(super) fn outside_source(locale: Locale, clip: &str) -> String {
+    sentence!(
+        locale,
+        "“{clip}” would extend beyond its audio file.",
+        "‘{clip}’ 클립이 오디오 파일 범위를 벗어납니다."
+    )
+}
+
+pub(super) fn outside_clip(locale: Locale, clip: &str) -> String {
+    sentence!(
+        locale,
+        "Notes or controllers in “{clip}” would collide or fall outside it.",
+        "‘{clip}’의 음표나 컨트롤러가 서로 충돌하거나 클립을 벗어납니다."
+    )
+}
+
+pub(super) fn clip_fades(locale: Locale, clip: &str) -> String {
+    sentence!(
+        locale,
+        "The fades on “{clip}” would no longer fit.",
+        "‘{clip}’의 페이드가 클립 길이에 맞지 않습니다."
+    )
+}
+
+pub(super) fn crossfade(locale: Locale, left: &str, right: &str) -> String {
+    sentence!(
+        locale,
+        "The crossfade between “{left}” and “{right}” would no longer fit.",
+        "‘{left}’ 클립과 ‘{right}’ 클립의 크로스페이드가 맞지 않습니다."
+    )
+}
 pub(super) const SELECT_SOLO: Message = Message::new(
     "Select a track to listen to it alone.",
     "따로 들을 트랙을 선택하세요.",

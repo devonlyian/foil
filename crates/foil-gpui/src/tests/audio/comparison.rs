@@ -1,5 +1,5 @@
 use foil_project::{
-    review::music::{ChannelProperty, MusicChangeKey, NoteProperty},
+    review::music::{ChannelProperty, ClipProperty, MusicChangeKey, NoteProperty},
     session::{
         automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
         editing::Selection,
@@ -122,10 +122,11 @@ async fn comparison_history_loop_locate_and_close_restore_the_working_view(
         assert!(w.find("piano-grid").visible());
         w.click("audition-b", cx);
         assert!(w.find(music_id("compare-mark", key)).visible());
+        // Checks choose what to restore. They do not hide the difference.
+        assert_eq!(w.find(music_id("music-check", key)).checked(), Some(false));
         w.click(music_id("music-check", key), cx);
-        assert!(w.try_find(music_id("compare-mark", key)).is_none());
+        assert!(w.find(music_id("compare-mark", key)).visible());
         assert!(w.find(music_id("music-locate", key)).visible());
-        w.click(music_id("music-check", key), cx);
         w.click("audition-a", cx);
         assert!(w.try_find(music_id("compare-mark", key)).is_none());
         w.click("audition-loop", cx);
@@ -430,5 +431,211 @@ async fn comparison_analysis_only_does_not_enable_listen(cx: &mut TestAppContext
         assert_eq!(w.find("audition-listen").disabled(), Some(true));
         w.click("audition-listen", cx);
         assert!(!view.read(cx).music_audition_playing());
+    });
+}
+
+const RESTORE: &str = "history-restore-changes";
+
+fn change_note(
+    app: &mut FoilApp,
+    ix: usize,
+    edit: impl FnOnce(foil_project::session::midi::MidiNote) -> MidiChange,
+    w: &mut Window,
+    cx: &mut gpui_kit::Context<FoilApp>,
+) -> foil_project::session::midi::EventId {
+    let clip = &app.session.clips()[0];
+    let Material::Midi(phrase) = clip.material() else {
+        unreachable!()
+    };
+    let note = phrase.notes()[ix];
+    let edit = MidiEdit::new(
+        &app.session,
+        vec![MidiOp::Patch {
+            clip: clip.id(),
+            changes: vec![edit(note)],
+        }],
+    );
+    app.execute(Command::Midi(edit), w, cx);
+    note.id
+}
+
+fn pitches(app: &FoilApp) -> Vec<u8> {
+    let Material::Midi(phrase) = app.session.clips()[0].material() else {
+        unreachable!()
+    };
+    phrase.notes().iter().map(|note| note.pitch).collect()
+}
+
+fn add_phrase(app: &mut FoilApp, w: &mut Window, cx: &mut gpui_kit::Context<FoilApp>) {
+    let notes = [60, 62, 64]
+        .into_iter()
+        .zip(0..)
+        .map(|(pitch, beat)| NoteInput::new(0, pitch, beat * MIDI_PPQ, MIDI_PPQ, 96))
+        .collect();
+    let edit = MidiEdit::new(
+        &app.session,
+        vec![MidiOp::AddTrack {
+            name: "Guitar".into(),
+            clips: vec![MidiClipInput::new(
+                "Riff",
+                0,
+                4 * MIDI_PPQ,
+                notes,
+                Vec::new(),
+            )],
+        }],
+    );
+    app.execute(Command::Midi(edit), w, cx);
+}
+
+async fn rows(cx: &mut TestAppContext, h: AnyWindowHandle, key: MusicChangeKey) {
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.try_find(music_id("music-check", key)).is_some()
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn history_restores_only_checked_changes_and_keeps_later_work(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _) = open_manual(cx).await;
+    cx.update(|cx| cx.set_global(RecoveryDir(Some(dir.path().into()))));
+    choose_view(cx, h, "History").await;
+    let pitch = |note: foil_project::session::midi::MidiNote, pitch| {
+        MidiChange::UpdateNote(
+            note.id,
+            NoteInput::new(0, pitch, note.start_pulse, note.duration_pulses, 96),
+        )
+    };
+    let (before, first, second, third) = act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            add_phrase(app, w, cx);
+            let before = snapshot(app);
+            let first = change_note(app, 0, |note| pitch(note, 48), w, cx);
+            let second = change_note(app, 1, |note| pitch(note, 50), w, cx);
+            let third = change_note(app, 2, |note| MidiChange::Delete(note.id), w, cx);
+            (before, first, second, third)
+        })
+    });
+    let first = MusicChangeKey::Note(first, NoteProperty::Pitch);
+    let second = MusicChangeKey::Note(second, NoteProperty::Pitch);
+    let third = MusicChangeKey::Note(third, NoteProperty::Presence);
+    let check = |key| music_id("music-check", key);
+    act(cx, h, |w, cx| compare(w, cx, before));
+    rows(cx, h, first).await;
+    act(cx, h, |w, cx| {
+        assert_eq!(w.find(RESTORE).disabled(), Some(true));
+        w.click(check(first), cx);
+        w.click(music_id("music-locate", second), cx);
+        w.click(check(third), cx);
+        // An edit made while comparing is a new difference, not a new choice.
+        view.update(cx, |app, cx| {
+            app.execute(Command::Set(Param::Gain(ChannelId::Master), -6.), w, cx);
+        });
+    });
+    let gain = MusicChangeKey::Channel(
+        ChannelId::Master,
+        ChannelProperty::Value(Param::Gain(ChannelId::Master)),
+    );
+    rows(cx, h, gain).await;
+    act(cx, h, |w, cx| {
+        for (key, checked) in [(first, true), (third, true), (second, false), (gain, false)] {
+            assert_eq!(w.find(check(key)).checked(), Some(checked), "{key:?}");
+        }
+        tab_to(w, cx, "music-comparison-close");
+        tab_to(w, cx, RESTORE);
+        w.press("enter", cx);
+        assert_eq!(
+            w.find("restore-selected").label(),
+            Some("Change back · Pitch · Guitar\nBring back · Note · Guitar")
+        );
+        w.press("escape", cx);
+        assert!(w.try_find("history-dialog").is_none());
+        assert_eq!(w.find(RESTORE).focused(), Some(true));
+        assert_eq!(pitches(view.read(cx)), [48, 50]);
+        w.press("enter", cx);
+        w.click("history-dialog-confirm", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("history-dialog").is_none())
+        .await;
+    rows(cx, h, second).await;
+    act(cx, h, |w, cx| {
+        assert_eq!(pitches(view.read(cx)), [60, 50, 64]);
+        let session = &view.read(cx).session;
+        assert_eq!(session.value(Param::Gain(ChannelId::Master)), Some(-6.));
+        assert!(w.try_find(check(first)).is_none());
+        assert_eq!(w.find(check(second)).checked(), Some(false));
+        assert_eq!(w.find(RESTORE).disabled(), Some(true));
+        // Focus stays in the comparison: the next stop is its first control.
+        w.press("tab", cx);
+        assert_eq!(w.find("music-comparison-close").focused(), Some(true));
+        view.update(cx, |app, cx| app.execute(Command::Undo, w, cx));
+        assert_eq!(pitches(view.read(cx)), [48, 50]);
+    });
+    rows(cx, h, first).await;
+    act(cx, h, |w, _| {
+        assert_eq!(w.find(check(first)).checked(), Some(false));
+    });
+}
+
+#[gpui_kit::test]
+async fn history_names_missing_changes_before_restoring_a_clip(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    cx.update(|cx| cx.set_global(crate::preferences::Preferences::load(None, Some("ko"))));
+    let (h, view, _) = open_manual(cx).await;
+    cx.update(|cx| cx.set_global(RecoveryDir(Some(dir.path().into()))));
+    choose_view(cx, h, "기록").await;
+    let (before, clip) = act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            add_phrase(app, w, cx);
+            let before = snapshot(app);
+            let clip = app.session.clips()[0].id();
+            let delete = foil_project::session::editing::ClipEdit::new(
+                &app.session,
+                foil_project::session::editing::Operation::Delete(Selection::Clips(vec![clip])),
+            );
+            app.execute(Command::EditClips(delete), w, cx);
+            (before, clip)
+        })
+    });
+    let presence = MusicChangeKey::Clip(clip, ClipProperty::Presence);
+    act(cx, h, |w, cx| compare(w, cx, before));
+    rows(cx, h, presence).await;
+    cx.simulate_window_resize(h, size(px(640.), px(480.)));
+    act(cx, h, |w, cx| {
+        let window = w.viewport_size();
+        for id in [RESTORE, "restore-pick-all"] {
+            let bounds = w.find(id).bounds();
+            assert!(w.find(id).visible(), "{id}");
+            assert!(bounds.right() <= window.width && bounds.bottom() <= window.height);
+        }
+        // The row shows both its name and its values above the buttons.
+        let row = w.find(music_id("music-locate", presence)).bounds();
+        assert!(row.bottom() + row.size.height <= w.find(RESTORE).bounds().top());
+        w.click(music_id("music-check", presence), cx);
+        w.click(RESTORE, cx);
+        assert_eq!(w.find("history-dialog-confirm").disabled(), Some(true));
+        assert_eq!(
+            w.find("restore-issues").label(),
+            Some("‘Riff’ 클립의 음표나 컨트롤러 일부가 빠집니다.")
+        );
+        assert_eq!(
+            w.find("restore-needed").label(),
+            Some("되살리기 · 음표 · Guitar × 3")
+        );
+        for id in ["restore-include", "history-dialog-confirm"] {
+            assert!(w.find(id).bounds().bottom() <= window.height, "{id}");
+        }
+        w.click("restore-include", cx);
+        assert!(w.try_find("restore-issues").is_none());
+        assert!(view.read(cx).session.clips().is_empty());
+        w.click("history-dialog-confirm", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("history-dialog").is_none())
+        .await;
+    act(cx, h, |w, cx| {
+        assert_eq!(pitches(view.read(cx)), [60, 62, 64]);
+        view.update(cx, |app, cx| app.execute(Command::Undo, w, cx));
+        assert!(view.read(cx).session.clips().is_empty());
     });
 }

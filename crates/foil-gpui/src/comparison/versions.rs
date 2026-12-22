@@ -44,6 +44,7 @@ pub(super) struct VersionHistory {
     switch_focus: FocusHandle,
     compare_checkpoint_focus: FocusHandle,
     compare_branch_focus: FocusHandle,
+    pub(super) restore_changes_focus: FocusHandle,
     trap: FocusHandle,
     input: Entity<InputState>,
     dialog: Option<VersionDialog>,
@@ -63,8 +64,7 @@ struct VersionDialog {
     error: Option<Notice>,
 }
 
-#[derive(Clone, Copy)]
-enum DialogKind {
+pub(super) enum DialogKind {
     Checkpoint,
     Branch {
         checkpoint: Option<CheckpointId>,
@@ -72,9 +72,20 @@ enum DialogKind {
         switch: bool,
     },
     Restore(CheckpointId),
+    RestoreChanges(Box<restore::RestorePlan>),
 }
 
 impl VersionHistory {
+    pub(super) fn dialog_kind(&self) -> Option<&DialogKind> {
+        self.dialog.as_ref().map(|dialog| &dialog.kind)
+    }
+
+    pub(super) fn set_dialog_kind(&mut self, kind: DialogKind) {
+        if let Some(dialog) = &mut self.dialog {
+            dialog.kind = kind;
+            dialog.error = None;
+        }
+    }
     pub(super) fn comparison_focus(&self, source: music::HistorySource) -> FocusHandle {
         match source {
             music::HistorySource::Checkpoint(_) => &self.compare_checkpoint_focus,
@@ -114,6 +125,7 @@ impl VersionHistory {
             switch_focus: cx.focus_handle().tab_stop(true),
             compare_checkpoint_focus: cx.focus_handle().tab_stop(true),
             compare_branch_focus: cx.focus_handle().tab_stop(true),
+            restore_changes_focus: cx.focus_handle().tab_stop(true),
             trap: cx.focus_handle(),
             input,
             dialog: None,
@@ -174,6 +186,18 @@ impl FoilApp {
         if ui.switch_focus.is_focused(window) {
             ui.branch_focus.focus(window, cx);
         }
+        if let Some(VersionDialog {
+            kind: DialogKind::RestoreChanges(_),
+            restore,
+            ..
+        }) = &mut ui.dialog
+        {
+            // Nothing stays selected, which disables the button that opened the dialog.
+            *restore = self.comparison.music_focus.clone();
+            if let Some(music) = &mut self.comparison.music {
+                music.clear_picks();
+            }
+        }
         self.dismiss_version_dialog(window, cx);
     }
 
@@ -201,7 +225,7 @@ impl FoilApp {
         true
     }
 
-    fn open_version_dialog(
+    pub(super) fn open_version_dialog(
         &mut self,
         kind: DialogKind,
         restore: FocusHandle,
@@ -212,18 +236,20 @@ impl FoilApp {
             return;
         }
         let ui = &mut self.comparison.versions;
+        match kind {
+            DialogKind::Restore(_) | DialogKind::RestoreChanges(_) => ui.trap.focus(window, cx),
+            DialogKind::Checkpoint | DialogKind::Branch { .. } => {
+                ui.input.update(cx, |input, cx| {
+                    input.set_value("", window, cx);
+                    input.focus(window, cx);
+                });
+            }
+        }
         ui.dialog = Some(VersionDialog {
             kind,
             restore,
             error: None,
         });
-        match kind {
-            DialogKind::Restore(_) => ui.trap.focus(window, cx),
-            _ => ui.input.update(cx, |input, cx| {
-                input.set_value("", window, cx);
-                input.focus(window, cx);
-            }),
-        }
         cx.notify();
     }
 
@@ -246,21 +272,26 @@ impl FoilApp {
         let Some(mut dialog) = self.comparison.versions.dialog.take() else {
             return;
         };
-        let op = match dialog.kind {
+        let op = match &dialog.kind {
             DialogKind::Checkpoint => VersionOp::Checkpoint {
                 label: self.comparison.versions.input.read(cx).value().to_string(),
                 reason: VersionReason::Manual,
             },
             DialogKind::Branch { from, switch, .. } => VersionOp::CreateBranch {
                 name: self.comparison.versions.input.read(cx).value().to_string(),
-                from,
-                switch,
+                from: *from,
+                switch: *switch,
             },
-            DialogKind::Restore(id) => VersionOp::Restore(id),
+            DialogKind::Restore(id) => VersionOp::Restore(*id),
+            DialogKind::RestoreChanges(plan) => VersionOp::RestoreChanges(plan.selection.clone()),
         };
         let result = self.request_version(op, window, cx);
-        let unchanged = matches!(result, Ok(false));
+        let mut unchanged = matches!(result, Ok(false));
         dialog.error = result.err();
+        if unchanged && matches!(dialog.kind, DialogKind::RestoreChanges(_)) {
+            dialog.error = Some(music_copy::NO_EFFECT.into());
+            unchanged = false;
+        }
         self.comparison.versions.dialog = Some(dialog);
         if unchanged {
             self.dismiss_version_dialog(window, cx);
@@ -667,17 +698,22 @@ impl FoilApp {
         let dialog = ui.dialog.as_ref()?;
         let p = palette(cx);
         let pending = self.version_pending();
-        let title = match dialog.kind {
+        let title = match &dialog.kind {
             DialogKind::Checkpoint => h::CHECKPOINT_TITLE,
             DialogKind::Branch { .. } => h::NEW_BRANCH_TITLE,
             DialogKind::Restore(_) => h::RESTORE_TITLE,
+            DialogKind::RestoreChanges(_) => music_copy::RESTORE_CHANGES_TITLE,
         };
-        let (form, submit) = match dialog.kind {
+        let ready = match &dialog.kind {
+            DialogKind::RestoreChanges(plan) => !plan.blocked(),
+            _ => true,
+        };
+        let (form, submit) = match &dialog.kind {
             DialogKind::Checkpoint => (
                 self.version_name_field(h::CHECKPOINT_NAME, cx),
                 h::CREATE_CHECKPOINT,
             ),
-            DialogKind::Branch {
+            &DialogKind::Branch {
                 checkpoint,
                 from,
                 switch,
@@ -739,7 +775,10 @@ impl FoilApp {
                     );
                 (form, h::CREATE_BRANCH)
             }
-            DialogKind::Restore(id) => {
+            DialogKind::RestoreChanges(plan) => {
+                (self.restore_changes_form(plan, pending, p, cx), h::RESTORE)
+            }
+            &DialogKind::Restore(id) => {
                 let locale = Locale::get(cx);
                 let label = self
                     .session
@@ -802,7 +841,7 @@ impl FoilApp {
                                 .child(
                                     button("history-dialog-confirm", submit.text(cx))
                                         .primary()
-                                        .disabled(pending)
+                                        .disabled(pending || !ready)
                                         .on_click(cx.listener(|app, _, w, cx| {
                                             app.submit_version_dialog(w, cx)
                                         })),

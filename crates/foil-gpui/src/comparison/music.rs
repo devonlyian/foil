@@ -13,7 +13,7 @@ use foil_project::{
     session::{
         ChannelId, ClipId,
         editing::Selection,
-        versions::{BranchId, CheckpointId, SongSnapshot},
+        versions::{BranchId, CheckpointId, RestoreSource, SongSnapshot},
     },
     time::Time,
 };
@@ -28,7 +28,8 @@ pub(super) enum HistorySource {
 }
 
 /// In Assistant review, pass all proposal rows, including the unchecked ones,
-/// but give B only the checked candidate. In History, B is the whole working mix.
+/// but give B only the checked candidate. In History, B is the whole working mix
+/// and checks only choose what to restore from A.
 pub(crate) struct ComparisonInput {
     key: ComparisonCacheKey,
     songs: [SongSnapshot; 2],
@@ -66,6 +67,9 @@ impl ComparisonInput {
     }
 
     fn preview_row<'a>(&'a self, row: &'a MusicChange) -> Option<&'a MusicChange> {
+        if self.history.is_some() {
+            return Some(row);
+        }
         let key = row.key();
         if !self.key.checked.contains(&key) {
             return None;
@@ -103,7 +107,8 @@ pub(super) struct MusicComparison {
     solo: bool,
     prepared: Option<(Range<Time>, ComparisonMode, AuditionRate)>,
     track_rows: BTreeMap<ChannelId, Vec<usize>>,
-    history_unchecked: BTreeSet<MusicChangeKey>,
+    /// Rows the user chose to restore. New differences never join on their own.
+    pub(super) restore_picked: BTreeSet<MusicChangeKey>,
     loading_rows: Option<Task<()>>,
     list: UniformListScrollHandle,
 }
@@ -125,10 +130,59 @@ impl MusicComparison {
             solo,
             prepared: None,
             track_rows,
-            history_unchecked: BTreeSet::new(),
+            restore_picked: BTreeSet::new(),
             loading_rows: None,
             list: UniformListScrollHandle::new(),
         }
+    }
+
+    pub(super) fn rows(&self) -> &[MusicChange] {
+        &self.input.rows
+    }
+
+    pub(super) fn songs(&self) -> &[SongSnapshot; 2] {
+        &self.input.songs
+    }
+
+    pub(super) fn source_label(&self) -> SharedString {
+        self.input.labels[0].clone()
+    }
+
+    /// Picked rows that still differ.
+    pub(super) fn picked(&self) -> &BTreeSet<MusicChangeKey> {
+        &self.input.key.checked
+    }
+
+    pub(super) fn pick(&mut self, keys: impl IntoIterator<Item = MusicChangeKey>, picked: bool) {
+        for key in keys {
+            if picked {
+                self.restore_picked.insert(key);
+                self.input.key.checked.insert(key);
+            } else {
+                self.restore_picked.remove(&key);
+                self.input.key.checked.remove(&key);
+            }
+        }
+    }
+
+    pub(super) fn clear_picks(&mut self) {
+        self.restore_picked.clear();
+        self.input.key.checked.clear();
+    }
+
+    pub(super) fn restore_source(&self) -> Option<RestoreSource> {
+        self.history.map(|source| match source {
+            HistorySource::Checkpoint(id) => RestoreSource::Checkpoint(id),
+            HistorySource::Branch(id) => RestoreSource::Branch(id),
+        })
+    }
+
+    /// Whether the listed rows describe the present working copy.
+    pub(super) fn is_current(&self, app: &FoilApp) -> bool {
+        self.loading_rows.is_none()
+            && self.origin == app.session.origin()
+            && self.revision == app.session.revision()
+            && self.book_generation == app.session.versions().generation()
     }
 
     fn time_range(&self, app: &FoilApp) -> Range<Time> {
@@ -251,7 +305,7 @@ impl FoilApp {
                 music.input.key.checked = rows
                     .iter()
                     .map(MusicChange::key)
-                    .filter(|key| !music.history_unchecked.contains(key))
+                    .filter(|key| music.restore_picked.contains(key))
                     .collect();
                 music.input.rows = rows;
                 music.track_rows = tracks;
@@ -435,7 +489,7 @@ impl FoilApp {
             };
             let current = self.comparison.music.take().expect("active comparison");
             let mut next = MusicComparison::new(input, self);
-            next.history_unchecked = current.history_unchecked;
+            next.restore_picked = current.restore_picked;
             next.history = current.history;
             next.return_focus = current.return_focus;
             next.located = current.located;
@@ -460,7 +514,7 @@ impl FoilApp {
         }
         let mut key = music.input.key.clone();
         if music.history.is_some() {
-            // History checks are display-only; B always represents the actual working mix.
+            // Checks choose what to restore; B always represents the actual working mix.
             key.checked.clear();
             key.range = MusicRange::new(prepared.0.clone(), None);
         }
@@ -674,7 +728,7 @@ impl FoilApp {
         let change = match key {
             MusicChangeKey::Tempo => {
                 let music = self.comparison.music.as_ref()?;
-                if !self.music_marks_visible(music) || !music.input.key.checked.contains(&key) {
+                if !self.music_marks_visible(music) {
                     return None;
                 }
                 let row = music.input.rows.iter().find(|change| change.key() == key)?;
@@ -1112,8 +1166,8 @@ impl FoilApp {
                 column()
                     .relative()
                     .max_h(relative(0.55))
+                    // In short windows the measurements scroll so that rows stay selectable.
                     .min_h_0()
-                    .flex_none()
                     .child(
                         column()
                             .id("music-audition-scroll")
@@ -1124,22 +1178,15 @@ impl FoilApp {
                     .vertical_scrollbar(scroll),
             )
             .child(muted(copy::HISTORY_CHECKS.text(cx), p))
-            .child(self.music_change_list(
-                p,
-                |app, key, checked, _, cx| {
-                    if let Some(music) = &mut app.comparison.music {
-                        if checked {
-                            music.input.key.checked.insert(key);
-                            music.history_unchecked.remove(&key);
-                        } else {
-                            music.input.key.checked.remove(&key);
-                            music.history_unchecked.insert(key);
-                        }
-                        cx.notify();
-                    }
-                },
-                cx,
-            ))
+            .child(
+                self.music_change_list(
+                    p,
+                    |app, key, checked, _, cx| app.pick_change(key, checked, cx),
+                    cx,
+                )
+                .min_h_32(),
+            )
+            .child(self.restore_changes_bar(p, cx))
     }
 
     fn page_music_rows(&self, direction: f32, cx: &mut Context<Self>) {

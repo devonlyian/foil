@@ -25,6 +25,7 @@ use foil_project::{
 mod audition;
 mod music;
 mod music_copy;
+mod restore;
 mod versions;
 
 pub(crate) use music::{ComparisonInput, change_clip, mark_label, music_id};

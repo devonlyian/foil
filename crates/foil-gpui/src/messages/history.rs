@@ -9,7 +9,7 @@ use foil_project::{
         Channel, ChannelId, ClipId, DeviceId, Param, Session,
         editing::ClipAction,
         routing::RoutingAction,
-        versions::{Checkpoint, VersionError, VersionReason},
+        versions::{Branch, Checkpoint, RestoreSource, VersionError, VersionReason},
     },
 };
 
@@ -93,6 +93,10 @@ pub(crate) fn version_error(error: VersionError) -> Notice {
         VersionError::Exhausted => Message::new(
             "This project has reached its version limit.",
             "이 프로젝트의 버전 한도에 도달했습니다.",
+        ),
+        VersionError::Blocked(_) => Message::new(
+            "The selected changes depend on or conflict with changes you didn’t select.",
+            "선택한 변경이 선택하지 않은 다른 변경에 의존하거나 충돌합니다.",
         ),
     }
     .into()
@@ -402,14 +406,30 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
             }
         }
         Edit::Restore(delta) => {
-            let label = session
-                .versions()
-                .checkpoint(delta.checkpoint())
-                .map_or_else(
-                    || Cow::Owned(format!("#{}", delta.checkpoint().get())),
-                    |checkpoint| Cow::Borrowed(checkpoint_label(locale, checkpoint)),
-                );
-            sentence!(locale, "Restore {label}", "{label} 복원")
+            let versions = session.versions();
+            let (label, id) = match delta.source() {
+                RestoreSource::Checkpoint(id) => (
+                    versions
+                        .checkpoint(id)
+                        .map(|checkpoint| checkpoint_label(locale, checkpoint)),
+                    id.get(),
+                ),
+                RestoreSource::Branch(id) => (versions.branch(id).map(Branch::name), id.get()),
+            };
+            let label = label.map_or_else(|| Cow::Owned(format!("#{id}")), Cow::Borrowed);
+            match delta.changes() {
+                None => sentence!(locale, "Restore {label}", "{label} 복원"),
+                Some(1) => sentence!(
+                    locale,
+                    "Restore 1 change from {label}",
+                    "{label}에서 변경 1개 복원"
+                ),
+                Some(count) => sentence!(
+                    locale,
+                    "Restore {count} changes from {label}",
+                    "{label}에서 변경 {count}개 복원"
+                ),
+            }
         }
         Edit::Tempo(delta) => {
             let (before, after) = delta.tempo();

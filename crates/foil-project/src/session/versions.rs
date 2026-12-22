@@ -5,6 +5,10 @@ use uuid::Uuid;
 
 use super::{media::MediaChanges, storage::ProjectFile, *};
 
+mod restore;
+
+pub use restore::{ChangeSelection, RestoreIssue, RestoreReason, RestoreSource};
+
 pub(super) const MAIN_BRANCH: &str = "main";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -63,6 +67,8 @@ pub enum VersionOp {
     },
     Switch(BranchId),
     Restore(CheckpointId),
+    /// Restores only the selected differences, as one edit.
+    RestoreChanges(ChangeSelection),
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -81,6 +87,8 @@ pub enum VersionError {
     Demo,
     #[error("The project has exhausted its version identifiers")]
     Exhausted,
+    #[error("The selected changes depend on or conflict with changes that are not selected")]
+    Blocked(Vec<RestoreIssue>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,14 +270,19 @@ impl SongSnapshot {
 
 #[derive(Debug, Clone)]
 pub struct RestoreDelta {
-    checkpoint: CheckpointId,
+    source: RestoreSource,
+    changes: Option<usize>,
     before: SongSnapshot,
     after: SongSnapshot,
 }
 
 impl RestoreDelta {
-    pub const fn checkpoint(&self) -> CheckpointId {
-        self.checkpoint
+    pub const fn source(&self) -> RestoreSource {
+        self.source
+    }
+    /// The number of selected differences, or `None` for the whole song.
+    pub const fn changes(&self) -> Option<usize> {
+        self.changes
     }
     pub fn tempo(&self) -> (TempoMap, TempoMap) {
         (*self.before.tempo(), *self.after.tempo())
@@ -903,7 +916,34 @@ impl Session {
                     song = checkpoint.song.clone();
                     book.add_safety(self, VersionReason::BeforeRestore, &before)?;
                     kind = TransitionKind::Restore(Arc::new(RestoreDelta {
-                        checkpoint: id,
+                        source: RestoreSource::Checkpoint(id),
+                        changes: None,
+                        before: before.clone(),
+                        after: song.clone(),
+                    }));
+                }
+            }
+            VersionOp::RestoreChanges(selection) => {
+                if (selection.origin, selection.revision) != (self.origin, self.revision) {
+                    return Err(VersionError::Stale);
+                }
+                let source = match selection.source {
+                    RestoreSource::Checkpoint(id) => book
+                        .checkpoint(id)
+                        .map(Checkpoint::song)
+                        .ok_or(VersionError::MissingCheckpoint)?,
+                    RestoreSource::Branch(id) => book
+                        .branch(id)
+                        .and_then(Branch::working)
+                        .ok_or(VersionError::MissingBranch)?,
+                };
+                let restored = restore::merge(source, &before, &selection.changes)?;
+                if !restored.matches(self) {
+                    song = restored;
+                    book.add_safety(self, VersionReason::BeforeRestore, &before)?;
+                    kind = TransitionKind::Restore(Arc::new(RestoreDelta {
+                        source: selection.source,
+                        changes: Some(selection.changes.len()),
                         before: before.clone(),
                         after: song.clone(),
                     }));

@@ -677,6 +677,10 @@ impl VersionTransition {
     pub const fn changes_song(&self) -> bool {
         !matches!(self.kind, TransitionKind::Book)
     }
+    /// The song this transition would leave in the working copy.
+    pub const fn song(&self) -> &SongSnapshot {
+        &self.song
+    }
     pub const fn has_changes(&self) -> bool {
         self.book.generation != self.generation
     }

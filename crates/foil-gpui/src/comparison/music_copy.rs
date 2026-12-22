@@ -25,6 +25,15 @@ pub(super) const HISTORY_CHECKS: Message = Message::new(
     "Check the changes to restore from A. B plays the current working mix.",
     "A에서 복원할 변경을 선택하세요. B는 현재 작업본 믹스를 재생합니다.",
 );
+pub(super) const PREVIEW_CHECKS: Message = Message::new(
+    "A plays the current working mix. B adds the checked changes.",
+    "A는 현재 작업본, B는 선택한 변경을 복원한 결과입니다.",
+);
+pub(super) const PREVIEW_RESTORE: Message = Message::new("Hear result", "복원 결과 듣기");
+pub(super) const PREVIEW_BLOCKED: Message = Message::new(
+    "These changes can’t be restored alone. Choose Restore selected… to see what they need.",
+    "이 변경만 복원할 수 없습니다. ‘선택한 변경 복원…’에서 함께 필요한 변경을 확인하세요.",
+);
 pub(super) const RESTORE_CHANGES: Message = Message::new("Restore selected…", "선택한 변경 복원…");
 pub(super) const RESTORE_CHANGES_TITLE: Message =
     Message::new("Restore the selected changes?", "선택한 변경을 복원할까요?");
@@ -65,6 +74,24 @@ pub(super) const TIME_LIMIT: Message = Message::new(
     "Some music would move past the longest supported song.",
     "일부 음악이 지원하는 곡 길이를 벗어납니다.",
 );
+
+pub(super) fn restored(locale: Locale, branch: &str, count: usize) -> String {
+    let changes = if count == 1 { "change" } else { "changes" };
+    sentence!(
+        locale,
+        "{branch} + {count} {changes}",
+        "{branch} + 변경 {count}개"
+    )
+}
+
+/// The effect of taking a change back from A.
+pub(super) const fn reversed(kind: MusicChangeKind) -> MusicChangeKind {
+    match kind {
+        MusicChangeKind::Added => MusicChangeKind::Removed,
+        MusicChangeKind::Removed => MusicChangeKind::Added,
+        MusicChangeKind::Changed => MusicChangeKind::Changed,
+    }
+}
 
 pub(super) fn restore_scope(locale: Locale, source: &str, branch: &str) -> String {
     sentence!(

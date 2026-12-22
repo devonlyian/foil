@@ -377,7 +377,7 @@ pub(crate) fn track_route(file: Option<&str>, track: &str) -> String {
     }
 }
 
-fn elapsed(time: Time) -> String {
+pub(crate) fn elapsed(time: Time) -> String {
     super::transport::elapsed_time(Duration::from_secs_f64(time.seconds()))
 }
 

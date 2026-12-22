@@ -1239,6 +1239,13 @@ impl FoilApp {
                     .gap_1()
                     .child(heading(copy::COMPARE.text(cx)).flex_1())
                     .child(
+                        button("history-bring-bars", copy::BRING_BARS.text(cx))
+                            .outline()
+                            .track_focus(&self.comparison.versions.passage_focus)
+                            .disabled(self.version_blocked(cx).is_some())
+                            .on_click(cx.listener(|app, _, w, cx| app.request_passage(w, cx))),
+                    )
+                    .child(
                         button("music-comparison-close", m::CLOSE_COMPARISON.text(cx)).on_click(
                             cx.listener(|app, _, w, cx| {
                                 app.close_music_comparison(w, cx);

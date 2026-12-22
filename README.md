@@ -26,6 +26,7 @@ You can write and record a song, branch it into alternative versions, ask an AI 
 - Undo and redo for every musical edit.
 - Checkpoints and branches inside the project file. Switch between versions or restore a whole song in one step.
 - Restore only the changes you check from a checkpoint or another branch. Listen to the result against your current mix first. Foil names anything the changes depend on before you confirm, keeps your other work, and undoes the whole restore in one step.
+- Bring chosen bars of chosen tracks from another version, even one at a different tempo. Notes keep their beats and audio keeps its length. Foil shows both ranges in bars and time before you confirm. Volume and pan automation comes along only if you ask, and never changes outside those bars.
 - Range A/B comparison of two versions, with loudness matching for fair listening.
 
 ### AI assistant

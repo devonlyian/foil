@@ -859,3 +859,117 @@ async fn history_brings_bars_from_another_tempo_after_showing_where_they_land(
         assert_eq!(clips(view.read(cx)).len(), 2);
     });
 }
+
+#[gpui_kit::test]
+async fn history_filter_narrows_the_changes_without_changing_the_restored_ones(
+    cx: &mut TestAppContext,
+) {
+    const FILTER: &str = "music-filter";
+    const COUNT: &str = "music-selection-count";
+    const PICK: &str = "restore-pick-all";
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _) = open_manual(cx).await;
+    cx.update(|cx| cx.set_global(RecoveryDir(Some(dir.path().into()))));
+    choose_view(cx, h, "History").await;
+    let (before, notes) = act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            add_phrase(app, w, cx);
+            let before = snapshot(app);
+            let notes = [(0, 48), (2, 52)].map(|(ix, pitch)| {
+                let edit = |note: foil_project::session::midi::MidiNote| {
+                    MidiChange::UpdateNote(
+                        note.id,
+                        NoteInput::new(0, pitch, note.start_pulse, note.duration_pulses, 96),
+                    )
+                };
+                let id = change_note(app, ix, edit, w, cx);
+                MusicChangeKey::Note(id, NoteProperty::Pitch)
+            });
+            app.execute(Command::Set(Param::Gain(ChannelId::Master), -6.), w, cx);
+            (before, notes)
+        })
+    });
+    let gain = MusicChangeKey::Channel(
+        ChannelId::Master,
+        ChannelProperty::Value(Param::Gain(ChannelId::Master)),
+    );
+    let check = |key| music_id("music-check", key);
+    act(cx, h, |w, cx| compare(w, cx, before));
+    ready(cx, h).await;
+    rows(cx, h, gain).await;
+    cx.simulate_window_resize(h, size(px(640.), px(480.)));
+    act(cx, h, |w, cx| {
+        assert_eq!(w.find(PICK).label(), Some("Select all"));
+        for key in notes {
+            w.click(check(key), cx);
+        }
+        w.click(FILTER, cx);
+        w.press("space", cx);
+        w.input("MASTER gain", cx);
+    });
+    act(cx, h, |w, cx| {
+        assert!(!view.read(cx).transport.playing);
+        assert!(notes.iter().all(|&key| w.try_find(check(key)).is_none()));
+        assert_eq!(w.find(COUNT).label(), Some("2 of 3 selected · 1 shown"));
+        let row = w.find(music_id("music-locate", gain)).bounds();
+        assert!(row.bottom() + row.size.height <= w.find(RESTORE).bounds().top());
+        assert!(w.find(RESTORE).visible());
+
+        // Only the listed rows follow the button.
+        assert_eq!(w.find(PICK).label(), Some("Select shown"));
+        w.click(PICK, cx);
+        assert_eq!(w.find(COUNT).label(), Some("3 of 3 selected · 1 shown"));
+        assert_eq!(w.find(PICK).label(), Some("Clear shown"));
+        w.click(PICK, cx);
+    });
+    cx.simulate_window_resize(h, size(px(1280.), px(800.)));
+    act(cx, h, |w, cx| {
+        w.click(music_id("music-locate", gain), cx);
+        assert_eq!(w.find(COUNT).label(), Some("2 of 3 selected · 1 shown"));
+
+        w.click(FILTER, cx);
+        let bounds = w.find(FILTER).bounds();
+        let input = view.read(cx).change_filter_input().clone();
+        w.press("secondary-a", cx);
+        TestInput::new(ElementInputHandler::new(bounds, input), w).compose_text(
+            None,
+            "한",
+            Some(1..1),
+            cx,
+        );
+        assert!(view.read(cx).composing(cx));
+        w.press("escape", cx);
+        assert!(!view.read(cx).composing(cx));
+        assert_eq!(w.find(FILTER).value(), Some(" MASTER gain"));
+        w.press("secondary-a", cx);
+        w.input("no such change", cx);
+    });
+    act(cx, h, |w, cx| {
+        assert_eq!(
+            w.find("music-filter-empty").label(),
+            Some("No matching changes.")
+        );
+        assert_eq!(w.find(PICK).disabled(), Some(true));
+        assert_ne!(w.find(RESTORE).disabled(), Some(true));
+        w.click(RESTORE, cx);
+        w.click("history-dialog-confirm", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("history-dialog").is_none())
+        .await;
+    act(cx, h, |w, cx| {
+        assert_eq!(pitches(view.read(cx)), [60, 62, 64]);
+        let session = &view.read(cx).session;
+        assert_eq!(session.value(Param::Gain(ChannelId::Master)), Some(-6.));
+        // The filter outlives the edit; Escape clears it before closing the comparison.
+        assert_eq!(w.find(FILTER).value(), Some("no such change"));
+        view.update(cx, |app, cx| app.execute(Command::Undo, w, cx));
+        assert_eq!(pitches(view.read(cx)), [48, 62, 52]);
+        w.click(FILTER, cx);
+        w.press("escape", cx);
+        assert_eq!(w.find(FILTER).value(), Some(""));
+        assert!(w.try_find("music-comparison-close").is_some());
+        w.press("escape", cx);
+        assert!(w.try_find("music-comparison-close").is_none());
+        assert_eq!(w.find("history-compare-checkpoint").focused(), Some(true));
+    });
+}

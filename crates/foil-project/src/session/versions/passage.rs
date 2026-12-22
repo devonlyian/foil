@@ -223,7 +223,11 @@ fn bring_clips(
 }
 
 /// Adds the media and takes that the copied clips play.
-fn bring_recordings(version: &Session, draft: &mut Session, content: &mut ClipClipboard) {
+pub(super) fn bring_recordings(
+    version: &Session,
+    draft: &mut Session,
+    content: &mut ClipClipboard,
+) {
     let recordings: BTreeSet<_> = content.recordings().collect();
     for (media, take) in recordings {
         if let Some(source) = version.media(media)

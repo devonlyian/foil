@@ -231,7 +231,12 @@ impl<'a> Wire<'a> {
 
     pub fn read(&self, mut bytes: &mut [u8]) -> io::Result<()> {
         while !bytes.is_empty() {
-            self.socket.set_read_timeout(Some(self.remaining()?))?;
+            match self.socket.set_read_timeout(Some(self.remaining()?)) {
+                // macOS refuses a timeout once the peer has closed. A read can no longer block
+                // then, and it still returns what the peer sent before closing.
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+                result => result?,
+            }
             match (&*self.socket).read(bytes) {
                 Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
                 Ok(n) => bytes = &mut bytes[n..],
@@ -308,6 +313,23 @@ mod tests {
                 data2,
             },
         )
+    }
+
+    #[test]
+    fn a_reply_survives_the_host_closing_right_after_it() {
+        let (host, app) = UnixStream::pair().unwrap();
+        Wire::new(&host).send_control(b"{}").unwrap();
+        drop(host);
+
+        let wire = Wire::new(&app);
+        let Incoming::Control(length) = wire.incoming(0).unwrap() else {
+            panic!("expected a control reply");
+        };
+        let mut reply = vec![0; length];
+        wire.read(&mut reply).unwrap();
+        assert_eq!(reply, b"{}");
+        let end = wire.read(&mut [0]).unwrap_err();
+        assert_eq!(end.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

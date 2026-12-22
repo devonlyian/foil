@@ -61,14 +61,14 @@ fn decide_all(plan: &mut MergePlan, choice: MergeChoice) {
         let open = plan
             .conflicts()
             .find(|(_, conflict)| conflict.choice().is_none())
-            .map(|(ix, conflict)| (ix, conflict.incoming_blocked().is_some()));
-        let Some((ix, blocked)) = open else {
+            .map(|(ix, conflict)| (ix, conflict.accepts(choice)));
+        let Some((ix, accepted)) = open else {
             return;
         };
-        let choice = if blocked {
-            MergeChoice::Current
-        } else {
+        let choice = if accepted {
             choice
+        } else {
+            MergeChoice::Current
         };
         plan.choose(ix, choice).unwrap();
     }
@@ -545,6 +545,203 @@ fn choices_carry_over_to_a_plan_for_the_same_conflict() {
     assert_eq!(later.song().value(gain), Some(-1.));
 }
 
+/// A phrase at bar 3 of the first track in both branches, and a slower tempo here.
+fn competing_phrases(prepare: impl FnOnce(&mut Session, ChannelId)) -> (Session, BranchId) {
+    let mut session = Session::empty();
+    piano(&mut session, 0, vec![note(60, 0)], vec![]);
+    let track = session.channels()[0].id();
+    prepare(&mut session, track);
+    let other = fork(&mut session, "Alternate");
+    let add = |session: &mut Session, name: &str, pitch| {
+        let clip = MidiClipInput::new(name, 7680, 3840, vec![note(pitch, 960)], vec![]);
+        midi(session, vec![MidiOp::AddClip { track, clip }]);
+    };
+    edit(&mut session, other, |session| add(session, "Theirs", 50));
+    add(&mut session, "Ours", 55);
+    session.execute(Command::SetTempo(92)).unwrap();
+    (session, other)
+}
+
+fn keep_both(session: &Session, other: BranchId) -> MergePlan {
+    let mut ready = plan(session, other);
+    let (ix, conflict) = only_conflict(&ready);
+    assert!(conflict.is_separable());
+    ready.choose(ix, MergeChoice::Both).unwrap();
+    ready
+}
+
+#[test]
+fn keeping_both_puts_the_other_clip_on_a_new_track_at_the_same_beat() {
+    let gate = unit("Gate");
+    let synth = {
+        let code = |name: &[u8; 4]| u32::from_be_bytes(*name);
+        AuState::new(
+            crate::session::routing::AuKey::new(code(b"aumu"), code(b"test"), code(b"foil")),
+            "Test Synth",
+            1,
+            Arc::from([7]),
+        )
+    };
+    let (mut session, other) = competing_phrases(|session, track| {
+        let device = |session: &Session| session.channel(track).unwrap().inserts()[0];
+        route(
+            session,
+            RoutingOp::Insert {
+                channel: track,
+                index: 0,
+                unit: gate.clone(),
+            },
+        );
+        let gate = device(session);
+        session.execute(Command::Bypass(track, gate)).unwrap();
+        route(
+            session,
+            RoutingOp::SetInstrument {
+                channel: track,
+                unit: Some(synth.clone()),
+            },
+        );
+        route(
+            session,
+            RoutingOp::AddReturn {
+                source: Some(track),
+                unit: unit("Delay"),
+            },
+        );
+        set(session, Param::Gain(track), -7.);
+        session.execute(Command::Solo(track)).unwrap();
+        session.execute(Command::AddAudioTrack).unwrap();
+    });
+    let before = session.song_snapshot();
+    let ready = keep_both(&session, other);
+    assert_eq!(ready.unresolved(), 0);
+    assert!(ready.taken().is_empty());
+    reopen(ready.song());
+    apply(&mut session, merge(&ready));
+
+    let names: Vec<_> = session.channels().iter().map(Channel::name).collect();
+    assert_eq!(names[..2], ["Guitar", "Guitar (Alternate)"]);
+    let [old, new] = [0, 1].map(|ix| &session.channels()[ix]);
+    let added: Vec<_> = session
+        .clips()
+        .iter()
+        .filter(|clip| clip.channel() == new.id())
+        .collect();
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].pulse_range(), Some(7680..11520));
+    let copied = phrase(added[0]).notes()[0];
+    assert_eq!((copied.pitch, copied.start_pulse), (50, 960));
+    for clip in before.clips() {
+        assert_eq!(session.clip(clip.id()), Some(clip));
+    }
+
+    // The new track sounds like the old one without sharing its plug-ins or its solo.
+    for (old, new) in [
+        (old.inserts()[0], new.inserts()[0]),
+        (
+            old.instrument_device().unwrap(),
+            new.instrument_device().unwrap(),
+        ),
+    ] {
+        assert_ne!(old, new);
+        assert_eq!(session.au_state(old), session.au_state(new));
+    }
+    assert!(session.bypassed(new.id(), new.inserts()[0]));
+    assert_eq!(old.sends(), new.sends());
+    assert_eq!(session.value(Param::Gain(new.id())), Some(-7.));
+    assert!(session.solo(old.id()) && !session.solo(new.id()));
+
+    session.execute(Command::Undo).unwrap();
+    assert!(before.matches(&session));
+}
+
+#[test]
+fn keeping_both_needs_two_clips_and_room_for_a_track() {
+    let mut session = Session::empty();
+    let other = fork(&mut session, "Alternate");
+    edit(&mut session, other, |session| set(session, MASTER, -6.));
+    set(&mut session, MASTER, -3.);
+    let mut ready = plan(&session, other);
+    let (ix, conflict) = only_conflict(&ready);
+    assert!(!conflict.is_separable());
+    assert_eq!(
+        ready.choose(ix, MergeChoice::Both),
+        Err(VersionError::Unresolved(1))
+    );
+
+    let (session, other) = competing_phrases(|session, _| {
+        for _ in 1..MAX_SOURCE_TRACKS {
+            session.execute(Command::AddAudioTrack).unwrap();
+        }
+    });
+    let mut ready = keep_both(&session, other);
+    let (ix, conflict) = only_conflict(&ready);
+    assert_eq!(conflict.both_blocked(), Some(RestoreReason::TrackLimit));
+    assert_eq!((conflict.choice(), ready.unresolved()), (None, 1));
+    assert!(session.song_snapshot().0.channels.len() == ready.song().channels().len());
+    ready.choose(ix, MergeChoice::Incoming).unwrap();
+}
+
+#[test]
+fn keeping_both_copies_audio_with_its_crossfade_and_takes_its_time() {
+    let mut session = Session::empty();
+    add(
+        &mut session,
+        vec![source("loop.wav", 48_000, 48_000 * 8)],
+        Time::ZERO,
+        NEW_TRACK,
+    );
+    let left = session.clips()[0].id();
+    let track = session.channels()[0].id();
+    let clips = vec![left];
+    clip_edit(&mut session, Operation::Split { clips, at: at(4) });
+    let right = session.clips()[1].id();
+    let other = fork(&mut session, "Alternate");
+    let edge = |clip, edge, at| Operation::Trim { clip, edge, at };
+    edit(&mut session, other, |session| {
+        clip_edit(session, edge(left, Edge::Start, at(1)));
+        clip_edit(session, edge(right, Edge::End, at(7)));
+        clip_edit(
+            session,
+            Operation::SetCrossfade {
+                left,
+                right,
+                duration: Time::from_ticks(crate::time::TICKS_PER_SECOND / 10),
+            },
+        );
+    });
+    clip_edit(&mut session, edge(left, Edge::Start, at(2)));
+    clip_edit(&mut session, edge(right, Edge::End, at(6)));
+    session.execute(Command::SetTempo(92)).unwrap();
+
+    let mut ready = plan(&session, other);
+    decide_all(&mut ready, MergeChoice::Both);
+    reopen(ready.song());
+    apply(&mut session, merge(&ready));
+    let on = |track| -> Vec<_> {
+        let mut times: Vec<_> = session
+            .clips()
+            .iter()
+            .filter(|clip| clip.channel() == track)
+            .map(|clip| clip.time_range().unwrap())
+            .collect();
+        times.sort_unstable_by_key(|time| time.start);
+        times
+    };
+    assert_eq!(on(track), [at(2)..at(4), at(4)..at(6)]);
+    let added = session.channels()[1].id();
+    assert_eq!(on(added), [at(1)..at(4), at(4)..at(7)]);
+    let faded = |fade: &Crossfade| session.clip(fade.left).unwrap().channel() == added;
+    assert_eq!(
+        session
+            .crossfades()
+            .iter()
+            .filter(|fade| faded(fade))
+            .count(),
+        1
+    );
+}
+
 /// Whatever the history says and whichever way conflicts are decided, the song stays valid.
 #[test]
 fn every_decision_leaves_a_song_that_opens_again() {
@@ -557,6 +754,7 @@ fn every_decision_leaves_a_song_that_opens_again() {
                 revision: 0,
                 generation: 0,
                 branch: BranchId(2),
+                name: "Alternate".into(),
                 ancestors: ancestors.clone(),
                 songs: songs.map(Clone::clone),
             };
@@ -565,11 +763,20 @@ fn every_decision_leaves_a_song_that_opens_again() {
             let rows: BTreeSet<_> = fresh.units.iter().flat_map(|unit| &unit.rows).collect();
             assert_eq!(rows.len(), keys(songs[0], songs[1]).len());
 
-            for (ix, _) in fresh.conflicts() {
-                let mut one = fresh.clone();
-                one.choose(ix, MergeChoice::Incoming).unwrap();
-                reopen(one.song());
+            for (ix, conflict) in fresh.conflicts() {
+                for choice in [MergeChoice::Incoming, MergeChoice::Both] {
+                    if conflict.accepts(choice) {
+                        let mut one = fresh.clone();
+                        one.choose(ix, choice).unwrap();
+                        reopen(one.song());
+                    }
+                }
             }
+            let mut both = fresh.clone();
+            decide_all(&mut both, MergeChoice::Both);
+            assert_eq!(both.taken(), fresh.incoming());
+            reopen(both.song());
+
             let mut current = fresh.clone();
             decide_all(&mut current, MergeChoice::Current);
             assert_eq!(current.taken(), fresh.incoming());

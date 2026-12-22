@@ -6,9 +6,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::*;
-use crate::review::music::{
-    self, CcProperty, ChannelProperty, ClipProperty, MusicChange, MusicChangeKey as Key,
-    MusicChangeKind, MusicValue, NoteProperty, TakeProperty,
+use crate::{
+    review::music::{
+        self, CcProperty, ChangeSide, ChannelProperty, ClipProperty, MusicChange,
+        MusicChangeKey as Key, MusicChangeKind, MusicValue, NoteProperty, TakeProperty,
+    },
+    session::{
+        editing::{ClipEdit, Operation, Selection},
+        import::Names,
+        routing,
+    },
 };
 
 /// The newest checkpoint of each branch that a version includes. It implies all earlier ones.
@@ -73,6 +80,7 @@ pub struct MergeRequest {
     revision: u64,
     generation: u64,
     branch: BranchId,
+    name: Arc<str>,
     ancestors: Vec<SongSnapshot>,
     songs: [SongSnapshot; 2],
 }
@@ -92,6 +100,7 @@ impl Session {
             revision: self.revision,
             generation: book.generation,
             branch,
+            name: Arc::clone(&other.name),
             ancestors: book.common_ancestors([(other, &theirs), (book.current(), &ours)]),
             songs: [theirs, ours],
         })
@@ -115,6 +124,7 @@ impl MergeRequest {
             revision: self.revision,
             generation: self.generation,
             branch: self.branch,
+            name: self.name,
             units: units(&self.songs, &rows, &changed),
             rows: rows.iter().map(MusicChange::key).collect(),
             song: self.songs[1].clone(),
@@ -165,20 +175,35 @@ fn touch(row: &MusicChange, changed: &mut HashSet<Key>) {
         Key::Tempo => return,
         Key::Crossfade(..) => {}
     }
-    for side in row.before().into_iter().chain(row.after()) {
+    for side in sides(row) {
         if let Some(track) = side.track {
             changed.insert(Key::Channel(track, ChannelProperty::Presence));
         }
+        if let Some(clip) = event_clip(side) {
+            changed.insert(Key::Clip(clip, ClipProperty::Presence));
+        }
     }
-    changed.extend(event_clips(row).map(|clip| Key::Clip(clip, ClipProperty::Presence)));
 }
 
-fn event_clips(row: &MusicChange) -> impl Iterator<Item = ClipId> + '_ {
-    let sides = row.before().into_iter().chain(row.after());
-    sides.filter_map(|side| match side.value {
+fn sides(row: &MusicChange) -> impl Iterator<Item = &ChangeSide> {
+    row.before().into_iter().chain(row.after())
+}
+
+const fn event_clip(side: &ChangeSide) -> Option<ClipId> {
+    match side.value {
         MusicValue::Note { clip, .. } | MusicValue::Cc { clip, .. } => Some(clip),
         _ => None,
-    })
+    }
+}
+
+/// The clips that one side of a row describes.
+fn side_clips(key: Key, side: Option<&ChangeSide>) -> impl Iterator<Item = ClipId> {
+    let clips = side.map_or([None; 2], |side| match key {
+        Key::Clip(id, _) => [Some(id), None],
+        Key::Crossfade(left, right) => [Some(left), Some(right)],
+        _ => [event_clip(side), None],
+    });
+    clips.into_iter().flatten()
 }
 
 struct Groups(Vec<usize>);
@@ -224,11 +249,13 @@ fn units(
         let presence = |id| Key::Clip(id, ClipProperty::Presence);
         match row.key() {
             Key::Note(_, NoteProperty::Presence) | Key::Cc(_, CcProperty::Presence) => {
-                event_clips(row).map(presence).for_each(join);
+                sides(row)
+                    .filter_map(event_clip)
+                    .map(presence)
+                    .for_each(join);
             }
             Key::Clip(_, ClipProperty::Presence) | Key::Take(_, TakeProperty::Presence) => {
-                let sides = row.before().into_iter().chain(row.after());
-                sides
+                sides(row)
                     .filter_map(|side| Some(Key::Channel(side.track?, C::Presence)))
                     .for_each(join);
             }
@@ -266,14 +293,20 @@ fn units(
         });
         let (unit, sides) = &mut units[place];
         unit.rows.push(key);
-        for (side, changed) in sides.iter_mut().zip(changed) {
-            *side = *side
-                || changed.contains(&facet(key))
+        let changed = changed.each_ref().map(|changed| {
+            changed.contains(&facet(key))
                 || matches!(key, Key::Channel(id, C::Inserts | C::InsertOrder(_))
                 if one_sided_devices(songs, id).any(|device| {
                     changed.contains(&Key::Channel(id, C::InsertOrder(device)))
-                }));
+                }))
+        });
+        for (side, changed) in sides.iter_mut().zip(changed) {
+            *side |= changed;
         }
+        if changed[0] {
+            unit.copies.extend(side_clips(key, row.before()));
+        }
+        unit.has_current_clip |= side_clips(key, row.after()).next().is_some();
     }
     units
         .into_iter()
@@ -312,6 +345,8 @@ pub enum MergeChoice {
     Current,
     /// Take what the other branch has.
     Incoming,
+    /// Leave the working copy as it is and add the other branch's clips on new tracks.
+    Both,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,6 +364,10 @@ pub struct MergeConflict {
     choice: Option<MergeChoice>,
     reason: Option<RestoreReason>,
     incoming_blocked: Option<RestoreReason>,
+    both_blocked: Option<RestoreReason>,
+    /// Clips that the other branch changed, as they are there.
+    copies: BTreeSet<ClipId>,
+    has_current_clip: bool,
 }
 
 impl MergeConflict {
@@ -339,6 +378,9 @@ impl MergeConflict {
             choice: None,
             reason: None,
             incoming_blocked: None,
+            both_blocked: None,
+            copies: BTreeSet::new(),
+            has_current_clip: false,
         }
     }
 
@@ -356,6 +398,21 @@ impl MergeConflict {
     pub const fn incoming_blocked(&self) -> Option<RestoreReason> {
         self.incoming_blocked
     }
+    /// Whether both versions have clips that could play next to each other.
+    pub fn is_separable(&self) -> bool {
+        self.has_current_clip && !self.copies.is_empty()
+    }
+    pub const fn both_blocked(&self) -> Option<RestoreReason> {
+        self.both_blocked
+    }
+
+    fn accepts(&self, choice: MergeChoice) -> bool {
+        match choice {
+            MergeChoice::Current => true,
+            MergeChoice::Incoming => self.incoming_blocked.is_none(),
+            MergeChoice::Both => self.is_separable() && self.both_blocked.is_none(),
+        }
+    }
 
     fn takes_incoming(&self) -> bool {
         self.kind == Kind::Incoming || self.choice == Some(MergeChoice::Incoming)
@@ -369,10 +426,11 @@ pub struct MergePlan {
     revision: u64,
     generation: u64,
     branch: BranchId,
+    name: Arc<str>,
     songs: [SongSnapshot; 2],
     rows: Vec<Key>,
     units: Vec<MergeConflict>,
-    // Always a result of `restore::merge_rows`, or the unchanged working copy.
+    // Always checked by `restore::merge_rows` and the clip editor, or the unchanged working copy.
     song: SongSnapshot,
 }
 
@@ -431,7 +489,7 @@ impl MergePlan {
             .get_mut(conflict)
             .filter(|unit| unit.kind == Kind::Conflict)
             .ok_or(VersionError::Stale)?;
-        if choice == MergeChoice::Incoming && unit.incoming_blocked.is_some() {
+        if !unit.accepts(choice) {
             return Err(VersionError::Unresolved(1));
         }
         unit.choice = Some(choice);
@@ -450,7 +508,7 @@ impl MergePlan {
         for unit in &mut self.units {
             if unit.kind == Kind::Conflict
                 && let Some(&choice) = choices.get(&unit.rows.iter().copied().collect())
-                && (choice != MergeChoice::Incoming || unit.incoming_blocked.is_none())
+                && unit.accepts(choice)
             {
                 unit.choice = Some(choice);
             }
@@ -467,17 +525,69 @@ impl MergePlan {
         loop {
             let picked = self.taken();
             let [theirs, ours] = &self.songs;
-            if picked.is_empty() {
-                self.song = ours.clone();
-                return Ok(());
-            }
-            match restore::merge_rows(theirs, ours, &changed, &picked) {
-                Ok(song) => {
-                    self.song = song;
-                    return Ok(());
-                }
+            let merged = if picked.is_empty() {
+                Ok(ours.clone())
+            } else {
+                restore::merge_rows(theirs, ours, &changed, &picked)
+            };
+            match merged {
+                Ok(song) => match self.with_copies(song) {
+                    Ok(song) => {
+                        self.song = song;
+                        return Ok(());
+                    }
+                    Err((track, reason)) => self.refuse_copies(track, reason),
+                },
                 Err(VersionError::Blocked(issues)) => self.dispute(&issues, &picked),
                 Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn copies(&self) -> impl Iterator<Item = &Arc<Clip>> {
+        let units = self.units.iter();
+        let ids: BTreeSet<_> = units
+            .filter(|unit| unit.choice == Some(MergeChoice::Both))
+            .flat_map(|unit| &unit.copies)
+            .copied()
+            .collect();
+        let clips = self.songs[0].clips().iter();
+        clips.filter(move |clip| ids.contains(&clip.id))
+    }
+
+    /// Adds the other branch's clips where both versions stay. Clips of one track cannot
+    /// overlap each other, so they share a new track. An error names the track it is about.
+    fn with_copies(&self, song: SongSnapshot) -> Result<SongSnapshot, (ChannelId, RestoreReason)> {
+        let mut tracks = BTreeMap::<_, Vec<_>>::new();
+        for clip in self.copies() {
+            tracks.entry(clip.channel).or_default().push(clip);
+        }
+        if tracks.is_empty() {
+            return Ok(song);
+        }
+        let source = self.songs[0].open();
+        let mut draft = song.open();
+        let mut names = Names::new(draft.channels.iter().map(Channel::shared_name));
+        for channel in self.songs[0].channels() {
+            let Some(clips) = tracks.get(&channel.id) else {
+                continue;
+            };
+            let name = names.reserve(format!("{} ({})", channel.name, self.name).into());
+            let track = copy_track(&source, &mut draft, channel, name)
+                .map_err(|_| (channel.id, RestoreReason::TrackLimit))?;
+            copy_clips(&source, &mut draft, clips, track)
+                .map_err(|_| (channel.id, RestoreReason::TimeRange))?;
+        }
+        Ok(draft.song_snapshot())
+    }
+
+    fn refuse_copies(&mut self, track: ChannelId, reason: RestoreReason) {
+        let clips = self.copies().filter(|clip| clip.channel == track);
+        let clips: BTreeSet<_> = clips.map(|clip| clip.id).collect();
+        for unit in &mut self.units {
+            if unit.choice == Some(MergeChoice::Both) && !unit.copies.is_disjoint(&clips) {
+                unit.both_blocked = Some(reason);
+                unit.choice = None;
             }
         }
     }
@@ -527,7 +637,10 @@ impl MergePlan {
         for (ix, unit) in std::mem::take(&mut self.units).into_iter().enumerate() {
             let first = groups.first(ix);
             if let Some(&place) = places.get(&first) {
-                joined[place].rows.extend(unit.rows);
+                let whole = &mut joined[place];
+                whole.rows.extend(unit.rows);
+                whole.copies.extend(unit.copies);
+                whole.has_current_clip |= unit.has_current_clip;
                 continue;
             }
             places.insert(first, joined.len());
@@ -535,6 +648,8 @@ impl MergePlan {
                 Some(reason) => MergeConflict {
                     rows: unit.rows,
                     reason: Some(reason),
+                    copies: unit.copies,
+                    has_current_clip: unit.has_current_clip,
                     ..MergeConflict::new()
                 },
                 None => unit,
@@ -567,7 +682,6 @@ impl MergePlan {
         let other = book
             .branch(self.branch)
             .ok_or(VersionError::MissingBranch)?;
-        let name = Arc::clone(&other.name);
         let source = book
             .newest_checkpoint(self.branch)
             .or_else(|| book.checkpoint(other.base?))
@@ -596,9 +710,116 @@ impl MergePlan {
         }));
         book.high_water = book.high_water.max(song.0.counters);
         book.add_safety(session, VersionReason::BeforeMerge, before)?;
-        book.add_checkpoint(book.active, name, VersionReason::Merge, song.clone())?;
+        book.add_checkpoint(
+            book.active,
+            Arc::clone(&self.name),
+            VersionReason::Merge,
+            song.clone(),
+        )?;
         Ok(song)
     }
+}
+
+/// Adds a track that sounds like `old`, next to it if it is still there. Solo stays behind,
+/// because it would silence the rest of the song.
+fn copy_track(
+    source: &Session,
+    draft: &mut Session,
+    old: &Channel,
+    name: Arc<str>,
+) -> Result<ChannelId, EditError> {
+    let mut channel = draft.prepare_audio_track()?;
+    let id = channel.id;
+    draft.init_track_values(&channel);
+    let from = &source.mix;
+    let mix = Arc::make_mut(&mut draft.mix);
+    let mut copy_unit = |device| {
+        let DeviceId::AudioUnit(unit) = device else {
+            return device;
+        };
+        let new = routing::next_id(&draft.channels, mix);
+        if let Some(state) = from.units.get(&unit) {
+            mix.units.insert(new, state.clone());
+        }
+        let new = DeviceId::AudioUnit(new);
+        if from.bypassed.contains(&(old.id, device)) {
+            mix.bypassed.insert((id, new));
+        }
+        new
+    };
+    channel.name = name;
+    channel.inserts = old.inserts.iter().copied().map(&mut copy_unit).collect();
+    channel.instrument = old.instrument.clone().map(|instrument| match instrument {
+        Instrument::AudioUnit { id, name } => match copy_unit(DeviceId::AudioUnit(id)) {
+            DeviceId::AudioUnit(id) => Instrument::AudioUnit { id, name },
+            _ => unreachable!("an Audio Unit stays one"),
+        },
+        built_in => built_in,
+    });
+    for (old, new) in [
+        (Param::Gain(old.id), Param::Gain(id)),
+        (Param::Pan(old.id), Param::Pan(id)),
+    ] {
+        if let Some(&value) = from.values.get(&old) {
+            mix.values.insert(new, value);
+        }
+        if let Some(envelope) = from.envelopes.get(&old) {
+            mix.envelopes.insert(new, envelope.clone());
+        }
+    }
+    if from.muted.contains(&old.id) {
+        mix.muted.insert(id);
+    }
+    let returns: BTreeSet<_> = draft.channels.iter().map(Channel::id).collect();
+    channel.sends = old
+        .sends
+        .iter()
+        .copied()
+        .filter(|(target, _)| returns.contains(target))
+        .collect();
+    for &(target, _) in channel.sends.iter() {
+        let value = |param| from.values.get(&param).copied();
+        if let (Some(level), Some(pan), Some(mode)) = (
+            value(Param::Send(old.id, target)),
+            value(Param::SendPan(old.id, target)),
+            from.send_mode(old.id, target),
+        ) {
+            mix.set_send(id, target, level, pan, mode);
+        }
+    }
+    let at = draft
+        .channels
+        .iter()
+        .position(|channel| channel.id == old.id)
+        .map_or(draft.source_count(), |ix| ix + 1);
+    Arc::make_mut(&mut draft.channels).insert(at, channel);
+    Ok(id)
+}
+
+/// Notes keep their beats and audio its time, as everywhere when the tempos differ.
+fn copy_clips(
+    source: &Session,
+    draft: &mut Session,
+    clips: &[&Arc<Clip>],
+    track: ChannelId,
+) -> Result<(), EditError> {
+    let start = |clip: &Clip| clip.time_range().map(|time| time.start);
+    let first = clips.iter().min_by_key(|clip| start(clip));
+    let first = first.ok_or(EditError::EmptySelection)?;
+    let at = match first.pulse_range() {
+        Some(pulses) => draft.tempo.time_at_pulse(pulses.start).ok(),
+        None => start(first),
+    };
+    let ids = clips.iter().map(|clip| clip.id).collect();
+    let mut content = source.copy_clips(&Selection::Clips(ids))?;
+    passage::bring_recordings(source, draft, &mut content);
+    content.adopt(draft);
+    let paste = Operation::Paste {
+        content: Arc::new(content),
+        at: at.ok_or(EditError::ClipBounds)?,
+        track,
+    };
+    draft.execute(Command::EditClips(ClipEdit::new(draft, paste)))
 }
 
 #[cfg(test)]

@@ -132,8 +132,9 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.comparison.filter.value.is_empty()
-            || !self.music_history_open()
+        let filter = &self.comparison.filter;
+        if filter.value.is_empty()
+            || !filter.input.focus_handle(cx).is_rendered(window)
             || !self.comparison.music_focus.contains_focused(window, cx)
         {
             return false;

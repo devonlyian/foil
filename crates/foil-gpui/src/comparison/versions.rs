@@ -37,7 +37,7 @@ pub(super) struct VersionHistory {
     checkpoint: Option<CheckpointId>,
     scroll: UniformListScrollHandle,
     list_focus: FocusHandle,
-    branch_focus: FocusHandle,
+    pub(super) branch_focus: FocusHandle,
     checkpoint_focus: FocusHandle,
     new_branch_focus: FocusHandle,
     restore_focus: FocusHandle,
@@ -46,6 +46,7 @@ pub(super) struct VersionHistory {
     compare_branch_focus: FocusHandle,
     pub(super) restore_changes_focus: FocusHandle,
     pub(super) passage_focus: FocusHandle,
+    pub(super) merge_focus: FocusHandle,
     trap: FocusHandle,
     input: Entity<InputState>,
     dialog: Option<VersionDialog>,
@@ -136,6 +137,7 @@ impl VersionHistory {
             compare_branch_focus: cx.focus_handle().tab_stop(true),
             restore_changes_focus: cx.focus_handle().tab_stop(true),
             passage_focus: cx.focus_handle().tab_stop(true),
+            merge_focus: cx.focus_handle().tab_stop(true),
             trap: cx.focus_handle(),
             input,
             dialog: None,
@@ -186,6 +188,7 @@ impl FoilApp {
     }
 
     pub(crate) fn version_failed(&mut self, error: Notice, cx: &mut Context<Self>) {
+        self.merge_failed();
         if let Some(dialog) = &mut self.comparison.versions.dialog {
             dialog.error = Some(error);
         } else {
@@ -213,6 +216,7 @@ impl FoilApp {
                 music.preview = music::RestorePreview::Off;
             }
         }
+        self.merge_succeeded(window, cx);
         self.dismiss_version_dialog(window, cx);
     }
 
@@ -497,6 +501,7 @@ impl FoilApp {
                                 .on_click(cx.listener(move |app, _, w, cx| {
                                     app.compare_history(
                                         music::HistorySource::Branch(selected_branch),
+                                        false,
                                         w,
                                         cx,
                                     );
@@ -539,7 +544,18 @@ impl FoilApp {
                                     cx,
                                 )
                             })),
-                    ),
+                    )
+                    .when(branch.working().is_some(), |row| {
+                        row.child(
+                            button("history-merge", music_copy::MERGE_MENU.text(cx))
+                                .outline()
+                                .track_focus(&ui.merge_focus)
+                                .disabled(blocked.is_some())
+                                .on_click(cx.listener(move |app, _, w, cx| {
+                                    app.request_merge(selected_branch, w, cx)
+                                })),
+                        )
+                    }),
             )
             .child({
                 let status = blocked.map_or_else(
@@ -578,6 +594,7 @@ impl FoilApp {
                                 if let Some(id) = checkpoint {
                                     app.compare_history(
                                         music::HistorySource::Checkpoint(id),
+                                        false,
                                         w,
                                         cx,
                                     );
@@ -673,7 +690,16 @@ impl FoilApp {
         let branch = book
             .branch(item.branch())
             .map_or("", |branch| branch.name());
-        let parent = h::checkpoint_parent(locale, item.parent().and_then(|id| book.checkpoint(id)));
+        let merged = book.merge_parents(id);
+        let merged = merged.iter().filter_map(|&id| {
+            let branch = book.checkpoint(id)?.branch();
+            Some(book.branch(branch)?.name())
+        });
+        let parent = h::checkpoint_parents(
+            locale,
+            item.parent().and_then(|id| book.checkpoint(id)),
+            merged,
+        );
         let time = i64::try_from(item.created_at_ms())
             .ok()
             .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())

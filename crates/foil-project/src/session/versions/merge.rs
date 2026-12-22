@@ -472,6 +472,12 @@ impl MergePlan {
             .filter(|(_, unit)| unit.kind == Kind::Conflict)
     }
 
+    pub fn conflict(&self, number: usize) -> Option<&MergeConflict> {
+        self.units
+            .get(number)
+            .filter(|unit| unit.kind == Kind::Conflict)
+    }
+
     pub fn unresolved(&self) -> usize {
         self.conflicts()
             .filter(|(_, conflict)| conflict.choice.is_none())

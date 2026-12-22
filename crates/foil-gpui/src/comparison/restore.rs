@@ -122,7 +122,7 @@ fn clip_name(songs: &[SongSnapshot; 2], id: ClipId) -> &str {
         .map_or("—", |clip| clip.name())
 }
 
-fn reason(locale: Locale, reason: RestoreReason, songs: &[SongSnapshot; 2]) -> String {
+pub(super) fn reason(locale: Locale, reason: RestoreReason, songs: &[SongSnapshot; 2]) -> String {
     use RestoreReason as R;
     let track = |id| track_name(songs, id);
     let clip = |id| clip_name(songs, id);
@@ -251,6 +251,10 @@ impl FoilApp {
         else {
             return;
         };
+        if music.merge.is_some() {
+            self.show_merge_result(cx);
+            return;
+        }
         let preview = if music.is_loading() {
             RestorePreview::Waiting
         } else if music.picked().is_empty() {

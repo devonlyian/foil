@@ -5,8 +5,10 @@ use uuid::Uuid;
 
 use super::{media::MediaChanges, storage::ProjectFile, *};
 
+mod passage;
 mod restore;
 
+pub use passage::{Passage, PassageError, PassagePlacement};
 pub use restore::{ChangeSelection, RestoreIssue, RestoreReason, RestoreSource};
 
 pub(super) const MAIN_BRANCH: &str = "main";
@@ -69,6 +71,8 @@ pub enum VersionOp {
     Restore(CheckpointId),
     /// Restores only the selected differences, as one edit.
     RestoreChanges(ChangeSelection),
+    /// Replaces bars on chosen tracks with bars from another version, as one edit.
+    BringPassage(Passage),
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -89,6 +93,8 @@ pub enum VersionError {
     Exhausted,
     #[error("The selected changes depend on or conflict with changes that are not selected")]
     Blocked(Vec<RestoreIssue>),
+    #[error(transparent)]
+    Passage(#[from] PassageError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,10 +274,18 @@ impl SongSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreScope {
+    Song,
+    /// The number of selected differences.
+    Changes(usize),
+    Passage,
+}
+
 #[derive(Debug, Clone)]
 pub struct RestoreDelta {
     source: RestoreSource,
-    changes: Option<usize>,
+    scope: RestoreScope,
     before: SongSnapshot,
     after: SongSnapshot,
 }
@@ -280,9 +294,8 @@ impl RestoreDelta {
     pub const fn source(&self) -> RestoreSource {
         self.source
     }
-    /// The number of selected differences, or `None` for the whole song.
-    pub const fn changes(&self) -> Option<usize> {
-        self.changes
+    pub const fn scope(&self) -> RestoreScope {
+        self.scope
     }
     pub fn tempo(&self) -> (TempoMap, TempoMap) {
         (*self.before.tempo(), *self.after.tempo())
@@ -462,6 +475,18 @@ impl VersionBook {
             .binary_search_by_key(&id, Checkpoint::id)
             .ok()
             .map(|ix| &self.checkpoints[ix])
+    }
+    fn song(&self, source: RestoreSource) -> Result<&SongSnapshot, VersionError> {
+        match source {
+            RestoreSource::Checkpoint(id) => self
+                .checkpoint(id)
+                .map(Checkpoint::song)
+                .ok_or(VersionError::MissingCheckpoint),
+            RestoreSource::Branch(id) => self
+                .branch(id)
+                .and_then(Branch::working)
+                .ok_or(VersionError::MissingBranch),
+        }
     }
     pub fn current(&self) -> &Branch {
         self.branch(self.active).expect("the active branch exists")
@@ -836,6 +861,7 @@ impl Session {
         let mut kind = TransitionKind::Book;
         let mut explicit = false;
         let mut switch_to = None;
+        let mut restore = None;
         match op {
             VersionOp::Checkpoint { label, reason } => {
                 let label = name(&label)?;
@@ -915,44 +941,43 @@ impl Session {
             VersionOp::Switch(id) if id != book.active => switch_to = Some(id),
             VersionOp::Switch(_) => {}
             VersionOp::Restore(id) => {
-                let checkpoint = book.checkpoint(id).ok_or(VersionError::MissingCheckpoint)?;
-                if !checkpoint.song.matches(self) {
-                    song = checkpoint.song.clone();
-                    book.add_safety(self, VersionReason::BeforeRestore, &before)?;
-                    kind = TransitionKind::Restore(Arc::new(RestoreDelta {
-                        source: RestoreSource::Checkpoint(id),
-                        changes: None,
-                        before: before.clone(),
-                        after: song.clone(),
-                    }));
-                }
+                let source = RestoreSource::Checkpoint(id);
+                restore = Some((book.song(source)?.clone(), source, RestoreScope::Song));
             }
             VersionOp::RestoreChanges(selection) => {
                 if (selection.origin, selection.revision) != (self.origin, self.revision) {
                     return Err(VersionError::Stale);
                 }
-                let source = match selection.source {
-                    RestoreSource::Checkpoint(id) => book
-                        .checkpoint(id)
-                        .map(Checkpoint::song)
-                        .ok_or(VersionError::MissingCheckpoint)?,
-                    RestoreSource::Branch(id) => book
-                        .branch(id)
-                        .and_then(Branch::working)
-                        .ok_or(VersionError::MissingBranch)?,
-                };
-                let restored = restore::merge(source, &before, &selection.changes)?;
-                if !restored.matches(self) {
-                    song = restored;
-                    book.add_safety(self, VersionReason::BeforeRestore, &before)?;
-                    kind = TransitionKind::Restore(Arc::new(RestoreDelta {
-                        source: selection.source,
-                        changes: Some(selection.changes.len()),
-                        before: before.clone(),
-                        after: song.clone(),
-                    }));
-                }
+                let source = book.song(selection.source)?;
+                restore = Some((
+                    restore::merge(source, &before, &selection.changes)?,
+                    selection.source,
+                    RestoreScope::Changes(selection.changes.len()),
+                ));
             }
+            VersionOp::BringPassage(passage) => {
+                if (passage.origin, passage.revision) != (self.origin, self.revision) {
+                    return Err(VersionError::Stale);
+                }
+                let source = book.song(passage.source)?;
+                restore = Some((
+                    passage.bring(source, &before)?,
+                    passage.source,
+                    RestoreScope::Passage,
+                ));
+            }
+        }
+        if let Some((after, source, scope)) = restore
+            && !after.matches(self)
+        {
+            song = after.clone();
+            book.add_safety(self, VersionReason::BeforeRestore, &before)?;
+            kind = TransitionKind::Restore(Arc::new(RestoreDelta {
+                source,
+                scope,
+                before: before.clone(),
+                after,
+            }));
         }
         if let Some(id) = switch_to {
             let incoming = book.branch_index(id).ok_or(VersionError::MissingBranch)?;

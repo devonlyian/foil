@@ -9,7 +9,10 @@ use foil_project::{
         Channel, ChannelId, ClipId, DeviceId, Param, Session,
         editing::ClipAction,
         routing::RoutingAction,
-        versions::{Branch, Checkpoint, RestoreSource, VersionError, VersionReason},
+        versions::{
+            Branch, Checkpoint, PassageError, RestoreScope, RestoreSource, VersionError,
+            VersionReason,
+        },
     },
 };
 
@@ -94,6 +97,24 @@ pub(crate) fn version_error(error: VersionError) -> Notice {
             "This project has reached its version limit.",
             "이 프로젝트의 버전 한도에 도달했습니다.",
         ),
+        VersionError::Passage(error) => match error {
+            PassageError::Empty => Message::new(
+                "Choose at least one track and one bar.",
+                "트랙과 마디를 하나 이상 선택하세요.",
+            ),
+            PassageError::Track(_) => Message::new(
+                "A chosen track is missing from one of the versions. Restore the track first.",
+                "선택한 트랙이 한쪽 버전에 없습니다. 먼저 트랙을 복원하세요.",
+            ),
+            PassageError::Automation(_) => Message::new(
+                "The automation outside these bars can’t be kept exactly. Bring the bars without automation or choose bars that start and end at automation points.",
+                "이 마디 밖의 자동화를 그대로 유지할 수 없습니다. 자동화 없이 가져오거나 자동화 점에서 시작하고 끝나는 마디를 선택하세요.",
+            ),
+            PassageError::Position => Message::new(
+                "These bars don’t fit in the song.",
+                "이 마디를 곡에 놓을 수 없습니다.",
+            ),
+        },
         VersionError::Blocked(_) => Message::new(
             "The selected changes depend on or conflict with changes you didn’t select.",
             "선택한 변경이 선택하지 않은 다른 변경에 의존하거나 충돌합니다.",
@@ -417,18 +438,25 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 RestoreSource::Branch(id) => (versions.branch(id).map(Branch::name), id.get()),
             };
             let label = label.map_or_else(|| Cow::Owned(format!("#{id}")), Cow::Borrowed);
-            match delta.changes() {
-                None => sentence!(locale, "Restore {label}", "{label} 복원"),
-                Some(1) => sentence!(
+            match delta.scope() {
+                RestoreScope::Song => sentence!(locale, "Restore {label}", "{label} 복원"),
+                RestoreScope::Changes(1) => sentence!(
                     locale,
                     "Restore 1 change from {label}",
                     "{label}에서 변경 1개 복원"
                 ),
-                Some(count) => sentence!(
+                RestoreScope::Changes(count) => sentence!(
                     locale,
                     "Restore {count} changes from {label}",
                     "{label}에서 변경 {count}개 복원"
                 ),
+                RestoreScope::Passage => {
+                    sentence!(
+                        locale,
+                        "Bring bars from {label}",
+                        "{label}에서 마디 가져오기"
+                    )
+                }
             }
         }
         Edit::Tempo(delta) => {

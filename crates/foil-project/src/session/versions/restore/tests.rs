@@ -178,7 +178,7 @@ fn two_separate_changes_return_in_one_undo_step_without_touching_later_work() {
     assert!(matches!(
         session.history().past().last(),
         Some(Edit::Restore(delta))
-            if delta.changes() == Some(2) && delta.source() == RestoreSource::Checkpoint(base)
+            if delta.scope() == RestoreScope::Changes(2) && delta.source() == RestoreSource::Checkpoint(base)
     ));
     let safety = session.versions().checkpoints().next_back().unwrap();
     assert_eq!(safety.reason(), VersionReason::BeforeRestore);

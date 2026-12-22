@@ -134,6 +134,79 @@ impl Envelope {
     }
 }
 
+/// What a parameter plays: an enabled curve, or its base value.
+#[derive(Clone, Copy)]
+pub(super) struct Curve<'a> {
+    pub(super) points: &'a [AutomationPoint],
+    pub(super) base: f32,
+}
+
+impl Curve<'_> {
+    /// The value and outgoing shape at `pulse`, if splitting there leaves both sides unchanged.
+    fn cut(self, pulse: u64) -> Option<AutomationPoint> {
+        let flat = |value| Some(AutomationPoint::new(pulse, value, Interpolation::Linear));
+        let after = self.points.partition_point(|point| point.pulse <= pulse);
+        let Some(left) = after.checked_sub(1).map(|ix| self.points[ix]) else {
+            return flat(self.points.first().map_or(self.base, |point| point.value));
+        };
+        if left.pulse == pulse {
+            return Some(left);
+        }
+        match self.points.get(after) {
+            None => flat(left.value),
+            Some(right) if left.value == right.value => flat(left.value),
+            Some(right) if left.interpolation == Interpolation::Linear => {
+                flat(left.interpolate(*right, pulse as f64))
+            }
+            Some(_) => None,
+        }
+    }
+}
+
+/// Plays `source` over `from` at `at` in `target`. The value steps within one pulse of each
+/// boundary, and the target keeps its curve everywhere else. Fails if a boundary would cut
+/// through a shape that no point can reproduce.
+pub(super) fn splice(
+    param: Param,
+    target: Curve<'_>,
+    source: Curve<'_>,
+    from: Range<u64>,
+    at: u64,
+    tempo: TempoMap,
+) -> Result<Envelope, EditError> {
+    let cut = |curve: Curve<'_>, pulse| curve.cut(pulse).ok_or(EditError::Invalid);
+    let last = from
+        .end
+        .checked_sub(1)
+        .filter(|&last| last >= from.start)
+        .ok_or(EditError::Invalid)?;
+    let end = at
+        .checked_add(from.end - from.start)
+        .ok_or(EditError::Invalid)?;
+    let mut points = Vec::with_capacity(target.points.len() + source.points.len() + 4);
+    if let Some(before) = at.checked_sub(1) {
+        points.extend(target.points.iter().filter(|point| point.pulse < before));
+        points.push(cut(target, before)?);
+    }
+    let mut inside = vec![cut(source, from.start)?];
+    inside.extend(
+        source
+            .points
+            .iter()
+            .filter(|point| from.start < point.pulse && point.pulse < last),
+    );
+    if last > from.start {
+        inside.push(cut(source, last)?);
+    }
+    points.extend(inside.into_iter().map(|point| AutomationPoint {
+        pulse: point.pulse - from.start + at,
+        ..point
+    }));
+    points.push(cut(target, end)?);
+    points.extend(target.points.iter().filter(|point| point.pulse > end));
+    Envelope::from_points(param, true, points, tempo)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum AutomationOp {
     Insert(AutomationPoint),

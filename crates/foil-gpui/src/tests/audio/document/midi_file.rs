@@ -34,6 +34,7 @@ async fn midi_file_menu_cancel_and_drop_commit_one_undo(cx: &mut TestAppContext)
     });
     act(cx, h, |w, cx| {
         seek_ruler_beat(w, cx, &view, 4.);
+        assert_eq!(view.read(cx).transport.beat, 4.);
         let at = ruler_at(w, beat_fraction(&view, cx, 4.));
         drop_files(w, cx, at, vec![path]);
     });
@@ -43,8 +44,11 @@ async fn midi_file_menu_cancel_and_drop_commit_one_undo(cx: &mut TestAppContext)
     .await;
     act(cx, h, |w, cx| w.click("confirm-midi-import", cx));
     cx.update(|cx| {
-        let session = &view.read(cx).session;
+        let app = view.read(cx);
+        let session = &app.session;
         assert_eq!(session.tempo().bpm(), 92);
+        // The playhead keeps its time, 2 s, not its beat, when the song adopts the file tempo.
+        assert!((app.transport.beat - 4. * 92. / 120.).abs() < 1e-8);
         assert_eq!(session.history().past().len(), 1);
         let clip = &session.clips()[0];
         assert_eq!(clip.pulse_range(), Some(3840..3936));
@@ -54,9 +58,14 @@ async fn midi_file_menu_cancel_and_drop_commit_one_undo(cx: &mut TestAppContext)
     });
     act(cx, h, |w, cx| w.press(UNDO, cx));
     cx.update(|cx| {
-        let session = &view.read(cx).session;
+        let app = view.read(cx);
+        let session = &app.session;
         assert_eq!(session.tempo().bpm(), 120);
         assert!(session.clips().is_empty());
+        assert!(session.history().past().is_empty());
+        assert_eq!(session.history().future().len(), 1);
+        // Undo does not restore the playhead: it is clamped to the end of the now empty song.
+        assert_eq!(app.transport.beat, 0.);
     });
 }
 

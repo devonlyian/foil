@@ -1009,27 +1009,28 @@ fn device_mix(
     }
 }
 
-/// The playback mix without a device callback.
+/// The playback mix without a device callback. Its per-channel state is boxed because
+/// moving it through results by value can overflow the small stack of a worker thread.
 pub(crate) struct OfflineMix {
-    mixing: Mixing,
-    meter: MeterFrame,
+    mixing: Box<Mixing>,
+    meter: Box<MeterFrame>,
     routing: Option<Box<RoutedMix>>,
 }
 
 impl OfflineMix {
     pub fn new(rate_hz: u32, plan: &MixState) -> Result<Self, String> {
         Ok(Self {
-            mixing: Mixing::new(rate_hz),
+            mixing: Box::new(Mixing::new(rate_hz)),
             routing: RoutedMix::prepare(
                 &plan.routing,
                 crate::routing::Processing::offline(rate_hz),
                 &crate::au::Cancellation::default(),
             )?,
-            meter: MeterFrame {
+            meter: Box::new(MeterFrame {
                 return_count: plan.routing.returns.len(),
                 serial: 1,
                 ..MeterFrame::default()
-            },
+            }),
         })
     }
 
@@ -1296,8 +1297,8 @@ impl EffectGraphs {
 
     pub(crate) fn prime(&mut self, page: &Page, rate_hz: u32, wanted: impl Fn() -> bool) -> bool {
         let mut mix = OfflineMix {
-            mixing: Mixing::new(rate_hz),
-            meter: MeterFrame::default(),
+            mixing: Box::new(Mixing::new(rate_hz)),
+            meter: Box::default(),
             routing: self.playback.take(),
         };
         let mut scratch = [[0.; 2]; BLOCK_FRAMES];

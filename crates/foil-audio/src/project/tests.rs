@@ -23,6 +23,19 @@ use crate::{
 
 pub(crate) const RATE_HZ: u32 = 48_000;
 
+/// Runs offline work with half of the 512 KiB stack that macOS gives a worker thread.
+/// An overflow aborts the whole test process.
+pub(crate) fn on_half_a_worker_stack(work: impl FnOnce() + std::marker::Send) {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn_scoped(scope, work)
+            .unwrap()
+            .join()
+            .unwrap();
+    });
+}
+
 pub(crate) fn time(frames: u64) -> Time {
     Time::from_frames(frames, RATE_HZ).unwrap()
 }

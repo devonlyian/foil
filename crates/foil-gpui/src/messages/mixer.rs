@@ -22,6 +22,9 @@ catalog! { "mixer":
     pub(crate) const SIDECHAIN = "Sidechain", "사이드체인";
     pub(crate) const SIDECHAIN_NONE = "None", "없음";
     pub(crate) const MISSING_SOURCE = "Missing source", "소스 없음";
+    pub(crate) const SIDECHAIN_HELP =
+        "Choose the channel that triggers this effect.",
+        "이 이펙트를 트리거할 채널을 선택합니다.";
     pub(crate) const MASTER = "Master", "마스터";
     pub(crate) const GROUP = "Group", "그룹";
     pub(crate) const NEW_GROUP = "New group…", "새 그룹…";

@@ -251,6 +251,9 @@ impl EffectWindow {
             )
         };
         let meter = self.dynamics_meter(p, locale);
+        let sidechain = (self.effect == BuiltInEffect::Compressor)
+            .then(|| self.sidechain_menu("dynamics-sidechain", cx))
+            .flatten();
         let quality = (self.effect == BuiltInEffect::Limiter)
             .then(|| self.limiter_quality(device, locale, cx));
         let (quality, warning) = match quality {
@@ -287,7 +290,13 @@ impl EffectWindow {
                     .py_2()
                     .border_b_1()
                     .border_color(p.hairline)
-                    .child(row().gap_4().children(bypass).children(quality))
+                    .child(
+                        row()
+                            .gap_4()
+                            .children(bypass)
+                            .children(sidechain)
+                            .children(quality),
+                    )
                     .when(warning, |header| {
                         let text = m::STANDARD_QUALITY_WARNING.in_locale(locale);
                         header.child(

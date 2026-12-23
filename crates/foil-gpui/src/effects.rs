@@ -4,6 +4,7 @@
 mod dynamics;
 mod equalizer;
 mod graph;
+mod sidechain;
 mod spectrum;
 
 use crate::{

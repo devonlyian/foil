@@ -366,6 +366,7 @@ impl EffectWindow {
                     })),
             )
             .children(self.eq_compare(cx))
+            .children(self.sidechain_menu("eq-sidechain", cx))
             .children(output.map(|output| output.ml_auto().w(unit(260.))))
     }
 

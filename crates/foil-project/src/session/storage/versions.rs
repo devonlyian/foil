@@ -704,6 +704,14 @@ impl VersionWire {
         })
     }
 
+    pub(super) fn has_vst3(&self) -> bool {
+        self.objects.values().any(|object| match object {
+            Object::Track(track) => track.has_vst3(),
+            Object::Fx(fx) => fx.has_vst3(),
+            _ => false,
+        })
+    }
+
     pub(super) fn has_plugin_automation(&self) -> bool {
         self.objects.values().any(|object| match object {
             Object::Track(track) => track.has_plugin_automation(),

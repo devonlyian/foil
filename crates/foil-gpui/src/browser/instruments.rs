@@ -1091,12 +1091,14 @@ impl FoilApp {
                 PluginKey::AudioUnit { version, .. } => {
                     copy::instrument_version(Locale::get(cx), &entry.maker, *version).into()
                 }
-                PluginKey::Clap { version, .. } => [entry.maker.as_str(), version.as_ref()]
-                    .into_iter()
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" · ")
-                    .into(),
+                PluginKey::Clap { version, .. } | PluginKey::Vst3 { version, .. } => {
+                    [entry.maker.as_str(), version.as_ref()]
+                        .into_iter()
+                        .filter(|part| !part.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                        .into()
+                }
             }),
             (None, Some(None)) => Some(copy::BUILT_IN.text(cx).into()),
             _ => None,
@@ -1187,7 +1189,7 @@ impl FoilApp {
         )
     }
 
-    /// CLAP plug-ins offer their presets only in their own window.
+    /// CLAP and VST3 plug-ins offer their presets only in their own window.
     pub(crate) fn has_factory_presets(&self, device: DeviceId) -> bool {
         self.session.plugin_state(device).is_some_and(|unit| {
             matches!(unit.key(), PluginKey::AudioUnit { .. }) && plugin::supported(unit.key())

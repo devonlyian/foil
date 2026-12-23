@@ -46,6 +46,7 @@ struct ReturnEntry {
 enum InsertEntry {
     AudioUnit(UnitInsertEntry),
     Clap(ClapInsertEntry),
+    Vst3(Vst3InsertEntry),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -70,6 +71,20 @@ struct ClapInsertEntry {
     channel: ChannelRef,
     id: Uuid,
     plugin: String,
+    version: String,
+    name: String,
+    state_base64: EncodedState,
+    bypassed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    own_values: Vec<(u64, f64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Vst3InsertEntry {
+    channel: ChannelRef,
+    id: Uuid,
+    vst3_class: ClassText,
     version: String,
     name: String,
     state_base64: EncodedState,
@@ -207,6 +222,16 @@ impl FxWire {
                         bypassed,
                         own_values,
                     }),
+                    PluginKey::Vst3 { class, version, .. } => InsertEntry::Vst3(Vst3InsertEntry {
+                        channel: reference,
+                        id: uuid,
+                        vst3_class: ClassText(*class),
+                        version: version.as_ref().to_owned(),
+                        name,
+                        state_base64,
+                        bypassed,
+                        own_values,
+                    }),
                 });
             }
         }
@@ -223,11 +248,18 @@ impl FxWire {
             .any(|entry| matches!(entry, InsertEntry::Clap(_)))
     }
 
+    pub(super) fn has_vst3(&self) -> bool {
+        self.inserts
+            .iter()
+            .any(|entry| matches!(entry, InsertEntry::Vst3(_)))
+    }
+
     pub(super) fn has_own_values(&self) -> bool {
         self.inserts.iter().any(|entry| {
             !match entry {
                 InsertEntry::AudioUnit(entry) => &entry.own_values,
                 InsertEntry::Clap(entry) => &entry.own_values,
+                InsertEntry::Vst3(entry) => &entry.own_values,
             }
             .is_empty()
         })
@@ -304,6 +336,20 @@ impl FxWire {
                     entry.own_values,
                     entry.bypassed,
                     "invalid CLAP insert",
+                ),
+                InsertEntry::Vst3(entry) => (
+                    entry.channel.id(),
+                    entry.id,
+                    PluginKey::Vst3 {
+                        class: entry.vst3_class.0,
+                        version: entry.version.into(),
+                        instrument: false,
+                    },
+                    entry.name,
+                    entry.state_base64,
+                    entry.own_values,
+                    entry.bypassed,
+                    "invalid VST3 insert",
                 ),
             };
             if !indices.contains_key(&channel) || !add_id(ids, id) {

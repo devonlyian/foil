@@ -1,7 +1,7 @@
 use super::*;
 use crate::browser::{EffectDestination, EffectDrag};
 use foil_audio::{EffectFailureKind, EffectSlotState, EffectSlotStatus, plugin};
-use foil_project::session::routing::{PluginKey, RoutingOp};
+use foil_project::session::routing::RoutingOp;
 use gpui_kit::component::menu::PopupMenu;
 
 const SLOT_MENU: &str = "FoilAuSlot";
@@ -199,7 +199,7 @@ impl FoilApp {
     /// The sound may differ from when the song was saved.
     fn describe_version(&self, detail: &mut String, slot: &EffectSlotStatus, cx: &App) {
         let unit = self.session.plugin_state(slot.device);
-        if let Some(PluginKey::Clap { version, .. }) = unit.map(|unit| unit.key())
+        if let Some(version) = unit.and_then(|unit| unit.key().saved_version())
             && let Some(installed) = &slot.installed_version
             && differ(version, installed)
         {

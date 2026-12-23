@@ -24,6 +24,7 @@ catalog! { "browser":
     pub(crate) const BUILT_IN = "Built-in", "내장";
     pub(crate) const AUDIO_UNIT = "Audio Unit", "Audio Unit";
     pub(crate) const CLAP = "CLAP", "CLAP";
+    pub(crate) const VST3 = "VST3", "VST3";
     pub(crate) const RESCAN_INSTRUMENTS = "Rescan", "다시 검색";
     pub(crate) const SCANNING_INSTRUMENTS = "Scanning instruments…", "악기 검색 중…";
     pub(crate) const NO_AU_INSTRUMENTS =

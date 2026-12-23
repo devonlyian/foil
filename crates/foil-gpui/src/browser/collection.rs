@@ -261,6 +261,9 @@ impl Catalogue {
                             (Kind::Plugin(PluginKey::Clap { .. }), _) => {
                                 ("browser-group-type-clap", copy::CLAP)
                             }
+                            (Kind::Plugin(PluginKey::Vst3 { .. }), _) => {
+                                ("browser-group-type-vst3", copy::VST3)
+                            }
                             (_, BrowserTab::Instruments) => {
                                 ("browser-group-song-instruments", copy::SONG_INSTRUMENTS)
                             }

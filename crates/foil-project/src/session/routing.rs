@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, str::FromStr};
 
 use super::*;
 
@@ -7,7 +7,7 @@ pub const MAX_FX_RETURNS: usize = MAX_SOURCE_TRACKS;
 pub const SEND_SILENCE_DB: f32 = -96.;
 // Leave room within the project size limit for Base64 expansion and the rest of the document.
 pub const MAX_PLUGIN_STATE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_CLAP_TEXT_BYTES: usize = 255;
+const MAX_KEY_TEXT_BYTES: usize = 255;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
@@ -27,6 +27,57 @@ impl AuKey {
     }
 }
 
+/// The class ID of a VST3 plug-in, in the byte order of its text form. That order is the same on
+/// every system, unlike the bytes a plug-in keeps in memory.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Vst3Class([u8; 16]);
+
+impl Vst3Class {
+    pub const fn new(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn bytes(self) -> [u8; 16] {
+        self.0
+    }
+}
+
+impl fmt::Display for Vst3Class {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02X}"))
+    }
+}
+
+impl fmt::Debug for Vst3Class {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl FromStr for Vst3Class {
+    type Err = EditError;
+
+    /// Takes only the form that [`Display`](fmt::Display) writes, so one class has one text.
+    fn from_str(text: &str) -> Result<Self, EditError> {
+        let digit = |byte: u8| match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        };
+        let (pairs, []) = text.as_bytes().as_chunks::<2>() else {
+            return Err(EditError::InvalidPlugin);
+        };
+        let bytes: Option<Vec<u8>> = pairs
+            .iter()
+            .map(|&[high, low]| Some(digit(high)? << 4 | digit(low)?))
+            .collect();
+        bytes
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(Self)
+            .ok_or(EditError::InvalidPlugin)
+    }
+}
+
 /// The plug-in a device was made with, in the identity its own format defines.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PluginKey {
@@ -39,18 +90,23 @@ pub enum PluginKey {
         version: Arc<str>,
         instrument: bool,
     },
+    Vst3 {
+        class: Vst3Class,
+        version: Arc<str>,
+        instrument: bool,
+    },
 }
 
 impl PluginKey {
     pub fn is_instrument(&self) -> bool {
         match self {
             Self::AudioUnit { component, .. } => component.component_type.to_be_bytes() == *b"aumu",
-            Self::Clap { instrument, .. } => *instrument,
+            Self::Clap { instrument, .. } | Self::Vst3 { instrument, .. } => *instrument,
         }
     }
 
     /// Whether two devices load the same plug-in, so one's settings belong to the other.
-    /// CLAP lets another installed version read the same settings; Audio Units pin theirs.
+    /// CLAP and VST3 let another installed version read the same settings; Audio Units pin theirs.
     pub fn same_plugin(&self, other: &Self) -> bool {
         match (self, other) {
             (
@@ -61,7 +117,25 @@ impl PluginKey {
                     ..
                 },
             ) => id == other_id && instrument == other_instrument,
+            (
+                Self::Vst3 {
+                    class, instrument, ..
+                },
+                Self::Vst3 {
+                    class: other_class,
+                    instrument: other_instrument,
+                    ..
+                },
+            ) => class == other_class && instrument == other_instrument,
             _ => self == other,
+        }
+    }
+
+    /// The version a CLAP or VST3 plug-in had when its settings were last saved. It may be empty.
+    pub const fn saved_version(&self) -> Option<&Arc<str>> {
+        match self {
+            Self::AudioUnit { .. } => None,
+            Self::Clap { version, .. } | Self::Vst3 { version, .. } => Some(version),
         }
     }
 
@@ -75,9 +149,14 @@ impl PluginKey {
                     && component.manufacturer != 0
             }
             Self::Clap { id, version, .. } => {
-                (1..=MAX_CLAP_TEXT_BYTES).contains(&id.len())
-                    && version.len() <= MAX_CLAP_TEXT_BYTES
+                (1..=MAX_KEY_TEXT_BYTES).contains(&id.len())
+                    && version.len() <= MAX_KEY_TEXT_BYTES
                     && !id.chars().chain(version.chars()).any(char::is_control)
+            }
+            Self::Vst3 { class, version, .. } => {
+                class.0 != [0; 16]
+                    && version.len() <= MAX_KEY_TEXT_BYTES
+                    && !version.chars().any(char::is_control)
             }
         }
     }
@@ -589,8 +668,10 @@ impl Session {
                     .expect("registered plug-in");
                 unit.state = state;
                 unit.own = own;
-                if let (PluginKey::Clap { version, .. }, Some(installed)) =
-                    (&mut unit.key, installed)
+                if let (
+                    PluginKey::Clap { version, .. } | PluginKey::Vst3 { version, .. },
+                    Some(installed),
+                ) = (&mut unit.key, installed)
                 {
                     *version = installed;
                     if !unit.key.is_valid() {

@@ -328,14 +328,16 @@ impl Entry {
                 (version >> 8) & 255,
                 version & 255
             ),
-            PluginKey::Clap { version, .. } => version.as_ref().to_owned(),
+            PluginKey::Clap { version, .. } | PluginKey::Vst3 { version, .. } => {
+                version.as_ref().to_owned()
+            }
         };
         let stereo = if self.stereo {
             m::STEREO
         } else {
             m::STEREO_UNCONFIRMED
         };
-        // CLAP plug-ins may leave their maker or version out.
+        // CLAP and VST3 plug-ins may leave their maker or version out.
         [
             self.manufacturer.as_str(),
             version.as_str(),

@@ -143,6 +143,7 @@ impl UnitSpec {
                     driven,
                 })
             }
+            PluginKey::Vst3 { .. } => return Err(Error::Unavailable),
         })
     }
 }

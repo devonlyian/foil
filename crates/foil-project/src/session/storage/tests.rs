@@ -2397,3 +2397,4 @@ fn a_project_cannot_name_impossible_merges() {
 
 mod clap;
 mod plugin_automation;
+mod vst3;

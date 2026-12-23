@@ -63,7 +63,7 @@ fn sort(plugins: &mut [PluginInfo]) {
     });
 }
 
-/// One maker’s Audio Units and CLAP plug-ins share a key, though only Audio Units carry a code.
+/// One maker’s plug-ins share a key in every format, though only Audio Units carry a code.
 pub(super) fn vendor_key(maker: &str) -> SharedString {
     maker.trim().to_lowercase().into()
 }
@@ -84,6 +84,7 @@ pub(super) fn format_name(key: &PluginKey) -> &'static str {
     match key {
         PluginKey::AudioUnit { .. } => "AU",
         PluginKey::Clap { .. } => "CLAP",
+        PluginKey::Vst3 { .. } => "VST3",
     }
 }
 

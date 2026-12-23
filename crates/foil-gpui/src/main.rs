@@ -168,6 +168,8 @@ mod tests {
         height: f32,
         mode: SessionMode,
     ) -> (AnyWindowHandle, Entity<FoilApp>) {
+        // What this machine has installed must not change a test.
+        foil_audio::plugin::set_test_search_paths(Vec::new());
         let bounds = Bounds::new(Default::default(), size(px(width), px(height)));
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

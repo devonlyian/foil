@@ -1,7 +1,9 @@
-use super::{EFFECT_TYPES, EffectCollection, Effects, Entry, RECENT_LIMIT};
-use foil_audio::plugin::PluginInfo;
+use super::{EffectCollection, EffectType, Effects, Entry, Found, RECENT_LIMIT};
+use foil_audio::plugin::{self, PluginInfo};
 use foil_project::session::routing::{AuKey, PluginKey};
 use gpui_kit::{SharedString, TestAppContext};
+
+const COMPONENT_TYPES: [u32; 2] = [u32::from_be_bytes(*b"aufx"), u32::from_be_bytes(*b"aumf")];
 
 fn component(kind: u32, subtype: u32, maker: u32, version: u32, name: &str) -> Entry {
     Entry::from(PluginInfo {
@@ -20,7 +22,7 @@ fn effect_filters_intersect_search_and_collection_with_or_within_each_facet(
     cx: &mut TestAppContext,
 ) {
     cx.update(|cx| {
-        let [effect, music] = EFFECT_TYPES;
+        let [effect, music] = COMPONENT_TYPES;
         let mut effects = Effects::new(cx);
         effects.install_catalog(vec![
             component(effect, 1, 1, 1, "Echo"),
@@ -28,8 +30,10 @@ fn effect_filters_intersect_search_and_collection_with_or_within_each_facet(
             component(effect, 3, 3, 1, "Other Echo"),
             component(effect, 4, 1, 1, "Compressor"),
         ]);
-        effects.types.extend([effect, music]);
-        effects.vendors.extend([1, 2]);
+        effects.types.extend(EffectType::ALL);
+        effects
+            .vendors
+            .extend(["maker 1", "maker 2"].map(SharedString::from));
         let matched = |effects: &Effects| {
             effects
                 .entries
@@ -39,7 +43,7 @@ fn effect_filters_intersect_search_and_collection_with_or_within_each_facet(
                 .collect::<Vec<_>>()
         };
         assert_eq!(matched(&effects), ["Echo", "Echo Plus"]);
-        effects.types.remove(&music);
+        effects.types.remove(&EffectType::Music);
         assert_eq!(matched(&effects), ["Echo"]);
         effects.types.clear();
         effects.collection = EffectCollection::Favorites;
@@ -58,7 +62,7 @@ fn catalog_replacement_forgets_missing_facets_and_does_not_transfer_versioned_me
     cx: &mut TestAppContext,
 ) {
     cx.update(|cx| {
-        let [effect, music] = EFFECT_TYPES;
+        let [effect, music] = COMPONENT_TYPES;
         let old = component(effect, 1, 1, 1, "Echo");
         let retained = component(effect, 2, 1, 1, "Echo 2");
         let removed = component(music, 3, 2, 1, "Tape");
@@ -72,13 +76,18 @@ fn catalog_replacement_forgets_missing_facets_and_does_not_transfer_versioned_me
             effects.remember_insertion(key.clone());
         }
         effects.install_catalog(vec![old, removed, retained]);
-        effects.types.extend([effect, music]);
-        effects.vendors.extend([1, 2]);
+        effects.types.extend(EffectType::ALL);
+        effects
+            .vendors
+            .extend(["maker 1", "maker 2"].map(SharedString::from));
         effects.install_catalog(vec![version, component(effect, 2, 1, 1, "Echo 2")]);
-        assert_eq!(effects.types.into_iter().collect::<Vec<_>>(), [effect]);
-        assert_eq!(effects.vendors.into_iter().collect::<Vec<_>>(), [1]);
-        assert_eq!(effects.vendor_options, [(1, SharedString::from("Maker 1"))]);
-        assert_eq!(effects.type_options, [effect]);
+        assert!(effects.types.into_iter().eq([EffectType::Audio]));
+        assert!(effects.vendors.into_iter().eq(["maker 1"]));
+        assert_eq!(
+            effects.vendor_options,
+            [("maker 1".into(), "Maker 1".into())]
+        );
+        assert_eq!(effects.type_options, [EffectType::Audio]);
         assert!(!effects.favorites.contains(&version_key));
         assert_eq!(
             effects.favorites.into_iter().collect::<Vec<_>>(),
@@ -95,7 +104,7 @@ fn recent_insertions_move_to_the_front_without_duplicates_and_evict_the_oldest(
     cx.update(|cx| {
         let mut effects = Effects::new(cx);
         let keys = (0..=(RECENT_LIMIT as u32))
-            .map(|subtype| component(EFFECT_TYPES[0], subtype, 1, 1, "Effect").key)
+            .map(|subtype| component(COMPONENT_TYPES[0], subtype, 1, 1, "Effect").key)
             .collect::<Vec<_>>();
         for key in &keys {
             effects.remember_insertion(key.clone());
@@ -111,5 +120,56 @@ fn recent_insertions_move_to_the_front_without_duplicates_and_evict_the_oldest(
             )
             .collect::<Vec<_>>();
         assert_eq!(effects.recent.into_iter().collect::<Vec<_>>(), expected);
+    });
+}
+
+fn clap(id: &str, maker: &str) -> PluginInfo {
+    PluginInfo {
+        key: PluginKey::Clap {
+            id: id.into(),
+            version: "1.0".into(),
+            instrument: false,
+        },
+        name: id.into(),
+        maker: maker.into(),
+        stereo: true,
+    }
+}
+
+#[gpui_kit::test]
+fn a_failed_audio_unit_list_keeps_the_units_already_shown(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        let mut effects = Effects::new(cx);
+        let unit = component(COMPONENT_TYPES[0], 1, 1, 1, "Echo").into_info();
+        let names = |effects: &Effects| {
+            effects
+                .entries
+                .iter()
+                .map(|entry| entry.name.to_string())
+                .collect::<Vec<_>>()
+        };
+        effects.install_search(Found {
+            plugins: vec![unit, clap("Gone", "Maker 1")],
+            problems: Vec::new(),
+            au_error: None,
+        });
+        assert!(effects.formats_mixed);
+        // One maker, whatever the format and the spelling.
+        effects.install_search(Found {
+            plugins: vec![clap("Delay", " MAKER 1 ")],
+            problems: Vec::new(),
+            au_error: Some(plugin::Error::Timeout),
+        });
+        assert_eq!(names(&effects), ["Delay", "Echo"]);
+        assert_eq!(effects.vendor_options.len(), 1);
+        assert!(effects.scan_error.is_some());
+
+        effects.install_search(Found {
+            plugins: vec![clap("Delay", "Maker 1")],
+            problems: Vec::new(),
+            au_error: None,
+        });
+        assert_eq!(names(&effects), ["Delay"]);
+        assert!(!effects.formats_mixed && effects.scan_error.is_none());
     });
 }

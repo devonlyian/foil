@@ -1,7 +1,7 @@
 use super::*;
 use crate::browser::{EffectDestination, EffectDrag};
-use foil_audio::{EffectFailureKind, EffectSlotState};
-use foil_project::session::routing::RoutingOp;
+use foil_audio::{EffectFailureKind, EffectSlotState, EffectSlotStatus, plugin};
+use foil_project::session::routing::{PluginKey, RoutingOp};
 use gpui_kit::component::menu::PopupMenu;
 
 const SLOT_MENU: &str = "FoilAuSlot";
@@ -45,6 +45,11 @@ enum InstrumentCommand {
     Presets,
     Replace,
     Retry,
+}
+
+/// A plug-in may leave its version out, which says nothing about a change.
+fn differ(saved: &str, installed: &str) -> bool {
+    saved != installed && !saved.is_empty() && !installed.is_empty()
 }
 
 impl FoilApp {
@@ -185,6 +190,28 @@ impl FoilApp {
             }))
     }
 
+    fn plugin_supported(&self, device: DeviceId) -> bool {
+        self.session
+            .plugin_state(device)
+            .is_some_and(|unit| plugin::supported(unit.key()))
+    }
+
+    /// The sound may differ from when the song was saved.
+    fn describe_version(&self, detail: &mut String, slot: &EffectSlotStatus, cx: &App) {
+        let unit = self.session.plugin_state(slot.device);
+        if let Some(PluginKey::Clap { version, .. }) = unit.map(|unit| unit.key())
+            && let Some(installed) = &slot.installed_version
+            && differ(version, installed)
+        {
+            detail.push_str(" · ");
+            detail.push_str(&m::version_changed(
+                messages::Locale::get(cx),
+                version,
+                installed,
+            ));
+        }
+    }
+
     pub(crate) fn instrument_slot_detail(
         &self,
         channel: &Channel,
@@ -194,7 +221,7 @@ impl FoilApp {
         let Some(device) = channel.instrument_device() else {
             return (SharedString::from(name.to_owned()), false);
         };
-        if !cfg!(target_os = "macos") {
+        if !self.plugin_supported(device) {
             return (
                 m::panel_title(name, m::INSTRUMENT_UNSUPPORTED.text(cx)).into(),
                 true,
@@ -225,6 +252,7 @@ impl FoilApp {
                 detail.push_str(": ");
                 detail.push_str(reason);
             }
+            self.describe_version(&mut detail, slot, cx);
         }
         (detail.into(), failed)
     }
@@ -256,7 +284,7 @@ impl FoilApp {
         let (detail, failed) = self.instrument_slot_detail(channel, name, cx);
         let device = channel
             .instrument_device()
-            .filter(|_| cfg!(target_os = "macos"));
+            .filter(|&device| self.plugin_supported(device));
         let tooltip = if device.is_some() {
             SharedString::from(format!("{detail} · {} F11", m::OPEN_EDITOR.text(cx)))
         } else {
@@ -331,7 +359,7 @@ impl FoilApp {
         use InstrumentCommand::*;
         let device = channel
             .instrument_device()
-            .filter(|_| cfg!(target_os = "macos"));
+            .filter(|&device| self.plugin_supported(device));
         let (editor, presets, retry) = if let Some(device) = device {
             let open = self
                 .audio
@@ -344,7 +372,8 @@ impl FoilApp {
             };
             (
                 Some(editor),
-                Some((m::FACTORY_PRESETS, Presets)),
+                self.has_factory_presets(device)
+                    .then_some((m::FACTORY_PRESETS, Presets)),
                 failed.then_some((m::RETRY, Retry)),
             )
         } else {
@@ -548,6 +577,7 @@ impl FoilApp {
                 detail.push_str(" · ");
                 detail.push_str(&m::dropout_count(locale, slot.dropouts));
             }
+            self.describe_version(&mut detail, slot, cx);
         }
         let label = if site == DeviceSite::Strip {
             match state {

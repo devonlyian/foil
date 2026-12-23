@@ -23,15 +23,22 @@ catalog! { "browser":
     pub(crate) const RECORDING_SORT = "Recording", "레코딩";
     pub(crate) const BUILT_IN = "Built-in", "내장";
     pub(crate) const AUDIO_UNIT = "Audio Unit", "Audio Unit";
+    pub(crate) const CLAP = "CLAP", "CLAP";
     pub(crate) const RESCAN_INSTRUMENTS = "Rescan", "다시 검색";
     pub(crate) const SCANNING_INSTRUMENTS = "Scanning instruments…", "악기 검색 중…";
     pub(crate) const NO_AU_INSTRUMENTS =
-        "No Audio Unit instruments found.",
-        "설치된 Audio Unit 악기가 없습니다.";
-    pub(crate) const AU_SCAN_FAILED = "Couldn’t scan instruments.", "악기를 검색하지 못했습니다.";
-    pub(crate) const AU_INSTRUMENTS_UNAVAILABLE =
-        "Audio Unit instruments require macOS.",
-        "Audio Unit 악기는 macOS에서 사용할 수 있습니다.";
+        "No plug-in instruments found.",
+        "설치된 플러그인 악기가 없습니다.";
+    pub(crate) const AU_SCAN_FAILED =
+        "Couldn’t scan Audio Unit instruments.",
+        "Audio Unit 악기를 검색하지 못했습니다.";
+    pub(crate) const CHECK_AGAIN = "Check again", "다시 확인";
+    const PLUGIN_PROBLEM =
+        "1 plug-in file couldn’t be checked",
+        "플러그인 파일 1개를 확인하지 못했습니다";
+    const PLUGIN_PROBLEMS =
+        "{count} plug-in files couldn’t be checked",
+        "플러그인 파일 {count}개를 확인하지 못했습니다";
     pub(crate) const CANCEL_INSTRUMENT = "Cancel", "취소";
     pub(crate) const REPLACE_INSTRUMENT = "Replace", "교체";
     pub(crate) const APPLY_PRESET = "Apply preset", "프리셋 적용";
@@ -147,6 +154,14 @@ pub(crate) fn instrument_version(locale: Locale, vendor: &str, version: u32) -> 
     let minor = (version >> 8) & 255;
     let patch = version & 255;
     sentence!(locale, INSTRUMENT_VERSION, vendor, major, minor, patch)
+}
+
+pub(crate) fn plugin_problems(locale: Locale, count: usize) -> String {
+    if count == 1 {
+        PLUGIN_PROBLEM.in_locale(locale).to_owned()
+    } else {
+        sentence!(locale, PLUGIN_PROBLEMS, count)
+    }
 }
 
 pub(crate) fn replace_instrument_target(locale: Locale, track: &str, instrument: &str) -> String {

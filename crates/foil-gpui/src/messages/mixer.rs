@@ -73,7 +73,7 @@ catalog! { "mixer":
     pub(crate) const ADD_SEND = "Add send…", "센드 추가…";
     pub(crate) const ADD_FX = "Add FX return…", "FX 리턴 추가…";
     pub(crate) const BROWSE_EFFECTS = "Browse effects…", "이펙트 찾아보기…";
-    pub(crate) const RESCAN = "Rescan Audio Units", "Audio Unit 다시 검색";
+    pub(crate) const RESCAN = "Rescan plug-ins", "플러그인 다시 검색";
     pub(crate) const RESCAN_SHORT = "Rescan", "다시 검색";
     pub(crate) const EFFECT_FILTERS = "Local filters", "로컬 필터";
     pub(crate) const NO_EFFECT_FILTERS = "No filters available", "사용 가능한 필터가 없습니다";
@@ -91,14 +91,14 @@ catalog! { "mixer":
     pub(crate) const EFFECT_OPTIONS = "Effect options", "이펙트 옵션";
     pub(crate) const NO_EFFECT_FAVORITES = "No favorite effects.", "즐겨찾기에 추가한 이펙트가 없습니다.";
     pub(crate) const NO_RECENT_EFFECTS = "No recently added effects.", "최근 추가한 이펙트가 없습니다.";
-    pub(crate) const SCANNING = "Scanning Audio Units…", "Audio Unit 검색 중…";
+    pub(crate) const SCANNING = "Scanning plug-ins…", "플러그인 검색 중…";
     pub(crate) const SCAN_FAILED = "Couldn’t scan Audio Units.", "Audio Unit을 검색하지 못했습니다.";
-    pub(crate) const NO_AUDIO_UNITS = "No Audio Units found.", "설치된 Audio Unit이 없습니다.";
-    pub(crate) const NO_MATCHING_UNITS = "No matching Audio Units.", "검색과 일치하는 Audio Unit이 없습니다.";
+    pub(crate) const NO_AUDIO_UNITS = "No plug-in effects found.", "설치된 플러그인 이펙트가 없습니다.";
+    pub(crate) const NO_MATCHING_UNITS = "No matching effects.", "검색과 일치하는 이펙트가 없습니다.";
     pub(crate) const STEREO = "Stereo", "스테레오";
     pub(crate) const STEREO_UNCONFIRMED = "Stereo unconfirmed", "스테레오 미확인";
-    pub(crate) const PROBING = "Checking Audio Unit…", "Audio Unit 확인 중…";
-    pub(crate) const PROBE_FAILED = "Couldn’t add Audio Unit.", "Audio Unit을 추가하지 못했습니다.";
+    pub(crate) const PROBING = "Checking plug-in…", "플러그인 확인 중…";
+    pub(crate) const PROBE_FAILED = "Couldn’t add plug-in.", "플러그인을 추가하지 못했습니다.";
     pub(crate) const RETRY = "Retry", "다시 시도";
     pub(crate) const SKIP = "Skip", "건너뛰기";
     pub(crate) const UNSKIP = "Show in chooser", "추가 목록에 다시 표시";
@@ -108,15 +108,15 @@ catalog! { "mixer":
     pub(crate) const AUTO_BYPASSED = "Automatically bypassed", "자동 바이패스";
     pub(crate) const EFFECT_FAILED = "Effect failed", "이펙트 오류";
     pub(crate) const EDITOR_FAILED =
-        "Couldn’t control the Audio Unit editor.",
-        "Audio Unit 편집기를 제어하지 못했습니다.";
+        "Couldn’t control the plug-in editor.",
+        "플러그인 편집기를 제어하지 못했습니다.";
     pub(crate) const FLUSH_FAILED =
-        "Couldn’t capture the Audio Unit edits. Retry before continuing.",
-        "Audio Unit 편집 상태를 가져오지 못했습니다. 계속하려면 다시 시도하세요.";
-    pub(crate) const FLUSHING = "Capturing Audio Unit edits…", "Audio Unit 편집 상태 확인 중…";
+        "Couldn’t capture the plug-in edits. Retry before continuing.",
+        "플러그인 편집 상태를 가져오지 못했습니다. 계속하려면 다시 시도하세요.";
+    pub(crate) const FLUSHING = "Capturing plug-in edits…", "플러그인 편집 상태 확인 중…";
     pub(crate) const FLUSH_STALE =
-        "The project changed while capturing Audio Unit edits. Try again.",
-        "Audio Unit 편집 상태를 가져오는 동안 곡이 변경되었습니다. 다시 시도하세요.";
+        "The project changed while capturing plug-in edits. Try again.",
+        "플러그인 편집 상태를 가져오는 동안 곡이 변경되었습니다. 다시 시도하세요.";
     pub(crate) const NO_EDITOR =
         "Connect an audio engine to open the editor.",
         "편집기를 열려면 오디오 엔진을 연결하세요.";
@@ -153,6 +153,9 @@ catalog! { "mixer":
     const FAILURE_MIDI_OVERFLOW =
         "Instrument MIDI overflow. Reduce note density and retry.",
         "악기 MIDI 처리 한도를 초과했습니다. 음표 밀도를 줄이고 다시 시도하세요.";
+    const VERSION_CHANGED =
+        "Saved with {saved}, using {installed}",
+        "저장 버전 {saved}, 사용 중 {installed}";
     const DROPOUT_COUNT = "Dropouts: {count}", "드롭아웃: {count}";
     const ROUTING_STALE =
         "The project changed. Prepare the routing edit again.",
@@ -165,11 +168,11 @@ catalog! { "mixer":
         "Choose an existing insert position in this channel.",
         "채널의 기존 인서트 위치를 선택하세요.";
     const ROUTING_AUDIO_UNIT =
-        "Invalid Audio Unit identity or display name.",
-        "Audio Unit ID 또는 표시 이름이 유효하지 않습니다.";
+        "Invalid plug-in identity or display name.",
+        "플러그인 ID 또는 표시 이름이 유효하지 않습니다.";
     const ROUTING_STATE_SIZE =
-        "The Audio Unit document state exceeds the supported size.",
-        "Audio Unit 상태가 지원 크기를 초과합니다.";
+        "The plug-in settings exceed the supported size.",
+        "플러그인 설정이 지원 크기를 초과합니다.";
     const ROUTING_RETURN_LIMIT =
         "The project can contain at most {limit} FX returns.",
         "FX 리턴은 최대 {limit}개까지 추가할 수 있습니다.";
@@ -239,6 +242,10 @@ pub(crate) fn effect_failure(kind: foil_audio::EffectFailureKind) -> Message {
         Deadline => FAILURE_DEADLINE,
         InstrumentOverflow => FAILURE_MIDI_OVERFLOW,
     }
+}
+
+pub(crate) fn version_changed(locale: Locale, saved: &str, installed: &str) -> String {
+    sentence!(locale, VERSION_CHANGED, saved, installed)
 }
 
 pub(crate) fn dropout_count(locale: Locale, count: u64) -> String {

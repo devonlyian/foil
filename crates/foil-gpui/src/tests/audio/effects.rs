@@ -1,5 +1,5 @@
 use super::*;
-use foil_audio::{AudioError, PluginEditorState};
+use foil_audio::{AudioError, EffectFailureKind, PluginEditorState, plugin};
 use foil_project::session::{
     DeviceId,
     midi::{MidiClipInput, MidiEdit},
@@ -736,7 +736,7 @@ async fn save_is_blocked_when_editor_state_cannot_be_flushed(cx: &mut TestAppCon
         w.press(SAVE, cx);
         assert_eq!(
             w.find("project-progress").label(),
-            Some("Capturing Audio Unit edits…")
+            Some("Capturing plug-in edits…")
         );
     });
     assert!(!cx.did_prompt_for_new_path());
@@ -750,7 +750,7 @@ async fn save_is_blocked_when_editor_state_cannot_be_flushed(cx: &mut TestAppCon
             failure
                 .label()
                 .unwrap()
-                .contains("Couldn’t capture the Audio Unit edits")
+                .contains("Couldn’t capture the plug-in edits")
         );
     });
     cx.update(|cx| {
@@ -763,12 +763,156 @@ async fn save_is_blocked_when_editor_state_cannot_be_flushed(cx: &mut TestAppCon
     });
 }
 
+fn found(name: &str, maker: &str, key: PluginKey) -> plugin::PluginInfo {
+    plugin::PluginInfo {
+        key,
+        name: name.into(),
+        maker: maker.into(),
+        stereo: true,
+    }
+}
+
+fn clap(id: &str, instrument: bool) -> PluginKey {
+    PluginKey::Clap {
+        id: id.into(),
+        version: "2.1".into(),
+        instrument,
+    }
+}
+
+fn audio_unit(component_type: &[u8; 4]) -> PluginKey {
+    PluginKey::AudioUnit {
+        component: AuKey::new(
+            u32::from_be_bytes(*component_type),
+            u32::from_be_bytes(*b"echo"),
+            u32::from_be_bytes(*b"acme"),
+        ),
+        version: 1,
+    }
+}
+
+#[gpui_kit::test]
+async fn effects_of_both_formats_share_one_list_and_name_unreadable_files(cx: &mut TestAppContext) {
+    let (h, view, _output) = open_manual(cx).await;
+    let track = add_track(cx, h, &view);
+    let problems = [
+        ("Broken.clap", EffectFailureKind::Crash),
+        ("Slow.clap", EffectFailureKind::Timeout),
+    ]
+    .map(|(name, kind)| plugin::BundleProblem {
+        path: Path::new("/plug-ins").join(name),
+        kind,
+        reason: String::new(),
+    });
+    let unit = || found("Echo", "Acme", audio_unit(b"aufx"));
+    act(cx, h, |w, cx| {
+        show_mix(w, cx);
+        show_browser(w, cx);
+        w.click("browser-tab-effects", cx);
+        view.update(cx, |app, cx| {
+            let mut plugins = vec![unit(), found("Echo", "ACME", clap("com.acme.echo", false))];
+            plugins.push(found("Reverb", "Other", clap("org.other.reverb", false)));
+            app.show_found_plugins(plugins, problems.to_vec(), cx);
+        });
+    });
+    act(cx, h, |w, cx| {
+        w.click("browser-sort-vendor", cx);
+        w.click("browser-group-vendor-acme", cx);
+        let unit = crate::browser::plugin_id(&audio_unit(b"aufx"));
+        assert_eq!(w.find(unit).label(), Some("Echo · AU"));
+        assert_eq!(
+            w.find("clap-com.acme.echo-2.1").label(),
+            Some("Echo · CLAP")
+        );
+        assert!(w.try_find("clap-org.other.reverb-2.1").is_none());
+        w.click("effects-filters", cx);
+        w.click(SharedString::from("effects-vendor-other"), cx);
+        assert!(w.find("clap-org.other.reverb-2.1").visible());
+        assert!(w.try_find("browser-group-vendor-acme").is_none());
+        w.click("effects-clear-filters", cx);
+        w.click("effects-filters", cx);
+
+        w.click(format!("overview-add-insert-{track:?}"), cx);
+        let menu = w.within("popup-menu");
+        for name in ["Echo · Acme · AU", "Echo · ACME · CLAP"] {
+            assert!(menu.try_find_by_label(name).is_some(), "{name}");
+        }
+        w.press("escape", cx);
+
+        let button = w.find("effects-problems");
+        assert_eq!(button.label(), Some("2 plug-in files couldn’t be checked"));
+        w.click("effects-problems", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_some())
+        .await;
+    // The searched folders are empty in tests, so nothing is left to complain about.
+    act(cx, h, |w, cx| {
+        crate::tests::responsive::select_menu_item(w, cx, "Check again")
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("effects-problems").is_none())
+        .await;
+}
+
+#[gpui_kit::test]
+async fn a_single_format_is_not_named_and_clap_instruments_offer_no_factory_presets(
+    cx: &mut TestAppContext,
+) {
+    let (h, view, _output) = open_manual(cx).await;
+    let synth = || found("Synth", "Acme", clap("com.acme.synth", true));
+    let problem = plugin::BundleProblem {
+        path: "/plug-ins/Broken.clap".into(),
+        kind: EffectFailureKind::Crash,
+        reason: String::new(),
+    };
+    act(cx, h, |w, cx| {
+        show_browser(w, cx);
+        w.click("browser-tab-instruments", cx);
+        view.update(cx, |app, cx| {
+            app.show_found_plugins(vec![synth()], vec![problem], cx)
+        });
+    });
+    act(cx, h, |w, cx| {
+        assert!(w.find("browser-foil-piano").visible());
+        assert_eq!(
+            w.find("instruments-problems").label(),
+            Some("1 plug-in file couldn’t be checked")
+        );
+        w.click("browser-sort-type", cx);
+        assert!(w.find("browser-group-type-clap").visible());
+        assert_eq!(w.find("clap-com.acme.synth-2.1").label(), Some("Synth"));
+        view.update(cx, |app, cx| {
+            let unit = found("Sampler", "Acme", audio_unit(b"aumu"));
+            app.show_found_plugins(vec![synth(), unit], Vec::new(), cx);
+        });
+    });
+    act(cx, h, |w, cx| {
+        let synth = w.find("clap-com.acme.synth-2.1");
+        assert_eq!(synth.label(), Some("Synth · CLAP"));
+        assert!(w.try_find("instruments-problems").is_none());
+        view.update(cx, |app, cx| {
+            let clip = MidiClipInput::new("Part", 0, 7680, Vec::new(), Vec::new());
+            let unit = PluginState::new(clap("com.acme.synth", true), "Synth", Arc::from([1]));
+            let edit = MidiEdit::new_plugin_track(&app.session, unit, clip);
+            app.execute(Command::Midi(edit), w, cx);
+        });
+    });
+    act(cx, h, |w, cx| {
+        if w.try_find("inspector-instrument").is_none() {
+            w.press("f4", cx);
+        }
+        w.click("inspector-instrument", cx);
+        let menu = w.within("popup-menu");
+        assert!(menu.try_find_by_label("Open editor…").is_some());
+        assert!(menu.try_find_by_label("Replace instrument…").is_some());
+        assert!(menu.try_find_by_label("Factory presets…").is_none());
+    });
+}
+
 #[cfg(target_os = "macos")]
 #[gpui_kit::test]
 #[ignore = "real AU host: run with FOIL_AU_HOST_EXE=<path to target/debug/foil-app> -- --ignored"]
 async fn real_au_routing_scan_add_drop_reorder_and_reopen(cx: &mut TestAppContext) {
     use crate::messages::{browser as copy, mixer as m};
-    use foil_audio::plugin;
     const HOST: &str =
         "real AU host: run with FOIL_AU_HOST_EXE=<path to target/debug/foil-app> -- --ignored";
     let executable = PathBuf::from(std::env::var_os("FOIL_AU_HOST_EXE").expect(HOST));
@@ -843,10 +987,10 @@ async fn real_au_routing_scan_add_drop_reorder_and_reopen(cx: &mut TestAppContex
     let revision = cx.update(|cx| view.read(cx).session.revision());
     act(cx, h, |w, cx| {
         w.click("effects-filters", cx);
-        let kind = ("effects-type", u64::from(au(filter).component_type));
-        let vendor = ("effects-vendor", u64::from(au(filter).manufacturer));
+        let kind = ("effects-type", 0_u64);
+        let vendor = SharedString::from("effects-vendor-apple");
         w.click(kind, cx);
-        let vendor_bounds = w.find(vendor).bounds();
+        let vendor_bounds = w.find(vendor.clone()).bounds();
         let options_bounds = w.find("effects-filter-options").bounds();
         if vendor_bounds.bottom() > options_bounds.bottom() {
             w.scroll(
@@ -858,7 +1002,7 @@ async fn real_au_routing_scan_add_drop_reorder_and_reopen(cx: &mut TestAppContex
                 cx,
             );
         }
-        w.click(vendor, cx);
+        w.click(vendor.clone(), cx);
         assert_eq!(w.find(kind).checked(), Some(true));
         assert_eq!(w.find(vendor).checked(), Some(true));
         w.click("effects-filters", cx);

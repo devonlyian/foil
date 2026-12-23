@@ -1,4 +1,4 @@
-use super::{EffectCollection, FoilApp, PluginKey, effect_type_label, m};
+use super::{EffectCollection, EffectType, FoilApp, PluginKey, m};
 use crate::{
     app_assets::StudioIcon,
     browser::{BrowserTab, browser_bar, button, column},
@@ -17,17 +17,19 @@ use gpui_kit::{
     *,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Filter {
-    Type(u32),
-    Manufacturer(u32),
+    Type(EffectType),
+    Manufacturer(SharedString),
 }
 
 impl Filter {
-    fn id(self) -> (&'static str, u32) {
+    fn id(&self) -> ElementId {
         match self {
-            Self::Type(kind) => ("effects-type", kind),
-            Self::Manufacturer(vendor) => ("effects-vendor", vendor),
+            Self::Type(kind) => ("effects-type", *kind as u64).into(),
+            Self::Manufacturer(vendor) => {
+                SharedString::from(format!("effects-vendor-{vendor}")).into()
+            }
         }
     }
 }
@@ -35,28 +37,33 @@ impl Filter {
 impl FoilApp {
     fn toggle_effect_filter(
         &mut self,
-        filter: Filter,
+        filter: &Filter,
         checked: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let effects = &mut self.browser.effects;
-        let (selected, id) = match filter {
-            Filter::Type(id) if effects.type_options.contains(&id) => (&mut effects.types, id),
+        match filter {
+            Filter::Type(id) if effects.type_options.contains(id) => {
+                if checked {
+                    effects.types.insert(*id);
+                } else {
+                    effects.types.remove(id);
+                }
+            }
             Filter::Manufacturer(id)
                 if effects
                     .vendor_options
                     .iter()
-                    .any(|(vendor, _)| *vendor == id) =>
+                    .any(|(vendor, _)| vendor == id) =>
             {
-                (&mut effects.vendors, id)
+                if checked {
+                    effects.vendors.insert(id.clone());
+                } else {
+                    effects.vendors.remove(id);
+                }
             }
             _ => return,
-        };
-        if checked {
-            selected.insert(id);
-        } else {
-            selected.remove(&id);
         }
         self.effect_conditions_changed(cx);
         if self.browser.tabs[BrowserTab::Effects as usize]
@@ -202,13 +209,17 @@ impl FoilApp {
                     .children(effects.type_options.iter().map(|&kind| {
                         self.effect_filter_choice(
                             Filter::Type(kind),
-                            effect_type_label(kind).text(cx).into(),
+                            kind.label().text(cx).into(),
                             cx,
                         )
                     }))
                     .child(section(m::EFFECT_MANUFACTURER.text(cx)))
                     .children(effects.vendor_options.iter().map(|(vendor, name)| {
-                        self.effect_filter_choice(Filter::Manufacturer(*vendor), name.clone(), cx)
+                        self.effect_filter_choice(
+                            Filter::Manufacturer(vendor.clone()),
+                            name.clone(),
+                            cx,
+                        )
                     })),
             )
             .vertical_scrollbar(&effects.filter_scroll)
@@ -221,12 +232,11 @@ impl FoilApp {
         cx: &Context<Self>,
     ) -> Checkbox {
         let effects = &self.browser.effects;
-        let checked = match filter {
-            Filter::Type(kind) => effects.types.contains(&kind),
-            Filter::Manufacturer(vendor) => effects.vendors.contains(&vendor),
+        let checked = match &filter {
+            Filter::Type(kind) => effects.types.contains(kind),
+            Filter::Manufacturer(vendor) => effects.vendors.contains(vendor),
         };
-        let (prefix, code) = filter.id();
-        Checkbox::new((prefix, code as u64))
+        Checkbox::new(filter.id())
             .small()
             .flex_none()
             .h_6()
@@ -235,7 +245,7 @@ impl FoilApp {
             .child(div().truncate().child(label))
             .checked(checked)
             .on_click(cx.listener(move |app, checked, window, cx| {
-                app.toggle_effect_filter(filter, *checked, window, cx);
+                app.toggle_effect_filter(&filter, *checked, window, cx);
             }))
     }
 

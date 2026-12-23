@@ -1,11 +1,11 @@
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use foil_audio::{
     EffectFailureKind,
-    plugin::{self, ChainConfig, ChainWorker, FactoryPreset, PluginInfo, UnitSpec},
+    plugin::{
+        self, BundleProblem, ChainConfig, ChainWorker, FactoryPreset, PluginInfo, PluginKind,
+        ScanMode, UnitSpec,
+    },
 };
 use foil_project::session::{
     ChannelId, DeviceId,
@@ -25,7 +25,9 @@ use gpui_kit::{
 
 use super::{
     BrowserTab, FoilApp, InstrumentDrag, PluginRequest, Side, StudioIcon, browser_detail,
-    browser_info, browser_row, button, column, copy, plugin_id, row,
+    browser_info, browser_row, button, column, copy, plugin_id,
+    plugins::{self, Found},
+    row,
 };
 use crate::{
     layout::{BROWSER_INFO_HEIGHT, BROWSER_INSET, Dock},
@@ -107,6 +109,7 @@ pub(super) struct Instruments {
     scan: Option<Scan>,
     scanned: bool,
     scan_error: Option<Notice>,
+    problems: Vec<BundleProblem>,
     failures: HashMap<PluginKey, Failure>,
     preparation: Option<Preparation>,
     serial: u64,
@@ -128,6 +131,7 @@ impl Instruments {
             scan: None,
             scanned: false,
             scan_error: None,
+            problems: Vec::new(),
             failures: HashMap::new(),
             preparation: None,
             serial: 0,
@@ -194,6 +198,16 @@ impl Instruments {
             .collect();
         self.focus.insert(None, piano);
         self.entries = entries;
+    }
+
+    fn install_search(&mut self, mut found: Found, cx: &App) {
+        found.keep_listed_units(std::mem::take(&mut self.entries));
+        self.scanned = true;
+        self.problems = found.problems;
+        self.scan_error = found
+            .au_error
+            .map(|error| Notice::detail(copy::AU_SCAN_FAILED, error));
+        self.install(found.plugins, cx);
     }
 
     fn clear_presets(&mut self) {
@@ -379,12 +393,16 @@ impl FoilApp {
         }
         let initial_scan = !state.scanned && state.scan_error.is_none();
         if !state.presets() && (stale_scan || initial_scan) && state.scan.is_none() {
-            self.scan_instruments(window, cx);
+            self.scan_instruments(ScanMode::Changed, window, cx);
         }
     }
 
-    fn scan_instruments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !cfg!(target_os = "macos") || !self.instruments_shown(window) {
+    fn rescan_instruments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.scan_instruments(ScanMode::RetryFailed, window, cx);
+    }
+
+    fn scan_instruments(&mut self, mode: ScanMode, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.instruments_shown(window) {
             return;
         }
         let stamp = self.instrument_stamp();
@@ -395,27 +413,8 @@ impl FoilApp {
         let serial = state.next_serial();
         let cancel = plugin::Cancellation::default();
         let request = cancel.clone();
-        let work = cx.background_spawn(async move {
-            let entries = plugin::enumerate_instruments_cancellable(&request)?;
-            let mut sorted: Vec<_> = entries
-                .into_iter()
-                .map(|entry| (entry.name.to_lowercase(), entry.maker.to_lowercase(), entry))
-                .collect();
-            sorted.sort_unstable_by(
-                |(name, vendor, entry), (other, other_vendor, other_entry)| {
-                    name.cmp(other)
-                        .then_with(|| vendor.cmp(other_vendor))
-                        .then_with(|| entry.key.cmp(&other_entry.key))
-                },
-            );
-            let mut keys = HashSet::new();
-            Ok::<_, plugin::Error>(
-                sorted
-                    .into_iter()
-                    .filter_map(|(_, _, entry)| keys.insert(entry.key.clone()).then_some(entry))
-                    .collect(),
-            )
-        });
+        let work = cx
+            .background_spawn(async move { plugins::find(PluginKind::Instrument, mode, &request) });
         let task = cx.spawn_in(window, async move |view, cx| {
             let result = work.await;
             view.update_in(cx, |app, window, cx| {
@@ -433,21 +432,13 @@ impl FoilApp {
                     return;
                 }
                 if app.instrument_stamp() != stamp {
-                    app.scan_instruments(window, cx);
+                    app.scan_instruments(mode, window, cx);
                     return;
                 }
-                let browser = &mut app.browser;
                 match result {
-                    Ok(entries) => {
-                        browser.instruments.scanned = true;
-                        browser.instruments.install(entries, cx);
-                        browser.catalogue.reconcile_instruments(
-                            &mut browser.tabs[BrowserTab::Instruments as usize],
-                            &browser.instruments.entries,
-                        );
-                    }
+                    Ok(found) => app.accept_instruments(found, cx),
                     Err(error) => {
-                        browser.instruments.scan_error =
+                        app.browser.instruments.scan_error =
                             Some(Notice::detail(copy::AU_SCAN_FAILED, error));
                     }
                 }
@@ -465,6 +456,16 @@ impl FoilApp {
             },
         });
         cx.notify();
+    }
+
+    pub(super) fn accept_instruments(&mut self, found: Found, cx: &App) {
+        let browser = &mut self.browser;
+        browser.instruments.scan = None;
+        browser.instruments.install_search(found, cx);
+        browser.catalogue.reconcile_instruments(
+            &mut browser.tabs[BrowserTab::Instruments as usize],
+            &browser.instruments.entries,
+        );
     }
 
     pub(crate) fn choose_instrument(
@@ -489,7 +490,7 @@ impl FoilApp {
             return;
         };
         let device = channel.instrument_device();
-        if presets && (!cfg!(target_os = "macos") || device.is_none()) {
+        if presets && !device.is_some_and(|device| self.has_factory_presets(device)) {
             return;
         }
         let origin = self.session.origin();
@@ -770,7 +771,7 @@ impl FoilApp {
                 )
             }
         };
-        if !cfg!(target_os = "macos") {
+        if !plugin::supported(&key) {
             return;
         }
         let stamp = self.instrument_stamp();
@@ -1089,7 +1090,12 @@ impl FoilApp {
                 PluginKey::AudioUnit { version, .. } => {
                     copy::instrument_version(Locale::get(cx), &entry.maker, *version).into()
                 }
-                PluginKey::Clap { version, .. } => format!("{} · {version}", entry.maker).into(),
+                PluginKey::Clap { version, .. } => [entry.maker.as_str(), version.as_ref()]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+                    .into(),
             }),
             (None, Some(None)) => Some(copy::BUILT_IN.text(cx).into()),
             _ => None,
@@ -1113,8 +1119,6 @@ impl FoilApp {
             Some(copy::SCANNING_INSTRUMENTS.text(cx).into())
         } else if let Some(error) = &state.scan_error {
             Some(error.render(cx))
-        } else if !cfg!(target_os = "macos") {
-            Some(copy::AU_INSTRUMENTS_UNAVAILABLE.text(cx).into())
         } else if state.scanned && state.entries.is_empty() {
             Some(copy::NO_AU_INSTRUMENTS.text(cx).into())
         } else {
@@ -1149,19 +1153,17 @@ impl FoilApp {
                     .when(target.is_some() || state.preparation.is_some(), |actions| {
                         actions.child(self.instrument_cancel_button(cx))
                     })
-                    .when(cfg!(target_os = "macos"), |actions| {
-                        actions.child(
-                            Self::instrument_button(
-                                "browser-rescan-instruments",
-                                copy::RESCAN_INSTRUMENTS,
-                                cx,
-                            )
-                            .disabled(state.scan.is_some())
-                            .on_click(
-                                cx.listener(|app, _, window, cx| app.scan_instruments(window, cx)),
-                            ),
+                    .child(
+                        Self::instrument_button(
+                            "browser-rescan-instruments",
+                            copy::RESCAN_INSTRUMENTS,
+                            cx,
                         )
-                    }),
+                        .disabled(state.scan.is_some())
+                        .on_click(
+                            cx.listener(|app, _, window, cx| app.rescan_instruments(window, cx)),
+                        ),
+                    ),
             )
             .when_some(self.instrument_work_status(cx), |panel, status| {
                 panel.child(div().child(status))
@@ -1171,6 +1173,24 @@ impl FoilApp {
                 panel.child(div().text_color(palette(cx).secondary).child(status))
             })
             .into_any_element()
+    }
+
+    pub(super) fn instrument_problems(&self, cx: &Context<Self>) -> Option<Div> {
+        let state = &self.browser.instruments;
+        Self::plugin_problems(
+            "instruments-problems",
+            &state.problems,
+            state.scan.is_some(),
+            Self::rescan_instruments,
+            cx,
+        )
+    }
+
+    /// CLAP plug-ins offer their presets only in their own window.
+    pub(crate) fn has_factory_presets(&self, device: DeviceId) -> bool {
+        self.session.plugin_state(device).is_some_and(|unit| {
+            matches!(unit.key(), PluginKey::AudioUnit { .. }) && plugin::supported(unit.key())
+        })
     }
 
     pub(super) fn preset_panel(&self, cx: &mut Context<Self>) -> Div {

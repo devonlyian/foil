@@ -35,7 +35,7 @@ LIMITS = {
         # Loading another program's code has no safe form.
         "crates/foil-audio/src/plugin/clap/unit.rs": 1,
         # Handing a window to a plug-in crosses the same boundary.
-        "crates/foil-audio/src/plugin/clap/window.rs": 1,
+        "crates/foil-audio/src/plugin/clap/view.rs": 1,
         "crates/foil-gpui/tests/clap_fixture/lib.rs": 1,
         "crates/foil-audio/src/device.rs": 6,
         "crates/foil-audio/src/recording/permission.rs": 3,
@@ -45,7 +45,7 @@ LIMITS = {
     "clippy::allow_attributes_without_reason": {"crates/foil-ai/src/provider/codex/tests.rs": 1},
     "clippy::let_underscore_must_use": {
         "crates/foil-audio/src/engine.rs": 2,
-        "crates/foil-audio/src/plugin/clap/window.rs": 1,
+        "crates/foil-audio/src/plugin/host/window.rs": 1,
         "crates/foil-audio/src/routing/editor.rs": 3,
         "crates/foil-audio/src/routing/realtime.rs": 1,
         "crates/foil-gpui/src/clip_edit/menu/audio.rs": 1,

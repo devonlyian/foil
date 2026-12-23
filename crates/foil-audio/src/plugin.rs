@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 
 mod clap;
+#[cfg(any(target_os = "macos", windows))]
+mod host;
 mod library;
 mod loopback;
 mod process;

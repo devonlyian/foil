@@ -1,7 +1,9 @@
 use super::{
     BrowserRow, BrowserTab, FoilApp, Group, GroupName, InsertEffect, PluginRequest, Side, Sort,
     StudioIcon, TabState, browser_breadcrumb, browser_detail, browser_info, browser_row,
-    browser_tree_item, button, column, copy, plugin_id, row,
+    browser_tree_item, button, column, copy, plugin_id,
+    plugins::{self, Found, format_name, format_tag, formats_mixed, name_with_format},
+    row,
 };
 use crate::{
     layout::{BROWSER_INFO_HEIGHT, BROWSER_INSET, BROWSER_ROW_HEIGHT},
@@ -10,7 +12,7 @@ use crate::{
 };
 use foil_audio::{
     EffectFailureKind,
-    plugin::{self, ChainConfig, PluginInfo, UnitSpec},
+    plugin::{self, BundleProblem, ChainConfig, PluginInfo, PluginKind, ScanMode, UnitSpec},
 };
 use foil_project::session::{
     ChannelId, Command,
@@ -35,8 +37,36 @@ mod filters;
 #[cfg(test)]
 mod tests;
 
-const EFFECT_TYPES: [u32; 2] = [u32::from_be_bytes(*b"aufx"), u32::from_be_bytes(*b"aumf")];
 const RECENT_LIMIT: usize = 16;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum EffectType {
+    Audio,
+    /// An Audio Unit that also takes MIDI.
+    Music,
+}
+
+impl EffectType {
+    const ALL: [Self; 2] = [Self::Audio, Self::Music];
+
+    fn of(key: &PluginKey) -> Self {
+        match key {
+            PluginKey::AudioUnit { component, .. }
+                if component.component_type.to_be_bytes() == *b"aumf" =>
+            {
+                Self::Music
+            }
+            _ => Self::Audio,
+        }
+    }
+
+    fn label(self) -> Message {
+        match self {
+            Self::Audio => copy::AUDIO_EFFECT,
+            Self::Music => copy::MUSIC_EFFECT,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum EffectCollection {
@@ -86,8 +116,8 @@ impl Render for EffectDrag {
 
 struct Entry {
     key: PluginKey,
-    kind: u32,
-    vendor: u32,
+    kind: EffectType,
+    vendor: SharedString,
     id: SharedString,
     name: SharedString,
     manufacturer: SharedString,
@@ -97,17 +127,11 @@ struct Entry {
 
 impl From<PluginInfo> for Entry {
     fn from(info: PluginInfo) -> Self {
-        let (kind, vendor) = match &info.key {
-            PluginKey::AudioUnit { component, .. } => {
-                (component.component_type, component.manufacturer)
-            }
-            PluginKey::Clap { .. } => (EFFECT_TYPES[0], 0),
-        };
         Self {
             id: plugin_id(&info.key),
+            kind: EffectType::of(&info.key),
             key: info.key,
-            kind,
-            vendor,
+            vendor: plugins::vendor_key(&info.maker),
             search: info.name.to_lowercase(),
             name: info.name.into(),
             manufacturer: info.maker.into(),
@@ -132,16 +156,18 @@ struct Probe {
 pub(super) struct Effects {
     serial: u64,
     entries: Vec<Entry>,
+    formats_mixed: bool,
+    problems: Vec<BundleProblem>,
     visible: Vec<BrowserRow>,
     failures: HashMap<PluginKey, ProbeFailure>,
     scanned: bool,
     scan: Option<PluginRequest>,
     scan_error: Option<Notice>,
     probe: Option<Probe>,
-    types: BTreeSet<u32>,
-    vendors: BTreeSet<u32>,
-    type_options: Vec<u32>,
-    vendor_options: Vec<(u32, SharedString)>,
+    types: BTreeSet<EffectType>,
+    vendors: BTreeSet<SharedString>,
+    type_options: Vec<EffectType>,
+    vendor_options: Vec<(SharedString, SharedString)>,
     filters_open: bool,
     filter_focus: FocusHandle,
     filter_scroll: ScrollHandle,
@@ -155,6 +181,8 @@ impl Effects {
         Self {
             serial: 0,
             entries: Vec::new(),
+            formats_mixed: false,
+            problems: Vec::new(),
             visible: Vec::new(),
             failures: HashMap::new(),
             scanned: false,
@@ -186,24 +214,33 @@ impl Effects {
             .map(|entry| {
                 types.insert(entry.kind);
                 vendors
-                    .entry(entry.vendor)
+                    .entry(entry.vendor.clone())
                     .or_insert_with(|| entry.manufacturer.clone());
                 entry.key.clone()
             })
             .collect();
         self.types.retain(|kind| types.contains(kind));
         self.vendors.retain(|vendor| vendors.contains_key(vendor));
-        self.type_options = EFFECT_TYPES
+        self.type_options = EffectType::ALL
             .into_iter()
             .filter(|kind| types.contains(kind))
             .collect();
         self.vendor_options = vendors.into_iter().collect();
-        self.vendor_options
-            .sort_by(|left, right| left.1.cmp(&right.1));
         self.favorites.retain(|key| keys.contains(key));
         self.recent.retain(|key| keys.contains(key));
         self.failures.retain(|key, _| keys.contains(key));
+        self.formats_mixed = formats_mixed(&keys);
         self.entries = entries;
+    }
+
+    fn install_search(&mut self, mut found: Found) {
+        let listed = std::mem::take(&mut self.entries);
+        found.keep_listed_units(listed.into_iter().map(Entry::into_info));
+        self.problems = found.problems;
+        self.scan_error = found
+            .au_error
+            .map(|error| Notice::detail(m::SCAN_FAILED, error));
+        self.install_catalog(found.plugins.into_iter().map(Entry::from).collect());
     }
 
     fn matches(&self, entry: &Entry, query: &str) -> bool {
@@ -256,15 +293,28 @@ impl Effects {
 }
 
 impl Entry {
+    fn into_info(self) -> PluginInfo {
+        PluginInfo {
+            key: self.key,
+            name: self.name.into(),
+            maker: self.manufacturer.into(),
+            stereo: self.stereo,
+        }
+    }
+
     fn group(&self, sort: Sort) -> Option<Group> {
         match sort {
             Sort::Vendor => Some(Group {
-                id: format!("browser-group-vendor-{:08x}", self.vendor).into(),
+                id: plugins::vendor_group(&self.manufacturer),
                 name: GroupName::Text(self.manufacturer.clone()),
             }),
             Sort::Type => Some(Group {
-                id: format!("browser-group-type-{:08x}", self.kind).into(),
-                name: GroupName::Message(effect_type_label(self.kind)),
+                id: match self.kind {
+                    EffectType::Audio => "browser-group-type-audio",
+                    EffectType::Music => "browser-group-type-music",
+                }
+                .into(),
+                name: GroupName::Message(self.kind.label()),
             }),
             _ => None,
         }
@@ -280,25 +330,22 @@ impl Entry {
             ),
             PluginKey::Clap { version, .. } => version.as_ref().to_owned(),
         };
-        format!(
-            "{} · {version} · {}",
-            self.manufacturer,
-            if self.stereo {
-                m::STEREO
-            } else {
-                m::STEREO_UNCONFIRMED
-            }
-            .text(cx),
-        )
+        let stereo = if self.stereo {
+            m::STEREO
+        } else {
+            m::STEREO_UNCONFIRMED
+        };
+        // CLAP plug-ins may leave their maker or version out.
+        [
+            self.manufacturer.as_str(),
+            version.as_str(),
+            stereo.text(cx),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
         .into()
-    }
-}
-
-fn effect_type_label(kind: u32) -> Message {
-    if kind == EFFECT_TYPES[1] {
-        copy::MUSIC_EFFECT
-    } else {
-        copy::AUDIO_EFFECT
     }
 }
 
@@ -350,7 +397,7 @@ impl FoilApp {
     pub(crate) fn refresh_effects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.effects_shown(window) {
             if !self.browser.effects.scanned && self.browser.effects.scan.is_none() {
-                self.scan_effects(window, cx);
+                self.scan_effects(ScanMode::Changed, window, cx);
             }
         } else {
             self.hide_effects();
@@ -361,7 +408,11 @@ impl FoilApp {
         self.set_browser_tab(BrowserTab::Effects, window, cx);
     }
 
-    fn scan_effects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn rescan_effects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.scan_effects(ScanMode::RetryFailed, window, cx);
+    }
+
+    fn scan_effects(&mut self, mode: ScanMode, window: &mut Window, cx: &mut Context<Self>) {
         if !self.effects_shown(window) || self.browser.effects.scan.is_some() {
             return;
         }
@@ -370,18 +421,8 @@ impl FoilApp {
         let serial = self.browser.effects.serial;
         let cancel = plugin::Cancellation::default();
         let request = cancel.clone();
-        let work = cx.background_spawn(async move {
-            let mut entries: Vec<Entry> = plugin::enumerate_cancellable(&request)?
-                .into_iter()
-                .map(Entry::from)
-                .collect();
-            entries.sort_by(|left, right| {
-                left.search
-                    .cmp(&right.search)
-                    .then_with(|| left.manufacturer.cmp(&right.manufacturer))
-            });
-            Ok::<_, plugin::Error>(entries)
-        });
+        let work =
+            cx.background_spawn(async move { plugins::find(PluginKind::Effect, mode, &request) });
         let task = cx.spawn_in(window, async move |view, cx| {
             let result = work.await;
             view.update_in(cx, |app, window, cx| {
@@ -397,15 +438,13 @@ impl FoilApp {
                 }
                 app.browser.effects.scan = None;
                 if app.effect_stamp() != stamp {
-                    app.scan_effects(window, cx);
+                    app.scan_effects(mode, window, cx);
                     return;
                 }
-                app.browser.effects.scanned = true;
                 match result {
-                    Ok(entries) => {
+                    Ok(found) => {
                         let was_focused = app.browser.effect_focus.is_focused(window);
-                        app.browser.effects.install_catalog(entries);
-                        app.refresh_effect_results();
+                        app.accept_effects(found);
                         if was_focused
                             && app.browser.tabs[BrowserTab::Effects as usize]
                                 .selected
@@ -419,6 +458,7 @@ impl FoilApp {
                         }
                     }
                     Err(error) => {
+                        app.browser.effects.scanned = true;
                         app.browser.effects.scan_error = Some(Notice::detail(m::SCAN_FAILED, error))
                     }
                 }
@@ -433,6 +473,13 @@ impl FoilApp {
             _task: task,
         });
         cx.notify();
+    }
+
+    pub(super) fn accept_effects(&mut self, found: Found) {
+        self.browser.effects.scan = None;
+        self.browser.effects.scanned = true;
+        self.browser.effects.install_search(found);
+        self.refresh_effect_results();
     }
 
     pub(crate) fn routing_edit(
@@ -688,7 +735,11 @@ impl FoilApp {
                 continue;
             }
             let key = entry.key.clone();
-            let name = format!("{} · {}", entry.name, entry.manufacturer);
+            let mut name = format!("{} · {}", entry.name, entry.manufacturer);
+            if self.browser.effects.formats_mixed {
+                name.push_str(" · ");
+                name.push_str(format_name(&entry.key));
+            }
             let view = view.clone();
             menu = menu.item(PopupMenuItem::new(name).on_click(move |_, window, cx| {
                 view.update(cx, |app, cx| {
@@ -782,10 +833,17 @@ impl FoilApp {
                             .tooltip(m::RESCAN.text(cx))
                             .disabled(effects.scan.is_some())
                             .on_click(
-                                cx.listener(|app, _, window, cx| app.scan_effects(window, cx)),
+                                cx.listener(|app, _, window, cx| app.rescan_effects(window, cx)),
                             ),
                     ),
             )
+            .children(Self::plugin_problems(
+                "effects-problems",
+                &effects.problems,
+                effects.scan.is_some(),
+                Self::rescan_effects,
+                cx,
+            ))
             .child(
                 column()
                     .relative()
@@ -898,6 +956,12 @@ impl FoilApp {
         let select_view = view.clone();
         let selected_id = id.clone();
         let label = m::EFFECT_OPTIONS.text(cx);
+        let format = self
+            .browser
+            .effects
+            .formats_mixed
+            .then(|| format_name(&key));
+        let name = name_with_format(&entry.name, format);
         let action = button((id.clone(), 0), "")
             .h(unit(BROWSER_ROW_HEIGHT))
             .w_6()
@@ -908,7 +972,7 @@ impl FoilApp {
                     .size(unit(14.))
                     .text_color(colors.secondary),
             )
-            .accessibility_label(format!("{} · {label}", entry.name))
+            .accessibility_label(format!("{name} · {label}"))
             .tooltip(label)
             .disabled(self.browser.effects.probe.is_some())
             .dropdown_menu({
@@ -1014,8 +1078,9 @@ impl FoilApp {
             .id(id.clone())
             .test_support()
             .role(Role::Group)
-            .aria_label(entry.name.clone())
+            .aria_label(name.clone())
             .h(unit(BROWSER_ROW_HEIGHT))
+            .w_full()
             .min_w_0()
             .when(selected, |row| row.bg(colors.selected))
             .when(
@@ -1056,8 +1121,8 @@ impl FoilApp {
                     .child(
                         browser_row((id, 1), selected, cx)
                             .when(selected, |row| row.track_focus(&self.browser.effect_focus))
-                            .accessibility_label(entry.name.clone())
-                            .tooltip(entry.name.clone())
+                            .accessibility_label(name.clone())
+                            .tooltip(name)
                             .child(
                                 browser_tree_item(
                                     usize::from(nested),
@@ -1066,6 +1131,7 @@ impl FoilApp {
                                     entry.name.clone(),
                                     cx,
                                 )
+                                .children(format.map(|format| format_tag(format, cx)))
                                 .when(
                                     self.effect_status(&entry.key, cx).is_some(),
                                     |row| {

@@ -555,7 +555,7 @@ async fn au_instrument_browser_failed_flush_does_not_open_replacement(cx: &mut T
         w.try_find("arrange-status").is_some_and(|status| {
             status
                 .label()
-                .is_some_and(|text| text.contains("Couldn’t capture the Audio Unit edits"))
+                .is_some_and(|text| text.contains("Couldn’t capture the plug-in edits"))
         })
     })
     .await;

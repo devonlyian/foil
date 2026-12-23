@@ -25,7 +25,7 @@ catalog! { "output":
         "Native Direct needs a process block larger than the device block.",
         "네이티브 직접 모니터링에는 장치 블록보다 큰 처리 블록이 필요합니다.";
     pub(crate) const HARDWARE_UNAVAILABLE = "Hardware Direct unavailable", "하드웨어 직접 모니터링 사용 불가";
-    pub(crate) const EFFECTS = "Audio Unit processing", "Audio Unit 처리";
+    pub(crate) const EFFECTS = "Plug-in processing", "플러그인 처리";
     pub(crate) const REFRESH = "Refresh", "새로 고침";
     pub(crate) const RETRY = "Retry", "다시 시도";
     pub(crate) const DETAILS = "Show details", "상세 보기";

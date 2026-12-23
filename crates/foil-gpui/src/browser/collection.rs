@@ -10,7 +10,9 @@ use super::{
     BAR_CAPTION_SIZE, BROWSER_INFO_HEIGHT, BrowserRow, BrowserTab, FoilApp, Group, GroupName,
     InsertInstrument, InstrumentDrag, PIANO_NAME, Sort, StudioIcon, TabState, browser_breadcrumb,
     browser_detail, browser_info, browser_row, browser_tree_item, column, copy, m, palette,
-    plugin_id, row, unit,
+    plugin_id,
+    plugins::{format_name, format_tag, formats_mixed, name_with_format, vendor_group},
+    row, unit,
 };
 use crate::{
     clip_edit::{POOL_CLIP, ToggleClipSelection},
@@ -43,6 +45,8 @@ struct Item {
     label: SharedString,
     search: String,
     vendor: SharedString,
+    /// Set only while the list mixes plug-in formats.
+    format: Option<&'static str>,
     kind: Kind,
 }
 
@@ -103,6 +107,7 @@ impl Catalogue {
                 label: label.into(),
                 search,
                 vendor: SharedString::default(),
+                format: None,
                 kind: Kind::Media(MediaItem {
                     clip: clip.id(),
                     source: *media,
@@ -127,6 +132,7 @@ impl Catalogue {
                         search: format!("{label} foil").to_lowercase(),
                         label: label.into(),
                         vendor: "Foil".into(),
+                        format: None,
                         kind: Kind::SongDevice(channel.id()),
                     });
                 };
@@ -177,8 +183,10 @@ impl Catalogue {
             label: PIANO_NAME.into(),
             search: PIANO_NAME.to_lowercase(),
             vendor: "Foil".into(),
+            format: None,
             kind: Kind::Piano,
         });
+        let mixed = formats_mixed(entries.iter().map(|entry| &entry.key));
         items.extend(entries.iter().map(|entry| {
             let key = entry.key.clone();
             Item {
@@ -186,6 +194,7 @@ impl Catalogue {
                 label: entry.name.clone().into(),
                 search: format!("{} {}", entry.name, entry.maker).to_lowercase(),
                 vendor: entry.maker.clone().into(),
+                format: mixed.then(|| format_name(&key)),
                 kind: Kind::Plugin(key),
             }
         }));
@@ -238,10 +247,7 @@ impl Catalogue {
                 let group = match state.sort {
                     Sort::Vendor => Some(Group {
                         id: match &item.kind {
-                            Kind::Plugin(PluginKey::AudioUnit { component, .. }) => {
-                                format!("browser-group-vendor-{:08x}", component.manufacturer)
-                                    .into()
-                            }
+                            Kind::Plugin(_) => vendor_group(&item.vendor),
                             _ => "browser-group-foil".into(),
                         },
                         name: GroupName::Text(item.vendor.clone()),
@@ -249,7 +255,12 @@ impl Catalogue {
                     Sort::Type => {
                         let (id, name) = match (&item.kind, tab) {
                             (Kind::Piano, _) => ("browser-group-builtin", copy::BUILT_IN),
-                            (Kind::Plugin(_), _) => ("browser-group-type-aumu", copy::AUDIO_UNIT),
+                            (Kind::Plugin(PluginKey::AudioUnit { .. }), _) => {
+                                ("browser-group-type-aumu", copy::AUDIO_UNIT)
+                            }
+                            (Kind::Plugin(PluginKey::Clap { .. }), _) => {
+                                ("browser-group-type-clap", copy::CLAP)
+                            }
                             (_, BrowserTab::Instruments) => {
                                 ("browser-group-song-instruments", copy::SONG_INSTRUMENTS)
                             }
@@ -323,6 +334,7 @@ impl FoilApp {
             .when(tab != BrowserTab::Pool, |panel| {
                 panel.child(browser_breadcrumb(tab, cx))
             })
+            .children(instruments.then(|| self.instrument_problems(cx)).flatten())
             .child(
                 column()
                     .relative()
@@ -484,7 +496,7 @@ impl FoilApp {
         };
         let label = media.map_or_else(|| item.label.clone(), |media| media_label(item, media, cx));
         let accessible: SharedString = media.map_or_else(
-            || label.clone(),
+            || name_with_format(&label, item.format),
             |media| {
                 m::import::media_clip(
                     m::Locale::get(cx),
@@ -499,6 +511,7 @@ impl FoilApp {
         let highlighted =
             clip_selected || selected && (media.is_none() || self.clip_edit.is_none());
         let content = browser_tree_item(usize::from(nested), None, tab.icon(), label, cx)
+            .children(item.format.map(|name| format_tag(name, cx)))
             .when_some(media, |row, media| {
                 row.child(
                     div()

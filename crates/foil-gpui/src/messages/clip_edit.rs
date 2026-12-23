@@ -164,11 +164,11 @@ catalog! { "clip_edit":
         "Choose an existing insert position in this channel.",
         "채널 안에서 인서트 위치를 선택하세요.";
     pub(crate) const INVALID_AUDIO_UNIT =
-        "Invalid Audio Unit identity or display name.",
-        "Audio Unit 식별 정보나 이름이 올바르지 않습니다.";
+        "Invalid plug-in identity or display name.",
+        "플러그인 식별 정보나 이름이 올바르지 않습니다.";
     pub(crate) const AUDIO_UNIT_STATE_SIZE =
-        "The Audio Unit document state exceeds the supported size.",
-        "Audio Unit 설정이 지원되는 저장 크기를 초과합니다.";
+        "The plug-in settings exceed the supported size.",
+        "플러그인 설정이 지원되는 저장 크기를 초과합니다.";
     pub(crate) const RETURN_LIMIT =
         "The project can contain at most {limit} FX returns.",
         "FX 리턴은 최대 {limit}개까지 추가할 수 있습니다.";

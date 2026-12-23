@@ -29,6 +29,7 @@ use collection::Catalogue;
 mod effects;
 mod files;
 mod instruments;
+mod plugins;
 use effects::Effects;
 pub(crate) use effects::{EffectDestination, EffectDrag};
 use files::Files;

@@ -22,17 +22,38 @@ fn bessel_i0(x: f64) -> f64 {
     sum
 }
 
+// Match the engine's control quantum. Partial batches never wait for more input.
+const BATCH: usize = 32;
+
+// Vectorize across consecutive frames, not taps: the accumulation order and
+// rounding of every sample stay identical to a scalar FIR.
+#[inline]
+fn convolve<const N: usize>(history: &[f32], filter: &[f32]) -> [f32; N] {
+    let mut sums = [0.; N];
+    for (&coefficient, samples) in filter.iter().zip(history.windows(N)) {
+        for (sum, &sample) in sums.iter_mut().zip(samples) {
+            *sum += coefficient * sample;
+        }
+    }
+    sums
+}
+
+fn accumulate<const N: usize>(peaks: &mut [f32; N], history: &[f32], filters: &[[f32; TAPS]]) {
+    for filter in filters {
+        let values = convolve::<N>(history, filter);
+        for (peak, value) in peaks.iter_mut().zip(values) {
+            *peak = peak.max(value.abs());
+        }
+    }
+}
+
 /// Stereo-linked true-peak detector with 8x windowed-sinc interpolation.
 ///
 /// Its reading trails the input by 12 frames.
 #[derive(Clone, Debug)]
 pub struct TruePeak {
-    /// Filters for the fractional positions; position zero is the sample itself. Ordered like
-    /// the history, oldest first.
     filters: [[f32; TAPS]; PHASES - 1],
-    /// Each channel's last `TAPS` samples, stored twice so they are always contiguous.
-    history: [[f32; 2 * TAPS]; 2],
-    position: usize,
+    history: [[f32; TAPS - 1 + 2 * BATCH]; 2],
 }
 
 impl Default for TruePeak {
@@ -49,8 +70,7 @@ impl Default for TruePeak {
         });
         Self {
             filters,
-            history: [[0.0; 2 * TAPS]; 2],
-            position: 0,
+            history: [[0.0; TAPS - 1 + 2 * BATCH]; 2],
         }
     }
 }
@@ -58,34 +78,36 @@ impl Default for TruePeak {
 impl TruePeak {
     /// The largest linear true peak of either channel over `block`.
     pub fn process(&mut self, block: &[[f32; 2]]) -> f32 {
-        block
-            .iter()
-            .fold(0.0, |peak, &frame| peak.max(self.push(frame)))
+        let mut peak = 0_f32;
+        for chunk in block.chunks(2 * BATCH) {
+            let mut peaks = [0.; 2 * BATCH];
+            for (side, history) in self.history.iter_mut().enumerate() {
+                for (dest, frame) in history[TAPS - 1..].iter_mut().zip(chunk) {
+                    *dest = frame[side];
+                }
+                Self::scan(&self.filters, history, chunk.len(), &mut peaks);
+            }
+            peak = peaks[..chunk.len()].iter().copied().fold(peak, f32::max);
+        }
+        peak
     }
 
     pub fn reset(&mut self) {
-        self.history = [[0.0; 2 * TAPS]; 2];
-        self.position = 0;
+        self.history.fill([0.; TAPS - 1 + 2 * BATCH]);
     }
 
-    /// Takes one frame and returns the peak from the sample `DELAY` frames ago up to, but not
-    /// including, the next one.
-    fn push(&mut self, frame: [f32; 2]) -> f32 {
-        for (history, sample) in self.history.iter_mut().zip(frame) {
-            history[self.position] = sample;
-            history[self.position + TAPS] = sample;
+    fn scan(
+        filters: &[[f32; TAPS]; PHASES - 1],
+        history: &mut [f32; TAPS - 1 + 2 * BATCH],
+        used: usize,
+        peaks: &mut [f32; 2 * BATCH],
+    ) {
+        accumulate(peaks, history, filters);
+        for (peak, &sample) in peaks.iter_mut().zip(&history[TAPS - 1 - DELAY..]) {
+            *peak = peak.max(sample.abs());
         }
-        self.position = (self.position + 1) % TAPS;
-        let mut peak = 0.0f32;
-        for history in &self.history {
-            let window = &history[self.position..self.position + TAPS];
-            peak = peak.max(window[TAPS - 1 - DELAY].abs());
-            for filter in &self.filters {
-                let value: f32 = filter.iter().zip(window).map(|(a, b)| a * b).sum();
-                peak = peak.max(value.abs());
-            }
-        }
-        peak
+        // Only real frames advance the FIR history, including on a short tail.
+        history.copy_within(used..used + TAPS - 1, 0);
     }
 }
 
@@ -96,14 +118,14 @@ const ENERGY_TAPS: usize = 49;
 /// Reconstruct the half samples first, then run the 8x interpolator at twice
 /// the rate, where its transition band is well outside the original signal.
 struct PeakGuard {
-    history: [[f32; 2 * WIDE_TAPS]; 2],
-    position: usize,
+    history: [[f32; WIDE_TAPS - 1 + BATCH]; 2],
     half: usize,
     midpoint: [f32; WIDE_TAPS / 2],
     nyquist: [f32; ENERGY_TAPS],
     power: [f32; 2],
     fine: TruePeak,
     meter: [[f32; TAPS]; 3],
+    meter_phases: usize,
 }
 
 impl PeakGuard {
@@ -144,14 +166,14 @@ impl PeakGuard {
             })
         });
         Self {
-            history: [[0.; 2 * WIDE_TAPS]; 2],
-            position: 0,
+            history: [[0.; WIDE_TAPS - 1 + BATCH]; 2],
             half,
             midpoint,
             nyquist,
             power: [0.; 2],
             fine: TruePeak::default(),
             meter,
+            meter_phases: factor - 1,
         }
     }
 
@@ -160,46 +182,52 @@ impl PeakGuard {
     }
 
     fn reset(&mut self) {
-        self.history.fill([0.; 2 * WIDE_TAPS]);
+        self.history.fill([0.; WIDE_TAPS - 1 + BATCH]);
         self.power.fill(0.);
-        self.position = 0;
         self.fine.reset();
     }
 
-    fn push(&mut self, input: [f32; 2]) -> f32 {
-        let mut original = [0.; 2];
-        let mut between = [0.; 2];
-        let mut meter_peak = 0_f32;
-        let delay = self.delay();
-        for (side, sample) in input.into_iter().enumerate() {
-            let ring = &mut self.history[side];
-            ring[self.position] = sample;
-            ring[self.position + WIDE_TAPS] = sample;
-            let history = &ring[self.position + 1..][..WIDE_TAPS];
-            let center = WIDE_TAPS - 1 - self.half;
-            original[side] = history[center];
-            for i in 0..self.half {
-                between[side] += self.midpoint[i] * (history[center - i] + history[center + 1 + i]);
+    fn peaks(&mut self, input: &[[f32; 2]]) -> [f32; BATCH] {
+        let mut meter = [0_f32; BATCH];
+        let mut fine = [0_f32; 2 * BATCH];
+        let mut power = [0_f32; BATCH];
+        let center = WIDE_TAPS - 1 - self.half;
+        let start = WIDE_TAPS - self.delay() - DELAY;
+        for (side, history) in self.history.iter_mut().enumerate() {
+            for (dest, frame) in history[WIDE_TAPS - 1..].iter_mut().zip(input) {
+                *dest = frame[side];
             }
-            let high = self
-                .nyquist
-                .iter()
-                .zip(&history[WIDE_TAPS - ENERGY_TAPS..])
-                .map(|(a, b)| a * b)
-                .sum::<f32>();
-            self.power[side] += (high * high - self.power[side]) / 64.;
-            let window = &history[WIDE_TAPS - delay - DELAY..][..TAPS];
-            for filter in self.meter.iter().chain(&self.fine.filters) {
-                let v: f32 = filter.iter().zip(window).map(|(a, b)| a * b).sum();
-                meter_peak = meter_peak.max(v.abs());
+            let mut between = [0_f32; BATCH];
+            for (i, &c) in self.midpoint[..self.half].iter().enumerate() {
+                let left = &history[center - i..][..BATCH];
+                let right = &history[center + 1 + i..][..BATCH];
+                for j in 0..BATCH {
+                    between[j] += c * (left[j] + right[j]);
+                }
             }
+            let high = convolve::<BATCH>(&history[WIDE_TAPS - ENERGY_TAPS..], &self.nyquist);
+            for j in 0..input.len() {
+                self.power[side] += (high[j] * high[j] - self.power[side]) / 64.;
+                power[j] = power[j].max(self.power[side]);
+            }
+            let window = &history[start..];
+            accumulate(&mut meter, window, &self.meter[..self.meter_phases]);
+            accumulate(&mut meter, window, &self.fine.filters);
+
+            let doubled = &mut self.fine.history[side];
+            for j in 0..BATCH {
+                doubled[TAPS - 1 + 2 * j] = history[center + j];
+                doubled[TAPS + 2 * j] = between[j];
+            }
+            TruePeak::scan(&self.fine.filters, doubled, 2 * input.len(), &mut fine);
+            history.copy_within(input.len()..input.len() + WIDE_TAPS - 1, 0);
         }
-        self.position = (self.position + 1) % WIDE_TAPS;
-        let peak = self.fine.push(original).max(self.fine.push(between));
-        // The missing sinc tail has an RMS of about 0.075 for a unit-power
-        // white input at 128 taps. Reserve four such deviations locally.
-        let reserve = 0.30 * self.power[0].max(self.power[1]).sqrt();
-        meter_peak.max(peak + reserve)
+        for j in 0..input.len() {
+            // Reserve four RMS deviations of the missing sinc tail at 128 taps.
+            let reserve = 0.30 * power[j].sqrt();
+            meter[j] = meter[j].max(fine[2 * j].max(fine[2 * j + 1]) + reserve);
+        }
+        meter
     }
 }
 
@@ -324,30 +352,34 @@ impl Limiter {
     }
 
     pub fn process(&mut self, block: &mut [[f32; 2]]) {
-        for frame in block {
-            let input = frame.map(|sample| sample * self.gain);
-            let peak = self.detector.push(input);
-            let wanted = if peak > self.target {
-                self.target / peak
-            } else {
-                1.0
-            };
-            let lowest = f64::from(self.minimum.push(wanted));
-            self.held = if lowest < self.held {
-                lowest
-            } else {
-                lowest + self.release * (self.held - lowest)
-            };
-            let held = self.held as f32;
-            let oldest = std::mem::replace(&mut self.average[self.average_position], held);
-            self.average_position = (self.average_position + 1) % self.average.len();
-            self.sum += f64::from(held) - f64::from(oldest);
-            let gain = (self.sum / self.average.len() as f64) as f32;
-            self.meter = self.meter.min(gain);
+        for chunk in block.chunks_mut(BATCH) {
+            for sample in chunk.iter_mut().flatten() {
+                *sample *= self.gain;
+            }
+            let peaks = self.detector.peaks(chunk);
+            for (frame, peak) in chunk.iter_mut().zip(peaks) {
+                let wanted = if peak > self.target {
+                    self.target / peak
+                } else {
+                    1.0
+                };
+                let lowest = f64::from(self.minimum.push(wanted));
+                self.held = if lowest < self.held {
+                    lowest
+                } else {
+                    lowest + self.release * (self.held - lowest)
+                };
+                let held = self.held as f32;
+                let oldest = std::mem::replace(&mut self.average[self.average_position], held);
+                self.average_position = (self.average_position + 1) % self.average.len();
+                self.sum += f64::from(held) - f64::from(oldest);
+                let gain = (self.sum / self.average.len() as f64) as f32;
+                self.meter = self.meter.min(gain);
 
-            let delayed = std::mem::replace(&mut self.delay[self.delay_position], input);
-            self.delay_position = (self.delay_position + 1) % self.delay.len();
-            *frame = delayed.map(|sample| (sample * gain).clamp(-self.ceiling, self.ceiling));
+                let delayed = std::mem::replace(&mut self.delay[self.delay_position], *frame);
+                self.delay_position = (self.delay_position + 1) % self.delay.len();
+                *frame = delayed.map(|sample| (sample * gain).clamp(-self.ceiling, self.ceiling));
+            }
         }
     }
 

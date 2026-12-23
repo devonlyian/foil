@@ -177,7 +177,7 @@ pub(crate) fn toolbar_icon_button(
 }
 
 pub(crate) fn text_input(input: &Entity<InputState>, cx: &App) -> Input {
-    if m::Locale::get(cx) != m::Locale::Ko {
+    if m::Locale::get(cx) == m::Locale::En {
         return Input::new(input);
     }
     let state = input.downgrade();

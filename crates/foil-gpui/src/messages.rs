@@ -54,6 +54,22 @@ fn display_path_uses_windows_drive_and_share_notation() {
     }
 }
 
+/// Declares copy that language packs may translate. The lowercase constant name is the public
+/// key (`transport.play`), so renaming a constant breaks installed packs.
+macro_rules! catalog {
+    ($prefix:literal: $($(#[$meta:meta])* $vis:vis const $name:ident = $en:literal, $ko:literal;)+) => {
+        $($(#[$meta])* $vis const $name: $crate::messages::Message = $crate::messages::Message::keyed(
+            concat!($prefix, ".", stringify!($name)),
+            $en,
+            $ko,
+        );)+
+        #[cfg(test)]
+        pub(crate) const CATALOG: &[$crate::messages::Message] = &[$($name),+];
+    };
+}
+pub(crate) use catalog;
+
+/// Formats a `catalog!` template from named arguments, or a literal pair that packs can't change.
 macro_rules! sentence {
     ($locale:expr, $en:literal, $ko:literal $(, $args:expr)* $(,)?) => {
         match $locale {
@@ -61,8 +77,99 @@ macro_rules! sentence {
             $crate::messages::Locale::Ko => format!($ko $(, $args)*),
         }
     };
+    ($locale:expr, $template:path $(, $name:ident $(= $value:expr)?)+ $(,)?) => {{
+        const { assert!($template.takes(&[$(stringify!($name)),+])) };
+        $crate::messages::fill(
+            $template.in_locale($locale),
+            &[$((
+                stringify!($name),
+                &$crate::messages::sentence!(@value $name $(= $value)?) as &dyn std::fmt::Display,
+            )),+],
+        )
+    }};
+    (@value $name:ident) => { $name };
+    (@value $name:ident = $value:expr) => { $value };
 }
 pub(crate) use sentence;
+
+/// The end of a `{name}` placeholder that starts at `at`. Other braces are plain text.
+const fn placeholder(text: &[u8], at: usize) -> Option<usize> {
+    if text[at] != b'{' {
+        return None;
+    }
+    let mut end = at + 1;
+    while end < text.len() {
+        match text[end] {
+            b'a'..=b'z' | b'0'..=b'9' | b'_' => end += 1,
+            b'}' if end > at + 1 => return Some(end + 1),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether `text` uses every name in `args` and no other braces.
+const fn uses_exactly(text: &str, args: &[&str]) -> bool {
+    let text = text.as_bytes();
+    let mut found = 0u64;
+    let mut at = 0;
+    while at < text.len() {
+        let Some(end) = placeholder(text, at) else {
+            if matches!(text[at], b'{' | b'}') {
+                return false;
+            }
+            at += 1;
+            continue;
+        };
+        let mut arg = 0;
+        while arg < args.len() && !is_name(text, at + 1, end - 1, args[arg]) {
+            arg += 1;
+        }
+        if arg == args.len() {
+            return false;
+        }
+        found |= 1 << arg;
+        at = end;
+    }
+    found == (1 << args.len()) - 1
+}
+
+const fn is_name(text: &[u8], start: usize, end: usize, name: &str) -> bool {
+    let name = name.as_bytes();
+    if end - start != name.len() {
+        return false;
+    }
+    let mut ix = 0;
+    while ix < name.len() {
+        if text[start + ix] != name[ix] {
+            return false;
+        }
+        ix += 1;
+    }
+    true
+}
+
+pub(crate) fn fill(template: &str, args: &[(&str, &dyn fmt::Display)]) -> String {
+    fmt::from_fn(|f| {
+        let mut plain = 0;
+        let mut at = 0;
+        while at < template.len() {
+            let Some(end) = placeholder(template.as_bytes(), at) else {
+                at += 1;
+                continue;
+            };
+            let name = &template[at + 1..end - 1];
+            if let Some((_, value)) = args.iter().find(|(arg, _)| *arg == name) {
+                f.write_str(&template[plain..at])?;
+                value.fmt(f)?;
+                plain = end;
+            }
+            at = end;
+        }
+        f.write_str(&template[plain..])
+    })
+    .to_string()
+}
 
 macro_rules! notice {
     ($formatter:path $(, $arg:ident = $value:expr => $kind:ident)+ $(,)?) => {{
@@ -118,13 +225,28 @@ impl Locale {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Message {
+    key: Option<&'static str>,
     en: &'static str,
     ko: &'static str,
 }
 
 impl Message {
+    /// Copy that language packs can't replace: consent, permissions, Panic and recording safety.
     pub(crate) const fn new(en: &'static str, ko: &'static str) -> Self {
-        Self { en, ko }
+        Self { key: None, en, ko }
+    }
+
+    /// Use `catalog!`, which also lists the message for packs.
+    pub(crate) const fn keyed(key: &'static str, en: &'static str, ko: &'static str) -> Self {
+        Self {
+            key: Some(key),
+            en,
+            ko,
+        }
+    }
+
+    pub(crate) const fn takes(self, args: &[&str]) -> bool {
+        uses_exactly(self.en, args) && uses_exactly(self.ko, args)
     }
 
     pub(crate) const fn in_locale(self, locale: Locale) -> &'static str {
@@ -178,42 +300,117 @@ impl Notice {
     }
 }
 
-pub const VISUAL: Message = Message::new(
-    "Visual only · No audio or disk save",
-    "화면 데모 · 오디오 재생 및 저장 없음",
-);
-pub const CAPTURE: Message = Message::new("Captured meters", "캡처된 미터");
-pub const SAVED: Message = Message::new("Saved", "저장됨");
-pub const DIRTY: Message = Message::new("Unsaved", "저장되지 않음");
-pub const VIEW: Message = Message::new("View", "보기");
-pub const ARRANGE: Message = Message::new("Arrange", "편곡");
-pub const INSPECTOR: Message = Message::new("Inspector", "인스펙터");
-pub const OVERVIEW: Message = Message::new("Overview", "개요");
-pub const CHANNEL_OVERVIEW: Message = Message::new("Channel Overview", "채널 개요");
-pub const MIX: Message = Message::new("Mix", "믹스");
-pub const EDIT: Message = Message::new("Edit", "편집");
-pub const BROWSER: Message = Message::new("Browser", "브라우저");
-pub const HISTORY: Message = Message::new("History", "기록");
-pub const ASSISTANT: Message = Message::new("Assistant", "어시스턴트");
-pub const UNDO: Message = Message::new("Undo", "실행 취소");
-pub const REDO: Message = Message::new("Redo", "다시 실행");
-pub const CLOSE_PANEL: Message = Message::new("Close panel", "패널 닫기");
-pub const DARK: Message = Message::new("Dark theme", "어두운 테마");
-pub const LIGHT: Message = Message::new("Light theme", "밝은 테마");
-pub const RETURN_TIMELINE: Message = Message::new("Return to timeline", "타임라인으로 돌아가기");
-pub const NO_RESULTS: Message = Message::new(
-    "No matching devices. Try another device or track name.",
-    "일치하는 장치가 없습니다. 다른 장치나 트랙 이름으로 검색하세요.",
-);
+catalog! { "app":
+    pub const VISUAL = "Visual only · No audio or disk save", "화면 데모 · 오디오 재생 및 저장 없음";
+    pub const CAPTURE = "Captured meters", "캡처된 미터";
+    pub const SAVED = "Saved", "저장됨";
+    pub const DIRTY = "Unsaved", "저장되지 않음";
+    pub const VIEW = "View", "보기";
+    pub const ARRANGE = "Arrange", "편곡";
+    pub const INSPECTOR = "Inspector", "인스펙터";
+    pub const OVERVIEW = "Overview", "개요";
+    pub const CHANNEL_OVERVIEW = "Channel Overview", "채널 개요";
+    pub const MIX = "Mix", "믹스";
+    pub const EDIT = "Edit", "편집";
+    pub const BROWSER = "Browser", "브라우저";
+    pub const HISTORY = "History", "기록";
+    pub const ASSISTANT = "Assistant", "어시스턴트";
+    pub const UNDO = "Undo", "실행 취소";
+    pub const REDO = "Redo", "다시 실행";
+    pub const CLOSE_PANEL = "Close panel", "패널 닫기";
+    pub const DARK = "Dark theme", "어두운 테마";
+    pub const LIGHT = "Light theme", "밝은 테마";
+    pub const RETURN_TIMELINE = "Return to timeline", "타임라인으로 돌아가기";
+    pub const NO_RESULTS =
+        "No matching devices. Try another device or track name.",
+        "일치하는 장치가 없습니다. 다른 장치나 트랙 이름으로 검색하세요.";
+    pub const DRAFT = "Local draft · Not sent", "로컬 초안 · 전송하지 않음";
+    pub const FAILED =
+        "Edit unavailable. Check the selected targets and ranges.",
+        "편집할 수 없습니다. 선택한 대상과 범위를 확인하세요.";
+    pub(crate) const CUT_TEXT = "Cut", "잘라내기";
+    pub(crate) const COPY_TEXT = "Copy", "복사";
+    pub(crate) const PASTE_TEXT = "Paste", "붙여넣기";
+    pub(crate) const SELECT_ALL_TEXT = "Select all", "모두 선택";
+}
+
 pub fn device_result(device: &str, channel: &str) -> String {
     format!("{device} · {channel}")
 }
-pub const DRAFT: Message = Message::new("Local draft · Not sent", "로컬 초안 · 전송하지 않음");
-pub const FAILED: Message = Message::new(
-    "Edit unavailable. Check the selected targets and ranges.",
-    "편집할 수 없습니다. 선택한 대상과 범위를 확인하세요.",
-);
-pub(crate) const CUT_TEXT: Message = Message::new("Cut", "잘라내기");
-pub(crate) const COPY_TEXT: Message = Message::new("Copy", "복사");
-pub(crate) const PASTE_TEXT: Message = Message::new("Paste", "붙여넣기");
-pub(crate) const SELECT_ALL_TEXT: Message = Message::new("Select all", "모두 선택");
+
+/// Every message that a language pack may translate.
+#[cfg(test)]
+pub(crate) fn translatable() -> impl Iterator<Item = Message> {
+    [
+        CATALOG,
+        browser::CATALOG,
+        editor::CATALOG,
+        takes::CATALOG,
+        timeline::CATALOG,
+        transport::CATALOG,
+    ]
+    .into_iter()
+    .flatten()
+    .copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeSet, HashSet};
+
+    use super::*;
+
+    fn placeholders(text: &str) -> BTreeSet<&str> {
+        let mut names = BTreeSet::new();
+        let mut at = 0;
+        while at < text.len() {
+            match placeholder(text.as_bytes(), at) {
+                Some(end) => {
+                    names.insert(&text[at + 1..end - 1]);
+                    at = end;
+                }
+                None => at += 1,
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn catalog_keys_are_unique_and_translations_take_the_same_arguments() {
+        let mut keys = HashSet::new();
+        for message in translatable() {
+            let key = message.key.unwrap();
+            assert!(keys.insert(key.to_ascii_lowercase()), "{key}");
+            let names: Vec<_> = placeholders(message.en).into_iter().collect();
+            assert!(message.takes(&names), "{key}");
+        }
+    }
+
+    #[test]
+    fn sentences_place_named_arguments_in_each_language() {
+        catalog! { "test":
+            const MOVED = "Move {name} by {beats} beats", "{beats}박만큼 {name} 이동";
+        }
+        let name = "{beats}";
+        let text = |locale| sentence!(locale, MOVED, name, beats = format_args!("{:.1}", 1.25));
+        assert_eq!(text(Locale::En), "Move {beats} by 1.2 beats");
+        assert_eq!(text(Locale::Ko), "1.2박만큼 {beats} 이동");
+        assert_eq!(CATALOG, [MOVED]);
+        assert!(!MOVED.takes(&["name"]) && !MOVED.takes(&["name", "beats", "bars"]));
+    }
+
+    #[test]
+    fn safety_copy_is_not_translatable() {
+        for message in [
+            browser::PANIC,
+            timeline::ARM,
+            timeline::MONITOR,
+            timeline::MONITOR_UNAVAILABLE,
+            timeline::RECORD_UNAVAILABLE,
+            transport::RECORD,
+            transport::RECORD_UNAVAILABLE,
+        ] {
+            assert_eq!(message.key, None, "{}", message.en);
+        }
+    }
+}

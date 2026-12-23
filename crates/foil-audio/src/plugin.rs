@@ -15,9 +15,12 @@ mod protocol;
 mod stream;
 
 use clap::ClapUnit;
-pub use clap::run_clap_host;
+pub use clap::{
+    BundleProblem, Catalogue, PluginKind, ScanMode, catalogue, configure_cache, run_clap_host,
+    supported,
+};
 #[cfg(feature = "test-support")]
-pub use clap::set_test_search_paths;
+pub use clap::{scan_count_for_test, set_test_search_paths};
 #[cfg(feature = "test-support")]
 pub use process::set_test_host_executable;
 pub use process::{Cancellation, run_host};

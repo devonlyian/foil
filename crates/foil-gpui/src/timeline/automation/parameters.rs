@@ -3,7 +3,9 @@
 use std::collections::BTreeSet;
 
 use foil_audio::plugin::ParameterInfo;
-use foil_project::session::automation::MAX_PARAMETER_TEXT_BYTES;
+use foil_project::session::{
+    automation::MAX_PARAMETER_TEXT_BYTES, effects::EffectParameter, routing::PluginState,
+};
 use gpui_kit::{
     base::FocusTrapElement as _,
     component::{
@@ -18,7 +20,7 @@ use super::*;
 use crate::{
     arrange::text_input,
     import::{import_backdrop, import_card},
-    messages::Notice,
+    messages::{Locale, Notice},
 };
 
 const ROW_HEIGHT: f32 = 24.;
@@ -112,6 +114,54 @@ impl Choice {
             drawn,
         })
     }
+}
+
+/// The parameters of a built-in effect, or `None` for a plug-in that has to be asked.
+fn built_in_contents(
+    session: &Session,
+    device: Uuid,
+    name: &str,
+    locale: Locale,
+) -> Option<Contents> {
+    let unit = session.plugin_state(DeviceId::Plugin(device))?;
+    let drawn: BTreeSet<_> = session
+        .device_curves(device)
+        .map(|(address, _)| address)
+        .collect();
+    let choices: Vec<_> = unit
+        .key()
+        .built_in()?
+        .parameters()
+        .filter(|parameter| parameter.spec().automatable && band_in_use(unit, *parameter))
+        .filter_map(|parameter| {
+            let description = parameter.description().ok()?;
+            let group = parameter
+                .band()
+                .map(|band| m::band(locale, band + 1))
+                .unwrap_or_default();
+            Some(Choice {
+                address: parameter.address(),
+                search: format!("{name} {group} {}", description.name()).to_lowercase(),
+                group: group.into(),
+                value: None,
+                drawn: drawn.contains(&parameter.address()),
+                parameter: Arc::new(description),
+            })
+        })
+        .collect();
+    Some(Contents::Listed {
+        matches: (0..choices.len()).collect(),
+        choices,
+    })
+}
+
+/// A band's state is its first parameter, at the start of its block of 32 addresses.
+fn band_in_use(unit: &PluginState, parameter: EffectParameter) -> bool {
+    parameter.band().is_none()
+        || parameter
+            .effect()
+            .parameter(parameter.address() & !31)
+            .is_some_and(|state| unit.setting(state) != Some(0.))
 }
 
 /// Plug-in text a song can store, or nothing if none is left.
@@ -428,18 +478,21 @@ impl FoilApp {
         if devices.is_empty() {
             return;
         }
+        let locale = Locale::get(cx);
         let groups = devices
             .into_iter()
             .map(|device| {
                 let id = DeviceId::Plugin(device);
                 let name = self.session.device_name(id).unwrap_or_default().to_owned();
+                let contents = built_in_contents(&self.session, device, &name, locale)
+                    .unwrap_or_else(|| match self.request_plugin_parameters(channel, id, cx) {
+                        Ok(()) => Contents::Loading,
+                        Err(reason) => Contents::Unavailable(reason),
+                    });
                 Group {
                     device,
                     name: name.into(),
-                    contents: match self.request_plugin_parameters(channel, id, cx) {
-                        Ok(()) => Contents::Loading,
-                        Err(reason) => Contents::Unavailable(reason),
-                    },
+                    contents,
                 }
             })
             .collect();
@@ -447,7 +500,9 @@ impl FoilApp {
             groups,
             query: Vec::new(),
         };
+        let first = parameters.first();
         let list = cx.new(|cx| ListState::new(parameters, window, cx));
+        list.update(cx, |list, cx| list.set_selected_index(first, window, cx));
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder(m::PARAMETERS_SEARCH.text(cx)));
         let events = [

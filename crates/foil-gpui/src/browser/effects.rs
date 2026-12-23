@@ -16,6 +16,7 @@ use foil_audio::{
 };
 use foil_project::session::{
     ChannelId, Command,
+    effects::BuiltInEffect,
     routing::{PluginKey, PluginState, RoutingEdit, RoutingOp},
 };
 use gpui_kit::{
@@ -140,6 +141,17 @@ impl From<PluginInfo> for Entry {
     }
 }
 
+impl From<BuiltInEffect> for Entry {
+    fn from(effect: BuiltInEffect) -> Self {
+        Self::from(PluginInfo {
+            key: PluginKey::BuiltIn(effect),
+            name: effect.name().into(),
+            maker: "Foil".into(),
+            stereo: true,
+        })
+    }
+}
+
 struct ProbeFailure {
     kind: EffectFailureKind,
     reason: String,
@@ -178,7 +190,7 @@ pub(super) struct Effects {
 
 impl Effects {
     pub(super) fn new(cx: &App) -> Self {
-        Self {
+        let mut effects = Self {
             serial: 0,
             entries: Vec::new(),
             formats_mixed: false,
@@ -199,14 +211,22 @@ impl Effects {
             favorites: HashSet::new(),
             recent: VecDeque::new(),
             collection: EffectCollection::default(),
-        }
+        };
+        effects.install_catalog(Vec::new());
+        effects
     }
 
     pub(super) fn recent_first(&self) -> bool {
         self.collection == EffectCollection::Recent
     }
 
-    fn install_catalog(&mut self, entries: Vec<Entry>) {
+    /// Lists Foil's own effects ahead of the `installed` plug-ins.
+    fn install_catalog(&mut self, installed: Vec<Entry>) {
+        let entries: Vec<Entry> = BuiltInEffect::ALL
+            .iter()
+            .map(|&effect| Entry::from(effect))
+            .chain(installed)
+            .collect();
         let mut vendors = BTreeMap::new();
         let mut types = BTreeSet::new();
         let keys: HashSet<_> = entries
@@ -229,7 +249,7 @@ impl Effects {
         self.favorites.retain(|key| keys.contains(key));
         self.recent.retain(|key| keys.contains(key));
         self.failures.retain(|key, _| keys.contains(key));
-        self.formats_mixed = formats_mixed(&keys);
+        self.formats_mixed = formats_mixed(keys.iter().filter(|key| key.built_in().is_none()));
         self.entries = entries;
     }
 
@@ -251,7 +271,12 @@ impl Effects {
                 || self.favorites.contains(&entry.key))
     }
 
-    fn filter(&mut self, tab: &TabState) {
+    /// The format to name beside a plug-in. Foil's own effects have none.
+    fn format_of(&self, key: &PluginKey) -> Option<&'static str> {
+        (self.formats_mixed && key.built_in().is_none()).then(|| format_name(key))
+    }
+
+    pub(super) fn filter(&mut self, tab: &TabState) {
         self.visible = if self.recent_first() {
             tab.tree(
                 self.recent.iter().filter_map(|key| {
@@ -303,6 +328,10 @@ impl Entry {
     }
 
     fn group(&self, sort: Sort) -> Option<Group> {
+        // Ungrouped rows lead the tree, so Foil's own effects show without opening a group.
+        if self.key.built_in().is_some() {
+            return None;
+        }
         match sort {
             Sort::Vendor => Some(Group {
                 id: plugins::vendor_group(&self.manufacturer),
@@ -453,11 +482,7 @@ impl FoilApp {
                                 .selected
                                 .is_none()
                         {
-                            if app.browser.effects.type_options.is_empty() {
-                                app.browser.focus(window, cx);
-                            } else {
-                                app.browser.effects.filter_focus.focus(window, cx);
-                            }
+                            app.browser.effects.filter_focus.focus(window, cx);
                         }
                     }
                     Err(error) => {
@@ -562,6 +587,11 @@ impl FoilApp {
         if self.browser.effects.visible_entry(&key).is_some() {
             self.browser.tabs[BrowserTab::Effects as usize].selected = Some(entry.id.clone());
         }
+        // Foil runs its own effects, so there is nothing to probe.
+        if let Some(effect) = key.built_in() {
+            self.insert_effect(key, effect.unit(), destination, window, cx);
+            return;
+        }
         let stamp = self.effect_stamp();
         let browser_scoped = self.effects_shown(window);
         self.browser.effects.serial += 1;
@@ -620,33 +650,7 @@ impl FoilApp {
                 }
                 app.browser.effects.failures.remove(&key);
                 let unit = PluginState::new(key.clone(), name.as_ref(), Arc::from([]));
-                let op = match destination {
-                    EffectDestination::Insert(channel) => {
-                        let Some(target) = app.session.channel(channel) else {
-                            return;
-                        };
-                        RoutingOp::Insert {
-                            channel,
-                            index: target.inserts().len(),
-                            unit,
-                        }
-                    }
-                    EffectDestination::Send(source) => RoutingOp::AddReturn {
-                        source: Some(source),
-                        unit,
-                    },
-                    EffectDestination::Return => RoutingOp::AddReturn { source: None, unit },
-                };
-                let (origin, revision) = app.effect_stamp();
-                app.routing_edit(op, window, cx);
-                let (next_origin, next_revision) = app.effect_stamp();
-                if next_origin == origin && next_revision > revision {
-                    app.browser.effects.remember_insertion(key);
-                    if app.browser.effects.recent_first() {
-                        app.refresh_effect_results();
-                    }
-                }
-                cx.notify();
+                app.insert_effect(key, unit, destination, window, cx);
             })
             .ok();
         });
@@ -659,6 +663,43 @@ impl FoilApp {
                 _task: task,
             },
         });
+        cx.notify();
+    }
+
+    fn insert_effect(
+        &mut self,
+        key: PluginKey,
+        unit: PluginState,
+        destination: EffectDestination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let op = match destination {
+            EffectDestination::Insert(channel) => {
+                let Some(target) = self.session.channel(channel) else {
+                    return;
+                };
+                RoutingOp::Insert {
+                    channel,
+                    index: target.inserts().len(),
+                    unit,
+                }
+            }
+            EffectDestination::Send(source) => RoutingOp::AddReturn {
+                source: Some(source),
+                unit,
+            },
+            EffectDestination::Return => RoutingOp::AddReturn { source: None, unit },
+        };
+        let (origin, revision) = self.effect_stamp();
+        self.routing_edit(op, window, cx);
+        let (next_origin, next_revision) = self.effect_stamp();
+        if next_origin == origin && next_revision > revision {
+            self.browser.effects.remember_insertion(key);
+            if self.browser.effects.recent_first() {
+                self.refresh_effect_results();
+            }
+        }
         cx.notify();
     }
 
@@ -739,9 +780,9 @@ impl FoilApp {
             }
             let key = entry.key.clone();
             let mut name = format!("{} · {}", entry.name, entry.manufacturer);
-            if self.browser.effects.formats_mixed {
+            if let Some(format) = self.browser.effects.format_of(&entry.key) {
                 name.push_str(" · ");
-                name.push_str(format_name(&entry.key));
+                name.push_str(format);
             }
             let view = view.clone();
             menu = menu.item(PopupMenuItem::new(name).on_click(move |_, window, cx| {
@@ -774,9 +815,7 @@ impl FoilApp {
             Some(error.render(cx))
         } else if effects.visible.is_empty() {
             Some(
-                if effects.entries.is_empty() {
-                    m::NO_AUDIO_UNITS
-                } else if effects.collection == EffectCollection::Favorites
+                if effects.collection == EffectCollection::Favorites
                     && effects.favorites.is_empty()
                 {
                     m::NO_EFFECT_FAVORITES
@@ -821,10 +860,9 @@ impl FoilApp {
             .flex_1()
             .min_h_0()
             .child(self.effect_filter_bar(cx))
-            .when(
-                effects.filters_open && !effects.type_options.is_empty(),
-                |panel| panel.child(self.effect_filter_options(cx)),
-            )
+            .when(effects.filters_open, |panel| {
+                panel.child(self.effect_filter_options(cx))
+            })
             .child(
                 browser_breadcrumb(BrowserTab::Effects, cx)
                     .child(self.effect_collection_menu(cx))
@@ -959,11 +997,7 @@ impl FoilApp {
         let select_view = view.clone();
         let selected_id = id.clone();
         let label = m::EFFECT_OPTIONS.text(cx);
-        let format = self
-            .browser
-            .effects
-            .formats_mixed
-            .then(|| format_name(&key));
+        let format = self.browser.effects.format_of(&key);
         let name = name_with_format(&entry.name, format);
         let action = button((id.clone(), 0), "")
             .h(unit(BROWSER_ROW_HEIGHT))

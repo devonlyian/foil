@@ -1,6 +1,9 @@
 use super::{EffectCollection, EffectType, Effects, Entry, Found, RECENT_LIMIT};
 use foil_audio::plugin::{self, PluginInfo};
-use foil_project::session::routing::{AuKey, PluginKey};
+use foil_project::session::{
+    effects::BuiltInEffect,
+    routing::{AuKey, PluginKey},
+};
 use gpui_kit::{SharedString, TestAppContext};
 
 const COMPONENT_TYPES: [u32; 2] = [u32::from_be_bytes(*b"aufx"), u32::from_be_bytes(*b"aumf")];
@@ -47,9 +50,10 @@ fn effect_filters_intersect_search_and_collection_with_or_within_each_facet(
         assert_eq!(matched(&effects), ["Echo"]);
         effects.types.clear();
         effects.collection = EffectCollection::Favorites;
+        let installed = BuiltInEffect::ALL.len();
         effects.favorites.extend([
-            effects.entries[1].key.clone(),
-            effects.entries[2].key.clone(),
+            effects.entries[installed + 1].key.clone(),
+            effects.entries[installed + 2].key.clone(),
         ]);
         assert_eq!(matched(&effects), ["Echo Plus"]);
         effects.vendors.clear();
@@ -85,7 +89,10 @@ fn catalog_replacement_forgets_missing_facets_and_does_not_transfer_versioned_me
         assert!(effects.vendors.into_iter().eq(["maker 1"]));
         assert_eq!(
             effects.vendor_options,
-            [("maker 1".into(), "Maker 1".into())]
+            [
+                ("foil".into(), "Foil".into()),
+                ("maker 1".into(), "Maker 1".into())
+            ]
         );
         assert_eq!(effects.type_options, [EffectType::Audio]);
         assert!(!effects.favorites.contains(&version_key));
@@ -148,6 +155,7 @@ fn a_failed_audio_unit_list_keeps_the_units_already_shown(cx: &mut TestAppContex
                 .map(|entry| entry.name.to_string())
                 .collect::<Vec<_>>()
         };
+        assert_eq!(names(&effects), ["EQ"]);
         effects.install_search(Found {
             plugins: vec![unit, clap("Gone", "Maker 1")],
             problems: Vec::new(),
@@ -160,8 +168,9 @@ fn a_failed_audio_unit_list_keeps_the_units_already_shown(cx: &mut TestAppContex
             problems: Vec::new(),
             au_error: Some(plugin::Error::Timeout),
         });
-        assert_eq!(names(&effects), ["Delay", "Echo"]);
-        assert_eq!(effects.vendor_options.len(), 1);
+        assert_eq!(names(&effects), ["EQ", "Delay", "Echo"]);
+        // Foil and the one maker.
+        assert_eq!(effects.vendor_options.len(), 2);
         assert!(effects.scan_error.is_some());
 
         effects.install_search(Found {
@@ -169,7 +178,8 @@ fn a_failed_audio_unit_list_keeps_the_units_already_shown(cx: &mut TestAppContex
             problems: Vec::new(),
             au_error: None,
         });
-        assert_eq!(names(&effects), ["Delay"]);
+        assert_eq!(names(&effects), ["EQ", "Delay"]);
+        // Foil's own effects are not a second format.
         assert!(!effects.formats_mixed && effects.scan_error.is_none());
     });
 }

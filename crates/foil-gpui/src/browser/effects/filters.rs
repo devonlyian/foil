@@ -8,7 +8,7 @@ use crate::{
 use gpui_kit::{
     base::TestSupportExt,
     component::{
-        Disableable, Sizable,
+        Sizable,
         checkbox::Checkbox,
         menu::{DropdownMenu, PopupMenuItem},
         scroll::ScrollableElement,
@@ -139,8 +139,7 @@ impl FoilApp {
         } else {
             format!("{label} ({count})").into()
         };
-        let unavailable = effects.type_options.is_empty();
-        let open = effects.filters_open && !unavailable;
+        let open = effects.filters_open;
         let disclosure = if open {
             StudioIcon::ScrollDown
         } else {
@@ -153,10 +152,6 @@ impl FoilApp {
                     .track_focus(&effects.filter_focus)
                     .aria_expanded(open)
                     .accessibility_label(title)
-                    .disabled(unavailable)
-                    .when(unavailable, |button| {
-                        button.tooltip(m::NO_EFFECT_FILTERS.text(cx))
-                    })
                     .child(
                         disclosure
                             .icon()

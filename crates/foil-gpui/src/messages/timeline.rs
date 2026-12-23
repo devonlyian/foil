@@ -120,6 +120,7 @@ catalog! { "timeline":
     const PREVIEW_REPLACES = "{label} · Replace {replace}", "{label} · {replace}개 교체";
     const PREVIEW_UNCHANGED = "{action} · No change · {snap}", "{action} · 변경 없음 · {snap}";
     const AUTOMATION_PULSE = "Pulse {pulse}", "펄스 {pulse}";
+    const BAND = "Band {number}", "밴드 {number}";
     const APPLIED = "Applied", "적용됨";
     const APPLIED_VALUE = "Applied {value}", "적용됨 {value}";
     const EQ_BYPASSED_HELP =
@@ -207,6 +208,11 @@ pub(crate) fn automation_pulse(locale: Locale, pulse: u64) -> String {
     sentence!(locale, AUTOMATION_PULSE, pulse)
 }
 
+/// An equalizer band, counted from 1.
+pub(crate) fn band(locale: Locale, number: usize) -> String {
+    sentence!(locale, BAND, number)
+}
+
 pub(crate) fn parameters_unavailable(locale: Locale, reason: Message) -> String {
     let reason = reason.in_locale(locale).trim_end_matches('.');
     sentence!(locale, PARAMETERS_UNAVAILABLE, reason)
@@ -222,6 +228,9 @@ pub(crate) fn plugin_amount(parameter: &PluginParameter, value: f32) -> String {
     let (minimum, maximum) = (parameter.minimum(), parameter.maximum());
     let plain = parameter.plain(value);
     let unit = parameter.unit();
+    if parameter.is_logarithmic() {
+        return ratio_amount(plain, unit);
+    }
     if unit.is_empty() && !parameter.stepped() && (minimum, maximum) == (0., 1.) {
         return format!("{:.1}%", plain * 100.);
     }
@@ -242,6 +251,21 @@ pub(crate) fn plugin_amount(parameter: &PluginParameter, value: f32) -> String {
         " "
     };
     format!("{sign}{digits}{space}{unit}")
+}
+
+/// Three significant digits, since equal steps on a logarithmic scale are ratios. The value is
+/// positive.
+fn ratio_amount(plain: f64, unit: &str) -> String {
+    let step = 10_f64.powi(plain.log10().floor() as i32 - 2);
+    let rounded = (plain / step).round() * step;
+    let (shown, unit) = if unit == "Hz" && rounded >= 1_000. {
+        (rounded / 1_000., "kHz")
+    } else {
+        (rounded, unit)
+    };
+    let decimals = (2. - shown.log10().floor()).clamp(0., 6.) as usize;
+    let space = if unit.is_empty() { "" } else { " " };
+    format!("{shown:.decimals$}{space}{unit}")
 }
 
 pub(crate) fn review_value(locale: Locale, row: Row, compact: bool) -> String {
@@ -298,6 +322,25 @@ mod tests {
         ] {
             let parameter = PluginParameter::new("Value", unit, range, stepped).unwrap();
             assert_eq!(plugin_amount(&parameter, value), expected);
+        }
+    }
+
+    #[test]
+    fn logarithmic_values_keep_three_digits_and_name_kilohertz() {
+        for (unit, range, plain, expected) in [
+            ("Hz", 10. ..30_000., 12_345., "12.3 kHz"),
+            ("Hz", 10. ..30_000., 999.7, "1.00 kHz"),
+            ("Hz", 10. ..30_000., 82.41, "82.4 Hz"),
+            ("", 0.025..40., std::f64::consts::FRAC_1_SQRT_2, "0.707"),
+        ] {
+            let parameter = PluginParameter::new("Value", unit, range, false)
+                .unwrap()
+                .logarithmic()
+                .unwrap();
+            assert_eq!(
+                plugin_amount(&parameter, parameter.normalized(plain)),
+                expected
+            );
         }
     }
 }

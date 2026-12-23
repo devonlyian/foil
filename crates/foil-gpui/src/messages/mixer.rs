@@ -76,7 +76,6 @@ catalog! { "mixer":
     pub(crate) const RESCAN = "Rescan plug-ins", "플러그인 다시 검색";
     pub(crate) const RESCAN_SHORT = "Rescan", "다시 검색";
     pub(crate) const EFFECT_FILTERS = "Local filters", "로컬 필터";
-    pub(crate) const NO_EFFECT_FILTERS = "No filters available", "사용 가능한 필터가 없습니다";
     pub(crate) const EFFECT_TYPE = "Type", "종류";
     pub(crate) const EFFECT_MANUFACTURER = "Manufacturer", "제조사";
     pub(crate) const CLEAR_EFFECT_FILTERS = "Clear filters", "필터 지우기";
@@ -93,7 +92,6 @@ catalog! { "mixer":
     pub(crate) const NO_RECENT_EFFECTS = "No recently added effects.", "최근 추가한 이펙트가 없습니다.";
     pub(crate) const SCANNING = "Scanning plug-ins…", "플러그인 검색 중…";
     pub(crate) const SCAN_FAILED = "Couldn’t scan Audio Units.", "Audio Unit을 검색하지 못했습니다.";
-    pub(crate) const NO_AUDIO_UNITS = "No plug-in effects found.", "설치된 플러그인 이펙트가 없습니다.";
     pub(crate) const NO_MATCHING_UNITS = "No matching effects.", "검색과 일치하는 이펙트가 없습니다.";
     pub(crate) const STEREO = "Stereo", "스테레오";
     pub(crate) const STEREO_UNCONFIRMED = "Stereo unconfirmed", "스테레오 미확인";

@@ -250,11 +250,17 @@ impl FoilApp {
 
     /// What plays without the curve. A plug-in's own value is only known until its settings change.
     fn automation_base(&self, param: Param) -> Option<f32> {
-        let Param::Plugin { device, .. } = param else {
+        let Param::Plugin { device, address } = param else {
             return self.session.value(param);
         };
-        let (value, state) = self.time.automation.picked(param)?.base.as_ref()?;
         let unit = self.session.plugin_state(DeviceId::Plugin(device))?;
+        // The song holds a built-in effect's values, so no engine has to report them.
+        if let Some(effect) = unit.key().built_in() {
+            let parameter = effect.parameter(address)?;
+            let value = self.session.value(Param::Effect { device, parameter })?;
+            return Some(parameter.description().ok()?.normalized(f64::from(value)));
+        }
+        let (value, state) = self.time.automation.picked(param)?.base.as_ref()?;
         (unit.state() == state).then_some(*value)
     }
 

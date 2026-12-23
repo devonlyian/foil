@@ -4,6 +4,7 @@ use super::*;
 use foil_audio::{AudioError, EffectFailureKind, PluginEditorState, plugin};
 use foil_project::session::{
     DeviceId,
+    effects::BuiltInEffect,
     midi::{MidiClipInput, MidiEdit},
     routing::{AuKey, PluginKey, PluginState, RoutingOp, SEND_SILENCE_DB},
 };
@@ -1241,4 +1242,249 @@ async fn real_au_routing_scan_add_drop_reorder_and_reopen(cx: &mut TestAppContex
         "Real Audio Units: insert {}, send {}",
         filter.name, send_effect.name
     );
+}
+
+const BUILT_IN_EQ: &str = "foil-equalizer";
+
+fn built_in_row() -> (SharedString, usize) {
+    (BUILT_IN_EQ.into(), 1)
+}
+
+fn show_built_in_eq(w: &mut Window, cx: &mut App) {
+    show_browser(w, cx);
+    w.click("browser-tab-effects", cx);
+    assert!(w.find(BUILT_IN_EQ).visible());
+}
+
+fn assert_built_in_eq(cx: &mut TestAppContext, view: &Entity<FoilApp>, device: DeviceId) {
+    cx.update(|cx| {
+        let unit = view.read(cx).session.plugin_state(device).unwrap();
+        assert_eq!(*unit.key(), PluginKey::BuiltIn(BuiltInEffect::Equalizer));
+    });
+}
+
+fn history_len(cx: &mut TestAppContext, view: &Entity<FoilApp>) -> usize {
+    cx.update(|cx| view.read(cx).session.history().past().len())
+}
+
+fn fx_returns(cx: &mut TestAppContext, view: &Entity<FoilApp>) -> Vec<ChannelId> {
+    cx.update(|cx| {
+        view.read(cx)
+            .session
+            .channels()
+            .iter()
+            .map(|channel| channel.id())
+            .filter(|id| matches!(id, ChannelId::Fx(_)))
+            .collect()
+    })
+}
+
+#[gpui_kit::test]
+async fn built_in_eq_is_inserted_from_the_browser_without_an_audio_device(cx: &mut TestAppContext) {
+    let (h, view) = unavailable_audio(cx).await;
+    let track = add_track(cx, h, &view);
+    let edits = history_len(cx, &view);
+    for keyboard in [true, false] {
+        act(cx, h, |w, cx| {
+            show_built_in_eq(w, cx);
+            if keyboard {
+                w.click(built_in_row(), cx);
+                assert!(
+                    view.read(cx)
+                        .session
+                        .channel(track)
+                        .unwrap()
+                        .inserts()
+                        .is_empty()
+                );
+                w.press("enter", cx);
+            } else {
+                w.double_click(built_in_row(), cx);
+            }
+        });
+        let [device] = inserts(cx, &view, track)[..] else {
+            panic!("one EQ on the track");
+        };
+        assert_built_in_eq(cx, &view, device);
+        assert_eq!(history_len(cx, &view), edits + 1);
+        act(cx, h, |w, cx| w.press(UNDO, cx));
+        assert!(inserts(cx, &view, track).is_empty());
+    }
+}
+
+#[gpui_kit::test]
+async fn built_in_eq_is_added_by_drag_rack_and_fx_return_with_one_undo_each(
+    cx: &mut TestAppContext,
+) {
+    use crate::messages::mixer as m;
+
+    let (h, view) = unavailable_audio(cx).await;
+    let track = add_track(cx, h, &view);
+    let edits = history_len(cx, &view);
+
+    act(cx, h, |w, cx| {
+        show_built_in_eq(w, cx);
+        // Leave the search field, which would keep Undo for its own text.
+        w.click(built_in_row(), cx);
+        w.drag_to(BUILT_IN_EQ, format!("header-name-{track:?}"), cx);
+    });
+    cx.run_until_parked();
+    let [dragged] = inserts(cx, &view, track)[..] else {
+        panic!("one dropped EQ on the track");
+    };
+    assert_built_in_eq(cx, &view, dragged);
+    assert_eq!(history_len(cx, &view), edits + 1);
+    act(cx, h, |w, cx| w.press(UNDO, cx));
+    assert!(inserts(cx, &view, track).is_empty());
+
+    act(cx, h, |w, cx| {
+        show_mix(w, cx);
+        choose(w, cx, format!("overview-add-insert-{track:?}"), "EQ · Foil");
+    });
+    cx.run_until_parked();
+    let [racked] = inserts(cx, &view, track)[..] else {
+        panic!("one EQ from the rack");
+    };
+    assert_built_in_eq(cx, &view, racked);
+    assert_eq!(history_len(cx, &view), edits + 1);
+    act(cx, h, |w, cx| w.press(UNDO, cx));
+    assert!(inserts(cx, &view, track).is_empty());
+
+    act(cx, h, |w, cx| {
+        show_built_in_eq(w, cx);
+        w.click(built_in_row(), cx);
+        let options = (SharedString::from(BUILT_IN_EQ), 0usize);
+        choose(w, cx, options, m::ADD_FX.text(cx));
+    });
+    cx.run_until_parked();
+    let [bus] = fx_returns(cx, &view)[..] else {
+        panic!("one FX return");
+    };
+    let [returned] = inserts(cx, &view, bus)[..] else {
+        panic!("one EQ on the return");
+    };
+    assert_built_in_eq(cx, &view, returned);
+    assert!(inserts(cx, &view, track).is_empty());
+    assert_eq!(history_len(cx, &view), edits + 1);
+    act(cx, h, |w, cx| w.press(UNDO, cx));
+    assert!(fx_returns(cx, &view).is_empty());
+}
+
+#[gpui_kit::test]
+async fn built_in_eq_slots_are_ready_and_bypass_and_reorder_undo(cx: &mut TestAppContext) {
+    use crate::messages::mixer as m;
+
+    let (h, view) = unavailable_audio(cx).await;
+    let track = add_track(cx, h, &view);
+    act(cx, h, |w, cx| {
+        show_built_in_eq(w, cx);
+        w.click(built_in_row(), cx);
+        w.press("enter", cx);
+        w.press("enter", cx);
+    });
+    let [first, second] = inserts(cx, &view, track)[..] else {
+        panic!("two EQs on the track");
+    };
+    let commands = format!("slots-insert-commands-{track:?}-{second:?}");
+
+    act(cx, h, |w, cx| {
+        open_inserts(w, cx, track);
+        // A built-in effect needs no host, so it is ready even without an audio device.
+        let ready = m::panel_title("EQ", m::PREPARED.text(cx));
+        assert_eq!(w.find(commands.clone()).label(), Some(ready.as_str()));
+        w.click(commands.clone(), cx);
+        assert!(
+            w.within("popup-menu")
+                .try_find_by_label(m::RETRY.text(cx))
+                .is_none()
+        );
+        w.press("escape", cx);
+    });
+    // The menu leaves only after this update, so the next keys reach the rack.
+    act(cx, h, |w, cx| {
+        w.click(format!("slots-bypass-{track:?}-{second:?}"), cx);
+        w.press("escape", cx);
+    });
+    cx.update(|cx| assert!(view.read(cx).session.bypassed(track, second)));
+    act(cx, h, |w, cx| w.press(UNDO, cx));
+    cx.update(|cx| assert!(!view.read(cx).session.bypassed(track, second)));
+    assert_eq!(inserts(cx, &view, track), [first, second]);
+
+    act(cx, h, |w, cx| {
+        open_inserts(w, cx, track);
+        choose(w, cx, commands, m::MOVE_UP.text(cx));
+    });
+    assert_eq!(inserts(cx, &view, track), [second, first]);
+    act(cx, h, |w, cx| {
+        w.click("mixer-overlay-close", cx);
+        w.press(UNDO, cx);
+    });
+    assert_eq!(inserts(cx, &view, track), [first, second]);
+}
+
+fn assert_on_screen(w: &Window, id: impl Into<ElementId>) {
+    let element = w.find(id);
+    let bounds = element.bounds();
+    let window = w.viewport_size();
+    assert!(element.visible());
+    assert!(
+        bounds.left() >= px(0.)
+            && bounds.top() >= px(0.)
+            && bounds.right() <= window.width
+            && bounds.bottom() <= window.height,
+        "clipped: {bounds:?} in {window:?}"
+    );
+}
+
+async fn built_in_eq_in_the_smallest_window(cx: &mut TestAppContext, system_tag: &'static str) {
+    use crate::messages::mixer as m;
+
+    cx.update(|cx| {
+        cx.set_global(crate::preferences::Preferences::load(
+            None,
+            Some(system_tag),
+        ));
+    });
+    let (h, view) = unavailable_audio(cx).await;
+    let track = add_track(cx, h, &view);
+    cx.simulate_window_resize(h, size(px(640.), px(480.)));
+
+    act(cx, h, |w, cx| {
+        show_built_in_eq(w, cx);
+        assert_on_screen(w, BUILT_IN_EQ);
+        w.click((SharedString::from(BUILT_IN_EQ), 0usize), cx);
+        let menu = w.within("popup-menu");
+        assert!(menu.try_find_by_label(m::ADD_FX.text(cx)).is_some());
+        w.press("escape", cx);
+        w.click(built_in_row(), cx);
+        w.press("enter", cx);
+    });
+    let [device] = inserts(cx, &view, track)[..] else {
+        panic!("one EQ on the track");
+    };
+
+    act(cx, h, |w, cx| {
+        if w.try_find("return-timeline")
+            .is_some_and(|button| button.visible())
+        {
+            w.click("return-timeline", cx);
+        }
+        show_mix(w, cx);
+        w.click(format!("mix-inserts-{track:?}"), cx);
+        let commands = format!("slots-insert-commands-{track:?}-{device:?}");
+        assert_on_screen(w, commands.clone());
+        assert_on_screen(w, format!("slots-bypass-{track:?}-{device:?}"));
+        let ready = m::panel_title("EQ", m::PREPARED.text(cx));
+        assert_eq!(w.find(commands).label(), Some(ready.as_str()));
+    });
+}
+
+#[gpui_kit::test]
+async fn built_in_eq_fits_the_smallest_window_in_english(cx: &mut TestAppContext) {
+    built_in_eq_in_the_smallest_window(cx, "en-US").await;
+}
+
+#[gpui_kit::test]
+async fn built_in_eq_fits_the_smallest_window_in_korean(cx: &mut TestAppContext) {
+    built_in_eq_in_the_smallest_window(cx, "ko-KR").await;
 }

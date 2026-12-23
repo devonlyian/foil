@@ -338,6 +338,7 @@ pub(crate) fn plugin_id(key: &PluginKey) -> SharedString {
             component.component_type, component.subtype, component.manufacturer
         ),
         PluginKey::Clap { id, version, .. } => format!("clap-{id}-{version}"),
+        PluginKey::Vst3 { class, version, .. } => format!("vst3-{class}-{version}"),
     }
     .into()
 }

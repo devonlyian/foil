@@ -31,6 +31,7 @@ fn ids(catalogue: &Catalogue) -> Vec<&str> {
         .iter()
         .filter_map(|info| match &info.key {
             PluginKey::Clap { id, .. } => Some(id.as_ref()),
+            PluginKey::Vst3 { .. } => None,
             PluginKey::AudioUnit { .. } => None,
         })
         .collect()

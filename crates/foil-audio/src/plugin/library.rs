@@ -503,6 +503,7 @@ pub fn supported(key: &PluginKey) -> bool {
     match key {
         PluginKey::AudioUnit { .. } => cfg!(target_os = "macos"),
         PluginKey::Clap { .. } => cfg!(any(target_os = "macos", windows)),
+        PluginKey::Vst3 { .. } => false,
     }
 }
 

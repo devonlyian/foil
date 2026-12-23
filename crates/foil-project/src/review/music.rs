@@ -745,10 +745,14 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
                                 PluginKey::AudioUnit { version, .. } => {
                                     Arc::from(format!("{name} (v{version})"))
                                 }
-                                PluginKey::Clap { version, .. } if version.is_empty() => {
+                                PluginKey::Clap { version, .. }
+                                | PluginKey::Vst3 { version, .. }
+                                    if version.is_empty() =>
+                                {
                                     Arc::from(name)
                                 }
-                                PluginKey::Clap { version, .. } => {
+                                PluginKey::Clap { version, .. }
+                                | PluginKey::Vst3 { version, .. } => {
                                     Arc::from(format!("{name} (v{version})"))
                                 }
                             },

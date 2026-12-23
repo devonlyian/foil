@@ -124,6 +124,7 @@ pub fn run_host() -> Result<(), String> {
 pub(super) enum HostKind {
     AudioUnit,
     Clap,
+    Vst3,
 }
 
 impl HostKind {
@@ -131,6 +132,7 @@ impl HostKind {
         match key {
             PluginKey::AudioUnit { .. } => Self::AudioUnit,
             PluginKey::Clap { .. } => Self::Clap,
+            PluginKey::Vst3 { .. } => Self::Vst3,
         }
     }
 
@@ -159,6 +161,7 @@ impl HostKind {
             #[cfg(not(target_os = "macos"))]
             Self::AudioUnit => Err(Error::Unavailable),
             Self::Clap => loopback::start(&host_path()?, cancel),
+            Self::Vst3 => Err(Error::Unavailable),
         }
     }
 }

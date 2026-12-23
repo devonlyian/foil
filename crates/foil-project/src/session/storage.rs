@@ -16,7 +16,7 @@ use super::automation::{
     AutomationPoint, Envelope, Interpolation, MAX_DEVICE_CURVES, PluginParameter,
 };
 use super::midi::{MidiCc, MidiNote, MidiTake, MidiTakeClip};
-use super::routing::{AuKey, PluginKey};
+use super::routing::{AuKey, PluginKey, Vst3Class};
 use super::versions::{Counters, SongSnapshot, VersionBook};
 use super::*;
 use crate::time::SUPPORTED_SAMPLE_RATES_HZ;
@@ -25,7 +25,7 @@ pub const EXTENSION: &str = "foil";
 pub const RECOVERY_EXTENSION: &str = "foil-recovery";
 pub const MEDIA_DIR: &str = "media";
 const FORMAT: &str = "foil-project";
-const FORMAT_VERSION: u32 = 9;
+const FORMAT_VERSION: u32 = 10;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const RECORDINGS_DIR: &str = "recordings";
@@ -328,6 +328,10 @@ impl TrackEntry {
         matches!(&self.instrument, Some(Some(InstrumentEntry::Clap(_))))
     }
 
+    fn has_vst3(&self) -> bool {
+        matches!(&self.instrument, Some(Some(InstrumentEntry::Vst3(_))))
+    }
+
     fn has_automation(&self) -> bool {
         self.gain_automation.is_some() || self.pan_automation.is_some()
     }
@@ -337,6 +341,7 @@ impl TrackEntry {
             || match &self.instrument {
                 Some(Some(InstrumentEntry::AudioUnit(entry))) => !entry.own_values.is_empty(),
                 Some(Some(InstrumentEntry::Clap(entry))) => !entry.own_values.is_empty(),
+                Some(Some(InstrumentEntry::Vst3(entry))) => !entry.own_values.is_empty(),
                 _ => false,
             }
     }
@@ -471,6 +476,8 @@ enum InstrumentEntry {
     AudioUnit(InstrumentUnitEntry),
     #[serde(rename = "clap")]
     Clap(ClapInstrumentEntry),
+    #[serde(rename = "vst3")]
+    Vst3(Vst3InstrumentEntry),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -497,6 +504,36 @@ struct ClapInstrumentEntry {
     state_base64: EncodedState,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     own_values: Vec<(u64, f64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Vst3InstrumentEntry {
+    id: Uuid,
+    vst3_class: ClassText,
+    version: String,
+    name: String,
+    state_base64: EncodedState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    own_values: Vec<(u64, f64)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ClassText(Vst3Class);
+
+impl Serialize for ClassText {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for ClassText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = Cow::<str>::deserialize(deserializer)?;
+        text.parse()
+            .map(Self)
+            .map_err(|_| serde::de::Error::custom("invalid VST3 class"))
+    }
 }
 
 impl InstrumentEntry {
@@ -536,6 +573,14 @@ impl InstrumentEntry {
                 state_base64,
                 own_values,
             }),
+            PluginKey::Vst3 { class, version, .. } => Self::Vst3(Vst3InstrumentEntry {
+                id,
+                vst3_class: ClassText(*class),
+                version: version.as_ref().to_owned(),
+                name,
+                state_base64,
+                own_values,
+            }),
         })
     }
 
@@ -564,6 +609,18 @@ impl InstrumentEntry {
                 entry.state_base64,
                 entry.own_values,
                 "invalid CLAP instrument",
+            ),
+            Self::Vst3(entry) => (
+                entry.id,
+                PluginKey::Vst3 {
+                    class: entry.vst3_class.0,
+                    version: entry.version.into(),
+                    instrument: true,
+                },
+                entry.name,
+                entry.state_base64,
+                entry.own_values,
+                "invalid VST3 instrument",
             ),
         };
         if !add_id(ids, id) {
@@ -1495,6 +1552,15 @@ impl ProjectWire {
         {
             return Err(StorageError::Invalid(
                 "legacy project contains plug-in automation",
+            ));
+        }
+        if self.format_version < 10
+            && (self.tracks.iter().any(TrackEntry::has_vst3)
+                || self.fx.as_ref().is_some_and(FxWire::has_vst3)
+                || self.versions.as_ref().is_some_and(VersionWire::has_vst3))
+        {
+            return Err(StorageError::Invalid(
+                "legacy project contains VST3 plug-ins",
             ));
         }
         if self.format_version == 1 {

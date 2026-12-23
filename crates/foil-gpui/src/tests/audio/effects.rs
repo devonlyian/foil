@@ -890,9 +890,23 @@ async fn a_single_format_is_not_named_and_clap_instruments_offer_no_factory_pres
         });
     });
     act(cx, h, |w, cx| {
-        let synth = w.find("clap-com.acme.synth-2.1");
-        assert_eq!(synth.label(), Some("Synth · CLAP"));
+        let found_clap = w.find("clap-com.acme.synth-2.1");
+        assert_eq!(found_clap.label(), Some("Synth · CLAP"));
         assert!(w.try_find("instruments-problems").is_none());
+        view.update(cx, |app, cx| {
+            let key = PluginKey::Vst3 {
+                class: "84E8DE5F92554F5396FAE4133C935A18".parse().unwrap(),
+                version: "2.1".into(),
+                instrument: true,
+            };
+            let list = vec![synth(), found("Synth", "Acme", key)];
+            app.show_found_plugins(list, Vec::new(), cx);
+        });
+    });
+    act(cx, h, |w, cx| {
+        assert!(w.find("browser-group-type-vst3").visible());
+        let found_vst3 = w.find("vst3-84E8DE5F92554F5396FAE4133C935A18-2.1");
+        assert_eq!(found_vst3.label(), Some("Synth · VST3"));
         view.update(cx, |app, cx| {
             let clip = MidiClipInput::new("Part", 0, 7680, Vec::new(), Vec::new());
             let unit = PluginState::new(clap("com.acme.synth", true), "Synth", Arc::from([1]));

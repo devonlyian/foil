@@ -1,4 +1,4 @@
-use super::{Locale, Message, Notice, display_path, sentence};
+use super::{Locale, Notice, catalog, display_path, sentence};
 
 use std::borrow::Cow;
 
@@ -15,116 +15,176 @@ use foil_project::{
     },
 };
 
-pub(crate) const BRANCH: Message = Message::new("Branch", "브랜치");
-pub(crate) const SWITCH: Message = Message::new("Switch", "전환");
-pub(crate) const ACTIVE: Message = Message::new("Active branch", "현재 브랜치");
-pub(crate) const NEW_BRANCH: Message = Message::new("New branch…", "새 브랜치…");
-pub(crate) const NEW_BRANCH_TITLE: Message = Message::new("New branch", "새 브랜치");
-pub(crate) const NEW_CHECKPOINT: Message = Message::new("Checkpoint…", "체크포인트…");
-pub(crate) const CHECKPOINT_TITLE: Message = Message::new("Checkpoint", "체크포인트");
-pub(crate) const CHECKPOINTS: Message = Message::new("Checkpoints", "체크포인트");
-pub(crate) const CHECKPOINTS_EMPTY: Message =
-    Message::new("No checkpoints yet.", "아직 체크포인트가 없습니다.");
-pub(crate) const BRANCH_NAME: Message = Message::new("Branch name", "브랜치 이름");
-pub(crate) const CHECKPOINT_NAME: Message = Message::new("Checkpoint name", "체크포인트 이름");
-pub(crate) const WORKING: Message = Message::new("Current working copy", "현재 작업본");
-pub(crate) const WORKING_COPY: Message = Message::new("Working copy", "작업본");
-pub(crate) const WORKING_COPY_ACTIVE: Message =
-    Message::new("Working copy · Active", "작업본 · 현재 브랜치");
-pub(crate) const START_FROM: Message = Message::new("Start from", "시작 기준");
-pub(crate) const SWITCH_AFTER_CREATE: Message =
-    Message::new("Switch to the new branch", "새 브랜치로 전환");
-pub(crate) const CREATE_BRANCH: Message = Message::new("Create branch", "브랜치 만들기");
-pub(crate) const CREATE_CHECKPOINT: Message =
-    Message::new("Create checkpoint", "체크포인트 만들기");
-pub(crate) const RESTORE: Message = Message::new("Restore", "복원");
-pub(crate) const RESTORE_MENU: Message = Message::new("Restore…", "복원…");
-pub(crate) const RESTORE_TITLE: Message =
-    Message::new("Restore the whole song?", "곡 전체를 복원할까요?");
-pub(crate) const CHANGED: Message =
-    Message::new("Changed since checkpoint", "체크포인트 이후 변경됨");
-pub(crate) const UNCHANGED: Message = Message::new("Matches checkpoint", "체크포인트와 일치");
-pub(crate) const UNSAVED: Message = Message::new("Unsaved", "미저장");
-pub(crate) const WRITING_RECOVERY: Message =
-    Message::new("Writing recovery copy…", "복구본 저장 중…");
-pub(crate) const STALE: Message = Message::new(
-    "The project changed. Start the version operation again.",
-    "프로젝트가 변경되었습니다. 버전 작업을 다시 시작하세요.",
-);
-pub(crate) const NO_RECOVERY_FOLDER: Message = Message::new(
-    "No recovery folder is available. Save the project and try again.",
-    "복구 폴더를 사용할 수 없습니다. 프로젝트를 저장한 뒤 다시 시도하세요.",
-);
-pub(crate) const RECOVERY_PROTECTED: Message = Message::new(
-    "The existing recovery file is protected. Save As to a new folder and try again.",
-    "기존 복구 파일이 보호되어 있습니다. 새 폴더에 다른 이름으로 저장한 뒤 다시 시도하세요.",
-);
-pub(crate) const RECORDING_BLOCKED: Message = Message::new(
-    "Finish recording and saving the take before changing versions.",
-    "버전을 변경하려면 녹음과 테이크 저장을 마치세요.",
-);
-pub(crate) const EXPORT_BLOCKED: Message = Message::new(
-    "Finish or cancel the export before changing versions.",
-    "버전을 변경하려면 내보내기를 마치거나 취소하세요.",
-);
-pub(crate) const DOCUMENT_BLOCKED: Message = Message::new(
-    "Finish the current project operation before changing versions.",
-    "버전을 변경하려면 진행 중인 프로젝트 작업을 마치세요.",
-);
+catalog! { "history":
+    pub(crate) const BRANCH = "Branch", "브랜치";
+    pub(crate) const SWITCH = "Switch", "전환";
+    pub(crate) const ACTIVE = "Active branch", "현재 브랜치";
+    pub(crate) const NEW_BRANCH = "New branch…", "새 브랜치…";
+    pub(crate) const NEW_BRANCH_TITLE = "New branch", "새 브랜치";
+    pub(crate) const NEW_CHECKPOINT = "Checkpoint…", "체크포인트…";
+    pub(crate) const CHECKPOINT_TITLE = "Checkpoint", "체크포인트";
+    pub(crate) const CHECKPOINTS = "Checkpoints", "체크포인트";
+    pub(crate) const CHECKPOINTS_EMPTY = "No checkpoints yet.", "아직 체크포인트가 없습니다.";
+    pub(crate) const BRANCH_NAME = "Branch name", "브랜치 이름";
+    pub(crate) const CHECKPOINT_NAME = "Checkpoint name", "체크포인트 이름";
+    pub(crate) const WORKING = "Current working copy", "현재 작업본";
+    pub(crate) const WORKING_COPY = "Working copy", "작업본";
+    pub(crate) const WORKING_COPY_ACTIVE = "Working copy · Active", "작업본 · 현재 브랜치";
+    pub(crate) const START_FROM = "Start from", "시작 기준";
+    pub(crate) const SWITCH_AFTER_CREATE = "Switch to the new branch", "새 브랜치로 전환";
+    pub(crate) const CREATE_BRANCH = "Create branch", "브랜치 만들기";
+    pub(crate) const CREATE_CHECKPOINT = "Create checkpoint", "체크포인트 만들기";
+    pub(crate) const RESTORE = "Restore", "복원";
+    pub(crate) const RESTORE_MENU = "Restore…", "복원…";
+    pub(crate) const RESTORE_TITLE = "Restore the whole song?", "곡 전체를 복원할까요?";
+    pub(crate) const CHANGED = "Changed since checkpoint", "체크포인트 이후 변경됨";
+    pub(crate) const UNCHANGED = "Matches checkpoint", "체크포인트와 일치";
+    pub(crate) const UNSAVED = "Unsaved", "미저장";
+    pub(crate) const WRITING_RECOVERY = "Writing recovery copy…", "복구본 저장 중…";
+    pub(crate) const STALE =
+        "The project changed. Start the version operation again.",
+        "프로젝트가 변경되었습니다. 버전 작업을 다시 시작하세요.";
+    pub(crate) const NO_RECOVERY_FOLDER =
+        "No recovery folder is available. Save the project and try again.",
+        "복구 폴더를 사용할 수 없습니다. 프로젝트를 저장한 뒤 다시 시도하세요.";
+    pub(crate) const RECOVERY_PROTECTED =
+        "The existing recovery file is protected. Save As to a new folder and try again.",
+        "기존 복구 파일이 보호되어 있습니다. 새 폴더에 다른 이름으로 저장한 뒤 다시 시도하세요.";
+    pub(crate) const RECORDING_BLOCKED =
+        "Finish recording and saving the take before changing versions.",
+        "버전을 변경하려면 녹음과 테이크 저장을 마치세요.";
+    pub(crate) const EXPORT_BLOCKED =
+        "Finish or cancel the export before changing versions.",
+        "버전을 변경하려면 내보내기를 마치거나 취소하세요.";
+    pub(crate) const DOCUMENT_BLOCKED =
+        "Finish the current project operation before changing versions.",
+        "버전을 변경하려면 진행 중인 프로젝트 작업을 마치세요.";
+    const INVALID_NAME =
+        "Enter a name without control characters.",
+        "제어 문자가 없는 이름을 입력하세요.";
+    const DUPLICATE_BRANCH = "A branch with that name already exists.", "같은 이름의 브랜치가 이미 있습니다.";
+    const MISSING_BRANCH = "That branch no longer exists.", "해당 브랜치가 더 이상 존재하지 않습니다.";
+    const MISSING_CHECKPOINT =
+        "That checkpoint no longer exists.",
+        "해당 체크포인트가 더 이상 존재하지 않습니다.";
+    const DEMO_UNVERSIONED = "The demo does not have project versions.", "데모에는 프로젝트 버전이 없습니다.";
+    const VERSION_LIMIT =
+        "This project has reached its version limit.",
+        "이 프로젝트의 버전 한도에 도달했습니다.";
+    const PASSAGE_EMPTY = "Choose at least one track and one bar.", "트랙과 마디를 하나 이상 선택하세요.";
+    const PASSAGE_TRACK_MISSING =
+        "A chosen track is missing from one of the versions. Restore the track first.",
+        "선택한 트랙이 한쪽 버전에 없습니다. 먼저 트랙을 복원하세요.";
+    const PASSAGE_AUTOMATION =
+        "The automation outside these bars can’t be kept exactly. Bring the bars without automation or choose bars that start and end at automation points.",
+        "이 마디 밖의 자동화를 그대로 유지할 수 없습니다. 자동화 없이 가져오거나 자동화 점에서 시작하고 끝나는 마디를 선택하세요.";
+    const PASSAGE_POSITION = "These bars don’t fit in the song.", "이 마디를 곡에 놓을 수 없습니다.";
+    const CHANGES_BLOCKED =
+        "The selected changes depend on or conflict with changes you didn’t select.",
+        "선택한 변경이 선택하지 않은 다른 변경에 의존하거나 충돌합니다.";
+    const CONFLICTS_UNRESOLVED = "Decide every conflict before merging.", "병합하려면 모든 충돌을 결정하세요.";
+    const MERGE_NAMED = "Merge {name}", "{name} 병합";
+    const BRANCH_BASE = "Branch base", "브랜치 기준";
+    const BEFORE_SWITCH = "Before switch", "전환 전";
+    const BEFORE_RESTORE = "Before restore", "복원 전";
+    const BEFORE_AGENT = "Before Agent", "Agent 실행 전";
+    const BEFORE_MERGE = "Before merge", "병합 전";
+    const MERGED_VERSION = "Merged version", "병합한 버전";
+    const NO_PARENT = "No parent", "상위 체크포인트 없음";
+    const PARENTS_ONE = "Parent: {label}", "상위 체크포인트: {label}";
+    const PARENTS_MANY = "Parents: {label}", "상위 체크포인트: {label}";
+    const LOCAL_AUTHOR = "Local", "로컬";
+    const RESTORE_DETAIL =
+        "Replace all music on “{branch}” with “{label}”. You can undo this; other branches and checkpoints stay intact.",
+        "‘{branch}’ 브랜치의 곡 전체를 ‘{label}’로 바꿉니다. 실행 취소할 수 있으며 다른 브랜치와 체크포인트는 유지됩니다.";
+    const RECOVERY_WRITE_FAILED =
+        "Couldn’t write the version recovery copy at {path}. The current version is unchanged.\n{error}",
+        "{path}에 버전 복구본을 저장하지 못했습니다. 현재 버전은 그대로 유지됩니다.\n{error}";
+    const RECOVERY_REPLACE_FAILED =
+        "Couldn’t replace the outdated recovery copy at {path}. Save the current project before closing.\n{error}",
+        "{path}에 있는 이전 복구본을 교체하지 못했습니다. 닫기 전에 현재 프로젝트를 저장하세요.\n{error}";
+    const VOLUME_AUTOMATION_EDIT = "{channel} · Volume automation", "{channel} · 볼륨 자동화";
+    const PAN_AUTOMATION_EDIT = "{channel} · Pan automation", "{channel} · 팬 자동화";
+    const GAIN_EDIT = "{channel} gain · {value} dB", "{channel} 게인 · {value} dB";
+    const PAN_EDIT = "{channel} pan · {value}", "{channel} 팬 · {value}";
+    const SEND_PAN_EDIT = "{channel} → {target} · Send pan {value}", "{channel} → {target} · 센드 팬 {value}";
+    const VELOCITY_EDIT = "{clip} velocity · {value}%", "{clip} 벨로시티 · {value}%";
+    const CLIP_GAIN_EDIT = "{clip} clip gain · {value} dB", "{clip} 클립 게인 · {value} dB";
+    const STATE_OFF = "off", "끔";
+    const STATE_ON = "on", "켬";
+    const MUTE_EDIT = "{channel} mute {state}", "{channel} 음소거 {state}";
+    const SOLO_EDIT = "{channel} solo {state}", "{channel} 솔로 {state}";
+    const BYPASS_EDIT = "{channel} {device} bypass {state}", "{channel} {device} 우회 {state}";
+    const UNMUTE_ALL = "Unmute all tracks", "모든 트랙 뮤트 해제";
+    const RESTORE_MUTES = "Restore track mutes", "트랙 뮤트 복원";
+    const UNSOLO_ALL = "Unsolo all tracks", "모든 트랙 솔로 해제";
+    const RESTORE_SOLOS = "Restore track solos", "트랙 솔로 복원";
+    const DEACTIVATE_INSERTS = "Deactivate all inserts", "모든 인서트 비활성화";
+    const REACTIVATE_INSERTS = "Reactivate inserts", "인서트 다시 활성화";
+    const APPLY_EQ = "Apply {channels} EQ", "{channels} EQ 적용";
+    const DISCARD_EQ = "Discard {channels} EQ", "{channels} EQ 폐기";
+    const ADD_INSERT = "Add insert", "인서트 추가";
+    const REMOVE_INSERT = "Remove insert", "인서트 제거";
+    const MOVE_INSERT = "Move insert", "인서트 이동";
+    const CHANGE_INSTRUMENT = "Change instrument", "악기 교체";
+    const EDIT_INSTRUMENT = "Edit instrument settings", "악기 설정 편집";
+    const EDIT_INSERT = "Edit insert settings", "인서트 설정 편집";
+    const ADD_RETURN = "Add FX return", "FX 리턴 추가";
+    const REMOVE_RETURN = "Remove FX return", "FX 리턴 제거";
+    const CONNECT_SEND = "Connect send", "센드 연결";
+    const DISCONNECT_SEND = "Disconnect send", "센드 연결 해제";
+    const EDIT_SEND_MODE = "Edit send mode", "센드 모드 편집";
+    const RESTORE_SOURCE = "Restore {label}", "{label} 복원";
+    const RESTORE_CHANGES_ONE = "Restore 1 change from {label}", "{label}에서 변경 1개 복원";
+    const RESTORE_CHANGES_MANY = "Restore {count} changes from {label}", "{label}에서 변경 {count}개 복원";
+    const BRING_BARS = "Bring bars from {label}", "{label}에서 마디 가져오기";
+    const TEMPO_EDIT = "Tempo · {before} → {after} BPM", "템포 · {before} → {after} BPM";
+    const ADD_INSTRUMENT_TRACK = "Add instrument track · {track}", "악기 트랙 추가 · {track}";
+    const EDIT_MIDI_CLIP = "Edit MIDI · {clip}", "MIDI 편집 · {clip}";
+    const EDIT_MIDI_CLIPS = "Edit {count} MIDI clips", "MIDI 클립 {count}개 편집";
+    const ADD_INSTRUMENT_TRACKS = "Add {count} instrument tracks", "악기 트랙 {count}개 추가";
+    const ASSISTANT_CHANGES = "Apply assistant changes", "어시스턴트 변경 적용";
+    const ADD_AUDIO_TRACK = "Add audio track · {track}", "오디오 트랙 추가 · {track}";
+    const MORE_CLIPS = "{label} + {count} more", "{label} 외 {count}개";
+    const REPLACED_CLIPS = "{label} · Replaced {count}", "{label} · {count}개 교체";
+    const LOCATE_MEDIA = "Locate {file}", "{file} 찾기";
+    const LOCATE_MEDIA_FILES = "Locate {count} files", "파일 {count}개 찾기";
+    const COLLECT_MEDIA = "Collect {file}", "{file} 모으기";
+    const COLLECT_MEDIA_FILES = "Collect {count} files", "파일 {count}개 모으기";
+    const IMPORT_WAV = "Import WAV", "WAV 가져오기";
+    const IMPORT_CLIP = "Import {clip}", "{clip} 가져오기";
+    const IMPORT_FILES = "Import {count} WAV files · {track}", "WAV 파일 {count}개 가져오기 · {track}";
+    const IMPORT_MORE = "Import {clip} + {count} more", "{clip} 외 {count}개 가져오기";
+    const CLIP_MOVE = "Move", "이동";
+    const CLIP_TRIM = "Trim", "트리밍";
+    const CLIP_FADE = "Set fades", "페이드 설정";
+    const CLIP_CROSSFADE = "Set crossfade", "크로스페이드 설정";
+    const CLIP_SPLIT = "Split", "나누기";
+    const CLIP_SPLIT_RANGE = "Split range", "범위 경계에서 나누기";
+    const CLIP_DUPLICATE = "Duplicate", "복제";
+    const CLIP_PASTE = "Paste", "붙여넣기";
+    const CLIP_DELETE = "Delete", "삭제";
+    const CLIP_RECORD = "Record take", "테이크 녹음";
+    const CLIP_COMP = "Comp take", "테이크 컴핑";
+}
 
 pub(crate) fn version_error(error: VersionError) -> Notice {
     match error {
-        VersionError::InvalidName => Message::new(
-            "Enter a name without control characters.",
-            "제어 문자가 없는 이름을 입력하세요.",
-        ),
-        VersionError::DuplicateBranch => Message::new(
-            "A branch with that name already exists.",
-            "같은 이름의 브랜치가 이미 있습니다.",
-        ),
-        VersionError::MissingBranch => Message::new(
-            "That branch no longer exists.",
-            "해당 브랜치가 더 이상 존재하지 않습니다.",
-        ),
-        VersionError::MissingCheckpoint => Message::new(
-            "That checkpoint no longer exists.",
-            "해당 체크포인트가 더 이상 존재하지 않습니다.",
-        ),
+        VersionError::InvalidName => INVALID_NAME,
+        VersionError::DuplicateBranch => DUPLICATE_BRANCH,
+        VersionError::MissingBranch => MISSING_BRANCH,
+        VersionError::MissingCheckpoint => MISSING_CHECKPOINT,
         VersionError::Stale => STALE,
-        VersionError::Demo => Message::new(
-            "The demo does not have project versions.",
-            "데모에는 프로젝트 버전이 없습니다.",
-        ),
-        VersionError::Exhausted => Message::new(
-            "This project has reached its version limit.",
-            "이 프로젝트의 버전 한도에 도달했습니다.",
-        ),
+        VersionError::Demo => DEMO_UNVERSIONED,
+        VersionError::Exhausted => VERSION_LIMIT,
         VersionError::Passage(error) => match error {
-            PassageError::Empty => Message::new(
-                "Choose at least one track and one bar.",
-                "트랙과 마디를 하나 이상 선택하세요.",
-            ),
-            PassageError::Track(_) => Message::new(
-                "A chosen track is missing from one of the versions. Restore the track first.",
-                "선택한 트랙이 한쪽 버전에 없습니다. 먼저 트랙을 복원하세요.",
-            ),
-            PassageError::Automation(_) => Message::new(
-                "The automation outside these bars can’t be kept exactly. Bring the bars without automation or choose bars that start and end at automation points.",
-                "이 마디 밖의 자동화를 그대로 유지할 수 없습니다. 자동화 없이 가져오거나 자동화 점에서 시작하고 끝나는 마디를 선택하세요.",
-            ),
-            PassageError::Position => Message::new(
-                "These bars don’t fit in the song.",
-                "이 마디를 곡에 놓을 수 없습니다.",
-            ),
+            PassageError::Empty => PASSAGE_EMPTY,
+            PassageError::Track(_) => PASSAGE_TRACK_MISSING,
+            PassageError::Automation(_) => PASSAGE_AUTOMATION,
+            PassageError::Position => PASSAGE_POSITION,
         },
-        VersionError::Blocked(_) => Message::new(
-            "The selected changes depend on or conflict with changes you didn’t select.",
-            "선택한 변경이 선택하지 않은 다른 변경에 의존하거나 충돌합니다.",
-        ),
-        VersionError::Unresolved(_) => Message::new(
-            "Decide every conflict before merging.",
-            "병합하려면 모든 충돌을 결정하세요.",
-        ),
+        VersionError::Blocked(_) => CHANGES_BLOCKED,
+        VersionError::Unresolved(_) => CONFLICTS_UNRESOLVED,
     }
     .into()
 }
@@ -134,14 +194,14 @@ pub(crate) fn checkpoint_label(locale: Locale, checkpoint: &Checkpoint) -> Cow<'
     let message = match checkpoint.reason() {
         VersionReason::Manual => return Cow::Borrowed(name),
         VersionReason::Merge => {
-            return Cow::Owned(sentence!(locale, "Merge {name}", "{name} 병합"));
+            return Cow::Owned(sentence!(locale, MERGE_NAMED, name));
         }
-        VersionReason::BranchBase => Message::new("Branch base", "브랜치 기준"),
-        VersionReason::BeforeSwitch => Message::new("Before switch", "전환 전"),
-        VersionReason::BeforeRestore => Message::new("Before restore", "복원 전"),
-        VersionReason::BeforeAgent => Message::new("Before Agent", "Agent 실행 전"),
-        VersionReason::BeforeMerge => Message::new("Before merge", "병합 전"),
-        VersionReason::MergeSource => Message::new("Merged version", "병합한 버전"),
+        VersionReason::BranchBase => BRANCH_BASE,
+        VersionReason::BeforeSwitch => BEFORE_SWITCH,
+        VersionReason::BeforeRestore => BEFORE_RESTORE,
+        VersionReason::BeforeAgent => BEFORE_AGENT,
+        VersionReason::BeforeMerge => BEFORE_MERGE,
+        VersionReason::MergeSource => MERGED_VERSION,
     };
     Cow::Borrowed(message.in_locale(locale))
 }
@@ -159,46 +219,32 @@ pub(crate) fn checkpoint_parents<'a>(
         .collect();
     let label = labels.join(" + ");
     match labels.len() {
-        0 => Message::new("No parent", "상위 체크포인트 없음")
-            .in_locale(locale)
-            .into(),
-        1 => sentence!(locale, "Parent: {label}", "상위 체크포인트: {label}"),
-        _ => sentence!(locale, "Parents: {label}", "상위 체크포인트: {label}"),
+        0 => NO_PARENT.in_locale(locale).into(),
+        1 => sentence!(locale, PARENTS_ONE, label),
+        _ => sentence!(locale, PARENTS_MANY, label),
     }
 }
 
 pub(crate) fn checkpoint_author(locale: Locale, author: &str) -> &str {
     if author == "Local" {
-        Message::new("Local", "로컬").in_locale(locale)
+        LOCAL_AUTHOR.in_locale(locale)
     } else {
         author
     }
 }
 
 pub(crate) fn restore_scope(locale: Locale, label: &str, branch: &str) -> String {
-    sentence!(
-        locale,
-        "Replace all music on “{branch}” with “{label}”. You can undo this; other branches and checkpoints stay intact.",
-        "‘{branch}’ 브랜치의 곡 전체를 ‘{label}’로 바꿉니다. 실행 취소할 수 있으며 다른 브랜치와 체크포인트는 유지됩니다."
-    )
+    sentence!(locale, RESTORE_DETAIL, branch, label)
 }
 
 pub(crate) fn recovery_error(locale: Locale, path: &std::path::Path, error: &str) -> String {
     let path = display_path(path);
-    sentence!(
-        locale,
-        "Couldn’t write the version recovery copy at {path}. The current version is unchanged.\n{error}",
-        "{path}에 버전 복구본을 저장하지 못했습니다. 현재 버전은 그대로 유지됩니다.\n{error}"
-    )
+    sentence!(locale, RECOVERY_WRITE_FAILED, path, error)
 }
 
 pub(crate) fn repair_error(locale: Locale, path: &std::path::Path, error: &str) -> String {
     let path = display_path(path);
-    sentence!(
-        locale,
-        "Couldn’t replace the outdated recovery copy at {path}. Save the current project before closing.\n{error}",
-        "{path}에 있는 이전 복구본을 교체하지 못했습니다. 닫기 전에 현재 프로젝트를 저장하세요.\n{error}"
-    )
+    sentence!(locale, RECOVERY_REPLACE_FAILED, path, error)
 }
 
 fn channel_name(session: &Session, id: ChannelId) -> Cow<'_, str> {
@@ -317,27 +363,22 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
     let name = |id| channel_name(session, id);
     match edit {
         Edit::Automation(delta) => match delta.param() {
-            Param::Gain(id) => sentence!(
-                locale,
-                "{} · Volume automation",
-                "{} · 볼륨 자동화",
-                name(id)
-            ),
-            Param::Pan(id) => sentence!(locale, "{} · Pan automation", "{} · 팬 자동화", name(id)),
+            Param::Gain(id) => sentence!(locale, VOLUME_AUTOMATION_EDIT, channel = name(id)),
+            Param::Pan(id) => sentence!(locale, PAN_AUTOMATION_EDIT, channel = name(id)),
             _ => unreachable!("only source faders support automation"),
         },
         Edit::Value { param, after, .. } => match *param {
             Param::Gain(id) => sentence!(
                 locale,
-                "{} gain · {after:.1} dB",
-                "{} 게인 · {after:.1} dB",
-                name(id)
+                GAIN_EDIT,
+                channel = name(id),
+                value = format_args!("{after:.1}")
             ),
             Param::Pan(id) => sentence!(
                 locale,
-                "{} pan · {after:.0}",
-                "{} 팬 · {after:.0}",
-                name(id)
+                PAN_EDIT,
+                channel = name(id),
+                value = format_args!("{after:.0}")
             ),
             Param::Send(id, to) => {
                 let level = if param.is_silent_send(*after) {
@@ -349,91 +390,75 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
             }
             Param::SendPan(id, to) => sentence!(
                 locale,
-                "{} → {} · Send pan {after:.0}",
-                "{} → {} · 센드 팬 {after:.0}",
-                name(id),
-                name(to)
+                SEND_PAN_EDIT,
+                channel = name(id),
+                target = name(to),
+                value = format_args!("{after:.0}")
             ),
             Param::Velocity(clip) => sentence!(
                 locale,
-                "{} velocity · {after:.0}%",
-                "{} 벨로시티 · {after:.0}%",
-                clip_name(session, clip)
+                VELOCITY_EDIT,
+                clip = clip_name(session, clip),
+                value = format_args!("{after:.0}")
             ),
-            Param::ClipGain(clip) => {
-                sentence!(
-                    locale,
-                    "{} clip gain · {after:.1} dB",
-                    "{} 클립 게인 · {after:.1} dB",
-                    clip_name(session, clip)
-                )
-            }
+            Param::ClipGain(clip) => sentence!(
+                locale,
+                CLIP_GAIN_EDIT,
+                clip = clip_name(session, clip),
+                value = format_args!("{after:.1}")
+            ),
         },
         Edit::Toggle { switch, before } => {
-            let state = if *before {
-                Message::new("off", "끔").in_locale(locale)
-            } else {
-                Message::new("on", "켬").in_locale(locale)
-            };
+            let state = if *before { STATE_OFF } else { STATE_ON }.in_locale(locale);
             match *switch {
-                Switch::Mute(id) => {
-                    sentence!(locale, "{} mute {state}", "{} 음소거 {state}", name(id))
-                }
-                Switch::Solo(id) => {
-                    sentence!(locale, "{} solo {state}", "{} 솔로 {state}", name(id))
-                }
-                Switch::Bypass(id, device) => {
-                    sentence!(
-                        locale,
-                        "{} {} bypass {state}",
-                        "{} {} 우회 {state}",
-                        name(id),
-                        device_name(session, device, locale)
-                    )
-                }
+                Switch::Mute(id) => sentence!(locale, MUTE_EDIT, channel = name(id), state),
+                Switch::Solo(id) => sentence!(locale, SOLO_EDIT, channel = name(id), state),
+                Switch::Bypass(id, device) => sentence!(
+                    locale,
+                    BYPASS_EDIT,
+                    channel = name(id),
+                    device = device_name(session, device, locale),
+                    state
+                ),
             }
         }
         Edit::Switches { switches, on } => match (switches[0], *on) {
-            (Switch::Mute(_), false) => Message::new("Unmute all tracks", "모든 트랙 뮤트 해제"),
-            (Switch::Mute(_), true) => Message::new("Restore track mutes", "트랙 뮤트 복원"),
-            (Switch::Solo(_), false) => Message::new("Unsolo all tracks", "모든 트랙 솔로 해제"),
-            (Switch::Solo(_), true) => Message::new("Restore track solos", "트랙 솔로 복원"),
-            (Switch::Bypass(..), true) => {
-                Message::new("Deactivate all inserts", "모든 인서트 비활성화")
-            }
-            (Switch::Bypass(..), false) => Message::new("Reactivate inserts", "인서트 다시 활성화"),
+            (Switch::Mute(_), false) => UNMUTE_ALL,
+            (Switch::Mute(_), true) => RESTORE_MUTES,
+            (Switch::Solo(_), false) => UNSOLO_ALL,
+            (Switch::Solo(_), true) => RESTORE_SOLOS,
+            (Switch::Bypass(..), true) => DEACTIVATE_INSERTS,
+            (Switch::Bypass(..), false) => REACTIVATE_INSERTS,
         }
         .in_locale(locale)
         .into(),
         Edit::Batch { status, changes } => {
-            let verb = if *status == Status::Applied {
-                Message::new("Apply", "적용").in_locale(locale)
-            } else {
-                Message::new("Discard", "폐기").in_locale(locale)
-            };
             let names: Vec<_> = changes
                 .iter()
                 .flatten()
                 .map(|change| name(change.proposal().channel))
                 .collect();
-            sentence!(locale, "{verb} {} EQ", "{} EQ {verb}", names.join(" + "))
+            let channels = names.join(" + ");
+            if *status == Status::Applied {
+                sentence!(locale, APPLY_EQ, channels)
+            } else {
+                sentence!(locale, DISCARD_EQ, channels)
+            }
         }
         Edit::Routing(delta) => {
             let channel = delta.channel().name();
             let command = match delta.action() {
-                RoutingAction::Insert => Message::new("Add insert", "인서트 추가"),
-                RoutingAction::Remove => Message::new("Remove insert", "인서트 제거"),
-                RoutingAction::Move => Message::new("Move insert", "인서트 이동"),
-                RoutingAction::SetInstrument => Message::new("Change instrument", "악기 교체"),
-                RoutingAction::State if delta.is_instrument_state() => {
-                    Message::new("Edit instrument settings", "악기 설정 편집")
-                }
-                RoutingAction::State => Message::new("Edit insert settings", "인서트 설정 편집"),
-                RoutingAction::AddReturn => Message::new("Add FX return", "FX 리턴 추가"),
-                RoutingAction::RemoveReturn => Message::new("Remove FX return", "FX 리턴 제거"),
-                RoutingAction::Connect => Message::new("Connect send", "센드 연결"),
-                RoutingAction::Disconnect => Message::new("Disconnect send", "센드 연결 해제"),
-                RoutingAction::SendMode => Message::new("Edit send mode", "센드 모드 편집"),
+                RoutingAction::Insert => ADD_INSERT,
+                RoutingAction::Remove => REMOVE_INSERT,
+                RoutingAction::Move => MOVE_INSERT,
+                RoutingAction::SetInstrument => CHANGE_INSTRUMENT,
+                RoutingAction::State if delta.is_instrument_state() => EDIT_INSTRUMENT,
+                RoutingAction::State => EDIT_INSERT,
+                RoutingAction::AddReturn => ADD_RETURN,
+                RoutingAction::RemoveReturn => REMOVE_RETURN,
+                RoutingAction::Connect => CONNECT_SEND,
+                RoutingAction::Disconnect => DISCONNECT_SEND,
+                RoutingAction::SendMode => EDIT_SEND_MODE,
             }
             .in_locale(locale);
             if let Some(target) = delta.target() {
@@ -465,35 +490,22 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
             };
             let label = label.unwrap_or_else(|| Cow::Owned(format!("#{id}")));
             match delta.scope() {
-                RestoreScope::Song => sentence!(locale, "Restore {label}", "{label} 복원"),
-                RestoreScope::Changes(1) => sentence!(
-                    locale,
-                    "Restore 1 change from {label}",
-                    "{label}에서 변경 1개 복원"
-                ),
-                RestoreScope::Changes(count) => sentence!(
-                    locale,
-                    "Restore {count} changes from {label}",
-                    "{label}에서 변경 {count}개 복원"
-                ),
-                RestoreScope::Passage => {
-                    sentence!(
-                        locale,
-                        "Bring bars from {label}",
-                        "{label}에서 마디 가져오기"
-                    )
+                RestoreScope::Song => sentence!(locale, RESTORE_SOURCE, label),
+                RestoreScope::Changes(1) => sentence!(locale, RESTORE_CHANGES_ONE, label),
+                RestoreScope::Changes(count) => {
+                    sentence!(locale, RESTORE_CHANGES_MANY, count, label)
                 }
-                RestoreScope::Merge => sentence!(locale, "Merge {label}", "{label} 병합"),
+                RestoreScope::Passage => sentence!(locale, BRING_BARS, label),
+                RestoreScope::Merge => sentence!(locale, MERGE_NAMED, name = label),
             }
         }
         Edit::Tempo(delta) => {
             let (before, after) = delta.tempo();
             sentence!(
                 locale,
-                "Tempo · {} → {} BPM",
-                "템포 · {} → {} BPM",
-                before.bpm(),
-                after.bpm()
+                TEMPO_EDIT,
+                before = before.bpm(),
+                after = after.bpm()
             )
         }
         Edit::Midi(delta) => {
@@ -505,27 +517,12 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 );
             }
             let label = match delta.channels() {
-                [track] => sentence!(
-                    locale,
-                    "Add instrument track · {}",
-                    "악기 트랙 추가 · {}",
-                    track.name()
-                ),
+                [track] => sentence!(locale, ADD_INSTRUMENT_TRACK, track = track.name()),
                 [] => match delta.after() {
-                    [clip] => sentence!(locale, "Edit MIDI · {}", "MIDI 편집 · {}", clip.name()),
-                    clips => sentence!(
-                        locale,
-                        "Edit {} MIDI clips",
-                        "MIDI 클립 {}개 편집",
-                        clips.len()
-                    ),
+                    [clip] => sentence!(locale, EDIT_MIDI_CLIP, clip = clip.name()),
+                    clips => sentence!(locale, EDIT_MIDI_CLIPS, count = clips.len()),
                 },
-                tracks => sentence!(
-                    locale,
-                    "Add {} instrument tracks",
-                    "악기 트랙 {}개 추가",
-                    tracks.len()
-                ),
+                tracks => sentence!(locale, ADD_INSTRUMENT_TRACKS, count = tracks.len()),
             };
             let (before, after) = delta.tempo();
             if before != after {
@@ -534,15 +531,10 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 label
             }
         }
-        Edit::ApprovedMidi(_) => {
-            sentence!(locale, "Apply assistant changes", "어시스턴트 변경 적용")
+        Edit::ApprovedMidi(_) => ASSISTANT_CHANGES.in_locale(locale).into(),
+        Edit::AddAudioTrack(channel) => {
+            sentence!(locale, ADD_AUDIO_TRACK, track = channel.name())
         }
-        Edit::AddAudioTrack(channel) => sentence!(
-            locale,
-            "Add audio track · {}",
-            "오디오 트랙 추가 · {}",
-            channel.name()
-        ),
         Edit::RecordPass(delta) | Edit::RecordCombined(delta, _) | Edit::Comp(delta) => {
             let verb = if matches!(edit, Edit::RecordPass(_) | Edit::RecordCombined(..)) {
                 clip_action(locale, ClipAction::Record)
@@ -574,59 +566,54 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 label.push(' ');
                 label.push_str(&clip_name(session, *id));
                 if !others.is_empty() {
-                    label.push_str(&sentence!(locale, " + {} more", " 외 {}개", others.len()));
+                    label = sentence!(locale, MORE_CLIPS, label, count = others.len());
                 }
             }
             if delta.replacement_count() > 0 {
-                label.push_str(&sentence!(
+                label = sentence!(
                     locale,
-                    " · Replaced {}",
-                    " · {}개 교체",
-                    delta.replacement_count()
-                ));
+                    REPLACED_CLIPS,
+                    label,
+                    count = delta.replacement_count()
+                );
             }
             label
         }
         Edit::Relink(delta) => {
             use foil_project::session::media::RelinkAction;
-            let verb = match delta.action() {
-                RelinkAction::Locate => Message::new("Locate", "찾기").in_locale(locale),
-                RelinkAction::Collect => Message::new("Collect", "모으기").in_locale(locale),
-            };
             match delta.changes() {
-                [(before, _)] => sentence!(
-                    locale,
-                    "{verb} {}",
-                    "{} {verb}",
-                    crate::messages::import::file_name(before.fingerprint().path())
-                ),
-                _ => sentence!(locale, "{verb} {} files", "파일 {}개 {verb}", delta.count()),
+                [(before, _)] => {
+                    let file = crate::messages::import::file_name(before.fingerprint().path());
+                    match delta.action() {
+                        RelinkAction::Locate => sentence!(locale, LOCATE_MEDIA, file),
+                        RelinkAction::Collect => sentence!(locale, COLLECT_MEDIA, file),
+                    }
+                }
+                _ => {
+                    let count = delta.count();
+                    match delta.action() {
+                        RelinkAction::Locate => sentence!(locale, LOCATE_MEDIA_FILES, count),
+                        RelinkAction::Collect => sentence!(locale, COLLECT_MEDIA_FILES, count),
+                    }
+                }
             }
         }
         Edit::Import(delta) => {
             let clips = delta.clips();
             let Some(first) = clips.first() else {
-                return Message::new("Import WAV", "WAV 가져오기")
-                    .in_locale(locale)
-                    .into();
+                return IMPORT_WAV.in_locale(locale).into();
             };
             let destination = delta.channels().first().map(Channel::name);
             if clips.len() == 1 {
-                sentence!(locale, "Import {}", "{} 가져오기", first.name())
+                sentence!(locale, IMPORT_CLIP, clip = first.name())
             } else if let Some(track) = destination.filter(|_| delta.channels().len() == 1) {
-                sentence!(
-                    locale,
-                    "Import {} WAV files · {track}",
-                    "WAV 파일 {}개 가져오기 · {track}",
-                    clips.len()
-                )
+                sentence!(locale, IMPORT_FILES, count = clips.len(), track)
             } else {
                 sentence!(
                     locale,
-                    "Import {} + {} more",
-                    "{} 외 {}개 가져오기",
-                    first.name(),
-                    clips.len() - 1
+                    IMPORT_MORE,
+                    clip = first.name(),
+                    count = clips.len() - 1
                 )
             }
         }
@@ -635,22 +622,19 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
 
 fn clip_action(locale: Locale, action: ClipAction) -> &'static str {
     match action {
-        ClipAction::Move => Message::new("Move", "이동").in_locale(locale),
-        ClipAction::Trim => Message::new("Trim", "트리밍").in_locale(locale),
-        ClipAction::Fade => Message::new("Set fades", "페이드 설정").in_locale(locale),
-        ClipAction::Crossfade => {
-            Message::new("Set crossfade", "크로스페이드 설정").in_locale(locale)
-        }
-        ClipAction::Split => Message::new("Split", "나누기").in_locale(locale),
-        ClipAction::SplitRange => {
-            Message::new("Split range", "범위 경계에서 나누기").in_locale(locale)
-        }
-        ClipAction::Duplicate => Message::new("Duplicate", "복제").in_locale(locale),
-        ClipAction::Paste => Message::new("Paste", "붙여넣기").in_locale(locale),
-        ClipAction::Delete => Message::new("Delete", "삭제").in_locale(locale),
-        ClipAction::Record => Message::new("Record take", "테이크 녹음").in_locale(locale),
-        ClipAction::Comp => Message::new("Comp take", "테이크 컴핑").in_locale(locale),
+        ClipAction::Move => CLIP_MOVE,
+        ClipAction::Trim => CLIP_TRIM,
+        ClipAction::Fade => CLIP_FADE,
+        ClipAction::Crossfade => CLIP_CROSSFADE,
+        ClipAction::Split => CLIP_SPLIT,
+        ClipAction::SplitRange => CLIP_SPLIT_RANGE,
+        ClipAction::Duplicate => CLIP_DUPLICATE,
+        ClipAction::Paste => CLIP_PASTE,
+        ClipAction::Delete => CLIP_DELETE,
+        ClipAction::Record => CLIP_RECORD,
+        ClipAction::Comp => CLIP_COMP,
     }
+    .in_locale(locale)
 }
 
 #[cfg(test)]

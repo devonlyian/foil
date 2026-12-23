@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Write},
+    io::{self, IoSlice, Write},
     time::{Duration, Instant},
 };
 
@@ -16,7 +16,7 @@ const INPUT_MIDI: u8 = 4;
 const PCM_HEADER: usize = 28;
 const MIDI_HEADER: usize = PCM_HEADER + 4;
 const MIDI_EVENT_BYTES: usize = 7;
-const MAX_MIDI_EVENTS: usize = 4096;
+pub(super) const MAX_MIDI_EVENTS: usize = 4096;
 pub(super) const MAX_MIDI_BYTES: usize = midi_len(MAX_MIDI_EVENTS);
 
 #[derive(Serialize)]
@@ -246,12 +246,12 @@ impl<'a> Wire<'a> {
         Ok(())
     }
 
-    fn write(&self, mut bytes: &[u8]) -> io::Result<()> {
-        while !bytes.is_empty() {
+    fn write(&self, mut parts: &mut [IoSlice<'_>]) -> io::Result<()> {
+        while !parts.is_empty() {
             self.socket.set_write_timeout(Some(self.remaining()?))?;
-            match self.socket.write(bytes) {
+            match self.socket.write_vectored(parts) {
                 Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
-                Ok(n) => bytes = &bytes[n..],
+                Ok(n) => IoSlice::advance_slices(&mut parts, n),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             }
@@ -263,8 +263,7 @@ impl<'a> Wire<'a> {
         let mut header = [0; 5];
         header[..4].copy_from_slice(&((bytes.len() + 1) as u32).to_le_bytes());
         header[4] = kind;
-        self.write(&header)?;
-        self.write(bytes)
+        self.write(&mut [IoSlice::new(&header), IoSlice::new(bytes)])
     }
 
     pub fn send_control(&self, bytes: &[u8]) -> io::Result<()> {
@@ -296,6 +295,195 @@ impl<'a> Wire<'a> {
             }
             _ => Err(Error::Protocol("invalid message type or PCM size")),
         }
+    }
+}
+
+/// The host's end of the protocol, for the host written in Rust.
+#[cfg(any(target_os = "macos", windows))]
+pub(super) mod server {
+    use serde_json::Value;
+
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Kind {
+        Control,
+        Pcm,
+        Midi,
+        Output,
+    }
+
+    #[derive(Deserialize)]
+    pub struct Request {
+        pub op: String,
+        pub request_id: u64,
+        #[serde(default)]
+        pub args: Value,
+    }
+
+    fn invalid() -> io::Error {
+        io::ErrorKind::InvalidData.into()
+    }
+
+    /// Waits for the next message. Without one, `on_idle` runs every `idle`.
+    pub fn header(
+        stream: &Stream,
+        idle: Option<Duration>,
+        mut on_idle: impl FnMut(),
+    ) -> io::Result<(Kind, usize)> {
+        let mut header = [0; 5];
+        let received = loop {
+            match stream.set_read_timeout(idle) {
+                // As in `Wire::read`: the peer has closed, and the read below says so.
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+                result => result?,
+            }
+            match stream.read(&mut header) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(count) => break count,
+                Err(error) => match error.kind() {
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => on_idle(),
+                    io::ErrorKind::Interrupted => {}
+                    _ => return Err(error),
+                },
+            }
+        };
+        read(stream, &mut header[received..])?;
+        let [a, b, c, d, kind] = header;
+        let length = u32::from_le_bytes([a, b, c, d]) as usize;
+        let kind = match kind {
+            CONTROL => Kind::Control,
+            INPUT_PCM => Kind::Pcm,
+            INPUT_MIDI => Kind::Midi,
+            _ => return Err(invalid()),
+        };
+        if !(2..=MAX_CONTROL_BYTES).contains(&length) {
+            return Err(invalid());
+        }
+        Ok((kind, length - 1))
+    }
+
+    pub fn read(stream: &Stream, bytes: &mut [u8]) -> io::Result<()> {
+        Wire::new(stream).read(bytes)
+    }
+
+    pub fn request(stream: &Stream, length: usize) -> io::Result<Request> {
+        let mut bytes = vec![0; length];
+        read(stream, &mut bytes)?;
+        serde_json::from_slice(&bytes).map_err(|_| invalid())
+    }
+
+    pub fn send(stream: &Stream, kind: Kind, bytes: &[u8]) -> io::Result<()> {
+        let kind = match kind {
+            Kind::Control => CONTROL,
+            Kind::Pcm => INPUT_PCM,
+            Kind::Midi => INPUT_MIDI,
+            Kind::Output => OUTPUT_PCM,
+        };
+        Wire::new(stream).send(kind, bytes)
+    }
+
+    pub fn reply<T: Serialize>(
+        stream: &Stream,
+        op: &str,
+        request_id: u64,
+        result: Result<T, impl Serialize>,
+    ) -> io::Result<()> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Outcome<T, E> {
+            Result(T),
+            Error(E),
+        }
+        #[derive(Serialize)]
+        struct Reply<'a, T, E> {
+            op: &'a str,
+            request_id: u64,
+            #[serde(flatten)]
+            outcome: Outcome<T, E>,
+        }
+        let mut bytes = LimitedJson(Vec::new());
+        let (op, outcome) = match result {
+            Ok(result) => (op, Outcome::Result(result)),
+            Err(error) => ("error", Outcome::Error(error)),
+        };
+        serde_json::to_writer(
+            &mut bytes,
+            &Reply {
+                op,
+                request_id,
+                outcome,
+            },
+        )?;
+        send(stream, Kind::Control, &bytes.0)
+    }
+
+    pub fn block_capacity(max_frames: u32, notes: bool) -> usize {
+        pcm_len(max_frames).max(if notes { MAX_MIDI_BYTES } else { 0 })
+    }
+
+    pub fn block(bytes: &[u8]) -> Option<Block> {
+        let field = |at: usize| Some(u64::from_le_bytes(*bytes.get(at..)?.first_chunk()?));
+        Some(Block {
+            generation: field(0)?,
+            sequence: field(8)?,
+            first_frame: field(16)?,
+            frames: u32::from_le_bytes(*bytes.get(24..)?.first_chunk()?),
+        })
+    }
+
+    /// Splits interleaved stereo into its channels.
+    pub fn samples(bytes: &[u8], block: Block, channels: &mut [Vec<f32>; 2]) -> bool {
+        if bytes.len() != pcm_len(block.frames) || channels[0].len() < block.frames as usize {
+            return false;
+        }
+        let [left, right] = channels;
+        let frames = bytes[PCM_HEADER..].as_chunks::<8>().0;
+        for ((&[a, b, c, d, e, f, g, h], left), right) in frames.iter().zip(left).zip(right) {
+            *left = f32::from_le_bytes([a, b, c, d]);
+            *right = f32::from_le_bytes([e, f, g, h]);
+            if !left.is_finite() || !right.is_finite() {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn write_samples(bytes: &mut [u8], block: Block, channels: &[Vec<f32>; 2]) -> usize {
+        let length = pcm_len(block.frames);
+        write_block(bytes, block);
+        let frames = bytes[PCM_HEADER..length].as_chunks_mut::<8>().0;
+        for ((frame, left), right) in frames.iter_mut().zip(&channels[0]).zip(&channels[1]) {
+            frame[..4].copy_from_slice(&left.to_le_bytes());
+            frame[4..].copy_from_slice(&right.to_le_bytes());
+        }
+        length
+    }
+
+    pub fn notes(bytes: &[u8], block: Block, notes: &mut Vec<InstrumentEvent>) -> bool {
+        notes.clear();
+        let Some(count) = bytes.get(PCM_HEADER..).and_then(<[u8]>::first_chunk) else {
+            return false;
+        };
+        let count = u32::from_le_bytes(*count) as usize;
+        if count > MAX_MIDI_EVENTS || bytes.len() != midi_len(count) {
+            return false;
+        }
+        let mut previous = 0;
+        for &[a, b, c, d, status, data1, data2] in
+            bytes[MIDI_HEADER..].as_chunks::<MIDI_EVENT_BYTES>().0
+        {
+            let offset = u32::from_le_bytes([a, b, c, d]);
+            let Some(message) = MidiMessage::from_bytes(&[status, data1, data2]) else {
+                return false;
+            };
+            if offset < previous || offset >= block.frames {
+                return false;
+            }
+            notes.push(InstrumentEvent::new(offset, message));
+            previous = offset;
+        }
+        true
     }
 }
 

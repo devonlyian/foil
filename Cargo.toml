@@ -38,6 +38,10 @@ objc2 = "0.6.5"
 rustfft = "6.4.1"
 ebur128 = "0.1.11"
 rubato = "5.1.1"
+clack-host = "0.2.0"
+clack-plugin = "0.2.0"
+clack-extensions = { version = "0.2.0", features = ["audio-ports", "gui", "latency", "log", "note-ports", "params", "raw-window-handle_06", "render", "state", "tail", "thread-check", "timer"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 midly = { version = "0.5.3", default-features = false, features = ["std", "strict"] }
 
 # AI orchestration

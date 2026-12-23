@@ -9,6 +9,12 @@ license.workspace = true
 name = "foil-app"
 path = "src/main.rs"
 
+# The plug-ins that `tests/clap_host.rs` loads.
+[[example]]
+name = "clap_fixture"
+path = "tests/clap_fixture/lib.rs"
+crate-type = ["cdylib"]
+
 [lints]
 workspace = true
 
@@ -36,3 +42,5 @@ gpui-kit = { workspace = true, features = ["test-support"] }
 foil-ai = { workspace = true, features = ["test-support"] }
 foil-audio = { workspace = true, features = ["test-support"] }
 zip.workspace = true
+clack-plugin.workspace = true
+clack-extensions = { workspace = true, features = ["clack-plugin"] }

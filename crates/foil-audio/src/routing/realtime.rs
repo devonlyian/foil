@@ -14,7 +14,7 @@ use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
 use crate::{
     instrument::{INSTRUMENT_OVERFLOW, InstrumentEvents, MAX_INSTRUMENT_EVENTS, SourceEvent},
-    plugin::ChainWorker,
+    plugin::{ChainWorker, UnitInfo},
 };
 
 use foil_project::session::DeviceId;
@@ -47,6 +47,8 @@ pub(crate) struct Fault {
     stop_code: AtomicU8,
     error: Mutex<Option<(EffectFailureKind, Arc<str>)>>,
     devices: Arc<[DeviceId]>,
+    /// The version each device loaded, where its format allows another than the saved one.
+    installed: Vec<Option<Arc<str>>>,
     role: ChainRole,
     standard_monitoring: bool,
     pub editor: Option<Arc<EditorControl>>,
@@ -68,9 +70,18 @@ impl Fault {
             editor: editor.map(|_| Arc::new(EditorControl::new(Arc::clone(&devices)))),
             primary: editor == Some(true),
             devices,
+            installed: Vec::new(),
             role,
             standard_monitoring: false,
         }
+    }
+
+    pub fn loaded(mut self, units: &[UnitInfo]) -> Self {
+        self.installed = units
+            .iter()
+            .map(|unit| unit.version.as_deref().map(Arc::from))
+            .collect();
+        self
     }
 
     pub(super) fn preparation_failed(
@@ -144,9 +155,7 @@ impl Fault {
     }
 
     pub fn slot(&self, device: DeviceId) -> Option<EffectSlotStatus> {
-        if !self.devices.contains(&device) {
-            return None;
-        }
+        let index = self.devices.iter().position(|id| *id == device)?;
         let failure = self.failure();
         let state = if failure.is_some() {
             if self.role.silent_on_failure() {
@@ -169,6 +178,7 @@ impl Fault {
             failure: error.as_ref().map(|(kind, _)| *kind),
             reason: error.map(|(_, reason)| reason),
             dropouts: self.dropouts.load(Relaxed),
+            installed_version: self.installed.get(index).cloned().flatten(),
         })
     }
 

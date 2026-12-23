@@ -28,6 +28,9 @@ LIMITS = {
     "clippy::disallowed_methods": {"crates/foil-gpui/tests/au_host.rs": 1},
     "unsafe_code": {
         "crates/foil-audio/src/plugin/process.rs": 2,
+        # Loading another program's code has no safe form.
+        "crates/foil-audio/src/plugin/clap/unit.rs": 1,
+        "crates/foil-gpui/tests/clap_fixture/lib.rs": 1,
         "crates/foil-audio/src/device.rs": 6,
         "crates/foil-audio/src/recording/permission.rs": 3,
         "crates/foil-audio/src/callback_allocator.rs": 9,

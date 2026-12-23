@@ -1,0 +1,534 @@
+//! The re-executed `foil-app` that loads CLAP plug-ins.
+//!
+//! The main thread owns the plug-ins and runs their timers. One thread serves the PCM stream and
+//! is the only one that renders; another serves the editor stream. Both hand work to the main
+//! thread and wait for it. The main thread never waits for them.
+
+use std::{
+    io,
+    sync::{Arc, Mutex, OnceLock, mpsc::sync_channel},
+    thread::{self, ThreadId},
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use winit::{
+    application::ApplicationHandler,
+    event::WindowEvent,
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    window::WindowId,
+};
+
+use super::{
+    super::{
+        Block, ChainConfig, InstrumentEvent, Transport, UnitInfo, decode_state, encode_state,
+        loopback,
+        process::PROTOCOL_VERSION,
+        protocol::{
+            MAX_MIDI_EVENTS,
+            server::{self, Kind},
+        },
+        stream::Stream,
+    },
+    ClapUnit, HostScan,
+    unit::{self, Renderer, Signals, Stopped, Unit},
+};
+
+/// How long the audio thread may leave a plug-in's request waiting while no audio is rendered.
+const IDLE: Duration = Duration::from_millis(20);
+const SETTLE: Duration = Duration::from_secs(1);
+const EXIT_GRACE: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Serialize)]
+pub(super) struct Failure {
+    pub code: &'static str,
+    pub unit: Option<usize>,
+    pub detail: String,
+}
+
+impl Failure {
+    pub fn unit(unit: usize, detail: impl Into<String>) -> Self {
+        Self {
+            code: "unit",
+            unit: Some(unit),
+            detail: detail.into(),
+        }
+    }
+
+    pub fn request(detail: impl Into<String>) -> Self {
+        Self {
+            code: "request",
+            unit: None,
+            detail: detail.into(),
+        }
+    }
+}
+
+type Task = Box<dyn FnOnce(&mut Host, &ActiveEventLoop) + Send>;
+
+/// Sends work to the thread that owns the plug-ins.
+#[derive(Clone)]
+pub(super) struct MainThread(Arc<Mutex<EventLoopProxy<Task>>>);
+
+impl MainThread {
+    fn post(&self, task: impl FnOnce(&mut Host, &ActiveEventLoop) + Send + 'static) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .send_event(Box::new(task))
+            .is_ok()
+    }
+
+    fn call<T: Send + 'static>(
+        &self,
+        task: impl FnOnce(&mut Host, &ActiveEventLoop) -> T + Send + 'static,
+    ) -> Result<T, Failure> {
+        let (reply, result) = sync_channel(1);
+        self.post(move |host, events| {
+            if reply.send(task(host, events)).is_err() {
+                eprintln!("A plug-in request ended before its result");
+            }
+        });
+        // The task, and with it the sender, is dropped if the event loop has ended.
+        result
+            .recv()
+            .map_err(|_| Failure::request("the plug-in host is closing"))
+    }
+
+    pub fn wake(&self) {
+        self.post(|host, _| host.units.iter_mut().for_each(Unit::run_callback));
+    }
+}
+
+#[derive(Default)]
+struct Host {
+    units: Vec<Unit>,
+}
+
+impl Host {
+    fn unit(&mut self, index: usize) -> Result<&mut Unit, Failure> {
+        self.units
+            .get_mut(index)
+            .ok_or_else(|| Failure::request("unknown unit"))
+    }
+
+    fn retire(&mut self, stopped: Vec<Option<Stopped>>) {
+        let mut stopped = stopped.into_iter();
+        for unit in self.units.drain(..) {
+            unit.retire(stopped.next().flatten());
+        }
+    }
+}
+
+impl ApplicationHandler<Task> for Host {
+    fn resumed(&mut self, _: &ActiveEventLoop) {}
+
+    fn user_event(&mut self, events: &ActiveEventLoop, task: Task) {
+        task(self, events);
+    }
+
+    fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        let now = Instant::now();
+        let next = self
+            .units
+            .iter_mut()
+            .filter_map(|unit| unit.run_timers(now))
+            .min();
+        events.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+}
+
+/// Runs until the app closes the connection.
+pub(super) fn run() -> Result<(), String> {
+    let refused = |error: io::Error| format!("The CLAP host was not started by Foil: {error}");
+    let [pcm, editor] = loopback::connect(&mut io::stdin().lock())
+        .map_err(refused)?
+        .map(Stream::Tcp);
+    greet(&pcm).map_err(refused)?;
+    // The app tells a crash from a normal end by how this process exits.
+    std::panic::set_hook(Box::new(|_| std::process::abort()));
+    let mut builder = EventLoop::<Task>::with_user_event();
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        builder
+            .with_activation_policy(ActivationPolicy::Accessory)
+            .with_activate_ignoring_other_apps(false)
+            .with_default_menu(false);
+    }
+    let events = builder.build().map_err(|error| error.to_string())?;
+    let main = MainThread(Arc::new(Mutex::new(events.create_proxy())));
+    thread::Builder::new()
+        .name("foil-clap-audio".into())
+        .spawn(move || serve(pcm, editor, &main))
+        .map_err(|error| error.to_string())?;
+    events
+        .run_app(&mut Host::default())
+        .map_err(|error| error.to_string())
+}
+
+fn greet(pcm: &Stream) -> io::Result<()> {
+    let request = server::request(pcm, server::header(pcm, None, || {})?.1)?;
+    if request.op != "hello" || request.request_id != 1 || request.args != json!(PROTOCOL_VERSION) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    server::reply(pcm, "hello", 1, Ok::<_, Failure>(PROTOCOL_VERSION))
+}
+
+#[derive(Deserialize)]
+struct Preparation {
+    config: ChainConfig,
+    units: Vec<ClapUnit>,
+}
+
+struct Chain {
+    renderers: Vec<Renderer>,
+    config: ChainConfig,
+    instrument: bool,
+    transport: Option<Transport>,
+    generation: Option<u64>,
+    sequence: Option<u64>,
+    bytes: Vec<u8>,
+    notes: Vec<InstrumentEvent>,
+    signal: [Vec<f32>; 2],
+    failed: Option<Failure>,
+}
+
+impl Chain {
+    fn prepare(
+        args: Value,
+        main: &MainThread,
+        audio_thread: &Arc<OnceLock<ThreadId>>,
+    ) -> Result<(Self, Vec<UnitInfo>), Failure> {
+        let Preparation { config, units } = serde_json::from_value(args)
+            .ok()
+            .filter(|preparation: &Preparation| {
+                let units = &preparation.units;
+                preparation.config.validate().is_ok()
+                    && !units.is_empty()
+                    && (units.len() == 1 || !units.iter().any(|unit| unit.instrument))
+            })
+            .ok_or_else(|| Failure::request("invalid CLAP render configuration"))?;
+        let instrument = units[0].instrument;
+        let mut renderers = Vec::with_capacity(units.len());
+        let prepared = (|| {
+            for (index, spec) in units.into_iter().enumerate() {
+                let state = decode_state(&spec.state)
+                    .map_err(|_| Failure::unit(index, "couldn’t restore its saved settings"))?;
+                let (owner, audio_thread) = (main.clone(), Arc::clone(audio_thread));
+                renderers.push(main.call(move |host, _| {
+                    let (unit, renderer) =
+                        Unit::new(&spec, &state, config, index, owner, audio_thread)?;
+                    host.units.push(unit);
+                    Ok(renderer)
+                })??);
+                renderers[index].start()?;
+            }
+            main.call(|host, _| host.units.iter().map(Unit::timing).collect())
+        })();
+        let infos = match prepared {
+            Ok(infos) => infos,
+            Err(error) => {
+                release(renderers, main)?;
+                return Err(error);
+            }
+        };
+        let frames = config.max_frames as usize;
+        let chain = Self {
+            renderers,
+            config,
+            instrument,
+            transport: None,
+            generation: None,
+            sequence: None,
+            bytes: vec![0; server::block_capacity(config.max_frames, instrument)],
+            notes: Vec::with_capacity(MAX_MIDI_EVENTS),
+            signal: std::array::from_fn(|_| vec![0.; frames]),
+            failed: None,
+        };
+        Ok((chain, infos))
+    }
+
+    /// Handles what the plug-ins asked for between two messages.
+    fn restart(&mut self, main: &MainThread) {
+        for renderer in &mut self.renderers {
+            if !renderer.wants_restart() {
+                continue;
+            }
+            let index = renderer.index;
+            let restarted = renderer
+                .begin_restart()
+                .ok_or_else(|| Failure::unit(index, "is not running"))
+                .and_then(|stopped| main.call(move |host, _| host.unit(index)?.restart(stopped))?)
+                .and_then(|stopped| renderer.resume(stopped));
+            renderer.restarted();
+            if let Err(error) = restarted {
+                self.failed.get_or_insert(error);
+            }
+        }
+    }
+
+    fn idle(&mut self, main: &MainThread) {
+        self.restart(main);
+        self.renderers.iter_mut().for_each(Renderer::flush);
+    }
+
+    /// Answers one block, or returns an error if the stream cannot be trusted any more.
+    fn render(
+        &mut self,
+        pcm: &Stream,
+        kind: Kind,
+        length: usize,
+        main: &MainThread,
+    ) -> io::Result<()> {
+        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        let bytes = self.bytes.get_mut(..length).ok_or_else(invalid)?;
+        server::read(pcm, bytes)?;
+        let block = server::block(bytes).ok_or_else(invalid)?;
+        let in_order = block.frames != 0
+            && block.frames <= self.config.max_frames
+            && self
+                .generation
+                .is_none_or(|current| current == block.generation)
+            && self
+                .sequence
+                .is_none_or(|previous| previous < block.sequence);
+        let read = match kind {
+            Kind::Midi if self.instrument => server::notes(bytes, block, &mut self.notes),
+            Kind::Pcm if !self.instrument => server::samples(bytes, block, &mut self.signal),
+            _ => false,
+        };
+        if !in_order || !read {
+            return Err(invalid());
+        }
+        self.generation = Some(block.generation);
+        self.sequence = Some(block.sequence);
+        self.restart(main);
+        match self.process(block) {
+            Ok(()) => {
+                let length = server::write_samples(&mut self.bytes, block, &self.signal);
+                server::send(pcm, Kind::Output, &self.bytes[..length])
+            }
+            Err(error) => server::reply::<()>(pcm, "pcm", 0, Err(error)),
+        }
+    }
+
+    fn process(&mut self, block: Block) -> Result<(), Failure> {
+        if let Some(error) = self.failed.take() {
+            return Err(error);
+        }
+        self.renderers.iter_mut().try_for_each(|renderer| {
+            renderer.process(block, self.transport, &self.notes, &mut self.signal)
+        })
+    }
+}
+
+fn release(renderers: Vec<Renderer>, main: &MainThread) -> Result<(), Failure> {
+    let stopped = renderers.into_iter().map(|mut unit| unit.stop()).collect();
+    main.call(move |host, _| host.retire(stopped))
+}
+
+fn serve(pcm: Stream, editor: Stream, main: &MainThread) {
+    let audio_thread = Arc::new(OnceLock::from(thread::current().id()));
+    let mut chain = None;
+    if let Err(error) = serve_pcm(&pcm, editor, main, &audio_thread, &mut chain) {
+        eprintln!("The CLAP host lost its connection: {error}");
+    }
+    let stopped = chain
+        .map_or_else(Vec::new, |chain: Chain| chain.renderers)
+        .into_iter()
+        .map(|mut unit| unit.stop())
+        .collect();
+    main.post(move |host, events| {
+        host.retire(stopped);
+        events.exit();
+    });
+    // The main thread ends this process. A plug-in that hangs in its cleanup must not keep it.
+    thread::sleep(EXIT_GRACE);
+    std::process::exit(1);
+}
+
+fn serve_pcm(
+    pcm: &Stream,
+    editor: Stream,
+    main: &MainThread,
+    audio_thread: &Arc<OnceLock<ThreadId>>,
+    chain: &mut Option<Chain>,
+) -> io::Result<()> {
+    let mut editor = Some(editor);
+    let mut used = false;
+    let mut previous = 1;
+    loop {
+        let (kind, length) = server::header(pcm, Some(IDLE), || {
+            if let Some(chain) = chain {
+                chain.idle(main);
+            }
+        })?;
+        if kind != Kind::Control {
+            let chain = chain.as_mut().ok_or(io::ErrorKind::InvalidData)?;
+            chain.render(pcm, kind, length, main)?;
+            continue;
+        }
+        let request = server::request(pcm, length)?;
+        if request.request_id <= previous {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        previous = request.request_id;
+        let op = request.op.as_str();
+        let result = match (op, chain.as_mut()) {
+            ("close", _) => {
+                server::reply(pcm, op, previous, Ok::<_, Failure>(()))?;
+                return Ok(());
+            }
+            ("scan", None) if !used => {
+                used = true;
+                serde_json::from_value::<HostScan>(request.args)
+                    .map_err(|_| Failure::request("invalid CLAP scan"))
+                    .and_then(|scan| main.call(move |_, _| unit::scan(scan.path.as_ref()))?)
+                    .map(|plugins| json!(plugins))
+            }
+            ("probe" | "prepare", None) if !used => {
+                used = true;
+                Chain::prepare(request.args, main, audio_thread).and_then(|(prepared, infos)| {
+                    if op == "probe" {
+                        release(prepared.renderers, main)?;
+                        return Ok(json!(infos[0]));
+                    }
+                    *chain = Some(prepared);
+                    let (editor, main) = (editor.take(), main.clone());
+                    if let Some(editor) = editor {
+                        thread::Builder::new()
+                            .name("foil-clap-editor".into())
+                            .spawn(move || serve_editor(&editor, &main))
+                            .map_err(|error| Failure::request(error.to_string()))?;
+                    }
+                    Ok(json!(infos))
+                })
+            }
+            ("reset", Some(chain)) => match request.args["generation"].as_u64() {
+                Some(generation) => {
+                    chain.renderers.iter_mut().for_each(Renderer::reset);
+                    chain.generation = Some(generation);
+                    chain.sequence = None;
+                    Ok(Value::Null)
+                }
+                None => Err(Failure::request("invalid generation")),
+            },
+            ("transport", Some(chain)) => serde_json::from_value::<Option<Transport>>(request.args)
+                .map(|transport| {
+                    chain.transport = transport;
+                    Value::Null
+                })
+                .map_err(|_| Failure::request("invalid musical context")),
+            _ => Err(Failure::request("unexpected CLAP host operation")),
+        };
+        server::reply(pcm, op, previous, result)?;
+    }
+}
+
+#[derive(Deserialize)]
+struct EditorArgs {
+    #[serde(default)]
+    unit: usize,
+    action: Option<String>,
+    state: Option<String>,
+    address: Option<u64>,
+    value: Option<f64>,
+}
+
+fn serve_editor(editor: &Stream, main: &MainThread) {
+    let mut previous = 0;
+    let served = (|| loop {
+        let (kind, length) = server::header(editor, None, || {})?;
+        if kind != Kind::Control {
+            return Err::<(), _>(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        let request = server::request(editor, length)?;
+        if request.request_id <= previous {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        previous = request.request_id;
+        let result = serde_json::from_value(request.args)
+            .map_err(|_| Failure::request("invalid editor request"))
+            .and_then(|args| edit(&request.op, args, main));
+        server::reply(editor, &request.op, previous, result)?;
+    })();
+    if let Err(error) = served
+        && error.kind() != io::ErrorKind::UnexpectedEof
+    {
+        eprintln!("The CLAP host lost its editor connection: {error}");
+    }
+}
+
+fn edit(op: &str, args: EditorArgs, main: &MainThread) -> Result<Value, Failure> {
+    let index = args.unit;
+    match (op, args.action.as_deref()) {
+        ("parameter", None) => match (args.address, args.value) {
+            (None, None) => main
+                .call(move |host, _| Ok(host.unit(index)?.parameters()))?
+                .map(|list| json!(list)),
+            (Some(address), Some(value)) => {
+                let (ticket, signals) = main.call(move |host, _| {
+                    let unit = host.unit(index)?;
+                    Ok((unit.set_value(address, value)?, Arc::clone(&unit.signals)))
+                })??;
+                if !wait_until(|| signals.value_applied(ticket)) {
+                    return Err(Failure::unit(index, "didn’t apply the value in time"));
+                }
+                settle(&signals);
+                main.call(move |host, _| {
+                    host.unit(index)?
+                        .value(address)
+                        .map(|value| json!(value))
+                        .ok_or_else(|| Failure::unit(index, "returned an invalid value"))
+                })?
+            }
+            _ => Err(Failure::request("invalid parameter request")),
+        },
+        ("state", None) => match args.state {
+            None => {
+                let state = main.call(move |host, _| host.unit(index)?.save())??;
+                encode_state(&state)
+                    .map(Value::String)
+                    .map_err(|_| Failure::unit(index, "couldn’t save its settings"))
+            }
+            Some(state) => {
+                let state = decode_state(&state)
+                    .map_err(|_| Failure::unit(index, "couldn’t restore its saved settings"))?;
+                let signals =
+                    main.call(move |host, _| Ok(Arc::clone(&host.unit(index)?.signals)))??;
+                signals.report_delay(true);
+                let restored = main.call(move |host, _| host.unit(index)?.restore(&state));
+                settle(&signals);
+                signals.report_delay(false);
+                restored??;
+                main.call(move |host, _| Ok(json!(host.unit(index)?.timing())))?
+            }
+        },
+        ("editor", Some("open")) => Err(Failure::unit(index, "has no window")),
+        ("editor", Some("status")) => Ok(json!("closed")),
+        ("editor", Some("close" | "flush" | "finish" | "next")) => Ok(Value::Null),
+        _ => Err(Failure::request("unexpected editor operation")),
+    }
+}
+
+/// Lets the audio thread finish a restart that a change caused, so that its latency is current.
+fn settle(signals: &Signals) {
+    if !wait_until(|| !signals.restarting()) {
+        eprintln!("A plug-in restart is still pending");
+    }
+}
+
+fn wait_until(done: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + SETTLE;
+    while !done() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    true
+}

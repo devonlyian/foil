@@ -457,7 +457,7 @@ impl FoilApp {
                 channel: channel.id(),
                 device: event.device,
                 state: event.state,
-                version: None,
+                version: event.version,
             };
             if !self.apply_plugin_state(
                 Command::Routing(RoutingEdit::new(&self.session, operation)),

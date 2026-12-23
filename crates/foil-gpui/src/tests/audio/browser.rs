@@ -527,6 +527,7 @@ async fn au_instrument_browser_failed_flush_does_not_open_replacement(cx: &mut T
                     origin: app.session.origin(),
                     revision: app.session.revision(),
                     state: Arc::from(b"latest editor settings".as_slice()),
+                    version: None,
                 });
             app.audio_update(w, cx);
             assert_eq!(

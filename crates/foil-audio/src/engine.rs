@@ -3942,6 +3942,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                     reason: telemetry.error.clone(),
                     failure: telemetry.error.as_ref().map(|_| EffectFailureKind::Render),
                     dropouts: 0,
+                    installed_version: None,
                 };
                 if insert.bypassed {
                     fallback()

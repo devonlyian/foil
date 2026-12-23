@@ -1,3 +1,5 @@
+mod parameters;
+
 use super::*;
 use foil_audio::{AudioError, EffectFailureKind, PluginEditorState, plugin};
 use foil_project::session::{

@@ -1,14 +1,21 @@
 use foil_project::session::{
-    EditError,
-    automation::{AutomationEdit, AutomationOp, AutomationPoint, Envelope, Interpolation},
+    DeviceId, EditError,
+    automation::{
+        AutomationEdit, AutomationOp, AutomationPoint, Envelope, Interpolation, PluginParameter,
+    },
 };
 
 use super::*;
 
+mod parameters;
 mod pointer;
 mod surface;
 
+use parameters::ParameterPicker;
 use pointer::PointDrag;
+
+/// Where Enter puts the first point when the plug-in's own value is unknown.
+const UNKNOWN_VALUE: f32 = 0.5;
 
 #[derive(Default)]
 pub(super) struct AutomationLane {
@@ -16,10 +23,60 @@ pub(super) struct AutomationLane {
     pub(super) drag: Option<PointDrag>,
     pub(super) bounds: Rc<Cell<Bounds<Pixels>>>,
     pub(super) caller: Option<FocusHandle>,
+    picked: Option<PickedParameter>,
+    picker: Option<ParameterPicker>,
+}
+
+/// The plug-in parameter in the open lane. A song only describes parameters that have a curve,
+/// so the lane needs this until the first point and after the last one.
+struct PickedParameter {
+    param: Param,
+    parameter: Arc<PluginParameter>,
+    /// The plug-in's own value, and the settings it was read with.
+    base: Option<(f32, Arc<[u8]>)>,
+}
+
+impl AutomationLane {
+    fn picked(&self, param: Param) -> Option<&PickedParameter> {
+        self.picked.as_ref().filter(|picked| picked.param == param)
+    }
+
+    fn parameter<'a>(
+        &'a self,
+        session: &'a Session,
+        param: Param,
+    ) -> Option<&'a Arc<PluginParameter>> {
+        session.envelope(param).map_or_else(
+            || self.picked(param).map(|picked| &picked.parameter),
+            Envelope::parameter,
+        )
+    }
+
+    /// Whether the lane can still show and edit the parameter.
+    pub(super) fn reaches(&self, session: &Session, location: AutomationLocation) -> bool {
+        session.automation_channel(location.param) == Some(location.channel)
+            && (!matches!(location.param, Param::Plugin { .. })
+                || self.parameter(session, location.param).is_some())
+    }
+
+    /// Keeps the parameter's description for when its last point goes.
+    pub(super) fn remember(&mut self, session: &Session, param: Param) {
+        if self.picked(param).is_none() {
+            self.picked = session
+                .envelope(param)
+                .and_then(Envelope::parameter)
+                .map(|parameter| PickedParameter {
+                    param,
+                    parameter: Arc::clone(parameter),
+                    base: None,
+                });
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct AutomationLocation {
+    pub(crate) channel: ChannelId,
     pub(crate) param: Param,
     pub(crate) selected: Option<u64>,
 }
@@ -46,6 +103,7 @@ actions!(
 );
 
 pub(super) fn bind_keys(cx: &mut App) {
+    parameters::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("left", PreviousPoint, Some(KEY_CONTEXT)),
         KeyBinding::new("right", NextPoint, Some(KEY_CONTEXT)),
@@ -142,8 +200,7 @@ impl FoilApp {
             return;
         };
         if !self.automation_allowed(window, cx)
-            || self.session.channel(location.channel()).is_none()
-            || self.session.value(param).is_none()
+            || !self.time.automation.reaches(&self.session, location)
         {
             return;
         }
@@ -182,6 +239,25 @@ impl FoilApp {
         self.session.envelope(param).map_or(&[], Envelope::points)
     }
 
+    fn automation_edit(&self, param: Param, op: AutomationOp) -> AutomationEdit {
+        match self.time.automation.picked(param) {
+            Some(picked) => {
+                AutomationEdit::plugin(&self.session, param, Arc::clone(&picked.parameter), op)
+            }
+            None => AutomationEdit::new(&self.session, param, op),
+        }
+    }
+
+    /// What plays without the curve. A plug-in's own value is only known until its settings change.
+    fn automation_base(&self, param: Param) -> Option<f32> {
+        let Param::Plugin { device, .. } = param else {
+            return self.session.value(param);
+        };
+        let (value, state) = self.time.automation.picked(param)?.base.as_ref()?;
+        let unit = self.session.plugin_state(DeviceId::Plugin(device))?;
+        (unit.state() == state).then_some(*value)
+    }
+
     pub(super) fn automation_at_cursor(&self, param: Param) -> Option<AutomationPoint> {
         let tempo = self.session.tempo();
         let pulse = tempo
@@ -193,10 +269,14 @@ impl FoilApp {
         }
         let mut value = match self.session.envelope(param) {
             Some(envelope) => envelope.value_at(pulse as f64),
-            None => self.session.value(param)?,
+            None => self.automation_base(param).unwrap_or(UNKNOWN_VALUE),
         };
         if param.integral() {
             value = value.round();
+        } else if let Some(parameter) = self.time.automation.parameter(&self.session, param)
+            && parameter.stepped()
+        {
+            value = parameter.normalized(parameter.plain(value));
         }
         Some(AutomationPoint::new(pulse, value, Interpolation::Linear))
     }
@@ -299,12 +379,16 @@ impl FoilApp {
                 }
                 PointChange::Adjust(delta) => {
                     let (min, max) = param.bounds();
-                    let step = if param.integral() {
-                        delta.signum()
-                    } else {
-                        delta
-                    };
-                    let value = (point.value() + step).clamp(min, max);
+                    let value = match self.time.automation.parameter(&self.session, param) {
+                        Some(parameter) if parameter.stepped() => {
+                            let plain = parameter.plain(point.value());
+                            parameter.normalized(plain + f64::from(delta.signum()))
+                        }
+                        Some(_) => point.value() + delta / 100.,
+                        None if param.integral() => point.value() + delta.signum(),
+                        None => point.value() + delta,
+                    }
+                    .clamp(min, max);
                     AutomationOp::Replace {
                         pulse,
                         point: AutomationPoint::new(pulse, value, point.interpolation()),
@@ -313,7 +397,7 @@ impl FoilApp {
                 PointChange::Insert => unreachable!(),
             }
         };
-        self.edit_automation(AutomationEdit::new(&self.session, param, op), window, cx);
+        self.edit_automation(self.automation_edit(param, op), window, cx);
         let target = match op {
             AutomationOp::Insert(point) | AutomationOp::Replace { point, .. } => point.pulse(),
             _ => return,
@@ -342,7 +426,7 @@ impl FoilApp {
         };
         if location.selected.take().is_some() {
             cx.notify();
-        } else if let Some(track) = self.time.tracks.get(&location.channel()) {
+        } else if let Some(track) = self.time.tracks.get(&location.channel) {
             track.name_focus.focus(window, cx);
         }
     }

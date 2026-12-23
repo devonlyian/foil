@@ -696,10 +696,13 @@ impl Timeline {
                 .map(Channel::id)
                 .filter(|id| id.is_source()),
         );
-        if self
+        let stale_picker = self.automation.close_stale_picker(session, cx);
+        if stale_picker {
+            self.focus_ruler(window, cx);
+        } else if self
             .automation
             .location
-            .is_some_and(|loc| session.channel(loc.channel()).is_none())
+            .is_some_and(|loc| !self.automation.reaches(session, loc))
             && let Some(handle) = window.focused(cx)
             && self
                 .tracks
@@ -728,7 +731,7 @@ impl Timeline {
                                 .time
                                 .automation
                                 .location
-                                .is_some_and(|loc| loc.channel() == id)
+                                .is_some_and(|loc| loc.channel == id)
                         {
                             app.cancel_clip_gesture(cx);
                         }
@@ -874,7 +877,7 @@ impl Timeline {
         session: &Session,
     ) {
         self.automation.location = location
-            .filter(|loc| session.channel(loc.channel()).is_some())
+            .filter(|loc| self.automation.reaches(session, *loc))
             .map(|mut loc| {
                 loc.selected = loc.selected.filter(|pulse| {
                     session.envelope(loc.param).is_some_and(|curve| {
@@ -897,7 +900,7 @@ impl Timeline {
             expanded: self
                 .automation
                 .location
-                .and_then(|loc| self.track_index(loc.channel())),
+                .and_then(|loc| self.track_index(loc.channel)),
             extra: unit(crate::layout::AUTOMATION_LANE_HEIGHT).to_pixels(rem),
         }
     }
@@ -986,15 +989,6 @@ actions!(
         EditClip
     ]
 );
-
-impl AutomationLocation {
-    fn channel(self) -> ChannelId {
-        match self.param {
-            Param::Gain(id) | Param::Pan(id) => id,
-            _ => unreachable!("automation is limited to gain and pan"),
-        }
-    }
-}
 
 #[derive(Clone, Copy, PartialEq)]
 struct RowMetrics {
@@ -1956,7 +1950,7 @@ impl FoilApp {
         self.time
             .automation
             .location
-            .and_then(|loc| self.time.tracks.get(&loc.channel()))
+            .and_then(|loc| self.time.tracks.get(&loc.channel))
             .is_some_and(|track| {
                 window
                     .focused(cx)
@@ -1975,16 +1969,16 @@ impl FoilApp {
             return;
         }
         let previous = self.time.automation.location;
-        let location = param.map(|param| AutomationLocation {
-            param,
-            selected: None,
+        let location = param.and_then(|param| {
+            self.time.automation.remember(&self.session, param);
+            Some(AutomationLocation {
+                channel: self.session.automation_channel(param)?,
+                param,
+                selected: None,
+            })
         });
-        if let Some(loc) = location
-            && (!matches!(
-                loc.param,
-                Param::Gain(ChannelId::Track(_)) | Param::Pan(ChannelId::Track(_))
-            ) || self.time.track_index(loc.channel()).is_none()
-                || self.session.value(loc.param).is_none())
+        if param.is_some()
+            && !location.is_some_and(|loc| self.time.automation.reaches(&self.session, loc))
         {
             return;
         }
@@ -2003,7 +1997,7 @@ impl FoilApp {
         self.lanes
             .set_offset(point(offset.x, -scroll.clamp(Pixels::ZERO, maximum)));
         if let Some(loc) = location {
-            let focus = &self.time.tracks[&loc.channel()].automation_focus;
+            let focus = &self.time.tracks[&loc.channel].automation_focus;
             self.time.pending_header_focus.set(None);
             self.time.pending_clip_focus.set(None);
             focus.focus(window, cx);
@@ -2017,7 +2011,7 @@ impl FoilApp {
             {
                 caller.focus(window, cx);
             } else {
-                self.focus_timeline_channel(previous.channel(), window, cx);
+                self.focus_timeline_channel(previous.channel, window, cx);
             }
         }
         self.refresh_waveforms(window);
@@ -2074,6 +2068,9 @@ impl FoilApp {
                         });
                     }),
             );
+        }
+        if available {
+            menu = menu.item(app.parameter_picker_item(id, &caller, &view, cx));
         }
         menu
     }
@@ -2143,7 +2140,7 @@ impl FoilApp {
                     .time
                     .automation
                     .location
-                    .is_some_and(|loc| loc.channel() == id);
+                    .is_some_and(|loc| loc.channel == id);
                 let focus = window
                     .use_keyed_state("arrange-automation-focus", cx, |_, cx| {
                         cx.focus_handle().tab_stop(true)
@@ -2299,7 +2296,7 @@ impl FoilApp {
                     .time
                     .automation
                     .location
-                    .filter(|loc| loc.channel() == id)
+                    .filter(|loc| loc.channel == id)
                     .map(|_| self.automation_lane(l, axis, id, focus, window, cx));
                 Some(std::iter::once(source).chain(lane))
             })

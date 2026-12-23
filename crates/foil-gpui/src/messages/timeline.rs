@@ -64,8 +64,34 @@ catalog! { "timeline":
     pub(crate) const AUTOMATION_ADD_POINT = "Add point", "점 추가";
     pub(crate) const AUTOMATION_DELETE_POINT = "Delete point", "점 삭제";
     pub(crate) const AUTOMATION_KEYS =
-        "Double-click or press Enter to add a point. Left/Right and Home/End select points. Alt+Left/Right moves the selected point; Up/Down changes its value (Shift for fine gain). Delete removes it. Esc cancels, clears selection, or returns to the track. Shift+F10 opens point commands.",
-        "더블클릭하거나 Enter를 눌러 점을 추가합니다. 좌우 방향키와 Home/End로 점을 선택합니다. Alt+좌우 방향키로 점을 옮기고, 상하 방향키로 값을 바꿉니다(볼륨 미세 조정은 Shift). Delete로 점을 삭제합니다. Esc로 취소하거나 선택을 해제하거나 트랙으로 돌아갑니다. Shift+F10으로 점 메뉴를 엽니다.";
+        "Double-click or press Enter to add a point. Left/Right and Home/End select points. Alt+Left/Right moves the selected point; Up/Down changes its value (Shift for fine steps). Delete removes it. Esc cancels, clears selection, or returns to the track. Shift+F10 opens point commands.",
+        "더블클릭하거나 Enter를 눌러 점을 추가합니다. 좌우 방향키와 Home/End로 점을 선택합니다. Alt+좌우 방향키로 점을 옮기고, 상하 방향키로 값을 바꿉니다(미세 조정은 Shift). Delete로 점을 삭제합니다. Esc로 취소하거나 선택을 해제하거나 트랙으로 돌아갑니다. Shift+F10으로 점 메뉴를 엽니다.";
+    pub(crate) const PLUGIN_PARAMETERS = "Plug-in parameters…", "플러그인 파라미터…";
+    pub(crate) const NO_PLUGINS = "No plug-ins on this track", "이 트랙에 플러그인 없음";
+    pub(crate) const PARAMETERS_TITLE = "Automate a plug-in parameter", "플러그인 파라미터 자동화";
+    pub(crate) const PARAMETERS_SEARCH = "Search parameters", "파라미터 검색";
+    pub(crate) const PARAMETERS_LOADING = "Reading parameters", "파라미터를 읽는 중";
+    pub(crate) const PARAMETERS_NONE =
+        "This plug-in has no parameters to automate.",
+        "이 플러그인에는 자동화할 파라미터가 없습니다.";
+    pub(crate) const PARAMETERS_NO_MATCH = "No matching parameters", "일치하는 파라미터 없음";
+    pub(crate) const PARAMETERS_DRAWN = "Has automation", "자동화 있음";
+    pub(crate) const PARAMETERS_BYPASSED =
+        "Bypassed. Turn it on in the mixer to see its parameters.",
+        "우회 중입니다. 믹서에서 켜면 파라미터가 보입니다.";
+    pub(crate) const PARAMETERS_OFFLINE =
+        "Choose an audio output to see its parameters.",
+        "오디오 출력을 선택하면 파라미터가 보입니다.";
+    pub(crate) const PARAMETERS_FAILED =
+        "Couldn’t read the parameters.",
+        "파라미터를 읽지 못했습니다.";
+    const PARAMETERS_UNAVAILABLE =
+        "{reason}. Retry or replace it in the mixer.",
+        "{reason}. 믹서에서 다시 시도하거나 교체하세요.";
+    pub(crate) const PARAMETER_MISSING = "Not in plug-in", "플러그인에 없음";
+    pub(crate) const PARAMETER_MISSING_HELP =
+        "The installed plug-in doesn’t have this parameter, so the curve has no effect. The song keeps the curve.",
+        "설치된 플러그인에 이 파라미터가 없어 곡선이 적용되지 않습니다. 곡선은 곡에 그대로 남습니다.";
     pub(crate) const NO_SOURCE_TRACKS = "No tracks to select", "선택할 트랙이 없습니다";
     pub(crate) const AUDIO_TRACK = "Audio track", "오디오 트랙";
     pub(crate) const INSTRUMENT_TRACK = "Instrument track", "악기 트랙";
@@ -179,6 +205,11 @@ pub(crate) fn preview_invalid(
 
 pub(crate) fn automation_pulse(locale: Locale, pulse: u64) -> String {
     sentence!(locale, AUTOMATION_PULSE, pulse)
+}
+
+pub(crate) fn parameters_unavailable(locale: Locale, reason: Message) -> String {
+    let reason = reason.in_locale(locale).trim_end_matches('.');
+    sentence!(locale, PARAMETERS_UNAVAILABLE, reason)
 }
 
 pub(crate) fn db(value: f32) -> String {

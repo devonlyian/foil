@@ -178,6 +178,7 @@ impl FoilApp {
             && !self.settings.is_open()
             && !self.piano.form_open()
             && !self.takes.link_open()
+            && !self.parameter_picker_open()
             && !self.mixer.overlay_open()
     }
 

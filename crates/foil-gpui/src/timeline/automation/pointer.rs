@@ -15,8 +15,14 @@ struct Geometry {
 }
 
 impl Geometry {
-    fn plot(self, param: Param) -> Option<Plot> {
-        Plot::new(self.bounds, self.viewport.axis(1.), param, self.rem)
+    fn plot(self, param: Param, parameter: Option<&PluginParameter>) -> Option<Plot<'_>> {
+        Plot::new(
+            self.bounds,
+            self.viewport.axis(1.),
+            param,
+            parameter,
+            self.rem,
+        )
     }
 
     fn contains(self, position: Point<Pixels>) -> bool {
@@ -48,7 +54,7 @@ impl PointDrag {
     fn still_current(&self, app: &FoilApp, window: &Window, cx: &App) -> bool {
         self.identity == (app.session.origin(), app.session.revision())
             && app.time.automation.location == Some(self.location)
-            && app.session.value(self.location.param).is_some()
+            && app.time.automation.reaches(&app.session, self.location)
             && self.geometry == app.point_geometry(window)
             && self.focus.is_focused(window)
             && window.is_window_active()
@@ -70,7 +76,9 @@ impl PointDrag {
             if self.tool == Tool::Eraser || !self.dragged || !self.geometry.contains(position) {
                 return None;
             }
-            let plot = self.geometry.plot(self.location.param)?;
+            let param = self.location.param;
+            let parameter = session.envelope(param).and_then(Envelope::parameter);
+            let plot = self.geometry.plot(param, parameter.map(Arc::as_ref))?;
             let center = plot.point_at(original);
             let pulse = if horizontal {
                 snapped_pulse(session, self.geometry.viewport, plot, center.x + dx, alt)?
@@ -115,6 +123,11 @@ impl PointDrag {
 }
 
 impl FoilApp {
+    fn automation_plot(&self, geometry: Geometry, param: Param) -> Option<Plot<'_>> {
+        let parameter = self.time.automation.parameter(&self.session, param);
+        geometry.plot(param, parameter.map(Arc::as_ref))
+    }
+
     fn point_geometry(&self, window: &Window) -> Geometry {
         Geometry {
             bounds: self.time.automation.bounds.get(),
@@ -138,13 +151,12 @@ impl FoilApp {
         let Some(location) = self.time.automation.location else {
             return;
         };
-        let (Some(track), Some(edit)) =
-            (self.time.tracks.get(&location.channel()), &self.clip_edit)
+        let (Some(track), Some(edit)) = (self.time.tracks.get(&location.channel), &self.clip_edit)
         else {
             return;
         };
         let geometry = self.point_geometry(window);
-        let Some(plot) = geometry.plot(location.param) else {
+        let Some(plot) = self.automation_plot(geometry, location.param) else {
             return;
         };
         if !geometry.contains(event.position) {
@@ -224,7 +236,7 @@ impl FoilApp {
                 drag.replace(&self.session, original, candidate.point)
             }
             (_, None, false) if drag.insert => {
-                let Some(plot) = drag.geometry.plot(param) else {
+                let Some(plot) = self.automation_plot(drag.geometry, param) else {
                     return;
                 };
                 let Some(point) =
@@ -233,12 +245,12 @@ impl FoilApp {
                     self.error = Some(m::INVALID_AUTOMATION.into());
                     return;
                 };
-                AutomationEdit::new(&self.session, param, AutomationOp::Insert(point))
+                self.automation_edit(param, AutomationOp::Insert(point))
             }
             (_, point, false) => {
                 self.time.automation.location = Some(AutomationLocation {
-                    param,
                     selected: point.map(|point| point.pulse()),
+                    ..drag.location
                 });
                 return;
             }
@@ -268,7 +280,7 @@ impl FoilApp {
         if !geometry.contains(position) {
             return None;
         }
-        let plot = geometry.plot(param)?;
+        let plot = self.automation_plot(geometry, param)?;
         if let Some(hit) = plot.hit(self.automation_points(param), position) {
             return Some((Some(hit), hit));
         }
@@ -287,12 +299,15 @@ impl FoilApp {
             return Empty.into_any_element();
         };
         let param = location.param;
-        let (Some(base), Some(track)) = (
-            self.session.value(param),
-            self.time.tracks.get(&location.channel()),
-        ) else {
+        let Some(track) = self.time.tracks.get(&location.channel) else {
             return Empty.into_any_element();
         };
+        let base = self.automation_base(param);
+        let parameter = self
+            .time
+            .automation
+            .parameter(&self.session, param)
+            .cloned();
         let focus = track.automation_focus.clone();
         let measured = Rc::clone(&self.time.automation.bounds);
         let envelope = self.session.envelope(param).cloned();
@@ -305,11 +320,13 @@ impl FoilApp {
         canvas(
             move |bounds, _, _| measured.set(bounds),
             move |bounds, _, window, _| {
-                let Some(plot) = Plot::new(bounds, axis, param, window.rem_size()) else {
+                let parameter = parameter.as_deref();
+                let Some(plot) = Plot::new(bounds, axis, param, parameter, window.rem_size())
+                else {
                     return;
                 };
                 let read = envelope.as_ref().is_some_and(Envelope::enabled);
-                if !read {
+                if let Some(base) = base.filter(|_| !read) {
                     let y = plot.y(base);
                     window.paint_quad(fill(
                         Bounds::new(
@@ -353,7 +370,7 @@ impl FoilApp {
 fn snapped_pulse(
     session: &Session,
     viewport: Viewport,
-    plot: Plot,
+    plot: Plot<'_>,
     x: Pixels,
     alt: bool,
 ) -> Option<u64> {
@@ -368,7 +385,7 @@ fn snapped_pulse(
 fn insert_candidate(
     session: &Session,
     geometry: Geometry,
-    plot: Plot,
+    plot: Plot<'_>,
     position: Point<Pixels>,
     alt: bool,
 ) -> Option<AutomationPoint> {
@@ -405,17 +422,24 @@ impl Curve<'_> {
 }
 
 #[derive(Clone, Copy)]
-struct Plot {
+struct Plot<'a> {
     bounds: Bounds<Pixels>,
     axis: TimeAxis,
     param: Param,
+    parameter: Option<&'a PluginParameter>,
     rem: Pixels,
     inset: Pixels,
     height: Pixels,
 }
 
-impl Plot {
-    fn new(bounds: Bounds<Pixels>, axis: TimeAxis, param: Param, rem: Pixels) -> Option<Self> {
+impl<'a> Plot<'a> {
+    fn new(
+        bounds: Bounds<Pixels>,
+        axis: TimeAxis,
+        param: Param,
+        parameter: Option<&'a PluginParameter>,
+        rem: Pixels,
+    ) -> Option<Self> {
         let axis = axis.for_bounds(bounds);
         let inset = unit(VALUE_INSET).to_pixels(rem);
         let height = bounds.size.height - inset * 2.;
@@ -423,6 +447,7 @@ impl Plot {
             bounds,
             axis,
             param,
+            parameter,
             rem,
             inset,
             height,
@@ -442,7 +467,14 @@ impl Plot {
         let (min, max) = self.param.bounds();
         let fraction = ((y - self.bounds.top() - self.inset) / self.height).clamp(0., 1.);
         let value = max - fraction * (max - min);
-        let scale = if self.param.integral() { 1. } else { 10. };
+        let scale = match self.parameter {
+            Some(parameter) if parameter.stepped() => {
+                return parameter.normalized(parameter.plain(value));
+            }
+            Some(_) => 1000.,
+            None if self.param.integral() => 1.,
+            None => 10.,
+        };
         (value * scale).round() / scale
     }
 
@@ -500,8 +532,9 @@ impl Plot {
             path = path.dash_array(&[self.unit(4.), self.unit(3.)]);
         }
         let at = |x, value| point(self.bounds.left() + px(x), self.y(value));
+        let stepped = self.parameter.is_some_and(PluginParameter::stepped);
         let mut left = curve.at(first.saturating_sub(1));
-        let start = if first > 0 && first < curve.points.len() {
+        let start = if first > 0 && first < curve.points.len() && !stepped {
             left.interpolate(curve.at(first), self.pulse_at(0.))
         } else {
             left.value()
@@ -516,7 +549,9 @@ impl Plot {
             let right = curve.at(ix);
             let projected = self.x(right.pulse());
             let end_x = projected.min(width);
-            if left.interpolation() == Interpolation::Smooth {
+            if stepped {
+                path.line_to(at(end_x, last_value));
+            } else if left.interpolation() == Interpolation::Smooth {
                 // Clip before sampling so very long offscreen segments cost no more than the viewport.
                 let steps = (end_x - last_x).ceil() as usize;
                 for step in 1..steps {
@@ -524,10 +559,12 @@ impl Plot {
                     path.line_to(at(x, left.interpolate(right, self.pulse_at(x))));
                 }
             }
-            last_value = if projected > width {
-                left.interpolate(right, self.pulse_at(width))
-            } else {
+            last_value = if projected <= width {
                 right.value()
+            } else if stepped {
+                last_value
+            } else {
+                left.interpolate(right, self.pulse_at(width))
             };
             path.line_to(at(end_x, last_value));
             last_x = end_x;

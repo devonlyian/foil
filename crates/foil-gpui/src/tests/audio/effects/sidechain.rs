@@ -175,3 +175,37 @@ async fn the_sidechain_menu_omits_its_own_channel_and_loops(cx: &mut TestAppCont
         }
     });
 }
+
+#[gpui_kit::test]
+async fn an_external_insert_with_a_sidechain_offers_it_in_its_slot_menu(cx: &mut TestAppContext) {
+    let (h, view) = unavailable_audio(cx).await;
+    let other = add_track(cx, h, &view);
+    let own = add_track(cx, h, &view);
+    let device = add_insert(cx, h, &view, own, "Low pass");
+    let commands = format!("slots-insert-commands-{own:?}-{device:?}");
+    act(cx, h, |w, cx| {
+        open_inserts(w, cx, own);
+        w.click(commands.clone(), cx);
+        // Nothing says that this plug-in has a sidechain input.
+        let menu = w.within("popup-menu");
+        assert!(menu.try_find_by_label("Sidechain").is_none());
+        w.press("escape", cx);
+    });
+
+    let operation = RoutingOp::SetSidechain {
+        channel: own,
+        device,
+        source: Some(other),
+    };
+    route(cx, h, &view, operation);
+    let edits = history_len(cx, &view);
+    act(cx, h, |w, cx| choose(w, cx, commands, "Sidechain"));
+    act(cx, h, |w, cx| {
+        let none = w.find_by_label("None").bounds().center();
+        w.pointer_down(none, MouseButton::Left, cx);
+        w.pointer_up(none, MouseButton::Left, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(source(cx, &view, device), None);
+    assert_eq!(history_len(cx, &view), edits + 1);
+}

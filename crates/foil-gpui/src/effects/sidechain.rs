@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 
 /// What an effect listens to and could listen to instead.
-struct Sidechain {
+pub(crate) struct Sidechain {
     channel: ChannelId,
     device: DeviceId,
     selected: Option<ChannelId>,
@@ -26,7 +26,7 @@ struct Sidechain {
 }
 
 impl Sidechain {
-    fn new(session: &Session, channel: ChannelId, device: DeviceId) -> Option<Self> {
+    pub(crate) fn new(session: &Session, channel: ChannelId, device: DeviceId) -> Option<Self> {
         let selected = session.plugin_state(device)?.sidechain();
         let sources = session
             .channels()
@@ -42,6 +42,10 @@ impl Sidechain {
         })
     }
 
+    pub(crate) const fn is_connected(&self) -> bool {
+        self.selected.is_some()
+    }
+
     /// The name of the source, or `None` if it left the project.
     fn source(&self, locale: Locale) -> Option<SharedString> {
         let Some(selected) = self.selected else {
@@ -53,12 +57,24 @@ impl Sidechain {
             .map(|(_, name)| name.clone())
     }
 
-    fn items(self, menu: PopupMenu, app: &WeakEntity<FoilApp>, locale: Locale) -> PopupMenu {
+    pub(crate) fn items(
+        &self,
+        menu: PopupMenu,
+        app: &WeakEntity<FoilApp>,
+        locale: Locale,
+        window: &Window,
+    ) -> PopupMenu {
         let missing = self.source(locale).is_none();
         let none = SharedString::from(mixer::SIDECHAIN_NONE.in_locale(locale));
-        let choices = std::iter::once((None, none))
-            .chain(self.sources.into_iter().map(|(id, name)| (Some(id), name)));
-        let mut menu = menu;
+        let choices = std::iter::once((None, none)).chain(
+            self.sources
+                .iter()
+                .cloned()
+                .map(|(id, name)| (Some(id), name)),
+        );
+        let mut menu = menu
+            .scrollable(true)
+            .max_h(unit(280.).to_pixels(window.rem_size()));
         for (source, name) in choices {
             let app = app.clone();
             let (channel, device) = (self.channel, self.device);
@@ -115,14 +131,11 @@ impl EffectWindow {
                 .accessibility_label(label)
                 .tooltip(mixer::SIDECHAIN_HELP.in_locale(locale))
                 .dropdown_menu(move |menu, window, cx| {
-                    let menu = menu
-                        .scrollable(true)
-                        .max_h(unit(280.).to_pixels(window.rem_size()));
                     let sidechain = app
                         .upgrade()
                         .and_then(|app| Sidechain::new(&app.read(cx).session, channel, device));
                     match sidechain {
-                        Some(sidechain) => sidechain.items(menu, &app, locale),
+                        Some(sidechain) => sidechain.items(menu, &app, locale, window),
                         None => menu,
                     }
                 }),

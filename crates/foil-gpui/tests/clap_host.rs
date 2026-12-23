@@ -26,6 +26,7 @@ use foil_project::{
             AutomationEdit, AutomationOp, AutomationPoint, Interpolation, PluginParameter,
         },
         editing::{ClipEdit, Operation},
+        effects::BuiltInEffect,
         midi::{MidiClipInput, MidiEdit, NoteInput},
         routing::{ParameterValues, PluginKey, PluginState, RoutingEdit, RoutingOp},
     },
@@ -646,6 +647,117 @@ fn a_curve_follows_the_song_live_and_in_an_export() {
             (live[0] - offline[0]).abs() < 1e-5,
             "{frame}: {live:?} {offline:?}"
         );
+    }
+}
+
+/// Appends an external gain with this delay, the built-in EQ and a second external gain, and
+/// returns the EQ.
+fn insert_around_eq(session: &mut Session, track: ChannelId) -> DeviceId {
+    let gain =
+        |gain, latency| PluginState::new(key(GAIN, "1.2.3"), "Gain", gain_state(gain, latency));
+    insert(session, track, gain(0.5, 480.));
+    insert(session, track, BuiltInEffect::Equalizer.unit());
+    insert(session, track, gain(1., 240.));
+    session.channel(track).unwrap().inserts()[1]
+}
+
+/// Raises 440 Hz by 6 dB with the first band.
+fn boost(session: &mut Session, device: DeviceId) {
+    // State, frequency and gain of band 1.
+    let values = [(32, 1.), (34, 440.), (35, 6.)]
+        .map(|(address, value)| {
+            let parameter = BuiltInEffect::Equalizer.parameter(address).unwrap();
+            (parameter, value)
+        })
+        .to_vec();
+    session.execute(Edit::SetEffect { device, values }).unwrap();
+}
+
+#[test]
+fn an_eq_between_external_plugins_adds_no_delay_and_keeps_tracks_aligned() {
+    setup();
+    let folder = tempfile::tempdir().unwrap();
+    let input = signal(24_000);
+    // Single samples show a delay of even one frame.
+    let clicks: Vec<[f32; 2]> = (0..input.len())
+        .map(|frame| [if frame % 997 == 0 { 0.25 } else { 0. }; 2])
+        .collect();
+
+    let mut alone = Session::empty();
+    let track = add_wav(&mut alone, &folder.path().join("input.wav"), &input);
+    insert(&mut alone, track, BuiltInEffect::Equalizer.unit());
+    let device = alone.channel(track).unwrap().inserts()[0];
+    boost(&mut alone, device);
+    let equalized = export(&alone, &folder.path().join("equalized.wav"));
+    assert!(
+        equalized
+            .iter()
+            .zip(&input)
+            .any(|(equalized, input)| (equalized[0] - input[0]).abs() > 0.1)
+    );
+
+    let mut session = Session::empty();
+    let track = add_wav(&mut session, &folder.path().join("input.wav"), &input);
+    add_wav(&mut session, &folder.path().join("clicks.wav"), &clicks);
+    let device = insert_around_eq(&mut session, track);
+    boost(&mut session, device);
+
+    let offline = export(&session, &folder.path().join("mix.wav"));
+    let (live, status) = play_live(&session, input.len());
+    assert_eq!(status.effects_latency_frames, 480 + 240 + 4 * BLOCK as u64);
+    assert_eq!(status.effect_slots.len(), 2);
+    assert!(status.effect_slots.iter().all(|slot| slot.dropouts == 0));
+    for (name, mix) in [("export", &offline), ("live", &live)] {
+        for (frame, sample) in mix.iter().enumerate() {
+            for side in 0..2 {
+                let expected = 0.5 * equalized[frame][side] + clicks[frame][side];
+                assert!(
+                    (sample[side] - expected).abs() < 1e-5,
+                    "{name} {frame}: {sample:?}, expected {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_eq_curve_waits_for_the_delay_of_the_plugins_before_it() {
+    setup();
+    let folder = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    let input = vec![[0.5; 2]; 24_000];
+    let track = add_wav(&mut session, &folder.path().join("input.wav"), &input);
+    let DeviceId::Plugin(device) = insert_around_eq(&mut session, track) else {
+        panic!("the EQ is an insert");
+    };
+    let param = Param::Plugin { device, address: 0 };
+    let output = BuiltInEffect::Equalizer.parameter(0).unwrap();
+    let description = Arc::new(output.description().unwrap());
+    // 0 dB until frame 6000, then -24 dB one pulse (25 frames) later.
+    for (pulse, value) in [(0, 0.5), (240, 0.5), (241, 0.)] {
+        let point = AutomationPoint::new(pulse, value, Interpolation::Linear);
+        let op = AutomationOp::Insert(point);
+        let edit = AutomationEdit::plugin(&session, param, Arc::clone(&description), op);
+        session.execute(Edit::Automation(edit)).unwrap();
+    }
+
+    let offline = export(&session, &folder.path().join("mix.wav"));
+    let (live, status) = play_live(&session, input.len());
+    assert!(status.effect_slots.iter().all(|slot| slot.dropouts == 0));
+    let low = 0.25 * 10_f32.powf(-24. / 20.);
+    for (name, mix) in [("export", &offline), ("live", &live)] {
+        for (frame, sample) in mix.iter().enumerate() {
+            // The curve falls between these frames, in steps of the EQ's own.
+            let expected = match frame {
+                ..6000 => 0.25,
+                6064.. => low,
+                _ => continue,
+            };
+            assert!(
+                (sample[0] - expected).abs() < 1e-5,
+                "{name} {frame}: {sample:?}, expected {expected}"
+            );
+        }
     }
 }
 

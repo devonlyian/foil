@@ -25,6 +25,9 @@ use foil_project::{
     time::Time,
 };
 
+#[path = "realtime/effects.rs"]
+mod effects;
+
 #[global_allocator]
 static ALLOCATOR: CallbackAllocator = CallbackAllocator;
 

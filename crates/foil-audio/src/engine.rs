@@ -11,7 +11,7 @@ use std::{
 };
 
 use foil_project::{
-    session::{ChannelId, DeviceId, Param, Session, SourceInfo},
+    session::{ChannelId, DeviceId, Param, Session, SourceInfo, effects::EffectParameter},
     time::{TempoMap, Time},
 };
 use rtrb::{Consumer, RingBuffer};
@@ -398,10 +398,32 @@ fn changed_states<'a>(
     previous: &'a RoutingPlan,
     next: &'a RoutingPlan,
 ) -> impl Iterator<Item = (&'a Insert, &'a Insert)> {
-    previous
-        .devices()
-        .zip(next.devices())
-        .filter(|(a, b)| (a.unit.state(), a.unit.own()) != (b.unit.state(), b.unit.own()))
+    previous.devices().zip(next.devices()).filter(|(a, b)| {
+        a.unit.key().built_in().is_none()
+            && (a.unit.state(), a.unit.own()) != (b.unit.state(), b.unit.own())
+    })
+}
+
+/// Sends a built-in effect its settings in `routing`, with `overrides` in place of them.
+fn publish_effect(
+    controls: &Coefficients,
+    routing: &RoutingPlan,
+    slot: usize,
+    overrides: &[(EffectParameter, f32)],
+) {
+    let Some(insert) = routing.built_ins().nth(slot) else {
+        return;
+    };
+    let mut values: Vec<_> = insert
+        .unit
+        .own()
+        .iter()
+        .map(|&(address, value)| (address, value as f32))
+        .collect();
+    for &(parameter, value) in overrides {
+        values[parameter.index()].1 = value;
+    }
+    controls.publish_effect(slot, &values);
 }
 
 /// Gives the loaded plug-ins the settings in `next` that they do not have yet. Returns whether
@@ -523,6 +545,8 @@ struct Client {
     request: Request,
     mix: MixState,
     live: Option<(MixSlot, f32)>,
+    /// The built-in effect that plays settings the project does not have yet.
+    effect_preview: Option<usize>,
     layout_generation: u64,
 }
 
@@ -534,6 +558,7 @@ impl Client {
             request: Request::default(),
             mix: MixState::default(),
             live: None,
+            effect_preview: None,
             layout_generation: 0,
         }
     }
@@ -690,6 +715,8 @@ impl Client {
             && self.signals.state() == (self.request.epoch, Gate::Running)
             && !self.signals.panic.load(Acquire)
             && !self.signals.shutdown.load(Acquire);
+        self.revert_effect_preview();
+        let old = self.request.plan.as_ref();
         let stopped = (!seamless).then(|| self.close_for_change());
         let track_ids: Arc<[u64]> = plan.tracks.iter().map(|track| track.id).collect();
         let controls = match old.filter(|_| clip_edit) {
@@ -858,6 +885,20 @@ impl Client {
         if changed_graph {
             self.mix.routing.clone_from(&mix.routing);
         } else {
+            // Built-in effects change their settings and bypass within the same graph.
+            let update = |routing: &mut RoutingPlan| {
+                for (before, after) in routing.built_ins_mut().zip(mix.routing.built_ins()) {
+                    before.bypassed = after.bypassed;
+                    before.unit.clone_from(&after.unit);
+                }
+            };
+            update(&mut self.mix.routing);
+            update(
+                &mut plan
+                    .routing
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()),
+            );
             for (before, after) in self
                 .mix
                 .routing
@@ -878,6 +919,7 @@ impl Client {
         }
         self.mix.master = mix.master;
         self.live = live;
+        self.revert_effect_preview();
         Ok(())
     }
 
@@ -890,7 +932,53 @@ impl Client {
         }
         plan.controls.publish_preview(&self.mix, self.live, live);
         self.live = live;
+        self.revert_effect_preview();
         Ok(())
+    }
+
+    fn preview_effect(
+        &mut self,
+        device: DeviceId,
+        values: Option<&[(EffectParameter, f32)]>,
+    ) -> Result<(), AudioError> {
+        let plan = self.request.plan.as_ref().ok_or(AudioError::Empty)?;
+        let (slot, insert) = self
+            .mix
+            .routing
+            .built_ins()
+            .enumerate()
+            .find(|(_, insert)| insert.device == device)
+            .ok_or(AudioError::Plan("The effect is not in this project."))?;
+        let Some(values) = values else {
+            if self.effect_preview == Some(slot) {
+                self.revert_effect_preview();
+            }
+            return Ok(());
+        };
+        let effect = insert.unit.key().built_in();
+        if !values.iter().all(|&(parameter, value)| {
+            effect == Some(parameter.effect()) && parameter.accepts(value)
+        }) {
+            return Err(AudioError::Plan(
+                "The live adjustment is outside its supported range.",
+            ));
+        }
+        publish_effect(&plan.controls, &self.mix.routing, slot, values);
+        // Only one effect plays uncommitted settings at a time.
+        if let Some(previous) = self.effect_preview.replace(slot)
+            && previous != slot
+        {
+            publish_effect(&plan.controls, &self.mix.routing, previous, &[]);
+        }
+        Ok(())
+    }
+
+    fn revert_effect_preview(&mut self) {
+        if let Some(slot) = self.effect_preview.take()
+            && let Some(plan) = &self.request.plan
+        {
+            publish_effect(&plan.controls, &self.mix.routing, slot, &[]);
+        }
     }
 
     fn play(&mut self) -> Result<(), AudioError> {
@@ -1898,6 +1986,40 @@ impl AudioEngine {
         Ok(())
     }
 
+    /// Plays uncommitted settings of one built-in effect, publishing any committed edit first.
+    /// `None`, or the next mix sync, returns it to the project's values.
+    pub fn preview_effect(
+        &mut self,
+        session: &Session,
+        device: DeviceId,
+        values: Option<&[(EffectParameter, f32)]>,
+    ) -> Result<(), AudioError> {
+        self.require_no_recording()?;
+        let binding = self.session_mix.as_ref().ok_or(AudioError::Empty)?;
+        if binding.mix.structure != project::structure(session) {
+            return Err(AudioError::Plan(
+                "The mix belongs to a different project structure.",
+            ));
+        }
+        if binding.revision != session.revision() {
+            self.sync_mix(session, None)?;
+        }
+        self.client.preview_effect(device, values)
+    }
+
+    /// Fails for an effect Foil processes itself: no plug-in is loaded for it.
+    fn require_plugin(&self, device: DeviceId) -> Result<(), AudioError> {
+        let plan = self.client.request.plan.as_ref().ok_or(AudioError::Empty)?;
+        let routing = plan
+            .routing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if routing.built_ins().any(|insert| insert.device == device) {
+            return Err(AudioError::Plan("This effect has no plug-in window."));
+        }
+        Ok(())
+    }
+
     /// Schedules the native editor on the current playback instance, without opening audio I/O.
     /// Observe `EffectSlotStatus::editor_open` for acknowledgement. The receipt reports a
     /// definitive open failure or a clean native close. Disconnection alone proves neither.
@@ -1916,6 +2038,7 @@ impl AudioEngine {
                 "The project changed before the plug-in editor could open.",
             ));
         }
+        self.require_plugin(device)?;
         let plan = self.client.request.plan.as_ref().ok_or(AudioError::Empty)?;
         let routing = plan
             .routing
@@ -1944,6 +2067,7 @@ impl AudioEngine {
         &mut self,
         device: DeviceId,
     ) -> Result<Receiver<ParameterList>, AudioError> {
+        self.require_plugin(device)?;
         let (receipt, list) = mpsc::channel();
         self.submit_plugin_editor(EditorAction::Parameters(device, receipt))?;
         Ok(list)
@@ -4082,7 +4206,10 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 .filter_map(|fault| fault.editor.as_ref())
                 .map(|editor| editor.sequence())
                 .sum();
-            let slots = routing.devices().map(|insert| {
+            let plugins = routing
+                .devices()
+                .filter(|insert| insert.unit.key().built_in().is_none());
+            let slots = plugins.map(|insert| {
                 let state = if insert.bypassed {
                     EffectSlotState::Bypassed
                 } else if telemetry.error.is_some() {

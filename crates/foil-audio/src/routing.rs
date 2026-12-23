@@ -12,6 +12,8 @@ use crate::{
     render::BLOCK_FRAMES,
 };
 
+mod built_in;
+use built_in::BuiltIn;
 mod curves;
 mod editor;
 mod realtime;
@@ -33,6 +35,17 @@ pub(crate) struct Insert {
 }
 
 impl Insert {
+    fn same_processor(&self, other: &Self) -> bool {
+        let Some(effect) = self.unit.key().built_in() else {
+            return self == other;
+        };
+        self.device == other.device
+            && other.unit.key().built_in() == Some(effect)
+            && effect
+                .parameters()
+                .filter(|p| p.spec().structural)
+                .all(|p| self.unit.setting(p) == other.unit.setting(p))
+    }
     fn spec(&self) -> UnitSpec {
         UnitSpec::from(&self.unit)
     }
@@ -79,7 +92,7 @@ struct ChainCurves {
     table: Arc<CurveTable>,
     /// The parameters it was prepared to move, for each unit.
     driven: Vec<Arc<[u64]>>,
-    /// The delay of the instrument that feeds it.
+    /// Frames of delay before the first unit of this run.
     upstream: usize,
     rate_hz: u32,
 }
@@ -90,25 +103,12 @@ impl RoutingPlan {
     }
 
     pub fn has_active_devices(&self) -> bool {
-        self.devices().any(|insert| !insert.bypassed)
+        self.devices()
+            .any(|insert| !insert.bypassed || insert.unit.key().built_in().is_some())
     }
 
     pub fn same_graph(&self, other: &Self) -> bool {
-        self.sources == other.sources
-            && self.instruments == other.instruments
-            && self.master == other.master
-            && self.returns.len() == other.returns.len()
-            && self
-                .returns
-                .iter()
-                .zip(&other.returns)
-                .all(|(a, b)| a.id == b.id && a.chain == b.chain)
-            && self.sends.len() == other.sends.len()
-            && self
-                .sends
-                .iter()
-                .zip(&other.sends)
-                .all(|(a, b)| (a.source, a.target) == (b.source, b.target))
+        self.editor_state_only(other, |_, _| false)
     }
 
     pub fn native(
@@ -159,7 +159,7 @@ impl RoutingPlan {
             .iter_mut()
             .flatten()
             .chain(self.master.iter_mut())
-            .filter(|unit| !unit.bypassed)
+            .filter(|unit| !unit.bypassed && unit.unit.key().built_in().is_none())
         {
             insert.bypassed = exclude(insert, false)?;
         }
@@ -184,6 +184,20 @@ impl RoutingPlan {
             .chain(&self.master)
     }
 
+    pub fn built_ins(&self) -> impl Iterator<Item = &Insert> + Clone {
+        self.inserts()
+            .filter(|insert| insert.unit.key().built_in().is_some())
+    }
+
+    pub fn built_ins_mut(&mut self) -> impl Iterator<Item = &mut Insert> {
+        self.sources
+            .iter_mut()
+            .flatten()
+            .chain(self.returns.iter_mut().flat_map(|bus| &mut bus.chain))
+            .chain(&mut self.master)
+            .filter(|insert| insert.unit.key().built_in().is_some())
+    }
+
     pub fn devices(&self) -> impl Iterator<Item = &Insert> + Clone {
         self.inserts().chain(self.instruments.iter().flatten())
     }
@@ -194,8 +208,9 @@ impl RoutingPlan {
         applied: impl Fn(DeviceId, &PluginState) -> bool,
     ) -> bool {
         let same_device = |a: &Insert, b: &Insert| {
-            a == b
-                || a.device == b.device
+            a.same_processor(b)
+                || a.unit.key().built_in().is_none()
+                    && a.device == b.device
                     && a.bypassed == b.bypassed
                     && a.unit.key().same_plugin(b.unit.key())
                     && a.unit.name() == b.unit.name()
@@ -592,6 +607,12 @@ pub(crate) struct Chain {
 
 enum Stage {
     Plugins(PluginRun),
+    BuiltIn(Box<BuiltIn>),
+}
+
+struct PreparationBudget {
+    delay_frames: usize,
+    next_effect: usize,
 }
 
 struct PluginRun {
@@ -604,12 +625,12 @@ struct PluginRun {
 
 impl Chain {
     fn prepare(
-        inserts: &[Insert],
+        mut inserts: &[Insert],
         table: &Arc<CurveTable>,
         upstream: usize,
         processing: Processing,
         role: ChainRole,
-        budget: &mut usize,
+        budget: &mut PreparationBudget,
         preparation: &Cancellation,
     ) -> Result<Self, String> {
         let mut chain = Self {
@@ -617,18 +638,49 @@ impl Chain {
             stages: Vec::new(),
             latency: 0,
         };
-        if inserts.iter().any(|insert| !insert.bypassed) {
-            let run = PluginRun::prepare(
-                inserts,
-                table,
-                upstream,
-                processing,
-                role,
-                budget,
-                preparation,
-            )?;
-            chain.latency = run.latency;
-            chain.stages.push(Stage::Plugins(run));
+        while let Some((first, rest)) = inserts.split_first() {
+            let before = upstream
+                .checked_add(chain.latency)
+                .ok_or("Plug-in latency overflow.")?;
+            let (stage, latency) = if first.unit.key().built_in().is_some() {
+                let effect = Box::new(BuiltIn::new(
+                    first,
+                    budget.next_effect,
+                    before,
+                    processing,
+                    table,
+                ));
+                budget.next_effect += 1;
+                inserts = rest;
+                let latency = effect.latency();
+                (Stage::BuiltIn(effect), latency)
+            } else {
+                let end = inserts
+                    .iter()
+                    .position(|insert| insert.unit.key().built_in().is_some())
+                    .unwrap_or(inserts.len());
+                let (external, rest) = inserts.split_at(end);
+                inserts = rest;
+                if external.iter().all(|insert| insert.bypassed) {
+                    continue;
+                }
+                let run = PluginRun::prepare(
+                    external,
+                    table,
+                    before,
+                    processing,
+                    role,
+                    &mut budget.delay_frames,
+                    preparation,
+                )?;
+                let latency = run.latency;
+                (Stage::Plugins(run), latency)
+            };
+            chain.latency = chain
+                .latency
+                .checked_add(latency)
+                .ok_or("Plug-in latency overflow.")?;
+            chain.stages.push(stage);
         }
         Ok(chain)
     }
@@ -636,6 +688,7 @@ impl Chain {
     pub fn is_active(&self) -> bool {
         self.stages.iter().any(|stage| match stage {
             Stage::Plugins(run) => !matches!(run.processor, Processor::Failed),
+            Stage::BuiltIn(_) => true,
         })
     }
 
@@ -643,6 +696,7 @@ impl Chain {
         for stage in &mut self.stages {
             match stage {
                 Stage::Plugins(run) => run.reset(),
+                Stage::BuiltIn(effect) => effect.reset(),
             }
         }
     }
@@ -652,6 +706,7 @@ impl Chain {
         clock: TransportClock,
         block: &mut [[f32; 2]],
         mut wet: Option<&mut [bool]>,
+        song_frame: &dyn Fn(usize, u64) -> u64,
     ) -> Result<(), RenderError> {
         debug_assert!(self.role != ChainRole::Instrument);
         if let Some(wet) = wet.as_deref_mut() {
@@ -660,6 +715,12 @@ impl Chain {
         for stage in &mut self.stages {
             match stage {
                 Stage::Plugins(run) => run.process(self.role, clock, block, wet.as_deref_mut())?,
+                Stage::BuiltIn(effect) => {
+                    effect.process(clock, block, song_frame);
+                    if let Some(wet) = wet.as_deref_mut() {
+                        wet.fill(true);
+                    }
+                }
             }
         }
         Ok(())
@@ -674,6 +735,7 @@ impl Chain {
         debug_assert!(self.role == ChainRole::Instrument);
         match &mut self.stages[0] {
             Stage::Plugins(run) => run.process_instrument(clock, events, block),
+            Stage::BuiltIn(_) => unreachable!("built-in effects are not instruments"),
         }
     }
 
@@ -685,6 +747,7 @@ impl Chain {
         debug_assert!(self.role == ChainRole::Instrument);
         match &self.stages[0] {
             Stage::Plugins(run) => run.instrument_overflow(clock, frames),
+            Stage::BuiltIn(_) => unreachable!("built-in effects are not instruments"),
         }
     }
 }
@@ -1077,7 +1140,10 @@ impl Graph {
             return Ok(None);
         }
         // Bound all compensation and fallback lines together, not per plug-in.
-        let mut budget = 256 * 1024 * 1024 / size_of::<[f32; 2]>();
+        let mut budget = PreparationBudget {
+            delay_frames: 256 * 1024 * 1024 / size_of::<[f32; 2]>(),
+            next_effect: 0,
+        };
         let direct = processing.direct;
         let mut prepare = |inserts: &[Insert], upstream, role| {
             Chain::prepare(
@@ -1120,16 +1186,16 @@ impl Graph {
                 latency,
             });
         }
-        let return_chains = plan
-            .returns
-            .iter()
-            .map(|bus| prepare(&bus.chain, 0, ChainRole::Return))
-            .collect::<Result<Vec<_>, _>>()?;
-        let master = prepare(&plan.master, 0, ChainRole::Insert)?;
-        let mut arrivals = vec![0; return_chains.len()];
+        let mut arrivals = vec![0; plan.returns.len()];
         for send in &plan.sends {
             arrivals[send.target] = arrivals[send.target].max(sources[send.source].latency);
         }
+        let return_chains = plan
+            .returns
+            .iter()
+            .zip(&arrivals)
+            .map(|(bus, &arrival)| prepare(&bus.chain, arrival, ChainRole::Return))
+            .collect::<Result<Vec<_>, _>>()?;
         for (arrival, chain) in arrivals.iter().zip(&return_chains) {
             summed = summed.max(
                 arrival
@@ -1137,6 +1203,8 @@ impl Graph {
                     .ok_or("Plug-in latency overflow.")?,
             );
         }
+        let master = prepare(&plan.master, summed, ChainRole::Insert)?;
+        let mut budget = budget.delay_frames;
         let latency = summed
             .checked_add(master.latency)
             .ok_or("Plug-in latency overflow.")?;
@@ -1194,20 +1262,30 @@ impl Graph {
         })))
     }
 
-    fn live_chains(&mut self) -> impl Iterator<Item = &mut LiveChain> {
+    fn stages_mut(&mut self) -> impl Iterator<Item = &mut Stage> {
         self.sources
             .iter_mut()
             .flat_map(|source| source.instrument.iter_mut().chain([&mut source.chain]))
             .chain(self.returns.iter_mut().map(|bus| &mut bus.chain))
             .chain(std::iter::once(&mut self.master))
             .flat_map(|chain| &mut chain.stages)
-            .filter_map(|stage| match stage {
-                Stage::Plugins(PluginRun {
-                    processor: Processor::Live(worker),
-                    ..
-                }) => Some(worker.as_mut()),
-                _ => None,
-            })
+    }
+
+    pub fn built_ins_mut(&mut self) -> impl Iterator<Item = &mut BuiltIn> {
+        self.stages_mut().filter_map(|stage| match stage {
+            Stage::BuiltIn(effect) => Some(effect.as_mut()),
+            Stage::Plugins(_) => None,
+        })
+    }
+
+    fn live_chains(&mut self) -> impl Iterator<Item = &mut LiveChain> {
+        self.stages_mut().filter_map(|stage| match stage {
+            Stage::Plugins(PluginRun {
+                processor: Processor::Live(worker),
+                ..
+            }) => Some(worker.as_mut()),
+            _ => None,
+        })
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1242,9 +1320,12 @@ impl Graph {
             .chain(self.returns.iter().map(|bus| &bus.chain))
             .chain(std::iter::once(&self.master))
             .flat_map(|chain| &chain.stages)
-            .flat_map(|stage| match stage {
-                Stage::Plugins(run) => run.statuses.iter().cloned(),
+            .filter_map(|stage| match stage {
+                Stage::Plugins(run) => Some(&run.statuses),
+                Stage::BuiltIn(_) => None,
             })
+            .flatten()
+            .cloned()
     }
 
     pub fn reset(&mut self) {

@@ -25,7 +25,7 @@ mod automation;
 use automation::{AutomationClock, AutomationTables, FaderCursor};
 mod routed;
 pub(crate) use routed::RoutedMix;
-use routed::RoutingCoefficients;
+use routed::{RoutingCoefficients, effect_changed};
 
 pub(crate) const BLOCK_FRAMES: usize = 256;
 const METER_SLOTS: usize = MAX_TRACKS + 1;
@@ -513,6 +513,11 @@ impl Coefficients {
             || previous.master != next.master
             || previous.routing.sends != next.routing.sends
             || previous.routing.returns != next.routing.returns
+            || previous
+                .routing
+                .built_ins()
+                .zip(next.routing.built_ins())
+                .any(|(old, new)| effect_changed(old, new))
             || previous_live.filter(channel_live) != live.filter(channel_live)
         {
             self.channels.sequence.fetch_add(1, SeqCst);
@@ -534,6 +539,14 @@ impl Coefficients {
                 .publish(previous, previous_live, next, live);
             self.channels.sequence.fetch_add(1, SeqCst);
         }
+    }
+
+    /// Previews values of the built-in effect at `slot` without changing the project. The caller
+    /// restores the committed values the same way.
+    pub fn publish_effect(&self, slot: usize, values: &[(u64, f32)]) {
+        self.channels.sequence.fetch_add(1, SeqCst);
+        self.channels.routing.write_effect(slot, values);
+        self.channels.sequence.fetch_add(1, SeqCst);
     }
 
     pub fn publish_preview(

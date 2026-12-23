@@ -15,7 +15,7 @@ use winit::{
     window::{Window, WindowId, WindowLevel},
 };
 
-use super::{super::UnitInfo, Failure, Format, Unit};
+use super::{super::UnitInfo, Failure, Format, SETTLE, Unit};
 
 const POLL: Duration = Duration::from_millis(50);
 /// A change is kept once nothing has moved for this long, so that a drag becomes one edit.
@@ -346,6 +346,18 @@ impl<F: Format> Unit<F> {
             return Err(Failure::unit(self.index, "has no window"));
         }
         Ok(())
+    }
+
+    /// Closes the window once the plug-in's settings include what the user did last.
+    pub fn request_close(&mut self) {
+        self.closing.get_or_insert_with(|| Instant::now() + SETTLE);
+    }
+
+    /// Whether to close the window now.
+    pub fn is_closing(&mut self) -> bool {
+        self.closing
+            .take_if(|limit| self.signals.is_settled() || Instant::now() >= *limit)
+            .is_some()
     }
 
     /// Keeps the window open if its last changes cannot be kept.

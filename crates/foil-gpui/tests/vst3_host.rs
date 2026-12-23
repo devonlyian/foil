@@ -4,6 +4,7 @@ use std::{
     f32::consts::TAU,
     path::Path,
     sync::{Arc, OnceLock},
+    time::{Duration, Instant},
 };
 
 use foil_audio::{
@@ -424,20 +425,99 @@ fn a_plugin_that_fails_stops_only_its_own_chain() {
     kept.close().unwrap();
 }
 
+/// Polls until `ready` returns something.
+fn wait_for<T>(mut ready: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(value) = ready() {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the plug-in window did not answer"
+        );
+        std::thread::park_timeout(Duration::from_millis(5));
+    }
+}
+
 #[test]
-fn a_plugin_without_a_window_says_so_and_keeps_playing() {
+fn a_change_in_the_window_is_heard_and_saved_once() {
+    setup();
+    let mut edited = worker(&[fresh(GAIN)]);
+    edited.open_editor(0).unwrap();
+    let event = wait_for(|| edited.next_state_event().unwrap());
+    // The host passed the gain on without any audio, and told the view the size it asked for.
+    let shown = [VALUE, THEME].map(|address| value(&mut edited, 0, address));
+    assert_eq!(shown, [Some(0.25), Some(0.5)]);
+    let input = signal(BLOCK);
+    assert_eq!(process(&mut edited, &input).unwrap(), scaled(&input, 0.5));
+    let mut restored = worker(&[unit(GAIN, event.state.clone())]);
+    assert_eq!(process(&mut restored, &input).unwrap(), scaled(&input, 0.5));
+    restored.close().unwrap();
+
+    edited.close_editor(0).unwrap();
+    assert!(!edited.editor_is_open(0).unwrap());
+    edited.open_editor(0).unwrap();
+    // Longer than the host waits before it reports a change.
+    let start = Instant::now();
+    wait_for(|| {
+        assert!(edited.next_state_event().unwrap().is_none());
+        (start.elapsed() > Duration::from_millis(600)).then_some(())
+    });
+    assert!(edited.editor_is_open(0).unwrap());
+    assert_eq!(edited.state(0).unwrap(), event.state);
+
+    // A change that has only just been made is not lost either.
+    edited.close_editor(0).unwrap();
+    edited.set_state(0, &[]).unwrap();
+    edited.open_editor(0).unwrap();
+    wait_for(|| edited.editor_is_open(0).unwrap().then_some(()));
+    edited.close_editor(0).unwrap();
+    let last = edited.next_state_event().unwrap().unwrap();
+    assert_eq!(last.state, event.state);
+    edited.close().unwrap();
+}
+
+#[test]
+fn a_delay_changed_in_the_window_arrives_with_the_settings() {
+    setup();
+    let mut changed = worker(&[fresh(GAIN)]);
+    changed.set_parameter(0, VALUE, 0.125).unwrap();
+    changed.open_editor(0).unwrap();
+    let event = wait_for(|| changed.next_state_event().unwrap());
+    let frames = event.timing.latency_seconds * f64::from(RATE);
+    assert_eq!(frames.round(), 480.);
+    changed.close().unwrap();
+}
+
+#[test]
+fn a_control_that_a_curve_moves_returns_to_the_curve() {
     setup();
     let mut worker = worker(&[fresh(GAIN)]);
+    worker.drive(0, &[VALUE]).unwrap();
+    driven(&mut worker, 0, &[(0, VALUE, 0.75)]);
     worker.open_editor(0).unwrap();
-    let refused = std::iter::repeat_with(|| {
-        std::thread::park_timeout(std::time::Duration::from_millis(5));
-        worker.editor_is_open(0)
-    })
-    .take(2000)
-    .find_map(Result::err);
-    assert!(matches!(refused, Some(Error::Unit { .. })), "{refused:?}");
-    let input = signal(BLOCK);
-    assert_eq!(process(&mut worker, &input).unwrap(), input);
+    wait_for(|| worker.editor_is_open(0).unwrap().then_some(()));
+    assert_eq!(value(&mut worker, 0, VALUE), Some(0.75));
+    assert_eq!(driven(&mut worker, 1, &[])[0], 1.5);
+    worker.drive(0, &[]).unwrap();
+    assert_eq!(driven(&mut worker, 2, &[])[0], 1.);
+    // Another control is still the user's.
+    let edit = wait_for(|| worker.next_state_event().unwrap());
+    assert_eq!(&*edit.own, [(VALUE, 0.5)]);
+    worker.close().unwrap();
+}
+
+#[test]
+fn a_plugin_without_a_window_says_so() {
+    setup();
+    let mut worker = worker(&[fresh(TONE)]);
+    worker.open_editor(0).unwrap();
+    let error = wait_for(|| worker.editor_is_open(0).err());
+    assert!(matches!(
+        error,
+        Error::Unit { unit: Some(0), detail } if detail == "has no window"
+    ));
     worker.close().unwrap();
 }
 

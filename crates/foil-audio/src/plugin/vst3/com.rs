@@ -11,7 +11,7 @@ use foil_registry::plugins::PluginRecord;
 use vst3::{
     ComPtr, ComWrapper, Interface,
     Steinberg::{
-        FUnknown, IPluginBase, IPluginBaseTrait, IPluginFactory, IPluginFactory2,
+        FUnknown, IPlugView, IPluginBase, IPluginBaseTrait, IPluginFactory, IPluginFactory2,
         IPluginFactory2Trait, IPluginFactory3, IPluginFactory3Trait, IPluginFactoryTrait,
         PClassInfo, PClassInfo2, PClassInfoW, TUID,
         Vst::{
@@ -532,6 +532,11 @@ impl Plugin {
             // SAFETY: See the module. A plug-in may ignore a value it does not show.
             unsafe { controller.setParamNormalized(id, value) };
         }
+    }
+
+    pub fn view(&self) -> Option<ComPtr<IPlugView>> {
+        // SAFETY: See the module. The caller owns a new view.
+        unsafe { ComPtr::from_raw(self.controller.as_ref()?.createView(c"editor".as_ptr())) }
     }
 
     /// The parameter that a MIDI controller moves.

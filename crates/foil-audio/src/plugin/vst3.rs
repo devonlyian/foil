@@ -13,6 +13,8 @@ mod module;
 mod objects;
 #[cfg(any(target_os = "macos", windows))]
 mod unit;
+#[cfg(any(target_os = "macos", windows))]
+mod view;
 
 /// Runs only in the re-executed `foil-app`, on its main thread, before desktop startup.
 #[cfg(any(target_os = "macos", windows))]

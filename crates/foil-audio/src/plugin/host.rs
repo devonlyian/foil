@@ -248,16 +248,12 @@ impl<F: Format> ApplicationHandler<Task<F>> for Host<F> {
         task(self, events);
     }
 
-    fn window_event(&mut self, events: &ActiveEventLoop, window: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, _: &ActiveEventLoop, window: WindowId, event: WindowEvent) {
         let Some(index) = self.units.iter().position(|unit| unit.owns(window)) else {
             return;
         };
         match event {
-            WindowEvent::CloseRequested => {
-                if let Err(error) = self.close_editor(index, events) {
-                    eprintln!("A plug-in window stays open: {}", error.detail);
-                }
-            }
+            WindowEvent::CloseRequested => self.units[index].request_close(),
             WindowEvent::Resized(size) => self.units[index].editor_resized(size),
             WindowEvent::ScaleFactorChanged {
                 scale_factor,
@@ -268,6 +264,13 @@ impl<F: Format> ApplicationHandler<Task<F>> for Host<F> {
     }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        for index in 0..self.units.len() {
+            if self.units[index].is_closing()
+                && let Err(error) = self.close_editor(index, events)
+            {
+                eprintln!("A plug-in window stays open: {}", error.detail);
+            }
+        }
         let now = Instant::now();
         let next = self
             .units
@@ -402,6 +405,8 @@ impl<F: Format> Chain<F> {
                 continue;
             }
             let index = renderer.index;
+            // The restart may be about a value that is still on its way.
+            renderer.flush();
             let restarted = renderer
                 .begin_restart()
                 .ok_or_else(|| Failure::unit(index, "is not running"))
@@ -646,6 +651,12 @@ fn edit<F: Format>(
     let signals = units
         .get(index)
         .ok_or_else(|| Failure::request("unknown unit"))?;
+    if !matches!(args.action.as_deref(), Some("open" | "status" | "next")) {
+        // What follows reads the settings, or ends something that does.
+        if !wait_until(|| units.iter().all(|unit| unit.is_settled())) {
+            eprintln!("A change in a plug-in window has not arrived yet");
+        }
+    }
     match (op, args.action.as_deref()) {
         ("parameter", None) => match (args.address, args.value) {
             (None, None) => main

@@ -10,15 +10,19 @@ use std::{
     ffi::{c_char, c_void},
     ptr::null_mut,
     slice,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
 };
 
 use vst3::{
     Class, ComPtr, ComRef, ComWrapper, Interface,
     Steinberg::{
-        FIDString, FUnknown, IBStream, IBStreamTrait, IPlugView, IPluginBaseTrait, IPluginFactory,
-        IPluginFactory2Trait, IPluginFactory3, IPluginFactory3Trait, IPluginFactoryTrait,
-        PClassInfo, PClassInfo2, PClassInfoW, PFactoryInfo, TBool, TUID,
+        FIDString, FUnknown, IBStream, IBStreamTrait, IPlugFrame, IPlugFrameTrait, IPlugView,
+        IPlugViewTrait, IPluginBaseTrait, IPluginFactory, IPluginFactory2Trait, IPluginFactory3,
+        IPluginFactory3Trait, IPluginFactoryTrait, PClassInfo, PClassInfo2, PClassInfoW,
+        PFactoryInfo, TBool, TUID, ViewRect,
         Vst::{
             BusDirection,
             BusDirections_::kInput,
@@ -39,6 +43,7 @@ use vst3::{
         },
         kInvalidArgument, kNotImplemented, kResultFalse, kResultOk, tresult,
     },
+    com_scrape_types::Wrapper,
     uid,
 };
 
@@ -491,7 +496,7 @@ macro_rules! controller {
             }
 
             unsafe fn createView(&self, _: FIDString) -> *mut IPlugView {
-                null_mut()
+                self.view()
             }
         }
     };
@@ -639,7 +644,7 @@ impl IConnectionPointTrait for Gain {
 }
 
 struct GainControls {
-    values: Values,
+    values: Arc<Values>,
     handler: RefCell<Option<ComPtr<IComponentHandler>>>,
 }
 
@@ -655,6 +660,18 @@ impl GainControls {
             // SAFETY: The host gave this object.
             unsafe { handler.restartComponent(flags) };
         }
+    }
+
+    fn view(&self) -> *mut IPlugView {
+        let view = GainView {
+            values: Arc::clone(&self.values),
+            handler: self.handler.borrow().clone(),
+            frame: RefCell::default(),
+            is_attached: Cell::new(false),
+        };
+        ComWrapper::new(view)
+            .to_com_ptr::<IPlugView>()
+            .map_or(null_mut(), ComPtr::into_raw)
     }
 
     fn moved(&self, id: ParamID) {
@@ -796,6 +813,130 @@ impl IUnitInfoTrait for GainControls {
     }
 }
 
+/// Turns the gain to 0.25 as soon as it is shown. If the gain is 0.125 it changes the delay
+/// instead, and if it is 0.375, the trim. Then it asks for a larger window. The theme becomes the
+/// width it was given, in units of 1024.
+struct GainView {
+    values: Arc<Values>,
+    handler: Option<ComPtr<IComponentHandler>>,
+    frame: RefCell<Option<ComPtr<IPlugFrame>>>,
+    is_attached: Cell<bool>,
+}
+
+impl Class for GainView {
+    type Interfaces = (IPlugView,);
+}
+
+impl GainView {
+    fn turn(&self, id: ParamID, value: f64) {
+        self.values.set(id, value);
+        if let Some(handler) = &self.handler {
+            // SAFETY: The host gave this object.
+            unsafe {
+                handler.beginEdit(id);
+                handler.performEdit(id, value);
+                handler.endEdit(id);
+                if id == LATENCY {
+                    handler.restartComponent(kLatencyChanged);
+                }
+            }
+        }
+    }
+}
+
+impl IPlugViewTrait for GainView {
+    unsafe fn isPlatformTypeSupported(&self, _: FIDString) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn attached(&self, parent: *mut c_void, _: FIDString) -> tresult {
+        let frame = self.frame.borrow().clone();
+        let Some(frame) = frame.filter(|_| !parent.is_null()) else {
+            return kResultFalse;
+        };
+        self.is_attached.set(true);
+        let gain = self.values.get(VALUE);
+        if gain == 0.125 {
+            self.turn(LATENCY, 480. / f64::from(MAX_LATENCY));
+        } else if gain == 0.375 {
+            self.turn(TRIM, 0.25);
+        } else {
+            self.turn(VALUE, 0.25);
+        }
+        let mut size = ViewRect {
+            left: 0,
+            top: 0,
+            right: 512,
+            bottom: 200,
+        };
+        // SAFETY: The host gave the frame, and this object is alive.
+        unsafe {
+            let view = ComWrapper::<Self>::header_from_data((&raw const *self).cast_mut());
+            frame.resizeView(view.cast(), &raw mut size)
+        }
+    }
+
+    unsafe fn removed(&self) -> tresult {
+        // A host must take the view out of a window that is still there, and only once.
+        if self.is_attached.replace(false) {
+            kResultOk
+        } else {
+            std::process::abort()
+        }
+    }
+
+    unsafe fn onWheel(&self, _: f32) -> tresult {
+        kResultFalse
+    }
+
+    unsafe fn onKeyDown(&self, _: u16, _: i16, _: i16) -> tresult {
+        kResultFalse
+    }
+
+    unsafe fn onKeyUp(&self, _: u16, _: i16, _: i16) -> tresult {
+        kResultFalse
+    }
+
+    unsafe fn getSize(&self, size: *mut ViewRect) -> tresult {
+        let rect = ViewRect {
+            left: 0,
+            top: 0,
+            right: 320,
+            bottom: 160,
+        };
+        // SAFETY: The host lends room for the answer.
+        unsafe { *size = rect };
+        kResultOk
+    }
+
+    unsafe fn onSize(&self, size: *mut ViewRect) -> tresult {
+        // SAFETY: The host lends a valid size.
+        let size = unsafe { *size };
+        self.values
+            .set(THEME, f64::from(size.right - size.left) / 1024.);
+        kResultOk
+    }
+
+    unsafe fn onFocus(&self, _: TBool) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn setFrame(&self, frame: *mut IPlugFrame) -> tresult {
+        // SAFETY: The host lends a valid object or none.
+        let frame = unsafe { ComRef::from_raw(frame) };
+        self.frame.replace(frame.map(|frame| frame.to_com_ptr()));
+        kResultOk
+    }
+
+    unsafe fn canResize(&self) -> tresult {
+        kResultFalse
+    }
+
+    unsafe fn checkSizeConstraint(&self, _: *mut ViewRect) -> tresult {
+        kResultFalse
+    }
+}
+
 struct Tone {
     values: Values,
     handler: RefCell<Option<ComPtr<IComponentHandler>>>,
@@ -821,6 +962,10 @@ impl Tone {
     }
 
     fn moved(&self, _: ParamID) {}
+
+    fn view(&self) -> *mut IPlugView {
+        null_mut()
+    }
 
     fn activate(&self, _: bool) {}
 
@@ -942,7 +1087,7 @@ impl IPluginFactoryTrait for Factory {
             let made = match *class.cast::<TUID>() {
                 GAIN => ComWrapper::new(Gain::new()).to_com_ptr::<FUnknown>(),
                 GAIN_CONTROLS => ComWrapper::new(GainControls {
-                    values: Values::new(&GAIN_LIST),
+                    values: Arc::new(Values::new(&GAIN_LIST)),
                     handler: RefCell::default(),
                 })
                 .to_com_ptr::<FUnknown>(),

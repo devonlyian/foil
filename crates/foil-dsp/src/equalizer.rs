@@ -1,11 +1,13 @@
 //! Serial, zero-latency stereo equalizer with per-band channel placement.
 
 mod design;
+mod dynamic;
 #[cfg(test)]
 mod tests;
 
 pub use design::response_db;
 use design::{Coefficients, design};
+pub use dynamic::{DynamicEqualizer, Dynamics};
 
 pub const BANDS: usize = 24;
 pub const CONTROL_FRAMES: usize = 32;
@@ -106,6 +108,10 @@ impl Section {
                 }
             }
         }
+    }
+
+    /// Clears states too small to hear before they turn denormal.
+    fn flush(&mut self) {
         for state in self.s1.iter_mut().chain(&mut self.s2) {
             if state.abs() < 1e-20 {
                 *state = 0.0;
@@ -162,10 +168,17 @@ impl Equalizer {
     }
 
     pub fn process(&mut self, block: &mut [[f32; 2]]) {
+        self.process_chunk(block, true);
+    }
+
+    fn process_chunk(&mut self, block: &mut [[f32; 2]], flush: bool) {
         for slot in &mut self.slots {
             if let Some(band) = slot.band {
                 for section in &mut slot.sections[..slot.count] {
                     section.process(band.placement, block);
+                    if flush {
+                        section.flush();
+                    }
                 }
             }
         }

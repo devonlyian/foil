@@ -7,6 +7,8 @@ use crate::{
     messages::{Locale, Message, effects as m},
     theme::{palette, unit},
 };
+use foil_audio::EffectMonitor;
+use foil_dsp::equalizer::BANDS;
 use foil_project::session::{
     Command, DeviceId, Param, Session,
     effects::{BuiltInEffect, EffectParameter},
@@ -30,10 +32,15 @@ pub(super) const GAIN: u32 = 3;
 pub(super) const Q: u32 = 4;
 pub(super) const SLOPE: u32 = 5;
 pub(super) const PLACEMENT: u32 = 6;
+pub(super) const RANGE: u32 = 7;
+pub(super) const THRESHOLD: u32 = 8;
+pub(super) const ATTACK: u32 = 9;
+pub(super) const RELEASE: u32 = 10;
 
 const BAND_ENABLED: f32 = 1.;
 const BAND_DISABLED: f32 = 2.;
 const BELL: f32 = 0.;
+const HIGH_SHELF: f32 = 2.;
 const LOW_CUT: f32 = 3.;
 const HIGH_CUT: f32 = 4.;
 /// Where the add button puts a band.
@@ -45,6 +52,8 @@ pub(super) struct EqState {
     /// The graph shows this many dB above and below 0. It is not saved.
     pub(super) range: f32,
     pub(super) graph: GraphState,
+    /// How far each band's dynamics have moved its gain, in dB. Zero when not playing.
+    pub(super) movements: [f32; BANDS],
 }
 
 impl Default for EqState {
@@ -53,6 +62,7 @@ impl Default for EqState {
             selected: None,
             range: 12.,
             graph: GraphState::default(),
+            movements: [0.; BANDS],
         }
     }
 }
@@ -76,6 +86,34 @@ fn free_band(session: &Session, device: Uuid) -> Option<usize> {
                 && session.value(Param::Effect { device, parameter }) == Some(0.)
         })
         .map(|(band, _)| band)
+}
+
+/// Only bells and shelves have dynamics.
+fn has_dynamic_shape(shape: f32) -> bool {
+    (BELL..=HIGH_SHELF).contains(&shape)
+}
+
+/// Whether an enabled band of this EQ can move its gain, by its range or a curve on it.
+pub(super) fn has_dynamics(session: &Session, device: DeviceId) -> bool {
+    let DeviceId::Plugin(uuid) = device else {
+        return false;
+    };
+    (0..BANDS).any(|band| {
+        let value = |item| {
+            session.value(Param::Effect {
+                device: uuid,
+                parameter: band_parameter(band, item)?,
+            })
+        };
+        value(STATE) == Some(BAND_ENABLED)
+            && value(SHAPE).is_some_and(has_dynamic_shape)
+            && (value(RANGE).is_some_and(|range| range != 0.)
+                || band_parameter(band, RANGE).is_some_and(|range| {
+                    session
+                        .device_curves(uuid)
+                        .any(|(address, _)| address == range.address())
+                }))
+    })
 }
 
 /// The values of the selected band that its controls show as choices.
@@ -114,9 +152,11 @@ impl EffectWindow {
             (free_band(&app.session, device).is_some(), selected)
         };
 
+        // Too narrow for the four dynamics sliders side by side.
+        let compact = window.viewport_size().width < unit(880.).to_pixels(window.rem_size());
         let top = self.eq_toolbar(device, free, cx);
         let graph = self.graph(window, cx);
-        let bottom = self.eq_band(device, selected, cx);
+        let bottom = self.eq_band(device, selected, compact, cx);
         let p = palette(cx);
         column()
             .size_full()
@@ -125,6 +165,19 @@ impl EffectWindow {
             .child(div().flex_1().min_h_0().child(graph))
             .child(bottom.border_t_1().border_color(p.hairline))
             .into_any_element()
+    }
+
+    /// Takes the band movements of one clock tick; `None` when nothing is playing through them.
+    pub(super) fn update_movements(
+        &mut self,
+        monitor: Option<&EffectMonitor>,
+        cx: &mut Context<Self>,
+    ) {
+        let movements = monitor.map_or([0.; BANDS], EffectMonitor::band_movements);
+        if self.eq.movements != movements {
+            self.eq.movements = movements;
+            cx.notify();
+        }
     }
 
     /// A slider row of the main window's kind, owned by the app.
@@ -224,11 +277,18 @@ impl EffectWindow {
             .children(output.map(|output| output.ml_auto().w(unit(260.))))
     }
 
-    fn eq_band(&self, device: Uuid, selected: Option<SelectedBand>, cx: &mut Context<Self>) -> Div {
+    fn eq_band(
+        &self,
+        device: Uuid,
+        selected: Option<SelectedBand>,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let p = palette(cx);
         let locale = Locale::get(cx);
         // A fixed height keeps the graph still as the selection changes.
-        let panel = column().flex_none().h(unit(80.)).px_4().py_2().gap_2();
+        let height = if compact { 126. } else { 98. };
+        let panel = column().flex_none().h(unit(height)).px_4().py_2().gap_1();
         let Some(selected) = selected else {
             return panel.justify_center().items_center().child(
                 div()
@@ -301,14 +361,32 @@ impl EffectWindow {
                     .on_click(cx.listener(|this, _, window, cx| this.delete_band(window, cx))),
             );
         let items = [Some(FREQUENCY), has_gain.then_some(GAIN), Some(Q)];
-        let values = row().gap_4().children(
+        let values = self.eq_row(device, band, items.into_iter().flatten(), cx);
+        let dynamics: &[&[u32]] = match (has_dynamic_shape(shape), compact) {
+            (false, _) => &[],
+            (true, false) => &[&[RANGE, THRESHOLD, ATTACK, RELEASE]],
+            (true, true) => &[&[RANGE, THRESHOLD], &[ATTACK, RELEASE]],
+        };
+        let mut panel = panel.child(choices).child(values);
+        for &items in dynamics {
+            panel = panel.child(self.eq_row(device, band, items.iter().copied(), cx));
+        }
+        panel
+    }
+
+    /// Sliders of one band, sharing a row's width.
+    fn eq_row(
+        &self,
+        device: Uuid,
+        band: usize,
+        items: impl Iterator<Item = u32>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        row().gap_4().children(
             items
-                .into_iter()
-                .flatten()
                 .filter_map(|item| self.eq_parameter(device, band_parameter(band, item)?, cx))
                 .map(|parameter| parameter.flex_1().min_w_0()),
-        );
-        panel.child(choices).child(values)
+        )
     }
 
     fn eq_choice(
@@ -412,6 +490,10 @@ impl EffectWindow {
             (Q, 1.),
             (SLOPE, 0.),
             (PLACEMENT, 0.),
+            (RANGE, 0.),
+            (THRESHOLD, -30.),
+            (ATTACK, 10.),
+            (RELEASE, 100.),
         ]
         .into_iter()
         .filter_map(|(item, value)| {

@@ -6,7 +6,9 @@ use std::sync::{
 };
 
 use foil_dsp::dynamics::{Compressor, CompressorSettings, Limiter, TruePeak};
-use foil_dsp::equalizer::{BANDS, Band, CONTROL_FRAMES, Equalizer, Placement, Shape};
+use foil_dsp::equalizer::{
+    BANDS, Band, CONTROL_FRAMES, DynamicEqualizer, Dynamics, Placement, Shape,
+};
 use foil_project::{
     session::{
         DeviceId,
@@ -20,7 +22,7 @@ use crate::EffectMonitor;
 
 /// Parameters ahead of the first band, and in each band.
 const GLOBAL: usize = 1;
-const BAND_ITEMS: usize = 7;
+const BAND_ITEMS: usize = 11;
 /// The bit of [`BuiltIn::dirty`] for the output gain. The bits below it are the bands.
 const GAIN: u32 = 1 << BANDS;
 const ALL_DIRTY: u32 = GAIN | (GAIN - 1);
@@ -68,7 +70,7 @@ impl Value {
 }
 
 enum Dsp {
-    Equalizer(Equalizer),
+    Equalizer(Box<DynamicEqualizer>),
     Compressor(Compressor),
     Limiter(Box<Limiter>),
 }
@@ -167,7 +169,9 @@ impl BuiltIn {
             })
             .collect();
         let dsp = match effect {
-            BuiltInEffect::Equalizer => Dsp::Equalizer(Equalizer::new(processing.rate_hz)),
+            BuiltInEffect::Equalizer => {
+                Dsp::Equalizer(Box::new(DynamicEqualizer::new(processing.rate_hz)))
+            }
             BuiltInEffect::Compressor => Dsp::Compressor(Compressor::new(processing.rate_hz)),
             BuiltInEffect::Limiter => Dsp::Limiter(Box::new(Limiter::new(processing.rate_hz))),
         };
@@ -303,6 +307,9 @@ impl BuiltIn {
             Dsp::Equalizer(_) => 0.,
         };
         if let Some(monitor) = monitor {
+            if let Dsp::Equalizer(eq) = &self.dsp {
+                monitor.record_bands(eq.movements());
+            }
             if reduction > 0. && self.blend.wet > 0. {
                 monitor.record_reduction(reduction);
             }
@@ -431,7 +438,13 @@ impl BuiltIn {
                 let (bands, _) = self.values[GLOBAL..].as_chunks::<BAND_ITEMS>();
                 for (index, values) in bands.iter().enumerate() {
                     if dirty & (1 << index) != 0 {
-                        equalizer.set_band(index, band(values));
+                        let dynamics = Dynamics {
+                            range_db: values[7].current,
+                            threshold_db: values[8].current,
+                            attack_ms: values[9].current,
+                            release_ms: values[10].current,
+                        };
+                        equalizer.set_band(index, band(values), dynamics);
                     }
                 }
             }
@@ -479,7 +492,7 @@ impl BuiltIn {
     }
 }
 
-/// The band that the seven values of one band describe, or none if it is absent or disabled.
+/// The static filter, or none if the band is absent or disabled.
 fn band(values: &[Value]) -> Option<Band> {
     let [state, shape, frequency, gain, q, slope, placement] =
         std::array::from_fn(|item| values[item].current);

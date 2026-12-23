@@ -1,4 +1,5 @@
 mod compressor;
+mod dynamic_bands;
 mod limiter;
 mod parameters;
 mod spectrum_mode;

@@ -217,6 +217,16 @@ impl SongSnapshot {
     pub fn envelope(&self, param: Param) -> Option<&automation::Envelope> {
         self.0.mix.envelopes.get(&param)
     }
+    /// The curves that move one plug-in's parameters, in address order.
+    pub fn device_curves(
+        &self,
+        device: Uuid,
+    ) -> impl Iterator<Item = (u64, &automation::Envelope)> {
+        self.0.mix.device_curves(device)
+    }
+    pub fn automation_channel(&self, param: Param) -> Option<ChannelId> {
+        automation::automation_channel(&self.0.channels, param)
+    }
     pub fn value(&self, param: Param) -> Option<f32> {
         self.0.mix.values.get(&param).copied()
     }

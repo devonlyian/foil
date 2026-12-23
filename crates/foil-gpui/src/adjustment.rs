@@ -6,7 +6,7 @@ use crate::{
     theme::{MONO, palette, unit},
 };
 use foil_project::{
-    session::{ChannelId, ClipId, Command, EditError, Param, Session},
+    session::{ChannelId, ClipId, Command, DeviceId, EditError, Param, Session},
     time::Time,
 };
 use gpui_kit::{
@@ -119,6 +119,9 @@ impl ControlId {
                 format!("{kind}-{site}-{}-send-pan-{}", channel(c), channel(to))
             }
             Param::Pan(c) => format!("{kind}-{site}-{}-pan", channel(c)),
+            Param::Plugin { device, address } => {
+                format!("{kind}-{site}-plugin-{device}-{address}")
+            }
             Param::ClipGain(c) | Param::Velocity(c) => {
                 let clip = match c {
                     ClipId::Take3 => Cow::Borrowed("take3"),
@@ -161,12 +164,16 @@ fn name(session: &Session, param: Param, cx: &App) -> Option<String> {
         Param::Pan(c) => m::parameter(session.channel(c)?.name(), m::PAN.text(cx)),
         Param::ClipGain(c) => m::parameter(session.clip(c)?.name(), m::CLIP_GAIN.text(cx)),
         Param::Velocity(c) => m::parameter(session.clip(c)?.name(), m::VELOCITY.text(cx)),
+        Param::Plugin { device, .. } => m::parameter(
+            session.device_name(DeviceId::Plugin(device))?,
+            session.envelope(param)?.parameter()?.name(),
+        ),
     })
 }
 
 fn suffix(param: Param) -> &'static str {
     match param {
-        Param::Pan(_) | Param::SendPan(..) => "",
+        Param::Pan(_) | Param::SendPan(..) | Param::Plugin { .. } => "",
         Param::Velocity(_) => "%",
         _ => " dB",
     }
@@ -1190,6 +1197,10 @@ impl FoilApp {
             | Param::SendPan(track, _) => {
                 MusicChangeKey::Channel(track, ChannelProperty::Value(param))
             }
+            Param::Plugin { .. } => MusicChangeKey::Channel(
+                self.session.automation_channel(param)?,
+                ChannelProperty::Automation(param),
+            ),
             Param::ClipGain(clip) | Param::Velocity(clip) => {
                 MusicChangeKey::Clip(clip, ClipProperty::Value(param))
             }

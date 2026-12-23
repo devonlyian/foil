@@ -290,6 +290,7 @@ fn au_instrument_diff_distinguishes_replacement_from_settings() {
             channel: track,
             device,
             state: Arc::from([0, 255, 2]),
+            own: Arc::default(),
             version: None,
         },
     );

@@ -704,6 +704,14 @@ impl VersionWire {
         })
     }
 
+    pub(super) fn has_plugin_automation(&self) -> bool {
+        self.objects.values().any(|object| match object {
+            Object::Track(track) => track.has_plugin_automation(),
+            Object::Fx(fx) => fx.has_own_values(),
+            _ => false,
+        })
+    }
+
     pub(super) fn has_recordings(&self) -> bool {
         self.objects.values().any(
             |object| matches!(object, Object::Take(entry) if entry.kind == TakeKindEntry::Recorded),

@@ -401,6 +401,12 @@ pub enum Param {
     Pan(ChannelId),
     ClipGain(ClipId),
     Velocity(ClipId),
+    /// A plug-in's own parameter, from 0 to 1. Only a curve can hold one: its base value is part of
+    /// the plug-in's settings.
+    Plugin {
+        device: Uuid,
+        address: u64,
+    },
 }
 impl Param {
     pub fn accepts(self, value: f32) -> bool {
@@ -414,6 +420,7 @@ impl Param {
             Self::Send(..) => (-48., 0.),
             Self::Pan(_) | Self::SendPan(..) => (-100., 100.),
             Self::Velocity(_) => (1., 200.),
+            Self::Plugin { .. } => (0., 1.),
         }
     }
     pub fn integral(self) -> bool {
@@ -955,6 +962,8 @@ pub enum EditError {
     StaleAutomation,
     #[error("Turn off automation read to edit the base value.")]
     AutomationReadOnly,
+    #[error("A plug-in can have at most {0} automated parameters.")]
+    AutomationLimit(usize),
     #[error("Invalid edit target or value")]
     Invalid,
     #[error("This edit is unavailable")]
@@ -1134,6 +1143,7 @@ impl Session {
                 };
                 Edit::Automation(delta)
             }
+            Set(Param::Plugin { .. }, _) => return Err(EditError::Invalid),
             Set(param, after) => {
                 if self
                     .envelope(param)

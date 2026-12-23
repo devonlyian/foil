@@ -105,6 +105,7 @@ catalog! { "history":
         "{path}에 있는 이전 복구본을 교체하지 못했습니다. 닫기 전에 현재 프로젝트를 저장하세요.\n{error}";
     const VOLUME_AUTOMATION_EDIT = "{channel} · Volume automation", "{channel} · 볼륨 자동화";
     const PAN_AUTOMATION_EDIT = "{channel} · Pan automation", "{channel} · 팬 자동화";
+    const PLUGIN_AUTOMATION_EDIT = "{device}: {parameter} automation", "{device}: {parameter} 자동화";
     const GAIN_EDIT = "{channel} gain · {value} dB", "{channel} 게인 · {value} dB";
     const PAN_EDIT = "{channel} pan · {value}", "{channel} 팬 · {value}";
     const SEND_PAN_EDIT = "{channel} → {target} · Send pan {value}", "{channel} → {target} · 센드 팬 {value}";
@@ -368,7 +369,13 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
         Edit::Automation(delta) => match delta.param() {
             Param::Gain(id) => sentence!(locale, VOLUME_AUTOMATION_EDIT, channel = name(id)),
             Param::Pan(id) => sentence!(locale, PAN_AUTOMATION_EDIT, channel = name(id)),
-            _ => unreachable!("only source faders support automation"),
+            Param::Plugin { device, .. } => sentence!(
+                locale,
+                PLUGIN_AUTOMATION_EDIT,
+                device = device_name(session, DeviceId::Plugin(device), locale),
+                parameter = delta.parameter().map_or("", |parameter| parameter.name())
+            ),
+            _ => unreachable!("only track lanes edit automation"),
         },
         Edit::Value { param, after, .. } => match *param {
             Param::Gain(id) => sentence!(
@@ -410,6 +417,7 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 clip = clip_name(session, clip),
                 value = format_args!("{after:.1}")
             ),
+            Param::Plugin { .. } => unreachable!("only curves set plug-in parameters"),
         },
         Edit::Toggle { switch, before } => {
             let state = if *before { STATE_OFF } else { STATE_ON }.in_locale(locale);

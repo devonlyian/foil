@@ -46,6 +46,7 @@ fn set_state(session: &mut Session, track: ChannelId, device: DeviceId, state: &
             channel: track,
             device,
             state: state.into(),
+            own: Arc::default(),
             version: Some(to.into()),
         },
     );
@@ -135,6 +136,7 @@ fn a_new_clap_version_is_saved_only_with_new_settings() {
         channel: track,
         device: synth,
         state: Arc::from([6]),
+        own: Arc::default(),
         version: Some("1\n2".into()),
     };
     let edit = Command::Routing(RoutingEdit::new(&session, bad));

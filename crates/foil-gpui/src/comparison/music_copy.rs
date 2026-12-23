@@ -539,6 +539,7 @@ fn param(param: Param) -> Message {
         Param::Pan(_) => a::PAN,
         Param::ClipGain(_) => a::CLIP_GAIN,
         Param::Velocity(_) => a::VELOCITY,
+        Param::Plugin { .. } => AUTOMATION,
     }
 }
 

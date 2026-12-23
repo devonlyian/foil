@@ -12,7 +12,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::{Variant, Version};
 
-use super::automation::{AutomationPoint, Envelope, Interpolation};
+use super::automation::{
+    AutomationPoint, Envelope, Interpolation, MAX_DEVICE_CURVES, PluginParameter,
+};
 use super::midi::{MidiCc, MidiNote, MidiTake, MidiTakeClip};
 use super::routing::{AuKey, PluginKey};
 use super::versions::{Counters, SongSnapshot, VersionBook};
@@ -23,7 +25,7 @@ pub const EXTENSION: &str = "foil";
 pub const RECOVERY_EXTENSION: &str = "foil-recovery";
 pub const MEDIA_DIR: &str = "media";
 const FORMAT: &str = "foil-project";
-const FORMAT_VERSION: u32 = 8;
+const FORMAT_VERSION: u32 = 9;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const RECORDINGS_DIR: &str = "recordings";
@@ -312,6 +314,9 @@ struct TrackEntry {
         skip_serializing_if = "Option::is_none"
     )]
     pan_automation: Option<EnvelopeEntry>,
+    // Left out when empty, so that the digests of older tracks stay valid.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    device_automation: Vec<DeviceEnvelopeEntry>,
 }
 
 impl TrackEntry {
@@ -325,6 +330,15 @@ impl TrackEntry {
 
     fn has_automation(&self) -> bool {
         self.gain_automation.is_some() || self.pan_automation.is_some()
+    }
+
+    fn has_plugin_automation(&self) -> bool {
+        !self.device_automation.is_empty()
+            || match &self.instrument {
+                Some(Some(InstrumentEntry::AudioUnit(entry))) => !entry.own_values.is_empty(),
+                Some(Some(InstrumentEntry::Clap(entry))) => !entry.own_values.is_empty(),
+                _ => false,
+            }
     }
 }
 
@@ -351,14 +365,99 @@ impl EnvelopeEntry {
         }
     }
 
-    fn restore(self, param: Param, tempo: TempoMap) -> Result<Envelope, StorageError> {
+    fn restore(
+        self,
+        param: Param,
+        parameter: Option<Arc<PluginParameter>>,
+        tempo: TempoMap,
+    ) -> Result<Envelope, StorageError> {
         let points = self
             .points
             .into_iter()
             .map(|point| AutomationPoint::new(point.pulse, point.value, point.interpolation))
             .collect();
-        Envelope::from_points(param, self.enabled, points, tempo)
+        Envelope::from_points(param, parameter, self.enabled, points, tempo)
             .map_err(|_| StorageError::Invalid("invalid track automation"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceEnvelopeEntry {
+    device: Uuid,
+    address: u64,
+    name: String,
+    unit: String,
+    minimum: f64,
+    maximum: f64,
+    stepped: bool,
+    enabled: bool,
+    points: Vec<PointEntry>,
+}
+
+impl DeviceEnvelopeEntry {
+    fn capture(song: &SongSnapshot, channel: &Channel) -> Vec<Self> {
+        channel
+            .instrument_device()
+            .iter()
+            .chain(channel.inserts())
+            .filter_map(|device| match *device {
+                DeviceId::Plugin(device) => Some(device),
+                _ => None,
+            })
+            .flat_map(|device| {
+                song.device_curves(device).map(move |(address, envelope)| {
+                    let parameter = envelope.parameter().expect("plug-in curve description");
+                    let EnvelopeEntry { enabled, points } = EnvelopeEntry::capture(envelope);
+                    Self {
+                        device,
+                        address,
+                        name: parameter.name().to_owned(),
+                        unit: parameter.unit().to_owned(),
+                        minimum: parameter.minimum(),
+                        maximum: parameter.maximum(),
+                        stepped: parameter.stepped(),
+                        enabled,
+                        points,
+                    }
+                })
+            })
+            .collect()
+    }
+
+    fn restore(
+        self,
+        track: ChannelId,
+        channels: &[Channel],
+        mix: &mut Mix,
+        tempo: TempoMap,
+    ) -> Result<(), StorageError> {
+        const INVALID: StorageError = StorageError::Invalid("invalid plug-in automation");
+        let param = Param::Plugin {
+            device: self.device,
+            address: self.address,
+        };
+        if automation::automation_channel(channels, param) != Some(track)
+            || mix.device_curves(self.device).count() >= MAX_DEVICE_CURVES
+        {
+            return Err(INVALID);
+        }
+        let parameter = PluginParameter::new(
+            self.name,
+            self.unit,
+            self.minimum..self.maximum,
+            self.stepped,
+        )
+        .map_err(|_| INVALID)?;
+        let envelope = EnvelopeEntry {
+            enabled: self.enabled,
+            points: self.points,
+        }
+        .restore(param, Some(Arc::new(parameter)), tempo)?;
+        if mix.envelopes.insert(param, envelope).is_some() {
+            return Err(INVALID);
+        }
+        Ok(())
     }
 }
 
@@ -390,6 +489,8 @@ struct InstrumentUnitEntry {
     name: String,
     version: u32,
     state_base64: EncodedState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    own_values: Vec<(u64, f64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -400,6 +501,8 @@ struct ClapInstrumentEntry {
     version: String,
     name: String,
     state_base64: EncodedState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    own_values: Vec<(u64, f64)>,
 }
 
 impl InstrumentEntry {
@@ -415,6 +518,7 @@ impl InstrumentEntry {
             .expect("stored plug-in instrument");
         let name = unit.name().to_owned();
         let state_base64 = EncodedState::encode(unit.state());
+        let own_values = unit.own().to_vec();
         Some(match unit.key() {
             PluginKey::AudioUnit { component, version } => Self::AudioUnit(InstrumentUnitEntry {
                 id,
@@ -424,6 +528,7 @@ impl InstrumentEntry {
                 name,
                 version: *version,
                 state_base64,
+                own_values,
             }),
             PluginKey::Clap {
                 id: plugin,
@@ -435,12 +540,13 @@ impl InstrumentEntry {
                 version: version.as_ref().to_owned(),
                 name,
                 state_base64,
+                own_values,
             }),
         })
     }
 
     fn restore(self, mix: &mut Mix, ids: &mut HashSet<Uuid>) -> Result<Instrument, StorageError> {
-        let (id, key, name, state, invalid) = match self {
+        let (id, key, name, state, own, invalid) = match self {
             Self::Piano => return Ok(Instrument::BuiltIn(PIANO_NAME)),
             Self::AudioUnit(entry) => (
                 entry.id,
@@ -450,6 +556,7 @@ impl InstrumentEntry {
                 },
                 entry.name,
                 entry.state_base64,
+                entry.own_values,
                 "invalid Audio Unit instrument",
             ),
             Self::Clap(entry) => (
@@ -461,13 +568,14 @@ impl InstrumentEntry {
                 },
                 entry.name,
                 entry.state_base64,
+                entry.own_values,
                 "invalid CLAP instrument",
             ),
         };
         if !add_id(ids, id) {
             return Err(StorageError::Invalid(invalid));
         }
-        let unit = PluginState::new(key, name, state.decode()?);
+        let unit = PluginState::new(key, name, state.decode()?).with_own(own.into());
         unit.validate_instrument()
             .map_err(|_| StorageError::Invalid(invalid))?;
         let slot = Instrument::Plugin {
@@ -797,6 +905,7 @@ impl SongSnapshot {
                     instrument: Some(InstrumentEntry::capture(self, channel)),
                     gain_automation: self.envelope(gain).map(EnvelopeEntry::capture),
                     pan_automation: self.envelope(pan).map(EnvelopeEntry::capture),
+                    device_automation: DeviceEnvelopeEntry::capture(self, channel),
                 })
             })
             .collect();
@@ -1139,6 +1248,7 @@ impl ProjectWire {
         channels.reserve(file.tracks.len());
         let mix = Arc::make_mut(&mut session.mix);
         let mut device_ids = HashSet::new();
+        let mut device_curves = Vec::new();
         for (ix, track) in file.tracks.into_iter().enumerate() {
             let id = ChannelId::Track(track.id);
             let mut channel = Channel::plain(id, Arc::from(track.name));
@@ -1152,9 +1262,11 @@ impl ProjectWire {
                 (Param::Pan(id), track.pan_automation),
             ] {
                 if let Some(entry) = entry {
-                    mix.envelopes.insert(param, entry.restore(param, tempo)?);
+                    mix.envelopes
+                        .insert(param, entry.restore(param, None, tempo)?);
                 }
             }
+            device_curves.extend(track.device_automation.into_iter().map(|entry| (id, entry)));
             if track.solo {
                 mix.solo.insert(id);
             }
@@ -1167,6 +1279,9 @@ impl ProjectWire {
         );
         if let Some(fx) = file.fx.take() {
             fx.restore(channels, mix, &mut device_ids)?;
+        }
+        for (track, entry) in device_curves {
+            entry.restore(track, channels, mix, tempo)?;
         }
         let clips = Arc::make_mut(&mut session.clips);
         clips.reserve(file.clips.len() + midi_clips.len());
@@ -1374,6 +1489,18 @@ impl ProjectWire {
         {
             return Err(StorageError::Invalid(
                 "legacy project contains CLAP plug-ins",
+            ));
+        }
+        if self.format_version < 9
+            && (self.tracks.iter().any(TrackEntry::has_plugin_automation)
+                || self.fx.as_ref().is_some_and(FxWire::has_own_values)
+                || self
+                    .versions
+                    .as_ref()
+                    .is_some_and(VersionWire::has_plugin_automation))
+        {
+            return Err(StorageError::Invalid(
+                "legacy project contains plug-in automation",
             ));
         }
         if self.format_version == 1 {

@@ -83,11 +83,15 @@ impl PluginKey {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+/// Plug-in parameters by address, in the plug-in's own units.
+pub type ParameterValues = Arc<[(u64, f64)]>;
+
+#[derive(Clone, PartialEq)]
 pub struct PluginState {
     key: PluginKey,
     name: Arc<str>,
     state: Arc<[u8]>,
+    own: ParameterValues,
 }
 
 impl PluginState {
@@ -96,7 +100,14 @@ impl PluginState {
             key,
             name: name.into(),
             state,
+            own: Arc::default(),
         }
+    }
+
+    /// The values parameters have without their curves, when the settings were captured while the
+    /// curves moved them. Settings are opaque, so a curve's value cannot be taken back out of them.
+    pub fn with_own(self, own: ParameterValues) -> Self {
+        Self { own, ..self }
     }
 
     pub const fn key(&self) -> &PluginKey {
@@ -113,6 +124,10 @@ impl PluginState {
 
     pub const fn state(&self) -> &Arc<[u8]> {
         &self.state
+    }
+
+    pub const fn own(&self) -> &ParameterValues {
+        &self.own
     }
 
     pub(super) fn validate(&self) -> Result<(), EditError> {
@@ -133,7 +148,8 @@ impl PluginState {
         if !self.key.is_valid() || !versions::valid_name(self.name()) {
             return Err(EditError::InvalidPlugin);
         }
-        validate_state(&self.state)
+        validate_state(&self.state)?;
+        validate_own(&self.own)
     }
 }
 
@@ -149,6 +165,16 @@ impl fmt::Debug for PluginState {
 fn validate_state(state: &[u8]) -> Result<(), EditError> {
     if state.len() > MAX_PLUGIN_STATE_BYTES {
         return Err(EditError::PluginStateSize);
+    }
+    Ok(())
+}
+
+fn validate_own(own: &[(u64, f64)]) -> Result<(), EditError> {
+    if own.len() > automation::MAX_DEVICE_CURVES
+        || own.iter().any(|(_, value)| !value.is_finite())
+        || own.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+    {
+        return Err(EditError::InvalidPlugin);
     }
     Ok(())
 }
@@ -191,6 +217,8 @@ pub enum RoutingOp {
         channel: ChannelId,
         device: DeviceId,
         state: Arc<[u8]>,
+        /// See [`PluginState::own`].
+        own: ParameterValues,
         /// The CLAP version that wrote `state`. Audio Units keep the one they were made with.
         version: Option<Arc<str>>,
     },
@@ -507,6 +535,7 @@ impl Session {
                 row.inserts = inserts.into();
                 let mix = Arc::make_mut(&mut after.mix);
                 mix.units.remove(&id);
+                mix.take_device_curves(id);
                 mix.bypassed.remove(&(channel, device));
                 (channel, Some(device), None)
             }
@@ -536,6 +565,7 @@ impl Session {
                 channel,
                 device,
                 state,
+                own,
                 version: installed,
             } => {
                 let channel_ix = after.channel_index(channel)?;
@@ -548,7 +578,9 @@ impl Session {
                     _ => after.device_index(channel_ix, device)?.1,
                 };
                 validate_state(&state)?;
-                if self.mix.units[&id].state == state {
+                validate_own(&own)?;
+                let current = &self.mix.units[&id];
+                if current.state == state && current.own == own {
                     return Ok(None);
                 }
                 let unit = Arc::make_mut(&mut after.mix)
@@ -556,6 +588,7 @@ impl Session {
                     .get_mut(&id)
                     .expect("registered plug-in");
                 unit.state = state;
+                unit.own = own;
                 if let (PluginKey::Clap { version, .. }, Some(installed)) =
                     (&mut unit.key, installed)
                 {
@@ -577,13 +610,30 @@ impl Session {
                     unit.validate_instrument()?;
                     if previous
                         .and_then(|device| self.plugin_state(device))
-                        .is_some_and(|old| old.key == unit.key && old.state == unit.state)
+                        .is_some_and(|old| {
+                            (&old.key, &old.state, &old.own) == (&unit.key, &unit.state, &unit.own)
+                        })
                     {
                         return Ok(None);
                     }
                     let id = next_id(&after.channels, &after.mix);
                     let name = unit.shared_name();
-                    Arc::make_mut(&mut after.mix).units.insert(id, unit);
+                    let mix = Arc::make_mut(&mut after.mix);
+                    // Another preset of the same plug-in keeps the song's curves.
+                    if let Some(DeviceId::Plugin(old)) = previous
+                        && mix.units[&old].key.same_plugin(&unit.key)
+                    {
+                        for (address, envelope) in mix.take_device_curves(old) {
+                            mix.envelopes.insert(
+                                Param::Plugin {
+                                    device: id,
+                                    address,
+                                },
+                                envelope,
+                            );
+                        }
+                    }
+                    mix.units.insert(id, unit);
                     Instrument::Plugin { id, name }
                 } else {
                     if matches!(row.instrument, Some(Instrument::BuiltIn(PIANO_NAME))) {
@@ -592,7 +642,9 @@ impl Session {
                     Instrument::BuiltIn(PIANO_NAME)
                 };
                 if let Some(DeviceId::Plugin(id)) = previous {
-                    Arc::make_mut(&mut after.mix).units.remove(&id);
+                    let mix = Arc::make_mut(&mut after.mix);
+                    mix.units.remove(&id);
+                    mix.take_device_curves(id);
                 }
                 let row = &mut Arc::make_mut(&mut after.channels)[channel_ix];
                 row.instrument = Some(instrument);

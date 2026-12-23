@@ -875,6 +875,7 @@ impl FoilApp {
                         channel,
                         device,
                         state,
+                        own: Arc::default(),
                         version: None,
                     },
                     window,

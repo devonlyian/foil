@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use foil_project::session::routing::PluginKey;
 use foil_registry::plugins::PluginRecord;
 
-use super::{PluginInfo, library::PluginKind};
+use super::{
+    PluginInfo,
+    library::{self, PluginKind},
+};
 
 #[cfg(any(target_os = "macos", windows))]
 mod unit;
@@ -27,22 +30,7 @@ pub(super) fn folders() -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = std::env::var_os("CLAP_PATH")
         .map(|paths| std::env::split_paths(&paths).collect())
         .unwrap_or_default();
-    #[cfg(target_os = "macos")]
-    {
-        const FOLDER: &str = "Library/Audio/Plug-Ins/CLAP";
-        paths.extend(std::env::home_dir().map(|home| home.join(FOLDER)));
-        paths.push(std::path::Path::new("/").join(FOLDER));
-    }
-    #[cfg(windows)]
-    {
-        let folder = |variable: &str, rest: &[&str]| {
-            let mut path = PathBuf::from(std::env::var_os(variable)?);
-            path.extend(rest);
-            Some(path)
-        };
-        paths.extend(folder("LOCALAPPDATA", &["Programs", "Common", "CLAP"]));
-        paths.extend(folder("COMMONPROGRAMFILES", &["CLAP"]));
-    }
+    paths.extend(library::installed("CLAP"));
     paths
 }
 

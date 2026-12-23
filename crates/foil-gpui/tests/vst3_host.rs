@@ -9,7 +9,10 @@ use std::{
 
 use foil_audio::{
     MidiMessage,
-    plugin::{self, ChainConfig, ChainWorker, Error, InstrumentEvent, ParameterEvent, UnitSpec},
+    plugin::{
+        self, Cancellation, ChainConfig, ChainWorker, Error, InstrumentEvent, ParameterEvent,
+        PluginKind, ScanMode, UnitSpec,
+    },
 };
 use foil_project::session::routing::{PluginKey, PluginState};
 
@@ -286,6 +289,36 @@ fn a_plugin_is_found_by_its_class_and_used_for_what_it_is() {
         };
         assert_eq!(detail, reason);
     }
+}
+
+#[test]
+fn plugins_are_listed_by_what_they_are() {
+    setup();
+    let list = |kind| -> Vec<_> {
+        plugin::catalogue(kind, ScanMode::Changed, &Cancellation::default())
+            .unwrap()
+            .plugins
+            .into_iter()
+            .filter(|info| matches!(info.key, PluginKey::Vst3 { .. }))
+            .map(|info| (info.key, info.name, info.maker, info.stereo))
+            .collect()
+    };
+    let row = |class, name: &str, stereo| {
+        let maker = "Foil Fixtures".into();
+        (key(class, class == TONE), name.into(), maker, stereo)
+    };
+    assert_eq!(
+        list(PluginKind::Effect),
+        [
+            row(GAIN, "Fixture Gain", true),
+            row(CRASH, "Fixture Crash", false)
+        ]
+    );
+    assert_eq!(
+        list(PluginKind::Instrument),
+        [row(TONE, "Fixture Tone", false)]
+    );
+    assert!(plugin::supported(&key(GAIN, false)));
 }
 
 #[test]

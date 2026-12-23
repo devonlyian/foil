@@ -435,7 +435,7 @@ impl RoutedMix {
                 }
             }
             // A muted source cannot excite a plug-in; its existing tail still advances.
-            let mut wet = [true; BLOCK_FRAMES];
+            let mut wet = [false; BLOCK_FRAMES];
             if path.chain.is_active() {
                 for (stereo, mono) in stereo[..len].iter_mut().zip(&mut mono[..len]) {
                     if audible {

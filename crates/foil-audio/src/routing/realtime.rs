@@ -636,7 +636,7 @@ impl LiveChain {
             }
             let fallback = if silent { [0.; 2] } else { dry.tick(*sample) };
             if let Some(wet) = wet.as_deref_mut() {
-                wet[index] = self.reading.is_some();
+                wet[index] |= self.reading.is_some();
             }
             *sample = self
                 .reading

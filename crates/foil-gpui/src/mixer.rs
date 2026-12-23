@@ -2502,6 +2502,26 @@ impl FoilApp {
     }
 
     /// Escape in a rename field drops the typed name and leaves the field.
+    /// Drops only the text being composed, keeping what was typed before it.
+    pub(crate) fn dismiss_group_name_composition(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let rename = self.mixer.rename.iter().map(|field| &field.input);
+        let Some(input) = std::iter::once(&self.mixer.group_input)
+            .chain(rename)
+            .find(|input| input.read(cx).is_composing())
+        else {
+            return false;
+        };
+        input.update(cx, |input, cx| {
+            // Without a range this replaces the marked text.
+            input.replace_text_in_range(None, "", window, cx);
+        });
+        true
+    }
+
     pub(crate) fn dismiss_group_name(
         &mut self,
         window: &mut Window,
@@ -2871,6 +2891,53 @@ fn meter_fill(start: f32, end: f32, color: Hsla) -> Div {
 #[cfg(test)]
 mod tests {
     use super::{Bank, ChannelId, meter_bands, ratio};
+
+    #[gpui_kit::test]
+    async fn a_group_name_escape_ends_composition_before_closing_the_popover(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{
+            AppContext, ElementInputHandler,
+            test::{TestInput, TestWindowExt},
+        };
+
+        cx.update(crate::initialize).unwrap();
+        let (handle, view) = crate::tests::open(cx, 1280., 800.).await;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            view.update(cx, |app, cx| {
+                let focus = app.focus.clone();
+                app.open_new_group(ChannelId::Vocal, focus.clone(), focus, window, cx);
+            });
+        })
+        .unwrap();
+        let name = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let input = view.read(cx).mixer.group_input.clone();
+                let name = input.read(cx).value();
+                let bounds = window.find("new-group-name").bounds();
+                let mut ime =
+                    TestInput::new(ElementInputHandler::new(bounds, input.clone()), window);
+                ime.compose_text(None, "그", Some(1..1), cx);
+                assert!(input.read(cx).is_composing());
+                assert_ne!(input.read(cx).value(), name);
+                window.press("escape", cx);
+                name
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("new-group-name").visible());
+            let input = view.read(cx).mixer.group_input.read(cx);
+            assert!(!input.is_composing());
+            assert_eq!(input.value(), name);
+            window.press("escape", cx);
+            assert!(window.try_find("new-group-name").is_none());
+        })
+        .unwrap();
+    }
 
     #[gpui_kit::test]
     async fn mixer_filter_escape_cancels_preedit_before_clearing_filters(

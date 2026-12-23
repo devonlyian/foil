@@ -2432,6 +2432,7 @@ impl Render for FoilApp {
                 if a.dismiss_channel_filter_composition(w, cx)
                     || a.dismiss_change_filter_composition(w, cx)
                     || a.dismiss_parameter_composition(w, cx)
+                    || a.dismiss_group_name_composition(w, cx)
                 {
                     return;
                 }

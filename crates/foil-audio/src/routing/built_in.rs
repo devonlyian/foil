@@ -1,0 +1,644 @@
+//! Runs a built-in effect on the audio thread. Only [`BuiltIn::new`] allocates.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering::SeqCst},
+};
+
+use foil_dsp::equalizer::{BANDS, Band, CONTROL_FRAMES, Equalizer, Placement, Shape};
+use foil_project::{
+    session::{
+        DeviceId,
+        effects::{BuiltInEffect, EffectParameter, Scale},
+    },
+    time::MIDI_PPQ,
+};
+
+use super::{CurveTable, DeviceCurves, Insert, Processing, TransportClock};
+
+/// Parameters ahead of the first band, and in each band.
+const GLOBAL: usize = 1;
+const BAND_ITEMS: usize = 7;
+/// The bit of [`BuiltIn::dirty`] for the output gain. The bits below it are the bands.
+const GAIN: u32 = 1 << BANDS;
+const ALL_DIRTY: u32 = GAIN | (GAIN - 1);
+
+struct Value {
+    parameter: EffectParameter,
+    logarithmic: bool,
+    stepped: bool,
+    /// What the DSP hears.
+    current: f32,
+    /// What it moves to without a curve.
+    target: f32,
+    /// What [`BuiltIn::stage`] read and [`BuiltIn::sync`] has yet to apply.
+    staged: f32,
+    /// Frames left until `current` reaches `target`.
+    remaining: u32,
+    /// The index of the curve that moves this parameter among those of its device.
+    curve: Option<usize>,
+}
+
+impl Value {
+    fn bit(&self) -> u32 {
+        self.parameter.band().map_or(GAIN, |band| 1 << band)
+    }
+
+    fn snap(&mut self) {
+        self.current = self.target;
+        self.remaining = 0;
+    }
+
+    /// Moves `frames` along the ramp: in equal steps, or equal ratios on a logarithmic scale.
+    fn advance(&mut self, frames: u32) {
+        if self.remaining <= frames {
+            self.snap();
+            return;
+        }
+        let part = frames as f32 / self.remaining as f32;
+        self.current = if self.logarithmic {
+            self.current * (self.target / self.current).powf(part)
+        } else {
+            self.current + (self.target - self.current) * part
+        };
+        self.remaining -= frames;
+    }
+}
+
+enum Dsp {
+    Equalizer(Equalizer),
+}
+
+/// The share of the processed signal in the output, which crossfades a bypass.
+struct Blend {
+    wet: f32,
+    target: f32,
+    remaining: u32,
+}
+
+impl Blend {
+    fn snap(&mut self) {
+        self.wet = self.target;
+        self.remaining = 0;
+    }
+
+    fn next(&mut self) -> f32 {
+        if self.remaining != 0 {
+            self.wet += (self.target - self.wet) / self.remaining as f32;
+            self.remaining -= 1;
+        }
+        self.wet
+    }
+}
+
+pub(crate) struct BuiltIn {
+    pub(crate) slot: usize,
+    device: DeviceId,
+    /// Frames of delay between the timeline and what this effect hears.
+    latency_before: usize,
+    /// In the order of the effect's parameters.
+    values: Box<[Value]>,
+    staged_bypass: bool,
+    blend: Blend,
+    dsp: Dsp,
+    /// The linear output gain.
+    gain: f32,
+    /// The parts of the DSP whose values changed.
+    dirty: u32,
+    /// Nothing has played since the start or a reset, so there is nothing to ramp from.
+    fresh: bool,
+    /// Length of the ramp back to a parameter's own value when its curve goes away.
+    ramp_frames: u32,
+    table: Arc<CurveTable>,
+    revision: u64,
+    curves: Arc<[DeviceCurves]>,
+    /// Where this device's curves are in `curves`.
+    entry: Option<usize>,
+}
+
+impl BuiltIn {
+    pub(crate) fn new(
+        insert: &Insert,
+        slot: usize,
+        latency_before: usize,
+        processing: Processing,
+        table: &Arc<CurveTable>,
+    ) -> Self {
+        let effect = insert
+            .unit
+            .key()
+            .built_in()
+            .expect("only built-in effects run in the engine");
+        let values = effect
+            .parameters()
+            .map(|parameter| {
+                let value = insert
+                    .unit
+                    .setting(parameter)
+                    .expect("the session validates built-in settings");
+                let scale = parameter.spec().scale;
+                Value {
+                    parameter,
+                    logarithmic: scale == Scale::Logarithmic,
+                    stepped: scale == Scale::Stepped,
+                    current: value,
+                    target: value,
+                    staged: value,
+                    remaining: 0,
+                    curve: None,
+                }
+            })
+            .collect();
+        let dsp = match effect {
+            BuiltInEffect::Equalizer => Dsp::Equalizer(Equalizer::new(processing.rate_hz)),
+        };
+        let wet = if insert.bypassed { 0. } else { 1. };
+        let (revision, curves) = table.read();
+        let mut built_in = Self {
+            slot,
+            device: insert.device,
+            latency_before,
+            values,
+            staged_bypass: insert.bypassed,
+            blend: Blend {
+                wet,
+                target: wet,
+                remaining: 0,
+            },
+            dsp,
+            gain: 1.,
+            dirty: ALL_DIRTY,
+            fresh: true,
+            ramp_frames: ((processing.rate_hz + 100) / 200).max(1),
+            table: Arc::clone(table),
+            revision,
+            curves,
+            entry: None,
+        };
+        built_in.assign_curves();
+        built_in
+    }
+
+    /// The delay this effect adds, bypassed or not.
+    pub(crate) fn latency(&self) -> usize {
+        match self.dsp {
+            Dsp::Equalizer(_) => 0,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        match &mut self.dsp {
+            Dsp::Equalizer(equalizer) => equalizer.reset(),
+        }
+        self.fresh = true;
+    }
+
+    /// Reads new values without applying them, so the caller can first check that they belong
+    /// together.
+    pub(crate) fn stage(&mut self, values: &[AtomicU32], bypassed: bool) {
+        debug_assert_eq!(values.len(), self.values.len());
+        for (value, staged) in self.values.iter_mut().zip(values) {
+            value.staged = f32::from_bits(staged.load(SeqCst));
+        }
+        self.staged_bypass = bypassed;
+    }
+
+    /// Applies the staged values over `frames`, at once if that is 0 or nothing has played.
+    pub(crate) fn sync(&mut self, frames: u32) {
+        let frames = if self.fresh { 0 } else { frames };
+        for value in &mut self.values {
+            if value.target == value.staged {
+                continue;
+            }
+            value.target = value.staged;
+            if value.curve.is_some() {
+                continue;
+            }
+            if frames == 0 || value.stepped {
+                value.snap();
+                self.dirty |= value.bit();
+            } else {
+                value.remaining = frames;
+            }
+        }
+        let wet = if self.staged_bypass { 0. } else { 1. };
+        if self.blend.target != wet {
+            self.blend.target = wet;
+            self.blend.remaining = frames;
+        }
+        if frames == 0 {
+            self.blend.snap();
+        }
+    }
+
+    /// `song_frame` gives the song position that the frame at an offset of `block` plays, for
+    /// material with a delay ahead of it. Values change only where the sample clock is a multiple
+    /// of [`CONTROL_FRAMES`], so the output does not depend on how the callbacks split the song.
+    pub(crate) fn process(
+        &mut self,
+        clock: TransportClock,
+        block: &mut [[f32; 2]],
+        song_frame: &dyn Fn(usize, u64) -> u64,
+    ) {
+        let mut offset = 0;
+        while offset < block.len() {
+            let phase = ((clock.sample + offset as u64) % CONTROL_FRAMES as u64) as usize;
+            if self.fresh || phase == 0 {
+                self.control(clock, offset, song_frame);
+            }
+            let end = block.len().min(offset + CONTROL_FRAMES - phase);
+            self.render(&mut block[offset..end]);
+            offset = end;
+        }
+    }
+
+    /// Finds the curve of each parameter in the table that was last read.
+    fn assign_curves(&mut self) {
+        self.entry = self
+            .curves
+            .iter()
+            .position(|entry| entry.device == self.device);
+        let curves = self.entry.map(|entry| &self.curves[entry].curves);
+        for value in &mut self.values {
+            let address = value.parameter.address();
+            let curve = curves.and_then(|curves| {
+                curves
+                    .binary_search_by_key(&address, |&(address, _)| address)
+                    .ok()
+            });
+            if value.curve.is_some() && curve.is_none() && value.current != value.target {
+                if value.stepped {
+                    value.snap();
+                    self.dirty |= value.bit();
+                } else {
+                    value.remaining = self.ramp_frames;
+                }
+            }
+            value.curve = curve;
+        }
+    }
+
+    /// Takes a newly published table. A held lock is tried again at the next control point.
+    fn refresh_curves(&mut self) {
+        if self.table.revision() != self.revision
+            && let Some((revision, curves)) = self.table.try_read()
+        {
+            self.revision = revision;
+            // The table keeps what it has published, so this never frees on the audio thread.
+            self.curves = curves;
+            self.assign_curves();
+        }
+    }
+
+    /// Sets the values for the frames from `offset` to the next control point.
+    fn control(
+        &mut self,
+        clock: TransportClock,
+        offset: usize,
+        song_frame: &dyn Fn(usize, u64) -> u64,
+    ) {
+        self.refresh_curves();
+        let fresh = std::mem::take(&mut self.fresh);
+        if fresh {
+            self.blend.snap();
+            self.dirty = ALL_DIRTY;
+        }
+        let entry = self.entry.map(|entry| &self.curves[entry]);
+        let pulse = entry.map_or(0., |_| {
+            song_frame(offset, self.latency_before as u64) as f64
+                * (f64::from(clock.bpm) * MIDI_PPQ as f64 / (60. * f64::from(clock.rate_hz)))
+        });
+        for value in &mut self.values {
+            let previous = value.current;
+            if let (Some(entry), Some(curve)) = (entry, value.curve) {
+                let envelope = &entry.curves[curve].1;
+                if let Some(parameter) = envelope.parameter() {
+                    value.current = parameter.plain(envelope.value_at(pulse)) as f32;
+                    value.remaining = 0;
+                }
+            } else if fresh {
+                value.snap();
+            } else if value.remaining != 0 {
+                value.advance(CONTROL_FRAMES as u32);
+            }
+            if value.current != previous {
+                self.dirty |= value.bit();
+            }
+        }
+        self.apply();
+    }
+
+    fn apply(&mut self) {
+        let dirty = std::mem::take(&mut self.dirty);
+        if dirty == 0 {
+            return;
+        }
+        match &mut self.dsp {
+            Dsp::Equalizer(equalizer) => {
+                if dirty & GAIN != 0 {
+                    self.gain = 10_f32.powf(self.values[0].current / 20.);
+                }
+                let (bands, _) = self.values[GLOBAL..].as_chunks::<BAND_ITEMS>();
+                for (index, values) in bands.iter().enumerate() {
+                    if dirty & (1 << index) != 0 {
+                        equalizer.set_band(index, band(values));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Processes at most [`CONTROL_FRAMES`] frames.
+    fn render(&mut self, block: &mut [[f32; 2]]) {
+        let settled = self.blend.remaining == 0;
+        if settled && self.blend.wet == 0. {
+            return;
+        }
+        let crossfades = !settled || self.blend.wet != 1.;
+        let mut dry = [[0.; 2]; CONTROL_FRAMES];
+        if crossfades {
+            dry[..block.len()].copy_from_slice(block);
+        }
+        match &mut self.dsp {
+            Dsp::Equalizer(equalizer) => equalizer.process(block),
+        }
+        if self.gain != 1. {
+            for sample in block.iter_mut().flatten() {
+                *sample *= self.gain;
+            }
+        }
+        if !crossfades {
+            return;
+        }
+        for (frame, dry) in block.iter_mut().zip(dry) {
+            let wet = self.blend.next();
+            *frame = [0, 1].map(|side| dry[side] + (frame[side] - dry[side]) * wet);
+        }
+        // A bypassed effect stops running, so it must not resume from old filter states.
+        if self.blend.remaining == 0 && self.blend.wet == 0. {
+            match &mut self.dsp {
+                Dsp::Equalizer(equalizer) => equalizer.reset(),
+            }
+        }
+    }
+}
+
+/// The band that the seven values of one band describe, or none if it is absent or disabled.
+fn band(values: &[Value]) -> Option<Band> {
+    let [state, shape, frequency, gain, q, slope, placement] =
+        std::array::from_fn(|item| values[item].current);
+    if state != 1. {
+        return None;
+    }
+    let shape = match shape as u8 {
+        0 => Shape::Bell,
+        1 => Shape::LowShelf,
+        2 => Shape::HighShelf,
+        3 => Shape::LowCut,
+        4 => Shape::HighCut,
+        5 => Shape::Notch,
+        6 => Shape::BandPass,
+        _ => Shape::Tilt,
+    };
+    let sections = if matches!(shape, Shape::LowCut | Shape::HighCut) {
+        [1, 2, 3, 4, 6, 8][slope as usize]
+    } else {
+        1
+    };
+    let placement = match placement as u8 {
+        0 => Placement::Stereo,
+        1 => Placement::Left,
+        2 => Placement::Right,
+        3 => Placement::Mid,
+        _ => Placement::Side,
+    };
+    Some(Band {
+        shape,
+        frequency: frequency.into(),
+        gain_db: gain.into(),
+        q: q.into(),
+        sections,
+        placement,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use foil_project::session::{
+        Command, Param, Session,
+        automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
+        routing::{RoutingEdit, RoutingOp},
+    };
+
+    use super::*;
+
+    const RATE: u32 = 48_000;
+    /// At this tempo and rate one pulse is 25 frames.
+    const BPM: u16 = 120;
+
+    /// An EQ on a track, with its parameters' values as the engine shares them.
+    struct Device {
+        session: Session,
+        insert: Insert,
+        table: Arc<CurveTable>,
+        values: Vec<AtomicU32>,
+    }
+
+    impl Device {
+        fn new() -> Self {
+            let mut session = Session::empty();
+            session.execute(Command::AddAudioTrack).unwrap();
+            let channel = session.channels()[0].id();
+            let unit = BuiltInEffect::Equalizer.unit();
+            let op = RoutingOp::Insert {
+                channel,
+                index: 0,
+                unit: unit.clone(),
+            };
+            let edit = RoutingEdit::new(&session, op);
+            session.execute(Command::Routing(edit)).unwrap();
+            let values = unit
+                .own()
+                .iter()
+                .map(|&(_, value)| AtomicU32::new((value as f32).to_bits()))
+                .collect();
+            let insert = Insert {
+                device: session.channels()[0].inserts()[0],
+                unit,
+                bypassed: false,
+            };
+            Self {
+                session,
+                insert,
+                table: Arc::default(),
+                values,
+            }
+        }
+
+        fn set(&self, address: u64, value: f32) {
+            let parameter = BuiltInEffect::Equalizer.parameter(address).unwrap();
+            self.values[parameter.index()].store(value.to_bits(), SeqCst);
+        }
+
+        /// Points are normalized values at pulses.
+        fn draw(&mut self, address: u64, points: &[(u64, f32)]) {
+            let DeviceId::Plugin(device) = self.insert.device else {
+                unreachable!()
+            };
+            let parameter = BuiltInEffect::Equalizer.parameter(address).unwrap();
+            let description = Arc::new(parameter.description().unwrap());
+            for &(pulse, value) in points {
+                let point = AutomationPoint::new(pulse, value, Interpolation::Linear);
+                let edit = AutomationEdit::plugin(
+                    &self.session,
+                    Param::Plugin { device, address },
+                    Arc::clone(&description),
+                    AutomationOp::Insert(point),
+                );
+                self.session.execute(Command::Automation(edit)).unwrap();
+            }
+            let (_, plan, _) = crate::project::SessionMix::prepare(&self.session).unwrap();
+            self.table.publish(&plan.mix.routing.curves);
+        }
+
+        fn effect(&self, latency_before: usize) -> BuiltIn {
+            BuiltIn::new(
+                &self.insert,
+                0,
+                latency_before,
+                Processing::offline(RATE),
+                &self.table,
+            )
+        }
+    }
+
+    /// Plays `block` from `sample`, where the song position is the sample less the delay.
+    fn play(effect: &mut BuiltIn, sample: u64, block: &mut [[f32; 2]]) {
+        let clock = TransportClock {
+            sample,
+            timeline: sample,
+            rate_hz: RATE,
+            bpm: BPM,
+            moving: true,
+            recording: false,
+            cycle: None,
+        };
+        effect.process(clock, block, &|offset, latency| {
+            (sample + offset as u64).saturating_sub(latency)
+        });
+    }
+
+    fn gain(db: f32) -> f32 {
+        10_f32.powf(db / 20.)
+    }
+
+    #[test]
+    fn a_change_ramps_unless_nothing_has_played() {
+        let device = Device::new();
+        let mut effect = device.effect(0);
+        device.set(0, 12.);
+        effect.stage(&device.values, false);
+        effect.sync(240);
+        let mut first = [[1.; 2]; 32];
+        play(&mut effect, 0, &mut first);
+        assert!((first[0][0] - gain(12.)).abs() < 1e-6, "{}", first[0][0]);
+
+        device.set(0, 0.);
+        effect.stage(&device.values, false);
+        effect.sync(240);
+        let mut ramp = [[1.; 2]; 288];
+        play(&mut effect, 32, &mut ramp);
+        assert!((ramp[0][0] - gain(12. * (1. - 32. / 240.))).abs() < 1e-5);
+        assert!(ramp.windows(2).all(|pair| pair[1][0] <= pair[0][0]));
+        assert_eq!(ramp[287], [1.; 2]);
+
+        device.set(0, -6.);
+        effect.reset();
+        effect.stage(&device.values, false);
+        effect.sync(240);
+        let mut after = [[1.; 2]; 8];
+        play(&mut effect, 320, &mut after);
+        assert!((after[0][0] - gain(-6.)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_curve_is_read_behind_the_delay_ahead_of_the_effect() {
+        let mut device = Device::new();
+        // Output gain from -24 dB to 24 dB across 100 pulses.
+        device.draw(0, &[(0, 0.), (100, 1.)]);
+        let mut effect = device.effect(100);
+        let mut block = [[1.; 2]; 1_024];
+        play(&mut effect, 0, &mut block);
+        for (cell, frame) in [(0, 0), (2, 64), (20, 640)] {
+            let position = f32::from(u16::try_from(frame).unwrap());
+            let pulse = (position - 100.).max(0.) / 25.;
+            let expected = gain(-24. + 48. * pulse / 100.);
+            assert!(
+                (block[cell * 32][0] / expected - 1.).abs() < 1e-5,
+                "{frame}"
+            );
+            assert_eq!(block[cell * 32][0], block[cell * 32 + 31][0]);
+        }
+    }
+
+    #[test]
+    fn bypass_crossfades_and_then_passes_the_input() {
+        let device = Device::new();
+        device.set(0, 12.);
+        let mut effect = device.effect(0);
+        effect.stage(&device.values, false);
+        effect.sync(0);
+        play(&mut effect, 0, &mut [[0.25; 2]; 32]);
+
+        effect.stage(&device.values, true);
+        effect.sync(240);
+        let mut block = [[0.25; 2]; 256];
+        play(&mut effect, 32, &mut block);
+        let mut previous = 0.25 * gain(12.);
+        for [left, _] in block {
+            assert!((previous - left).abs() < 0.01);
+            previous = left;
+        }
+        assert_eq!(block[255], [0.25; 2]);
+    }
+
+    #[test]
+    fn output_does_not_depend_on_how_the_callbacks_split_the_song() {
+        let mut device = Device::new();
+        // Band 1: an enabled bell whose frequency follows a curve.
+        device.set(32, 1.);
+        device.set(35, 12.);
+        device.draw(34, &[(0, 0.3), (40, 0.8)]);
+        let input: Vec<[f32; 2]> = (0..1_500)
+            .map(|frame| [((frame * 37 % 101) as f32 / 101.) - 0.5; 2])
+            .collect();
+        let render = |size: usize| {
+            let mut effect = device.effect(17);
+            effect.stage(&device.values, false);
+            effect.sync(0);
+            let mut output = input.clone();
+            let mut at = 0;
+            while at < output.len() {
+                // A change arrives at frame 500 however the callbacks fall.
+                if at == 500 {
+                    device.set(35, -9.);
+                    effect.stage(&device.values, false);
+                    effect.sync(240);
+                }
+                let limit = if at < 500 { 500 } else { output.len() };
+                let end = limit.min(at + size);
+                play(&mut effect, at as u64, &mut output[at..end]);
+                at = end;
+            }
+            device.set(35, 12.);
+            output
+        };
+        let whole = render(1_500);
+        assert_ne!(whole, input);
+        for size in [1, 7, 32, 256] {
+            for (frame, (a, b)) in render(size).iter().zip(&whole).enumerate() {
+                assert!((a[0] - b[0]).abs() < 1e-6, "{size} at {frame}");
+            }
+        }
+    }
+}

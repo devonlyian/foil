@@ -10,7 +10,7 @@ use foil_audio::{
     OutputChoice, PlaybackState,
 };
 use foil_project::{
-    session::{ChannelId, Param, Session},
+    session::{ChannelId, DeviceId, Param, Session},
     time::Time,
 };
 use gpui_kit::{
@@ -394,7 +394,15 @@ impl FoilApp {
             && audio.project_ready
             && let Some(engine) = &mut audio.engine
         {
-            let result = engine.sync_mix(&self.session, live);
+            // A built-in effect setting is not a mix control; the engine previews it per device.
+            let result = match live {
+                Some((Param::Effect { device, parameter }, value)) => engine.preview_effect(
+                    &self.session,
+                    DeviceId::Plugin(device),
+                    Some(&[(parameter, value)]),
+                ),
+                _ => engine.sync_mix(&self.session, live),
+            };
             if result.is_err() {
                 audio.record(result);
             }

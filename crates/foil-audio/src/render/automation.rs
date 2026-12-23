@@ -71,7 +71,7 @@ pub(super) enum AutomationClock<'a> {
 }
 
 impl AutomationClock<'_> {
-    fn frame_at(self, index: usize, source_latency: u64) -> u64 {
+    pub(super) fn frame_at(self, index: usize, source_latency: u64) -> u64 {
         match self {
             Self::Moving {
                 page,

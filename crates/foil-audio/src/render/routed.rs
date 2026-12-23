@@ -1,14 +1,49 @@
 use super::*;
 use crate::instrument::{EventKind, EventLayer, MAX_INSTRUMENT_EVENTS, SourceEvent};
 use crate::routing::{
-    CurveTable, Graph, Processing, RenderError, RoutingPlan, Send, TransportClock,
+    CurveTable, Graph, Insert, Processing, RenderError, RoutingPlan, Send, TransportClock,
 };
-use foil_project::session::routing::SEND_SILENCE_DB;
+use foil_project::session::{effects::BuiltInEffect, routing::SEND_SILENCE_DB};
 
 pub(super) struct RoutingCoefficients {
     track: Box<[[AtomicU32; 5]]>,
     sends: Box<[[AtomicU32; 7]]>,
     returns: Box<[[AtomicU32; 2]]>,
+    /// Indexed like [`RoutingPlan::built_ins`].
+    effects: Box<[EffectCoefficients]>,
+}
+
+struct EffectCoefficients {
+    effect: BuiltInEffect,
+    /// Every parameter of the effect, in address order.
+    values: Box<[AtomicU32]>,
+    bypassed: AtomicU32,
+}
+
+impl EffectCoefficients {
+    fn new(insert: &Insert) -> Self {
+        Self {
+            effect: insert
+                .unit
+                .key()
+                .built_in()
+                .expect("a built-in insert has a built-in key"),
+            values: insert
+                .unit
+                .own()
+                .iter()
+                .map(|_| AtomicU32::default())
+                .collect(),
+            bypassed: AtomicU32::default(),
+        }
+    }
+
+    fn write(&self, insert: &Insert) {
+        for (to, &(_, value)) in self.values.iter().zip(insert.unit.own().iter()) {
+            to.store((value as f32).to_bits(), SeqCst);
+        }
+        self.bypassed.store(u32::from(insert.bypassed), SeqCst);
+    }
 }
 
 impl RoutingCoefficients {
@@ -33,6 +68,11 @@ impl RoutingCoefficients {
                 .iter()
                 .map(|_| array::from_fn(|_| AtomicU32::default()))
                 .collect(),
+            effects: mix
+                .routing
+                .built_ins()
+                .map(EffectCoefficients::new)
+                .collect(),
         };
         result.write(mix, None);
         result
@@ -47,6 +87,25 @@ impl RoutingCoefficients {
         }
         for (slot, bus) in mix.routing.returns.iter().enumerate() {
             self.write_return(slot, bus.mix, live);
+        }
+        for (effect, insert) in self.effects.iter().zip(mix.routing.built_ins()) {
+            effect.write(insert);
+        }
+    }
+
+    /// Replaces the given values of one effect until the next write of that effect.
+    pub fn write_effect(&self, slot: usize, values: &[(u64, f32)]) {
+        let Some(effect) = self.effects.get(slot) else {
+            return;
+        };
+        for &(address, value) in values {
+            if let Some(to) = effect
+                .effect
+                .parameter(address)
+                .and_then(|parameter| effect.values.get(parameter.index()))
+            {
+                to.store(value.to_bits(), SeqCst);
+            }
         }
     }
 
@@ -109,6 +168,15 @@ impl RoutingCoefficients {
                 self.write_return(slot, new.mix, live);
             }
         }
+        for (effect, (old, new)) in self
+            .effects
+            .iter()
+            .zip(previous.routing.built_ins().zip(next.routing.built_ins()))
+        {
+            if effect_changed(old, new) {
+                effect.write(new);
+            }
+        }
     }
 
     pub fn write_send(&self, slot: usize, mut send: Send, live: Option<(MixSlot, f32)>) {
@@ -150,6 +218,11 @@ impl RoutingCoefficients {
         let [l, r, ..] = track_coeffs(track);
         store(&self.returns[slot], [l, r]);
     }
+}
+
+/// Whether a built-in effect's controls differ. Both sides are the same device.
+pub(super) fn effect_changed(old: &Insert, new: &Insert) -> bool {
+    old.bypassed != new.bypassed || old.unit.own() != new.unit.own()
 }
 
 #[derive(Default)]
@@ -286,6 +359,11 @@ impl RoutedMix {
         for (path, coeffs) in self.sends.iter_mut().zip(&controls.routing.sends) {
             path.target = load(coeffs);
         }
+        for effect in self.graph.built_ins_mut() {
+            if let Some(coeffs) = controls.routing.effects.get(effect.slot) {
+                effect.stage(&coeffs.values, coeffs.bypassed.load(SeqCst) != 0);
+            }
+        }
         if expected != controls.sequence.load(SeqCst) {
             return self.sequence.is_some();
         }
@@ -300,6 +378,9 @@ impl RoutedMix {
             path.ramp.retarget([gain, a, b, c, d], frames);
             path.pre = pre != 0.;
             path.locked = locked != 0.;
+        }
+        for effect in self.graph.built_ins_mut() {
+            effect.sync(frames);
         }
         self.sequence = Some(expected);
         true
@@ -348,6 +429,8 @@ impl RoutedMix {
             }),
         };
         let len = mixed.len();
+        let automation_clock = block.clock;
+        let song_frame = |index: usize, latency: u64| automation_clock.frame_at(index, latency);
         mixed.fill([0.; 2]);
         for bus in &mut self.graph.returns {
             bus.samples[..len].fill([0.; 2]);
@@ -446,8 +529,12 @@ impl RoutedMix {
                         *mono = path.mono_fallback.tick([0.; 2]);
                     }
                 }
-                path.chain
-                    .process(clock, &mut stereo[..len], Some(&mut wet[..len]))?;
+                path.chain.process(
+                    clock,
+                    &mut stereo[..len],
+                    Some(&mut wet[..len]),
+                    &song_frame,
+                )?;
                 for (stereo, (mono, &wet)) in
                     stereo[..len].iter_mut().zip(mono.iter_mut().zip(&wet))
                 {
@@ -488,7 +575,7 @@ impl RoutedMix {
         }
         for (slot, bus) in self.graph.returns.iter_mut().enumerate() {
             let buffer = &mut bus.samples[..len];
-            bus.chain.process(clock, buffer, None)?;
+            bus.chain.process(clock, buffer, None, &song_frame)?;
             for (frame, &input) in buffer.iter().enumerate() {
                 let [l, r] = self.returns[slot].ramp.next();
                 let signal = [input[0] * l, input[1] * r];
@@ -496,7 +583,7 @@ impl RoutedMix {
                 add(&mut mixed[frame], bus.delay.tick(signal));
             }
         }
-        self.graph.master.process(clock, mixed, None)?;
+        self.graph.master.process(clock, mixed, None, &song_frame)?;
         let master = &mut meters.readings[meters.track_count];
         for (frame, sample) in mixed.iter_mut().enumerate() {
             let [l, r] = mixing.master.next();

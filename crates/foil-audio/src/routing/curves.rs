@@ -1,4 +1,4 @@
-//! Plays plug-in parameter curves. Everything here runs on a chain's worker or its editor thread.
+//! Shared automation snapshots and external plug-in worker events.
 
 use std::sync::{
     Arc, Mutex, PoisonError,
@@ -33,7 +33,15 @@ pub(crate) struct DeviceCurves {
 #[derive(Default)]
 pub(crate) struct CurveTable {
     revision: AtomicU64,
-    curves: Mutex<Arc<[DeviceCurves]>>,
+    curves: Mutex<Snapshots>,
+}
+
+#[derive(Default)]
+struct Snapshots {
+    current: Arc<[DeviceCurves]>,
+    // Retain every published snapshot so replacing it on the callback never frees it.
+    // Only the publishing thread reclaims snapshots after the last reader has gone.
+    issued: Vec<Arc<[DeviceCurves]>>,
 }
 
 impl CurveTable {
@@ -45,19 +53,28 @@ impl CurveTable {
 
     pub fn publish(&self, curves: &[DeviceCurves]) {
         let mut stored = self.curves.lock().unwrap_or_else(PoisonError::into_inner);
-        if **stored != *curves {
-            *stored = curves.into();
+        if *stored.current != *curves {
+            let previous = std::mem::replace(&mut stored.current, curves.into());
+            stored.issued.push(previous);
             self.revision.fetch_add(1, Release);
         }
+        stored
+            .issued
+            .retain(|snapshot| Arc::strong_count(snapshot) > 1);
     }
 
     pub fn revision(&self) -> u64 {
         self.revision.load(Acquire)
     }
 
-    fn read(&self) -> (u64, Arc<[DeviceCurves]>) {
+    pub(super) fn read(&self) -> (u64, Arc<[DeviceCurves]>) {
         let curves = self.curves.lock().unwrap_or_else(PoisonError::into_inner);
-        (self.revision(), Arc::clone(&curves))
+        (self.revision(), Arc::clone(&curves.current))
+    }
+
+    pub(super) fn try_read(&self) -> Option<(u64, Arc<[DeviceCurves]>)> {
+        let curves = self.curves.try_lock().ok()?;
+        Some((self.revision(), Arc::clone(&curves.current)))
     }
 
     /// The parameters that move, for each of `devices`.
@@ -125,7 +142,7 @@ struct Anchor {
 }
 
 impl BlockCurves {
-    /// `upstream` is the delay of the instrument that feeds this chain.
+    /// `upstream` includes all stages ahead of this run.
     pub fn new(
         table: Arc<CurveTable>,
         accepted: Arc<AtomicU64>,

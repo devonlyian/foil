@@ -53,7 +53,8 @@ pub use recording::{
 };
 pub use render::{MeterBallistics, MeterFrame, MeterReading, MeterSide, peak_db};
 pub use routing::{
-    ChainStatus, EffectFailureKind, EffectSlotState, EffectSlotStatus, PluginEditorState,
+    ChainStatus, EffectFailureKind, EffectSlotState, EffectSlotStatus, ParameterList,
+    PluginEditorState,
 };
 
 pub use foil_project::time::TICKS_PER_SECOND;

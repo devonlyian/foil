@@ -12,10 +12,15 @@ use crate::{
     render::BLOCK_FRAMES,
 };
 
+mod curves;
 mod editor;
 mod realtime;
-pub(crate) use editor::{EditorAction, EditorControl, EditorTag};
-pub use editor::{EffectFailureKind, EffectSlotState, EffectSlotStatus, PluginEditorState};
+use curves::BlockCurves;
+pub(crate) use curves::{CurveTable, DeviceCurves, compensated};
+pub(crate) use editor::{EditorAction, EditorControl, EditorTag, answer};
+pub use editor::{
+    EffectFailureKind, EffectSlotState, EffectSlotStatus, ParameterList, PluginEditorState,
+};
 pub use realtime::ChainStatus;
 pub(crate) use realtime::Fault;
 use realtime::LiveChain;
@@ -65,6 +70,18 @@ pub(crate) struct RoutingPlan {
     pub master: Vec<Insert>,
     pub returns: Vec<Return>,
     pub sends: Vec<Send>,
+    /// In device order. A graph that is already running can play others.
+    pub curves: Vec<DeviceCurves>,
+}
+
+/// What a chain needs to play its curves.
+struct ChainCurves {
+    table: Arc<CurveTable>,
+    /// The parameters it was prepared to move, for each unit.
+    driven: Vec<Arc<[u64]>>,
+    /// The delay of the instrument that feeds it.
+    upstream: usize,
+    rate_hz: u32,
 }
 
 impl RoutingPlan {
@@ -533,11 +550,13 @@ struct OfflineChain {
     generation: u64,
     reset_pending: bool,
     instrument: Option<InstrumentEvents>,
+    curves: BlockCurves,
 }
 
 impl OfflineChain {
     fn reset(&mut self) {
         self.clock = None;
+        self.curves.reset();
         self.generation = self.generation.wrapping_add(1);
         self.reset_pending = true;
         if let Some(events) = &mut self.instrument {
@@ -545,7 +564,7 @@ impl OfflineChain {
         }
     }
 
-    fn update(&mut self, clock: TransportClock) -> Result<(), crate::plugin::Error> {
+    fn update(&mut self, clock: TransportClock, frames: usize) -> Result<(), crate::plugin::Error> {
         if self.reset_pending {
             self.worker.reset(self.generation)?;
             self.reset_pending = false;
@@ -553,6 +572,7 @@ impl OfflineChain {
         if let Some(transport) = clock.update(self.clock) {
             self.worker.set_transport(Some(transport))?;
         }
+        self.worker.schedule(self.curves.block(clock, frames));
         self.clock = Some(clock);
         Ok(())
     }
@@ -576,6 +596,8 @@ pub(crate) struct Chain {
 impl Chain {
     fn prepare(
         inserts: &[Insert],
+        table: &Arc<CurveTable>,
+        upstream: usize,
         processing: Processing,
         role: ChainRole,
         budget: &mut usize,
@@ -597,6 +619,10 @@ impl Chain {
             specs.push(insert.spec());
             names.push(insert.unit.name());
             devices.push(insert.device);
+        }
+        let mut driven = table.addresses(&devices);
+        for (spec, driven) in specs.iter_mut().zip(&driven) {
+            *spec = spec.clone().driven(Arc::clone(driven));
         }
         let mut statuses = Vec::new();
         let mut latency = 0;
@@ -653,6 +679,7 @@ impl Chain {
                     devices.retain(|&device| {
                         !statuses.iter().any(|fault| fault.slot(device).is_some())
                     });
+                    driven = specs.iter().map(UnitSpec::driven_addresses).collect();
                     units = names.join(" → ").into();
                     worker = ChainWorker::prepare_cancellable(&specs, config, preparation);
                 } else if specs.is_empty() {
@@ -695,8 +722,17 @@ impl Chain {
                 Ok((mut worker, frames)) => {
                     latency = frames;
                     if offline {
+                        let curves = BlockCurves::new(
+                            Arc::clone(table),
+                            Arc::default(),
+                            &devices,
+                            worker.units(),
+                            upstream,
+                            rate_hz,
+                        );
                         Some(Processor::Offline(Box::new(OfflineChain {
                             worker,
+                            curves,
                             clock: None,
                             generation: 0,
                             reset_pending: false,
@@ -720,6 +756,12 @@ impl Chain {
                         let live = match worker.adopt(&lifetime) {
                             Ok(()) => LiveChain::new(
                                 worker,
+                                ChainCurves {
+                                    table: Arc::clone(table),
+                                    driven,
+                                    upstream,
+                                    rate_hz,
+                                },
                                 quantum,
                                 Arc::clone(&fault),
                                 lifetime,
@@ -824,7 +866,7 @@ impl Chain {
             Some(Processor::Offline(offline)) => {
                 let mut out = [[0.; 2]; BLOCK_FRAMES];
                 let render = (|| {
-                    offline.update(clock)?;
+                    offline.update(clock, block.len())?;
                     offline.worker.process(
                         offline.generation,
                         clock.sample,
@@ -861,7 +903,7 @@ impl Chain {
                     if events.len() > MAX_INSTRUMENT_EVENTS {
                         return Err(crate::plugin::Error::Invalid(INSTRUMENT_OVERFLOW));
                     }
-                    offline.update(clock)?;
+                    offline.update(clock, frames)?;
                     let events = offline
                         .instrument
                         .as_mut()
@@ -940,8 +982,10 @@ pub(crate) struct Graph {
 }
 
 impl Graph {
+    /// Plays the curves of `table`, whatever they are by then, not those of `plan`.
     pub fn prepare(
         plan: &RoutingPlan,
+        table: &Arc<CurveTable>,
         processing: Processing,
         preparation: &Cancellation,
     ) -> Result<Option<Box<Self>>, String> {
@@ -954,8 +998,16 @@ impl Graph {
         // Bound all compensation and fallback lines together, not per plug-in.
         let mut budget = 256 * 1024 * 1024 / size_of::<[f32; 2]>();
         let direct = processing.direct;
-        let mut prepare = |inserts: &[Insert], role| {
-            Chain::prepare(inserts, processing, role, &mut budget, preparation)
+        let mut prepare = |inserts: &[Insert], upstream, role| {
+            Chain::prepare(
+                inserts,
+                table,
+                upstream,
+                processing,
+                role,
+                &mut budget,
+                preparation,
+            )
         };
         let mut sources = Vec::with_capacity(plan.sources.len());
         let mut summed = 0;
@@ -964,12 +1016,12 @@ impl Graph {
                 .instruments
                 .get(slot)
                 .and_then(Option::as_ref)
-                .map(|unit| prepare(std::slice::from_ref(unit), ChainRole::Instrument))
+                .map(|unit| prepare(std::slice::from_ref(unit), 0, ChainRole::Instrument))
                 .transpose()?;
-            let chain = prepare(chain, ChainRole::Insert)?;
             let instrument_latency = instrument
                 .as_ref()
                 .map_or(0, |instrument| instrument.latency);
+            let chain = prepare(chain, instrument_latency, ChainRole::Insert)?;
             let latency = chain
                 .latency
                 .checked_add(instrument_latency)
@@ -990,9 +1042,9 @@ impl Graph {
         let return_chains = plan
             .returns
             .iter()
-            .map(|bus| prepare(&bus.chain, ChainRole::Return))
+            .map(|bus| prepare(&bus.chain, 0, ChainRole::Return))
             .collect::<Result<Vec<_>, _>>()?;
-        let master = prepare(&plan.master, ChainRole::Insert)?;
+        let master = prepare(&plan.master, 0, ChainRole::Insert)?;
         let mut arrivals = vec![0; return_chains.len()];
         for send in &plan.sends {
             arrivals[send.target] = arrivals[send.target].max(sources[send.source].latency);
@@ -1164,9 +1216,14 @@ mod instrument_tests {
             ..RoutingPlan::default()
         };
         let cancel = Cancellation::default();
-        let mut live = Graph::prepare(&plan, Processing::live(48_000, 256, true), &cancel)
-            .unwrap()
-            .unwrap();
+        let mut live = Graph::prepare(
+            &plan,
+            &Arc::default(),
+            Processing::live(48_000, 256, true),
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
         let status = live.faults().find_map(|fault| fault.slot(device)).unwrap();
         assert_eq!(status.state, EffectSlotState::Failed);
         assert_eq!(status.failure, Some(EffectFailureKind::Unavailable));
@@ -1196,7 +1253,7 @@ mod instrument_tests {
             .unwrap();
         assert_eq!(samples, [[0.5, -0.5]; 64]);
 
-        let error = Graph::prepare(&plan, Processing::offline(48_000), &cancel)
+        let error = Graph::prepare(&plan, &Arc::default(), Processing::offline(48_000), &cancel)
             .err()
             .unwrap();
         assert!(error.contains("Test instrument"), "{error}");

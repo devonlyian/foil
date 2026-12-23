@@ -23,7 +23,7 @@ const PARAMETER_BYTES: usize = 24;
 pub(super) const MAX_MIDI_EVENTS: usize = 4096;
 pub(super) const MAX_MIDI_BYTES: usize = midi_len(MAX_MIDI_EVENTS);
 /// How many values one plug-in can receive in a block.
-pub(super) const MAX_PARAMETER_EVENTS: usize = 4096;
+pub(crate) const MAX_PARAMETER_EVENTS: usize = 8192;
 
 #[derive(Serialize)]
 pub(super) struct Request<P> {

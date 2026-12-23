@@ -176,8 +176,17 @@ catalog! { "clip_edit":
         "The project can contain at most {limit} FX returns.",
         "FX 리턴은 최대 {limit}개까지 추가할 수 있습니다.";
     pub(crate) const INVALID_SEND =
-        "Sends must connect an existing source track to an existing FX return.",
-        "센드는 소스 트랙에서 FX 리턴으로만 연결할 수 있습니다.";
+        "Sends must connect an existing track or group to an existing FX return.",
+        "센드는 기존 트랙이나 그룹과 FX 리턴을 연결해야 합니다.";
+    pub(crate) const ROUTING_CYCLE =
+        "That routing would feed a channel back into itself.",
+        "이 라우팅은 채널 신호가 자기 자신으로 되돌아옵니다.";
+    pub(crate) const GROUP_LIMIT =
+        "The project can contain at most {limit} groups.",
+        "그룹은 최대 {limit}개까지 추가할 수 있습니다.";
+    pub(crate) const INVALID_OUTPUT =
+        "A channel can output only to Master or a group.",
+        "채널 출력은 마스터나 그룹만 선택할 수 있습니다.";
     pub(crate) const DUPLICATE_SEND =
         "These channels are already connected.",
         "이미 연결된 센드입니다.";
@@ -342,6 +351,9 @@ pub(crate) fn edit_error(locale: Locale, error: &foil_project::session::EditErro
         }
         EditError::AutomationLimit(limit) => return sentence!(locale, AUTOMATION_LIMIT, limit),
         EditError::ReturnLimit(limit) => return sentence!(locale, RETURN_LIMIT, limit),
+        EditError::GroupLimit(limit) => return sentence!(locale, GROUP_LIMIT, limit),
+        EditError::RoutingCycle => ROUTING_CYCLE,
+        EditError::InvalidOutput => INVALID_OUTPUT,
         EditError::CrossfadeLimit { maximum } => {
             return sentence!(
                 locale,

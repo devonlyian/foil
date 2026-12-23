@@ -657,3 +657,237 @@ fn au_instrument_rejects_noninstrument_targets_invalid_units_and_insert_commands
     let effect = session.channel(ret).unwrap().inserts()[0];
     assert!(session.bypassed(ret, effect));
 }
+
+fn audio_tracks<const N: usize>(session: &mut Session) -> [ChannelId; N] {
+    for _ in 0..N {
+        session.execute(Command::AddAudioTrack).unwrap();
+    }
+    std::array::from_fn(|ix| session.channels()[ix].id())
+}
+
+fn add_group(session: &mut Session, name: &str, members: &[ChannelId]) -> ChannelId {
+    route(
+        session,
+        RoutingOp::AddGroup {
+            name: name.into(),
+            members: members.to_vec(),
+        },
+    )
+    .unwrap();
+    session
+        .channels()
+        .iter()
+        .find(|channel| channel.name() == name)
+        .unwrap()
+        .id()
+}
+
+fn add_return(session: &mut Session, source: Option<ChannelId>) -> ChannelId {
+    route(
+        session,
+        RoutingOp::AddReturn {
+            source,
+            unit: unit(),
+        },
+    )
+    .unwrap();
+    session.channels()[session.channels().len() - 2].id()
+}
+
+fn output(session: &Session, channel: ChannelId) -> ChannelId {
+    session.channel(channel).unwrap().output()
+}
+
+fn set_output(
+    session: &mut Session,
+    channel: ChannelId,
+    output: ChannelId,
+) -> Result<(), EditError> {
+    route(session, RoutingOp::SetOutput { channel, output })
+}
+
+#[test]
+fn groups_sit_before_returns_and_take_the_members_common_output() {
+    let mut session = Session::empty();
+    let [a, b, c] = audio_tracks(&mut session);
+    let room = add_return(&mut session, Some(a));
+    let base = session.song_snapshot();
+    let drums = add_group(&mut session, "Drums", &[a, b]);
+    let order: Vec<_> = session.channels().iter().map(Channel::id).collect();
+    assert_eq!(order, [a, b, c, drums, room, ChannelId::Master]);
+    assert_eq!(output(&session, a), drums);
+    assert_eq!(output(&session, b), drums);
+    assert_eq!(output(&session, c), ChannelId::Master);
+    assert_eq!(output(&session, drums), ChannelId::Master);
+    assert_eq!(session.value(Param::Gain(drums)), Some(0.));
+    assert_eq!(session.value(Param::Pan(drums)), Some(0.));
+
+    let inner = add_group(&mut session, "Kit", &[a, b]);
+    assert_eq!(output(&session, inner), drums);
+    assert_eq!(output(&session, a), inner);
+    let mixed = add_group(&mut session, "Mixed", &[a, c]);
+    assert_eq!(output(&session, mixed), ChannelId::Master);
+
+    for _ in 0..3 {
+        session.execute(Command::Undo).unwrap();
+    }
+    assert!(base.matches(&session));
+}
+
+#[test]
+fn removing_a_group_moves_its_inputs_up() {
+    let mut session = Session::empty();
+    let [a] = audio_tracks(&mut session);
+    let inner = add_group(&mut session, "Inner", &[a]);
+    let outer = add_group(&mut session, "Outer", &[inner]);
+    let room = add_return(&mut session, Some(inner));
+    route(
+        &mut session,
+        RoutingOp::Insert {
+            channel: inner,
+            index: 0,
+            unit: unit(),
+        },
+    )
+    .unwrap();
+    let device = session.channel(inner).unwrap().inserts()[0];
+    session.execute(Command::Bypass(inner, device)).unwrap();
+    session.execute(Command::Mute(inner)).unwrap();
+    session.execute(Command::Solo(inner)).unwrap();
+    session
+        .execute(Command::Set(Param::Gain(inner), -3.))
+        .unwrap();
+    let curve = AutomationPoint::new(0, -6., Interpolation::Linear);
+    let edit = AutomationEdit::new(&session, Param::Gain(inner), AutomationOp::Insert(curve));
+    session.execute(Command::Automation(edit)).unwrap();
+    let grouped = session.song_snapshot();
+
+    route(&mut session, RoutingOp::RemoveGroup(inner)).unwrap();
+    assert!(session.channel(inner).is_none());
+    assert_eq!(output(&session, a), outer);
+    assert_eq!(session.value(Param::Gain(inner)), None);
+    assert_eq!(session.value(Param::Send(inner, room)), None);
+    assert!(session.send_mode(inner, room).is_none());
+    assert!(session.envelope(Param::Gain(inner)).is_none());
+    assert!(session.plugin_state(device).is_none());
+    assert!(!session.muted(inner) && !session.solo(inner) && !session.bypassed(inner, device));
+    session.execute(Command::Undo).unwrap();
+    assert!(grouped.matches(&session));
+}
+
+#[test]
+fn routing_that_would_feed_back_is_refused_without_an_edit() {
+    let mut session = Session::empty();
+    let [t] = audio_tracks(&mut session);
+    let inner = add_group(&mut session, "Inner", &[t]);
+    let outer = add_group(&mut session, "Outer", &[inner]);
+    let room = add_return(&mut session, None);
+    set_output(&mut session, room, inner).unwrap();
+    let base = session.song_snapshot();
+    let stamp = (session.revision(), session.history().head());
+    for op in [
+        RoutingOp::SetOutput {
+            channel: outer,
+            output: inner,
+        },
+        RoutingOp::SetOutput {
+            channel: inner,
+            output: inner,
+        },
+        RoutingOp::Connect {
+            source: outer,
+            target: room,
+        },
+        RoutingOp::Connect {
+            source: inner,
+            target: room,
+        },
+    ] {
+        assert_eq!(route(&mut session, op), Err(EditError::RoutingCycle));
+    }
+    assert!(base.matches(&session));
+    assert_eq!(stamp, (session.revision(), session.history().head()));
+    assert!(session.can_route(t, outer));
+    assert!(!session.can_route(outer, inner));
+    assert!(session.can_route(outer, ChannelId::Master));
+    assert!(!session.can_route(ChannelId::Master, outer));
+}
+
+#[test]
+fn group_edits_reject_bad_names_outputs_members_and_limits() {
+    let mut session = Session::empty();
+    let [a] = audio_tracks(&mut session);
+    let room = add_return(&mut session, None);
+    let add = |name: &str, members: Vec<ChannelId>| RoutingOp::AddGroup {
+        name: name.into(),
+        members,
+    };
+    for (op, error) in [
+        (add("", vec![a]), EditError::Invalid),
+        (add(" A", vec![a]), EditError::Invalid),
+        (add("A", vec![a, a]), EditError::Invalid),
+        (
+            add("A", vec![ChannelId::Master]),
+            EditError::RoutingChannel(ChannelId::Master),
+        ),
+        (RoutingOp::RemoveGroup(a), EditError::RoutingChannel(a)),
+    ] {
+        assert_eq!(route(&mut session, op), Err(error));
+    }
+    for output in [room, ChannelId::Group(Uuid::new_v4())] {
+        assert_eq!(
+            set_output(&mut session, a, output),
+            Err(EditError::InvalidOutput)
+        );
+    }
+    assert_eq!(
+        set_output(&mut session, ChannelId::Master, ChannelId::Master),
+        Err(EditError::InvalidOutput)
+    );
+
+    let group = add_group(&mut session, "Group", &[]);
+    let revision = session.revision();
+    set_output(&mut session, a, ChannelId::Master).unwrap();
+    route(
+        &mut session,
+        RoutingOp::RenameGroup {
+            channel: group,
+            name: "Group".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(session.revision(), revision);
+    for _ in 1..MAX_GROUPS {
+        route(&mut session, add("Group", Vec::new())).unwrap();
+    }
+    assert_eq!(
+        route(&mut session, add("Group", Vec::new())),
+        Err(EditError::GroupLimit(64))
+    );
+}
+
+#[test]
+fn solo_follows_the_output_path_and_never_silences_groups() {
+    let mut session = Session::empty();
+    let [a, b] = audio_tracks(&mut session);
+    let inner = add_group(&mut session, "Inner", &[a]);
+    let outer = add_group(&mut session, "Outer", &[inner]);
+    let room = add_return(&mut session, None);
+
+    session.execute(Command::Solo(outer)).unwrap();
+    assert!(session.any_source_solo());
+    assert!(session.is_audible(a));
+    assert!(!session.is_audible(b));
+    assert!(session.is_audible(inner));
+    assert!(session.is_audible(room));
+    session.execute(Command::Mute(outer)).unwrap();
+    assert!(!session.is_audible(a));
+    assert!(session.source_audible(a));
+    session.execute(Command::Mute(outer)).unwrap();
+
+    session.execute(Command::ClearSolo).unwrap();
+    assert!(!session.solo(outer));
+    session.execute(Command::Solo(a)).unwrap();
+    assert!(session.is_audible(a) && session.is_audible(inner) && session.is_audible(outer));
+    assert!(!session.is_audible(b));
+}

@@ -1,4 +1,8 @@
-use std::{fmt, str::FromStr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    str::FromStr,
+};
 
 use super::{
     effects::{BuiltInEffect, EffectParameter},
@@ -6,6 +10,7 @@ use super::{
 };
 
 pub const MAX_FX_RETURNS: usize = MAX_SOURCE_TRACKS;
+pub const MAX_GROUPS: usize = 64;
 /// The finite stored endpoint of an FX send. This value represents silence, not −96 dB of gain.
 pub const SEND_SILENCE_DB: f32 = -96.;
 // Leave room within the project size limit for Base64 expansion and the rest of the document.
@@ -379,6 +384,20 @@ pub enum RoutingOp {
         pre_fader: bool,
         pan_locked: bool,
     },
+    AddGroup {
+        name: Arc<str>,
+        /// The channels that play into the new group.
+        members: Vec<ChannelId>,
+    },
+    RemoveGroup(ChannelId),
+    RenameGroup {
+        channel: ChannelId,
+        name: Arc<str>,
+    },
+    SetOutput {
+        channel: ChannelId,
+        output: ChannelId,
+    },
 }
 
 #[derive(Clone)]
@@ -420,6 +439,10 @@ pub enum RoutingAction {
     Connect,
     Disconnect,
     SendMode,
+    AddGroup,
+    RemoveGroup,
+    RenameGroup,
+    SetOutput,
 }
 
 impl From<&RoutingOp> for RoutingAction {
@@ -435,6 +458,10 @@ impl From<&RoutingOp> for RoutingAction {
             RoutingOp::Connect { .. } => Self::Connect,
             RoutingOp::Disconnect { .. } => Self::Disconnect,
             RoutingOp::SendMode { .. } => Self::SendMode,
+            RoutingOp::AddGroup { .. } => Self::AddGroup,
+            RoutingOp::RemoveGroup(_) => Self::RemoveGroup,
+            RoutingOp::RenameGroup { .. } => Self::RenameGroup,
+            RoutingOp::SetOutput { .. } => Self::SetOutput,
         }
     }
 }
@@ -532,6 +559,17 @@ impl Mix {
         self.values.remove(&Param::SendPan(source, target));
         self.send_modes.remove(&(source, target));
     }
+
+    /// Drops the plug-ins of a removed channel with their curves and bypass flags.
+    fn remove_inserts(&mut self, channel: ChannelId, inserts: &[DeviceId]) {
+        for &device in inserts {
+            if let DeviceId::Plugin(id) = device {
+                self.units.remove(&id);
+                self.take_device_curves(id);
+            }
+            self.bypassed.remove(&(channel, device));
+        }
+    }
 }
 
 impl Channel {
@@ -554,10 +592,80 @@ impl Channel {
 pub(super) fn next_id(channels: &[Channel], mix: &Mix) -> Uuid {
     loop {
         let id = Uuid::new_v4();
-        if !mix.units.contains_key(&id) && !channels.iter().any(|row| row.id == ChannelId::Fx(id)) {
+        if !mix.units.contains_key(&id)
+            && !channels.iter().any(
+                |row| matches!(row.id, ChannelId::Fx(used) | ChannelId::Group(used) if used == id),
+            )
+        {
             return id;
         }
     }
+}
+
+/// The connections audio follows from one channel to another.
+fn route_edges(channels: &[Channel]) -> impl Iterator<Item = (ChannelId, ChannelId)> {
+    channels
+        .iter()
+        .filter(|channel| channel.id != ChannelId::Master)
+        .flat_map(|channel| {
+            std::iter::once(channel.output)
+                .chain(channel.sends.iter().map(|&(target, _)| target))
+                .map(|target| (channel.id, target))
+        })
+}
+
+fn adjacency(channels: &[Channel]) -> BTreeMap<ChannelId, Vec<ChannelId>> {
+    let mut next = BTreeMap::<_, Vec<_>>::new();
+    for (from, to) in route_edges(channels) {
+        next.entry(from).or_default().push(to);
+    }
+    next
+}
+
+/// Whether audio leaving `from` arrives at `to`.
+fn reaches(channels: &[Channel], from: ChannelId, to: ChannelId) -> bool {
+    let next = adjacency(channels);
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![from];
+    while let Some(id) = pending.pop() {
+        if id == to {
+            return true;
+        }
+        if seen.insert(id) {
+            pending.extend(next.get(&id).into_iter().flatten());
+        }
+    }
+    false
+}
+
+/// Whether some connection leads back to where it came from.
+pub(super) fn has_route_cycle(channels: &[Channel]) -> bool {
+    fn visit(
+        id: ChannelId,
+        next: &BTreeMap<ChannelId, Vec<ChannelId>>,
+        done: &mut BTreeSet<ChannelId>,
+        path: &mut BTreeSet<ChannelId>,
+    ) -> bool {
+        if done.contains(&id) {
+            return false;
+        }
+        if !path.insert(id) {
+            return true;
+        }
+        let cycle = next
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .any(|&to| visit(to, next, done, path));
+        path.remove(&id);
+        done.insert(id);
+        cycle
+    }
+    let next = adjacency(channels);
+    let (mut done, mut path) = (BTreeSet::new(), BTreeSet::new());
+    channels
+        .iter()
+        .any(|channel| visit(channel.id, &next, &mut done, &mut path))
 }
 
 impl RoutingState {
@@ -585,7 +693,7 @@ impl RoutingState {
     }
 
     fn source_index(&self, source: ChannelId) -> Result<usize, EditError> {
-        if !matches!(source, ChannelId::Track(_)) {
+        if !source.can_send() {
             return Err(EditError::InvalidSend);
         }
         self.channel_index(source)
@@ -628,6 +736,11 @@ impl Session {
 
     pub fn send_mode(&self, source: ChannelId, target: ChannelId) -> Option<SendMode> {
         self.mix.send_mode(source, target)
+    }
+
+    /// Whether audio can be connected from `from` to `to` without feeding back into itself.
+    pub fn can_route(&self, from: ChannelId, to: ChannelId) -> bool {
+        from != to && !reaches(&self.channels, to, from)
     }
 
     pub(super) fn prepare_routing(
@@ -793,7 +906,11 @@ impl Session {
                 let source_ix = source
                     .map(|source| after.source_index(source))
                     .transpose()?;
-                let return_count = self.channels.len() - self.source_count() - 1;
+                let return_count = self
+                    .channels
+                    .iter()
+                    .filter(|row| matches!(row.id, ChannelId::Fx(_)))
+                    .count();
                 if return_count >= MAX_FX_RETURNS {
                     return Err(EditError::ReturnLimit(MAX_FX_RETURNS));
                 }
@@ -819,15 +936,10 @@ impl Session {
                 let channels = Arc::make_mut(&mut after.channels);
                 let removed = channels.remove(index);
                 let mix = Arc::make_mut(&mut after.mix);
-                for device in removed.inserts.iter().copied() {
-                    if let DeviceId::Plugin(id) = device {
-                        mix.units.remove(&id);
-                    }
-                    mix.bypassed.remove(&(channel, device));
-                }
+                mix.remove_inserts(channel, &removed.inserts);
                 for source in channels
                     .iter_mut()
-                    .take_while(|source| source.id.is_source())
+                    .take_while(|source| source.id.can_send())
                 {
                     if mix.send_mode(source.id, channel).is_some() {
                         source.remove_send(channel);
@@ -843,6 +955,9 @@ impl Session {
                 let source_ix = after.route_source(source, target)?;
                 if self.send_mode(source, target).is_some() {
                     return Err(EditError::DuplicateSend);
+                }
+                if !self.can_route(source, target) {
+                    return Err(EditError::RoutingCycle);
                 }
                 after.connect(source_ix, target);
                 (source, None, Some(target))
@@ -878,6 +993,102 @@ impl Session {
                     .send_modes
                     .insert((source, target), mode);
                 (source, None, Some(target))
+            }
+            RoutingOp::AddGroup { name, members } => {
+                if !versions::valid_name(&name) {
+                    return Err(EditError::Invalid);
+                }
+                let groups = self.channels.iter().filter(|row| row.id.is_group()).count();
+                if groups >= MAX_GROUPS {
+                    return Err(EditError::GroupLimit(MAX_GROUPS));
+                }
+                // The group goes where its members already played, if they agree.
+                let mut common = None;
+                for (ix, &member) in members.iter().enumerate() {
+                    let row = self
+                        .channel(member)
+                        .filter(|_| member != ChannelId::Master)
+                        .ok_or(EditError::RoutingChannel(member))?;
+                    if members[..ix].contains(&member) {
+                        return Err(EditError::Invalid);
+                    }
+                    if *common.get_or_insert(row.output) != row.output {
+                        common = Some(ChannelId::Master);
+                    }
+                }
+                let id = ChannelId::Group(next_id(&after.channels, &after.mix));
+                let channels = Arc::make_mut(&mut after.channels);
+                for row in channels.iter_mut() {
+                    if members.contains(&row.id) {
+                        row.output = id;
+                    }
+                }
+                let index = channels
+                    .iter()
+                    .take_while(|row| row.id.is_source() || row.id.is_group())
+                    .count();
+                let mut group = Channel::plain(id, name);
+                group.output = common.unwrap_or(ChannelId::Master);
+                channels.insert(index, group);
+                let mix = Arc::make_mut(&mut after.mix);
+                mix.values.insert(Param::Gain(id), 0.);
+                mix.values.insert(Param::Pan(id), 0.);
+                (id, None, None)
+            }
+            RoutingOp::RemoveGroup(channel) => {
+                if !channel.is_group() {
+                    return Err(EditError::RoutingChannel(channel));
+                }
+                let index = after.channel_index(channel)?;
+                let channels = Arc::make_mut(&mut after.channels);
+                let removed = channels.remove(index);
+                for row in channels.iter_mut() {
+                    if row.output == channel {
+                        row.output = removed.output;
+                    }
+                }
+                let mix = Arc::make_mut(&mut after.mix);
+                mix.remove_inserts(channel, &removed.inserts);
+                for &(target, _) in removed.sends.iter() {
+                    mix.remove_send(channel, target);
+                }
+                mix.muted.remove(&channel);
+                mix.solo.remove(&channel);
+                for param in [Param::Gain(channel), Param::Pan(channel)] {
+                    mix.values.remove(&param);
+                    mix.envelopes.remove(&param);
+                }
+                (channel, None, None)
+            }
+            RoutingOp::RenameGroup { channel, name } => {
+                if !channel.is_group() {
+                    return Err(EditError::RoutingChannel(channel));
+                }
+                let index = after.channel_index(channel)?;
+                if !versions::valid_name(&name) {
+                    return Err(EditError::Invalid);
+                }
+                if self.channels[index].name == name {
+                    return Ok(None);
+                }
+                Arc::make_mut(&mut after.channels)[index].name = name;
+                (channel, None, None)
+            }
+            RoutingOp::SetOutput { channel, output } => {
+                let index = after.channel_index(channel)?;
+                let valid = output == ChannelId::Master
+                    || output.is_group() && self.channel(output).is_some();
+                if channel == ChannelId::Master || !valid {
+                    return Err(EditError::InvalidOutput);
+                }
+                if self.channels[index].output == output {
+                    return Ok(None);
+                }
+                if output.is_group() && !self.can_route(channel, output) {
+                    return Err(EditError::RoutingCycle);
+                }
+                Arc::make_mut(&mut after.channels)[index].output = output;
+                (channel, None, Some(output))
             }
         };
         Ok(Some(RoutingDelta {

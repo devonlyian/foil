@@ -115,11 +115,14 @@ fn channel(
             ChannelId::Reverb => "Reverb",
             ChannelId::Delay => "Delay",
             ChannelId::Master => "Master",
-            ChannelId::Track(_) | ChannelId::Fx(_) => unreachable!("demo channels use fixed IDs"),
+            ChannelId::Track(_) | ChannelId::Fx(_) | ChannelId::Group(_) => {
+                unreachable!("demo channels use fixed IDs")
+            }
         }
         .into(),
         inserts: inserts.into(),
         sends: sends.into(),
+        output: ChannelId::Master,
         pan,
         gain_db,
         peak_dbfs,

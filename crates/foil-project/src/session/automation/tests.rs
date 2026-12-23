@@ -686,3 +686,45 @@ fn curves_follow_their_device_through_removal_and_preset_changes() {
     assert_eq!(session.envelope(address(synth, 7)).cloned(), curve);
     assert_eq!(session.envelope(address(effect, 7)).cloned(), effect_curve);
 }
+
+#[test]
+fn group_gain_pan_and_insert_curves_belong_to_the_group_lane() {
+    let (mut session, track) = audio_track();
+    route(
+        &mut session,
+        RoutingOp::AddReturn {
+            source: None,
+            unit: BuiltInEffect::Limiter.unit(),
+        },
+    );
+    let room = session.channels()[1].id();
+    route(
+        &mut session,
+        RoutingOp::AddGroup {
+            name: "Group".into(),
+            members: vec![track],
+        },
+    );
+    let group = session.channels()[1].id();
+    assert!(group.is_group());
+    for param in [Param::Gain(group), Param::Pan(group)] {
+        insert(&mut session, param, point(0, -6.));
+        assert_eq!(session.automation_channel(param), Some(group));
+    }
+    route(
+        &mut session,
+        RoutingOp::Insert {
+            channel: group,
+            index: 0,
+            unit: BuiltInEffect::Equalizer.unit(),
+        },
+    );
+    let DeviceId::Plugin(device) = session.channel(group).unwrap().inserts()[0] else {
+        panic!("a plug-in device")
+    };
+    let param = Param::Plugin { device, address: 0 };
+    assert_eq!(session.automation_channel(param), Some(group));
+    let op = AutomationOp::Insert(point(0, -6.));
+    let edit = AutomationEdit::new(&session, Param::Gain(room), op);
+    reject(&mut session, edit, EditError::Invalid);
+}

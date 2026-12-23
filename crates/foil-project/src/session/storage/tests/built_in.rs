@@ -10,22 +10,6 @@ const OUTPUT: u64 = 0;
 const BAND_1_STATE: u64 = 32;
 const BAND_1_FREQUENCY: u64 = 34;
 
-fn document(session: &Session) -> Value {
-    serde_json::to_value(session.to_project_file().unwrap()).unwrap()
-}
-
-fn open(doc: &Value) -> Result<Session, StorageError> {
-    serde_json::from_str::<ProjectFile>(&doc.to_string())?.open(None, |_| None)
-}
-
-fn invalid_reason(doc: &Value) -> &'static str {
-    match open(doc) {
-        Err(StorageError::Invalid(reason)) => reason,
-        Err(error) => panic!("{error}"),
-        Ok(_) => panic!("a damaged project opened"),
-    }
-}
-
 fn draw(session: &mut Session, device: DeviceId, parameter: PluginParameter, address: u64) {
     let DeviceId::Plugin(device) = device else {
         panic!("a plug-in device")

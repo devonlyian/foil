@@ -188,9 +188,8 @@ impl Envelope {
         tempo: TempoMap,
     ) -> Result<Self, EditError> {
         let supported = match param {
-            Param::Gain(ChannelId::Track(_)) | Param::Pan(ChannelId::Track(_)) => {
-                parameter.is_none()
-            }
+            Param::Gain(ChannelId::Track(_) | ChannelId::Group(_))
+            | Param::Pan(ChannelId::Track(_) | ChannelId::Group(_)) => parameter.is_none(),
             Param::Plugin { .. } => parameter.is_some(),
             _ => false,
         };
@@ -422,7 +421,7 @@ pub(super) fn automation_channel(channels: &[Channel], param: Param) -> Option<C
         }
         _ => None,
     }?;
-    matches!(track.id, ChannelId::Track(_)).then_some(track.id)
+    matches!(track.id, ChannelId::Track(_) | ChannelId::Group(_)).then_some(track.id)
 }
 
 impl Mix {

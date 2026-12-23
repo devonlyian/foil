@@ -18,7 +18,7 @@ use crate::{
     app_assets::StudioIcon,
     arrange::{FoilApp, button, column, row},
     import::import_backdrop,
-    messages::{connections, extensions, import, output, preferences as m},
+    messages::{connections, extensions, external, import, output, preferences as m},
     output::choice_button,
     theme::{Palette, palette, unit},
 };
@@ -324,6 +324,15 @@ impl FoilApp {
                                         .on_click(cx.listener(|app, _, window, cx| {
                                             app.open_extensions(window, cx)
                                         })),
+                                )
+                                .child(
+                                    button("settings-external", external::OPEN.text(cx))
+                                        .outline()
+                                        .track_focus(&self.settings.external_trigger)
+                                        .disabled(saving)
+                                        .on_click(cx.listener(|app, _, window, cx| {
+                                            app.open_external(window, cx)
+                                        })),
                                 ),
                         ),
                     )
@@ -453,6 +462,7 @@ impl FoilApp {
         let title = match &self.settings.subpage {
             Some(Subpage::Connections(_)) => connections::TITLE,
             Some(Subpage::Extensions(_)) => extensions::TITLE,
+            Some(Subpage::External) => external::TITLE,
             None => m::TITLE,
         }
         .text(cx);
@@ -480,6 +490,7 @@ impl FoilApp {
             let content = match subpage {
                 Subpage::Connections(selector) => selector.clone().into_any_element(),
                 Subpage::Extensions(page) => self.extensions_content(page, cx).into_any_element(),
+                Subpage::External => self.external_content(cx).into_any_element(),
             };
             card.child(div().flex_1().min_h_0().px(INSET).child(content))
                 .child(

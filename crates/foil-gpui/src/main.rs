@@ -8,6 +8,7 @@ mod comparison;
 mod connections;
 mod document;
 mod editor;
+mod external;
 mod import;
 mod layout;
 mod messages;
@@ -129,6 +130,7 @@ fn main() {
                         app.sweep_exports(cx);
                         app.report_missing_pack(cx);
                         app.offer_startup_recovery(window, cx);
+                        app.start_external_tools(window, cx);
                     });
                 })?;
                 anyhow::Ok(())

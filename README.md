@@ -24,7 +24,7 @@ You can write and record a song, branch it into alternative versions, ask an AI 
 ### Versions and comparison
 
 - Undo and redo for every musical edit.
-- Checkpoints and branches inside the project file. Switch between versions or restore a whole song in one step.
+- Checkpoints and branches inside the project file, drawn as a tree. Switch between versions, merge a branch or restore a whole song in one step.
 - Restore only the changes you check from a checkpoint or another branch. Listen to the result against your current mix first. Foil names anything the changes depend on before you confirm, keeps your other work, and undoes the whole restore in one step.
 - Bring chosen bars of chosen tracks from another version, even one at a different tempo. Notes keep their beats and audio keeps its length. Foil shows both ranges in bars and time before you confirm. Volume and pan automation comes along only if you ask, and never changes outside those bars.
 - Range A/B comparison of two versions, with loudness matching for fair listening.
@@ -35,12 +35,13 @@ You can write and record a song, branch it into alternative versions, ask an AI 
 - Before anything is sent, Foil shows exactly what will leave your computer: no project names, file paths, audio or credentials.
 - Proposals arrive as isolated MIDI changes. Listen to them, pick the ones you want, apply them as a single Undo step, or keep them as a branch.
 - Connect ChatGPT (Codex sign-in), OpenAI, OpenRouter, Anthropic, Gemini, any OpenAI-compatible endpoint, or local models through Ollama, LM Studio and llama.cpp. API keys and tokens are stored encrypted, with the key held in the OS keychain.
+- External AI tools on your computer can read the open song and propose edits over MCP. This is off by default and needs a token, and edits need your permission for each project. Connected tools can see track and clip names and may send them to their own AI provider; audio is never shared.
 
 ### Everyday safety
 
 - Automatic recovery of unsaved projects and interrupted recordings.
 - A Panic control that silences all output until you resume.
-- Korean and English interface, with Dark, Light and System themes.
+- Korean and English interface, with Dark, Light and System themes. Add languages and themes from local packs that run no code; see [languages and themes](docs/customization.md).
 
 ## Roadmap
 
@@ -49,7 +50,7 @@ Each milestone builds on the previous one. The [product requirements](docs/prd.m
 | Milestone | Scope | Status |
 |---|---|---|
 | **M1 · First public release** | Arrange and piano roll, built-in instrument, audio import, recording and playback, basic mixer, AI chat with MIDI tools, checkpoints and branches, range A/B comparison, WAV export, Korean/English and themes | Features in place. Remaining: verification on Windows and real audio/MIDI hardware, signed builds. |
-| **M2 · Arrangement and recording** | Automation, a multibranch version tree, Music Diff, partial apply and restore, three-way merge, external MCP, plug-in hosting (CLAP, VST3, AU) in floating windows, installable language and theme packs | In progress. Done: multitrack recording, takes and comping, volume and pan automation, AU hosting on macOS, version comparison and restoring selected changes. |
+| **M2 · Arrangement and recording** | Automation, a multibranch version tree, Music Diff, partial apply and restore, three-way merge, external MCP, plug-in hosting (CLAP, VST3, AU) in floating windows, installable language and theme packs | In progress. Done: multitrack recording, takes and comping, volume and pan automation, AU hosting on macOS, the version tree, comparison, partial restore and merging, language and theme packs, external MCP. Remaining: CLAP and VST3 hosting, automation of plug-in parameters. |
 | **M3 · Mixing and mastering** | Buses, sidechains, latency compensation, plug-in state comparison, measurement-based AI mixing, reference tracks, a mastering chain, stems, Freeze, isolated plug-in processing, extensions with commands and panels | Planned |
 | **M4 · Live and stable release** | Live sets with pinned arrangements, backing tracks and beat grids, low-latency chains, scenes, separate monitor and broadcast outputs, ASIO/WASAPI/CoreAudio verification, signed installers, published extension packages | Planned |
 

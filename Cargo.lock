@@ -2224,6 +2224,7 @@ dependencies = [
  "sha2",
  "sys-locale",
  "tempfile",
+ "uuid",
  "zip",
 ]
 

@@ -29,8 +29,10 @@ serde.workspace = true
 serde_json.workspace = true
 sys-locale.workspace = true
 tempfile.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+foil-ai = { workspace = true, features = ["test-support"] }
 foil-audio = { workspace = true, features = ["test-support"] }
 zip.workspace = true

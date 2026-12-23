@@ -168,6 +168,9 @@ catalog! { "history":
     const CLIP_COMP = "Comp take", "테이크 컴핑";
 }
 
+/// The provider recorded for edits from an external tool.
+pub(crate) const EXTERNAL_PROVIDER: &str = "mcp";
+
 pub(crate) fn version_error(error: VersionError) -> Notice {
     match error {
         VersionError::InvalidName => INVALID_NAME,
@@ -531,7 +534,14 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 label
             }
         }
-        Edit::ApprovedMidi(_) => ASSISTANT_CHANGES.in_locale(locale).into(),
+        Edit::ApprovedMidi(delta) => {
+            let author = delta.record().attribution();
+            if author.provider() == EXTERNAL_PROVIDER {
+                super::external::applied(locale, author.author())
+            } else {
+                ASSISTANT_CHANGES.in_locale(locale).into()
+            }
+        }
         Edit::AddAudioTrack(channel) => {
             sentence!(locale, ADD_AUDIO_TRACK, track = channel.name())
         }

@@ -404,8 +404,12 @@ impl FoilApp {
             })
     }
 
+    pub(crate) fn clip_selection(&self) -> Option<&Selection> {
+        self.clip_edit.as_ref()?.selection.as_ref()
+    }
+
     fn trim_target(&self) -> Option<ClipId> {
-        match self.clip_edit.as_ref()?.selection.as_ref()? {
+        match self.clip_selection()? {
             Selection::Clips(ids) if ids.len() == 1 => ids.first().copied(),
             _ => None,
         }

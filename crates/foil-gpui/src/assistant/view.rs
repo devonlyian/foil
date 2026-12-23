@@ -84,7 +84,15 @@ impl FoilApp {
         let state = &self.assistant;
         let p = palette(cx);
         let locale = Locale::get(cx);
-        let working = state.coordinator.state();
+        let external = state
+            .review
+            .as_ref()
+            .is_some_and(|review| review.client().is_some());
+        let working = if external && !state.busy() {
+            State::Review
+        } else {
+            state.coordinator.state()
+        };
         let run: SharedString = match state.publishing {
             Some(Publishing::Checkpoint) => m::WAIT_CHECKPOINT.text(cx).into(),
             Some(Publishing::Branch) => m::WAIT_BRANCH.text(cx).into(),
@@ -670,6 +678,10 @@ impl FoilApp {
         let bars = |pulse: u64| pulse / (4 * MIDI_PPQ) + 1;
         let mut results = column()
             .gap_1()
+            .when_some(review.client(), |results, client| {
+                let author = messages::external::author(locale, client);
+                results.child(status("assistant-author", author, p))
+            })
             .child(caption(
                 m::authority(
                     locale,

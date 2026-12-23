@@ -1,3 +1,4 @@
+mod external;
 mod host;
 mod review;
 mod scope;
@@ -35,6 +36,7 @@ use gpui_kit::{component::input::TextareaState, *};
 use crate::{
     arrange::FoilApp,
     connections::{ConnectionSelector, ConnectionService},
+    external::Lease,
     layout::Side,
     messages::{Notice, assistant as m},
     preferences::Preferences,
@@ -57,14 +59,32 @@ pub(crate) fn bind_keys(cx: &mut App) {
 
 #[derive(Clone)]
 struct Route {
-    id: ConnectionId,
-    lease: ConnectionGeneration,
+    authority: Authority,
     author: ApprovalAuthor,
+}
+
+/// What has to stay valid for a request to run and for its proposal to be applied.
+#[derive(Clone)]
+enum Authority {
+    Model {
+        id: ConnectionId,
+        lease: ConnectionGeneration,
+    },
+    External(Lease),
+}
+
+impl Authority {
+    fn current(&self, service: &ConnectionService) -> bool {
+        match self {
+            Self::Model { id, lease } => lease.is_current() && service.selected() == Some(*id),
+            Self::External(lease) => lease.is_current(),
+        }
+    }
 }
 
 impl Route {
     fn current(&self, service: &ConnectionService) -> bool {
-        self.lease.is_current() && service.selected() == Some(self.id)
+        self.authority.current(service)
     }
 }
 
@@ -304,8 +324,7 @@ impl AssistantState {
             .map_err(m::error)?
             .with_native_tools(catalog_model.map_or(Support::Unknown, |model| model.native_tools));
         let route = Route {
-            id,
-            lease,
+            authority: Authority::Model { id, lease },
             author: ApprovalAuthor::new("Assistant", profile.provider.as_str(), model),
         };
         Ok((connection, route))
@@ -337,6 +356,7 @@ impl FoilApp {
     }
 
     pub(crate) fn assistant_opened(&mut self, cx: &mut Context<Self>) {
+        self.clear_external_arrival();
         if !self.session.is_demo()
             && (!self.has_music_comparison() || self.assistant_owns_comparison())
             && self

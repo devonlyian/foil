@@ -231,11 +231,16 @@ impl FoilApp {
         project_stem(self.document.path.as_deref())
     }
 
+    /// The project name as shown to the user, also before it is first saved.
+    pub(crate) fn project_label(&self, cx: &App) -> String {
+        self.document.path.as_deref().map_or_else(
+            || m::UNTITLED.text(cx).to_owned(),
+            |path| project_stem(Some(path)).into_owned(),
+        )
+    }
+
     pub(crate) fn project_title(&self, cx: &App) -> String {
-        let name = self.document.path.as_deref().map_or_else(
-            || Cow::Borrowed(m::UNTITLED.text(cx)),
-            |path| project_stem(Some(path)),
-        );
+        let name = self.project_label(cx);
         m::title(
             crate::messages::Locale::get(cx),
             &name,

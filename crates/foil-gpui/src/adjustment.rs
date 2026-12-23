@@ -189,6 +189,7 @@ fn suffix(param: Param) -> &'static str {
         Param::Pan(_) | Param::SendPan(..) | Param::Plugin { .. } => "",
         Param::Effect { parameter, .. } => match parameter.spec().unit {
             "dB" => " dB",
+            "dBTP" => " dBTP",
             "Hz" => " Hz",
             "ms" => " ms",
             "%" => "%",

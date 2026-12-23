@@ -28,6 +28,9 @@ use foil_project::{
 #[path = "realtime/effects.rs"]
 mod effects;
 
+#[path = "realtime/round_trip.rs"]
+mod round_trip;
+
 #[global_allocator]
 static ALLOCATOR: CallbackAllocator = CallbackAllocator;
 

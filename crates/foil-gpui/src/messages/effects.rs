@@ -63,6 +63,9 @@ catalog! { "equalizer":
     pub(crate) const DETECTOR_LOW_CUT = "Detector low cut", "감지 로우컷";
     pub(crate) const COMPRESSION_CURVE = "Compression curve", "압축 곡선";
     pub(crate) const GAIN_REDUCTION = "Gain reduction", "게인 감쇄";
+    pub(crate) const CEILING = "Ceiling", "실링";
+    pub(crate) const INPUT_TRUE_PEAK = "Input true peak", "입력 트루 피크";
+    pub(crate) const OUTPUT_TRUE_PEAK = "Output true peak", "출력 트루 피크";
 }
 
 /// In the order of the Shape parameter's values.
@@ -92,6 +95,7 @@ pub(crate) fn parameter_name(locale: Locale, parameter: EffectParameter) -> Stri
             MIX,
             DETECTOR_LOW_CUT,
         ][parameter.address() as usize],
+        (BuiltInEffect::Limiter, _) => [GAIN, CEILING, RELEASE][parameter.address() as usize],
     };
     message.in_locale(locale).to_owned()
 }

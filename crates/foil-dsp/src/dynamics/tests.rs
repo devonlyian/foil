@@ -1,6 +1,9 @@
 use std::f64::consts::TAU;
 
+use rustfft::{FftPlanner, num_complex::Complex};
+
 use super::*;
+use crate::loudness::LoudnessMeter;
 
 const RATE: u32 = 48_000;
 
@@ -179,4 +182,284 @@ fn block_size_does_not_change_the_output() {
         }
         assert_eq!(split, whole, "block size {size}");
     }
+}
+
+const CEILING_DB: f32 = -1.0;
+
+fn amplitude(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
+}
+
+fn limiter(rate_hz: u32, gain_db: f32, ceiling_db: f32) -> Limiter {
+    let mut limiter = Limiter::new(rate_hz);
+    limiter.set(gain_db, ceiling_db, 100.0);
+    limiter
+}
+
+/// Processes `input` followed by enough silence to drain the look-ahead.
+fn limit(limiter: &mut Limiter, input: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let mut output = input.to_vec();
+    output.resize(input.len() + limiter.latency() + 64, [0.0; 2]);
+    limiter.process(&mut output);
+    output
+}
+
+/// The export meter's reading, independent of the limiter's own interpolator.
+fn true_peak_dbtp(block: &[[f32; 2]]) -> f64 {
+    let mut meter = LoudnessMeter::new(RATE).unwrap();
+    meter.add_frames(block.as_flattened()).unwrap();
+    meter.finish().unwrap().true_peak_dbtp()
+}
+
+fn sample_peak(block: &[[f32; 2]]) -> f32 {
+    block
+        .as_flattened()
+        .iter()
+        .fold(0.0, |peak, sample| peak.max(sample.abs()))
+}
+
+/// One second with 10 ms raised-cosine ends, so the onset adds no content above the signal's.
+fn faded(signal: impl Fn(usize) -> f64) -> Vec<[f32; 2]> {
+    let frames = RATE as usize;
+    let fade = frames / 100;
+    (0..frames)
+        .map(|n| {
+            let edge = n.min(frames - 1 - n).min(fade) as f64 / fade as f64;
+            let sample = (signal(n) * (0.5 - 0.5 * (edge * TAU / 2.0).cos())) as f32;
+            [sample, sample]
+        })
+        .collect()
+}
+
+fn tone(hz: f64, n: usize) -> f64 {
+    (TAU * hz * n as f64 / f64::from(RATE)).sin()
+}
+
+/// Full-scale uniform noise, the same on every run; the channels differ.
+fn white_noise(frames: usize) -> Vec<[f32; 2]> {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        ((state >> 40) as f32 / (1_u32 << 23) as f32) - 1.0
+    };
+    (0..frames).map(|_| [next(), next()]).collect()
+}
+
+/// White noise with every bin above 20 kHz removed, normalized to full scale.
+fn band_limited_noise() -> Vec<[f32; 2]> {
+    let mut noise = white_noise(RATE as usize);
+    let frames = noise.len();
+    let mut planner = FftPlanner::<f64>::new();
+    let forward = planner.plan_fft_forward(frames);
+    let inverse = planner.plan_fft_inverse(frames);
+    // Bins are 1 Hz apart at this length.
+    let cutoff = 20_000;
+    for channel in 0..2 {
+        let mut bins: Vec<_> = noise
+            .iter()
+            .map(|frame| Complex::new(f64::from(frame[channel]), 0.0))
+            .collect();
+        forward.process(&mut bins);
+        bins[cutoff + 1..frames - cutoff].fill(Complex::default());
+        inverse.process(&mut bins);
+        for (frame, bin) in noise.iter_mut().zip(bins) {
+            frame[channel] = (bin.re / frames as f64) as f32;
+        }
+    }
+    let scale = sample_peak(&noise).recip();
+    let fade = frames / 100;
+    for (n, frame) in noise.iter_mut().enumerate() {
+        let edge = n.min(frames - 1 - n).min(fade) as f32 / fade as f32;
+        *frame = frame.map(|sample| sample * scale * edge);
+    }
+    noise
+}
+
+#[test]
+fn the_limited_true_peak_stays_at_the_ceiling() {
+    let signals: [(&str, Vec<[f32; 2]>, f64); 5] = [
+        ("sine 11.3 kHz", faded(|n| tone(11_300.0, n)), 0.05),
+        (
+            "fs/4 at 45 degrees",
+            faded(|n| (TAU * (n as f64 / 4.0 + 0.125)).sin()),
+            0.05,
+        ),
+        (
+            "15.5 + 8 kHz",
+            faded(|n| 0.5 * (tone(15_500.0, n) + tone(8000.0, n))),
+            0.05,
+        ),
+        ("noise below 20 kHz", band_limited_noise(), 0.05),
+        ("square 997 Hz", faded(|n| tone(997.0, n).signum()), 0.1),
+    ];
+    for gain_db in [6.0, 12.0] {
+        for (name, input, tolerance) in &signals {
+            let output = limit(&mut limiter(RATE, gain_db, CEILING_DB), input);
+            let true_peak = true_peak_dbtp(&output);
+            let peak = sample_peak(&output);
+            eprintln!(
+                "limiter {name}, gain {gain_db} dB, ceiling {CEILING_DB} dBTP: \
+                 true peak {true_peak:.3} dBTP, sample peak {:.3} dBFS",
+                db(peak)
+            );
+            assert!(
+                true_peak <= f64::from(CEILING_DB) + tolerance,
+                "{name} at {gain_db} dB: {true_peak} dBTP"
+            );
+            assert!(
+                peak <= amplitude(CEILING_DB),
+                "{name} at {gain_db} dB: sample peak {peak}"
+            );
+            // Holding the ceiling must not come from turning the signal far down.
+            assert!(
+                true_peak >= f64::from(CEILING_DB) - 1.0,
+                "{name} at {gain_db} dB: {true_peak} dBTP"
+            );
+        }
+    }
+}
+
+#[test]
+fn hostile_input_stays_finite_and_under_the_sample_ceiling() {
+    // Full-band noise may exceed the true-peak ceiling by up to 0.9 dB from content next to
+    // Nyquist, so only its sample peak is a guarantee.
+    let noise = white_noise(RATE as usize);
+    let mut bursts = vec![[0.0; 2]; 4800];
+    for (n, frame) in bursts.iter_mut().enumerate() {
+        match n % 1000 {
+            0 => *frame = [100.0, -100.0],
+            500..600 => *frame = [(-1.0_f32).powi(n as i32), 1e-30],
+            _ => {}
+        }
+    }
+    for ceiling_db in [0.0, CEILING_DB, -24.0] {
+        for (name, input) in [("white noise", &noise), ("bursts", &bursts)] {
+            let mut limiter = limiter(RATE, 24.0, ceiling_db);
+            let output = limit(&mut limiter, input);
+            assert!(
+                output
+                    .as_flattened()
+                    .iter()
+                    .all(|sample| sample.is_finite())
+            );
+            let peak = sample_peak(&output);
+            eprintln!(
+                "limiter {name}, gain 24 dB, ceiling {ceiling_db} dBTP: \
+                 true peak {:.3} dBTP, sample peak {:.3} dBFS",
+                true_peak_dbtp(&output),
+                db(peak)
+            );
+            assert!(peak <= amplitude(ceiling_db), "{name}: {peak}");
+            assert!(limiter.take_reduction_db().is_finite());
+        }
+    }
+}
+
+#[test]
+fn the_latency_is_the_look_ahead_plus_the_interpolator() {
+    for (rate_hz, expected) in [(44_100, 99), (48_000, 107), (96_000, 203), (192_000, 395)] {
+        let mut limiter = limiter(rate_hz, 0.0, CEILING_DB);
+        assert_eq!(limiter.latency(), expected, "{rate_hz} Hz");
+        let mut block = vec![[0.0; 2]; 1024];
+        block[10] = [0.5, -0.25];
+        limiter.process(&mut block);
+        for (n, frame) in block.iter().enumerate() {
+            let want = if n == 10 + expected {
+                [0.5, -0.25]
+            } else {
+                [0.0; 2]
+            };
+            assert!(
+                (frame[0] - want[0]).abs() < 1e-6 && (frame[1] - want[1]).abs() < 1e-6,
+                "{rate_hz} Hz, frame {n}: {frame:?}"
+            );
+        }
+        assert_eq!(limiter.take_reduction_db(), 0.0);
+    }
+}
+
+#[test]
+fn both_channels_get_the_same_gain() {
+    let input: Vec<_> = sine(1000.0, 0.9, 9600)
+        .into_iter()
+        .map(|[left, _]| [0.05 * left, left])
+        .collect();
+    let mut limiter = limiter(RATE, 12.0, CEILING_DB);
+    let output = limit(&mut limiter, &input);
+    for frame in &output {
+        assert!((frame[0] - 0.05 * frame[1]).abs() < 1e-6, "{frame:?}");
+    }
+    assert!(limiter.take_reduction_db() > 6.0);
+}
+
+#[test]
+fn the_reduction_meter_is_positive_and_recovers() {
+    let input = faded(|n| tone(997.0, n));
+    let mut limiter = limiter(RATE, 6.0, CEILING_DB);
+    limit(&mut limiter, &input);
+    let reduction = limiter.take_reduction_db();
+    // 6 dB of gain on a full-scale tone, down to 0.1 dB below the ceiling.
+    let expected = 6.0 - CEILING_DB + 0.1;
+    eprintln!("limiter reduction on a 997 Hz tone: {reduction:.3} dB (expected {expected:.3})");
+    assert!(
+        (reduction - expected).abs() <= 0.1,
+        "{reduction} != {expected}"
+    );
+
+    // After two seconds of quiet input the 100 ms release has returned to unity.
+    let quiet = 0.01;
+    let mut tail = vec![[quiet, quiet]; 2 * RATE as usize];
+    limiter.process(&mut tail);
+    limiter.take_reduction_db();
+    let level = tail[tail.len() - 1][0];
+    assert!((db(level / quiet) - 6.0).abs() < 0.01, "{level}");
+}
+
+#[test]
+fn limiter_block_size_and_reset_do_not_change_the_output() {
+    let input = white_noise(4096);
+    let mut whole = input.clone();
+    limiter(RATE, 12.0, CEILING_DB).process(&mut whole);
+    for size in [1, 7, 256] {
+        let mut split = input.clone();
+        let mut limiter = limiter(RATE, 12.0, CEILING_DB);
+        for block in split.chunks_mut(size) {
+            limiter.process(block);
+        }
+        assert_eq!(split, whole, "block size {size}");
+
+        limiter.reset();
+        assert_eq!(limiter.take_reduction_db(), 0.0);
+        let mut again = input.clone();
+        limiter.process(&mut again);
+        assert_eq!(again, whole, "after reset");
+    }
+}
+
+#[test]
+fn the_true_peak_monitor_reads_between_samples_across_blocks() {
+    // Every sample of this tone is 3 dB below its crest.
+    let mut input = faded(|n| (TAU * (n as f64 / 4.0 + 0.125)).sin());
+    input.resize(input.len() + 64, [0.0; 2]);
+    let mut monitor = TruePeak::default();
+    let whole = monitor.process(&input);
+    eprintln!(
+        "true peak monitor, fs/4 at 45 degrees: {:.3} dBTP (export meter {:.3}, samples {:.3})",
+        db(whole),
+        true_peak_dbtp(&input),
+        db(sample_peak(&input))
+    );
+    assert!(db(whole).abs() <= 0.1, "{}", db(whole));
+
+    monitor.reset();
+    let split = input
+        .chunks(7)
+        .map(|block| monitor.process(block))
+        .fold(0.0, f32::max);
+    assert_eq!(split, whole);
+
+    monitor.reset();
+    assert_eq!(monitor.process(&[[0.0; 2]; 64]), 0.0);
 }

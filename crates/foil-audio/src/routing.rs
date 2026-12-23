@@ -654,7 +654,8 @@ impl Chain {
                     before,
                     processing,
                     table,
-                ));
+                    &mut budget.delay_frames,
+                )?);
                 budget.next_effect += 1;
                 inserts = rest;
                 let latency = effect.latency();

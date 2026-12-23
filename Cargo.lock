@@ -2175,6 +2175,7 @@ dependencies = [
  "cpal",
  "foil-dsp",
  "foil-project",
+ "getrandom 0.4.4",
  "midir",
  "objc2 0.6.5",
  "objc2-av-foundation",

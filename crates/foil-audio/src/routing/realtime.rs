@@ -125,9 +125,9 @@ impl Fault {
             DEADLINE => Some((
                 EffectFailureKind::Deadline,
                 Arc::from(if self.role == ChainRole::Instrument {
-                    "Audio Unit instrument missed consecutive render deadlines. Retry the instrument."
+                    "Plug-in instrument missed consecutive render deadlines. Retry the instrument."
                 } else {
-                    "Audio Unit missed consecutive render deadlines. Retry the effects chain."
+                    "Plug-in missed consecutive render deadlines. Retry the effects chain."
                 }),
             )),
             OVERFLOW => Some((
@@ -139,7 +139,7 @@ impl Fault {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .clone(),
-            _ => unreachable!("unknown Audio Unit stop code"),
+            _ => unreachable!("unknown plug-in stop code"),
         }
     }
 
@@ -262,7 +262,7 @@ impl Worker {
         if self.output.push(packet).is_err() {
             self.status.fail(
                 EffectFailureKind::Render,
-                "Audio Unit response queue lost a reusable block.".into(),
+                "Plug-in response queue lost a reusable block.".into(),
             );
             return false;
         }
@@ -305,7 +305,7 @@ impl LiveChain {
         let editor = if let Some(control) = &fault.editor {
             let connection = host
                 .take_editor()
-                .ok_or("Missing Audio Unit editor connection.")?;
+                .ok_or("Missing plug-in editor connection.")?;
             let mut editor = EditorWorker::new(Arc::clone(control), connection, host.units());
             let stop = Arc::clone(&chain.shutdown);
             let status = Arc::clone(fault);
@@ -362,7 +362,7 @@ impl LiveChain {
                         editor.thread().unpark();
                         if editor.join().is_err() {
                             return Err(format!(
-                                "Could not start Audio Unit render worker: {error}; editor worker panicked."
+                                "Could not start plug-in render worker: {error}; editor worker panicked."
                             ));
                         }
                     }
@@ -460,7 +460,7 @@ impl LiveChain {
             if Instant::now() >= deadline {
                 self.fault.fail(
                     EffectFailureKind::Timeout,
-                    "Audio Unit timed out preparing playback. Retry the device.".into(),
+                    "Plug-in timed out preparing playback. Retry the device.".into(),
                 );
                 break;
             }
@@ -646,10 +646,8 @@ impl Drop for LiveChain {
         {
             thread.thread().unpark();
             if thread.join().is_err() {
-                self.fault.fail(
-                    EffectFailureKind::Crash,
-                    "Audio Unit worker panicked.".into(),
-                );
+                self.fault
+                    .fail(EffectFailureKind::Crash, "Plug-in worker panicked.".into());
             }
         }
     }

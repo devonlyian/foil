@@ -1,24 +1,22 @@
 //! Isolated stereo plug-in hosting. Every operation, including `Drop`, can block and belongs on
 //! a control or chain worker, never on the audio callback. No plug-in code runs in the parent.
 
-use std::{collections::HashSet, slice, sync::Arc};
+use std::{collections::HashSet, ops::Range, slice, sync::Arc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use foil_project::session::routing::{AuKey, PluginKey};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 
-#[cfg(target_os = "macos")]
-#[path = "plugin/process.rs"]
-mod platform;
-#[cfg(not(target_os = "macos"))]
-#[path = "plugin/unsupported.rs"]
-mod platform;
+mod loopback;
+mod process;
+mod protocol;
+mod stream;
 
 #[cfg(feature = "test-support")]
-pub use platform::set_test_host_executable;
-pub use platform::{Cancellation, run_host};
-use platform::{Connection, EditorConnection};
+pub use process::set_test_host_executable;
+pub use process::{Cancellation, run_host};
+use process::{Connection, EditorConnection, HostKind};
 
 const MAX_CONTROL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STATE_BYTES: usize = MAX_CONTROL_BYTES / 4 * 3 - 1024;
@@ -112,7 +110,7 @@ struct UnitWire {
 
 fn encode_state(bytes: &[u8]) -> Result<String, Error> {
     if bytes.len() > MAX_STATE_BYTES {
-        return Err(Error::Invalid("Audio Unit document state is too large"));
+        return Err(Error::Invalid("Plug-in document state is too large"));
     }
     Ok(STANDARD.encode(bytes))
 }
@@ -147,9 +145,7 @@ impl ChainConfig {
 
     fn validate(self) -> Result<(), Error> {
         if self.rate_hz == 0 || !(1..=MAX_FRAMES).contains(&self.max_frames) {
-            return Err(Error::Invalid(
-                "invalid Audio Unit rate or render block size",
-            ));
+            return Err(Error::Invalid("invalid plug-in rate or render block size"));
         }
         Ok(())
     }
@@ -200,11 +196,11 @@ pub struct ParameterInfo {
     pub name: String,
     pub unit: String,
     pub unit_id: u32,
-    pub minimum: f32,
-    pub maximum: f32,
-    pub step: Option<f32>,
+    pub minimum: f64,
+    pub maximum: f64,
+    pub step: Option<f64>,
     pub writable: bool,
-    pub value: Option<f32>,
+    pub value: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -241,28 +237,44 @@ pub struct Transport {
 pub enum Error {
     #[error("Audio Units are unavailable on this platform")]
     Unavailable,
-    #[error("Audio Unit not installed: {0}")]
+    #[error("Plug-in not installed: {0}")]
     Missing(String),
-    #[error("Audio Unit version mismatch: {0}")]
+    #[error("Plug-in version mismatch: {0}")]
     VersionMismatch(String),
-    #[error("Audio Unit is awaiting authorization: {0}")]
+    #[error("Plug-in is awaiting authorization: {0}")]
     AwaitingAuthorization(String),
-    #[error("Audio Unit host did not respond within 10 seconds")]
+    #[error("Plug-in host did not respond within 10 seconds")]
     Timeout,
-    #[error("Audio Unit host crashed: {0}")]
+    #[error("Plug-in host crashed: {0}")]
     Crash(String),
-    #[error("Audio Unit host cancelled")]
+    #[error("Plug-in host cancelled")]
     Cancelled,
-    #[error("Audio Unit host disconnected: {0}")]
+    #[error("Plug-in host disconnected: {0}")]
     Disconnected(String),
-    #[error("Audio Unit host I/O failed: {0}")]
+    #[error("Plug-in host I/O failed: {0}")]
     Io(#[from] std::io::Error),
-    #[error("Invalid Audio Unit host protocol: {0}")]
+    #[error("Invalid plug-in host protocol: {0}")]
     Protocol(&'static str),
     #[error("{0}")]
     Invalid(&'static str),
-    #[error("Audio Unit failed: {detail}")]
+    #[error("Plug-in failed: {detail}")]
     Unit { unit: Option<usize>, detail: String },
+}
+
+impl Error {
+    /// A host numbers its own units from zero; `first` is the first one's place in the chain.
+    fn in_chain(self, first: usize) -> Self {
+        match self {
+            Self::Unit {
+                unit: Some(unit),
+                detail,
+            } => Self::Unit {
+                unit: Some(first + unit),
+                detail,
+            },
+            other => other,
+        }
+    }
 }
 
 pub fn enumerate() -> Result<Vec<PluginInfo>, Error> {
@@ -281,7 +293,7 @@ fn enumerate_inner(
     op: &'static str,
     cancel: Option<&Cancellation>,
 ) -> Result<Vec<PluginInfo>, Error> {
-    let mut connection = Connection::spawn(0, cancel, false)?;
+    let mut connection = Connection::spawn(HostKind::AudioUnit, 0, cancel, false)?;
     let components: Vec<ComponentWire> = connection.request(op, ())?;
     connection.close()?;
     Ok(components.into_iter().map(PluginInfo::from).collect())
@@ -311,14 +323,14 @@ fn validate_units(units: &[UnitSpec]) -> Result<bool, Error> {
         if !unit.key.is_valid() {
             return Err(Error::Unit {
                 unit: Some(index),
-                detail: "Invalid Audio Unit description, version, or state".into(),
+                detail: "Invalid plug-in description, version, or state".into(),
             });
         }
         instrument |= unit.key.is_instrument();
     }
     if instrument && units.len() != 1 {
         return Err(Error::Invalid(
-            "An Audio Unit instrument must be prepared on its own",
+            "A plug-in instrument must be prepared on its own",
         ));
     }
     Ok(instrument)
@@ -331,14 +343,12 @@ fn probe_inner(
 ) -> Result<UnitInfo, Error> {
     config.validate()?;
     let instrument = validate_units(slice::from_ref(unit))?;
-    let mut connection = Connection::spawn(0, cancel, instrument)?;
-    let info: UnitInfo = connection.request(
-        "probe",
-        Preparation {
-            config,
-            units: vec![unit.wire()?],
-        },
-    )?;
+    let preparation = Preparation {
+        config,
+        units: vec![unit.wire()?],
+    };
+    let mut connection = Connection::spawn(HostKind::of(&unit.key), 0, cancel, instrument)?;
+    let info: UnitInfo = connection.request("probe", preparation)?;
     info.validate()?;
     connection.close()?;
     Ok(info)
@@ -359,9 +369,17 @@ enum WorkerMode {
     InstrumentPresets,
 }
 
+/// Neighbouring units of one format, which share a host process.
+struct Segment {
+    connection: Connection,
+    units: Range<usize>,
+}
+
 pub struct ChainWorker {
     mode: WorkerMode,
-    connection: Connection,
+    segments: Vec<Segment>,
+    /// The signal between two segments. Empty when one process renders the whole chain.
+    between: Vec<f32>,
     editor: Option<ChainEditor>,
     units: Vec<UnitInfo>,
     max_frames: u32,
@@ -389,31 +407,52 @@ impl ChainWorker {
     ) -> Result<Self, Error> {
         config.validate()?;
         let instrument = validate_units(units)?;
-        let mut connection = Connection::spawn(config.max_frames, cancel, instrument)?;
-        let infos: Vec<UnitInfo> = connection.request(
-            "prepare",
-            Preparation {
+        let mut segments = Vec::new();
+        let mut editors = Vec::new();
+        let mut infos = Vec::with_capacity(units.len());
+        for group in units.chunk_by(|a, b| HostKind::of(&a.key) == HostKind::of(&b.key)) {
+            let range = infos.len()..infos.len() + group.len();
+            let preparation = Preparation {
                 config,
-                units: units.iter().map(UnitSpec::wire).collect::<Result<_, _>>()?,
-            },
-        )?;
-        if infos.len() != units.len() {
-            return Err(Error::Protocol("unit count changed during preparation"));
+                units: group.iter().map(UnitSpec::wire).collect::<Result<_, _>>()?,
+            };
+            let host = HostKind::of(&group[0].key);
+            let mut connection = Connection::spawn(host, config.max_frames, cancel, instrument)?;
+            let prepared: Vec<UnitInfo> = connection
+                .request("prepare", preparation)
+                .map_err(|error| error.in_chain(range.start))?;
+            if prepared.len() != group.len() {
+                return Err(Error::Protocol("unit count changed during preparation"));
+            }
+            for info in &prepared {
+                info.validate()?;
+            }
+            infos.extend(prepared);
+            editors.push(EditorSegment {
+                connection: connection
+                    .take_editor()
+                    .ok_or(Error::Protocol("missing editor socket"))?,
+                units: range.clone(),
+            });
+            segments.push(Segment {
+                connection,
+                units: range,
+            });
         }
-        for info in &infos {
-            info.validate()?;
-        }
-        let editor = connection
-            .take_editor()
-            .ok_or(Error::Protocol("missing editor socket"))?;
+        let between = if segments.len() > 1 {
+            vec![0.; config.max_frames as usize * 2]
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             mode: if instrument {
                 WorkerMode::Instrument
             } else {
                 WorkerMode::Effects
             },
-            connection,
-            editor: Some(ChainEditor { connection: editor }),
+            segments,
+            between,
+            editor: Some(ChainEditor { segments: editors }),
             units: infos,
             max_frames: config.max_frames,
             generation: None,
@@ -434,19 +473,28 @@ impl ChainWorker {
         output: &mut [f32],
     ) -> Result<(), Error> {
         if !matches!(self.mode, WorkerMode::Effects) {
-            return Err(Error::Invalid(
-                "PCM input requires an Audio Unit effect chain",
-            ));
+            return Err(Error::Invalid("PCM input requires a plug-in effect chain"));
         }
         let block = self.block(generation, sequence, first_frame, output.len())?;
         if input.len() != output.len() || input.iter().any(|sample| !sample.is_finite()) {
-            return Err(Error::Invalid(
-                "invalid interleaved stereo Audio Unit block",
-            ));
+            return Err(Error::Invalid("invalid interleaved stereo plug-in block"));
         }
         self.generation = Some(generation);
         self.sequence = Some(sequence);
-        self.connection.pcm(block, input, output)
+        for (index, segment) in self.segments.iter_mut().enumerate() {
+            let input = if index == 0 {
+                input
+            } else {
+                let between = &mut self.between[..output.len()];
+                between.copy_from_slice(output);
+                between
+            };
+            segment
+                .connection
+                .pcm(block, input, output)
+                .map_err(|error| error.in_chain(segment.units.start))?;
+        }
+        Ok(())
     }
 
     /// Render an instrument block, including tails when `events` is empty.
@@ -463,11 +511,12 @@ impl ChainWorker {
             WorkerMode::Instrument | WorkerMode::InstrumentRendering
         ) {
             return Err(Error::Invalid(
-                "MIDI input requires a renderable Audio Unit instrument",
+                "MIDI input requires a renderable plug-in instrument",
             ));
         }
         let block = self.block(generation, sequence, first_frame, output.len())?;
-        let result = self.connection.midi(block, events, output);
+        // `validate_units` allows an instrument only on its own.
+        let result = self.segments[0].connection.midi(block, events, output);
         // Only local event validation returns Invalid; the host has not seen that block.
         if !matches!(result, Err(Error::Invalid(_))) {
             self.mode = WorkerMode::InstrumentRendering;
@@ -485,9 +534,7 @@ impl ChainWorker {
         samples: usize,
     ) -> Result<Block, Error> {
         if samples == 0 || !samples.is_multiple_of(2) || samples / 2 > self.max_frames as usize {
-            return Err(Error::Invalid(
-                "invalid interleaved stereo Audio Unit block",
-            ));
+            return Err(Error::Invalid("invalid interleaved stereo plug-in block"));
         }
         let frames = (samples / 2) as u32;
         if first_frame > EXACT_FRAME_LIMIT - u64::from(frames)
@@ -495,7 +542,7 @@ impl ChainWorker {
             || self.sequence.is_some_and(|previous| sequence <= previous)
         {
             return Err(Error::Invalid(
-                "invalid Audio Unit block position or generation",
+                "invalid plug-in block position or generation",
             ));
         }
         Ok(Block {
@@ -507,8 +554,12 @@ impl ChainWorker {
     }
 
     pub fn reset(&mut self, generation: u64) -> Result<(), Error> {
-        self.connection
-            .request::<(), _>("reset", json!({ "generation": generation }))?;
+        for segment in &mut self.segments {
+            segment
+                .connection
+                .request::<(), _>("reset", json!({ "generation": generation }))
+                .map_err(|error| error.in_chain(segment.units.start))?;
+        }
         self.generation = Some(generation);
         self.sequence = None;
         Ok(())
@@ -527,9 +578,15 @@ impl ChainWorker {
                     !start.is_finite() || !end.is_finite() || end <= start
                 })
         }) {
-            return Err(Error::Invalid("invalid Audio Unit musical context"));
+            return Err(Error::Invalid("invalid plug-in musical context"));
         }
-        self.connection.request("transport", transport)
+        for segment in &mut self.segments {
+            segment
+                .connection
+                .request::<(), _>("transport", transport)
+                .map_err(|error| error.in_chain(segment.units.start))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn adopt(&mut self, lifetime: &Cancellation) -> Result<(), Error> {
@@ -537,7 +594,10 @@ impl ChainWorker {
             .editor
             .as_ref()
             .ok_or(Error::Protocol("missing editor socket"))?;
-        self.connection.adopt(&editor.connection, lifetime)
+        for (segment, editor) in self.segments.iter_mut().zip(&editor.segments) {
+            segment.connection.adopt(&editor.connection, lifetime)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn take_editor(&mut self) -> Option<ChainEditor> {
@@ -552,19 +612,20 @@ impl ChainWorker {
 
     pub fn parameters(&mut self, unit: usize) -> Result<Vec<ParameterInfo>, Error> {
         self.editor()?
-            .connection
-            .request("parameter", json!({ "unit": unit }))
+            .request(unit, |unit| ("parameter", json!({ "unit": unit })))
     }
 
-    /// Set a writable parameter in its reported unit and return the value read back from the AU.
-    pub fn set_parameter(&mut self, unit: usize, address: u64, value: f32) -> Result<f32, Error> {
+    /// Set a writable parameter in its reported unit and return the value read back from it.
+    pub fn set_parameter(&mut self, unit: usize, address: u64, value: f64) -> Result<f64, Error> {
         if !value.is_finite() {
-            return Err(Error::Invalid("Audio Unit parameter must be finite"));
+            return Err(Error::Invalid("Plug-in parameter must be finite"));
         }
-        self.editor()?.connection.request(
-            "parameter",
-            json!({ "unit": unit, "address": address, "value": value }),
-        )
+        self.editor()?.request(unit, |unit| {
+            (
+                "parameter",
+                json!({ "unit": unit, "address": address, "value": value }),
+            )
+        })
     }
 
     /// List factory presets on a temporary instrument worker that has not rendered.
@@ -578,7 +639,7 @@ impl ChainWorker {
     pub fn select_factory_preset(&mut self, number: i64) -> Result<Arc<[u8]>, Error> {
         if number < 0 {
             return Err(Error::Invalid(
-                "Audio Unit factory preset number must be nonnegative",
+                "Plug-in factory preset number must be nonnegative",
             ));
         }
         self.preset_editor()?.select_factory_preset(number)
@@ -591,7 +652,7 @@ impl ChainWorker {
         ) || self.editor.is_none()
         {
             return Err(Error::Invalid(
-                "Factory presets require an Audio Unit instrument that has not rendered",
+                "Factory presets require a plug-in instrument that has not rendered",
             ));
         }
         self.mode = WorkerMode::InstrumentPresets;
@@ -601,8 +662,7 @@ impl ChainWorker {
     pub fn state(&mut self, unit: usize) -> Result<Arc<[u8]>, Error> {
         let state: String = self
             .editor()?
-            .connection
-            .request("state", json!({ "unit": unit }))?;
+            .request(unit, |unit| ("state", json!({ "unit": unit })))?;
         decode_state(&state)
     }
 
@@ -649,16 +709,20 @@ impl ChainWorker {
     /// with `next_state_event` before retrying; the connection remains available on that error.
     pub fn close(&mut self) -> Result<(), Error> {
         if let Some(editor) = &mut self.editor {
-            editor
-                .connection
-                .request::<(), _>("editor", json!({"action": "finish"}))?;
+            editor.request_all(|| ("editor", json!({ "action": "finish" })))?;
         }
-        self.connection.close()
+        let mut result = Ok(());
+        for segment in &mut self.segments {
+            result = result.and(segment.connection.close());
+        }
+        result
     }
 
-    #[cfg(all(target_os = "macos", feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn kill_host_for_test(&mut self) -> Result<(), Error> {
-        self.connection.kill_for_test()
+        self.segments
+            .iter_mut()
+            .try_for_each(|segment| segment.connection.kill_for_test())
     }
 }
 
@@ -670,82 +734,135 @@ pub(crate) enum EditorPanel {
     Closed,
 }
 
-pub(crate) struct ChainEditor {
+struct EditorSegment {
     connection: EditorConnection,
+    units: Range<usize>,
+}
+
+pub(crate) struct ChainEditor {
+    segments: Vec<EditorSegment>,
 }
 
 impl ChainEditor {
-    fn factory_presets(&mut self) -> Result<Vec<FactoryPreset>, Error> {
-        let presets: Vec<FactoryPreset> = self
+    /// Sends `message` to the host of `unit`, which it gives that host's own number.
+    fn request<T: DeserializeOwned, P: Serialize>(
+        &mut self,
+        unit: usize,
+        message: impl FnOnce(usize) -> (&'static str, P),
+    ) -> Result<T, Error> {
+        let segment = self
+            .segments
+            .iter_mut()
+            .find(|segment| segment.units.contains(&unit))
+            .ok_or(Error::Invalid("unknown unit"))?;
+        let (op, args) = message(unit - segment.units.start);
+        segment
             .connection
-            .request("factory_presets", json!({ "unit": 0 }))?;
+            .request(op, args)
+            .map_err(|error| error.in_chain(segment.units.start))
+    }
+
+    /// Reaches every host even if one fails, then reports the first failure.
+    fn request_all<P: Serialize>(
+        &mut self,
+        message: impl Fn() -> (&'static str, P),
+    ) -> Result<(), Error> {
+        let mut result = Ok(());
+        for segment in &mut self.segments {
+            let (op, args) = message();
+            result = result.and(
+                segment
+                    .connection
+                    .request(op, args)
+                    .map_err(|error| error.in_chain(segment.units.start)),
+            );
+        }
+        result
+    }
+
+    fn factory_presets(&mut self) -> Result<Vec<FactoryPreset>, Error> {
+        let presets: Vec<FactoryPreset> =
+            self.request(0, |unit| ("factory_presets", json!({ "unit": unit })))?;
         let mut numbers = HashSet::with_capacity(presets.len());
         if presets
             .iter()
             .any(|preset| preset.number < 0 || !numbers.insert(preset.number))
         {
-            return Err(Error::Protocol("invalid Audio Unit factory preset number"));
+            return Err(Error::Protocol("invalid plug-in factory preset number"));
         }
         Ok(presets)
     }
 
     fn select_factory_preset(&mut self, number: i64) -> Result<Arc<[u8]>, Error> {
-        let state: String = self.connection.request(
-            "select_factory_preset",
-            json!({ "unit": 0, "number": number }),
-        )?;
+        let state: String = self.request(0, |unit| {
+            (
+                "select_factory_preset",
+                json!({ "unit": unit, "number": number }),
+            )
+        })?;
         if state.len() > MAX_PRESET_STATE_BYTES.div_ceil(3) * 4 {
-            return Err(Error::Protocol("oversized Audio Unit factory preset state"));
+            return Err(Error::Protocol("oversized plug-in factory preset state"));
         }
         let state = decode_state(&state)?;
         if state.is_empty() || state.len() > MAX_PRESET_STATE_BYTES {
-            return Err(Error::Protocol("invalid Audio Unit factory preset state"));
+            return Err(Error::Protocol("invalid plug-in factory preset state"));
         }
         Ok(state)
     }
 
     pub(crate) fn set_state(&mut self, unit: usize, state: &[u8]) -> Result<UnitInfo, Error> {
-        let info: UnitInfo = self.connection.request(
-            "state",
-            json!({ "unit": unit, "state": encode_state(state)? }),
-        )?;
+        let state = encode_state(state)?;
+        let info: UnitInfo = self.request(unit, |unit| {
+            ("state", json!({ "unit": unit, "state": state }))
+        })?;
         info.validate()?;
         Ok(info)
     }
 
     pub(crate) fn open_editor(&mut self, unit: usize) -> Result<(), Error> {
-        self.connection
-            .request("editor", json!({ "unit": unit, "action": "open" }))
+        self.panel_request(unit, "open")
     }
 
     pub(crate) fn panel(&mut self, unit: usize) -> Result<EditorPanel, Error> {
-        self.connection
-            .request("editor", json!({ "unit": unit, "action": "status" }))
+        self.panel_request(unit, "status")
     }
 
     pub(crate) fn close_editor(&mut self, unit: usize) -> Result<(), Error> {
-        self.connection
-            .request("editor", json!({ "unit": unit, "action": "close" }))
+        self.panel_request(unit, "close")
     }
 
     pub(crate) fn flush(&mut self) -> Result<(), Error> {
-        self.connection
-            .request("editor", json!({ "action": "flush" }))
+        self.request_all(|| ("editor", json!({ "action": "flush" })))
+    }
+
+    fn panel_request<T: DeserializeOwned>(
+        &mut self,
+        unit: usize,
+        action: &'static str,
+    ) -> Result<T, Error> {
+        self.request(unit, |unit| {
+            ("editor", json!({ "unit": unit, "action": action }))
+        })
     }
 
     pub(crate) fn next_state_event(&mut self) -> Result<Option<StateEvent>, Error> {
-        let event: Option<StateEventWire> = self
-            .connection
-            .request("editor", json!({ "action": "next" }))?;
-        event
-            .map(|event| {
+        for segment in &mut self.segments {
+            let event: Option<StateEventWire> = segment
+                .connection
+                .request("editor", json!({ "action": "next" }))
+                .map_err(|error| error.in_chain(segment.units.start))?;
+            if let Some(event) = event {
                 event.timing.validate()?;
-                Ok(StateEvent {
-                    unit: event.unit,
+                if event.unit >= segment.units.len() {
+                    return Err(Error::Protocol("unknown unit in editor event"));
+                }
+                return Ok(Some(StateEvent {
+                    unit: segment.units.start + event.unit,
                     state: decode_state(&event.state)?,
                     timing: event.timing,
-                })
-            })
-            .transpose()
+                }));
+            }
+        }
+        Ok(None)
     }
 }

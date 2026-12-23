@@ -1,21 +1,20 @@
 use std::{
     io::{self, ErrorKind},
-    net::Shutdown,
-    os::fd::OwnedFd,
-    os::unix::net::UnixStream,
     path::PathBuf,
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, ExitStatus},
     sync::{Arc, Mutex, Weak},
     thread,
     time::{Duration, Instant},
 };
 
+use foil_project::session::routing::PluginKey;
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::{Block, Error, InstrumentEvent};
-#[path = "protocol.rs"]
-mod protocol;
-use protocol::{Incoming, Request, Wire};
+use super::{
+    Block, Error, InstrumentEvent, loopback,
+    protocol::{self, Incoming, Request, Wire},
+    stream::Stream,
+};
 
 const PROTOCOL_VERSION: u32 = 3;
 const REAP_GRACE: Duration = Duration::from_millis(150);
@@ -23,7 +22,7 @@ const REAP_GRACE: Duration = Duration::from_millis(150);
 #[derive(Default)]
 struct CancelState {
     cancelled: bool,
-    sockets: Vec<Weak<UnixStream>>,
+    sockets: Vec<Weak<Stream>>,
 }
 
 /// One-shot cancellation for host operations. It also interrupts an in-flight socket read/write.
@@ -31,7 +30,7 @@ struct CancelState {
 pub struct Cancellation(Arc<Mutex<CancelState>>);
 
 impl Cancellation {
-    fn attach(&self, socket: &Arc<UnixStream>) -> Result<(), Error> {
+    fn attach(&self, socket: &Arc<Stream>) -> Result<(), Error> {
         let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
         if state.cancelled {
             return Err(Error::Cancelled);
@@ -61,11 +60,11 @@ impl Cancellation {
     }
 }
 
-fn shutdown(socket: &UnixStream) {
-    if let Err(error) = socket.shutdown(Shutdown::Both)
+fn shutdown(socket: &Stream) {
+    if let Err(error) = socket.shutdown()
         && error.kind() != ErrorKind::NotConnected
     {
-        eprintln!("Could not shut down the Audio Unit host socket: {error}");
+        eprintln!("Could not shut down the plug-in host socket: {error}");
     }
 }
 
@@ -77,13 +76,13 @@ pub fn set_test_host_executable(path: &std::path::Path) -> Result<(), crate::Aud
     let path = path.canonicalize()?;
     if !path.is_file() {
         return Err(crate::AudioError::Plan(
-            "The test Audio Unit host must be an executable file",
+            "The test plug-in host must be an executable file",
         ));
     }
     let installed = TEST_HOST.get_or_init(|| path.clone());
     if *installed != path {
         return Err(crate::AudioError::Plan(
-            "The test Audio Unit host is already configured",
+            "The test plug-in host is already configured",
         ));
     }
     Ok(())
@@ -97,11 +96,19 @@ fn host_path() -> io::Result<PathBuf> {
     std::env::current_exe()
 }
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn foil_au_run() -> i32;
 }
 
 /// Runs only in the re-executed `foil-app`, on its main thread, before desktop startup.
+#[cfg(not(target_os = "macos"))]
+pub fn run_host() -> Result<(), String> {
+    Err(Error::Unavailable.to_string())
+}
+
+/// Runs only in the re-executed `foil-app`, on its main thread, before desktop startup.
+#[cfg(target_os = "macos")]
 pub fn run_host() -> Result<(), String> {
     // The native entry point owns stdin for this process; no Rust pointers cross the boundary.
     match unsafe { foil_au_run() } {
@@ -111,8 +118,52 @@ pub fn run_host() -> Result<(), String> {
     }
 }
 
+/// The program that loads a plug-in format, and so how to reach it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostKind {
+    AudioUnit,
+    Clap,
+}
+
+impl HostKind {
+    pub(super) fn of(key: &PluginKey) -> Self {
+        match key {
+            PluginKey::AudioUnit { .. } => Self::AudioUnit,
+            PluginKey::Clap { .. } => Self::Clap,
+        }
+    }
+
+    /// Starts the host and returns its PCM and editor streams.
+    fn start(self, cancel: Option<&Cancellation>) -> Result<(Child, [Stream; 2]), Error> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::AudioUnit => {
+                use std::{
+                    os::{fd::OwnedFd, unix::net::UnixStream},
+                    process::{Command, Stdio},
+                };
+
+                let (pcm, child_pcm) = UnixStream::pair()?;
+                let (editor, child_editor) = UnixStream::pair()?;
+                let child = Command::new(host_path()?)
+                    .arg("--foil-au-host")
+                    .stdin(Stdio::from(OwnedFd::from(child_pcm)))
+                    .stdout(Stdio::from(OwnedFd::from(child_editor)))
+                    .stderr(Stdio::null())
+                    .env_clear()
+                    .current_dir("/")
+                    .spawn()?;
+                Ok((child, [Stream::Unix(pcm), Stream::Unix(editor)]))
+            }
+            #[cfg(not(target_os = "macos"))]
+            Self::AudioUnit => Err(Error::Unavailable),
+            Self::Clap => loopback::start(&host_path()?, cancel),
+        }
+    }
+}
+
 pub(super) struct Connection {
-    socket: Arc<UnixStream>,
+    socket: Arc<Stream>,
     editor: Option<EditorConnection>,
     cancellation: Option<Cancellation>,
     child: Child,
@@ -123,26 +174,16 @@ pub(super) struct Connection {
 
 impl Connection {
     pub(super) fn spawn(
+        host: HostKind,
         max_frames: u32,
         cancel: Option<&Cancellation>,
         instrument: bool,
     ) -> Result<Self, Error> {
-        let (parent, child) = UnixStream::pair()?;
-        let (editor, child_editor) = UnixStream::pair()?;
-        let socket = Arc::new(parent);
-        let editor = Arc::new(editor);
-        if let Some(cancel) = cancel {
-            cancel.attach(&socket)?;
-            cancel.attach(&editor)?;
+        if cancel.is_some_and(Cancellation::cancelled) {
+            return Err(Error::Cancelled);
         }
-        let child = Command::new(host_path()?)
-            .arg("--foil-au-host")
-            .stdin(Stdio::from(OwnedFd::from(child)))
-            .stdout(Stdio::from(OwnedFd::from(child_editor)))
-            .stderr(Stdio::null())
-            .env_clear()
-            .current_dir("/")
-            .spawn()?;
+        let (child, streams) = host.start(cancel)?;
+        let [socket, editor] = streams.map(Arc::new);
         let pcm_capacity = protocol::pcm_len(max_frames);
         let io_capacity = if instrument {
             pcm_capacity.max(protocol::MAX_MIDI_BYTES)
@@ -162,6 +203,12 @@ impl Connection {
             io_buffer: vec![0; io_capacity],
             closed: false,
         };
+        if let Some(cancel) = cancel {
+            cancel.attach(&connection.socket)?;
+            if let Some(editor) = &connection.editor {
+                cancel.attach(&editor.socket)?;
+            }
+        }
         let version: u32 = connection.request("hello", PROTOCOL_VERSION)?;
         if version != PROTOCOL_VERSION {
             return Err(Error::Protocol("incompatible host version"));
@@ -298,13 +345,10 @@ impl Connection {
                     Error::Timeout
                 } else {
                     match wait_for_exit(&mut self.child) {
-                        Ok(Some(status))
-                            if !status.success()
-                                && !(self.request_id == 1 && status.code() == Some(2)) =>
-                        {
-                            Error::Crash(status.to_string())
+                        Ok(Some(status)) => {
+                            exit_error(status, self.request_id == 1, error.to_string())
                         }
-                        Ok(_) => Error::Disconnected(error.to_string()),
+                        Ok(None) => Error::Disconnected(error.to_string()),
                         Err(wait_error) => Error::Io(wait_error),
                     }
                 }
@@ -317,7 +361,7 @@ impl Connection {
         };
         shutdown(&self.socket);
         if let Err(reap_error) = self.reap() {
-            eprintln!("Could not reap the Audio Unit host: {reap_error}");
+            eprintln!("Could not reap the plug-in host: {reap_error}");
         }
         Err(error)
     }
@@ -340,7 +384,7 @@ impl Connection {
 
 // The editor has its own ordered request stream, but never owns or reaps the PCM child.
 pub(super) struct EditorConnection {
-    socket: Arc<UnixStream>,
+    socket: Arc<Stream>,
     request_id: u64,
     closed: bool,
 }
@@ -377,7 +421,7 @@ impl EditorConnection {
 }
 
 fn request<T: DeserializeOwned, P: Serialize>(
-    socket: &UnixStream,
+    socket: &Stream,
     sequence: &mut u64,
     op: &'static str,
     args: P,
@@ -401,6 +445,15 @@ fn request<T: DeserializeOwned, P: Serialize>(
     protocol::control_response(&reply, op, request_id)
 }
 
+/// A host that refuses its first request exits with code 2, which is not a crash.
+pub(super) fn exit_error(status: ExitStatus, greeting: bool, detail: String) -> Error {
+    if status.success() || greeting && status.code() == Some(2) {
+        Error::Disconnected(detail)
+    } else {
+        Error::Crash(status.to_string())
+    }
+}
+
 fn wait_for_exit(child: &mut Child) -> io::Result<Option<ExitStatus>> {
     let deadline = Instant::now() + REAP_GRACE;
     loop {
@@ -416,7 +469,7 @@ impl Drop for Connection {
     fn drop(&mut self) {
         shutdown(&self.socket);
         if let Err(error) = self.reap() {
-            eprintln!("Could not reap the Audio Unit host: {error}");
+            eprintln!("Could not reap the plug-in host: {error}");
         }
     }
 }

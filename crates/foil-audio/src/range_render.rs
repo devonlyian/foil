@@ -45,7 +45,7 @@ impl RangeRender {
         };
         let mix = OfflineMix::new(rate_hz, &plan.mix).map_err(|error| {
             RangeError::Effects(format!(
-                "Could not prepare Audio Unit routing for frames {}–{}: {error}",
+                "Could not prepare plug-in routing for frames {}–{}: {error}",
                 frames.start, frames.end
             ))
         })?;

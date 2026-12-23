@@ -1196,13 +1196,13 @@ static GRAPH_REAPER: std::sync::LazyLock<Result<std::sync::mpsc::Sender<Retireme
                         }
                         Retirement::Drain(done) => {
                             if let Err(error) = done.send(()) {
-                                eprintln!("Could not acknowledge Audio Unit cleanup: {error}");
+                                eprintln!("Could not acknowledge plug-in cleanup: {error}");
                             }
                         }
                     }
                 }
             })
-            .map_err(|error| format!("Could not start the Audio Unit reaper: {error}"))?;
+            .map_err(|error| format!("Could not start the plug-in reaper: {error}"))?;
         Ok(send)
     });
 
@@ -1215,10 +1215,10 @@ pub(crate) fn drain_retired_graphs() -> Result<(), String> {
         .as_ref()
         .map_err(Clone::clone)?
         .send(Retirement::Drain(done))
-        .map_err(|error| format!("Could not drain retired Audio Units: {error}"))?;
+        .map_err(|error| format!("Could not drain retired plug-ins: {error}"))?;
     drained
         .recv()
-        .map_err(|error| format!("Could not finish Audio Unit cleanup: {error}"))
+        .map_err(|error| format!("Could not finish plug-in cleanup: {error}"))
 }
 
 impl Drop for EffectGraphs {
@@ -1240,7 +1240,7 @@ impl Drop for EffectGraphs {
         match GRAPH_REAPER.as_ref() {
             Ok(reaper) => {
                 if let Err(error) = reaper.send(Retirement::Graphs(retired)) {
-                    eprintln!("Could not retire Audio Units: {error}");
+                    eprintln!("Could not retire plug-ins: {error}");
                 }
             }
             Err(error) => eprintln!("{error}"),

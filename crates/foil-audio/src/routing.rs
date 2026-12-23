@@ -125,7 +125,7 @@ impl RoutingPlan {
                     Ok(seconds) if native_latency(seconds) => return Ok(false),
                     Ok(_) => Arc::from(NATIVE_LATENCY_EXCLUSION),
                     Err(error) => {
-                        format!("Native Direct could not validate this Audio Unit: {error}").into()
+                        format!("Native Direct could not validate this plug-in: {error}").into()
                     }
                 }
             };
@@ -423,7 +423,7 @@ impl TransportClock {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("Audio Unit {units} at frames {first_frame}–{end_frame}: {reason}")]
+#[error("Plug-in {units} at frames {first_frame}–{end_frame}: {reason}")]
 pub(crate) struct RenderError {
     units: Arc<str>,
     first_frame: u64,

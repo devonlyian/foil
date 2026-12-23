@@ -1,3 +1,5 @@
+use foil_project::session::effects::EffectParameter;
+
 use super::{Locale, catalog, sentence};
 
 catalog! { "adjustment":
@@ -54,6 +56,21 @@ pub(crate) fn fade_limit(locale: Locale, ms: f64) -> String {
 
 pub(crate) fn parameter(target: &str, name: &str) -> String {
     format!("{target} · {name}")
+}
+
+/// A built-in effect's value, with the typographic minus and a sign on boosts.
+pub(crate) fn effect_value(parameter: EffectParameter, value: f32, units: bool) -> String {
+    let unit = parameter.spec().unit;
+    let sign = if value < 0. {
+        "−"
+    } else if value > 0. && unit == "dB" {
+        "+"
+    } else {
+        ""
+    };
+    let gap = if units && !unit.is_empty() { " " } else { "" };
+    let unit = if units { unit } else { "" };
+    format!("{sign}{}{gap}{unit}", value.abs())
 }
 
 pub(crate) fn send(locale: Locale, target: &str) -> String {

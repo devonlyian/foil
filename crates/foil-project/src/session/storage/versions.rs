@@ -712,6 +712,14 @@ impl VersionWire {
         })
     }
 
+    pub(super) fn has_built_in(&self) -> bool {
+        self.objects.values().any(|object| match object {
+            Object::Track(track) => track.has_built_in(),
+            Object::Fx(fx) => fx.has_built_in(),
+            _ => false,
+        })
+    }
+
     pub(super) fn has_plugin_automation(&self) -> bool {
         self.objects.values().any(|object| match object {
             Object::Track(track) => track.has_plugin_automation(),

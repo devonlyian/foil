@@ -742,6 +742,7 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
                     Some(MusicValue::Instrument {
                         name: names[ix].map(|name| match units[ix] {
                             Some(unit) => match unit.key() {
+                                PluginKey::BuiltIn(_) => Arc::from(name),
                                 PluginKey::AudioUnit { version, .. } => {
                                     Arc::from(format!("{name} (v{version})"))
                                 }

@@ -32,6 +32,7 @@ use process::{Connection, EditorConnection, HostKind};
 pub(crate) use protocol::MAX_PARAMETER_EVENTS;
 pub use vst3::run_vst3_host;
 
+const NO_HOST: Error = Error::Invalid("A built-in effect has no plug-in host.");
 const MAX_CONTROL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STATE_BYTES: usize = MAX_CONTROL_BYTES / 4 * 3 - 1024;
 const MAX_PRESET_STATE_BYTES: usize = 32 * 1024 * 1024;
@@ -126,6 +127,7 @@ impl UnitSpec {
         };
         let driven = self.driven.to_vec();
         Ok(match &self.key {
+            PluginKey::BuiltIn(_) => return Err(NO_HOST),
             PluginKey::AudioUnit { component, version } => UnitWire::AudioUnit {
                 description: (*component).into(),
                 version: *version,
@@ -476,7 +478,8 @@ fn probe_inner(
         config,
         units: vec![unit.wire(cancel)?],
     };
-    let mut connection = Connection::spawn(HostKind::of(&unit.key), 0, cancel, instrument)?;
+    let host = HostKind::of(&unit.key).ok_or(NO_HOST)?;
+    let mut connection = Connection::spawn(host, 0, cancel, instrument)?;
     let info: UnitInfo = connection.request("probe", preparation)?;
     info.validate()?;
     connection.close()?;
@@ -549,7 +552,7 @@ impl ChainWorker {
                     .map(|unit| unit.wire(cancel))
                     .collect::<Result<_, _>>()?,
             };
-            let host = HostKind::of(&group[0].key);
+            let host = HostKind::of(&group[0].key).ok_or(NO_HOST)?;
             let mut connection = Connection::spawn(host, config.max_frames, cancel, instrument)?;
             let prepared: Vec<UnitInfo> = connection
                 .request("prepare", preparation)
@@ -1058,5 +1061,17 @@ impl ChainEditor {
             }
         }
         Ok(None)
+    }
+}
+
+#[test]
+fn built_ins_are_supported_without_probing_a_host() {
+    for effect in foil_project::session::effects::BuiltInEffect::ALL {
+        let unit = UnitSpec::from(&effect.unit());
+        assert!(supported(&unit.key));
+        assert!(matches!(
+            probe(&unit, ChainConfig::new(48_000, 256, false)),
+            Err(Error::Invalid("A built-in effect has no plug-in host."))
+        ));
     }
 }

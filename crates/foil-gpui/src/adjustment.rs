@@ -122,6 +122,9 @@ impl ControlId {
             Param::Plugin { device, address } => {
                 format!("{kind}-{site}-plugin-{device}-{address}")
             }
+            Param::Effect { device, parameter } => {
+                format!("{kind}-{site}-effect-{device}-{}", parameter.address())
+            }
             Param::ClipGain(c) | Param::Velocity(c) => {
                 let clip = match c {
                     ClipId::Take3 => Cow::Borrowed("take3"),
@@ -168,12 +171,21 @@ fn name(session: &Session, param: Param, cx: &App) -> Option<String> {
             session.device_name(DeviceId::Plugin(device))?,
             session.envelope(param)?.parameter()?.name(),
         ),
+        Param::Effect { device, parameter } => m::parameter(
+            session.device_name(DeviceId::Plugin(device))?,
+            parameter.description().ok()?.name(),
+        ),
     })
 }
 
 fn suffix(param: Param) -> &'static str {
     match param {
         Param::Pan(_) | Param::SendPan(..) | Param::Plugin { .. } => "",
+        Param::Effect { parameter, .. } => match parameter.spec().unit {
+            "dB" => " dB",
+            "Hz" => " Hz",
+            _ => "",
+        },
         Param::Velocity(_) => "%",
         _ => " dB",
     }
@@ -191,6 +203,7 @@ fn readout_text(param: Param, value: f32, units: bool) -> String {
                 "C".into()
             }
         }
+        Param::Effect { parameter, .. } => m::effect_value(parameter, value, units),
         _ if param.is_silent_send(value) => if units { "−∞ dB" } else { "−∞" }.into(),
         Param::Velocity(_) => format!("{value:.0}%"),
         _ => {
@@ -1200,6 +1213,14 @@ impl FoilApp {
             Param::Plugin { .. } => MusicChangeKey::Channel(
                 self.session.automation_channel(param)?,
                 ChannelProperty::Automation(param),
+            ),
+            Param::Effect { device, .. } => MusicChangeKey::Channel(
+                self.session
+                    .channels()
+                    .iter()
+                    .find(|channel| channel.inserts().contains(&DeviceId::Plugin(device)))?
+                    .id(),
+                ChannelProperty::Value(param),
             ),
             Param::ClipGain(clip) | Param::Velocity(clip) => {
                 MusicChangeKey::Clip(clip, ClipProperty::Value(param))

@@ -1099,6 +1099,7 @@ impl FoilApp {
                         .join(" · ")
                         .into()
                 }
+                PluginKey::BuiltIn(_) => (&entry.maker).into(),
             }),
             (None, Some(None)) => Some(copy::BUILT_IN.text(cx).into()),
             _ => None,

@@ -331,6 +331,7 @@ impl Entry {
             PluginKey::Clap { version, .. } | PluginKey::Vst3 { version, .. } => {
                 version.as_ref().to_owned()
             }
+            PluginKey::BuiltIn(_) => String::new(),
         };
         let stereo = if self.stereo {
             m::STEREO

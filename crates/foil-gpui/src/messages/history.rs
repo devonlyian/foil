@@ -106,6 +106,7 @@ catalog! { "history":
     const VOLUME_AUTOMATION_EDIT = "{channel} · Volume automation", "{channel} · 볼륨 자동화";
     const PAN_AUTOMATION_EDIT = "{channel} · Pan automation", "{channel} · 팬 자동화";
     const PLUGIN_AUTOMATION_EDIT = "{device}: {parameter} automation", "{device}: {parameter} 자동화";
+    const EFFECT_SETTINGS_EDIT = "{device} settings", "{device} 설정";
     const GAIN_EDIT = "{channel} gain · {value} dB", "{channel} 게인 · {value} dB";
     const PAN_EDIT = "{channel} pan · {value}", "{channel} 팬 · {value}";
     const SEND_PAN_EDIT = "{channel} → {target} · Send pan {value}", "{channel} → {target} · 센드 팬 {value}";
@@ -421,7 +422,27 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 value = format_args!("{after:.1}")
             ),
             Param::Plugin { .. } => unreachable!("only curves set plug-in parameters"),
+            Param::Effect { .. } => unreachable!("effect values have their own edit"),
         },
+        Edit::Effect(delta) => {
+            let device = device_name(session, delta.device, locale);
+            let mut changes = delta.changes();
+            let single = match (changes.next(), changes.next()) {
+                (Some((parameter, _, after)), None) => parameter
+                    .description()
+                    .ok()
+                    .map(|description| (parameter, description, after)),
+                _ => None,
+            };
+            match single {
+                Some((parameter, description, after)) => format!(
+                    "{device} · {} {}",
+                    description.name(),
+                    super::adjustment::effect_value(parameter, after, true)
+                ),
+                None => sentence!(locale, EFFECT_SETTINGS_EDIT, device),
+            }
+        }
         Edit::Toggle { switch, before } => {
             let state = if *before { STATE_OFF } else { STATE_ON }.in_locale(locale);
             match *switch {

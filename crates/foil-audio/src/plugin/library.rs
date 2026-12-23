@@ -586,6 +586,7 @@ pub fn catalogue(
 /// Whether this system can load the format of `key` at all.
 pub fn supported(key: &PluginKey) -> bool {
     match key {
+        PluginKey::BuiltIn(_) => true,
         PluginKey::AudioUnit { .. } => cfg!(target_os = "macos"),
         PluginKey::Clap { .. } | PluginKey::Vst3 { .. } => {
             cfg!(any(target_os = "macos", windows))

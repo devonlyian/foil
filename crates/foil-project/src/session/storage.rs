@@ -15,6 +15,7 @@ use uuid::{Variant, Version};
 use super::automation::{
     AutomationPoint, Envelope, Interpolation, MAX_DEVICE_CURVES, PluginParameter,
 };
+use super::effects::BuiltInEffect;
 use super::midi::{MidiCc, MidiNote, MidiTake, MidiTakeClip};
 use super::routing::{AuKey, PluginKey, Vst3Class};
 use super::versions::{Counters, SongSnapshot, VersionBook};
@@ -25,7 +26,7 @@ pub const EXTENSION: &str = "foil";
 pub const RECOVERY_EXTENSION: &str = "foil-recovery";
 pub const MEDIA_DIR: &str = "media";
 const FORMAT: &str = "foil-project";
-const FORMAT_VERSION: u32 = 10;
+const FORMAT_VERSION: u32 = 11;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const RECORDINGS_DIR: &str = "recordings";
@@ -332,6 +333,11 @@ impl TrackEntry {
         matches!(&self.instrument, Some(Some(InstrumentEntry::Vst3(_))))
     }
 
+    // An instrument is never built in, so only the curve shape that came with them can appear.
+    fn has_built_in(&self) -> bool {
+        self.device_automation.iter().any(|curve| curve.logarithmic)
+    }
+
     fn has_automation(&self) -> bool {
         self.gain_automation.is_some() || self.pan_automation.is_some()
     }
@@ -396,6 +402,9 @@ struct DeviceEnvelopeEntry {
     minimum: f64,
     maximum: f64,
     stepped: bool,
+    // Left out when false, so that the digests of older tracks stay valid.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    logarithmic: bool,
     enabled: bool,
     points: Vec<PointEntry>,
 }
@@ -416,6 +425,7 @@ impl DeviceEnvelopeEntry {
                         minimum: parameter.minimum(),
                         maximum: parameter.maximum(),
                         stepped: parameter.stepped(),
+                        logarithmic: parameter.is_logarithmic(),
                         enabled,
                         points,
                     }
@@ -447,7 +457,28 @@ impl DeviceEnvelopeEntry {
             self.minimum..self.maximum,
             self.stepped,
         )
+        .and_then(|parameter| {
+            if self.logarithmic {
+                parameter.logarithmic()
+            } else {
+                Ok(parameter)
+            }
+        })
         .map_err(|_| INVALID)?;
+        // A built-in effect says what its parameters are, so a stored curve must match.
+        if let Some(effect) = mix
+            .units
+            .get(&self.device)
+            .and_then(|unit| unit.key().built_in())
+        {
+            let described = effect
+                .parameter(self.address)
+                .filter(|parameter| parameter.spec().automatable)
+                .and_then(|parameter| parameter.description().ok());
+            if described.as_ref() != Some(&parameter) {
+                return Err(INVALID);
+            }
+        }
         let envelope = EnvelopeEntry {
             enabled: self.enabled,
             points: self.points,
@@ -581,6 +612,7 @@ impl InstrumentEntry {
                 state_base64,
                 own_values,
             }),
+            PluginKey::BuiltIn(_) => unreachable!("built-in effects are never instruments"),
         })
     }
 
@@ -1561,6 +1593,18 @@ impl ProjectWire {
         {
             return Err(StorageError::Invalid(
                 "legacy project contains VST3 plug-ins",
+            ));
+        }
+        if self.format_version < 11
+            && (self.tracks.iter().any(TrackEntry::has_built_in)
+                || self.fx.as_ref().is_some_and(FxWire::has_built_in)
+                || self
+                    .versions
+                    .as_ref()
+                    .is_some_and(VersionWire::has_built_in))
+        {
+            return Err(StorageError::Invalid(
+                "legacy project contains built-in effects",
             ));
         }
         if self.format_version == 1 {

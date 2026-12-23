@@ -1,0 +1,256 @@
+use serde_json::{Value, json};
+
+use super::*;
+use crate::session::automation::{AutomationEdit, AutomationOp};
+use crate::session::effects::BuiltInEffect;
+
+const OUTPUT: u64 = 0;
+const BAND_1_STATE: u64 = 32;
+const BAND_1_FREQUENCY: u64 = 34;
+
+fn document(session: &Session) -> Value {
+    serde_json::to_value(session.to_project_file().unwrap()).unwrap()
+}
+
+fn open(doc: &Value) -> Result<Session, StorageError> {
+    serde_json::from_str::<ProjectFile>(&doc.to_string())?.open(None, |_| None)
+}
+
+fn invalid_reason(doc: &Value) -> &'static str {
+    match open(doc) {
+        Err(StorageError::Invalid(reason)) => reason,
+        Err(error) => panic!("{error}"),
+        Ok(_) => panic!("a damaged project opened"),
+    }
+}
+
+fn draw(session: &mut Session, device: DeviceId, parameter: PluginParameter, address: u64) {
+    let DeviceId::Plugin(device) = device else {
+        panic!("a plug-in device")
+    };
+    let op = AutomationOp::Insert(AutomationPoint::new(960, 0.25, Interpolation::Linear));
+    let param = Param::Plugin { device, address };
+    let edit = AutomationEdit::plugin(session, param, Arc::new(parameter), op);
+    session.execute(Command::Automation(edit)).unwrap();
+}
+
+/// An audio track with a changed EQ and an untouched, bypassed one.
+fn song() -> (Session, ChannelId, [DeviceId; 2]) {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    for index in 0..2 {
+        apply_route(
+            &mut session,
+            RoutingOp::Insert {
+                channel: track,
+                index,
+                unit: BuiltInEffect::Equalizer.unit(),
+            },
+        );
+    }
+    let inserts = session.channel(track).unwrap().inserts();
+    let devices = [inserts[0], inserts[1]];
+    let values =
+        [(OUTPUT, -3.), (BAND_1_STATE, 1.), (BAND_1_FREQUENCY, 440.)].map(|(address, value)| {
+            let parameter = BuiltInEffect::Equalizer.parameter(address).unwrap();
+            (parameter, value)
+        });
+    session
+        .execute(Command::SetEffect {
+            device: devices[0],
+            values: values.to_vec(),
+        })
+        .unwrap();
+    session.execute(Command::Bypass(track, devices[1])).unwrap();
+    (session, track, devices)
+}
+
+fn frequency_curve() -> PluginParameter {
+    BuiltInEffect::Equalizer
+        .parameter(BAND_1_FREQUENCY)
+        .unwrap()
+        .description()
+        .unwrap()
+}
+
+#[test]
+fn built_in_effects_round_trip_and_leave_defaults_out_of_the_file() {
+    let (mut session, _, devices) = song();
+    draw(
+        &mut session,
+        devices[0],
+        frequency_curve(),
+        BAND_1_FREQUENCY,
+    );
+    let id = checkpoint(&mut session, "EQ");
+    let doc = document(&session);
+    let inserts = &doc["fx"]["inserts"];
+    assert_eq!(
+        inserts[0],
+        json!({
+            "channel": { "track": 0 },
+            "id": inserts[0]["id"],
+            "built_in": "equalizer",
+            "values": [[OUTPUT, -3.0], [BAND_1_STATE, 1.0], [BAND_1_FREQUENCY, 440.0]],
+            "bypassed": false,
+        })
+    );
+    assert_eq!(
+        inserts[1],
+        json!({
+            "channel": { "track": 0 },
+            "id": inserts[1]["id"],
+            "built_in": "equalizer",
+            "bypassed": true,
+        })
+    );
+    assert_eq!(
+        doc["tracks"][0]["device_automation"][0]["logarithmic"],
+        true
+    );
+
+    let reopened = open(&doc).unwrap();
+    assert!(session.song_snapshot().matches(&reopened));
+    for device in devices {
+        assert_eq!(reopened.plugin_state(device), session.plugin_state(device));
+    }
+    let checkpointed = reopened.versions().checkpoint(id).unwrap().song();
+    assert!(checkpointed.matches(&session));
+}
+
+#[test]
+fn a_v10_song_keeps_its_exact_records() {
+    let (mut session, ..) = restore_fx_song();
+    let (_, synth) = synth_track(&mut session, au_patch());
+    let cutoff = PluginParameter::new("Cutoff", "Hz", 20. ..20_000., false).unwrap();
+    draw(&mut session, synth, cutoff, 7);
+    checkpoint(&mut session, "Original");
+    let mut legacy = document(&session);
+    legacy["format_version"] = 10.into();
+    assert!(!legacy.to_string().contains("logarithmic"));
+
+    let folder = tempdir().unwrap();
+    let path = folder.path().join("song.foil");
+    let bytes = serde_json::to_vec_pretty(&legacy).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let opened = read_project(&path)
+        .unwrap()
+        .open(path.parent(), |_| None)
+        .unwrap();
+    let target = SaveTarget::Existing(path.clone());
+    save_project(opened.to_project_file().unwrap(), target).unwrap();
+    let backup = fs::read(folder.path().join("song.foil.v10.bak")).unwrap();
+    assert_eq!(backup, bytes);
+    let upgraded: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(upgraded["format_version"], FORMAT_VERSION);
+    // The same checkpoint digests name the same records.
+    for key in ["fx", "tracks", "versions"] {
+        assert_eq!(upgraded[key], legacy[key]);
+    }
+}
+
+#[test]
+fn older_formats_cannot_contain_built_in_effects() {
+    const REASON: &str = "legacy project contains built-in effects";
+    let (mut session, track, devices) = song();
+    let mut working = document(&session);
+    working.as_object_mut().unwrap().remove("versions");
+
+    checkpoint(&mut session, "EQ");
+    for device in devices {
+        apply_route(
+            &mut session,
+            RoutingOp::Remove {
+                channel: track,
+                device,
+            },
+        );
+    }
+    let history = document(&session);
+
+    let (mut session, ..) = restore_fx_song();
+    let (_, synth) = synth_track(&mut session, au_patch());
+    let cutoff = PluginParameter::new("Cutoff", "Hz", 20. ..20_000., false).unwrap();
+    draw(&mut session, synth, cutoff, 7);
+    checkpoint(&mut session, "Curve");
+    let mut curve = document(&session);
+    let mut curve_history = curve.clone();
+    curve.as_object_mut().unwrap().remove("versions");
+    curve["tracks"][1]["device_automation"][0]["logarithmic"] = true.into();
+    let record = curve_history["versions"]["objects"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .find(|object| !object["record"]["device_automation"].is_null())
+        .unwrap();
+    record["record"]["device_automation"][0]["logarithmic"] = true.into();
+
+    for mut doc in [working, history, curve, curve_history] {
+        doc["format_version"] = 10.into();
+        assert_eq!(invalid_reason(&doc), REASON);
+    }
+}
+
+#[test]
+fn curves_that_do_not_match_their_built_in_parameter_are_rejected() {
+    let (mut session, _, devices) = song();
+    draw(
+        &mut session,
+        devices[0],
+        frequency_curve(),
+        BAND_1_FREQUENCY,
+    );
+    let mut doc = document(&session);
+    doc.as_object_mut().unwrap().remove("versions");
+    assert!(open(&doc).is_ok());
+
+    for (field, value) in [
+        ("address", json!(31)),
+        // The band's state takes no curve.
+        ("address", json!(BAND_1_STATE)),
+        ("name", json!("Cutoff")),
+        ("maximum", json!(20_000.0)),
+        ("logarithmic", json!(false)),
+    ] {
+        let mut invalid = doc.clone();
+        invalid["tracks"][0]["device_automation"][0][field] = value;
+        assert_eq!(
+            invalid_reason(&invalid),
+            "invalid plug-in automation",
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn damaged_built_in_effects_are_rejected() {
+    let (session, ..) = song();
+    let mut doc = document(&session);
+    doc.as_object_mut().unwrap().remove("versions");
+    assert!(open(&doc).is_ok());
+
+    for (path, value) in [
+        ("built_in", json!("reverb")),
+        ("values", json!([[31, 0.0]])),
+        ("values", json!([[u64::MAX, 0.0]])),
+        ("values", json!([[OUTPUT, 1.0], [OUTPUT, 2.0]])),
+        ("values", json!([[BAND_1_FREQUENCY, 440.0], [OUTPUT, 1.0]])),
+        ("values", json!([[OUTPUT, 25.0]])),
+        ("values", json!([[BAND_1_STATE, 0.5]])),
+        ("id", doc["fx"]["inserts"][1]["id"].clone()),
+        ("channel", json!({ "track": 9 })),
+    ] {
+        let mut invalid = doc.clone();
+        invalid["fx"]["inserts"][0][path] = value;
+        assert_eq!(
+            invalid_reason(&invalid),
+            "invalid built-in effect",
+            "{path}"
+        );
+    }
+
+    // An entry has one shape: a built-in effect carries no plug-in data.
+    doc["fx"]["inserts"][0]["state_base64"] = "".into();
+    assert!(open(&doc).is_err());
+}

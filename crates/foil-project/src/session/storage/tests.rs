@@ -2395,6 +2395,7 @@ fn a_project_cannot_name_impossible_merges() {
     rejected(session);
 }
 
+mod built_in;
 mod clap;
 mod plugin_automation;
 mod vst3;

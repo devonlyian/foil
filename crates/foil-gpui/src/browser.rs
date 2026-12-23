@@ -339,6 +339,7 @@ pub(crate) fn plugin_id(key: &PluginKey) -> SharedString {
         ),
         PluginKey::Clap { id, version, .. } => format!("clap-{id}-{version}"),
         PluginKey::Vst3 { class, version, .. } => format!("vst3-{class}-{version}"),
+        PluginKey::BuiltIn(effect) => format!("foil-{}", effect.id()),
     }
     .into()
 }

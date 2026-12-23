@@ -47,6 +47,7 @@ enum InsertEntry {
     AudioUnit(UnitInsertEntry),
     Clap(ClapInsertEntry),
     Vst3(Vst3InsertEntry),
+    BuiltIn(BuiltInInsertEntry),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -91,6 +92,59 @@ struct Vst3InsertEntry {
     bypassed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     own_values: Vec<(u64, f64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BuiltInInsertEntry {
+    channel: ChannelRef,
+    id: Uuid,
+    built_in: String,
+    /// Only the settings that differ from their defaults, by ascending address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    values: Vec<(u64, f32)>,
+    bypassed: bool,
+}
+
+impl BuiltInInsertEntry {
+    fn capture(
+        channel: ChannelRef,
+        id: Uuid,
+        effect: BuiltInEffect,
+        unit: &PluginState,
+        bypassed: bool,
+    ) -> Self {
+        let values = effect
+            .parameters()
+            .zip(unit.own().iter())
+            .filter_map(|(parameter, &(address, value))| {
+                let value = value as f32;
+                (value != parameter.spec().default).then_some((address, value))
+            })
+            .collect();
+        Self {
+            channel,
+            id,
+            built_in: effect.id().to_owned(),
+            values,
+            bypassed,
+        }
+    }
+
+    fn unit(&self) -> Option<PluginState> {
+        let effect = BuiltInEffect::from_id(&self.built_in)?;
+        let unit = effect.unit();
+        let mut own = unit.own().to_vec();
+        let mut previous = None;
+        for &(address, value) in &self.values {
+            let parameter = effect.parameter(address)?;
+            if previous.replace(address) >= Some(address) || !parameter.accepts(value) {
+                return None;
+            }
+            own[parameter.index()].1 = f64::from(value);
+        }
+        Some(unit.with_own(own.into()))
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -193,9 +247,16 @@ impl FxWire {
                     unreachable!("project insert ID")
                 };
                 let unit = song.plugin_state(device).expect("stored plug-in");
+                let bypassed = song.bypassed(id, device);
+                if let PluginKey::BuiltIn(effect) = unit.key() {
+                    wire.inserts
+                        .push(InsertEntry::BuiltIn(BuiltInInsertEntry::capture(
+                            reference, uuid, *effect, unit, bypassed,
+                        )));
+                    continue;
+                }
                 let name = unit.name().to_owned();
                 let state_base64 = EncodedState::encode(unit.state());
-                let bypassed = song.bypassed(id, device);
                 let own_values = unit.own().to_vec();
                 wire.inserts.push(match unit.key() {
                     PluginKey::AudioUnit { component, version } => {
@@ -232,6 +293,7 @@ impl FxWire {
                         bypassed,
                         own_values,
                     }),
+                    PluginKey::BuiltIn(_) => unreachable!("captured above"),
                 });
             }
         }
@@ -254,14 +316,18 @@ impl FxWire {
             .any(|entry| matches!(entry, InsertEntry::Vst3(_)))
     }
 
+    pub(super) fn has_built_in(&self) -> bool {
+        self.inserts
+            .iter()
+            .any(|entry| matches!(entry, InsertEntry::BuiltIn(_)))
+    }
+
     pub(super) fn has_own_values(&self) -> bool {
-        self.inserts.iter().any(|entry| {
-            !match entry {
-                InsertEntry::AudioUnit(entry) => &entry.own_values,
-                InsertEntry::Clap(entry) => &entry.own_values,
-                InsertEntry::Vst3(entry) => &entry.own_values,
-            }
-            .is_empty()
+        self.inserts.iter().any(|entry| match entry {
+            InsertEntry::AudioUnit(entry) => !entry.own_values.is_empty(),
+            InsertEntry::Clap(entry) => !entry.own_values.is_empty(),
+            InsertEntry::Vst3(entry) => !entry.own_values.is_empty(),
+            InsertEntry::BuiltIn(_) => false,
         })
     }
 
@@ -305,57 +371,80 @@ impl FxWire {
             .collect();
         let mut inserts = HashMap::<ChannelId, Vec<DeviceId>>::new();
         for entry in self.inserts {
-            let (channel, id, key, name, state, own, bypassed, invalid) = match entry {
+            let external = |key: PluginKey,
+                            name: String,
+                            state: EncodedState,
+                            own: Vec<(u64, f64)>|
+             -> Result<PluginState, StorageError> {
+                Ok(PluginState::new(key, name, state.decode()?).with_own(own.into()))
+            };
+            let (channel, id, unit, bypassed, invalid) = match entry {
                 InsertEntry::AudioUnit(entry) => (
                     entry.channel.id(),
                     entry.id,
-                    PluginKey::AudioUnit {
-                        component: AuKey::new(
-                            entry.component_type,
-                            entry.subtype,
-                            entry.manufacturer,
-                        ),
-                        version: entry.version,
-                    },
-                    entry.name,
-                    entry.state_base64,
-                    entry.own_values,
+                    external(
+                        PluginKey::AudioUnit {
+                            component: AuKey::new(
+                                entry.component_type,
+                                entry.subtype,
+                                entry.manufacturer,
+                            ),
+                            version: entry.version,
+                        },
+                        entry.name,
+                        entry.state_base64,
+                        entry.own_values,
+                    ),
                     entry.bypassed,
                     "invalid Audio Unit insert",
                 ),
                 InsertEntry::Clap(entry) => (
                     entry.channel.id(),
                     entry.id,
-                    PluginKey::Clap {
-                        id: entry.plugin.into(),
-                        version: entry.version.into(),
-                        instrument: false,
-                    },
-                    entry.name,
-                    entry.state_base64,
-                    entry.own_values,
+                    external(
+                        PluginKey::Clap {
+                            id: entry.plugin.into(),
+                            version: entry.version.into(),
+                            instrument: false,
+                        },
+                        entry.name,
+                        entry.state_base64,
+                        entry.own_values,
+                    ),
                     entry.bypassed,
                     "invalid CLAP insert",
                 ),
                 InsertEntry::Vst3(entry) => (
                     entry.channel.id(),
                     entry.id,
-                    PluginKey::Vst3 {
-                        class: entry.vst3_class.0,
-                        version: entry.version.into(),
-                        instrument: false,
-                    },
-                    entry.name,
-                    entry.state_base64,
-                    entry.own_values,
+                    external(
+                        PluginKey::Vst3 {
+                            class: entry.vst3_class.0,
+                            version: entry.version.into(),
+                            instrument: false,
+                        },
+                        entry.name,
+                        entry.state_base64,
+                        entry.own_values,
+                    ),
                     entry.bypassed,
                     "invalid VST3 insert",
                 ),
+                InsertEntry::BuiltIn(entry) => {
+                    const INVALID: &str = "invalid built-in effect";
+                    (
+                        entry.channel.id(),
+                        entry.id,
+                        entry.unit().ok_or(StorageError::Invalid(INVALID)),
+                        entry.bypassed,
+                        INVALID,
+                    )
+                }
             };
             if !indices.contains_key(&channel) || !add_id(ids, id) {
                 return Err(StorageError::Invalid(invalid));
             }
-            let unit = PluginState::new(key, name, state.decode()?).with_own(own.into());
+            let unit = unit?;
             unit.validate()
                 .map_err(|_| StorageError::Invalid(invalid))?;
             mix.units.insert(id, unit);

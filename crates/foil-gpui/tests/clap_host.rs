@@ -21,7 +21,10 @@ use foil_audio::{
 use foil_dsp::wav::{SampleFormat, WavReader, WavSpec, WavWriter};
 use foil_project::{
     session::{
-        ChannelId, Command as Edit, ImportBatch, Placement, Session,
+        ChannelId, Command as Edit, ImportBatch, Param, Placement, Session,
+        automation::{
+            AutomationEdit, AutomationOp, AutomationPoint, Interpolation, PluginParameter,
+        },
         midi::{MidiClipInput, MidiEdit, NoteInput},
         routing::{PluginKey, PluginState, RoutingEdit, RoutingOp},
     },
@@ -582,6 +585,130 @@ fn live_playback_and_export_agree_and_report_the_installed_version() {
         assert_eq!(slot.state, EffectSlotState::Prepared);
         assert_eq!(slot.installed_version.as_deref(), Some("1.2.3"));
     }
+}
+
+/// The parameter `address` of the insert at `index`.
+fn parameter(session: &Session, track: ChannelId, index: usize, address: u64) -> Param {
+    let device = session
+        .channel(track)
+        .unwrap()
+        .plugins()
+        .nth(index)
+        .unwrap();
+    Param::Plugin { device, address }
+}
+
+fn draw(session: &mut Session, param: Param, points: &[(u64, f32)]) {
+    let gain = Arc::new(PluginParameter::new("Gain", "", 0. ..2., false).unwrap());
+    for &(pulse, value) in points {
+        let point = AutomationPoint::new(pulse, value, Interpolation::Linear);
+        let op = AutomationOp::Insert(point);
+        let edit = AutomationEdit::plugin(session, param, Arc::clone(&gain), op);
+        session.execute(Edit::Automation(edit)).unwrap();
+    }
+}
+
+#[test]
+fn a_curve_follows_the_song_live_and_in_an_export() {
+    setup();
+    let folder = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    let input = vec![[0.5; 2]; 24_000];
+    let track = add_wav(&mut session, &folder.path().join("input.wav"), &input);
+    // The first plug-in delays the sound, so the second has to play its curve later.
+    for state in [gain_state(1., 480.), Arc::from([])] {
+        let unit = PluginState::new(key(GAIN, "1.2.3"), "Gain", state);
+        insert(&mut session, track, unit);
+    }
+    let gain = parameter(&session, track, 1, GAIN_VALUE);
+    // From 0 to 1 over the first quarter of a second, then silence at once.
+    draw(&mut session, gain, &[(0, 0.), (480, 0.5), (481, 0.)]);
+
+    let offline = export(&session, &folder.path().join("mix.wav"));
+    for (frame, sample) in offline.iter().enumerate() {
+        let gain = if frame < 12_000 {
+            // The value of a 64-frame step holds until the next one.
+            (frame / 64 * 64) as f32 / 12_000.
+        } else {
+            0.
+        };
+        // Between the last two points the curve falls for 25 frames.
+        if !(12_000..12_064).contains(&frame) {
+            let expected = 0.5 * gain;
+            assert!((sample[0] - expected).abs() < 1e-4, "{frame}: {sample:?}");
+        }
+    }
+    let (live, status) = play_live(&session, input.len());
+    assert_eq!(status.effect_slots[0].dropouts, 0);
+    for (frame, (live, offline)) in live.iter().zip(&offline).enumerate() {
+        assert!(
+            (live[0] - offline[0]).abs() < 1e-5,
+            "{frame}: {live:?} {offline:?}"
+        );
+    }
+}
+
+#[test]
+fn curves_change_while_playing_and_hand_the_parameter_back() {
+    setup();
+    let folder = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    let input = vec![[0.5; 2]; RATE as usize * 20];
+    let track = add_wav(&mut session, &folder.path().join("input.wav"), &input);
+    let own = PluginState::new(key(GAIN, "1.2.3"), "Gain", gain_state(1.5, 0.));
+    insert(&mut session, track, own);
+    let gain = parameter(&session, track, 0, GAIN_VALUE);
+    let latency = parameter(&session, track, 0, GAIN_LATENCY);
+
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE).unwrap();
+    engine.set_project(&session).unwrap();
+    engine.play().unwrap();
+    let mut heard = |engine: &mut AudioEngine, level: f32| {
+        let mut block = [[0.; 2]; 128];
+        wait_for(|| {
+            render(&mut output, &mut block);
+            let status = engine.poll();
+            assert_eq!(status.effects_error, None);
+            ((block[127][0] - level).abs() < 1e-5).then_some(status)
+        })
+    };
+    heard(&mut engine, 0.75);
+    draw(&mut session, gain, &[(0, 0.25)]);
+    engine.sync_mix(&session, None).unwrap();
+    heard(&mut engine, 0.25);
+    let moved = AutomationOp::Replace {
+        pulse: 0,
+        point: AutomationPoint::new(0, 0.125, Interpolation::Linear),
+    };
+    let edit = AutomationEdit::new(&session, gain, moved);
+    session.execute(Edit::Automation(edit)).unwrap();
+    engine.sync_mix(&session, None).unwrap();
+    heard(&mut engine, 0.125);
+
+    // The plug-in does not let this one move. The rest plays on, and the slot says so.
+    draw(&mut session, latency, &[(0, 0.5)]);
+    engine.sync_mix(&session, None).unwrap();
+    wait_for(|| {
+        let slot = &heard(&mut engine, 0.125).effect_slots[0];
+        assert_eq!(slot.state, EffectSlotState::Prepared);
+        (*slot.missing_parameters == [GAIN_LATENCY]).then_some(())
+    });
+
+    let list = engine.plugin_parameters(session.channel(track).unwrap().inserts()[0]);
+    let list = list.unwrap();
+    let list = wait_for(|| {
+        heard(&mut engine, 0.125);
+        list.try_recv().ok()
+    });
+    assert_eq!(list.unwrap().len(), 3);
+
+    for param in [gain, latency] {
+        let edit = AutomationEdit::new(&session, param, AutomationOp::SetEnabled(false));
+        session.execute(Edit::Automation(edit)).unwrap();
+    }
+    engine.sync_mix(&session, None).unwrap();
+    let status = heard(&mut engine, 0.75);
+    assert_eq!(status.effect_slots[0].dropouts, 0);
 }
 
 #[test]

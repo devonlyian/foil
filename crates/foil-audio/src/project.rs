@@ -11,7 +11,9 @@ use foil_dsp::{
     wav::{SampleFormat, WavInfo, WavReader},
 };
 use foil_project::{
-    session::{ChannelId, ClipId, Material, MediaSource, Param, PcmFormat, Session, SourceInfo},
+    session::{
+        ChannelId, ClipId, DeviceId, Material, MediaSource, Param, PcmFormat, Session, SourceInfo,
+    },
     time::Time,
 };
 
@@ -20,7 +22,7 @@ use crate::{
     MediaKey, MixSlot, MixState, ProjectPlan, SourceChannels, SourceError, SourceOpener,
     SourceReader, StructureKey, TrackAutomation, TrackKind, TrackMix, TrackPlan,
     piano::MidiScore,
-    routing::{Insert, Return, RoutingPlan, Send},
+    routing::{DeviceCurves, Insert, Return, RoutingPlan, Send},
 };
 
 pub(crate) fn structure(session: &Session) -> StructureKey {
@@ -402,6 +404,27 @@ impl SessionMix {
                 audible: !session.muted(id),
             };
         }
+        let mut curves: Vec<_> = self
+            .mix
+            .routing
+            .devices()
+            .filter_map(|insert| {
+                let DeviceId::Plugin(id) = insert.device else {
+                    return None;
+                };
+                let curves: Vec<_> = session
+                    .device_curves(id)
+                    .filter(|(_, envelope)| envelope.enabled())
+                    .map(|(address, envelope)| (address, envelope.clone()))
+                    .collect();
+                (!curves.is_empty()).then_some(DeviceCurves {
+                    device: insert.device,
+                    curves,
+                })
+            })
+            .collect();
+        curves.sort_unstable_by_key(|entry| entry.device);
+        self.mix.routing.curves = curves;
         for (&(source, target), &slot) in &self.send_slots {
             let send = &mut self.mix.routing.sends[slot];
             send.level_db = value(Param::Send(source, target));

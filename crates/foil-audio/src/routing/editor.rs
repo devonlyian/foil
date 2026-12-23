@@ -15,7 +15,8 @@ use foil_project::session::{
     routing::{ParameterValues, PluginState},
 };
 
-use crate::plugin::{ChainEditor, EditorPanel, Error, UnitInfo};
+use super::CurveTable;
+use crate::plugin::{ChainEditor, EditorPanel, Error, ParameterInfo, UnitInfo};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PluginEditorState {
@@ -76,6 +77,8 @@ pub struct EffectSlotStatus {
     pub dropouts: u64,
     /// The version of a loaded CLAP plug-in, which may differ from the one in the song.
     pub installed_version: Option<Arc<str>>,
+    /// Parameters with a curve that the loaded plug-in does not have or does not let move.
+    pub missing_parameters: Arc<[u64]>,
 }
 
 #[derive(Clone, Copy)]
@@ -84,11 +87,19 @@ pub(crate) struct EditorTag {
     pub revision: u64,
 }
 
+pub type ParameterList = Result<Vec<ParameterInfo>, Arc<str>>;
+
+/// Answers a request whose sender may have given up on it.
+pub(crate) fn answer<T>(receipt: &Sender<T>, value: T) {
+    receipt.send(value).ok();
+}
+
 pub(crate) enum EditorAction {
     Open(DeviceId, EditorTag, Sender<Result<(), Arc<str>>>),
     Close(DeviceId, Option<u64>),
     Flush(u64),
     Restore(DeviceId, PluginState),
+    Parameters(DeviceId, Sender<ParameterList>),
 }
 
 const MAX_PENDING: usize = 128;
@@ -250,20 +261,61 @@ pub(crate) struct EditorWorker {
     host: ChainEditor,
     watch: Vec<Option<Watch>>,
     latency: Vec<f64>,
+    curves: Arc<CurveTable>,
+    /// The revision of `curves` that `driven` follows.
+    seen: Option<u64>,
+    /// The parameters the host was asked to let the blocks move, for each unit.
+    driven: Vec<Arc<[u64]>>,
+    accepted: Arc<AtomicU64>,
 }
 
 impl EditorWorker {
-    pub fn new(control: Arc<EditorControl>, host: ChainEditor, units: &[UnitInfo]) -> Self {
+    pub fn new(
+        control: Arc<EditorControl>,
+        host: ChainEditor,
+        units: &[UnitInfo],
+        curves: Arc<CurveTable>,
+        driven: Vec<Arc<[u64]>>,
+        accepted: Arc<AtomicU64>,
+    ) -> Self {
         let len = control.devices.len();
         Self {
             control,
             host,
             watch: (0..len).map(|_| None).collect(),
             latency: units.iter().map(|unit| unit.latency_seconds).collect(),
+            curves,
+            seen: None,
+            driven,
+            accepted,
+        }
+    }
+
+    /// Lets the host accept the parameters that have a curve now. The chain sends their values
+    /// once it did.
+    fn drive(&mut self, fault: &super::Fault) {
+        let revision = self.curves.revision();
+        if self.seen == Some(revision) {
+            return;
+        }
+        self.seen = Some(revision);
+        let wanted = self.curves.addresses(&self.control.devices);
+        for (i, wanted) in wanted.into_iter().enumerate() {
+            if self.driven[i] == wanted {
+                continue;
+            }
+            match self.host.drive(i, &wanted) {
+                Ok(missing) => fault.set_missing(i, missing.into()),
+                Err(error) => self.record_error(Some(self.control.devices[i]), &error),
+            }
+            self.driven[i] = wanted;
+            self.accepted.fetch_add(1, Release);
+            self.control.sequence.fetch_add(1, Release);
         }
     }
 
     pub fn pump(&mut self, fault: &super::Fault) -> bool {
+        self.drive(fault);
         if let Some(action) = self.control.with(|state| state.pending.pop_front()) {
             let result = match &action {
                 EditorAction::Open(device, tag, receipt) => {
@@ -291,6 +343,7 @@ impl EditorWorker {
                     let index = self.control.devices.iter().position(|id| id == device);
                     index.map_or(Ok(()), |i| {
                         let timing = self.host.set_state(i, unit.state(), unit.own())?;
+                        self.accepted.fetch_add(1, Release);
                         if fault.is_instrument_mirror() && timing.latency_seconds != self.latency[i]
                         {
                             return Err(Error::Invalid(
@@ -299,6 +352,16 @@ impl EditorWorker {
                         }
                         Ok(())
                     })
+                }
+                EditorAction::Parameters(device, receipt) => {
+                    let index = self.control.devices.iter().position(|id| id == device);
+                    let list = index
+                        .ok_or(Error::Invalid("The plug-in is no longer in this chain."))
+                        .and_then(|i| self.host.parameters(i))
+                        .map_err(|error| Arc::from(error.to_string()));
+                    // A failure to answer is not the slot's.
+                    answer(receipt, list);
+                    return true;
                 }
                 EditorAction::Flush(_) => self.host.flush().and_then(|()| self.drain_host_events()),
             };
@@ -344,6 +407,9 @@ impl EditorWorker {
                             }
                             (Some(device), (&error).into(), reason)
                         });
+                    }
+                    EditorAction::Parameters(..) => {
+                        unreachable!("answered before the state changes")
                     }
                     EditorAction::Restore(device, _) => {
                         state.error = result

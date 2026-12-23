@@ -20,8 +20,8 @@ use crate::{
 use foil_project::session::DeviceId;
 
 use super::{
-    ChainRole, Delay, EditorControl, EffectFailureKind, EffectSlotState, EffectSlotStatus,
-    TransportClock, editor::EditorWorker,
+    BlockCurves, ChainCurves, ChainRole, Delay, EditorControl, EffectFailureKind, EffectSlotState,
+    EffectSlotStatus, TransportClock, editor::EditorWorker,
 };
 
 const SLOTS: usize = 4;
@@ -49,6 +49,7 @@ pub(crate) struct Fault {
     devices: Arc<[DeviceId]>,
     /// The version each device loaded, where its format allows another than the saved one.
     installed: Vec<Option<Arc<str>>>,
+    missing: Mutex<Vec<Arc<[u64]>>>,
     role: ChainRole,
     standard_monitoring: bool,
     pub editor: Option<Arc<EditorControl>>,
@@ -71,6 +72,7 @@ impl Fault {
             primary: editor == Some(true),
             devices,
             installed: Vec::new(),
+            missing: Mutex::default(),
             role,
             standard_monitoring: false,
         }
@@ -81,7 +83,18 @@ impl Fault {
             .iter()
             .map(|unit| unit.version.as_deref().map(Arc::from))
             .collect();
+        self.missing = Mutex::new(units.iter().map(|unit| Arc::from(&*unit.missing)).collect());
         self
+    }
+
+    pub(super) fn set_missing(&self, unit: usize, missing: Arc<[u64]>) {
+        let mut units = self
+            .missing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(slot) = units.get_mut(unit) {
+            *slot = missing;
+        }
     }
 
     pub(super) fn preparation_failed(
@@ -179,6 +192,13 @@ impl Fault {
             reason: error.map(|(_, reason)| reason),
             dropouts: self.dropouts.load(Relaxed),
             installed_version: self.installed.get(index).cloned().flatten(),
+            missing_parameters: self
+                .missing
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(index)
+                .cloned()
+                .unwrap_or_default(),
         })
     }
 
@@ -207,6 +227,7 @@ struct Worker {
     output: Producer<Packet>,
     scratch: Box<[[f32; 2]]>,
     instrument: Option<InstrumentEvents>,
+    curves: BlockCurves,
     generation: Option<u64>,
     clock: Option<TransportClock>,
     status: Arc<Fault>,
@@ -229,6 +250,7 @@ impl Worker {
                 if let Some(instrument) = &mut self.instrument {
                     instrument.reset();
                 }
+                self.curves.reset();
                 self.clock = None;
             }
             self.generation = Some(packet.generation);
@@ -236,6 +258,8 @@ impl Worker {
                 if let Some(transport) = clock.update(self.clock) {
                     self.host.set_transport(Some(transport))?;
                 }
+                self.host
+                    .schedule(self.curves.block(clock, packet.samples.len()));
                 self.clock = Some(clock);
             }
             if let Some(instrument) = &mut self.instrument {
@@ -303,6 +327,7 @@ pub(super) struct LiveChain {
 impl LiveChain {
     pub fn new(
         mut host: ChainWorker,
+        curves: ChainCurves,
         quantum: usize,
         fault: Arc<Fault>,
         cancel: crate::plugin::Cancellation,
@@ -311,12 +336,34 @@ impl LiveChain {
         let (mut chain, input, output) = Self::packets(quantum, fault, cancel);
         let fault = &chain.fault;
         let instrument = fault.role == ChainRole::Instrument;
+        let ChainCurves {
+            table,
+            driven,
+            upstream,
+            rate_hz,
+        } = curves;
+        let accepted = Arc::new(AtomicU64::new(0));
+        let curves = BlockCurves::new(
+            Arc::clone(&table),
+            Arc::clone(&accepted),
+            &fault.devices,
+            host.units(),
+            upstream,
+            rate_hz,
+        );
         // Even manual PCM pumping must never wait for plug-in UI or document state.
         let editor = if let Some(control) = &fault.editor {
             let connection = host
                 .take_editor()
                 .ok_or("Missing plug-in editor connection.")?;
-            let mut editor = EditorWorker::new(Arc::clone(control), connection, host.units());
+            let mut editor = EditorWorker::new(
+                Arc::clone(control),
+                connection,
+                host.units(),
+                table,
+                driven,
+                accepted,
+            );
             let stop = Arc::clone(&chain.shutdown);
             let status = Arc::clone(fault);
             let control = Arc::clone(control);
@@ -346,6 +393,7 @@ impl LiveChain {
                 vec![[0.; 2]; quantum].into_boxed_slice()
             },
             instrument: instrument.then(InstrumentEvents::new),
+            curves,
             generation: None,
             clock: None,
             status: Arc::clone(fault),

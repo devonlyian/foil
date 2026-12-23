@@ -979,16 +979,9 @@ impl Mixing {
 }
 
 fn compensated_frame(page: &Page, anchor: u64, consumed: u64, latency: u64) -> u64 {
-    let position = anchor + consumed.saturating_sub(latency);
-    if let Some(range) = page
-        .transport_loop
-        .as_ref()
-        .filter(|range| anchor < range.end && position >= range.end)
-    {
-        range.start + (position - range.start) % (range.end - range.start)
-    } else {
-        position
-    }
+    let cycle = page.transport_loop.as_ref();
+    let cycle = cycle.map(|range| [range.start, range.end]);
+    crate::routing::compensated(anchor, consumed, latency, cycle)
 }
 
 fn device_mix(
@@ -1023,6 +1016,7 @@ impl OfflineMix {
             mixing: Box::new(Mixing::new(rate_hz)),
             routing: RoutedMix::prepare(
                 &plan.routing,
+                &crate::routing::CurveTable::new(&plan.routing.curves),
                 crate::routing::Processing::offline(rate_hz),
                 &crate::plugin::Cancellation::default(),
             )?,

@@ -17,7 +17,7 @@ enum {
     Control = 1, InputPCM = 2, OutputPCM = 3, InputMIDI = 4, InputParameters = 5,
     ControlLimit = 64 * 1024 * 1024, StateLimit = ControlLimit / 4 * 3 - 1024, PresetStateLimit = 32 * 1024 * 1024,
     PCMHeader = 28, MIDIHeader = PCMHeader + 4, MIDIEventSize = 7, MIDIEventLimit = 4096,
-    ParameterHeader = PCMHeader + 4, ParameterSize = 24, ParameterLimit = 4096,
+    ParameterHeader = PCMHeader + 4, ParameterSize = 24, ParameterLimit = 8192,
     FrameLimit = 65536, ProtocolVersion = 4,
 };
 static const uint64_t ExactFrameLimit = UINT64_C(1) << 53;

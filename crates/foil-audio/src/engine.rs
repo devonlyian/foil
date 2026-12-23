@@ -38,9 +38,9 @@ use crate::{
     },
     resolve_output,
     routing::{
-        ChainStatus, EditorAction, EditorControl, EditorTag, EffectFailureKind, EffectSlotState,
-        EffectSlotStatus, Fault as FxFault, PluginEditorState, Processing, RoutingPlan,
-        Send as SendRoute,
+        ChainStatus, CurveTable, EditorAction, EditorControl, EditorTag, EffectFailureKind,
+        EffectSlotState, EffectSlotStatus, Fault as FxFault, ParameterList, PluginEditorState,
+        Processing, RoutingPlan, Send as SendRoute, answer,
     },
     streaming::{DiskPipe, DiskPump, Prepared, ReadEnd, ReadRequest, is_prereading, pipes},
     ticks_at,
@@ -243,6 +243,7 @@ struct Arrangement {
     end_ticks: u64,
     controls: Arc<Coefficients>,
     routing: Mutex<RoutingPlan>,
+    curves: Arc<CurveTable>,
     fx: Mutex<FxTelemetry>,
     editor: Arc<Mutex<EditorRequests>>,
     prepared: Mutex<Option<Arc<Prepared>>>,
@@ -264,8 +265,12 @@ impl Arrangement {
             .unwrap_or_else(|error| error.into_inner())
             .clone();
         let result = (|| {
-            let playback =
-                RoutedMix::prepare(&routing, Processing::live(rate_hz, quantum, manual), cancel)?;
+            let playback = RoutedMix::prepare(
+                &routing,
+                &self.curves,
+                Processing::live(rate_hz, quantum, manual),
+                cancel,
+            )?;
             let native_monitor = settings.effective(device_frames) == MonitoringMode::NativeDirect;
             let (native, exclusions) = if native_monitor {
                 let (plan, exclusions) =
@@ -273,6 +278,7 @@ impl Arrangement {
                 (
                     RoutedMix::prepare(
                         &plan,
+                        &self.curves,
                         Processing::live(rate_hz, device_frames, manual).direct(),
                         cancel,
                     )?,
@@ -666,6 +672,10 @@ impl Client {
                 )
             }
         };
+        let curves = old
+            .filter(|_| clip_edit)
+            .map_or_else(Arc::default, |old| Arc::clone(&old.curves));
+        curves.publish(&plan.mix.routing.curves);
         let arrangement = Arc::new(Arrangement {
             opener,
             structure: plan.structure,
@@ -675,6 +685,7 @@ impl Client {
             end_ticks,
             controls: Arc::new(controls),
             routing: Mutex::new(plan.mix.routing.clone()),
+            curves,
             editor: old
                 .filter(|_| clip_edit)
                 .map_or_else(Arc::default, |old| Arc::clone(&old.editor)),
@@ -798,6 +809,7 @@ impl Client {
                 return self.sync_preview(live);
             }
         }
+        plan.curves.publish(&mix.routing.curves);
         plan.controls.publish(&self.mix, self.live, mix, live);
         if changed_graph {
             self.mix.routing.clone_from(&mix.routing);
@@ -812,6 +824,7 @@ impl Client {
                 before.mix = after.mix;
             }
             self.mix.routing.sends.copy_from_slice(&mix.routing.sends);
+            self.mix.routing.curves.clone_from(&mix.routing.curves);
         }
         if self.mix.tracks != mix.tracks {
             self.mix.tracks.copy_from_slice(&mix.tracks);
@@ -1880,6 +1893,16 @@ impl AudioEngine {
         let (receipt, outcome) = mpsc::channel();
         self.submit_plugin_editor(EditorAction::Open(device, tag, receipt))?;
         Ok(outcome)
+    }
+
+    /// Asks the running plug-in for its parameters, without opening audio I/O.
+    pub fn plugin_parameters(
+        &mut self,
+        device: DeviceId,
+    ) -> Result<Receiver<ParameterList>, AudioError> {
+        let (receipt, list) = mpsc::channel();
+        self.submit_plugin_editor(EditorAction::Parameters(device, receipt))?;
+        Ok(list)
     }
 
     pub fn close_plugin_editor(
@@ -3283,12 +3306,16 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                             let mut editor = plan.editor.lock().unwrap_or_else(|e| e.into_inner());
                             let reason: Arc<str> = error.into();
                             editor.pending.retain(|action| {
-                                if let EditorAction::Open(_, _, receipt) = action {
-                                    let _ = receipt.send(Err(reason.clone()));
-                                    false
-                                } else {
-                                    true
+                                match action {
+                                    EditorAction::Open(_, _, receipt) => {
+                                        answer(receipt, Err(reason.clone()));
+                                    }
+                                    EditorAction::Parameters(_, receipt) => {
+                                        answer(receipt, Err(reason.clone()));
+                                    }
+                                    _ => return true,
                                 }
+                                false
                             });
                             self.editor_error = Some((plan.controls.layout.id, reason));
                         }
@@ -3696,8 +3723,81 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             .unwrap_or(256)
     }
 
+    /// The editor of the graph that plays `device`, or nothing while that graph is prepared.
+    fn ready_editor(
+        &mut self,
+        request: &Request,
+        plan: &Arc<Arrangement>,
+        device: DeviceId,
+    ) -> Result<Option<Arc<EditorControl>>, String> {
+        // A candidate's telemetry is populated before its page is audible.
+        // Do not open an editor until the requested graph actually owns the slot.
+        let layout = plan.controls.layout.id;
+        let active_layout = self
+            .active
+            .as_ref()
+            .and_then(|active| active.arrangement.as_ref())
+            .map(|active| active.controls.layout.id);
+        if self.active.is_some() && active_layout != Some(layout) {
+            if request.playing {
+                if self.signals.arrangement.load(Acquire) == layout
+                    || self.pending_effects.is_some()
+                {
+                    return Ok(None);
+                }
+                return Err("The plug-in graph is not ready. Retry the slot.".to_owned());
+            }
+            if request.audition.is_some() {
+                return Err("Close the comparison before opening a plug-in editor.".to_owned());
+            }
+        }
+        if active_layout != Some(layout) && self.idle_effects.is_none() {
+            if self.pending_effects.is_none() {
+                let output = self
+                    .status
+                    .selected
+                    .clone()
+                    .ok_or("Select an output before opening a plug-in editor.")?;
+                resolve_output(&self.status.catalog, &output).map_err(|error| error.to_string())?;
+                let frames = self.device_frames(&output);
+                self.queue_effects(
+                    request,
+                    Arc::clone(plan),
+                    output.rate_hz,
+                    frames,
+                    EffectsDestination::Idle {
+                        output,
+                        monitoring: request.monitoring,
+                    },
+                );
+            }
+            return Ok(None);
+        }
+        let editors = plan.editors();
+        let editor = editors.into_iter().find(|editor| editor.contains(device));
+        editor.map(Some).ok_or_else(|| {
+            plan.fx
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .chains
+                .iter()
+                .find_map(|chain| chain.slot(device)?.reason)
+                .map_or_else(
+                    || "The plug-in is not ready to open. Check its slot and retry.".to_owned(),
+                    |reason| reason.to_string(),
+                )
+        })
+    }
+
     fn apply_editor_requests(&mut self, request: &Request) {
         let Some(plan) = &request.plan else { return };
+        let requeue = |action| {
+            plan.editor
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .pending
+                .push_front(action);
+        };
         loop {
             let action = plan
                 .editor
@@ -3708,88 +3808,36 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             let Some(action) = action else { break };
             match action {
                 EditorAction::Open(device, tag, receipt) => {
-                    let result = (|| -> Result<bool, String> {
-                        // A candidate's telemetry is populated before its page is audible.
-                        // Do not open an editor until the requested graph actually owns the slot.
-                        let layout = plan.controls.layout.id;
-                        let active_layout = self
-                            .active
-                            .as_ref()
-                            .and_then(|active| active.arrangement.as_ref())
-                            .map(|active| active.controls.layout.id);
-                        if self.active.is_some() && active_layout != Some(layout) {
-                            if request.playing {
-                                if self.signals.arrangement.load(Acquire) == layout
-                                    || self.pending_effects.is_some()
-                                {
-                                    return Ok(false);
-                                }
-                                return Err(
-                                    "The plug-in graph is not ready. Retry the slot.".to_owned()
-                                );
-                            }
-                            if request.audition.is_some() {
-                                return Err(
-                                    "Close the comparison before opening a plug-in editor."
-                                        .to_owned(),
-                                );
-                            }
+                    let result = match self.ready_editor(request, plan, device) {
+                        Ok(None) => {
+                            requeue(EditorAction::Open(device, tag, receipt));
+                            break;
                         }
-                        if active_layout != Some(layout) && self.idle_effects.is_none() {
-                            if self.pending_effects.is_none() {
-                                let output =
-                                    self.status.selected.clone().ok_or(
-                                        "Select an output before opening a plug-in editor.",
-                                    )?;
-                                resolve_output(&self.status.catalog, &output)
-                                    .map_err(|error| error.to_string())?;
-                                let frames = self.device_frames(&output);
-                                self.queue_effects(
-                                    request,
-                                    Arc::clone(plan),
-                                    output.rate_hz,
-                                    frames,
-                                    EffectsDestination::Idle {
-                                        output,
-                                        monitoring: request.monitoring,
-                                    },
-                                );
-                            }
-                            return Ok(false);
-                        }
-                        let editors = plan.editors();
-                        let editor = editors.iter().find(|editor| editor.contains(device)).ok_or_else(
-                            || {
-                                plan.fx
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner())
-                                    .chains
-                                    .iter()
-                                    .find_map(|chain| chain.slot(device)?.reason)
-                                    .map_or_else(
-                                        || "The plug-in is not ready to open. Check its slot and retry.".to_owned(),
-                                        |reason| reason.to_string(),
-                                    )
-                            },
-                        )?;
-                        editor
+                        Ok(Some(editor)) => editor
                             .submit(EditorAction::Open(device, tag, receipt.clone()))
-                            .map_err(str::to_owned)?;
-                        Ok(true)
-                    })();
-                    if matches!(result, Ok(false)) {
-                        plan.editor
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .pending
-                            .push_front(EditorAction::Open(device, tag, receipt));
-                        break;
-                    }
+                            .map_err(str::to_owned),
+                        Err(error) => Err(error),
+                    };
                     self.editor_error = result.err().map(|error| {
                         let reason: Arc<str> = error.into();
-                        let _ = receipt.send(Err(reason.clone()));
+                        answer(&receipt, Err(reason.clone()));
                         (plan.controls.layout.id, reason)
                     });
+                }
+                EditorAction::Parameters(device, receipt) => {
+                    let result = match self.ready_editor(request, plan, device) {
+                        Ok(None) => {
+                            requeue(EditorAction::Parameters(device, receipt));
+                            break;
+                        }
+                        Ok(Some(editor)) => editor
+                            .submit(EditorAction::Parameters(device, receipt.clone()))
+                            .map_err(str::to_owned),
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = result {
+                        answer(&receipt, Err(error.into()));
+                    }
                 }
                 EditorAction::Close(device, serial) => {
                     let editor = plan
@@ -3942,6 +3990,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                     failure: telemetry.error.as_ref().map(|_| EffectFailureKind::Render),
                     dropouts: 0,
                     installed_version: None,
+                    missing_parameters: Arc::default(),
                 };
                 if insert.bypassed {
                     fallback()
@@ -4480,6 +4529,63 @@ mod tests {
     fn pair(actual: &[f32], expected: [f32; 2]) {
         near(actual[0], expected[0]);
         near(actual[1], expected[1]);
+    }
+
+    #[test]
+    fn curve_edits_reach_the_running_graph_without_another_layout() {
+        use foil_project::session::{
+            Command, Param,
+            automation::{
+                AutomationEdit, AutomationOp, AutomationPoint, Interpolation, PluginParameter,
+            },
+            routing::{PluginKey, PluginState, RoutingEdit, RoutingOp},
+        };
+
+        let mut song = Session::empty();
+        song.execute(Command::AddAudioTrack).unwrap();
+        let channel = song.channels()[0].id();
+        let key = PluginKey::Clap {
+            id: "org.foil.fixture".into(),
+            version: "1".into(),
+            instrument: false,
+        };
+        let unit = PluginState::new(key, "Fixture", Arc::from([]));
+        let insert = RoutingOp::Insert {
+            channel,
+            index: 0,
+            unit,
+        };
+        let edit = RoutingEdit::new(&song, insert);
+        song.execute(Command::Routing(edit)).unwrap();
+        let device = song.channels()[0].plugins().next().unwrap();
+        let param = Param::Plugin { device, address: 1 };
+        let parameter = Arc::new(PluginParameter::new("Mix", "", 0. ..1., false).unwrap());
+
+        let (mut engine, _) = AudioEngine::with_manual_output(48_000).unwrap();
+        engine.set_project(&song).unwrap();
+        let running = |engine: &AudioEngine| {
+            let plan = engine.client.request.plan.as_ref().unwrap();
+            let addresses = plan.curves.addresses(&[DeviceId::Plugin(device)]);
+            (plan.controls.layout.id, addresses[0].to_vec())
+        };
+        let (layout, none) = running(&engine);
+        assert!(none.is_empty());
+        for (op, expected) in [
+            (
+                AutomationOp::Insert(AutomationPoint::new(0, 0.5, Interpolation::Linear)),
+                &[1][..],
+            ),
+            (AutomationOp::SetEnabled(false), &[]),
+        ] {
+            let edit = AutomationEdit::plugin(&song, param, Arc::clone(&parameter), op);
+            song.execute(Command::Automation(edit)).unwrap();
+            engine.sync_mix(&song, None).unwrap();
+            assert_eq!(running(&engine), (layout, expected.to_vec()));
+        }
+        // A clip edit keeps the graph, so it has to keep the table that graph reads.
+        song.execute(Command::Undo).unwrap();
+        engine.apply_clip_edit(&song, None).unwrap();
+        assert_eq!(running(&engine), (layout, vec![1]));
     }
 
     #[test]

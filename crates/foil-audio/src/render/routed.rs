@@ -1,6 +1,8 @@
 use super::*;
 use crate::instrument::{EventKind, EventLayer, MAX_INSTRUMENT_EVENTS, SourceEvent};
-use crate::routing::{Graph, Processing, RenderError, RoutingPlan, Send, TransportClock};
+use crate::routing::{
+    CurveTable, Graph, Processing, RenderError, RoutingPlan, Send, TransportClock,
+};
 use foil_project::session::routing::SEND_SILENCE_DB;
 
 pub(super) struct RoutingCoefficients {
@@ -214,10 +216,11 @@ pub(crate) struct RoutedMix {
 impl RoutedMix {
     pub fn prepare(
         plan: &RoutingPlan,
+        curves: &std::sync::Arc<CurveTable>,
         processing: Processing,
         cancel: &crate::plugin::Cancellation,
     ) -> Result<Option<Box<Self>>, String> {
-        let Some(graph) = Graph::prepare(plan, processing, cancel)? else {
+        let Some(graph) = Graph::prepare(plan, curves, processing, cancel)? else {
             return Ok(None);
         };
         let events = if plan.instruments.is_empty() {

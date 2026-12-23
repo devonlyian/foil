@@ -25,7 +25,7 @@ pub use clap::{scan_count_for_test, set_test_search_paths};
 pub use process::set_test_host_executable;
 pub use process::{Cancellation, run_host};
 use process::{Connection, EditorConnection, HostKind};
-use protocol::MAX_PARAMETER_EVENTS;
+pub(crate) use protocol::MAX_PARAMETER_EVENTS;
 
 const MAX_CONTROL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STATE_BYTES: usize = MAX_CONTROL_BYTES / 4 * 3 - 1024;
@@ -108,6 +108,10 @@ impl UnitSpec {
     /// Lets blocks move these parameters. See [`ChainWorker::drive`].
     pub fn driven(self, driven: Arc<[u64]>) -> Self {
         Self { driven, ..self }
+    }
+
+    pub(crate) fn driven_addresses(&self) -> Arc<[u64]> {
+        Arc::clone(&self.driven)
     }
 
     fn wire(&self, cancel: Option<&Cancellation>) -> Result<UnitWire, Error> {
@@ -747,8 +751,7 @@ impl ChainWorker {
     }
 
     pub fn parameters(&mut self, unit: usize) -> Result<Vec<ParameterInfo>, Error> {
-        self.editor()?
-            .request(unit, |unit| ("parameter", json!({ "unit": unit })))
+        self.editor()?.parameters(unit)
     }
 
     /// Set a writable parameter in its reported unit and return the value read back from it.
@@ -950,6 +953,10 @@ impl ChainEditor {
             return Err(Error::Protocol("invalid plug-in factory preset state"));
         }
         Ok(state)
+    }
+
+    pub(crate) fn parameters(&mut self, unit: usize) -> Result<Vec<ParameterInfo>, Error> {
+        self.request(unit, |unit| ("parameter", json!({ "unit": unit })))
     }
 
     pub(crate) fn drive(&mut self, unit: usize, addresses: &[u64]) -> Result<Vec<u64>, Error> {

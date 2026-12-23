@@ -1,0 +1,113 @@
+//! Copy of the built-in effect windows. Parameter names are stored in English and translated here.
+
+use super::{Locale, Message, catalog, sentence};
+use foil_project::session::effects::EffectParameter;
+
+catalog! { "equalizer":
+    pub(crate) const BYPASS = "Bypass", "우회";
+    pub(crate) const BYPASSED = "Bypassed", "우회 중";
+    pub(crate) const ADD_BAND = "Add band", "밴드 추가";
+    pub(crate) const NO_FREE_BAND = "All bands are in use.", "모든 밴드를 사용 중입니다.";
+    pub(crate) const DELETE_BAND = "Delete band", "밴드 삭제";
+    pub(crate) const BAND_ON = "Band on", "밴드 켜짐";
+    pub(crate) const BAND_OFF = "Band off", "밴드 꺼짐";
+    pub(crate) const RANGE = "Display range", "표시 범위";
+    pub(crate) const NO_BAND_SELECTED =
+        "Select a band, or double-click the graph to add one.",
+        "밴드를 선택하거나 그래프를 두 번 클릭해 추가하세요.";
+    pub(crate) const EQ_GRAPH = "EQ response", "EQ 응답";
+    pub(crate) const EQ_GRAPH_EMPTY = "Double-click to add a band", "두 번 클릭해 밴드 추가";
+    pub(crate) const BAND_TITLE = "Band {number}", "밴드 {number}";
+    pub(crate) const BAND_NAME = "Band {number}, {shape}", "밴드 {number}, {shape}";
+    pub(crate) const BAND_NAME_OFF = "{name}, off", "{name}, 꺼짐";
+    pub(crate) const AUTOMATION_LOCKED = "{names} follows automation", "{names}: 자동화가 제어 중";
+    pub(crate) const BAND_PARAMETER = "Band {number} {name}", "밴드 {number} {name}";
+    pub(crate) const CHOICE = "{name}: {value}", "{name}: {value}";
+    pub(crate) const OUTPUT_GAIN = "Output gain", "출력 게인";
+    pub(crate) const STATE = "State", "상태";
+    pub(crate) const SHAPE = "Shape", "종류";
+    pub(crate) const FREQUENCY = "Frequency", "주파수";
+    pub(crate) const GAIN = "Gain", "게인";
+    pub(crate) const Q = "Q", "Q";
+    pub(crate) const SLOPE = "Slope", "기울기";
+    pub(crate) const PLACEMENT = "Placement", "위치";
+    pub(crate) const BELL = "Bell", "벨";
+    pub(crate) const LOW_SHELF = "Low shelf", "로우셸프";
+    pub(crate) const HIGH_SHELF = "High shelf", "하이셸프";
+    pub(crate) const LOW_CUT = "Low cut", "로우컷";
+    pub(crate) const HIGH_CUT = "High cut", "하이컷";
+    pub(crate) const NOTCH = "Notch", "노치";
+    pub(crate) const BAND_PASS = "Band pass", "밴드패스";
+    pub(crate) const TILT = "Tilt", "틸트";
+    pub(crate) const SLOPE_12 = "12 dB/oct", "12 dB/oct";
+    pub(crate) const SLOPE_24 = "24 dB/oct", "24 dB/oct";
+    pub(crate) const SLOPE_36 = "36 dB/oct", "36 dB/oct";
+    pub(crate) const SLOPE_48 = "48 dB/oct", "48 dB/oct";
+    pub(crate) const SLOPE_72 = "72 dB/oct", "72 dB/oct";
+    pub(crate) const SLOPE_96 = "96 dB/oct", "96 dB/oct";
+    pub(crate) const STEREO = "Stereo", "스테레오";
+    pub(crate) const LEFT = "Left", "왼쪽";
+    pub(crate) const RIGHT = "Right", "오른쪽";
+    pub(crate) const MID = "Mid", "미드";
+    pub(crate) const SIDE = "Side", "사이드";
+}
+
+/// In the order of the Shape parameter's values.
+pub(crate) const SHAPES: [Message; 8] = [
+    BELL, LOW_SHELF, HIGH_SHELF, LOW_CUT, HIGH_CUT, NOTCH, BAND_PASS, TILT,
+];
+/// In the order of the Slope parameter's values.
+pub(crate) const SLOPES: [Message; 6] =
+    [SLOPE_12, SLOPE_24, SLOPE_36, SLOPE_48, SLOPE_72, SLOPE_96];
+/// In the order of the Placement parameter's values.
+pub(crate) const PLACEMENTS: [Message; 5] = [STEREO, LEFT, RIGHT, MID, SIDE];
+
+/// A parameter's translated name without its band.
+pub(crate) fn parameter_name(locale: Locale, parameter: EffectParameter) -> String {
+    let message = if parameter.band().is_none() {
+        OUTPUT_GAIN
+    } else {
+        // Band items in address order.
+        [STATE, SHAPE, FREQUENCY, GAIN, Q, SLOPE, PLACEMENT][(parameter.address() % 32) as usize]
+    };
+    message.in_locale(locale).to_owned()
+}
+
+/// A parameter's translated name, with its band when it has one.
+pub(crate) fn control_name(locale: Locale, parameter: EffectParameter) -> String {
+    let mut name = parameter_name(locale, parameter);
+    let Some(band) = parameter.band() else {
+        return name;
+    };
+    // English uses sentence case inside the longer name; "Q" is a symbol and keeps its case.
+    if locale == Locale::En && name.len() > 1 {
+        name.make_ascii_lowercase();
+    }
+    sentence!(locale, BAND_PARAMETER, number = band + 1, name)
+}
+
+/// `number` counts from 1.
+pub(crate) fn band_title(locale: Locale, number: usize) -> String {
+    sentence!(locale, BAND_TITLE, number)
+}
+
+/// `number` counts from 1 and `shape` is the Shape parameter's value.
+pub(crate) fn band_name(locale: Locale, number: usize, shape: u8) -> String {
+    let mut shape = SHAPES[usize::from(shape)].in_locale(locale).to_owned();
+    if locale == Locale::En {
+        shape.make_ascii_lowercase();
+    }
+    sentence!(locale, BAND_NAME, number, shape)
+}
+
+pub(crate) fn band_off(locale: Locale, name: &str) -> String {
+    sentence!(locale, BAND_NAME_OFF, name)
+}
+
+pub(crate) fn automation_locked(locale: Locale, names: &str) -> String {
+    sentence!(locale, AUTOMATION_LOCKED, names)
+}
+
+pub(crate) fn choice(locale: Locale, name: &str, value: &str) -> String {
+    sentence!(locale, CHOICE, name, value)
+}

@@ -68,9 +68,18 @@ pub(crate) fn effect_value(parameter: EffectParameter, value: f32, units: bool) 
     } else {
         ""
     };
-    let gap = if units && !unit.is_empty() { " " } else { "" };
-    let unit = if units { unit } else { "" };
-    format!("{sign}{}{gap}{unit}", value.abs())
+    let magnitude = value.abs();
+    let (number, unit) = match unit {
+        "Hz" if magnitude >= 1_000. => ((magnitude / 1_000.).to_string(), "kHz"),
+        "dB" => (format!("{magnitude:.1}"), unit),
+        _ => (magnitude.to_string(), unit),
+    };
+    match unit {
+        "" => format!("{sign}{number}"),
+        unit if units => format!("{sign}{number} {unit}"),
+        "kHz" => format!("{sign}{number}k"),
+        _ => format!("{sign}{number}"),
+    }
 }
 
 pub(crate) fn send(locale: Locale, target: &str) -> String {

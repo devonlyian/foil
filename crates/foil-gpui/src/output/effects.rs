@@ -323,6 +323,15 @@ impl FoilApp {
         {
             return;
         }
+        // Foil draws a built-in effect's editor itself; no host or output is needed.
+        if self
+            .session
+            .plugin_state(device)
+            .is_some_and(|unit| unit.key().built_in().is_some())
+        {
+            self.open_effect_window(device, cx);
+            return;
+        }
         let Some(audio) = &mut self.audio else {
             self.show_plugin_error(m::NO_EDITOR.into(), cx);
             return;
@@ -362,6 +371,11 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A built-in effect has no host state to capture first.
+        if self.effect_windows.iter().any(|open| open.device == device) {
+            self.close_effect_window(device, cx);
+            return;
+        }
         self.after_plugin_close(device, window, cx, |app, result, _, cx| {
             if let Err(error) = result {
                 app.show_plugin_error(error, cx);

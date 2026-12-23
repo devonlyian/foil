@@ -1500,7 +1500,13 @@ impl FoilApp {
         }
     }
 
-    fn parameter_row(&self, site: Site, param: Param, label: &str, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn parameter_row(
+        &self,
+        site: Site,
+        param: Param,
+        label: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let Some(value) = self.value(param) else {
             return div();
         };

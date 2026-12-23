@@ -174,7 +174,7 @@ impl From<&PluginState> for UnitSpec {
     fn from(unit: &PluginState) -> Self {
         Self {
             own: Arc::clone(unit.own()),
-            sidechain: false,
+            sidechain: unit.sidechain().is_some(),
             ..Self::new(unit.key().clone(), Arc::clone(unit.state()))
         }
     }
@@ -635,6 +635,13 @@ impl ChainWorker {
             generation: None,
             sequence: None,
         })
+    }
+
+    /// Whether the first unit hears a sidechain.
+    pub(crate) fn keyed(&self) -> bool {
+        self.segments
+            .first()
+            .is_some_and(|segment| segment.connection.is_keyed())
     }
 
     pub fn units(&self) -> &[UnitInfo] {

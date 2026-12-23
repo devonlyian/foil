@@ -281,6 +281,10 @@ impl Connection {
         self.finish(sent.map_err(Error::Io))
     }
 
+    pub(super) const fn is_keyed(&self) -> bool {
+        self.sidechain
+    }
+
     /// `side` is ignored unless the connection was spawned keyed.
     pub(super) fn pcm(
         &mut self,

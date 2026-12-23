@@ -50,6 +50,8 @@ pub(crate) struct Fault {
     /// The version each device loaded, where its format allows another than the saved one.
     installed: Vec<Option<Arc<str>>>,
     missing: Mutex<Vec<Arc<[u64]>>>,
+    /// Whether each device has a sidechain input.
+    sidechain: Vec<bool>,
     role: ChainRole,
     standard_monitoring: bool,
     pub editor: Option<Arc<EditorControl>>,
@@ -73,6 +75,7 @@ impl Fault {
             devices,
             installed: Vec::new(),
             missing: Mutex::default(),
+            sidechain: Vec::new(),
             role,
             standard_monitoring: false,
         }
@@ -83,6 +86,7 @@ impl Fault {
             .iter()
             .map(|unit| unit.version.as_deref().map(Arc::from))
             .collect();
+        self.sidechain = units.iter().map(|unit| unit.sidechain).collect();
         self.missing = Mutex::new(units.iter().map(|unit| Arc::from(&*unit.missing)).collect());
         self
     }
@@ -199,6 +203,7 @@ impl Fault {
                 .get(index)
                 .cloned()
                 .unwrap_or_default(),
+            sidechain: self.sidechain.get(index).copied().unwrap_or_default(),
         })
     }
 
@@ -214,6 +219,8 @@ impl Fault {
 
 struct Packet {
     samples: Box<[[f32; 2]]>,
+    /// The sidechain of the same frames. Empty unless the first plug-in hears one.
+    side: Box<[[f32; 2]]>,
     events: Vec<SourceEvent>,
     generation: u64,
     sequence: u64,
@@ -280,7 +287,7 @@ impl Worker {
                     packet.sequence,
                     packet.first,
                     packet.samples.as_flattened(),
-                    None,
+                    (!packet.side.is_empty()).then_some(packet.side.as_flattened()),
                     self.scratch.as_flattened_mut(),
                 )?;
                 packet.samples.copy_from_slice(&self.scratch);
@@ -334,7 +341,7 @@ impl LiveChain {
         cancel: crate::plugin::Cancellation,
         manual: bool,
     ) -> Result<Self, String> {
-        let (mut chain, input, output) = Self::packets(quantum, fault, cancel);
+        let (mut chain, input, output) = Self::packets(quantum, host.keyed(), fault, cancel);
         let fault = &chain.fault;
         let instrument = fault.role == ChainRole::Instrument;
         let ChainCurves {
@@ -437,6 +444,7 @@ impl LiveChain {
 
     fn packets(
         quantum: usize,
+        keyed: bool,
         fault: Arc<Fault>,
         cancel: crate::plugin::Cancellation,
     ) -> (Self, Consumer<Packet>, Producer<Packet>) {
@@ -450,6 +458,7 @@ impl LiveChain {
         let free = std::array::from_fn(|_| {
             Some(Packet {
                 samples: vec![[0.; 2]; quantum].into_boxed_slice(),
+                side: vec![[0.; 2]; if keyed { quantum } else { 0 }].into_boxed_slice(),
                 events: Vec::with_capacity(event_capacity),
                 generation: 0,
                 sequence: 0,
@@ -624,6 +633,7 @@ impl LiveChain {
         &mut self,
         clock: TransportClock,
         samples: &mut [[f32; 2]],
+        side: Option<&[[f32; 2]]>,
         dry: &mut Delay,
         mut wet: Option<&mut [bool]>,
     ) {
@@ -634,6 +644,9 @@ impl LiveChain {
             }
             if let Some(packet) = &mut self.writing {
                 packet.samples[self.position] = *sample;
+                if let Some(slot) = packet.side.get_mut(self.position) {
+                    *slot = side.map_or([0.; 2], |side| side[index]);
+                }
             }
             let fallback = if silent { [0.; 2] } else { dry.tick(*sample) };
             if let Some(wet) = wet.as_deref_mut() {
@@ -727,7 +740,7 @@ mod tests {
             ChainRole::Instrument,
             None,
         ));
-        let (chain, input, output) = LiveChain::packets(QUANTUM, fault, Default::default());
+        let (chain, input, output) = LiveChain::packets(QUANTUM, false, fault, Default::default());
         (device, chain, input, output)
     }
 

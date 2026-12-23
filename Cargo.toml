@@ -22,6 +22,7 @@ foil-project = { path = "crates/foil-project" }
 foil-dsp = { path = "crates/foil-dsp" }
 foil-audio = { path = "crates/foil-audio" }
 foil-ai = { path = "crates/foil-ai" }
+foil-registry = { path = "crates/foil-registry" }
 
 # UI — gpui-kit pins and re-exports its matching GPUI; do not add `gpui` separately.
 gpui-kit = "1.1.0"

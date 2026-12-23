@@ -1243,7 +1243,7 @@ async fn output_panel_applies_only_after_confirmation_and_does_not_resume_playba
     act(cx, h, |w, cx| w.click("play", cx));
     render(&mut output, 12_000);
     awaiting_playback(cx, h, &view, 0.5).await;
-    cx.update(|cx| crate::theme::change(false, cx));
+    cx.update(|cx| crate::theme::change(false, None, cx));
 
     for apply in [false, true] {
         act(cx, h, |w, cx| w.click("toolbar-audio-output", cx));
@@ -1450,7 +1450,7 @@ async fn korean_arrange_keeps_track_and_ruler_edges_aligned_across_docks(cx: &mu
     ] {
         cx.simulate_window_scale_factor_change(h, scale);
         cx.update(|cx| {
-            crate::theme::change(dark, cx);
+            crate::theme::change(dark, None, cx);
             Theme::update(cx, |theme| theme.font_size = px(rem));
         });
         for (width, height) in [(640., 480.), (1280., 800.), (1628., 1044.)] {
@@ -1532,7 +1532,7 @@ async fn audio_transport_output_and_import_remain_reachable_at_supported_sizes(
     });
     choose_view(cx, h, "Arrange").await;
     for dark in [true, false] {
-        cx.update(|cx| crate::theme::change(dark, cx));
+        cx.update(|cx| crate::theme::change(dark, None, cx));
         for &(width, height) in SUPPORTED_SIZES.iter().chain(SUPPORTED_SIZES.iter().rev()) {
             cx.simulate_window_resize(h, size(px(width), px(height)));
             act(cx, h, |w, cx| {

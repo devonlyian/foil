@@ -5,11 +5,13 @@ pub(crate) mod clip_edit;
 pub(crate) mod comparison;
 pub(crate) mod connections;
 pub(crate) mod editor;
+pub(crate) mod extensions;
 pub(crate) mod history;
 pub(crate) mod import;
 pub(crate) mod midi_file;
 pub(crate) mod mixer;
 pub(crate) mod output;
+mod pack;
 pub(crate) mod preferences;
 pub(crate) mod project;
 pub(crate) mod recording;
@@ -19,6 +21,8 @@ pub(crate) mod transport;
 
 use gpui_kit::{App, SharedString};
 use std::{fmt, path::Path, sync::Arc};
+
+pub(crate) use pack::{PackStrings, misplaced_argument};
 
 /// Show canonical Windows drive and share paths in their usual display form.
 pub(crate) fn display_path(path: &Path) -> impl fmt::Display + '_ {
@@ -63,7 +67,6 @@ macro_rules! catalog {
             $en,
             $ko,
         );)+
-        #[cfg(test)]
         pub(crate) const CATALOG: &[$crate::messages::Message] = &[$($name),+];
     };
 }
@@ -72,9 +75,9 @@ pub(crate) use catalog;
 /// Formats a `catalog!` template from named arguments, or a literal pair that packs can't change.
 macro_rules! sentence {
     ($locale:expr, $en:literal, $ko:literal $(, $args:expr)* $(,)?) => {
-        match $locale {
-            $crate::messages::Locale::En => format!($en $(, $args)*),
-            $crate::messages::Locale::Ko => format!($ko $(, $args)*),
+        match $locale.built_in() {
+            $crate::messages::Builtin::En => format!($en $(, $args)*),
+            $crate::messages::Builtin::Ko => format!($ko $(, $args)*),
         }
     };
     ($locale:expr, $template:path $(, $name:ident $(= $value:expr)?)+ $(,)?) => {{
@@ -187,38 +190,53 @@ macro_rules! notice {
 }
 pub(crate) use notice;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) enum Locale {
     #[default]
     En,
     Ko,
+    Pack(&'static PackStrings),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Builtin {
+    En,
+    Ko,
+}
+
+impl Builtin {
+    fn closest(tag: &str) -> Self {
+        match tag.split('-').next() {
+            Some("ko") => Self::Ko,
+            _ => Self::En,
+        }
+    }
 }
 
 impl Locale {
     pub(crate) fn system(tag: Option<&str>) -> Self {
-        let Some(tag) = tag else { return Self::En };
-        let normalized = tag.replace('_', "-").to_ascii_lowercase();
-        [
-            normalized.as_str(),
-            normalized.split('-').next().unwrap_or_default(),
-        ]
-        .into_iter()
-        .find_map(|tag| match tag {
-            "ko" => Some(Self::Ko),
-            "en" => Some(Self::En),
-            _ => None,
+        tag.map_or(Self::En, |tag| {
+            Self::fallback(&tag.replace('_', "-").to_ascii_lowercase())
         })
-        .unwrap_or_default()
     }
 
     pub(crate) fn get(cx: &App) -> Self {
         crate::preferences::Preferences::locale(cx)
     }
 
-    pub(crate) const fn tag(self) -> &'static str {
+    /// The built-in language of copy that a pack doesn't translate.
+    pub(crate) const fn built_in(self) -> Builtin {
         match self {
-            Self::En => "en",
-            Self::Ko => "ko",
+            Self::En => Builtin::En,
+            Self::Ko => Builtin::Ko,
+            Self::Pack(strings) => strings.base(),
+        }
+    }
+
+    pub(crate) const fn tag(self) -> &'static str {
+        match self.built_in() {
+            Builtin::En => "en",
+            Builtin::Ko => "ko",
         }
     }
 }
@@ -249,10 +267,15 @@ impl Message {
         uses_exactly(self.en, args) && uses_exactly(self.ko, args)
     }
 
-    pub(crate) const fn in_locale(self, locale: Locale) -> &'static str {
-        match locale {
-            Locale::En => self.en,
-            Locale::Ko => self.ko,
+    pub(crate) fn in_locale(self, locale: Locale) -> &'static str {
+        if let (Locale::Pack(strings), Some(key)) = (locale, self.key)
+            && let Some(text) = strings.get(key)
+        {
+            return text;
+        }
+        match locale.built_in() {
+            Builtin::En => self.en,
+            Builtin::Ko => self.ko,
         }
     }
 
@@ -339,7 +362,6 @@ pub fn device_result(device: &str, channel: &str) -> String {
 }
 
 /// Every message that a language pack may translate.
-#[cfg(test)]
 pub(crate) fn translatable() -> impl Iterator<Item = Message> {
     [
         CATALOG,
@@ -352,6 +374,7 @@ pub(crate) fn translatable() -> impl Iterator<Item = Message> {
         crate::comparison::CHANGES_CATALOG,
         crate::output::EFFECTS_CATALOG,
         editor::CATALOG,
+        extensions::CATALOG,
         history::CATALOG,
         import::CATALOG,
         midi_file::CATALOG,
@@ -371,24 +394,9 @@ pub(crate) fn translatable() -> impl Iterator<Item = Message> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeSet, HashSet};
+    use std::collections::HashSet;
 
-    use super::*;
-
-    fn placeholders(text: &str) -> BTreeSet<&str> {
-        let mut names = BTreeSet::new();
-        let mut at = 0;
-        while at < text.len() {
-            match placeholder(text.as_bytes(), at) {
-                Some(end) => {
-                    names.insert(&text[at + 1..end - 1]);
-                    at = end;
-                }
-                None => at += 1,
-            }
-        }
-        names
-    }
+    use super::{pack::placeholders, *};
 
     #[test]
     fn catalog_keys_are_unique_and_translations_take_the_same_arguments() {
@@ -396,8 +404,7 @@ mod tests {
         for message in translatable() {
             let key = message.key.unwrap();
             assert!(keys.insert(key.to_ascii_lowercase()), "{key}");
-            let names: Vec<_> = placeholders(message.en).into_iter().collect();
-            assert!(message.takes(&names), "{key}");
+            assert!(message.takes(&placeholders(message.en)), "{key}");
         }
     }
 

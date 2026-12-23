@@ -35,7 +35,6 @@ use crate::{
 actions!(foil_output, [OpenOutput]);
 
 mod effects;
-#[cfg(test)]
 pub(crate) use effects::CATALOG as EFFECTS_CATALOG;
 use effects::EffectEditors;
 

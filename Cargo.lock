@@ -2211,6 +2211,7 @@ dependencies = [
  "foil-audio",
  "foil-dsp",
  "foil-project",
+ "foil-registry",
  "gpui-kit",
  "jiff 1.1.1",
  "same-file",
@@ -2219,6 +2220,7 @@ dependencies = [
  "sha2",
  "sys-locale",
  "tempfile",
+ "zip",
 ]
 
 [[package]]

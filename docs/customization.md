@@ -1,6 +1,6 @@
 # UI languages and themes
 
-This draft is for implementers and creators of language packs and theme packs. The features below are planned and not yet available.
+This guide is for implementers and creators of language packs and theme packs. Foil installs them from local `.foil-ext` files in Settings → General → **Extensions…**.
 
 ## M1 · Built-in UI languages
 
@@ -19,13 +19,15 @@ This draft is for implementers and creators of language packs and theme packs. T
 
 Users can install multiple packs and custom themes side by side. Language and theme packs use only declarative JSON and do not run JavaScript. See the [extension system](extensions.md) for manifest and distribution rules.
 
-`messages/<locale>.json` is a JSON object that maps message keys to translated strings. For example: `messages/fr.json`.
+`messages/<locale>.json` is a JSON object that maps message keys to translated strings. For example: `messages/fr.json`. A key is the module prefix and the lowercase constant name of a `catalog!` entry in `crates/foil-gpui/src`. The English text there is the reference.
 
 ```json
 {"transport.play":"Lire"}
 ```
 
-Installing a pack does not override built-in `ko` or `en`. At each lookup step, check the pack's translations before the built-in translations only if the user explicitly selected a pack for that locale. Resolve missing keys through the built-in translations and the default fallback order. Use only built-in translations for permission approvals, consent to external transfers and safety text identifying Panic, recording and broadcast.
+Installing a pack does not override built-in `ko` or `en`. At each lookup step, check the pack's translations before the built-in translations only if the user explicitly selected a pack for that locale. Resolve missing keys through the built-in translations and the default fallback order. Use only built-in translations for permission approvals, consent to external transfers and safety text identifying Panic, recording and broadcast. These messages have no key, and Foil ignores keys it does not know.
+
+A translation must contain the same `{placeholders}` as the English text, in any order; otherwise the pack is not installed. Messages ending in `_one` and `_many` are used for one item and for other counts. If an app update changes a message, Foil ignores the outdated translation and shows the built-in text.
 
 Example `themes/slate.json`. The `base` is built-in `dark` or `light`; omitted colors inherit from that palette.
 
@@ -34,7 +36,7 @@ Example `themes/slate.json`. The `base` is built-in `dark` or `light`; omitted c
 ```
 
 - Only these surface and decorative tokens can be overridden: `--bg`, `--panel`, `--control`, `--hairline`, `--outline`. Other tokens and the meaning and behavior of components cannot be changed.
-- Protect the visibility of signal and clipping indicators and of Panic, recording and broadcast states and controls. Do not rely on color alone to distinguish states. Verify contrast for text, essential controls, status indicators and focus rings against the full palette after inheritance. Keyboard navigation order, shortcuts and ways to reach controls do not change.
+- Protect the visibility of signal and clipping indicators and of Panic, recording and broadcast states and controls. Do not rely on color alone to distinguish states. Verify contrast for text, essential controls, status indicators and focus rings against the full palette after inheritance. Foil refuses a theme whose `--bg`, `--panel` or `--control` lowers the contrast of text below 4.5:1 or of status colors below 3:1, or whose `--outline` is below 1.2:1 on `--panel`. A pair that is already fainter in the built-in palette only has to match it. Keyboard navigation order, shortcuts and ways to reach controls do not change.
 
 Example `contributes` section from `foil-extension.json`:
 

@@ -103,6 +103,7 @@ fn main() {
                     dirs::config_dir().map(|dir| dir.join("Foil").join("settings.json")),
                     sys_locale::get_locale().as_deref(),
                 )
+                .with_packs(dirs::data_local_dir().map(|dir| dir.join("Foil").join("extensions")))
             });
             cx.spawn(async move |cx| {
                 let preferences = settings.await;
@@ -126,6 +127,7 @@ fn main() {
                 handle.update(cx, |_, window, cx| {
                     view.update(cx, |app, cx| {
                         app.sweep_exports(cx);
+                        app.report_missing_pack(cx);
                         app.offer_startup_recovery(window, cx);
                     });
                 })?;

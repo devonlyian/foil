@@ -17,6 +17,7 @@ foil-project.workspace = true
 foil-dsp.workspace = true
 foil-audio.workspace = true
 foil-ai.workspace = true
+foil-registry.workspace = true
 gpui-kit.workspace = true
 jiff.workspace = true
 anyhow.workspace = true
@@ -32,3 +33,4 @@ tempfile.workspace = true
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
 foil-audio = { workspace = true, features = ["test-support"] }
+zip.workspace = true

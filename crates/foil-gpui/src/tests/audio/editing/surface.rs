@@ -702,7 +702,7 @@ async fn clip_toolbar_and_menu_are_reachable_in_both_themes(cx: &mut TestAppCont
     )
     .await;
     for dark in [true, false] {
-        cx.update(|cx| crate::theme::change(dark, cx));
+        cx.update(|cx| crate::theme::change(dark, None, cx));
         for (width, height) in [
             (640., 480.),
             (767., 800.),

@@ -28,6 +28,8 @@ mod graph;
 mod merge;
 mod music;
 mod music_copy;
+#[cfg(test)]
+pub(crate) use music_copy::CATALOG as CHANGES_CATALOG;
 mod passage;
 mod restore;
 mod versions;

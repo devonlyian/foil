@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use super::{Locale, catalog, display_path, sentence};
+use super::{Locale, Message, catalog, display_path, sentence};
 
 catalog! { "preferences":
     pub(crate) const OPEN = "Settings…", "설정…";
@@ -15,9 +15,6 @@ catalog! { "preferences":
     pub(crate) const LANGUAGE = "Language", "언어";
     pub(crate) const THEME = "Theme", "테마";
     pub(crate) const SYSTEM = "System", "시스템 설정 따르기";
-    // Language choices use each language's own name so a reader of either one can find it.
-    pub(crate) const ENGLISH = "English", "English";
-    pub(crate) const KOREAN = "한국어", "한국어";
     pub(crate) const DARK = "Dark", "어둡게";
     pub(crate) const LIGHT = "Light", "밝게";
     pub(crate) const APPLY = "Apply", "적용";
@@ -37,6 +34,10 @@ catalog! { "preferences":
         "Couldn’t save settings at {path}. Check that the folder is writable, then try Apply again.",
         "{path}에 설정을 저장하지 못했습니다. 폴더에 쓸 수 있는지 확인한 뒤 다시 적용하세요.";
 }
+
+// Language choices use each language's own name so a reader of either one can find it.
+pub(crate) const ENGLISH: Message = Message::new("English", "English");
+pub(crate) const KOREAN: Message = Message::new("한국어", "한국어");
 
 pub(crate) fn unreadable(locale: Locale, path: &Path) -> String {
     let path = display_path(path);

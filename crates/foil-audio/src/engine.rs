@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ops::Range,
     sync::{
         Arc, Condvar, Mutex,
@@ -17,9 +17,9 @@ use foil_project::{
 use rtrb::{Consumer, RingBuffer};
 
 use crate::{
-    AudioError, AuditionStatus, ClipSource, DeviceCatalog, InputConfig, LoopRange, MAX_TRACKS,
-    MediaKey, MeterFrame, MixSlot, MixState, OutputChoice, OutputConfig, ProjectPlan, SourceOpener,
-    StructureKey, TrackPlan, default_output,
+    AudioError, AuditionStatus, ClipSource, DeviceCatalog, EffectMonitor, InputConfig, LoopRange,
+    MAX_TRACKS, MediaKey, MeterFrame, MixSlot, MixState, OutputChoice, OutputConfig, ProjectPlan,
+    SourceOpener, StructureKey, TrackPlan, default_output,
     device::{self, DeviceStream, Heartbeat},
     frame_at,
     midi::{
@@ -547,6 +547,8 @@ struct Client {
     live: Option<(MixSlot, f32)>,
     /// The built-in effect that plays settings the project does not have yet.
     effect_preview: Option<usize>,
+    /// Kept by device so every new set of controls gets the same taps back.
+    monitors: HashMap<DeviceId, Arc<EffectMonitor>>,
     layout_generation: u64,
 }
 
@@ -559,6 +561,7 @@ impl Client {
             mix: MixState::default(),
             live: None,
             effect_preview: None,
+            monitors: HashMap::new(),
             layout_generation: 0,
         }
     }
@@ -734,6 +737,22 @@ impl Client {
                 )
             }
         };
+        self.monitors.retain(|&device, monitor| {
+            let kept = plan
+                .mix
+                .routing
+                .built_ins()
+                .any(|insert| insert.device == device);
+            if !kept {
+                monitor.set_enabled(false);
+            }
+            kept
+        });
+        for (slot, insert) in plan.mix.routing.built_ins().enumerate() {
+            if let Some(monitor) = self.monitors.get(&insert.device) {
+                controls.install_monitor(slot, Arc::clone(monitor));
+            }
+        }
         let curves = old
             .filter(|_| clip_edit)
             .map_or_else(Arc::default, |old| Arc::clone(&old.curves));
@@ -971,6 +990,29 @@ impl Client {
             publish_effect(&plan.controls, &self.mix.routing, previous, &[]);
         }
         Ok(())
+    }
+
+    fn monitor_effect(
+        &mut self,
+        device: DeviceId,
+        enabled: bool,
+    ) -> Result<Arc<EffectMonitor>, AudioError> {
+        // Turning taps off must work even after the effect has left the project.
+        if !enabled && let Some(monitor) = self.monitors.get(&device) {
+            monitor.set_enabled(false);
+            return Ok(Arc::clone(monitor));
+        }
+        let plan = self.request.plan.as_ref().ok_or(AudioError::Empty)?;
+        let slot = self
+            .mix
+            .routing
+            .built_ins()
+            .position(|insert| insert.device == device)
+            .ok_or(AudioError::Plan("The effect is not in this project."))?;
+        let monitor = Arc::clone(self.monitors.entry(device).or_default());
+        monitor.set_enabled(enabled);
+        plan.controls.install_monitor(slot, Arc::clone(&monitor));
+        Ok(monitor)
     }
 
     fn revert_effect_preview(&mut self) {
@@ -2005,6 +2047,16 @@ impl AudioEngine {
             self.sync_mix(session, None)?;
         }
         self.client.preview_effect(device, values)
+    }
+
+    /// Turns the input and output taps of one built-in effect on or off. The returned monitor
+    /// follows the effect across graph changes until the effect leaves the project.
+    pub fn monitor_effect(
+        &mut self,
+        device: DeviceId,
+        enabled: bool,
+    ) -> Result<Arc<EffectMonitor>, AudioError> {
+        self.client.monitor_effect(device, enabled)
     }
 
     /// Fails for an effect Foil processes itself: no plug-in is loaded for it.

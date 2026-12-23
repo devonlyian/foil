@@ -1,0 +1,266 @@
+//! Display spectrum of a stereo signal on a logarithmic frequency axis.
+
+use std::{sync::Arc, time::Duration};
+
+use rustfft::{Fft, FftPlanner, num_complex::Complex32};
+
+/// Points returned by [`Spectrum::update`].
+pub const POINTS: usize = 512;
+/// Level of a silent point.
+pub const FLOOR_DB: f32 = -120.0;
+
+const LOW_HZ: f64 = 20.0;
+const HIGH_HZ: f64 = 20_000.0;
+const FALL_DB_PER_SECOND: f32 = 24.0;
+const TILT_DB_PER_OCTAVE: f64 = 4.5;
+const TILT_ANCHOR_HZ: f64 = 1_000.0;
+
+/// Frequency of point `index` (below [`POINTS`]), from 20 Hz to 20 kHz.
+pub fn frequency(index: usize) -> f64 {
+    LOW_HZ * (HIGH_HZ / LOW_HZ).powf(index as f64 / (POINTS - 1) as f64)
+}
+
+/// Where a point reads the FFT bins.
+#[derive(Debug, Clone, Copy)]
+enum Source {
+    /// The loudest of the bins the point covers, so no peak is skipped.
+    Loudest {
+        first: usize,
+        last: usize,
+    },
+    /// Points closer together than the bins read between two of them.
+    Between {
+        bin: usize,
+        fraction: f32,
+    },
+    AboveNyquist,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Point {
+    source: Source,
+    tilt_db: f32,
+}
+
+/// Hann-windowed FFT of the latest samples with a falling display.
+///
+/// A full-scale sine at 1 kHz in both channels reads 0 dB; the display rises by
+/// 4.5 dB per octave around that frequency. Everything is allocated by [`Self::new`].
+pub struct Spectrum {
+    fft: Arc<dyn Fft<f32>>,
+    window: Box<[f32]>,
+    buffer: Box<[Complex32]>,
+    scratch: Box<[Complex32]>,
+    /// Mean of the two channels' squared peak amplitudes, bins `0..=len / 2`.
+    power: Box<[f32]>,
+    points: Box<[Point; POINTS]>,
+    levels: Box<[f32; POINTS]>,
+}
+
+impl Spectrum {
+    pub fn new(rate_hz: u32) -> Self {
+        let len: usize = if rate_hz >= 88_200 { 16_384 } else { 8_192 };
+        let fft = FftPlanner::new().plan_fft_forward(len);
+        let window = (0..len)
+            .map(|index| {
+                let phase = std::f64::consts::TAU * index as f64 / len as f64;
+                (0.5 - 0.5 * phase.cos()) as f32
+            })
+            .collect();
+        let scratch = vec![Complex32::default(); fft.get_inplace_scratch_len()].into_boxed_slice();
+
+        let nyquist = f64::from(rate_hz) / 2.0;
+        let bin_hz = f64::from(rate_hz) / len as f64;
+        let half_step = (HIGH_HZ / LOW_HZ).powf(0.5 / (POINTS - 1) as f64);
+        let points = Box::new(std::array::from_fn(|index| {
+            let hz = frequency(index);
+            let first = (hz / half_step / bin_hz).ceil() as usize;
+            let last = ((hz * half_step / bin_hz).floor() as usize).min(len / 2);
+            let source = if hz > nyquist {
+                Source::AboveNyquist
+            } else if first <= last {
+                Source::Loudest { first, last }
+            } else {
+                let position = hz / bin_hz;
+                let bin = (position as usize).min(len / 2 - 1);
+                Source::Between {
+                    bin,
+                    fraction: (position - bin as f64) as f32,
+                }
+            };
+            Point {
+                source,
+                tilt_db: (TILT_DB_PER_OCTAVE * (hz / TILT_ANCHOR_HZ).log2()) as f32,
+            }
+        }));
+
+        Self {
+            fft,
+            window,
+            buffer: vec![Complex32::default(); len].into_boxed_slice(),
+            scratch,
+            power: vec![0.0; len / 2 + 1].into_boxed_slice(),
+            points,
+            levels: Box::new([FLOOR_DB; POINTS]),
+        }
+    }
+
+    /// Frames in one analysis window.
+    pub fn window_frames(&self) -> usize {
+        self.window.len()
+    }
+
+    /// Analyzes the last [`Self::window_frames`] frames of `samples`, treating
+    /// missing earlier frames as silence, and returns [`POINTS`] levels in dB.
+    /// A level rises immediately and falls by 24 dB per second of `elapsed`.
+    pub fn update(&mut self, samples: &[[f32; 2]], elapsed: Duration) -> &[f32] {
+        self.transform(samples);
+        self.sharpen_peaks();
+
+        let fall = FALL_DB_PER_SECOND * elapsed.as_secs_f32();
+        for (level, point) in self.levels.iter_mut().zip(self.points.iter()) {
+            let power = match point.source {
+                Source::Loudest { first, last } => {
+                    self.power[first..=last].iter().copied().fold(0.0, f32::max)
+                }
+                Source::Between { bin, fraction } => {
+                    self.power[bin] + (self.power[bin + 1] - self.power[bin]) * fraction
+                }
+                Source::AboveNyquist => 0.0,
+            };
+            // Silence is -inf dB, which the floor replaces.
+            let target = (10.0 * power.log10() + point.tilt_db).max(FLOOR_DB);
+            *level = target.max(*level - fall);
+        }
+        self.levels.as_slice()
+    }
+
+    fn transform(&mut self, samples: &[[f32; 2]]) {
+        let len = self.buffer.len();
+        let samples = &samples[samples.len().saturating_sub(len)..];
+        let (silent, filled) = self.buffer.split_at_mut(len - samples.len());
+        silent.fill(Complex32::default());
+        // Left and right share one complex transform as real and imaginary parts.
+        for ((value, &[left, right]), &gain) in filled
+            .iter_mut()
+            .zip(samples)
+            .zip(&self.window[silent.len()..])
+        {
+            *value = Complex32::new(left * gain, right * gain);
+        }
+        self.fft
+            .process_with_scratch(&mut self.buffer, &mut self.scratch);
+
+        // Bins k and len - k together hold both channels' power. The Hann
+        // window sums to len / 2, so a sine of amplitude A peaks at A * len / 4.
+        let scale = 4.0 / (len as f32 * len as f32);
+        for (bin, power) in self.power.iter_mut().enumerate() {
+            let mirror = (len - bin) % len;
+            *power = (self.buffer[bin].norm_sqr() + self.buffer[mirror].norm_sqr()) * scale;
+        }
+    }
+
+    /// A tone between two bins reads up to 1.4 dB low with a Hann window. A
+    /// parabola through the logarithm of each local maximum restores its height.
+    fn sharpen_peaks(&mut self) {
+        let mut below = self.power[0];
+        for bin in 1..self.power.len() - 1 {
+            let (peak, above) = (self.power[bin], self.power[bin + 1]);
+            if peak > below && peak >= above && below > 0.0 && above > 0.0 {
+                let (a, b, c) = (below.ln(), peak.ln(), above.ln());
+                let offset = 0.5 * (a - c) / (a - 2.0 * b + c);
+                self.power[bin] = (b - 0.25 * (a - c) * offset).exp();
+            }
+            below = peak;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sine(rate_hz: u32, hz: f64, frames: usize, gains: [f32; 2]) -> Vec<[f32; 2]> {
+        (0..frames)
+            .map(|frame| {
+                let phase = std::f64::consts::TAU * hz * frame as f64 / f64::from(rate_hz);
+                let sample = phase.sin() as f32;
+                [sample * gains[0], sample * gains[1]]
+            })
+            .collect()
+    }
+
+    fn peak(levels: &[f32]) -> (f64, f32) {
+        let (index, level) = levels
+            .iter()
+            .copied()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        (frequency(index), level)
+    }
+
+    #[test]
+    fn sine_peaks_at_its_frequency_and_tilted_level() {
+        for rate_hz in [44_100, 48_000, 96_000, 192_000] {
+            // 1 kHz and tones falling between bins.
+            for hz in [1_000.0_f64, 1_002.9, 3_517.0, 11_300.0] {
+                let mut spectrum = Spectrum::new(rate_hz);
+                let samples = sine(rate_hz, hz, spectrum.window_frames(), [0.5; 2]);
+                let (found_hz, level) = peak(spectrum.update(&samples, Duration::ZERO));
+                let bin_hz = f64::from(rate_hz) / spectrum.window_frames() as f64;
+                assert!(
+                    (found_hz - hz).abs() <= bin_hz + hz * 0.007,
+                    "{hz} Hz at {rate_hz} read as {found_hz} Hz"
+                );
+                let expected = 20.0 * 0.5_f64.log10() + 4.5 * (found_hz / 1_000.0).log2();
+                assert!(
+                    (f64::from(level) - expected).abs() <= 0.5,
+                    "{hz} Hz at {rate_hz}: {level} dB, expected {expected} dB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn channels_average_in_power() {
+        let mut spectrum = Spectrum::new(48_000);
+        let samples = sine(48_000, 1_000.0, spectrum.window_frames(), [1.0, 0.0]);
+        let (_, level) = peak(spectrum.update(&samples, Duration::ZERO));
+        assert!((level + 3.01).abs() <= 0.5, "{level}");
+    }
+
+    #[test]
+    fn only_the_latest_window_counts() {
+        let mut spectrum = Spectrum::new(48_000);
+        let frames = spectrum.window_frames();
+        let mut samples = sine(48_000, 5_000.0, frames, [1.0; 2]);
+        samples.extend(sine(48_000, 200.0, frames, [1.0; 2]));
+        let (hz, _) = peak(spectrum.update(&samples, Duration::ZERO));
+        assert!((hz - 200.0).abs() < 8.0, "{hz}");
+    }
+
+    #[test]
+    fn levels_fall_at_a_fixed_rate_down_to_the_floor() {
+        let mut spectrum = Spectrum::new(48_000);
+        let samples = sine(48_000, 1_000.0, spectrum.window_frames(), [1.0; 2]);
+        let (_, loud) = peak(spectrum.update(&samples, Duration::ZERO));
+        let (_, half_second) = peak(spectrum.update(&[], Duration::from_millis(500)));
+        assert!((loud - half_second - 12.0).abs() < 1e-3);
+        let levels = spectrum.update(&[], Duration::from_secs(10));
+        assert!(levels.iter().all(|&level| level == FLOOR_DB));
+    }
+
+    #[test]
+    fn points_above_nyquist_stay_silent() {
+        let mut spectrum = Spectrum::new(32_000);
+        let samples = sine(32_000, 15_900.0, spectrum.window_frames(), [1.0; 2]);
+        let levels = spectrum.update(&samples, Duration::ZERO);
+        assert!(
+            levels
+                .iter()
+                .enumerate()
+                .all(|(index, &level)| { frequency(index) <= 16_000.0 || level == FLOOR_DB })
+        );
+    }
+}

@@ -2,7 +2,9 @@
 
 use std::{f32::consts::TAU, path::Path, sync::Arc};
 
-use foil_audio::{AudioEngine, ExportDepth, ExportJob, ExportSettings, ManualOutput, probe_wav};
+use foil_audio::{
+    AudioEngine, EffectMonitor, ExportDepth, ExportJob, ExportSettings, ManualOutput, probe_wav,
+};
 use foil_dsp::wav::{SampleFormat, WavReader, WavSpec, WavWriter};
 use foil_project::{
     session::{
@@ -357,4 +359,88 @@ fn undo_while_stopped_is_heard_from_the_next_play() {
             tone(frame)
         );
     }
+}
+
+/// The latest period before and after the monitored effect.
+#[track_caller]
+fn tapped(monitor: &EffectMonitor) -> [Vec<[f32; 2]>; 2] {
+    let mut input = vec![[0.; 2]; PERIOD];
+    let mut output = vec![[0.; 2]; PERIOD];
+    assert_eq!(monitor.input(&mut input), PERIOD);
+    assert_eq!(monitor.output(&mut output), PERIOD);
+    [input, output]
+}
+
+/// The taps hold one unbroken period of the tone at `peak`, the +12 dB of the effect applied to it,
+/// and exactly what was just played.
+#[track_caller]
+fn assert_tapped(monitor: &EffectMonitor, played: &[f32], peak: f32, step: &str) {
+    let [input, output] = tapped(monitor);
+    let actual = input
+        .iter()
+        .fold(0., |peak: f32, &[left, _]| peak.max(left.abs()));
+    assert_peak(actual, peak, step);
+    for pair in input.windows(2) {
+        assert!(
+            (pair[1][0] - pair[0][0]).abs() < 0.001,
+            "{step}: the input tap is not chronological"
+        );
+    }
+    let played = &played[played.len() - PERIOD..];
+    for ((&before, &after), &sample) in input.iter().zip(&output).zip(played) {
+        assert_eq!(after, [sample; 2], "{step}: the output tap");
+        assert!(
+            (before[0] * BOOST - after[0]).abs() < 1e-4 && before[0] == before[1],
+            "{step}: {before:?} in, {after:?} out"
+        );
+    }
+}
+
+#[test]
+fn an_effect_monitor_follows_its_effect_only_while_enabled() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut session, track, eq) = equalized(&directory.path().join("source.wav"), 48_000);
+    set(&mut session, eq, &[(OUTPUT_GAIN, 12.)]);
+    let (mut engine, mut device) = looped(&session);
+
+    let monitor = engine.monitor_effect(eq, true).unwrap();
+    assert!(monitor.enabled());
+    pump(&mut device);
+    let played = render(&mut device, 2_400, 64);
+    assert_tapped(&monitor, &played, AMPLITUDE, "enabled");
+
+    engine.monitor_effect(eq, false).unwrap();
+    assert!(!monitor.enabled());
+    pump(&mut device);
+    let held = tapped(&monitor);
+    // A third of a period, so any further write would change what the taps hold.
+    render(&mut device, PERIOD / 3, 64);
+    assert_eq!(tapped(&monitor), held, "written while disabled");
+
+    engine.monitor_effect(eq, true).unwrap();
+    assert!(monitor.enabled());
+    pump(&mut device);
+    let played = render(&mut device, 2_400, 256);
+    assert_tapped(&monitor, &played, AMPLITUDE, "enabled again");
+
+    // Another effect ahead of it replaces the graph and moves the monitored one to a new slot.
+    let insert = RoutingOp::Insert {
+        channel: track,
+        index: 0,
+        unit: BuiltInEffect::Equalizer.unit(),
+    };
+    session
+        .execute(Command::Routing(RoutingEdit::new(&session, insert)))
+        .unwrap();
+    let ahead = session.channel(track).unwrap().inserts()[0];
+    set(&mut session, ahead, &[(OUTPUT_GAIN, -6.)]);
+    engine.apply_arrangement(&session, None).unwrap();
+    // A seamless switch preserves up to eight queued 2048-frame pages.
+    for _ in 0..8 {
+        pump(&mut device);
+        render(&mut device, 2048, 64);
+    }
+    pump(&mut device);
+    let played = render(&mut device, 2_400, 64);
+    assert_tapped(&monitor, &played, AMPLITUDE * 0.501_187, "new layout");
 }

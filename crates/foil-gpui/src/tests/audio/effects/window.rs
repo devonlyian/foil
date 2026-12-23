@@ -170,6 +170,23 @@ async fn each_effect_has_one_window_and_closing_it_returns_focus_to_its_slot(
 }
 
 #[gpui_kit::test]
+async fn closing_an_effect_window_stops_its_monitor(cx: &mut TestAppContext) {
+    let (h, view, _output) = open_manual(cx).await;
+    let track = add_track(cx, h, &view);
+    let device = add_eq(cx, h, &view, track);
+    let editor = open_editor(cx, h, &view, track, device);
+    let monitor = cx.update(|cx| {
+        let open = &view.read(cx).effect_windows[0];
+        open.view.read(cx).spectrum.monitor().cloned()
+    });
+    let monitor = monitor.expect("an open editor monitors its effect");
+    assert!(monitor.enabled());
+
+    drive(cx, editor, |w, _| w.remove_window());
+    assert!(!monitor.enabled());
+}
+
+#[gpui_kit::test]
 async fn dragging_a_point_previews_then_commits_one_undo_step(cx: &mut TestAppContext) {
     let (_, view, _, device, editor) = editor_with_band(cx).await;
     let frequency = setting(cx, &view, device, 0, FREQUENCY);

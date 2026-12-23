@@ -1,4 +1,7 @@
+use std::sync::OnceLock;
+
 use super::*;
+use crate::EffectMonitor;
 use crate::instrument::{EventKind, EventLayer, MAX_INSTRUMENT_EVENTS, SourceEvent};
 use crate::routing::{
     CurveTable, Graph, Insert, Processing, RenderError, RoutingPlan, Send, TransportClock,
@@ -15,6 +18,8 @@ pub(super) struct RoutingCoefficients {
 
 struct EffectCoefficients {
     effect: BuiltInEffect,
+    /// Set once a view asks for the effect's signal.
+    monitor: OnceLock<Arc<EffectMonitor>>,
     /// Every parameter of the effect, in address order.
     values: Box<[AtomicU32]>,
     bypassed: AtomicU32,
@@ -28,6 +33,7 @@ impl EffectCoefficients {
                 .key()
                 .built_in()
                 .expect("a built-in insert has a built-in key"),
+            monitor: OnceLock::new(),
             values: insert
                 .unit
                 .own()
@@ -90,6 +96,13 @@ impl RoutingCoefficients {
         }
         for (effect, insert) in self.effects.iter().zip(mix.routing.built_ins()) {
             effect.write(insert);
+        }
+    }
+
+    /// Keeps the first monitor of a slot. The engine hands the same one to every later call.
+    pub fn install_monitor(&self, slot: usize, monitor: Arc<EffectMonitor>) {
+        if let Some(effect) = self.effects.get(slot) {
+            effect.monitor.get_or_init(|| monitor);
         }
     }
 
@@ -284,6 +297,9 @@ pub(crate) struct RoutedMix {
     sends: Vec<SendRamp>,
     returns: Vec<PathRamp<2>>,
     sequence: Option<u64>,
+    /// Whether monitors hear this graph. Only the playback graph of a device feeds them, and
+    /// not while it is primed ahead of playing.
+    pub(super) monitored: bool,
 }
 
 impl RoutedMix {
@@ -312,6 +328,7 @@ impl RoutedMix {
                 .map(|_| PathRamp::default())
                 .collect(),
             sequence: None,
+            monitored: processing.feeds_monitors(),
         })))
     }
 
@@ -431,6 +448,15 @@ impl RoutedMix {
         let len = mixed.len();
         let automation_clock = block.clock;
         let song_frame = |index: usize, latency: u64| automation_clock.frame_at(index, latency);
+        let effects = &block.controls.channels.routing.effects;
+        let monitored = self.monitored;
+        let monitor = |slot: usize| {
+            effects
+                .get(slot)
+                .filter(|_| monitored)
+                .and_then(|effect| effect.monitor.get())
+                .map(Arc::as_ref)
+        };
         mixed.fill([0.; 2]);
         for bus in &mut self.graph.returns {
             bus.samples[..len].fill([0.; 2]);
@@ -534,6 +560,7 @@ impl RoutedMix {
                     &mut stereo[..len],
                     Some(&mut wet[..len]),
                     &song_frame,
+                    &monitor,
                 )?;
                 for (stereo, (mono, &wet)) in
                     stereo[..len].iter_mut().zip(mono.iter_mut().zip(&wet))
@@ -575,7 +602,8 @@ impl RoutedMix {
         }
         for (slot, bus) in self.graph.returns.iter_mut().enumerate() {
             let buffer = &mut bus.samples[..len];
-            bus.chain.process(clock, buffer, None, &song_frame)?;
+            bus.chain
+                .process(clock, buffer, None, &song_frame, &monitor)?;
             for (frame, &input) in buffer.iter().enumerate() {
                 let [l, r] = self.returns[slot].ramp.next();
                 let signal = [input[0] * l, input[1] * r];
@@ -583,7 +611,9 @@ impl RoutedMix {
                 add(&mut mixed[frame], bus.delay.tick(signal));
             }
         }
-        self.graph.master.process(clock, mixed, None, &song_frame)?;
+        self.graph
+            .master
+            .process(clock, mixed, None, &song_frame, &monitor)?;
         let master = &mut meters.readings[meters.track_count];
         for (frame, sample) in mixed.iter_mut().enumerate() {
             let [l, r] = mixing.master.next();

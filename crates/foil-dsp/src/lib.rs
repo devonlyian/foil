@@ -1,4 +1,4 @@
-//! WAV I/O, sample-rate conversion, waveform peaks, loudness, metronome, and piano synthesis.
+//! WAV I/O, sample-rate conversion, waveform peaks, loudness, metronome, piano synthesis, effects, and spectrum analysis.
 
 pub mod click;
 pub mod equalizer;
@@ -6,6 +6,7 @@ pub mod loudness;
 pub mod peaks;
 pub mod piano;
 pub mod resample;
+pub mod spectrum;
 pub mod wav;
 
 #[cfg(test)]

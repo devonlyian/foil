@@ -42,6 +42,8 @@ const FREQUENCY_MARKS: [(f64, &str); 10] = [
 const WHEEL_IDLE: Duration = Duration::from_millis(400);
 /// Vertical pointer or wheel travel that doubles Q.
 const Q_OCTAVE: f32 = 80.;
+/// The spectrum spans the plot's height from 0 dB down to this level, apart from the EQ's scale.
+const SPECTRUM_FLOOR_DB: f32 = -96.;
 
 /// Indices of the three values a gesture can change.
 const F: usize = 0;
@@ -175,6 +177,9 @@ struct Curves {
     inputs: Inputs,
     total: Vec<f32>,
     selected: Vec<f32>,
+    /// The spectrum before and after the effect; empty when there is nothing to draw.
+    input: Vec<f32>,
+    output: Vec<f32>,
 }
 
 impl Curves {
@@ -716,6 +721,13 @@ impl EffectWindow {
         let view = cx.weak_entity();
         let bounds_cell = self.eq.graph.bounds.clone();
         let curves = self.eq.graph.curves.clone();
+        {
+            let mut curves = curves.borrow_mut();
+            curves.input.clear();
+            curves.input.extend_from_slice(self.spectrum.input());
+            curves.output.clear();
+            curves.output.extend_from_slice(self.spectrum.output());
+        }
         let surface = canvas(
             move |bounds, _, _| bounds_cell.set(bounds),
             move |bounds, _, window, _| {
@@ -937,7 +949,7 @@ fn follow_pointer(view: WeakEntity<EffectWindow>, window: &mut Window) {
     });
 }
 
-/// Grid, the 0 dB line, the selected band and the total response.
+/// Grid, the 0 dB line, the spectra, the selected band and the total response.
 fn paint_plot(
     bounds: Bounds<Pixels>,
     range: f32,
@@ -973,6 +985,27 @@ fn paint_plot(
             ),
             color,
         ));
+    }
+
+    // Spectrum points are spaced evenly on the frequency axis.
+    for (values, color) in [(&curves.input, p.faint), (&curves.output, p.secondary)] {
+        let Some(last) = values.len().checked_sub(1).filter(|&last| last > 0) else {
+            continue;
+        };
+        let at = |index: usize, db: f32| {
+            point(
+                bounds.left() + width * (index as f32 / last as f32),
+                bounds.top() + (height - line) * (db / SPECTRUM_FLOOR_DB).clamp(0., 1.),
+            )
+        };
+        let mut path = PathBuilder::stroke(line);
+        path.move_to(at(0, values[0]));
+        for (index, &db) in values.iter().enumerate().skip(1) {
+            path.line_to(at(index, db));
+        }
+        if let Ok(path) = path.build() {
+            window.paint_path(path, color);
+        }
     }
 
     // Unclamped, so a response beyond the range leaves the plot instead of running along its edge.

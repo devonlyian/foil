@@ -12,6 +12,9 @@ catalog! { "equalizer":
     pub(crate) const BAND_ON = "Band on", "밴드 켜짐";
     pub(crate) const BAND_OFF = "Band off", "밴드 꺼짐";
     pub(crate) const RANGE = "Display range", "표시 범위";
+    pub(crate) const SPECTRUM_OFF = "Spectrum: off", "스펙트럼: 끔";
+    pub(crate) const SPECTRUM_OUTPUT = "Spectrum: post", "스펙트럼: 후";
+    pub(crate) const SPECTRUM_BOTH = "Spectrum: pre + post", "스펙트럼: 전+후";
     pub(crate) const NO_BAND_SELECTED =
         "Select a band, or double-click the graph to add one.",
         "밴드를 선택하거나 그래프를 두 번 클릭해 추가하세요.";

@@ -1,4 +1,5 @@
 mod parameters;
+mod spectrum_mode;
 mod window;
 
 use super::*;

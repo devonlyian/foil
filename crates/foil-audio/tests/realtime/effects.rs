@@ -7,6 +7,7 @@ use foil_audio::{
 };
 use foil_dsp::{
     equalizer::linear_latency,
+    loudness::LoudnessMeter,
     wav::{SampleFormat, WavReader, WavSpec, WavWriter},
 };
 use foil_project::{
@@ -921,6 +922,127 @@ fn a_bypassed_linear_phase_equalizer_keeps_its_latency() {
     set(&mut session, eq, &[(PHASE, 1.), (OUTPUT_GAIN, 12.)]);
     let latency = linear_latency(RATE) as u64;
     assert_bypass_keeps_latency(&mut session, track, eq, latency, BOOST - 1.);
+}
+
+/// Full-scale uniform noise, the same on every run (SplitMix64 of the frame).
+fn white_noise(frame: usize) -> f32 {
+    let mut bits = (frame as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    bits = (bits ^ (bits >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    bits = (bits ^ (bits >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    bits ^= bits >> 31;
+    (bits >> 40) as f32 / (1_u32 << 23) as f32 - 1.
+}
+
+/// 64-frame full-band noise bursts, far enough apart for the limiter to start recovering.
+fn noise_bursts(frame: usize) -> f32 {
+    if frame % 1_000 < 64 {
+        white_noise(frame)
+    } else {
+        0.
+    }
+}
+
+/// Bursts of a full-scale tone at Nyquist that repeat one sample halfway through, reversing its
+/// phase: content that reaches far between the samples.
+fn nyquist_phase_slips(frame: usize) -> f32 {
+    let position = frame % 1_000;
+    if position >= 64 {
+        0.
+    } else if (position + usize::from(position >= 32)).is_multiple_of(2) {
+        1.
+    } else {
+        -1.
+    }
+}
+
+/// The reading of the export meter, which does not share the limiter's interpolator.
+fn true_peak_dbtp(samples: &[f32]) -> f64 {
+    let mut meter = LoudnessMeter::new(RATE).unwrap();
+    meter.add_frames(samples).unwrap();
+    meter.finish().unwrap().true_peak_dbtp()
+}
+
+/// A long sinc at half-sample positions catches the crest of an alternating
+/// burst that both short meters under-read. The fixture channels are identical.
+fn midpoint_peak_db(samples: &[f32]) -> f64 {
+    const HALF: usize = 128;
+    let kernel: [f64; HALF] = std::array::from_fn(|index| {
+        let x = std::f64::consts::PI * (index as f64 + 0.5);
+        (0.5 + 0.5 * (x / HALF as f64).cos()) * x.sin() / x
+    });
+    let mut padded = vec![0.; HALF - 1];
+    padded.extend(samples.iter().step_by(2).copied().map(f64::from));
+    padded.resize(padded.len() + HALF, 0.);
+    let mut peak = 0_f64;
+    for window in padded.windows(2 * HALF) {
+        let value: f64 = kernel
+            .iter()
+            .enumerate()
+            .map(|(i, c)| c * (window[HALF - 1 - i] + window[HALF + i]))
+            .sum();
+        peak = peak.max(value.abs());
+    }
+    20. * peak.log10()
+}
+
+#[test]
+fn a_limiter_holds_the_true_peak_of_content_next_to_nyquist() {
+    const FRAMES: usize = 48_000;
+    /// The default ceiling.
+    const CEILING_DBTP: f64 = -1.;
+    // The last figure is how far under the ceiling the peak may end up: holding it must not come
+    // from turning everything down.
+    let signals = [
+        ("white noise", white_noise as fn(usize) -> f32, 1.),
+        ("noise bursts", noise_bursts, 1.),
+        ("Nyquist phase slips", nyquist_phase_slips, 3.),
+    ];
+    for (name, signal, headroom) in signals {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut session, _, limiter) = inserted(
+            &directory.path().join("source.wav"),
+            FRAMES,
+            signal,
+            BuiltInEffect::Limiter,
+        );
+        limit(&mut session, limiter, PUSH);
+
+        // Also checks that the device plays the exported samples, 107 frames late, without
+        // allocating in any callback.
+        let path = directory.path().join("export.wav");
+        let (exported, early) = assert_live_matches_export(&session, &path, LIMITER_LATENCY);
+        assert_eq!(early, 0., "{name}: early audio");
+        let sample_peak = exported.iter().fold(0_f32, |peak, s| peak.max(s.abs()));
+        assert!(
+            f64::from(sample_peak) <= 10_f64.powf(CEILING_DBTP / 20.) + 1e-6,
+            "{name}: sample peak {sample_peak}"
+        );
+        let exported_dbtp = true_peak_dbtp(&exported);
+        assert!(
+            exported_dbtp <= CEILING_DBTP,
+            "{name}: exported true peak {exported_dbtp} dBTP"
+        );
+        let midpoint = midpoint_peak_db(&exported);
+        assert!(
+            midpoint <= CEILING_DBTP,
+            "{name}: {midpoint} dBTP between samples"
+        );
+        let highest = midpoint.max(exported_dbtp);
+        assert!(
+            highest >= CEILING_DBTP - headroom,
+            "{name}: turned down to {highest} dBTP"
+        );
+
+        let (mut engine, mut device) = looped(&session);
+        let monitor = engine.monitor_effect(limiter, true).unwrap();
+        pump(&mut device);
+        play_on(&mut device, FRAMES, 256);
+        let metered = 20. * f64::from(monitor.take_output_peak()).log10();
+        assert!(
+            metered.is_finite() && metered <= CEILING_DBTP,
+            "{name}: device meter reads {metered} dBTP"
+        );
+    }
 }
 
 /// Renders at least `frames`, preparing more pages as they are used up.

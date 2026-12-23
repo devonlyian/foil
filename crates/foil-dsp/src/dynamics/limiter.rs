@@ -89,6 +89,120 @@ impl TruePeak {
     }
 }
 
+const WIDE_TAPS: usize = 128;
+const ENERGY_TAPS: usize = 49;
+
+/// A short interpolator loses the quadrature component close to Nyquist.
+/// Reconstruct the half samples first, then run the 8x interpolator at twice
+/// the rate, where its transition band is well outside the original signal.
+struct PeakGuard {
+    history: [[f32; 2 * WIDE_TAPS]; 2],
+    position: usize,
+    half: usize,
+    midpoint: [f32; WIDE_TAPS / 2],
+    nyquist: [f32; ENERGY_TAPS],
+    power: [f32; 2],
+    fine: TruePeak,
+    meter: [[f32; TAPS]; 3],
+}
+
+impl PeakGuard {
+    const FINE_DELAY: usize = DELAY / 2;
+
+    fn new(rate_hz: u32, latency: usize) -> Self {
+        // Share the existing latency budget with the gain ramp, including at
+        // low sample rates where a full 128-tap reconstruction would not fit.
+        let half = (latency * 3 / 5).min(WIDE_TAPS / 2);
+        let midpoint = std::array::from_fn(|i| {
+            let t = i as f64 + 0.5;
+            let window = 0.5 + 0.5 * (PI * t / half as f64).cos();
+            (window * (PI * t).sin() / (PI * t)) as f32
+        });
+        // Unit-energy, alternating Hann window: measure only the narrow band
+        // around Nyquist, without filtering any samples in the audio path.
+        let nyquist = std::array::from_fn(|i| {
+            let length = (ENERGY_TAPS - 1) as f64;
+            let hann = 0.5 - 0.5 * (2. * PI * i as f64 / length).cos();
+            let normalized = (hann / (length * 3. / 8.).sqrt()) as f32;
+            if i.is_multiple_of(2) {
+                normalized
+            } else {
+                -normalized
+            }
+        });
+        // Also cover the shorter 48-coefficient Hann reconstruction used by
+        // the export meter. Its peaks need not coincide with the longer FIR's.
+        let factor = if rate_hz < 96_000 { 4 } else { 2 };
+        let meter = std::array::from_fn(|phase| {
+            std::array::from_fn(|i| {
+                let t = i as f64 - (DELAY - 1) as f64 - (phase + 1) as f64 / factor as f64;
+                if phase + 1 >= factor || t.abs() >= 24. / factor as f64 {
+                    return 0.;
+                }
+                let window = 0.5 + 0.5 * (PI * t * factor as f64 / 24.).cos();
+                (window * (PI * t).sin() / (PI * t)) as f32
+            })
+        });
+        Self {
+            history: [[0.; 2 * WIDE_TAPS]; 2],
+            position: 0,
+            half,
+            midpoint,
+            nyquist,
+            power: [0.; 2],
+            fine: TruePeak::default(),
+            meter,
+        }
+    }
+
+    fn delay(&self) -> usize {
+        self.half + Self::FINE_DELAY
+    }
+
+    fn reset(&mut self) {
+        self.history.fill([0.; 2 * WIDE_TAPS]);
+        self.power.fill(0.);
+        self.position = 0;
+        self.fine.reset();
+    }
+
+    fn push(&mut self, input: [f32; 2]) -> f32 {
+        let mut original = [0.; 2];
+        let mut between = [0.; 2];
+        let mut meter_peak = 0_f32;
+        let delay = self.delay();
+        for (side, sample) in input.into_iter().enumerate() {
+            let ring = &mut self.history[side];
+            ring[self.position] = sample;
+            ring[self.position + WIDE_TAPS] = sample;
+            let history = &ring[self.position + 1..][..WIDE_TAPS];
+            let center = WIDE_TAPS - 1 - self.half;
+            original[side] = history[center];
+            for i in 0..self.half {
+                between[side] += self.midpoint[i] * (history[center - i] + history[center + 1 + i]);
+            }
+            let high = self
+                .nyquist
+                .iter()
+                .zip(&history[WIDE_TAPS - ENERGY_TAPS..])
+                .map(|(a, b)| a * b)
+                .sum::<f32>();
+            self.power[side] += (high * high - self.power[side]) / 64.;
+            let window = &history[WIDE_TAPS - delay - DELAY..][..TAPS];
+            for filter in self.meter.iter().chain(&self.fine.filters) {
+                let v: f32 = filter.iter().zip(window).map(|(a, b)| a * b).sum();
+                meter_peak = meter_peak.max(v.abs());
+            }
+        }
+        self.position = (self.position + 1) % WIDE_TAPS;
+        let peak = self.fine.push(original).max(self.fine.push(between));
+        // The missing sinc tail has an RMS of about 0.075 for a unit-power
+        // white input at 128 taps. Reserve four such deviations locally.
+        let reserve = 0.30 * self.power[0].max(self.power[1]).sqrt();
+        meter_peak.max(peak + reserve)
+    }
+}
+
 /// Minimum of the last `capacity` values: a monotonic queue in a fixed ring.
 struct SlidingMinimum {
     /// `(frame, value)` with values increasing from the front.
@@ -132,8 +246,8 @@ impl SlidingMinimum {
 
 /// Stereo-linked look-ahead limiter that holds true peaks under a ceiling.
 ///
-/// The detector cannot see all of the content close to Nyquist: full-band white noise at
-/// 48 kHz can exceed the ceiling between samples by up to 0.9 dB. Sample peaks never do.
+/// Uses a 16x sidechain with additional headroom for energy near Nyquist.
+/// The signal itself receives only a linked gain and the compensated delay.
 pub struct Limiter {
     rate_hz: u32,
     gain: f32,
@@ -142,7 +256,7 @@ pub struct Limiter {
     target: f32,
     /// One-pole coefficient of the gain's recovery.
     release: f64,
-    detector: TruePeak,
+    detector: PeakGuard,
     minimum: SlidingMinimum,
     /// The gain after the release stage.
     held: f64,
@@ -160,20 +274,23 @@ pub struct Limiter {
 
 impl Limiter {
     pub fn new(rate_hz: u32) -> Self {
-        let lookahead = ((LOOKAHEAD_SECONDS * f64::from(rate_hz)).round() as usize).max(1);
+        let latency =
+            ((LOOKAHEAD_SECONDS * f64::from(rate_hz)).round() as usize).max(1) - 1 + DELAY;
+        let detector = PeakGuard::new(rate_hz, latency);
+        let lookahead = latency + 1 - detector.delay();
         let mut limiter = Self {
             rate_hz,
             gain: 1.0,
             ceiling: 1.0,
             target: 1.0,
             release: 0.0,
-            detector: TruePeak::default(),
+            detector,
             minimum: SlidingMinimum::new(lookahead),
             held: 1.0,
             average: vec![1.0; lookahead].into_boxed_slice(),
             average_position: 0,
             sum: lookahead as f64,
-            delay: vec![[0.0; 2]; lookahead - 1 + DELAY].into_boxed_slice(),
+            delay: vec![[0.0; 2]; latency].into_boxed_slice(),
             delay_position: 0,
             meter: 1.0,
         };

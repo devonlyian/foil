@@ -39,8 +39,8 @@ use crate::{
     resolve_output,
     routing::{
         ChainStatus, CurveTable, EditorAction, EditorControl, EditorTag, EffectFailureKind,
-        EffectSlotState, EffectSlotStatus, Fault as FxFault, ParameterList, PluginEditorState,
-        Processing, RoutingPlan, Send as SendRoute, answer,
+        EffectSlotState, EffectSlotStatus, Fault as FxFault, Insert, ParameterList,
+        PluginEditorState, Processing, RoutingPlan, Send as SendRoute, answer,
     },
     streaming::{DiskPipe, DiskPump, Prepared, ReadEnd, ReadRequest, is_prereading, pipes},
     ticks_at,
@@ -343,11 +343,7 @@ impl Arrangement {
 
     fn sync_mirrors(&self, previous: &RoutingPlan, next: &RoutingPlan) -> Result<(), AudioError> {
         let telemetry = self.fx.lock().unwrap_or_else(|error| error.into_inner());
-        for (a, b) in previous
-            .devices()
-            .zip(next.devices())
-            .filter(|(a, b)| (a.unit.state(), a.unit.own()) != (b.unit.state(), b.unit.own()))
-        {
+        for (a, b) in changed_states(previous, next) {
             for fault in telemetry.chains.iter().filter(|fault| !fault.primary) {
                 let Some(mirror) = fault
                     .editor
@@ -395,6 +391,35 @@ impl Arrangement {
         *self.prepared.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::clone(&plan));
         Some(plan)
     }
+}
+
+/// The devices whose settings differ, in two plans with the same devices.
+fn changed_states<'a>(
+    previous: &'a RoutingPlan,
+    next: &'a RoutingPlan,
+) -> impl Iterator<Item = (&'a Insert, &'a Insert)> {
+    previous
+        .devices()
+        .zip(next.devices())
+        .filter(|(a, b)| (a.unit.state(), a.unit.own()) != (b.unit.state(), b.unit.own()))
+}
+
+/// Gives the loaded plug-ins the settings in `next` that they do not have yet. Returns whether
+/// all of them can still take some.
+fn restore_states(
+    editors: &[Arc<EditorControl>],
+    previous: &RoutingPlan,
+    next: &RoutingPlan,
+) -> bool {
+    changed_states(previous, next).all(|(_, insert)| {
+        editors
+            .iter()
+            .find(|editor| editor.contains(insert.device))
+            .is_some_and(|editor| {
+                editor.already_applied(insert.device, &insert.unit)
+                    || editor.restore(insert.device, insert.unit.clone()).is_ok()
+            })
+    })
 }
 
 #[derive(Clone, Default)]
@@ -768,6 +793,20 @@ impl Client {
         Ok(())
     }
 
+    /// Loads every plug-in of the project again.
+    fn reload_effects(&mut self) -> Result<(), AudioError> {
+        let Some(plan) = &self.request.plan else {
+            return Ok(());
+        };
+        let reload = ProjectPlan {
+            structure: plan.structure,
+            tracks: plan.tracks.clone(),
+            mix: self.mix.clone(),
+        };
+        let opener = Arc::clone(&plan.opener);
+        self.set_plan(reload, opener, InstallMode::RetryEffects)
+    }
+
     fn sync_mix(&mut self, mix: &MixState, live: Option<(MixSlot, f32)>) -> Result<(), AudioError> {
         let plan = self.request.plan.as_ref().ok_or(AudioError::Empty)?;
         validate_mix(
@@ -780,15 +819,20 @@ impl Client {
         let changed_graph = !self.mix.routing.same_graph(&mix.routing);
         if changed_graph {
             let editors = plan.editors();
-            if self
+            // While the song plays, a plug-in is replaced without a gap instead.
+            let is_stopped = !self.request.playing
+                && self.request.audition.is_none()
+                && self.request.recording.is_none();
+            let state_only = self
                 .mix
                 .routing
                 .editor_state_only(&mix.routing, |device, unit| {
-                    editors
-                        .iter()
-                        .any(|editor| editor.already_applied(device, unit))
-                })
-            {
+                    editors.iter().any(|editor| {
+                        editor.already_applied(device, unit)
+                            || is_stopped && editor.can_restore(device)
+                    })
+                });
+            if state_only && restore_states(&editors, &self.mix.routing, &mix.routing) {
                 plan.sync_mirrors(&self.mix.routing, &mix.routing)?;
                 plan.routing
                     .lock()
@@ -2035,15 +2079,8 @@ impl AudioEngine {
                     .iter()
                     .any(|chain| chain.is_stopped())
             });
-        if retry_effects && let Some(plan) = &self.client.request.plan {
-            let retry = ProjectPlan {
-                structure: plan.structure,
-                tracks: plan.tracks.clone(),
-                mix: self.client.mix.clone(),
-            };
-            let opener = Arc::clone(&plan.opener);
-            self.client
-                .set_plan(retry, opener, InstallMode::RetryEffects)?;
+        if retry_effects {
+            self.client.reload_effects()?;
         }
         if self.client.signals.state().1 == Gate::Fault {
             self.client.play()?;
@@ -2061,6 +2098,20 @@ impl AudioEngine {
             }
         }
         self.refresh_outputs();
+        Ok(())
+    }
+
+    /// Loads the plug-ins again if one could not take the settings of the song as it was.
+    fn reload_outdated_effects(&mut self) -> Result<(), AudioError> {
+        let request = &self.client.request;
+        let is_outdated = request
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.editors().iter().any(|editor| editor.is_outdated()));
+        if is_outdated && request.audition.is_none() && request.recording.is_none() {
+            self.client.reload_effects()?;
+            self.publish();
+        }
         Ok(())
     }
 
@@ -2266,6 +2317,7 @@ impl AudioEngine {
         if let Some(manual) = &self.manual {
             manual.observe(&self.client.request);
         }
+        let reload_error = self.reload_outdated_effects().err();
         let mut latest = self
             .client
             .latest
@@ -2393,6 +2445,9 @@ impl AudioEngine {
         }
         if result.panic_latched {
             result.state = PlaybackState::Stopped;
+        }
+        if let Some(error) = reload_error {
+            result.effects_error = Some(error.to_string().into());
         }
         result
     }

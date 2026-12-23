@@ -128,6 +128,7 @@ pub(crate) struct EditorControl {
     revision: AtomicU64,
     sequence: AtomicU64,
     stopped: AtomicBool,
+    outdated: AtomicBool,
 }
 
 impl EditorControl {
@@ -142,6 +143,7 @@ impl EditorControl {
             revision: AtomicU64::new(0),
             sequence: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
+            outdated: AtomicBool::new(false),
         }
     }
 
@@ -177,6 +179,32 @@ impl EditorControl {
             state.pending.push_back(action);
             Ok(())
         })
+    }
+
+    /// Whether the plug-in can take other settings while it stays loaded. After its latency has
+    /// changed, the graph around it has to be prepared again anyway.
+    pub fn can_restore(&self, device: DeviceId) -> bool {
+        !self.stopped.load(Acquire)
+            && self.contains(device)
+            && self.with(|state| {
+                !state
+                    .applied
+                    .iter()
+                    .any(|applied| applied.device == device && applied.timing_changed)
+            })
+    }
+
+    /// Replaces the settings. If that fails or changes the latency, [`Self::is_outdated`] says so.
+    pub fn restore(&self, device: DeviceId, unit: PluginState) -> Result<(), &'static str> {
+        self.submit(EditorAction::Restore(device, unit))?;
+        // It no longer has what was last set in its window.
+        self.with(|state| state.applied.retain(|applied| applied.device != device));
+        Ok(())
+    }
+
+    /// Whether the plug-in has to be loaded again to match the song.
+    pub fn is_outdated(&self) -> bool {
+        self.outdated.load(Acquire)
     }
 
     /// Closes every window. There is nobody left to tell if one stays open.
@@ -355,12 +383,23 @@ impl EditorWorker {
                     index.map_or(Ok(()), |i| {
                         let timing = self.host.set_state(i, unit.state(), unit.own())?;
                         self.accepted.fetch_add(1, Release);
-                        if fault.is_instrument_mirror() && timing.latency_seconds != self.latency[i]
-                        {
+                        if timing.latency_seconds == self.latency[i] {
+                            return Ok(());
+                        }
+                        if fault.is_instrument_mirror() {
                             return Err(Error::Invalid(
                                 "Native Direct instrument latency changed. Retry the instrument.",
                             ));
                         }
+                        self.control.outdated.store(true, Release);
+                        Ok(())
+                    })
+                    .or_else(|error| {
+                        if !fault.primary {
+                            return Err(error);
+                        }
+                        // Loading it again either works or says what is wrong.
+                        self.control.outdated.store(true, Release);
                         Ok(())
                     })
                 }

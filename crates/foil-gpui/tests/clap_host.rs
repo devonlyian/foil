@@ -21,13 +21,13 @@ use foil_audio::{
 use foil_dsp::wav::{SampleFormat, WavReader, WavSpec, WavWriter};
 use foil_project::{
     session::{
-        ChannelId, Command as Edit, ImportBatch, Param, Placement, Session,
+        ChannelId, Command as Edit, DeviceId, ImportBatch, Param, Placement, Session,
         automation::{
             AutomationEdit, AutomationOp, AutomationPoint, Interpolation, PluginParameter,
         },
         editing::{ClipEdit, Operation},
         midi::{MidiClipInput, MidiEdit, NoteInput},
-        routing::{PluginKey, PluginState, RoutingEdit, RoutingOp},
+        routing::{ParameterValues, PluginKey, PluginState, RoutingEdit, RoutingOp},
     },
     time::Time,
 };
@@ -936,9 +936,32 @@ fn playback_continues_while_a_window_opens_changes_and_closes() {
     assert_eq!(events[0].version.as_deref(), Some("1.2.3"));
 }
 
-/// An edit replaces the running plug-in while nothing plays, so nothing else would load it again.
+/// Sets the state of `device`, as the app does for an edit made in its window.
+fn set_state(session: &mut Session, device: DeviceId, state: Arc<[u8]>, own: ParameterValues) {
+    let op = RoutingOp::State {
+        channel: session.channels()[0].id(),
+        device,
+        state,
+        own,
+        version: None,
+    };
+    session
+        .execute(Edit::Routing(RoutingEdit::new(session, op)))
+        .unwrap();
+}
+
+/// Renders until the track has this level.
+fn heard(engine: &mut AudioEngine, output: &mut ManualOutput, level: f32) {
+    let mut block = [[0.; 2]; 128];
+    wait_for(|| {
+        render(output, &mut block);
+        assert_eq!(engine.poll().effects_error, None);
+        ((block[127][0] - level).abs() < 1e-5).then_some(())
+    });
+}
+
 #[test]
-fn undo_while_stopped_loads_the_plugin_again_and_ends_its_window() {
+fn undo_while_stopped_reaches_the_open_window() {
     setup();
     let folder = tempfile::tempdir().unwrap();
     let mut session = Session::empty();
@@ -947,67 +970,147 @@ fn undo_while_stopped_loads_the_plugin_again_and_ends_its_window() {
     let gain = PluginState::new(key(GAIN, "1.2.3"), "Gain", gain_state(1.5, 0.));
     insert(&mut session, track, gain);
     let device = session.channel(track).unwrap().inserts()[0];
-    // The window belongs to a graph without an output first, then to the one that has played.
     let (mut engine, mut output) = AudioEngine::with_manual_output(RATE).unwrap();
     engine.set_project(&session).unwrap();
+    // First without an output, then in the graph that has played.
     for played in [false, true] {
         if played {
             engine.play().unwrap();
-            let mut block = [[0.; 2]; 128];
-            wait_for(|| {
-                render(&mut output, &mut block);
-                ((block[127][0] - 0.75).abs() < 1e-5).then_some(())
-            });
+            heard(&mut engine, &mut output, 0.75);
             engine.stop();
         }
+        // The plug-in stays loaded, so its window is open in every status from now on.
+        let shown = |engine: &mut AudioEngine, output: &mut ManualOutput, gain: f64| {
+            wait_for(|| {
+                let list = engine.plugin_parameters(device).unwrap();
+                let list = wait_for(|| {
+                    while output.pump() {}
+                    let slot = engine.poll().effect_slots[0].clone();
+                    assert_eq!((slot.failure, slot.editor_open), (None, true));
+                    list.try_recv().ok()
+                });
+                (list.unwrap()[0].value == Some(gain)).then_some(())
+            });
+        };
         engine
             .open_plugin_editor(device, session.revision())
             .unwrap();
-        let mut wait = |engine: &mut AudioEngine, open: bool| {
-            wait_for(|| {
-                while output.pump() {}
-                let status = engine.poll();
-                assert_eq!(status.effects_error, None);
-                let slot = &status.effect_slots[0];
-                (slot.state == EffectSlotState::Prepared && slot.editor_open == open)
-                    .then_some(status)
-            })
-        };
-        wait(&mut engine, true);
-        let event = wait_for(|| engine.drain_plugin_state_events().pop());
-        let op = RoutingOp::State {
-            channel: track,
-            device,
-            state: event.state,
-            own: event.own,
-            version: event.version,
-        };
-        session
-            .execute(Edit::Routing(RoutingEdit::new(&session, op)))
-            .unwrap();
+        let event = wait_for(|| {
+            while output.pump() {}
+            engine.poll();
+            engine.drain_plugin_state_events().pop()
+        });
+        set_state(&mut session, device, event.state, event.own);
         engine.sync_mix(&session, None).unwrap();
-        wait(&mut engine, true);
-
-        session.execute(Edit::Undo).unwrap();
-        engine.sync_mix(&session, None).unwrap();
-        let status = wait(&mut engine, false);
-        assert_eq!(status.state, foil_audio::PlaybackState::Stopped);
-
-        // The same goes for an edit that adds a plug-in, and for its Undo.
-        let trim = PluginState::new(key(GAIN, "1.2.3"), "Trim", Arc::from([]));
-        insert(&mut session, track, trim);
-        engine.apply_arrangement(&session, None).unwrap();
-        assert_eq!(wait(&mut engine, false).effect_slots.len(), 2);
-        session.execute(Edit::Undo).unwrap();
-        engine.apply_arrangement(&session, None).unwrap();
-        assert_eq!(wait(&mut engine, false).effect_slots.len(), 1);
+        for (edit, gain) in [(Edit::Undo, 1.5), (Edit::Redo, 0.5), (Edit::Undo, 1.5)] {
+            session.execute(edit).unwrap();
+            engine.sync_mix(&session, None).unwrap();
+            shown(&mut engine, &mut output, gain);
+        }
+        engine.close_plugin_editor(device).unwrap();
+        wait_for(|| {
+            while output.pump() {}
+            (!engine.poll().effect_slots[0].editor_open).then_some(())
+        });
+        let edits = engine.drain_plugin_state_events();
+        assert!(edits.is_empty(), "Undo is not an edit of the plug-in");
     }
     engine.play().unwrap();
-    let mut block = [[0.; 2]; 128];
+    heard(&mut engine, &mut output, 0.75);
+}
+
+#[test]
+fn settings_a_loaded_plugin_cannot_take_load_it_again() {
+    setup();
+    let folder = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    let input = vec![[0.5; 2]; RATE as usize * 20];
+    let track = add_wav(&mut session, &folder.path().join("input.wav"), &input);
+    let gain = PluginState::new(key(GAIN, "1.2.3"), "Gain", gain_state(1.5, 480.));
+    insert(&mut session, track, gain);
+    let device = session.channel(track).unwrap().inserts()[0];
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE).unwrap();
+    // The block that `render` uses, so that loading again keeps the rest of the delay.
+    let mut selected = engine.poll().selected.unwrap();
+    selected.buffer = BufferChoice::Fixed(128);
+    engine.select_output(selected).unwrap();
+    engine.set_project(&session).unwrap();
+    engine.play().unwrap();
+    heard(&mut engine, &mut output, 0.75);
+    let delayed = engine.poll().effects_latency_frames;
+    engine.stop();
+
+    // Another delay changes what the rest of the song has to wait for.
+    set_state(&mut session, device, gain_state(0.5, 0.), Arc::default());
+    engine.sync_mix(&session, None).unwrap();
     wait_for(|| {
-        render(&mut output, &mut block);
-        ((block[127][0] - 0.75).abs() < 1e-5).then_some(())
+        while output.pump() {}
+        let status = engine.poll();
+        (status.effects_latency_frames + 480 == delayed
+            && status.effect_slots[0].state == EffectSlotState::Prepared)
+            .then_some(())
     });
+    engine.play().unwrap();
+    heard(&mut engine, &mut output, 0.25);
+    engine.stop();
+
+    set_state(&mut session, device, Arc::from([1, 2]), Arc::default());
+    engine.sync_mix(&session, None).unwrap();
+    let failed = wait_for(|| {
+        while output.pump() {}
+        let slot = engine.poll().effect_slots[0].clone();
+        slot.failure.is_some().then_some(slot)
+    });
+    let reason = failed.reason.unwrap();
+    assert!(
+        reason.contains("couldn’t restore its saved settings"),
+        "{reason}"
+    );
+    session.execute(Edit::Undo).unwrap();
+    engine.sync_mix(&session, None).unwrap();
+    engine.play().unwrap();
+    heard(&mut engine, &mut output, 0.25);
+}
+
+/// An edit that adds or removes a plug-in replaces all of them, and nothing else would load them.
+#[test]
+fn undo_of_an_insert_while_stopped_loads_the_others_again() {
+    setup();
+    let folder = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    let input = vec![[0.5; 2]; RATE as usize * 20];
+    let track = add_wav(&mut session, &folder.path().join("input.wav"), &input);
+    let gain = |gain| PluginState::new(key(GAIN, "1.2.3"), "Gain", gain_state(gain, 0.));
+    insert(&mut session, track, gain(1.5));
+    let device = session.channel(track).unwrap().inserts()[0];
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE).unwrap();
+    engine.set_project(&session).unwrap();
+    engine
+        .open_plugin_editor(device, session.revision())
+        .unwrap();
+    let mut ready = |engine: &mut AudioEngine, slots: usize, open: bool| {
+        wait_for(|| {
+            while output.pump() {}
+            let status = engine.poll();
+            assert_eq!(status.effects_error, None);
+            let slots_ready = status
+                .effect_slots
+                .iter()
+                .all(|slot| slot.state == EffectSlotState::Prepared);
+            let first = &status.effect_slots[0];
+            (slots_ready && status.effect_slots.len() == slots && first.editor_open == open)
+                .then_some(())
+        });
+    };
+    ready(&mut engine, 1, true);
+    insert(&mut session, track, gain(0.5));
+    engine.apply_arrangement(&session, None).unwrap();
+    ready(&mut engine, 2, false);
+    session.execute(Edit::Undo).unwrap();
+    engine.apply_arrangement(&session, None).unwrap();
+    ready(&mut engine, 1, false);
+    engine.play().unwrap();
+    heard(&mut engine, &mut output, 0.75);
 }
 
 /// Uses the engine's own threads, but never starts the output.
@@ -1044,17 +1147,9 @@ fn a_clip_edit_keeps_the_plugin_that_is_still_loading() {
     .unwrap();
     wait(&mut engine, EffectSlotState::Prepared);
 
-    let op = RoutingOp::State {
-        channel: track,
-        device,
-        state: gain_state(0.5, 0.),
-        own: Arc::default(),
-        version: None,
-    };
-    session
-        .execute(Edit::Routing(RoutingEdit::new(&session, op)))
-        .unwrap();
-    engine.sync_mix(&session, None).unwrap();
+    let trim = PluginState::new(key(GAIN, "1.2.3"), "Trim", Arc::from([]));
+    insert(&mut session, track, trim);
+    engine.apply_arrangement(&session, None).unwrap();
     wait(&mut engine, EffectSlotState::Preparing);
     let fade = Operation::SetFades {
         clip: session.clips()[0].id(),

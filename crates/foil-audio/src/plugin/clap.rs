@@ -28,6 +28,8 @@ use crate::EffectFailureKind;
 mod host;
 #[cfg(any(target_os = "macos", windows))]
 mod unit;
+#[cfg(any(target_os = "macos", windows))]
+mod window;
 
 const MAX_DEPTH: usize = 8;
 const MAX_WORKERS: usize = 4;

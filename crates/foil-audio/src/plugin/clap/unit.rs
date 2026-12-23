@@ -7,7 +7,7 @@ use std::{
     io::{self, Write},
     path::Path,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{
             AtomicBool, AtomicI32, AtomicU32, AtomicU64,
             Ordering::{AcqRel, Acquire, Relaxed, Release},
@@ -23,6 +23,7 @@ use clack_extensions::{
         AudioPortInfoBuffer, AudioPortRescanFlags, HostAudioPorts, HostAudioPortsImpl,
         PluginAudioPorts,
     },
+    gui::{GuiSize, HostGui, HostGuiImpl, PluginGui},
     latency::{HostLatency, HostLatencyImpl, PluginLatency},
     log::{HostLog, HostLogImpl, LogSeverity},
     note_ports::{
@@ -62,6 +63,7 @@ use super::{
     },
     ClapUnit,
     host::{Failure, MainThread},
+    window::{Capture, Editor, Edits, Panel},
 };
 
 const MAX_CHANNELS: u32 = 64;
@@ -79,15 +81,24 @@ pub(super) struct Signals {
     tail_changed: AtomicBool,
     tail_frames: AtomicU32,
     /// The chain compensates for another latency than the plug-in now has.
-    delay_changed: AtomicBool,
+    pub delay_changed: AtomicBool,
     /// A change under way will tell the app its new latency.
     reporting: AtomicBool,
     applied: AtomicU64,
     pub changes: AtomicU64,
     pub gestures: AtomicI32,
+    panel: Mutex<Panel>,
+    pub edits: Arc<Edits>,
+}
+
+impl Signals {
+    pub fn panel(&self) -> MutexGuard<'_, Panel> {
+        self.panel.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 pub(super) struct Shared {
+    index: usize,
     signals: Arc<Signals>,
     main: MainThread,
 }
@@ -127,6 +138,30 @@ impl HostThreadCheckImpl for Shared {
 impl HostParamsImplShared for Shared {
     fn request_flush(&self) {
         self.signals.flush.store(true, Release);
+    }
+}
+
+// A plug-in may ask from any thread, and even while its window is still being made.
+impl HostGuiImpl for Shared {
+    fn resize_hints_changed(&self) {}
+
+    fn request_resize(&self, size: GuiSize) -> Result<(), HostError> {
+        self.main
+            .post_to(self.index, move |unit| unit.editor_requested(size))
+            .then_some(())
+            .ok_or(HostError::Message("the host is closing"))
+    }
+
+    fn request_show(&self) -> Result<(), HostError> {
+        Err(HostError::Message("only the user opens windows"))
+    }
+
+    fn request_hide(&self) -> Result<(), HostError> {
+        Err(HostError::Message("only the user closes windows"))
+    }
+
+    fn closed(&self, _: bool) {
+        self.main.post_to(self.index, Unit::editor_closed);
     }
 }
 
@@ -232,7 +267,8 @@ impl HostHandlers for Handlers {
             .register::<HostTail>()
             .register::<HostAudioPorts>()
             .register::<HostNotePorts>()
-            .register::<HostTimer>();
+            .register::<HostTimer>()
+            .register::<HostGui>();
     }
 }
 
@@ -297,20 +333,24 @@ impl Write for LimitedState {
 }
 
 pub(super) struct Unit {
-    instance: PluginInstance<Handlers>,
+    pub instance: PluginInstance<Handlers>,
     pub index: usize,
     instrument: bool,
+    pub name: String,
     version: String,
     pub signals: Arc<Signals>,
     params: Option<PluginParams>,
     state: Option<PluginState>,
     latency: Option<PluginLatency>,
     timer: Option<PluginTimer>,
+    pub gui: Option<PluginGui>,
+    pub editor: Option<Editor>,
+    pub capture: Option<Capture>,
     /// The settings a new instance starts with, which empty saved settings mean.
     factory: Vec<u8>,
     config: PluginAudioConfiguration,
     layout: Layout,
-    latency_frames: u32,
+    pub latency_frames: u32,
     values: Sender<(ClapId, f64)>,
     sent: u64,
 }
@@ -324,6 +364,7 @@ impl Unit {
         index: usize,
         main: MainThread,
         audio_thread: Arc<OnceLock<ThreadId>>,
+        edits: Arc<Edits>,
     ) -> Result<(Self, Renderer), Failure> {
         let fail = |detail: &str| Failure::unit(index, detail);
         let missing = || Failure {
@@ -333,16 +374,18 @@ impl Unit {
         };
         let entry = load(Path::new(&spec.path)).map_err(|detail| fail(&detail))?;
         let id = CString::new(spec.id.as_str()).map_err(|_| missing())?;
-        let version = entry
+        let text = |value: Option<&std::ffi::CStr>| {
+            value.map_or_else(String::new, |value| value.to_string_lossy().into_owned())
+        };
+        let (name, version) = entry
             .get_plugin_factory()
             .and_then(|factory| {
                 factory
                     .plugin_descriptors()
                     .find(|plugin| plugin.id() == Some(id.as_c_str()))
             })
-            .ok_or_else(missing)?
-            .version()
-            .map_or_else(String::new, |value| value.to_string_lossy().into_owned());
+            .map(|plugin| (text(plugin.name()), text(plugin.version())))
+            .ok_or_else(missing)?;
         let signals = Arc::new(Signals {
             audio_thread,
             main_thread: std::thread::current().id(),
@@ -357,11 +400,14 @@ impl Unit {
             applied: AtomicU64::new(0),
             changes: AtomicU64::new(0),
             gestures: AtomicI32::new(0),
+            panel: Mutex::default(),
+            edits,
         });
         let info = HostInfo::new("Foil", "Foil", "", env!("CARGO_PKG_VERSION"))
             .map_err(|error| fail(&error.to_string()))?;
         let mut instance = PluginInstance::<Handlers>::new(
             |()| Shared {
+                index,
                 signals: Arc::clone(&signals),
                 main,
             },
@@ -382,6 +428,7 @@ impl Unit {
         let settings = handle.get_extension::<PluginState>();
         let latency = handle.get_extension::<PluginLatency>();
         let timer = handle.get_extension::<PluginTimer>();
+        let gui = handle.get_extension::<PluginGui>();
         if settings.is_none()
             && params
                 .as_ref()
@@ -406,12 +453,20 @@ impl Unit {
             instance,
             index,
             instrument: spec.instrument,
+            name: if name.is_empty() {
+                spec.id.clone()
+            } else {
+                name
+            },
             version,
             signals: Arc::clone(&signals),
             params,
             state: settings,
             latency,
             timer,
+            gui,
+            editor: None,
+            capture: None,
             factory: Vec::new(),
             config: PluginAudioConfiguration {
                 sample_rate: config.rate_hz.into(),
@@ -459,7 +514,12 @@ impl Unit {
         let previous = self.latency_frames;
         let stopped = self.activate()?;
         if self.latency_frames != previous && !self.signals.reporting.load(Acquire) {
-            self.signals.delay_changed.store(true, Release);
+            if self.capture.is_some() {
+                // Usually a change in the window caused this, and its edit carries the new latency.
+                self.signals.changes.fetch_add(1, Relaxed);
+            } else {
+                self.signals.delay_changed.store(true, Release);
+            }
         }
         Ok(stopped)
     }
@@ -595,6 +655,7 @@ impl Unit {
 
     /// Deactivates and destroys the plug-in once its processor has stopped.
     pub fn retire(mut self, stopped: Option<Stopped>) {
+        self.destroy_editor();
         if let Some(stopped) = stopped {
             self.instance.deactivate(stopped);
         }
@@ -736,7 +797,7 @@ type Port = Vec<Vec<f32>>;
 pub(super) struct Renderer {
     pub index: usize,
     processor: Option<PluginAudioProcessor<Handlers>>,
-    signals: Arc<Signals>,
+    pub signals: Arc<Signals>,
     params: Option<PluginParams>,
     tail: Option<PluginTail>,
     values: Receiver<(ClapId, f64)>,

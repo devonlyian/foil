@@ -524,6 +524,144 @@ fn formats_mixed_in_one_chain_render_in_order_with_one_delay() {
     assert_eq!(status.effects_latency_frames, 2 * BLOCK as u64 + 2 * frames);
 }
 
+/// Polls until `ready` returns something.
+fn wait_for<T>(mut ready: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(value) = ready() {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the plug-in window did not answer"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_for_window(worker: &mut ChainWorker, unit: usize, open: bool) {
+    wait_for(|| (worker.editor_is_open(unit).unwrap() == open).then_some(()));
+}
+
+#[test]
+fn a_change_in_the_window_reaches_the_app_once_and_survives_reopening() {
+    setup();
+    let mut edited = worker(&[fresh(SIDECHAIN), fresh(GAIN)]);
+    edited.open_editor(1).unwrap();
+    wait_for_window(&mut edited, 1, true);
+    let event = wait_for(|| edited.next_state_event().unwrap());
+    assert_eq!(event.unit, 1);
+    assert_eq!(event.state, gain_state(0.5, 0.));
+
+    edited.close_editor(1).unwrap();
+    assert!(!edited.editor_is_open(1).unwrap());
+    edited.open_editor(1).unwrap();
+    wait_for_window(&mut edited, 1, true);
+    // Longer than the view and the host wait before they report a change.
+    let start = Instant::now();
+    wait_for(|| {
+        assert!(edited.next_state_event().unwrap().is_none());
+        (start.elapsed() > Duration::from_millis(600)).then_some(())
+    });
+    assert_eq!(edited.state(1).unwrap(), event.state);
+    let input = signal(BLOCK);
+    assert_eq!(process(&mut edited, &input).unwrap(), scaled(&input, 0.5));
+
+    // Closing keeps a change that nobody has taken, and refuses to lose it.
+    edited.set_state(1, &[]).unwrap();
+    edited.close_editor(1).unwrap();
+    edited.open_editor(1).unwrap();
+    wait_for_window(&mut edited, 1, true);
+    wait_for(|| (edited.parameters(1).unwrap()[0].value == Some(0.5)).then_some(()));
+    assert!(edited.close().is_err());
+    assert_eq!(
+        edited.next_state_event().unwrap().unwrap().state,
+        event.state
+    );
+    edited.close().unwrap();
+}
+
+#[test]
+fn a_delay_changed_in_the_window_arrives_with_the_settings() {
+    setup();
+    let mut edited = worker(&[unit(GAIN, gain_state(0.25, 0.))]);
+    edited.open_editor(0).unwrap();
+    let event = wait_for(|| edited.next_state_event().unwrap());
+    assert_eq!(event.state, gain_state(0.25, 480.));
+    let frames = event.timing.latency_seconds * f64::from(RATE);
+    assert_eq!(frames.round(), 480.);
+    edited.close().unwrap();
+}
+
+#[test]
+fn a_window_of_the_plugins_own_may_close_by_itself() {
+    setup();
+    let mut worker = worker(&[fresh(TONE)]);
+    for _ in 0..2 {
+        worker.open_editor(0).unwrap();
+        wait_for_window(&mut worker, 0, true);
+        wait_for_window(&mut worker, 0, false);
+    }
+    worker.close().unwrap();
+}
+
+#[test]
+fn a_plugin_without_a_window_says_so_and_keeps_playing() {
+    setup();
+    let mut worker = worker(&[fresh(SIDECHAIN)]);
+    worker.open_editor(0).unwrap();
+    let error = wait_for(|| worker.editor_is_open(0).err());
+    assert!(matches!(
+        error,
+        Error::Unit { unit: Some(0), detail } if detail == "has no window"
+    ));
+    let input = signal(BLOCK);
+    assert_eq!(process(&mut worker, &input).unwrap(), input);
+    worker.close().unwrap();
+}
+
+#[test]
+fn playback_continues_while_a_window_opens_changes_and_closes() {
+    setup();
+    let folder = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    let input = signal(RATE as usize * 4);
+    let track = add_wav(&mut session, &folder.path().join("input.wav"), &input);
+    let gain = PluginState::new(key(GAIN, "0.9.0"), "Gain", Arc::from([]));
+    insert(&mut session, track, gain);
+    let device = session.channel(track).unwrap().inserts()[0];
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE).unwrap();
+    engine.set_project(&session).unwrap();
+    engine.play().unwrap();
+    while output.pump() {}
+    let mut block = [[0.; 2]; BLOCK];
+    for _ in 0..4 {
+        render(&mut output, &mut block);
+    }
+
+    engine
+        .open_plugin_editor(device, session.revision())
+        .unwrap();
+    let mut events = Vec::new();
+    let mut window = |engine: &mut AudioEngine, open: bool, count: usize| {
+        wait_for(|| {
+            render(&mut output, &mut block);
+            assert!(block.iter().any(|frame| frame[0].abs() > 0.1));
+            let status = engine.poll();
+            assert_eq!(status.effects_error, None);
+            events.extend(engine.drain_plugin_state_events());
+            (status.effect_slots[0].editor_open == open && events.len() == count).then_some(status)
+        })
+    };
+    window(&mut engine, true, 1);
+    engine.close_plugin_editor(device).unwrap();
+    let status = window(&mut engine, false, 1);
+    assert_eq!(status.effect_slots[0].dropouts, 0);
+    assert_eq!(events[0].device, device);
+    assert_eq!(events[0].state, gain_state(0.5, 0.));
+    assert_eq!(events[0].version.as_deref(), Some("1.2.3"));
+}
+
 /// Build both with `--release`, then run with `--ignored --nocapture`.
 #[test]
 #[ignore = "measures the time one block takes to reach the host and return"]

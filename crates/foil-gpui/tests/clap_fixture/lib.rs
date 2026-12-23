@@ -1,7 +1,12 @@
 //! The CLAP plug-ins that `clap_host.rs` loads: an effect, an instrument and an effect with a
 //! second input. A file named `crash-on-load` or `hang-on-load` misbehaves before listing them.
+//!
+//! The gain has a view that turns the gain to 0.5 by itself, or if it is 0.25, changes the delay.
+//! The instrument opens a window of its
+//! own, which goes away by itself.
 
 use std::{
+    cell::Cell,
     collections::VecDeque,
     ffi::CStr,
     fmt::Write as _,
@@ -15,16 +20,18 @@ use clack_extensions::{
         AudioPortFlags, AudioPortInfo, AudioPortInfoWriter, AudioPortType, PluginAudioPorts,
         PluginAudioPortsImpl,
     },
+    gui::{GuiConfiguration, GuiSize, HostGui, PluginGui, PluginGuiImpl, Window},
     latency::{HostLatency, PluginLatency, PluginLatencyImpl},
     note_ports::{
         NoteDialect, NoteDialects, NotePortInfo, NotePortInfoWriter, PluginNotePorts,
         PluginNotePortsImpl,
     },
     params::{
-        ParamDisplayWriter, ParamInfo, ParamInfoFlags, ParamInfoWriter, PluginAudioProcessorParams,
-        PluginMainThreadParams, PluginParams,
+        HostParams, ParamDisplayWriter, ParamInfo, ParamInfoFlags, ParamInfoWriter,
+        ParamRescanFlags, PluginAudioProcessorParams, PluginMainThreadParams, PluginParams,
     },
     state::{PluginState, PluginStateImpl},
+    timer::{HostTimer, PluginTimer, PluginTimerImpl, TimerId},
 };
 use clack_plugin::{
     entry::prelude::*,
@@ -108,6 +115,7 @@ impl<'a> PluginShared<'a> for Shared<'a> {}
 struct Main<'a> {
     host: HostMainThreadHandle<'a>,
     shared: &'a Shared<'a>,
+    timer: Cell<Option<TimerId>>,
 }
 
 impl<'a> PluginMainThread<'a, Shared<'a>> for Main<'a> {}
@@ -124,10 +132,15 @@ impl Plugin for Fixture {
                 builder
                     .register::<PluginParams>()
                     .register::<PluginState>()
-                    .register::<PluginLatency>();
+                    .register::<PluginLatency>()
+                    .register::<PluginGui>()
+                    .register::<PluginTimer>();
             }
             Some(Kind::Tone) => {
-                builder.register::<PluginNotePorts>();
+                builder
+                    .register::<PluginNotePorts>()
+                    .register::<PluginGui>()
+                    .register::<PluginTimer>();
             }
             _ => {}
         }
@@ -171,6 +184,90 @@ impl PluginNotePortsImpl for Main<'_> {
             supported_dialects: NoteDialects::MIDI,
             preferred_dialect: Some(NoteDialect::Midi),
         });
+    }
+}
+
+impl Main<'_> {
+    fn stop_timer(&self) {
+        if let Some(id) = self.timer.take()
+            && let Some(timer) = self.host.get_extension::<HostTimer>()
+        {
+            timer.unregister_timer(&self.host, id).unwrap();
+        }
+    }
+}
+
+impl PluginGuiImpl for Main<'_> {
+    fn is_api_supported(&self, configuration: GuiConfiguration) -> bool {
+        configuration.is_floating == (self.shared.kind == Kind::Tone)
+    }
+
+    fn get_preferred_api(&self) -> Option<GuiConfiguration<'_>> {
+        None
+    }
+
+    fn create(&self, _: GuiConfiguration) -> Result<(), PluginError> {
+        Ok(())
+    }
+
+    fn destroy(&self) {
+        self.stop_timer();
+    }
+
+    fn set_scale(&self, _: f64) -> Result<(), PluginError> {
+        Ok(())
+    }
+
+    fn get_size(&self) -> Option<GuiSize> {
+        Some(GuiSize {
+            width: 320,
+            height: 160,
+        })
+    }
+
+    fn set_size(&self, _: GuiSize) -> Result<(), PluginError> {
+        Ok(())
+    }
+
+    fn set_parent(&self, _: Window) -> Result<(), PluginError> {
+        Ok(())
+    }
+
+    fn set_transient(&self, _: Window) -> Result<(), PluginError> {
+        Ok(())
+    }
+
+    fn show(&self) -> Result<(), PluginError> {
+        let timer = self
+            .host
+            .get_extension::<HostTimer>()
+            .ok_or(PluginError::Message("no timers"))?;
+        self.timer.set(Some(timer.register_timer(&self.host, 100)?));
+        Ok(())
+    }
+
+    fn hide(&self) -> Result<(), PluginError> {
+        Ok(())
+    }
+}
+
+impl PluginTimerImpl for Main<'_> {
+    fn on_timer(&self, _: TimerId) {
+        self.stop_timer();
+        if self.shared.kind == Kind::Tone {
+            if let Some(gui) = self.host.get_extension::<HostGui>() {
+                gui.closed(&self.host.shared(), true);
+            }
+        } else if self.shared.gain() != 0.5 {
+            if self.shared.gain() == 0.25 {
+                self.shared.set(LATENCY, 480.);
+            } else {
+                self.shared.set(GAIN, 0.5);
+            }
+            if let Some(params) = self.host.get_extension::<HostParams>() {
+                params.rescan(&self.host, ParamRescanFlags::VALUES);
+            }
+        }
     }
 }
 
@@ -408,7 +505,13 @@ impl PluginFactoryImpl for Factory {
                     active_latency: AtomicU32::new(0),
                 })
             },
-            |host, shared| Ok(Main { host, shared }),
+            |host, shared| {
+                Ok(Main {
+                    host,
+                    shared,
+                    timer: Cell::new(None),
+                })
+            },
         ))
     }
 }

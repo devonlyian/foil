@@ -33,6 +33,7 @@ use super::{
     },
     ClapUnit, HostScan,
     unit::{self, Renderer, Signals, Stopped, Unit},
+    window::Edits,
 };
 
 /// How long the audio thread may leave a plug-in's request waiting while no audio is rendered.
@@ -40,7 +41,7 @@ const IDLE: Duration = Duration::from_millis(20);
 const SETTLE: Duration = Duration::from_secs(1);
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct Failure {
     pub code: &'static str,
     pub unit: Option<usize>,
@@ -99,6 +100,15 @@ impl MainThread {
     pub fn wake(&self) {
         self.post(|host, _| host.units.iter_mut().for_each(Unit::run_callback));
     }
+
+    /// Runs `task` on a plug-in that is ready by then; one still being created is left out.
+    pub fn post_to(&self, index: usize, task: impl FnOnce(&mut Unit) + Send + 'static) -> bool {
+        self.post(move |host, _| {
+            if let Some(unit) = host.units.get_mut(index) {
+                task(unit);
+            }
+        })
+    }
 }
 
 #[derive(Default)]
@@ -119,6 +129,26 @@ impl Host {
             unit.retire(stopped.next().flatten());
         }
     }
+
+    fn capture(&mut self) -> Result<(), Failure> {
+        self.units.iter_mut().try_for_each(Unit::capture)
+    }
+
+    fn close_editor(&mut self, index: usize, events: &ActiveEventLoop) -> Result<(), Failure> {
+        let unit = self.unit(index)?;
+        let was_open = unit.has_editor();
+        unit.close_editor()?;
+        if was_open && !self.units.iter().any(Unit::has_editor) {
+            leave(events);
+        }
+        Ok(())
+    }
+}
+
+/// Hands the keyboard back to Foil once the last plug-in window is gone.
+fn leave(_events: &ActiveEventLoop) {
+    #[cfg(target_os = "macos")]
+    winit::platform::macos::ActiveEventLoopExtMacOS::hide_application(_events);
 }
 
 impl ApplicationHandler<Task> for Host {
@@ -128,14 +158,31 @@ impl ApplicationHandler<Task> for Host {
         task(self, events);
     }
 
-    fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+    fn window_event(&mut self, events: &ActiveEventLoop, window: WindowId, event: WindowEvent) {
+        let Some(index) = self.units.iter().position(|unit| unit.owns(window)) else {
+            return;
+        };
+        match event {
+            WindowEvent::CloseRequested => {
+                if let Err(error) = self.close_editor(index, events) {
+                    eprintln!("A plug-in window stays open: {}", error.detail);
+                }
+            }
+            WindowEvent::Resized(size) => self.units[index].editor_resized(size),
+            WindowEvent::ScaleFactorChanged {
+                scale_factor,
+                inner_size_writer,
+            } => self.units[index].editor_rescaled(scale_factor, inner_size_writer),
+            _ => {}
+        }
+    }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         let now = Instant::now();
         let next = self
             .units
             .iter_mut()
-            .filter_map(|unit| unit.run_timers(now))
+            .filter_map(|unit| unit.tick(now))
             .min();
         events.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
@@ -214,14 +261,16 @@ impl Chain {
             .ok_or_else(|| Failure::request("invalid CLAP render configuration"))?;
         let instrument = units[0].instrument;
         let mut renderers = Vec::with_capacity(units.len());
+        let edits = Arc::<Edits>::default();
         let prepared = (|| {
             for (index, spec) in units.into_iter().enumerate() {
                 let state = decode_state(&spec.state)
                     .map_err(|_| Failure::unit(index, "couldn’t restore its saved settings"))?;
                 let (owner, audio_thread) = (main.clone(), Arc::clone(audio_thread));
+                let edits = Arc::clone(&edits);
                 renderers.push(main.call(move |host, _| {
                     let (unit, renderer) =
-                        Unit::new(&spec, &state, config, index, owner, audio_thread)?;
+                        Unit::new(&spec, &state, config, index, owner, audio_thread, edits)?;
                     host.units.push(unit);
                     Ok(renderer)
                 })??);
@@ -397,12 +446,17 @@ fn serve_pcm(
                         release(prepared.renderers, main)?;
                         return Ok(json!(infos[0]));
                     }
+                    let units = prepared
+                        .renderers
+                        .iter()
+                        .map(|renderer| Arc::clone(&renderer.signals))
+                        .collect::<Vec<_>>();
                     *chain = Some(prepared);
                     let (editor, main) = (editor.take(), main.clone());
                     if let Some(editor) = editor {
                         thread::Builder::new()
                             .name("foil-clap-editor".into())
-                            .spawn(move || serve_editor(&editor, &main))
+                            .spawn(move || serve_editor(&editor, &units, &main))
                             .map_err(|error| Failure::request(error.to_string()))?;
                     }
                     Ok(json!(infos))
@@ -439,7 +493,7 @@ struct EditorArgs {
     value: Option<f64>,
 }
 
-fn serve_editor(editor: &Stream, main: &MainThread) {
+fn serve_editor(editor: &Stream, units: &[Arc<Signals>], main: &MainThread) {
     let mut previous = 0;
     let served = (|| loop {
         let (kind, length) = server::header(editor, None, || {})?;
@@ -453,7 +507,7 @@ fn serve_editor(editor: &Stream, main: &MainThread) {
         previous = request.request_id;
         let result = serde_json::from_value(request.args)
             .map_err(|_| Failure::request("invalid editor request"))
-            .and_then(|args| edit(&request.op, args, main));
+            .and_then(|args| edit(&request.op, args, units, main));
         server::reply(editor, &request.op, previous, result)?;
     })();
     if let Err(error) = served
@@ -463,25 +517,35 @@ fn serve_editor(editor: &Stream, main: &MainThread) {
     }
 }
 
-fn edit(op: &str, args: EditorArgs, main: &MainThread) -> Result<Value, Failure> {
+fn edit(
+    op: &str,
+    args: EditorArgs,
+    units: &[Arc<Signals>],
+    main: &MainThread,
+) -> Result<Value, Failure> {
     let index = args.unit;
+    let signals = units
+        .get(index)
+        .ok_or_else(|| Failure::request("unknown unit"))?;
     match (op, args.action.as_deref()) {
         ("parameter", None) => match (args.address, args.value) {
             (None, None) => main
                 .call(move |host, _| Ok(host.unit(index)?.parameters()))?
                 .map(|list| json!(list)),
             (Some(address), Some(value)) => {
-                let (ticket, signals) = main.call(move |host, _| {
+                let ticket = main.call(move |host, _| {
                     let unit = host.unit(index)?;
-                    Ok((unit.set_value(address, value)?, Arc::clone(&unit.signals)))
+                    unit.capture()?;
+                    unit.set_value(address, value)
                 })??;
                 if !wait_until(|| signals.value_applied(ticket)) {
                     return Err(Failure::unit(index, "didn’t apply the value in time"));
                 }
-                settle(&signals);
+                settle(signals);
                 main.call(move |host, _| {
-                    host.unit(index)?
-                        .value(address)
+                    let unit = host.unit(index)?;
+                    unit.observed()?;
+                    unit.value(address)
                         .map(|value| json!(value))
                         .ok_or_else(|| Failure::unit(index, "returned an invalid value"))
                 })?
@@ -498,19 +562,69 @@ fn edit(op: &str, args: EditorArgs, main: &MainThread) -> Result<Value, Failure>
             Some(state) => {
                 let state = decode_state(&state)
                     .map_err(|_| Failure::unit(index, "couldn’t restore its saved settings"))?;
-                let signals =
-                    main.call(move |host, _| Ok(Arc::clone(&host.unit(index)?.signals)))??;
                 signals.report_delay(true);
-                let restored = main.call(move |host, _| host.unit(index)?.restore(&state));
-                settle(&signals);
+                let restored = main.call(move |host, _| {
+                    let unit = host.unit(index)?;
+                    unit.capture()?;
+                    if unit.signals.edits.contains(index) {
+                        return Err(Failure::unit(
+                            index,
+                            "has changes the project must apply before restoring its settings",
+                        ));
+                    }
+                    unit.restore(&state)?;
+                    unit.observed()
+                });
+                settle(signals);
                 signals.report_delay(false);
                 restored??;
-                main.call(move |host, _| Ok(json!(host.unit(index)?.timing())))?
+                main.call(move |host, _| {
+                    let unit = host.unit(index)?;
+                    unit.observed()?;
+                    Ok(json!(unit.timing()))
+                })?
             }
         },
-        ("editor", Some("open")) => Err(Failure::unit(index, "has no window")),
-        ("editor", Some("status")) => Ok(json!("closed")),
-        ("editor", Some("close" | "flush" | "finish" | "next")) => Ok(Value::Null),
+        ("editor", Some("open")) => {
+            let ticket = signals.panel().begin();
+            if let Some(ticket) = ticket {
+                main.post(move |host, events| {
+                    if let Ok(unit) = host.unit(index) {
+                        unit.open_editor(ticket, events);
+                    }
+                });
+            }
+            Ok(Value::Null)
+        }
+        ("editor", Some("status")) => signals.panel().status(index).map(|status| json!(status)),
+        ("editor", Some("close")) => main
+            .call(move |host, events| host.close_editor(index, events))?
+            .map(|()| Value::Null),
+        ("editor", Some("flush")) => main.call(|host, _| host.capture())?.map(|()| Value::Null),
+        ("editor", Some("finish")) => {
+            main.call(|host, events| {
+                host.capture()?;
+                (0..host.units.len()).try_for_each(|index| host.close_editor(index, events))
+            })??;
+            if signals.edits.is_empty() {
+                Ok(Value::Null)
+            } else {
+                Err(Failure::request(
+                    "the project must apply the plug-in changes before closing",
+                ))
+            }
+        }
+        ("editor", Some("next")) => {
+            let Some(edit) = signals.edits.pop() else {
+                let errors = units
+                    .iter()
+                    .find_map(|unit| unit.panel().capture_error.clone());
+                return errors.map_or(Ok(Value::Null), Err);
+            };
+            let state = encode_state(&edit.state)
+                .map_err(|_| Failure::unit(edit.unit, "couldn’t save its settings"))?;
+            Ok(json!({ "unit": edit.unit, "state": state, "timing": edit.timing }))
+        }
         _ => Err(Failure::request("unexpected editor operation")),
     }
 }

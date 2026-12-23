@@ -1,4 +1,4 @@
-//! The re-executed `foil-app` that loads CLAP plug-ins.
+//! The re-executed `foil-app` that loads plug-ins of one file format.
 //!
 //! The main thread owns the plug-ins and runs their timers. One thread serves the PCM stream and
 //! is the only one that renders; another serves the editor stream. Both hand work to the main
@@ -6,11 +6,13 @@
 
 use std::{
     io,
+    path::Path,
     sync::{Arc, Mutex, OnceLock, mpsc::sync_channel},
     thread::{self, ThreadId},
     time::{Duration, Instant},
 };
 
+use foil_registry::plugins::PluginRecord;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use winit::{
@@ -21,21 +23,25 @@ use winit::{
 };
 
 use super::{
-    super::{
-        Block, ChainConfig, InstrumentEvent, ParameterEvent, SettingsWire, Transport, UnitInfo,
-        decode_state, encode_state,
-        library::{FileUnit, HostScan},
-        loopback,
-        process::PROTOCOL_VERSION,
-        protocol::{
-            MAX_MIDI_EVENTS,
-            server::{self, Kind},
-        },
-        stream::Stream,
+    Block, ChainConfig, InstrumentEvent, ParameterEvent, ParameterInfo, SettingsWire, Transport,
+    UnitInfo, decode_state, encode_state,
+    library::{FileUnit, HostScan},
+    loopback,
+    process::PROTOCOL_VERSION,
+    protocol::{
+        MAX_MIDI_EVENTS,
+        server::{self, Kind},
     },
-    unit::{self, Renderer, Signals, Stopped, Unit},
-    window::Edits,
+    stream::Stream,
 };
+
+mod unit;
+mod window;
+
+use unit::Renderer;
+pub(super) use unit::{Change, Driven, Signals, Unit};
+use window::Edits;
+pub(super) use window::{Extent, View};
 
 /// How long the audio thread may leave a plug-in's request waiting while no audio is rendered.
 const IDLE: Duration = Duration::from_millis(20);
@@ -58,6 +64,13 @@ impl Failure {
         }
     }
 
+    pub fn missing(unit: usize, id: &str) -> Self {
+        Self {
+            code: "missing",
+            ..Self::unit(unit, id)
+        }
+    }
+
     pub fn request(detail: impl Into<String>) -> Self {
         Self {
             code: "request",
@@ -67,14 +80,87 @@ impl Failure {
     }
 }
 
-type Task = Box<dyn FnOnce(&mut Host, &ActiveEventLoop) + Send>;
+/// What a plug-in format does on the main thread, for one plug-in.
+pub(super) trait Format: Sized + 'static {
+    /// The plug-in's right to render, while it does not.
+    type Stopped: Send + 'static;
+    type Render: Render<Stopped = Self::Stopped>;
+    type View: View<Plugin = Self>;
+
+    /// Reads what a file offers without creating any of its plug-ins.
+    fn scan(path: &Path) -> Result<Vec<PluginRecord>, Failure>;
+
+    /// Creates a plug-in with its default settings. It is activated later.
+    fn load(
+        spec: &FileUnit,
+        config: ChainConfig,
+        index: usize,
+        signals: &Arc<Signals>,
+        main: &MainThread<Self>,
+    ) -> Result<Self, Failure>;
+
+    fn name(&self) -> &str;
+    fn version(&self) -> &str;
+
+    fn activate(&mut self) -> Result<Self::Stopped, String>;
+    fn deactivate(&mut self, stopped: Self::Stopped);
+    /// Fails if the plug-in's audio connections are not those that its renderer was made for.
+    fn check_layout(&mut self) -> Result<(), String>;
+    fn renderer(&self, stopped: Self::Stopped) -> Self::Render;
+    /// Of the active plug-in.
+    fn latency_frames(&mut self) -> u32;
+
+    fn save(&mut self) -> Option<Vec<u8>>;
+    fn restore(&mut self, settings: &[u8]) -> Option<()>;
+    /// Sets values before the plug-in is activated.
+    fn set_inactive(&mut self, values: &[(u64, f64)]);
+    fn parameters(&mut self) -> Vec<ParameterInfo>;
+    fn value(&mut self, address: u64) -> Option<f64>;
+
+    /// Does what the plug-in asked for from another thread.
+    fn run_callback(&mut self);
+    /// Fires due timers and returns when the next one is due.
+    fn run_timers(&mut self, now: Instant) -> Option<Instant>;
+}
+
+/// The half of a plug-in that lives on the audio thread. It never allocates while rendering.
+pub(super) trait Render: Send + 'static {
+    type Stopped;
+
+    fn start(&mut self) -> Result<(), String>;
+    fn stop(&mut self) -> Option<Self::Stopped>;
+    fn resume(&mut self, stopped: Self::Stopped);
+    fn reset(&mut self);
+    /// Delivers changes while no audio is rendered.
+    fn flush(&mut self, changes: &[Change], driven: &[Driven]);
+    /// Renders one block in place. An instrument ignores and replaces `signal`.
+    fn process(&mut self, input: Input<'_>, signal: &mut [Vec<f32>; 2])
+    -> Result<(), &'static str>;
+}
+
+/// Everything one block brings, apart from its audio.
+pub(super) struct Input<'a> {
+    pub block: Block,
+    pub transport: Option<Transport>,
+    /// In time order. At the same time, a change comes before a note.
+    pub changes: &'a [Change],
+    pub driven: &'a [Driven],
+    pub notes: &'a [InstrumentEvent],
+}
+
+type Task<F> = Box<dyn FnOnce(&mut Host<F>, &ActiveEventLoop) + Send>;
 
 /// Sends work to the thread that owns the plug-ins.
-#[derive(Clone)]
-pub(super) struct MainThread(Arc<Mutex<EventLoopProxy<Task>>>);
+pub(super) struct MainThread<F: Format>(Arc<Mutex<EventLoopProxy<Task<F>>>>);
 
-impl MainThread {
-    fn post(&self, task: impl FnOnce(&mut Host, &ActiveEventLoop) + Send + 'static) -> bool {
+impl<F: Format> Clone for MainThread<F> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<F: Format> MainThread<F> {
+    fn post(&self, task: impl FnOnce(&mut Host<F>, &ActiveEventLoop) + Send + 'static) -> bool {
         self.0
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -84,7 +170,7 @@ impl MainThread {
 
     fn call<T: Send + 'static>(
         &self,
-        task: impl FnOnce(&mut Host, &ActiveEventLoop) -> T + Send + 'static,
+        task: impl FnOnce(&mut Host<F>, &ActiveEventLoop) -> T + Send + 'static,
     ) -> Result<T, Failure> {
         let (reply, result) = sync_channel(1);
         self.post(move |host, events| {
@@ -99,11 +185,15 @@ impl MainThread {
     }
 
     pub fn wake(&self) {
-        self.post(|host, _| host.units.iter_mut().for_each(Unit::run_callback));
+        self.post(|host, _| {
+            host.units
+                .iter_mut()
+                .for_each(|unit| unit.plugin.run_callback())
+        });
     }
 
     /// Runs `task` on a plug-in that is ready by then; one still being created is left out.
-    pub fn post_to(&self, index: usize, task: impl FnOnce(&mut Unit) + Send + 'static) -> bool {
+    pub fn post_to(&self, index: usize, task: impl FnOnce(&mut Unit<F>) + Send + 'static) -> bool {
         self.post(move |host, _| {
             if let Some(unit) = host.units.get_mut(index) {
                 task(unit);
@@ -112,19 +202,18 @@ impl MainThread {
     }
 }
 
-#[derive(Default)]
-struct Host {
-    units: Vec<Unit>,
+struct Host<F: Format> {
+    units: Vec<Unit<F>>,
 }
 
-impl Host {
-    fn unit(&mut self, index: usize) -> Result<&mut Unit, Failure> {
+impl<F: Format> Host<F> {
+    fn unit(&mut self, index: usize) -> Result<&mut Unit<F>, Failure> {
         self.units
             .get_mut(index)
             .ok_or_else(|| Failure::request("unknown unit"))
     }
 
-    fn retire(&mut self, stopped: Vec<Option<Stopped>>) {
+    fn retire(&mut self, stopped: Vec<Option<F::Stopped>>) {
         let mut stopped = stopped.into_iter();
         for unit in self.units.drain(..) {
             unit.retire(stopped.next().flatten());
@@ -152,10 +241,10 @@ fn leave(_events: &ActiveEventLoop) {
     winit::platform::macos::ActiveEventLoopExtMacOS::hide_application(_events);
 }
 
-impl ApplicationHandler<Task> for Host {
+impl<F: Format> ApplicationHandler<Task<F>> for Host<F> {
     fn resumed(&mut self, _: &ActiveEventLoop) {}
 
-    fn user_event(&mut self, events: &ActiveEventLoop, task: Task) {
+    fn user_event(&mut self, events: &ActiveEventLoop, task: Task<F>) {
         task(self, events);
     }
 
@@ -190,15 +279,15 @@ impl ApplicationHandler<Task> for Host {
 }
 
 /// Runs until the app closes the connection.
-pub(super) fn run() -> Result<(), String> {
-    let refused = |error: io::Error| format!("The CLAP host was not started by Foil: {error}");
+pub(super) fn run<F: Format>() -> Result<(), String> {
+    let refused = |error: io::Error| format!("The plug-in host was not started by Foil: {error}");
     let [pcm, editor] = loopback::connect(&mut io::stdin().lock())
         .map_err(refused)?
         .map(Stream::Tcp);
     greet(&pcm).map_err(refused)?;
     // The app tells a crash from a normal end by how this process exits.
     std::panic::set_hook(Box::new(|_| std::process::abort()));
-    let mut builder = EventLoop::<Task>::with_user_event();
+    let mut builder = EventLoop::<Task<F>>::with_user_event();
     #[cfg(target_os = "macos")]
     {
         use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
@@ -210,11 +299,11 @@ pub(super) fn run() -> Result<(), String> {
     let events = builder.build().map_err(|error| error.to_string())?;
     let main = MainThread(Arc::new(Mutex::new(events.create_proxy())));
     thread::Builder::new()
-        .name("foil-clap-audio".into())
+        .name("foil-plugin-audio".into())
         .spawn(move || serve(pcm, editor, &main))
         .map_err(|error| error.to_string())?;
     events
-        .run_app(&mut Host::default())
+        .run_app(&mut Host::<F> { units: Vec::new() })
         .map_err(|error| error.to_string())
 }
 
@@ -232,8 +321,8 @@ struct Preparation {
     units: Vec<FileUnit>,
 }
 
-struct Chain {
-    renderers: Vec<Renderer>,
+struct Chain<F: Format> {
+    renderers: Vec<Renderer<F>>,
     config: ChainConfig,
     instrument: bool,
     transport: Option<Transport>,
@@ -246,10 +335,10 @@ struct Chain {
     failed: Option<Failure>,
 }
 
-impl Chain {
+impl<F: Format> Chain<F> {
     fn prepare(
         args: Value,
-        main: &MainThread,
+        main: &MainThread<F>,
         audio_thread: &Arc<OnceLock<ThreadId>>,
     ) -> Result<(Self, Vec<UnitInfo>), Failure> {
         let Preparation { config, units } = serde_json::from_value(args)
@@ -260,7 +349,7 @@ impl Chain {
                     && !units.is_empty()
                     && (units.len() == 1 || !units.iter().any(|unit| unit.instrument))
             })
-            .ok_or_else(|| Failure::request("invalid CLAP render configuration"))?;
+            .ok_or_else(|| Failure::request("invalid render configuration"))?;
         let instrument = units[0].instrument;
         let mut renderers = Vec::with_capacity(units.len());
         let edits = Arc::<Edits>::default();
@@ -272,7 +361,7 @@ impl Chain {
                 let edits = Arc::clone(&edits);
                 renderers.push(main.call(move |host, _| {
                     let (unit, renderer) =
-                        Unit::new(&spec, &state, config, index, owner, audio_thread, edits)?;
+                        Unit::new(&spec, &state, config, index, &owner, audio_thread, edits)?;
                     host.units.push(unit);
                     Ok(renderer)
                 })??);
@@ -307,7 +396,7 @@ impl Chain {
     }
 
     /// Handles what the plug-ins asked for between two messages.
-    fn restart(&mut self, main: &MainThread) {
+    fn restart(&mut self, main: &MainThread<F>) {
         for renderer in &mut self.renderers {
             if !renderer.wants_restart() {
                 continue;
@@ -325,7 +414,7 @@ impl Chain {
         }
     }
 
-    fn idle(&mut self, main: &MainThread) {
+    fn idle(&mut self, main: &MainThread<F>) {
         self.restart(main);
         self.renderers.iter_mut().for_each(Renderer::flush);
     }
@@ -336,7 +425,7 @@ impl Chain {
         pcm: &Stream,
         mut kind: Kind,
         mut length: usize,
-        main: &MainThread,
+        main: &MainThread<F>,
     ) -> io::Result<()> {
         let invalid = || io::Error::from(io::ErrorKind::InvalidData);
         let mut announced = None;
@@ -401,19 +490,19 @@ impl Chain {
     }
 }
 
-fn release(renderers: Vec<Renderer>, main: &MainThread) -> Result<(), Failure> {
+fn release<F: Format>(renderers: Vec<Renderer<F>>, main: &MainThread<F>) -> Result<(), Failure> {
     let stopped = renderers.into_iter().map(|mut unit| unit.stop()).collect();
     main.call(move |host, _| host.retire(stopped))
 }
 
-fn serve(pcm: Stream, editor: Stream, main: &MainThread) {
+fn serve<F: Format>(pcm: Stream, editor: Stream, main: &MainThread<F>) {
     let audio_thread = Arc::new(OnceLock::from(thread::current().id()));
     let mut chain = None;
     if let Err(error) = serve_pcm(&pcm, editor, main, &audio_thread, &mut chain) {
-        eprintln!("The CLAP host lost its connection: {error}");
+        eprintln!("The plug-in host lost its connection: {error}");
     }
     let stopped = chain
-        .map_or_else(Vec::new, |chain: Chain| chain.renderers)
+        .map_or_else(Vec::new, |chain: Chain<F>| chain.renderers)
         .into_iter()
         .map(|mut unit| unit.stop())
         .collect();
@@ -426,12 +515,12 @@ fn serve(pcm: Stream, editor: Stream, main: &MainThread) {
     std::process::exit(1);
 }
 
-fn serve_pcm(
+fn serve_pcm<F: Format>(
     pcm: &Stream,
     editor: Stream,
-    main: &MainThread,
+    main: &MainThread<F>,
     audio_thread: &Arc<OnceLock<ThreadId>>,
-    chain: &mut Option<Chain>,
+    chain: &mut Option<Chain<F>>,
 ) -> io::Result<()> {
     let mut editor = Some(editor);
     let mut used = false;
@@ -461,8 +550,8 @@ fn serve_pcm(
             ("scan", None) if !used => {
                 used = true;
                 serde_json::from_value::<HostScan>(request.args)
-                    .map_err(|_| Failure::request("invalid CLAP scan"))
-                    .and_then(|scan| main.call(move |_, _| unit::scan(scan.path.as_ref()))?)
+                    .map_err(|_| Failure::request("invalid scan"))
+                    .and_then(|scan| main.call(move |_, _| F::scan(scan.path.as_ref()))?)
                     .map(|plugins| json!(plugins))
             }
             ("probe" | "prepare", None) if !used => {
@@ -481,7 +570,7 @@ fn serve_pcm(
                     let (editor, main) = (editor.take(), main.clone());
                     if let Some(editor) = editor {
                         thread::Builder::new()
-                            .name("foil-clap-editor".into())
+                            .name("foil-plugin-editor".into())
                             .spawn(move || serve_editor(&editor, &units, &main))
                             .map_err(|error| Failure::request(error.to_string()))?;
                     }
@@ -503,7 +592,7 @@ fn serve_pcm(
                     Value::Null
                 })
                 .map_err(|_| Failure::request("invalid musical context")),
-            _ => Err(Failure::request("unexpected CLAP host operation")),
+            _ => Err(Failure::request("unexpected plug-in host operation")),
         };
         server::reply(pcm, op, previous, result)?;
     }
@@ -523,7 +612,7 @@ struct EditorArgs {
     addresses: Vec<u64>,
 }
 
-fn serve_editor(editor: &Stream, units: &[Arc<Signals>], main: &MainThread) {
+fn serve_editor<F: Format>(editor: &Stream, units: &[Arc<Signals>], main: &MainThread<F>) {
     let mut previous = 0;
     let served = (|| loop {
         let (kind, length) = server::header(editor, None, || {})?;
@@ -543,15 +632,15 @@ fn serve_editor(editor: &Stream, units: &[Arc<Signals>], main: &MainThread) {
     if let Err(error) = served
         && error.kind() != io::ErrorKind::UnexpectedEof
     {
-        eprintln!("The CLAP host lost its editor connection: {error}");
+        eprintln!("The plug-in host lost its editor connection: {error}");
     }
 }
 
-fn edit(
+fn edit<F: Format>(
     op: &str,
     args: EditorArgs,
     units: &[Arc<Signals>],
-    main: &MainThread,
+    main: &MainThread<F>,
 ) -> Result<Value, Failure> {
     let index = args.unit;
     let signals = units
@@ -573,7 +662,8 @@ fn edit(
                 main.call(move |host, _| {
                     let unit = host.unit(index)?;
                     unit.observed()?;
-                    unit.value(address)
+                    unit.plugin
+                        .value(address)
                         .map(|value| json!(value))
                         .ok_or_else(|| Failure::unit(index, "returned an invalid value"))
                 })?
@@ -594,13 +684,13 @@ fn edit(
                 let paused = main.call(move |host, _| {
                     let unit = host.unit(index)?;
                     unit.capture()?;
-                    if unit.signals.edits.contains(index) {
+                    if unit.has_edits() {
                         return Err(Failure::unit(
                             index,
                             "has changes the project must apply before restoring its settings",
                         ));
                     }
-                    (!unit.own.is_empty()).then(|| unit.pause()).transpose()
+                    unit.is_driven().then(|| unit.pause()).transpose()
                 })??;
                 if let Some(ticket) = paused {
                     applied(signals, index, ticket)?;

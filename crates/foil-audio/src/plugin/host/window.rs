@@ -2,16 +2,11 @@
 
 use std::{
     collections::VecDeque,
-    ffi::CString,
     mem,
     sync::{Mutex, MutexGuard, PoisonError, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
 
-use clack_extensions::gui::{
-    GuiApiType, GuiConfiguration, GuiSize, PluginGui, Window as ParentWindow,
-};
-use clack_host::prelude::PluginMainThreadHandle;
 use foil_project::session::routing::MAX_PLUGIN_STATE_BYTES;
 use winit::{
     dpi::{LogicalSize, PhysicalSize, Size},
@@ -20,17 +15,53 @@ use winit::{
     window::{Window, WindowId, WindowLevel},
 };
 
-use super::{super::UnitInfo, host::Failure, unit::Unit};
+use super::{super::UnitInfo, Failure, Format, Unit};
 
 const POLL: Duration = Duration::from_millis(50);
 /// A change is kept once nothing has moved for this long, so that a drag becomes one edit.
 const QUIET: Duration = Duration::from_millis(250);
 const OPEN_LIMIT: Duration = Duration::from_secs(10);
 const MAX_EDITS: usize = 256;
-const DEFAULT_SIZE: GuiSize = GuiSize {
+const DEFAULT_SIZE: Extent = Extent {
     width: 640,
     height: 480,
 };
+/// Whether plug-ins count screen pixels, which they then scale to themselves.
+const PHYSICAL: bool = cfg!(windows);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::plugin) struct Extent {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The part of a plug-in's window that the plug-in draws.
+pub(in crate::plugin) trait View: Sized + 'static {
+    type Plugin;
+
+    /// Creates a view to put into a window of the host.
+    fn create(plugin: &mut Self::Plugin) -> Option<Self>;
+
+    /// Puts the view into `window`, which outlives it, and shows it.
+    fn attach(&mut self, plugin: &mut Self::Plugin, window: &Window) -> bool;
+
+    /// Opens a window that the plug-in makes itself.
+    fn float(_plugin: &mut Self::Plugin, _title: &str) -> Option<Self> {
+        None
+    }
+
+    /// Shows a window from [`Self::float`] that is already open.
+    fn show_again(&self, _plugin: &mut Self::Plugin) -> bool {
+        false
+    }
+
+    fn size(&self, plugin: &mut Self::Plugin) -> Option<Extent>;
+    fn is_resizable(&self, plugin: &mut Self::Plugin) -> bool;
+    /// Resizes the view as close to `size` as it allows and returns what it took.
+    fn resize(&mut self, plugin: &mut Self::Plugin, size: Extent) -> Option<Extent>;
+    fn set_scale(&mut self, plugin: &mut Self::Plugin, scale: f64);
+    fn close(self, plugin: &mut Self::Plugin);
+}
 
 #[derive(Default)]
 enum Status {
@@ -42,7 +73,7 @@ enum Status {
 
 /// What the app may ask about a window while the main thread is busy inside a plug-in.
 #[derive(Default)]
-pub(super) struct Panel {
+pub(in crate::plugin) struct Panel {
     status: Status,
     /// Changes when an earlier request to open the window no longer counts.
     ticket: u64,
@@ -146,167 +177,109 @@ pub(super) struct Capture {
     next: Instant,
 }
 
-pub(super) struct Editor {
-    gui: PluginGui,
+pub(super) struct Editor<V: View> {
+    view: V,
     /// Nothing if the plug-in opened a window of its own.
     window: Option<Window>,
-    physical: bool,
-    size: GuiSize,
+    size: Extent,
 }
 
-impl Editor {
-    fn open(
-        gui: PluginGui,
-        plugin: &PluginMainThreadHandle,
-        title: &str,
-        events: &ActiveEventLoop,
-    ) -> Option<Self> {
-        let api_type = GuiApiType::default_for_current_platform()?;
-        let embedded = GuiConfiguration {
-            api_type,
-            is_floating: false,
-        };
-        if gui.is_api_supported(plugin, embedded)
-            && let Some(editor) = Self::embed(gui, plugin, title, events, embedded)
-        {
+impl<V: View> Editor<V> {
+    fn open(plugin: &mut V::Plugin, title: &str, events: &ActiveEventLoop) -> Option<Self> {
+        if let Some(editor) = Self::embed(plugin, title, events) {
             return Some(editor);
         }
-        let floating = GuiConfiguration {
-            api_type,
-            is_floating: true,
-        };
-        if !gui.is_api_supported(plugin, floating) {
-            return None;
-        }
-        gui.create(plugin, floating).ok()?;
-        if let Ok(title) = CString::new(title) {
-            gui.suggest_title(plugin, &title);
-        }
-        if gui.show(plugin).is_err() {
-            gui.destroy(plugin);
-            return None;
-        }
         Some(Self {
-            gui,
+            view: V::float(plugin, title)?,
             window: None,
-            physical: false,
             size: DEFAULT_SIZE,
         })
     }
 
-    fn embed(
-        gui: PluginGui,
-        plugin: &PluginMainThreadHandle,
-        title: &str,
-        events: &ActiveEventLoop,
-        embedded: GuiConfiguration,
-    ) -> Option<Self> {
+    fn embed(plugin: &mut V::Plugin, title: &str, events: &ActiveEventLoop) -> Option<Self> {
+        let mut view = V::create(plugin)?;
         let attributes = Window::default_attributes()
             .with_title(title)
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_visible(false);
-        let window = events.create_window(attributes).ok()?;
-        gui.create(plugin, embedded).ok()?;
-        let physical = !embedded.api_type.uses_logical_size();
-        if physical {
-            set_scale(gui, plugin, window.scale_factor());
-        }
-        let mut editor = Self {
-            gui,
-            window: None,
-            physical,
-            size: gui.get_size(plugin).unwrap_or(DEFAULT_SIZE),
-        };
-        window.set_resizable(gui.can_resize(plugin));
-        editor.fit(&window);
-        // SAFETY: `close` destroys the plug-in's view before the window it was put into.
-        let attached = ParentWindow::from_window(&window)
-            .is_some_and(|parent| unsafe { gui.set_parent(plugin, parent) }.is_ok());
-        if !attached {
-            gui.destroy(plugin);
+        let Ok(window) = events.create_window(attributes) else {
+            view.close(plugin);
             return None;
+        };
+        if PHYSICAL {
+            view.set_scale(plugin, window.scale_factor());
         }
-        if gui.show(plugin).is_err() {
-            // Some plug-ins report a failure although their view is there.
-            eprintln!("The plug-in could not confirm that its view is shown");
+        let size = view.size(plugin).unwrap_or(DEFAULT_SIZE);
+        window.set_resizable(view.is_resizable(plugin));
+        fit(&window, size);
+        if !view.attach(plugin, &window) {
+            view.close(plugin);
+            return None;
         }
         window.set_visible(true);
         window.focus_window();
-        editor.window = Some(window);
-        Some(editor)
+        Some(Self {
+            view,
+            window: Some(window),
+            size,
+        })
     }
 
-    fn close(self, plugin: &PluginMainThreadHandle) {
-        self.gui.destroy(plugin);
+    /// Takes the view out of its window before the window goes.
+    fn close(self, plugin: &mut V::Plugin) {
+        self.view.close(plugin);
     }
 
-    fn show_again(&self, plugin: &PluginMainThreadHandle) {
+    fn show_again(&self, plugin: &mut V::Plugin) {
         match &self.window {
             Some(window) => {
                 window.set_visible(true);
                 window.focus_window();
             }
-            None if self.gui.show(plugin).is_err() => {
+            None if !self.view.show_again(plugin) => {
                 eprintln!("The plug-in did not show its window again");
             }
             None => {}
         }
     }
 
-    fn fit(&self, window: &Window) {
-        let GuiSize { width, height } = self.size;
-        let size: Size = if self.physical {
-            PhysicalSize::new(width, height).into()
-        } else {
-            LogicalSize::new(width, height).into()
-        };
-        // The answer comes as a resize event.
-        let _ = window.request_inner_size(size);
-    }
-
-    fn requested(&mut self, size: GuiSize) {
+    fn requested(&mut self, size: Extent) {
         if let Some(window) = &self.window
             && size.width != 0
             && size.height != 0
         {
             self.size = size;
-            self.fit(window);
+            fit(window, size);
         }
     }
 
-    fn resized(&mut self, plugin: &PluginMainThreadHandle, size: PhysicalSize<u32>) {
+    fn resized(&mut self, plugin: &mut V::Plugin, size: PhysicalSize<u32>) {
         let Some(window) = &self.window else {
             return;
         };
-        let (width, height) = if self.physical {
+        let (width, height) = if PHYSICAL {
             size.into()
         } else {
             size.to_logical::<u32>(window.scale_factor()).into()
         };
-        let size = GuiSize { width, height };
+        let size = Extent { width, height };
         if size == self.size || width == 0 || height == 0 {
             return;
         }
-        let fitted = self.gui.adjust_size(plugin, size).unwrap_or(size);
-        if self.gui.set_size(plugin, fitted).is_ok() {
-            self.size = fitted;
+        if let Some(taken) = self.view.resize(plugin, size) {
+            self.size = taken;
         }
         if self.size != size {
-            self.fit(window);
+            fit(window, self.size);
         }
     }
 
-    fn rescaled(
-        &mut self,
-        plugin: &PluginMainThreadHandle,
-        scale: f64,
-        mut writer: InnerSizeWriter,
-    ) {
-        if !self.physical {
+    fn rescaled(&mut self, plugin: &mut V::Plugin, scale: f64, mut writer: InnerSizeWriter) {
+        if !PHYSICAL {
             return;
         }
-        set_scale(self.gui, plugin, scale);
-        if let Some(size) = self.gui.get_size(plugin) {
+        self.view.set_scale(plugin, scale);
+        if let Some(size) = self.view.size(plugin) {
             self.size = size;
             if let Err(error) =
                 writer.request_inner_size(PhysicalSize::new(size.width, size.height))
@@ -317,13 +290,17 @@ impl Editor {
     }
 }
 
-fn set_scale(gui: PluginGui, plugin: &PluginMainThreadHandle, scale: f64) {
-    if gui.set_scale(plugin, scale).is_err() {
-        eprintln!("The plug-in scales its own window");
-    }
+fn fit(window: &Window, Extent { width, height }: Extent) {
+    let size: Size = if PHYSICAL {
+        PhysicalSize::new(width, height).into()
+    } else {
+        LogicalSize::new(width, height).into()
+    };
+    // The answer comes as a resize event.
+    let _ = window.request_inner_size(size);
 }
 
-impl Unit {
+impl<F: Format> Unit<F> {
     pub fn has_editor(&self) -> bool {
         self.editor.is_some()
     }
@@ -358,18 +335,15 @@ impl Unit {
 
     fn show_editor(&mut self, events: &ActiveEventLoop) -> Result<(), Failure> {
         if let Some(editor) = &self.editor {
-            editor.show_again(&self.instance.plugin_handle());
+            editor.show_again(&mut self.plugin);
             return Ok(());
         }
-        let no_window = Failure::unit(self.index, "has no window");
-        let Some(gui) = self.gui else {
-            return Err(no_window);
-        };
         self.observe()?;
-        self.editor = Editor::open(gui, &self.instance.plugin_handle(), &self.name, events);
+        let title = self.plugin.name().to_owned();
+        self.editor = Editor::open(&mut self.plugin, &title, events);
         if self.editor.is_none() {
             self.capture = None;
-            return Err(no_window);
+            return Err(Failure::unit(self.index, "has no window"));
         }
         Ok(())
     }
@@ -398,12 +372,12 @@ impl Unit {
 
     pub fn destroy_editor(&mut self) {
         if let Some(editor) = self.editor.take() {
-            editor.close(&self.instance.plugin_handle());
+            editor.close(&mut self.plugin);
         }
         self.signals.panel().status = Status::Closed;
     }
 
-    pub fn editor_requested(&mut self, size: GuiSize) {
+    pub fn editor_requested(&mut self, size: Extent) {
         if let Some(editor) = &mut self.editor {
             editor.requested(size);
         }
@@ -411,13 +385,13 @@ impl Unit {
 
     pub fn editor_resized(&mut self, size: PhysicalSize<u32>) {
         if let Some(editor) = &mut self.editor {
-            editor.resized(&self.instance.plugin_handle(), size);
+            editor.resized(&mut self.plugin, size);
         }
     }
 
     pub fn editor_rescaled(&mut self, scale: f64, writer: InnerSizeWriter) {
         if let Some(editor) = &mut self.editor {
-            editor.rescaled(&self.instance.plugin_handle(), scale, writer);
+            editor.rescaled(&mut self.plugin, scale, writer);
         }
     }
 
@@ -456,6 +430,11 @@ impl Unit {
         self.capture = Some(capture);
         self.signals.panel().capture_error = result.clone().err();
         result
+    }
+
+    /// Whether the app has yet to take a change.
+    pub fn has_edits(&self) -> bool {
+        self.signals.edits.contains(self.index)
     }
 
     fn still_values(&mut self) -> Vec<(u64, f64)> {
@@ -502,7 +481,7 @@ impl Unit {
 
     /// Does what is due now and returns when to come back.
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
-        let timer = self.run_timers(now);
+        let timer = self.plugin.run_timers(now);
         if let Some(capture) = self.capture.as_mut().filter(|capture| now >= capture.next) {
             capture.next = now + POLL;
             let changes = self.signals.changes.load(Relaxed);

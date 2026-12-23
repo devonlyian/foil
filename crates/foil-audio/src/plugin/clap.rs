@@ -8,16 +8,14 @@ use foil_registry::plugins::PluginRecord;
 use super::{PluginInfo, library::PluginKind};
 
 #[cfg(any(target_os = "macos", windows))]
-mod host;
-#[cfg(any(target_os = "macos", windows))]
 mod unit;
 #[cfg(any(target_os = "macos", windows))]
-mod window;
+mod view;
 
 /// Runs only in the re-executed `foil-app`, on its main thread, before desktop startup.
 #[cfg(any(target_os = "macos", windows))]
 pub fn run_clap_host() -> Result<(), String> {
-    host::run()
+    super::host::run::<unit::Clap>()
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]

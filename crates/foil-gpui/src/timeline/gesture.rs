@@ -312,7 +312,7 @@ impl Gesture {
                 let track = from
                     .row
                     .checked_add_signed(delta)
-                    .and_then(|ix| app.time.order.get(ix).copied())
+                    .and_then(|ix| app.time.tracks().get(ix).copied())
                     .ok_or(EditError::TrackBounds)?;
                 Ok(Target::Move {
                     at: offset(from.at, false)?,
@@ -377,7 +377,7 @@ impl Gesture {
             self.retain_displayed(previous);
             return changed;
         }
-        let hit = self.geometry.hit(position, app.time.order.len());
+        let hit = self.geometry.hit(position, app.time.tracks().len());
         let target = hit.map_or(Err(EditError::TrackBounds), |(row, beat)| {
             self.target(app, row, beat, horizontal, shift)
         });
@@ -542,7 +542,7 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) {
         let geometry = self.clip_geometry(window);
-        let Some((row, beat)) = geometry.hit(event.position, self.time.order.len()) else {
+        let Some((row, beat)) = geometry.hit(event.position, self.time.tracks().len()) else {
             return;
         };
         if self.refuse_during_recording(cx)
@@ -801,7 +801,9 @@ impl FoilApp {
         if !gesture.still_current(self, window, cx) {
             return;
         }
-        let hit = gesture.geometry.hit(event.position, self.time.order.len());
+        let hit = gesture
+            .geometry
+            .hit(event.position, self.time.tracks().len());
         if hit.is_none() && !matches!(gesture.kind, Kind::Paint | Kind::Erase { .. }) {
             return;
         }

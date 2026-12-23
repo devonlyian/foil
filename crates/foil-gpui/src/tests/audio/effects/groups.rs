@@ -425,3 +425,171 @@ async fn a_group_strip_solos_sends_and_filters(cx: &mut TestAppContext) {
         );
     });
 }
+
+async fn group_rows_follow_tracks(cx: &mut TestAppContext, system_tag: &'static str) {
+    use crate::messages::timeline as track;
+
+    set_locale(cx, system_tag);
+    let (h, view) = unavailable_audio(cx).await;
+    let a = add_track(cx, h, &view);
+    let b = add_track(cx, h, &view);
+    let group = add_group(cx, h, &view, "Drums", &[a]);
+    act(cx, h, |w, cx| {
+        let last = w
+            .find(SharedString::from(format!("timeline-header-{b:?}")))
+            .bounds();
+        let header = SharedString::from(format!("timeline-header-{group:?}"));
+        assert_on_screen(w, header.clone());
+        assert!(w.find(header).bounds().top() >= last.bottom());
+        for control in ["header-mute", "header-solo"] {
+            assert_on_screen(w, SharedString::from(format!("{control}-{group:?}")));
+        }
+        for control in [
+            "header-arm",
+            "header-monitor",
+            "header-input",
+            "header-number",
+        ] {
+            let id = SharedString::from(format!("{control}-{group:?}"));
+            assert!(w.try_find(id).is_none(), "{control}");
+        }
+        w.click(format!("header-name-{b:?}"), cx);
+        w.press("down", cx);
+        assert_eq!(view.read(cx).selected, group);
+        w.press("up", cx);
+        assert_eq!(view.read(cx).selected, b);
+    });
+    cx.simulate_window_resize(h, size(px(640.), px(480.)));
+    act(cx, h, |w, cx| {
+        for control in ["header-mute", "header-solo"] {
+            assert_on_screen(w, SharedString::from(format!("{control}-{group:?}")));
+        }
+        let arm = SharedString::from(format!("header-arm-{group:?}"));
+        assert!(w.try_find(arm).is_none());
+        // The shortest rows fold the header switches into one menu.
+        view.update(cx, |app, cx| app.change_lane_height(32., w, cx));
+    });
+    act(cx, h, |w, cx| {
+        let actions = SharedString::from(format!("header-actions-{group:?}"));
+        assert_on_screen(w, actions.clone());
+        w.click(actions, cx);
+        let menu = w.within("popup-menu");
+        for label in [track::MUTE, track::SOLO] {
+            assert!(menu.try_find_by_label(label.text(cx)).is_some());
+        }
+        for label in [track::ARM, track::MONITOR] {
+            assert!(menu.try_find_by_label(label.text(cx)).is_none());
+        }
+    });
+}
+
+#[gpui_kit::test]
+async fn group_rows_follow_tracks_in_arrange(cx: &mut TestAppContext) {
+    group_rows_follow_tracks(cx, "en-US").await;
+}
+
+#[gpui_kit::test]
+async fn group_rows_follow_tracks_in_a_korean_arrange(cx: &mut TestAppContext) {
+    group_rows_follow_tracks(cx, "ko-KR").await;
+}
+
+#[gpui_kit::test]
+async fn a_group_lane_takes_no_clips_or_ranges(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = wav(dir.path(), "Kick.wav", 48_000, 48_000);
+    let dropped = wav(dir.path(), "Snare.wav", 48_000, 24_000);
+    let (h, view, _output) = open_manual(cx).await;
+    let track = import_at_start(cx, h, &view, source).await;
+    let group = add_group(cx, h, &view, "Drums", &[track]);
+    let unchanged = cx.update(|cx| {
+        let app = view.read(cx);
+        (
+            app.session.revision(),
+            app.session.channels().len(),
+            app.session.clips().len(),
+        )
+    });
+    let assert_unchanged = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let app = view.read(cx);
+            assert_eq!(
+                (
+                    app.session.revision(),
+                    app.session.channels().len(),
+                    app.session.clips().len(),
+                ),
+                unchanged
+            );
+        });
+    };
+    let at = |w: &Window, id: ChannelId, fraction: f32| {
+        let lane = w.find(SharedString::from(format!("timeline-lane-{id:?}")));
+        point(ruler_at(w, fraction).x, lane.bounds().center().y)
+    };
+
+    act(cx, h, |w, cx| {
+        let position = at(w, group, 0.3);
+        drop_files(w, cx, position, vec![dropped]);
+    });
+    assert_unchanged(cx);
+
+    act(cx, h, |w, cx| {
+        w.press("f4", cx);
+        w.click(format!("header-name-{track:?}"), cx);
+        w.press("2", cx);
+        // The same drag on the track's own lane selects a range.
+        w.drag(at(w, track, 0.3), at(w, track, 0.5), cx);
+        assert!(w.find("inspector-time-range").visible());
+        w.press("escape", cx);
+        assert!(w.try_find("inspector-time-range").is_none());
+        w.drag(at(w, track, 0.3), at(w, group, 0.5), cx);
+        assert!(w.try_find("inspector-time-range").is_none());
+        w.drag(at(w, group, 0.3), at(w, group, 0.5), cx);
+        assert!(w.try_find("inspector-time-range").is_none());
+        w.press("1", cx);
+    });
+
+    let clip = cx.update(|cx| view.read(cx).session.clips()[0].id());
+    act(cx, h, |w, cx| {
+        w.click(format!("timeline-clip-{clip:?}"), cx);
+        w.press(COPY, cx);
+        let position = at(w, group, 0.5);
+        let lane = w.find(SharedString::from(format!("timeline-lane-{group:?}")));
+        let offset = position - lane.bounds().origin;
+        w.click_at(format!("timeline-lane-{group:?}"), offset, cx);
+        let app = view.read(cx);
+        assert_eq!(app.selected, group);
+        assert!(app.transport.beat > 0.);
+        w.press(PASTE, cx);
+    });
+    assert_unchanged(cx);
+    act(cx, h, |w, cx| {
+        assert!(w.try_find("confirm-replace").is_none());
+        // Enter on a group's name opens no editor: there is no clip to edit.
+        w.click(format!("header-name-{group:?}"), cx);
+        w.press("enter", cx);
+        assert!(w.try_find("edit-ruler").is_none());
+    });
+    assert_unchanged(cx);
+}
+
+#[gpui_kit::test]
+async fn a_group_volume_lane_opens(cx: &mut TestAppContext) {
+    let (h, view) = unavailable_audio(cx).await;
+    let track = add_track(cx, h, &view);
+    let group = add_group(cx, h, &view, "Drums", &[track]);
+    act(cx, h, |w, cx| {
+        w.click(format!("header-name-{group:?}"), cx);
+        w.click("arrange-automation", cx);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, _| {
+        let row = w
+            .find(SharedString::from(format!("timeline-lane-{group:?}")))
+            .bounds();
+        let lane = SharedString::from(format!("automation-lane-{group:?}"));
+        assert_on_screen(w, lane.clone());
+        assert!(w.find(lane).bounds().top() >= row.bottom());
+    });
+}

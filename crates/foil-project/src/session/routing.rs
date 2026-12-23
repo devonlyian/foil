@@ -602,22 +602,36 @@ pub(super) fn next_id(channels: &[Channel], mix: &Mix) -> Uuid {
     }
 }
 
-/// The connections audio follows from one channel to another.
-fn route_edges(channels: &[Channel]) -> impl Iterator<Item = (ChannelId, ChannelId)> {
+/// A connection audio follows from one channel to another.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RouteEdge {
+    pub from: ChannelId,
+    pub to: ChannelId,
+    pub kind: RouteKind,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum RouteKind {
+    Output,
+    Send,
+}
+
+fn route_edges(channels: &[Channel]) -> impl Iterator<Item = RouteEdge> {
     channels
         .iter()
         .filter(|channel| channel.id != ChannelId::Master)
         .flat_map(|channel| {
-            std::iter::once(channel.output)
-                .chain(channel.sends.iter().map(|&(target, _)| target))
-                .map(|target| (channel.id, target))
+            let from = channel.id;
+            std::iter::once((channel.output, RouteKind::Output))
+                .chain(channel.sends.iter().map(|&(to, _)| (to, RouteKind::Send)))
+                .map(move |(to, kind)| RouteEdge { from, to, kind })
         })
 }
 
-fn adjacency(channels: &[Channel]) -> BTreeMap<ChannelId, Vec<ChannelId>> {
+fn adjacency(channels: &[Channel]) -> BTreeMap<ChannelId, Vec<RouteEdge>> {
     let mut next = BTreeMap::<_, Vec<_>>::new();
-    for (from, to) in route_edges(channels) {
-        next.entry(from).or_default().push(to);
+    for edge in route_edges(channels) {
+        next.entry(edge.from).or_default().push(edge);
     }
     next
 }
@@ -632,40 +646,44 @@ fn reaches(channels: &[Channel], from: ChannelId, to: ChannelId) -> bool {
             return true;
         }
         if seen.insert(id) {
-            pending.extend(next.get(&id).into_iter().flatten());
+            pending.extend(next.get(&id).into_iter().flatten().map(|edge| edge.to));
         }
     }
     false
 }
 
-/// Whether some connection leads back to where it came from.
-pub(super) fn has_route_cycle(channels: &[Channel]) -> bool {
+/// The connections of one loop that leads audio back to where it came from, if there is any.
+pub(super) fn route_cycle(channels: &[Channel]) -> Option<Vec<RouteEdge>> {
+    // On success `path` holds the loop, and nothing else.
     fn visit(
         id: ChannelId,
-        next: &BTreeMap<ChannelId, Vec<ChannelId>>,
+        next: &BTreeMap<ChannelId, Vec<RouteEdge>>,
         done: &mut BTreeSet<ChannelId>,
-        path: &mut BTreeSet<ChannelId>,
+        path: &mut Vec<RouteEdge>,
     ) -> bool {
         if done.contains(&id) {
             return false;
         }
-        if !path.insert(id) {
+        if let Some(start) = path.iter().position(|edge| edge.from == id) {
+            path.drain(..start);
             return true;
         }
-        let cycle = next
-            .get(&id)
-            .into_iter()
-            .flatten()
-            .any(|&to| visit(to, next, done, path));
-        path.remove(&id);
+        for &edge in next.get(&id).into_iter().flatten() {
+            path.push(edge);
+            if visit(edge.to, next, done, path) {
+                return true;
+            }
+            path.pop();
+        }
         done.insert(id);
-        cycle
+        false
     }
     let next = adjacency(channels);
-    let (mut done, mut path) = (BTreeSet::new(), BTreeSet::new());
+    let (mut done, mut path) = (BTreeSet::new(), Vec::new());
     channels
         .iter()
         .any(|channel| visit(channel.id, &next, &mut done, &mut path))
+        .then_some(path)
 }
 
 impl RoutingState {

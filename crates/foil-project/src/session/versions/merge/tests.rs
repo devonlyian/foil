@@ -878,3 +878,53 @@ fn every_decision_leaves_a_song_that_opens_again() {
         }
     }
 }
+
+#[test]
+fn outputs_that_would_feed_back_together_become_one_conflict() {
+    let mut session = Session::empty();
+    for name in ["Inner", "Outer"] {
+        route(
+            &mut session,
+            RoutingOp::AddGroup {
+                name: name.into(),
+                members: Vec::new(),
+            },
+        );
+    }
+    let [inner, outer] = [0, 1].map(|ix| session.channels()[ix].id());
+    let play = |session: &mut Session, channel, output| {
+        route(session, RoutingOp::SetOutput { channel, output });
+    };
+    checkpoint(&mut session);
+    let other = fork(&mut session, "Alternate");
+    edit(&mut session, other, |session| play(session, outer, inner));
+    play(&mut session, inner, outer);
+
+    let mut merging = plan(&session, other);
+    let (ix, conflict) = only_conflict(&merging);
+    assert_eq!(conflict.reason(), Some(RestoreReason::RoutingCycle));
+    merging.choose(ix, MergeChoice::Incoming).unwrap();
+    apply(&mut session, merge(&merging));
+    assert_eq!(session.channel(outer).unwrap().output(), inner);
+    assert_eq!(session.channel(inner).unwrap().output(), ChannelId::Master);
+}
+
+#[test]
+fn keeping_both_copies_the_output() {
+    let (mut session, other) = competing_phrases(|session, track| {
+        route(
+            session,
+            RoutingOp::AddGroup {
+                name: "Keys".into(),
+                members: vec![track],
+            },
+        );
+    });
+    let ready = keep_both(&session, other);
+    apply(&mut session, merge(&ready));
+
+    let [old, new, group] = [0, 1, 2].map(|ix| &session.channels()[ix]);
+    assert!(group.id().is_group());
+    assert_eq!(old.output(), group.id());
+    assert_eq!(new.output(), group.id());
+}

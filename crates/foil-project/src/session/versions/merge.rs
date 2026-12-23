@@ -813,13 +813,17 @@ fn copy_track(
     if from.muted.contains(&old.id) {
         mix.muted.insert(id);
     }
-    let returns: BTreeSet<_> = draft.channels.iter().map(Channel::id).collect();
+    let kept: BTreeSet<_> = draft.channels.iter().map(Channel::id).collect();
     channel.sends = old
         .sends
         .iter()
         .copied()
-        .filter(|(target, _)| returns.contains(target))
+        .filter(|(target, _)| kept.contains(target))
         .collect();
+    // The copy plays into the group the original did, if this song has it.
+    if kept.contains(&old.output) {
+        channel.output = old.output;
+    }
     for &(target, _) in channel.sends.iter() {
         let value = |param| from.values.get(&param).copied();
         if let (Some(level), Some(pan), Some(mode)) = (

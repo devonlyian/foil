@@ -771,3 +771,64 @@ fn a_curve_returns_with_its_plugin_and_not_without_it() {
     assert_eq!(session.plugin_state(first.unwrap()), Some(&synth("First")));
     assert_eq!(session.envelope(on_synth).cloned(), curve);
 }
+
+fn group(session: &mut Session, name: &str, members: Vec<ChannelId>) -> ChannelId {
+    route(
+        session,
+        RoutingOp::AddGroup {
+            name: name.into(),
+            members,
+        },
+    );
+    session
+        .channels()
+        .iter()
+        .find(|channel| channel.name() == name)
+        .unwrap()
+        .id()
+}
+
+#[test]
+fn a_restored_output_names_the_missing_group() {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    let drums = group(&mut session, "Drums", vec![track]);
+    let base = checkpoint(&mut session);
+    let grouped = session.song_snapshot();
+    route(&mut session, RoutingOp::RemoveGroup(drums));
+    let output = Key::Channel(track, ChannelProperty::Output);
+    let presence = Key::Channel(drums, ChannelProperty::Presence);
+
+    assert_eq!(
+        blocked(session.prepare_version(restore(&session, base, &[output]))),
+        [(RestoreReason::Group(drums), BTreeSet::from([presence]))]
+    );
+    let both = restore(&session, base, &[output, presence]);
+    apply(&mut session, both);
+    assert!(keys(&grouped, &session.song_snapshot()).is_empty());
+}
+
+#[test]
+fn restores_that_would_feed_back_are_refused() {
+    let mut session = Session::empty();
+    let inner = group(&mut session, "Inner", Vec::new());
+    let outer = group(&mut session, "Outer", Vec::new());
+    let play = |session: &mut Session, channel, output| {
+        route(session, RoutingOp::SetOutput { channel, output });
+    };
+    play(&mut session, inner, outer);
+    let base = checkpoint(&mut session);
+    play(&mut session, inner, ChannelId::Master);
+    play(&mut session, outer, inner);
+    let [first, second] = [inner, outer].map(|id| Key::Channel(id, ChannelProperty::Output));
+
+    assert_eq!(
+        blocked(session.prepare_version(restore(&session, base, &[first]))),
+        [(RestoreReason::RoutingCycle, BTreeSet::from([second]))]
+    );
+    let both = restore(&session, base, &[first, second]);
+    apply(&mut session, both);
+    assert_eq!(session.channel(inner).unwrap().output(), outer);
+    assert_eq!(session.channel(outer).unwrap().output(), ChannelId::Master);
+}

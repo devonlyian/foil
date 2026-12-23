@@ -129,6 +129,7 @@ pub(super) fn reason(locale: Locale, reason: RestoreReason, songs: &[SongSnapsho
     match reason {
         R::Track(id) => copy::needs_track(locale, track(id)),
         R::Return(id) => copy::needs_return(locale, track(id)),
+        R::Group(id) => copy::needs_group(locale, track(id)),
         R::Inserts(id) => copy::whole_inserts(locale, track(id)),
         R::Instrument(id) => copy::whole_instrument(locale, track(id)),
         R::Send(source, target) => copy::whole_send(locale, track(source), track(target)),
@@ -145,6 +146,8 @@ pub(super) fn reason(locale: Locale, reason: RestoreReason, songs: &[SongSnapsho
         R::Media(_) => copy::RELINKED.in_locale(locale).into(),
         R::TrackLimit => copy::TRACK_LIMIT.in_locale(locale).into(),
         R::ReturnLimit => copy::RETURN_LIMIT.in_locale(locale).into(),
+        R::GroupLimit => copy::GROUP_LIMIT.in_locale(locale).into(),
+        R::RoutingCycle => copy::ROUTING_CYCLE.in_locale(locale).into(),
         R::TimeRange => copy::TIME_LIMIT.in_locale(locale).into(),
     }
 }

@@ -574,11 +574,14 @@ fn keep_both(session: &Session, other: BranchId) -> MergePlan {
 fn keeping_both_puts_the_other_clip_on_a_new_track_at_the_same_beat() {
     let gate = unit("Gate");
     let synth = {
+        use crate::session::routing::{AuKey, PluginKey};
         let code = |name: &[u8; 4]| u32::from_be_bytes(*name);
-        AuState::new(
-            crate::session::routing::AuKey::new(code(b"aumu"), code(b"test"), code(b"foil")),
+        PluginState::new(
+            PluginKey::AudioUnit {
+                component: AuKey::new(code(b"aumu"), code(b"test"), code(b"foil")),
+                version: 1,
+            },
             "Test Synth",
-            1,
             Arc::from([7]),
         )
     };
@@ -644,7 +647,7 @@ fn keeping_both_puts_the_other_clip_on_a_new_track_at_the_same_beat() {
         ),
     ] {
         assert_ne!(old, new);
-        assert_eq!(session.au_state(old), session.au_state(new));
+        assert_eq!(session.plugin_state(old), session.plugin_state(new));
     }
     assert!(session.bypassed(new.id(), new.inserts()[0]));
     assert_eq!(old.sends(), new.sends());

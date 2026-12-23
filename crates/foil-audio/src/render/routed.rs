@@ -215,7 +215,7 @@ impl RoutedMix {
     pub fn prepare(
         plan: &RoutingPlan,
         processing: Processing,
-        cancel: &crate::au::Cancellation,
+        cancel: &crate::plugin::Cancellation,
     ) -> Result<Option<Box<Self>>, String> {
         let Some(graph) = Graph::prepare(plan, processing, cancel)? else {
             return Ok(None);
@@ -679,7 +679,7 @@ mod tests {
         use foil_project::session::{
             Command, Session,
             midi::{CcInput, MidiClipInput, MidiEdit, NoteInput},
-            routing::{AuKey, AuState},
+            routing::{AuKey, PluginKey, PluginState},
         };
 
         struct MidiOnly;
@@ -694,10 +694,12 @@ mod tests {
         }
 
         let mut session = Session::empty();
-        let unit = AuState::new(
-            AuKey::new(u32::from_be_bytes(*b"aumu"), 1, 1),
+        let unit = PluginState::new(
+            PluginKey::AudioUnit {
+                component: AuKey::new(u32::from_be_bytes(*b"aumu"), 1, 1),
+                version: 1,
+            },
             "Instrument",
-            1,
             Arc::from([]),
         );
         let clip = MidiClipInput::new(
@@ -717,7 +719,9 @@ mod tests {
             ],
         );
         session
-            .execute(Command::Midi(MidiEdit::new_au_track(&session, unit, clip)))
+            .execute(Command::Midi(MidiEdit::new_plugin_track(
+                &session, unit, clip,
+            )))
             .unwrap();
         let (_, plan, _) = SessionMix::prepare(&session).unwrap();
         let plan = Arc::new(Prepared::new(

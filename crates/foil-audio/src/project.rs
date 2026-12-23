@@ -205,7 +205,7 @@ impl SessionMix {
                 .inserts()
                 .iter()
                 .filter_map(|&device| {
-                    session.au_state(device).map(|unit| Insert {
+                    session.plugin_state(device).map(|unit| Insert {
                         device,
                         unit: unit.clone(),
                         bypassed: session.bypassed(id, device),
@@ -225,7 +225,7 @@ impl SessionMix {
                 _ if id.is_source() => {
                     if let Some(device) = channel.instrument_device() {
                         let unit = session
-                            .au_state(device)
+                            .plugin_state(device)
                             .ok_or(AudioError::Plan("Missing instrument state."))?;
                         if routing.instruments.is_empty() {
                             routing.instruments.resize_with(count, || None);
@@ -374,7 +374,7 @@ impl SessionMix {
             };
         }
         let refresh_state = |insert: &mut Insert| {
-            if let Some(unit) = session.au_state(insert.device)
+            if let Some(unit) = session.plugin_state(insert.device)
                 && &insert.unit != unit
             {
                 insert.unit = unit.clone();

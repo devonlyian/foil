@@ -10,15 +10,17 @@ use crate::{
     },
 };
 
-fn unit() -> AuState {
-    AuState::new(
-        AuKey::new(
-            u32::from_be_bytes(*b"aufx"),
-            u32::from_be_bytes(*b"dely"),
-            u32::from_be_bytes(*b"appl"),
-        ),
+fn unit() -> PluginState {
+    PluginState::new(
+        PluginKey::AudioUnit {
+            component: AuKey::new(
+                u32::from_be_bytes(*b"aufx"),
+                u32::from_be_bytes(*b"dely"),
+                u32::from_be_bytes(*b"appl"),
+            ),
+            version: 1,
+        },
         "Delay",
-        1,
         Arc::from([11, 13]),
     )
 }
@@ -110,7 +112,7 @@ fn independent_inserts_and_shared_send_round_trip_in_undo_and_review() {
     assert_eq!(session.channel(left).unwrap().inserts(), &[second, first]);
     assert!(session.bypassed(left, first));
     assert!(!session.bypassed(left, second));
-    assert_eq!(session.au_state(second), Some(&unit()));
+    assert_eq!(session.plugin_state(second), Some(&unit()));
     assert!(send.is_silent_send(session.value(send).unwrap()));
     assert_eq!(session.reset_value(send), Some(0.));
     assert_eq!(session.reset_value(pan), Some(0.));
@@ -131,7 +133,7 @@ fn independent_inserts_and_shared_send_round_trip_in_undo_and_review() {
                 .any(|row| row.key() == MusicChangeKey::Channel(id, property))
         );
     }
-    assert!(!format!("{:?}", session.au_state(first)).contains("41, 43"));
+    assert!(!format!("{:?}", session.plugin_state(first)).contains("41, 43"));
 
     for _ in 0..6 {
         session.execute(Command::Undo).unwrap();
@@ -153,7 +155,7 @@ fn independent_inserts_and_shared_send_round_trip_in_undo_and_review() {
     assert!(!session.bypassed(fx, return_device));
     assert!(!session.muted(fx));
     assert_eq!(session.value(Param::Gain(fx)), None);
-    assert!(session.au_state(return_device).is_none());
+    assert!(session.plugin_state(return_device).is_none());
     assert_eq!(session.value(send), None);
     assert_eq!(session.value(pan), None);
     assert!(session.channel(left).unwrap().sends().is_empty());
@@ -371,15 +373,17 @@ fn imports_and_midi_insert_before_fx_without_consuming_source_or_return_slots() 
     assert_eq!(session.channels()[MAX_SOURCE_TRACKS].id(), first_fx);
 }
 
-fn synth(version: u32, state: Arc<[u8]>) -> AuState {
-    AuState::new(
-        AuKey::new(
-            u32::from_be_bytes(*b"aumu"),
-            u32::from_be_bytes(*b"samp"),
-            u32::from_be_bytes(*b"appl"),
-        ),
+fn synth(version: u32, state: Arc<[u8]>) -> PluginState {
+    PluginState::new(
+        PluginKey::AudioUnit {
+            component: AuKey::new(
+                u32::from_be_bytes(*b"aumu"),
+                u32::from_be_bytes(*b"samp"),
+                u32::from_be_bytes(*b"appl"),
+            ),
+            version,
+        },
         "Sampler",
-        version,
         state,
     )
 }
@@ -406,7 +410,7 @@ fn piano_track(session: &mut Session) -> ChannelId {
 fn set_instrument(
     session: &mut Session,
     channel: ChannelId,
-    unit: Option<AuState>,
+    unit: Option<PluginState>,
 ) -> Result<(), EditError> {
     route(session, RoutingOp::SetInstrument { channel, unit })
 }
@@ -465,7 +469,7 @@ fn au_instrument_replacement_and_state_undo_preserve_track_content() {
     let channel = session.channel(track).unwrap();
     assert_eq!(channel.instrument(), Some("Sampler"));
     let device = channel.instrument_device().unwrap();
-    assert_eq!(session.au_state(device), Some(&first));
+    assert_eq!(session.plugin_state(device), Some(&first));
     assert!(!channel.inserts().contains(&device));
     assert!(session.structure_revision() > structure);
     let installed = session.song_snapshot();
@@ -492,7 +496,7 @@ fn au_instrument_replacement_and_state_undo_preserve_track_content() {
         session.channel(track).unwrap().instrument_device(),
         Some(device)
     );
-    assert_eq!(session.au_state(device).unwrap().state(), &state);
+    assert_eq!(session.plugin_state(device).unwrap().state(), &state);
     assert!(matches!(
         session.history().past().last(),
         Some(Edit::Routing(delta)) if delta.is_instrument_state()
@@ -512,10 +516,9 @@ fn au_instrument_replacement_and_state_undo_preserve_track_content() {
     set_instrument(
         &mut session,
         track,
-        Some(AuState::new(
-            first.key(),
+        Some(PluginState::new(
+            first.key().clone(),
             "Sampler (renamed)",
-            first.version(),
             Arc::clone(&state),
         )),
     )
@@ -525,11 +528,11 @@ fn au_instrument_replacement_and_state_undo_preserve_track_content() {
     set_instrument(&mut session, track, Some(synth(2, state))).unwrap();
     let new = session.channel(track).unwrap().instrument_device().unwrap();
     assert_ne!(device, new);
-    assert!(session.au_state(device).is_none());
+    assert!(session.plugin_state(device).is_none());
     let replacement = session.song_snapshot();
     set_instrument(&mut session, track, None).unwrap();
     assert!(piano.matches(&session));
-    assert!(session.au_state(new).is_none());
+    assert!(session.plugin_state(new).is_none());
     let stamp = (session.revision(), session.history().head());
     set_instrument(&mut session, track, None).unwrap();
     assert_eq!(stamp, (session.revision(), session.history().head()));
@@ -584,9 +587,9 @@ fn au_instrument_rejects_noninstrument_targets_invalid_units_and_insert_commands
     }
     assert_eq!(
         set_instrument(&mut session, track, Some(unit())),
-        Err(EditError::InvalidAudioUnit)
+        Err(EditError::InvalidPlugin)
     );
-    let oversized: Arc<[u8]> = vec![0; MAX_AU_STATE_BYTES + 1].into();
+    let oversized: Arc<[u8]> = vec![0; MAX_PLUGIN_STATE_BYTES + 1].into();
     for op in [
         RoutingOp::SetInstrument {
             channel: track,
@@ -598,7 +601,7 @@ fn au_instrument_rejects_noninstrument_targets_invalid_units_and_insert_commands
             state: oversized,
         },
     ] {
-        assert_eq!(route(&mut session, op), Err(EditError::AudioUnitStateSize));
+        assert_eq!(route(&mut session, op), Err(EditError::PluginStateSize));
     }
     for op in [
         RoutingOp::Insert {
@@ -611,7 +614,7 @@ fn au_instrument_rejects_noninstrument_targets_invalid_units_and_insert_commands
             unit: empty_synth(),
         },
     ] {
-        assert_eq!(route(&mut session, op), Err(EditError::InvalidAudioUnit));
+        assert_eq!(route(&mut session, op), Err(EditError::InvalidPlugin));
     }
     for op in [
         RoutingOp::Move {

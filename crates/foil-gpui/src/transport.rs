@@ -267,7 +267,7 @@ impl FoilApp {
                 || self.has_music_comparison()
                 || audio.decay_pending()
                 || audio.task_pending()
-                || audio.au_polling()
+                || audio.plugin_polling()
                 || self.recording_busy()
                 || audio.status.monitoring
                 || audio

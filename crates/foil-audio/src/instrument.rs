@@ -6,7 +6,7 @@ use std::{
 use foil_project::session::midi::effective_velocity;
 
 use crate::{
-    ClipPlan, ClipSource, MidiMessage, au::InstrumentEvent, frame_at,
+    ClipPlan, ClipSource, MidiMessage, frame_at, plugin::InstrumentEvent,
     streaming::MAX_INSTRUMENT_PAGE_EVENTS,
 };
 

@@ -1,16 +1,16 @@
 use std::{cmp::Ordering, time::Duration};
 
-use foil_audio::au::ComponentInfo;
+use foil_audio::plugin::PluginInfo;
 use foil_project::session::{
-    ChannelId, ClipId, Material, MediaId, Session, TakeKind, editing::Selection,
+    ChannelId, ClipId, Material, MediaId, Session, TakeKind, editing::Selection, routing::PluginKey,
 };
 use gpui_kit::{component::scroll::ScrollableElement, prelude::*, *};
 
 use super::{
-    AuKeyId, BAR_CAPTION_SIZE, BROWSER_INFO_HEIGHT, BrowserRow, BrowserTab, FoilApp, Group,
-    GroupName, InsertInstrument, InstrumentDrag, PIANO_NAME, Sort, StudioIcon, TabState,
-    browser_breadcrumb, browser_detail, browser_info, browser_row, browser_tree_item, column, copy,
-    m, palette, row, unit,
+    BAR_CAPTION_SIZE, BROWSER_INFO_HEIGHT, BrowserRow, BrowserTab, FoilApp, Group, GroupName,
+    InsertInstrument, InstrumentDrag, PIANO_NAME, Sort, StudioIcon, TabState, browser_breadcrumb,
+    browser_detail, browser_info, browser_row, browser_tree_item, column, copy, m, palette,
+    plugin_id, row, unit,
 };
 use crate::{
     clip_edit::{POOL_CLIP, ToggleClipSelection},
@@ -33,7 +33,7 @@ struct MediaItem {
 
 enum Kind {
     Piano,
-    AuInstrument(AuKeyId),
+    Plugin(PluginKey),
     SongDevice(ChannelId),
     Media(MediaItem),
 }
@@ -47,10 +47,10 @@ struct Item {
 }
 
 impl Item {
-    fn instrument_key(&self) -> Option<Option<AuKeyId>> {
-        match self.kind {
+    fn instrument_key(&self) -> Option<Option<&PluginKey>> {
+        match &self.kind {
             Kind::Piano => Some(None),
-            Kind::AuInstrument(key) => Some(Some(key)),
+            Kind::Plugin(key) => Some(Some(key)),
             _ => None,
         }
     }
@@ -71,7 +71,7 @@ impl Catalogue {
         &mut self,
         session: &Session,
         tabs: &mut [TabState; 4],
-        instruments: &[ComponentInfo],
+        instruments: &[PluginInfo],
     ) {
         for items in &mut self.items {
             items.clear();
@@ -169,7 +169,7 @@ impl Catalogue {
         }
     }
 
-    pub(super) fn reconcile_instruments(&mut self, tab: &mut TabState, entries: &[ComponentInfo]) {
+    pub(super) fn reconcile_instruments(&mut self, tab: &mut TabState, entries: &[PluginInfo]) {
         let items = &mut self.items[BrowserTab::Instruments as usize];
         items.clear();
         items.push(Item {
@@ -180,13 +180,13 @@ impl Catalogue {
             kind: Kind::Piano,
         });
         items.extend(entries.iter().map(|entry| {
-            let key = AuKeyId(entry.description, entry.version);
+            let key = entry.key.clone();
             Item {
-                id: key.id(),
+                id: plugin_id(&key),
                 label: entry.name.clone().into(),
-                search: format!("{} {}", entry.name, entry.manufacturer_name).to_lowercase(),
-                vendor: entry.manufacturer_name.clone().into(),
-                kind: Kind::AuInstrument(key),
+                search: format!("{} {}", entry.name, entry.maker).to_lowercase(),
+                vendor: entry.maker.clone().into(),
+                kind: Kind::Plugin(key),
             }
         }));
         self.filter(BrowserTab::Instruments, tab);
@@ -200,7 +200,7 @@ impl Catalogue {
         })
     }
 
-    pub(super) fn instrument_visible(&self, key: Option<AuKeyId>) -> bool {
+    pub(super) fn instrument_visible(&self, key: Option<&PluginKey>) -> bool {
         self.visible_instruments()
             .any(|item| item.instrument_key() == Some(key))
     }
@@ -237,9 +237,10 @@ impl Catalogue {
             entries.into_iter().map(|(index, item)| {
                 let group = match state.sort {
                     Sort::Vendor => Some(Group {
-                        id: match item.kind {
-                            Kind::AuInstrument(key) => {
-                                format!("browser-group-vendor-{:08x}", key.0.manufacturer).into()
+                        id: match &item.kind {
+                            Kind::Plugin(PluginKey::AudioUnit { component, .. }) => {
+                                format!("browser-group-vendor-{:08x}", component.manufacturer)
+                                    .into()
                             }
                             _ => "browser-group-foil".into(),
                         },
@@ -248,9 +249,7 @@ impl Catalogue {
                     Sort::Type => {
                         let (id, name) = match (&item.kind, tab) {
                             (Kind::Piano, _) => ("browser-group-builtin", copy::BUILT_IN),
-                            (Kind::AuInstrument(_), _) => {
-                                ("browser-group-type-aumu", copy::AUDIO_UNIT)
-                            }
+                            (Kind::Plugin(_), _) => ("browser-group-type-aumu", copy::AUDIO_UNIT),
                             (_, BrowserTab::Instruments) => {
                                 ("browser-group-song-instruments", copy::SONG_INSTRUMENTS)
                             }
@@ -515,6 +514,7 @@ impl FoilApp {
             .child(content);
         let view = view.clone();
         if let Some(key) = item.instrument_key() {
+            let key = key.cloned();
             let focus = self.browser.instruments.focus[&key].clone();
             return div()
                 .id((id.clone(), 2))
@@ -522,10 +522,11 @@ impl FoilApp {
                 .on_action({
                     let view = view.clone();
                     let id = id.clone();
+                    let key = key.clone();
                     move |_: &InsertInstrument, window, cx| {
                         view.update(cx, |app, cx| {
                             app.browser.tabs[tab as usize].selected = Some(id.clone());
-                            app.apply_instrument(key, None, window, cx);
+                            app.apply_instrument(key.clone(), None, window, cx);
                             cx.notify();
                         })
                         .ok();
@@ -533,11 +534,11 @@ impl FoilApp {
                 })
                 .w_full()
                 .when(
-                    self.allows_midi_creation() && self.browser.instruments.can_drag(key),
+                    self.allows_midi_creation() && self.browser.instruments.can_drag(key.as_ref()),
                     |d| {
                         d.on_drag(
                             InstrumentDrag {
-                                key,
+                                key: key.clone(),
                                 name: item.label.clone(),
                                 stamp: (self.session.origin(), self.session.revision()),
                             },
@@ -554,7 +555,7 @@ impl FoilApp {
                                 if matches!(event, ClickEvent::Keyboard(_))
                                     || event.click_count() == 2
                                 {
-                                    app.apply_instrument(key, None, window, cx);
+                                    app.apply_instrument(key.clone(), None, window, cx);
                                 } else {
                                     focus.focus(window, cx);
                                 }

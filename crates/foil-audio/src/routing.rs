@@ -2,20 +2,20 @@ use std::{ops::Range, sync::Arc};
 
 use foil_project::session::{
     ChannelId, DeviceId,
-    routing::{AuState, SEND_SILENCE_DB},
+    routing::{PluginState, SEND_SILENCE_DB},
 };
 
 use crate::{
     MAX_TRACKS, TrackMix,
-    au::{Cancellation, ChainConfig, ChainWorker, ComponentDescription, UnitSpec},
     instrument::{INSTRUMENT_OVERFLOW, InstrumentEvents, MAX_INSTRUMENT_EVENTS, SourceEvent},
+    plugin::{Cancellation, ChainConfig, ChainWorker, UnitSpec},
     render::BLOCK_FRAMES,
 };
 
 mod editor;
 mod realtime;
-pub use editor::{AuEditorState, EffectFailureKind, EffectSlotState, EffectSlotStatus};
 pub(crate) use editor::{EditorAction, EditorControl, EditorTag};
+pub use editor::{EffectFailureKind, EffectSlotState, EffectSlotStatus, PluginEditorState};
 pub use realtime::ChainStatus;
 pub(crate) use realtime::Fault;
 use realtime::LiveChain;
@@ -23,18 +23,13 @@ use realtime::LiveChain;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Insert {
     pub device: DeviceId,
-    pub unit: AuState,
+    pub unit: PluginState,
     pub bypassed: bool,
 }
 
 impl Insert {
     fn spec(&self) -> UnitSpec {
-        let key = self.unit.key();
-        UnitSpec::new(
-            ComponentDescription::new(key.component_type, key.subtype, key.manufacturer),
-            self.unit.version(),
-            Arc::clone(self.unit.state()),
-        )
+        UnitSpec::new(self.unit.key().clone(), Arc::clone(self.unit.state()))
     }
 }
 
@@ -65,7 +60,7 @@ impl Send {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct RoutingPlan {
     pub sources: Vec<Vec<Insert>>,
-    /// Empty when no source has an Audio Unit instrument; otherwise indexed by source slot.
+    /// Empty when no source has a plug-in instrument; otherwise indexed by source slot.
     pub instruments: Vec<Option<Insert>>,
     pub master: Vec<Insert>,
     pub returns: Vec<Return>,
@@ -108,7 +103,7 @@ impl RoutingPlan {
     ) -> Result<(Self, Vec<ChainStatus>), String> {
         let config = ChainConfig::new(rate_hz, device_frames, false);
         self.native_with(instruments, |insert| {
-            crate::au::probe_cancellable(&insert.spec(), config, cancel)
+            crate::plugin::probe_cancellable(&insert.spec(), config, cancel)
                 .map(|info| info.latency_seconds)
         })
     }
@@ -116,7 +111,7 @@ impl RoutingPlan {
     fn native_with(
         mut self,
         instruments: bool,
-        mut probe: impl FnMut(&Insert) -> Result<f64, crate::au::Error>,
+        mut probe: impl FnMut(&Insert) -> Result<f64, crate::plugin::Error>,
     ) -> Result<(Self, Vec<ChainStatus>), String> {
         let mut exclusions = Vec::new();
         let mut exclude = |insert: &Insert, instrument: bool| -> Result<bool, String> {
@@ -124,8 +119,8 @@ impl RoutingPlan {
                 Arc::from("Low-latency instrument monitoring is disabled.")
             } else {
                 match probe(insert) {
-                    Err(crate::au::Error::Cancelled) => {
-                        return Err(crate::au::Error::Cancelled.to_string());
+                    Err(crate::plugin::Error::Cancelled) => {
+                        return Err(crate::plugin::Error::Cancelled.to_string());
                     }
                     Ok(seconds) if native_latency(seconds) => return Ok(false),
                     Ok(_) => Arc::from(NATIVE_LATENCY_EXCLUSION),
@@ -185,8 +180,7 @@ impl RoutingPlan {
             a == b
                 || a.device == b.device
                     && a.bypassed == b.bypassed
-                    && a.unit.key() == b.unit.key()
-                    && a.unit.version() == b.unit.version()
+                    && a.unit.key().same_plugin(b.unit.key())
                     && a.unit.name() == b.unit.name()
                     && applied(b.device, b.unit.state())
         };
@@ -227,16 +221,14 @@ impl RoutingPlan {
             && (self.instruments.is_empty()
                 || self.instruments.len() == self.sources.len()
                     && self.instruments.iter().any(Option::is_some)
-                    && self.instruments.iter().flatten().all(|insert| {
-                        !insert.bypassed
-                            && insert.unit.key().component_type.to_be_bytes() == *b"aumu"
-                    }))
-            && self.inserts().all(|insert| {
-                matches!(
-                    &insert.unit.key().component_type.to_be_bytes(),
-                    b"aufx" | b"aumf"
-                )
-            })
+                    && self
+                        .instruments
+                        .iter()
+                        .flatten()
+                        .all(|insert| !insert.bypassed && insert.unit.key().is_instrument()))
+            && self
+                .inserts()
+                .all(|insert| !insert.unit.key().is_instrument())
             && self.returns.len() <= MAX_TRACKS
             && self.returns.iter().enumerate().all(|(i, bus)| {
                 matches!(bus.id, ChannelId::Fx(_))
@@ -286,14 +278,16 @@ mod tests {
 
     #[test]
     fn au_instrument_native_excludes_only_unsupported_slots_and_keeps_primary() {
-        use foil_project::session::routing::AuKey;
+        use foil_project::session::routing::{AuKey, PluginKey};
 
         let instrument = |name| Insert {
-            device: DeviceId::AudioUnit("b7ede567-f6a5-48fd-8bf5-80f719efc3e9".parse().unwrap()),
-            unit: AuState::new(
-                AuKey::new(u32::from_be_bytes(*b"aumu"), 1, 1),
+            device: DeviceId::Plugin("b7ede567-f6a5-48fd-8bf5-80f719efc3e9".parse().unwrap()),
+            unit: PluginState::new(
+                PluginKey::AudioUnit {
+                    component: AuKey::new(u32::from_be_bytes(*b"aumu"), 1, 1),
+                    version: 1,
+                },
                 name,
-                1,
                 Arc::from([]),
             ),
             bypassed: false,
@@ -313,7 +307,7 @@ mod tests {
             .native_with(true, |slot| match slot.unit.name() {
                 "Eligible" => Ok(0.003),
                 "Too slow" => Ok(0.004),
-                "Unsupported" => Err(crate::au::Error::Invalid("unsupported device block")),
+                "Unsupported" => Err(crate::plugin::Error::Invalid("unsupported device block")),
                 _ => unreachable!(),
             })
             .unwrap();
@@ -348,7 +342,7 @@ mod tests {
         assert_eq!(exclusions.len(), 3);
         assert!(exclusions.iter().all(|slot| slot.standard_monitoring));
         assert!(
-            plan.native_with(true, |_| Err(crate::au::Error::Cancelled))
+            plan.native_with(true, |_| Err(crate::plugin::Error::Cancelled))
                 .is_err()
         );
     }
@@ -398,7 +392,7 @@ impl TransportClock {
         }
     }
 
-    fn update(self, previous: Option<Self>) -> Option<crate::au::Transport> {
+    fn update(self, previous: Option<Self>) -> Option<crate::plugin::Transport> {
         let unchanged = previous.is_some_and(|old| {
             let advanced = old.advance(self.sample.saturating_sub(old.sample));
             advanced == self && self.timeline >= old.timeline
@@ -411,7 +405,7 @@ impl TransportClock {
         let beat = as_beats(self.timeline);
         let beats = foil_project::time::TempoMap::BEATS_PER_BAR;
         let bar = f64::from(beats);
-        Some(crate::au::Transport {
+        Some(crate::plugin::Transport {
             anchor_frame: self.sample,
             tempo_bpm: f64::from(self.bpm),
             beat,
@@ -551,7 +545,7 @@ impl OfflineChain {
         }
     }
 
-    fn update(&mut self, clock: TransportClock) -> Result<(), crate::au::Error> {
+    fn update(&mut self, clock: TransportClock) -> Result<(), crate::plugin::Error> {
         if self.reset_pending {
             self.worker.reset(self.generation)?;
             self.reset_pending = false;
@@ -611,8 +605,8 @@ impl Chain {
             None
         } else {
             let mut worker = ChainWorker::prepare_cancellable(&specs, config, preparation);
-            if matches!(worker, Err(crate::au::Error::Cancelled)) {
-                return Err(crate::au::Error::Cancelled.to_string());
+            if matches!(worker, Err(crate::plugin::Error::Cancelled)) {
+                return Err(crate::plugin::Error::Cancelled.to_string());
             }
             if worker.is_err() && !offline && role == ChainRole::Insert && specs.len() > 1 {
                 // A failed source insert must not disable unrelated inserts. Probe only
@@ -625,9 +619,9 @@ impl Chain {
                     }
                     let i = index;
                     index += 1;
-                    match crate::au::probe_cancellable(spec, config, preparation) {
+                    match crate::plugin::probe_cancellable(spec, config, preparation) {
                         Ok(_) => true,
-                        Err(crate::au::Error::Cancelled) => {
+                        Err(crate::plugin::Error::Cancelled) => {
                             cancelled = true;
                             false
                         }
@@ -645,7 +639,7 @@ impl Chain {
                     }
                 });
                 if cancelled {
-                    return Err(crate::au::Error::Cancelled.to_string());
+                    return Err(crate::plugin::Error::Cancelled.to_string());
                 }
                 if !statuses.is_empty() && !specs.is_empty() {
                     let mut i = 0;
@@ -678,16 +672,16 @@ impl Chain {
                         && role == ChainRole::Instrument
                         && !native_latency(worker.units()[0].latency_seconds) =>
                 {
-                    Err(crate::au::Error::Invalid(NATIVE_LATENCY_EXCLUSION))
+                    Err(crate::plugin::Error::Invalid(NATIVE_LATENCY_EXCLUSION))
                 }
                 Ok(worker) => {
                     let frames = worker.units().iter().try_fold(0_usize, |acc, info| {
                         let frames = (info.latency_seconds * f64::from(rate_hz)).round();
                         if !(0.0..=(32 * 1024 * 1024) as f64).contains(&frames) {
-                            return Err(crate::au::Error::Invalid("Invalid plug-in latency."));
+                            return Err(crate::plugin::Error::Invalid("Invalid plug-in latency."));
                         }
                         acc.checked_add(frames as usize)
-                            .ok_or(crate::au::Error::Invalid("Plug-in latency overflow."))
+                            .ok_or(crate::plugin::Error::Invalid("Plug-in latency overflow."))
                     });
                     match frames {
                         Ok(frames) => Ok((worker, frames)),
@@ -729,7 +723,7 @@ impl Chain {
                                 manual,
                             )
                             .map_err(|reason| (EffectFailureKind::Render, reason)),
-                            Err(error @ crate::au::Error::Cancelled) => {
+                            Err(error @ crate::plugin::Error::Cancelled) => {
                                 return Err(error.to_string());
                             }
                             Err(error) => Err(((&error).into(), error.to_string())),
@@ -755,7 +749,7 @@ impl Chain {
                         }
                     }
                 }
-                Err(error) if offline || matches!(error, crate::au::Error::Cancelled) => {
+                Err(error) if offline || matches!(error, crate::plugin::Error::Cancelled) => {
                     return Err(format!("{units}: {error}"));
                 }
                 Err(error) => {
@@ -862,7 +856,7 @@ impl Chain {
                 let frames = block.len();
                 let render = (|| {
                     if events.len() > MAX_INSTRUMENT_EVENTS {
-                        return Err(crate::au::Error::Invalid(INSTRUMENT_OVERFLOW));
+                        return Err(crate::plugin::Error::Invalid(INSTRUMENT_OVERFLOW));
                     }
                     offline.update(clock)?;
                     let events = offline
@@ -870,7 +864,7 @@ impl Chain {
                         .as_mut()
                         .unwrap()
                         .translate(events)
-                        .map_err(crate::au::Error::Invalid)?;
+                        .map_err(crate::plugin::Error::Invalid)?;
                     offline.worker.process_instrument(
                         offline.generation,
                         clock.sample,
@@ -949,7 +943,7 @@ impl Graph {
         preparation: &Cancellation,
     ) -> Result<Option<Box<Self>>, String> {
         if preparation.cancelled() {
-            return Err(crate::au::Error::Cancelled.to_string());
+            return Err(crate::plugin::Error::Cancelled.to_string());
         }
         if plan.is_empty() {
             return Ok(None);
@@ -1137,11 +1131,11 @@ impl Graph {
 #[cfg(all(test, not(target_os = "macos")))]
 mod instrument_tests {
     use super::*;
-    use foil_project::session::routing::AuKey;
+    use foil_project::session::routing::{AuKey, PluginKey};
 
     #[test]
     fn au_instrument_render_unavailable_slot_is_silent_only_in_live_mix() {
-        let device = DeviceId::AudioUnit("b7ede567-f6a5-48fd-8bf5-80f719efc3e9".parse().unwrap());
+        let device = DeviceId::Plugin("b7ede567-f6a5-48fd-8bf5-80f719efc3e9".parse().unwrap());
         let key = AuKey::new(
             u32::from_be_bytes(*b"aumu"),
             u32::from_be_bytes(*b"test"),
@@ -1152,7 +1146,14 @@ mod instrument_tests {
             instruments: vec![
                 Some(Insert {
                     device,
-                    unit: AuState::new(key, "Test instrument", 1, Arc::from([])),
+                    unit: PluginState::new(
+                        PluginKey::AudioUnit {
+                            component: key,
+                            version: 1,
+                        },
+                        "Test instrument",
+                        Arc::from([]),
+                    ),
                     bypassed: false,
                 }),
                 None,

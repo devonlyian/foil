@@ -7,7 +7,7 @@ use std::{
 use foil_project::session::{
     Command, Material,
     midi::{MidiClipInput, MidiEdit, MidiOp, MidiRecordMode, NoteInput},
-    routing::{AuKey, AuState},
+    routing::{AuKey, PluginKey, PluginState},
 };
 
 use super::*;
@@ -138,9 +138,16 @@ fn unavailable_instrument_session() -> Session {
         u32::from_be_bytes(*b"Foil"),
     );
     let mut session = Session::empty();
-    let edit = MidiEdit::new_au_track(
+    let edit = MidiEdit::new_plugin_track(
         &session,
-        AuState::new(key, "Unavailable instrument", 1, Arc::from([])),
+        PluginState::new(
+            PluginKey::AudioUnit {
+                component: key,
+                version: 1,
+            },
+            "Unavailable instrument",
+            Arc::from([]),
+        ),
         MidiClipInput::new(
             "Existing score",
             0,

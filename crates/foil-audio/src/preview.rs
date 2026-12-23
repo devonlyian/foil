@@ -13,18 +13,14 @@ use foil_dsp::{
     resample::RateReader,
 };
 use foil_project::{
-    session::{ChannelId, SourceInfo, routing::AuState},
+    session::{ChannelId, SourceInfo, routing::PluginState},
     time::Time,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::{
-    MidiMessage, SourceError,
-    au::{
-        self, Cancellation, ChainConfig, ChainWorker, ComponentDescription, InstrumentEvent,
-        UnitSpec,
-    },
-    frame_at,
+    MidiMessage, SourceError, frame_at,
+    plugin::{self, Cancellation, ChainConfig, ChainWorker, InstrumentEvent, UnitSpec},
     project::checked_wav,
     ticks_at,
 };
@@ -107,14 +103,14 @@ impl PreviewGate {
         &self,
         generation: u64,
         owner: Option<&Arc<Inbox>>,
-        open: impl FnOnce(&Cancellation) -> Result<T, au::Error>,
-    ) -> Result<T, au::Error> {
+        open: impl FnOnce(&Cancellation) -> Result<T, plugin::Error>,
+    ) -> Result<T, plugin::Error> {
         let preparation = {
             let mut preparing = self.preparing.lock().unwrap_or_else(|err| err.into_inner());
             if self.generation() != generation
                 || owner.is_some_and(|inbox| inbox.stop.load(Acquire))
             {
-                return Err(au::Error::Cancelled);
+                return Err(plugin::Error::Cancelled);
             }
             let preparation = Arc::new(Preparation {
                 cancel: Cancellation::default(),
@@ -155,7 +151,7 @@ pub(crate) enum PreviewSource {
     Wav(Arc<SourceInfo>),
     Note {
         track: ChannelId,
-        unit: Option<AuState>,
+        unit: Option<PluginState>,
         note: MidiMessage,
         held: bool,
     },
@@ -395,7 +391,7 @@ impl Reader {
                 };
                 let reader = if let Some(mut reader) = previous {
                     match &mut reader.instrument {
-                        NoteInstrument::Au { host, .. } => {
+                        NoteInstrument::Plugin { host, .. } => {
                             gate.prepare(generation, owner, |cancel| {
                                 host.adopt(cancel)?;
                                 host.reset(generation)
@@ -545,40 +541,37 @@ impl NoteTiming {
 
 enum NoteInstrument {
     Piano(Box<Piano>, Voice),
-    Au {
-        unit: AuState,
+    Plugin {
+        unit: PluginState,
         host: ChainWorker,
         latency: u64,
     },
 }
 
 impl NoteInstrument {
-    fn matches(&self, requested: Option<&AuState>) -> bool {
+    fn matches(&self, requested: Option<&PluginState>) -> bool {
         match (self, requested) {
             (Self::Piano(..), None) => true,
-            (Self::Au { unit, .. }, Some(requested)) => {
-                unit.key() == requested.key()
-                    && unit.version() == requested.version()
-                    && unit.state() == requested.state()
+            (Self::Plugin { unit, .. }, Some(requested)) => {
+                unit.key().same_plugin(requested.key()) && unit.state() == requested.state()
             }
             _ => false,
         }
     }
 
-    fn open(unit: &AuState, rate_hz: u32, cancel: &Cancellation) -> Result<Self, au::Error> {
-        let key = unit.key();
-        let spec = UnitSpec::new(
-            ComponentDescription::new(key.component_type, key.subtype, key.manufacturer),
-            unit.version(),
-            Arc::clone(unit.state()),
-        );
+    fn open(
+        unit: &PluginState,
+        rate_hz: u32,
+        cancel: &Cancellation,
+    ) -> Result<Self, plugin::Error> {
+        let spec = UnitSpec::new(unit.key().clone(), Arc::clone(unit.state()));
         let config = ChainConfig::new(rate_hz, FRAMES as u32, false);
         let host = ChainWorker::prepare_cancellable(&[spec], config, cancel)?;
         let latency = (host.units()[0].latency_seconds * f64::from(rate_hz)).round();
         if !(0.0..=(32 * 1024 * 1024) as f64).contains(&latency) {
-            return Err(au::Error::Invalid("Invalid plug-in latency."));
+            return Err(plugin::Error::Invalid("Invalid plug-in latency."));
         }
-        Ok(Self::Au {
+        Ok(Self::Plugin {
             unit: unit.clone(),
             host,
             latency: latency as u64,
@@ -600,7 +593,7 @@ impl NoteCursor {
         timing: NoteTiming,
         note: MidiMessage,
         output: &mut [f32],
-    ) -> Result<(), au::Error> {
+    ) -> Result<(), plugin::Error> {
         let len = (output.len() / 2) as u64;
         let mut events = [InstrumentEvent::default(); 2];
         let mut count = 0;
@@ -647,7 +640,7 @@ impl NoteReader {
         generation: u64,
         first: u64,
         output: &mut [[f32; 2]],
-    ) -> Result<(), au::Error> {
+    ) -> Result<(), plugin::Error> {
         let Self {
             instrument,
             timing,
@@ -662,7 +655,7 @@ impl NoteReader {
                     *dst = [sample * std::f32::consts::FRAC_1_SQRT_2; 2];
                 }
             }
-            NoteInstrument::Au { host, latency, .. } => {
+            NoteInstrument::Plugin { host, latency, .. } => {
                 let start = first + *latency;
                 if cursor.frame < start {
                     // Keep MIDI on the host timeline; render and discard reported latency
@@ -1313,7 +1306,7 @@ mod tests {
             resume.send(()).unwrap();
             assert!(matches!(
                 gate.prepare(first, None, |_| panic!("stale host preparation started")),
-                Err::<(), _>(au::Error::Cancelled)
+                Err::<(), _>(plugin::Error::Cancelled)
             ));
             assert!(
                 gate.prepare(next, None, |cancel| Ok(!cancel.cancelled()))

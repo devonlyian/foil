@@ -681,7 +681,7 @@ impl FoilApp {
                 let demo = self.session.is_demo();
                 for device in channel.inserts().iter().copied() {
                     if !demo {
-                        inserts = inserts.child(self.au_insert_row(
+                        inserts = inserts.child(self.plugin_insert_row(
                             DeviceSite::Overview,
                             channel,
                             device,
@@ -720,7 +720,7 @@ impl FoilApp {
                                 cx,
                             ))
                         } else {
-                            sends.child(self.au_send_row(
+                            sends.child(self.plugin_send_row(
                                 DeviceSite::Overview,
                                 id,
                                 destination,
@@ -1670,8 +1670,8 @@ impl FoilApp {
             .open(opened)
             .when(site != DeviceSite::Overview, |b| b.flex_1().min_w_6());
         review_border(b, eq, palette(cx)).on_click(cx.listener(move |app, _, window, cx| {
-            if matches!(device, DeviceId::AudioUnit(_)) {
-                app.open_au_editor(device, cx);
+            if matches!(device, DeviceId::Plugin(_)) {
+                app.open_plugin_editor(device, cx);
             } else if site == DeviceSite::Slots {
                 let Some(overlay) = &mut app.mixer.overlay else {
                     return;
@@ -1898,8 +1898,8 @@ impl FoilApp {
         let title = match overlay.kind {
             OverlayKind::Inserts => {
                 for (ix, device) in channel.inserts().iter().copied().enumerate() {
-                    if matches!(device, DeviceId::AudioUnit(_)) {
-                        body = body.child(self.au_insert_row(
+                    if matches!(device, DeviceId::Plugin(_)) {
+                        body = body.child(self.plugin_insert_row(
                             DeviceSite::Slots,
                             channel,
                             device,
@@ -1957,7 +1957,7 @@ impl FoilApp {
                                 cx,
                             ))
                         } else {
-                            body.child(self.au_send_row(
+                            body.child(self.plugin_send_row(
                                 DeviceSite::Slots,
                                 id,
                                 destination,

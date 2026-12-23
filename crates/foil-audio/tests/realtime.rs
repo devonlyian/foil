@@ -20,7 +20,7 @@ use foil_project::{
         automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
         editing::{ClipEdit, Edge, Operation, Selection},
         midi::{MidiClipInput, MidiEdit, MidiOp, NoteInput},
-        routing::{AuKey, AuState, RoutingEdit, RoutingOp},
+        routing::{AuKey, PluginKey, PluginState, RoutingEdit, RoutingOp},
     },
     time::Time,
 };
@@ -354,10 +354,12 @@ fn effect_return_callbacks(directory: &tempfile::TempDir, out: &mut [f32]) {
             &session,
             RoutingOp::AddReturn {
                 source: Some(source),
-                unit: AuState::new(
-                    AuKey::new(u32::from_be_bytes(*b"aufx"), 1, 1),
+                unit: PluginState::new(
+                    PluginKey::AudioUnit {
+                        component: AuKey::new(u32::from_be_bytes(*b"aufx"), 1, 1),
+                        version: 1,
+                    },
                     "Bypassed return",
-                    1,
                     Arc::from([]),
                 ),
             },
@@ -714,10 +716,12 @@ fn au_instrument_swap_callbacks(directory: &tempfile::TempDir, out: &mut [f32]) 
         &session,
         RoutingOp::SetInstrument {
             channel: track,
-            unit: Some(AuState::new(
-                key,
+            unit: Some(PluginState::new(
+                PluginKey::AudioUnit {
+                    component: key,
+                    version: 1,
+                },
                 "Unavailable instrument",
-                1,
                 Arc::from([]),
             )),
         },

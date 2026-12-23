@@ -9,9 +9,8 @@ use foil_audio::{
     InputChoice, InputRoute, InputSetup, ManualOutput, MidiInputRoute, MidiInputSource,
     MidiMessage, MidiPort, MonitoringMode, PlaybackState, PreviewPhase, RecordSchedule,
     RecordingDestination, RecordingEnd, RecordingPlan, TrackInput,
-    au::{
-        self, Cancellation, ChainConfig, ChainWorker, ComponentDescription, ComponentInfo, Error,
-        InstrumentEvent, UnitSpec,
+    plugin::{
+        self, Cancellation, ChainConfig, ChainWorker, Error, InstrumentEvent, PluginInfo, UnitSpec,
     },
 };
 use foil_dsp::wav::{SampleFormat, WavReader, WavSpec, WavWriter};
@@ -20,7 +19,7 @@ use foil_project::{
         ChannelId, Command as Edit, DeviceId, ImportBatch, Param, Placement, Session,
         automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
         midi::{CcInput, MidiClipInput, MidiEdit, MidiRecordMode, NoteInput},
-        routing::{AuKey, AuState, RoutingEdit, RoutingOp},
+        routing::{AuKey, PluginKey, PluginState, RoutingEdit, RoutingOp},
     },
     time::Time,
 };
@@ -56,19 +55,19 @@ fn config(offline: bool) -> ChainConfig {
     ChainConfig::new(RATE, BLOCK as u32, offline)
 }
 
-fn find<'a>(components: &'a [ComponentInfo], names: &[[u8; 4]]) -> &'a ComponentInfo {
+fn find<'a>(components: &'a [PluginInfo], names: &[[u8; 4]]) -> &'a PluginInfo {
     let component = names
         .iter()
         .find_map(|name| {
-            let wanted = ComponentDescription::new(EFFECT, u32::from_be_bytes(*name), APPLE);
+            let wanted = AuKey::new(EFFECT, u32::from_be_bytes(*name), APPLE);
             components
                 .iter()
-                .find(|component| component.description == wanted && component.stereo)
+                .find(|component| au(component) == wanted && component.stereo)
         })
         .unwrap_or_else(|| {
             let apple: Vec<_> = components
                 .iter()
-                .filter(|c| c.description.manufacturer == APPLE)
+                .filter(|c| au(c).manufacturer == APPLE)
                 .map(id)
                 .collect();
             panic!("No eligible stereo Apple Audio Unit for {names:?}; found {apple:?}");
@@ -81,8 +80,20 @@ fn find<'a>(components: &'a [ComponentInfo], names: &[[u8; 4]]) -> &'a Component
     component
 }
 
-fn id(component: &ComponentInfo) -> String {
-    let description = component.description;
+fn au(component: &PluginInfo) -> AuKey {
+    let PluginKey::AudioUnit { component, .. } = component.key;
+    component
+}
+
+fn other_version(component: &PluginInfo) -> PluginInfo {
+    let mut other = component.clone();
+    let PluginKey::AudioUnit { version, .. } = &mut other.key;
+    *version ^= 1;
+    other
+}
+
+fn id(component: &PluginInfo) -> String {
+    let description = au(component);
     [
         description.component_type,
         description.subtype,
@@ -92,34 +103,33 @@ fn id(component: &ComponentInfo) -> String {
     .join("/")
 }
 
-fn unit(component: &ComponentInfo, state: Arc<[u8]>) -> UnitSpec {
-    UnitSpec::new(component.description, component.version, state)
+fn unit(component: &PluginInfo, state: Arc<[u8]>) -> UnitSpec {
+    UnitSpec::new(component.key.clone(), state)
 }
 
-fn instrument_catalogue() -> Vec<ComponentInfo> {
-    au::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app")))
+fn instrument_catalogue() -> Vec<PluginInfo> {
+    plugin::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app")))
         .expect("configure the real app binary as Audio Unit host");
-    au::enumerate_instruments_cancellable(&Cancellation::default())
+    plugin::enumerate_instruments_cancellable(&Cancellation::default())
         .expect("scan installed Audio Unit instruments")
 }
 
-fn instrument_id(component: &ComponentInfo) -> String {
-    let d = component.description;
+fn instrument_id(component: &PluginInfo) -> String {
+    let PluginKey::AudioUnit { component, version } = &component.key;
     format!(
-        "au-{:08x}-{:08x}-{:08x}-{}",
-        d.component_type, d.subtype, d.manufacturer, component.version
+        "au-{:08x}-{:08x}-{:08x}-{version}",
+        component.component_type, component.subtype, component.manufacturer
     )
 }
 
-fn configured_instrument(components: &[ComponentInfo]) -> Option<&ComponentInfo> {
+fn configured_instrument(components: &[PluginInfo]) -> Option<&PluginInfo> {
     let configured = std::env::var_os("FOIL_TEST_AU_ID")?;
     let configured = configured.to_str().expect("FOIL_TEST_AU_ID must be UTF-8");
     Some(
         components
             .iter()
             .find(|component| {
-                component.description.component_type == INSTRUMENT
-                    && instrument_id(component) == configured
+                au(component).component_type == INSTRUMENT && instrument_id(component) == configured
             })
             .unwrap_or_else(|| panic!("FOIL_TEST_AU_ID is not an installed aumu: {configured}")),
     )
@@ -162,23 +172,23 @@ fn default_note_peak(worker: &mut ChainWorker) -> Result<f32, Error> {
     Ok(level)
 }
 
-fn apple_instruments(components: &[ComponentInfo]) -> impl Iterator<Item = &ComponentInfo> {
+fn apple_instruments(components: &[PluginInfo]) -> impl Iterator<Item = &PluginInfo> {
     [*b"dls ", *b"samp"].into_iter().flat_map(move |subtype| {
-        let wanted = ComponentDescription::new(INSTRUMENT, u32::from_be_bytes(subtype), APPLE);
+        let wanted = AuKey::new(INSTRUMENT, u32::from_be_bytes(subtype), APPLE);
         components
             .iter()
-            .filter(move |component| component.description == wanted)
+            .filter(move |component| au(component) == wanted)
     })
 }
 
 // Shared by host, arrangement and offline integration tests. The bus metadata is only a hint:
 // a fixture must pass the actual 48 kHz host probe and produce its own PCM.
-fn compatible_instrument(components: &[ComponentInfo]) -> &ComponentInfo {
+fn compatible_instrument(components: &[PluginInfo]) -> &PluginInfo {
     let mut rejected = Vec::new();
-    let mut usable = |component: &ComponentInfo| {
+    let mut usable = |component: &PluginInfo| {
         let spec = unit(component, Arc::from([]));
         let result = (|| {
-            au::probe(&spec, config(false))?;
+            plugin::probe(&spec, config(false))?;
             let mut worker = ChainWorker::prepare(&[spec], config(false))?;
             let level = default_note_peak(&mut worker)?;
             worker.close()?;
@@ -265,22 +275,21 @@ fn host_mode_requires_a_private_socket() {
 
 #[test]
 fn apple_units_render_restore_and_isolate_crashes() {
-    au::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app")))
+    plugin::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app")))
         .expect("configure the real app binary as Audio Unit host");
-    let components = au::enumerate().expect("scan installed Audio Units in the scanner process");
+    let components =
+        plugin::enumerate().expect("scan installed Audio Units in the scanner process");
     let filter = find(&components, &[*b"lpas", *b"hpas"]);
     let delay = find(&components, &[*b"dely", *b"sdly", *b"mrev"]);
     let filter_spec = unit(filter, Arc::from([]));
     let delay_spec = unit(delay, Arc::from([]));
     for spec in [&filter_spec, &delay_spec] {
-        let info = au::probe(spec, config(false)).expect("probe in a dedicated process at 48 kHz");
+        let info =
+            plugin::probe(spec, config(false)).expect("probe in a dedicated process at 48 kHz");
         assert!(info.latency_seconds.is_finite() && info.tail_seconds.is_finite());
     }
     assert!(matches!(
-        au::probe(
-            &UnitSpec::new(filter.description, filter.version ^ 1, Arc::from([])),
-            config(false)
-        ),
+        plugin::probe(&unit(&other_version(filter), Arc::from([])), config(false)),
         Err(Error::VersionMismatch(_))
     ));
     let mut filter_worker =
@@ -313,7 +322,7 @@ fn apple_units_render_restore_and_isolate_crashes() {
     );
     let mut restored = ChainWorker::prepare(&[unit(filter, state)], config(true))
         .expect("load saved state into a separate offline instance");
-    let (pass, stop) = if filter.description.subtype == u32::from_be_bytes(*b"lpas") {
+    let (pass, stop) = if au(filter).subtype == u32::from_be_bytes(*b"lpas") {
         (125., 12_000.)
     } else {
         (12_000., 125.)
@@ -326,7 +335,7 @@ fn apple_units_render_restore_and_isolate_crashes() {
 
     let mut delay_worker =
         ChainWorker::prepare(&[delay_spec], config(false)).expect("prepare stereo delay or reverb");
-    match &delay.description.subtype.to_be_bytes() {
+    match &au(delay).subtype.to_be_bytes() {
         b"dely" => {
             set(&mut delay_worker, DELAY_TIME, 0.05);
             set(&mut delay_worker, DELAY_FEEDBACK, 0.);
@@ -359,7 +368,7 @@ fn apple_units_render_restore_and_isolate_crashes() {
         delayed_peak.1[0].abs() >= 0.005,
         "no audible impulse tail: {delayed_peak:?}"
     );
-    if delay.description.subtype != u32::from_be_bytes(*b"mrev") {
+    if au(delay).subtype != u32::from_be_bytes(*b"mrev") {
         assert!(
             (2350..=2450).contains(&delayed_peak.0),
             "unexpected impulse position: {delayed_peak:?}"
@@ -393,15 +402,15 @@ fn apple_units_render_restore_and_isolate_crashes() {
 fn au_instrument_host_separates_catalogues_and_chain_types() {
     let instruments = instrument_catalogue();
     let instrument = compatible_instrument(&instruments);
-    let effects = au::enumerate().expect("scan installed Audio Unit effects");
+    let effects = plugin::enumerate().expect("scan installed Audio Unit effects");
     assert!(
         instruments
             .iter()
-            .all(|component| component.description.component_type == INSTRUMENT)
+            .all(|component| au(component).component_type == INSTRUMENT)
     );
     assert!(effects.iter().all(|component| {
         matches!(
-            &component.description.component_type.to_be_bytes(),
+            &au(component).component_type.to_be_bytes(),
             b"aufx" | b"aumf"
         )
     }));
@@ -418,13 +427,9 @@ fn au_instrument_host_separates_catalogues_and_chain_types() {
             Err(Error::Invalid(_) | Error::Unit { .. })
         ));
     }
-    let wrong_version = UnitSpec::new(
-        instrument.description,
-        instrument.version ^ 1,
-        Arc::from([]),
-    );
+    let wrong_version = unit(&other_version(instrument), Arc::from([]));
     assert!(matches!(
-        au::probe(&wrong_version, config(false)),
+        plugin::probe(&wrong_version, config(false)),
         Err(Error::VersionMismatch(_))
     ));
     assert!(matches!(
@@ -687,14 +692,8 @@ fn add_wav(session: &mut Session, path: &Path, frames: &[[f32; 2]]) -> ChannelId
         .id()
 }
 
-fn au_state(component: &ComponentInfo, doc: Arc<[u8]>) -> AuState {
-    let key = component.description;
-    AuState::new(
-        AuKey::new(key.component_type, key.subtype, key.manufacturer),
-        component.name.as_str(),
-        component.version,
-        doc,
-    )
+fn au_state(component: &PluginInfo, doc: Arc<[u8]>) -> PluginState {
+    PluginState::new(component.key.clone(), component.name.as_str(), doc)
 }
 
 fn routing(session: &mut Session, operation: RoutingOp) {
@@ -814,8 +813,8 @@ fn wait_for_editor(
 
 #[test]
 fn stopped_editor_opens_without_starting_audio_output() {
-    au::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
-    let components = au::enumerate().unwrap();
+    plugin::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
+    let components = plugin::enumerate().unwrap();
     let filter = find(&components, &[*b"lpas"]);
     let mut session = Session::empty();
     let mut engine = AudioEngine::new().unwrap();
@@ -835,15 +834,14 @@ fn stopped_editor_opens_without_starting_audio_output() {
     );
     let slot = session.channel(track).unwrap().inserts()[0];
     engine.apply_arrangement(&session, None).unwrap();
-    engine.open_au_editor(slot, session.revision()).unwrap();
+    engine.open_plugin_editor(slot, session.revision()).unwrap();
     let status = wait_for_editor(&mut engine, None, slot, true);
     assert!(status.actual.is_none());
     assert_eq!(status.state, foil_audio::PlaybackState::Stopped);
-    engine.close_au_editor(slot).unwrap();
+    engine.close_plugin_editor(slot).unwrap();
     wait_for_editor(&mut engine, None, slot, false);
 
-    let mut mismatched = filter.clone();
-    mismatched.version ^= 1;
+    let mismatched = other_version(filter);
     routing(
         &mut session,
         RoutingOp::Insert {
@@ -855,7 +853,7 @@ fn stopped_editor_opens_without_starting_audio_output() {
     let wrong_version = session.channel(track).unwrap().inserts()[1];
     engine.apply_arrangement(&session, None).unwrap();
     engine
-        .open_au_editor(wrong_version, session.revision())
+        .open_plugin_editor(wrong_version, session.revision())
         .unwrap();
     let failed = wait_for_audio_status(|| engine.poll(), |status| status.effects_error.is_some());
     assert!(failed.actual.is_none());
@@ -870,8 +868,8 @@ fn stopped_editor_opens_without_starting_audio_output() {
 
 #[test]
 fn a_queued_insert_then_removal_restores_the_dry_path() {
-    au::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
-    let components = au::enumerate().unwrap();
+    plugin::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
+    let components = plugin::enumerate().unwrap();
     let filter = find(&components, &[*b"lpas"]);
     let mut unit_host =
         ChainWorker::prepare(&[unit(filter, Arc::from([]))], config(false)).unwrap();
@@ -935,8 +933,8 @@ fn a_queued_insert_then_removal_restores_the_dry_path() {
 
 #[test]
 fn editor_open_and_flush_keep_the_render_worker_running() {
-    au::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
-    let components = au::enumerate().unwrap();
+    plugin::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
+    let components = plugin::enumerate().unwrap();
     let filter = find(&components, &[*b"lpas"]);
     let mut unit_host =
         ChainWorker::prepare(&[unit(filter, Arc::from([]))], config(false)).unwrap();
@@ -977,7 +975,9 @@ fn editor_open_and_flush_keep_the_render_worker_running() {
     for _ in 0..4 {
         advance(&mut output);
     }
-    engine.open_au_editor(device, session.revision()).unwrap();
+    engine
+        .open_plugin_editor(device, session.revision())
+        .unwrap();
     let opened = wait_for_audio_status(
         || {
             advance(&mut output);
@@ -993,30 +993,33 @@ fn editor_open_and_flush_keep_the_render_worker_running() {
     );
     assert_eq!(opened.effects_error, None);
 
-    let serial = engine.request_au_editor_flush().unwrap();
+    let serial = engine.request_plugin_editor_flush().unwrap();
     let (_, status) = wait_for_audio_status(
         || {
             let block = advance(&mut output);
             assert!(block.iter().any(|sample| sample[0].abs() > 0.05));
-            (engine.poll_au_editor_flush(serial).unwrap(), engine.poll())
+            (
+                engine.poll_plugin_editor_flush(serial).unwrap(),
+                engine.poll(),
+            )
         },
         |(flushed, _)| *flushed,
     );
     assert_eq!(status.effect_slots[0].dropouts, 0);
-    engine.close_au_editor(device).unwrap();
+    engine.close_plugin_editor(device).unwrap();
     wait_for_editor(&mut engine, Some(&mut output), device, false);
 }
 
 #[test]
 fn playback_insert_matches_offline_range_and_explicit_bypass_is_dry() {
-    au::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
-    let components = au::enumerate().unwrap();
+    plugin::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
+    let components = plugin::enumerate().unwrap();
     let filter = find(&components, &[*b"lpas", *b"hpas"]);
     let mut editor = ChainWorker::prepare(&[unit(filter, Arc::from([]))], config(false)).unwrap();
     set(&mut editor, FILTER_CUTOFF, 900.);
     let state = editor.state(0).unwrap();
     editor.close().unwrap();
-    let rate = if filter.description.subtype.to_be_bytes() == *b"lpas" {
+    let rate = if au(filter).subtype.to_be_bytes() == *b"lpas" {
         12_000.
     } else {
         125.
@@ -1058,24 +1061,24 @@ fn playback_insert_matches_offline_range_and_explicit_bypass_is_dry() {
     assert!(max(&offline[1024..]) < max(&signal[1024..]) * 0.15);
     let (mut engine, mut output) = playback();
     engine.set_project(&session).unwrap();
-    engine.open_au_editor(slot, session.revision()).unwrap();
+    engine.open_plugin_editor(slot, session.revision()).unwrap();
     let opened = wait_for_editor(&mut engine, Some(&mut output), slot, true);
     assert!(opened.actual.is_none());
     assert_eq!(output.output_starts(), 0);
-    engine.close_au_editor(slot).unwrap();
+    engine.close_plugin_editor(slot).unwrap();
     let closed = wait_for_editor(&mut engine, Some(&mut output), slot, false);
 
     engine.play().unwrap();
     while output.pump() {}
     let status = engine.poll();
     assert_eq!(
-        status.au_editor_sequence, closed.au_editor_sequence,
+        status.plugin_editor_sequence, closed.plugin_editor_sequence,
         "Play replaced the editor's worker"
     );
     let latency = status.effects_latency_frames as usize;
     assert_eq!(
         latency,
-        512 + (au::probe(&unit(filter, Arc::from([])), config(false))
+        512 + (plugin::probe(&unit(filter, Arc::from([])), config(false))
             .unwrap()
             .latency_seconds
             * f64::from(RATE))
@@ -1125,10 +1128,10 @@ fn playback_insert_matches_offline_range_and_explicit_bypass_is_dry() {
     engine.select_output(choice).unwrap();
     while output.pump() {}
     assert!(engine.poll().actual.is_none());
-    engine.open_au_editor(slot, session.revision()).unwrap();
+    engine.open_plugin_editor(slot, session.revision()).unwrap();
     let reopened = wait_for_editor(&mut engine, Some(&mut output), slot, true);
     assert!(reopened.actual.is_none());
-    engine.close_au_editor(slot).unwrap();
+    engine.close_plugin_editor(slot).unwrap();
     wait_for_editor(&mut engine, Some(&mut output), slot, false);
 
     session.execute(Edit::Bypass(track, slot)).unwrap();
@@ -1153,8 +1156,8 @@ fn playback_insert_matches_offline_range_and_explicit_bypass_is_dry() {
 
 #[test]
 fn automation_insert_and_send_timing() {
-    au::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
-    let components = au::enumerate().unwrap();
+    plugin::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
+    let components = plugin::enumerate().unwrap();
     let filter = find(&components, &[*b"lpas", *b"hpas"]);
     let mut editor = ChainWorker::prepare(&[unit(filter, Arc::from([]))], config(false)).unwrap();
     set(&mut editor, FILTER_CUTOFF, 2600.);
@@ -1323,11 +1326,11 @@ fn automation_insert_and_send_timing() {
 
 #[test]
 fn return_uses_insert_and_pre_post_tap_while_missing_units_fail_export() {
-    au::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
-    let components = au::enumerate().unwrap();
+    plugin::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
+    let components = plugin::enumerate().unwrap();
     let delay = find(&components, &[*b"dely", *b"sdly", *b"mrev"]);
     let mut worker = ChainWorker::prepare(&[unit(delay, Arc::from([]))], config(false)).unwrap();
-    match &delay.description.subtype.to_be_bytes() {
+    match &au(delay).subtype.to_be_bytes() {
         b"dely" => {
             set(&mut worker, DELAY_TIME, 0.05);
             set(&mut worker, DELAY_FEEDBACK, 0.);
@@ -1409,7 +1412,7 @@ fn return_uses_insert_and_pre_post_tap_while_missing_units_fail_export() {
         &dir.path().join("left.wav"),
         export_settings(None),
     );
-    if delay.description.subtype.to_be_bytes() != *b"mrev" {
+    if au(delay).subtype.to_be_bytes() != *b"mrev" {
         assert!(left[64..].iter().all(|sample| sample[1].abs() < 0.000_01));
     }
     assert!(wet_peak(&left) > 0.005);
@@ -1434,14 +1437,16 @@ fn return_uses_insert_and_pre_post_tap_while_missing_units_fail_export() {
         RoutingOp::Insert {
             channel: track,
             index: 0,
-            unit: AuState::new(
-                AuKey::new(
-                    EFFECT,
-                    u32::from_be_bytes(*b"NONE"),
-                    u32::from_be_bytes(*b"Foil"),
-                ),
+            unit: PluginState::new(
+                PluginKey::AudioUnit {
+                    component: AuKey::new(
+                        EFFECT,
+                        u32::from_be_bytes(*b"NONE"),
+                        u32::from_be_bytes(*b"Foil"),
+                    ),
+                    version: 0,
+                },
                 "Missing fixture unit",
-                0,
                 Arc::from([]),
             ),
         },
@@ -1473,7 +1478,7 @@ const INSTRUMENT_FRAMES: usize = 2 * RATE as usize;
 const FIRST_NOTE_FRAME: usize = 6000; // 240 pulses at 120 BPM.
 const WAV_MARKER_FRAME: usize = 2035;
 
-fn add_instrument(session: &mut Session, unit: AuState, mut cc: Vec<CcInput>) -> ChannelId {
+fn add_instrument(session: &mut Session, unit: PluginState, mut cc: Vec<CcInput>) -> ChannelId {
     session.execute(Edit::SetTempo(120)).unwrap();
     cc.extend([CcInput::new(0, 64, 480, 127), CcInput::new(0, 64, 1152, 0)]);
     let clip = MidiClipInput::new(
@@ -1487,7 +1492,7 @@ fn add_instrument(session: &mut Session, unit: AuState, mut cc: Vec<CcInput>) ->
         cc,
     );
     session
-        .execute(Edit::Midi(MidiEdit::new_au_track(session, unit, clip)))
+        .execute(Edit::Midi(MidiEdit::new_plugin_track(session, unit, clip)))
         .unwrap();
     session
         .channels()
@@ -1511,7 +1516,7 @@ fn time_range(first: usize, end: usize) -> std::ops::Range<Time> {
 }
 
 fn live_chain_latency(spec: &UnitSpec) -> usize {
-    let probed = au::probe(spec, config(false)).unwrap();
+    let probed = plugin::probe(spec, config(false)).unwrap();
     2 * BLOCK + (probed.latency_seconds * f64::from(RATE)).round() as usize
 }
 
@@ -1603,7 +1608,7 @@ fn au_instrument_render_aligns_live_wav_and_prerolled_exports() {
         );
     }
 
-    let effects = au::enumerate().unwrap();
+    let effects = plugin::enumerate().unwrap();
     let filter = find(&effects, &[*b"lpas", *b"hpas"]);
     let mut worker = ChainWorker::prepare(&[unit(filter, Arc::from([]))], config(false)).unwrap();
     set(&mut worker, FILTER_CUTOFF, 1500.);
@@ -1797,14 +1802,16 @@ fn au_instrument_render_snapshots_and_excludes_missing_instruments() {
         &mut session,
         RoutingOp::SetInstrument {
             channel: track,
-            unit: Some(AuState::new(
-                AuKey::new(
-                    INSTRUMENT,
-                    u32::from_be_bytes(*b"NONE"),
-                    u32::from_be_bytes(*b"Foil"),
-                ),
+            unit: Some(PluginState::new(
+                PluginKey::AudioUnit {
+                    component: AuKey::new(
+                        INSTRUMENT,
+                        u32::from_be_bytes(*b"NONE"),
+                        u32::from_be_bytes(*b"Foil"),
+                    ),
+                    version: 0,
+                },
                 missing,
-                0,
                 Arc::from([]),
             )),
         },
@@ -1857,8 +1864,8 @@ fn au_instrument_render_snapshots_and_excludes_missing_instruments() {
 fn au_instrument_render_audition_cache_invalidates_same_slot_and_name_on_tone_edit() {
     let components = instrument_catalogue();
     let component = compatible_instrument(&components);
-    let sampler = ComponentDescription::new(INSTRUMENT, u32::from_be_bytes(*b"samp"), APPLE);
-    if component.description != sampler {
+    let sampler = AuKey::new(INSTRUMENT, u32::from_be_bytes(*b"samp"), APPLE);
+    if au(component) != sampler {
         eprintln!("AUSampler parameter-state A/B verification requires compatible Apple AUSampler");
         return;
     }
@@ -2077,14 +2084,14 @@ fn au_instrument_render_crashed_host_stays_silent_and_discards_unfinished_wav() 
     );
 }
 
-fn live_sampler(components: &[ComponentInfo]) -> &ComponentInfo {
-    let apple_sampler = ComponentDescription::new(INSTRUMENT, u32::from_be_bytes(*b"samp"), APPLE);
+fn live_sampler(components: &[PluginInfo]) -> &PluginInfo {
+    let apple_sampler = AuKey::new(INSTRUMENT, u32::from_be_bytes(*b"samp"), APPLE);
     let sampler = components
         .iter()
-        .find(|c| c.description == apple_sampler)
+        .find(|c| au(c) == apple_sampler)
         .expect("real live AU verification requires Apple's registered AUSampler");
     let spec = unit(sampler, Arc::from([]));
-    au::probe(&spec, config(false)).expect("probe AUSampler at 48 kHz with stereo output");
+    plugin::probe(&spec, config(false)).expect("probe AUSampler at 48 kHz with stereo output");
     let mut worker = ChainWorker::prepare(&[spec], config(false)).unwrap();
     assert!(
         default_note_peak(&mut worker).unwrap() > AUDIBLE_PEAK,
@@ -2270,8 +2277,7 @@ fn au_instrument_preview_reuses_host_without_leaking_replaced_notes() {
 fn au_instrument_preview_fault_is_current_and_does_not_fall_back_to_piano() {
     let components = instrument_catalogue();
     let sampler = live_sampler(&components);
-    let mut unknown_version = sampler.clone();
-    unknown_version.version ^= 1;
+    let unknown_version = other_version(sampler);
     let mut session = Session::empty();
     let playable = add_instrument(&mut session, au_state(sampler, Arc::from([])), vec![]);
     let incompatible = add_instrument(
@@ -2324,7 +2330,7 @@ fn au_instrument_live_keyboard_uses_one_monitor_path_when_stopped() {
     let components = instrument_catalogue();
     let sampler = live_sampler(&components);
     let spec = unit(sampler, Arc::from([]));
-    let native_info = au::probe(&spec, ChainConfig::new(RATE, 128, false))
+    let native_info = plugin::probe(&spec, ChainConfig::new(RATE, 128, false))
         .expect("AUSampler must also probe at the 128-frame manual device block");
     assert!(native_info.latency_seconds <= 0.003);
     let native_latency = 256 + (native_info.latency_seconds * f64::from(RATE)).round() as usize;
@@ -2565,7 +2571,7 @@ fn au_instrument_score_restarts_held_notes_after_disk_starvation() {
             vec![],
         );
         session
-            .execute(Edit::Midi(MidiEdit::new_au_track(
+            .execute(Edit::Midi(MidiEdit::new_plugin_track(
                 &session,
                 au_state(sampler, Arc::from([])),
                 clip,
@@ -2615,7 +2621,7 @@ fn au_instrument_score_restarts_held_notes_after_disk_starvation() {
 fn au_instrument_prime_swap_renders_through_track_and_master_without_deadline_misses() {
     let instruments = instrument_catalogue();
     let sampler = live_sampler(&instruments);
-    let effects = au::enumerate().unwrap();
+    let effects = plugin::enumerate().unwrap();
     let filter = find(&effects, &[*b"lpas"]);
     let dir = tempfile::tempdir().unwrap();
     let mut session = Session::empty();
@@ -2718,7 +2724,7 @@ fn au_instrument_live_loop_add_and_undo_keep_the_other_track_playing() {
     assert_eq!(advance(&mut engine, &mut output, 2048).1, 0.);
 
     // The loop contains a held note even if the swap lands after its original attack.
-    let edit = MidiEdit::new_au_track(
+    let edit = MidiEdit::new_plugin_track(
         &session,
         au_state(sampler, Arc::from([])),
         MidiClipInput::new(
@@ -2791,23 +2797,23 @@ fn au_instrument_live_editor_reopens_after_stopped_editing_and_play() {
     let slot = session.channel(track).unwrap().instrument_device().unwrap();
     let (mut engine, mut output) = playback();
     engine.set_project(&session).unwrap();
-    engine.open_au_editor(slot, session.revision()).unwrap();
+    engine.open_plugin_editor(slot, session.revision()).unwrap();
     let opened = wait_for_editor(&mut engine, Some(&mut output), slot, true);
     assert_eq!(opened.state, PlaybackState::Stopped);
     assert!(opened.actual.is_none());
     assert_eq!(output.output_starts(), 0);
 
-    let flush = engine.request_au_editor_flush().unwrap();
+    let flush = engine.request_plugin_editor_flush().unwrap();
     wait_for_audio_status(
         || {
             output.pump();
-            engine.poll_au_editor_flush(flush).unwrap()
+            engine.poll_plugin_editor_flush(flush).unwrap()
         },
         |flushed| *flushed,
     );
-    engine.close_au_editor(slot).unwrap();
+    engine.close_plugin_editor(slot).unwrap();
     let closed = wait_for_editor(&mut engine, Some(&mut output), slot, false);
-    assert!(closed.au_editor_sequence > opened.au_editor_sequence);
+    assert!(closed.plugin_editor_sequence > opened.plugin_editor_sequence);
     assert_eq!(output.output_starts(), 0);
 
     engine.play().unwrap();
@@ -2822,18 +2828,18 @@ fn au_instrument_live_editor_reopens_after_stopped_editing_and_play() {
         "playback did not retain the document tone: {actual_peak} vs {expected_peak}"
     );
 
-    engine.open_au_editor(slot, session.revision()).unwrap();
+    engine.open_plugin_editor(slot, session.revision()).unwrap();
     let reopened = wait_for_editor(&mut engine, Some(&mut output), slot, true);
     assert_eq!(reopened.state, PlaybackState::Playing);
     assert_eq!(reopened.epoch, playing.epoch);
-    assert!(reopened.au_editor_sequence > closed.au_editor_sequence);
+    assert!(reopened.plugin_editor_sequence > closed.plugin_editor_sequence);
     assert_eq!(output.output_starts(), 1);
     assert_eq!(output.input_starts(), 0);
     // The original note is still held. An editor that reset/replaced its AU on reopen
     // would leave this range (which has no new Note On) silent after queued results drain.
     let held = monitored_pcm(&mut output, &mut frame, 4096);
     assert!(max_stereo(&held[2048..]) > AUDIBLE_PEAK);
-    engine.close_au_editor(slot).unwrap();
+    engine.close_plugin_editor(slot).unwrap();
     wait_for_editor(&mut engine, Some(&mut output), slot, false);
 }
 
@@ -2896,14 +2902,14 @@ fn au_instrument_live_callbacks_do_not_allocate_even_beyond_worker_capacity() {
 
 #[test]
 fn native_direct_shortens_the_monitor_path_and_records_pre_fx() {
-    au::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
-    let components = au::enumerate().unwrap();
+    plugin::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
+    let components = plugin::enumerate().unwrap();
     let filter = find(&components, &[*b"lpas", *b"hpas"]);
     let mut worker = ChainWorker::prepare(&[unit(filter, Arc::from([]))], config(false)).unwrap();
     set(&mut worker, FILTER_CUTOFF, 900.);
     let state = worker.state(0).unwrap();
     worker.close().unwrap();
-    let lowpass = filter.description.subtype.to_be_bytes() == *b"lpas";
+    let lowpass = au(filter).subtype.to_be_bytes() == *b"lpas";
     let input = |frame: u64| {
         let tone = |hz: f32| (TAU * hz * frame as f32 / RATE as f32).sin();
         0.16 * tone(125.) + 0.24 * tone(12_000.)

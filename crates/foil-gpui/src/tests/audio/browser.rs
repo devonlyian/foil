@@ -4,7 +4,7 @@ use foil_project::{
     session::{
         DeviceId,
         midi::{MidiClipInput, MidiEdit},
-        routing::{AuKey, AuState, RoutingEdit, RoutingOp},
+        routing::{AuKey, PluginKey, PluginState, RoutingEdit, RoutingOp},
     },
     time::Time,
 };
@@ -255,17 +255,19 @@ fn add_unavailable_instrument(
 ) -> (ChannelId, DeviceId) {
     view.update(cx, |app, cx| {
         // A saved unit with an unregistered component code is portable and needs no host fixture.
-        let unit = AuState::new(
-            AuKey::new(
-                u32::from_be_bytes(*b"aumu"),
-                u32::from_be_bytes(*b"ftst"),
-                u32::from_be_bytes(*b"foil"),
-            ),
+        let unit = PluginState::new(
+            PluginKey::AudioUnit {
+                component: AuKey::new(
+                    u32::from_be_bytes(*b"aumu"),
+                    u32::from_be_bytes(*b"ftst"),
+                    u32::from_be_bytes(*b"foil"),
+                ),
+                version: 1,
+            },
             UNAVAILABLE,
-            1,
             Arc::from(OPAQUE_STATE),
         );
-        let edit = MidiEdit::new_au_track(
+        let edit = MidiEdit::new_plugin_track(
             &app.session,
             unit,
             MidiClipInput::new("Preserved clip", 0, 7680, Vec::new(), Vec::new()),
@@ -355,7 +357,7 @@ async fn replace_unavailable_instrument(cx: &mut TestAppContext, narrow: bool) {
         let app = view.read(cx);
         assert_eq!(app.session.revision(), revision);
         assert_eq!(
-            app.session.au_state(device).unwrap().state().as_ref(),
+            app.session.plugin_state(device).unwrap().state().as_ref(),
             OPAQUE_STATE
         );
     });
@@ -390,7 +392,7 @@ async fn replace_unavailable_instrument(cx: &mut TestAppContext, narrow: bool) {
         assert_eq!(app.session.revision(), revision + 1);
         assert_eq!(app.selected_clip().unwrap().id(), clip);
         assert_eq!(app.transport.beat, beat);
-        assert!(app.session.au_state(device).is_none());
+        assert!(app.session.plugin_state(device).is_none());
         assert!(w.try_find("browser-cancel-instrument").is_none());
 
         w.press(UNDO, cx);
@@ -401,7 +403,7 @@ async fn replace_unavailable_instrument(cx: &mut TestAppContext, narrow: bool) {
         assert_eq!(app.selected_clip().unwrap().id(), clip);
         assert_eq!(app.transport.beat, beat);
         assert_eq!(
-            app.session.au_state(device).unwrap().state().as_ref(),
+            app.session.plugin_state(device).unwrap().state().as_ref(),
             OPAQUE_STATE
         );
     });
@@ -460,7 +462,7 @@ async fn au_instrument_browser_mix_edits_close_stale_replacement(cx: &mut TestAp
                             state: Arc::from(b"new editor settings".as_slice()),
                         },
                     );
-                    assert!(app.apply_au_state(Command::Routing(edit), w, cx));
+                    assert!(app.apply_plugin_state(Command::Routing(edit), w, cx));
                 });
             } else {
                 w.click(format!("header-mute-{track:?}"), cx);
@@ -484,7 +486,7 @@ async fn au_instrument_browser_mix_edits_close_stale_replacement(cx: &mut TestAp
                 Some(device)
             );
             assert_eq!(
-                session.au_state(other_device).unwrap().state().as_ref(),
+                session.plugin_state(other_device).unwrap().state().as_ref(),
                 if editor_state {
                     b"new editor settings".as_slice()
                 } else {
@@ -519,7 +521,7 @@ async fn au_instrument_browser_failed_flush_does_not_open_replacement(cx: &mut T
             app.audio
                 .as_mut()
                 .unwrap()
-                .receive_test_au_event(foil_audio::AuEditorState {
+                .receive_test_plugin_event(foil_audio::PluginEditorState {
                     device,
                     origin: app.session.origin(),
                     revision: app.session.revision(),
@@ -527,7 +529,7 @@ async fn au_instrument_browser_failed_flush_does_not_open_replacement(cx: &mut T
                 });
             app.audio_update(w, cx);
             assert_eq!(
-                app.session.au_state(device).unwrap().state().as_ref(),
+                app.session.plugin_state(device).unwrap().state().as_ref(),
                 b"latest editor settings"
             );
             app.session.revision()
@@ -542,7 +544,7 @@ async fn au_instrument_browser_failed_flush_does_not_open_replacement(cx: &mut T
     });
     choose_slot_command(cx, h, "inspector-instrument", "Replace instrument…").await;
     cx.wait_for(h, TIMEOUT, |_, cx| {
-        view.read(cx).audio.as_ref().unwrap().au_flush_pending()
+        view.read(cx).audio.as_ref().unwrap().plugin_flush_pending()
     })
     .await;
     // No render pump can acknowledge the flush; advance only GPUI's test clock.
@@ -564,7 +566,7 @@ async fn au_instrument_browser_failed_flush_does_not_open_replacement(cx: &mut T
             Some(device)
         );
         assert_eq!(
-            session.au_state(device).unwrap().state().as_ref(),
+            session.plugin_state(device).unwrap().state().as_ref(),
             b"latest editor settings"
         );
     });
@@ -574,28 +576,28 @@ async fn au_instrument_browser_failed_flush_does_not_open_replacement(cx: &mut T
 #[gpui_kit::test]
 #[ignore = "real AU host: run with FOIL_AU_HOST_EXE=<path to target/debug/foil-app> -- --ignored"]
 async fn real_au_instrument_browser(cx: &mut TestAppContext) {
-    use foil_audio::au::{self, Cancellation, ChainConfig, ChainWorker, UnitSpec};
+    use foil_audio::plugin::{self, Cancellation, ChainConfig, ChainWorker, UnitSpec};
 
     const HOST: &str =
         "real AU host: run with FOIL_AU_HOST_EXE=<path to target/debug/foil-app> -- --ignored";
     const TIME: Duration = Duration::from_secs(12);
     let executable = PathBuf::from(std::env::var_os("FOIL_AU_HOST_EXE").expect(HOST));
     assert!(executable.is_file(), "{HOST}");
-    au::set_test_host_executable(&executable).unwrap();
+    plugin::set_test_host_executable(&executable).unwrap();
     cx.executor().allow_parking();
     let components = cx
         .executor()
-        .spawn(async { au::enumerate_instruments_cancellable(&Cancellation::default()) })
+        .spawn(async { plugin::enumerate_instruments_cancellable(&Cancellation::default()) })
         .await
         .expect("enumerate installed instruments through the real app host");
-    let row_id = |component: &au::ComponentInfo| {
-        crate::browser::AuKeyId(component.description, component.version).id()
-    };
+    let row_id = |component: &plugin::PluginInfo| crate::browser::plugin_id(&component.key);
     let configured = std::env::var("FOIL_TEST_AU_ID").ok();
     let component = components
         .iter()
         .find(|component| {
-            let desc = component.description;
+            let PluginKey::AudioUnit {
+                component: desc, ..
+            } = &component.key;
             desc.component_type.to_be_bytes() == *b"aumu"
                 && match configured.as_deref() {
                     Some(id) => row_id(component).as_str() == id,
@@ -639,7 +641,7 @@ async fn real_au_instrument_browser(cx: &mut TestAppContext) {
         assert_eq!(view.read(cx).session.revision(), revision);
         focus_browser_search(w, cx);
         w.press("secondary-a", cx);
-        w.input(&component.manufacturer_name, cx);
+        w.input(&component.maker, cx);
     });
     cx.wait_for(h, TIME, |w, _| {
         w.try_find(id.clone()).is_some_and(|s| s.visible())
@@ -674,16 +676,11 @@ async fn real_au_instrument_browser(cx: &mut TestAppContext) {
         let clip = app.selected_clip().unwrap();
         let track = app.session.channel(clip.channel()).unwrap();
         let device = track.instrument_device().expect("an AU, not Foil Piano");
-        let state = app.session.au_state(device).unwrap();
-        let desc = component.description;
+        let state = app.session.plugin_state(device).unwrap();
         assert_eq!(app.session.revision(), revision + 1);
         assert_eq!(clip.pulse_range(), Some(7680..38_400));
         assert!(track.inserts().is_empty());
-        assert_eq!(
-            state.key(),
-            AuKey::new(desc.component_type, desc.subtype, desc.manufacturer)
-        );
-        assert_eq!(state.version(), component.version);
+        assert_eq!(state.key(), &component.key);
         (track.id(), clip.id(), device)
     });
 
@@ -706,7 +703,7 @@ async fn real_au_instrument_browser(cx: &mut TestAppContext) {
             .audio
             .as_ref()
             .unwrap()
-            .au_slot(device)
+            .plugin_slot(device)
             .is_some_and(|slot| slot.editor_open)
     })
     .await;
@@ -715,24 +712,27 @@ async fn real_au_instrument_browser(cx: &mut TestAppContext) {
         output.pump();
         view.update(cx, |app, cx| app.audio_update(w, cx));
         let audio = view.read(cx).audio.as_ref().unwrap();
-        !audio.au_editor_open(device) && audio.au_slot(device).is_some_and(|slot| !slot.editor_open)
+        !audio.plugin_editor_open(device)
+            && audio
+                .plugin_slot(device)
+                .is_some_and(|slot| !slot.editor_open)
     })
     .await;
 
     let (rate, frames, state) = cx.update(|cx| {
         let app = view.read(cx);
-        let (rate, frames) = app.audio.as_ref().unwrap().au_probe_format();
-        let state = app.session.au_state(device).unwrap().state().clone();
+        let (rate, frames) = app.audio.as_ref().unwrap().plugin_probe_format();
+        let state = app.session.plugin_state(device).unwrap().state().clone();
         (rate, frames, state)
     });
-    let spec = UnitSpec::new(component.description, component.version, state);
+    let spec = UnitSpec::new(component.key.clone(), state);
     let presets = cx
         .executor()
         .spawn(async move {
             let mut worker = ChainWorker::prepare(&[spec], ChainConfig::new(rate, frames, false))?;
             let presets = worker.factory_presets()?;
             worker.close()?;
-            Ok::<_, au::Error>(presets)
+            Ok::<_, plugin::Error>(presets)
         })
         .await
         .expect("read the exact unit's real factory presets");
@@ -830,7 +830,7 @@ async fn real_au_instrument_browser(cx: &mut TestAppContext) {
             session.channel(track).unwrap().instrument_device(),
             Some(device)
         );
-        session.au_state(device).unwrap().clone()
+        session.plugin_state(device).unwrap().clone()
     });
     let dir = tempfile::tempdir().unwrap();
     let file = document::save_untitled(cx, h, dir.path()).await;
@@ -845,7 +845,7 @@ async fn real_au_instrument_browser(cx: &mut TestAppContext) {
             session.channel(track).unwrap().instrument_device(),
             Some(device)
         );
-        assert_eq!(session.au_state(device), Some(&saved));
+        assert_eq!(session.plugin_state(device), Some(&saved));
         w.click(format!("timeline-clip-{clip:?}"), cx);
         if w.try_find("inspector-instrument")
             .is_none_or(|s| !s.visible())
@@ -878,7 +878,7 @@ async fn real_au_instrument_browser(cx: &mut TestAppContext) {
     act(cx, h, |w, cx| {
         w.press(UNDO, cx);
         let app = view.read(cx);
-        assert_eq!(app.session.au_state(device), Some(&saved));
+        assert_eq!(app.session.plugin_state(device), Some(&saved));
         assert_eq!(app.selected_clip().unwrap().id(), clip);
     });
 }

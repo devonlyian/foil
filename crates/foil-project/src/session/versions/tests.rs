@@ -3,7 +3,7 @@ use crate::session::{
     editing::{ClipEdit, Operation, Selection},
     fixtures::{NEW_TRACK, add, media, source},
     midi::{CcInput, MidiClipInput, NoteInput, PIANO_NAME},
-    routing::{AuKey, RoutingEdit, RoutingOp},
+    routing::{AuKey, PluginKey, RoutingEdit, RoutingOp},
     storage::{SaveTarget, read_project, recovery_path, save_project, write_recovery},
 };
 
@@ -207,7 +207,11 @@ fn au_instrument_checkpoint_and_inactive_branch_survive_project_and_recovery() {
     );
     let original = [0, 255, 128, 1];
     let alternate = [0, 128, 255, 2];
-    let unit = AuState::new(key, "Synth", 123, Arc::from(original));
+    let key = PluginKey::AudioUnit {
+        component: key,
+        version: 123,
+    };
+    let unit = PluginState::new(key.clone(), "Synth", Arc::from(original));
     let clip = MidiClipInput::new(
         "Phrase",
         0,
@@ -216,7 +220,9 @@ fn au_instrument_checkpoint_and_inactive_branch_survive_project_and_recovery() {
         vec![CcInput::new(0, 64, 960, 127)],
     );
     session
-        .execute(Command::Midi(MidiEdit::new_au_track(&session, unit, clip)))
+        .execute(Command::Midi(MidiEdit::new_plugin_track(
+            &session, unit, clip,
+        )))
         .unwrap();
     let clip = &session.clips()[0];
     let track = clip.channel();
@@ -279,16 +285,16 @@ fn au_instrument_checkpoint_and_inactive_branch_survive_project_and_recovery() {
             opened.channel(track).unwrap().instrument(),
             Some(PIANO_NAME)
         );
-        assert!(opened.au_state(device).is_none());
+        assert!(opened.plugin_state(device).is_none());
 
         let checkpoint = opened.versions().checkpoint(base).unwrap().song();
         let inactive = opened.versions().branch(branch).unwrap().working().unwrap();
         assert_eq!(
-            checkpoint.au_state(device).unwrap().state().as_ref(),
+            checkpoint.plugin_state(device).unwrap().state().as_ref(),
             &original
         );
         assert_eq!(
-            inactive.au_state(device).unwrap().state().as_ref(),
+            inactive.plugin_state(device).unwrap().state().as_ref(),
             &alternate
         );
         assert!(compare(&original_song, checkpoint).is_empty());
@@ -314,9 +320,8 @@ fn au_instrument_checkpoint_and_inactive_branch_survive_project_and_recovery() {
             let channel = session.channel(track).unwrap();
             assert_eq!(channel.instrument_device(), Some(device));
             assert!(channel.inserts().is_empty());
-            let unit = session.au_state(device).unwrap();
-            assert_eq!(unit.key(), key);
-            assert_eq!(unit.version(), 123);
+            let unit = session.plugin_state(device).unwrap();
+            assert_eq!(unit.key(), &key);
             assert_eq!(unit.state().as_ref(), state);
             let Material::Midi(phrase) = session.clip(clip_id).unwrap().material() else {
                 panic!("expected preserved MIDI clip");

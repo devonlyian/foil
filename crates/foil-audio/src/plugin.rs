@@ -1,17 +1,18 @@
-//! Isolated stereo Audio Unit hosting. Every operation, including `Drop`, can block and belongs
-//! on a control or chain worker, never on the audio callback. No AU code runs in the parent.
+//! Isolated stereo plug-in hosting. Every operation, including `Drop`, can block and belongs on
+//! a control or chain worker, never on the audio callback. No plug-in code runs in the parent.
 
 use std::{collections::HashSet, slice, sync::Arc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use foil_project::session::routing::{AuKey, PluginKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 #[cfg(target_os = "macos")]
-#[path = "au/process.rs"]
+#[path = "plugin/process.rs"]
 mod platform;
 #[cfg(not(target_os = "macos"))]
-#[path = "au/unsupported.rs"]
+#[path = "plugin/unsupported.rs"]
 mod platform;
 
 #[cfg(feature = "test-support")]
@@ -22,59 +23,79 @@ use platform::{Connection, EditorConnection};
 const MAX_CONTROL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STATE_BYTES: usize = MAX_CONTROL_BYTES / 4 * 3 - 1024;
 const MAX_PRESET_STATE_BYTES: usize = 32 * 1024 * 1024;
-const MUSIC_DEVICE: u32 = u32::from_be_bytes(*b"aumu");
-const EFFECT: u32 = u32::from_be_bytes(*b"aufx");
-const MUSIC_EFFECT: u32 = u32::from_be_bytes(*b"aumf");
 const MAX_FRAMES: u32 = 65_536;
 const EXACT_FRAME_LIMIT: u64 = 1 << 53;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ComponentDescription {
-    pub component_type: u32,
-    pub subtype: u32,
-    pub manufacturer: u32,
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct ComponentDescription {
+    component_type: u32,
+    subtype: u32,
+    manufacturer: u32,
 }
 
-impl ComponentDescription {
-    pub const fn new(component_type: u32, subtype: u32, manufacturer: u32) -> Self {
+impl From<AuKey> for ComponentDescription {
+    fn from(key: AuKey) -> Self {
         Self {
-            component_type,
-            subtype,
-            manufacturer,
+            component_type: key.component_type,
+            subtype: key.subtype,
+            manufacturer: key.manufacturer,
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct ComponentInfo {
-    pub description: ComponentDescription,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginInfo {
+    pub key: PluginKey,
     pub name: String,
-    pub manufacturer_name: String,
-    pub version: u32,
+    pub maker: String,
     /// Registration metadata; only `probe` confirms the actual bus formats at a given rate.
     pub stereo: bool,
 }
 
+#[derive(Deserialize)]
+struct ComponentWire {
+    description: ComponentDescription,
+    name: String,
+    manufacturer_name: String,
+    version: u32,
+    stereo: bool,
+}
+
+impl From<ComponentWire> for PluginInfo {
+    fn from(wire: ComponentWire) -> Self {
+        let ComponentDescription {
+            component_type,
+            subtype,
+            manufacturer,
+        } = wire.description;
+        Self {
+            key: PluginKey::AudioUnit {
+                component: AuKey::new(component_type, subtype, manufacturer),
+                version: wire.version,
+            },
+            name: wire.name,
+            maker: wire.manufacturer_name,
+            stereo: wire.stereo,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct UnitSpec {
-    description: ComponentDescription,
-    version: u32,
+    key: PluginKey,
     state: Arc<[u8]>,
 }
 
 impl UnitSpec {
-    pub fn new(description: ComponentDescription, version: u32, state: Arc<[u8]>) -> Self {
-        Self {
-            description,
-            version,
-            state,
-        }
+    pub fn new(key: PluginKey, state: Arc<[u8]>) -> Self {
+        Self { key, state }
     }
 
     fn wire(&self) -> Result<UnitWire, Error> {
+        let PluginKey::AudioUnit { component, version } = self.key;
         Ok(UnitWire {
-            description: self.description,
-            version: self.version,
+            description: component.into(),
+            version,
             state: encode_state(&self.state)?,
         })
     }
@@ -242,28 +263,26 @@ pub enum Error {
     Unit { unit: Option<usize>, detail: String },
 }
 
-pub fn enumerate() -> Result<Vec<ComponentInfo>, Error> {
+pub fn enumerate() -> Result<Vec<PluginInfo>, Error> {
     enumerate_inner("enumerate", None)
 }
 
-pub fn enumerate_cancellable(cancel: &Cancellation) -> Result<Vec<ComponentInfo>, Error> {
+pub fn enumerate_cancellable(cancel: &Cancellation) -> Result<Vec<PluginInfo>, Error> {
     enumerate_inner("enumerate", Some(cancel))
 }
 
-pub fn enumerate_instruments_cancellable(
-    cancel: &Cancellation,
-) -> Result<Vec<ComponentInfo>, Error> {
+pub fn enumerate_instruments_cancellable(cancel: &Cancellation) -> Result<Vec<PluginInfo>, Error> {
     enumerate_inner("enumerate_instruments", Some(cancel))
 }
 
 fn enumerate_inner(
     op: &'static str,
     cancel: Option<&Cancellation>,
-) -> Result<Vec<ComponentInfo>, Error> {
+) -> Result<Vec<PluginInfo>, Error> {
     let mut connection = Connection::spawn(0, cancel, false)?;
-    let components = connection.request(op, ())?;
+    let components: Vec<ComponentWire> = connection.request(op, ())?;
     connection.close()?;
-    Ok(components)
+    Ok(components.into_iter().map(PluginInfo::from).collect())
 }
 
 pub fn probe(unit: &UnitSpec, config: ChainConfig) -> Result<UnitInfo, Error> {
@@ -287,19 +306,13 @@ struct Preparation {
 fn validate_units(units: &[UnitSpec]) -> Result<bool, Error> {
     let mut instrument = false;
     for (index, unit) in units.iter().enumerate() {
-        let description = unit.description;
-        if !matches!(
-            description.component_type,
-            EFFECT | MUSIC_EFFECT | MUSIC_DEVICE
-        ) || description.subtype == 0
-            || description.manufacturer == 0
-        {
+        if !unit.key.is_valid() {
             return Err(Error::Unit {
                 unit: Some(index),
                 detail: "Invalid Audio Unit description, version, or state".into(),
             });
         }
-        instrument |= description.component_type == MUSIC_DEVICE;
+        instrument |= unit.key.is_instrument();
     }
     if instrument && units.len() != 1 {
         return Err(Error::Invalid(

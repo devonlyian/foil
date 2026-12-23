@@ -1,4 +1,4 @@
-use super::{AuKeyId, EffectCollection, FoilApp, effect_type_label, m};
+use super::{EffectCollection, FoilApp, PluginKey, effect_type_label, m};
 use crate::{
     app_assets::StudioIcon,
     browser::{BrowserTab, browser_bar, button, column},
@@ -104,11 +104,11 @@ impl FoilApp {
 
     pub(super) fn toggle_effect_favorite(
         &mut self,
-        key: AuKeyId,
+        key: PluginKey,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.effects_shown(window) || self.browser.effects.visible_entry(key).is_none() {
+        if !self.effects_shown(window) || self.browser.effects.visible_entry(&key).is_none() {
             return;
         }
         let effects = &mut self.browser.effects;

@@ -4,7 +4,7 @@ use crate::session::{
     fixtures::{NEW_TRACK, add, at, media, recording_source, source},
     media::{MediaRelink, RelinkAction},
     midi::{CcInput, MidiClipInput, MidiOp, MidiRecordMode, MidiRecordedPass, NoteInput},
-    routing::{AuKey, MAX_AU_STATE_BYTES, RoutingEdit, RoutingOp},
+    routing::{AuKey, MAX_PLUGIN_STATE_BYTES, PluginKey, RoutingEdit, RoutingOp},
     versions::{BranchId, CheckpointId, VersionFrom, VersionOp, VersionReason},
 };
 use tempfile::tempdir;
@@ -24,7 +24,14 @@ fn restore_fx_song() -> (Session, ChannelId, ChannelId, DeviceId) {
         u32::from_be_bytes(*b"dely"),
         u32::from_be_bytes(*b"appl"),
     );
-    let unit = AuState::new(key, "Echo", 65_536, Arc::from([0, 1, 255]));
+    let unit = PluginState::new(
+        PluginKey::AudioUnit {
+            component: key,
+            version: 65_536,
+        },
+        "Echo",
+        Arc::from([0, 1, 255]),
+    );
     for index in 0..2 {
         apply_route(
             &mut session,
@@ -107,11 +114,14 @@ fn fx_round_trips_in_working_songs_checkpoints_and_recovery() {
         version(&mut opened, VersionOp::Switch(second));
         assert!(changed.matches(&opened));
         assert_eq!(opened.reset_value(Param::Send(track, fx)), Some(0.));
-        assert_eq!(opened.au_state(first).unwrap().state().as_ref(), &[7, 3]);
+        assert_eq!(
+            opened.plugin_state(first).unwrap().state().as_ref(),
+            &[7, 3]
+        );
         version(&mut opened, VersionOp::Restore(base));
         assert!(original.matches(&opened));
         assert_eq!(
-            opened.au_state(first).unwrap().state().as_ref(),
+            opened.plugin_state(first).unwrap().state().as_ref(),
             &[0, 1, 255]
         );
         opened.execute(Command::Undo).unwrap();
@@ -355,7 +365,7 @@ fn fx_wire_refuses_invalid_links_states_ids_and_legacy_tags() {
 
     let mut oversized = doc.clone();
     oversized["fx"]["inserts"][0]["state_base64"] =
-        Value::String("A".repeat(MAX_AU_STATE_BYTES.div_ceil(3) * 4));
+        Value::String("A".repeat(MAX_PLUGIN_STATE_BYTES.div_ceil(3) * 4));
     rejected(oversized);
 
     let mut duplicate = doc;
@@ -398,16 +408,23 @@ fn fx_wire_refuses_invalid_links_states_ids_and_legacy_tags() {
     rejected(history_only);
 }
 
-fn au_patch() -> AuState {
+fn au_patch() -> PluginState {
     let key = AuKey::new(
         u32::from_be_bytes(*b"aumu"),
         u32::from_be_bytes(*b"test"),
         u32::from_be_bytes(*b"foil"),
     );
-    AuState::new(key, "Test Synth", 65_537, Arc::from([0, 1, 255]))
+    PluginState::new(
+        PluginKey::AudioUnit {
+            component: key,
+            version: 65_537,
+        },
+        "Test Synth",
+        Arc::from([0, 1, 255]),
+    )
 }
 
-fn synth_track(session: &mut Session, unit: AuState) -> (ChannelId, DeviceId) {
+fn synth_track(session: &mut Session, unit: PluginState) -> (ChannelId, DeviceId) {
     let clip = MidiClipInput::new(
         "Performance",
         0,
@@ -415,7 +432,7 @@ fn synth_track(session: &mut Session, unit: AuState) -> (ChannelId, DeviceId) {
         vec![NoteInput::new(0, 60, 0, 960, 90)],
         vec![CcInput::new(0, 64, 240, 127)],
     );
-    let edit = MidiEdit::new_au_track(session, unit, clip);
+    let edit = MidiEdit::new_plugin_track(session, unit, clip);
     session.execute(Command::Midi(edit)).unwrap();
     let channel = session.clips().last().unwrap().channel();
     let device = session
@@ -505,18 +522,22 @@ fn au_instrument_store_working_checkpoint_inactive_branch_and_recovery() {
     };
     assert!(entry(audio).get("instrument").unwrap().is_null());
     assert_eq!(entry(piano)["instrument"], "foil.piano");
+    let PluginKey::AudioUnit {
+        component,
+        version: installed,
+    } = unit.key();
     assert_eq!(
         entry(other_track)["instrument"]["au"],
         serde_json::json!({
             "id": match other_device {
-                DeviceId::AudioUnit(id) => id,
+                DeviceId::Plugin(id) => id,
                 _ => unreachable!(),
             },
-            "component_type": unit.key().component_type,
-            "subtype": unit.key().subtype,
-            "manufacturer": unit.key().manufacturer,
+            "component_type": component.component_type,
+            "subtype": component.subtype,
+            "manufacturer": component.manufacturer,
             "name": unit.name(),
-            "version": unit.version(),
+            "version": installed,
             "state_base64": "AAH/",
         })
     );
@@ -531,8 +552,8 @@ fn au_instrument_store_working_checkpoint_inactive_branch_and_recovery() {
             opened.channel(track).unwrap().instrument(),
             Some(PIANO_NAME)
         );
-        assert!(opened.au_state(device).is_none());
-        assert_eq!(opened.au_state(other_device), Some(&unit));
+        assert!(opened.plugin_state(device).is_none());
+        assert_eq!(opened.plugin_state(other_device), Some(&unit));
         assert_eq!(opened.midi_takes().len(), 1);
         assert_eq!(opened.midi_takes()[0].track(), track);
 
@@ -543,14 +564,14 @@ fn au_instrument_store_working_checkpoint_inactive_branch_and_recovery() {
             Some(device)
         );
         assert_eq!(
-            opened.au_state(device).unwrap().state().as_ref(),
+            opened.plugin_state(device).unwrap().state().as_ref(),
             &[9, 255, 0, 128]
         );
-        assert_eq!(opened.au_state(other_device), Some(&unit));
+        assert_eq!(opened.plugin_state(other_device), Some(&unit));
 
         version(&mut opened, VersionOp::Restore(base));
         assert!(original.matches(&opened));
-        assert_eq!(opened.au_state(device), Some(&unit));
+        assert_eq!(opened.plugin_state(device), Some(&unit));
         opened.execute(Command::Undo).unwrap();
         assert!(changed.matches(&opened));
     }
@@ -599,7 +620,7 @@ fn au_instrument_store_rejects_invalid_metadata_state_and_ids() {
     ));
     let mut invalid = doc.clone();
     invalid["tracks"][0]["instrument"]["au"]["state_base64"] =
-        Value::String("A".repeat(MAX_AU_STATE_BYTES.div_ceil(3) * 4));
+        Value::String("A".repeat(MAX_PLUGIN_STATE_BYTES.div_ceil(3) * 4));
     assert!(matches!(
         open(invalid),
         Err(StorageError::Invalid("invalid Audio Unit state or size"))

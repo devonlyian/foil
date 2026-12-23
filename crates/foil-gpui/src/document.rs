@@ -281,7 +281,7 @@ impl FoilApp {
             None if self
                 .audio
                 .as_ref()
-                .is_some_and(|audio| audio.au_flush_pending()) =>
+                .is_some_and(|audio| audio.plugin_flush_pending()) =>
             {
                 (
                     "project-progress",
@@ -342,13 +342,13 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.after_au_flush(window, cx, move |app, result, window, cx| match result {
+        self.after_plugin_flush(window, cx, move |app, result, window, cx| match result {
             Ok(())
                 if !app.replacing()
                     && app.document.busy.is_none()
                     && !app.refuse_during_recording(cx) =>
             {
-                app.write_after_au_flush(as_new, next, window, cx);
+                app.write_after_plugin_flush(as_new, next, window, cx);
             }
             Ok(()) => {
                 app.document.status = Some(m::SAVE_BLOCKED.into());
@@ -362,7 +362,7 @@ impl FoilApp {
         });
     }
 
-    fn write_after_au_flush(
+    fn write_after_plugin_flush(
         &mut self,
         as_new: bool,
         next: Option<Next>,
@@ -542,8 +542,8 @@ impl FoilApp {
         {
             return;
         }
-        self.after_au_flush(window, cx, move |app, result, window, cx| match result {
-            Ok(()) => app.request_after_au_flush(next, window, cx),
+        self.after_plugin_flush(window, cx, move |app, result, window, cx| match result {
+            Ok(()) => app.request_after_plugin_flush(next, window, cx),
             Err(error) => {
                 app.document.status = Some(error);
                 cx.notify();
@@ -551,7 +551,12 @@ impl FoilApp {
         });
     }
 
-    fn request_after_au_flush(&mut self, next: Next, window: &mut Window, cx: &mut Context<Self>) {
+    fn request_after_plugin_flush(
+        &mut self,
+        next: Next,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.session.dirty() {
             if self.document.autosave.is_some() {
                 self.discard_then(next, window, cx);

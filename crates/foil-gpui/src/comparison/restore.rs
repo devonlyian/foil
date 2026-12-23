@@ -294,7 +294,7 @@ impl FoilApp {
         if self.version_blocked(cx).is_some() {
             return;
         }
-        self.after_au_flush(window, cx, |app, result, window, cx| {
+        self.after_plugin_flush(window, cx, |app, result, window, cx| {
             match result.and_then(|()| app.restore_plan()) {
                 Ok(plan) => {
                     let focus = app.comparison.versions.restore_changes_focus.clone();

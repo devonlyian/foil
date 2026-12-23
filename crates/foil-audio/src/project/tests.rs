@@ -10,7 +10,7 @@ use foil_project::session::{
     editing::{ClipEdit, Edge, Operation, Selection},
     media::{MediaRelink, RelinkAction},
     midi::{CcInput, MidiClipInput, MidiEdit, MidiOp, NoteInput},
-    routing::{AuKey, AuState, RoutingEdit, RoutingOp},
+    routing::{AuKey, PluginKey, PluginState, RoutingEdit, RoutingOp},
     storage::{SaveTarget, read_project, save_project},
 };
 
@@ -517,10 +517,12 @@ pub(crate) fn add_piano(session: &mut Session, clip: MidiClipInput) {
 }
 
 pub(crate) fn add_unavailable_instrument(session: &mut Session) -> ChannelId {
-    let unit = AuState::new(
-        AuKey::new(u32::from_be_bytes(*b"aumu"), u32::MAX, u32::MAX),
+    let unit = PluginState::new(
+        PluginKey::AudioUnit {
+            component: AuKey::new(u32::from_be_bytes(*b"aumu"), u32::MAX, u32::MAX),
+            version: 1,
+        },
         "Unavailable instrument",
-        1,
         Arc::from([]),
     );
     let clip = MidiClipInput::new(
@@ -530,7 +532,7 @@ pub(crate) fn add_unavailable_instrument(session: &mut Session) -> ChannelId {
         vec![NoteInput::new(0, 69, 0, 1440, 100)],
         vec![CcInput::new(0, 64, 0, 127)],
     );
-    let edit = MidiEdit::new_au_track(session, unit, clip);
+    let edit = MidiEdit::new_plugin_track(session, unit, clip);
     session.execute(Command::Midi(edit)).unwrap();
     session.clips().last().unwrap().channel()
 }

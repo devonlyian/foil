@@ -9,8 +9,8 @@ use crate::{
     messages::{self as m, browser as copy},
     theme::{BAR_CAPTION_SIZE, BODY_SIZE, BROWSER_TITLE_SIZE, LABEL_SIZE, palette, unit},
 };
-use foil_audio::au::{Cancellation, ComponentDescription};
-use foil_project::session::{Session, midi::PIANO_NAME};
+use foil_audio::plugin::Cancellation;
+use foil_project::session::{Session, midi::PIANO_NAME, routing::PluginKey};
 use gpui_kit::{
     component::{
         Disableable, Selectable, Sizable,
@@ -330,27 +330,22 @@ impl TabState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct AuKeyId(pub(crate) ComponentDescription, pub(crate) u32);
-
-impl AuKeyId {
-    pub(crate) fn id(self) -> SharedString {
-        let Self(desc, version) = self;
-        format!(
-            "au-{:08x}-{:08x}-{:08x}-{version}",
-            desc.component_type, desc.subtype, desc.manufacturer
-        )
-        .into()
-    }
+pub(crate) fn plugin_id(key: &PluginKey) -> SharedString {
+    let PluginKey::AudioUnit { component, version } = key;
+    format!(
+        "au-{:08x}-{:08x}-{:08x}-{version}",
+        component.component_type, component.subtype, component.manufacturer
+    )
+    .into()
 }
 
-struct AuRequest {
+struct PluginRequest {
     serial: u64,
     cancel: Cancellation,
     _task: Task<()>,
 }
 
-impl Drop for AuRequest {
+impl Drop for PluginRequest {
     fn drop(&mut self) {
         self.cancel.cancel();
     }
@@ -358,7 +353,7 @@ impl Drop for AuRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InstrumentDrag {
-    pub(crate) key: Option<AuKeyId>,
+    pub(crate) key: Option<PluginKey>,
     pub(crate) name: SharedString,
     pub(crate) stamp: (u64, u64),
 }

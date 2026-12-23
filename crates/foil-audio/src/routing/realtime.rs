@@ -13,8 +13,8 @@ use std::{
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
 use crate::{
-    au::ChainWorker,
     instrument::{INSTRUMENT_OVERFLOW, InstrumentEvents, MAX_INSTRUMENT_EVENTS, SourceEvent},
+    plugin::ChainWorker,
 };
 
 use foil_project::session::DeviceId;
@@ -284,7 +284,7 @@ pub(super) struct LiveChain {
     missed: u8,
     fault: Arc<Fault>,
     shutdown: Arc<AtomicBool>,
-    cancel: crate::au::Cancellation,
+    cancel: crate::plugin::Cancellation,
     thread: Option<thread::JoinHandle<()>>,
     editor: Option<thread::JoinHandle<()>>,
     manual: Option<Worker>,
@@ -295,7 +295,7 @@ impl LiveChain {
         mut host: ChainWorker,
         quantum: usize,
         fault: Arc<Fault>,
-        cancel: crate::au::Cancellation,
+        cancel: crate::plugin::Cancellation,
         manual: bool,
     ) -> Result<Self, String> {
         let (mut chain, input, output) = Self::packets(quantum, fault, cancel);
@@ -312,7 +312,7 @@ impl LiveChain {
             let control = Arc::clone(control);
             Some(
                 thread::Builder::new()
-                    .name("foil-au-editor".into())
+                    .name("foil-plugin-editor".into())
                     .spawn(move || {
                         while !stop.load(Acquire) && !status.is_stopped() {
                             if !editor.pump(&status) {
@@ -345,7 +345,7 @@ impl LiveChain {
         } else {
             let stop = Arc::clone(&chain.shutdown);
             let thread = thread::Builder::new()
-                .name("foil-au-chain".into())
+                .name("foil-plugin-chain".into())
                 .spawn(move || {
                     while !stop.load(Acquire) && !worker.status.is_stopped() {
                         if !worker.pump() {
@@ -379,7 +379,7 @@ impl LiveChain {
     fn packets(
         quantum: usize,
         fault: Arc<Fault>,
-        cancel: crate::au::Cancellation,
+        cancel: crate::plugin::Cancellation,
     ) -> (Self, Consumer<Packet>, Producer<Packet>) {
         let (request, input) = RingBuffer::<Packet>::new(SLOTS);
         let (output, response) = RingBuffer::new(SLOTS);
@@ -663,7 +663,7 @@ mod tests {
     const QUANTUM: usize = 4;
 
     fn instrument() -> (DeviceId, LiveChain, Consumer<Packet>, Producer<Packet>) {
-        let device = DeviceId::AudioUnit("00000000-0000-4000-8000-000000000001".parse().unwrap());
+        let device = DeviceId::Plugin("00000000-0000-4000-8000-000000000001".parse().unwrap());
         let fault = Arc::new(Fault::new(
             "Test Instrument".into(),
             Arc::from([device]),

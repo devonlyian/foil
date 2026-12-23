@@ -1,7 +1,7 @@
 use super::{AudioWindow, FoilApp};
 use crate::messages::{Message, Notice, catalog, mixer as m};
 use foil_audio::{
-    AuEditorState, AudioEngine, EffectFailureKind, EffectSlotState, EffectSlotStatus,
+    AudioEngine, EffectFailureKind, EffectSlotState, EffectSlotStatus, PluginEditorState,
 };
 use foil_project::session::{
     Command, DeviceId, Session,
@@ -49,7 +49,7 @@ enum Editor {
 #[derive(Default)]
 pub(super) struct EffectEditors {
     opened: BTreeMap<DeviceId, Editor>,
-    events: Vec<AuEditorState>,
+    events: Vec<PluginEditorState>,
     flush: Option<Flush>,
     open_error: Option<Arc<str>>,
 }
@@ -88,7 +88,7 @@ impl EffectEditors {
             flush.result = if now >= flush.deadline {
                 Some(Err(failure.into()))
             } else if let Some(serial) = flush.serial {
-                match engine.poll_au_editor_flush(serial) {
+                match engine.poll_plugin_editor_flush(serial) {
                     Ok(true) => Some(Ok(())),
                     Err(error) => Some(Err(Notice::detail(failure, error))),
                     Ok(false) => None,
@@ -111,7 +111,7 @@ impl EffectEditors {
             };
         }
         // A clean close or completed flush queues state before acknowledging.
-        self.events.extend(engine.drain_au_state_events());
+        self.events.extend(engine.drain_plugin_state_events());
         for event in &self.events {
             if let Some(editor @ Editor::Opening(_)) = self.opened.get_mut(&event.device) {
                 *editor = Editor::Open;
@@ -135,7 +135,7 @@ impl EffectEditors {
 
     pub(super) fn retain_devices(&mut self, session: &Session) {
         self.opened
-            .retain(|device, _| session.au_state(*device).is_some());
+            .retain(|device, _| session.plugin_state(*device).is_some());
         self.events
             .retain(|event| self.opened.contains_key(&event.device));
     }
@@ -169,8 +169,8 @@ impl Flush {
     fn submit(&mut self, engine: &mut AudioEngine, now: Instant) -> Result<(), Notice> {
         self.serial = Some(
             match self.closing {
-                Some(device) => engine.request_au_editor_close(device),
-                None => engine.request_au_editor_flush(),
+                Some(device) => engine.request_plugin_editor_close(device),
+                None => engine.request_plugin_editor_flush(),
             }
             .map_err(|error| Notice::detail(self.failure(), error))?,
         );
@@ -188,19 +188,19 @@ impl Flush {
 }
 
 impl AudioWindow {
-    pub(crate) fn has_au_editors(&self) -> bool {
+    pub(crate) fn has_plugin_editors(&self) -> bool {
         !self.effects.opened.is_empty()
     }
 
-    pub(crate) fn au_polling(&self) -> bool {
-        self.has_au_editors() || self.au_flush_pending()
+    pub(crate) fn plugin_polling(&self) -> bool {
+        self.has_plugin_editors() || self.plugin_flush_pending()
     }
 
-    pub(crate) fn au_flush_pending(&self) -> bool {
+    pub(crate) fn plugin_flush_pending(&self) -> bool {
         self.effects.flush.is_some()
     }
 
-    pub(crate) fn au_probe_format(&self) -> (u32, u32) {
+    pub(crate) fn plugin_probe_format(&self) -> (u32, u32) {
         let rate_hz = self
             .status
             .actual
@@ -211,19 +211,19 @@ impl AudioWindow {
         (rate_hz, self.status.processing_block_frames.unwrap_or(512))
     }
 
-    pub(crate) fn au_slot(&self, device: DeviceId) -> Option<&EffectSlotStatus> {
+    pub(crate) fn plugin_slot(&self, device: DeviceId) -> Option<&EffectSlotStatus> {
         self.status
             .effect_slots
             .iter()
             .find(|slot| slot.device == device)
     }
 
-    pub(crate) fn au_editor_open(&self, device: DeviceId) -> bool {
+    pub(crate) fn plugin_editor_open(&self, device: DeviceId) -> bool {
         self.effects.opened.contains_key(&device)
     }
 
     #[cfg(test)]
-    pub(crate) fn receive_test_au_event(&mut self, event: AuEditorState) {
+    pub(crate) fn receive_test_plugin_event(&mut self, event: PluginEditorState) {
         self.effects
             .opened
             .entry(event.device)
@@ -233,32 +233,32 @@ impl AudioWindow {
 }
 
 impl FoilApp {
-    pub(crate) fn open_au_editor(&mut self, device: DeviceId, cx: &mut Context<Self>) {
-        if self.session.au_state(device).is_none()
+    pub(crate) fn open_plugin_editor(&mut self, device: DeviceId, cx: &mut Context<Self>) {
+        if self.session.plugin_state(device).is_none()
             || self.replacing()
             || self.refuse_during_recording(cx)
         {
             return;
         }
         let Some(audio) = &mut self.audio else {
-            self.show_au_error(m::NO_EDITOR.into(), cx);
+            self.show_plugin_error(m::NO_EDITOR.into(), cx);
             return;
         };
-        if audio.au_flush_pending()
+        if audio.plugin_flush_pending()
             || matches!(audio.effects.opened.get(&device), Some(Editor::Opening(_)))
         {
             return;
         }
         // The engine prepares the editor instance on the selected output's rate and block.
         if audio.status.selected.is_none() {
-            self.show_au_error(m::EDITOR_NEEDS_OUTPUT.into(), cx);
+            self.show_plugin_error(m::EDITOR_NEEDS_OUTPUT.into(), cx);
             return;
         }
         let Some(engine) = &mut audio.engine else {
-            self.show_au_error(m::NO_EDITOR.into(), cx);
+            self.show_plugin_error(m::NO_EDITOR.into(), cx);
             return;
         };
-        match engine.open_au_editor(device, self.session.revision()) {
+        match engine.open_plugin_editor(device, self.session.revision()) {
             Ok(receipt) => {
                 audio
                     .effects
@@ -269,24 +269,24 @@ impl FoilApp {
                 self.ensure_audio_clock(cx);
                 cx.notify();
             }
-            Err(error) => self.show_au_error(Notice::detail(m::EDITOR_FAILED, error), cx),
+            Err(error) => self.show_plugin_error(Notice::detail(m::EDITOR_FAILED, error), cx),
         }
     }
 
-    pub(crate) fn close_au_editor(
+    pub(crate) fn close_plugin_editor(
         &mut self,
         device: DeviceId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.after_au_close(device, window, cx, |app, result, _, cx| {
+        self.after_plugin_close(device, window, cx, |app, result, _, cx| {
             if let Err(error) = result {
-                app.show_au_error(error, cx);
+                app.show_plugin_error(error, cx);
             }
         });
     }
 
-    pub(crate) fn after_au_close(
+    pub(crate) fn after_plugin_close(
         &mut self,
         device: DeviceId,
         window: &mut Window,
@@ -297,26 +297,26 @@ impl FoilApp {
         if self
             .audio
             .as_ref()
-            .is_some_and(AudioWindow::au_flush_pending)
+            .is_some_and(AudioWindow::plugin_flush_pending)
         {
             completion(self, Err(m::FLUSHING.into()), window, cx);
             return;
         }
-        self.after_au_flush(window, cx, move |app, result, window, cx| {
+        self.after_plugin_flush(window, cx, move |app, result, window, cx| {
             if result.is_err()
                 || !app
                     .audio
                     .as_ref()
-                    .is_some_and(|audio| audio.au_editor_open(device))
+                    .is_some_and(|audio| audio.plugin_editor_open(device))
             {
                 completion(app, result, window, cx);
                 return;
             }
-            app.await_au_editor(Some(device), window, cx, Box::new(completion));
+            app.await_plugin_editor(Some(device), window, cx, Box::new(completion));
         });
     }
 
-    pub(crate) fn retry_au(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn retry_plugin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.refuse_during_recording(cx) {
             return;
         }
@@ -333,12 +333,12 @@ impl FoilApp {
         }
     }
 
-    pub(crate) fn show_au_error(&mut self, notice: Notice, cx: &mut Context<Self>) {
+    pub(crate) fn show_plugin_error(&mut self, notice: Notice, cx: &mut Context<Self>) {
         self.error = Some(notice);
         cx.notify();
     }
 
-    pub(crate) fn after_au_flush(
+    pub(crate) fn after_plugin_flush(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -348,18 +348,22 @@ impl FoilApp {
         if self
             .audio
             .as_ref()
-            .is_some_and(AudioWindow::au_flush_pending)
+            .is_some_and(AudioWindow::plugin_flush_pending)
         {
             return;
         }
-        if !self.audio.as_ref().is_some_and(AudioWindow::has_au_editors) {
+        if !self
+            .audio
+            .as_ref()
+            .is_some_and(AudioWindow::has_plugin_editors)
+        {
             completion(self, Ok(()), window, cx);
             return;
         }
-        self.await_au_editor(None, window, cx, Box::new(completion));
+        self.await_plugin_editor(None, window, cx, Box::new(completion));
     }
 
-    fn await_au_editor(
+    fn await_plugin_editor(
         &mut self,
         closing: Option<DeviceId>,
         window: &mut Window,
@@ -402,12 +406,12 @@ impl FoilApp {
         cx.notify();
     }
 
-    pub(super) fn update_au_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn update_plugin_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if (self.recording_busy() || self.replacing() || self.version_pending())
             && !self
                 .audio
                 .as_ref()
-                .is_some_and(AudioWindow::au_flush_pending)
+                .is_some_and(AudioWindow::plugin_flush_pending)
         {
             return;
         }
@@ -423,7 +427,7 @@ impl FoilApp {
                 || !self
                     .audio
                     .as_ref()
-                    .is_some_and(|audio| audio.au_editor_open(event.device))
+                    .is_some_and(|audio| audio.plugin_editor_open(event.device))
             {
                 continue;
             }
@@ -437,7 +441,7 @@ impl FoilApp {
                 if let Some(flush) = &mut flush
                     && self
                         .session
-                        .au_state(event.device)
+                        .plugin_state(event.device)
                         .is_some_and(|unit| unit.state() != &event.state)
                 {
                     flush.result = Some(Err(m::FLUSH_STALE.into()));
@@ -454,7 +458,7 @@ impl FoilApp {
                 device: event.device,
                 state: event.state,
             };
-            if !self.apply_au_state(
+            if !self.apply_plugin_state(
                 Command::Routing(RoutingEdit::new(&self.session, operation)),
                 window,
                 cx,

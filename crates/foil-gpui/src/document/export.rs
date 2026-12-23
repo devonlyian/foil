@@ -147,7 +147,7 @@ impl FoilApp {
     }
 
     fn confirm_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.after_au_flush(window, cx, |app, result, window, cx| match result {
+        self.after_plugin_flush(window, cx, |app, result, window, cx| match result {
             Ok(()) => app.confirm_export_after_flush(window, cx),
             Err(error) => {
                 if let Some(dialog) = &mut app.document.export.dialog {

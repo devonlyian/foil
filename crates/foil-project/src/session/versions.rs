@@ -229,8 +229,8 @@ impl SongSnapshot {
     pub fn bypassed(&self, channel: ChannelId, device: DeviceId) -> bool {
         self.0.mix.bypassed.contains(&(channel, device))
     }
-    pub fn au_state(&self, device: DeviceId) -> Option<&AuState> {
-        self.0.mix.au_state(device)
+    pub fn plugin_state(&self, device: DeviceId) -> Option<&PluginState> {
+        self.0.mix.plugin_state(device)
     }
     pub fn device_name(&self, device: DeviceId) -> Option<&str> {
         self.0.mix.device_name(device)

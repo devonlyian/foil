@@ -156,16 +156,23 @@ mod tests {
     use super::{Edit, Switch};
     use crate::session::{
         ChannelId, Command, Param, Session,
-        routing::{AuKey, AuState, RoutingEdit, RoutingOp},
+        routing::{AuKey, PluginKey, PluginState, RoutingEdit, RoutingOp},
     };
 
-    fn delay() -> AuState {
+    fn delay() -> PluginState {
         let key = AuKey::new(
             u32::from_be_bytes(*b"aufx"),
             u32::from_be_bytes(*b"dely"),
             u32::from_be_bytes(*b"appl"),
         );
-        AuState::new(key, "Delay", 1, Default::default())
+        PluginState::new(
+            PluginKey::AudioUnit {
+                component: key,
+                version: 1,
+            },
+            "Delay",
+            Default::default(),
+        )
     }
 
     fn route(session: &mut Session, op: RoutingOp) {

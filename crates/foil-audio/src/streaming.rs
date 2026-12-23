@@ -1299,9 +1299,13 @@ impl DiskPump {
             {
                 let generation = request.plan.controls.layout.id;
                 if self.signals.arrangement.load(Acquire) == generation {
+                    // Adding or removing lookahead changes the distance from the
+                    // read head to the audible frame, even on audio-only tracks.
                     let prime = request.routing.is_some()
                         && (!request.plan.instruments.is_empty()
-                            || !cursor.request.plan.instruments.is_empty());
+                            || !cursor.request.plan.instruments.is_empty()
+                            || request.plan.controls.has_built_ins
+                            || cursor.request.plan.controls.has_built_ins);
                     let primed_at = prime.then(|| cursor.audible_at());
                     request.at = primed_at.unwrap_or(cursor.at);
                     let mut candidate = Cursor::new(request);

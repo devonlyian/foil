@@ -4,13 +4,16 @@
 
 use super::{
     EffectWindow,
-    equalizer::{FREQUENCY, GAIN, PLACEMENT, Q, RANGE, SHAPE, SLOPE, STATE, band_parameter},
+    equalizer::{
+        FREQUENCY, GAIN, PLACEMENT, Q, RANGE, SHAPE, SLOPE, STATE, audition_rate_hz,
+        band_parameter, is_linear_phase,
+    },
 };
 use crate::{
     messages::{Locale, effects as m},
     theme::{BODY_SIZE, MONO, Palette, palette, unit},
 };
-use foil_dsp::equalizer::{BANDS, Band, Placement, Shape, response_db};
+use foil_dsp::equalizer::{BANDS, Band, Placement, Shape, analog_db, response_db};
 use foil_project::session::{
     Command, DeviceId, Param,
     effects::{BuiltInEffect, EffectParameter},
@@ -181,6 +184,9 @@ struct Response {
     actual: Band,
     /// With its gain at the end of the dynamic range, for a dynamic band.
     reach: Option<Band>,
+    /// Part of the linear-phase filter, which follows the analog magnitude. Dynamic bands run
+    /// after it without latency.
+    linear: bool,
 }
 
 /// What the curves are computed from.
@@ -217,7 +223,11 @@ impl Curves {
             let selected = inputs.selected == Some(response.band);
             for column in 0..=columns {
                 let hz = frequency_at(column as f64 / columns as f64);
-                let db = response_db(&response.actual, inputs.rate_hz, hz) as f32;
+                let db = if response.linear {
+                    analog_db(&response.actual, hz)
+                } else {
+                    response_db(&response.actual, inputs.rate_hz, hz)
+                } as f32;
                 self.total[column] += db;
                 if selected {
                     self.selected.push(db);
@@ -726,11 +736,8 @@ impl EffectWindow {
                     .or_else(|| app.value(Param::Effect { device, parameter }))
             })
             .unwrap_or_default();
-        let rate_hz = app
-            .audio
-            .as_ref()
-            .and_then(|audio| audio.engine.as_ref())
-            .map_or(48_000, |engine| engine.audition_rate().rate_hz);
+        let rate_hz = audition_rate_hz(app);
+        let linear_phase = is_linear_phase(app, device);
         let inputs = Inputs {
             bands: points
                 .iter()
@@ -742,6 +749,8 @@ impl EffectWindow {
                         ..fixed
                     };
                     let dynamic = point.has_dynamics();
+                    // A bell or shelf without a range stays in the static filter.
+                    let moves = dynamic && point.range != 0.;
                     Response {
                         band: point.band,
                         actual: if dynamic {
@@ -749,7 +758,8 @@ impl EffectWindow {
                         } else {
                             fixed
                         },
-                        reach: (dynamic && point.range != 0.).then(|| moved(point.range)),
+                        reach: moves.then(|| moved(point.range)),
+                        linear: linear_phase && !moves,
                     }
                 })
                 .collect(),

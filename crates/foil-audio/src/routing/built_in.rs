@@ -7,7 +7,7 @@ use std::sync::{
 
 use foil_dsp::dynamics::{Compressor, CompressorSettings, Limiter, TruePeak};
 use foil_dsp::equalizer::{
-    BANDS, Band, CONTROL_FRAMES, DynamicEqualizer, Dynamics, Placement, Shape,
+    BANDS, Band, CONTROL_FRAMES, DynamicEqualizer, Dynamics, LinearPhase, Placement, Shape,
 };
 use foil_project::{
     session::{
@@ -21,7 +21,7 @@ use super::{CurveTable, DeviceCurves, Insert, Processing, TransportClock};
 use crate::EffectMonitor;
 
 /// Parameters ahead of the first band, and in each band.
-const GLOBAL: usize = 1;
+const GLOBAL: usize = 2;
 const BAND_ITEMS: usize = 11;
 /// The bit of [`BuiltIn::dirty`] for the output gain. The bits below it are the bands.
 const GAIN: u32 = 1 << BANDS;
@@ -69,8 +69,56 @@ impl Value {
     }
 }
 
+struct Eq {
+    linear: Option<LinearPhase>,
+    realtime: DynamicEqualizer,
+}
+
+impl Eq {
+    fn new(values: &[Value], processing: Processing) -> Self {
+        let linear = (!processing.direct && values[1].current == 1.).then(|| {
+            let (bands, _) = values[GLOBAL..].as_chunks::<BAND_ITEMS>();
+            let filters = std::array::from_fn(|i| {
+                let values = &bands[i];
+                band(values).filter(|b| !dynamics(values).is_active(b.shape))
+            });
+            LinearPhase::new(processing.rate_hz, filters)
+        });
+        Self {
+            linear,
+            realtime: DynamicEqualizer::new(processing.rate_hz),
+        }
+    }
+
+    fn set_band(&mut self, index: usize, values: &[Value; BAND_ITEMS]) {
+        let mut filter = band(values);
+        let dynamics = dynamics(values);
+        if let Some(linear) = &mut self.linear {
+            let dynamic = filter.is_some_and(|b| dynamics.is_active(b.shape));
+            linear.set_band(index, if dynamic { None } else { filter.take() });
+        }
+        self.realtime.set_band(index, filter, dynamics);
+    }
+
+    fn reset(&mut self) {
+        if let Some(linear) = &mut self.linear {
+            linear.reset();
+        }
+        self.realtime.reset();
+    }
+
+    fn process(&mut self, block: &mut [[f32; 2]], dry: &[[f32; 2]]) {
+        if let Some(linear) = &mut self.linear {
+            linear.process(block);
+            self.realtime.process_with_detector(block, dry);
+        } else {
+            self.realtime.process(block);
+        }
+    }
+}
+
 enum Dsp {
-    Equalizer(Box<DynamicEqualizer>),
+    Equalizer(Box<Eq>),
     Compressor(Compressor),
     Limiter(Box<Limiter>),
 }
@@ -148,7 +196,7 @@ impl BuiltIn {
             .key()
             .built_in()
             .expect("only built-in effects run in the engine");
-        let values = effect
+        let values: Box<[Value]> = effect
             .parameters()
             .map(|parameter| {
                 let value = insert
@@ -169,15 +217,14 @@ impl BuiltIn {
             })
             .collect();
         let dsp = match effect {
-            BuiltInEffect::Equalizer => {
-                Dsp::Equalizer(Box::new(DynamicEqualizer::new(processing.rate_hz)))
-            }
+            BuiltInEffect::Equalizer => Dsp::Equalizer(Box::new(Eq::new(&values, processing))),
             BuiltInEffect::Compressor => Dsp::Compressor(Compressor::new(processing.rate_hz)),
             BuiltInEffect::Limiter => Dsp::Limiter(Box::new(Limiter::new(processing.rate_hz))),
         };
         let latency = match &dsp {
             Dsp::Limiter(limiter) => limiter.latency(),
-            _ => 0,
+            Dsp::Equalizer(eq) => eq.linear.as_ref().map_or(0, LinearPhase::latency),
+            Dsp::Compressor(_) => 0,
         };
         let wet = if insert.bypassed { 0. } else { 1. };
         let (revision, curves) = table.read();
@@ -308,7 +355,7 @@ impl BuiltIn {
         };
         if let Some(monitor) = monitor {
             if let Dsp::Equalizer(eq) = &self.dsp {
-                monitor.record_bands(eq.movements());
+                monitor.record_bands(eq.realtime.movements());
             }
             if reduction > 0. && self.blend.wet > 0. {
                 monitor.record_reduction(reduction);
@@ -438,13 +485,7 @@ impl BuiltIn {
                 let (bands, _) = self.values[GLOBAL..].as_chunks::<BAND_ITEMS>();
                 for (index, values) in bands.iter().enumerate() {
                     if dirty & (1 << index) != 0 {
-                        let dynamics = Dynamics {
-                            range_db: values[7].current,
-                            threshold_db: values[8].current,
-                            attack_ms: values[9].current,
-                            release_ms: values[10].current,
-                        };
-                        equalizer.set_band(index, band(values), dynamics);
+                        equalizer.set_band(index, values);
                     }
                 }
             }
@@ -469,7 +510,7 @@ impl BuiltIn {
             dry[..block.len()].copy_from_slice(block);
         }
         match &mut self.dsp {
-            Dsp::Equalizer(equalizer) => equalizer.process(block),
+            Dsp::Equalizer(equalizer) => equalizer.process(block, &dry[..block.len()]),
             Dsp::Compressor(compressor) => compressor.process(block),
             Dsp::Limiter(limiter) => limiter.process(block),
         }
@@ -489,6 +530,15 @@ impl BuiltIn {
         if !delayed && self.blend.remaining == 0 && self.blend.wet == 0. {
             self.dsp.reset();
         }
+    }
+}
+
+fn dynamics(values: &[Value; BAND_ITEMS]) -> Dynamics {
+    Dynamics {
+        range_db: values[7].current,
+        threshold_db: values[8].current,
+        attack_ms: values[9].current,
+        release_ms: values[10].current,
     }
 }
 
@@ -621,6 +671,31 @@ mod tests {
             )
             .unwrap()
         }
+    }
+
+    #[test]
+    fn direct_monitoring_uses_zero_latency_even_for_a_linear_eq() {
+        let mut device = Device::new();
+        let mut settings = device.insert.unit.own().to_vec();
+        settings[1].1 = 1.;
+        settings[2].1 = 1.;
+        settings[5].1 = 6.;
+        device.insert.unit = device.insert.unit.with_own(settings.into());
+        let mut direct = BuiltIn::new(
+            &device.insert,
+            0,
+            0,
+            Processing::live(RATE, 128, true).direct(),
+            &device.table,
+            &mut 0,
+        )
+        .unwrap();
+        assert_eq!(direct.latency(), 0);
+        let mut impulse = [[0.; 2]; 128];
+        impulse[0] = [1.; 2];
+        play(&mut direct, 0, &mut impulse);
+        assert!(impulse[0][0] > 1.);
+        assert!(impulse[1..].iter().any(|p| p[0].abs() > 0.001));
     }
 
     /// Plays `block` from `sample`, where the song position is the sample less the delay.

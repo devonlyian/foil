@@ -406,6 +406,7 @@ pub(crate) struct RenderLayout {
 
 pub(crate) struct Coefficients {
     plugin_instruments: [u64; 2],
+    pub(crate) has_built_ins: bool,
     automation: Box<[crate::TrackAutomation]>,
     tables: Option<&'static AutomationTables>,
     channels: Arc<ChannelCoefficients>,
@@ -445,6 +446,7 @@ impl Coefficients {
         }
         Self {
             plugin_instruments,
+            has_built_ins: mix.routing.built_ins().next().is_some(),
             channels,
             layout,
             automation: mix.automation.as_slice().into(),

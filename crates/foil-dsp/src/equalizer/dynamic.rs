@@ -1,7 +1,7 @@
 //! Level-dependent gain for bell and shelf bands.
 //!
-//! Each dynamic band listens to the equalizer's input, at its own placement and through a filter
-//! covering the range it changes. Every [`CONTROL_FRAMES`] frames the peak envelope of what has
+//! Each dynamic band listens to the equalizer's input, or a separate detector signal,
+//! at its own placement and through a filter covering the range it changes. Every [`CONTROL_FRAMES`] frames the peak envelope of what has
 //! been heard so far moves the band's gain, so the result does not depend on how the audio is
 //! split into blocks.
 
@@ -191,6 +191,22 @@ impl DynamicEqualizer {
     }
 
     pub fn process(&mut self, block: &mut [[f32; 2]]) {
+        self.run(block, None);
+    }
+
+    /// [`Self::process`], with the detectors hearing `detector` in place of `block`. For a chain
+    /// whose earlier stages have already changed `block`: `detector` is their input, delayed to
+    /// line up with it.
+    ///
+    /// # Panics
+    ///
+    /// If `detector` and `block` differ in length.
+    pub fn process_with_detector(&mut self, block: &mut [[f32; 2]], detector: &[[f32; 2]]) {
+        assert_eq!(block.len(), detector.len());
+        self.run(block, Some(detector));
+    }
+
+    fn run(&mut self, block: &mut [[f32; 2]], mut detector: Option<&[[f32; 2]]>) {
         if self.active == 0 {
             self.equalizer.process(block);
             self.phase = (self.phase + block.len()) % CONTROL_FRAMES;
@@ -205,12 +221,17 @@ impl DynamicEqualizer {
             let (chunk, tail) = rest.split_at_mut(frames);
             // Flush at control boundaries, not at arbitrary callback splits mid-tail.
             let flush = self.phase + frames == CONTROL_FRAMES;
-            // The detectors hear the input before the equalizer replaces it.
+            // Without a separate signal, the detectors hear the input before the equalizer
+            // replaces it.
+            let heard = match &mut detector {
+                Some(detector) => detector.split_off(..frames).expect("lengths match"),
+                None => &*chunk,
+            };
             for (index, state) in self.states.iter_mut().enumerate() {
                 if self.active & (1 << index) != 0
                     && let Some(band) = state.band
                 {
-                    state.detector.listen(band.placement, chunk);
+                    state.detector.listen(band.placement, heard);
                     if flush {
                         state.detector.flush();
                     }

@@ -4,10 +4,12 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use foil_dsp::equalizer::linear_latency;
 use foil_project::session::{
     ChannelId, Command, ImportBatch, Placement, SourceInfo,
     automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
     editing::{ClipEdit, Edge, Operation, Selection},
+    effects::BuiltInEffect,
     media::{MediaRelink, RelinkAction},
     midi::{CcInput, MidiClipInput, MidiEdit, MidiOp, NoteInput},
     routing::{AuKey, PluginKey, PluginState, RoutingEdit, RoutingOp},
@@ -18,6 +20,9 @@ use super::*;
 use crate::{
     AudioEngine, BufferChoice, InputChoice, InputRoute, InputSetup, ManualOutput,
     OutputSelectionError, PlaybackState, TrackInput,
+    plugin::Cancellation,
+    render::RoutedMix,
+    routing::{CurveTable, Processing},
     streaming::{PAGE_COUNT, PAGE_FRAMES},
 };
 
@@ -535,6 +540,53 @@ pub(crate) fn add_unavailable_instrument(session: &mut Session) -> ChannelId {
     let edit = MidiEdit::new_plugin_track(session, unit, clip);
     session.execute(Command::Midi(edit)).unwrap();
     session.clips().last().unwrap().channel()
+}
+
+#[test]
+fn direct_monitoring_hears_a_linear_phase_equalizer_without_latency() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = write_wav(&dir.path().join("source.wav"), RATE_HZ, 64, |_| [0; 2]);
+    let mut session = Session::empty();
+    session
+        .execute(Command::Import(ImportBatch::new(
+            session.origin(),
+            session.revision(),
+            vec![source],
+            Time::ZERO,
+            Placement::SeparateTracks,
+        )))
+        .unwrap();
+    let track = session.clips()[0].channel();
+    let insert = RoutingOp::Insert {
+        channel: track,
+        index: 0,
+        unit: BuiltInEffect::Equalizer.unit(),
+    };
+    session
+        .execute(Command::Routing(RoutingEdit::new(&session, insert)))
+        .unwrap();
+    let phase = BuiltInEffect::Equalizer.parameter(1).unwrap();
+    session
+        .execute(Command::SetEffect {
+            device: session.channel(track).unwrap().inserts()[0],
+            values: vec![(phase, 1.)],
+        })
+        .unwrap();
+    let (_, plan, _) = SessionMix::prepare(&session).unwrap();
+    let routing = &plan.mix.routing;
+
+    let live = Processing::live(RATE_HZ, 512, true);
+    for (processing, latency) in [(live, linear_latency(RATE_HZ) as u64), (live.direct(), 0)] {
+        let graph = RoutedMix::prepare(
+            routing,
+            &CurveTable::new(&routing.curves),
+            processing,
+            &Cancellation::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(graph.latency(), latency);
+    }
 }
 
 #[test]

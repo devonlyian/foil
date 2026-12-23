@@ -2,6 +2,7 @@ mod compressor;
 mod dynamic_bands;
 mod limiter;
 mod parameters;
+mod phase;
 mod spectrum_mode;
 mod window;
 

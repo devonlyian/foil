@@ -435,11 +435,16 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 _ => None,
             };
             match single {
-                Some((parameter, description, after)) => format!(
-                    "{device} · {} {}",
-                    description.name(),
-                    super::adjustment::effect_value(parameter, after, true)
-                ),
+                Some((parameter, description, after)) => {
+                    match super::effects::mode_name(locale, parameter, after) {
+                        Some(mode) => format!("{device} · {mode}"),
+                        None => format!(
+                            "{device} · {} {}",
+                            description.name(),
+                            super::adjustment::effect_value(parameter, after, true)
+                        ),
+                    }
+                }
                 None => sentence!(locale, EFFECT_SETTINGS_EDIT, device),
             }
         }

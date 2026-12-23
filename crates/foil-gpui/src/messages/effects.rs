@@ -27,6 +27,10 @@ catalog! { "equalizer":
     pub(crate) const BAND_PARAMETER = "Band {number} {name}", "밴드 {number} {name}";
     pub(crate) const CHOICE = "{name}: {value}", "{name}: {value}";
     pub(crate) const OUTPUT_GAIN = "Output gain", "출력 게인";
+    pub(crate) const PHASE = "Phase", "위상";
+    pub(crate) const ZERO_LATENCY = "Zero latency", "지연 없음";
+    pub(crate) const LINEAR_PHASE = "Linear phase", "선형 위상";
+    pub(crate) const LATENCY = "Latency", "지연 시간";
     pub(crate) const STATE = "State", "상태";
     pub(crate) const SHAPE = "Shape", "종류";
     pub(crate) const FREQUENCY = "Frequency", "주파수";
@@ -79,11 +83,26 @@ pub(crate) const SLOPES: [Message; 6] =
 /// In the order of the Placement parameter's values.
 pub(crate) const PLACEMENTS: [Message; 5] = [STEREO, LEFT, RIGHT, MID, SIDE];
 
+/// In the order of the Phase parameter's values.
+pub(crate) const PHASES: [Message; 2] = [ZERO_LATENCY, LINEAR_PHASE];
+
+/// The translated name of a value that is a mode rather than a number.
+pub(crate) fn mode_name(
+    locale: Locale,
+    parameter: EffectParameter,
+    value: f32,
+) -> Option<&'static str> {
+    let phase = parameter.effect() == BuiltInEffect::Equalizer
+        && parameter.band().is_none()
+        && parameter.address() == 1;
+    phase.then(|| PHASES[usize::from(value != 0.)].in_locale(locale))
+}
+
 /// A parameter's translated name without its band.
 pub(crate) fn parameter_name(locale: Locale, parameter: EffectParameter) -> String {
     // Each list is in address order.
     let message = match (parameter.effect(), parameter.band()) {
-        (BuiltInEffect::Equalizer, None) => OUTPUT_GAIN,
+        (BuiltInEffect::Equalizer, None) => [OUTPUT_GAIN, PHASE][parameter.address() as usize],
         (BuiltInEffect::Equalizer, Some(_)) => [
             STATE,
             SHAPE,

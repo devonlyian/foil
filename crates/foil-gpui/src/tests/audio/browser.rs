@@ -460,6 +460,7 @@ async fn au_instrument_browser_mix_edits_close_stale_replacement(cx: &mut TestAp
                             channel: other,
                             device: other_device,
                             state: Arc::from(b"new editor settings".as_slice()),
+                            version: None,
                         },
                     );
                     assert!(app.apply_plugin_state(Command::Routing(edit), w, cx));
@@ -597,7 +598,10 @@ async fn real_au_instrument_browser(cx: &mut TestAppContext) {
         .find(|component| {
             let PluginKey::AudioUnit {
                 component: desc, ..
-            } = &component.key;
+            } = &component.key
+            else {
+                return false;
+            };
             desc.component_type.to_be_bytes() == *b"aumu"
                 && match configured.as_deref() {
                     Some(id) => row_id(component).as_str() == id,

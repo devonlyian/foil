@@ -390,6 +390,7 @@ fn au_instrument_render_audition_invalidates_same_named_settings_changes() {
             channel: track,
             device,
             state: Arc::from([1]),
+            version: None,
         },
     );
     session.execute(Command::Routing(edit)).unwrap();

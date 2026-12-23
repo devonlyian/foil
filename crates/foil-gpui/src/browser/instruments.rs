@@ -874,6 +874,7 @@ impl FoilApp {
                         channel,
                         device,
                         state,
+                        version: None,
                     },
                     window,
                     cx,
@@ -1084,10 +1085,12 @@ impl FoilApp {
             _ => copy::INSTRUMENTS.text(cx).into(),
         };
         let metadata: Option<SharedString> = match (entry, selection) {
-            (Some(entry), _) => {
-                let PluginKey::AudioUnit { version, .. } = &entry.key;
-                Some(copy::instrument_version(Locale::get(cx), &entry.maker, *version).into())
-            }
+            (Some(entry), _) => Some(match &entry.key {
+                PluginKey::AudioUnit { version, .. } => {
+                    copy::instrument_version(Locale::get(cx), &entry.maker, *version).into()
+                }
+                PluginKey::Clap { version, .. } => format!("{} · {version}", entry.maker).into(),
+            }),
             (None, Some(None)) => Some(copy::BUILT_IN.text(cx).into()),
             _ => None,
         };

@@ -92,10 +92,12 @@ impl UnitSpec {
     }
 
     fn wire(&self) -> Result<UnitWire, Error> {
-        let PluginKey::AudioUnit { component, version } = self.key;
+        let PluginKey::AudioUnit { component, version } = &self.key else {
+            return Err(Error::Unavailable);
+        };
         Ok(UnitWire {
-            description: component.into(),
-            version,
+            description: (*component).into(),
+            version: *version,
             state: encode_state(&self.state)?,
         })
     }

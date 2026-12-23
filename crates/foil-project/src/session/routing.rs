@@ -7,6 +7,7 @@ pub const MAX_FX_RETURNS: usize = MAX_SOURCE_TRACKS;
 pub const SEND_SILENCE_DB: f32 = -96.;
 // Leave room within the project size limit for Base64 expansion and the rest of the document.
 pub const MAX_PLUGIN_STATE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CLAP_TEXT_BYTES: usize = 255;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
@@ -29,19 +30,39 @@ impl AuKey {
 /// The plug-in a device was made with, in the identity its own format defines.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PluginKey {
-    AudioUnit { component: AuKey, version: u32 },
+    AudioUnit {
+        component: AuKey,
+        version: u32,
+    },
+    Clap {
+        id: Arc<str>,
+        version: Arc<str>,
+        instrument: bool,
+    },
 }
 
 impl PluginKey {
     pub fn is_instrument(&self) -> bool {
         match self {
             Self::AudioUnit { component, .. } => component.component_type.to_be_bytes() == *b"aumu",
+            Self::Clap { instrument, .. } => *instrument,
         }
     }
 
     /// Whether two devices load the same plug-in, so one's settings belong to the other.
+    /// CLAP lets another installed version read the same settings; Audio Units pin theirs.
     pub fn same_plugin(&self, other: &Self) -> bool {
-        self == other
+        match (self, other) {
+            (
+                Self::Clap { id, instrument, .. },
+                Self::Clap {
+                    id: other_id,
+                    instrument: other_instrument,
+                    ..
+                },
+            ) => id == other_id && instrument == other_instrument,
+            _ => self == other,
+        }
     }
 
     pub fn is_valid(&self) -> bool {
@@ -52,6 +73,11 @@ impl PluginKey {
                     b"aufx" | b"aumf" | b"aumu"
                 ) && component.subtype != 0
                     && component.manufacturer != 0
+            }
+            Self::Clap { id, version, .. } => {
+                (1..=MAX_CLAP_TEXT_BYTES).contains(&id.len())
+                    && version.len() <= MAX_CLAP_TEXT_BYTES
+                    && !id.chars().chain(version.chars()).any(char::is_control)
             }
         }
     }
@@ -165,6 +191,8 @@ pub enum RoutingOp {
         channel: ChannelId,
         device: DeviceId,
         state: Arc<[u8]>,
+        /// The CLAP version that wrote `state`. Audio Units keep the one they were made with.
+        version: Option<Arc<str>>,
     },
     SetInstrument {
         channel: ChannelId,
@@ -508,6 +536,7 @@ impl Session {
                 channel,
                 device,
                 state,
+                version: installed,
             } => {
                 let channel_ix = after.channel_index(channel)?;
                 let id = match device {
@@ -522,11 +551,19 @@ impl Session {
                 if self.mix.units[&id].state == state {
                     return Ok(None);
                 }
-                Arc::make_mut(&mut after.mix)
+                let unit = Arc::make_mut(&mut after.mix)
                     .units
                     .get_mut(&id)
-                    .expect("registered plug-in")
-                    .state = state;
+                    .expect("registered plug-in");
+                unit.state = state;
+                if let (PluginKey::Clap { version, .. }, Some(installed)) =
+                    (&mut unit.key, installed)
+                {
+                    *version = installed;
+                    if !unit.key.is_valid() {
+                        return Err(EditError::InvalidPlugin);
+                    }
+                }
                 (channel, Some(device), None)
             }
             RoutingOp::SetInstrument { channel, unit } => {

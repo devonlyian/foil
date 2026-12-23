@@ -23,7 +23,7 @@ pub const EXTENSION: &str = "foil";
 pub const RECOVERY_EXTENSION: &str = "foil-recovery";
 pub const MEDIA_DIR: &str = "media";
 const FORMAT: &str = "foil-project";
-const FORMAT_VERSION: u32 = 7;
+const FORMAT_VERSION: u32 = 8;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const RECORDINGS_DIR: &str = "recordings";
@@ -319,6 +319,10 @@ impl TrackEntry {
         matches!(&self.instrument, Some(Some(InstrumentEntry::AudioUnit(_))))
     }
 
+    fn has_clap(&self) -> bool {
+        matches!(&self.instrument, Some(Some(InstrumentEntry::Clap(_))))
+    }
+
     fn has_automation(&self) -> bool {
         self.gain_automation.is_some() || self.pan_automation.is_some()
     }
@@ -372,6 +376,8 @@ enum InstrumentEntry {
     Piano,
     #[serde(rename = "au")]
     AudioUnit(InstrumentUnitEntry),
+    #[serde(rename = "clap")]
+    Clap(ClapInstrumentEntry),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -386,6 +392,16 @@ struct InstrumentUnitEntry {
     state_base64: EncodedState,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClapInstrumentEntry {
+    id: Uuid,
+    plugin: String,
+    version: String,
+    name: String,
+    state_base64: EncodedState,
+}
+
 impl InstrumentEntry {
     fn capture(song: &SongSnapshot, channel: &Channel) -> Option<Self> {
         let Some(device) = channel.instrument_device() else {
@@ -397,40 +413,68 @@ impl InstrumentEntry {
         let unit = song
             .plugin_state(device)
             .expect("stored plug-in instrument");
-        let PluginKey::AudioUnit { component, version } = unit.key();
-        Some(Self::AudioUnit(InstrumentUnitEntry {
-            id,
-            component_type: component.component_type,
-            subtype: component.subtype,
-            manufacturer: component.manufacturer,
-            name: unit.name().to_owned(),
-            version: *version,
-            state_base64: EncodedState::encode(unit.state()),
-        }))
+        let name = unit.name().to_owned();
+        let state_base64 = EncodedState::encode(unit.state());
+        Some(match unit.key() {
+            PluginKey::AudioUnit { component, version } => Self::AudioUnit(InstrumentUnitEntry {
+                id,
+                component_type: component.component_type,
+                subtype: component.subtype,
+                manufacturer: component.manufacturer,
+                name,
+                version: *version,
+                state_base64,
+            }),
+            PluginKey::Clap {
+                id: plugin,
+                version,
+                ..
+            } => Self::Clap(ClapInstrumentEntry {
+                id,
+                plugin: plugin.as_ref().to_owned(),
+                version: version.as_ref().to_owned(),
+                name,
+                state_base64,
+            }),
+        })
     }
 
     fn restore(self, mix: &mut Mix, ids: &mut HashSet<Uuid>) -> Result<Instrument, StorageError> {
-        let Self::AudioUnit(entry) = self else {
-            return Ok(Instrument::BuiltIn(PIANO_NAME));
+        let (id, key, name, state, invalid) = match self {
+            Self::Piano => return Ok(Instrument::BuiltIn(PIANO_NAME)),
+            Self::AudioUnit(entry) => (
+                entry.id,
+                PluginKey::AudioUnit {
+                    component: AuKey::new(entry.component_type, entry.subtype, entry.manufacturer),
+                    version: entry.version,
+                },
+                entry.name,
+                entry.state_base64,
+                "invalid Audio Unit instrument",
+            ),
+            Self::Clap(entry) => (
+                entry.id,
+                PluginKey::Clap {
+                    id: entry.plugin.into(),
+                    version: entry.version.into(),
+                    instrument: true,
+                },
+                entry.name,
+                entry.state_base64,
+                "invalid CLAP instrument",
+            ),
         };
-        const INVALID: StorageError = StorageError::Invalid("invalid Audio Unit instrument");
-        if !add_id(ids, entry.id) {
-            return Err(INVALID);
+        if !add_id(ids, id) {
+            return Err(StorageError::Invalid(invalid));
         }
-        let unit = PluginState::new(
-            PluginKey::AudioUnit {
-                component: AuKey::new(entry.component_type, entry.subtype, entry.manufacturer),
-                version: entry.version,
-            },
-            entry.name,
-            entry.state_base64.decode()?,
-        );
-        unit.validate_instrument().map_err(|_| INVALID)?;
+        let unit = PluginState::new(key, name, state.decode()?);
+        unit.validate_instrument()
+            .map_err(|_| StorageError::Invalid(invalid))?;
         let slot = Instrument::Plugin {
-            id: entry.id,
+            id,
             name: unit.shared_name(),
         };
-        mix.units.insert(entry.id, unit);
+        mix.units.insert(id, unit);
         Ok(slot)
     }
 }
@@ -1321,6 +1365,15 @@ impl ProjectWire {
         if self.format_version < 7 && self.versions.as_ref().is_some_and(VersionWire::has_merges) {
             return Err(StorageError::Invalid(
                 "legacy project contains branch merges",
+            ));
+        }
+        if self.format_version < 8
+            && (self.tracks.iter().any(TrackEntry::has_clap)
+                || self.fx.as_ref().is_some_and(FxWire::has_clap)
+                || self.versions.as_ref().is_some_and(VersionWire::has_clap))
+        {
+            return Err(StorageError::Invalid(
+                "legacy project contains CLAP plug-ins",
             ));
         }
         if self.format_version == 1 {

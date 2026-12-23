@@ -93,6 +93,7 @@ fn fx_round_trips_in_working_songs_checkpoints_and_recovery() {
             channel: track,
             device: first,
             state: Arc::from([7, 3]),
+            version: None,
         },
     );
     let changed = session.song_snapshot();
@@ -490,6 +491,7 @@ fn au_instrument_store_working_checkpoint_inactive_branch_and_recovery() {
             channel: track,
             device,
             state: Arc::from([9, 255, 0, 128]),
+            version: None,
         },
     );
     let changed = session.song_snapshot();
@@ -525,7 +527,10 @@ fn au_instrument_store_working_checkpoint_inactive_branch_and_recovery() {
     let PluginKey::AudioUnit {
         component,
         version: installed,
-    } = unit.key();
+    } = unit.key()
+    else {
+        panic!("Audio Unit instrument")
+    };
     assert_eq!(
         entry(other_track)["instrument"]["au"],
         serde_json::json!({
@@ -616,14 +621,14 @@ fn au_instrument_store_rejects_invalid_metadata_state_and_ids() {
     invalid["tracks"][0]["instrument"]["au"]["state_base64"] = json!("@");
     assert!(matches!(
         open(invalid),
-        Err(StorageError::Invalid("invalid Audio Unit state or size"))
+        Err(StorageError::Invalid("invalid plug-in state or size"))
     ));
     let mut invalid = doc.clone();
     invalid["tracks"][0]["instrument"]["au"]["state_base64"] =
         Value::String("A".repeat(MAX_PLUGIN_STATE_BYTES.div_ceil(3) * 4));
     assert!(matches!(
         open(invalid),
-        Err(StorageError::Invalid("invalid Audio Unit state or size"))
+        Err(StorageError::Invalid("invalid plug-in state or size"))
     ));
     let mut invalid = doc;
     invalid["tracks"][0]["instrument"]["au"]["bypassed"] = json!(true);
@@ -2387,3 +2392,5 @@ fn a_project_cannot_name_impossible_merges() {
     Arc::make_mut(&mut song.0).merged = [theirs].into();
     rejected(session);
 }
+
+mod clap;

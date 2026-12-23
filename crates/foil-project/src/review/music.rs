@@ -717,10 +717,17 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
                 std::array::from_fn(|ix| {
                     Some(MusicValue::Instrument {
                         name: names[ix].map(|name| match units[ix] {
-                            Some(unit) => {
-                                let PluginKey::AudioUnit { version, .. } = unit.key();
-                                Arc::from(format!("{name} (v{version})"))
-                            }
+                            Some(unit) => match unit.key() {
+                                PluginKey::AudioUnit { version, .. } => {
+                                    Arc::from(format!("{name} (v{version})"))
+                                }
+                                PluginKey::Clap { version, .. } if version.is_empty() => {
+                                    Arc::from(name)
+                                }
+                                PluginKey::Clap { version, .. } => {
+                                    Arc::from(format!("{name} (v{version})"))
+                                }
+                            },
                             None => Arc::from(name),
                         }),
                         state_changed,

@@ -1,7 +1,7 @@
 use super::{
-    AuKeyId, AuRequest, BrowserRow, BrowserTab, FoilApp, Group, GroupName, InsertEffect, Side,
-    Sort, StudioIcon, TabState, browser_breadcrumb, browser_detail, browser_info, browser_row,
-    browser_tree_item, button, column, copy, row,
+    BrowserRow, BrowserTab, FoilApp, Group, GroupName, InsertEffect, PluginRequest, Side, Sort,
+    StudioIcon, TabState, browser_breadcrumb, browser_detail, browser_info, browser_row,
+    browser_tree_item, button, column, copy, plugin_id, row,
 };
 use crate::{
     layout::{BROWSER_INFO_HEIGHT, BROWSER_INSET, BROWSER_ROW_HEIGHT},
@@ -10,11 +10,11 @@ use crate::{
 };
 use foil_audio::{
     EffectFailureKind,
-    au::{self, ChainConfig, ComponentInfo, UnitSpec},
+    plugin::{self, ChainConfig, PluginInfo, UnitSpec},
 };
 use foil_project::session::{
     ChannelId, Command,
-    routing::{AuKey, AuState, RoutingEdit, RoutingOp},
+    routing::{PluginKey, PluginState, RoutingEdit, RoutingOp},
 };
 use gpui_kit::{
     base::TestSupportExt,
@@ -67,7 +67,7 @@ pub(crate) enum EffectDestination {
 
 #[derive(Clone)]
 pub(crate) struct EffectDrag {
-    key: AuKeyId,
+    key: PluginKey,
     name: SharedString,
     stamp: (u64, u64),
 }
@@ -85,7 +85,7 @@ impl Render for EffectDrag {
 }
 
 struct Entry {
-    key: AuKeyId,
+    key: PluginKey,
     id: SharedString,
     name: SharedString,
     manufacturer: SharedString,
@@ -93,15 +93,14 @@ struct Entry {
     search: String,
 }
 
-impl From<ComponentInfo> for Entry {
-    fn from(info: ComponentInfo) -> Self {
-        let key = AuKeyId(info.description, info.version);
+impl From<PluginInfo> for Entry {
+    fn from(info: PluginInfo) -> Self {
         Self {
-            key,
-            id: key.id(),
+            id: plugin_id(&info.key),
+            key: info.key,
             search: info.name.to_lowercase(),
             name: info.name.into(),
-            manufacturer: info.manufacturer_name.into(),
+            manufacturer: info.maker.into(),
             stereo: info.stereo,
         }
     }
@@ -115,18 +114,18 @@ struct ProbeFailure {
 }
 
 struct Probe {
-    key: AuKeyId,
+    key: PluginKey,
     browser_scoped: bool,
-    request: AuRequest,
+    request: PluginRequest,
 }
 
 pub(super) struct Effects {
     serial: u64,
     entries: Vec<Entry>,
     visible: Vec<BrowserRow>,
-    failures: HashMap<AuKeyId, ProbeFailure>,
+    failures: HashMap<PluginKey, ProbeFailure>,
     scanned: bool,
-    scan: Option<AuRequest>,
+    scan: Option<PluginRequest>,
     scan_error: Option<Notice>,
     probe: Option<Probe>,
     types: BTreeSet<u32>,
@@ -136,8 +135,8 @@ pub(super) struct Effects {
     filters_open: bool,
     filter_focus: FocusHandle,
     filter_scroll: ScrollHandle,
-    favorites: HashSet<AuKeyId>,
-    recent: VecDeque<AuKeyId>,
+    favorites: HashSet<PluginKey>,
+    recent: VecDeque<PluginKey>,
     collection: EffectCollection,
 }
 
@@ -175,12 +174,12 @@ impl Effects {
         let keys: HashSet<_> = entries
             .iter()
             .map(|entry| {
-                let description = entry.key.0;
-                types.insert(description.component_type);
+                let PluginKey::AudioUnit { component, .. } = &entry.key;
+                types.insert(component.component_type);
                 vendors
-                    .entry(description.manufacturer)
+                    .entry(component.manufacturer)
                     .or_insert_with(|| entry.manufacturer.clone());
-                entry.key
+                entry.key.clone()
             })
             .collect();
         self.types.retain(|kind| types.contains(kind));
@@ -199,10 +198,10 @@ impl Effects {
     }
 
     fn matches(&self, entry: &Entry, query: &str) -> bool {
-        let description = entry.key.0;
+        let PluginKey::AudioUnit { component, .. } = &entry.key;
         entry.search.contains(query)
-            && (self.types.is_empty() || self.types.contains(&description.component_type))
-            && (self.vendors.is_empty() || self.vendors.contains(&description.manufacturer))
+            && (self.types.is_empty() || self.types.contains(&component.component_type))
+            && (self.vendors.is_empty() || self.vendors.contains(&component.manufacturer))
             && (self.collection != EffectCollection::Favorites
                 || self.favorites.contains(&entry.key))
     }
@@ -232,16 +231,16 @@ impl Effects {
         };
     }
 
-    fn visible_entry(&self, key: AuKeyId) -> Option<&Entry> {
+    fn visible_entry(&self, key: &PluginKey) -> Option<&Entry> {
         self.visible.iter().find_map(|row| match row {
-            BrowserRow::Item { index, .. } if self.entries[*index].key == key => {
+            BrowserRow::Item { index, .. } if self.entries[*index].key == *key => {
                 Some(&self.entries[*index])
             }
             _ => None,
         })
     }
 
-    fn remember_insertion(&mut self, key: AuKeyId) {
+    fn remember_insertion(&mut self, key: PluginKey) {
         self.recent.retain(|old| *old != key);
         self.recent.push_front(key);
         self.recent.truncate(RECENT_LIMIT);
@@ -250,22 +249,22 @@ impl Effects {
 
 impl Entry {
     fn group(&self, sort: Sort) -> Option<Group> {
-        let description = self.key.0;
+        let PluginKey::AudioUnit { component, .. } = &self.key;
         match sort {
             Sort::Vendor => Some(Group {
-                id: format!("browser-group-vendor-{:08x}", description.manufacturer).into(),
+                id: format!("browser-group-vendor-{:08x}", component.manufacturer).into(),
                 name: GroupName::Text(self.manufacturer.clone()),
             }),
             Sort::Type => Some(Group {
-                id: format!("browser-group-type-{:08x}", description.component_type).into(),
-                name: GroupName::Message(effect_type_label(description.component_type)),
+                id: format!("browser-group-type-{:08x}", component.component_type).into(),
+                name: GroupName::Message(effect_type_label(component.component_type)),
             }),
             _ => None,
         }
     }
 
     fn metadata(&self, cx: &App) -> SharedString {
-        let version = self.key.1;
+        let PluginKey::AudioUnit { version, .. } = &self.key;
         format!(
             "{} · {}.{}.{} · {}",
             self.manufacturer,
@@ -357,10 +356,10 @@ impl FoilApp {
         let stamp = self.effect_stamp();
         self.browser.effects.serial += 1;
         let serial = self.browser.effects.serial;
-        let cancel = au::Cancellation::default();
+        let cancel = plugin::Cancellation::default();
         let request = cancel.clone();
         let work = cx.background_spawn(async move {
-            let mut entries: Vec<Entry> = au::enumerate_cancellable(&request)?
+            let mut entries: Vec<Entry> = plugin::enumerate_cancellable(&request)?
                 .into_iter()
                 .map(Entry::from)
                 .collect();
@@ -369,7 +368,7 @@ impl FoilApp {
                     .cmp(&right.search)
                     .then_with(|| left.manufacturer.cmp(&right.manufacturer))
             });
-            Ok::<_, au::Error>(entries)
+            Ok::<_, plugin::Error>(entries)
         });
         let task = cx.spawn_in(window, async move |view, cx| {
             let result = work.await;
@@ -416,7 +415,7 @@ impl FoilApp {
             .ok();
         });
         self.browser.effects.scan_error = None;
-        self.browser.effects.scan = Some(AuRequest {
+        self.browser.effects.scan = Some(PluginRequest {
             serial,
             cancel,
             _task: task,
@@ -456,25 +455,25 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) {
         if self.effect_stamp() == drag.stamp {
-            self.probe_visible_effect(drag.key, destination, window, cx);
+            self.probe_visible_effect(drag.key.clone(), destination, window, cx);
         }
     }
 
     fn probe_visible_effect(
         &mut self,
-        key: AuKeyId,
+        key: PluginKey,
         destination: EffectDestination,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.effects_shown(window) && self.browser.effects.visible_entry(key).is_some() {
+        if self.effects_shown(window) && self.browser.effects.visible_entry(&key).is_some() {
             self.probe_effect(key, destination, window, cx);
         }
     }
 
     fn probe_effect(
         &mut self,
-        key: AuKeyId,
+        key: PluginKey,
         destination: EffectDestination,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -498,7 +497,7 @@ impl FoilApp {
             return;
         };
         let name = entry.name.clone();
-        if self.browser.effects.visible_entry(key).is_some() {
+        if self.browser.effects.visible_entry(&key).is_some() {
             self.browser.tabs[BrowserTab::Effects as usize].selected = Some(entry.id.clone());
         }
         let stamp = self.effect_stamp();
@@ -508,12 +507,14 @@ impl FoilApp {
         let (rate_hz, frames) = self
             .audio
             .as_ref()
-            .map_or((48_000, 512), |audio| audio.au_probe_format());
-        let cancel = au::Cancellation::default();
+            .map_or((48_000, 512), |audio| audio.plugin_probe_format());
+        let cancel = plugin::Cancellation::default();
         let request = cancel.clone();
+        let probed = key.clone();
+        let probing = key.clone();
         let work = cx.background_spawn(async move {
-            let unit = UnitSpec::new(key.0, key.1, Arc::from([]));
-            au::probe_cancellable(&unit, ChainConfig::new(rate_hz, frames, false), &request)
+            let unit = UnitSpec::new(probed, Arc::from([]));
+            plugin::probe_cancellable(&unit, ChainConfig::new(rate_hz, frames, false), &request)
         });
         let task = cx.spawn_in(window, async move |view, cx| {
             let result = work.await;
@@ -556,13 +557,7 @@ impl FoilApp {
                     return;
                 }
                 app.browser.effects.failures.remove(&key);
-                let desc = key.0;
-                let unit = AuState::new(
-                    AuKey::new(desc.component_type, desc.subtype, desc.manufacturer),
-                    name.as_ref(),
-                    key.1,
-                    Arc::from([]),
-                );
+                let unit = PluginState::new(key.clone(), name.as_ref(), Arc::from([]));
                 let op = match destination {
                     EffectDestination::Insert(channel) => {
                         let Some(target) = app.session.channel(channel) else {
@@ -594,9 +589,9 @@ impl FoilApp {
             .ok();
         });
         self.browser.effects.probe = Some(Probe {
-            key,
+            key: probing,
             browser_scoped,
-            request: AuRequest {
+            request: PluginRequest {
                 serial,
                 cancel,
                 _task: task,
@@ -680,12 +675,14 @@ impl FoilApp {
             {
                 continue;
             }
-            let key = entry.key;
+            let key = entry.key.clone();
             let name = format!("{} · {}", entry.name, entry.manufacturer);
             let view = view.clone();
             menu = menu.item(PopupMenuItem::new(name).on_click(move |_, window, cx| {
-                view.update(cx, |app, cx| app.probe_effect(key, destination, window, cx))
-                    .ok();
+                view.update(cx, |app, cx| {
+                    app.probe_effect(key.clone(), destination, window, cx)
+                })
+                .ok();
             }));
         }
         let view = view.clone();
@@ -816,14 +813,14 @@ impl FoilApp {
             .child(self.effects_detail(cx))
     }
 
-    fn effect_status(&self, key: AuKeyId, cx: &App) -> Option<SharedString> {
-        let failure = self.browser.effects.failures.get(&key);
+    fn effect_status(&self, key: &PluginKey, cx: &App) -> Option<SharedString> {
+        let failure = self.browser.effects.failures.get(key);
         let pending = self
             .browser
             .effects
             .probe
             .as_ref()
-            .is_some_and(|probe| probe.key == key);
+            .is_some_and(|probe| probe.key == *key);
         if pending {
             Some(m::PROBING.text(cx).into())
         } else {
@@ -852,7 +849,7 @@ impl FoilApp {
             browser_info(
                 StudioIcon::Effects,
                 entry.name.clone(),
-                std::iter::once(entry.metadata(cx)).chain(self.effect_status(entry.key, cx)),
+                std::iter::once(entry.metadata(cx)).chain(self.effect_status(&entry.key, cx)),
                 cx,
             )
         } else {
@@ -878,7 +875,7 @@ impl FoilApp {
         cx: &App,
     ) -> impl IntoElement + use<> {
         let colors = palette(cx);
-        let key = entry.key;
+        let key = entry.key.clone();
         let id = entry.id.clone();
         let failure = self.browser.effects.failures.get(&key);
         let selected = self.browser.tabs[BrowserTab::Effects as usize]
@@ -902,90 +899,104 @@ impl FoilApp {
             .accessibility_label(format!("{} · {label}", entry.name))
             .tooltip(label)
             .disabled(self.browser.effects.probe.is_some())
-            .dropdown_menu(move |mut menu, _, cx| {
-                let Some(app) = view.upgrade() else {
-                    return menu;
-                };
-                let app = app.read(cx);
-                let channel = app.selected;
-                let favorite = app.browser.effects.favorites.contains(&key);
-                menu = menu
-                    .item(
-                        PopupMenuItem::new(
-                            if favorite {
-                                m::UNFAVORITE_EFFECT
-                            } else {
-                                m::FAVORITE_EFFECT
-                            }
-                            .text(cx),
-                        )
-                        .on_click({
-                            let view = view.clone();
-                            move |_, window, cx| {
-                                view.update(cx, |app, cx| {
-                                    app.toggle_effect_favorite(key, window, cx)
-                                })
-                                .ok();
-                            }
-                        }),
-                    )
-                    .separator();
-                let destinations = [
-                    (EffectDestination::Insert(channel), m::ADD_INSERT),
-                    (EffectDestination::Send(channel), m::ADD_SEND),
-                    (EffectDestination::Return, m::ADD_FX),
-                ];
-                for (destination, label) in destinations {
-                    if !app.allows_effect_destination(destination) {
-                        continue;
-                    }
-                    let view = view.clone();
-                    let label = if destination == EffectDestination::Return {
-                        label.text(cx).to_owned()
-                    } else {
-                        m::panel_title(
-                            app.session
-                                .channel(channel)
-                                .map_or("", |channel| channel.name()),
-                            label.text(cx),
-                        )
+            .dropdown_menu({
+                let key = key.clone();
+                move |mut menu, _, cx| {
+                    let Some(app) = view.upgrade() else {
+                        return menu;
                     };
-                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                        view.update(cx, |app, cx| {
-                            app.probe_visible_effect(key, destination, window, cx)
-                        })
-                        .ok();
-                    }));
-                }
-                if let Some(failure) = app.browser.effects.failures.get(&key) {
-                    let destination = failure.destination;
-                    let retry = view.clone();
-                    menu = menu.item(PopupMenuItem::new(m::RETRY.text(cx)).on_click(
-                        move |_, window, cx| {
-                            retry
-                                .update(cx, |app, cx| {
-                                    app.probe_visible_effect(key, destination, window, cx)
+                    let app = app.read(cx);
+                    let channel = app.selected;
+                    let favorite = app.browser.effects.favorites.contains(&key);
+                    menu = menu
+                        .item(
+                            PopupMenuItem::new(
+                                if favorite {
+                                    m::UNFAVORITE_EFFECT
+                                } else {
+                                    m::FAVORITE_EFFECT
+                                }
+                                .text(cx),
+                            )
+                            .on_click({
+                                let view = view.clone();
+                                let key = key.clone();
+                                move |_, window, cx| {
+                                    view.update(cx, |app, cx| {
+                                        app.toggle_effect_favorite(key.clone(), window, cx)
+                                    })
+                                    .ok();
+                                }
+                            }),
+                        )
+                        .separator();
+                    let destinations = [
+                        (EffectDestination::Insert(channel), m::ADD_INSERT),
+                        (EffectDestination::Send(channel), m::ADD_SEND),
+                        (EffectDestination::Return, m::ADD_FX),
+                    ];
+                    for (destination, label) in destinations {
+                        if !app.allows_effect_destination(destination) {
+                            continue;
+                        }
+                        let view = view.clone();
+                        let key = key.clone();
+                        let label = if destination == EffectDestination::Return {
+                            label.text(cx).to_owned()
+                        } else {
+                            m::panel_title(
+                                app.session
+                                    .channel(channel)
+                                    .map_or("", |channel| channel.name()),
+                                label.text(cx),
+                            )
+                        };
+                        menu =
+                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                view.update(cx, |app, cx| {
+                                    app.probe_visible_effect(key.clone(), destination, window, cx)
                                 })
                                 .ok();
-                        },
-                    ));
-                    let skip = view.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(
-                            if failure.skipped { m::UNSKIP } else { m::SKIP }.text(cx),
-                        )
-                        .on_click(move |_, _, cx| {
-                            skip.update(cx, |app, cx| {
-                                if let Some(saved) = app.browser.effects.failures.get_mut(&key) {
-                                    saved.skipped = !saved.skipped;
-                                }
-                                cx.notify();
-                            })
-                            .ok();
-                        }),
-                    );
+                            }));
+                    }
+                    if let Some(failure) = app.browser.effects.failures.get(&key) {
+                        let destination = failure.destination;
+                        let retry = view.clone();
+                        let retry_key = key.clone();
+                        menu = menu.item(PopupMenuItem::new(m::RETRY.text(cx)).on_click(
+                            move |_, window, cx| {
+                                retry
+                                    .update(cx, |app, cx| {
+                                        app.probe_visible_effect(
+                                            retry_key.clone(),
+                                            destination,
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                                    .ok();
+                            },
+                        ));
+                        let skip = view.clone();
+                        let key = key.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(
+                                if failure.skipped { m::UNSKIP } else { m::SKIP }.text(cx),
+                            )
+                            .on_click(move |_, _, cx| {
+                                skip.update(cx, |app, cx| {
+                                    if let Some(saved) = app.browser.effects.failures.get_mut(&key)
+                                    {
+                                        saved.skipped = !saved.skipped;
+                                    }
+                                    cx.notify();
+                                })
+                                .ok();
+                            }),
+                        );
+                    }
+                    menu
                 }
-                menu
             });
         row()
             .id(id.clone())
@@ -1001,7 +1012,7 @@ impl FoilApp {
                 |element| {
                     element.on_drag(
                         EffectDrag {
-                            key,
+                            key: key.clone(),
                             name: entry.name.clone(),
                             stamp: self.effect_stamp(),
                         },
@@ -1015,10 +1026,11 @@ impl FoilApp {
                     .key_context("FoilBrowserEffect")
                     .on_action({
                         let view = select_view.clone();
+                        let key = key.clone();
                         move |_: &InsertEffect, window, cx| {
                             view.update(cx, |app, cx| {
                                 app.probe_visible_effect(
-                                    key,
+                                    key.clone(),
                                     EffectDestination::Insert(app.selected),
                                     window,
                                     cx,
@@ -1043,7 +1055,7 @@ impl FoilApp {
                                     cx,
                                 )
                                 .when(
-                                    self.effect_status(key, cx).is_some(),
+                                    self.effect_status(&entry.key, cx).is_some(),
                                     |row| {
                                         row.child(
                                             StudioIcon::Alert
@@ -1058,7 +1070,7 @@ impl FoilApp {
                                 select_view
                                     .update(cx, |app, cx| {
                                         if !app.effects_shown(window)
-                                            || app.browser.effects.visible_entry(key).is_none()
+                                            || app.browser.effects.visible_entry(&key).is_none()
                                         {
                                             return;
                                         }
@@ -1068,7 +1080,7 @@ impl FoilApp {
                                             || event.click_count() == 2
                                         {
                                             app.probe_effect(
-                                                key,
+                                                key.clone(),
                                                 EffectDestination::Insert(app.selected),
                                                 window,
                                                 cx,

@@ -361,7 +361,7 @@ impl Prepared {
         let mut prepared = Vec::with_capacity(tracks.len());
         let mut instruments = Vec::new();
         for (track_slot, track) in tracks.iter().enumerate() {
-            if controls.is_au_instrument(track_slot) {
+            if controls.is_plugin_instrument(track_slot) {
                 if instruments.is_empty() {
                     instruments.resize_with(tracks.len(), || None);
                 }
@@ -1468,7 +1468,7 @@ mod tests {
     use foil_project::session::{
         Command, Session,
         midi::{CcInput, MidiClipInput, MidiEdit, NoteInput},
-        routing::{AuKey, AuState},
+        routing::{AuKey, PluginKey, PluginState},
     };
 
     struct Silence;
@@ -1494,15 +1494,17 @@ mod tests {
 
     fn instrument_plan(clips: impl IntoIterator<Item = MidiClipInput>) -> Arc<Prepared> {
         let mut session = Session::empty();
-        let unit = AuState::new(
-            AuKey::new(u32::from_be_bytes(*b"aumu"), 1, 1),
+        let unit = PluginState::new(
+            PluginKey::AudioUnit {
+                component: AuKey::new(u32::from_be_bytes(*b"aumu"), 1, 1),
+                version: 1,
+            },
             "Instrument",
-            1,
             Arc::from([]),
         );
         for clip in clips {
             session
-                .execute(Command::Midi(MidiEdit::new_au_track(
+                .execute(Command::Midi(MidiEdit::new_plugin_track(
                     &session,
                     unit.clone(),
                     clip,

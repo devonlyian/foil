@@ -38,8 +38,8 @@ use crate::{
     },
     resolve_output,
     routing::{
-        AuEditorState, ChainStatus, EditorAction, EditorControl, EditorTag, EffectFailureKind,
-        EffectSlotState, EffectSlotStatus, Fault as FxFault, Processing, RoutingPlan,
+        ChainStatus, EditorAction, EditorControl, EditorTag, EffectFailureKind, EffectSlotState,
+        EffectSlotStatus, Fault as FxFault, PluginEditorState, Processing, RoutingPlan,
         Send as SendRoute,
     },
     streaming::{DiskPipe, DiskPump, Prepared, ReadEnd, ReadRequest, is_prereading, pipes},
@@ -88,7 +88,7 @@ pub struct EngineStatus {
     pub return_ids: Arc<[foil_project::session::ChannelId]>,
     pub effects: Arc<[ChainStatus]>,
     pub effect_slots: Arc<[EffectSlotStatus]>,
-    pub au_editor_sequence: u64,
+    pub plugin_editor_sequence: u64,
     pub effects_latency_frames: u64,
     pub effects_error: Option<Arc<str>>,
     pub monitoring_mode: MonitoringMode,
@@ -255,7 +255,7 @@ impl Arrangement {
         device_frames: u32,
         settings: MonitoringSettings,
         manual: bool,
-        cancel: &crate::au::Cancellation,
+        cancel: &crate::plugin::Cancellation,
     ) -> Result<EffectGraphs, String> {
         let quantum = settings.block(device_frames);
         let routing = self
@@ -288,7 +288,7 @@ impl Arrangement {
         })();
         let mut telemetry = self.fx.lock().unwrap_or_else(|error| error.into_inner());
         if cancel.cancelled() {
-            return Err(crate::au::Error::Cancelled.to_string());
+            return Err(crate::plugin::Error::Cancelled.to_string());
         }
         match result {
             Ok((graphs, exclusions)) => {
@@ -1243,7 +1243,7 @@ struct PrepareEffects {
     device_frames: u32,
     monitoring: MonitoringSettings,
     manual: bool,
-    cancel: crate::au::Cancellation,
+    cancel: crate::plugin::Cancellation,
     result: EffectsResult,
 }
 
@@ -1273,7 +1273,7 @@ struct PrepareSwap {
     rate_hz: u32,
     device_frames: u32,
     manual: bool,
-    cancel: crate::au::Cancellation,
+    cancel: crate::plugin::Cancellation,
 }
 
 impl PrepareSwap {
@@ -1332,7 +1332,7 @@ fn prepare_fx_change(
     device_frames: u32,
     settings: MonitoringSettings,
     manual: bool,
-    cancel: &crate::au::Cancellation,
+    cancel: &crate::plugin::Cancellation,
 ) -> Result<Option<EffectGraphs>, String> {
     if previous.is_some_and(|old| old.controls.layout.id == plan.controls.layout.id) {
         return Ok(None);
@@ -1527,7 +1527,7 @@ impl AudioEngine {
             .instrument_device()
             .map(|device| {
                 session
-                    .au_state(device)
+                    .plugin_state(device)
                     .cloned()
                     .ok_or(AudioError::Plan("Missing instrument state."))
             })
@@ -1847,7 +1847,7 @@ impl AudioEngine {
     /// Schedules the native editor on the current playback instance, without opening audio I/O.
     /// Observe `EffectSlotStatus::editor_open` for acknowledgement. The receipt reports a
     /// definitive open failure or a clean native close. Disconnection alone proves neither.
-    pub fn open_au_editor(
+    pub fn open_plugin_editor(
         &mut self,
         device: foil_project::session::DeviceId,
         revision: u64,
@@ -1881,18 +1881,18 @@ impl AudioEngine {
             revision,
         };
         let (receipt, outcome) = mpsc::channel();
-        self.submit_au_editor(EditorAction::Open(device, tag, receipt))?;
+        self.submit_plugin_editor(EditorAction::Open(device, tag, receipt))?;
         Ok(outcome)
     }
 
-    pub fn close_au_editor(
+    pub fn close_plugin_editor(
         &mut self,
         device: foil_project::session::DeviceId,
     ) -> Result<(), AudioError> {
-        self.submit_au_editor(EditorAction::Close(device, None))
+        self.submit_plugin_editor(EditorAction::Close(device, None))
     }
 
-    fn submit_au_editor(&mut self, action: EditorAction) -> Result<(), AudioError> {
+    fn submit_plugin_editor(&mut self, action: EditorAction) -> Result<(), AudioError> {
         let plan = self.client.request.plan.as_ref().ok_or(AudioError::Empty)?;
         let mut commands = plan
             .editor
@@ -1909,7 +1909,7 @@ impl AudioEngine {
         Ok(())
     }
 
-    pub fn drain_au_state_events(&mut self) -> Vec<AuEditorState> {
+    pub fn drain_plugin_state_events(&mut self) -> Vec<PluginEditorState> {
         let mut events = Vec::new();
         if let Some(plan) = &self.client.request.plan {
             for editor in plan.editors() {
@@ -1920,16 +1920,16 @@ impl AudioEngine {
     }
 
     /// Request a terminal gesture flush; publication must wait for `poll_au_editor_flush`.
-    pub fn request_au_editor_flush(&mut self) -> Result<u64, AudioError> {
-        self.request_au_editor_completion(EditorAction::Flush)
+    pub fn request_plugin_editor_flush(&mut self) -> Result<u64, AudioError> {
+        self.request_plugin_editor_completion(EditorAction::Flush)
     }
 
     /// Close the editor and capture its last gesture. Await with `poll_au_editor_flush`.
-    pub fn request_au_editor_close(&mut self, device: DeviceId) -> Result<u64, AudioError> {
-        self.request_au_editor_completion(|serial| EditorAction::Close(device, Some(serial)))
+    pub fn request_plugin_editor_close(&mut self, device: DeviceId) -> Result<u64, AudioError> {
+        self.request_plugin_editor_completion(|serial| EditorAction::Close(device, Some(serial)))
     }
 
-    fn request_au_editor_completion(
+    fn request_plugin_editor_completion(
         &mut self,
         action: impl FnOnce(u64) -> EditorAction,
     ) -> Result<u64, AudioError> {
@@ -1951,7 +1951,7 @@ impl AudioEngine {
         Ok(serial)
     }
 
-    pub fn poll_au_editor_flush(&self, serial: u64) -> Result<bool, AudioError> {
+    pub fn poll_plugin_editor_flush(&self, serial: u64) -> Result<bool, AudioError> {
         let plan = self.client.request.plan.as_ref().ok_or(AudioError::Empty)?;
         let commands = plan
             .editor
@@ -2554,7 +2554,7 @@ struct IdleEffects {
 struct Preparing {
     epoch: u64,
     layout: u64,
-    cancel: crate::au::Cancellation,
+    cancel: crate::plugin::Cancellation,
 }
 
 impl Drop for Preparing {
@@ -2807,7 +2807,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             || latest.monitoring_mode != self.status.monitoring_mode
             || latest.effects != self.status.effects
             || latest.effect_slots != self.status.effect_slots
-            || latest.au_editor_sequence != self.status.au_editor_sequence
+            || latest.plugin_editor_sequence != self.status.plugin_editor_sequence
             || latest.effects_error != self.status.effects_error
             || latest.recording.id != self.status.recording.id
             || latest.recording.phase != self.status.recording.phase
@@ -3173,12 +3173,12 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         }
     }
 
-    fn preparation(&mut self, epoch: u64, layout: u64) -> crate::au::Cancellation {
+    fn preparation(&mut self, epoch: u64, layout: u64) -> crate::plugin::Cancellation {
         self.preparing
             .get_or_insert_with(|| Preparing {
                 epoch,
                 layout,
-                cancel: crate::au::Cancellation::default(),
+                cancel: crate::plugin::Cancellation::default(),
             })
             .cancel
             .clone()
@@ -3922,7 +3922,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                         .filter(|fault| fault.primary)
                         .find_map(|fault| fault.editor.as_ref()?.last_error())
                 });
-            self.status.au_editor_sequence = telemetry
+            self.status.plugin_editor_sequence = telemetry
                 .chains
                 .iter()
                 .filter_map(|fault| fault.editor.as_ref())
@@ -3959,7 +3959,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             }
         } else {
             self.status.effect_slots = Arc::default();
-            self.status.au_editor_sequence = 0;
+            self.status.plugin_editor_sequence = 0;
             self.status.effects_error = None;
         }
     }
@@ -4487,16 +4487,18 @@ mod tests {
     fn editor_state_sync_also_publishes_routing_values() {
         use foil_project::session::{
             ChannelId, DeviceId,
-            routing::{AuKey, AuState},
+            routing::{AuKey, PluginKey, PluginState},
         };
 
         let mut plan = session(1, 24_000, SourceChannels::Stereo);
-        let device = DeviceId::AudioUnit("00000000-0000-0000-0000-000000000001".parse().unwrap());
+        let device = DeviceId::Plugin("00000000-0000-0000-0000-000000000001".parse().unwrap());
         let state = |bytes: &'static [u8]| {
-            AuState::new(
-                AuKey::new(u32::from_be_bytes(*b"aufx"), 1, 1),
+            PluginState::new(
+                PluginKey::AudioUnit {
+                    component: AuKey::new(u32::from_be_bytes(*b"aufx"), 1, 1),
+                    version: 1,
+                },
                 "Fixture",
-                1,
                 Arc::from(bytes),
             )
         };
@@ -4566,7 +4568,7 @@ mod tests {
     fn au_instrument_editor_state_sync_survives_a_failed_native_mirror() {
         use foil_project::session::{
             DeviceId,
-            routing::{AuKey, AuState},
+            routing::{AuKey, PluginKey, PluginState},
         };
 
         let mut plan = session(1, 24_000, SourceChannels::Stereo);
@@ -4576,12 +4578,14 @@ mod tests {
             clips: Vec::new(),
         });
         plan.mix.tracks.push(TrackMix::default());
-        let device = DeviceId::AudioUnit("b2083cc5-26a5-4d55-aa1c-a5e7925a9853".parse().unwrap());
+        let device = DeviceId::Plugin("b2083cc5-26a5-4d55-aa1c-a5e7925a9853".parse().unwrap());
         let state = |bytes: &'static [u8]| {
-            AuState::new(
-                AuKey::new(u32::from_be_bytes(*b"aumu"), 1, 1),
+            PluginState::new(
+                PluginKey::AudioUnit {
+                    component: AuKey::new(u32::from_be_bytes(*b"aumu"), 1, 1),
+                    version: 1,
+                },
                 "Instrument",
-                1,
                 Arc::from(bytes),
             )
         };
@@ -4637,7 +4641,7 @@ mod tests {
     fn au_instrument_arrangement_swap_and_undo_keep_the_loop_and_unrelated_audio() {
         use foil_project::session::{
             DeviceId,
-            routing::{AuKey, AuState},
+            routing::{AuKey, PluginKey, PluginState},
         };
 
         let initial = session(1, 3, SourceChannels::Stereo);
@@ -4652,15 +4656,17 @@ mod tests {
         with_au.mix.tracks.push(TrackMix::default());
         with_au.mix.tempo_bpm = Some(120);
         with_au.mix.routing.sources = vec![vec![], vec![]];
-        let device = DeviceId::AudioUnit("daae03be-195f-4057-91af-501fb9176623".parse().unwrap());
+        let device = DeviceId::Plugin("daae03be-195f-4057-91af-501fb9176623".parse().unwrap());
         with_au.mix.routing.instruments = vec![
             None,
             Some(crate::routing::Insert {
                 device,
-                unit: AuState::new(
-                    AuKey::new(u32::from_be_bytes(*b"aumu"), 1, 1),
+                unit: PluginState::new(
+                    PluginKey::AudioUnit {
+                        component: AuKey::new(u32::from_be_bytes(*b"aumu"), 1, 1),
+                        version: 1,
+                    },
                     "Unavailable instrument",
-                    1,
                     Arc::from([]),
                 ),
                 bypassed: false,

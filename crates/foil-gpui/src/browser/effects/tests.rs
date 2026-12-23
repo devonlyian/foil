@@ -1,13 +1,16 @@
-use super::{AuKeyId, EFFECT_TYPES, EffectCollection, Effects, Entry, RECENT_LIMIT};
-use foil_audio::au::{ComponentDescription, ComponentInfo};
+use super::{EFFECT_TYPES, EffectCollection, Effects, Entry, RECENT_LIMIT};
+use foil_audio::plugin::PluginInfo;
+use foil_project::session::routing::{AuKey, PluginKey};
 use gpui_kit::{SharedString, TestAppContext};
 
 fn component(kind: u32, subtype: u32, maker: u32, version: u32, name: &str) -> Entry {
-    Entry::from(ComponentInfo {
-        description: ComponentDescription::new(kind, subtype, maker),
+    Entry::from(PluginInfo {
+        key: PluginKey::AudioUnit {
+            component: AuKey::new(kind, subtype, maker),
+            version,
+        },
         name: name.into(),
-        manufacturer_name: format!("Maker {maker}"),
-        version,
+        maker: format!("Maker {maker}"),
         stereo: true,
     })
 }
@@ -40,9 +43,10 @@ fn effect_filters_intersect_search_and_collection_with_or_within_each_facet(
         assert_eq!(matched(&effects), ["Echo"]);
         effects.types.clear();
         effects.collection = EffectCollection::Favorites;
-        effects
-            .favorites
-            .extend([effects.entries[1].key, effects.entries[2].key]);
+        effects.favorites.extend([
+            effects.entries[1].key.clone(),
+            effects.entries[2].key.clone(),
+        ]);
         assert_eq!(matched(&effects), ["Echo Plus"]);
         effects.vendors.clear();
         assert_eq!(matched(&effects), ["Echo Plus", "Other Echo"]);
@@ -58,14 +62,14 @@ fn catalog_replacement_forgets_missing_facets_and_does_not_transfer_versioned_me
         let old = component(effect, 1, 1, 1, "Echo");
         let retained = component(effect, 2, 1, 1, "Echo 2");
         let removed = component(music, 3, 2, 1, "Tape");
-        let removed_key = removed.key;
-        let retain_key = retained.key;
+        let removed_key = removed.key.clone();
+        let retain_key = retained.key.clone();
         let version = component(effect, 1, 1, 2, "Echo");
-        let version_key = version.key;
+        let version_key = version.key.clone();
         let mut effects = Effects::new(cx);
-        effects.favorites.extend([old.key, retain_key, removed_key]);
-        for key in [old.key, retain_key, removed_key] {
-            effects.remember_insertion(key);
+        for key in [&old.key, &retain_key, &removed_key] {
+            effects.favorites.insert(key.clone());
+            effects.remember_insertion(key.clone());
         }
         effects.install_catalog(vec![old, removed, retained]);
         effects.types.extend([effect, music]);
@@ -78,7 +82,7 @@ fn catalog_replacement_forgets_missing_facets_and_does_not_transfer_versioned_me
         assert!(!effects.favorites.contains(&version_key));
         assert_eq!(
             effects.favorites.into_iter().collect::<Vec<_>>(),
-            [retain_key]
+            std::slice::from_ref(&retain_key)
         );
         assert_eq!(effects.recent.into_iter().collect::<Vec<_>>(), [retain_key]);
     });
@@ -91,19 +95,19 @@ fn recent_insertions_move_to_the_front_without_duplicates_and_evict_the_oldest(
     cx.update(|cx| {
         let mut effects = Effects::new(cx);
         let keys = (0..=(RECENT_LIMIT as u32))
-            .map(|subtype| AuKeyId(ComponentDescription::new(EFFECT_TYPES[0], subtype, 1), 1))
+            .map(|subtype| component(EFFECT_TYPES[0], subtype, 1, 1, "Effect").key)
             .collect::<Vec<_>>();
-        for &key in &keys {
-            effects.remember_insertion(key);
+        for key in &keys {
+            effects.remember_insertion(key.clone());
         }
-        effects.remember_insertion(keys[4]);
-        let expected = std::iter::once(keys[4])
+        effects.remember_insertion(keys[4].clone());
+        let expected = std::iter::once(keys[4].clone())
             .chain(
                 keys[1..]
                     .iter()
                     .rev()
-                    .copied()
-                    .filter(|key| *key != keys[4]),
+                    .filter(|key| **key != keys[4])
+                    .cloned(),
             )
             .collect::<Vec<_>>();
         assert_eq!(effects.recent.into_iter().collect::<Vec<_>>(), expected);

@@ -290,7 +290,7 @@ impl FoilApp {
         if self.version_pending() || self.version_composing(cx) {
             return;
         }
-        self.after_au_flush(window, cx, |app, result, window, cx| match result {
+        self.after_plugin_flush(window, cx, |app, result, window, cx| match result {
             Ok(()) => app.submit_version_after_flush(window, cx),
             Err(error) => {
                 if let Some(dialog) = &mut app.comparison.versions.dialog {
@@ -417,7 +417,7 @@ impl FoilApp {
         else {
             return;
         };
-        self.after_au_flush(window, cx, move |app, result, window, cx| {
+        self.after_plugin_flush(window, cx, move |app, result, window, cx| {
             if let Err(error) =
                 result.and_then(|()| app.request_version(VersionOp::Switch(id), window, cx))
             {

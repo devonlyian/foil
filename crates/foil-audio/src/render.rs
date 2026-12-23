@@ -405,7 +405,7 @@ pub(crate) struct RenderLayout {
 }
 
 pub(crate) struct Coefficients {
-    au_instruments: [u64; 2],
+    plugin_instruments: [u64; 2],
     automation: Box<[crate::TrackAutomation]>,
     tables: Option<&'static AutomationTables>,
     channels: Arc<ChannelCoefficients>,
@@ -437,14 +437,14 @@ impl Coefficients {
         mix: &MixState,
         layout: Arc<RenderLayout>,
     ) -> Self {
-        let mut au_instruments = [0; 2];
+        let mut plugin_instruments = [0; 2];
         for (slot, instrument) in mix.routing.instruments.iter().enumerate() {
             if instrument.is_some() {
-                au_instruments[slot / 64] |= 1 << (slot % 64);
+                plugin_instruments[slot / 64] |= 1 << (slot % 64);
             }
         }
         Self {
-            au_instruments,
+            plugin_instruments,
             channels,
             layout,
             automation: mix.automation.as_slice().into(),
@@ -457,8 +457,8 @@ impl Coefficients {
         }
     }
 
-    pub(crate) fn is_au_instrument(&self, slot: usize) -> bool {
-        self.au_instruments[slot / 64] & (1 << (slot % 64)) != 0
+    pub(crate) fn is_plugin_instrument(&self, slot: usize) -> bool {
+        self.plugin_instruments[slot / 64] & (1 << (slot % 64)) != 0
     }
 
     fn automated_axes(&self, slot: usize) -> (bool, bool) {
@@ -1024,7 +1024,7 @@ impl OfflineMix {
             routing: RoutedMix::prepare(
                 &plan.routing,
                 crate::routing::Processing::offline(rate_hz),
-                &crate::au::Cancellation::default(),
+                &crate::plugin::Cancellation::default(),
             )?,
             meter: Box::new(MeterFrame {
                 return_count: plan.routing.returns.len(),
@@ -1183,7 +1183,7 @@ static GRAPH_REAPER: std::sync::LazyLock<Result<std::sync::mpsc::Sender<Retireme
     std::sync::LazyLock::new(|| {
         let (send, receive) = std::sync::mpsc::channel::<Retirement>();
         std::thread::Builder::new()
-            .name("foil-au-reaper".into())
+            .name("foil-plugin-reaper".into())
             .spawn(move || {
                 for work in receive {
                     match work {
@@ -2133,7 +2133,7 @@ impl Renderer {
                             rate_hz: self.rate_hz,
                             len: n,
                             monitor: route.monitor,
-                            instrument: controls.is_au_instrument(slot),
+                            instrument: controls.is_plugin_instrument(slot),
                             generation: midi_generation,
                         },
                         &mut midi_budget,

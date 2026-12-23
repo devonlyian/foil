@@ -37,7 +37,7 @@ use editing::ClipEdit;
 pub use fades::Crossfade;
 use media::MediaRelink;
 use midi::{MidiEdit, MidiPhrase, PIANO_NAME};
-use routing::{AuState, RoutingEdit, SEND_SILENCE_DB, SendMode};
+use routing::{PluginState, RoutingEdit, SEND_SILENCE_DB, SendMode};
 pub use takes::{CompSelection, RecordDelta, RecordedPass, RecordedTrack, Take, TakeId, TakeKind};
 
 pub const SONG: &str = "밤의 편지";
@@ -102,7 +102,7 @@ pub enum DeviceId {
     Plate,
     Tape,
     Limiter,
-    AudioUnit(Uuid),
+    Plugin(Uuid),
 }
 impl DeviceId {
     fn demo_name(self) -> Option<&'static str> {
@@ -113,7 +113,7 @@ impl DeviceId {
             Self::Plate => "Plate",
             Self::Tape => "Tape",
             Self::Limiter => "Limiter",
-            Self::AudioUnit(_) => return None,
+            Self::Plugin(_) => return None,
         })
     }
 }
@@ -126,7 +126,7 @@ pub enum ChangeId {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Instrument {
     BuiltIn(&'static str),
-    AudioUnit { id: Uuid, name: Arc<str> },
+    Plugin { id: Uuid, name: Arc<str> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -184,13 +184,13 @@ impl Channel {
     pub fn instrument(&self) -> Option<&str> {
         Some(match self.instrument.as_ref()? {
             Instrument::BuiltIn(name) => name,
-            Instrument::AudioUnit { name, .. } => name,
+            Instrument::Plugin { name, .. } => name,
         })
     }
 
     pub fn instrument_device(&self) -> Option<DeviceId> {
         match self.instrument {
-            Some(Instrument::AudioUnit { id, .. }) => Some(DeviceId::AudioUnit(id)),
+            Some(Instrument::Plugin { id, .. }) => Some(DeviceId::Plugin(id)),
             _ => None,
         }
     }
@@ -440,7 +440,7 @@ struct Mix {
     solo: BTreeSet<ChannelId>,
     bypassed: BTreeSet<(ChannelId, DeviceId)>,
     eq: BTreeMap<ChangeId, Automation>,
-    units: BTreeMap<Uuid, AuState>,
+    units: BTreeMap<Uuid, PluginState>,
     send_modes: BTreeMap<(ChannelId, ChannelId), SendMode>,
 }
 
@@ -1022,9 +1022,9 @@ pub enum EditError {
     #[error("Choose an existing insert position in this channel.")]
     RoutingIndex,
     #[error("Invalid Audio Unit identity or display name.")]
-    InvalidAudioUnit,
+    InvalidPlugin,
     #[error("The Audio Unit document state exceeds the supported size.")]
-    AudioUnitStateSize,
+    PluginStateSize,
     #[error("The project can contain at most {0} FX returns.")]
     ReturnLimit(usize),
     #[error("Sends must connect an existing source track to an existing FX return.")]

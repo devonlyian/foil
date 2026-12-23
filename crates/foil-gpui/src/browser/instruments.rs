@@ -5,15 +5,12 @@ use std::{
 
 use foil_audio::{
     EffectFailureKind,
-    au::{
-        self, ChainConfig, ChainWorker, ComponentDescription, ComponentInfo, FactoryPreset,
-        UnitSpec,
-    },
+    plugin::{self, ChainConfig, ChainWorker, FactoryPreset, PluginInfo, UnitSpec},
 };
 use foil_project::session::{
     ChannelId, DeviceId,
     midi::{MidiClipInput, MidiEdit, PIANO_NAME},
-    routing::{AuKey, AuState, RoutingOp},
+    routing::{PluginKey, PluginState, RoutingOp},
 };
 use gpui_kit::{
     base::TestSupportExt,
@@ -27,8 +24,8 @@ use gpui_kit::{
 };
 
 use super::{
-    AuKeyId, AuRequest, BrowserTab, FoilApp, InstrumentDrag, Side, StudioIcon, browser_detail,
-    browser_info, browser_row, button, column, copy, row,
+    BrowserTab, FoilApp, InstrumentDrag, PluginRequest, Side, StudioIcon, browser_detail,
+    browser_info, browser_row, button, column, copy, plugin_id, row,
 };
 use crate::{
     layout::{BROWSER_INFO_HEIGHT, BROWSER_INSET, Dock},
@@ -68,14 +65,14 @@ impl Mode {
 
 struct Scan {
     stamp: Stamp,
-    request: AuRequest,
+    request: PluginRequest,
 }
 
 struct Preparation {
     stamp: Stamp,
     name: SharedString,
     stage: Message,
-    request: AuRequest,
+    request: PluginRequest,
 }
 
 struct Failure {
@@ -105,12 +102,12 @@ impl Failure {
 }
 
 pub(super) struct Instruments {
-    pub(super) entries: Vec<ComponentInfo>,
-    pub(super) focus: HashMap<Option<AuKeyId>, FocusHandle>,
+    pub(super) entries: Vec<PluginInfo>,
+    pub(super) focus: HashMap<Option<PluginKey>, FocusHandle>,
     scan: Option<Scan>,
     scanned: bool,
     scan_error: Option<Notice>,
-    failures: HashMap<AuKeyId, Failure>,
+    failures: HashMap<PluginKey, Failure>,
     preparation: Option<Preparation>,
     serial: u64,
     opening: Option<u64>,
@@ -161,7 +158,7 @@ impl Instruments {
         true
     }
 
-    pub(super) fn can_drag(&self, key: Option<AuKeyId>) -> bool {
+    pub(super) fn can_drag(&self, key: Option<&PluginKey>) -> bool {
         self.adding() && !self.busy() && key.is_none_or(|key| !self.blocked(key))
     }
 
@@ -169,8 +166,8 @@ impl Instruments {
         self.opening.is_some() || self.preparation.is_some()
     }
 
-    fn blocked(&self, key: AuKeyId) -> bool {
-        self.failures.get(&key).is_some_and(Failure::blocked)
+    fn blocked(&self, key: &PluginKey) -> bool {
+        self.failures.get(key).is_some_and(Failure::blocked)
     }
 
     fn next_serial(&mut self) -> u64 {
@@ -178,17 +175,17 @@ impl Instruments {
         self.serial
     }
 
-    fn entry(&self, key: AuKeyId) -> Option<&ComponentInfo> {
-        self.entries.iter().find(|entry| entry_key(entry) == key)
+    fn entry(&self, key: &PluginKey) -> Option<&PluginInfo> {
+        self.entries.iter().find(|entry| entry.key == *key)
     }
 
-    fn install(&mut self, entries: Vec<ComponentInfo>, cx: &App) {
+    fn install(&mut self, entries: Vec<PluginInfo>, cx: &App) {
         let mut old = std::mem::take(&mut self.focus);
         let piano = old.remove(&None).expect("built-in instrument focus");
         self.focus = entries
             .iter()
             .map(|entry| {
-                let key = Some(entry_key(entry));
+                let key = Some(entry.key.clone());
                 let focus = old
                     .remove(&key)
                     .unwrap_or_else(|| cx.focus_handle().tab_stop(true));
@@ -206,21 +203,9 @@ impl Instruments {
     }
 }
 
-fn entry_key(entry: &ComponentInfo) -> AuKeyId {
-    AuKeyId(entry.description, entry.version)
-}
-
-fn state_key(state: &AuState) -> AuKeyId {
-    let key = state.key();
-    AuKeyId(
-        ComponentDescription::new(key.component_type, key.subtype, key.manufacturer),
-        state.version(),
-    )
-}
-
 enum InstrumentIntent {
-    Add(AuKeyId, MidiClipInput),
-    Replace(ChannelId, Option<AuKeyId>),
+    Add(PluginKey, MidiClipInput),
+    Replace(ChannelId, Option<PluginKey>),
     ListPresets(ChannelId, DeviceId),
     ApplyPreset(ChannelId, DeviceId, i64),
 }
@@ -258,12 +243,12 @@ enum Prepared {
 impl HostAction {
     fn prepare(
         self,
-        key: AuKeyId,
+        key: PluginKey,
         bytes: Arc<[u8]>,
         config: ChainConfig,
-        cancel: &au::Cancellation,
-    ) -> Result<Prepared, au::Error> {
-        let spec = UnitSpec::new(key.0, key.1, bytes);
+        cancel: &plugin::Cancellation,
+    ) -> Result<Prepared, plugin::Error> {
+        let spec = UnitSpec::new(key.clone(), bytes);
         let mut worker = ChainWorker::prepare_cancellable(&[spec], config, cancel)?;
         let result = match self {
             Self::Capture => Prepared::State(worker.state(0)?),
@@ -272,7 +257,7 @@ impl HostAction {
         };
         worker.close()?;
         if let (Self::Select(_), Prepared::State(bytes)) = (self, &result) {
-            au::probe_cancellable(&UnitSpec::new(key.0, key.1, bytes.clone()), config, cancel)?;
+            plugin::probe_cancellable(&UnitSpec::new(key, bytes.clone()), config, cancel)?;
         }
         Ok(result)
     }
@@ -318,7 +303,7 @@ impl FoilApp {
             && !self
                 .audio
                 .as_ref()
-                .is_some_and(|audio| audio.au_flush_pending())
+                .is_some_and(|audio| audio.plugin_flush_pending())
             && self.instrument_unavailable().is_none()
     }
 
@@ -331,7 +316,7 @@ impl FoilApp {
                 !self
                     .audio
                     .as_ref()
-                    .is_some_and(|audio| audio.au_editor_open(device))
+                    .is_some_and(|audio| audio.plugin_editor_open(device))
             })
     }
 
@@ -408,44 +393,26 @@ impl FoilApp {
             return;
         }
         let serial = state.next_serial();
-        let cancel = au::Cancellation::default();
+        let cancel = plugin::Cancellation::default();
         let request = cancel.clone();
         let work = cx.background_spawn(async move {
-            let entries = au::enumerate_instruments_cancellable(&request)?;
+            let entries = plugin::enumerate_instruments_cancellable(&request)?;
             let mut sorted: Vec<_> = entries
                 .into_iter()
-                .map(|entry| {
-                    (
-                        entry.name.to_lowercase(),
-                        entry.manufacturer_name.to_lowercase(),
-                        entry,
-                    )
-                })
+                .map(|entry| (entry.name.to_lowercase(), entry.maker.to_lowercase(), entry))
                 .collect();
             sorted.sort_unstable_by(
                 |(name, vendor, entry), (other, other_vendor, other_entry)| {
                     name.cmp(other)
                         .then_with(|| vendor.cmp(other_vendor))
-                        .then_with(|| {
-                            entry
-                                .description
-                                .manufacturer
-                                .cmp(&other_entry.description.manufacturer)
-                        })
-                        .then_with(|| {
-                            entry
-                                .description
-                                .subtype
-                                .cmp(&other_entry.description.subtype)
-                        })
-                        .then_with(|| entry.version.cmp(&other_entry.version))
+                        .then_with(|| entry.key.cmp(&other_entry.key))
                 },
             );
             let mut keys = HashSet::new();
-            Ok::<_, au::Error>(
+            Ok::<_, plugin::Error>(
                 sorted
                     .into_iter()
-                    .filter_map(|(_, _, entry)| keys.insert(entry_key(&entry)).then_some(entry))
+                    .filter_map(|(_, _, entry)| keys.insert(entry.key.clone()).then_some(entry))
                     .collect(),
             )
         });
@@ -491,7 +458,7 @@ impl FoilApp {
         state.scan_error = None;
         state.scan = Some(Scan {
             stamp,
-            request: AuRequest {
+            request: PluginRequest {
                 serial,
                 cancel,
                 _task: task,
@@ -542,7 +509,7 @@ impl FoilApp {
             }
             app.browser.instruments.opening = None;
             if let Err(error) = result {
-                app.show_au_error(error, cx);
+                app.show_plugin_error(error, cx);
                 return;
             }
             if !app.instrument_mutation_allowed(cx)
@@ -586,9 +553,9 @@ impl FoilApp {
             cx.notify();
         };
         if let Some(device) = device {
-            self.after_au_close(device, window, cx, opened);
+            self.after_plugin_close(device, window, cx, opened);
         } else {
-            self.after_au_flush(window, cx, opened);
+            self.after_plugin_flush(window, cx, opened);
         }
     }
 
@@ -651,7 +618,7 @@ impl FoilApp {
 
     pub(crate) fn apply_instrument(
         &mut self,
-        key: Option<AuKeyId>,
+        key: Option<PluginKey>,
         at: Option<f64>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -659,8 +626,10 @@ impl FoilApp {
         if !self.instruments_shown(window)
             || !self.instrument_mutation_allowed(cx)
             || self.browser.instruments.busy()
-            || !self.browser.catalogue.instrument_visible(key)
-            || key.is_some_and(|key| self.browser.instruments.blocked(key))
+            || !self.browser.catalogue.instrument_visible(key.as_ref())
+            || key
+                .as_ref()
+                .is_some_and(|key| self.browser.instruments.blocked(key))
         {
             return;
         }
@@ -680,7 +649,8 @@ impl FoilApp {
                         return;
                     }
                 };
-                self.browser.tabs[BrowserTab::Instruments as usize].selected = Some(key.id());
+                self.browser.tabs[BrowserTab::Instruments as usize].selected =
+                    Some(plugin_id(&key));
                 InstrumentIntent::Add(key, clip)
             }
             Mode::Replace(target) if at.is_none() => InstrumentIntent::Replace(target.track, key),
@@ -696,8 +666,10 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if drag.stamp == self.instrument_stamp() && self.browser.instruments.can_drag(drag.key) {
-            self.apply_instrument(drag.key, Some(beat), window, cx);
+        if drag.stamp == self.instrument_stamp()
+            && self.browser.instruments.can_drag(drag.key.as_ref())
+        {
+            self.apply_instrument(drag.key.clone(), Some(beat), window, cx);
         }
     }
 
@@ -705,12 +677,14 @@ impl FoilApp {
         let state = &self.browser.instruments;
         match (intent, &state.mode) {
             (InstrumentIntent::Add(key, _), Mode::Add) => {
-                state.entry(*key).is_some() && !state.blocked(*key)
+                state.entry(key).is_some() && !state.blocked(key)
             }
             (InstrumentIntent::Replace(track, key), Mode::Replace(target)) => {
                 target.track == *track
                     && self.target_matches(target)
-                    && key.is_none_or(|key| state.entry(key).is_some() && !state.blocked(key))
+                    && key
+                        .as_ref()
+                        .is_none_or(|key| state.entry(key).is_some() && !state.blocked(key))
             }
             (
                 InstrumentIntent::ListPresets(track, device)
@@ -722,8 +696,8 @@ impl FoilApp {
                     && self.target_matches(target)
                     && self
                         .session
-                        .au_state(*device)
-                        .is_some_and(|unit| !state.blocked(state_key(unit)))
+                        .plugin_state(*device)
+                        .is_some_and(|unit| !state.blocked(unit.key()))
                     && match intent {
                         InstrumentIntent::ApplyPreset(_, _, number) => {
                             state.preset_focus.contains_key(number)
@@ -749,8 +723,8 @@ impl FoilApp {
             return;
         }
         let state = &self.browser.instruments;
-        let (key, name, bytes, action) = match intent {
-            InstrumentIntent::Replace(track, None) => {
+        let (key, name, bytes, action) = match &intent {
+            &InstrumentIntent::Replace(track, None) => {
                 self.commit_instrument_routing(
                     RoutingOp::SetInstrument {
                         channel: track,
@@ -766,15 +740,15 @@ impl FoilApp {
                     return;
                 };
                 (
-                    key,
+                    key.clone(),
                     SharedString::from(&entry.name),
                     Arc::from([]),
                     HostAction::Capture,
                 )
             }
-            InstrumentIntent::ListPresets(_, device)
-            | InstrumentIntent::ApplyPreset(_, device, _) => {
-                let Some(unit) = self.session.au_state(device) else {
+            &InstrumentIntent::ListPresets(_, device)
+            | &InstrumentIntent::ApplyPreset(_, device, _) => {
+                let Some(unit) = self.session.plugin_state(device) else {
                     return;
                 };
                 let (action, name) =
@@ -789,7 +763,7 @@ impl FoilApp {
                         (HostAction::List, unit.name())
                     };
                 (
-                    state_key(unit),
+                    unit.key().clone(),
                     SharedString::from(name),
                     unit.state().clone(),
                     action,
@@ -804,12 +778,14 @@ impl FoilApp {
         let (rate, frames) = self
             .audio
             .as_ref()
-            .map_or((48_000, 512), |audio| audio.au_probe_format());
+            .map_or((48_000, 512), |audio| audio.plugin_probe_format());
         let config = ChainConfig::new(rate, frames, false);
         let stage = intent.stage();
-        let cancel = au::Cancellation::default();
+        let cancel = plugin::Cancellation::default();
         let request = cancel.clone();
-        let work = cx.background_spawn(async move { action.prepare(key, bytes, config, &request) });
+        let prepared_key = key.clone();
+        let work = cx
+            .background_spawn(async move { action.prepare(prepared_key, bytes, config, &request) });
         let task = cx.spawn_in(window, async move |view, cx| {
             let result = work.await;
             view.update_in(cx, |app, window, cx| {
@@ -858,7 +834,7 @@ impl FoilApp {
             stamp,
             name,
             stage,
-            request: AuRequest {
+            request: PluginRequest {
                 serial,
                 cancel,
                 _task: task,
@@ -870,23 +846,16 @@ impl FoilApp {
     fn accept_instrument(
         &mut self,
         intent: InstrumentIntent,
-        key: AuKeyId,
+        key: PluginKey,
         name: &str,
         result: Prepared,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let document = |state| {
-            AuState::new(
-                AuKey::new(key.0.component_type, key.0.subtype, key.0.manufacturer),
-                name,
-                key.1,
-                state,
-            )
-        };
+        let document = |state| PluginState::new(key, name, state);
         match (intent, result) {
             (InstrumentIntent::Add(_, clip), Prepared::State(state)) => {
-                let edit = MidiEdit::new_au_track(&self.session, document(state), clip);
+                let edit = MidiEdit::new_plugin_track(&self.session, document(state), clip);
                 self.create_midi_edit(edit, window, cx);
             }
             (InstrumentIntent::Replace(channel, Some(_)), Prepared::State(state)) => {
@@ -984,7 +953,7 @@ impl FoilApp {
         cx.notify();
     }
 
-    fn retry_instrument(&mut self, key: AuKeyId, window: &mut Window, cx: &mut Context<Self>) {
+    fn retry_instrument(&mut self, key: PluginKey, window: &mut Window, cx: &mut Context<Self>) {
         if !self.instrument_mutation_allowed(cx) || self.browser.instruments.busy() {
             return;
         }
@@ -1031,9 +1000,11 @@ impl FoilApp {
             }))
     }
 
-    fn instrument_failure(&self, key: AuKeyId, cx: &Context<Self>) -> Option<Div> {
+    fn instrument_failure(&self, key: &PluginKey, cx: &Context<Self>) -> Option<Div> {
         let state = &self.browser.instruments;
-        let failure = state.failures.get(&key)?;
+        let failure = state.failures.get(key)?;
+        let retry_key = key.clone();
+        let skip_key = key.clone();
         let busy = state.busy() || !self.instrument_mutation_allowed(cx);
         Some(
             column()
@@ -1060,7 +1031,9 @@ impl FoilApp {
                             )
                             .disabled(busy)
                             .on_click(cx.listener(
-                                move |app, _, window, cx| app.retry_instrument(key, window, cx),
+                                move |app, _, window, cx| {
+                                    app.retry_instrument(retry_key.clone(), window, cx)
+                                },
                             )),
                         )
                         .when(!failure.skipped, |actions| {
@@ -1074,7 +1047,7 @@ impl FoilApp {
                                 .on_click(cx.listener(
                                     move |app, _, _, cx| {
                                         if let Some(failure) =
-                                            app.browser.instruments.failures.get_mut(&key)
+                                            app.browser.instruments.failures.get_mut(&skip_key)
                                         {
                                             failure.skipped = true;
                                             cx.notify();
@@ -1099,21 +1072,22 @@ impl FoilApp {
 
     pub(super) fn instrument_detail(
         &self,
-        selection: Option<Option<AuKeyId>>,
+        selection: Option<Option<&PluginKey>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = &self.browser.instruments;
-        let entry = selection.flatten().and_then(|key| state.entry(key));
+        let key = selection.flatten();
+        let entry = key.and_then(|key| state.entry(key));
         let title: SharedString = match (entry, selection) {
             (Some(entry), _) => (&entry.name).into(),
             (None, Some(None)) => PIANO_NAME.into(),
             _ => copy::INSTRUMENTS.text(cx).into(),
         };
         let metadata: Option<SharedString> = match (entry, selection) {
-            (Some(entry), _) => Some(
-                copy::instrument_version(Locale::get(cx), &entry.manufacturer_name, entry.version)
-                    .into(),
-            ),
+            (Some(entry), _) => {
+                let PluginKey::AudioUnit { version, .. } = &entry.key;
+                Some(copy::instrument_version(Locale::get(cx), &entry.maker, *version).into())
+            }
             (None, Some(None)) => Some(copy::BUILT_IN.text(cx).into()),
             _ => None,
         };
@@ -1129,9 +1103,9 @@ impl FoilApp {
         let allowed = selection.is_some()
             && !state.busy()
             && self.instrument_mutation_allowed(cx)
-            && selection
-                .flatten()
-                .is_none_or(|key| entry.is_some() && !state.blocked(key));
+            && key.is_none_or(|key| entry.is_some() && !state.blocked(key));
+        let failure = key.and_then(|key| self.instrument_failure(key, cx));
+        let choice = selection.map(Option::<&_>::cloned);
         let scan_status: Option<SharedString> = if state.scan.is_some() {
             Some(copy::SCANNING_INSTRUMENTS.text(cx).into())
         } else if let Some(error) = &state.scan_error {
@@ -1164,7 +1138,7 @@ impl FoilApp {
                             .when(target.is_some(), Button::primary)
                             .disabled(!allowed)
                             .on_click(cx.listener(move |app, _, window, cx| {
-                                if let Some(key) = selection {
+                                if let Some(key) = choice.clone() {
                                     app.apply_instrument(key, None, window, cx);
                                 }
                             })),
@@ -1189,12 +1163,7 @@ impl FoilApp {
             .when_some(self.instrument_work_status(cx), |panel, status| {
                 panel.child(div().child(status))
             })
-            .when_some(
-                selection
-                    .flatten()
-                    .and_then(|key| self.instrument_failure(key, cx)),
-                |panel, failure| panel.child(failure),
-            )
+            .when_some(failure, |panel, failure| panel.child(failure))
             .when_some(scan_status, |panel, status| {
                 panel.child(div().text_color(palette(cx).secondary).child(status))
             })
@@ -1219,8 +1188,8 @@ impl FoilApp {
         );
         let key = target
             .device
-            .and_then(|device| self.session.au_state(device))
-            .map(state_key);
+            .and_then(|device| self.session.plugin_state(device))
+            .map(|unit| unit.key().clone());
         let weak = cx.weak_entity();
         let count = state.presets.as_ref().map_or(0, Vec::len);
         let list = uniform_list("browser-factory-presets", count, move |range, _, cx| {
@@ -1288,7 +1257,7 @@ impl FoilApp {
         let scroll = state.preset_scroll.0.borrow().base_handle.clone();
         let allowed = !state.busy()
             && self.instrument_mutation_allowed(cx)
-            && key.is_some_and(|key| !state.blocked(key));
+            && key.as_ref().is_some_and(|key| !state.blocked(key));
         column()
             .flex_1()
             .min_h_0()
@@ -1327,7 +1296,8 @@ impl FoilApp {
                         panel.child(div().child(status))
                     })
                     .when_some(
-                        key.and_then(|key| self.instrument_failure(key, cx)),
+                        key.as_ref()
+                            .and_then(|key| self.instrument_failure(key, cx)),
                         |panel, failure| panel.child(failure),
                     )
                     .when(state.presets.as_ref().is_some_and(Vec::is_empty), |panel| {

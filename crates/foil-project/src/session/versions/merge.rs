@@ -740,14 +740,14 @@ fn copy_track(
     let from = &source.mix;
     let mix = Arc::make_mut(&mut draft.mix);
     let mut copy_unit = |device| {
-        let DeviceId::AudioUnit(unit) = device else {
+        let DeviceId::Plugin(unit) = device else {
             return device;
         };
         let new = routing::next_id(&draft.channels, mix);
         if let Some(state) = from.units.get(&unit) {
             mix.units.insert(new, state.clone());
         }
-        let new = DeviceId::AudioUnit(new);
+        let new = DeviceId::Plugin(new);
         if from.bypassed.contains(&(old.id, device)) {
             mix.bypassed.insert((id, new));
         }
@@ -756,8 +756,8 @@ fn copy_track(
     channel.name = name;
     channel.inserts = old.inserts.iter().copied().map(&mut copy_unit).collect();
     channel.instrument = old.instrument.clone().map(|instrument| match instrument {
-        Instrument::AudioUnit { id, name } => match copy_unit(DeviceId::AudioUnit(id)) {
-            DeviceId::AudioUnit(id) => Instrument::AudioUnit { id, name },
+        Instrument::Plugin { id, name } => match copy_unit(DeviceId::Plugin(id)) {
+            DeviceId::Plugin(id) => Instrument::Plugin { id, name },
             _ => unreachable!("an Audio Unit stays one"),
         },
         built_in => built_in,

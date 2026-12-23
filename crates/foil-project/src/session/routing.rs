@@ -6,9 +6,9 @@ pub const MAX_FX_RETURNS: usize = MAX_SOURCE_TRACKS;
 /// The finite stored endpoint of an FX send. This value represents silence, not −96 dB of gain.
 pub const SEND_SILENCE_DB: f32 = -96.;
 // Leave room within the project size limit for Base64 expansion and the rest of the document.
-pub const MAX_AU_STATE_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_PLUGIN_STATE_BYTES: usize = 32 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub struct AuKey {
     pub component_type: u32,
@@ -26,26 +26,55 @@ impl AuKey {
     }
 }
 
+/// The plug-in a device was made with, in the identity its own format defines.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PluginKey {
+    AudioUnit { component: AuKey, version: u32 },
+}
+
+impl PluginKey {
+    pub fn is_instrument(&self) -> bool {
+        match self {
+            Self::AudioUnit { component, .. } => component.component_type.to_be_bytes() == *b"aumu",
+        }
+    }
+
+    /// Whether two devices load the same plug-in, so one's settings belong to the other.
+    pub fn same_plugin(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::AudioUnit { component, .. } => {
+                matches!(
+                    &component.component_type.to_be_bytes(),
+                    b"aufx" | b"aumf" | b"aumu"
+                ) && component.subtype != 0
+                    && component.manufacturer != 0
+            }
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
-pub struct AuState {
-    key: AuKey,
+pub struct PluginState {
+    key: PluginKey,
     name: Arc<str>,
-    version: u32,
     state: Arc<[u8]>,
 }
 
-impl AuState {
-    pub fn new(key: AuKey, name: impl Into<Arc<str>>, version: u32, state: Arc<[u8]>) -> Self {
+impl PluginState {
+    pub fn new(key: PluginKey, name: impl Into<Arc<str>>, state: Arc<[u8]>) -> Self {
         Self {
             key,
             name: name.into(),
-            version,
             state,
         }
     }
 
-    pub const fn key(&self) -> AuKey {
-        self.key
+    pub const fn key(&self) -> &PluginKey {
+        &self.key
     }
 
     pub fn name(&self) -> &str {
@@ -56,50 +85,44 @@ impl AuState {
         Arc::clone(&self.name)
     }
 
-    pub const fn version(&self) -> u32 {
-        self.version
-    }
-
     pub const fn state(&self) -> &Arc<[u8]> {
         &self.state
     }
 
     pub(super) fn validate(&self) -> Result<(), EditError> {
-        if !matches!(&self.key.component_type.to_be_bytes(), b"aufx" | b"aumf") {
-            return Err(EditError::InvalidAudioUnit);
+        if self.key.is_instrument() {
+            return Err(EditError::InvalidPlugin);
         }
         self.validate_common()
     }
 
     pub(super) fn validate_instrument(&self) -> Result<(), EditError> {
-        if self.key.component_type.to_be_bytes() != *b"aumu" {
-            return Err(EditError::InvalidAudioUnit);
+        if !self.key.is_instrument() {
+            return Err(EditError::InvalidPlugin);
         }
         self.validate_common()
     }
 
     fn validate_common(&self) -> Result<(), EditError> {
-        if self.key.subtype == 0 || self.key.manufacturer == 0 || !versions::valid_name(self.name())
-        {
-            return Err(EditError::InvalidAudioUnit);
+        if !self.key.is_valid() || !versions::valid_name(self.name()) {
+            return Err(EditError::InvalidPlugin);
         }
         validate_state(&self.state)
     }
 }
 
-impl fmt::Debug for AuState {
+impl fmt::Debug for PluginState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AuState")
+        f.debug_struct("PluginState")
             .field("key", &self.key)
             .field("name", &self.name)
-            .field("version", &self.version)
             .finish_non_exhaustive()
     }
 }
 
 fn validate_state(state: &[u8]) -> Result<(), EditError> {
-    if state.len() > MAX_AU_STATE_BYTES {
-        return Err(EditError::AudioUnitStateSize);
+    if state.len() > MAX_PLUGIN_STATE_BYTES {
+        return Err(EditError::PluginStateSize);
     }
     Ok(())
 }
@@ -127,7 +150,7 @@ pub enum RoutingOp {
     Insert {
         channel: ChannelId,
         index: usize,
-        unit: AuState,
+        unit: PluginState,
     },
     Remove {
         channel: ChannelId,
@@ -145,11 +168,11 @@ pub enum RoutingOp {
     },
     SetInstrument {
         channel: ChannelId,
-        unit: Option<AuState>,
+        unit: Option<PluginState>,
     },
     AddReturn {
         source: Option<ChannelId>,
-        unit: AuState,
+        unit: PluginState,
     },
     RemoveReturn(ChannelId),
     Connect {
@@ -285,8 +308,8 @@ impl RoutingDelta {
 }
 
 impl Mix {
-    pub(super) fn au_state(&self, device: DeviceId) -> Option<&AuState> {
-        let DeviceId::AudioUnit(id) = device else {
+    pub(super) fn plugin_state(&self, device: DeviceId) -> Option<&PluginState> {
+        let DeviceId::Plugin(id) = device else {
             return None;
         };
         self.units.get(&id)
@@ -295,7 +318,7 @@ impl Mix {
     pub(super) fn device_name(&self, device: DeviceId) -> Option<&str> {
         device
             .demo_name()
-            .or_else(|| self.au_state(device).map(AuState::name))
+            .or_else(|| self.plugin_state(device).map(PluginState::name))
     }
 
     pub(super) fn send_mode(&self, source: ChannelId, target: ChannelId) -> Option<SendMode> {
@@ -361,7 +384,7 @@ impl RoutingState {
         channel_ix: usize,
         device: DeviceId,
     ) -> Result<(usize, Uuid), EditError> {
-        let DeviceId::AudioUnit(id) = device else {
+        let DeviceId::Plugin(id) = device else {
             return Err(EditError::RoutingDevice);
         };
         let index = self.channels[channel_ix]
@@ -387,9 +410,9 @@ impl RoutingState {
         self.source_index(source)
     }
 
-    fn insert(&mut self, channel_ix: usize, index: usize, unit: AuState) -> DeviceId {
+    fn insert(&mut self, channel_ix: usize, index: usize, unit: PluginState) -> DeviceId {
         let id = next_id(&self.channels, &self.mix);
-        let device = DeviceId::AudioUnit(id);
+        let device = DeviceId::Plugin(id);
         let channel = &mut Arc::make_mut(&mut self.channels)[channel_ix];
         let mut inserts = channel.inserts.to_vec();
         inserts.insert(index, device);
@@ -406,8 +429,8 @@ impl RoutingState {
 }
 
 impl Session {
-    pub fn au_state(&self, device: DeviceId) -> Option<&AuState> {
-        self.mix.au_state(device)
+    pub fn plugin_state(&self, device: DeviceId) -> Option<&PluginState> {
+        self.mix.plugin_state(device)
     }
 
     pub fn device_name(&self, device: DeviceId) -> Option<&str> {
@@ -488,7 +511,7 @@ impl Session {
             } => {
                 let channel_ix = after.channel_index(channel)?;
                 let id = match device {
-                    DeviceId::AudioUnit(id)
+                    DeviceId::Plugin(id)
                         if self.channels[channel_ix].instrument_device() == Some(device) =>
                     {
                         id
@@ -502,7 +525,7 @@ impl Session {
                 Arc::make_mut(&mut after.mix)
                     .units
                     .get_mut(&id)
-                    .expect("registered Audio Unit")
+                    .expect("registered plug-in")
                     .state = state;
                 (channel, Some(device), None)
             }
@@ -516,26 +539,22 @@ impl Session {
                 let instrument = if let Some(unit) = unit {
                     unit.validate_instrument()?;
                     if previous
-                        .and_then(|device| self.au_state(device))
-                        .is_some_and(|old| {
-                            old.key == unit.key
-                                && old.version == unit.version
-                                && old.state == unit.state
-                        })
+                        .and_then(|device| self.plugin_state(device))
+                        .is_some_and(|old| old.key == unit.key && old.state == unit.state)
                     {
                         return Ok(None);
                     }
                     let id = next_id(&after.channels, &after.mix);
                     let name = unit.shared_name();
                     Arc::make_mut(&mut after.mix).units.insert(id, unit);
-                    Instrument::AudioUnit { id, name }
+                    Instrument::Plugin { id, name }
                 } else {
                     if matches!(row.instrument, Some(Instrument::BuiltIn(PIANO_NAME))) {
                         return Ok(None);
                     }
                     Instrument::BuiltIn(PIANO_NAME)
                 };
-                if let Some(DeviceId::AudioUnit(id)) = previous {
+                if let Some(DeviceId::Plugin(id)) = previous {
                     Arc::make_mut(&mut after.mix).units.remove(&id);
                 }
                 let row = &mut Arc::make_mut(&mut after.channels)[channel_ix];
@@ -573,7 +592,7 @@ impl Session {
                 let removed = channels.remove(index);
                 let mix = Arc::make_mut(&mut after.mix);
                 for device in removed.inserts.iter().copied() {
-                    if let DeviceId::AudioUnit(id) = device {
+                    if let DeviceId::Plugin(id) = device {
                         mix.units.remove(&id);
                     }
                     mix.bypassed.remove(&(channel, device));

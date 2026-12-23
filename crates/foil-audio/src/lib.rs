@@ -1,6 +1,5 @@
 //! Disk-streamed stereo playback, mixing, offline WAV export, and output device control.
 
-pub mod au;
 mod audition;
 #[cfg(feature = "test-support")]
 mod callback_allocator;
@@ -10,6 +9,7 @@ mod export;
 mod instrument;
 mod midi;
 mod piano;
+pub mod plugin;
 mod preview;
 mod project;
 mod range_render;
@@ -53,7 +53,7 @@ pub use recording::{
 };
 pub use render::{MeterBallistics, MeterFrame, MeterReading, MeterSide, peak_db};
 pub use routing::{
-    AuEditorState, ChainStatus, EffectFailureKind, EffectSlotState, EffectSlotStatus,
+    ChainStatus, EffectFailureKind, EffectSlotState, EffectSlotStatus, PluginEditorState,
 };
 
 pub use foil_project::time::TICKS_PER_SECOND;

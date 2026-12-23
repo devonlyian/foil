@@ -200,7 +200,10 @@ impl FoilApp {
                 true,
             );
         }
-        let slot = self.audio.as_ref().and_then(|audio| audio.au_slot(device));
+        let slot = self
+            .audio
+            .as_ref()
+            .and_then(|audio| audio.plugin_slot(device));
         let (summary, failed) = match slot.map(|slot| slot.state) {
             Some(EffectSlotState::Preparing) => (m::PREPARING, false),
             Some(EffectSlotState::Prepared) => (m::PREPARED, false),
@@ -272,7 +275,7 @@ impl FoilApp {
                     && !app.composing(cx)
                     && !app.typing(window, cx)
                 {
-                    app.open_au_editor(device, cx);
+                    app.open_plugin_editor(device, cx);
                 }
             }))
             .child(
@@ -333,7 +336,7 @@ impl FoilApp {
             let open = self
                 .audio
                 .as_ref()
-                .is_some_and(|audio| audio.au_editor_open(device));
+                .is_some_and(|audio| audio.plugin_editor_open(device));
             let editor = if open {
                 (m::CLOSE_EDITOR, CloseEditor(device))
             } else {
@@ -375,8 +378,8 @@ impl FoilApp {
                                 return;
                             }
                             match command {
-                                OpenEditor(device) => app.open_au_editor(device, cx),
-                                CloseEditor(device) => app.close_au_editor(device, window, cx),
+                                OpenEditor(device) => app.open_plugin_editor(device, cx),
+                                CloseEditor(device) => app.close_plugin_editor(device, window, cx),
                                 Presets | Replace => {
                                     app.choose_instrument(
                                         track,
@@ -386,7 +389,7 @@ impl FoilApp {
                                         cx,
                                     );
                                 }
-                                Retry => app.retry_au(window, cx),
+                                Retry => app.retry_plugin(window, cx),
                             }
                         })
                         .ok();
@@ -397,7 +400,7 @@ impl FoilApp {
         menu
     }
 
-    pub(super) fn au_insert_row(
+    pub(super) fn plugin_insert_row(
         &self,
         site: DeviceSite,
         channel: &Channel,
@@ -429,7 +432,7 @@ impl FoilApp {
             .when(site != DeviceSite::Strip, |row| row.flex_none())
             .on_action(cx.listener(move |app, _: &OpenAuSlot, window, cx| {
                 if !app.composing(cx) && !app.typing(window, cx) {
-                    app.open_au_editor(device, cx);
+                    app.open_plugin_editor(device, cx);
                 }
             }))
             .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
@@ -460,7 +463,7 @@ impl FoilApp {
                 window,
                 cx,
             ))
-            .child(self.au_insert_menu(site, channel, device, cx));
+            .child(self.plugin_insert_menu(site, channel, device, cx));
         if site != DeviceSite::Strip {
             content = content.child(self.bypass_button(site, channel, device, cx));
         }
@@ -486,7 +489,7 @@ impl FoilApp {
         );
     }
 
-    fn au_insert_menu(
+    fn plugin_insert_menu(
         &self,
         site: DeviceSite,
         channel: &Channel,
@@ -501,7 +504,10 @@ impl FoilApp {
             .session
             .device_name(device)
             .unwrap_or_else(|| m::MISSING_DEVICE.text(cx));
-        let slot = self.audio.as_ref().and_then(|audio| audio.au_slot(device));
+        let slot = self
+            .audio
+            .as_ref()
+            .and_then(|audio| audio.plugin_slot(device));
         let engine_available = self
             .audio
             .as_ref()
@@ -584,20 +590,20 @@ impl FoilApp {
                     PopupMenuItem::new(m::OPEN_EDITOR.text(cx))
                         .disabled(bypassed)
                         .on_click(move |_, _, cx| {
-                            open.update(cx, |app, cx| app.open_au_editor(device, cx))
+                            open.update(cx, |app, cx| app.open_plugin_editor(device, cx))
                                 .ok();
                         }),
                 );
                 if app
                     .audio
                     .as_ref()
-                    .is_some_and(|audio| audio.au_editor_open(device))
+                    .is_some_and(|audio| audio.plugin_editor_open(device))
                 {
                     let close = view.clone();
                     menu = menu.item(PopupMenuItem::new(m::CLOSE_EDITOR.text(cx)).on_click(
                         move |_, window, cx| {
                             close
-                                .update(cx, |app, cx| app.close_au_editor(device, window, cx))
+                                .update(cx, |app, cx| app.close_plugin_editor(device, window, cx))
                                 .ok();
                         },
                     ));
@@ -636,7 +642,9 @@ impl FoilApp {
                     let retry = view.clone();
                     menu = menu.item(PopupMenuItem::new(m::RETRY.text(cx)).on_click(
                         move |_, window, cx| {
-                            retry.update(cx, |app, cx| app.retry_au(window, cx)).ok();
+                            retry
+                                .update(cx, |app, cx| app.retry_plugin(window, cx))
+                                .ok();
                         },
                     ));
                 }
@@ -661,7 +669,7 @@ impl FoilApp {
             })
     }
 
-    pub(super) fn au_send_row(
+    pub(super) fn plugin_send_row(
         &self,
         site: DeviceSite,
         source: ChannelId,

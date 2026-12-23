@@ -11,7 +11,7 @@ use crate::{
             CcInput, MidiChange, MidiClipInput, MidiEdit, MidiOp, MidiRecordMode, MidiRecordedPass,
             NoteInput, PIANO_NAME,
         },
-        routing::{AuKey, AuState, RoutingEdit, RoutingOp},
+        routing::{AuKey, PluginKey, PluginState, RoutingEdit, RoutingOp},
     },
     time::TICKS_PER_SECOND,
 };
@@ -231,7 +231,16 @@ fn au_instrument_diff_distinguishes_replacement_from_settings() {
         u32::from_be_bytes(*b"test"),
         u32::from_be_bytes(*b"foil"),
     );
-    let unit = |version| AuState::new(key, "Synth", version, Arc::from([0, 255, 1]));
+    let unit = |version| {
+        PluginState::new(
+            PluginKey::AudioUnit {
+                component: key,
+                version,
+            },
+            "Synth",
+            Arc::from([0, 255, 1]),
+        )
+    };
     let route = |session: &mut Session, op| {
         session
             .execute(Command::Routing(RoutingEdit::new(session, op)))

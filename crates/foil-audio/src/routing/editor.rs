@@ -12,10 +12,10 @@ use std::{
 
 use foil_project::session::DeviceId;
 
-use crate::au::{ChainEditor, EditorPanel, Error, UnitInfo};
+use crate::plugin::{ChainEditor, EditorPanel, Error, UnitInfo};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AuEditorState {
+pub struct PluginEditorState {
     pub device: DeviceId,
     pub origin: u64,
     pub revision: u64,
@@ -87,7 +87,7 @@ const MAX_PENDING: usize = 128;
 #[derive(Default)]
 struct EditorState {
     pending: VecDeque<EditorAction>,
-    events: VecDeque<AuEditorState>,
+    events: VecDeque<PluginEditorState>,
     applied: Vec<(DeviceId, Arc<[u8]>, bool)>,
     open: Vec<bool>,
     flush: Option<(u64, Result<(), Arc<str>>)>,
@@ -151,7 +151,7 @@ impl EditorControl {
         })
     }
 
-    pub fn drain(&self, events: &mut Vec<AuEditorState>) {
+    pub fn drain(&self, events: &mut Vec<PluginEditorState>) {
         self.with(|state| events.extend(state.events.drain(..)));
     }
 
@@ -426,7 +426,7 @@ impl EditorWorker {
                         .applied
                         .push((device, Arc::clone(&event.state), changed));
                 }
-                state.events.push_back(AuEditorState {
+                state.events.push_back(PluginEditorState {
                     device,
                     origin: tag.origin,
                     revision: self.control.revision.load(Relaxed).max(tag.revision),

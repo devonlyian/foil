@@ -531,7 +531,7 @@ impl FoilApp {
                         cx,
                     ))
                 } else {
-                    rows.child(row().flex_none().child(self.au_send_row(
+                    rows.child(row().flex_none().child(self.plugin_send_row(
                         site,
                         id,
                         destination,
@@ -563,7 +563,7 @@ impl FoilApp {
                             .child(self.bypass_button(site, channel, device, cx)),
                     )
                 } else {
-                    rows.child(row().flex_none().child(self.au_insert_row(
+                    rows.child(row().flex_none().child(self.plugin_insert_row(
                         site,
                         channel,
                         device,

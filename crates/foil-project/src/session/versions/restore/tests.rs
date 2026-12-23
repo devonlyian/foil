@@ -7,7 +7,7 @@ use crate::{
         fixtures::{NEW_TRACK, add, at, recording_source, source},
         media::{MediaRelink, RelinkAction},
         midi::{CcInput, MidiChange, MidiClipInput, MidiEdit, MidiOp, NoteInput},
-        routing::{AuKey, RoutingEdit, RoutingOp},
+        routing::{AuKey, PluginKey, RoutingEdit, RoutingOp},
         storage::{read_project, write_recovery},
     },
 };
@@ -46,13 +46,20 @@ pub(in crate::session::versions) fn route(session: &mut Session, op: RoutingOp) 
     });
 }
 
-pub(in crate::session::versions) fn unit(name: &str) -> AuState {
+pub(in crate::session::versions) fn unit(name: &str) -> PluginState {
     let key = AuKey::new(
         u32::from_be_bytes(*b"aufx"),
         u32::from_be_bytes(*b"dely"),
         u32::from_be_bytes(*b"appl"),
     );
-    AuState::new(key, name, 1, Arc::from([1, 2]))
+    PluginState::new(
+        PluginKey::AudioUnit {
+            component: key,
+            version: 1,
+        },
+        name,
+        Arc::from([1, 2]),
+    )
 }
 
 pub(in crate::session::versions) fn note(pitch: u8, start: u64) -> NoteInput {

@@ -463,7 +463,7 @@ impl FoilApp {
             && !self
                 .audio
                 .as_ref()
-                .is_some_and(|audio| audio.has_au_editors())
+                .is_some_and(|audio| audio.has_plugin_editors())
         {
             self.import.cancel();
             self.assistant.close(window, cx);
@@ -783,18 +783,18 @@ impl FoilApp {
             return;
         }
         if matches!(command, Command::Undo | Command::Redo) {
-            self.after_au_flush(window, cx, move |app, result, window, cx| match result {
+            self.after_plugin_flush(window, cx, move |app, result, window, cx| match result {
                 Ok(()) => {
                     app.apply_project_command(command, window, cx);
                 }
-                Err(error) => app.show_au_error(error, cx),
+                Err(error) => app.show_plugin_error(error, cx),
             });
         } else {
             self.apply_project_command(command, window, cx);
         }
     }
 
-    pub(crate) fn apply_au_state(
+    pub(crate) fn apply_plugin_state(
         &mut self,
         command: Command,
         window: &mut Window,

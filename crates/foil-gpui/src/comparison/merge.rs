@@ -157,7 +157,7 @@ impl FoilApp {
         if self.version_blocked(cx).is_some() {
             return;
         }
-        self.after_au_flush(window, cx, move |app, result, window, cx| match result {
+        self.after_plugin_flush(window, cx, move |app, result, window, cx| match result {
             Ok(()) => {
                 app.compare_history(HistorySource::Branch(branch), true, window, cx);
                 app.select_audition_side(AuditionSide::B, cx);
@@ -248,7 +248,7 @@ impl FoilApp {
         if self.version_blocked(cx).is_some() {
             return;
         }
-        self.after_au_flush(window, cx, |app, result, window, cx| {
+        self.after_plugin_flush(window, cx, |app, result, window, cx| {
             let requested = result.and_then(|()| {
                 let music = app.comparison.music.as_ref();
                 let plan = music

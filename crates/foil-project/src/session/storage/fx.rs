@@ -1,7 +1,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 use super::*;
-use crate::session::routing::{MAX_AU_STATE_BYTES, MAX_FX_RETURNS};
+use crate::session::routing::{MAX_FX_RETURNS, MAX_PLUGIN_STATE_BYTES};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,13 +82,13 @@ impl EncodedState {
     pub(super) fn decode(&self) -> Result<Arc<[u8]>, StorageError> {
         const INVALID_STATE: StorageError =
             StorageError::Invalid("invalid Audio Unit state or size");
-        if self.0.len() > MAX_AU_STATE_BYTES.div_ceil(3) * 4 {
+        if self.0.len() > MAX_PLUGIN_STATE_BYTES.div_ceil(3) * 4 {
             return Err(INVALID_STATE);
         }
         let state = STANDARD
             .decode(self.0.as_bytes())
             .map_err(|_| INVALID_STATE)?;
-        if state.len() > MAX_AU_STATE_BYTES {
+        if state.len() > MAX_PLUGIN_STATE_BYTES {
             return Err(INVALID_STATE);
         }
         Ok(state.into())
@@ -150,19 +150,19 @@ impl FxWire {
                 _ => unreachable!("project channel ID"),
             };
             for &device in channel.inserts() {
-                let DeviceId::AudioUnit(uuid) = device else {
+                let DeviceId::Plugin(uuid) = device else {
                     unreachable!("project insert ID")
                 };
-                let unit = song.au_state(device).expect("stored Audio Unit");
-                let key = unit.key();
+                let unit = song.plugin_state(device).expect("stored plug-in");
+                let PluginKey::AudioUnit { component, version } = unit.key();
                 wire.inserts.push(InsertEntry {
                     channel: reference,
                     id: uuid,
-                    component_type: key.component_type,
-                    subtype: key.subtype,
-                    manufacturer: key.manufacturer,
+                    component_type: component.component_type,
+                    subtype: component.subtype,
+                    manufacturer: component.manufacturer,
                     name: unit.name().to_owned(),
-                    version: unit.version(),
+                    version: *version,
                     state_base64: EncodedState::encode(unit.state()),
                     bypassed: song.bypassed(id, device),
                 });
@@ -220,15 +220,17 @@ impl FxWire {
             if !indices.contains_key(&channel) || !add_id(ids, entry.id) {
                 return Err(INVALID_INSERT);
             }
-            let unit = AuState::new(
-                AuKey::new(entry.component_type, entry.subtype, entry.manufacturer),
+            let unit = PluginState::new(
+                PluginKey::AudioUnit {
+                    component: AuKey::new(entry.component_type, entry.subtype, entry.manufacturer),
+                    version: entry.version,
+                },
                 entry.name,
-                entry.version,
                 entry.state_base64.decode()?,
             );
             unit.validate().map_err(|_| INVALID_INSERT)?;
             mix.units.insert(entry.id, unit);
-            let device = DeviceId::AudioUnit(entry.id);
+            let device = DeviceId::Plugin(entry.id);
             inserts.entry(channel).or_default().push(device);
             if entry.bypassed {
                 mix.bypassed.insert((channel, device));

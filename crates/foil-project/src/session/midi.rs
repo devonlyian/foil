@@ -366,7 +366,7 @@ pub struct MidiEdit {
     origin: u64,
     revision: u64,
     pub(super) operations: Vec<MidiOp>,
-    instrument: Option<AuState>,
+    instrument: Option<PluginState>,
 }
 
 impl MidiEdit {
@@ -396,7 +396,7 @@ impl MidiEdit {
         }
     }
 
-    pub fn new_au_track(session: &Session, unit: AuState, clip: MidiClipInput) -> Self {
+    pub fn new_plugin_track(session: &Session, unit: PluginState, clip: MidiClipInput) -> Self {
         let mut edit = Self::new(
             session,
             vec![MidiOp::AddTrack {
@@ -412,7 +412,7 @@ impl MidiEdit {
 #[derive(Debug)]
 pub struct MidiDelta {
     channels: Vec<Channel>,
-    instrument: Option<(Uuid, AuState)>,
+    instrument: Option<(Uuid, PluginState)>,
     before: Vec<Arc<Clip>>,
     after: Vec<Arc<Clip>>,
     velocity: BTreeMap<ClipId, (u16, u16)>,
@@ -721,7 +721,7 @@ impl Session {
                     channel.instrument = Some(if let Some(unit) = &edit.instrument {
                         let id = routing::next_id(&self.channels, &self.mix);
                         prepared.delta.instrument = Some((id, unit.clone()));
-                        Instrument::AudioUnit {
+                        Instrument::Plugin {
                             id,
                             name: unit.shared_name(),
                         }

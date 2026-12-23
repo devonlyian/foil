@@ -27,7 +27,7 @@ LIMITS = {
     # The isolated AU host test polls a child process, not the GPUI test dispatcher.
     "clippy::disallowed_methods": {"crates/foil-gpui/tests/au_host.rs": 1},
     "unsafe_code": {
-        "crates/foil-audio/src/au/process.rs": 2,
+        "crates/foil-audio/src/plugin/process.rs": 2,
         "crates/foil-audio/src/device.rs": 6,
         "crates/foil-audio/src/recording/permission.rs": 3,
         "crates/foil-audio/src/callback_allocator.rs": 9,

@@ -283,7 +283,7 @@ impl Merge<'_> {
                     copy_flag(&source.mix.bypassed, &mut mix.bypassed, (id, device));
                 }
                 P::InsertState(device) => {
-                    if let DeviceId::AudioUnit(unit) = device {
+                    if let DeviceId::Plugin(unit) = device {
                         copy(&source.mix.units, &mut mix.units, unit);
                     }
                 }
@@ -1118,7 +1118,7 @@ fn copy_flag<K: Ord>(from: &BTreeSet<K>, to: &mut BTreeSet<K>, key: K) {
 }
 
 fn copy_device(from: &Mix, to: &mut Mix, channel: ChannelId, device: DeviceId) {
-    if let DeviceId::AudioUnit(unit) = device {
+    if let DeviceId::Plugin(unit) = device {
         copy(&from.units, &mut to.units, unit);
     }
     copy_flag(&from.bypassed, &mut to.bypassed, (channel, device));

@@ -14,7 +14,7 @@ use uuid::{Variant, Version};
 
 use super::automation::{AutomationPoint, Envelope, Interpolation};
 use super::midi::{MidiCc, MidiNote, MidiTake, MidiTakeClip};
-use super::routing::AuKey;
+use super::routing::{AuKey, PluginKey};
 use super::versions::{Counters, SongSnapshot, VersionBook};
 use super::*;
 use crate::time::SUPPORTED_SAMPLE_RATES_HZ;
@@ -391,18 +391,20 @@ impl InstrumentEntry {
         let Some(device) = channel.instrument_device() else {
             return channel.is_instrument().then_some(Self::Piano);
         };
-        let DeviceId::AudioUnit(id) = device else {
+        let DeviceId::Plugin(id) = device else {
             unreachable!("project instrument device ID");
         };
-        let unit = song.au_state(device).expect("stored Audio Unit instrument");
-        let key = unit.key();
+        let unit = song
+            .plugin_state(device)
+            .expect("stored plug-in instrument");
+        let PluginKey::AudioUnit { component, version } = unit.key();
         Some(Self::AudioUnit(InstrumentUnitEntry {
             id,
-            component_type: key.component_type,
-            subtype: key.subtype,
-            manufacturer: key.manufacturer,
+            component_type: component.component_type,
+            subtype: component.subtype,
+            manufacturer: component.manufacturer,
             name: unit.name().to_owned(),
-            version: unit.version(),
+            version: *version,
             state_base64: EncodedState::encode(unit.state()),
         }))
     }
@@ -415,14 +417,16 @@ impl InstrumentEntry {
         if !add_id(ids, entry.id) {
             return Err(INVALID);
         }
-        let unit = AuState::new(
-            AuKey::new(entry.component_type, entry.subtype, entry.manufacturer),
+        let unit = PluginState::new(
+            PluginKey::AudioUnit {
+                component: AuKey::new(entry.component_type, entry.subtype, entry.manufacturer),
+                version: entry.version,
+            },
             entry.name,
-            entry.version,
             entry.state_base64.decode()?,
         );
         unit.validate_instrument().map_err(|_| INVALID)?;
-        let slot = Instrument::AudioUnit {
+        let slot = Instrument::Plugin {
             id: entry.id,
             name: unit.shared_name(),
         };

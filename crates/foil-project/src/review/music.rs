@@ -16,7 +16,7 @@ use crate::{
         Param, PcmFormat, SourceInfo, Take, TakeId, TakeKind,
         automation::{AutomationPoint, Envelope},
         midi::{EventId, MidiCc, MidiNote, MidiPhrase, MidiTake},
-        routing::SendMode,
+        routing::{PluginKey, PluginState, SendMode},
         versions::{BranchId, CheckpointId, SongSnapshot},
     },
     time::{TempoMap, Time},
@@ -701,11 +701,13 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
         let devices = channels.map(Channel::instrument_device);
         let names = channels.map(Channel::instrument);
         let units = std::array::from_fn::<_, 2, _>(|ix| {
-            devices[ix].and_then(|device| songs[ix].au_state(device))
+            devices[ix].and_then(|device| songs[ix].plugin_state(device))
         });
-        let components = units.map(|unit| unit.map(|unit| (unit.key(), unit.version())));
-        let replaced =
-            devices[0] != devices[1] || names[0] != names[1] || components[0] != components[1];
+        let same_plugin = match units.map(|unit| unit.map(PluginState::key)) {
+            [Some(old), Some(new)] => old.same_plugin(new),
+            [old, new] => old == new,
+        };
+        let replaced = devices[0] != devices[1] || names[0] != names[1] || !same_plugin;
         let state_changed = !replaced
             && matches!(units, [Some(old), Some(new)]
                 if !Arc::ptr_eq(old.state(), new.state()) && old.state() != new.state());
@@ -715,7 +717,10 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
                 std::array::from_fn(|ix| {
                     Some(MusicValue::Instrument {
                         name: names[ix].map(|name| match units[ix] {
-                            Some(unit) => Arc::from(format!("{name} (v{})", unit.version())),
+                            Some(unit) => {
+                                let PluginKey::AudioUnit { version, .. } = unit.key();
+                                Arc::from(format!("{name} (v{version})"))
+                            }
                             None => Arc::from(name),
                         }),
                         state_changed,
@@ -787,7 +792,7 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
                     }),
                 );
             }
-            let states = songs.map(|song| song.au_state(device).map(|unit| unit.state()));
+            let states = songs.map(|song| song.plugin_state(device).map(|unit| unit.state()));
             if states[0] != states[1] {
                 out.row(
                     key(P::InsertState(device)),

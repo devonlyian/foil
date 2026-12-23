@@ -258,8 +258,8 @@ pub(crate) fn routing_error(locale: Locale, error: &foil_project::session::EditE
         }
         RoutingDevice => ROUTING_DEVICE,
         RoutingIndex => ROUTING_INDEX,
-        InvalidAudioUnit => ROUTING_AUDIO_UNIT,
-        AudioUnitStateSize => ROUTING_STATE_SIZE,
+        InvalidPlugin => ROUTING_AUDIO_UNIT,
+        PluginStateSize => ROUTING_STATE_SIZE,
         ReturnLimit(limit) => return sentence!(locale, ROUTING_RETURN_LIMIT, limit),
         InvalidSend => ROUTING_SEND,
         DuplicateSend => ROUTING_DUPLICATE_SEND,

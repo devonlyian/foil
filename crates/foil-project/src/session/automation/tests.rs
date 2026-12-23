@@ -7,7 +7,7 @@ use crate::{
         editing::{ClipEdit, Operation, Selection},
         fixtures::{add, at, source},
         midi::{MidiEdit, MidiOp},
-        routing::{AuKey, AuState, RoutingEdit, RoutingOp},
+        routing::{AuKey, PluginKey, PluginState, RoutingEdit, RoutingOp},
     },
     time::{MIDI_PPQ, Time},
 };
@@ -267,14 +267,16 @@ fn automation_only_accepts_current_project_source_gain_and_pan() {
         &session,
         RoutingOp::AddReturn {
             source: Some(track),
-            unit: AuState::new(
-                AuKey::new(
-                    u32::from_be_bytes(*b"aufx"),
-                    u32::from_be_bytes(*b"dely"),
-                    u32::from_be_bytes(*b"appl"),
-                ),
+            unit: PluginState::new(
+                PluginKey::AudioUnit {
+                    component: AuKey::new(
+                        u32::from_be_bytes(*b"aufx"),
+                        u32::from_be_bytes(*b"dely"),
+                        u32::from_be_bytes(*b"appl"),
+                    ),
+                    version: 1,
+                },
                 "Delay",
-                1,
                 Arc::from([]),
             ),
         },

@@ -89,7 +89,7 @@ fn main() {
     {
         let mut args = std::env::args_os().skip(1);
         if args.next().is_some_and(|arg| arg == "--foil-au-host") && args.next().is_none() {
-            if let Err(error) = foil_audio::au::run_host() {
+            if let Err(error) = foil_audio::plugin::run_host() {
                 eprintln!("{error}");
                 std::process::exit(2);
             }

@@ -466,14 +466,14 @@ impl FoilApp {
             );
         }
         if let Some(error) = instrument_error {
-            self.show_au_error(error, cx);
+            self.show_plugin_error(error, cx);
         } else if let Some(error) = editor_open_error {
-            self.show_au_error(
+            self.show_plugin_error(
                 Notice::detail(crate::messages::mixer::EDITOR_FAILED, error),
                 cx,
             );
         } else if let Some(error) = effects_error {
-            self.show_au_error(
+            self.show_plugin_error(
                 Notice::detail(crate::messages::mixer::EFFECT_FAILED, error),
                 cx,
             );
@@ -490,7 +490,7 @@ impl FoilApp {
 
     pub(crate) fn audio_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = self.sync_audio_status(cx);
-        self.update_au_editors(window, cx);
+        self.update_plugin_editors(window, cx);
         self.update_browser_preview_position(window, cx);
         changed |= self.refresh_music_comparison(cx);
         if let Some(result) = self

@@ -153,7 +153,7 @@ pub fn tool_specs(mode: PermissionMode) -> Vec<ToolSpec> {
         .collect()
 }
 
-fn schema<T: JsonSchema>() -> Value {
+pub(crate) fn schema<T: JsonSchema>() -> Value {
     // Inline objects and use a common strict subset; range and ID semantics are
     // checked in Rust even when a server cannot enforce them.
     fn normalize(node: &mut Value) {

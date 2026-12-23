@@ -105,6 +105,10 @@ impl CredentialReader {
         self.store.as_ref()
     }
 
+    pub(crate) fn shared_store(&self) -> Arc<dyn CredentialStore> {
+        self.store.clone()
+    }
+
     pub(crate) async fn read(&self, id: ConnectionId) -> Result<ApiKey, CredentialError> {
         let permit = self
             .read_slot

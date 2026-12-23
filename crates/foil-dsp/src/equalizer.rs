@@ -1,13 +1,17 @@
-//! Serial, zero-latency stereo equalizer with per-band channel placement.
+//! Stereo equalizer with per-band channel placement: serial and zero latency, or linear phase.
 
+mod analog;
 mod design;
 mod dynamic;
+mod linear;
 #[cfg(test)]
 mod tests;
 
+pub use analog::analog_db;
 pub use design::response_db;
 use design::{Coefficients, design};
 pub use dynamic::{DynamicEqualizer, Dynamics};
+pub use linear::{LinearPhase, linear_latency};
 
 pub const BANDS: usize = 24;
 pub const CONTROL_FRAMES: usize = 32;

@@ -87,7 +87,13 @@ const fn choice(name: &'static str, maximum: f32) -> ParameterSpec {
 }
 
 // Addresses are stored in projects: append to these tables, never reorder them.
-const EQ_GLOBAL: &[ParameterSpec] = &[linear("Output gain", "dB", (-24., 24.), 0.)];
+const EQ_GLOBAL: &[ParameterSpec] = &[
+    linear("Output gain", "dB", (-24., 24.), 0.),
+    ParameterSpec {
+        structural: true,
+        ..choice("Phase", 1.)
+    },
+];
 const EQ_BAND: &[ParameterSpec] = &[
     // 0 is no band, 1 an enabled one, 2 a disabled one.
     choice("State", 2.),

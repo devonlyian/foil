@@ -3,12 +3,12 @@
 use super::{EffectWindow, graph::GraphState, spectrum::SpectrumMode};
 use crate::{
     adjustment::Site,
-    arrange::{button, column, row},
+    arrange::{FoilApp, button, column, row},
     messages::{Locale, Message, effects as m},
-    theme::{palette, unit},
+    theme::{MONO, palette, unit},
 };
 use foil_audio::EffectMonitor;
-use foil_dsp::equalizer::BANDS;
+use foil_dsp::equalizer::{BANDS, linear_latency};
 use foil_project::session::{
     Command, DeviceId, Param, Session,
     effects::{BuiltInEffect, EffectParameter},
@@ -23,6 +23,9 @@ use gpui_kit::{
     *,
 };
 use uuid::Uuid;
+
+/// The global address of the Phase parameter: 0 zero latency, 1 linear phase.
+const PHASE_ADDRESS: u64 = 1;
 
 /// Items of a band, at the same offset from each band's first address.
 pub(super) const STATE: u32 = 0;
@@ -88,6 +91,23 @@ fn free_band(session: &Session, device: Uuid) -> Option<usize> {
         .map(|(band, _)| band)
 }
 
+pub(super) fn phase_parameter() -> Option<EffectParameter> {
+    BuiltInEffect::Equalizer.parameter(PHASE_ADDRESS)
+}
+
+/// The rate the effect is heard at, which its curves and latency depend on.
+pub(super) fn audition_rate_hz(app: &FoilApp) -> u32 {
+    app.audio
+        .as_ref()
+        .and_then(|audio| audio.engine.as_ref())
+        .map_or(48_000, |engine| engine.audition_rate().rate_hz)
+}
+
+pub(super) fn is_linear_phase(app: &FoilApp, device: Uuid) -> bool {
+    phase_parameter().and_then(|parameter| app.value(Param::Effect { device, parameter }))
+        == Some(1.)
+}
+
 /// Only bells and shelves have dynamics.
 fn has_dynamic_shape(shape: f32) -> bool {
     (BELL..=HIGH_SHELF).contains(&shape)
@@ -131,7 +151,7 @@ impl EffectWindow {
         let (Some(app), DeviceId::Plugin(device)) = (self.app.upgrade(), self.device) else {
             return Empty.into_any_element();
         };
-        let (free, selected) = {
+        let (free, linear, rate_hz, selected) = {
             let app = app.read(cx);
             let value = |band, item| {
                 app.value(Param::Effect {
@@ -149,12 +169,17 @@ impl EffectWindow {
                     placement: value(band, PLACEMENT)?,
                 })
             });
-            (free_band(&app.session, device).is_some(), selected)
+            (
+                free_band(&app.session, device).is_some(),
+                is_linear_phase(app, device),
+                audition_rate_hz(app),
+                selected,
+            )
         };
 
         // Too narrow for the four dynamics sliders side by side.
         let compact = window.viewport_size().width < unit(880.).to_pixels(window.rem_size());
-        let top = self.eq_toolbar(device, free, cx);
+        let top = self.eq_toolbar(device, free, linear, rate_hz, cx);
         let graph = self.graph(window, cx);
         let bottom = self.eq_band(device, selected, compact, cx);
         let p = palette(cx);
@@ -200,7 +225,61 @@ impl EffectWindow {
             .ok()
     }
 
-    fn eq_toolbar(&self, device: Uuid, free: bool, cx: &mut Context<Self>) -> Div {
+    /// The phase switch and the delay the chosen mode adds.
+    fn eq_phase(&self, linear: bool, rate_hz: u32, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
+        let locale = Locale::get(cx);
+        let frames = if linear { linear_latency(rate_hz) } else { 0 };
+        let latency = format!("{:.1} ms", frames as f64 * 1_000. / f64::from(rate_hz));
+        row()
+            .gap_1()
+            .children(
+                [("eq-phase-zero", false), ("eq-phase-linear", true)].map(|(id, value)| {
+                    button(id, m::PHASES[usize::from(value)].in_locale(locale))
+                        .tab_stop(true)
+                        .toggled(linear == value)
+                        .selected(linear == value)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_phase(value, window, cx);
+                        }))
+                }),
+            )
+            .child(
+                div()
+                    .id("eq-latency")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(m::LATENCY.in_locale(locale))
+                    .aria_value(latency.clone())
+                    .font_family(MONO)
+                    .text_xs()
+                    .text_color(p.secondary)
+                    .child(latency),
+            )
+    }
+
+    fn set_phase(&mut self, linear: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (DeviceId::Plugin(device), Some(parameter)) = (self.device, phase_parameter()) else {
+            return;
+        };
+        self.eq_execute(
+            Command::Set(
+                Param::Effect { device, parameter },
+                f32::from(u8::from(linear)),
+            ),
+            window,
+            cx,
+        );
+    }
+
+    fn eq_toolbar(
+        &self,
+        device: Uuid,
+        free: bool,
+        linear: bool,
+        rate_hz: u32,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let p = palette(cx);
         let locale = Locale::get(cx);
         let range = self.eq.range;
@@ -266,6 +345,7 @@ impl EffectWindow {
                         }),
                     ),
             )
+            .child(self.eq_phase(linear, rate_hz, cx))
             .child(
                 button("eq-spectrum", spectrum.in_locale(locale))
                     .tab_stop(true)

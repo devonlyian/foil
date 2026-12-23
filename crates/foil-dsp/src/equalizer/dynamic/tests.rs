@@ -120,6 +120,32 @@ fn detectors_listen_only_at_their_placement() {
 }
 
 #[test]
+fn detectors_follow_a_separate_signal_when_given_one() {
+    let bell = band(Shape::Bell, 1000.0, Placement::Stereo);
+    let loud = tone(1000.0, 1.0);
+    let silent = vec![[0.0; 2]; loud.len()];
+
+    let mut equalizer = dynamic(bell, dynamics(-12.0));
+    let mut block = silent.clone();
+    for (block, detector) in block.chunks_mut(33).zip(loud.chunks(33)) {
+        equalizer.process_with_detector(block, detector);
+    }
+    assert!((equalizer.movements()[0] + 6.0).abs() <= 0.1);
+    assert!(block == silent);
+
+    let mut equalizer = dynamic(bell, dynamics(-12.0));
+    let mut block = loud.clone();
+    equalizer.process_with_detector(&mut block, &silent);
+    assert_eq!(equalizer.movements()[0], 0.0);
+    assert!(
+        block
+            .iter()
+            .zip(&loud)
+            .all(|(a, b)| (a[0] - b[0]).abs() <= 1e-6)
+    );
+}
+
+#[test]
 fn output_does_not_depend_on_the_block_size() {
     let mut input = tone(1000.0, -0.5);
     input.truncate(4096);

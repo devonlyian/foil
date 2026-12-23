@@ -5,7 +5,10 @@ use std::{f32::consts::TAU, path::Path, sync::Arc};
 use foil_audio::{
     AudioEngine, EffectMonitor, ExportDepth, ExportJob, ExportSettings, ManualOutput, probe_wav,
 };
-use foil_dsp::wav::{SampleFormat, WavReader, WavSpec, WavWriter};
+use foil_dsp::{
+    equalizer::linear_latency,
+    wav::{SampleFormat, WavReader, WavSpec, WavWriter},
+};
 use foil_project::{
     session::{
         ChannelId, Command, DeviceId, ImportBatch, Param, Placement, Session,
@@ -19,6 +22,7 @@ use foil_project::{
 use super::{RATE, callback, time};
 
 const OUTPUT_GAIN: u64 = 0;
+const PHASE: u64 = 1;
 /// Band 1.
 const STATE: u64 = 32;
 const SHAPE: u64 = 33;
@@ -148,7 +152,8 @@ fn render(device: &mut ManualOutput, frames: usize, block: usize) -> Vec<f32> {
     while left.len() < frames {
         callback(device, &mut out, 2);
         for &[l, r] in out.as_chunks::<2>().0 {
-            assert_eq!(l, r);
+            // The packed stereo FFT rounds its real and imaginary lanes independently.
+            assert!((l - r).abs() <= 1e-6, "stereo mismatch: {l}, {r}");
             left.push(l);
         }
     }
@@ -714,106 +719,165 @@ fn limit(session: &mut Session, device: DeviceId, gain_db: f32) {
         .unwrap();
 }
 
-/// The tone through the limiter beside an inverted copy on a track without effects. Their sum is
-/// silence exactly as long as the two stay aligned and the limiter leaves the level alone.
-fn beside_inverse(directory: &Path, frames: usize) -> (Session, ChannelId, DeviceId) {
-    let (mut session, track, limiter) = inserted(
-        &directory.join("source.wav"),
-        frames,
-        tone,
-        BuiltInEffect::Limiter,
-    );
+/// The tone through `effect` beside an inverted copy on a track without effects. Their sum is
+/// silence exactly as long as the two stay aligned and the effect leaves the level alone.
+fn beside_inverse(
+    directory: &Path,
+    frames: usize,
+    effect: BuiltInEffect,
+) -> (Session, ChannelId, DeviceId) {
+    let (mut session, track, device) =
+        inserted(&directory.join("source.wav"), frames, tone, effect);
     import(
         &mut session,
         &directory.join("inverse.wav"),
         frames,
         |frame| -tone(frame),
     );
-    (session, track, limiter)
+    (session, track, device)
+}
+
+/// Exports `session` and checks that playback, `latency` frames late, hears the same samples at
+/// any callback size. Returns the export and the loudest sample heard ahead of it.
+#[track_caller]
+fn assert_live_matches_export(session: &Session, path: &Path, latency: u64) -> (Vec<f32>, f32) {
+    let settings = ExportSettings {
+        range: None,
+        rate_hz: RATE,
+        depth: ExportDepth::Float32,
+    };
+    ExportJob::prepare(session, &settings)
+        .unwrap()
+        .start(path, None)
+        .unwrap()
+        .advance(u64::MAX)
+        .unwrap()
+        .finish()
+        .unwrap();
+    let frames = foil_dsp::wav::probe(path).unwrap().frame_count as usize;
+    let mut reader = WavReader::open(path).unwrap();
+    let mut exported = vec![0.; frames * 2];
+    assert_eq!(reader.read_at(0, &mut exported).unwrap(), frames);
+
+    let mut early = 0_f32;
+    for block in [64, 256] {
+        let (mut engine, mut device) = AudioEngine::with_manual_output(RATE).unwrap();
+        engine.set_project(session).unwrap();
+        engine.play().unwrap();
+        pump(&mut device);
+        // Playback starts with the effect's latency, which the export leaves out.
+        let delay = latency as usize * 2;
+        let mut out = vec![0.; block * 2];
+        let mut heard = Vec::new();
+        while heard.len() < delay + exported.len() {
+            callback(&mut device, &mut out, 2);
+            heard.extend_from_slice(&out);
+            pump(&mut device);
+        }
+        let (ahead, heard) = heard.split_at(delay);
+        early = ahead
+            .iter()
+            .fold(early, |peak, sample| peak.max(sample.abs()));
+        for (sample, (&played, &written)) in heard.iter().zip(&exported).enumerate() {
+            assert!(
+                (played - written).abs() <= 1e-6,
+                "{block}-frame callbacks, frame {}: {played} played, {written} exported",
+                sample / 2
+            );
+        }
+        assert_eq!(engine.poll().effects_latency_frames, latency);
+    }
+    (exported, early)
+}
+
+/// Both channels of `exported` hold the tone times `factor`.
+#[track_caller]
+fn assert_scaled(exported: &[f32], factor: f32) {
+    for (frame, &[left, right]) in exported.as_chunks::<2>().0.iter().enumerate() {
+        let expected = factor * tone(frame);
+        assert!(
+            (left - expected).abs() <= 1e-5 && (right - expected).abs() <= 1e-5,
+            "frame {frame}: {left} exported, expected {expected}"
+        );
+    }
 }
 
 #[test]
 fn a_limiter_stays_aligned_with_a_parallel_track_live_and_exported() {
-    const FRAMES: usize = 16_384;
     let directory = tempfile::tempdir().unwrap();
-    let (mut session, _, limiter) = beside_inverse(directory.path(), FRAMES);
+    let (mut session, _, limiter) =
+        beside_inverse(directory.path(), 16_384, BuiltInEffect::Limiter);
 
     // The second gain drives the tone well over the ceiling.
     for gain_db in [PUSH, 24.] {
         limit(&mut session, limiter, gain_db);
         let path = directory.path().join(format!("export-{gain_db}.wav"));
-        let settings = ExportSettings {
-            range: None,
-            rate_hz: RATE,
-            depth: ExportDepth::Float32,
-        };
-        ExportJob::prepare(&session, &settings)
-            .unwrap()
-            .start(&path, None)
-            .unwrap()
-            .advance(u64::MAX)
-            .unwrap()
-            .finish()
-            .unwrap();
-        let mut exported = vec![0.; FRAMES * 2];
-        let mut reader = WavReader::open(&path).unwrap();
-        assert_eq!(reader.read_at(0, &mut exported).unwrap(), FRAMES);
+        let (exported, early) = assert_live_matches_export(&session, &path, LIMITER_LATENCY);
+        assert_eq!(early, 0., "{gain_db} dB: early audio");
         if gain_db == PUSH {
-            let factor = 10f32.powf(PUSH / 20.) - 1.;
-            for (frame, &[left, right]) in exported.as_chunks::<2>().0.iter().enumerate() {
-                let expected = factor * tone(frame);
-                assert!(
-                    (left - expected).abs() <= 1e-5 && left == right,
-                    "frame {frame}: {left} exported, expected {expected}"
-                );
-            }
-        }
-
-        for block in [64, 256] {
-            let (mut engine, mut device) = AudioEngine::with_manual_output(RATE).unwrap();
-            engine.set_project(&session).unwrap();
-            engine.play().unwrap();
-            pump(&mut device);
-            // Playback starts with the limiter's latency in silence, which the export leaves out.
-            let delay = LIMITER_LATENCY as usize * 2;
-            let mut out = vec![0.; block * 2];
-            let mut heard = Vec::new();
-            while heard.len() < delay + exported.len() {
-                callback(&mut device, &mut out, 2);
-                heard.extend_from_slice(&out);
-                pump(&mut device);
-            }
-            let (silence, heard) = heard.split_at(delay);
-            assert!(silence.iter().all(|&sample| sample == 0.), "early audio");
-            for (sample, (&played, &written)) in heard.iter().zip(&exported).enumerate() {
-                assert!(
-                    (played - written).abs() <= 1e-6,
-                    "{gain_db} dB, {block}-frame callbacks, frame {}: \
-                     {played} played, {written} exported",
-                    sample / 2
-                );
-            }
-            assert_eq!(engine.poll().effects_latency_frames, LIMITER_LATENCY);
+            assert_scaled(&exported, 10f32.powf(PUSH / 20.) - 1.);
         }
     }
 }
 
 #[test]
-fn a_bypassed_limiter_keeps_its_latency_without_rebuilding_or_allocating() {
+fn a_linear_phase_equalizer_stays_aligned_with_a_parallel_track_live_and_exported() {
+    const FRAMES: usize = 48_000;
     let directory = tempfile::tempdir().unwrap();
-    let (mut session, track, limiter) = beside_inverse(directory.path(), 48_000);
-    limit(&mut session, limiter, PUSH);
-    let (mut engine, mut device) = looped(&session);
-    let before = engine.poll();
-    assert_eq!(before.effects_latency_frames, LIMITER_LATENCY);
+    let (mut session, _, eq) = beside_inverse(directory.path(), FRAMES, BuiltInEffect::Equalizer);
+    let latency = linear_latency(RATE) as u64;
+    set(&mut session, eq, &[(PHASE, 1.), (OUTPUT_GAIN, 12.)]);
+    let path = directory.path().join("flat.wav");
+    let (exported, early) = assert_live_matches_export(&session, &path, latency);
+    assert!(early <= 1e-5, "early audio: {early}");
+    assert_scaled(&exported, BOOST - 1.);
 
-    let pushed = 10f32.powf(PUSH / 20.) - 1.;
-    let mut frame = 0;
+    // Remove the output boost: device output clips at unity but float WAV does not.
+    set(
+        &mut session,
+        eq,
+        &[
+            (OUTPUT_GAIN, 0.),
+            (STATE, 1.),
+            (SHAPE, 1.),
+            (FREQUENCY, 500.),
+            (GAIN, 12.),
+        ],
+    );
+    let path = directory.path().join("shelf.wav");
+    let (exported, _) = assert_live_matches_export(&session, &path, latency);
+    // Away from both ends, where the filter has the whole tone around it.
+    let middle = 16_384..32_768;
+    for (frame, &[left, _]) in middle.clone().zip(&exported.as_chunks::<2>().0[middle]) {
+        let expected = (BOOST - 1.) * tone(frame);
+        assert!(
+            (left - expected).abs() <= 0.002,
+            "frame {frame}: {left} exported, expected {expected}"
+        );
+    }
+}
+
+/// Bypasses and enables `device` beside the inverted tone while it plays. Enabled, what is left of
+/// the two tracks is the tone times `factor`; bypassed, nothing, both `latency` frames late.
+#[track_caller]
+fn assert_bypass_keeps_latency(
+    session: &mut Session,
+    track: ChannelId,
+    effect: DeviceId,
+    latency: u64,
+    factor: f32,
+) {
+    let (mut engine, mut device) = looped(session);
+    let before = engine.poll();
+    assert_eq!(before.effects_latency_frames, latency);
+
+    let mut frame = render(&mut device, latency as usize, 64).len();
+    pump(&mut device);
     // What is left of the two tracks once a change has settled, against the song position.
     let mut hear = |device: &mut ManualOutput, factor: f32, block: usize, step: &str| {
         frame += render(device, 1_200, block).len();
         for sample in render(device, PERIOD, block) {
-            let expected = factor * tone(frame - LIMITER_LATENCY as usize);
+            let expected = factor * tone(frame - latency as usize);
             assert!(
                 (sample - expected).abs() <= 1e-5,
                 "{step}, {block}-frame callbacks, frame {frame}: {sample}, expected {expected}"
@@ -823,17 +887,139 @@ fn a_bypassed_limiter_keeps_its_latency_without_rebuilding_or_allocating() {
         pump(device);
     };
     for block in [64, 256] {
-        hear(&mut device, pushed, block, "enabled");
-        session.execute(Command::Bypass(track, limiter)).unwrap();
-        engine.sync_mix(&session, None).unwrap();
+        hear(&mut device, factor, block, "enabled");
+        session.execute(Command::Bypass(track, effect)).unwrap();
+        engine.sync_mix(session, None).unwrap();
         hear(&mut device, 0., block, "bypassed");
-        session.execute(Command::Bypass(track, limiter)).unwrap();
-        engine.sync_mix(&session, None).unwrap();
-        hear(&mut device, pushed, block, "enabled again");
+        session.execute(Command::Bypass(track, effect)).unwrap();
+        engine.sync_mix(session, None).unwrap();
+        hear(&mut device, factor, block, "enabled again");
     }
 
     let after = engine.poll();
-    assert_eq!(after.effects_latency_frames, LIMITER_LATENCY);
+    assert_eq!(after.effects_latency_frames, latency);
+    assert_eq!(after.epoch, before.epoch);
+    assert_eq!(after.dropouts, before.dropouts);
+    assert_eq!(device.output_starts(), 1);
+}
+
+#[test]
+fn a_bypassed_limiter_keeps_its_latency_without_rebuilding_or_allocating() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut session, track, limiter) =
+        beside_inverse(directory.path(), 48_000, BuiltInEffect::Limiter);
+    limit(&mut session, limiter, PUSH);
+    let factor = 10f32.powf(PUSH / 20.) - 1.;
+    assert_bypass_keeps_latency(&mut session, track, limiter, LIMITER_LATENCY, factor);
+}
+
+#[test]
+fn a_bypassed_linear_phase_equalizer_keeps_its_latency() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut session, track, eq) =
+        beside_inverse(directory.path(), 48_000, BuiltInEffect::Equalizer);
+    set(&mut session, eq, &[(PHASE, 1.), (OUTPUT_GAIN, 12.)]);
+    let latency = linear_latency(RATE) as u64;
+    assert_bypass_keeps_latency(&mut session, track, eq, latency, BOOST - 1.);
+}
+
+/// Renders at least `frames`, preparing more pages as they are used up.
+#[track_caller]
+fn play_on(device: &mut ManualOutput, frames: usize, block: usize) -> Vec<f32> {
+    let mut heard = Vec::new();
+    while heard.len() < frames {
+        heard.extend(render(device, 2_048, block));
+        pump(device);
+    }
+    heard
+}
+
+#[test]
+fn switching_the_phase_while_playing_neither_gaps_nor_shifts_the_song() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut session, _, eq) = beside_inverse(directory.path(), 48_000, BuiltInEffect::Equalizer);
+    set(&mut session, eq, &[(OUTPUT_GAIN, 12.)]);
+    let (mut engine, mut device) = looped(&session);
+    let before = engine.poll();
+    let mut heard = play_on(&mut device, 4_096, 64);
+
+    for (phase, latency, block) in [
+        (1., linear_latency(RATE) as u64, 64),
+        (0., 0, 256),
+        (1., linear_latency(RATE) as u64, 256),
+    ] {
+        set(&mut session, eq, &[(PHASE, phase)]);
+        engine.sync_mix(&session, None).unwrap();
+        pump(&mut device);
+        // Past the eight queued pages of the graph being replaced.
+        heard.extend(play_on(&mut device, 24_576, block));
+        assert_eq!(engine.poll().effects_latency_frames, latency);
+    }
+
+    // Both graphs hear the same song position at the same output frame.
+    for (frame, &sample) in heard.iter().enumerate() {
+        let expected = (BOOST - 1.) * tone(frame);
+        assert!(
+            (sample - expected).abs() <= 1e-5,
+            "frame {frame}: {sample}, expected {expected}"
+        );
+    }
+    let after = engine.poll();
+    assert_eq!(after.epoch, before.epoch);
+    assert_eq!(after.dropouts, before.dropouts);
+    assert_eq!(device.output_starts(), 1);
+}
+
+#[test]
+fn a_linear_phase_filter_updates_while_playing_without_allocating_or_jumping() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut session, _, eq) = equalized(&directory.path().join("source.wav"), 48_000);
+    set(&mut session, eq, &[(PHASE, 1.)]);
+    let (mut engine, mut device) = looped(&session);
+    let latency = linear_latency(RATE);
+    let before = engine.poll();
+    let mut heard = play_on(&mut device, latency + 4_096, 64);
+
+    let shelf = [(STATE, 1.), (SHAPE, 1.), (FREQUENCY, 500.), (GAIN, 12.)];
+    // `render` fails on any allocation in the callbacks that build and fade in the new filter.
+    for block in [64, 256] {
+        for (values, again, gain) in [
+            (&shelf[..], None, BOOST),
+            // A second change arrives while the filter for the first is still being built.
+            (&[(GAIN, -12.)][..], Some(6.), 1.995_262),
+            (&[(STATE, 0.)][..], None, 1.),
+        ] {
+            set(&mut session, eq, values);
+            engine.sync_mix(&session, None).unwrap();
+            if let Some(gain_db) = again {
+                heard.extend(render(&mut device, 512, block));
+                set(&mut session, eq, &[(GAIN, gain_db)]);
+                engine.sync_mix(&session, None).unwrap();
+            }
+            heard.extend(play_on(&mut device, 24_576, block));
+            let settled = heard.len() - PERIOD;
+            for (frame, &sample) in heard.iter().enumerate().skip(settled) {
+                let expected = gain * tone(frame - latency);
+                assert!(
+                    (sample - expected).abs() <= 0.04 * gain * AMPLITUDE,
+                    "gain {gain}, {block}-frame callbacks, frame {frame}: \
+                     {sample}, expected {expected}"
+                );
+            }
+        }
+    }
+
+    for (frame, pair) in heard.windows(2).enumerate() {
+        assert!(
+            (pair[1] - pair[0]).abs() < 0.02,
+            "jump at frame {}: {} to {}",
+            frame + 1,
+            pair[0],
+            pair[1]
+        );
+    }
+    let after = engine.poll();
+    assert_eq!(after.effects_latency_frames, latency as u64);
     assert_eq!(after.epoch, before.epoch);
     assert_eq!(after.dropouts, before.dropouts);
     assert_eq!(device.output_starts(), 1);

@@ -976,7 +976,9 @@ impl Client {
         };
         let effect = insert.unit.key().built_in();
         if !values.iter().all(|&(parameter, value)| {
-            effect == Some(parameter.effect()) && parameter.accepts(value)
+            effect == Some(parameter.effect())
+                && !parameter.spec().structural
+                && parameter.accepts(value)
         }) {
             return Err(AudioError::Plan(
                 "The live adjustment is outside its supported range.",
@@ -3060,6 +3062,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             || latest.monitoring != self.status.monitoring
             || latest.monitoring_mode != self.status.monitoring_mode
             || latest.effects != self.status.effects
+            || latest.effects_latency_frames != self.status.effects_latency_frames
             || latest.effect_slots != self.status.effect_slots
             || latest.plugin_editor_sequence != self.status.plugin_editor_sequence
             || latest.effects_error != self.status.effects_error

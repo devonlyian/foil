@@ -20,6 +20,36 @@ pub fn frequency(index: usize) -> f64 {
     LOW_HZ * (HIGH_HZ / LOW_HZ).powf(index as f64 / (POINTS - 1) as f64)
 }
 
+/// One bit per nominal third octave, starting at 20 Hz. This is a display
+/// hint based on similar peak levels, not a perceptual masking measurement.
+pub fn possible_masking(a: &[f32], b: &[f32]) -> u32 {
+    const BANDS: usize = 30;
+    if a.len() != POINTS || b.len() != POINTS {
+        return 0;
+    }
+    let mut peaks = [[FLOOR_DB; 2]; BANDS];
+    let mut loudest = [FLOOR_DB; 2];
+    for (index, (&left, &right)) in a.iter().zip(b).enumerate() {
+        let band = (index * BANDS / (POINTS - 1)).min(BANDS - 1);
+        for (side, level) in [left, right].into_iter().enumerate() {
+            peaks[band][side] = peaks[band][side].max(level);
+            loudest[side] = loudest[side].max(level);
+        }
+    }
+    let mut overlap = 0;
+    for (band, [left, right]) in peaks.into_iter().enumerate() {
+        if left > FLOOR_DB
+            && right > FLOOR_DB
+            && left >= loudest[0] - 24.
+            && right >= loudest[1] - 24.
+            && (left - right).abs() <= 6.
+        {
+            overlap |= 1 << band;
+        }
+    }
+    overlap
+}
+
 /// Where a point reads the FFT bins.
 #[derive(Debug, Clone, Copy)]
 enum Source {
@@ -198,6 +228,38 @@ mod tests {
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .unwrap();
         (frequency(index), level)
+    }
+
+    #[test]
+    fn matching_tones_share_a_band_but_three_octaves_apart_do_not() {
+        let levels = |hz| {
+            let mut spectrum = Spectrum::new(48_000);
+            let signal = sine(48_000, hz, spectrum.window_frames(), [0.5; 2]);
+            spectrum.update(&signal, Duration::ZERO).to_vec()
+        };
+        let first = levels(440.);
+        assert_ne!(possible_masking(&first, &levels(440.)) & (1 << 13), 0);
+        assert_eq!(possible_masking(&first, &levels(3520.)), 0);
+        assert_eq!(possible_masking(&first, &[]), 0);
+    }
+
+    #[test]
+    fn overlap_requires_both_relative_levels_and_similar_absolute_peaks() {
+        let mut a = [FLOOR_DB; POINTS];
+        let mut b = a;
+        assert_eq!(possible_masking(&a, &b), 0);
+        a[0] = 0.;
+        b[POINTS - 1] = -6.;
+        a[256] = -24.;
+        b[257] = -30.;
+        assert_eq!(possible_masking(&a, &b), 1 << 15);
+        a[256] = -24.1;
+        assert_eq!(possible_masking(&a, &b), 0);
+        a[256] = -23.9;
+        assert_eq!(possible_masking(&a, &b), 0);
+        a[256] = -24.;
+        b[257] = -30.1;
+        assert_eq!(possible_masking(&a, &b), 0);
     }
 
     #[test]

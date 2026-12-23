@@ -549,6 +549,8 @@ struct Client {
     effect_preview: Option<usize>,
     /// Kept by device so every new set of controls gets the same taps back.
     monitors: HashMap<DeviceId, Arc<EffectMonitor>>,
+    /// Kept by channel for the same reason as `monitors`.
+    channel_monitors: HashMap<ChannelId, Arc<EffectMonitor>>,
     layout_generation: u64,
 }
 
@@ -562,6 +564,7 @@ impl Client {
             live: None,
             effect_preview: None,
             monitors: HashMap::new(),
+            channel_monitors: HashMap::new(),
             layout_generation: 0,
         }
     }
@@ -753,6 +756,16 @@ impl Client {
                 controls.install_monitor(slot, Arc::clone(monitor));
             }
         }
+        // Another project may number its tracks like this one.
+        let same_project = old.is_some_and(|old| old.structure.origin == plan.structure.origin);
+        self.channel_monitors.retain(|&channel, monitor| {
+            let kept =
+                same_project && controls.install_channel_monitor(channel, Arc::clone(monitor));
+            if !kept {
+                monitor.set_enabled(false);
+            }
+            kept
+        });
         let curves = old
             .filter(|_| clip_edit)
             .map_or_else(Arc::default, |old| Arc::clone(&old.curves));
@@ -1014,6 +1027,32 @@ impl Client {
         let monitor = Arc::clone(self.monitors.entry(device).or_default());
         monitor.set_enabled(enabled);
         plan.controls.install_monitor(slot, Arc::clone(&monitor));
+        Ok(monitor)
+    }
+
+    fn monitor_channel(
+        &mut self,
+        channel: ChannelId,
+        enabled: bool,
+    ) -> Result<Arc<EffectMonitor>, AudioError> {
+        // Turning a tap off must work even after the channel has left the project.
+        if !enabled && let Some(monitor) = self.channel_monitors.get(&channel) {
+            monitor.set_enabled(false);
+            return Ok(Arc::clone(monitor));
+        }
+        let plan = self.request.plan.as_ref().ok_or(AudioError::Empty)?;
+        let monitor = self
+            .channel_monitors
+            .get(&channel)
+            .map_or_else(Arc::default, Arc::clone);
+        if !plan
+            .controls
+            .install_channel_monitor(channel, Arc::clone(&monitor))
+        {
+            return Err(AudioError::Plan("The channel is not in this project."));
+        }
+        monitor.set_enabled(enabled);
+        self.channel_monitors.insert(channel, Arc::clone(&monitor));
         Ok(monitor)
     }
 
@@ -2059,6 +2098,17 @@ impl AudioEngine {
         enabled: bool,
     ) -> Result<Arc<EffectMonitor>, AudioError> {
         self.client.monitor_effect(device, enabled)
+    }
+
+    /// Turns the output tap of one track, return, or Master on or off. A track is heard after
+    /// its fader. The returned monitor follows the channel across graph changes until the
+    /// channel leaves the project.
+    pub fn monitor_channel(
+        &mut self,
+        channel: ChannelId,
+        enabled: bool,
+    ) -> Result<Arc<EffectMonitor>, AudioError> {
+        self.client.monitor_channel(channel, enabled)
     }
 
     /// Fails for an effect Foil processes itself: no plug-in is loaded for it.

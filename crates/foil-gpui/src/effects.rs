@@ -11,7 +11,7 @@ use crate::{
     messages::{Locale, Notice, effects, mixer as m},
     theme::{self, palette},
 };
-use foil_project::session::{Channel, Command, DeviceId, effects::BuiltInEffect};
+use foil_project::session::{Channel, ChannelId, Command, DeviceId, effects::BuiltInEffect};
 use gpui_kit::{
     component::{Selectable as _, button::Button},
     prelude::*,
@@ -58,6 +58,10 @@ pub(crate) struct OpenEffect {
     /// The view's spectrum or meter is still moving. Shared because the clock cannot read a
     /// view that is in the middle of its own update.
     falling: Rc<Cell<bool>>,
+    /// The channel the view compares against, shared for the same reason.
+    comparison: Rc<Cell<Option<ChannelId>>>,
+    /// The channel whose tap the app last kept on for this window.
+    monitored: Cell<Option<ChannelId>>,
 }
 
 impl OpenEffect {
@@ -77,7 +81,9 @@ pub(crate) struct EffectWindow {
     title: String,
     /// Project origin, revision and selected band the controls were last made for.
     controls_for: Option<(u64, u64, Option<usize>)>,
-    _subscriptions: [Subscription; 3],
+    /// The comparison the app was last told about.
+    compared: Option<ChannelId>,
+    _subscriptions: [Subscription; 4],
 }
 
 impl EffectWindow {
@@ -109,6 +115,18 @@ impl EffectWindow {
                 .unwrap_or(&this.focus)
                 .focus(window, cx);
         });
+        // Taps follow the selection at once: a stopped transport has no clock to do it.
+        let selection = cx.observe_self(|this, cx| {
+            let comparison = this.spectrum.comparison();
+            if this.compared != comparison {
+                this.compared = comparison;
+                let app = this.app.clone();
+                cx.defer(move |cx| {
+                    app.update(cx, |app, cx| app.update_effect_displays(cx))
+                        .ok();
+                });
+            }
+        });
         Self {
             app: app.downgrade(),
             device,
@@ -119,7 +137,8 @@ impl EffectWindow {
             dynamics: dynamics::DynamicsView::default(),
             title,
             controls_for: None,
-            _subscriptions: [changed, activation, focus_lost],
+            compared: None,
+            _subscriptions: [changed, activation, focus_lost, selection],
         }
     }
 
@@ -311,6 +330,7 @@ impl FoilApp {
     /// Feeds the spectrum or meter of every open effect window; called on each tick of the
     /// audio clock.
     pub(crate) fn update_effect_displays(&mut self, cx: &mut Context<Self>) {
+        self.sync_comparisons();
         let Some(audio) = &mut self.audio else {
             return;
         };
@@ -328,18 +348,26 @@ impl FoilApp {
             open.view.update(cx, |view, cx| {
                 let dynamic = view.effect == BuiltInEffect::Equalizer
                     && equalizer::has_dynamics(session, open.device);
+                let comparison = view.spectrum.comparison();
                 let wanted = view.effect != BuiltInEffect::Equalizer
                     || view.spectrum.mode() != spectrum::SpectrumMode::Off
+                    || comparison.is_some()
                     || dynamic;
                 // Fails while the graph lacks the effect; the next tick asks again.
                 let monitor = engine
                     .as_mut()
                     .and_then(|engine| engine.monitor_effect(open.device, wanted).ok());
+                // Windows comparing against one channel share its tap; asking again is harmless.
+                let reference = comparison.and_then(|channel| {
+                    engine
+                        .as_mut()
+                        .and_then(|engine| engine.monitor_channel(channel, true).ok())
+                });
                 match view.effect {
                     BuiltInEffect::Equalizer => {
                         let moving = monitor.as_deref().filter(|_| playing && dynamic);
                         view.update_movements(moving, cx);
-                        view.update_spectrum(monitor, rate_hz, playing, now, cx);
+                        view.update_spectrum(monitor, reference, rate_hz, playing, now, cx);
                     }
                     BuiltInEffect::Compressor | BuiltInEffect::Limiter => {
                         view.update_dynamics(monitor, playing, now, cx);
@@ -349,13 +377,49 @@ impl FoilApp {
         }
     }
 
-    /// Closes the windows whose device left the project.
-    pub(crate) fn reconcile_effect_windows(&self, cx: &mut Context<Self>) {
+    /// Closes the windows whose device left the project and drops comparisons with channels
+    /// that did.
+    pub(crate) fn reconcile_effect_windows(&mut self, cx: &mut Context<Self>) {
         let origin = self.session.origin();
         for open in &self.effect_windows {
             if open.origin != origin || self.effect_channel(open.device).is_none() {
                 close_later(open.handle, cx);
             }
+            if open
+                .comparison
+                .get()
+                .is_some_and(|channel| self.session.channel(channel).is_none())
+            {
+                open.comparison.set(None);
+            }
+        }
+        self.sync_comparisons();
+    }
+
+    /// Turns off the taps of channels that windows stopped comparing against.
+    fn sync_comparisons(&mut self) {
+        for ix in 0..self.effect_windows.len() {
+            let open = &self.effect_windows[ix];
+            let comparison = open.comparison.get();
+            let previous = open.monitored.replace(comparison);
+            if let Some(previous) = previous.filter(|&previous| Some(previous) != comparison) {
+                self.release_comparison(previous);
+            }
+        }
+    }
+
+    /// Turns a channel's tap off once no effect window compares against it.
+    fn release_comparison(&mut self, channel: ChannelId) {
+        if self
+            .effect_windows
+            .iter()
+            .any(|open| open.comparison.get() == Some(channel))
+        {
+            return;
+        }
+        if let Some(engine) = self.audio.as_mut().and_then(|audio| audio.engine.as_mut()) {
+            // An engine that never tapped the channel has nothing to stop.
+            engine.monitor_channel(channel, false).ok();
         }
     }
 
@@ -378,6 +442,9 @@ impl FoilApp {
         if let Some(engine) = self.audio.as_mut().and_then(|audio| audio.engine.as_mut()) {
             // Nothing reads the monitor any more; an engine without it has nothing to stop.
             engine.monitor_effect(open.device, false).ok();
+        }
+        if let Some(channel) = open.monitored.get() {
+            self.release_comparison(channel);
         }
         let main = self.window;
         let app = cx.entity();
@@ -478,6 +545,8 @@ fn open(app: Entity<FoilApp>, device: DeviceId, cx: &mut App) {
                 view: view.clone(),
                 caller,
                 origin,
+                comparison: view.read(cx).spectrum.shared_comparison(),
+                monitored: Cell::new(None),
                 falling: match effect {
                     BuiltInEffect::Equalizer => view.read(cx).spectrum.falling(),
                     BuiltInEffect::Compressor | BuiltInEffect::Limiter => {

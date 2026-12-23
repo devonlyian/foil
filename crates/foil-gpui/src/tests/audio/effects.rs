@@ -1,3 +1,4 @@
+mod compare;
 mod compressor;
 mod dynamic_bands;
 mod limiter;

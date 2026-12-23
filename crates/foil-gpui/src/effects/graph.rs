@@ -6,7 +6,7 @@ use super::{
     EffectWindow,
     equalizer::{
         FREQUENCY, GAIN, PLACEMENT, Q, RANGE, SHAPE, SLOPE, STATE, audition_rate_hz,
-        band_parameter, is_linear_phase,
+        band_parameter, comparison_name, is_linear_phase,
     },
 };
 use crate::{
@@ -18,7 +18,7 @@ use foil_project::session::{
     Command, DeviceId, Param,
     effects::{BuiltInEffect, EffectParameter},
 };
-use gpui_kit::{prelude::*, *};
+use gpui_kit::{component::tooltip::Tooltip, prelude::*, *};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -47,6 +47,8 @@ const WHEEL_IDLE: Duration = Duration::from_millis(400);
 const Q_OCTAVE: f32 = 80.;
 /// The spectrum spans the plot's height from 0 dB down to this level, apart from the EQ's scale.
 const SPECTRUM_FLOOR_DB: f32 = -96.;
+/// Third octaves from 20 Hz, one per bit of the masking mask, across the plot's width.
+const MASKING_BANDS: u32 = 30;
 
 /// Indices of the values a gesture can change.
 const F: usize = 0;
@@ -209,6 +211,10 @@ struct Curves {
     /// The spectrum before and after the effect; empty when there is nothing to draw.
     input: Vec<f32>,
     output: Vec<f32>,
+    /// The compared channel's spectrum; empty without one.
+    reference: Vec<f32>,
+    /// Third octaves where the compared channel may mask this one, lowest bit first.
+    masking: u32,
 }
 
 impl Curves {
@@ -784,6 +790,12 @@ impl EffectWindow {
                 (!names.is_empty()).then(|| m::automation_locked(locale, &names.join(", ")))
             });
 
+        // A channel that has just left the project has no name and draws nothing.
+        let compared = self
+            .spectrum
+            .comparison()
+            .and_then(|id| comparison_name(&app.session, id, locale));
+
         let dots = points
             .iter()
             .filter_map(|point| self.point_element(point, range, locale, p, cx))
@@ -800,6 +812,12 @@ impl EffectWindow {
                 ..
             })
         );
+        let (reference, masking) = if compared.is_some() {
+            (self.spectrum.reference(), self.spectrum.masking())
+        } else {
+            (&[][..], 0)
+        };
+
         let view = cx.weak_entity();
         let bounds_cell = self.eq.graph.bounds.clone();
         let curves = self.eq.graph.curves.clone();
@@ -809,6 +827,9 @@ impl EffectWindow {
             curves.input.extend_from_slice(self.spectrum.input());
             curves.output.clear();
             curves.output.extend_from_slice(self.spectrum.output());
+            curves.reference.clear();
+            curves.reference.extend_from_slice(reference);
+            curves.masking = masking;
         }
         let surface = canvas(
             move |bounds, _, _| bounds_cell.set(bounds),
@@ -866,6 +887,50 @@ impl EffectWindow {
                         .left(unit(8.))
                         .text_color(p.secondary)
                         .child(locked),
+                )
+            })
+            .when_some(compared, |plot, name| {
+                plot.child(
+                    div()
+                        .id("eq-compare-legend")
+                        .test_support()
+                        .role(Role::Label)
+                        .aria_label(m::COMPARISON_SPECTRUM.in_locale(locale))
+                        .aria_value(name.clone())
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_color(p.secondary)
+                        .child(
+                            div()
+                                .w(unit(24.))
+                                .border_t_1()
+                                .border_dashed()
+                                .border_color(p.secondary),
+                        )
+                        .child(div().max_w(unit(200.)).truncate().child(name)),
+                )
+            })
+            .when(masking != 0, |plot| {
+                let text = m::POSSIBLE_MASKING.in_locale(locale);
+                plot.child(
+                    div()
+                        .id("eq-masking")
+                        .test_support()
+                        .role(Role::Status)
+                        .aria_label(text)
+                        .aria_value(m::MASKING_HELP.in_locale(locale))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(m::MASKING_HELP.in_locale(locale)).build(window, cx)
+                        })
+                        .absolute()
+                        .bottom(unit(8.))
+                        .left(unit(8.))
+                        .text_color(p.secondary)
+                        .child(text),
                 )
             })
             .children(dots)
@@ -1082,7 +1147,8 @@ fn follow_pointer(view: WeakEntity<EffectWindow>, window: &mut Window) {
     });
 }
 
-/// Grid, the 0 dB line, the spectra, the selected band, the dynamic reach and the total response.
+/// Grid, the 0 dB line, the spectra, the masking marks, the selected band, the dynamic reach and
+/// the total response.
 fn paint_plot(
     bounds: Bounds<Pixels>,
     range: f32,
@@ -1121,7 +1187,12 @@ fn paint_plot(
     }
 
     // Spectrum points are spaced evenly on the frequency axis.
-    for (values, color) in [(&curves.input, p.faint), (&curves.output, p.secondary)] {
+    let dashes = [px(4.), px(3.)];
+    for (values, color, dashed) in [
+        (&curves.input, p.faint, false),
+        (&curves.output, p.secondary, false),
+        (&curves.reference, p.secondary, true),
+    ] {
         let Some(last) = values.len().checked_sub(1).filter(|&last| last > 0) else {
             continue;
         };
@@ -1132,6 +1203,9 @@ fn paint_plot(
             )
         };
         let mut path = PathBuilder::stroke(line);
+        if dashed {
+            path = path.dash_array(&dashes);
+        }
         path.move_to(at(0, values[0]));
         for (index, &db) in values.iter().enumerate().skip(1) {
             path.line_to(at(index, db));
@@ -1139,6 +1213,18 @@ fn paint_plot(
         if let Ok(path) = path.build() {
             window.paint_path(path, color);
         }
+    }
+
+    let third = width / MASKING_BANDS as f32;
+    let mark = px(4.);
+    for band in (0..MASKING_BANDS).filter(|band| curves.masking & (1 << band) != 0) {
+        window.paint_quad(fill(
+            Bounds::new(
+                point(bounds.left() + third * band as f32, bounds.bottom() - mark),
+                size(third, mark),
+            ),
+            p.outline,
+        ));
     }
 
     // Unclamped, so a response beyond the range leaves the plot instead of running along its edge.

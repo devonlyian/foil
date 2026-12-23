@@ -486,6 +486,33 @@ impl Coefficients {
         self.channels.routing.install_monitor(slot, monitor);
     }
 
+    /// Lets the playback graph show the post-fader signal of a channel. Returns whether the
+    /// routed mix has the channel; a slot keeps its first monitor.
+    pub fn install_channel_monitor(
+        &self,
+        channel: foil_project::session::ChannelId,
+        monitor: Arc<crate::EffectMonitor>,
+    ) -> bool {
+        use foil_project::session::ChannelId;
+        let routing = &self.channels.routing;
+        let slot = match channel {
+            ChannelId::Master => routing.master_monitor.as_ref(),
+            ChannelId::Track(id) => self
+                .layout
+                .tracks
+                .iter()
+                .position(|&track| track == id)
+                .and_then(|index| routing.track_monitors.get(index)),
+            _ => self
+                .layout
+                .returns
+                .iter()
+                .position(|&bus| bus == channel)
+                .and_then(|index| routing.return_monitors.get(index)),
+        };
+        slot.map(|slot| slot.get_or_init(|| monitor)).is_some()
+    }
+
     pub fn publish(
         &self,
         previous: &MixState,

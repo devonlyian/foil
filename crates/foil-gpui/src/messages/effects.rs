@@ -1,7 +1,7 @@
 //! Copy of the built-in effect windows. Parameter names are stored in English and translated here.
 
 use super::{Locale, Message, catalog, sentence};
-use foil_project::session::effects::EffectParameter;
+use foil_project::session::effects::{BuiltInEffect, EffectParameter};
 
 catalog! { "equalizer":
     pub(crate) const BYPASS = "Bypass", "우회";
@@ -53,6 +53,16 @@ catalog! { "equalizer":
     pub(crate) const RIGHT = "Right", "오른쪽";
     pub(crate) const MID = "Mid", "미드";
     pub(crate) const SIDE = "Side", "사이드";
+    pub(crate) const THRESHOLD = "Threshold", "스레숄드";
+    pub(crate) const RATIO = "Ratio", "비율";
+    pub(crate) const ATTACK = "Attack", "어택";
+    pub(crate) const RELEASE = "Release", "릴리스";
+    pub(crate) const KNEE = "Knee", "니";
+    pub(crate) const MAKEUP = "Makeup", "메이크업";
+    pub(crate) const MIX = "Mix", "믹스";
+    pub(crate) const DETECTOR_LOW_CUT = "Detector low cut", "감지 로우컷";
+    pub(crate) const COMPRESSION_CURVE = "Compression curve", "압축 곡선";
+    pub(crate) const GAIN_REDUCTION = "Gain reduction", "게인 감쇄";
 }
 
 /// In the order of the Shape parameter's values.
@@ -67,11 +77,21 @@ pub(crate) const PLACEMENTS: [Message; 5] = [STEREO, LEFT, RIGHT, MID, SIDE];
 
 /// A parameter's translated name without its band.
 pub(crate) fn parameter_name(locale: Locale, parameter: EffectParameter) -> String {
-    let message = if parameter.band().is_none() {
-        OUTPUT_GAIN
-    } else {
-        // Band items in address order.
-        [STATE, SHAPE, FREQUENCY, GAIN, Q, SLOPE, PLACEMENT][(parameter.address() % 32) as usize]
+    // Each list is in address order.
+    let message = match (parameter.effect(), parameter.band()) {
+        (BuiltInEffect::Equalizer, None) => OUTPUT_GAIN,
+        (BuiltInEffect::Equalizer, Some(_)) => [STATE, SHAPE, FREQUENCY, GAIN, Q, SLOPE, PLACEMENT]
+            [(parameter.address() % 32) as usize],
+        (BuiltInEffect::Compressor, _) => [
+            THRESHOLD,
+            RATIO,
+            ATTACK,
+            RELEASE,
+            KNEE,
+            MAKEUP,
+            MIX,
+            DETECTOR_LOW_CUT,
+        ][parameter.address() as usize],
     };
     message.in_locale(locale).to_owned()
 }

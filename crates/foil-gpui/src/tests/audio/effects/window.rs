@@ -73,7 +73,7 @@ fn slot_commands(track: ChannelId, device: DeviceId) -> String {
 }
 
 /// Opens the editor the way a keyboard user does: F11 on the insert's slot.
-fn open_editor(
+pub(super) fn open_editor(
     cx: &mut TestAppContext,
     h: AnyWindowHandle,
     view: &Entity<FoilApp>,
@@ -96,12 +96,12 @@ fn open_editor(
     editor
 }
 
-fn is_open(cx: &mut TestAppContext, window: AnyWindowHandle) -> bool {
+pub(super) fn is_open(cx: &mut TestAppContext, window: AnyWindowHandle) -> bool {
     cx.update_window(window, |_, _, _| ()).is_ok()
 }
 
 /// Input in an effect window, followed by the edit it forwards to the main window.
-fn drive(
+pub(super) fn drive(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     action: impl FnOnce(&mut Window, &mut App),

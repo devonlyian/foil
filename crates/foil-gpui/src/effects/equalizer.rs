@@ -8,7 +8,7 @@ use crate::{
     theme::{palette, unit},
 };
 use foil_project::session::{
-    ChannelId, Command, DeviceId, Param, Session,
+    Command, DeviceId, Param, Session,
     effects::{BuiltInEffect, EffectParameter},
 };
 use gpui_kit::{
@@ -93,17 +93,8 @@ impl EffectWindow {
         let (Some(app), DeviceId::Plugin(device)) = (self.app.upgrade(), self.device) else {
             return Empty.into_any_element();
         };
-        let (bypass, free, selected) = {
+        let (free, selected) = {
             let app = app.read(cx);
-            let bypass = app
-                .session
-                .channels()
-                .iter()
-                .find(|channel| channel.inserts().contains(&self.device))
-                .map(|channel| {
-                    let channel = channel.id();
-                    (channel, app.session.bypassed(channel, self.device))
-                });
             let value = |band, item| {
                 app.value(Param::Effect {
                     device,
@@ -120,10 +111,10 @@ impl EffectWindow {
                     placement: value(band, PLACEMENT)?,
                 })
             });
-            (bypass, free_band(&app.session, device).is_some(), selected)
+            (free_band(&app.session, device).is_some(), selected)
         };
 
-        let top = self.eq_toolbar(device, bypass, free, cx);
+        let top = self.eq_toolbar(device, free, cx);
         let graph = self.graph(window, cx);
         let bottom = self.eq_band(device, selected, cx);
         let p = palette(cx);
@@ -156,13 +147,7 @@ impl EffectWindow {
             .ok()
     }
 
-    fn eq_toolbar(
-        &self,
-        device: Uuid,
-        bypass: Option<(ChannelId, bool)>,
-        free: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn eq_toolbar(&self, device: Uuid, free: bool, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let locale = Locale::get(cx);
         let range = self.eq.range;
@@ -180,18 +165,7 @@ impl EffectWindow {
             .gap_4()
             .px_4()
             .py_2()
-            .children(bypass.map(|(channel, bypassed)| {
-                let label = if bypassed { m::BYPASSED } else { m::BYPASS }.in_locale(locale);
-                button("eq-bypass", label)
-                    .tab_stop(true)
-                    .toggled(bypassed)
-                    .selected(bypassed)
-                    .when(bypassed, |button| button.text_color(p.warn))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let command = Command::Bypass(channel, this.device);
-                        this.eq_execute(command, window, cx);
-                    }))
-            }))
+            .children(self.bypass_button("eq-bypass", cx))
             .child(
                 row()
                     .gap_2()

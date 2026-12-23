@@ -155,7 +155,16 @@ fn a_failed_audio_unit_list_keeps_the_units_already_shown(cx: &mut TestAppContex
                 .map(|entry| entry.name.to_string())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(names(&effects), ["EQ"]);
+        // Foil's own effects are listed ahead of the installed ones.
+        let listed = |installed: &[&str]| {
+            BuiltInEffect::ALL
+                .iter()
+                .map(|effect| effect.name())
+                .chain(installed.iter().copied())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&effects), listed(&[]));
         effects.install_search(Found {
             plugins: vec![unit, clap("Gone", "Maker 1")],
             problems: Vec::new(),
@@ -168,7 +177,7 @@ fn a_failed_audio_unit_list_keeps_the_units_already_shown(cx: &mut TestAppContex
             problems: Vec::new(),
             au_error: Some(plugin::Error::Timeout),
         });
-        assert_eq!(names(&effects), ["EQ", "Delay", "Echo"]);
+        assert_eq!(names(&effects), listed(&["Delay", "Echo"]));
         // Foil and the one maker.
         assert_eq!(effects.vendor_options.len(), 2);
         assert!(effects.scan_error.is_some());
@@ -178,7 +187,7 @@ fn a_failed_audio_unit_list_keeps_the_units_already_shown(cx: &mut TestAppContex
             problems: Vec::new(),
             au_error: None,
         });
-        assert_eq!(names(&effects), ["EQ", "Delay"]);
+        assert_eq!(names(&effects), listed(&["Delay"]));
         // Foil's own effects are not a second format.
         assert!(!effects.formats_mixed && effects.scan_error.is_none());
     });

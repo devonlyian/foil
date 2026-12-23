@@ -1,3 +1,4 @@
+mod compressor;
 mod parameters;
 mod spectrum_mode;
 mod window;

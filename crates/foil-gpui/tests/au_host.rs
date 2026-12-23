@@ -974,6 +974,69 @@ fn stopped_editor_opens_without_starting_audio_output() {
 }
 
 #[test]
+fn undo_while_stopped_reaches_a_loaded_audio_unit() {
+    plugin::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
+    let components = plugin::enumerate().unwrap();
+    let filter = find(&components, &[*b"lpas"]);
+    let mut host = ChainWorker::prepare(&[unit(filter, Arc::from([]))], config(false)).unwrap();
+    let states = [900., 2000.].map(|cutoff| {
+        set(&mut host, FILTER_CUTOFF, cutoff);
+        host.state(0).unwrap()
+    });
+    host.close().unwrap();
+    let mut session = Session::empty();
+    session.execute(Edit::AddAudioTrack).unwrap();
+    let channel = session.channels()[0].id();
+    let insert = RoutingOp::Insert {
+        channel,
+        index: 0,
+        unit: au_state(filter, Arc::clone(&states[0])),
+    };
+    routing(&mut session, insert);
+    let device = session.channel(channel).unwrap().inserts()[0];
+    let (mut engine, mut output) = playback();
+    engine.set_project(&session).unwrap();
+    engine
+        .open_plugin_editor(device, session.revision())
+        .unwrap();
+    wait_for_editor(&mut engine, Some(&mut output), device, true);
+    let edit = RoutingOp::State {
+        channel,
+        device,
+        state: Arc::clone(&states[1]),
+        own: Arc::default(),
+        version: None,
+    };
+    routing(&mut session, edit);
+    engine.sync_mix(&session, None).unwrap();
+    for (undo, cutoff) in [(false, 2000.), (true, 900.)] {
+        if undo {
+            session.execute(Edit::Undo).unwrap();
+            engine.sync_mix(&session, None).unwrap();
+        }
+        wait_for_audio_status(
+            || {
+                let list = engine.plugin_parameters(device).unwrap();
+                let list = wait_for_audio_status(
+                    || {
+                        output.pump();
+                        assert!(engine.poll().effect_slots[0].editor_open, "it was replaced");
+                        list.try_recv().ok()
+                    },
+                    Option::is_some,
+                );
+                let list = list.unwrap().unwrap();
+                let found = list.iter().find(|item| item.address == FILTER_CUTOFF);
+                found.unwrap().value.unwrap()
+            },
+            |value| (value - cutoff).abs() < 1.,
+        );
+    }
+    engine.close_plugin_editor(device).unwrap();
+    wait_for_editor(&mut engine, Some(&mut output), device, false);
+}
+
+#[test]
 fn a_queued_insert_then_removal_restores_the_dry_path() {
     plugin::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
     let components = plugin::enumerate().unwrap();

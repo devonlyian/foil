@@ -50,28 +50,8 @@ fn inserted(
     signal: fn(usize) -> f32,
     effect: BuiltInEffect,
 ) -> (Session, ChannelId, DeviceId) {
-    let samples: Vec<[f32; 2]> = (0..frames).map(|frame| [signal(frame); 2]).collect();
-    let mut writer = WavWriter::new(
-        std::fs::File::create(path).unwrap(),
-        WavSpec {
-            sample_rate_hz: RATE,
-            sample_format: SampleFormat::Float32,
-            frame_count: frames as u64,
-        },
-    )
-    .unwrap();
-    writer.write_frames(&samples).unwrap();
-    drop(writer.finish().unwrap());
     let mut session = Session::empty();
-    session
-        .execute(Command::Import(ImportBatch::new(
-            session.origin(),
-            session.revision(),
-            vec![probe_wav(path).unwrap()],
-            Time::ZERO,
-            Placement::SeparateTracks,
-        )))
-        .unwrap();
+    import(&mut session, path, frames, signal);
     session.execute(Command::SetTempo(120)).unwrap();
     let track = session.clips()[0].channel();
     let insert = RoutingOp::Insert {
@@ -84,6 +64,31 @@ fn inserted(
         .unwrap();
     let device = session.channel(track).unwrap().inserts()[0];
     (session, track, device)
+}
+
+/// Writes `signal` to `path` and imports it on a new track at the start of the song.
+fn import(session: &mut Session, path: &Path, frames: usize, signal: fn(usize) -> f32) {
+    let samples: Vec<[f32; 2]> = (0..frames).map(|frame| [signal(frame); 2]).collect();
+    let mut writer = WavWriter::new(
+        std::fs::File::create(path).unwrap(),
+        WavSpec {
+            sample_rate_hz: RATE,
+            sample_format: SampleFormat::Float32,
+            frame_count: frames as u64,
+        },
+    )
+    .unwrap();
+    writer.write_frames(&samples).unwrap();
+    drop(writer.finish().unwrap());
+    session
+        .execute(Command::Import(ImportBatch::new(
+            session.origin(),
+            session.revision(),
+            vec![probe_wav(path).unwrap()],
+            Time::ZERO,
+            Placement::SeparateTracks,
+        )))
+        .unwrap();
 }
 
 fn set(session: &mut Session, device: DeviceId, values: &[(u64, f32)]) {
@@ -579,4 +584,203 @@ fn a_compressor_at_no_mix_or_unit_ratio_leaves_the_signal_alone() {
     engine.sync_mix(&session, None).unwrap();
     render(&mut device, 9_600, 256);
     dry(render(&mut device, PERIOD, 256), "ratio 1:1");
+}
+
+/// The limiter's lookahead and interpolator delay at 48 kHz.
+const LIMITER_LATENCY: u64 = 107;
+/// +12 dB of limiter gain, which leaves the tone below the ceiling.
+const PUSH: f32 = 12.;
+
+fn limit(session: &mut Session, device: DeviceId, gain_db: f32) {
+    let gain = BuiltInEffect::Limiter.parameter(0).unwrap();
+    session
+        .execute(Command::SetEffect {
+            device,
+            values: vec![(gain, gain_db)],
+        })
+        .unwrap();
+}
+
+/// The tone through the limiter beside an inverted copy on a track without effects. Their sum is
+/// silence exactly as long as the two stay aligned and the limiter leaves the level alone.
+fn beside_inverse(directory: &Path, frames: usize) -> (Session, ChannelId, DeviceId) {
+    let (mut session, track, limiter) = inserted(
+        &directory.join("source.wav"),
+        frames,
+        tone,
+        BuiltInEffect::Limiter,
+    );
+    import(
+        &mut session,
+        &directory.join("inverse.wav"),
+        frames,
+        |frame| -tone(frame),
+    );
+    (session, track, limiter)
+}
+
+#[test]
+fn a_limiter_stays_aligned_with_a_parallel_track_live_and_exported() {
+    const FRAMES: usize = 16_384;
+    let directory = tempfile::tempdir().unwrap();
+    let (mut session, _, limiter) = beside_inverse(directory.path(), FRAMES);
+
+    // The second gain drives the tone well over the ceiling.
+    for gain_db in [PUSH, 24.] {
+        limit(&mut session, limiter, gain_db);
+        let path = directory.path().join(format!("export-{gain_db}.wav"));
+        let settings = ExportSettings {
+            range: None,
+            rate_hz: RATE,
+            depth: ExportDepth::Float32,
+        };
+        ExportJob::prepare(&session, &settings)
+            .unwrap()
+            .start(&path, None)
+            .unwrap()
+            .advance(u64::MAX)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let mut exported = vec![0.; FRAMES * 2];
+        let mut reader = WavReader::open(&path).unwrap();
+        assert_eq!(reader.read_at(0, &mut exported).unwrap(), FRAMES);
+        if gain_db == PUSH {
+            let factor = 10f32.powf(PUSH / 20.) - 1.;
+            for (frame, &[left, right]) in exported.as_chunks::<2>().0.iter().enumerate() {
+                let expected = factor * tone(frame);
+                assert!(
+                    (left - expected).abs() <= 1e-5 && left == right,
+                    "frame {frame}: {left} exported, expected {expected}"
+                );
+            }
+        }
+
+        for block in [64, 256] {
+            let (mut engine, mut device) = AudioEngine::with_manual_output(RATE).unwrap();
+            engine.set_project(&session).unwrap();
+            engine.play().unwrap();
+            pump(&mut device);
+            // Playback starts with the limiter's latency in silence, which the export leaves out.
+            let delay = LIMITER_LATENCY as usize * 2;
+            let mut out = vec![0.; block * 2];
+            let mut heard = Vec::new();
+            while heard.len() < delay + exported.len() {
+                callback(&mut device, &mut out, 2);
+                heard.extend_from_slice(&out);
+                pump(&mut device);
+            }
+            let (silence, heard) = heard.split_at(delay);
+            assert!(silence.iter().all(|&sample| sample == 0.), "early audio");
+            for (sample, (&played, &written)) in heard.iter().zip(&exported).enumerate() {
+                assert!(
+                    (played - written).abs() <= 1e-6,
+                    "{gain_db} dB, {block}-frame callbacks, frame {}: \
+                     {played} played, {written} exported",
+                    sample / 2
+                );
+            }
+            assert_eq!(engine.poll().effects_latency_frames, LIMITER_LATENCY);
+        }
+    }
+}
+
+#[test]
+fn a_bypassed_limiter_keeps_its_latency_without_rebuilding_or_allocating() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut session, track, limiter) = beside_inverse(directory.path(), 48_000);
+    limit(&mut session, limiter, PUSH);
+    let (mut engine, mut device) = looped(&session);
+    let before = engine.poll();
+    assert_eq!(before.effects_latency_frames, LIMITER_LATENCY);
+
+    let pushed = 10f32.powf(PUSH / 20.) - 1.;
+    let mut frame = 0;
+    // What is left of the two tracks once a change has settled, against the song position.
+    let mut hear = |device: &mut ManualOutput, factor: f32, block: usize, step: &str| {
+        frame += render(device, 1_200, block).len();
+        for sample in render(device, PERIOD, block) {
+            let expected = factor * tone(frame - LIMITER_LATENCY as usize);
+            assert!(
+                (sample - expected).abs() <= 1e-5,
+                "{step}, {block}-frame callbacks, frame {frame}: {sample}, expected {expected}"
+            );
+            frame += 1;
+        }
+        pump(device);
+    };
+    for block in [64, 256] {
+        hear(&mut device, pushed, block, "enabled");
+        session.execute(Command::Bypass(track, limiter)).unwrap();
+        engine.sync_mix(&session, None).unwrap();
+        hear(&mut device, 0., block, "bypassed");
+        session.execute(Command::Bypass(track, limiter)).unwrap();
+        engine.sync_mix(&session, None).unwrap();
+        hear(&mut device, pushed, block, "enabled again");
+    }
+
+    let after = engine.poll();
+    assert_eq!(after.effects_latency_frames, LIMITER_LATENCY);
+    assert_eq!(after.epoch, before.epoch);
+    assert_eq!(after.dropouts, before.dropouts);
+    assert_eq!(device.output_starts(), 1);
+}
+
+/// A quarter of the sample rate, 45 degrees off the samples: its true peak is [`LOUD`], 3 dB above
+/// every sample.
+fn between_samples(frame: usize) -> f32 {
+    LOUD * (TAU * ((frame % 4) as f32 / 4. + 0.125)).sin()
+}
+
+#[track_caller]
+fn assert_db(actual: f32, expected: f32, step: &str) {
+    assert!(
+        (actual - expected).abs() < 0.1,
+        "{step}: {actual} dB, expected {expected} dB"
+    );
+}
+
+#[test]
+fn a_limiter_meters_true_peaks_and_what_it_takes_away() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut session, _, limiter) = inserted(
+        &directory.path().join("source.wav"),
+        48_000,
+        between_samples,
+        BuiltInEffect::Limiter,
+    );
+    let (mut engine, mut device) = looped(&session);
+    let monitor = engine.monitor_effect(limiter, true).unwrap();
+    pump(&mut device);
+    let db = |peak: f32| 20. * peak.log10();
+
+    // 0.1 dB under the default ceiling of -1 dBTP.
+    let limited_db = -1.1;
+    for (gain_db, output_db, reduction_db) in [
+        (0., db(LOUD), 0.),
+        (PUSH, limited_db, db(LOUD) + PUSH - limited_db),
+    ] {
+        limit(&mut session, limiter, gain_db);
+        engine.sync_mix(&session, None).unwrap();
+        for block in [64, 256] {
+            render(&mut device, 9_600, block);
+            monitor.take_reduction_db();
+            monitor.take_input_peak();
+            monitor.take_output_peak();
+            let heard = render(&mut device, PERIOD, block)
+                .into_iter()
+                .fold(0., |peak: f32, sample| peak.max(sample.abs()));
+            pump(&mut device);
+            let step = format!("{gain_db} dB of gain, {block}-frame callbacks");
+            assert_db(db(monitor.take_input_peak()), db(LOUD), &step);
+            assert_db(db(monitor.take_output_peak()), output_db, &step);
+            assert_db(monitor.take_reduction_db(), reduction_db, &step);
+            // The samples themselves stay 3 dB under the true peak the meter reports.
+            assert_db(db(heard), output_db - 3.01, &step);
+            // Nothing has played since the meters were read.
+            assert_eq!(monitor.take_input_peak(), 0.);
+            assert_eq!(monitor.take_output_peak(), 0.);
+            assert_eq!(monitor.take_reduction_db(), 0.);
+        }
+    }
 }

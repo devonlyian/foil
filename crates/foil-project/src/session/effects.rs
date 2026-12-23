@@ -17,6 +17,7 @@ const BAND_STRIDE: u32 = 32;
 pub enum BuiltInEffect {
     Equalizer,
     Compressor,
+    Limiter,
 }
 
 /// One parameter of a built-in effect. It exists only for an address its effect has.
@@ -111,15 +112,21 @@ const COMPRESSOR: &[ParameterSpec] = &[
     // The minimum leaves the detector unfiltered.
     logarithmic("Detector low cut", "Hz", (20., 500.), 20.),
 ];
+const LIMITER: &[ParameterSpec] = &[
+    linear("Gain", "dB", (0., 24.), 0.),
+    linear("Ceiling", "dBTP", (-24., 0.), -1.),
+    logarithmic("Release", "ms", (10., 1_000.), 100.),
+];
 
 impl BuiltInEffect {
-    pub const ALL: &[Self] = &[Self::Equalizer, Self::Compressor];
+    pub const ALL: &[Self] = &[Self::Equalizer, Self::Compressor, Self::Limiter];
 
     /// Stored in projects, so it never changes.
     pub const fn id(self) -> &'static str {
         match self {
             Self::Equalizer => "equalizer",
             Self::Compressor => "compressor",
+            Self::Limiter => "limiter",
         }
     }
 
@@ -131,6 +138,7 @@ impl BuiltInEffect {
         match self {
             Self::Equalizer => "EQ",
             Self::Compressor => "Compressor",
+            Self::Limiter => "Limiter",
         }
     }
 
@@ -139,6 +147,7 @@ impl BuiltInEffect {
         let (global, band, bands) = match self {
             Self::Equalizer => (EQ_GLOBAL.len() as u32, EQ_BAND.len() as u32, EQ_BANDS),
             Self::Compressor => (COMPRESSOR.len() as u32, 0, 0),
+            Self::Limiter => (LIMITER.len() as u32, 0, 0),
         };
         (0..global)
             .chain(
@@ -162,6 +171,7 @@ impl BuiltInEffect {
                 }
             }
             Self::Compressor => (address as usize) < COMPRESSOR.len(),
+            Self::Limiter => (address as usize) < LIMITER.len(),
         };
         exists.then_some(EffectParameter {
             effect: self,
@@ -194,7 +204,7 @@ impl EffectParameter {
         match (self.effect, self.band()) {
             (BuiltInEffect::Equalizer, Some(band)) => EQ_GLOBAL.len() + band * EQ_BAND.len() + item,
             (BuiltInEffect::Equalizer, None) => item,
-            (BuiltInEffect::Compressor, _) => item,
+            (BuiltInEffect::Compressor | BuiltInEffect::Limiter, _) => item,
         }
     }
 
@@ -204,6 +214,7 @@ impl EffectParameter {
             (BuiltInEffect::Equalizer, Some(_)) => EQ_BAND[item],
             (BuiltInEffect::Equalizer, None) => EQ_GLOBAL[item],
             (BuiltInEffect::Compressor, _) => COMPRESSOR[item],
+            (BuiltInEffect::Limiter, _) => LIMITER[item],
         }
     }
 
@@ -213,7 +224,7 @@ impl EffectParameter {
             BuiltInEffect::Equalizer => (self.address / BAND_STRIDE)
                 .checked_sub(1)
                 .map(|band| band as usize),
-            BuiltInEffect::Compressor => None,
+            BuiltInEffect::Compressor | BuiltInEffect::Limiter => None,
         }
     }
 

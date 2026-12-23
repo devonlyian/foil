@@ -64,6 +64,7 @@ pub struct EffectMonitor {
     enabled: AtomicBool,
     reduction: AtomicU32,
     input_peak: AtomicU32,
+    output_peak: AtomicU32,
     input: Tap,
     output: Tap,
 }
@@ -83,16 +84,13 @@ impl EffectMonitor {
     pub(crate) fn restart(&self) {
         self.reduction.store(0, Relaxed);
         self.input_peak.store(0, Relaxed);
+        self.output_peak.store(0, Relaxed);
         for tap in [&self.input, &self.output] {
             tap.start.store(tap.published.load(Relaxed), Relaxed);
         }
     }
 
-    pub(crate) fn record_input(&self, input: &[[f32; 2]]) {
-        let peak = input
-            .iter()
-            .flatten()
-            .fold(0_f32, |peak, x| peak.max(x.abs()));
+    pub(crate) fn record_input(&self, peak: f32) {
         self.input_peak.fetch_max(peak.to_bits(), Relaxed);
     }
 
@@ -106,7 +104,16 @@ impl EffectMonitor {
         f32::from_bits(self.reduction.swap(0, Relaxed))
     }
 
-    /// Maximum absolute compressor input amplitude since the last read.
+    pub(crate) fn record_output(&self, peak: f32) {
+        self.output_peak.fetch_max(peak.to_bits(), Relaxed);
+    }
+
+    /// Maximum linear output true peak since the last read.
+    pub fn take_output_peak(&self) -> f32 {
+        f32::from_bits(self.output_peak.swap(0, Relaxed))
+    }
+
+    /// Maximum linear input amplitude (true peak for the limiter) since the last read.
     pub fn take_input_peak(&self) -> f32 {
         f32::from_bits(self.input_peak.swap(0, Relaxed))
     }

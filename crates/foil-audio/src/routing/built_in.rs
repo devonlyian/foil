@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicU32, Ordering::SeqCst},
 };
 
-use foil_dsp::dynamics::{Compressor, CompressorSettings};
+use foil_dsp::dynamics::{Compressor, CompressorSettings, Limiter, TruePeak};
 use foil_dsp::equalizer::{BANDS, Band, CONTROL_FRAMES, Equalizer, Placement, Shape};
 use foil_project::{
     session::{
@@ -70,6 +70,7 @@ impl Value {
 enum Dsp {
     Equalizer(Equalizer),
     Compressor(Compressor),
+    Limiter(Box<Limiter>),
 }
 
 impl Dsp {
@@ -77,6 +78,7 @@ impl Dsp {
         match self {
             Self::Equalizer(eq) => eq.reset(),
             Self::Compressor(compressor) => compressor.reset(),
+            Self::Limiter(limiter) => limiter.reset(),
         }
     }
 }
@@ -113,6 +115,8 @@ pub(crate) struct BuiltIn {
     staged_bypass: bool,
     blend: Blend,
     dsp: Dsp,
+    dry: super::Delay,
+    peaks: Option<Box<[TruePeak; 2]>>,
     /// The linear output gain.
     gain: f32,
     /// The parts of the DSP whose values changed.
@@ -135,7 +139,8 @@ impl BuiltIn {
         latency_before: usize,
         processing: Processing,
         table: &Arc<CurveTable>,
-    ) -> Self {
+        budget: &mut usize,
+    ) -> Result<Self, String> {
         let effect = insert
             .unit
             .key()
@@ -164,6 +169,11 @@ impl BuiltIn {
         let dsp = match effect {
             BuiltInEffect::Equalizer => Dsp::Equalizer(Equalizer::new(processing.rate_hz)),
             BuiltInEffect::Compressor => Dsp::Compressor(Compressor::new(processing.rate_hz)),
+            BuiltInEffect::Limiter => Dsp::Limiter(Box::new(Limiter::new(processing.rate_hz))),
+        };
+        let latency = match &dsp {
+            Dsp::Limiter(limiter) => limiter.latency(),
+            _ => 0,
         };
         let wet = if insert.bypassed { 0. } else { 1. };
         let (revision, curves) = table.read();
@@ -179,6 +189,9 @@ impl BuiltIn {
                 remaining: 0,
             },
             dsp,
+            dry: super::Delay::new(latency, budget)?,
+            peaks: (effect == BuiltInEffect::Limiter && processing.feeds_monitors())
+                .then(Box::default),
             gain: 1.,
             dirty: ALL_DIRTY,
             fresh: true,
@@ -189,18 +202,22 @@ impl BuiltIn {
             entry: None,
         };
         built_in.assign_curves();
-        built_in
+        Ok(built_in)
     }
 
     /// The delay this effect adds, bypassed or not.
     pub(crate) fn latency(&self) -> usize {
-        match self.dsp {
-            Dsp::Equalizer(_) | Dsp::Compressor(_) => 0,
-        }
+        self.dry.samples.len()
     }
 
     pub(crate) fn reset(&mut self) {
         self.dsp.reset();
+        self.dry.reset();
+        if let Some(peaks) = &mut self.peaks {
+            for peak in peaks.iter_mut() {
+                peak.reset();
+            }
+        }
         self.fresh = true;
     }
 
@@ -259,8 +276,15 @@ impl BuiltIn {
                 monitor.restart();
             }
             monitor.write_input(block);
-            if matches!(self.dsp, Dsp::Compressor(_)) {
-                monitor.record_input(block);
+            if let Some(peaks) = &mut self.peaks {
+                monitor.record_input(peaks[0].process(block));
+            } else if matches!(self.dsp, Dsp::Compressor(_)) {
+                monitor.record_input(
+                    block
+                        .iter()
+                        .flatten()
+                        .fold(0_f32, |peak, x| peak.max(x.abs())),
+                );
             }
         }
         let mut offset = 0;
@@ -273,13 +297,18 @@ impl BuiltIn {
             self.render(&mut block[offset..end]);
             offset = end;
         }
-        if let Dsp::Compressor(compressor) = &mut self.dsp {
-            let reduction = compressor.take_reduction_db();
-            if let Some(monitor) = monitor {
+        let reduction = match &mut self.dsp {
+            Dsp::Compressor(compressor) => compressor.take_reduction_db(),
+            Dsp::Limiter(limiter) => limiter.take_reduction_db(),
+            Dsp::Equalizer(_) => 0.,
+        };
+        if let Some(monitor) = monitor {
+            if reduction > 0. && self.blend.wet > 0. {
                 monitor.record_reduction(reduction);
             }
-        }
-        if let Some(monitor) = monitor {
+            if let Some(peaks) = &mut self.peaks {
+                monitor.record_output(peaks[1].process(block));
+            }
             monitor.write_output(block);
         }
     }
@@ -366,6 +395,13 @@ impl BuiltIn {
             return;
         }
         match &mut self.dsp {
+            Dsp::Limiter(limiter) => {
+                limiter.set(
+                    self.values[0].current,
+                    self.values[1].current,
+                    self.values[2].current,
+                );
+            }
             Dsp::Compressor(compressor) => {
                 let [
                     threshold_db,
@@ -405,17 +441,24 @@ impl BuiltIn {
     /// Processes at most [`CONTROL_FRAMES`] frames.
     fn render(&mut self, block: &mut [[f32; 2]]) {
         let settled = self.blend.remaining == 0;
-        if settled && self.blend.wet == 0. {
+        // Delayed processors stay warm so re-enabling never fades into an empty delay line.
+        let delayed = self.latency() != 0;
+        if !delayed && settled && self.blend.wet == 0. {
             return;
         }
         let crossfades = !settled || self.blend.wet != 1.;
         let mut dry = [[0.; 2]; CONTROL_FRAMES];
-        if crossfades {
+        if delayed {
+            for (out, &input) in dry.iter_mut().zip(block.iter()) {
+                *out = self.dry.tick(input);
+            }
+        } else if crossfades {
             dry[..block.len()].copy_from_slice(block);
         }
         match &mut self.dsp {
             Dsp::Equalizer(equalizer) => equalizer.process(block),
             Dsp::Compressor(compressor) => compressor.process(block),
+            Dsp::Limiter(limiter) => limiter.process(block),
         }
         if self.gain != 1. {
             for sample in block.iter_mut().flatten() {
@@ -430,7 +473,7 @@ impl BuiltIn {
             *frame = [0, 1].map(|side| dry[side] + (frame[side] - dry[side]) * wet);
         }
         // A bypassed effect stops running, so it must not resume from old filter states.
-        if self.blend.remaining == 0 && self.blend.wet == 0. {
+        if !delayed && self.blend.remaining == 0 && self.blend.wet == 0. {
             self.dsp.reset();
         }
     }
@@ -561,7 +604,9 @@ mod tests {
                 latency_before,
                 Processing::offline(RATE),
                 &self.table,
+                &mut 0,
             )
+            .unwrap()
         }
     }
 

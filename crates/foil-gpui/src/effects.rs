@@ -24,9 +24,11 @@ const WIDTH: f32 = 1000.;
 const HEIGHT: f32 = 620.;
 const MIN_WIDTH: f32 = 640.;
 const MIN_HEIGHT: f32 = 420.;
-/// The compressor's window holds a fixed set of controls, so it opens at its smallest size.
-const COMPRESSOR_WIDTH: f32 = 480.;
+/// The compressor and limiter hold a fixed set of controls, so their windows open at their
+/// smallest size.
+const DYNAMICS_WIDTH: f32 = 480.;
 const COMPRESSOR_HEIGHT: f32 = 420.;
+const LIMITER_HEIGHT: f32 = 360.;
 
 pub(crate) fn bind_keys(cx: &mut App) {
     let (undo, redo) = if cfg!(target_os = "macos") {
@@ -229,7 +231,7 @@ impl Render for EffectWindow {
         let p = palette(cx);
         let content = match self.effect {
             BuiltInEffect::Equalizer => self.equalizer(window, cx),
-            BuiltInEffect::Compressor => self.dynamics(cx),
+            BuiltInEffect::Compressor | BuiltInEffect::Limiter => self.dynamics(cx),
         };
         let overlay = self
             .app
@@ -333,7 +335,9 @@ impl FoilApp {
                     BuiltInEffect::Equalizer => {
                         view.update_spectrum(monitor, rate_hz, playing, now, cx);
                     }
-                    BuiltInEffect::Compressor => view.update_dynamics(monitor, playing, now, cx),
+                    BuiltInEffect::Compressor | BuiltInEffect::Limiter => {
+                        view.update_dynamics(monitor, playing, now, cx);
+                    }
                 }
             });
         }
@@ -435,7 +439,11 @@ fn open(app: Entity<FoilApp>, device: DeviceId, cx: &mut App) {
             size(px(MIN_WIDTH), px(MIN_HEIGHT)),
         ),
         BuiltInEffect::Compressor => {
-            let fixed = size(px(COMPRESSOR_WIDTH), px(COMPRESSOR_HEIGHT));
+            let fixed = size(px(DYNAMICS_WIDTH), px(COMPRESSOR_HEIGHT));
+            (fixed, fixed)
+        }
+        BuiltInEffect::Limiter => {
+            let fixed = size(px(DYNAMICS_WIDTH), px(LIMITER_HEIGHT));
             (fixed, fixed)
         }
     };
@@ -466,7 +474,9 @@ fn open(app: Entity<FoilApp>, device: DeviceId, cx: &mut App) {
                 origin,
                 falling: match effect {
                     BuiltInEffect::Equalizer => view.read(cx).spectrum.falling(),
-                    BuiltInEffect::Compressor => view.read(cx).dynamics.falling(),
+                    BuiltInEffect::Compressor | BuiltInEffect::Limiter => {
+                        view.read(cx).dynamics.falling()
+                    }
                 },
             });
             // The device can have left while the window was being made.

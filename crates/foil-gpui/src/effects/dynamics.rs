@@ -1,12 +1,12 @@
-//! The compressor editor: its static curve with the current input on it, the gain-reduction meter
-//! and the parameters.
+//! The compressor and limiter editors: the compressor's static curve with the current input on it
+//! or the limiter's true peaks, the gain-reduction meter and the parameters.
 
 use super::EffectWindow;
 use crate::{
     adjustment::Site,
     arrange::{column, row},
-    messages::{Locale, effects as m},
-    theme::{Palette, palette, unit},
+    messages::{Locale, Message, effects as m},
+    theme::{self, MONO, Palette, palette, unit},
 };
 use foil_audio::EffectMonitor;
 use foil_dsp::dynamics::CompressorSettings;
@@ -23,10 +23,31 @@ use std::{
 const FLOOR_DB: f32 = -60.;
 /// The meter reads from 0 down to this much reduction.
 const METER_DB: f32 = 24.;
-/// How long the meter's largest reduction stays on screen.
+/// How long a largest reading stays on screen.
 const HOLD: Duration = Duration::from_secs(1);
 /// How fast the meter and the input point return once the signal drops.
 const FALL_DB_PER_SECOND: f32 = 60.;
+/// A true peak below this reads as silence.
+const SILENCE_DB: f32 = -120.;
+
+/// The largest reading of the last `HOLD`, in decibels, and when it was taken.
+#[derive(Clone, Copy, Default)]
+struct Hold(Option<(f32, Instant)>);
+
+impl Hold {
+    /// Takes a reading; `None` is silence.
+    fn update(&mut self, reading: Option<f32>, now: Instant) {
+        if self.0.is_none_or(|(held, at)| {
+            reading.is_some_and(|db| db >= held) || now.saturating_duration_since(at) >= HOLD
+        }) {
+            self.0 = reading.map(|db| (db, now));
+        }
+    }
+
+    fn value(self) -> Option<f32> {
+        self.0.map(|(db, _)| db)
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct DynamicsView {
@@ -34,8 +55,9 @@ pub(crate) struct DynamicsView {
     input_db: Option<f32>,
     /// Reductions are positive decibels.
     reduction_db: f32,
-    held_db: f32,
-    held_at: Option<Instant>,
+    held_reduction: Hold,
+    /// The limiter's input and output true peaks, in dBTP.
+    true_peaks: [Hold; 2],
     /// Set while there is something to let fall, which keeps the app's clock running.
     falling: Rc<Cell<bool>>,
     last: Option<Instant>,
@@ -46,37 +68,54 @@ impl DynamicsView {
         Rc::clone(&self.falling)
     }
 
-    /// Takes one reading. Returns whether anything on screen changed.
-    fn update(&mut self, input_peak: f32, reduction_db: f32, now: Instant) -> bool {
+    fn readings(&self) -> [Option<f32>; 5] {
+        let [input, output] = self.true_peaks;
+        [
+            self.input_db,
+            Some(self.reduction_db),
+            self.held_reduction.value(),
+            input.value(),
+            output.value(),
+        ]
+    }
+
+    /// Takes one reading of linear peaks and reduction. Returns whether anything on screen changed.
+    fn update(
+        &mut self,
+        input_peak: f32,
+        true_peaks: [f32; 2],
+        reduction_db: f32,
+        now: Instant,
+    ) -> bool {
         let fall = self.last.replace(now).map_or(0., |last| {
             FALL_DB_PER_SECOND * now.saturating_duration_since(last).as_secs_f32()
         });
-        let before = (self.input_db, self.reduction_db, self.held_db);
+        let before = self.readings();
 
         let heard = 20. * input_peak.log10();
         let fallen = self.input_db.map_or(f32::NEG_INFINITY, |db| db - fall);
         self.input_db = Some(heard.max(fallen)).filter(|&db| db > FLOOR_DB);
+
+        for (hold, peak) in self.true_peaks.iter_mut().zip(true_peaks) {
+            hold.update(Some(20. * peak.log10()).filter(|&db| db > SILENCE_DB), now);
+        }
 
         self.reduction_db = reduction_db.max(self.reduction_db - fall);
         // Less than the readout can show.
         if self.reduction_db < 0.05 {
             self.reduction_db = 0.;
         }
-        if self.reduction_db >= self.held_db
-            || self
-                .held_at
-                .is_none_or(|at| now.saturating_duration_since(at) >= HOLD)
-        {
-            self.held_db = self.reduction_db;
-            self.held_at = (self.held_db > 0.).then_some(now);
-        }
+        self.held_reduction
+            .update(Some(self.reduction_db).filter(|&db| db > 0.), now);
 
-        let falling = self.input_db.is_some() || self.held_db > 0.;
+        let falling = self.input_db.is_some()
+            || self.held_reduction.value().is_some()
+            || self.true_peaks.iter().any(|hold| hold.value().is_some());
         self.falling.set(falling);
         if !falling {
             self.last = None;
         }
-        before != (self.input_db, self.reduction_db, self.held_db)
+        before != self.readings()
     }
 }
 
@@ -153,6 +192,16 @@ fn paint_curve(
     );
 }
 
+/// A true peak as its readout writes it.
+fn peak_text(db: Option<f32>) -> String {
+    let Some(db) = db else {
+        return "−∞ dBTP".into();
+    };
+    // Adding zero turns a rounded "-0.0" into "0.0".
+    let db = (db * 10.).round() / 10. + 0.;
+    format!("{db:.1} dBTP").replace('-', "−")
+}
+
 /// A positive reduction as the meter writes it.
 fn reduction_text(db: f32) -> String {
     if db > 0. {
@@ -167,30 +216,37 @@ impl EffectWindow {
         let (Some(app), DeviceId::Plugin(device)) = (self.app.upgrade(), self.device) else {
             return Empty.into_any_element();
         };
-        let parameters = BuiltInEffect::Compressor.parameters();
-        // In address order.
-        let settings = {
-            let app = app.read(cx);
-            let mut values = parameters.clone().map(|parameter| {
-                app.value(Param::Effect { device, parameter })
-                    .unwrap_or(parameter.spec().default)
-            });
-            let mut next = || values.next().unwrap_or_default();
-            CompressorSettings {
-                threshold_db: next(),
-                ratio: next(),
-                attack_ms: next(),
-                release_ms: next(),
-                knee_db: next(),
-                makeup_db: next(),
-                mix_percent: next(),
-                low_cut_hz: next(),
-            }
-        };
+        let parameters = self.effect.parameters();
         let p = palette(cx);
         let locale = Locale::get(cx);
         let bypass = self.bypass_button("dynamics-bypass", cx);
-        let curve = self.dynamics_curve(settings, p, locale);
+        let (display, columns) = if self.effect == BuiltInEffect::Limiter {
+            (self.limiter_peaks(p, locale).into_any_element(), 1)
+        } else {
+            // In address order.
+            let settings = {
+                let app = app.read(cx);
+                let mut values = parameters.clone().map(|parameter| {
+                    app.value(Param::Effect { device, parameter })
+                        .unwrap_or(parameter.spec().default)
+                });
+                let mut next = || values.next().unwrap_or_default();
+                CompressorSettings {
+                    threshold_db: next(),
+                    ratio: next(),
+                    attack_ms: next(),
+                    release_ms: next(),
+                    knee_db: next(),
+                    makeup_db: next(),
+                    mix_percent: next(),
+                    low_cut_hz: next(),
+                }
+            };
+            (
+                self.dynamics_curve(settings, p, locale).into_any_element(),
+                2,
+            )
+        };
         let meter = self.dynamics_meter(p, locale);
         let rows: Vec<Div> = self
             .app
@@ -229,14 +285,14 @@ impl EffectWindow {
                     .gap_4()
                     .px_4()
                     .py_2()
-                    .child(curve)
+                    .child(display)
                     .child(meter),
             )
             .child(
                 div()
                     .flex_none()
                     .grid()
-                    .grid_cols(2)
+                    .grid_cols(columns)
                     .gap_x_4()
                     .gap_y_1()
                     .px_4()
@@ -246,6 +302,40 @@ impl EffectWindow {
                     .children(rows),
             )
             .into_any_element()
+    }
+
+    fn limiter_peaks(&self, p: Palette, locale: Locale) -> impl IntoElement + use<> {
+        let readout = |id: &'static str, label: Message, hold: Hold| {
+            let label = label.in_locale(locale);
+            let value = peak_text(hold.value());
+            column()
+                .id(id)
+                .test_support()
+                .role(Role::Meter)
+                .aria_label(label)
+                .aria_value(value.clone())
+                .flex_1()
+                .min_w_0()
+                .justify_center()
+                .items_center()
+                .gap_2()
+                .bg(p.well)
+                .child(div().text_color(p.secondary).child(label))
+                .child(
+                    div()
+                        .font_family(MONO)
+                        .text_size(theme::DISPLAY_SIZE)
+                        .child(value),
+                )
+        };
+        let [input, output] = self.dynamics.true_peaks;
+        row()
+            .flex_1()
+            .min_w_0()
+            .items_stretch()
+            .gap_2()
+            .child(readout("limiter-input-peak", m::INPUT_TRUE_PEAK, input))
+            .child(readout("limiter-output-peak", m::OUTPUT_TRUE_PEAK, output))
     }
 
     fn dynamics_curve(
@@ -295,11 +385,8 @@ impl EffectWindow {
     }
 
     fn dynamics_meter(&self, p: Palette, locale: Locale) -> impl IntoElement + use<> {
-        let DynamicsView {
-            reduction_db,
-            held_db,
-            ..
-        } = self.dynamics;
+        let reduction_db = self.dynamics.reduction_db;
+        let held_db = self.dynamics.held_reduction.value().unwrap_or(0.);
         let depth = |db: f32| relative((db / METER_DB).clamp(0., 1.));
         column()
             .id("dynamics-meter")
@@ -363,15 +450,25 @@ impl EffectWindow {
         cx: &mut Context<Self>,
     ) {
         // Taking always clears, so that nothing from before a stop shows at the next start.
-        let (input_peak, reduction_db) = monitor.map_or((0., 0.), |monitor| {
-            (monitor.take_input_peak(), monitor.take_reduction_db())
+        let limiter = self.effect == BuiltInEffect::Limiter;
+        let readings = monitor.map(|monitor| {
+            let input_peak = monitor.take_input_peak();
+            // The limiter's two peaks are true peaks, for its readouts.
+            let true_peaks = if limiter {
+                [input_peak, monitor.take_output_peak()]
+            } else {
+                [0.; 2]
+            };
+            (input_peak, true_peaks, monitor.take_reduction_db())
         });
-        let (input_peak, reduction_db) = if playing {
-            (input_peak, reduction_db)
-        } else {
-            (0., 0.)
-        };
-        if self.dynamics.update(input_peak, reduction_db, now) {
+        let (input_peak, true_peaks, reduction_db) =
+            readings.filter(|_| playing).unwrap_or((0., [0.; 2], 0.));
+        // The limiter has no curve to put an input point on.
+        let input_peak = if limiter { 0. } else { input_peak };
+        if self
+            .dynamics
+            .update(input_peak, true_peaks, reduction_db, now)
+        {
             cx.notify();
         }
     }

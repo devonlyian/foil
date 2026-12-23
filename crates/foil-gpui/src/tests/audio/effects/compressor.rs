@@ -7,11 +7,12 @@ const THRESHOLD: u64 = 0;
 const RATIO: u64 = 1;
 const PARAMETERS: u64 = 8;
 
-fn add_compressor(
+pub(super) fn add_effect(
     cx: &mut TestAppContext,
     h: AnyWindowHandle,
     view: &Entity<FoilApp>,
     id: ChannelId,
+    effect: BuiltInEffect,
 ) -> (DeviceId, Uuid) {
     let device = act(cx, h, |w, cx| {
         view.update(cx, |app, cx| {
@@ -20,7 +21,7 @@ fn add_compressor(
                 RoutingOp::Insert {
                     channel: id,
                     index,
-                    unit: BuiltInEffect::Compressor.unit(),
+                    unit: effect.unit(),
                 },
                 w,
                 cx,
@@ -43,11 +44,11 @@ fn value(cx: &mut TestAppContext, view: &Entity<FoilApp>, device: Uuid, address:
     cx.update(|cx| view.read(cx).session.value(param).unwrap())
 }
 
-fn slider(device: Uuid, address: u64) -> String {
+pub(super) fn slider(device: Uuid, address: u64) -> String {
     format!("slider-effect-effect-{device}-{address}")
 }
 
-fn readout(device: Uuid, address: u64) -> String {
+pub(super) fn readout(device: Uuid, address: u64) -> String {
     format!("readout-effect-effect-{device}-{address}")
 }
 
@@ -55,7 +56,7 @@ fn readout(device: Uuid, address: u64) -> String {
 async fn the_compressor_window_shows_its_controls_and_bypasses(cx: &mut TestAppContext) {
     let (h, view) = unavailable_audio(cx).await;
     let track = add_track(cx, h, &view);
-    let (device, uuid) = add_compressor(cx, h, &view, track);
+    let (device, uuid) = add_effect(cx, h, &view, track, BuiltInEffect::Compressor);
     let editor = open_editor(cx, h, &view, track, device);
 
     act(cx, editor, |w, _| {
@@ -94,7 +95,7 @@ async fn the_compressor_window_shows_its_controls_and_bypasses(cx: &mut TestAppC
 async fn compressor_settings_are_typed_in_their_own_window(cx: &mut TestAppContext) {
     let (h, view) = unavailable_audio(cx).await;
     let track = add_track(cx, h, &view);
-    let (device, uuid) = add_compressor(cx, h, &view, track);
+    let (device, uuid) = add_effect(cx, h, &view, track, BuiltInEffect::Compressor);
     let editor = open_editor(cx, h, &view, track, device);
     let edits = history_len(cx, &view);
 
@@ -145,7 +146,7 @@ async fn the_compressor_meter_moves_while_playing(cx: &mut TestAppContext) {
     let (h, view, mut output) = open_manual(cx).await;
     // A steady -12 dBFS, above the default threshold.
     let track = import_at_start(cx, h, &view, wav(dir.path(), "Level.wav", 48_000, 96_000)).await;
-    let (device, _) = add_compressor(cx, h, &view, track);
+    let (device, _) = add_effect(cx, h, &view, track, BuiltInEffect::Compressor);
     let editor = open_editor(cx, h, &view, track, device);
 
     drive(cx, editor, |w, cx| w.press("space", cx));

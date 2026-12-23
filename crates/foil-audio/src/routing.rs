@@ -422,6 +422,8 @@ fn native_latency(seconds: f64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use foil_project::session::effects::BuiltInEffect;
+
     use super::*;
 
     fn bus(id: u128, output: Option<usize>) -> Bus {
@@ -459,6 +461,41 @@ mod tests {
         };
         assert_eq!(plan.order(), None);
         assert!(!plan.valid(0));
+    }
+
+    #[test]
+    fn connecting_a_sidechain_is_never_a_change_of_settings_alone() {
+        use foil_project::session::routing::{AuKey, PluginKey};
+
+        let external = PluginState::new(
+            PluginKey::AudioUnit {
+                component: AuKey::new(u32::from_be_bytes(*b"aufx"), 1, 1),
+                version: 1,
+            },
+            "Gate",
+            Arc::from([]),
+        );
+        for unit in [external, BuiltInEffect::Compressor.unit()] {
+            let plan = |unit, key| RoutingPlan {
+                buses: vec![bus(1, None)],
+                master: vec![Insert {
+                    device: DeviceId::Plugin(
+                        "b7ede567-f6a5-48fd-8bf5-80f719efc3e9".parse().unwrap(),
+                    ),
+                    unit,
+                    bypassed: false,
+                    key,
+                }],
+                ..RoutingPlan::default()
+            };
+            let own = plan(unit.clone(), None);
+            let source = own.buses[0].id;
+            let missing = plan(unit.clone().with_sidechain(Some(source)), None);
+            let connected = plan(unit.with_sidechain(Some(source)), Some(Node::Bus(0)));
+            for (old, new) in [(&own, &missing), (&missing, &connected), (&connected, &own)] {
+                assert!(!old.editor_state_only(new, |_, _| true));
+            }
+        }
     }
 
     #[test]

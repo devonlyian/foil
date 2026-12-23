@@ -4953,6 +4953,7 @@ mod tests {
             device,
             unit: state(b"old"),
             bypassed: true,
+            key: None,
         }]];
         plan.mix.routing.outputs = vec![None];
         plan.mix.routing.buses = vec![crate::routing::Bus {
@@ -5047,6 +5048,7 @@ mod tests {
                 device,
                 unit: state(b"before"),
                 bypassed: false,
+                key: None,
             }),
         ];
         let mut mix = plan.mix.clone();
@@ -5121,6 +5123,7 @@ mod tests {
                     Arc::from([]),
                 ),
                 bypassed: false,
+                key: None,
             }),
         ];
 

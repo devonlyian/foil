@@ -3,6 +3,7 @@ use std::{cell::Cell, f32::consts::TAU, path::Path};
 use foil_project::session::{
     Command, Param, Placement,
     automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
+    effects::BuiltInEffect,
     midi::{MidiClipInput, MidiEdit, MidiOp, MidiRecordMode, NoteInput},
     routing::{RoutingEdit, RoutingOp},
 };
@@ -342,6 +343,53 @@ fn automation_audition_keeps_curves_for_original_slots_after_solo_and_mute() {
     session.execute(Command::Mute(first)).unwrap();
     let muted = listen(&session, None, &mut cache);
     assert_audio(&[audition_first_frame(&muted)], &expected);
+}
+
+#[test]
+fn comparing_one_track_keeps_its_muted_key_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        vec![
+            write_wav(&dir.path().join("kick.wav"), RATE, 4_864, |_| [16_384; 2]),
+            write_wav(&dir.path().join("bass.wav"), RATE, 4_864, |_| [3_277; 2]),
+        ],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let kick = session.channels()[0].id();
+    let bass = session.channels()[1].id();
+    let route = |session: &mut Session, operation| {
+        session
+            .execute(Command::Routing(RoutingEdit::new(session, operation)))
+            .unwrap();
+    };
+    let insert = RoutingOp::Insert {
+        channel: bass,
+        index: 0,
+        unit: BuiltInEffect::Compressor.unit(),
+    };
+    route(&mut session, insert);
+    let device = session.channel(bass).unwrap().inserts()[0];
+    let sidechain = RoutingOp::SetSidechain {
+        channel: bass,
+        device,
+        source: Some(kick),
+    };
+    route(&mut session, sidechain);
+    session.execute(Command::Mute(kick)).unwrap();
+
+    for solo in [Some(bass), None] {
+        let pair = AuditionJob::prepare(&session, &session, time(4_800)..time(4_864), RATE, solo)
+            .unwrap()
+            .render(&mut AuditionCache::default(), || false, |_, _| {})
+            .unwrap();
+        // The kick is 11.98 dB over the threshold, at a ratio of 3.
+        let [left, _] = audition_first_frame(&pair);
+        let expected = 0.1 * 10_f32.powf(-7.986 / 20.);
+        assert!((left - expected).abs() < 1e-3, "{solo:?}: {left}");
+    }
 }
 
 #[test]

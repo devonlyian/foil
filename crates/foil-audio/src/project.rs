@@ -211,6 +211,10 @@ impl SessionMix {
         if bus_slots.len() > MAX_BUSES {
             return Err(AudioError::Plan("Too many groups or FX returns."));
         }
+        let node = |id| {
+            let source = slots.get(&id).copied().map(Node::Source);
+            source.or_else(|| bus_slots.get(&id).copied().map(Node::Bus))
+        };
         let mut send_slots = HashMap::new();
         for channel in session.channels() {
             let id = channel.id();
@@ -230,6 +234,7 @@ impl SessionMix {
                         device,
                         unit: unit.clone(),
                         bypassed: session.bypassed(id, device),
+                        key: unit.sidechain().and_then(node),
                     })
                 })
                 .collect::<Vec<_>>();
@@ -253,6 +258,7 @@ impl SessionMix {
                             device,
                             unit: unit.clone(),
                             bypassed: false,
+                            key: None,
                         });
                     }
                     routing.sources.push(chain);
@@ -263,10 +269,8 @@ impl SessionMix {
         }
         for channel in session.channels() {
             let id = channel.id();
-            let source = match (slots.get(&id), bus_slots.get(&id)) {
-                (Some(&slot), _) => Node::Source(slot),
-                (_, Some(&slot)) => Node::Bus(slot),
-                _ => continue,
+            let Some(source) = node(id) else {
+                continue;
             };
             for &(target, _) in channel.sends() {
                 let Some(&target_slot) = bus_slots.get(&target) else {

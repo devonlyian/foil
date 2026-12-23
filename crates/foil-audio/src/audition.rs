@@ -213,8 +213,18 @@ impl SidePlan {
             let end = frame_at(end, rate_hz);
             start.max(frames.start) < end.min(frames.end)
         };
+        // A soloed group plays every track whose output path runs through it.
+        let soloed = |track| {
+            solo.is_none_or(|id| {
+                std::iter::successors(Some(ChannelId::Track(track)), |&at| {
+                    let output = session.channel(at)?.output();
+                    output.is_group().then_some(output)
+                })
+                .any(|at| at == id)
+            })
+        };
         let has_clips = plan.tracks.iter().any(|track| {
-            solo.is_none_or(|id| id == ChannelId::Track(track.id))
+            soloed(track.id)
                 && track
                     .clips
                     .iter()
@@ -228,9 +238,7 @@ impl SidePlan {
         plan.tracks.retain(|track| {
             let mix = plan.mix.tracks[track_slot];
             let end = clip_slot + track.clips.len();
-            let audible = mix.audible
-                && !plan.mix.master.mute
-                && solo.is_none_or(|id| id == ChannelId::Track(track.id));
+            let audible = mix.audible && !plan.mix.master.mute && soloed(track.id);
             if audible {
                 if track_slot != kept_tracks {
                     plan.mix.tracks[kept_tracks] = mix;

@@ -277,8 +277,8 @@ impl FoilApp {
             .accessibility_label(with_reason(read_label, read_reason, cx))
             .tooltip(read_reason.unwrap_or(read_status(reading)).text(cx))
             .on_change(cx.listener(move |app, _, window, cx| {
-                if let Some(edit) = edit {
-                    app.edit_automation(edit, window, cx);
+                if let Some(edit) = &edit {
+                    app.edit_automation(edit.clone(), window, cx);
                 }
             }));
         let shape_reason =
@@ -485,7 +485,7 @@ fn edit_item(
     };
     let app = app.clone();
     item.on_click(move |_, window, cx| {
-        let app = app.clone();
+        let (app, edit) = (app.clone(), edit.clone());
         window.defer(cx, move |window, cx| {
             let _ = app.update(cx, |app, cx| app.edit_automation(edit, window, cx));
         });

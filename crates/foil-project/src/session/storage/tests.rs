@@ -93,6 +93,7 @@ fn fx_round_trips_in_working_songs_checkpoints_and_recovery() {
             channel: track,
             device: first,
             state: Arc::from([7, 3]),
+            own: Arc::default(),
             version: None,
         },
     );
@@ -491,6 +492,7 @@ fn au_instrument_store_working_checkpoint_inactive_branch_and_recovery() {
             channel: track,
             device,
             state: Arc::from([9, 255, 0, 128]),
+            own: Arc::default(),
             version: None,
         },
     );
@@ -2394,3 +2396,4 @@ fn a_project_cannot_name_impossible_merges() {
 }
 
 mod clap;
+mod plugin_automation;

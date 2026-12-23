@@ -405,3 +405,214 @@ fn automation_prevents_tempo_overflow_even_when_read_is_off() {
     session.execute(Command::SetTempo(60)).unwrap();
     assert_eq!(session.tempo().bpm(), 60);
 }
+
+fn plug_in(name: &str, instrument: bool, state: u8) -> PluginState {
+    let key = PluginKey::Clap {
+        id: format!("org.foil.{name}").into(),
+        version: "1.0".into(),
+        instrument,
+    };
+    PluginState::new(key, name, Arc::from([state]))
+}
+
+fn effect_track() -> (Session, ChannelId, DeviceId) {
+    let (mut session, track) = audio_track();
+    let device = add_effect(&mut session, track);
+    (session, track, device)
+}
+
+fn add_effect(session: &mut Session, channel: ChannelId) -> DeviceId {
+    let operation = RoutingOp::Insert {
+        channel,
+        index: 0,
+        unit: plug_in("filter", false, 1),
+    };
+    route(session, operation);
+    session.channel(channel).unwrap().inserts()[0]
+}
+
+fn route(session: &mut Session, operation: RoutingOp) {
+    let edit = RoutingEdit::new(session, operation);
+    session.execute(Command::Routing(edit)).unwrap();
+}
+
+fn address(device: DeviceId, address: u64) -> Param {
+    let DeviceId::Plugin(device) = device else {
+        panic!("a plug-in device")
+    };
+    Param::Plugin { device, address }
+}
+
+fn cutoff() -> Arc<PluginParameter> {
+    Arc::new(PluginParameter::new("Cutoff", "Hz", 20. ..20_000., false).unwrap())
+}
+
+fn start(session: &mut Session, param: Param, parameter: &Arc<PluginParameter>, value: f32) {
+    let op = AutomationOp::Insert(point(0, value));
+    let edit = AutomationEdit::plugin(session, param, Arc::clone(parameter), op);
+    session.execute(Command::Automation(edit)).unwrap();
+}
+
+#[test]
+fn plugin_curves_undo_with_their_description_and_leave_the_graph_running() {
+    let (mut session, track, device) = effect_track();
+    let param = address(device, u64::MAX);
+    let structure = session.structure_revision();
+    let undescribed = AutomationEdit::new(&session, param, AutomationOp::Insert(point(0, 0.5)));
+    reject(&mut session, undescribed, EditError::Invalid);
+
+    start(&mut session, param, &cutoff(), 0.25);
+    assert_eq!(session.automation_channel(param), Some(track));
+    assert_eq!(session.effective_value(param, 1.), Some(0.25));
+    assert_eq!(session.value(param), None);
+    assert_eq!(
+        session.execute(Command::Set(param, 0.5)),
+        Err(EditError::Invalid)
+    );
+
+    // Deleting the only point deletes the curve; undo brings its name and range back.
+    let drawn = session.envelope(param).unwrap().clone();
+    edit(&mut session, param, AutomationOp::Remove { pulse: 0 });
+    assert!(session.envelope(param).is_none());
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.envelope(param), Some(&drawn));
+    assert_eq!(drawn.parameter().unwrap(), &cutoff());
+    session.execute(Command::Undo).unwrap();
+    assert!(session.envelope(param).is_none());
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(session.envelope(param), Some(&drawn));
+    assert_eq!(session.structure_revision(), structure);
+
+    // A curve keeps the range it was drawn against when the plug-in later reports another one.
+    let other = PluginParameter::new("Renamed", "", 0. ..1., true).unwrap();
+    let op = AutomationOp::Insert(point(MIDI_PPQ, 1.));
+    let later = AutomationEdit::plugin(&session, param, Arc::new(other), op);
+    session.execute(Command::Automation(later)).unwrap();
+    assert_eq!(
+        session.envelope(param).unwrap().parameter(),
+        Some(&cutoff())
+    );
+
+    // Plug-in curves bound the tempo like every other curve.
+    let last = session.tempo().pulse_at(Time::from_ticks(u64::MAX));
+    insert(&mut session, param, point(last.unwrap() - 1, 1.));
+    let slower = session.tempo().bpm() - 1;
+    assert_eq!(
+        session.execute(Command::SetTempo(slower)),
+        Err(EditError::InvalidMidi)
+    );
+}
+
+#[test]
+fn stepped_curves_hold_whole_values_until_the_next_point() {
+    let (mut session, _, device) = effect_track();
+    let mode = Arc::new(PluginParameter::new("Mode", "", 1. ..5., true).unwrap());
+    let param = address(device, 3);
+    start(&mut session, param, &mode, mode.normalized(2.));
+    insert(
+        &mut session,
+        param,
+        AutomationPoint::new(MIDI_PPQ, 0.6, Interpolation::Smooth),
+    );
+    insert(&mut session, param, point(2 * MIDI_PPQ, 1.));
+    let envelope = session.envelope(param).unwrap();
+    let plain = |pulse: u64| mode.plain(envelope.value_at(pulse as f64));
+    assert_eq!(
+        [0, MIDI_PPQ - 1, MIDI_PPQ, 2 * MIDI_PPQ - 1, 2 * MIDI_PPQ].map(plain),
+        [2., 2., 3., 3., 5.]
+    );
+}
+
+#[test]
+fn only_plugins_on_tracks_take_curves_and_each_takes_a_bounded_number() {
+    let (mut session, _, device) = effect_track();
+    for index in 0..MAX_DEVICE_CURVES as u64 {
+        start(&mut session, address(device, index), &cutoff(), 0.);
+    }
+    let start_at = |session: &Session, param| {
+        let op = AutomationOp::Insert(point(0, 0.));
+        AutomationEdit::plugin(session, param, cutoff(), op)
+    };
+    let extra = start_at(&session, address(device, 1_000));
+    let limit = EditError::AutomationLimit(MAX_DEVICE_CURVES);
+    reject(&mut session, extra, limit);
+    // The limit is per device, and does not stop an existing curve from growing.
+    insert(&mut session, address(device, 0), point(MIDI_PPQ, 1.));
+
+    route(
+        &mut session,
+        RoutingOp::AddReturn {
+            source: None,
+            unit: plug_in("reverb", false, 1),
+        },
+    );
+    let returned = session.channels()[1].inserts()[0];
+    let master = add_effect(&mut session, ChannelId::Master);
+    for device in [returned, master, DeviceId::Plugin(Uuid::new_v4())] {
+        let edit = start_at(&session, address(device, 0));
+        reject(&mut session, edit, EditError::Invalid);
+    }
+
+    for (name, unit, range) in [
+        ("", "", 0. ..1.),
+        ("Gain", "\n", 0. ..1.),
+        ("Gain", "", 1. ..1.),
+        ("Gain", "", 1. ..0.),
+        ("Gain", "", 0. ..f64::NAN),
+        ("Gain", "", f64::MIN..f64::MAX),
+    ] {
+        assert!(PluginParameter::new(name, unit, range, false).is_err());
+    }
+}
+
+#[test]
+fn curves_follow_their_device_through_removal_and_preset_changes() {
+    let mut session = Session::empty();
+    let clip = crate::session::midi::MidiClipInput::new("Notes", 0, 960, vec![], vec![]);
+    let edit = MidiEdit::new_plugin_track(&session, plug_in("synth", true, 1), clip);
+    session.execute(Command::Midi(edit)).unwrap();
+    let track = session.channels()[0].id();
+    let instrument =
+        |session: &Session| session.channel(track).unwrap().instrument_device().unwrap();
+    let synth = instrument(&session);
+    let effect = add_effect(&mut session, track);
+    start(&mut session, address(synth, 7), &cutoff(), 0.5);
+    start(&mut session, address(effect, 7), &cutoff(), 0.75);
+    let set = |session: &mut Session, unit| {
+        route(
+            session,
+            RoutingOp::SetInstrument {
+                channel: track,
+                unit,
+            },
+        );
+    };
+
+    let effect_curve = session.envelope(address(effect, 7)).cloned();
+    route(
+        &mut session,
+        RoutingOp::Remove {
+            channel: track,
+            device: effect,
+        },
+    );
+    assert!(session.envelope(address(effect, 7)).is_none());
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.envelope(address(effect, 7)).cloned(), effect_curve);
+
+    let curve = session.envelope(address(synth, 7)).cloned();
+    set(&mut session, Some(plug_in("synth", true, 2)));
+    let preset = instrument(&session);
+    assert_ne!(preset, synth);
+    assert!(session.envelope(address(synth, 7)).is_none());
+    assert_eq!(session.envelope(address(preset, 7)).cloned(), curve);
+
+    set(&mut session, Some(plug_in("other", true, 2)));
+    let other = instrument(&session);
+    assert!(session.envelope(address(preset, 7)).is_none());
+    assert!(session.envelope(address(other, 7)).is_none());
+    session.execute(Command::Undo).unwrap();
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.envelope(address(synth, 7)).cloned(), curve);
+    assert_eq!(session.envelope(address(effect, 7)).cloned(), effect_curve);
+}

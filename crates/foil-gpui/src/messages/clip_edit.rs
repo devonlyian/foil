@@ -169,6 +169,9 @@ catalog! { "clip_edit":
     pub(crate) const AUDIO_UNIT_STATE_SIZE =
         "The plug-in settings exceed the supported size.",
         "플러그인 설정이 지원되는 저장 크기를 초과합니다.";
+    const AUTOMATION_LIMIT =
+        "A plug-in can have at most {limit} automated parameters. Delete one of its curves first.",
+        "플러그인 하나에서 최대 {limit}개의 파라미터를 자동화할 수 있습니다. 먼저 곡선 하나를 삭제하세요.";
     pub(crate) const RETURN_LIMIT =
         "The project can contain at most {limit} FX returns.",
         "FX 리턴은 최대 {limit}개까지 추가할 수 있습니다.";
@@ -337,6 +340,7 @@ pub(crate) fn edit_error(locale: Locale, error: &foil_project::session::EditErro
                 end = format_args!("{:.3}", end.seconds()),
             );
         }
+        EditError::AutomationLimit(limit) => return sentence!(locale, AUTOMATION_LIMIT, limit),
         EditError::ReturnLimit(limit) => return sentence!(locale, RETURN_LIMIT, limit),
         EditError::CrossfadeLimit { maximum } => {
             return sentence!(

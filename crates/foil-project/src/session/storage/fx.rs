@@ -60,6 +60,8 @@ struct UnitInsertEntry {
     version: u32,
     state_base64: EncodedState,
     bypassed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    own_values: Vec<(u64, f64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -72,6 +74,8 @@ struct ClapInsertEntry {
     name: String,
     state_base64: EncodedState,
     bypassed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    own_values: Vec<(u64, f64)>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -177,6 +181,7 @@ impl FxWire {
                 let name = unit.name().to_owned();
                 let state_base64 = EncodedState::encode(unit.state());
                 let bypassed = song.bypassed(id, device);
+                let own_values = unit.own().to_vec();
                 wire.inserts.push(match unit.key() {
                     PluginKey::AudioUnit { component, version } => {
                         InsertEntry::AudioUnit(UnitInsertEntry {
@@ -189,6 +194,7 @@ impl FxWire {
                             version: *version,
                             state_base64,
                             bypassed,
+                            own_values,
                         })
                     }
                     PluginKey::Clap { id, version, .. } => InsertEntry::Clap(ClapInsertEntry {
@@ -199,6 +205,7 @@ impl FxWire {
                         name,
                         state_base64,
                         bypassed,
+                        own_values,
                     }),
                 });
             }
@@ -214,6 +221,16 @@ impl FxWire {
         self.inserts
             .iter()
             .any(|entry| matches!(entry, InsertEntry::Clap(_)))
+    }
+
+    pub(super) fn has_own_values(&self) -> bool {
+        self.inserts.iter().any(|entry| {
+            !match entry {
+                InsertEntry::AudioUnit(entry) => &entry.own_values,
+                InsertEntry::Clap(entry) => &entry.own_values,
+            }
+            .is_empty()
+        })
     }
 
     pub(super) fn valid_values(&self) -> bool {
@@ -256,7 +273,7 @@ impl FxWire {
             .collect();
         let mut inserts = HashMap::<ChannelId, Vec<DeviceId>>::new();
         for entry in self.inserts {
-            let (channel, id, key, name, state, bypassed, invalid) = match entry {
+            let (channel, id, key, name, state, own, bypassed, invalid) = match entry {
                 InsertEntry::AudioUnit(entry) => (
                     entry.channel.id(),
                     entry.id,
@@ -270,6 +287,7 @@ impl FxWire {
                     },
                     entry.name,
                     entry.state_base64,
+                    entry.own_values,
                     entry.bypassed,
                     "invalid Audio Unit insert",
                 ),
@@ -283,6 +301,7 @@ impl FxWire {
                     },
                     entry.name,
                     entry.state_base64,
+                    entry.own_values,
                     entry.bypassed,
                     "invalid CLAP insert",
                 ),
@@ -290,7 +309,7 @@ impl FxWire {
             if !indices.contains_key(&channel) || !add_id(ids, id) {
                 return Err(StorageError::Invalid(invalid));
             }
-            let unit = PluginState::new(key, name, state.decode()?);
+            let unit = PluginState::new(key, name, state.decode()?).with_own(own.into());
             unit.validate()
                 .map_err(|_| StorageError::Invalid(invalid))?;
             mix.units.insert(id, unit);

@@ -1907,6 +1907,7 @@ fn au_instrument_render_audition_cache_invalidates_same_slot_and_name_on_tone_ed
             channel: track,
             device,
             state: after,
+            own: Arc::default(),
             version: None,
         },
     );

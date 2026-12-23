@@ -132,7 +132,7 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let param = edit.param();
+        let (param, op) = (edit.param(), edit.op());
         let Some(location) = self
             .time
             .automation
@@ -162,7 +162,7 @@ impl FoilApp {
         if revision == self.session.revision() && self.error.is_some() {
             return;
         }
-        let selected = match edit.op() {
+        let selected = match op {
             AutomationOp::Insert(point) | AutomationOp::Replace { point, .. } => {
                 Some(point.pulse())
             }

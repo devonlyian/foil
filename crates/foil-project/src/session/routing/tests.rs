@@ -80,6 +80,7 @@ fn independent_inserts_and_shared_send_round_trip_in_undo_and_review() {
             channel: left,
             device: first,
             state: Arc::from([41, 43]),
+            own: Arc::default(),
             version: None,
         },
     )
@@ -265,6 +266,7 @@ fn stale_unsupported_and_noop_edits_do_not_touch_history_or_state() {
             channel: fx,
             device: insert,
             state: Arc::clone(unit().state()),
+            own: Arc::default(),
             version: None,
         },
         RoutingOp::SendMode {
@@ -490,6 +492,7 @@ fn au_instrument_replacement_and_state_undo_preserve_track_content() {
             channel: track,
             device,
             state: Arc::clone(&state),
+            own: Arc::default(),
             version: None,
         },
     )
@@ -513,6 +516,7 @@ fn au_instrument_replacement_and_state_undo_preserve_track_content() {
             channel: track,
             device,
             state: Arc::clone(&state),
+            own: Arc::default(),
             version: None,
         },
     )
@@ -603,6 +607,7 @@ fn au_instrument_rejects_noninstrument_targets_invalid_units_and_insert_commands
             channel: track,
             device,
             state: oversized,
+            own: Arc::default(),
             version: None,
         },
     ] {
@@ -635,6 +640,7 @@ fn au_instrument_rejects_noninstrument_targets_invalid_units_and_insert_commands
             channel: other_track,
             device,
             state: Arc::from([5]),
+            own: Arc::default(),
             version: None,
         },
     ] {

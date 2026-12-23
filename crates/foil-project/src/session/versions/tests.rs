@@ -258,6 +258,7 @@ fn au_instrument_checkpoint_and_inactive_branch_survive_project_and_recovery() {
             channel: track,
             device,
             state: Arc::from(alternate),
+            own: Arc::default(),
             version: None,
         },
     );

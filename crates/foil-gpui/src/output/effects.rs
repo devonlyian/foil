@@ -457,6 +457,7 @@ impl FoilApp {
                 channel: channel.id(),
                 device: event.device,
                 state: event.state,
+                own: Arc::default(),
                 version: event.version,
             };
             if !self.apply_plugin_state(

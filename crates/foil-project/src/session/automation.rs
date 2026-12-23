@@ -1,8 +1,12 @@
-use std::collections::btree_map::Entry;
+use std::{collections::btree_map::Entry, ops::RangeInclusive};
 
 use serde::{Deserialize, Serialize};
 
 use super::*;
+
+/// Bounds how many values one plug-in can receive in an audio block.
+pub const MAX_DEVICE_CURVES: usize = 64;
+pub const MAX_PARAMETER_TEXT_BYTES: usize = 255;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -65,20 +69,106 @@ impl AutomationPoint {
     }
 }
 
+/// What a plug-in parameter is called and how its curve reads. Stored with the curve, so a song
+/// shows and edits it without the plug-in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginParameter {
+    name: Arc<str>,
+    unit: Arc<str>,
+    minimum: f64,
+    maximum: f64,
+    stepped: bool,
+}
+
+impl PluginParameter {
+    pub fn new(
+        name: impl Into<Arc<str>>,
+        unit: impl Into<Arc<str>>,
+        range: Range<f64>,
+        stepped: bool,
+    ) -> Result<Self, EditError> {
+        let (name, unit) = (name.into(), unit.into());
+        let Range {
+            start: minimum,
+            end: maximum,
+        } = range;
+        let width = maximum - minimum;
+        if name.len().max(unit.len()) > MAX_PARAMETER_TEXT_BYTES
+            || !versions::valid_name(&name)
+            || unit.chars().any(char::is_control)
+            || !width.is_finite()
+            || width <= 0.
+        {
+            return Err(EditError::Invalid);
+        }
+        Ok(Self {
+            name,
+            unit,
+            minimum,
+            maximum,
+            stepped,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn unit(&self) -> &str {
+        &self.unit
+    }
+
+    pub const fn minimum(&self) -> f64 {
+        self.minimum
+    }
+
+    pub const fn maximum(&self) -> f64 {
+        self.maximum
+    }
+
+    /// Whether the parameter only takes whole numbers. Its curve holds each point until the next.
+    pub const fn stepped(&self) -> bool {
+        self.stepped
+    }
+
+    /// The plug-in's own value for a point on the curve.
+    pub fn plain(&self, value: f32) -> f64 {
+        let value = self.minimum + (self.maximum - self.minimum) * f64::from(value);
+        let value = if self.stepped { value.round() } else { value };
+        value.clamp(self.minimum, self.maximum)
+    }
+
+    pub fn normalized(&self, plain: f64) -> f32 {
+        (((plain - self.minimum) / (self.maximum - self.minimum)) as f32).clamp(0., 1.)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Envelope {
     enabled: bool,
     points: Arc<Vec<AutomationPoint>>,
+    /// Set exactly when the curve moves a plug-in parameter.
+    parameter: Option<Arc<PluginParameter>>,
 }
 
 impl Envelope {
     pub(super) fn from_points(
         param: Param,
+        parameter: Option<Arc<PluginParameter>>,
         enabled: bool,
         points: Vec<AutomationPoint>,
         tempo: TempoMap,
     ) -> Result<Self, EditError> {
-        automation_track(param)?;
+        let supported = match param {
+            Param::Gain(ChannelId::Track(_)) | Param::Pan(ChannelId::Track(_)) => {
+                parameter.is_none()
+            }
+            Param::Plugin { .. } => parameter.is_some(),
+            _ => false,
+        };
+        if !supported {
+            return Err(EditError::Invalid);
+        }
         let last = points.last().ok_or(EditError::Invalid)?;
         last.validate(param, tempo)?;
         // A strictly increasing curve fits in time if its last pulse does.
@@ -91,7 +181,18 @@ impl Envelope {
         Ok(Self {
             enabled,
             points: Arc::new(points),
+            parameter,
         })
+    }
+
+    pub const fn parameter(&self) -> Option<&Arc<PluginParameter>> {
+        self.parameter.as_ref()
+    }
+
+    pub fn stepped(&self) -> bool {
+        self.parameter
+            .as_ref()
+            .is_some_and(|parameter| parameter.stepped)
     }
 
     pub const fn enabled(&self) -> bool {
@@ -128,8 +229,8 @@ impl Envelope {
         };
         let point = points[left];
         match points.get(left + 1) {
-            Some(&next) => point.interpolate(next, pulse),
-            None => point.value,
+            Some(&next) if !self.stepped() => point.interpolate(next, pulse),
+            _ => point.value,
         }
     }
 }
@@ -204,7 +305,7 @@ pub(super) fn splice(
     }));
     points.push(cut(target, end)?);
     points.extend(target.points.iter().filter(|point| point.pulse > end));
-    Envelope::from_points(param, true, points, tempo)
+    Envelope::from_points(param, None, true, points, tempo)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -215,11 +316,12 @@ pub enum AutomationOp {
     SetEnabled(bool),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct AutomationEdit {
     origin: u64,
     base_revision: u64,
     param: Param,
+    parameter: Option<Arc<PluginParameter>>,
     op: AutomationOp,
 }
 
@@ -229,7 +331,22 @@ impl AutomationEdit {
             origin: session.origin,
             base_revision: session.revision,
             param,
+            parameter: None,
             op,
+        }
+    }
+
+    /// An edit that can also start a plug-in parameter's curve. A curve that already exists keeps
+    /// the description it was drawn with.
+    pub fn plugin(
+        session: &Session,
+        param: Param,
+        parameter: Arc<PluginParameter>,
+        op: AutomationOp,
+    ) -> Self {
+        Self {
+            parameter: Some(parameter),
+            ..Self::new(session, param, op)
         }
     }
 
@@ -245,6 +362,7 @@ impl AutomationEdit {
 #[derive(Debug, Clone)]
 pub struct AutomationDelta {
     param: Param,
+    parameter: Option<Arc<PluginParameter>>,
     before: Option<AutomationPoint>,
     after: Option<AutomationPoint>,
     enabled_before: bool,
@@ -255,16 +373,68 @@ impl AutomationDelta {
     pub const fn param(&self) -> Param {
         self.param
     }
+
+    pub const fn parameter(&self) -> Option<&Arc<PluginParameter>> {
+        self.parameter.as_ref()
+    }
 }
 
-fn automation_track(param: Param) -> Result<ChannelId, EditError> {
-    match param {
-        Param::Gain(id @ ChannelId::Track(_)) | Param::Pan(id @ ChannelId::Track(_)) => Ok(id),
-        _ => Err(EditError::Invalid),
+/// The track whose lane shows a parameter's curve. FX returns and Master have none.
+pub(super) fn automation_channel(channels: &[Channel], param: Param) -> Option<ChannelId> {
+    let track = match param {
+        Param::Gain(id) | Param::Pan(id) => channels.iter().find(|channel| channel.id == id),
+        Param::Plugin { device, .. } => {
+            let device = DeviceId::Plugin(device);
+            channels.iter().find(|channel| {
+                channel.instrument_device() == Some(device) || channel.inserts.contains(&device)
+            })
+        }
+        _ => None,
+    }?;
+    matches!(track.id, ChannelId::Track(_)).then_some(track.id)
+}
+
+impl Mix {
+    fn device_range(device: Uuid) -> RangeInclusive<Param> {
+        let param = |address| Param::Plugin { device, address };
+        param(0)..=param(u64::MAX)
+    }
+
+    /// The curves that move one plug-in's parameters, in address order.
+    pub(super) fn device_curves(&self, device: Uuid) -> impl Iterator<Item = (u64, &Envelope)> {
+        self.envelopes
+            .range(Self::device_range(device))
+            .map(|(param, envelope)| {
+                let Param::Plugin { address, .. } = *param else {
+                    unreachable!("plug-in parameter range");
+                };
+                (address, envelope)
+            })
+    }
+
+    pub(super) fn take_device_curves(&mut self, device: Uuid) -> Vec<(u64, Envelope)> {
+        let curves: Vec<_> = self
+            .device_curves(device)
+            .map(|(address, envelope)| (address, envelope.clone()))
+            .collect();
+        for &(address, _) in &curves {
+            self.envelopes.remove(&Param::Plugin { device, address });
+        }
+        curves
     }
 }
 
 impl Session {
+    /// The track whose lane edits this parameter, or `None` if it cannot be automated.
+    pub fn automation_channel(&self, param: Param) -> Option<ChannelId> {
+        automation_channel(&self.channels, param)
+    }
+
+    /// The curves that move one plug-in's parameters, in address order.
+    pub fn device_curves(&self, device: Uuid) -> impl Iterator<Item = (u64, &Envelope)> {
+        self.mix.device_curves(device)
+    }
+
     pub fn envelope(&self, param: Param) -> Option<&Envelope> {
         self.mix.envelopes.get(&param)
     }
@@ -292,12 +462,20 @@ impl Session {
             return Err(EditError::Unavailable);
         }
         let param = edit.param;
-        let id = automation_track(param)?;
-        if self.channel(id).is_none() || self.value(param).is_none() {
-            return Err(EditError::Invalid);
-        }
-
+        self.automation_channel(param).ok_or(EditError::Invalid)?;
         let envelope = self.envelope(param);
+        let parameter = match param {
+            Param::Plugin { device, .. } => {
+                let parameter = envelope
+                    .map_or(edit.parameter.as_ref(), Envelope::parameter)
+                    .ok_or(EditError::Invalid)?;
+                if envelope.is_none() && self.device_curves(device).count() >= MAX_DEVICE_CURVES {
+                    return Err(EditError::AutomationLimit(MAX_DEVICE_CURVES));
+                }
+                Some(Arc::clone(parameter))
+            }
+            _ => None,
+        };
         let enabled_before = envelope.is_some_and(Envelope::enabled);
         let points = envelope.map_or(&[][..], Envelope::points);
         let search = |pulse| points.binary_search_by_key(&pulse, AutomationPoint::pulse);
@@ -340,6 +518,7 @@ impl Session {
         Ok(
             (before != after || enabled_before != enabled_after).then_some(AutomationDelta {
                 param,
+                parameter,
                 before,
                 after,
                 enabled_before,
@@ -360,6 +539,7 @@ impl Session {
                 entry.insert(Envelope {
                     enabled,
                     points: Arc::new(vec![after.expect("first automation point")]),
+                    parameter: delta.parameter.clone(),
                 });
             }
             Entry::Occupied(entry)
@@ -387,7 +567,10 @@ impl Session {
                 envelope.enabled = enabled;
             }
         }
-        self.structure_revision += 1;
+        // A plug-in curve plays through the graph that is already running.
+        if !matches!(delta.param, Param::Plugin { .. }) {
+            self.structure_revision += 1;
+        }
     }
 }
 

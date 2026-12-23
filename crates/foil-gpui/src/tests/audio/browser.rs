@@ -460,6 +460,7 @@ async fn au_instrument_browser_mix_edits_close_stale_replacement(cx: &mut TestAp
                             channel: other,
                             device: other_device,
                             state: Arc::from(b"new editor settings".as_slice()),
+                            own: Arc::default(),
                             version: None,
                         },
                     );

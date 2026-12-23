@@ -1,7 +1,10 @@
-use std::cell::Cell;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use foil_project::session::versions::{
-    BranchId, Checkpoint, CheckpointId, VersionFrom, VersionOp, VersionReason,
+    Branch, BranchId, Checkpoint, CheckpointId, VersionFrom, VersionOp, VersionReason,
 };
 use gpui_kit::{
     base::FocusTrapElement as _,
@@ -12,7 +15,10 @@ use gpui_kit::{
     },
 };
 
-use super::*;
+use super::{
+    graph::{Graph, Item, Mark},
+    *,
+};
 use crate::{
     import::{import_backdrop, import_card},
     messages::{Locale, Message, Notice, history as h},
@@ -51,6 +57,7 @@ pub(super) struct VersionHistory {
     input: Entity<InputState>,
     dialog: Option<VersionDialog>,
     checkpoint_state: Cell<Option<CheckpointState>>,
+    graph: RefCell<Option<CachedGraph>>,
     _input_events: Subscription,
 }
 
@@ -58,6 +65,11 @@ pub(super) struct VersionHistory {
 struct CheckpointState {
     key: (u64, u64, u64),
     changed: bool,
+}
+
+struct CachedGraph {
+    key: (u64, u64),
+    graph: Rc<Graph>,
 }
 
 struct VersionDialog {
@@ -142,6 +154,7 @@ impl VersionHistory {
             input,
             dialog: None,
             checkpoint_state: Cell::new(None),
+            graph: RefCell::new(None),
             _input_events: input_events,
         }
     }
@@ -334,9 +347,33 @@ impl FoilApp {
         }
     }
 
-    fn select_checkpoint(&mut self, id: CheckpointId, window: &mut Window, cx: &mut Context<Self>) {
-        self.comparison.versions.checkpoint = Some(id);
-        self.comparison.versions.list_focus.focus(window, cx);
+    fn version_graph(&self) -> Rc<Graph> {
+        let book = self.session.versions();
+        let key = (self.session.origin(), book.generation());
+        let mut cached = self.comparison.versions.graph.borrow_mut();
+        match &*cached {
+            Some(cached) if cached.key == key => cached.graph.clone(),
+            _ => {
+                let graph = Rc::new(Graph::new(book));
+                *cached = Some(CachedGraph {
+                    key,
+                    graph: graph.clone(),
+                });
+                graph
+            }
+        }
+    }
+
+    fn select_version(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
+        let ui = &mut self.comparison.versions;
+        match item {
+            Item::Branch(id) => {
+                ui.branch = Some(id);
+                ui.checkpoint = None;
+            }
+            Item::Checkpoint(id) => ui.checkpoint = Some(id),
+        }
+        ui.list_focus.focus(window, cx);
         cx.notify();
     }
 
@@ -346,33 +383,16 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let book = self.session.versions();
-        let count = book.checkpoints().len();
-        // The model supplies a stable ascending ID order; show newest first.
-        let ix = self
-            .comparison
-            .versions
+        let graph = self.version_graph();
+        let ui = &self.comparison.versions;
+        let ix = ui
             .checkpoint
-            .and_then(|id| {
-                book.checkpoints()
-                    .as_slice()
-                    .binary_search_by_key(&id, Checkpoint::id)
-                    .ok()
-            })
-            .map(|ix| count - ix - 1);
-        let next = move_to(ix, count.saturating_sub(1));
-        let Some(id) = count
-            .checked_sub(next + 1)
-            .and_then(|ix| book.checkpoint_at(ix))
-            .map(Checkpoint::id)
-        else {
-            return;
-        };
-        self.comparison
-            .versions
-            .scroll
-            .scroll_to_item(next, ScrollStrategy::Nearest);
-        self.select_checkpoint(id, window, cx);
+            .map(Item::Checkpoint)
+            .or(ui.branch.map(Item::Branch))
+            .and_then(|item| graph.position(item));
+        let next = move_to(ix, graph.rows.len() - 1);
+        ui.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
+        self.select_version(graph.rows[next].item, window, cx);
     }
 
     fn restore_checkpoint(&mut self, from_list: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -622,21 +642,23 @@ impl FoilApp {
 
     fn checkpoint_list(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = &self.comparison.versions;
-        let count = self.session.versions().checkpoints().len();
+        let graph = self.version_graph();
         let view = cx.weak_entity();
-        let items = uniform_list("checkpoint-rows", count, move |range, _, cx| {
+        let items = uniform_list("checkpoint-rows", graph.rows.len(), move |range, _, cx| {
             let Some(app) = view.upgrade() else {
                 return Vec::new();
             };
             let app = app.read(cx);
             let book = app.session.versions();
             range
-                .filter_map(|ix| {
-                    count
-                        .checked_sub(ix + 1)
-                        .and_then(|ix| book.checkpoint_at(ix))
+                .filter_map(|ix| match graph.rows.get(ix)?.item {
+                    Item::Branch(id) => {
+                        Some(app.branch_row(book.branch(id)?, (&graph, ix), p, &view, cx))
+                    }
+                    Item::Checkpoint(id) => {
+                        Some(app.checkpoint_row(book.checkpoint(id)?, (&graph, ix), p, &view, cx))
+                    }
                 })
-                .map(|item| app.checkpoint_row(item, p, &view, cx))
                 .collect()
         })
         .track_scroll(&ui.scroll)
@@ -665,7 +687,13 @@ impl FoilApp {
             .on_action(
                 cx.listener(|app, _: &Last, w, cx| app.move_checkpoint(|_, last| last, w, cx)),
             )
-            .on_action(cx.listener(|app, _: &Restore, w, cx| app.restore_checkpoint(true, w, cx)))
+            .on_action(cx.listener(|app, _: &Restore, w, cx| {
+                if app.comparison.versions.checkpoint.is_some() {
+                    app.restore_checkpoint(true, w, cx);
+                } else {
+                    app.switch_branch(w, cx);
+                }
+            }))
             .on_action(cx.listener(|app, _: &Leave, w, cx| {
                 app.comparison.versions.checkpoint = None;
                 app.focus.focus(w, cx);
@@ -675,9 +703,43 @@ impl FoilApp {
             .vertical_scrollbar(&scroll)
     }
 
+    fn branch_row(
+        &self,
+        branch: &Branch,
+        (graph, ix): (&Graph, usize),
+        p: Palette,
+        view: &WeakEntity<Self>,
+        cx: &App,
+    ) -> Button {
+        let id = branch.id();
+        let ui = &self.comparison.versions;
+        let name = SharedString::from(branch.name().to_owned());
+        let state = if id == self.session.versions().active_branch() {
+            h::WORKING_COPY_ACTIVE
+        } else {
+            h::WORKING_COPY
+        }
+        .text(cx);
+        let summary = SharedString::from(format!("{name} · {state}"));
+        version_row(
+            ("history-branch-row", id.get()),
+            ui.checkpoint.is_none() && ui.branch == Some(id),
+            summary,
+            Item::Branch(id),
+            view,
+        )
+        .child(graph.gutter(ix, Mark::Square, p))
+        .child(
+            version_text()
+                .child(div().w_full().truncate().child(name))
+                .child(muted(state, p).w_full().truncate()),
+        )
+    }
+
     fn checkpoint_row(
         &self,
         item: &Checkpoint,
+        (graph, ix): (&Graph, usize),
         p: Palette,
         view: &WeakEntity<Self>,
         cx: &App,
@@ -712,47 +774,38 @@ impl FoilApp {
         let unsaved = !self.session.checkpoint_is_saved(id);
         let summary =
             SharedString::from(format!("{label} · {branch} · {parent} · {author} · {time}"));
-        let view = view.clone();
-        Button::new(("history-checkpoint-row", id.get()))
-            .ghost()
-            .xsmall()
-            .tab_stop(false)
-            .role(Role::ListBoxOption)
-            .selected(self.comparison.versions.checkpoint == Some(id))
-            .w_full()
-            .h_16()
-            .px_2()
-            .justify_start()
-            .accessibility_label(summary.clone())
-            .tooltip(summary)
-            .child(
-                column()
-                    .w_full()
-                    .min_w_0()
-                    .items_start()
-                    .text_xs()
-                    .child(
-                        row()
-                            .w_full()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(label.into_owned()),
-                            )
-                            .when(unsaved, |d| {
-                                d.child(muted(h::UNSAVED.text(cx), p).flex_none())
-                            }),
-                    )
-                    .child(muted(format!("{branch} · {parent}"), p).w_full().truncate())
-                    .child(muted(format!("{author} · {time}"), p).w_full().truncate()),
-            )
-            .on_click(move |_, window, cx| {
-                view.update(cx, |app, cx| app.select_checkpoint(id, window, cx))
-                    .ok();
-            })
+        let mark = match item.reason() {
+            VersionReason::Manual | VersionReason::Merge => Mark::Filled,
+            _ => Mark::Hollow,
+        };
+        version_row(
+            ("history-checkpoint-row", id.get()),
+            self.comparison.versions.checkpoint == Some(id),
+            summary,
+            Item::Checkpoint(id),
+            view,
+        )
+        .child(graph.gutter(ix, mark, p))
+        .child(
+            version_text()
+                .child(
+                    row()
+                        .w_full()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(label.into_owned()),
+                        )
+                        .when(unsaved, |d| {
+                            d.child(muted(h::UNSAVED.text(cx), p).flex_none())
+                        }),
+                )
+                .child(muted(format!("{branch} · {parent}"), p).w_full().truncate())
+                .child(muted(format!("{author} · {time}"), p).w_full().truncate()),
+        )
     }
 
     pub(crate) fn version_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -927,4 +980,35 @@ impl FoilApp {
                 .disabled(self.version_pending()),
         )
     }
+}
+
+fn version_row(
+    id: (&'static str, u64),
+    selected: bool,
+    summary: SharedString,
+    item: Item,
+    view: &WeakEntity<FoilApp>,
+) -> Button {
+    let view = view.clone();
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .tab_stop(false)
+        .role(Role::ListBoxOption)
+        .selected(selected)
+        .aria_selected(selected)
+        .w_full()
+        .h_12()
+        .px_2()
+        .justify_start()
+        .accessibility_label(summary.clone())
+        .tooltip(summary)
+        .on_click(move |_, window, cx| {
+            view.update(cx, |app, cx| app.select_version(item, window, cx))
+                .ok();
+        })
+}
+
+fn version_text() -> Div {
+    column().flex_1().min_w_0().items_start().text_xs()
 }

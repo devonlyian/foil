@@ -40,7 +40,17 @@ fn tone(frame: usize) -> f32 {
 
 /// A session playing `frames` of the tone on one track with a flat EQ.
 fn equalized(path: &Path, frames: usize) -> (Session, ChannelId, DeviceId) {
-    let samples: Vec<[f32; 2]> = (0..frames).map(|frame| [tone(frame); 2]).collect();
+    inserted(path, frames, tone, BuiltInEffect::Equalizer)
+}
+
+/// A session playing `frames` of `signal` on one track through `effect` at its defaults.
+fn inserted(
+    path: &Path,
+    frames: usize,
+    signal: fn(usize) -> f32,
+    effect: BuiltInEffect,
+) -> (Session, ChannelId, DeviceId) {
+    let samples: Vec<[f32; 2]> = (0..frames).map(|frame| [signal(frame); 2]).collect();
     let mut writer = WavWriter::new(
         std::fs::File::create(path).unwrap(),
         WavSpec {
@@ -67,7 +77,7 @@ fn equalized(path: &Path, frames: usize) -> (Session, ChannelId, DeviceId) {
     let insert = RoutingOp::Insert {
         channel: track,
         index: 0,
-        unit: BuiltInEffect::Equalizer.unit(),
+        unit: effect.unit(),
     };
     session
         .execute(Command::Routing(RoutingEdit::new(&session, insert)))
@@ -443,4 +453,130 @@ fn an_effect_monitor_follows_its_effect_only_while_enabled() {
     pump(&mut device);
     let played = render(&mut device, 2_400, 64);
     assert_tapped(&monitor, &played, AMPLITUDE * 0.501_187, "new layout");
+}
+
+/// Compressor parameter addresses.
+const THRESHOLD: u64 = 0;
+const RATIO: u64 = 1;
+const RELEASE: u64 = 3;
+const KNEE: u64 = 4;
+const MAKEUP: u64 = 5;
+const MIX: u64 = 6;
+/// -6.02 dBFS.
+const LOUD: f32 = 0.5;
+
+/// A 50 Hz square wave: its level never changes, so a peak detector settles exactly on it.
+fn square(frame: usize) -> f32 {
+    if frame % PERIOD < PERIOD / 2 {
+        LOUD
+    } else {
+        -LOUD
+    }
+}
+
+fn compress(session: &mut Session, device: DeviceId, values: &[(u64, f32)]) {
+    session
+        .execute(Command::SetEffect {
+            device,
+            values: values
+                .iter()
+                .map(|&(address, value)| {
+                    let parameter = BuiltInEffect::Compressor.parameter(address).unwrap();
+                    (parameter, value)
+                })
+                .collect(),
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_compressor_settles_on_its_curve_and_meters_what_it_takes_away() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut session, _, device_id) = inserted(
+        &directory.path().join("source.wav"),
+        48_000,
+        square,
+        BuiltInEffect::Compressor,
+    );
+    // The shortest release, so the detector also settles quickly after the reduction shrinks.
+    compress(
+        &mut session,
+        device_id,
+        &[
+            (THRESHOLD, -18.),
+            (RATIO, 4.),
+            (KNEE, 0.),
+            (MAKEUP, 3.),
+            (RELEASE, 5.),
+        ],
+    );
+    let (mut engine, mut device) = looped(&session);
+    let monitor = engine.monitor_effect(device_id, true).unwrap();
+    pump(&mut device);
+
+    // (-6.02 dB - -18 dB) * (1 - 1/4)
+    let expected = 8.985;
+    for block in [64, 256] {
+        render(&mut device, 9_600, block);
+        monitor.take_reduction_db();
+        monitor.take_input_peak();
+        let peak = render(&mut device, PERIOD, block)
+            .into_iter()
+            .fold(0., |peak: f32, sample| peak.max(sample.abs()));
+        pump(&mut device);
+        let heard = 20. * (LOUD / peak).log10() + 3.;
+        assert!(
+            (heard - expected).abs() < 0.1,
+            "{block}-frame callbacks: {heard} dB of reduction heard, expected {expected}"
+        );
+        let metered = monitor.take_reduction_db();
+        assert!(
+            (metered - heard).abs() < 0.1,
+            "{block}-frame callbacks: {metered} dB metered, {heard} dB heard"
+        );
+        assert_peak(monitor.take_input_peak(), LOUD, "input peak");
+        // Nothing has played since the meters were read.
+        assert_eq!(monitor.take_reduction_db(), 0.);
+        assert_eq!(monitor.take_input_peak(), 0.);
+    }
+}
+
+#[test]
+fn a_compressor_at_no_mix_or_unit_ratio_leaves_the_signal_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut session, _, device_id) = inserted(
+        &directory.path().join("source.wav"),
+        48_000,
+        square,
+        BuiltInEffect::Compressor,
+    );
+    compress(
+        &mut session,
+        device_id,
+        &[
+            (THRESHOLD, -40.),
+            (RATIO, 20.),
+            (MAKEUP, 12.),
+            (MIX, 0.),
+            (RELEASE, 5.),
+        ],
+    );
+    let (mut engine, mut device) = looped(&session);
+    let dry = |heard: Vec<f32>, step: &str| {
+        for sample in heard {
+            assert!((sample.abs() - LOUD).abs() <= 1e-6, "{step}: {sample}");
+        }
+    };
+    render(&mut device, 9_600, 64);
+    dry(render(&mut device, PERIOD, 64), "mix 0 %");
+    pump(&mut device);
+
+    compress(
+        &mut session,
+        device_id,
+        &[(RATIO, 1.), (MAKEUP, 0.), (MIX, 100.)],
+    );
+    engine.sync_mix(&session, None).unwrap();
+    render(&mut device, 9_600, 256);
+    dry(render(&mut device, PERIOD, 256), "ratio 1:1");
 }

@@ -76,6 +76,7 @@ pub(crate) fn effect_value(parameter: EffectParameter, value: f32, units: bool) 
     };
     match unit {
         "" => format!("{sign}{number}"),
+        "%" if units => format!("{sign}{number}%"),
         unit if units => format!("{sign}{number} {unit}"),
         "kHz" => format!("{sign}{number}k"),
         _ => format!("{sign}{number}"),

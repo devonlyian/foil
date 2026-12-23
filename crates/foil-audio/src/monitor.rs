@@ -1,6 +1,6 @@
 //! Single-writer audio taps. A slow display may lose old frames but never holds up playback.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*, fence};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*, fence};
 
 const CAPACITY: usize = 16_384;
 
@@ -62,6 +62,8 @@ impl Tap {
 #[derive(Default)]
 pub struct EffectMonitor {
     enabled: AtomicBool,
+    reduction: AtomicU32,
+    input_peak: AtomicU32,
     input: Tap,
     output: Tap,
 }
@@ -79,9 +81,34 @@ impl EffectMonitor {
     }
 
     pub(crate) fn restart(&self) {
+        self.reduction.store(0, Relaxed);
+        self.input_peak.store(0, Relaxed);
         for tap in [&self.input, &self.output] {
             tap.start.store(tap.published.load(Relaxed), Relaxed);
         }
+    }
+
+    pub(crate) fn record_input(&self, input: &[[f32; 2]]) {
+        let peak = input
+            .iter()
+            .flatten()
+            .fold(0_f32, |peak, x| peak.max(x.abs()));
+        self.input_peak.fetch_max(peak.to_bits(), Relaxed);
+    }
+
+    pub(crate) fn record_reduction(&self, db: f32) {
+        // Nonnegative IEEE-754 bit patterns sort in the same order as their values.
+        self.reduction.fetch_max(db.abs().to_bits(), Relaxed);
+    }
+
+    /// Maximum gain reduction since the last read, as a positive dB value.
+    pub fn take_reduction_db(&self) -> f32 {
+        f32::from_bits(self.reduction.swap(0, Relaxed))
+    }
+
+    /// Maximum absolute compressor input amplitude since the last read.
+    pub fn take_input_peak(&self) -> f32 {
+        f32::from_bits(self.input_peak.swap(0, Relaxed))
     }
 
     pub(crate) fn write_input(&self, block: &[[f32; 2]]) {

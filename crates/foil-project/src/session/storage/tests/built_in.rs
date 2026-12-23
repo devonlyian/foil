@@ -120,6 +120,53 @@ fn built_in_effects_round_trip_and_leave_defaults_out_of_the_file() {
 }
 
 #[test]
+fn compressor_settings_keep_their_stored_addresses() {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    apply_route(
+        &mut session,
+        RoutingOp::Insert {
+            channel: track,
+            index: 0,
+            unit: BuiltInEffect::Compressor.unit(),
+        },
+    );
+    let device = session.channel(track).unwrap().inserts()[0];
+    // Threshold, ratio, attack, release, knee, makeup, mix and detector low cut.
+    let changed = [-24., 4., 5., 250., 0., 3., 50., 120.];
+    let values = (0..).zip(changed).map(|(address, value)| {
+        let parameter = BuiltInEffect::Compressor.parameter(address).unwrap();
+        (parameter, value)
+    });
+    session
+        .execute(Command::SetEffect {
+            device,
+            values: values.collect(),
+        })
+        .unwrap();
+
+    let doc = document(&session);
+    let insert = &doc["fx"]["inserts"][0];
+    assert_eq!(insert["built_in"], "compressor");
+    assert_eq!(
+        insert["values"],
+        json!([
+            [0, -24.0],
+            [1, 4.0],
+            [2, 5.0],
+            [3, 250.0],
+            [4, 0.0],
+            [5, 3.0],
+            [6, 50.0],
+            [7, 120.0],
+        ])
+    );
+    let reopened = open(&doc).unwrap();
+    assert_eq!(reopened.plugin_state(device), session.plugin_state(device));
+}
+
+#[test]
 fn a_v10_song_keeps_its_exact_records() {
     let (mut session, ..) = restore_fx_song();
     let (_, synth) = synth_track(&mut session, au_patch());

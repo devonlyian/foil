@@ -5,6 +5,7 @@ use std::sync::{
     atomic::{AtomicU32, Ordering::SeqCst},
 };
 
+use foil_dsp::dynamics::{Compressor, CompressorSettings};
 use foil_dsp::equalizer::{BANDS, Band, CONTROL_FRAMES, Equalizer, Placement, Shape};
 use foil_project::{
     session::{
@@ -68,6 +69,16 @@ impl Value {
 
 enum Dsp {
     Equalizer(Equalizer),
+    Compressor(Compressor),
+}
+
+impl Dsp {
+    fn reset(&mut self) {
+        match self {
+            Self::Equalizer(eq) => eq.reset(),
+            Self::Compressor(compressor) => compressor.reset(),
+        }
+    }
 }
 
 /// The share of the processed signal in the output, which crossfades a bypass.
@@ -152,6 +163,7 @@ impl BuiltIn {
             .collect();
         let dsp = match effect {
             BuiltInEffect::Equalizer => Dsp::Equalizer(Equalizer::new(processing.rate_hz)),
+            BuiltInEffect::Compressor => Dsp::Compressor(Compressor::new(processing.rate_hz)),
         };
         let wet = if insert.bypassed { 0. } else { 1. };
         let (revision, curves) = table.read();
@@ -183,14 +195,12 @@ impl BuiltIn {
     /// The delay this effect adds, bypassed or not.
     pub(crate) fn latency(&self) -> usize {
         match self.dsp {
-            Dsp::Equalizer(_) => 0,
+            Dsp::Equalizer(_) | Dsp::Compressor(_) => 0,
         }
     }
 
     pub(crate) fn reset(&mut self) {
-        match &mut self.dsp {
-            Dsp::Equalizer(equalizer) => equalizer.reset(),
-        }
+        self.dsp.reset();
         self.fresh = true;
     }
 
@@ -249,6 +259,9 @@ impl BuiltIn {
                 monitor.restart();
             }
             monitor.write_input(block);
+            if matches!(self.dsp, Dsp::Compressor(_)) {
+                monitor.record_input(block);
+            }
         }
         let mut offset = 0;
         while offset < block.len() {
@@ -259,6 +272,12 @@ impl BuiltIn {
             let end = block.len().min(offset + CONTROL_FRAMES - phase);
             self.render(&mut block[offset..end]);
             offset = end;
+        }
+        if let Dsp::Compressor(compressor) = &mut self.dsp {
+            let reduction = compressor.take_reduction_db();
+            if let Some(monitor) = monitor {
+                monitor.record_reduction(reduction);
+            }
         }
         if let Some(monitor) = monitor {
             monitor.write_output(block);
@@ -347,6 +366,28 @@ impl BuiltIn {
             return;
         }
         match &mut self.dsp {
+            Dsp::Compressor(compressor) => {
+                let [
+                    threshold_db,
+                    ratio,
+                    attack_ms,
+                    release_ms,
+                    knee_db,
+                    makeup_db,
+                    mix_percent,
+                    low_cut_hz,
+                ] = std::array::from_fn(|i| self.values[i].current);
+                compressor.set(CompressorSettings {
+                    threshold_db,
+                    ratio,
+                    attack_ms,
+                    release_ms,
+                    knee_db,
+                    makeup_db,
+                    mix_percent,
+                    low_cut_hz,
+                });
+            }
             Dsp::Equalizer(equalizer) => {
                 if dirty & GAIN != 0 {
                     self.gain = 10_f32.powf(self.values[0].current / 20.);
@@ -374,6 +415,7 @@ impl BuiltIn {
         }
         match &mut self.dsp {
             Dsp::Equalizer(equalizer) => equalizer.process(block),
+            Dsp::Compressor(compressor) => compressor.process(block),
         }
         if self.gain != 1. {
             for sample in block.iter_mut().flatten() {
@@ -389,9 +431,7 @@ impl BuiltIn {
         }
         // A bypassed effect stops running, so it must not resume from old filter states.
         if self.blend.remaining == 0 && self.blend.wet == 0. {
-            match &mut self.dsp {
-                Dsp::Equalizer(equalizer) => equalizer.reset(),
-            }
+            self.dsp.reset();
         }
     }
 }

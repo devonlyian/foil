@@ -190,6 +190,8 @@ fn suffix(param: Param) -> &'static str {
         Param::Effect { parameter, .. } => match parameter.spec().unit {
             "dB" => " dB",
             "Hz" => " Hz",
+            "ms" => " ms",
+            "%" => "%",
             _ => "",
         },
         Param::Velocity(_) => "%",

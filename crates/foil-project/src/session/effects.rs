@@ -16,6 +16,7 @@ const BAND_STRIDE: u32 = 32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BuiltInEffect {
     Equalizer,
+    Compressor,
 }
 
 /// One parameter of a built-in effect. It exists only for an address its effect has.
@@ -99,14 +100,26 @@ const EQ_BAND: &[ParameterSpec] = &[
     // Stereo, left, right, mid, side.
     choice("Placement", 4.),
 ];
+const COMPRESSOR: &[ParameterSpec] = &[
+    linear("Threshold", "dB", (-60., 0.), -18.),
+    logarithmic("Ratio", "", (1., 20.), 3.),
+    logarithmic("Attack", "ms", (0.05, 200.), 10.),
+    logarithmic("Release", "ms", (5., 3_000.), 120.),
+    linear("Knee", "dB", (0., 24.), 6.),
+    linear("Makeup", "dB", (-12., 24.), 0.),
+    linear("Mix", "%", (0., 100.), 100.),
+    // The minimum leaves the detector unfiltered.
+    logarithmic("Detector low cut", "Hz", (20., 500.), 20.),
+];
 
 impl BuiltInEffect {
-    pub const ALL: &[Self] = &[Self::Equalizer];
+    pub const ALL: &[Self] = &[Self::Equalizer, Self::Compressor];
 
     /// Stored in projects, so it never changes.
     pub const fn id(self) -> &'static str {
         match self {
             Self::Equalizer => "equalizer",
+            Self::Compressor => "compressor",
         }
     }
 
@@ -117,6 +130,7 @@ impl BuiltInEffect {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Equalizer => "EQ",
+            Self::Compressor => "Compressor",
         }
     }
 
@@ -124,6 +138,7 @@ impl BuiltInEffect {
     pub fn parameters(self) -> impl Iterator<Item = EffectParameter> + Clone {
         let (global, band, bands) = match self {
             Self::Equalizer => (EQ_GLOBAL.len() as u32, EQ_BAND.len() as u32, EQ_BANDS),
+            Self::Compressor => (COMPRESSOR.len() as u32, 0, 0),
         };
         (0..global)
             .chain(
@@ -146,6 +161,7 @@ impl BuiltInEffect {
                     _ => band <= EQ_BANDS && item < EQ_BAND.len(),
                 }
             }
+            Self::Compressor => (address as usize) < COMPRESSOR.len(),
         };
         exists.then_some(EffectParameter {
             effect: self,
@@ -178,6 +194,7 @@ impl EffectParameter {
         match (self.effect, self.band()) {
             (BuiltInEffect::Equalizer, Some(band)) => EQ_GLOBAL.len() + band * EQ_BAND.len() + item,
             (BuiltInEffect::Equalizer, None) => item,
+            (BuiltInEffect::Compressor, _) => item,
         }
     }
 
@@ -186,6 +203,7 @@ impl EffectParameter {
         match (self.effect, self.band()) {
             (BuiltInEffect::Equalizer, Some(_)) => EQ_BAND[item],
             (BuiltInEffect::Equalizer, None) => EQ_GLOBAL[item],
+            (BuiltInEffect::Compressor, _) => COMPRESSOR[item],
         }
     }
 
@@ -195,6 +213,7 @@ impl EffectParameter {
             BuiltInEffect::Equalizer => (self.address / BAND_STRIDE)
                 .checked_sub(1)
                 .map(|band| band as usize),
+            BuiltInEffect::Compressor => None,
         }
     }
 

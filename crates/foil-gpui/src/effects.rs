@@ -1,17 +1,22 @@
 //! The editing window of a built-in effect. The project, the controls and the commands stay with
 //! the main window's `FoilApp`; this view only draws them in a second window.
 
+mod dynamics;
 mod equalizer;
 mod graph;
 mod spectrum;
 
 use crate::{
-    arrange::{Dismiss, FoilApp, PlayPause, RedoEdit, UndoEdit},
-    messages::{Notice, mixer as m},
+    arrange::{Dismiss, FoilApp, PlayPause, RedoEdit, UndoEdit, button},
+    messages::{Locale, Notice, effects, mixer as m},
     theme::{self, palette},
 };
-use foil_project::session::{Channel, Command, DeviceId};
-use gpui_kit::{prelude::*, *};
+use foil_project::session::{Channel, Command, DeviceId, effects::BuiltInEffect};
+use gpui_kit::{
+    component::{Selectable as _, button::Button},
+    prelude::*,
+    *,
+};
 use std::{cell::Cell, rc::Rc};
 
 const CONTEXT: &str = "FoilEffect";
@@ -19,6 +24,9 @@ const WIDTH: f32 = 1000.;
 const HEIGHT: f32 = 620.;
 const MIN_WIDTH: f32 = 640.;
 const MIN_HEIGHT: f32 = 420.;
+/// The compressor's window holds a fixed set of controls, so it opens at its smallest size.
+const COMPRESSOR_WIDTH: f32 = 480.;
+const COMPRESSOR_HEIGHT: f32 = 420.;
 
 pub(crate) fn bind_keys(cx: &mut App) {
     let (undo, redo) = if cfg!(target_os = "macos") {
@@ -45,13 +53,13 @@ pub(crate) struct OpenEffect {
     caller: Option<FocusHandle>,
     /// A device id means nothing in another project.
     origin: u64,
-    /// The view's spectrum is still on screen. Shared because the clock cannot read a view
-    /// that is in the middle of its own update.
+    /// The view's spectrum or meter is still moving. Shared because the clock cannot read a
+    /// view that is in the middle of its own update.
     falling: Rc<Cell<bool>>,
 }
 
 impl OpenEffect {
-    pub(crate) fn spectrum_falling(&self) -> bool {
+    pub(crate) fn falling(&self) -> bool {
         self.falling.get()
     }
 }
@@ -59,9 +67,11 @@ impl OpenEffect {
 pub(crate) struct EffectWindow {
     app: WeakEntity<FoilApp>,
     device: DeviceId,
+    effect: BuiltInEffect,
     focus: FocusHandle,
     eq: equalizer::EqState,
     pub(crate) spectrum: spectrum::SpectrumView,
+    dynamics: dynamics::DynamicsView,
     title: String,
     /// Project origin, revision and selected band the controls were last made for.
     controls_for: Option<(u64, u64, Option<usize>)>,
@@ -72,6 +82,7 @@ impl EffectWindow {
     fn new(
         app: &Entity<FoilApp>,
         device: DeviceId,
+        effect: BuiltInEffect,
         title: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -99,9 +110,11 @@ impl EffectWindow {
         Self {
             app: app.downgrade(),
             device,
+            effect,
             focus: cx.focus_handle(),
             eq: equalizer::EqState::default(),
             spectrum: spectrum::SpectrumView::default(),
+            dynamics: dynamics::DynamicsView::default(),
             title,
             controls_for: None,
             _subscriptions: [changed, activation, focus_lost],
@@ -148,6 +161,34 @@ impl EffectWindow {
         }
     }
 
+    fn bypass_button(&self, id: &'static str, cx: &mut Context<Self>) -> Option<Button> {
+        let app = self.app.upgrade()?;
+        let (channel, bypassed) = {
+            let app = app.read(cx);
+            let channel = app.effect_channel(self.device)?.id();
+            (channel, app.session.bypassed(channel, self.device))
+        };
+        let message = if bypassed {
+            effects::BYPASSED
+        } else {
+            effects::BYPASS
+        };
+        let p = palette(cx);
+        Some(
+            button(id, message.in_locale(Locale::get(cx)))
+                .tab_stop(true)
+                .toggled(bypassed)
+                .selected(bypassed)
+                .when(bypassed, |button| button.text_color(p.warn))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let command = Command::Bypass(channel, this.device);
+                    this.app
+                        .update(cx, |app, cx| app.execute(command, window, cx))
+                        .ok();
+                })),
+        )
+    }
+
     fn history(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_graph(cx);
         self.app
@@ -186,7 +227,10 @@ impl EffectWindow {
 impl Render for EffectWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
-        let content = self.equalizer(window, cx);
+        let content = match self.effect {
+            BuiltInEffect::Equalizer => self.equalizer(window, cx),
+            BuiltInEffect::Compressor => self.dynamics(cx),
+        };
         let overlay = self
             .app
             .update(cx, |app, cx| app.numeric_overlay(window, cx))
@@ -262,8 +306,9 @@ impl FoilApp {
         }
     }
 
-    /// Feeds the spectrum of every open effect window; called on each tick of the audio clock.
-    pub(crate) fn update_effect_spectra(&mut self, cx: &mut Context<Self>) {
+    /// Feeds the spectrum or meter of every open effect window; called on each tick of the
+    /// audio clock.
+    pub(crate) fn update_effect_displays(&mut self, cx: &mut Context<Self>) {
         let Some(audio) = &mut self.audio else {
             return;
         };
@@ -278,12 +323,18 @@ impl FoilApp {
         let mut engine = audio.engine.as_mut().filter(|_| audio.project_ready);
         for open in &self.effect_windows {
             open.view.update(cx, |view, cx| {
-                let wanted = view.spectrum.mode() != spectrum::SpectrumMode::Off;
+                let wanted = view.effect != BuiltInEffect::Equalizer
+                    || view.spectrum.mode() != spectrum::SpectrumMode::Off;
                 // Fails while the graph lacks the effect; the next tick asks again.
                 let monitor = engine
                     .as_mut()
                     .and_then(|engine| engine.monitor_effect(open.device, wanted).ok());
-                view.update_spectrum(monitor, rate_hz, playing, now, cx);
+                match view.effect {
+                    BuiltInEffect::Equalizer => {
+                        view.update_spectrum(monitor, rate_hz, playing, now, cx);
+                    }
+                    BuiltInEffect::Compressor => view.update_dynamics(monitor, playing, now, cx),
+                }
             });
         }
     }
@@ -364,7 +415,11 @@ fn open(app: Entity<FoilApp>, device: DeviceId, cx: &mut App) {
     let state = app.read(cx);
     let main = state.window;
     let origin = state.session.origin();
-    let Some(title) = state.effect_title(device) else {
+    let effect = state
+        .session
+        .plugin_state(device)
+        .and_then(|unit| unit.key().built_in());
+    let (Some(title), Some(effect)) = (state.effect_title(device), effect) else {
         app.update(cx, |app, _| {
             app.opening_effects.retain(|opening| *opening != device)
         });
@@ -374,13 +429,19 @@ fn open(app: Entity<FoilApp>, device: DeviceId, cx: &mut App) {
         .update(cx, |_, window, cx| window.focused(cx))
         .ok()
         .flatten();
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
+    let (bounds, min_size) = match effect {
+        BuiltInEffect::Equalizer => (
             size(px(WIDTH), px(HEIGHT)),
-            cx,
-        ))),
-        window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
+            size(px(MIN_WIDTH), px(MIN_HEIGHT)),
+        ),
+        BuiltInEffect::Compressor => {
+            let fixed = size(px(COMPRESSOR_WIDTH), px(COMPRESSOR_HEIGHT));
+            (fixed, fixed)
+        }
+    };
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, bounds, cx))),
+        window_min_size: Some(min_size),
         titlebar: Some(TitlebarOptions {
             title: Some(title.clone().into()),
             ..Default::default()
@@ -390,7 +451,7 @@ fn open(app: Entity<FoilApp>, device: DeviceId, cx: &mut App) {
     };
     let owner = app.clone();
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-        let view = cx.new(|cx| EffectWindow::new(&owner, device, title, window, cx));
+        let view = cx.new(|cx| EffectWindow::new(&owner, device, effect, title, window, cx));
         let handle = window.window_handle();
         let wanted = owner.update(cx, |app, cx| {
             if !app.opening_effects.contains(&device) {
@@ -403,12 +464,15 @@ fn open(app: Entity<FoilApp>, device: DeviceId, cx: &mut App) {
                 view: view.clone(),
                 caller,
                 origin,
-                falling: view.read(cx).spectrum.falling(),
+                falling: match effect {
+                    BuiltInEffect::Equalizer => view.read(cx).spectrum.falling(),
+                    BuiltInEffect::Compressor => view.read(cx).dynamics.falling(),
+                },
             });
             // The device can have left while the window was being made.
             app.reconcile_effect_windows(cx);
             // Monitoring starts with the window, not with the next tick of a stopped clock.
-            app.update_effect_spectra(cx);
+            app.update_effect_displays(cx);
             cx.notify();
             true
         });

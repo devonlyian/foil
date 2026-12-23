@@ -17,7 +17,7 @@ use super::{
     stream::Stream,
 };
 
-pub(super) const PROTOCOL_VERSION: u32 = 4;
+pub(super) const PROTOCOL_VERSION: u32 = 5;
 const REAP_GRACE: Duration = Duration::from_millis(150);
 
 #[derive(Default)]
@@ -175,6 +175,8 @@ pub(super) struct Connection {
     request_id: u64,
     io_buffer: Vec<u8>,
     parameter_buffer: Vec<u8>,
+    /// Every block it renders carries a sidechain.
+    sidechain: bool,
     closed: bool,
 }
 
@@ -184,13 +186,14 @@ impl Connection {
         max_frames: u32,
         cancel: Option<&Cancellation>,
         instrument: bool,
+        sidechain: bool,
     ) -> Result<Self, Error> {
         if cancel.is_some_and(Cancellation::cancelled) {
             return Err(Error::Cancelled);
         }
         let (child, streams) = host.start(cancel)?;
         let [socket, editor] = streams.map(Arc::new);
-        let pcm_capacity = protocol::pcm_len(max_frames);
+        let pcm_capacity = protocol::input_len(max_frames, sidechain);
         let io_capacity = if instrument {
             pcm_capacity.max(protocol::MAX_MIDI_BYTES)
         } else {
@@ -208,6 +211,7 @@ impl Connection {
             request_id: 0,
             io_buffer: vec![0; io_capacity],
             parameter_buffer: Vec::new(),
+            sidechain,
             closed: false,
         };
         if let Some(cancel) = cancel {
@@ -277,15 +281,22 @@ impl Connection {
         self.finish(sent.map_err(Error::Io))
     }
 
+    /// `side` is ignored unless the connection was spawned keyed.
     pub(super) fn pcm(
         &mut self,
         block: Block,
         input: &[f32],
+        side: Option<&[f32]>,
         output: &mut [f32],
     ) -> Result<(), Error> {
+        let keyed = self.sidechain;
         self.render(block, output, |wire, buffer| {
-            let bytes = &mut buffer[..protocol::pcm_len(block.frames)];
-            protocol::write_pcm(bytes, block, input);
+            let main = protocol::pcm_len(block.frames);
+            let bytes = &mut buffer[..protocol::input_len(block.frames, keyed)];
+            protocol::write_pcm(&mut bytes[..main], block, input);
+            if keyed {
+                protocol::write_side(&mut bytes[main..], side);
+            }
             wire.send_pcm(bytes)?;
             Ok(())
         })

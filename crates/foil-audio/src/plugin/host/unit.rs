@@ -253,6 +253,7 @@ impl<F: Format> Unit<F> {
             tail_seconds: f64::from(self.signals.tail_frames.load(Acquire)) / rate,
             version: Some(self.plugin.version().to_owned()),
             missing: self.missing.clone(),
+            sidechain: self.plugin.has_sidechain(),
         }
     }
 
@@ -474,6 +475,7 @@ impl<F: Format> Renderer<F> {
         transport: Option<Transport>,
         parameters: &[ParameterEvent],
         notes: &[InstrumentEvent],
+        side: Option<&[Vec<f32>; 2]>,
         signal: &mut [Vec<f32>; 2],
     ) -> Result<(), Failure> {
         if self.signals.delay_changed.load(Acquire) {
@@ -499,6 +501,7 @@ impl<F: Format> Renderer<F> {
             changes: &self.changes,
             driven: &driven,
             notes,
+            side,
         };
         let rendered = self.render.process(input, signal);
         self.signals.applied.fetch_add(values, Release);

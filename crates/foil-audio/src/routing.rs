@@ -1294,6 +1294,7 @@ impl PluginRun {
                         clock.sample,
                         clock.sample,
                         block.as_flattened(),
+                        None,
                         out[..block.len()].as_flattened_mut(),
                     )
                 })();

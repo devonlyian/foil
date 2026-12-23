@@ -280,6 +280,7 @@ impl Worker {
                     packet.sequence,
                     packet.first,
                     packet.samples.as_flattened(),
+                    None,
                     self.scratch.as_flattened_mut(),
                 )?;
                 packet.samples.copy_from_slice(&self.scratch);

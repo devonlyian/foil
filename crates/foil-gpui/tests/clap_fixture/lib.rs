@@ -375,6 +375,8 @@ struct Processor<'a> {
     /// Frames since each sounding note began.
     notes: [Option<u32>; 128],
     volume: f32,
+    /// What the second input brought in this block.
+    side: Vec<[f32; 2]>,
 }
 
 impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Processor<'a> {
@@ -396,6 +398,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Processor<'a> {
             rate_hz: config.sample_rate,
             notes: [None; 128],
             volume: 1.,
+            side: Vec::with_capacity(config.max_frames_count as usize),
         })
     }
 
@@ -406,12 +409,15 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Processor<'a> {
         events: Events,
     ) -> Result<ProcessStatus, PluginError> {
         const LAYOUT: PluginError = PluginError::Message("unexpected audio layout");
+        self.side.clear();
         if self.shared.kind == Kind::Sidechain {
             let side = audio.input_port(1).ok_or(LAYOUT)?.channels()?;
-            let mut side = side.into_f32().ok_or(LAYOUT)?.into_iter().flatten();
-            if side.any(|sample| *sample != 0.) {
-                return Err(PluginError::Message("the second input is not silent"));
-            }
+            let side = side.into_f32().ok_or(LAYOUT)?;
+            let (Some(left), Some(right)) = (side.channel(0), side.channel(1)) else {
+                return Err(LAYOUT);
+            };
+            self.side
+                .extend(left.iter().zip(right).map(|(&left, &right)| [left, right]));
         }
         if self.shared.kind == Kind::Tone {
             let mut port = audio.output_port(0).ok_or(LAYOUT)?;
@@ -458,6 +464,9 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Processor<'a> {
             [*left, *right] = self.delay.pop_front().unwrap_or_default();
             *left *= gain;
             *right *= gain;
+            let [side_left, side_right] = self.side.get(frame).copied().unwrap_or_default();
+            *left += side_left;
+            *right += side_right;
         }
         Ok(ProcessStatus::Continue)
     }

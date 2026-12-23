@@ -117,10 +117,46 @@ fn process(worker: &mut ChainWorker, input: &[[f32; 2]]) -> Result<Vec<[f32; 2]>
             index as u64,
             (index * BLOCK) as u64,
             input.as_flattened(),
+            None,
             output.as_flattened_mut(),
         )?;
     }
     Ok(output)
+}
+
+fn process_keyed(
+    worker: &mut ChainWorker,
+    input: &[[f32; 2]],
+    side: Option<&[[f32; 2]]>,
+) -> Vec<[f32; 2]> {
+    let mut output = vec![[f32::NAN; 2]; input.len()];
+    for (index, (input, output)) in input
+        .chunks(BLOCK)
+        .zip(output.chunks_mut(BLOCK))
+        .enumerate()
+    {
+        let first = index * BLOCK;
+        let side = side.map(|side| side[first..first + input.len()].as_flattened());
+        worker
+            .process(
+                1,
+                index as u64,
+                first as u64,
+                input.as_flattened(),
+                side,
+                output.as_flattened_mut(),
+            )
+            .unwrap();
+    }
+    output
+}
+
+fn summed(signal: &[[f32; 2]], side: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    signal
+        .iter()
+        .zip(side)
+        .map(|([left, right], [side_left, side_right])| [left + side_left, right + side_right])
+        .collect()
 }
 
 fn scaled(signal: &[[f32; 2]], gain: f32) -> Vec<[f32; 2]> {
@@ -267,6 +303,7 @@ fn a_delay_change_restarts_the_plugin_and_stops_the_old_chain() {
         1,
         BLOCK as u64,
         input[..BLOCK].as_flattened(),
+        None,
         &mut output,
     );
     let Err(Error::Unit {
@@ -304,6 +341,64 @@ fn an_unconnected_second_input_stays_silent() {
     worker.close().unwrap();
 }
 
+#[test]
+fn a_sidechain_feeds_the_second_input() {
+    setup();
+    let mut worker = worker(&[fresh(SIDECHAIN).keyed()]);
+    assert!(worker.units()[0].sidechain);
+    let input = signal(BLOCK * 4);
+    let side = vec![[0.125, -0.25]; input.len()];
+    assert_eq!(
+        process_keyed(&mut worker, &input, Some(&side)),
+        summed(&input, &side)
+    );
+    worker.reset(1).unwrap();
+    // The last block's sidechain must not linger.
+    assert_eq!(process_keyed(&mut worker, &input, None), input);
+    worker.close().unwrap();
+}
+
+#[test]
+fn only_the_first_unit_hears_a_sidechain() {
+    setup();
+    let mut worker = worker(&[fresh(SIDECHAIN).keyed(), fresh(SIDECHAIN)]);
+    let input = signal(BLOCK * 4);
+    let side = vec![[0.125, -0.25]; input.len()];
+    assert_eq!(
+        process_keyed(&mut worker, &input, Some(&side)),
+        summed(&input, &side)
+    );
+    worker.close().unwrap();
+}
+
+#[test]
+fn a_plugin_without_a_sidechain_input_says_so() {
+    setup();
+    let refused = [
+        ChainWorker::prepare(&[fresh(GAIN).keyed()], config(false)).err(),
+        plugin::probe(&fresh(GAIN).keyed(), config(false)).err(),
+    ];
+    for error in refused {
+        assert!(
+            matches!(
+                error,
+                Some(Error::Invalid("This plug-in has no sidechain input."))
+            ),
+            "{error:?}"
+        );
+    }
+    let later = ChainWorker::prepare(&[fresh(GAIN), fresh(SIDECHAIN).keyed()], config(false)).err();
+    assert!(
+        matches!(
+            later,
+            Some(Error::Invalid(
+                "Only the first plug-in of a chain can take a sidechain."
+            ))
+        ),
+        "{later:?}"
+    );
+}
+
 /// Renders the first block of `input` with these gain values.
 fn driven(worker: &mut ChainWorker, sequence: u64, values: &[(u32, u64, f64)]) -> Vec<f32> {
     let input = [[1.; 2]; BLOCK];
@@ -319,6 +414,7 @@ fn driven(worker: &mut ChainWorker, sequence: u64, values: &[(u32, u64, f64)]) -
             sequence,
             sequence * BLOCK as u64,
             input.as_flattened(),
+            None,
             output.as_flattened_mut(),
         )
         .unwrap();
@@ -447,7 +543,7 @@ fn a_crash_stops_only_its_own_chain() {
     process(&mut lost, &input).unwrap();
     lost.kill_host_for_test().unwrap();
     let mut output = [0.; BLOCK * 2];
-    let failed = lost.process(1, 1, BLOCK as u64, input.as_flattened(), &mut output);
+    let failed = lost.process(1, 1, BLOCK as u64, input.as_flattened(), None, &mut output);
     assert!(matches!(failed, Err(Error::Crash(_))), "{failed:?}");
     assert_eq!(process(&mut kept, &input).unwrap(), input);
     kept.close().unwrap();
@@ -1329,6 +1425,7 @@ fn round_trip_time() {
                     block,
                     block * FRAMES as u64,
                     input.as_flattened(),
+                    None,
                     &mut output,
                 )
                 .unwrap();

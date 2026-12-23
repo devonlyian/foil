@@ -262,7 +262,7 @@ fn rms(worker: &mut ChainWorker, generation: u64, hz: f32) -> f32 {
             *stereo = [sample; 2];
         }
         worker
-            .process(generation, sequence, frame, &input, &mut output)
+            .process(generation, sequence, frame, &input, None, &mut output)
             .expect("render filter block");
         if sequence >= 16 {
             sum += output.iter().map(|sample| sample * sample).sum::<f32>();
@@ -363,7 +363,7 @@ fn apple_units_render_restore_and_isolate_crashes() {
     for sequence in 0..32 {
         let frame = sequence * BLOCK as u64;
         delay_worker
-            .process(5, sequence, frame, &input, &mut output)
+            .process(5, sequence, frame, &input, None, &mut output)
             .expect("render a stereo impulse response");
         for (index, pair) in output.as_chunks::<2>().0.iter().enumerate() {
             let position = frame as usize + index;
@@ -393,11 +393,11 @@ fn apple_units_render_restore_and_isolate_crashes() {
         .reset(6)
         .expect("another chain remains available after the crash");
     assert!(matches!(
-        delay_worker.process(5, 32, 8192, &input, &mut output),
+        delay_worker.process(5, 32, 8192, &input, None, &mut output),
         Err(Error::Invalid(_))
     ));
     delay_worker
-        .process(6, 0, 0, &input, &mut output)
+        .process(6, 0, 0, &input, None, &mut output)
         .expect("new generation renders normally");
     delay_worker
         .close()
@@ -417,7 +417,7 @@ fn scheduled(worker: &mut ChainWorker, values: &[(u64, ParameterEvent)]) -> Vec<
         let due = values.iter().filter(|(block, _)| *block == sequence);
         worker.schedule(due.map(|(_, event)| *event));
         worker
-            .process(1, sequence, sequence * BLOCK as u64, &input, output)
+            .process(1, sequence, sequence * BLOCK as u64, &input, None, output)
             .expect("render a block with scheduled values");
     }
     pcm
@@ -487,6 +487,7 @@ fn au_parameters_follow_a_curve_and_return_to_their_own_values() {
                 sequence,
                 sequence * BLOCK as u64,
                 &[0.; BLOCK * 2],
+                None,
                 &mut output,
             )
             .unwrap();
@@ -552,7 +553,7 @@ fn au_instrument_host_separates_catalogues_and_chain_types() {
     assert!(matches!(worker.factory_presets(), Err(Error::Invalid(_))));
     let mut output = [f32::NAN; BLOCK * 2];
     worker
-        .process(1, 0, 0, &[0.; BLOCK * 2], &mut output)
+        .process(1, 0, 0, &[0.; BLOCK * 2], None, &mut output)
         .expect("rejected MIDI did not advance the effect worker");
     assert!(output.iter().all(|sample| sample.is_finite()));
     assert!(peak(&output) <= SILENT_PEAK);
@@ -569,7 +570,7 @@ fn au_instrument_host_schedules_midi_resets_and_recovers_after_crash() {
 
     let mut untouched = [0.5; BLOCK * 2];
     assert!(matches!(
-        worker.process(4, 0, 0, &[0.; BLOCK * 2], &mut untouched),
+        worker.process(4, 0, 0, &[0.; BLOCK * 2], None, &mut untouched),
         Err(Error::Invalid(_))
     ));
     assert_eq!(untouched, [0.5; BLOCK * 2]);
@@ -1405,6 +1406,7 @@ fn automation_insert_and_send_timing() {
                     first as u64,
                     first as u64,
                     block.as_flattened(),
+                    None,
                     out.as_flattened_mut(),
                 )
                 .unwrap();

@@ -439,6 +439,10 @@ impl Format for Vst3 {
         &self.version
     }
 
+    fn has_sidechain(&self) -> bool {
+        false
+    }
+
     fn activate(&mut self) -> Result<Player, String> {
         self.run_callback();
         self.follow();

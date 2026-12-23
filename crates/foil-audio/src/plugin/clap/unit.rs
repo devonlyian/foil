@@ -54,7 +54,10 @@ use foil_registry::plugins::PluginRecord;
 use super::{
     super::{
         Block, ChainConfig, InstrumentEvent, ParameterInfo, Transport,
-        host::{Change, Driven, Extent, Failure, Format, Input, MainThread, Render, Signals, Unit},
+        host::{
+            Change, Driven, Extent, Failure, Format, Input, MainThread, Render, Signals, Unit,
+            feed_side,
+        },
         library::FileUnit,
         protocol::MAX_MIDI_EVENTS,
     },
@@ -415,6 +418,10 @@ impl Format for Clap {
 
     fn version(&self) -> &str {
         &self.version
+    }
+
+    fn has_sidechain(&self) -> bool {
+        !self.instrument && matches!(self.layout.inputs.get(1), Some(1 | 2))
     }
 
     fn activate(&mut self) -> Result<Self::Stopped, String> {
@@ -845,12 +852,16 @@ impl Render for ClapRender {
         let frames = block.frames as usize;
         self.queue(input.changes, input.notes);
         for (index, port) in self.inputs.iter_mut().enumerate() {
+            let channels = port.len();
             for (channel, samples) in port.iter_mut().enumerate() {
                 let samples = &mut samples[..frames];
                 // A plug-in may write to its inputs, so an unconnected one is silenced again.
-                match signal.get(channel) {
-                    Some(source) if index == 0 && self.notes.is_none() => {
+                match (signal.get(channel), input.side) {
+                    (Some(source), _) if index == 0 && self.notes.is_none() => {
                         samples.copy_from_slice(&source[..frames]);
+                    }
+                    (_, Some(side)) if index == 1 && channels <= 2 => {
+                        feed_side(samples, side, channel, channels);
                     }
                     _ => samples.fill(0.),
                 }

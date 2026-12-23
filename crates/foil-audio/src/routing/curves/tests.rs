@@ -72,6 +72,7 @@ impl Song {
             tail_seconds: 0.,
             version: None,
             missing: Vec::new(),
+            sidechain: false,
         };
         BlockCurves::new(
             Arc::clone(&self.table),

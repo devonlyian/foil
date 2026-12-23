@@ -232,7 +232,7 @@ fn compatible_instrument(components: &[PluginInfo]) -> &PluginInfo {
     );
 }
 
-fn set(worker: &mut ChainWorker, address: u64, value: f32) -> f32 {
+fn set(worker: &mut ChainWorker, address: u64, value: f64) -> f64 {
     let parameters = worker
         .parameters(0)
         .expect("read actual AU parameter metadata");

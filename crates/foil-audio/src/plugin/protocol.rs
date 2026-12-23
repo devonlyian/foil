@@ -1,12 +1,11 @@
 use std::{
-    io::{self, Read, Write},
-    os::unix::net::UnixStream,
+    io::{self, Write},
     time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::super::{Block, Error, InstrumentEvent, MAX_CONTROL_BYTES};
+use super::{Block, Error, InstrumentEvent, MAX_CONTROL_BYTES, stream::Stream};
 use crate::MidiMessage;
 
 pub(super) const TIMEOUT: Duration = Duration::from_secs(10);
@@ -93,7 +92,7 @@ impl Write for LimitedJson {
 pub(super) fn control_bytes<P: Serialize>(request: Request<P>) -> Result<Vec<u8>, Error> {
     let mut bytes = LimitedJson(Vec::new());
     serde_json::to_writer(&mut bytes, &request)
-        .map_err(|_| Error::Invalid("Audio Unit control message exceeds 64 MiB"))?;
+        .map_err(|_| Error::Invalid("Plug-in control message exceeds 64 MiB"))?;
     Ok(bytes.0)
 }
 
@@ -148,7 +147,7 @@ pub(super) fn write_midi<'a>(
 ) -> Result<&'a [u8], Error> {
     if events.len() > MAX_MIDI_EVENTS {
         return Err(Error::Invalid(
-            "an Audio Unit block allows at most 4096 MIDI events",
+            "a plug-in block allows at most 4096 MIDI events",
         ));
     }
     let bytes = &mut buffer[..midi_len(events.len())];
@@ -160,7 +159,7 @@ pub(super) fn write_midi<'a>(
         .zip(events)
     {
         if event.offset >= block.frames || event.offset < previous {
-            return Err(Error::Invalid("invalid Audio Unit MIDI event offset"));
+            return Err(Error::Invalid("invalid plug-in MIDI event offset"));
         }
         let message = [
             event.message.status,
@@ -168,7 +167,7 @@ pub(super) fn write_midi<'a>(
             event.message.data2,
         ];
         if MidiMessage::from_bytes(&message).is_none() {
-            return Err(Error::Invalid("invalid Audio Unit MIDI event message"));
+            return Err(Error::Invalid("invalid plug-in MIDI event message"));
         }
         record[..4].copy_from_slice(&event.offset.to_le_bytes());
         record[4..].copy_from_slice(&message);
@@ -205,7 +204,7 @@ pub(super) fn read_pcm(bytes: &[u8], block: Block, output: &mut [f32]) -> Result
 }
 
 pub(super) struct Wire<'a> {
-    socket: &'a UnixStream,
+    socket: &'a Stream,
     deadline: Instant,
 }
 
@@ -215,7 +214,7 @@ pub(super) enum Incoming {
 }
 
 impl<'a> Wire<'a> {
-    pub fn new(socket: &'a UnixStream) -> Self {
+    pub fn new(socket: &'a Stream) -> Self {
         Self {
             socket,
             deadline: Instant::now() + TIMEOUT,
@@ -237,7 +236,7 @@ impl<'a> Wire<'a> {
                 Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
                 result => result?,
             }
-            match (&*self.socket).read(bytes) {
+            match self.socket.read(bytes) {
                 Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
                 Ok(n) => bytes = &mut bytes[n..],
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -250,7 +249,7 @@ impl<'a> Wire<'a> {
     fn write(&self, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
             self.socket.set_write_timeout(Some(self.remaining()?))?;
-            match (&*self.socket).write(bytes) {
+            match self.socket.write(bytes) {
                 Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
                 Ok(n) => bytes = &bytes[n..],
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -302,7 +301,15 @@ impl<'a> Wire<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
     use super::*;
+
+    fn pair() -> (Stream, Stream) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let app = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (Stream::Tcp(listener.accept().unwrap().0), Stream::Tcp(app))
+    }
 
     fn midi_event(offset: u32, [status, data1, data2]: [u8; 3]) -> InstrumentEvent {
         InstrumentEvent::new(
@@ -317,7 +324,7 @@ mod tests {
 
     #[test]
     fn a_reply_survives_the_host_closing_right_after_it() {
-        let (host, app) = UnixStream::pair().unwrap();
+        let (host, app) = pair();
         Wire::new(&host).send_control(b"{}").unwrap();
         drop(host);
 
@@ -350,7 +357,7 @@ mod tests {
             midi_event(255, [0x83, 60, 0]),
             midi_event(255, [0x93, 60, 100]),
         ];
-        let (sender, receiver) = UnixStream::pair().unwrap();
+        let (sender, receiver) = pair();
         Wire::new(&sender)
             .send_midi(write_midi(&mut bytes, block, &events).unwrap())
             .unwrap();

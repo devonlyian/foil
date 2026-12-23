@@ -980,11 +980,11 @@ fn validate_mix(
         ));
     }
     if !mix.routing.valid(tracks) {
-        return Err(AudioError::Plan("Invalid Audio Unit or FX routing slots."));
+        return Err(AudioError::Plan("Invalid plug-in or FX routing slots."));
     }
     if !mix.routing.instruments.is_empty() && !mix.tempo_bpm.is_some_and(|bpm| bpm > 0) {
         return Err(AudioError::Plan(
-            "Audio Unit instruments require a positive tempo.",
+            "Plug-in instruments require a positive tempo.",
         ));
     }
     if !live_valid(live, mix)
@@ -1032,9 +1032,7 @@ fn validate_plan(plan: &ProjectPlan) -> Result<(u64, HashSet<MediaKey>), AudioEr
             .is_some_and(Option::is_some)
             && track.kind != crate::TrackKind::Instrument
         {
-            return Err(AudioError::Plan(
-                "An Audio Unit instrument has no MIDI track.",
-            ));
+            return Err(AudioError::Plan("A plug-in instrument has no MIDI track."));
         }
         if !tracks.insert(track.id) {
             return Err(AudioError::Plan("Duplicate source track ID."));
@@ -1859,7 +1857,7 @@ impl AudioEngine {
             .is_some_and(|binding| binding.revision != revision)
         {
             return Err(AudioError::Plan(
-                "The project changed before the Audio Unit editor could open.",
+                "The project changed before the plug-in editor could open.",
             ));
         }
         let plan = self.client.request.plan.as_ref().ok_or(AudioError::Empty)?;
@@ -1872,7 +1870,7 @@ impl AudioEngine {
             .any(|insert| insert.device == device && !insert.bypassed)
         {
             return Err(AudioError::Plan(
-                "Enable the Audio Unit before opening its editor.",
+                "Enable the plug-in before opening its editor.",
             ));
         }
         drop(routing);
@@ -1900,7 +1898,7 @@ impl AudioEngine {
             .unwrap_or_else(|error| error.into_inner());
         if commands.pending.len() >= MAX_TRACKS {
             return Err(AudioError::Plan(
-                "Audio Unit editor commands are busy. Try again.",
+                "Plug-in editor commands are busy. Try again.",
             ));
         }
         commands.pending.push_back(action);
@@ -1940,7 +1938,7 @@ impl AudioEngine {
             .unwrap_or_else(|error| error.into_inner());
         if commands.pending.len() >= MAX_TRACKS {
             return Err(AudioError::Plan(
-                "Audio Unit editor commands are busy. Try again.",
+                "Plug-in editor commands are busy. Try again.",
             ));
         }
         commands.serial += 1;
@@ -1979,7 +1977,7 @@ impl AudioEngine {
                 .any(|current| Arc::ptr_eq(current, editor))
             {
                 return Err(AudioError::Plan(
-                    "The Audio Unit changed before publishing its editor state.",
+                    "The plug-in changed before publishing its editor state.",
                 ));
             }
             match editor.flush(serial) {
@@ -3728,21 +3726,22 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                                     return Ok(false);
                                 }
                                 return Err(
-                                    "The Audio Unit graph is not ready. Retry the slot.".to_owned()
+                                    "The plug-in graph is not ready. Retry the slot.".to_owned()
                                 );
                             }
                             if request.audition.is_some() {
                                 return Err(
-                                    "Close the comparison before opening an Audio Unit editor."
+                                    "Close the comparison before opening a plug-in editor."
                                         .to_owned(),
                                 );
                             }
                         }
                         if active_layout != Some(layout) && self.idle_effects.is_none() {
                             if self.pending_effects.is_none() {
-                                let output = self.status.selected.clone().ok_or(
-                                    "Select an output before opening an Audio Unit editor.",
-                                )?;
+                                let output =
+                                    self.status.selected.clone().ok_or(
+                                        "Select an output before opening a plug-in editor.",
+                                    )?;
                                 resolve_output(&self.status.catalog, &output)
                                     .map_err(|error| error.to_string())?;
                                 let frames = self.device_frames(&output);
@@ -3769,7 +3768,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                                     .iter()
                                     .find_map(|chain| chain.slot(device)?.reason)
                                     .map_or_else(
-                                        || "The Audio Unit is not ready to open. Check its slot and retry.".to_owned(),
+                                        || "The plug-in is not ready to open. Check its slot and retry.".to_owned(),
                                         |reason| reason.to_string(),
                                     )
                             },
@@ -3800,7 +3799,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                         .find(|editor| editor.contains(device));
                     if let Some(serial) = serial {
                         let result = editor
-                            .ok_or("The Audio Unit changed before its editor could close.")
+                            .ok_or("The plug-in changed before its editor could close.")
                             .and_then(|editor| {
                                 editor.submit(EditorAction::Close(device, Some(serial)))?;
                                 Ok(editor)

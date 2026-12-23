@@ -137,14 +137,14 @@ impl EditorControl {
 
     pub fn submit(&self, action: EditorAction) -> Result<(), &'static str> {
         if self.stopped.load(Acquire) {
-            return Err("The Audio Unit editor stopped responding.");
+            return Err("The plug-in editor stopped responding.");
         }
         if let EditorAction::Open(_, tag, _) = &action {
             self.update_revision(tag.revision);
         }
         self.with(|state| {
             if state.pending.len() == MAX_PENDING {
-                return Err("Audio Unit editor is busy. Try again.");
+                return Err("Plug-in editor is busy. Try again.");
             }
             state.pending.push_back(action);
             Ok(())
@@ -166,7 +166,7 @@ impl EditorControl {
         .or_else(|| {
             self.stopped.load(Acquire).then(|| {
                 Err(Arc::from(
-                    "The Audio Unit editor closed before publishing its state.",
+                    "The plug-in editor closed before publishing its state.",
                 ))
             })
         })
@@ -407,7 +407,7 @@ impl EditorWorker {
     fn read_event(&mut self) -> Result<bool, Error> {
         if self.control.with(|state| state.events.len()) >= MAX_PENDING {
             return Err(Error::Invalid(
-                "Too many pending Audio Unit state edits. Apply the edits before flushing.",
+                "Too many pending plug-in state edits. Apply the edits before flushing.",
             ));
         }
         let Some(event) = self.host.next_state_event()? else {

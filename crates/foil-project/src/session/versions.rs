@@ -10,7 +10,7 @@ mod passage;
 mod restore;
 
 pub use merge::{MergeChoice, MergeConflict, MergePlan, MergeRequest};
-pub use passage::{Passage, PassageError, PassagePlacement};
+pub use passage::{LeftOutCurve, Passage, PassageError, PassagePlacement};
 pub use restore::{ChangeSelection, RestoreIssue, RestoreReason, RestoreSource};
 
 pub(super) const MAIN_BRANCH: &str = "main";

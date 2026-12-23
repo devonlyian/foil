@@ -145,6 +145,12 @@ fn facet(key: Key) -> Key {
     }
 }
 
+/// Records that something about a device changed. [`facet`] never yields this key, for an insert
+/// or for an instrument, which leaves it free.
+const fn device_mark(channel: ChannelId, device: DeviceId) -> Key {
+    Key::Channel(channel, ChannelProperty::InsertOrder(device))
+}
+
 /// Adds the changed property and every object it belongs to, so that editing something
 /// one side removed counts as a change to its presence.
 fn touch(row: &MusicChange, changed: &mut HashSet<Key>) {
@@ -153,11 +159,17 @@ fn touch(row: &MusicChange, changed: &mut HashSet<Key>) {
     match key {
         Key::Channel(id, property) => {
             changed.insert(Key::Channel(id, ChannelProperty::Presence));
-            if let ChannelProperty::InsertBypass(device) | ChannelProperty::InsertState(device) =
-                property
-            {
-                // `facet` never yields this key, which leaves it free to mark the device.
-                changed.insert(Key::Channel(id, ChannelProperty::InsertOrder(device)));
+            let device = match property {
+                ChannelProperty::InsertBypass(device) | ChannelProperty::InsertState(device) => {
+                    Some(device)
+                }
+                ChannelProperty::Automation(Param::Plugin { device, .. }) => {
+                    Some(DeviceId::Plugin(device))
+                }
+                _ => None,
+            };
+            if let Some(device) = device {
+                changed.insert(device_mark(id, device));
             }
         }
         Key::Clip(id, _) => {
@@ -265,6 +277,15 @@ fn units(
             Key::Channel(id, C::Inserts | C::InsertOrder(_)) => {
                 groups.join(ix, *chains.entry(id).or_insert(ix));
             }
+            // A curve on a device that only one version has comes or goes with it.
+            Key::Channel(id, C::Automation(Param::Plugin { device, .. })) => {
+                let device = DeviceId::Plugin(device);
+                if one_sided_inserts(songs, id).contains(&device) {
+                    groups.join(ix, *chains.entry(id).or_insert(ix));
+                } else if one_sided_instruments(songs, id).contains(&device) {
+                    join(Key::Channel(id, C::Instrument));
+                }
+            }
             Key::Channel(
                 id,
                 C::SendMode(target) | C::Value(Param::Send(_, target) | Param::SendPan(_, target)),
@@ -294,11 +315,19 @@ fn units(
         let (unit, sides) = &mut units[place];
         unit.rows.push(key);
         let changed = changed.each_ref().map(|changed| {
+            let marked = |id, devices: Vec<DeviceId>| {
+                devices
+                    .into_iter()
+                    .any(|device| changed.contains(&device_mark(id, device)))
+            };
             changed.contains(&facet(key))
-                || matches!(key, Key::Channel(id, C::Inserts | C::InsertOrder(_))
-                if one_sided_devices(songs, id).any(|device| {
-                    changed.contains(&Key::Channel(id, C::InsertOrder(device)))
-                }))
+                || match key {
+                    Key::Channel(id, C::Inserts | C::InsertOrder(_)) => {
+                        marked(id, one_sided_inserts(songs, id))
+                    }
+                    Key::Channel(id, C::Instrument) => marked(id, one_sided_instruments(songs, id)),
+                    _ => false,
+                }
         });
         for (side, changed) in sides.iter_mut().zip(changed) {
             *side |= changed;
@@ -322,21 +351,22 @@ fn units(
         .collect()
 }
 
-fn one_sided_devices(
-    songs: &[SongSnapshot; 2],
-    id: ChannelId,
-) -> impl Iterator<Item = DeviceId> + '_ {
-    let chains = songs.each_ref().map(|song| {
-        let channel = song.channels().iter().find(|channel| channel.id == id);
-        channel.map_or(&[][..], Channel::inserts)
-    });
-    [0, 1].into_iter().flat_map(move |ix| {
-        let kept = chains[1 - ix];
-        chains[ix]
-            .iter()
-            .copied()
-            .filter(move |device| !kept.contains(device))
-    })
+fn find_channel(song: &SongSnapshot, id: ChannelId) -> Option<&Channel> {
+    song.channels().iter().find(|channel| channel.id == id)
+}
+
+fn one_sided_inserts(songs: &[SongSnapshot; 2], id: ChannelId) -> Vec<DeviceId> {
+    let [a, b] = songs
+        .each_ref()
+        .map(|song| find_channel(song, id).map_or(&[][..], Channel::inserts));
+    restore::one_sided(a, b).collect()
+}
+
+fn one_sided_instruments(songs: &[SongSnapshot; 2], id: ChannelId) -> Vec<DeviceId> {
+    let [a, b] = songs
+        .each_ref()
+        .map(|song| find_channel(song, id).and_then(Channel::instrument_device));
+    restore::one_sided(a.as_slice(), b.as_slice()).collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -746,6 +776,13 @@ fn copy_track(
         let new = routing::next_id(&draft.channels, mix);
         if let Some(state) = from.units.get(&unit) {
             mix.units.insert(new, state.clone());
+        }
+        for (address, envelope) in from.device_curves(unit) {
+            let param = Param::Plugin {
+                device: new,
+                address,
+            };
+            mix.envelopes.insert(param, envelope.clone());
         }
         let new = DeviceId::Plugin(new);
         if from.bypassed.contains(&(old.id, device)) {

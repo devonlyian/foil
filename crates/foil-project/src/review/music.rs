@@ -14,7 +14,7 @@ use crate::{
     session::{
         Channel, ChannelId, Clip, ClipId, Crossfade, DeviceId, Material, MediaId, MediaSource,
         Param, PcmFormat, SourceInfo, Take, TakeId, TakeKind,
-        automation::{AutomationPoint, Envelope},
+        automation::{AutomationPoint, Envelope, PluginParameter},
         midi::{EventId, MidiCc, MidiNote, MidiPhrase, MidiTake},
         routing::{PluginKey, PluginState, SendMode},
         versions::{BranchId, CheckpointId, SongSnapshot},
@@ -169,6 +169,14 @@ pub enum ClipSource {
     Midi,
 }
 
+/// The plug-in parameter a curve moves.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct AutomatedParameter {
+    pub device: Arc<str>,
+    pub parameter: Arc<PluginParameter>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum MusicValue {
     Tempo(TempoMap),
@@ -210,6 +218,8 @@ pub enum MusicValue {
         points: usize,
         /// The point at the first differing index, if present on this side.
         changed: Option<AutomationPoint>,
+        /// Set exactly when the curve moves a plug-in parameter.
+        plugin: Option<AutomatedParameter>,
     },
     Toggle(bool),
     /// Placement is carried by the side's track and absolute range.
@@ -482,7 +492,12 @@ impl<'a> Rows<'a> {
         }
     }
 
-    fn automation(&mut self, key: MusicChangeKey, envelopes: [Option<&Envelope>; 2]) {
+    fn automation(
+        &mut self,
+        key: MusicChangeKey,
+        envelopes: [Option<&Envelope>; 2],
+        devices: [Option<&str>; 2],
+    ) {
         let [before, after] = envelopes.map(|envelope| envelope.map_or(&[][..], Envelope::points));
         let changed_ix = if std::ptr::eq(before, after) {
             None
@@ -495,14 +510,23 @@ impl<'a> Rows<'a> {
         };
         let [before_enabled, after_enabled] =
             envelopes.map(|envelope| envelope.map(Envelope::enabled));
-        if changed_ix.is_some() || before_enabled != after_enabled {
+        let [before_parameter, after_parameter] =
+            envelopes.map(|envelope| envelope.and_then(Envelope::parameter));
+        if changed_ix.is_some()
+            || before_enabled != after_enabled
+            || before_parameter != after_parameter
+        {
             self.row(
                 key,
-                envelopes.map(|envelope| {
-                    envelope.map(|envelope| MusicValue::Automation {
+                std::array::from_fn(|ix| {
+                    envelopes[ix].map(|envelope| MusicValue::Automation {
                         enabled: envelope.enabled(),
                         points: envelope.points().len(),
                         changed: changed_ix.and_then(|ix| envelope.points().get(ix).copied()),
+                        plugin: envelope.parameter().map(|parameter| AutomatedParameter {
+                            device: devices[ix].unwrap_or_default().into(),
+                            parameter: Arc::clone(parameter),
+                        }),
                     })
                 }),
             );
@@ -710,7 +734,7 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
         let replaced = devices[0] != devices[1] || names[0] != names[1] || !same_plugin;
         let state_changed = !replaced
             && matches!(units, [Some(old), Some(new)]
-                if !Arc::ptr_eq(old.state(), new.state()) && old.state() != new.state());
+                if (old.state(), old.own()) != (new.state(), new.own()));
         if replaced || state_changed {
             out.row(
                 key(P::Instrument),
@@ -799,7 +823,10 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
                     }),
                 );
             }
-            let states = songs.map(|song| song.plugin_state(device).map(|unit| unit.state()));
+            let states = songs.map(|song| {
+                song.plugin_state(device)
+                    .map(|unit| (unit.state(), unit.own()))
+            });
             if states[0] != states[1] {
                 out.row(
                     key(P::InsertState(device)),
@@ -824,8 +851,27 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
                 out.automation(
                     key(P::Automation(param)),
                     songs.map(|song| song.envelope(param)),
+                    [None; 2],
                 );
             }
+        }
+        let curves: BTreeSet<_> = channels
+            .iter()
+            .flat_map(|channel| channel.plugins())
+            .flat_map(|device| {
+                songs.into_iter().flat_map(move |song| {
+                    song.device_curves(device)
+                        .map(move |(address, _)| (device, address))
+                })
+            })
+            .collect();
+        for (device, address) in curves {
+            let param = Param::Plugin { device, address };
+            out.automation(
+                key(P::Automation(param)),
+                songs.map(|song| song.envelope(param)),
+                songs.map(|song| song.device_name(DeviceId::Plugin(device))),
+            );
         }
         pair(
             old.sends().iter().copied(),

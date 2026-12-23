@@ -71,7 +71,12 @@ catalog! { "changes":
     pub(super) const PLACE_AT_BAR = "Place at bar", "놓을 마디";
     pub(super) const SAME_BAR = "Same", "같은 위치";
     pub(super) const PASSAGE_TRACKS = "Tracks", "트랙";
-    pub(super) const PASSAGE_AUTOMATION = "Volume and pan automation", "볼륨·팬 자동화 포함";
+    pub(super) const PASSAGE_AUTOMATION =
+        "Volume, pan and plug-in automation",
+        "볼륨·팬·플러그인 자동화 포함";
+    pub(super) const PASSAGE_LEFT_OUT =
+        "“{track}” · {device}: {parameter} automation doesn’t come along. The plug-in or its curve is missing in one version.",
+        "‘{track}’ · {device}: {parameter} 자동화는 가져오지 않습니다. 한쪽 버전에 플러그인이나 곡선이 없습니다.";
     pub(super) const NO_TRACKS = "Choose at least one track.", "트랙을 하나 이상 선택하세요.";
     pub(super) const NO_SHARED_TRACKS =
         "The two versions share no tracks.",
@@ -194,6 +199,9 @@ catalog! { "changes":
     pub(super) const WHOLE_INSERTS =
         "The inserts on “{track}” change together.",
         "‘{track}’의 인서트는 함께 바뀌어야 합니다.";
+    pub(super) const WHOLE_INSTRUMENT =
+        "The instrument on “{track}” changes with its automation.",
+        "‘{track}’의 악기는 자동화와 함께 바뀌어야 합니다.";
     pub(super) const WHOLE_SEND =
         "The send “{source}” → “{target}” changes with its level, pan and mode.",
         "센드 ‘{source}’ → ‘{target}’의 레벨, 팬, 모드는 함께 바뀌어야 합니다.";
@@ -447,6 +455,19 @@ pub(super) fn needs_return(locale: Locale, track: &str) -> String {
 
 pub(super) fn whole_inserts(locale: Locale, track: &str) -> String {
     sentence!(locale, WHOLE_INSERTS, track)
+}
+
+pub(super) fn whole_instrument(locale: Locale, track: &str) -> String {
+    sentence!(locale, WHOLE_INSTRUMENT, track)
+}
+
+pub(super) fn passage_left_out(
+    locale: Locale,
+    track: &str,
+    device: &str,
+    parameter: &str,
+) -> String {
+    sentence!(locale, PASSAGE_LEFT_OUT, track, device, parameter)
 }
 
 pub(super) fn whole_send(locale: Locale, source: &str, target: &str) -> String {
@@ -704,11 +725,14 @@ pub(super) fn value(
             enabled,
             points,
             changed,
+            plugin,
         } => {
             let read = if *enabled { READ_ON } else { READ_OFF }.in_locale(locale);
-            if let Some(point) = changed {
+            let text = if let Some(point) = changed {
                 let pulse = point.pulse();
-                let value = if matches!(
+                let value = if let Some(plugin) = plugin {
+                    messages::timeline::plugin_amount(&plugin.parameter, point.value())
+                } else if matches!(
                     key,
                     MusicChangeKey::Channel(_, ChannelProperty::Automation(Param::Pan(_)))
                 ) {
@@ -746,6 +770,12 @@ pub(super) fn value(
                 sentence!(locale, AUTOMATION_POINTS_ONE, read, points)
             } else {
                 sentence!(locale, AUTOMATION_POINTS_MANY, read, points)
+            };
+            match plugin {
+                Some(plugin) => {
+                    format!("{}: {} · {text}", plugin.device, plugin.parameter.name())
+                }
+                None => text,
             }
         }
         MusicValue::Toggle(on) => if *on { TOGGLED_ON } else { TOGGLED_OFF }

@@ -201,8 +201,22 @@ impl FoilApp {
         let none = picked.peek().is_none();
         let audio = picked.any(|track| track.audio);
         let summary = match form.placed(&self.session, cx) {
-            Ok((_, placement)) => {
+            Ok((passage, placement)) => {
                 let mut lines = copy::placement(locale, &form.song, &self.session, &placement);
+                lines.extend(
+                    passage
+                        .left_out(&form.song, &self.session)
+                        .iter()
+                        .map(|curve| {
+                            let track = self.session.channel(curve.track);
+                            copy::passage_left_out(
+                                locale,
+                                track.map_or("", |track| track.name()),
+                                &curve.device,
+                                &curve.parameter,
+                            )
+                        }),
+                );
                 if none {
                     lines.push(copy::NO_TRACKS.text(cx).into());
                 } else if audio {

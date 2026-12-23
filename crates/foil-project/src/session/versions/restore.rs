@@ -51,8 +51,10 @@ pub enum RestoreReason {
     Track(ChannelId),
     /// Sends need this FX return.
     Return(ChannelId),
-    /// The insert chain of this channel changes as a whole.
+    /// The insert chain of this channel changes as a whole, with the automation of its plug-ins.
     Inserts(ChannelId),
+    /// The instrument of this track changes with its automation.
+    Instrument(ChannelId),
     /// A send is connected or disconnected with its level, pan and mode.
     Send(ChannelId, ChannelId),
     /// Notes or controllers need this clip.
@@ -204,6 +206,44 @@ impl Merge<'_> {
         }
     }
 
+    fn curve_rows(&self, channel: ChannelId, device: DeviceId) -> Vec<Key> {
+        let DeviceId::Plugin(device) = device else {
+            return Vec::new();
+        };
+        [self.source, self.working]
+            .into_iter()
+            .flat_map(|song| song.mix.device_curves(device))
+            .map(|(address, _)| {
+                let param = Param::Plugin { device, address };
+                Key::Channel(channel, ChannelProperty::Automation(param))
+            })
+            .collect()
+    }
+
+    /// Everything that changes when either version's insert chain replaces the other.
+    fn insert_rows(&self, id: ChannelId, old: &Channel, new: &Channel) -> Vec<Key> {
+        let order = new.inserts.iter().chain(old.inserts.iter());
+        std::iter::once(ChannelProperty::Inserts)
+            .chain(order.map(|&device| ChannelProperty::InsertOrder(device)))
+            .map(|property| Key::Channel(id, property))
+            .chain(
+                one_sided(&new.inserts, &old.inserts)
+                    .flat_map(|device| self.curve_rows(id, device)),
+            )
+            .collect()
+    }
+
+    fn instrument_rows(&self, id: ChannelId, old: &Channel, new: &Channel) -> Vec<Key> {
+        std::iter::once(Key::Channel(id, ChannelProperty::Instrument))
+            .chain(
+                [old, new]
+                    .into_iter()
+                    .filter_map(Channel::instrument_device)
+                    .flat_map(|device| self.curve_rows(id, device)),
+            )
+            .collect()
+    }
+
     fn channels(&mut self) {
         use ChannelProperty as P;
 
@@ -245,39 +285,30 @@ impl Merge<'_> {
                     placed.insert(id);
                 }
                 P::Instrument => {
-                    for device in [new, old]
-                        .into_iter()
-                        .filter_map(Channel::instrument_device)
-                    {
-                        copy_device(&source.mix, &mut mix, id, device);
+                    match [new, old].map(Channel::instrument_device) {
+                        [Some(DeviceId::Plugin(kept)), Some(DeviceId::Plugin(device))]
+                            if kept == device =>
+                        {
+                            // Only its settings differ. Its curves are rows of their own.
+                            copy(&source.mix.units, &mut mix.units, device);
+                        }
+                        devices => {
+                            for device in devices.into_iter().flatten() {
+                                copy_device(&source.mix, &mut mix, id, device);
+                            }
+                            let rows = self.instrument_rows(id, old, new);
+                            self.together(RestoreReason::Instrument(id), &rows);
+                        }
                     }
                     row.instrument.clone_from(&old.instrument);
                 }
                 P::Inserts | P::InsertOrder(_) => {
-                    let one_sided = |chain: &[DeviceId], other: &[DeviceId]| {
-                        chain
-                            .iter()
-                            .copied()
-                            .filter(|device| !other.contains(device))
-                            .collect::<Vec<_>>()
-                    };
-                    for device in one_sided(&new.inserts, &old.inserts)
-                        .into_iter()
-                        .chain(one_sided(&old.inserts, &new.inserts))
-                    {
+                    for device in one_sided(&new.inserts, &old.inserts) {
                         copy_device(&source.mix, &mut mix, id, device);
                     }
                     row.inserts = Arc::clone(&old.inserts);
-                    let chain: Vec<_> = std::iter::once(P::Inserts)
-                        .chain(
-                            new.inserts
-                                .iter()
-                                .chain(old.inserts.iter())
-                                .map(|&device| P::InsertOrder(device)),
-                        )
-                        .map(|property| Key::Channel(id, property))
-                        .collect();
-                    self.together(RestoreReason::Inserts(id), &chain);
+                    let rows = self.insert_rows(id, old, new);
+                    self.together(RestoreReason::Inserts(id), &rows);
                 }
                 P::InsertBypass(device) => {
                     copy_flag(&source.mix.bypassed, &mut mix.bypassed, (id, device));
@@ -308,7 +339,24 @@ impl Merge<'_> {
                         .collect();
                 }
                 P::Value(param) => copy(&source.mix.values, &mut mix.values, param),
-                P::Automation(param) => copy(&source.mix.envelopes, &mut mix.envelopes, param),
+                P::Automation(param) => {
+                    if let Param::Plugin { device, .. } = param {
+                        // A curve cannot arrive before its plug-in or stay without it.
+                        let device = DeviceId::Plugin(device);
+                        if one_sided(&new.inserts, &old.inserts).any(|other| other == device) {
+                            let rows = self.insert_rows(id, old, new);
+                            self.together(RestoreReason::Inserts(id), &rows);
+                        } else if old.instrument_device() != new.instrument_device()
+                            && [old, new]
+                                .iter()
+                                .any(|channel| channel.instrument_device() == Some(device))
+                        {
+                            let rows = self.instrument_rows(id, old, new);
+                            self.together(RestoreReason::Instrument(id), &rows);
+                        }
+                    }
+                    copy(&source.mix.envelopes, &mut mix.envelopes, param);
+                }
                 P::Mute => copy_flag(&source.mix.muted, &mut mix.muted, id),
                 P::Solo => copy_flag(&source.mix.solo, &mut mix.solo, id),
             }
@@ -706,7 +754,7 @@ impl Merge<'_> {
                 .points()
                 .last()
                 .is_some_and(|point| tempo.time_at_pulse(point.pulse()).is_err())
-                && let Param::Gain(id) | Param::Pan(id) = param
+                && let Some(id) = automation::automation_channel(&self.song.channels, param)
             {
                 self.blame(
                     RestoreReason::TimeRange,
@@ -1117,9 +1165,32 @@ fn copy_flag<K: Ord>(from: &BTreeSet<K>, to: &mut BTreeSet<K>, key: K) {
     }
 }
 
+/// Devices that only one of two insert chains has.
+pub(super) fn one_sided<'a>(
+    a: &'a [DeviceId],
+    b: &'a [DeviceId],
+) -> impl Iterator<Item = DeviceId> + 'a {
+    let only = |chain: &'a [DeviceId], other: &'a [DeviceId]| {
+        chain
+            .iter()
+            .copied()
+            .filter(move |device| !other.contains(device))
+    };
+    only(a, b).chain(only(b, a))
+}
+
+/// Copies or removes everything the mix holds for a device that only one version has.
 fn copy_device(from: &Mix, to: &mut Mix, channel: ChannelId, device: DeviceId) {
     if let DeviceId::Plugin(unit) = device {
         copy(&from.units, &mut to.units, unit);
+        to.take_device_curves(unit);
+        for (address, envelope) in from.device_curves(unit) {
+            let param = Param::Plugin {
+                device: unit,
+                address,
+            };
+            to.envelopes.insert(param, envelope.clone());
+        }
     }
     copy_flag(&from.bypassed, &mut to.bypassed, (channel, device));
 }

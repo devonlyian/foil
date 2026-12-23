@@ -363,17 +363,20 @@ fn clip_name(session: &Session, id: ClipId) -> Cow<'_, str> {
         )
 }
 
+pub(crate) fn plugin_automation(locale: Locale, device: &str, parameter: &str) -> String {
+    sentence!(locale, PLUGIN_AUTOMATION_EDIT, device, parameter)
+}
+
 pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> String {
     let name = |id| channel_name(session, id);
     match edit {
         Edit::Automation(delta) => match delta.param() {
             Param::Gain(id) => sentence!(locale, VOLUME_AUTOMATION_EDIT, channel = name(id)),
             Param::Pan(id) => sentence!(locale, PAN_AUTOMATION_EDIT, channel = name(id)),
-            Param::Plugin { device, .. } => sentence!(
+            Param::Plugin { device, .. } => plugin_automation(
                 locale,
-                PLUGIN_AUTOMATION_EDIT,
-                device = device_name(session, DeviceId::Plugin(device), locale),
-                parameter = delta.parameter().map_or("", |parameter| parameter.name())
+                device_name(session, DeviceId::Plugin(device), locale),
+                delta.parameter().map_or("", |parameter| parameter.name()),
             ),
             _ => unreachable!("only track lanes edit automation"),
         },

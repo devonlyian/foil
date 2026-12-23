@@ -18,6 +18,7 @@ You can write and record a song, branch it into alternative versions, ask an AI 
 - Piano roll for notes, velocity and controller (CC) data, with snap, quantize, clipboard and full keyboard editing.
 - Turn on **Preview notes** in the piano roll to hear the track’s instrument while selecting, drawing or moving notes. It starts off and never records the preview or sends it through the mixer.
 - MIDI recording from a MIDI keyboard or the computer keyboard, in Merge, Takes or Replace mode.
+- Automate volume, pan and any plug-in parameter with curves that you can edit during playback. A parameter reads in its own unit.
 - Multitrack audio recording with count-in, loop takes, punch in/out and a click.
 - Take lanes and comping, with non-destructive fades and equal-power crossfades.
 - Import WAV and Standard MIDI Files. Export the mix to WAV and the arrangement to MIDI.
@@ -27,7 +28,7 @@ You can write and record a song, branch it into alternative versions, ask an AI 
 - Undo and redo for every musical edit.
 - Checkpoints and branches inside the project file, drawn as a tree. Switch between versions, merge a branch or restore a whole song in one step.
 - Restore only the changes you check from a checkpoint or another branch. Listen to the result against your current mix first. Foil names anything the changes depend on before you confirm, keeps your other work, and undoes the whole restore in one step.
-- Bring chosen bars of chosen tracks from another version, even one at a different tempo. Notes keep their beats and audio keeps its length. Foil shows both ranges in bars and time before you confirm. Volume and pan automation comes along only if you ask, and never changes outside those bars.
+- Bring chosen bars of chosen tracks from another version, even one at a different tempo. Notes keep their beats and audio keeps its length. Foil shows both ranges in bars and time before you confirm. Automation comes along only if you ask, and never changes outside those bars.
 - Range A/B comparison of two versions, with loudness matching for fair listening.
 
 ### AI assistant
@@ -51,7 +52,7 @@ Each milestone builds on the previous one. The [product requirements](docs/prd.m
 | Milestone | Scope | Status |
 |---|---|---|
 | **M1 · First public release** | Arrange and piano roll, built-in instrument, audio import, recording and playback, basic mixer, AI chat with MIDI tools, checkpoints and branches, range A/B comparison, WAV export, Korean/English and themes | Features in place. Remaining: verification on Windows and real audio/MIDI hardware, signed builds. |
-| **M2 · Arrangement and recording** | Automation, a multibranch version tree, Music Diff, partial apply and restore, three-way merge, external MCP, plug-in hosting (CLAP, VST3, AU) in floating windows, installable language and theme packs | In progress. Done: multitrack recording, takes and comping, volume and pan automation, CLAP and AU hosting, the version tree, comparison, partial restore and merging, language and theme packs, external MCP. Remaining: a first run of CLAP on Windows, VST3 hosting, automation of plug-in parameters. |
+| **M2 · Arrangement and recording** | Automation, a multibranch version tree, Music Diff, partial apply and restore, three-way merge, external MCP, plug-in hosting (CLAP, VST3, AU) in floating windows, installable language and theme packs | In progress. Done: multitrack recording, takes and comping, automation of volume, pan and plug-in parameters, CLAP and AU hosting, the version tree, comparison, partial restore and merging, language and theme packs, external MCP. Remaining: a first run of CLAP on Windows, VST3 hosting. |
 | **M3 · Mixing and mastering** | Buses, sidechains, latency compensation, plug-in state comparison, measurement-based AI mixing, reference tracks, a mastering chain, stems, Freeze, isolated plug-in processing, extensions with commands and panels | Planned |
 | **M4 · Live and stable release** | Live sets with pinned arrangements, backing tracks and beat grids, low-latency chains, scenes, separate monitor and broadcast outputs, ASIO/WASAPI/CoreAudio verification, signed installers, published extension packages | Planned |
 

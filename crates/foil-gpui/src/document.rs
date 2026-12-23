@@ -214,6 +214,7 @@ impl FoilApp {
     pub(crate) fn allows_document(&self) -> bool {
         !self.session.is_demo()
             && !self.version_dialog_open()
+            && !self.parameter_picker_open()
             && !self.recording_busy()
             && !self.recording_modal()
             && !self.replacing()

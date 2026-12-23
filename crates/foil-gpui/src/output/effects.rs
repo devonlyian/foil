@@ -1,16 +1,20 @@
 use super::{AudioWindow, FoilApp};
-use crate::messages::{Message, Notice, catalog, mixer as m};
+use crate::messages::{Message, Notice, catalog, mixer as m, notice, timeline};
 use foil_audio::{
-    AudioEngine, EffectFailureKind, EffectSlotState, EffectSlotStatus, PluginEditorState,
+    AudioEngine, EffectFailureKind, EffectSlotState, EffectSlotStatus, ParameterList,
+    PluginEditorState,
 };
 use foil_project::session::{
-    Command, DeviceId, Session,
+    ChannelId, Command, DeviceId, Session,
     routing::{RoutingEdit, RoutingOp},
 };
 use gpui_kit::{Context, Window};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, mpsc::Receiver},
+    sync::{
+        Arc,
+        mpsc::{Receiver, TryRecvError},
+    },
     time::{Duration, Instant},
 };
 
@@ -52,6 +56,8 @@ pub(super) struct EffectEditors {
     events: Vec<PluginEditorState>,
     flush: Option<Flush>,
     open_error: Option<Arc<str>>,
+    asked: Vec<(DeviceId, Receiver<ParameterList>)>,
+    answered: Vec<(DeviceId, ParameterList)>,
 }
 
 impl EffectEditors {
@@ -110,6 +116,17 @@ impl EffectEditors {
                 flush.submit(engine, now).err().map(Err)
             };
         }
+        self.asked.retain(|(device, answer)| {
+            let list = match answer.try_recv() {
+                Ok(list) => list,
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => {
+                    Err("The plug-in restarted before it answered. Try again.".into())
+                }
+            };
+            self.answered.push((*device, list));
+            false
+        });
         // A clean close or completed flush queues state before acknowledging.
         self.events.extend(engine.drain_plugin_state_events());
         for event in &self.events {
@@ -193,7 +210,7 @@ impl AudioWindow {
     }
 
     pub(crate) fn plugin_polling(&self) -> bool {
-        self.has_plugin_editors() || self.plugin_flush_pending()
+        self.has_plugin_editors() || self.plugin_flush_pending() || !self.effects.asked.is_empty()
     }
 
     pub(crate) fn plugin_flush_pending(&self) -> bool {
@@ -218,6 +235,20 @@ impl AudioWindow {
             .find(|slot| slot.device == device)
     }
 
+    fn parameter_failure(&self, device: DeviceId) -> Option<Notice> {
+        let slot = self.plugin_slot(device).filter(|slot| {
+            matches!(
+                slot.state,
+                EffectSlotState::Failed | EffectSlotState::AutoBypassed
+            )
+        })?;
+        let failure = slot.failure;
+        Some(notice!(
+            timeline::parameters_unavailable,
+            reason = failure.map_or(m::EFFECT_FAILED, m::effect_failure) => copy
+        ))
+    }
+
     pub(crate) fn plugin_editor_open(&self, device: DeviceId) -> bool {
         self.effects.opened.contains_key(&device)
     }
@@ -233,6 +264,58 @@ impl AudioWindow {
 }
 
 impl FoilApp {
+    /// Asks the running plug-in. `list_parameters` gets the answer.
+    pub(crate) fn request_plugin_parameters(
+        &mut self,
+        channel: ChannelId,
+        device: DeviceId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), Notice> {
+        if self.session.bypassed(channel, device) {
+            return Err(timeline::PARAMETERS_BYPASSED.into());
+        }
+        let failure = self
+            .audio
+            .as_ref()
+            .and_then(|audio| audio.parameter_failure(device));
+        let Some((audio, engine)) = self
+            .audio
+            .as_mut()
+            .filter(|audio| audio.status.selected.is_some())
+            .and_then(|audio| Some((&mut audio.effects, audio.engine.as_mut()?)))
+        else {
+            return Err(timeline::PARAMETERS_OFFLINE.into());
+        };
+        if let Some(failure) = failure {
+            return Err(failure);
+        }
+        let list = engine
+            .plugin_parameters(device)
+            .map_err(|error| Notice::detail(timeline::PARAMETERS_FAILED, error))?;
+        audio.asked.push((device, list));
+        self.ensure_audio_clock(cx);
+        Ok(())
+    }
+
+    pub(super) fn receive_plugin_parameters(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(audio) = &mut self.audio else {
+            return;
+        };
+        for (device, list) in std::mem::take(&mut audio.effects.answered) {
+            let list = list.map_err(|reason| {
+                self.audio
+                    .as_ref()
+                    .and_then(|audio| audio.parameter_failure(device))
+                    .unwrap_or_else(|| Notice::detail(timeline::PARAMETERS_FAILED, reason))
+            });
+            self.list_parameters(device, list, window, cx);
+        }
+    }
+
     pub(crate) fn open_plugin_editor(&mut self, device: DeviceId, cx: &mut Context<Self>) {
         if self.session.plugin_state(device).is_none()
             || self.replacing()

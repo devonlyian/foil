@@ -491,6 +491,7 @@ impl FoilApp {
     pub(crate) fn audio_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = self.sync_audio_status(cx);
         self.update_plugin_editors(window, cx);
+        self.receive_plugin_parameters(window, cx);
         self.update_browser_preview_position(window, cx);
         changed |= self.refresh_music_comparison(cx);
         if let Some(result) = self

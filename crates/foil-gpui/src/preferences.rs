@@ -691,6 +691,7 @@ impl FoilApp {
             || self.import.busy()
             || self.import.modal()
             || self.takes.link_open()
+            || self.parameter_picker_open()
             || self.replacing()
             || self.mixer.overlay_open()
             || self.adjustments.editing()

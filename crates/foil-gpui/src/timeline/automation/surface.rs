@@ -25,6 +25,7 @@ impl FoilApp {
             .expect("opened automation lane");
         let channel = self.session.channel(id).expect("automation lane track");
         let param = location.param;
+        let parameter = self.time.automation.parameter(&self.session, param);
         let p = palette(cx);
         let envelope = self.session.envelope(param);
         let points = self.automation_points(param);
@@ -32,18 +33,12 @@ impl FoilApp {
         let point = selected.map(|ix| points[ix]);
         let segment = segment_at(points, selected);
         let reading = envelope.is_some_and(Envelope::enabled);
-        let amount = automation_amount(
-            param,
-            point.map_or_else(
-                || {
-                    self.session
-                        .value(param)
-                        .expect("automation source parameter")
-                },
-                |point| point.value(),
-            ),
-        );
-        let position = point.map_or_else(
+        let amount = point
+            .map(|point| point.value())
+            .or_else(|| self.automation_base(param))
+            .map(|value| automation_amount(param, parameter.map(Arc::as_ref), value));
+        let missing = self.parameter_missing(param);
+        let position: String = point.map_or_else(
             || m::AUTOMATION_BASE.text(cx).into(),
             |point| {
                 musical_position(
@@ -53,15 +48,20 @@ impl FoilApp {
                 .unwrap_or_else(|| m::automation_pulse(Locale::get(cx), point.pulse()))
             },
         );
-        let detail = if let Some(point) = point {
-            format!(
-                "{position} · {amount} · {}",
-                shape_label(point.interpolation()).text(cx)
-            )
-        } else {
-            format!("{position} · {amount}")
-        };
-        let label = format!("{} · {}", channel.name(), automation_label(param).text(cx));
+        let shape = point
+            .filter(|_| parameter.is_none_or(|parameter| !parameter.stepped()))
+            .map(|point| shape_label(point.interpolation()).text(cx));
+        let detail = [
+            missing.then(|| m::PARAMETER_MISSING.text(cx)),
+            Some(position.as_str()),
+            amount.as_deref(),
+            shape,
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let label = format!("{} · {}", channel.name(), self.automation_label(param, cx));
         let state = format!("{} · {detail}", read_status(reading).text(cx));
         let value = SharedString::from(detail);
         let compact_position = position.trim_start_matches('0');
@@ -75,18 +75,26 @@ impl FoilApp {
             .gap_1()
             .role(Role::Label)
             .aria_label(value.clone())
-            .tooltip(move |window, cx| Tooltip::new(value.clone()).build(window, cx))
+            .tooltip(move |window, cx| {
+                let text = if missing {
+                    m::PARAMETER_MISSING_HELP.text(cx).into()
+                } else {
+                    value.clone()
+                };
+                Tooltip::new(text).build(window, cx)
+            })
             .font(numeric_font())
             .text_size(BODY_SIZE)
             .text_color(p.secondary)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(compact_position.to_owned()),
-            )
-            .child(div().flex_none().text_color(p.text).child(amount));
+            .child(div().flex_1().min_w_0().truncate().map(|readout| {
+                match missing && point.is_none() {
+                    true => readout
+                        .text_color(p.warn)
+                        .child(m::PARAMETER_MISSING.text(cx)),
+                    false => readout.child(compact_position.to_owned()),
+                }
+            }))
+            .children(amount.map(|amount| div().flex_none().text_color(p.text).child(amount)));
         let parameter_row = self.automation_parameter_controls(id, param, track, cx);
         let edit_row = self.automation_edit_controls(
             (id, param),
@@ -170,13 +178,22 @@ impl FoilApp {
         track: &TrackView,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let name = axis_label(param).text(cx);
+        let name = self.axis_label(param, cx);
+        let short = match (param, self.time.automation.parameter(&self.session, param)) {
+            (Param::Plugin { .. }, Some(parameter)) => {
+                SharedString::from(parameter.name().to_owned())
+            }
+            _ => name.clone(),
+        };
         let view = cx.weak_entity();
         let param_focus = track.automation_focus.clone();
-        let parameter = button(timeline_id("automation-param", id), name)
+        let parameter = button(timeline_id("automation-param", id), short)
+            .flex_shrink_1()
+            .max_w_full()
             .tab_stop(true)
             .dropdown_caret(true)
             .accessibility_label(format!("{}: {name}", m::AUTOMATION_PARAM.text(cx)))
+            .tooltip(name)
             .dropdown_menu(move |menu, _, cx| {
                 let Some(app) = view.upgrade() else {
                     return menu;
@@ -191,13 +208,13 @@ impl FoilApp {
                     return menu;
                 };
                 let identity = (app.session.origin(), app.session.revision());
-                [Param::Gain(id), Param::Pan(id)].into_iter().fold(
+                let menu = app.automation_params(id).into_iter().fold(
                     menu.action_context(param_focus.clone())
                         .accessibility_label(m::AUTOMATION_PARAM.text(cx)),
                     |menu, choice| {
                         let view = view.clone();
                         menu.item(
-                            PopupMenuItem::new(axis_label(choice).text(cx))
+                            PopupMenuItem::new(app.axis_label(choice, cx))
                                 .checked(choice == param)
                                 .on_click(move |_, window, cx| {
                                     let view = view.clone();
@@ -220,7 +237,10 @@ impl FoilApp {
                                 }),
                         )
                     },
-                )
+                );
+                menu.separator()
+                    .item(app.parameter_picker_item(id, &param_focus, &view, cx))
+                    .scrollable(true)
             });
         let close_label = m::AUTOMATION_CLOSE.text(cx);
         let close = button(timeline_id("automation-close", id), "")
@@ -241,7 +261,7 @@ impl FoilApp {
         row()
             .gap_1()
             .justify_between()
-            .child(parameter)
+            .child(div().flex_1().min_w_0().child(parameter))
             .child(close)
             .into_any_element()
     }
@@ -281,6 +301,7 @@ impl FoilApp {
                     app.edit_automation(edit.clone(), window, cx);
                 }
             }));
+        let stepped = self.automation_stepped(param);
         let shape_reason =
             blocked.or_else(|| segment.is_none().then_some(m::AUTOMATION_NO_SEGMENT));
         let current = segment.map(|point| shape_label(point.interpolation()).text(cx));
@@ -333,7 +354,7 @@ impl FoilApp {
             .gap_1()
             .justify_between()
             .child(read)
-            .child(shape)
+            .when(!stepped, |row| row.child(shape))
             .into_any_element()
     }
 
@@ -353,7 +374,7 @@ impl FoilApp {
         else {
             return menu;
         };
-        let menu = menu.accessibility_label(automation_label(param).text(cx));
+        let menu = menu.accessibility_label(self.automation_label(param, cx));
         if !self.automation_allowed(window, cx) {
             return menu.label(m::AUTOMATION_UNAVAILABLE.text(cx));
         }
@@ -373,7 +394,7 @@ impl FoilApp {
         let target = point_index(points, target);
         let insertion =
             insertion.filter(|point| point_index(points, Some(point.pulse())).is_none());
-        let edit = |op| AutomationEdit::new(&self.session, param, op);
+        let edit = |op| self.automation_edit(param, op);
         let add = edit_item(
             m::AUTOMATION_ADD_POINT,
             insertion.map(|point| edit(AutomationOp::Insert(point))),
@@ -391,14 +412,17 @@ impl FoilApp {
             cx,
         )
         .danger();
-        let menu = shape_menu(
-            menu.item(add).item(delete).separator(),
-            &self.session,
-            param,
-            segment_at(points, target),
-            app,
-            cx,
-        );
+        let mut menu = menu.item(add).item(delete);
+        if !self.automation_stepped(param) {
+            menu = shape_menu(
+                menu.separator(),
+                &self.session,
+                param,
+                segment_at(points, target),
+                app,
+                cx,
+            );
+        }
         menu.separator().item(
             edit_item(
                 m::AUTOMATION_READ,
@@ -407,6 +431,100 @@ impl FoilApp {
                 cx,
             )
             .checked(envelope.is_some_and(Envelope::enabled)),
+        )
+    }
+
+    /// Volume, pan and the plug-in parameters that already have a curve, in signal order.
+    fn automation_params(&self, id: ChannelId) -> Vec<Param> {
+        let mut params = vec![Param::Gain(id), Param::Pan(id)];
+        if let Some(channel) = self.session.channel(id) {
+            params.extend(channel.plugins().flat_map(|device| {
+                self.session
+                    .device_curves(device)
+                    .map(move |(address, _)| Param::Plugin { device, address })
+            }));
+        }
+        params
+    }
+
+    pub(in crate::timeline) fn parameter_picker_item(
+        &self,
+        id: ChannelId,
+        caller: &FocusHandle,
+        app: &WeakEntity<Self>,
+        cx: &App,
+    ) -> PopupMenuItem {
+        if self
+            .session
+            .channel(id)
+            .is_none_or(|channel| channel.plugins().next().is_none())
+        {
+            return PopupMenuItem::new(m::NO_PLUGINS.text(cx)).disabled(true);
+        }
+        let (app, caller, origin) = (app.clone(), caller.clone(), self.session.origin());
+        PopupMenuItem::new(m::PLUGIN_PARAMETERS.text(cx)).on_click(move |_, window, cx| {
+            let (app, caller) = (app.clone(), caller.clone());
+            window.defer(cx, move |window, cx| {
+                app.update(cx, |app, cx| {
+                    if app.session.origin() == origin {
+                        app.open_parameter_picker(id, caller, window, cx);
+                    }
+                })
+                .ok();
+            });
+        })
+    }
+
+    fn automation_stepped(&self, param: Param) -> bool {
+        self.time
+            .automation
+            .parameter(&self.session, param)
+            .is_some_and(|parameter| parameter.stepped())
+    }
+
+    fn parameter_missing(&self, param: Param) -> bool {
+        let Param::Plugin { device, address } = param else {
+            return false;
+        };
+        self.audio
+            .as_ref()
+            .and_then(|audio| audio.plugin_slot(DeviceId::Plugin(device)))
+            .is_some_and(|slot| slot.missing_parameters.contains(&address))
+    }
+
+    fn axis_label(&self, param: Param, cx: &App) -> SharedString {
+        match param {
+            Param::Gain(_) => messages::editor::VOLUME.text(cx).into(),
+            Param::Pan(_) => messages::adjustment::PAN.text(cx).into(),
+            Param::Plugin { device, .. } => {
+                let (device, parameter) = self.plugin_parameter_names(device, param);
+                format!("{device} · {parameter}").into()
+            }
+            _ => unreachable!("automation axis"),
+        }
+    }
+
+    fn automation_label(&self, param: Param, cx: &App) -> SharedString {
+        match param {
+            Param::Gain(_) => m::VOLUME_AUTOMATION.text(cx).into(),
+            Param::Pan(_) => m::PAN_AUTOMATION.text(cx).into(),
+            Param::Plugin { device, .. } => {
+                let (device, parameter) = self.plugin_parameter_names(device, param);
+                messages::history::plugin_automation(Locale::get(cx), device, parameter).into()
+            }
+            _ => unreachable!("automation axis"),
+        }
+    }
+
+    fn plugin_parameter_names(&self, device: uuid::Uuid, param: Param) -> (&str, &str) {
+        (
+            self.session
+                .device_name(DeviceId::Plugin(device))
+                .unwrap_or_default(),
+            self.time
+                .automation
+                .parameter(&self.session, param)
+                .map_or("", |parameter| parameter.name()),
         )
     }
 }
@@ -421,22 +539,6 @@ fn segment_at(points: &[AutomationPoint], selected: Option<usize>) -> Option<Aut
     selected
         .filter(|ix| ix + 1 < points.len())
         .map(|ix| points[ix])
-}
-
-fn axis_label(param: Param) -> Message {
-    match param {
-        Param::Gain(_) => messages::editor::VOLUME,
-        Param::Pan(_) => messages::adjustment::PAN,
-        _ => unreachable!("automation axis"),
-    }
-}
-
-fn automation_label(param: Param) -> Message {
-    match param {
-        Param::Gain(_) => m::VOLUME_AUTOMATION,
-        Param::Pan(_) => m::PAN_AUTOMATION,
-        _ => unreachable!("automation axis"),
-    }
 }
 
 fn read_status(reading: bool) -> Message {
@@ -454,7 +556,10 @@ fn shape_label(interpolation: Interpolation) -> Message {
     }
 }
 
-fn automation_amount(param: Param, value: f32) -> String {
+fn automation_amount(param: Param, parameter: Option<&PluginParameter>, value: f32) -> String {
+    if let Some(parameter) = parameter {
+        return m::plugin_amount(parameter, value);
+    }
     match param {
         Param::Gain(_) => m::db(value),
         Param::Pan(_) => match value.round() as i32 {

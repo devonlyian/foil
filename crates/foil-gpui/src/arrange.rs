@@ -710,6 +710,7 @@ impl FoilApp {
         self.clip_edit.is_some()
             && !self.version_pending()
             && !self.version_dialog_open()
+            && !self.parameter_picker_open()
             && !self.recording_busy()
             && !self.recording_modal()
             && !self.takes.link_open()
@@ -1132,6 +1133,7 @@ impl FoilApp {
             || self.settings.typing(w, cx)
             || self.piano.form_open()
             || self.version_dialog_open()
+            || self.parameter_picker_open()
     }
     pub(crate) fn composing(&self, cx: &App) -> bool {
         self.adjustments.composing(cx)
@@ -1144,6 +1146,7 @@ impl FoilApp {
             || self.settings.composing(cx)
             || self.piano.composing(cx)
             || self.version_composing(cx)
+            || self.parameter_picker_composing(cx)
     }
     fn navigate_history(&mut self, cmd: Command, w: &mut Window, cx: &mut Context<Self>) {
         if self.typing(w, cx) || self.composing(cx) || self.audio_modal() || self.replacing() {
@@ -2321,6 +2324,7 @@ impl Render for FoilApp {
                     || self.settings.is_open()
                     || self.piano.form_open()
                     || self.version_dialog_open()
+                    || self.parameter_picker_open()
                 {
                     "FoilModal"
                 } else {
@@ -2386,6 +2390,7 @@ impl Render for FoilApp {
                 let stopped_note_preview = a.dismiss_piano_preview(cx);
                 if a.dismiss_channel_filter_composition(w, cx)
                     || a.dismiss_change_filter_composition(w, cx)
+                    || a.dismiss_parameter_composition(w, cx)
                 {
                     return;
                 }
@@ -2395,6 +2400,7 @@ impl Render for FoilApp {
                 }
                 if !a.dismiss_preferences(w, cx)
                     && !a.dismiss_version_dialog(w, cx)
+                    && !a.dismiss_parameter_picker(w, cx)
                     && !a.assistant_dismiss(w, cx)
                     && !a.cancel_replace(w, cx)
                     && !a.close_missing_media(w, cx)
@@ -2595,6 +2601,7 @@ impl Render for FoilApp {
             .children(self.link_tracks_overlay(cx))
             .children(self.export_overlay(cx))
             .children(self.version_overlay(cx))
+            .children(self.parameter_picker_overlay(cx))
             .children(self.preferences_overlay(cx))
     }
 }

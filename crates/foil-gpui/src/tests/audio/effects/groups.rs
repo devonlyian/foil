@@ -364,6 +364,33 @@ async fn the_route_text_names_every_bus(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn a_long_output_name_stays_inside_its_strip(cx: &mut TestAppContext) {
+    let (h, view) = unavailable_audio(cx).await;
+    let track = add_track(cx, h, &view);
+    add_group(
+        cx,
+        h,
+        &view,
+        "Every drum and percussion microphone",
+        &[track],
+    );
+    // Standard and Compact rows.
+    for window in [size(px(640.), px(480.)), size(px(1280.), px(800.))] {
+        cx.simulate_window_resize(h, window);
+        act(cx, h, |w, cx| {
+            show_mix(w, cx);
+            let bounds = |id: String| w.find(SharedString::from(id)).bounds();
+            let strip = bounds(format!("mix-strip-{track:?}"));
+            let output = bounds(format!("mix-output-{track:?}"));
+            assert!(
+                output.left() >= strip.left() && output.right() <= strip.right(),
+                "{output:?} in {strip:?}"
+            );
+        });
+    }
+}
+
+#[gpui_kit::test]
 async fn a_group_strip_solos_sends_and_filters(cx: &mut TestAppContext) {
     let (h, view) = unavailable_audio(cx).await;
     let track = add_track(cx, h, &view);

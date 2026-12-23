@@ -1444,7 +1444,7 @@ impl FoilApp {
                         .text_color(colors.secondary)
                         .child(m::INSPECTOR_OUTPUT.text(cx)),
                 )
-                .child(div().flex_1().min_w_0().child(button))
+                .child(button)
                 .into_any_element()
         } else {
             let device: SharedString =

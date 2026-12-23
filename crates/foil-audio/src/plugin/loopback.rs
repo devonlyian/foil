@@ -66,6 +66,7 @@ fn working_folder() -> PathBuf {
 
 pub(super) fn start(
     host: &Path,
+    role: &str,
     cancel: Option<&Cancellation>,
 ) -> Result<(Child, [Stream; 2]), Error> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -74,7 +75,7 @@ pub(super) fn start(
     getrandom::fill(&mut token).map_err(io::Error::other)?;
     let mut command = Command::new(host);
     command
-        .arg("--foil-clap-host")
+        .arg(role)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

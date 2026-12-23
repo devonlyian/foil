@@ -160,8 +160,8 @@ impl HostKind {
             }
             #[cfg(not(target_os = "macos"))]
             Self::AudioUnit => Err(Error::Unavailable),
-            Self::Clap => loopback::start(&host_path()?, cancel),
-            Self::Vst3 => Err(Error::Unavailable),
+            Self::Clap => loopback::start(&host_path()?, "--foil-clap-host", cancel),
+            Self::Vst3 => loopback::start(&host_path()?, "--foil-vst3-host", cancel),
         }
     }
 }

@@ -90,6 +90,7 @@ fn main() {
         #[cfg(target_os = "macos")]
         (Some(arg), None) if arg == "--foil-au-host" => Some(foil_audio::plugin::run_host()),
         (Some(arg), None) if arg == "--foil-clap-host" => Some(foil_audio::plugin::run_clap_host()),
+        (Some(arg), None) if arg == "--foil-vst3-host" => Some(foil_audio::plugin::run_vst3_host()),
         _ => None,
     };
     if let Some(result) = host {

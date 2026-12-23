@@ -24,7 +24,7 @@ use super::{
 };
 
 /// Values set by hand that one block can take.
-const MAX_VALUES: usize = 256;
+pub(in crate::plugin) const MAX_VALUES: usize = 256;
 
 /// A parameter that the blocks move. Its own value waits in [`Unit::own`].
 pub(in crate::plugin) struct Driven {
@@ -175,8 +175,8 @@ impl<F: Format> Unit<F> {
         if !spec.settings.own.is_empty() {
             unit.plugin.set_inactive(&spec.settings.own);
         }
-        unit.missing = unit.drive(&spec.driven)?.0;
         let stopped = unit.activate()?;
+        unit.missing = unit.drive(&spec.driven)?.0;
         let renderer = Renderer {
             index,
             signals,
@@ -280,20 +280,28 @@ impl<F: Format> Unit<F> {
         Ok((missing, self.sent))
     }
 
-    /// Stops driving until [`Self::restore`]. The ticket passes once no block still does.
+    /// Stops driving until [`Self::resume`]. The ticket passes once no block still does.
     pub(super) fn pause(&mut self) -> Result<u64, Failure> {
         *self.signals.driven() = Arc::from([]);
         self.send(None)?;
         Ok(self.sent)
     }
 
-    /// Restores settings, then the values kept beside them, after [`Self::pause`].
-    pub(super) fn restore(&mut self, bytes: &[u8], own: &[(u64, f64)]) -> Result<u64, Failure> {
-        let driven: Vec<_> = self.own.keys().copied().collect();
+    /// Restores settings after [`Self::pause`]. The ticket passes once the plug-in had the chance
+    /// to show them in its parameters, which some do only from the audio thread.
+    pub(super) fn restore(&mut self, bytes: &[u8]) -> Result<u64, Failure> {
         if let Err(error) = self.restore_state(bytes) {
+            let driven: Vec<_> = self.own.keys().copied().collect();
             self.drive(&driven)?;
             return Err(error);
         }
+        self.send(None)?;
+        Ok(self.sent)
+    }
+
+    /// Goes on driving after [`Self::restore`], with the values that were kept beside the settings.
+    pub(super) fn resume(&mut self, own: &[(u64, f64)]) -> Result<u64, Failure> {
+        let driven: Vec<_> = self.own.keys().copied().collect();
         self.own.clear();
         for &(address, value) in own {
             if driven.contains(&address) {

@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     Cancellation, Error, PluginInfo, SettingsWire, clap,
     process::{Connection, HostKind},
+    vst3,
 };
 use crate::EffectFailureKind;
 
@@ -34,14 +35,16 @@ const MAX_VERSION_BYTES: usize = 255;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FileFormat {
     Clap,
+    Vst3,
 }
 
 impl FileFormat {
-    const ALL: [Self; 1] = [Self::Clap];
+    const ALL: [Self; 2] = [Self::Clap, Self::Vst3];
 
     const fn extension(self) -> &'static str {
         match self {
             Self::Clap => "clap",
+            Self::Vst3 => "vst3",
         }
     }
 
@@ -56,19 +59,39 @@ impl FileFormat {
     fn folders(self) -> Vec<PathBuf> {
         match self {
             Self::Clap => clap::folders(),
+            Self::Vst3 => Vec::new(),
         }
     }
 
     const fn host(self) -> HostKind {
         match self {
             Self::Clap => HostKind::Clap,
+            Self::Vst3 => HostKind::Vst3,
         }
     }
 
     fn info(self, plugin: &PluginRecord, kind: PluginKind) -> Option<PluginInfo> {
         match self {
             Self::Clap => clap::info(plugin, kind),
+            Self::Vst3 => vst3::info(plugin, kind),
         }
+    }
+
+    fn key(self, id: &str, version: &str) -> Option<PluginKey> {
+        let version = version.into();
+        let key = match self {
+            Self::Clap => PluginKey::Clap {
+                id: id.into(),
+                version,
+                instrument: false,
+            },
+            Self::Vst3 => PluginKey::Vst3 {
+                class: id.parse().ok()?,
+                version,
+                instrument: false,
+            },
+        };
+        key.is_valid().then_some(key)
     }
 }
 
@@ -84,13 +107,36 @@ pub(super) struct FileUnit {
     pub driven: Vec<u64>,
 }
 
+impl FileUnit {
+    /// Searches this computer for the file that provides `id`.
+    pub fn find(
+        format: FileFormat,
+        id: String,
+        instrument: bool,
+        settings: SettingsWire,
+        driven: Vec<u64>,
+        cancel: Option<&Cancellation>,
+    ) -> Result<Self, Error> {
+        match locate(format, &id, cancel)?.into_os_string().into_string() {
+            Ok(path) => Ok(Self {
+                path,
+                id,
+                instrument,
+                settings,
+                driven,
+            }),
+            Err(_) => Err(Error::Missing(id)),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct HostScan {
     pub path: String,
 }
 
 /// Keeps what a file says about one of its plug-ins within limits, or refuses it.
-fn accept(plugin: PluginRecord) -> Option<PluginRecord> {
+fn accept(format: FileFormat, plugin: PluginRecord) -> Option<PluginRecord> {
     let clean = |text: &str| {
         let text: String = text
             .chars()
@@ -103,14 +149,7 @@ fn accept(plugin: PluginRecord) -> Option<PluginRecord> {
     while version.len() > MAX_VERSION_BYTES {
         version.pop();
     }
-    let key = PluginKey::Clap {
-        id: plugin.id.as_str().into(),
-        version: version.as_str().into(),
-        instrument: false,
-    };
-    if !key.is_valid() {
-        return None;
-    }
+    format.key(&plugin.id, &version)?;
     let name = clean(&plugin.name);
     Some(PluginRecord {
         name: if name.is_empty() {
@@ -170,8 +209,9 @@ struct Bundle {
 impl Bundle {
     fn from_cache(saved: plugins::Bundle) -> Option<Self> {
         let path = PathBuf::from(saved.path);
+        let format = FileFormat::of(&path)?;
         Some(Self {
-            format: FileFormat::of(&path)?,
+            format,
             path,
             stamp: Stamp {
                 modified_ms: saved.modified_ms,
@@ -179,6 +219,7 @@ impl Bundle {
             },
             scan: match saved.scan {
                 BundleScan::Plugins(plugins) => {
+                    let accept = |plugin| accept(format, plugin);
                     Ok(plugins.into_iter().filter_map(accept).collect())
                 }
                 BundleScan::Crashed => Err((
@@ -319,7 +360,7 @@ fn read_bundle(
     Ok(plugins
         .into_iter()
         .take(MAX_PLUGINS)
-        .filter_map(accept)
+        .filter_map(|plugin| accept(format, plugin))
         .collect())
 }
 
@@ -523,11 +564,7 @@ fn known(format: FileFormat, id: &str) -> Option<PathBuf> {
 }
 
 /// The file that provides `id`, searching for it if it is new or has moved.
-pub(super) fn locate(
-    format: FileFormat,
-    id: &str,
-    cancel: Option<&Cancellation>,
-) -> Result<PathBuf, Error> {
+fn locate(format: FileFormat, id: &str, cancel: Option<&Cancellation>) -> Result<PathBuf, Error> {
     if let Some(path) = known(format, id) {
         return Ok(path);
     }
@@ -584,13 +621,14 @@ mod tests {
     #[test]
     fn a_plugin_describes_itself_within_limits() {
         let plugin = |id: &str, name: &str| {
-            accept(PluginRecord {
+            let record = PluginRecord {
                 id: id.into(),
                 name: name.into(),
                 vendor: " Maker\n".into(),
                 version: "é".repeat(200),
                 features: vec![],
-            })
+            };
+            accept(FileFormat::Clap, record)
         };
         let accepted =
             plugin("com.maker.synth", &format!("Syn\u{7}th{}", "x".repeat(300))).unwrap();

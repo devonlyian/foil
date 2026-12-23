@@ -37,6 +37,12 @@ LIMITS = {
         # Handing a window to a plug-in crosses the same boundary.
         "crates/foil-audio/src/plugin/clap/view.rs": 1,
         "crates/foil-gpui/tests/clap_fixture/lib.rs": 1,
+        # VST3 has only raw COM interfaces: calling a plug-in, the objects it calls back and
+        # loading its file. All of it stays in these three files.
+        "crates/foil-audio/src/plugin/vst3/com.rs": 38,
+        "crates/foil-audio/src/plugin/vst3/module.rs": 5,
+        "crates/foil-audio/src/plugin/vst3/objects.rs": 76,
+        "crates/foil-gpui/tests/vst3_fixture/lib.rs": 94,
         "crates/foil-audio/src/device.rs": 6,
         "crates/foil-audio/src/recording/permission.rs": 3,
         "crates/foil-audio/src/callback_allocator.rs": 9,

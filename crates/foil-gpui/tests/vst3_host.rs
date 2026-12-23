@@ -25,6 +25,8 @@ const BLOCK: usize = 256;
 const GAIN: &str = "464F494C464958545552450000000001";
 const TONE: &str = "464F494C464958545552450000000003";
 const CRASH: &str = "464F494C464958545552450000000004";
+const KEY: &str = "464F494C464958545552450000000005";
+const MONO_KEY: &str = "464F494C464958545552450000000006";
 const VALUE: u64 = 1;
 const LATENCY: u64 = 2;
 const TRIM: u64 = 3;
@@ -98,6 +100,33 @@ fn process(worker: &mut ChainWorker, input: &[[f32; 2]]) -> Result<Vec<[f32; 2]>
         )?;
     }
     Ok(output)
+}
+
+fn process_keyed(
+    worker: &mut ChainWorker,
+    input: &[[f32; 2]],
+    side: Option<&[[f32; 2]]>,
+) -> Vec<[f32; 2]> {
+    let mut output = vec![[f32::NAN; 2]; input.len()];
+    for (index, (input, output)) in input
+        .chunks(BLOCK)
+        .zip(output.chunks_mut(BLOCK))
+        .enumerate()
+    {
+        let first = index * BLOCK;
+        let side = side.map(|side| side[first..first + input.len()].as_flattened());
+        worker
+            .process(
+                1,
+                index as u64,
+                first as u64,
+                input.as_flattened(),
+                side,
+                output.as_flattened_mut(),
+            )
+            .unwrap();
+    }
+    output
 }
 
 fn scaled(signal: &[[f32; 2]], gain: f32) -> Vec<[f32; 2]> {
@@ -313,7 +342,9 @@ fn plugins_are_listed_by_what_they_are() {
         list(PluginKind::Effect),
         [
             row(GAIN, "Fixture Gain", true),
-            row(CRASH, "Fixture Crash", false)
+            row(CRASH, "Fixture Crash", false),
+            row(KEY, "Fixture Key", true),
+            row(MONO_KEY, "Fixture Mono Key", true)
         ]
     );
     assert_eq!(
@@ -321,6 +352,57 @@ fn plugins_are_listed_by_what_they_are() {
         [row(TONE, "Fixture Tone", false)]
     );
     assert!(plugin::supported(&key(GAIN, false)));
+}
+
+#[test]
+fn a_sidechain_feeds_the_second_bus() {
+    setup();
+    let mut keyed = worker(&[fresh(KEY).keyed()]);
+    let input = signal(BLOCK * 4);
+    let side = vec![[0.125, -0.25]; input.len()];
+    let summed: Vec<_> = input
+        .iter()
+        .map(|[left, right]| [left + 0.125, right - 0.25])
+        .collect();
+    assert_eq!(process_keyed(&mut keyed, &input, Some(&side)), summed);
+    keyed.reset(1).unwrap();
+    // The last block's sidechain must not linger.
+    assert_eq!(process_keyed(&mut keyed, &input, None), input);
+    keyed.close().unwrap();
+    // A song can be keyed later, so the input shows before anything connects to it.
+    assert!(plugin::probe(&fresh(KEY), config(false)).unwrap().sidechain);
+}
+
+#[test]
+fn a_mono_sidechain_bus_hears_the_average() {
+    setup();
+    let mut keyed = worker(&[fresh(MONO_KEY).keyed()]);
+    let input = signal(BLOCK * 2);
+    let side = vec![[0.5, 0.25]; input.len()];
+    let summed: Vec<_> = input
+        .iter()
+        .map(|frame| frame.map(|sample| sample + 0.375))
+        .collect();
+    assert_eq!(process_keyed(&mut keyed, &input, Some(&side)), summed);
+    keyed.close().unwrap();
+}
+
+#[test]
+fn a_plugin_without_a_sidechain_input_says_so() {
+    setup();
+    let refused = [
+        ChainWorker::prepare(&[fresh(GAIN).keyed()], config(false)).err(),
+        plugin::probe(&fresh(GAIN).keyed(), config(false)).err(),
+    ];
+    for error in refused {
+        assert!(
+            matches!(
+                error,
+                Some(Error::Invalid("This plug-in has no sidechain input."))
+            ),
+            "{error:?}"
+        );
+    }
 }
 
 #[test]

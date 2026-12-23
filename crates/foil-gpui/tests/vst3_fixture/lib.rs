@@ -1,5 +1,6 @@
 //! The VST3 plug-ins that `vst3_host.rs` loads: an effect whose controls are a separate object, an
-//! instrument that is one object, and a plug-in that crashes when it is created.
+//! instrument that is one object, a plug-in that crashes when it is created, and two effects that
+//! add their second input, stereo or mono, to the first.
 //!
 //! Values run from 0 to 1, and one half stands for a gain of 1. The mode parameter makes the
 //! effect misbehave; see `Mode`.
@@ -51,7 +52,9 @@ const GAIN: TUID = uid(0x464F_494C, 0x4649_5854, 0x5552_4500, 0x0000_0001);
 const GAIN_CONTROLS: TUID = uid(0x464F_494C, 0x4649_5854, 0x5552_4500, 0x0000_0002);
 const TONE: TUID = uid(0x464F_494C, 0x4649_5854, 0x5552_4500, 0x0000_0003);
 const CRASH: TUID = uid(0x464F_494C, 0x4649_5854, 0x5552_4500, 0x0000_0004);
-const CLASSES: [(TUID, &str, &str, &str); 4] = [
+const KEY: TUID = uid(0x464F_494C, 0x4649_5854, 0x5552_4500, 0x0000_0005);
+const MONO_KEY: TUID = uid(0x464F_494C, 0x4649_5854, 0x5552_4500, 0x0000_0006);
+const CLASSES: [(TUID, &str, &str, &str); 6] = [
     (
         GAIN,
         "Audio Module Class",
@@ -71,6 +74,18 @@ const CLASSES: [(TUID, &str, &str, &str); 4] = [
         "Instrument|Synth",
     ),
     (CRASH, "Audio Module Class", "Fixture Crash", "Fx"),
+    (
+        KEY,
+        "Audio Module Class",
+        "Fixture Key",
+        "Fx|Dynamics|Stereo",
+    ),
+    (
+        MONO_KEY,
+        "Audio Module Class",
+        "Fixture Mono Key",
+        "Fx|Dynamics|Stereo",
+    ),
 ];
 
 const MAX_LATENCY: i32 = 4096;
@@ -272,7 +287,7 @@ fn report(data: &ProcessData, id: ParamID, value: f64) {
 }
 
 macro_rules! component {
-    ($name:ty, inputs: $inputs:expr, notes: $notes:expr, saved: $saved:expr) => {
+    ($name:ty, notes: $notes:expr, saved: $saved:expr) => {
         impl IComponentTrait for $name {
             unsafe fn getControllerClassId(&self, class: *mut TUID) -> tresult {
                 // SAFETY: The host lends room for the answer.
@@ -289,7 +304,7 @@ macro_rules! component {
                 if kind == kEvent as i32 {
                     i32::from(is_input) * $notes
                 } else if is_input {
-                    $inputs
+                    self.buses().len() as i32
                 } else {
                     1
                 }
@@ -299,17 +314,22 @@ macro_rules! component {
                 &self,
                 kind: MediaType,
                 direction: BusDirection,
-                _: i32,
+                index: i32,
                 info: *mut BusInfo,
             ) -> tresult {
                 // SAFETY: The host lends room for the answer.
                 let info = unsafe { &mut *info };
                 info.mediaType = kind;
                 info.direction = direction;
-                info.channelCount = 2;
-                copy_wide("Main", &mut info.name);
-                info.busType = 0;
-                info.flags = 1;
+                let is_input = kind != kEvent as i32 && direction == kInput as i32;
+                info.channelCount = match self.buses().get(index as usize) {
+                    Some(&width) if is_input => width,
+                    _ => 2,
+                };
+                let is_side = index == 1;
+                copy_wide(if is_side { "Side" } else { "Main" }, &mut info.name);
+                info.busType = is_side.into();
+                info.flags = (!is_side).into();
                 kResultOk
             }
 
@@ -319,11 +339,13 @@ macro_rules! component {
 
             unsafe fn activateBus(
                 &self,
-                _: MediaType,
-                _: BusDirection,
-                _: i32,
-                _: TBool,
+                kind: MediaType,
+                direction: BusDirection,
+                index: i32,
+                state: TBool,
             ) -> tresult {
+                let audio_input = kind != kEvent as i32 && direction == kInput as i32;
+                self.activate_bus(audio_input, index, state != 0);
                 kResultOk
             }
 
@@ -351,7 +373,7 @@ macro_rules! component {
             ) -> tresult {
                 // SAFETY: The host lends one arrangement for each bus.
                 let is_stereo = unsafe { *outputs == SpeakerArr::kStereo };
-                if inputs == $inputs && is_stereo {
+                if inputs == self.buses().len() as i32 && is_stereo {
                     kResultOk
                 } else {
                     kResultFalse
@@ -360,12 +382,19 @@ macro_rules! component {
 
             unsafe fn getBusArrangement(
                 &self,
-                _: BusDirection,
-                _: i32,
+                direction: BusDirection,
+                index: i32,
                 speakers: *mut SpeakerArrangement,
             ) -> tresult {
+                let is_mono =
+                    direction == kInput as i32 && self.buses().get(index as usize) == Some(&1);
+                let arrangement = if is_mono {
+                    SpeakerArr::kMono
+                } else {
+                    SpeakerArr::kStereo
+                };
                 // SAFETY: The host lends room for the answer.
-                unsafe { *speakers = SpeakerArr::kStereo };
+                unsafe { *speakers = arrangement };
                 kResultOk
             }
 
@@ -405,6 +434,23 @@ macro_rules! component {
                 TAIL
             }
         }
+    };
+}
+
+/// Components that have nothing to start or end.
+macro_rules! plain_base {
+    ($($name:ty),+) => {
+        $(
+            impl IPluginBaseTrait for $name {
+                unsafe fn initialize(&self, _: *mut FUnknown) -> tresult {
+                    kResultOk
+                }
+
+                unsafe fn terminate(&self) -> tresult {
+                    kResultOk
+                }
+            }
+        )+
     };
 }
 
@@ -533,6 +579,12 @@ impl Gain {
         }
     }
 
+    fn buses(&self) -> &[i32] {
+        &[2]
+    }
+
+    fn activate_bus(&self, _: bool, _: i32, _: bool) {}
+
     fn show(&self, data: &ProcessData) {
         report(data, TRIM, self.values.get(TRIM));
     }
@@ -578,7 +630,7 @@ impl Gain {
     }
 }
 
-component!(Gain, inputs: 1, notes: 0, saved: &SAVED);
+component!(Gain, notes: 0, saved: &SAVED);
 
 impl IPluginBaseTrait for Gain {
     /// Refuses a host without a name.
@@ -686,16 +738,7 @@ impl GainControls {
 }
 
 controller!(GainControls, saved: &[THEME]);
-
-impl IPluginBaseTrait for GainControls {
-    unsafe fn initialize(&self, _: *mut FUnknown) -> tresult {
-        kResultOk
-    }
-
-    unsafe fn terminate(&self) -> tresult {
-        kResultOk
-    }
-}
+plain_base!(GainControls, Tone, Key);
 
 impl IConnectionPointTrait for GainControls {
     unsafe fn connect(&self, _: *mut IConnectionPoint) -> tresult {
@@ -969,6 +1012,12 @@ impl Tone {
 
     fn activate(&self, _: bool) {}
 
+    fn buses(&self) -> &[i32] {
+        &[]
+    }
+
+    fn activate_bus(&self, _: bool, _: i32, _: bool) {}
+
     fn show(&self, _: &ProcessData) {}
 
     /// Leaves notes sounding, as some instruments do. The host has to end them.
@@ -1025,18 +1074,8 @@ impl Tone {
     }
 }
 
-component!(Tone, inputs: 0, notes: 1, saved: &[VOLUME]);
+component!(Tone, notes: 1, saved: &[VOLUME]);
 controller!(Tone, saved: &[VOLUME]);
-
-impl IPluginBaseTrait for Tone {
-    unsafe fn initialize(&self, _: *mut FUnknown) -> tresult {
-        kResultOk
-    }
-
-    unsafe fn terminate(&self) -> tresult {
-        kResultOk
-    }
-}
 
 impl IMidiMappingTrait for Tone {
     unsafe fn getMidiControllerAssignment(
@@ -1056,6 +1095,88 @@ impl IMidiMappingTrait for Tone {
         kResultOk
     }
 }
+
+/// Passes its main input on and adds the second one, once the host turns that on.
+struct Key {
+    values: Values,
+    handler: RefCell<Option<ComPtr<IComponentHandler>>>,
+    rate_hz: Cell<f64>,
+    latency: Cell<u32>,
+    /// The width of each input.
+    inputs: [i32; 2],
+    side_active: Cell<bool>,
+}
+
+impl Class for Key {
+    type Interfaces = (IComponent, IAudioProcessor, IEditController);
+}
+
+impl Key {
+    fn new(side_channels: i32) -> Self {
+        Self {
+            values: Values::new(&GAIN_LIST),
+            handler: RefCell::default(),
+            rate_hz: Cell::new(0.),
+            latency: Cell::new(0),
+            inputs: [2, side_channels],
+            side_active: Cell::new(false),
+        }
+    }
+
+    fn moved(&self, _: ParamID) {}
+
+    fn view(&self) -> *mut IPlugView {
+        null_mut()
+    }
+
+    fn activate(&self, _: bool) {}
+
+    fn buses(&self) -> &[i32] {
+        &self.inputs
+    }
+
+    fn activate_bus(&self, audio_input: bool, index: i32, on: bool) {
+        if audio_input && index == 1 {
+            self.side_active.set(on);
+        }
+    }
+
+    fn show(&self, _: &ProcessData) {}
+
+    fn silence(&self) {}
+
+    fn render(&self, data: &ProcessData) -> tresult {
+        let frames = data.numSamples as usize;
+        // SAFETY: The host lends stereo main buffers of this length, and on the second bus as
+        // many channels as it says.
+        unsafe {
+            let main = stereo((*data.inputs).__field0.channelBuffers32, frames);
+            let mut output = stereo((*data.outputs).__field0.channelBuffers32, frames);
+            for (output, main) in output.iter_mut().zip(&main) {
+                output.copy_from_slice(main);
+            }
+            if self.side_active.get() && data.numInputs > 1 {
+                let bus = &*data.inputs.add(1);
+                if bus.numChannels != self.inputs[1] {
+                    return kResultFalse;
+                }
+                for (channel, output) in output.iter_mut().enumerate() {
+                    let from = channel.min(bus.numChannels as usize - 1);
+                    let side = *bus.__field0.channelBuffers32.add(from);
+                    let side = slice::from_raw_parts(side, frames);
+                    output
+                        .iter_mut()
+                        .zip(side)
+                        .for_each(|(out, side)| *out += side);
+                }
+            }
+        }
+        kResultOk
+    }
+}
+
+component!(Key, notes: 0, saved: &SAVED);
+controller!(Key, saved: &SAVED);
 
 struct Factory;
 
@@ -1093,6 +1214,8 @@ impl IPluginFactoryTrait for Factory {
                 .to_com_ptr::<FUnknown>(),
                 TONE => ComWrapper::new(Tone::new()).to_com_ptr::<FUnknown>(),
                 CRASH => std::process::abort(),
+                KEY => ComWrapper::new(Key::new(2)).to_com_ptr::<FUnknown>(),
+                MONO_KEY => ComWrapper::new(Key::new(1)).to_com_ptr::<FUnknown>(),
                 _ => None,
             };
             made.map_or(kInvalidArgument, |made| {

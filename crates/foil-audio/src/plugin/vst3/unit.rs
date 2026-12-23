@@ -32,7 +32,10 @@ use vst3::{ComPtr, Steinberg::IPlugView};
 use super::{
     super::{
         Block, ChainConfig, InstrumentEvent, ParameterInfo, Transport,
-        host::{Change, Driven, Failure, Format, Input, MAX_VALUES, MainThread, Render, Signals},
+        host::{
+            Change, Driven, Failure, Format, Input, MAX_VALUES, MainThread, Render, Signals,
+            feed_side,
+        },
         library::FileUnit,
         protocol::MAX_MIDI_EVENTS,
     },
@@ -405,7 +408,7 @@ impl Format for Vst3 {
             main: main.clone(),
         };
         let plugin = Plugin::new(&module.factory, class, handler).map_err(fail)?;
-        plugin.arrange(spec.instrument);
+        plugin.arrange(spec.instrument, spec.sidechain);
         let layout = layout(&plugin, spec.instrument).map_err(fail)?;
         let values = Arc::clone(asked.values.get_or_init(|| Arc::new(Values::new(&plugin))));
         Ok(Self {
@@ -440,7 +443,7 @@ impl Format for Vst3 {
     }
 
     fn has_sidechain(&self) -> bool {
-        false
+        !self.instrument && self.layout.side_channels().is_some()
     }
 
     fn activate(&mut self) -> Result<Player, String> {
@@ -481,6 +484,7 @@ impl Format for Vst3 {
             held: [0; KEYS],
             release: false,
             instrument: self.instrument,
+            side_channels: self.layout.side_channels().unwrap_or(0) as usize,
             rate_hz: rate_hz.into(),
         };
         // Some plug-ins tell their controls about restored settings only from a block.
@@ -623,6 +627,8 @@ pub(super) struct Player {
     /// The keys above must end before the next block, because nothing else will end them.
     release: bool,
     instrument: bool,
+    /// The width of the second input bus, or 0 without one that a sidechain can feed.
+    side_channels: usize,
     rate_hz: f64,
 }
 
@@ -826,8 +832,16 @@ impl Render for Vst3Render {
         for (index, samples) in player.processor.inputs().iter_mut().enumerate() {
             let samples = &mut samples[..frames];
             // A plug-in may write to its inputs, so an unconnected one is silenced again.
-            match signal.get(index) {
-                Some(source) if !player.instrument => samples.copy_from_slice(&source[..frames]),
+            match (signal.get(index), input.side) {
+                (Some(source), _) if !player.instrument => {
+                    samples.copy_from_slice(&source[..frames]);
+                }
+                // The second bus follows the two channels of the main one.
+                (_, Some(side))
+                    if !player.instrument && (2..2 + player.side_channels).contains(&index) =>
+                {
+                    feed_side(samples, side, index - 2, player.side_channels);
+                }
                 _ => samples.fill(0.),
             }
         }

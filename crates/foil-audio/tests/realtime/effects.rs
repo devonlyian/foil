@@ -1045,6 +1045,170 @@ fn a_limiter_holds_the_true_peak_of_content_next_to_nyquist() {
     }
 }
 
+const STANDARD: f32 = 0.;
+const HIGH_QUALITY: f32 = 1.;
+
+fn set_quality(session: &mut Session, device: DeviceId, quality: f32) {
+    let parameter = BuiltInEffect::Limiter.parameter(3).unwrap();
+    session
+        .execute(Command::SetEffect {
+            device,
+            values: vec![(parameter, quality)],
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_limiter_quality_is_honored_live_exported_and_through_undo() {
+    const FRAMES: usize = 48_000;
+    let directory = tempfile::tempdir().unwrap();
+    // Content next to Nyquist is where the two detectors read different peaks.
+    let (mut session, _, limiter) = inserted(
+        &directory.path().join("source.wav"),
+        FRAMES,
+        nyquist_phase_slips,
+        BuiltInEffect::Limiter,
+    );
+    limit(&mut session, limiter, PUSH);
+
+    // Each mode plays what it exports, at the same latency and without allocating.
+    let export = |session: &Session, name: &str| {
+        let path = directory.path().join(name);
+        assert_live_matches_export(session, &path, LIMITER_LATENCY).0
+    };
+    let by_default = export(&session, "default.wav");
+    set_quality(&mut session, limiter, STANDARD);
+    let standard = export(&session, "standard.wav");
+    set_quality(&mut session, limiter, HIGH_QUALITY);
+    let high = export(&session, "high.wav");
+
+    assert_eq!(by_default, high, "the default is High Quality");
+    let apart = standard
+        .iter()
+        .zip(&high)
+        .fold(0_f32, |apart, (a, b)| apart.max((a - b).abs()));
+    assert!(apart > 0.01, "the modes differ by only {apart}");
+    let ceiling = 10f32.powf(-1. / 20.) + 1e-6;
+    assert!(standard.iter().all(|sample| sample.abs() <= ceiling));
+
+    let (mut engine, mut device) = looped(&session);
+    let before = engine.poll();
+    let mut frames = play_on(&mut device, 4_096, 64).len();
+    for (undo, expected, step) in [
+        (false, &standard, "switched to Standard"),
+        (true, &high, "undone to High Quality"),
+    ] {
+        if undo {
+            session.execute(Command::Undo).unwrap();
+        } else {
+            set_quality(&mut session, limiter, STANDARD);
+        }
+        engine.sync_mix(&session, None).unwrap();
+        pump(&mut device);
+        // Past the eight queued pages of the graph being replaced.
+        let heard = play_on(&mut device, 24_576, 256);
+        let settled = heard.len() - 4_096;
+        for (frame, &sample) in (frames + settled..).zip(&heard[settled..]) {
+            // The bursts repeat every 1,000 frames; skip the export's first, unsettled ones.
+            let position = 2_000 + (frame - LIMITER_LATENCY as usize) % 1_000;
+            let written = expected[2 * position];
+            assert!(
+                (sample - written).abs() <= 1e-5,
+                "{step}, frame {frame}: {sample} played, {written} exported"
+            );
+        }
+        frames += heard.len();
+        assert_eq!(engine.poll().effects_latency_frames, LIMITER_LATENCY);
+    }
+
+    let after = engine.poll();
+    assert_eq!(after.epoch, before.epoch);
+    assert_eq!(after.dropouts, before.dropouts);
+    assert_eq!(device.output_starts(), 1);
+}
+
+#[test]
+fn changing_master_limiter_quality_keeps_the_track_compressor_envelope() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut session, _, compressor) = inserted(
+        &directory.path().join("source.wav"),
+        48_000,
+        |_| 0.5,
+        BuiltInEffect::Compressor,
+    );
+    compress(&mut session, compressor, &[(THRESHOLD, -30.), (RATIO, 4.)]);
+    let insert = RoutingOp::Insert {
+        channel: ChannelId::Master,
+        index: 0,
+        unit: BuiltInEffect::Limiter.unit(),
+    };
+    session
+        .execute(Command::Routing(RoutingEdit::new(&session, insert)))
+        .unwrap();
+    let master = session.channel(ChannelId::Master).unwrap().inserts()[0];
+    let (mut engine, mut output) = looped(&session);
+    let warm = play_on(&mut output, 12_288, 128);
+    let settled = *warm.last().unwrap();
+    assert!((0.05..0.08).contains(&settled));
+    for (quality, frames) in [
+        (STANDARD, 64),
+        (HIGH_QUALITY, 128),
+        (STANDARD, 512),
+        (HIGH_QUALITY, 24_576),
+    ] {
+        set_quality(&mut session, master, quality);
+        engine.sync_mix(&session, None).unwrap();
+        pump(&mut output);
+        for _ in 0..frames / 64 {
+            let block = render(&mut output, 64, 64);
+            assert!(
+                block.iter().all(|v| (v - settled).abs() < 1e-5),
+                "{block:?}"
+            );
+            pump(&mut output);
+        }
+    }
+    assert_eq!(engine.poll().dropouts, 0);
+}
+
+#[test]
+fn switching_the_limiter_quality_while_playing_neither_gaps_nor_shifts_the_song() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut session, _, limiter) =
+        beside_inverse(directory.path(), 48_000, BuiltInEffect::Limiter);
+    limit(&mut session, limiter, PUSH);
+    let (mut engine, mut device) = looped(&session);
+    let before = engine.poll();
+    let mut heard = play_on(&mut device, 4_096, 64);
+
+    for (undo, block) in [(false, 64), (true, 256), (false, 256)] {
+        if undo {
+            session.execute(Command::Undo).unwrap();
+        } else {
+            set_quality(&mut session, limiter, STANDARD);
+        }
+        engine.sync_mix(&session, None).unwrap();
+        pump(&mut device);
+        heard.extend(play_on(&mut device, 24_576, block));
+        assert_eq!(engine.poll().effects_latency_frames, LIMITER_LATENCY);
+    }
+
+    // The tone stays under the ceiling, so both modes pass it alike: any gap or shift breaks the
+    // cancellation against the other track.
+    let factor = 10f32.powf(PUSH / 20.) - 1.;
+    for (frame, &sample) in heard.iter().enumerate().skip(LIMITER_LATENCY as usize) {
+        let expected = factor * tone(frame - LIMITER_LATENCY as usize);
+        assert!(
+            (sample - expected).abs() <= 1e-5,
+            "frame {frame}: {sample}, expected {expected}"
+        );
+    }
+    let after = engine.poll();
+    assert_eq!(after.epoch, before.epoch);
+    assert_eq!(after.dropouts, before.dropouts);
+    assert_eq!(device.output_starts(), 1);
+}
+
 /// Renders at least `frames`, preparing more pages as they are used up.
 #[track_caller]
 fn play_on(device: &mut ManualOutput, frames: usize, block: usize) -> Vec<f32> {

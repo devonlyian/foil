@@ -32,6 +32,8 @@ catalog! { "equalizer":
         "밴드를 선택하거나 그래프를 두 번 클릭해 추가하세요.";
     pub(crate) const EQ_GRAPH = "EQ response", "EQ 응답";
     pub(crate) const EQ_GRAPH_EMPTY = "Double-click to add a band", "두 번 클릭해 밴드 추가";
+    pub(crate) const CHANNEL_RESPONSES = "Channel responses", "채널별 응답";
+    pub(crate) const DYNAMIC_REACH = "Dynamic range end", "다이내믹 범위 끝";
     pub(crate) const BAND_TITLE = "Band {number}", "밴드 {number}";
     pub(crate) const BAND_NAME = "Band {number}, {shape}", "밴드 {number}, {shape}";
     pub(crate) const BAND_NAME_OFF = "{name}, off", "{name}, 꺼짐";
@@ -83,6 +85,12 @@ catalog! { "equalizer":
     pub(crate) const CEILING = "Ceiling", "실링";
     pub(crate) const INPUT_TRUE_PEAK = "Input true peak", "입력 트루 피크";
     pub(crate) const OUTPUT_TRUE_PEAK = "Output true peak", "출력 트루 피크";
+    pub(crate) const QUALITY = "Quality", "품질";
+    pub(crate) const STANDARD_QUALITY = "Standard 8×", "표준 8×";
+    pub(crate) const HIGH_QUALITY = "High Quality 16×", "고품질 16×";
+    pub(crate) const STANDARD_QUALITY_WARNING =
+        "Peaks near Nyquist may exceed the ceiling. Use High Quality for export.",
+        "나이퀴스트 근처 피크는 실링을 넘을 수 있습니다. 내보낼 때는 고품질을 사용하세요.";
 }
 
 /// In the order of the Shape parameter's values.
@@ -98,16 +106,21 @@ pub(crate) const PLACEMENTS: [Message; 5] = [STEREO, LEFT, RIGHT, MID, SIDE];
 /// In the order of the Phase parameter's values.
 pub(crate) const PHASES: [Message; 2] = [ZERO_LATENCY, LINEAR_PHASE];
 
+/// In the order of the limiter's Quality parameter's values.
+pub(crate) const QUALITIES: [Message; 2] = [STANDARD_QUALITY, HIGH_QUALITY];
+
 /// The translated name of a value that is a mode rather than a number.
 pub(crate) fn mode_name(
     locale: Locale,
     parameter: EffectParameter,
     value: f32,
 ) -> Option<&'static str> {
-    let phase = parameter.effect() == BuiltInEffect::Equalizer
-        && parameter.band().is_none()
-        && parameter.address() == 1;
-    phase.then(|| PHASES[usize::from(value != 0.)].in_locale(locale))
+    let modes = match (parameter.effect(), parameter.band(), parameter.address()) {
+        (BuiltInEffect::Equalizer, None, 1) => PHASES,
+        (BuiltInEffect::Limiter, _, 3) => QUALITIES,
+        _ => return None,
+    };
+    Some(modes[usize::from(value != 0.)].in_locale(locale))
 }
 
 /// A parameter's translated name without its band.
@@ -138,7 +151,9 @@ pub(crate) fn parameter_name(locale: Locale, parameter: EffectParameter) -> Stri
             MIX,
             DETECTOR_LOW_CUT,
         ][parameter.address() as usize],
-        (BuiltInEffect::Limiter, _) => [GAIN, CEILING, RELEASE][parameter.address() as usize],
+        (BuiltInEffect::Limiter, _) => {
+            [GAIN, CEILING, RELEASE, QUALITY][parameter.address() as usize]
+        }
     };
     message.in_locale(locale).to_owned()
 }

@@ -81,6 +81,8 @@ pub(super) struct Designer {
     mirrored: Box<[Complex32]>,
     /// The bands of the design in progress, fixed while it runs.
     bands: [Option<Band>; BANDS],
+    /// The bands it leaves to the dynamic equalizer.
+    moving: u32,
     kernel: Kernel,
     stage: Stage,
     invalid: bool,
@@ -99,6 +101,7 @@ impl Designer {
             direct: zeros(),
             mirrored: zeros(),
             bands: [None; BANDS],
+            moving: 0,
             kernel: Kernel::new(taps / PARTITION),
             stage: Stage::Idle,
             invalid: false,
@@ -126,8 +129,14 @@ impl Designer {
         matches!(self.stage, Stage::Ready)
     }
 
-    pub(super) fn start(&mut self, bands: [Option<Band>; BANDS]) {
+    /// The bands left out of the design last started.
+    pub(super) fn moving(&self) -> u32 {
+        self.moving
+    }
+
+    pub(super) fn start(&mut self, bands: [Option<Band>; BANDS], moving: u32) {
         self.bands = bands;
+        self.moving = moving;
         self.kernel.matrix = bands
             .iter()
             .flatten()
@@ -146,12 +155,14 @@ impl Designer {
         matches!(self.stage, Stage::Fading).then_some(&self.kernel)
     }
 
-    /// Swaps a finished kernel into `active`.
-    pub(super) fn take(&mut self, active: &mut Kernel) {
-        if matches!(self.stage, Stage::Ready | Stage::Fading) {
+    /// Swaps a finished kernel into `active`, if there is one.
+    pub(super) fn take(&mut self, active: &mut Kernel) -> bool {
+        let finished = matches!(self.stage, Stage::Ready | Stage::Fading);
+        if finished {
             std::mem::swap(&mut self.kernel, active);
             self.stage = Stage::Idle;
         }
+        finished
     }
 
     pub(super) fn step(&mut self, forward: &dyn Fft<f32>, scratch: &mut [Complex32]) {

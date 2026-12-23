@@ -1523,10 +1523,14 @@ impl FoilApp {
                     .child(SharedString::from(label)),
             )
             .child(self.inline_slider(site, param, cx))
-            .children(
-                self.readout(site, param, value, cx)
-                    .map(|button| button.px_0().flex_none()),
-            )
+            .children(self.readout(site, param, value, cx).map(|button| {
+                button
+                    .px_0()
+                    .flex_none()
+                    // An effect's values change length (1 kHz, 1.421 kHz) while they are
+                    // adjusted; the slider beside them must not change width with them.
+                    .when(site == Site::Effect, |button| button.min_w(unit(80.)))
+            }))
     }
 
     fn inline_slider(&self, site: Site, param: Param, cx: &mut Context<Self>) -> Div {

@@ -257,6 +257,8 @@ impl PluginState {
             return Err(EditError::InvalidPlugin);
         }
         match self.key.built_in() {
+            // Projects store only the effect's id, so another name would not survive a reload.
+            Some(effect) if self.name() != effect.name() => Err(EditError::InvalidPlugin),
             Some(effect) => validate_built_in(effect, &self.state, &self.own),
             None => {
                 validate_state(&self.state)?;

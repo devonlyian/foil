@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicU32, Ordering::SeqCst},
 };
 
-use foil_dsp::dynamics::{Compressor, CompressorSettings, Limiter, TruePeak};
+use foil_dsp::dynamics::{Compressor, CompressorSettings, Limiter, LimiterQuality, TruePeak};
 use foil_dsp::equalizer::{
     BANDS, Band, CONTROL_FRAMES, DynamicEqualizer, Dynamics, LinearPhase, Placement, Shape,
 };
@@ -76,51 +76,138 @@ struct Eq {
 
 impl Eq {
     fn new(values: &[Value], processing: Processing) -> Self {
+        let mut realtime = DynamicEqualizer::new(processing.rate_hz);
         let linear = (!processing.direct && values[1].current == 1.).then(|| {
             let (bands, _) = values[GLOBAL..].as_chunks::<BAND_ITEMS>();
-            let filters = std::array::from_fn(|i| {
-                let values = &bands[i];
-                band(values).filter(|b| !dynamics(values).is_active(b.shape))
-            });
-            LinearPhase::new(processing.rate_hz, filters)
+            LinearPhase::new(
+                processing.rate_hz,
+                std::array::from_fn(|i| band(&bands[i])),
+                std::array::from_fn(|i| dynamics(&bands[i])),
+                &mut realtime,
+            )
         });
-        Self {
-            linear,
-            realtime: DynamicEqualizer::new(processing.rate_hz),
-        }
+        Self { linear, realtime }
     }
 
     fn set_band(&mut self, index: usize, values: &[Value; BAND_ITEMS]) {
-        let mut filter = band(values);
-        let dynamics = dynamics(values);
+        let (filter, dynamics) = (band(values), dynamics(values));
         if let Some(linear) = &mut self.linear {
-            let dynamic = filter.is_some_and(|b| dynamics.is_active(b.shape));
-            linear.set_band(index, if dynamic { None } else { filter.take() });
+            linear.set_band(index, filter, dynamics, &mut self.realtime);
+        } else {
+            self.realtime.set_band(index, filter, dynamics);
         }
-        self.realtime.set_band(index, filter, dynamics);
     }
 
     fn reset(&mut self) {
         if let Some(linear) = &mut self.linear {
-            linear.reset();
+            linear.reset(&mut self.realtime);
+        } else {
+            self.realtime.reset();
         }
-        self.realtime.reset();
     }
 
     fn process(&mut self, block: &mut [[f32; 2]], dry: &[[f32; 2]]) {
         if let Some(linear) = &mut self.linear {
-            linear.process(block);
-            self.realtime.process_with_detector(block, dry);
+            linear.process(block, dry, &mut self.realtime);
         } else {
             self.realtime.process(block);
         }
     }
 }
 
+// Both modes have the same latency. Replacing the whole graph here would
+// discard unrelated upstream filter tails and compressor envelopes.
+struct LimiterPair {
+    modes: [Limiter; 2],
+    high: Blend,
+    warmup: usize,
+}
+
+impl LimiterPair {
+    fn new(rate: u32, quality: f32) -> Self {
+        let modes = [LimiterQuality::Standard, LimiterQuality::HighQuality]
+            .map(|quality| Limiter::with_quality(rate, quality));
+        debug_assert_eq!(modes[0].latency(), modes[1].latency());
+        Self {
+            modes,
+            high: Blend {
+                wet: quality,
+                target: quality,
+                remaining: 0,
+            },
+            warmup: 0,
+        }
+    }
+
+    fn latency(&self) -> usize {
+        self.modes[0].latency()
+    }
+
+    fn reset(&mut self) {
+        self.high.snap();
+        self.warmup = 0;
+        self.modes[self.high.target as usize].reset();
+    }
+
+    fn set(&mut self, values: &[Value], ramp: u32) {
+        let quality = values[3].current;
+        if quality != self.high.target {
+            self.high.target = quality;
+            if ramp == 0 {
+                self.reset();
+            } else if self.warmup != 0 {
+                // Reversed before the first mixed frame: the old mode is still playing.
+                self.high.snap();
+                self.warmup = 0;
+            } else {
+                if self.high.remaining == 0 {
+                    self.modes[quality as usize].reset();
+                    self.warmup = self.latency();
+                }
+                self.high.remaining = ramp;
+            }
+        }
+        for (index, mode) in self.modes.iter_mut().enumerate() {
+            if self.high.remaining != 0 || index == quality as usize {
+                mode.set(values[0].current, values[1].current, values[2].current);
+            }
+        }
+    }
+
+    fn process(&mut self, block: &mut [[f32; 2]]) {
+        if self.high.remaining == 0 {
+            self.modes[self.high.target as usize].process(block);
+            return;
+        }
+        let mut hq = [[0.; 2]; CONTROL_FRAMES];
+        let hq = &mut hq[..block.len()];
+        hq.copy_from_slice(block);
+        self.modes[0].process(block);
+        self.modes[1].process(hq);
+        for (frame, high) in block.iter_mut().zip(hq) {
+            let weight = if self.warmup != 0 {
+                self.warmup -= 1;
+                self.high.wet
+            } else {
+                self.high.next()
+            };
+            for (sample, &mut value) in frame.iter_mut().zip(high) {
+                *sample = *sample * (1. - weight) + value * weight;
+            }
+        }
+    }
+
+    fn take_reduction_db(&mut self) -> f32 {
+        self.modes[0]
+            .take_reduction_db()
+            .max(self.modes[1].take_reduction_db())
+    }
+}
+
 enum Dsp {
     Equalizer(Box<Eq>),
     Compressor(Compressor),
-    Limiter(Box<Limiter>),
+    Limiter(Box<LimiterPair>),
 }
 
 impl Dsp {
@@ -219,7 +306,10 @@ impl BuiltIn {
         let dsp = match effect {
             BuiltInEffect::Equalizer => Dsp::Equalizer(Box::new(Eq::new(&values, processing))),
             BuiltInEffect::Compressor => Dsp::Compressor(Compressor::new(processing.rate_hz)),
-            BuiltInEffect::Limiter => Dsp::Limiter(Box::new(Limiter::new(processing.rate_hz))),
+            BuiltInEffect::Limiter => Dsp::Limiter(Box::new(LimiterPair::new(
+                processing.rate_hz,
+                values[3].current,
+            ))),
         };
         let latency = match &dsp {
             Dsp::Limiter(limiter) => limiter.latency(),
@@ -419,11 +509,19 @@ impl BuiltIn {
             self.dirty = ALL_DIRTY;
         }
         let entry = self.entry.map(|entry| &self.curves[entry]);
-        let pulse = entry.map_or(0., |_| {
-            song_frame(offset, self.latency_before as u64) as f64
-                * (f64::from(clock.bpm) * MIDI_PPQ as f64 / (60. * f64::from(clock.rate_hz)))
+        let before = self.latency_before as u64;
+        let linear = matches!(&self.dsp, Dsp::Equalizer(eq) if eq.linear.is_some());
+        let (input, output) = entry.map_or((0., 0.), |_| {
+            let scale = f64::from(clock.bpm) * MIDI_PPQ as f64 / (60. * f64::from(clock.rate_hz));
+            let input = song_frame(offset, before) as f64 * scale;
+            let output = if linear {
+                song_frame(offset, before + self.latency() as u64) as f64 * scale
+            } else {
+                input
+            };
+            (input, output)
         });
-        for value in &mut self.values {
+        let mut update = |value: &mut Value, pulse| {
             let previous = value.current;
             if let (Some(entry), Some(curve)) = (entry, value.curve) {
                 let envelope = &entry.curves[curve].1;
@@ -439,22 +537,39 @@ impl BuiltIn {
             if value.current != previous {
                 self.dirty |= value.bit();
             }
+        };
+        if linear && entry.is_some() {
+            // Static bands feed the FIR designer. Output gain and the dynamic
+            // filters act on the delayed signal, including their range curves.
+            let (globals, bands) = self.values.split_at_mut(GLOBAL);
+            for value in globals {
+                update(value, output);
+            }
+            for values in bands.as_chunks_mut::<BAND_ITEMS>().0 {
+                for value in &mut values[7..] {
+                    update(value, output);
+                }
+                let dynamic = band(values).is_some_and(|b| dynamics(values).is_active(b.shape));
+                for value in &mut values[..7] {
+                    update(value, if dynamic { output } else { input });
+                }
+            }
+        } else {
+            for value in &mut self.values {
+                update(value, input);
+            }
         }
-        self.apply();
+        self.apply(fresh);
     }
 
-    fn apply(&mut self) {
+    fn apply(&mut self, fresh: bool) {
         let dirty = std::mem::take(&mut self.dirty);
         if dirty == 0 {
             return;
         }
         match &mut self.dsp {
             Dsp::Limiter(limiter) => {
-                limiter.set(
-                    self.values[0].current,
-                    self.values[1].current,
-                    self.values[2].current,
-                );
+                limiter.set(&self.values, if fresh { 0 } else { self.ramp_frames })
             }
             Dsp::Compressor(compressor) => {
                 let [
@@ -763,6 +878,33 @@ mod tests {
                 "{frame}"
             );
             assert_eq!(block[cell * 32][0], block[cell * 32 + 31][0]);
+        }
+    }
+
+    #[test]
+    fn output_gain_follows_the_audio_leaving_the_linear_filter() {
+        let mut device = Device::new();
+        device.draw(0, &[(0, 0.5), (100, 0.75)]);
+        let mut settings = device.insert.unit.own().to_vec();
+        settings[1].1 = 1.;
+        device.insert.unit = device.insert.unit.with_own(settings.into());
+        let upstream = 128;
+        let mut budget = 16_384;
+        let mut effect = BuiltIn::new(
+            &device.insert,
+            0,
+            upstream,
+            Processing::offline(RATE),
+            &device.table,
+            &mut budget,
+        )
+        .unwrap();
+        let start = effect.latency() + upstream;
+        let mut block = vec![[0.25; 2]; start + 3000];
+        play(&mut effect, 0, &mut block);
+        for offset in [0, 640, 1280, 2560] {
+            let db = 12. * (offset as f32 / 2500.).min(1.);
+            assert!((block[start + offset][0] - 0.25 * gain(db)).abs() < 1e-5);
         }
     }
 

@@ -199,6 +199,87 @@ async fn a_built_in_band_is_picked_and_drawn_without_an_engine(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+async fn an_open_picker_follows_bands_added_and_deleted(cx: &mut TestAppContext) {
+    let (h, view, _output) = open_active(cx).await;
+    let band_state = |band: u64| BuiltInEffect::Equalizer.parameter(32 * (band + 1)).unwrap();
+    let (track, device) = act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            app.execute(Command::AddAudioTrack, w, cx);
+            let channel = app.selected;
+            app.routing_edit(
+                RoutingOp::Insert {
+                    channel,
+                    index: 0,
+                    unit: BuiltInEffect::Equalizer.unit(),
+                },
+                w,
+                cx,
+            );
+            let device = app.session.channel(channel).unwrap().inserts()[0];
+            app.execute(
+                Command::SetEffect {
+                    device,
+                    values: vec![(band_state(0), 1.)],
+                },
+                w,
+                cx,
+            );
+            (channel, device)
+        })
+    });
+    let set_band = |cx: &mut TestAppContext, band: u64, state: f32| {
+        act(cx, h, |w, cx| {
+            view.update(cx, |app, cx| {
+                app.execute(
+                    Command::SetEffect {
+                        device,
+                        values: vec![(band_state(band), state)],
+                    },
+                    w,
+                    cx,
+                );
+            })
+        });
+        cx.run_until_parked();
+    };
+    act(cx, h, |w, cx| w.click("arrange-automation", cx));
+    cx.run_until_parked();
+    act(cx, h, |w, cx| w.click(control("param", track), cx));
+    choose_open_menu(cx, h, "Plug-in parameters…").await;
+    act(cx, h, |w, cx| w.press("down", cx));
+
+    set_band(cx, 1, 1.);
+    act(cx, h, |w, _| {
+        assert!(
+            w.try_find_by_label("EQ · Band 2 frequency · Band 2")
+                .is_some()
+        );
+        let kept = w.find_by_label("EQ · Band 1 frequency · Band 1");
+        assert!(kept.selected() == Some(true));
+    });
+
+    set_band(cx, 0, 0.);
+    act(cx, h, |w, cx| {
+        assert!(
+            w.try_find_by_label("EQ · Band 1 frequency · Band 1")
+                .is_none()
+        );
+        assert!(w.find_by_label("EQ · Output gain").selected() == Some(true));
+        w.press("enter", cx);
+    });
+    cx.run_until_parked();
+    let DeviceId::Plugin(device) = device else {
+        panic!("a built-in effect is a plug-in device");
+    };
+    act(cx, h, |_, cx| {
+        assert_eq!(
+            view.read(cx).time.automation_location().unwrap().param,
+            Param::Plugin { device, address: 0 }
+        );
+    });
+}
+
+#[gpui_kit::test]
 async fn automation_expands_one_row_and_rejects_wav_drops_across_its_width(
     cx: &mut TestAppContext,
 ) {

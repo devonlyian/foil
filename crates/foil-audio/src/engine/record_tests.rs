@@ -467,6 +467,56 @@ fn automation_monitor_driver() -> RecordingDriver {
 }
 
 #[test]
+fn stopped_monitor_reads_effect_only_automation_at_the_seek_position() {
+    use foil_project::session::{
+        effects::BuiltInEffect,
+        routing::{RoutingEdit, RoutingOp},
+    };
+
+    let mut driver = RecordingDriver::new(48_000, 1);
+    let session = &mut driver.session;
+    session.execute(Command::SetTempo(120)).unwrap();
+    let channel = session.channels()[0].id();
+    let effect = BuiltInEffect::Equalizer;
+    let op = RoutingOp::Insert {
+        channel,
+        index: 0,
+        unit: effect.unit(),
+    };
+    session
+        .execute(Command::Routing(RoutingEdit::new(session, op)))
+        .unwrap();
+    let device = session.channels()[0].plugins().next().unwrap();
+    let parameter = effect.parameter(0).unwrap();
+    let param = Param::Effect { device, parameter }.curve();
+    for (pulse, value) in [(0, 0.5), (960, 0.375)] {
+        let edit = AutomationEdit::plugin(
+            session,
+            param,
+            Arc::new(parameter.description().unwrap()),
+            AutomationOp::Insert(AutomationPoint::new(pulse, value, Interpolation::Linear)),
+        );
+        session.execute(Command::Automation(edit)).unwrap();
+    }
+    driver.engine.set_project(session).unwrap();
+    let setup = driver.setup(0, true);
+    driver.engine.set_input(Some(setup)).unwrap();
+    let anchor = driver.time(24_000);
+    driver.engine.seek(anchor);
+    driver.pump();
+    let sample = |_, _| 0.5;
+    driver.capture(128, &sample);
+    driver.capture(128, &sample);
+    let expected = 0.5 * std::f32::consts::FRAC_1_SQRT_2 * 10_f32.powf(-6. / 20.);
+    driver.drive(512, &sample, |_, out| {
+        for &value in out {
+            assert!((value - expected).abs() < 1e-5, "{value} != {expected}");
+        }
+    });
+    assert_eq!(driver.engine.poll().position(), anchor);
+}
+
+#[test]
 fn automation_monitor_holds_the_song_anchor_when_stopped_and_during_count_in() {
     for counting_in in [false, true] {
         let mut driver = automation_monitor_driver();

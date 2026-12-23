@@ -13,7 +13,7 @@ use crate::{
     messages::{Locale, effects as m},
     theme::{BODY_SIZE, MONO, Palette, palette, unit},
 };
-use foil_dsp::equalizer::{BANDS, Band, Placement, Shape, analog_db, response_db};
+use foil_dsp::equalizer::{BANDS, Band, Placement, Shape, Transfer, analog_db, response};
 use foil_project::session::{
     Command, DeviceId, Param,
     effects::{BuiltInEffect, EffectParameter},
@@ -200,14 +200,39 @@ struct Inputs {
     rate_hz: u32,
 }
 
+impl Inputs {
+    /// The input channels whose responses are drawn. Bands on single channels make one curve
+    /// untrue for the whole signal, and mixing Left/Right with Mid/Side leaves neither pair
+    /// enough on its own.
+    fn channels(&self) -> &'static [Placement] {
+        use Placement::{Left, Mid, Right, Side, Stereo};
+        let has = |pair: [Placement; 2]| {
+            self.bands
+                .iter()
+                .any(|response| pair.contains(&response.actual.placement))
+        };
+        match (has([Left, Right]), has([Mid, Side])) {
+            (false, false) => &[Stereo],
+            (true, false) => &[Left, Right],
+            (false, true) => &[Mid, Side],
+            (true, true) => &[Left, Right, Mid, Side],
+        }
+    }
+
+    fn has_reach(&self) -> bool {
+        self.bands.iter().any(|response| response.reach.is_some())
+    }
+}
+
 /// Decibels per pixel column, recomputed only when the inputs or the width change.
 #[derive(Default)]
 struct Curves {
     inputs: Inputs,
-    total: Vec<f32>,
+    /// One response for each of `Inputs::channels`, in that order.
+    total: [Vec<f32>; 4],
     selected: Vec<f32>,
-    /// The total with every dynamic band at the end of its range; empty without one.
-    reach: Vec<f32>,
+    /// The totals with every dynamic band at the end of its range; empty without one.
+    reach: [Vec<f32>; 4],
     /// The spectrum before and after the effect; empty when there is nothing to draw.
     input: Vec<f32>,
     output: Vec<f32>,
@@ -219,40 +244,46 @@ struct Curves {
 
 impl Curves {
     fn update(&mut self, inputs: Inputs, columns: usize) {
-        if self.inputs == inputs && self.total.len() == columns + 1 {
+        if self.inputs == inputs && self.total[0].len() == columns + 1 {
             return;
         }
-        self.total.clear();
-        self.total.resize(columns + 1, inputs.output_gain);
+        let channels = inputs.channels();
+        let has_reach = inputs.has_reach();
+        for curve in self.total.iter_mut().chain(&mut self.reach) {
+            curve.clear();
+        }
         self.selected.clear();
-        for response in &inputs.bands {
-            let selected = inputs.selected == Some(response.band);
-            for column in 0..=columns {
-                let hz = frequency_at(column as f64 / columns as f64);
-                let db = if response.linear {
-                    analog_db(&response.actual, hz)
+        for column in 0..=columns {
+            let hz = frequency_at(column as f64 / columns as f64);
+            let mut total = Transfer::IDENTITY;
+            let mut reached = Transfer::IDENTITY;
+            // The linear-phase filter runs ahead of the dynamic bands.
+            let linear = inputs.bands.iter().filter(|band| band.linear);
+            for band in linear.chain(inputs.bands.iter().filter(|band| !band.linear)) {
+                let actual = if band.linear {
+                    10f64.powf(analog_db(&band.actual, hz) / 20.).into()
                 } else {
-                    response_db(&response.actual, inputs.rate_hz, hz)
-                } as f32;
-                self.total[column] += db;
-                if selected {
-                    self.selected.push(db);
+                    response(&band.actual, inputs.rate_hz, hz)
+                };
+                if inputs.selected == Some(band.band) {
+                    self.selected
+                        .push((10. * actual.norm_sqr().max(1e-30).log10()) as f32);
+                }
+                total.then(band.actual.placement, actual);
+                if has_reach {
+                    let end = band
+                        .reach
+                        .map_or(actual, |reach| response(&reach, inputs.rate_hz, hz));
+                    reached.then(band.actual.placement, end);
                 }
             }
-        }
-        self.reach.clear();
-        for response in &inputs.bands {
-            let Some(reach) = &response.reach else {
-                continue;
-            };
-            if self.reach.is_empty() {
-                self.reach.extend_from_slice(&self.total);
-            }
-            for (column, total) in self.reach.iter_mut().enumerate() {
-                let hz = frequency_at(column as f64 / columns as f64);
-                *total += (response_db(reach, inputs.rate_hz, hz)
-                    - response_db(&response.actual, inputs.rate_hz, hz))
-                    as f32;
+            for (index, &channel) in channels.iter().enumerate() {
+                let db =
+                    |transfer: &Transfer| transfer.gain_db(channel) as f32 + inputs.output_gain;
+                self.total[index].push(db(&total));
+                if has_reach {
+                    self.reach[index].push(db(&reached));
+                }
             }
         }
         self.inputs = inputs;
@@ -322,7 +353,7 @@ impl EffectWindow {
         };
         if drag.previewed {
             self.app
-                .update(cx, |app, cx| app.preview_effect(drag.device, None, cx))
+                .update(cx, |app, cx| app.audition_effect(drag.device, None, cx))
                 .ok();
         }
         cx.notify();
@@ -344,10 +375,18 @@ impl EffectWindow {
             .ok();
         }
         if drag.previewed {
+            let view = cx.weak_entity();
             // After the edit, which runs deferred in the main window, or after its refusal.
             cx.defer(move |cx| {
-                app.update(cx, |app, cx| app.preview_effect(device, None, cx))
-                    .ok();
+                // A gesture that has previewed since owns the audition now.
+                let replaced = view.upgrade().is_some_and(|view| {
+                    let drag = view.read(cx).eq.graph.drag.as_ref();
+                    drag.is_some_and(|drag| drag.previewed)
+                });
+                if !replaced {
+                    app.update(cx, |app, cx| app.audition_effect(device, None, cx))
+                        .ok();
+                }
             });
         }
     }
@@ -364,7 +403,7 @@ impl EffectWindow {
         drag.previewed = true;
         self.app
             .update(cx, |app, cx| {
-                app.preview_effect(device, Some(&values), cx);
+                app.audition_effect(device, Some(values), cx);
             })
             .ok();
         cx.notify();
@@ -516,6 +555,13 @@ impl EffectWindow {
         {
             self.commit_graph(window, cx);
         }
+        // Keys act on the focused point, so focus follows the wheel as it does a press.
+        if let Some((focus, _)) = self.eq.graph.points.get(&band) {
+            focus.focus(window, cx);
+        }
+        if self.eq.selected != Some(band) {
+            self.select_band(band, window, cx);
+        }
         if !matches!(
             self.eq.graph.drag,
             Some(Drag {
@@ -533,7 +579,6 @@ impl EffectWindow {
             if let Some(drag) = &mut self.eq.graph.drag {
                 drag.gesture = gesture;
             } else {
-                self.select_band(band, window, cx);
                 self.eq.graph.drag = self.start_drag(band, gesture, cx);
             }
         }
@@ -818,6 +863,7 @@ impl EffectWindow {
             (&[][..], 0)
         };
 
+        let legend = response_legend(&inputs, locale, p);
         let view = cx.weak_entity();
         let bounds_cell = self.eq.graph.bounds.clone();
         let curves = self.eq.graph.curves.clone();
@@ -933,6 +979,7 @@ impl EffectWindow {
                         .child(text),
                 )
             })
+            .children(legend)
             .children(dots)
             .children(handle);
 
@@ -1147,8 +1194,80 @@ fn follow_pointer(view: WeakEntity<EffectWindow>, window: &mut Window) {
     });
 }
 
+/// Dash lengths that tell the channel responses apart, in the order of `Inputs::channels`.
+const DASHES: [&[f32]; 4] = [&[], &[8., 4.], &[2., 3.], &[8., 3., 2., 3.]];
+
+fn dashed_stroke(thickness: Pixels, dashes: &[f32]) -> PathBuilder {
+    let path = PathBuilder::stroke(thickness);
+    if dashes.is_empty() {
+        path
+    } else {
+        let mut lengths = [px(0.); 4];
+        for (length, &dash) in lengths.iter_mut().zip(dashes) {
+            *length = px(dash);
+        }
+        path.dash_array(&lengths[..dashes.len()])
+    }
+}
+
+/// Names each channel response by its line, once one curve no longer describes the signal.
+fn response_legend(
+    inputs: &Inputs,
+    locale: Locale,
+    p: Palette,
+) -> Option<impl IntoElement + use<>> {
+    let channels = inputs.channels();
+    if channels.len() == 1 {
+        return None;
+    }
+    let item = |dashes: &'static [f32], thickness: f32, color: Hsla, name: &'static str| {
+        let key = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let mut path = dashed_stroke(px(thickness), dashes);
+                let middle = bounds.center().y;
+                path.move_to(point(bounds.left(), middle));
+                path.line_to(point(bounds.right(), middle));
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color);
+                }
+            },
+        )
+        .w(unit(24.))
+        .h(unit(8.));
+        div().flex().items_center().gap_1().child(key).child(name)
+    };
+    let names = channels
+        .iter()
+        .map(|&channel| m::PLACEMENTS[channel as usize].in_locale(locale))
+        .collect::<Vec<_>>();
+    Some(
+        div()
+            .id("eq-response-legend")
+            .test_support()
+            .role(Role::Label)
+            .aria_label(m::CHANNEL_RESPONSES.in_locale(locale))
+            .aria_value(names.join(", "))
+            .absolute()
+            .bottom(unit(8.))
+            .right_0()
+            .flex()
+            .gap_2()
+            .text_color(p.secondary)
+            .children(
+                names
+                    .into_iter()
+                    .zip(DASHES)
+                    .map(|(name, dashes)| item(dashes, 2., p.text, name)),
+            )
+            .when(inputs.has_reach(), |legend| {
+                legend.child(item(&[], 1., p.faint, m::DYNAMIC_REACH.in_locale(locale)))
+            }),
+    )
+}
+
 /// Grid, the 0 dB line, the spectra, the masking marks, the selected band, the dynamic reach and
-/// the total response.
+/// the channel responses.
 fn paint_plot(
     bounds: Bounds<Pixels>,
     range: f32,
@@ -1235,19 +1354,20 @@ fn paint_plot(
             bounds.top() + height * (0.5 - db / (2. * range)),
         )
     };
-    let stroke = |values: &[f32], color: Hsla, thickness: Pixels, window: &mut Window| {
-        let Some(columns) = values.len().checked_sub(1).filter(|&columns| columns > 0) else {
-            return;
+    let stroke =
+        |values: &[f32], color: Hsla, thickness: Pixels, dashes: &[f32], window: &mut Window| {
+            let Some(columns) = values.len().checked_sub(1).filter(|&columns| columns > 0) else {
+                return;
+            };
+            let mut path = dashed_stroke(thickness, dashes);
+            path.move_to(at(0, columns, values[0]));
+            for (column, &db) in values.iter().enumerate().skip(1) {
+                path.line_to(at(column, columns, db));
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
         };
-        let mut path = PathBuilder::stroke(thickness);
-        path.move_to(at(0, columns, values[0]));
-        for (column, &db) in values.iter().enumerate().skip(1) {
-            path.line_to(at(column, columns, db));
-        }
-        if let Ok(path) = path.build() {
-            window.paint_path(path, color);
-        }
-    };
     if let Some(columns) = curves
         .selected
         .len()
@@ -1264,8 +1384,112 @@ fn paint_plot(
         if let Ok(area) = area.build() {
             window.paint_path(area, p.secondary.opacity(0.12));
         }
-        stroke(&curves.selected, p.secondary, line, window);
+        stroke(&curves.selected, p.secondary, line, &[], window);
     }
-    stroke(&curves.reach, p.faint, line, window);
-    stroke(&curves.total, p.text, px(2.), window);
+    for (values, dashes) in curves.reach.iter().zip(DASHES) {
+        stroke(values, p.faint, line, dashes, window);
+    }
+    for (values, dashes) in curves.total.iter().zip(DASHES) {
+        stroke(values, p.text, px(2.), dashes, window);
+    }
+}
+
+#[cfg(test)]
+mod curve_tests {
+    // A glob would bring in GPUI's `test` attribute, which expands `#[test]` into itself.
+    use super::{Band, Curves, Inputs, Placement, Response, Shape, frequency_at};
+
+    const RATE: u32 = 48_000;
+    /// The column of 1 kHz in a plot with this many.
+    const COLUMNS: usize = 300;
+    const CENTER: usize = 170;
+
+    fn response_at_center(placement: Placement, gain_db: f64, range_db: f64) -> Response {
+        let band = Band {
+            shape: Shape::Bell,
+            frequency: frequency_at(CENTER as f64 / COLUMNS as f64),
+            gain_db,
+            q: 1.,
+            sections: 1,
+            placement,
+        };
+        Response {
+            band: 0,
+            actual: band,
+            reach: (range_db != 0.).then_some(Band {
+                gain_db: gain_db + range_db,
+                ..band
+            }),
+            linear: false,
+        }
+    }
+
+    fn levels(bands: Vec<Response>) -> (&'static [Placement], Curves) {
+        let inputs = Inputs {
+            bands,
+            selected: None,
+            output_gain: 0.,
+            rate_hz: RATE,
+        };
+        let channels = inputs.channels();
+        let mut curves = Curves::default();
+        curves.update(inputs, COLUMNS);
+        (channels, curves)
+    }
+
+    fn assert_levels(curves: &[Vec<f32>; 4], expected: &[f64]) {
+        for (curve, &expected) in curves.iter().zip(expected) {
+            let db = f64::from(curve[CENTER]);
+            assert!((db - expected).abs() < 0.05, "{db} dB, not {expected}");
+        }
+    }
+
+    #[test]
+    fn opposite_single_channel_gains_are_not_summed_flat() {
+        use Placement::{Left, Mid, Right, Side};
+        for pair in [[Left, Right], [Mid, Side]] {
+            let (channels, curves) = levels(vec![
+                response_at_center(pair[0], 6., 0.),
+                response_at_center(pair[1], -6., 0.),
+            ]);
+            assert_eq!(channels, pair);
+            assert_levels(&curves.total, &[6., -6.]);
+            assert!(curves.reach.iter().all(Vec::is_empty));
+        }
+    }
+
+    #[test]
+    fn dynamic_reach_stays_on_its_channel() {
+        let (channels, curves) = levels(vec![response_at_center(Placement::Right, 3., -9.)]);
+        assert_eq!(channels, [Placement::Left, Placement::Right]);
+        assert_levels(&curves.total, &[0., 3.]);
+        assert_levels(&curves.reach, &[0., -6.]);
+    }
+
+    #[test]
+    fn mixed_placements_show_both_pairs() {
+        let (channels, curves) = levels(vec![
+            response_at_center(Placement::Left, 6., 0.),
+            response_at_center(Placement::Side, -60., 0.),
+        ]);
+        assert_eq!(channels.len(), 4);
+        // At the center the side cut averages what the left boost left into both outputs.
+        let left = 10f64.powf(6. / 20.);
+        let cut = 0.001;
+        let after = |l: f64, r: f64| {
+            let mid = (l + r) * 0.5;
+            let side = (l - r) * 0.5 * cut;
+            10. * ((mid + side).powi(2) + (mid - side).powi(2)).log10()
+        };
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        assert_levels(
+            &curves.total,
+            &[
+                after(left, 0.),
+                after(0., 1.),
+                after(left * half, half),
+                after(left * half, -half),
+            ],
+        );
+    }
 }

@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 
-/// Bounds how many values one plug-in can receive in an audio block.
+/// Bounds how many values one external plug-in can receive in an audio block. Built-in effects
+/// are bounded by their typed parameters instead.
 pub const MAX_DEVICE_CURVES: usize = 64;
 pub const MAX_PARAMETER_TEXT_BYTES: usize = 255;
 
@@ -516,8 +517,9 @@ impl Session {
                     if envelope.is_none() && **parameter != built_in.description()? {
                         return Err(EditError::Invalid);
                     }
-                }
-                if envelope.is_none() && self.device_curves(device).count() >= MAX_DEVICE_CURVES {
+                } else if envelope.is_none()
+                    && self.device_curves(device).count() >= MAX_DEVICE_CURVES
+                {
                     return Err(EditError::AutomationLimit(MAX_DEVICE_CURVES));
                 }
                 Some(Arc::clone(parameter))

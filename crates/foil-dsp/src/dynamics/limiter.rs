@@ -11,6 +11,10 @@ const KAISER_BETA: f64 = 6.0;
 /// The limiter aims this far below the ceiling to absorb what its detector misses.
 const MARGIN_DB: f32 = 0.1;
 const LOOKAHEAD_SECONDS: f64 = 0.002;
+/// Frames ahead of its input frame by which the attenuation for a lower ceiling is complete:
+/// the corner where the gain ramp ends rings between samples, and must do so while the old,
+/// higher ceiling is still in force. Below the detector's delay, at least `DELAY`.
+const SETTLE: usize = 8;
 
 /// Zeroth-order modified Bessel function of the first kind, by its power series.
 fn bessel_i0(x: f64) -> f64 {
@@ -80,13 +84,7 @@ impl TruePeak {
     pub fn process(&mut self, block: &[[f32; 2]]) -> f32 {
         let mut peak = 0_f32;
         for chunk in block.chunks(2 * BATCH) {
-            let mut peaks = [0.; 2 * BATCH];
-            for (side, history) in self.history.iter_mut().enumerate() {
-                for (dest, frame) in history[TAPS - 1..].iter_mut().zip(chunk) {
-                    *dest = frame[side];
-                }
-                Self::scan(&self.filters, history, chunk.len(), &mut peaks);
-            }
+            let peaks = self.peaks::<{ 2 * BATCH }>(chunk);
             peak = peaks[..chunk.len()].iter().copied().fold(peak, f32::max);
         }
         peak
@@ -96,11 +94,22 @@ impl TruePeak {
         self.history.fill([0.; TAPS - 1 + 2 * BATCH]);
     }
 
-    fn scan(
+    fn peaks<const N: usize>(&mut self, chunk: &[[f32; 2]]) -> [f32; N] {
+        let mut peaks = [0.; N];
+        for (side, history) in self.history.iter_mut().enumerate() {
+            for (dest, frame) in history[TAPS - 1..].iter_mut().zip(chunk) {
+                *dest = frame[side];
+            }
+            Self::scan(&self.filters, history, chunk.len(), &mut peaks);
+        }
+        peaks
+    }
+
+    fn scan<const N: usize>(
         filters: &[[f32; TAPS]; PHASES - 1],
         history: &mut [f32; TAPS - 1 + 2 * BATCH],
         used: usize,
-        peaks: &mut [f32; 2 * BATCH],
+        peaks: &mut [f32; N],
     ) {
         accumulate(peaks, history, filters);
         for (peak, &sample) in peaks.iter_mut().zip(&history[TAPS - 1 - DELAY..]) {
@@ -272,19 +281,46 @@ impl SlidingMinimum {
     }
 }
 
-/// Stereo-linked look-ahead limiter that holds true peaks under a ceiling.
-///
-/// Uses a 16x sidechain with additional headroom for energy near Nyquist.
-/// The signal itself receives only a linked gain and the compensated delay.
-pub struct Limiter {
-    rate_hz: u32,
-    gain: f32,
+/// Detector choice, fixed when the audio graph is prepared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimiterQuality {
+    /// 8× interpolation. Intersample peaks near Nyquist can exceed the ceiling.
+    Standard,
+    /// 16× interpolation with extra headroom near Nyquist.
+    HighQuality,
+}
+
+enum Detector {
+    Standard(Box<TruePeak>),
+    HighQuality(Box<PeakGuard>),
+}
+
+/// The ceiling an input frame was given.
+#[derive(Clone, Copy)]
+struct Limit {
     ceiling: f32,
     /// What the gain computer aims for: the ceiling less the margin.
     target: f32,
+}
+
+/// Stereo-linked look-ahead limiter. Both detector modes have the same latency.
+///
+/// Gain and ceiling belong to input frames: a value set before input frame `n` is processed
+/// reaches the output at frame `n + latency()`. The attenuation a lower ceiling needs is ramped
+/// in over the look-ahead and complete shortly before that; a higher ceiling lets the gain
+/// recover only from there. The release time acts on the gain computer at once.
+pub struct Limiter {
+    rate_hz: u32,
+    gain: f32,
+    /// The limit of the input frames from here on.
+    limit: Limit,
+    /// The limits of the frames in `delay`.
+    limits: Box<[Limit]>,
+    /// Whether any frame has been processed since the last reset.
+    started: bool,
     /// One-pole coefficient of the gain's recovery.
     release: f64,
-    detector: PeakGuard,
+    detector: Detector,
     minimum: SlidingMinimum,
     /// The gain after the release stage.
     held: f64,
@@ -296,21 +332,40 @@ pub struct Limiter {
     /// The signal waiting for its gain.
     delay: Box<[[f32; 2]]>,
     delay_position: usize,
+    /// Frames by which the detector's reading trails the input.
+    detector_delay: usize,
     /// Smallest gain since the last `take_reduction_db`.
     meter: f32,
 }
 
 impl Limiter {
     pub fn new(rate_hz: u32) -> Self {
+        Self::with_quality(rate_hz, LimiterQuality::HighQuality)
+    }
+
+    pub fn with_quality(rate_hz: u32, quality: LimiterQuality) -> Self {
         let latency =
             ((LOOKAHEAD_SECONDS * f64::from(rate_hz)).round() as usize).max(1) - 1 + DELAY;
-        let detector = PeakGuard::new(rate_hz, latency);
-        let lookahead = latency + 1 - detector.delay();
+        let (detector, delay) = match quality {
+            LimiterQuality::Standard => (Detector::Standard(Box::default()), DELAY),
+            LimiterQuality::HighQuality => {
+                let guard = Box::new(PeakGuard::new(rate_hz, latency));
+                let delay = guard.delay();
+                (Detector::HighQuality(guard), delay)
+            }
+        };
+        let lookahead = latency + 1 - delay;
+        let unlimited = Limit {
+            ceiling: 1.0,
+            target: 1.0,
+        };
         let mut limiter = Self {
             rate_hz,
             gain: 1.0,
-            ceiling: 1.0,
-            target: 1.0,
+            limit: unlimited,
+            limits: vec![unlimited; latency].into_boxed_slice(),
+            started: false,
+            detector_delay: delay,
             release: 0.0,
             detector,
             minimum: SlidingMinimum::new(lookahead),
@@ -334,13 +389,22 @@ impl Limiter {
     pub fn set(&mut self, gain_db: f32, ceiling_dbtp: f32, release_ms: f32) {
         let linear = |db: f32| 10.0f32.powf(db / 20.0);
         self.gain = linear(gain_db);
-        self.ceiling = linear(ceiling_dbtp);
-        self.target = linear(ceiling_dbtp - MARGIN_DB);
+        self.limit = Limit {
+            ceiling: linear(ceiling_dbtp),
+            target: linear(ceiling_dbtp - MARGIN_DB),
+        };
+        // The interpolator rings ahead of the first frame, which is under the same limit.
+        if !self.started {
+            self.limits.fill(self.limit);
+        }
         self.release = (-1000.0 / (f64::from(release_ms) * f64::from(self.rate_hz))).exp();
     }
 
     pub fn reset(&mut self) {
-        self.detector.reset();
+        match &mut self.detector {
+            Detector::Standard(detector) => detector.reset(),
+            Detector::HighQuality(detector) => detector.reset(),
+        }
         self.minimum.reset();
         self.held = 1.0;
         self.average.fill(1.0);
@@ -348,21 +412,30 @@ impl Limiter {
         self.sum = self.average.len() as f64;
         self.delay.fill([0.0; 2]);
         self.delay_position = 0;
+        self.limits.fill(self.limit);
+        self.started = false;
         self.meter = 1.0;
     }
 
     pub fn process(&mut self, block: &mut [[f32; 2]]) {
+        self.started |= !block.is_empty();
+        let latency = self.delay.len();
         for chunk in block.chunks_mut(BATCH) {
             for sample in chunk.iter_mut().flatten() {
                 *sample *= self.gain;
             }
-            let peaks = self.detector.peaks(chunk);
+            let peaks = match &mut self.detector {
+                Detector::Standard(detector) => detector.peaks::<BATCH>(chunk),
+                Detector::HighQuality(detector) => detector.peaks(chunk),
+            };
             for (frame, peak) in chunk.iter_mut().zip(peaks) {
-                let wanted = if peak > self.target {
-                    self.target / peak
-                } else {
-                    1.0
-                };
+                // The reading is of the frame `detector_delay` behind this one, so it is held
+                // to that frame's limit, or to a lower one that follows closely.
+                let read = self.delay_position + latency - self.detector_delay;
+                let target = self.limits[read % latency]
+                    .target
+                    .min(self.limits[(read + SETTLE) % latency].target);
+                let wanted = if peak > target { target / peak } else { 1.0 };
                 let lowest = f64::from(self.minimum.push(wanted));
                 self.held = if lowest < self.held {
                     lowest
@@ -377,8 +450,10 @@ impl Limiter {
                 self.meter = self.meter.min(gain);
 
                 let delayed = std::mem::replace(&mut self.delay[self.delay_position], *frame);
-                self.delay_position = (self.delay_position + 1) % self.delay.len();
-                *frame = delayed.map(|sample| (sample * gain).clamp(-self.ceiling, self.ceiling));
+                let ceiling =
+                    std::mem::replace(&mut self.limits[self.delay_position], self.limit).ceiling;
+                self.delay_position = (self.delay_position + 1) % latency;
+                *frame = delayed.map(|sample| (sample * gain).clamp(-ceiling, ceiling));
             }
         }
     }

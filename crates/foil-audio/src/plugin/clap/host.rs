@@ -23,7 +23,9 @@ use winit::{
 use super::{
     super::{
         Block, ChainConfig, InstrumentEvent, ParameterEvent, SettingsWire, Transport, UnitInfo,
-        decode_state, encode_state, loopback,
+        decode_state, encode_state,
+        library::{FileUnit, HostScan},
+        loopback,
         process::PROTOCOL_VERSION,
         protocol::{
             MAX_MIDI_EVENTS,
@@ -31,7 +33,6 @@ use super::{
         },
         stream::Stream,
     },
-    ClapUnit, HostScan,
     unit::{self, Renderer, Signals, Stopped, Unit},
     window::Edits,
 };
@@ -228,7 +229,7 @@ fn greet(pcm: &Stream) -> io::Result<()> {
 #[derive(Deserialize)]
 struct Preparation {
     config: ChainConfig,
-    units: Vec<ClapUnit>,
+    units: Vec<FileUnit>,
 }
 
 struct Chain {

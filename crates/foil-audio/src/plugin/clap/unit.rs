@@ -60,9 +60,9 @@ use foil_registry::plugins::PluginRecord;
 use super::{
     super::{
         Block, ChainConfig, InstrumentEvent, ParameterEvent, ParameterInfo, Transport, UnitInfo,
+        library::FileUnit,
         protocol::{MAX_MIDI_EVENTS, MAX_PARAMETER_EVENTS},
     },
-    ClapUnit,
     host::{Failure, MainThread},
     window::{Capture, Editor, Edits, Panel},
 };
@@ -377,7 +377,7 @@ pub(super) struct Unit {
 impl Unit {
     /// Creates, restores and activates a plug-in. The renderer belongs on the audio thread.
     pub fn new(
-        spec: &ClapUnit,
+        spec: &FileUnit,
         state: &[u8],
         config: ChainConfig,
         index: usize,

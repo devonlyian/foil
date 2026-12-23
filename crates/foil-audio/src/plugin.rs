@@ -9,18 +9,19 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 
 mod clap;
+mod library;
 mod loopback;
 mod process;
 mod protocol;
 mod stream;
 
-use clap::ClapUnit;
-pub use clap::{
-    BundleProblem, Catalogue, PluginKind, ScanMode, catalogue, configure_cache, run_clap_host,
-    supported,
+pub use clap::run_clap_host;
+pub use library::{
+    BundleProblem, Catalogue, PluginKind, ScanMode, catalogue, configure_cache, supported,
 };
+use library::{FileFormat, FileUnit};
 #[cfg(feature = "test-support")]
-pub use clap::{scan_count_for_test, set_test_search_paths};
+pub use library::{scan_count_for_test, set_test_search_paths};
 #[cfg(feature = "test-support")]
 pub use process::set_test_host_executable;
 pub use process::{Cancellation, run_host};
@@ -128,8 +129,8 @@ impl UnitSpec {
                 driven,
             },
             PluginKey::Clap { id, instrument, .. } => {
-                let path = clap::locate(id, cancel)?;
-                UnitWire::Clap(ClapUnit {
+                let path = library::locate(FileFormat::Clap, id, cancel)?;
+                UnitWire::File(FileUnit {
                     path: path
                         .into_os_string()
                         .into_string()
@@ -170,7 +171,7 @@ enum UnitWire {
         settings: SettingsWire,
         driven: Vec<u64>,
     },
-    Clap(ClapUnit),
+    File(FileUnit),
 }
 
 fn encode_state(bytes: &[u8]) -> Result<String, Error> {

@@ -226,6 +226,11 @@ impl ProviderRegistry {
         })))
     }
 
+    /// The vault these connections use, for other secrets Foil owns. Its calls block.
+    pub fn credential_store(&self) -> Arc<dyn CredentialStore> {
+        self.0.core.credentials.shared_store()
+    }
+
     /// Observe OS credential-store prompts without requesting credentials.
     pub fn keychain_wait(&self) -> Option<KeychainWait> {
         self.0.core.credentials.store().keychain_wait()

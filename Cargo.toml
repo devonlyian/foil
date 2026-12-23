@@ -49,6 +49,12 @@ tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "
 tokio-util = { version = "0.7", features = ["rt"] }
 url = "2.5.9"
 
+# Local MCP server
+rmcp = { version = "3.17", default-features = false, features = ["server", "transport-streamable-http-server"] }
+hyper = { version = "1.13", features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+http-body-util = "0.1.5"
+
 # Storage & security
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "zeroize"] }
 dirs = "7.0.0"

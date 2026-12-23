@@ -114,13 +114,30 @@ impl Compressor {
     }
 
     pub fn process(&mut self, block: &mut [[f32; 2]]) {
+        self.run(block, None);
+    }
+
+    /// [`Self::process`], with the detector hearing `detector` in place of `block`.
+    ///
+    /// # Panics
+    ///
+    /// If `detector` and `block` differ in length.
+    pub fn process_with_detector(&mut self, block: &mut [[f32; 2]], detector: &[[f32; 2]]) {
+        assert_eq!(block.len(), detector.len());
+        self.run(block, Some(detector));
+    }
+
+    fn run(&mut self, block: &mut [[f32; 2]], mut side: Option<&[[f32; 2]]>) {
         let settings = self.settings;
         let (attack, release) = (f64::from(self.attack), f64::from(self.release));
         let mix = settings.mix_percent / 100.0;
         let mut detector = [[0.0; 2]; CONTROL_FRAMES];
         for chunk in block.chunks_mut(CONTROL_FRAMES) {
             let detector = &mut detector[..chunk.len()];
-            detector.copy_from_slice(chunk);
+            detector.copy_from_slice(match &mut side {
+                Some(side) => side.split_off(..chunk.len()).expect("lengths match"),
+                None => chunk,
+            });
             self.low_cut.process(detector);
             for (frame, &[left, right]) in chunk.iter_mut().zip(detector.iter()) {
                 // The floor keeps silence finite; it is far below any threshold.

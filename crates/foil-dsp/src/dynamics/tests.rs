@@ -56,6 +56,45 @@ fn steady_reduction_follows_the_soft_knee_curve() {
 }
 
 #[test]
+fn a_separate_detector_drives_the_gain() {
+    let settings = CompressorSettings {
+        threshold_db: -30.0,
+        ratio: 4.0,
+        attack_ms: 1.0,
+        low_cut_hz: 80.0,
+        ..CompressorSettings::default()
+    };
+    let input = sine(440.0, 0.1, 4_096);
+
+    let mut own = input.clone();
+    compressor(settings).process(&mut own);
+    let mut same = input.clone();
+    compressor(settings).process_with_detector(&mut same, &input);
+    assert_eq!(own, same);
+
+    let mut untouched = input.clone();
+    compressor(settings).process_with_detector(&mut untouched, &vec![[0.0; 2]; input.len()]);
+    assert_eq!(untouched, input);
+
+    let key = sine(1_000.0, 0.9, input.len());
+    let render = |frames: usize| {
+        let mut compressor = compressor(settings);
+        let mut out = input.clone();
+        for (block, key) in out.chunks_mut(frames).zip(key.chunks(frames)) {
+            compressor.process_with_detector(block, key);
+        }
+        out
+    };
+    let whole = render(input.len());
+    assert!(whole[2_000..].iter().all(|frame| frame[0].abs() < 0.03));
+    for frames in [1, 7, 32, 256] {
+        for (split, whole) in render(frames).iter().zip(&whole) {
+            assert!((split[0] - whole[0]).abs() < 1e-6, "{frames}-frame blocks");
+        }
+    }
+}
+
+#[test]
 fn attack_and_release_reach_63_percent_on_time() {
     for attack_ms in [1.0_f32, 10.0, 100.0] {
         let settings = CompressorSettings {

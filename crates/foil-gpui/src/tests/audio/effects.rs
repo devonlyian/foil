@@ -1,4 +1,5 @@
 mod parameters;
+mod window;
 
 use super::*;
 use foil_audio::{AudioError, EffectFailureKind, PluginEditorState, plugin};

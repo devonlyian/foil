@@ -10,7 +10,7 @@ use foil_audio::{
     OutputChoice, PlaybackState,
 };
 use foil_project::{
-    session::{ChannelId, DeviceId, Param, Session},
+    session::{ChannelId, DeviceId, Param, Session, effects::EffectParameter},
     time::Time,
 };
 use gpui_kit::{
@@ -386,6 +386,22 @@ impl FoilApp {
                     }
                 })
                 .detach();
+        }
+    }
+
+    pub(crate) fn preview_effect(
+        &mut self,
+        device: DeviceId,
+        values: Option<&[(EffectParameter, f32)]>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(audio) = &mut self.audio
+            && audio.project_ready
+            && let Some(engine) = &mut audio.engine
+            && let Err(error) = engine.preview_effect(&self.session, device, values)
+        {
+            audio.record(Err(error));
+            cx.notify();
         }
     }
 

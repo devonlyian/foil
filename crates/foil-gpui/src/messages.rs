@@ -5,6 +5,7 @@ pub(crate) mod clip_edit;
 pub(crate) mod comparison;
 pub(crate) mod connections;
 pub(crate) mod editor;
+pub(crate) mod effects;
 pub(crate) mod extensions;
 pub(crate) mod external;
 pub(crate) mod history;
@@ -384,6 +385,7 @@ pub(crate) fn translatable() -> impl Iterator<Item = Message> {
         crate::comparison::CHANGES_CATALOG,
         crate::output::EFFECTS_CATALOG,
         editor::CATALOG,
+        effects::CATALOG,
         extensions::CATALOG,
         history::CATALOG,
         import::CATALOG,

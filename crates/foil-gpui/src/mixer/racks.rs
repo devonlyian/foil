@@ -361,11 +361,7 @@ impl FoilApp {
             .instrument_device()
             .filter(|&device| self.plugin_supported(device));
         let (editor, presets, retry) = if let Some(device) = device {
-            let open = self
-                .audio
-                .as_ref()
-                .is_some_and(|audio| audio.plugin_editor_open(device));
-            let editor = if open {
+            let editor = if self.editor_open(device) {
                 (m::CLOSE_EDITOR, CloseEditor(device))
             } else {
                 (m::OPEN_EDITOR, OpenEditor(device))
@@ -625,17 +621,14 @@ impl FoilApp {
                 let open = view.clone();
                 menu = menu.item(
                     PopupMenuItem::new(m::OPEN_EDITOR.text(cx))
-                        .disabled(bypassed)
+                        // A built-in effect's window can re-enable it.
+                        .disabled(bypassed && !built_in)
                         .on_click(move |_, _, cx| {
                             open.update(cx, |app, cx| app.open_plugin_editor(device, cx))
                                 .ok();
                         }),
                 );
-                if app
-                    .audio
-                    .as_ref()
-                    .is_some_and(|audio| audio.plugin_editor_open(device))
-                {
+                if app.editor_open(device) {
                     let close = view.clone();
                     menu = menu.item(PopupMenuItem::new(m::CLOSE_EDITOR.text(cx)).on_click(
                         move |_, window, cx| {

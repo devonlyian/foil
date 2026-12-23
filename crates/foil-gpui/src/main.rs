@@ -8,6 +8,7 @@ mod comparison;
 mod connections;
 mod document;
 mod editor;
+mod effects;
 mod external;
 mod import;
 mod layout;
@@ -82,6 +83,7 @@ fn initialize(cx: &mut App) -> anyhow::Result<()> {
     preferences::Preferences::initialize(cx);
     theme::fonts(cx)?;
     arrange::bind_keys(cx);
+    effects::bind_keys(cx);
     Ok(())
 }
 fn main() {

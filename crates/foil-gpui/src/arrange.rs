@@ -14,6 +14,7 @@ use crate::{
         piano::{PianoState, ToggleKeyboardPerformance},
         takes::{ShowTakes, TakesState},
     },
+    effects::OpenEffect,
     external::ExternalTools,
     import::{AddToTrack, ImportMidi, ImportState, ImportWav},
     layout::{
@@ -39,7 +40,8 @@ use foil_project::{
     history::Edit as ProjectEdit,
     session::editing::Selection,
     session::{
-        BRANCH, ChangeId, ChannelId, Clip, ClipId, Command, SONG, Session, versions::BranchId,
+        BRANCH, ChangeId, ChannelId, Clip, ClipId, Command, DeviceId, SONG, Session,
+        versions::BranchId,
     },
     time::{TempoMap, Time},
 };
@@ -268,6 +270,12 @@ pub(crate) struct FoilApp {
     pub(crate) waveforms: Option<Waveforms>,
     pub(crate) document: DocumentState,
     _closed: Option<Subscription>,
+    /// The main window. Commands from other windows run here.
+    pub(crate) window: AnyWindowHandle,
+    pub(crate) effect_windows: Vec<OpenEffect>,
+    /// Devices whose effect window is being made.
+    pub(crate) opening_effects: Vec<DeviceId>,
+    _effect_closed: Subscription,
     demo_window: Option<Task<()>>,
     pub selected: ChannelId,
     pub last_clips: BTreeMap<ChannelId, ClipId>,
@@ -342,6 +350,11 @@ impl FoilApp {
                 }
             }))
         };
+        let view = cx.weak_entity();
+        let effect_closed = cx.on_window_closed(move |cx, closed| {
+            view.update(cx, |app, cx| app.window_closed(closed, cx))
+                .ok();
+        });
         let (width, height) = window_units(window);
         let initial = panels.layout(width, height);
         let wide = initial.wide_axis;
@@ -422,6 +435,10 @@ impl FoilApp {
             waveforms: (!demo).then(|| Waveforms::new(window, cx)),
             document: DocumentState::new(cx),
             _closed: closed,
+            window: window.window_handle(),
+            effect_windows: Vec::new(),
+            opening_effects: Vec::new(),
+            _effect_closed: effect_closed,
             demo_window: None,
             session,
             selected: if demo {
@@ -654,6 +671,7 @@ impl FoilApp {
         self.sync_adjustments(window, cx);
         self.resize_timeline(window);
         self.refresh_waveforms(window);
+        self.reconcile_effect_windows(cx);
     }
 
     fn open_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -776,6 +794,18 @@ impl FoilApp {
         self.select_channel(channel, window, cx);
     }
     pub fn execute(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        // What follows an edit uses the main window's layout and focus.
+        if window.window_handle() != self.window {
+            let main = self.window;
+            let app = cx.entity();
+            cx.defer(move |cx| {
+                main.update(cx, |_, window, cx| {
+                    app.update(cx, |app, cx| app.execute(command, window, cx))
+                })
+                .ok();
+            });
+            return;
+        }
         if self.version_pending()
             || self.version_dialog_open()
             || self.refuse_during_recording(cx)
@@ -1095,6 +1125,7 @@ impl FoilApp {
         if let Some(waveforms) = &mut self.waveforms {
             waveforms.reconcile(&self.session);
         }
+        self.reconcile_effect_windows(cx);
         lost_channel
     }
 
@@ -1148,7 +1179,12 @@ impl FoilApp {
             || self.version_composing(cx)
             || self.parameter_picker_composing(cx)
     }
-    fn navigate_history(&mut self, cmd: Command, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn navigate_history(
+        &mut self,
+        cmd: Command,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.typing(w, cx) || self.composing(cx) || self.audio_modal() || self.replacing() {
             cx.propagate();
             return;

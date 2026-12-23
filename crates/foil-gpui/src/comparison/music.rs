@@ -612,26 +612,26 @@ impl FoilApp {
 
     fn listen_blocked(&self) -> Option<Message> {
         if self.recording_busy() || self.recording_permission_pending() || self.recording_modal() {
-            Some(copy::RECORDING)
+            Some(copy::LISTEN_WHILE_RECORDING)
         } else if self.audio_modal() {
-            Some(copy::OUTPUT)
+            Some(copy::LISTEN_WHILE_OUTPUT_CHANGES)
         } else if self
             .audio
             .as_ref()
             .is_some_and(|audio| audio.status.panic_latched)
         {
-            Some(copy::PANIC)
+            Some(copy::LISTEN_AFTER_PANIC)
         } else if self
             .audio
             .as_ref()
             .is_some_and(|audio| audio.status.monitoring)
         {
-            Some(copy::MONITORING)
+            Some(copy::LISTEN_WHILE_MONITORING)
         } else if self
             .midi_route()
             .is_some_and(|route| self.midi_monitored(route.track))
         {
-            Some(copy::MIDI)
+            Some(copy::LISTEN_WHILE_MIDI_INPUT)
         } else if self
             .comparison
             .audition
@@ -1223,8 +1223,8 @@ impl FoilApp {
                 .child(
                     row().gap_2().items_start().children(
                         [
-                            (copy::ORIGINAL, report.original),
-                            (copy::ADJUSTED, report.adjusted),
+                            (copy::ORIGINAL_MEASUREMENT, report.original),
+                            (copy::ADJUSTED_MEASUREMENT, report.adjusted),
                         ]
                         .map(|(heading, measurements)| {
                             column()

@@ -343,8 +343,17 @@ pub fn device_result(device: &str, channel: &str) -> String {
 pub(crate) fn translatable() -> impl Iterator<Item = Message> {
     [
         CATALOG,
+        crate::comparison::CHANGES_CATALOG,
+        adjustment::CATALOG,
         browser::CATALOG,
+        clip_edit::CATALOG,
+        comparison::CATALOG,
         editor::CATALOG,
+        history::CATALOG,
+        import::CATALOG,
+        midi_file::CATALOG,
+        preferences::CATALOG,
+        project::CATALOG,
         takes::CATALOG,
         timeline::CATALOG,
         transport::CATALOG,

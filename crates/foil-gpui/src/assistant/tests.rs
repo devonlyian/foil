@@ -31,6 +31,8 @@ use crate::{
     tests::open_mode,
 };
 
+mod external;
+
 const SHORT: Duration = Duration::from_secs(2);
 const AGENT: usize = foil_ai::tools::PermissionMode::Agent as usize;
 

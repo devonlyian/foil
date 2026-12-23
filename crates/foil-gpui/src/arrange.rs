@@ -14,6 +14,7 @@ use crate::{
         piano::{PianoState, ToggleKeyboardPerformance},
         takes::{ShowTakes, TakesState},
     },
+    external::ExternalTools,
     import::{AddToTrack, ImportMidi, ImportState, ImportWav},
     layout::{
         Dock, GROUP_HEIGHT, GUTTER, Layout, PANEL_HEADER_HEIGHT, Panels, RULER_HEIGHT, SIDE_GUTTER,
@@ -280,6 +281,7 @@ pub(crate) struct FoilApp {
     _focus_lost: Subscription,
     pub(crate) settings: SettingsWindow,
     pub(crate) assistant: AssistantState,
+    pub(crate) external: ExternalTools,
     pub draft: Entity<InputState>,
     pub browser: BrowserState,
     pub focus: FocusHandle,
@@ -406,6 +408,7 @@ impl FoilApp {
             mixer: Mixer::new(window, cx),
             comparison: Comparison::new(window, cx),
             assistant: AssistantState::new(&session, 0, window, cx),
+            external: ExternalTools::new(cx),
             located: None,
             previous_location: None,
             branch_locations: BTreeMap::new(),

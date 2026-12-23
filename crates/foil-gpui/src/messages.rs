@@ -6,6 +6,7 @@ pub(crate) mod comparison;
 pub(crate) mod connections;
 pub(crate) mod editor;
 pub(crate) mod extensions;
+pub(crate) mod external;
 pub(crate) mod history;
 pub(crate) mod import;
 pub(crate) mod midi_file;
@@ -305,6 +306,15 @@ impl Notice {
     pub(crate) fn detail(message: Message, detail: impl std::fmt::Display) -> Self {
         let detail = format!("{detail:#}");
         Self::formatted(move |locale| format!("{}\n{detail}", message.in_locale(locale)))
+    }
+
+    /// Whether both came from the same event, not just the same wording.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Static(a), Self::Static(b)) => a == b,
+            (Self::Formatted(a), Self::Formatted(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 
     pub(crate) fn is(&self, message: Message) -> bool {

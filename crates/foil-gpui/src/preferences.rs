@@ -9,12 +9,13 @@ use foil_ai::provider::{ConnectionId, ConnectionProfile, PublishProfiles, Settin
 use foil_registry::packs::Colors;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::{
     arrange::FoilApp,
     connections::{ConnectionSelector, ConnectionService},
     import::RequestFocus,
-    messages::{self, Locale, Message, output, preferences as m, project, recording},
+    messages::{self, Locale, Message, Notice, output, preferences as m, project, recording},
     theme,
 };
 
@@ -89,8 +90,23 @@ struct SettingsFile {
     dark: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     connections: Option<ConnectionSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external: Option<ExternalSettings>,
     #[serde(default, rename = "codex_executable", skip_serializing)]
     _legacy_codex_executable: Option<serde::de::IgnoredAny>,
+}
+
+/// Access for other apps on this computer. Permissions stay here rather than in projects, so
+/// opening someone else's project never brings one along.
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExternalSettings {
+    pub(crate) enabled: bool,
+    pub(crate) port: Option<u16>,
+    /// Identifies the access token in the credential store.
+    pub(crate) credential: ConnectionId,
+    /// Projects that accept edit proposals, oldest first.
+    pub(crate) projects: Vec<Uuid>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -109,6 +125,7 @@ impl Default for SettingsFile {
             light: LIGHT_SLOT.into(),
             dark: DARK_SLOT.into(),
             connections: None,
+            external: None,
             _legacy_codex_executable: None,
         }
     }
@@ -124,7 +141,7 @@ impl SettingsFile {
 
 const LIGHT_SLOT: &str = "light";
 const DARK_SLOT: &str = "dark";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 
 /// The pack theme in a slot, or `None` for the slot's built-in theme.
 fn pack_theme(slot: &str, built_in: &str) -> Option<String> {
@@ -170,9 +187,10 @@ fn read_settings(path: &Path) -> Result<SettingsFile, Problem> {
     })?;
     match wire.version {
         1..=3 if wire.uses_packs() => Err(Problem::Invalid),
+        1..=4 if wire.external.is_some() => Err(Problem::Invalid),
         1 if wire.connections.is_none() && wire._legacy_codex_executable.is_none() => Ok(wire),
         2 | 3 => Ok(wire),
-        VERSION
+        4 | VERSION
             if (wire.light == LIGHT_SLOT || wire.light.contains('/'))
                 && (wire.dark == DARK_SLOT || wire.dark.contains('/')) =>
         {
@@ -196,6 +214,14 @@ impl SettingsWriter {
             file.light = settings.light.unwrap_or_else(|| LIGHT_SLOT.into());
             file.dark = settings.dark.unwrap_or_else(|| DARK_SLOT.into());
         })
+    }
+
+    pub(crate) fn external(&self, settings: &ExternalSettings) -> Result<(), Notice> {
+        self.write(|file| file.external = Some(settings.clone()))
+            .map_err(|problem| {
+                let path = self.path.clone();
+                Notice::formatted(move |locale| problem.label(path.as_deref(), locale))
+            })
     }
 
     pub(crate) fn connections(
@@ -285,6 +311,7 @@ pub(crate) struct Preferences {
     packs: packs::Packs,
     connections: ConnectionService,
     connection_generation: u64,
+    external: ExternalSettings,
     system_locale: Locale,
     locale: Locale,
     appearance: WindowAppearance,
@@ -324,6 +351,7 @@ impl Preferences {
         Self {
             writer,
             connections,
+            external: file.external.unwrap_or_default(),
             system_locale: Locale::system(system_tag),
             saved: Settings {
                 language: file.language,
@@ -461,6 +489,15 @@ impl Preferences {
         cx.global::<Self>().connections.clone()
     }
 
+    /// As saved when the app started. The window keeps the current settings.
+    pub(crate) fn external(cx: &App) -> ExternalSettings {
+        cx.global::<Self>().external.clone()
+    }
+
+    pub(crate) fn writer(cx: &App) -> SettingsWriter {
+        cx.global::<Self>().writer.clone()
+    }
+
     pub(crate) fn connection_changed(cx: &mut App) {
         cx.global_mut::<Self>().connection_generation += 1;
     }
@@ -514,6 +551,7 @@ enum AudioTab {
 enum Subpage {
     Connections(Entity<ConnectionSelector>),
     Extensions(packs::ExtensionsPage),
+    External,
 }
 
 pub(crate) struct SettingsWindow {
@@ -521,6 +559,7 @@ pub(crate) struct SettingsWindow {
     subpage: Option<Subpage>,
     connections_trigger: FocusHandle,
     extensions_trigger: FocusHandle,
+    external_trigger: FocusHandle,
     pub(crate) trap: FocusHandle,
     pub(crate) trigger: FocusHandle,
     locale: Locale,
@@ -537,6 +576,7 @@ impl SettingsWindow {
             subpage: None,
             connections_trigger: cx.focus_handle().tab_stop(true),
             extensions_trigger: cx.focus_handle().tab_stop(true),
+            external_trigger: cx.focus_handle().tab_stop(true),
             trap: cx.focus_handle(),
             trigger: cx.focus_handle().tab_stop(true),
             locale: Locale::get(cx),
@@ -795,10 +835,18 @@ impl FoilApp {
         cx.notify();
     }
 
+    fn open_external(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.external.opened();
+        self.settings.subpage = Some(Subpage::External);
+        self.settings.trap.focus(window, cx);
+        cx.notify();
+    }
+
     fn back_from_subpage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let trigger = match self.settings.subpage.take() {
             Some(Subpage::Connections(_)) => &self.settings.connections_trigger,
             Some(Subpage::Extensions(_)) => &self.settings.extensions_trigger,
+            Some(Subpage::External) => &self.settings.external_trigger,
             None => return,
         };
         trigger.focus(window, cx);
@@ -816,6 +864,7 @@ impl FoilApp {
                 view.update(cx, |selector, cx| selector.dismiss(window, cx))
             }
             Some(Subpage::Extensions(page)) => page.cancel(window, cx),
+            Some(Subpage::External) => false,
             None => return self.close_preferences(window, cx),
         };
         if handled {

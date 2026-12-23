@@ -18,7 +18,7 @@ use foil_project::{
 };
 use gpui_kit::{Context, SharedString, Window};
 
-use super::{Publishing, Route, proposal_error, tools_ids};
+use super::{Authority, Publishing, Route, proposal_error, tools_ids};
 use crate::{
     arrange::FoilApp,
     comparison::ComparisonInput,
@@ -141,7 +141,9 @@ impl PendingReview {
         self.proposal.scope().request().revision() != revision || self.conflicts().next().is_some()
     }
     pub(super) fn can_follow(&self, revision: u64) -> bool {
-        !self.checked.is_empty() && !self.stale(revision)
+        matches!(self.route.authority, Authority::Model { .. })
+            && !self.checked.is_empty()
+            && !self.stale(revision)
     }
     pub(super) fn stats(&self) -> Option<&[NoteStats; 2]> {
         self.preview.as_ref().map(|preview| &preview.notes)
@@ -156,6 +158,10 @@ impl PendingReview {
         }
         self.revoked = true;
         true
+    }
+    /// The external tool that sent this proposal.
+    pub(super) fn client(&self) -> Option<&str> {
+        matches!(self.route.authority, Authority::External(_)).then(|| self.route.author.author())
     }
     pub(super) fn explanation(&self) -> &SharedString {
         &self.explanation

@@ -182,6 +182,9 @@ typedef struct {
 typedef struct {
     float *planes[2][2];
     float *input[2];
+    // The sidechain of a keyed chain, and the width of the side bus of the unit being rendered.
+    float *side[2];
+    uint32_t sideChannels;
     // Parameter values for the block being rendered, as read_parameters checked them.
     const uint8_t *values;
     uint32_t valueCount;
@@ -261,12 +264,6 @@ static void install_context(AUAudioUnit *unit, RenderContext *context) {
     };
 }
 
-static NSDictionary *timing(AUAudioUnit *unit) {
-    double latency = unit.latency, tail = unit.tailTime;
-    if (!isfinite(latency) || latency < 0 || !isfinite(tail) || tail < 0) return nil;
-    return @{@"latency_seconds": @(latency), @"tail_seconds": @(tail)};
-}
-
 static NSDictionary *read_state_bytes(NSData *bytes) {
     if (bytes.length < 8 || bytes.length > StateLimit || memcmp(bytes.bytes, "bplist00", 8)) return nil;
     id value = [NSPropertyListSerialization propertyListWithData:bytes options:NSPropertyListImmutable format:NULL error:nil];
@@ -330,6 +327,12 @@ typedef enum { InstrumentUnused, InstrumentRendering, InstrumentPresets } Instru
 // What the driven parameters are without the values from the blocks. Main thread only.
 @property(nonatomic) NSMutableDictionary<NSNumber *, NSNumber *> *own;
 @property(nonatomic) BOOL instrument;
+// The chain brings a sidechain for this unit.
+@property(nonatomic) BOOL keyed;
+// The second input bus is one that a sidechain can feed.
+@property(nonatomic) BOOL hasSidechain;
+// The width of that bus while it is enabled, or 0.
+@property(nonatomic) UInt32 sideChannels;
 // The render and editor sockets race to claim a previously unused instrument.
 @property(nonatomic) InstrumentUsage instrumentUsage;
 @property(nonatomic) NSUInteger index;
@@ -388,6 +391,12 @@ typedef enum { InstrumentUnused, InstrumentRendering, InstrumentPresets } Instru
     unit.snapshotError = [unit capture];
 }
 @end
+
+static NSDictionary *timing(FoilUnit *unit) {
+    double latency = unit.audio.latency, tail = unit.audio.tailTime;
+    if (!isfinite(latency) || latency < 0 || !isfinite(tail) || tail < 0) return nil;
+    return @{@"latency_seconds": @(latency), @"tail_seconds": @(tail), @"sidechain": @(unit.hasSidechain)};
+}
 
 static BOOL writable(AUParameter *parameter) {
     return (parameter.flags & kAudioUnitParameterFlag_IsWritable) != 0 && parameter.minValue < parameter.maxValue;
@@ -653,7 +662,7 @@ static NSArray *parameters(AUAudioUnit *unit) {
         return nil;
     }
     NSData *bytes = state_bytes(state);
-    NSDictionary *info = timing(self.audio);
+    NSDictionary *info = timing(self);
     if (!bytes || !info) return unit_failure(@"Could not capture Audio Unit document state or timing", self.index);
     FoilEvents *events = self.events;
     @synchronized (events) {
@@ -791,15 +800,17 @@ static NSArray *parameters(AUAudioUnit *unit) {
 }
 @end
 
-static BOOL format_matches(AUAudioUnitBus *bus, AVAudioFormat *format) {
+static BOOL format_matches(AUAudioUnitBus *bus, AVAudioFormat *format, UInt32 channels) {
     AVAudioFormat *actual = bus.format;
-    return actual.channelCount == 2 && actual.sampleRate == format.sampleRate &&
+    return actual.channelCount == channels && actual.sampleRate == format.sampleRate &&
            actual.commonFormat == AVAudioPCMFormatFloat32 && !actual.interleaved;
 }
 
-static BOOL stereo_busses_match(AUAudioUnitBusArray *busses, AVAudioFormat *format) {
-    if (!busses.count || !format_matches(busses[0], format)) return NO;
-    for (NSUInteger i = 1; i < busses.count; ++i) if (busses[i].enabled) return NO;
+// The main bus is stereo. The second one is enabled only if a sidechain feeds it.
+static BOOL stereo_busses_match(AUAudioUnitBusArray *busses, AVAudioFormat *format, UInt32 sideChannels) {
+    if (!busses.count || !format_matches(busses[0], format, 2)) return NO;
+    if (sideChannels && (busses.count < 2 || !busses[1].enabled || !format_matches(busses[1], format, sideChannels))) return NO;
+    for (NSUInteger i = sideChannels ? 2 : 1; i < busses.count; ++i) if (busses[i].enabled) return NO;
     return YES;
 }
 
@@ -814,9 +825,9 @@ static BOOL render_format_matches(FoilUnit *unit) {
     if (!audio.renderResourcesAllocated || audio.maximumFramesToRender < unit.maxFrames) return NO;
     AUAudioUnitBusArray *inputs = audio.inputBusses, *outputs = audio.outputBusses;
     if (unit.instrument) {
-        return !instrument_bus_problem(inputs, outputs) && outputs[0].enabled && format_matches(outputs[0], unit.format);
+        return !instrument_bus_problem(inputs, outputs) && outputs[0].enabled && format_matches(outputs[0], unit.format, 2);
     }
-    return stereo_busses_match(inputs, unit.format) && stereo_busses_match(outputs, unit.format);
+    return stereo_busses_match(inputs, unit.format, unit.sideChannels) && stereo_busses_match(outputs, unit.format, 0);
 }
 
 static NSDictionary *configure_busses(FoilUnit *unit, AUAudioUnitBusArray *busses, AVAudioFormat *format) {
@@ -827,10 +838,30 @@ static NSDictionary *configure_busses(FoilUnit *unit, AUAudioUnitBusArray *busse
     AUAudioUnitBus *bus = busses[0];
     bus.enabled = YES;
     NSError *error = nil;
-    if (![bus setFormat:format error:&error] || !format_matches(bus, format)) {
+    if (![bus setFormat:format error:&error] || !format_matches(bus, format, 2)) {
         return plugin_error(error, @"Audio Unit does not support stereo float32 at the selected sample rate", unit.index);
     }
     return nil;
+}
+
+// A unit that refuses the side bus has no sidechain input. Its main busses still work.
+static void configure_sidechain(FoilUnit *unit, AUAudioUnitBusArray *inputs, AVAudioFormat *format) {
+    if (inputs.count < 2) return;
+    AUAudioUnitBus *bus = inputs[1];
+    AVAudioChannelCount channels = bus.format.channelCount;
+    if (channels != 1 && channels != 2) return;
+    unit.hasSidechain = YES;
+    if (!unit.keyed) return;
+    AVAudioFormat *side = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:format.sampleRate channels:channels];
+    NSError *error = nil;
+    if (side && [bus setFormat:side error:&error] && format_matches(bus, format, channels)) {
+        bus.enabled = YES;
+        if (bus.enabled) {
+            unit.sideChannels = channels;
+            return;
+        }
+    }
+    unit.hasSidechain = NO;
 }
 
 static NSDictionary *configure(FoilUnit *unit, AVAudioFormat *format, uint32_t maxFrames,
@@ -844,6 +875,7 @@ static NSDictionary *configure(FoilUnit *unit, AVAudioFormat *format, uint32_t m
         audio.fullStateForDocument = state;
     }
     for (NSArray *pair in spec[@"own"]) set_value(audio, pair[0], pair[1]);
+    unit.keyed = [spec[@"sidechain"] boolValue];
     AUAudioUnitBusArray *inputs = audio.inputBusses, *outputs = audio.outputBusses;
     if (unit.instrument) {
         NSString *problem = instrument_bus_problem(inputs, outputs);
@@ -852,6 +884,7 @@ static NSDictionary *configure(FoilUnit *unit, AVAudioFormat *format, uint32_t m
         if (!inputs.count || !outputs.count) return unit_failure(@"The Audio Unit must have stereo input and output", unit.index);
         NSDictionary *error = configure_busses(unit, inputs, format);
         if (error) return error;
+        configure_sidechain(unit, inputs, format);
     }
     NSDictionary *busError = configure_busses(unit, outputs, format);
     if (busError) return busError;
@@ -870,7 +903,7 @@ static NSDictionary *configure(FoilUnit *unit, AVAudioFormat *format, uint32_t m
         return unit_failure(problem ?: @"The Audio Unit changed the negotiated render format", unit.index);
     }
     unit.render = audio.renderBlock;
-    if (!unit.render || !timing(audio)) return unit_failure(@"Audio Unit returned an invalid render block, latency, or tail time", unit.index);
+    if (!unit.render || !timing(unit)) return unit_failure(@"Audio Unit returned an invalid render block, latency, or tail time", unit.index);
     if (unit.instrument) {
         unit.scheduleMIDI = audio.scheduleMIDIEventBlock;
         if (!unit.scheduleMIDI) return unit_failure(@"Audio Unit instrument does not support MIDI event scheduling", unit.index);
@@ -940,17 +973,22 @@ static FoilUnit *instantiate(id spec, NSUInteger index, FoilEvents *events, NSDi
 static AURenderPullInputBlock make_pull(RenderContext *context) {
     return ^AUAudioUnitStatus(AudioUnitRenderActionFlags *flags __unused, const AudioTimeStamp *stamp,
                               AUAudioFrameCount frames, NSInteger bus, AudioBufferList *buffers) {
-        if (bus != 0) return kAudioUnitErr_NoConnection;
+        float *const *planes = context->input;
+        UInt32 channels = 2;
+        if (bus == 1 && context->sideChannels) {
+            planes = context->side;
+            channels = context->sideChannels;
+        } else if (bus != 0) return kAudioUnitErr_NoConnection;
         double offset = (stamp && (stamp->mFlags & kAudioTimeStampSampleTimeValid)) ? stamp->mSampleTime - context->position : 0;
-        if (!buffers || buffers->mNumberBuffers != 2 || !isfinite(offset) || offset < 0 ||
+        if (!buffers || buffers->mNumberBuffers != channels || !isfinite(offset) || offset < 0 ||
             offset > context->frames || floor(offset) != offset || frames > context->frames - (uint32_t)offset) {
             return kAudioUnitErr_InvalidPropertyValue;
         }
-        for (NSUInteger channel = 0; channel < 2; ++channel) {
+        for (NSUInteger channel = 0; channel < channels; ++channel) {
             AudioBuffer *buffer = &buffers->mBuffers[channel];
             size_t length = frames * sizeof(float);
             if (buffer->mNumberChannels != 1 || (buffer->mData && buffer->mDataByteSize < length)) return kAudioUnitErr_FormatNotSupported;
-            float *input = context->input[channel] + (size_t)offset;
+            float *input = planes[channel] + (size_t)offset;
             if (buffer->mData && buffer->mData != input) memmove(buffer->mData, input, length);
             else buffer->mData = input;
             buffer->mDataByteSize = (UInt32)length;
@@ -1003,20 +1041,33 @@ static BOOL claim_instrument(FoilUnit *unit, InstrumentUsage usage) {
     }
 }
 
+// Splits interleaved stereo into its planes, unless a sample is not finite.
+static BOOL read_stereo(const uint8_t *pcm, uint32_t frames, float *const *planes) {
+    for (uint32_t frame = 0; frame < frames; ++frame) {
+        for (unsigned channel = 0; channel < 2; ++channel) {
+            uint32_t bits = OSReadLittleInt32(pcm, (frame * 2 + channel) * 4);
+            float sample;
+            memcpy(&sample, &bits, sizeof(sample));
+            if (!isfinite(sample)) return NO;
+            planes[channel][frame] = sample;
+        }
+    }
+    return YES;
+}
+
 static NSDictionary *render_pcm(NSArray<FoilUnit *> *units, AURenderPullInputBlock pull, RenderContext *context,
                                 uint8_t *bytes, uint32_t frames, uint64_t firstFrame, uint32_t midiCount) {
     context->position = (double)firstFrame;
     context->frames = frames;
     uint8_t *pcm = bytes + PCMHeader;
-    if (pull) {
+    FoilUnit *first = units.firstObject;
+    if (pull && (!read_stereo(pcm, frames, context->planes[0]) ||
+                 (first.keyed && !read_stereo(pcm + 8 * frames, frames, context->side)))) {
+        return failure(@"request", @"Non-finite input PCM", nil);
+    }
+    if (first.sideChannels == 1) {
         for (uint32_t frame = 0; frame < frames; ++frame) {
-            for (unsigned channel = 0; channel < 2; ++channel) {
-                uint32_t bits = OSReadLittleInt32(pcm, (frame * 2 + channel) * 4);
-                float sample;
-                memcpy(&sample, &bits, sizeof(sample));
-                if (!isfinite(sample)) return failure(@"request", @"Non-finite input PCM", nil);
-                context->planes[0][channel][frame] = sample;
-            }
+            context->side[0][frame] = (context->side[0][frame] + context->side[1][frame]) * 0.5f;
         }
     }
     AudioTimeStamp stamp = {.mSampleTime = context->position, .mFlags = kAudioTimeStampSampleTimeValid};
@@ -1038,6 +1089,7 @@ static NSDictionary *render_pcm(NSArray<FoilUnit *> *units, AURenderPullInputBlo
         }
         StereoBuffers buffers = {2, {{1, length, context->planes[output][0]}, {1, length, context->planes[output][1]}}};
         AudioUnitRenderActionFlags flags = 0;
+        context->sideChannels = unit.sideChannels;
         [unit lockRender];
         [unit schedule:context];
         AUAudioUnitStatus status = unit.render(&flags, &stamp, frames, 0, (AudioBufferList *)&buffers, pull);
@@ -1110,7 +1162,7 @@ static id factory_presets(FoilUnit *unit, NSNumber *selection, NSDictionary **er
         *error = unit_failure(@"Audio Unit did not select the requested factory preset", unit.index);
         return nil;
     }
-    if (!render_format_matches(unit) || !timing(unit.audio)) {
+    if (!render_format_matches(unit) || !timing(unit)) {
         *error = unit_failure(@"Factory preset changed the negotiated Audio Unit render format or timing", unit.index);
         return nil;
     }
@@ -1182,7 +1234,7 @@ static id edit_unit(NSString *op, NSDictionary *args, FoilUnit *unit, NSDictiona
         NSArray<NSNumber *> *driven = unit.own.allKeys;
         [unit replaceDriven:nil];
         unit.audio.fullStateForDocument = state;
-        NSDictionary *info = timing(unit.audio);
+        NSDictionary *info = timing(unit);
         if (!info || !render_format_matches(unit)) {
             unit.audio.fullStateForDocument = prior;
             unit.own = [priorOwn mutableCopy];
@@ -1373,7 +1425,7 @@ static void serve(int fd, int editor) {
     uint8_t *pcm = NULL, *values = NULL;
     float *planar = NULL;
     BOOL prepared = NO, generationKnown = NO, sequenceKnown = NO, configured = NO;
-    BOOL instrument = NO, instrumentStarted = NO;
+    BOOL instrument = NO, instrumentStarted = NO, keyed = NO;
     uint64_t generation = 0, sequence = 0, previousRequest = 1;
     BOOL done = NO;
     while (!done) @autoreleasepool {
@@ -1400,7 +1452,7 @@ static void serve(int fd, int editor) {
                 error = failure(@"request", @"Render input does not match the Audio Unit chain type", nil);
             } else if (instrument && !read_midi_count(pcm, length, frames, &midiCount)) {
                 error = failure(@"request", @"Invalid Audio Unit MIDI event block", nil);
-            } else if (!instrument && length != outputLength) {
+            } else if (!instrument && length != PCMHeader + (keyed ? 16 : 8) * frames) {
                 error = failure(@"request", @"Invalid Audio Unit PCM block size", nil);
             } else if (instrument && !instrumentStarted && !claim_instrument(units[0], InstrumentRendering)) {
                 error = unit_failure(@"A factory preset worker cannot render Audio Unit instruments", 0);
@@ -1450,17 +1502,29 @@ static void serve(int fd, int editor) {
                     }
                     ++index;
                 }
+                NSUInteger position = 0;
+                for (id spec in specs) {
+                    if ([spec isKindOfClass:NSDictionary.class] && is_bool(spec[@"sidechain"]) && [spec[@"sidechain"] boolValue]) {
+                        // Only the first unit of an effect chain can take a sidechain.
+                        if (position || instrument) error = failure(@"request", @"Invalid Audio Unit render configuration", nil);
+                        keyed = YES;
+                    }
+                    ++position;
+                }
                 capacity = (uint32_t)maxFrames;
                 if (!probe && !error) {
-                    unsigned planes = instrument ? 2 : 4;
-                    bufferLength = PCMHeader + 8 * capacity;
+                    unsigned planes = instrument ? 2 : 4, sidePlanes = keyed ? 2 : 0;
+                    bufferLength = PCMHeader + (keyed ? 16 : 8) * capacity;
                     if (instrument) bufferLength = MAX(bufferLength, MIDIHeader + MIDIEventSize * MIDIEventLimit);
                     pcm = malloc(bufferLength);
-                    planar = calloc(planes * capacity, sizeof(float));
+                    planar = calloc((planes + sidePlanes) * capacity, sizeof(float));
                     values = malloc(ParameterHeader + ParameterSize * ParameterLimit * [specs count]);
                     context.values = values;
                     if (!pcm || !planar || !values) error = failure(@"request", @"Could not allocate Audio Unit render buffers", nil);
-                    else for (unsigned i = 0; i < planes; ++i) context.planes[i / 2][i % 2] = planar + i * capacity;
+                    else {
+                        for (unsigned i = 0; i < planes; ++i) context.planes[i / 2][i % 2] = planar + i * capacity;
+                        for (unsigned i = 0; i < sidePlanes; ++i) context.side[i] = planar + (planes + i) * capacity;
+                    }
                 }
                 context.rate = (double)rate;
                 context.discontinuity = YES;
@@ -1477,9 +1541,8 @@ static void serve(int fd, int editor) {
                     dispatch_sync(dispatch_get_main_queue(), ^{
                         error = configure(unit, format, (uint32_t)maxFrames, [config[@"offline"] boolValue], spec, renderContext);
                         if (error) return;
-                        NSMutableDictionary *info = [timing(unit.audio) mutableCopy];
+                        NSMutableDictionary *info = [timing(unit) mutableCopy];
                         info[@"missing"] = [unit drive:spec[@"driven"]];
-                        info[@"sidechain"] = @NO;
                         [infos addObject:info];
                     });
                 }

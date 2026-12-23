@@ -407,6 +407,72 @@ fn apple_units_render_restore_and_isolate_crashes() {
         .expect("close and reap the offline filter process");
 }
 
+/// Which Apple effect has a second input is in no header, so the installed ones are asked.
+#[test]
+fn an_apple_sidechain_input_is_enabled_and_fed() {
+    const BLOCKS: usize = 8;
+    plugin::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app")))
+        .expect("configure the real app binary as Audio Unit host");
+    let candidates: Vec<_> = plugin::enumerate()
+        .expect("scan installed Audio Units")
+        .into_iter()
+        .filter(|component| {
+            let key = au(component);
+            key.component_type == EFFECT && key.manufacturer == APPLE && component.stereo
+        })
+        .filter(|component| {
+            plugin::probe(&unit(component, Arc::from([])), config(false))
+                .is_ok_and(|info| info.sidechain)
+        })
+        .collect();
+    if candidates.is_empty() {
+        eprintln!("AU sidechain unverified: no installed Apple effect has a second input bus");
+        return;
+    }
+    let render = |component: &PluginInfo, side: Option<&[f32]>| -> Vec<u32> {
+        let spec = unit(component, Arc::from([])).keyed();
+        let mut worker = ChainWorker::prepare(&[spec], config(false))
+            .unwrap_or_else(|error| panic!("prepare {} keyed: {error}", id(component)));
+        let mut rendered = Vec::with_capacity(BLOCKS * BLOCK * 2);
+        for sequence in 0..BLOCKS {
+            let first = sequence * BLOCK;
+            let input: Vec<_> = (first..first + BLOCK)
+                .flat_map(|frame| [0.25 * (TAU * 440. * frame as f32 / RATE as f32).sin(); 2])
+                .collect();
+            let side = side.map(|side| &side[first * 2..(first + BLOCK) * 2]);
+            let mut output = [f32::NAN; BLOCK * 2];
+            worker
+                .process(1, sequence as u64, first as u64, &input, side, &mut output)
+                .unwrap_or_else(|error| panic!("render {}: {error}", id(component)));
+            rendered.extend(output.map(f32::to_bits));
+        }
+        worker.close().expect("close the keyed effect");
+        rendered
+    };
+    let silence = [0.; BLOCKS * BLOCK * 2];
+    let square: Vec<f32> = (0..BLOCKS * BLOCK)
+        .flat_map(|frame| [if frame / 48 % 2 == 0 { 1. } else { -1. }; 2])
+        .collect();
+    let mut audible = Vec::new();
+    for component in &candidates {
+        let unconnected = render(component, None);
+        assert!(
+            render(component, Some(&silence)) == unconnected,
+            "{}: a silent sidechain differs from none",
+            id(component)
+        );
+        if render(component, Some(&square)) != unconnected {
+            audible.push(id(component));
+        }
+    }
+    let ids: Vec<_> = candidates.iter().map(id).collect();
+    if audible.is_empty() {
+        eprintln!("audible AU sidechain unverified: {ids:?}");
+    } else {
+        eprintln!("AU sidechain heard by {audible:?} of {ids:?}");
+    }
+}
+
 /// Renders blocks of a sine from the start, with values scheduled into some of them.
 fn scheduled(worker: &mut ChainWorker, values: &[(u64, ParameterEvent)]) -> Vec<f32> {
     let mut pcm = vec![0.; BLOCK * 2 * 4];

@@ -28,6 +28,9 @@ use foil_project::{
 #[path = "realtime/effects.rs"]
 mod effects;
 
+#[path = "realtime/groups.rs"]
+mod groups;
+
 #[path = "realtime/round_trip.rs"]
 mod round_trip;
 

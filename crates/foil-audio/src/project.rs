@@ -12,7 +12,8 @@ use foil_dsp::{
 };
 use foil_project::{
     session::{
-        ChannelId, ClipId, DeviceId, Material, MediaSource, Param, PcmFormat, Session, SourceInfo,
+        Channel, ChannelId, ClipId, DeviceId, Material, MediaSource, Param, PcmFormat, Session,
+        SourceInfo,
     },
     time::Time,
 };
@@ -199,10 +200,28 @@ impl SessionMix {
             .collect();
         let structure = structure(session);
         let mut routing = RoutingPlan::default();
-        let mut bus_slots = HashMap::new();
+        let bus_slots: HashMap<_, _> = session
+            .channels()
+            .iter()
+            .map(Channel::id)
+            .filter(|id| matches!(id, ChannelId::Group(_) | ChannelId::Fx(_)))
+            .enumerate()
+            .map(|(slot, id)| (id, slot))
+            .collect();
+        if bus_slots.len() > MAX_BUSES {
+            return Err(AudioError::Plan("Too many groups or FX returns."));
+        }
         let mut send_slots = HashMap::new();
         for channel in session.channels() {
             let id = channel.id();
+            let output = match channel.output() {
+                ChannelId::Master => None,
+                group => Some(
+                    *bus_slots
+                        .get(&group)
+                        .ok_or(AudioError::Plan("A channel plays into a missing group."))?,
+                ),
+            };
             let chain = channel
                 .inserts()
                 .iter()
@@ -216,15 +235,12 @@ impl SessionMix {
                 .collect::<Vec<_>>();
             match id {
                 ChannelId::Master => routing.master = chain,
-                ChannelId::Fx(_) => {
-                    bus_slots.insert(id, routing.buses.len());
-                    routing.buses.push(Bus {
-                        id,
-                        chain,
-                        mix: TrackMix::default(),
-                        output: None,
-                    });
-                }
+                ChannelId::Group(_) | ChannelId::Fx(_) => routing.buses.push(Bus {
+                    id,
+                    chain,
+                    mix: TrackMix::default(),
+                    output,
+                }),
                 _ if id.is_source() => {
                     if let Some(device) = channel.instrument_device() {
                         let unit = session
@@ -240,17 +256,17 @@ impl SessionMix {
                         });
                     }
                     routing.sources.push(chain);
-                    routing.outputs.push(None);
+                    routing.outputs.push(output);
                 }
                 _ => {}
             }
         }
-        if routing.buses.len() > MAX_BUSES {
-            return Err(AudioError::Plan("Too many FX returns."));
-        }
-        for (source, &id) in tracks.iter().enumerate() {
-            let Some(channel) = session.channel(id) else {
-                continue;
+        for channel in session.channels() {
+            let id = channel.id();
+            let source = match (slots.get(&id), bus_slots.get(&id)) {
+                (Some(&slot), _) => Node::Source(slot),
+                (_, Some(&slot)) => Node::Bus(slot),
+                _ => continue,
             };
             for &(target, _) in channel.sends() {
                 let Some(&target_slot) = bus_slots.get(&target) else {
@@ -258,7 +274,7 @@ impl SessionMix {
                 };
                 send_slots.insert((id, target), routing.sends.len());
                 routing.sends.push(Send {
-                    source: Node::Source(source),
+                    source,
                     target: target_slot,
                     ..Send::default()
                 });
@@ -270,18 +286,15 @@ impl SessionMix {
                 .filter(|curve| curve.enabled())
                 .cloned()
         };
-        let mut automation = Vec::new();
-        for (slot, &id) in tracks.iter().enumerate() {
-            let entry = TrackAutomation {
-                gain: enabled(Param::Gain(id)),
-                pan: enabled(Param::Pan(id)),
-            };
-            if entry.is_active() {
-                if automation.is_empty() {
-                    automation.reserve_exact(count);
-                    automation.resize_with(count, TrackAutomation::default);
-                }
-                automation[slot] = entry;
+        let curves = |id| TrackAutomation {
+            gain: enabled(Param::Gain(id)),
+            pan: enabled(Param::Pan(id)),
+        };
+        let mut automation: Vec<_> = tracks.iter().map(|&id| curves(id)).collect();
+        let mut bus_automation: Vec<_> = routing.buses.iter().map(|bus| curves(bus.id)).collect();
+        for curves in [&mut automation, &mut bus_automation] {
+            if !curves.iter().any(TrackAutomation::is_active) {
+                *curves = Vec::new();
             }
         }
         let mut binding = Self {
@@ -289,6 +302,7 @@ impl SessionMix {
                 structure,
                 tracks: vec![TrackMix::default(); tracks.len()],
                 automation,
+                bus_automation,
                 clip_gains_db: vec![0.; clip_count],
                 master: MasterMix::default(),
                 tempo_bpm: Some(session.tempo().bpm()),
@@ -320,10 +334,10 @@ impl SessionMix {
                 let slot = match param {
                     Param::Gain(ChannelId::Master) => Some(MixSlot::MasterGain),
                     Param::Pan(ChannelId::Master) => Some(MixSlot::MasterBalance),
-                    Param::Gain(channel @ ChannelId::Fx(_)) => {
+                    Param::Gain(channel @ (ChannelId::Group(_) | ChannelId::Fx(_))) => {
                         self.bus_slots.get(&channel).copied().map(MixSlot::BusGain)
                     }
-                    Param::Pan(channel @ ChannelId::Fx(_)) => {
+                    Param::Pan(channel @ (ChannelId::Group(_) | ChannelId::Fx(_))) => {
                         self.bus_slots.get(&channel).copied().map(MixSlot::BusPan)
                     }
                     Param::Gain(channel) => {
@@ -357,21 +371,23 @@ impl SessionMix {
     pub(crate) fn read_values(&mut self, session: &Session) {
         let master = ChannelId::Master;
         let value = |param| session.value(param).unwrap_or_default();
+        // An automated axis has a neutral base.
+        let fader = |id, curves: Option<&TrackAutomation>, audible| TrackMix {
+            gain_db: if curves.is_some_and(|curves| curves.gain.is_some()) {
+                0.
+            } else {
+                value(Param::Gain(id))
+            },
+            pan_percent: if curves.is_some_and(|curves| curves.pan.is_some()) {
+                0.
+            } else {
+                value(Param::Pan(id))
+            },
+            audible,
+        };
         for (slot, (&id, track)) in self.tracks.iter().zip(&mut self.mix.tracks).enumerate() {
-            let automation = self.mix.automation.get(slot);
-            *track = TrackMix {
-                gain_db: if automation.is_some_and(|entry| entry.gain.is_some()) {
-                    0.
-                } else {
-                    value(Param::Gain(id))
-                },
-                pan_percent: if automation.is_some_and(|entry| entry.pan.is_some()) {
-                    0.
-                } else {
-                    value(Param::Pan(id))
-                },
-                audible: session.source_audible(id),
-            };
+            let curves = self.mix.automation.get(slot);
+            *track = fader(id, curves, session.source_audible(id));
         }
         let refresh_state = |insert: &mut Insert| {
             if let Some(unit) = session.plugin_state(insert.device)
@@ -393,14 +409,10 @@ impl SessionMix {
             refresh(id, chain);
         }
         refresh(master, &mut self.mix.routing.master);
-        for entry in &mut self.mix.routing.buses {
+        for (slot, entry) in self.mix.routing.buses.iter_mut().enumerate() {
             let id = entry.id;
             refresh(id, &mut entry.chain);
-            entry.mix = TrackMix {
-                gain_db: value(Param::Gain(id)),
-                pan_percent: value(Param::Pan(id)),
-                audible: !session.muted(id),
-            };
+            entry.mix = fader(id, self.mix.bus_automation.get(slot), !session.muted(id));
         }
         let mut curves: Vec<_> = self
             .mix

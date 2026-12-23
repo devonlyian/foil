@@ -695,6 +695,7 @@ impl Client {
                     old.structure.origin == plan.structure.origin
                         && TrackPlan::same_layout(&old.tracks, &plan.tracks)
                         && self.mix.automation == plan.mix.automation
+                        && self.mix.bus_automation == plan.mix.bus_automation
                 }))
         {
             return Err(AudioError::Plan(
@@ -1193,12 +1194,17 @@ fn validate_mix(
             "Mix slots do not match the current project structure.",
         ));
     }
-    if !mix.automation.is_empty()
-        && (mix.automation.len() != tracks || !mix.tempo_bpm.is_some_and(|bpm| bpm > 0))
-    {
-        return Err(AudioError::Plan(
-            "Track automation requires matching mix slots and a positive tempo.",
-        ));
+    for (automation, slots) in [
+        (&mix.automation, tracks),
+        (&mix.bus_automation, mix.routing.buses.len()),
+    ] {
+        if !automation.is_empty()
+            && (automation.len() != slots || !mix.tempo_bpm.is_some_and(|bpm| bpm > 0))
+        {
+            return Err(AudioError::Plan(
+                "Fader automation requires matching mix slots and a positive tempo.",
+            ));
+        }
     }
     if !mix.routing.valid(tracks) {
         return Err(AudioError::Plan("Invalid plug-in or FX routing slots."));

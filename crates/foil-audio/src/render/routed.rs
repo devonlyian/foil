@@ -517,8 +517,15 @@ impl RoutedMix {
                     if routes.is_empty() {
                         pre.advance(len as u32);
                     }
+                    let mut automation = FaderCursor::new(
+                        &block,
+                        block.controls.bus_automation.get(slot),
+                        mixing.rate_hz,
+                        buses[slot].latency_frames(),
+                    );
                     for (frame, sample) in samples.iter_mut().enumerate() {
                         let [l, r] = self.buses[slot].ramp.next();
+                        let ([l, r, ..], pan, gain) = automation.next(frame, [l, r, 0., 0.]);
                         let wide = *sample;
                         let post = [wide[0] * l, wide[1] * r];
                         *sample = post;
@@ -528,7 +535,8 @@ impl RoutedMix {
                         if routes.is_empty() {
                             continue;
                         }
-                        let pre = pre.next();
+                        let [a, b, _, _, fader] = pre.next();
+                        let pre = [a * pan[0], b * pan[1], 0., 0., fader * gain];
                         for index in routes.clone() {
                             let signal =
                                 self.sends[index].signal(audible, wide, [0.; 2], post, pre);
@@ -658,8 +666,12 @@ impl RoutedMix {
                     }
                 }
             }
-            let mut automation =
-                FaderCursor::new(&block, slot, mixing.rate_hz, path.latency_frames());
+            let mut automation = FaderCursor::new(
+                &block,
+                block.controls.automation.get(slot),
+                mixing.rate_hz,
+                path.latency_frames(),
+            );
             let pre = &mut self.pre[slot].ramp;
             if path.sends.is_empty() {
                 pre.advance(len as u32);

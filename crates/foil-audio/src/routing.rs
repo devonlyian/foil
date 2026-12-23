@@ -226,10 +226,17 @@ impl RoutingPlan {
             });
             Ok(true)
         };
+        // Returns are late with their sends anyway, but groups are in the direct path.
+        let groups = self
+            .buses
+            .iter_mut()
+            .filter(|bus| bus.id.is_group())
+            .flat_map(|bus| &mut bus.chain);
         for insert in self
             .sources
             .iter_mut()
             .flatten()
+            .chain(groups)
             .chain(self.master.iter_mut())
             .filter(|unit| !unit.bypassed && unit.unit.key().built_in().is_none())
         {
@@ -337,7 +344,7 @@ impl RoutingPlan {
                 .all(|insert| !insert.unit.key().is_instrument())
             && self.buses.len() <= MAX_BUSES
             && self.buses.iter().enumerate().all(|(i, bus)| {
-                matches!(bus.id, ChannelId::Fx(_))
+                matches!(bus.id, ChannelId::Group(_) | ChannelId::Fx(_))
                     && output(bus.output)
                     && !self.buses[..i].iter().any(|previous| previous.id == bus.id)
             })
@@ -1242,6 +1249,13 @@ pub(crate) struct BusPath {
     pub sends: Range<usize>,
     /// What the inputs of this bus have added up to in the current block.
     pub samples: [[f32; 2]; BLOCK_FRAMES],
+    latency: usize,
+}
+
+impl BusPath {
+    pub fn latency_frames(&self) -> u64 {
+        self.latency as u64
+    }
 }
 
 /// The devices of one source or bus while the rest of the graph is prepared.
@@ -1321,12 +1335,16 @@ impl Graph {
                     0,
                     ChainRole::Insert,
                 ),
-                Node::Bus(slot) => (
-                    None,
-                    &plan.buses[slot].chain,
-                    arrivals[slot],
-                    ChainRole::Return,
-                ),
+                Node::Bus(slot) => {
+                    let bus = &plan.buses[slot];
+                    // A plug-in that fails must not silence everything playing into a group.
+                    let role = if bus.id.is_group() {
+                        ChainRole::Insert
+                    } else {
+                        ChainRole::Return
+                    };
+                    (None, &bus.chain, arrivals[slot], role)
+                }
             };
             let instrument = instrument
                 .map(|unit| {
@@ -1415,6 +1433,7 @@ impl Graph {
                     out,
                     sends: range,
                     samples: [[0.; 2]; BLOCK_FRAMES],
+                    latency,
                 }),
             }
         }

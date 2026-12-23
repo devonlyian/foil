@@ -326,8 +326,10 @@ impl SidePlan {
             && self.plan.mix.clip_gains_db == other.plan.mix.clip_gains_db
             && self.plan.mix.routing == other.plan.mix.routing
             && self.plan.mix.automation == other.plan.mix.automation
+            && self.plan.mix.bus_automation == other.plan.mix.bus_automation
             && (self.plan.mix.tempo_bpm == other.plan.mix.tempo_bpm
                 || (self.plan.mix.automation.is_empty()
+                    && self.plan.mix.bus_automation.is_empty()
                     && !self.plan.mix.routing.has_active_devices()))
             && self.plan.tracks == other.plan.tracks
             && self.relevant_media == other.relevant_media

@@ -405,6 +405,7 @@ pub(crate) struct Coefficients {
     plugin_instruments: [u64; 2],
     pub(crate) has_built_ins: bool,
     automation: Box<[crate::TrackAutomation]>,
+    bus_automation: Box<[crate::TrackAutomation]>,
     tables: Option<&'static AutomationTables>,
     channels: Arc<ChannelCoefficients>,
     clips: Box<[AtomicU32]>,
@@ -447,7 +448,9 @@ impl Coefficients {
             channels,
             layout,
             automation: mix.automation.as_slice().into(),
-            tables: (!mix.automation.is_empty()).then(AutomationTables::get),
+            bus_automation: mix.bus_automation.as_slice().into(),
+            tables: (!mix.automation.is_empty() || !mix.bus_automation.is_empty())
+                .then(AutomationTables::get),
             clips: mix
                 .clip_gains_db
                 .iter()
@@ -917,7 +920,8 @@ impl Mixing {
         }
         mixed.fill([0.0; 2]);
         for (index, track) in self.tracks.iter_mut().enumerate().take(meter.track_count) {
-            let mut cursor = FaderCursor::new(&block, index, self.rate_hz, 0);
+            let automation = block.controls.automation.get(index);
+            let mut cursor = FaderCursor::new(&block, automation, self.rate_hz, 0);
             let live = LiveSources {
                 audio: block.live.as_ref().and_then(|live| live.track(index)),
                 midi: match block.midi {
@@ -2203,7 +2207,7 @@ impl Renderer {
                         advanced: if delay == 0 { 0 } else { advanced },
                         direct_delay: None,
                     }
-                } else if controls.automation.is_empty() && !controls.has_built_ins {
+                } else if controls.tables.is_none() && !controls.has_built_ins {
                     AutomationClock::Held { frame: 0 }
                 } else {
                     let frame = self

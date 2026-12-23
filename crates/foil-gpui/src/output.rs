@@ -289,7 +289,7 @@ impl AudioWindow {
                 changed = true;
             }
             self.meters.retain(|id, _| match id {
-                ChannelId::Fx(_) => status.bus_ids.contains(id),
+                ChannelId::Fx(_) | ChannelId::Group(_) => status.bus_ids.contains(id),
                 _ => true,
             });
             changed |= self.status != status;

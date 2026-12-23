@@ -12,12 +12,14 @@ use foil_project::{
         ChannelId, Command, DeviceId, ImportBatch, Param, Placement, Session,
         automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
         effects::{BuiltInEffect, EffectParameter},
-        routing::{RoutingEdit, RoutingOp},
+        routing::RoutingOp,
         storage::{SaveTarget, read_project, save_project},
     },
     time::Time,
 };
 
+use super::effects::{RELEASE, THRESHOLD, compress};
+use super::groups::{group, insert, route};
 use super::{RATE, callback, time};
 
 /// Four seconds of source.
@@ -51,19 +53,6 @@ fn signal(frame: usize) -> f32 {
 
 fn equalizer(address: u64) -> EffectParameter {
     BuiltInEffect::Equalizer.parameter(address).unwrap()
-}
-
-fn insert(session: &mut Session, channel: ChannelId, effect: BuiltInEffect) -> DeviceId {
-    let index = session.channel(channel).unwrap().inserts().len();
-    let operation = RoutingOp::Insert {
-        channel,
-        index,
-        unit: effect.unit(),
-    };
-    session
-        .execute(Command::Routing(RoutingEdit::new(session, operation)))
-        .unwrap();
-    session.channel(channel).unwrap().inserts()[index]
 }
 
 fn frequency_point(session: &mut Session, device: DeviceId, pulse: u64, hz: f64) {
@@ -106,6 +95,40 @@ fn export(session: &Session, path: &Path) -> Vec<f32> {
     let mut samples = vec![0.; EXPORTED * 2];
     assert_eq!(reader.read_at(0, &mut samples).unwrap(), EXPORTED);
     samples
+}
+
+/// Plays `session`, whose only latency is that of its limiter, and returns the largest difference
+/// to its export.
+#[track_caller]
+fn played_difference(session: &Session, exported: &[f32]) -> f32 {
+    let (mut engine, mut device) = AudioEngine::with_manual_output(RATE).unwrap();
+    engine.set_project(session).unwrap();
+    engine.play().unwrap();
+    while device.pump() {}
+    let mut heard = Vec::with_capacity((EXPORTED + LATENCY) * 2 + 512);
+    let mut out = [0.; 512];
+    while heard.len() < (EXPORTED + LATENCY) * 2 {
+        callback(&mut device, &mut out, 2);
+        heard.extend_from_slice(&out);
+        while device.pump() {}
+    }
+    let status = engine.poll();
+    assert_eq!(status.effects_latency_frames, LATENCY as u64);
+    assert_eq!(status.dropouts, 0);
+    assert!(status.effect_slots.is_empty(), "an effect needs a host");
+    assert!(heard[..LATENCY * 2].iter().all(|&sample| sample == 0.));
+    heard[LATENCY * 2..]
+        .iter()
+        .zip(exported)
+        .fold(0_f32, |worst, (&played, &written)| {
+            worst.max((played - written).abs())
+        })
+}
+
+fn true_peak_dbtp(samples: &[f32]) -> f64 {
+    let mut meter = LoudnessMeter::new(RATE).unwrap();
+    meter.add_frames(samples).unwrap();
+    meter.finish().unwrap().true_peak_dbtp()
 }
 
 /// The amplitude of `hz` in the left channel over `frames`, which hold whole periods of it.
@@ -192,32 +215,8 @@ fn a_mix_of_built_in_effects_survives_saving_exporting_and_undo() {
     let again = export(&reopened, &directory.path().join("reopened.wav"));
     assert!(mixed == again, "the reopened project exports other samples");
 
-    let (mut engine, mut device) = AudioEngine::with_manual_output(RATE).unwrap();
-    engine.set_project(&reopened).unwrap();
-    engine.play().unwrap();
-    while device.pump() {}
-    let mut heard = Vec::with_capacity((EXPORTED + LATENCY) * 2 + 512);
-    let mut out = [0.; 512];
-    while heard.len() < (EXPORTED + LATENCY) * 2 {
-        callback(&mut device, &mut out, 2);
-        heard.extend_from_slice(&out);
-        while device.pump() {}
-    }
-    let status = engine.poll();
-    assert_eq!(status.effects_latency_frames, LATENCY as u64);
-    assert_eq!(status.dropouts, 0);
-    assert!(status.effect_slots.is_empty(), "an effect needs a host");
-    assert!(heard[..LATENCY * 2].iter().all(|&sample| sample == 0.));
-    let difference = heard[LATENCY * 2..]
-        .iter()
-        .zip(&mixed)
-        .fold(0_f32, |worst, (&played, &written)| {
-            worst.max((played - written).abs())
-        });
-
-    let mut meter = LoudnessMeter::new(RATE).unwrap();
-    meter.add_frames(&mixed).unwrap();
-    let true_peak = meter.finish().unwrap().true_peak_dbtp();
+    let difference = played_difference(&reopened, &mixed);
+    let true_peak = true_peak_dbtp(&mixed);
     let sample_peak = 20.
         * mixed
             .iter()
@@ -253,5 +252,111 @@ fn a_mix_of_built_in_effects_survives_saving_exporting_and_undo() {
     assert!(
         original == undone,
         "Undo did not bring the first sound back"
+    );
+}
+
+#[test]
+fn a_grouped_ducked_mix_survives_reopen_export_and_undo() {
+    /// A 60 Hz thump twice a second.
+    fn kick(frame: usize) -> f32 {
+        let at = (frame % 24_000) as f32 / RATE as f32;
+        0.9 * (-at * 20.).exp() * (std::f32::consts::TAU * 60. * at).sin()
+    }
+    /// A burst of 3.1 kHz between the kicks.
+    fn snare(frame: usize) -> f32 {
+        let at = ((frame + 12_000) % 24_000) as f32 / RATE as f32;
+        0.6 * (-at * 30.).exp() * (std::f32::consts::TAU * 3_100. * at).sin()
+    }
+    fn bass(frame: usize) -> f32 {
+        0.5 * (std::f32::consts::TAU * 110. * (frame % 4_800) as f32 / RATE as f32).sin()
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    for (name, signal) in [
+        ("kick.wav", kick as fn(usize) -> f32),
+        ("snare.wav", snare),
+        ("bass.wav", bass),
+    ] {
+        super::effects::import(&mut session, &directory.path().join(name), FRAMES, signal);
+    }
+    session.execute(Command::SetTempo(120)).unwrap();
+    let [kick, snare, bass] = std::array::from_fn(|index| session.channels()[index].id());
+    let first = directory.path().join("original.wav");
+    export(&session, &first);
+    let before = session.history().past().len();
+
+    let drums = group(&mut session, "Drums", &[kick, snare]);
+    let compressor = insert(&mut session, drums, BuiltInEffect::Compressor);
+    compress(&mut session, compressor, &[(THRESHOLD, -12.)]);
+    for (pulse, db) in [(0, -9.), (3_840, 3.)] {
+        let point = AutomationPoint::new(pulse, db, Interpolation::Linear);
+        let op = AutomationOp::Insert(point);
+        let edit = AutomationEdit::new(&session, Param::Gain(drums), op);
+        session.execute(Command::Automation(edit)).unwrap();
+    }
+    let operation = RoutingOp::AddReturn {
+        source: Some(snare),
+        unit: BuiltInEffect::Equalizer.unit(),
+    };
+    route(&mut session, operation);
+    let ambience = session
+        .channels()
+        .iter()
+        .map(|channel| channel.id())
+        .find(|id| matches!(id, ChannelId::Fx(_)))
+        .unwrap();
+    let operation = RoutingOp::SetOutput {
+        channel: ambience,
+        output: drums,
+    };
+    route(&mut session, operation);
+    let ducker = insert(&mut session, bass, BuiltInEffect::Compressor);
+    compress(&mut session, ducker, &[(THRESHOLD, -30.), (RELEASE, 60.)]);
+    let limiter = insert(&mut session, ChannelId::Master, BuiltInEffect::Limiter);
+    let push = BuiltInEffect::Limiter.parameter(0).unwrap();
+    session
+        .execute(Command::SetEffect {
+            device: limiter,
+            values: vec![(push, 9.)],
+        })
+        .unwrap();
+    let unkeyed = export(&session, &directory.path().join("unkeyed.wav"));
+    let operation = RoutingOp::SetSidechain {
+        channel: bass,
+        device: ducker,
+        source: Some(kick),
+    };
+    route(&mut session, operation);
+    let edits = session.history().past().len() - before;
+
+    let mixed = export(&session, &directory.path().join("mixed.wav"));
+    assert!(mixed != unkeyed, "the sidechain is not heard");
+    let file = session.to_project_file().unwrap();
+    let saved = save_project(file, SaveTarget::New(directory.path().join("song"))).unwrap();
+    let reopened = read_project(&saved)
+        .unwrap()
+        .open(saved.parent(), |path| probe_wav(path).ok())
+        .unwrap();
+    let again = export(&reopened, &directory.path().join("reopened.wav"));
+    assert!(mixed == again, "the reopened project exports other samples");
+
+    let difference = played_difference(&reopened, &mixed);
+    let true_peak = true_peak_dbtp(&mixed);
+    println!(
+        "{edits} edits, playback/export difference {:.3} steps of 24 bits, true peak \
+         {true_peak:.3} dBTP",
+        difference / STEP
+    );
+    assert!(difference <= STEP, "playback differs by {difference}");
+    assert!(true_peak <= -1., "true peak {true_peak} dBTP");
+
+    for _ in 0..edits {
+        session.execute(Command::Undo).unwrap();
+    }
+    let undone = directory.path().join("undone.wav");
+    export(&session, &undone);
+    assert!(
+        std::fs::read(first).unwrap() == std::fs::read(undone).unwrap(),
+        "Undo did not bring the first file back"
     );
 }

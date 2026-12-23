@@ -179,6 +179,17 @@ impl EditorControl {
         })
     }
 
+    /// Closes every window. There is nobody left to tell if one stays open.
+    pub fn close_all(&self) {
+        self.with(|state| {
+            let open = state.open.iter().zip(self.devices.iter());
+            let open = open.filter(|(open, _)| **open).map(|(_, device)| *device);
+            state
+                .pending
+                .extend(open.map(|device| EditorAction::Close(device, None)));
+        });
+    }
+
     pub fn drain(&self, events: &mut Vec<PluginEditorState>) {
         self.with(|state| events.extend(state.events.drain(..)));
     }

@@ -160,9 +160,9 @@ fn touch(row: &MusicChange, changed: &mut HashSet<Key>) {
         Key::Channel(id, property) => {
             changed.insert(Key::Channel(id, ChannelProperty::Presence));
             let device = match property {
-                ChannelProperty::InsertBypass(device) | ChannelProperty::InsertState(device) => {
-                    Some(device)
-                }
+                ChannelProperty::InsertBypass(device)
+                | ChannelProperty::InsertState(device)
+                | ChannelProperty::Sidechain(device) => Some(device),
                 ChannelProperty::Automation(Param::Plugin { device, .. }) => {
                     Some(DeviceId::Plugin(device))
                 }
@@ -609,8 +609,13 @@ impl MergePlan {
                 continue;
             };
             let name = names.reserve(format!("{} ({})", channel.name, self.name).into());
-            let track = copy_track(&source, &mut draft, channel, name)
-                .map_err(|_| (channel.id, RestoreReason::TrackLimit))?;
+            let track = copy_track(&source, &mut draft, channel, name).map_err(|error| {
+                let reason = match error {
+                    EditError::RoutingCycle => RestoreReason::RoutingCycle,
+                    _ => RestoreReason::TrackLimit,
+                };
+                (channel.id, reason)
+            })?;
             copy_clips(&source, &mut draft, clips, track)
                 .map_err(|_| (channel.id, RestoreReason::TimeRange))?;
         }
@@ -840,6 +845,10 @@ fn copy_track(
         .position(|channel| channel.id == old.id)
         .map_or(draft.source_count(), |ix| ix + 1);
     Arc::make_mut(&mut draft.channels).insert(at, channel);
+    // The copy feeds its group and is fed by its sidechains, which this song may join up.
+    if routing::route_cycle(&draft.channels, &draft.mix.units).is_some() {
+        return Err(EditError::RoutingCycle);
+    }
     Ok(id)
 }
 

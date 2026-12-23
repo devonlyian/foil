@@ -140,6 +140,7 @@ catalog! { "history":
     const REMOVE_GROUP = "Remove group", "그룹 제거";
     const RENAME_GROUP = "Rename group", "그룹 이름 변경";
     const CHANGE_OUTPUT = "Change output", "출력 변경";
+    const CHANGE_SIDECHAIN = "Change sidechain", "사이드체인 변경";
     const RESTORE_SOURCE = "Restore {label}", "{label} 복원";
     const RESTORE_CHANGES_ONE = "Restore 1 change from {label}", "{label}에서 변경 1개 복원";
     const RESTORE_CHANGES_MANY = "Restore {count} changes from {label}", "{label}에서 변경 {count}개 복원";
@@ -507,9 +508,14 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 RoutingAction::RemoveGroup => REMOVE_GROUP,
                 RoutingAction::RenameGroup => RENAME_GROUP,
                 RoutingAction::SetOutput => CHANGE_OUTPUT,
+                RoutingAction::SetSidechain => CHANGE_SIDECHAIN,
             }
             .in_locale(locale);
-            if let Some(target) = delta.target() {
+            // A sidechain's target is its source; the row names the effect that changed.
+            if let Some(target) = delta
+                .target()
+                .filter(|_| delta.action() != RoutingAction::SetSidechain)
+            {
                 format!("{command} · {channel} → {}", target.name())
             } else if let Some(device) = delta
                 .device_name()

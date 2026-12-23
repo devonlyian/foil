@@ -1802,6 +1802,7 @@ impl FoilApp {
                 _,
                 property @ (ChannelProperty::Value(_)
                 | ChannelProperty::Output
+                | ChannelProperty::Sidechain(_)
                 | ChannelProperty::Inserts
                 | ChannelProperty::Mute
                 | ChannelProperty::Solo),

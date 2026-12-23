@@ -788,25 +788,126 @@ fn group(session: &mut Session, name: &str, members: Vec<ChannelId>) -> ChannelI
         .id()
 }
 
+/// Adds `unit` to the end of the channel's inserts.
+fn insert(session: &mut Session, channel: ChannelId, unit: PluginState) -> DeviceId {
+    let index = session.channel(channel).unwrap().inserts().len();
+    route(
+        session,
+        RoutingOp::Insert {
+            channel,
+            index,
+            unit,
+        },
+    );
+    session.channel(channel).unwrap().inserts()[index]
+}
+
+fn listen(session: &mut Session, channel: ChannelId, device: DeviceId, source: Option<ChannelId>) {
+    route(
+        session,
+        RoutingOp::SetSidechain {
+            channel,
+            device,
+            source,
+        },
+    );
+}
+
+fn tracks(session: &mut Session) -> [ChannelId; 2] {
+    for _ in 0..2 {
+        session.execute(Command::AddAudioTrack).unwrap();
+    }
+    [0, 1].map(|ix| session.channels()[ix].id())
+}
+
 #[test]
-fn a_restored_output_names_the_missing_group() {
+fn a_restored_output_or_sidechain_names_the_missing_group() {
     let mut session = Session::empty();
-    session.execute(Command::AddAudioTrack).unwrap();
-    let track = session.channels()[0].id();
-    let drums = group(&mut session, "Drums", vec![track]);
+    let [a, b] = tracks(&mut session);
+    let drums = group(&mut session, "Drums", vec![a]);
+    let device = insert(&mut session, b, unit("Duck").with_sidechain(Some(drums)));
     let base = checkpoint(&mut session);
     let grouped = session.song_snapshot();
     route(&mut session, RoutingOp::RemoveGroup(drums));
-    let output = Key::Channel(track, ChannelProperty::Output);
+    listen(&mut session, b, device, None);
+    let output = Key::Channel(a, ChannelProperty::Output);
+    let sidechain = Key::Channel(b, ChannelProperty::Sidechain(device));
     let presence = Key::Channel(drums, ChannelProperty::Presence);
 
-    assert_eq!(
-        blocked(session.prepare_version(restore(&session, base, &[output]))),
-        [(RestoreReason::Group(drums), BTreeSet::from([presence]))]
-    );
-    let both = restore(&session, base, &[output, presence]);
-    apply(&mut session, both);
+    for (row, reason) in [
+        (output, RestoreReason::Group(drums)),
+        (sidechain, RestoreReason::Sidechain(drums)),
+    ] {
+        assert_eq!(
+            blocked(session.prepare_version(restore(&session, base, &[row]))),
+            [(reason, BTreeSet::from([presence]))]
+        );
+    }
+    let all = restore(&session, base, &[output, sidechain, presence]);
+    apply(&mut session, all);
     assert!(keys(&grouped, &session.song_snapshot()).is_empty());
+}
+
+#[test]
+fn a_restored_sidechain_that_would_feed_back_is_refused() {
+    let mut session = Session::empty();
+    let inner = group(&mut session, "Inner", Vec::new());
+    let outer = group(&mut session, "Outer", Vec::new());
+    let device = insert(
+        &mut session,
+        inner,
+        unit("Duck").with_sidechain(Some(outer)),
+    );
+    let base = checkpoint(&mut session);
+    listen(&mut session, inner, device, None);
+    route(
+        &mut session,
+        RoutingOp::SetOutput {
+            channel: inner,
+            output: outer,
+        },
+    );
+    let sidechain = Key::Channel(inner, ChannelProperty::Sidechain(device));
+    let output = Key::Channel(inner, ChannelProperty::Output);
+
+    assert_eq!(
+        blocked(session.prepare_version(restore(&session, base, &[sidechain]))),
+        [(RestoreReason::RoutingCycle, BTreeSet::from([output]))]
+    );
+}
+
+#[test]
+fn insert_settings_return_without_changing_the_sidechain() {
+    let mut session = Session::empty();
+    let [a, b] = tracks(&mut session);
+    let device = insert(&mut session, b, unit("Gate"));
+    let base = checkpoint(&mut session);
+    route(
+        &mut session,
+        RoutingOp::State {
+            channel: b,
+            device,
+            state: Arc::from([3, 4]),
+            own: Arc::default(),
+            version: None,
+        },
+    );
+    listen(&mut session, b, device, Some(a));
+    let effect = |session: &Session| {
+        let unit = session.plugin_state(device).unwrap();
+        (unit.state().to_vec(), unit.sidechain())
+    };
+
+    let settings = Key::Channel(b, ChannelProperty::InsertState(device));
+    let back = restore(&session, base, &[settings]);
+    apply(&mut session, back);
+    assert_eq!(effect(&session), (vec![1, 2], Some(a)));
+    session.execute(Command::Undo).unwrap();
+
+    let sidechain = Key::Channel(b, ChannelProperty::Sidechain(device));
+    let back = restore(&session, base, &[sidechain]);
+    apply(&mut session, back);
+    assert_eq!(effect(&session), (vec![3, 4], None));
 }
 
 #[test]

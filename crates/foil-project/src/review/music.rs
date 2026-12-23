@@ -33,6 +33,7 @@ pub enum ChannelProperty {
     InsertOrder(DeviceId),
     InsertBypass(DeviceId),
     InsertState(DeviceId),
+    Sidechain(DeviceId),
     SendMode(ChannelId),
     Output,
     Value(Param),
@@ -194,6 +195,13 @@ pub enum MusicValue {
     Output {
         target: ChannelId,
         name: Arc<str>,
+    },
+    Sidechain {
+        /// The effect that listens.
+        name: Arc<str>,
+        source: Option<ChannelId>,
+        /// Empty with a source when the song no longer has that channel.
+        source_name: Option<Arc<str>>,
     },
     Instrument {
         name: Option<Arc<str>>,
@@ -871,6 +879,26 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
                         Some(MusicValue::InsertState {
                             name: Arc::from(name(ix, device)),
                             updated: ix == 1,
+                        })
+                    }),
+                );
+            }
+            let sidechains =
+                songs.map(|song| song.plugin_state(device).and_then(PluginState::sidechain));
+            if sidechains[0] != sidechains[1] {
+                out.row(
+                    key(P::Sidechain(device)),
+                    std::array::from_fn(|ix| {
+                        let source = sidechains[ix];
+                        let source_name = songs[ix]
+                            .channels()
+                            .iter()
+                            .find(|channel| Some(channel.id()) == source)
+                            .map(Channel::shared_name);
+                        Some(MusicValue::Sidechain {
+                            name: Arc::from(name(ix, device)),
+                            source,
+                            source_name,
                         })
                     }),
                 );

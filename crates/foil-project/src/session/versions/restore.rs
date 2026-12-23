@@ -13,7 +13,7 @@ use crate::{
     },
     session::{
         midi::{EventId, MidiCc, MidiNote, MidiTake},
-        routing::{self, MAX_FX_RETURNS, MAX_GROUPS, RouteKind},
+        routing::{self, MAX_FX_RETURNS, MAX_GROUPS, PluginState, RouteKind},
     },
 };
 
@@ -53,6 +53,8 @@ pub enum RestoreReason {
     Return(ChannelId),
     /// Channels play into this group.
     Group(ChannelId),
+    /// Effects listen to this channel.
+    Sidechain(ChannelId),
     /// The insert chain of this channel changes as a whole, with the automation of its plug-ins.
     Inserts(ChannelId),
     /// The instrument of this track changes with its automation.
@@ -320,7 +322,20 @@ impl Merge<'_> {
                 }
                 P::InsertState(device) => {
                     if let DeviceId::Plugin(unit) = device {
+                        // The sidechain is a row of its own.
+                        let heard = mix.units.get(&unit).and_then(PluginState::sidechain);
                         copy(&source.mix.units, &mut mix.units, unit);
+                        if let Some(state) = mix.units.get_mut(&unit) {
+                            state.set_sidechain(heard);
+                        }
+                    }
+                }
+                P::Sidechain(device) => {
+                    if let DeviceId::Plugin(unit) = device
+                        && let Some(old) = source.mix.units.get(&unit)
+                        && let Some(state) = mix.units.get_mut(&unit)
+                    {
+                        state.set_sidechain(old.sidechain());
                     }
                 }
                 P::SendMode(target)
@@ -417,17 +432,51 @@ impl Merge<'_> {
                 );
             }
         }
-        if let Some(cycle) = routing::route_cycle(&channels) {
+        // Only a connection this restore would break is reported; one already broken stays.
+        for channel in &channels {
+            for &device in channel.inserts.iter() {
+                let DeviceId::Plugin(unit) = device else {
+                    continue;
+                };
+                let heard = |mix: &Mix| mix.units.get(&unit).and_then(PluginState::sidechain);
+                let Some(listened) = heard(&mix) else {
+                    continue;
+                };
+                if ids.contains(&listened)
+                    || self::channel(source, listened).is_none()
+                    || heard(&working.mix) == Some(listened)
+                {
+                    continue;
+                }
+                self.blame(
+                    RestoreReason::Sidechain(listened),
+                    [
+                        (listened, P::Presence),
+                        (channel.id, P::Presence),
+                        (channel.id, P::Sidechain(device)),
+                        (channel.id, P::Inserts),
+                        (channel.id, P::InsertOrder(device)),
+                    ]
+                    .map(|(id, property)| Key::Channel(id, property)),
+                );
+            }
+        }
+        if let Some(cycle) = routing::route_cycle(&channels, &mix.units) {
             let rows = cycle.into_iter().flat_map(|edge| {
-                let (output, send) = match edge.kind {
-                    RouteKind::Output => (Some(Key::Channel(edge.from, P::Output)), None),
-                    RouteKind::Send => (None, Some(send_rows(edge.from, edge.to))),
+                let (output, send, sidechain) = match edge.kind {
+                    RouteKind::Output => (Some(Key::Channel(edge.from, P::Output)), None, None),
+                    RouteKind::Send => (None, Some(send_rows(edge.from, edge.to)), None),
+                    RouteKind::Sidechain(device) => {
+                        let rows = [P::Sidechain(device), P::Inserts, P::InsertOrder(device)];
+                        (None, None, Some(rows.map(|row| Key::Channel(edge.to, row))))
+                    }
                 };
                 [edge.from, edge.to]
                     .map(|id| Key::Channel(id, P::Presence))
                     .into_iter()
                     .chain(output)
                     .chain(send.into_iter().flatten())
+                    .chain(sidechain.into_iter().flatten())
             });
             self.blame(RestoreReason::RoutingCycle, rows);
         }

@@ -187,6 +187,9 @@ catalog! { "clip_edit":
     pub(crate) const INVALID_OUTPUT =
         "A channel can output only to Master or a group.",
         "채널 출력은 마스터나 그룹만 선택할 수 있습니다.";
+    pub(crate) const INVALID_SIDECHAIN =
+        "This effect can’t use that sidechain source.",
+        "이 이펙트에는 해당 사이드체인 소스를 사용할 수 없습니다.";
     pub(crate) const DUPLICATE_SEND =
         "These channels are already connected.",
         "이미 연결된 센드입니다.";
@@ -354,6 +357,7 @@ pub(crate) fn edit_error(locale: Locale, error: &foil_project::session::EditErro
         EditError::GroupLimit(limit) => return sentence!(locale, GROUP_LIMIT, limit),
         EditError::RoutingCycle => ROUTING_CYCLE,
         EditError::InvalidOutput => INVALID_OUTPUT,
+        EditError::InvalidSidechain => INVALID_SIDECHAIN,
         EditError::CrossfadeLimit { maximum } => {
             return sentence!(
                 locale,

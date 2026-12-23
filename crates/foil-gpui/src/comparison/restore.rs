@@ -130,6 +130,7 @@ pub(super) fn reason(locale: Locale, reason: RestoreReason, songs: &[SongSnapsho
         R::Track(id) => copy::needs_track(locale, track(id)),
         R::Return(id) => copy::needs_return(locale, track(id)),
         R::Group(id) => copy::needs_group(locale, track(id)),
+        R::Sidechain(id) => copy::needs_sidechain(locale, track(id)),
         R::Inserts(id) => copy::whole_inserts(locale, track(id)),
         R::Instrument(id) => copy::whole_instrument(locale, track(id)),
         R::Send(source, target) => copy::whole_send(locale, track(source), track(target)),

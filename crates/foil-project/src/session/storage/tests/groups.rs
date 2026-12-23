@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::session::automation::{AutomationEdit, AutomationOp};
 use crate::session::effects::BuiltInEffect;
+use crate::session::routing::Vst3Class;
 
 const GATE: &str = "legacy project contains groups or sidechains";
 
@@ -41,6 +42,45 @@ fn set_output(session: &mut Session, channel: ChannelId, output: ChannelId) {
     apply_route(session, RoutingOp::SetOutput { channel, output });
 }
 
+fn insert(session: &mut Session, channel: ChannelId, unit: PluginState) -> DeviceId {
+    let index = session.channel(channel).unwrap().inserts().len();
+    apply_route(
+        session,
+        RoutingOp::Insert {
+            channel,
+            index,
+            unit,
+        },
+    );
+    session.channel(channel).unwrap().inserts()[index]
+}
+
+/// One plug-in of each external format.
+fn plug_ins() -> [PluginState; 3] {
+    let component = AuKey::new(
+        u32::from_be_bytes(*b"aufx"),
+        u32::from_be_bytes(*b"dely"),
+        u32::from_be_bytes(*b"appl"),
+    );
+    [
+        PluginKey::AudioUnit {
+            component,
+            version: 1,
+        },
+        PluginKey::Clap {
+            id: "org.foil.duck".into(),
+            version: "1.0".into(),
+            instrument: false,
+        },
+        PluginKey::Vst3 {
+            class: Vst3Class::new([7; 16]),
+            version: "1.0".into(),
+            instrument: false,
+        },
+    ]
+    .map(|key| PluginState::new(key, "Duck", Arc::from([1])))
+}
+
 fn draw(session: &mut Session, param: Param, value: f32) {
     let op = AutomationOp::Insert(AutomationPoint::new(960, value, Interpolation::Linear));
     let edit = AutomationEdit::new(session, param, op);
@@ -48,28 +88,31 @@ fn draw(session: &mut Session, param: Param, value: f32) {
 }
 
 /// Two tracks in "Drums", which sends to a return, and a second return that plays into Drums.
-/// Drums plays into "Band" and has curves on its fader and its EQ.
+/// Drums plays into "Band" and has curves on its fader and its EQ. The EQ and each kind of
+/// plug-in on Master listen to another channel.
 fn song() -> (Session, [ChannelId; 2]) {
     let mut session = Session::empty();
-    for _ in 0..2 {
+    for _ in 0..3 {
         session.execute(Command::AddAudioTrack).unwrap();
     }
-    let [a, b] = [0, 1].map(|ix| session.channels()[ix].id());
+    let [a, b, key] = [0, 1, 2].map(|ix| session.channels()[ix].id());
     let room = add_return(&mut session);
     let echo = add_return(&mut session);
     let drums = add_group(&mut session, "Drums", &[a, b]);
     let band = add_group(&mut session, "Band", &[drums]);
     set_output(&mut session, room, drums);
     connect(&mut session, drums, echo);
-    apply_route(
-        &mut session,
-        RoutingOp::Insert {
-            channel: drums,
-            index: 0,
-            unit: BuiltInEffect::Equalizer.unit(),
-        },
-    );
-    let eq = session.channel(drums).unwrap().inserts()[0];
+    let equalizer = BuiltInEffect::Equalizer.unit().with_sidechain(Some(key));
+    let eq = insert(&mut session, drums, equalizer);
+    for unit in plug_ins() {
+        insert(
+            &mut session,
+            ChannelId::Master,
+            unit.with_sidechain(Some(key)),
+        );
+    }
+    let compressor = BuiltInEffect::Compressor.unit().with_sidechain(Some(band));
+    insert(&mut session, ChannelId::Master, compressor);
     let DeviceId::Plugin(device) = eq else {
         panic!("a plug-in device")
     };
@@ -91,7 +134,7 @@ fn song() -> (Session, [ChannelId; 2]) {
 }
 
 #[test]
-fn groups_and_outputs_round_trip_in_songs_checkpoints_and_recovery() {
+fn groups_outputs_and_sidechains_round_trip_in_songs_checkpoints_and_recovery() {
     let (mut session, [drums, _]) = song();
     let base = checkpoint(&mut session, "Grouped");
     let original = session.song_snapshot();
@@ -151,18 +194,47 @@ fn a_v11_song_keeps_its_exact_records() {
 }
 
 #[test]
-fn older_formats_cannot_contain_groups() {
-    let (mut session, [drums, band]) = song();
-    let mut working = document(&session);
-    working.as_object_mut().unwrap().remove("versions");
-
-    checkpoint(&mut session, "Grouped");
-    for group in [drums, band] {
-        apply_route(&mut session, RoutingOp::RemoveGroup(group));
+fn older_formats_cannot_contain_groups_or_sidechains() {
+    let (mut grouped, [drums, band]) = song();
+    let mut keyed = Session::empty();
+    for _ in 0..2 {
+        keyed.execute(Command::AddAudioTrack).unwrap();
     }
-    let history = document(&session);
+    let [track, key] = [0, 1].map(|ix| keyed.channels()[ix].id());
+    let unit = BuiltInEffect::Compressor.unit().with_sidechain(Some(key));
+    let device = insert(&mut keyed, track, unit);
 
-    for mut doc in [working, history] {
+    let mut documents = Vec::new();
+    for session in [&grouped, &keyed] {
+        let mut working = document(session);
+        working.as_object_mut().unwrap().remove("versions");
+        documents.push(working);
+    }
+    // The same data kept only by history.
+    checkpoint(&mut grouped, "Grouped");
+    for group in [drums, band] {
+        apply_route(&mut grouped, RoutingOp::RemoveGroup(group));
+    }
+    for device in grouped
+        .channel(ChannelId::Master)
+        .unwrap()
+        .inserts()
+        .to_vec()
+    {
+        let channel = ChannelId::Master;
+        apply_route(&mut grouped, RoutingOp::Remove { channel, device });
+    }
+    checkpoint(&mut keyed, "Keyed");
+    apply_route(
+        &mut keyed,
+        RoutingOp::Remove {
+            channel: track,
+            device,
+        },
+    );
+    documents.extend([document(&grouped), document(&keyed)]);
+
+    for mut doc in documents {
         assert!(open(&doc).is_ok());
         doc["format_version"] = 11.into();
         assert_eq!(invalid_reason(&doc), GATE);
@@ -172,8 +244,12 @@ fn older_formats_cannot_contain_groups() {
 #[test]
 fn group_wire_refuses_bad_outputs_cycles_and_links() {
     let mut session = Session::empty();
-    session.execute(Command::AddAudioTrack).unwrap();
-    let track = session.channels()[0].id();
+    for _ in 0..2 {
+        session.execute(Command::AddAudioTrack).unwrap();
+    }
+    let [track, key] = [0, 1].map(|ix| session.channels()[ix].id());
+    let unit = BuiltInEffect::Compressor.unit().with_sidechain(Some(key));
+    insert(&mut session, track, unit);
     let room = add_return(&mut session);
     let inner = add_group(&mut session, "Inner", &[track]);
     add_group(&mut session, "Outer", &[inner]);
@@ -198,7 +274,31 @@ fn group_wire_refuses_bad_outputs_cycles_and_links() {
             "invalid channel output",
         ),
         ("/fx/groups/1", "output", inner_id.clone(), "routing cycle"),
-        ("/fx/returns/0", "output", inner_id, "routing cycle"),
+        ("/fx/returns/0", "output", inner_id.clone(), "routing cycle"),
+        (
+            "/fx/inserts/0",
+            "sidechain",
+            json!("master"),
+            "invalid sidechain",
+        ),
+        (
+            "/fx/inserts/0",
+            "sidechain",
+            json!({ "track": 0 }),
+            "invalid sidechain",
+        ),
+        (
+            "/fx/inserts/0",
+            "sidechain",
+            json!({ "group": inner_id }),
+            "routing cycle",
+        ),
+        (
+            "/fx/inserts/1",
+            "sidechain",
+            json!({ "track": 0 }),
+            "invalid built-in effect",
+        ),
         ("/fx/group_sends/0", "target", json!(Uuid::new_v4()), link),
         ("/fx/group_sends/0", "source", json!(Uuid::new_v4()), link),
         (
@@ -213,4 +313,7 @@ fn group_wire_refuses_bad_outputs_cycles_and_links() {
         damaged.pointer_mut(path).unwrap()[key] = value;
         assert_eq!(invalid_reason(&damaged), reason, "{path}/{key}");
     }
+    // A source that is gone only leaves the effect silent.
+    doc["fx"]["inserts"][0]["sidechain"] = json!({ "track": 999 });
+    assert!(open(&doc).is_ok());
 }

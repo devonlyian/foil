@@ -1161,6 +1161,8 @@ pub enum EditError {
     InvalidOutput,
     #[error("Sends must connect an existing track or group to an existing FX return.")]
     InvalidSend,
+    #[error("Choose another existing channel as the sidechain of a compressor, EQ or plug-in.")]
+    InvalidSidechain,
     #[error("These channels are already connected.")]
     DuplicateSend,
     #[error("The send is no longer connected.")]

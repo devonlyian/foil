@@ -216,6 +216,18 @@ impl Parameters {
         }
     }
 
+    fn position(&self, device: Uuid, address: u64) -> Option<IndexPath> {
+        (0..self.groups.len())
+            .flat_map(|section| {
+                (0..self.rows(section))
+                    .map(move |row| IndexPath::default().section(section).row(row))
+            })
+            .find(|ix| {
+                self.choice(*ix)
+                    .is_some_and(|(found, choice)| found == device && choice.address == address)
+            })
+    }
+
     fn first(&self) -> Option<IndexPath> {
         (0..self.groups.len())
             .map(|section| IndexPath::default().section(section))
@@ -608,6 +620,40 @@ impl FoilApp {
         });
     }
 
+    /// Lists built-in effects again: an effect window can add or delete bands under the open
+    /// picker. The selection stays on its parameter, or moves to the first if that one left.
+    pub(crate) fn refresh_parameter_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = &self.time.automation.picker else {
+            return;
+        };
+        let locale = Locale::get(cx);
+        let session = &self.session;
+        picker.list.update(cx, |state, cx| {
+            let selected = state
+                .selected_index()
+                .and_then(|ix| state.delegate().choice(ix))
+                .map(|(device, choice)| (device, choice.address));
+            let parameters = state.delegate_mut();
+            for group in &mut parameters.groups {
+                if let Some(contents) =
+                    built_in_contents(session, group.device, &group.name, locale)
+                {
+                    group.contents = contents;
+                    group.filter(&parameters.query);
+                }
+            }
+            match selected.and_then(|(device, address)| state.delegate().position(device, address))
+            {
+                Some(kept) => state.set_selected_index(Some(kept), window, cx),
+                None => {
+                    let first = state.delegate().first();
+                    select(state, first, ScrollStrategy::Top, window, cx);
+                }
+            }
+            cx.notify();
+        });
+    }
+
     fn pick_parameter(&mut self, ix: IndexPath, window: &mut Window, cx: &mut Context<Self>) {
         let Some(picker) = &self.time.automation.picker else {
             return;
@@ -615,6 +661,16 @@ impl FoilApp {
         let Some((device, choice)) = picker.list.read(cx).delegate().choice(ix) else {
             return;
         };
+        // A band deleted since the list confirmed this row has nothing to automate.
+        if let Some(unit) = self.session.plugin_state(DeviceId::Plugin(device))
+            && let Some(effect) = unit.key().built_in()
+            && !effect
+                .parameter(choice.address)
+                .is_some_and(|parameter| band_in_use(unit, parameter))
+        {
+            self.refresh_parameter_picker(window, cx);
+            return;
+        }
         let param = Param::Plugin {
             device,
             address: choice.address,

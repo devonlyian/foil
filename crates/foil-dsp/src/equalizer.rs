@@ -8,10 +8,12 @@ mod linear;
 mod tests;
 
 pub use analog::analog_db;
-pub use design::response_db;
 use design::{Coefficients, design};
+pub use design::{response, response_db};
 pub use dynamic::{DynamicEqualizer, Dynamics};
 pub use linear::{LinearPhase, linear_latency};
+use rustfft::num_complex::Complex64;
+use std::f64::consts::FRAC_1_SQRT_2;
 
 pub const BANDS: usize = 24;
 pub const CONTROL_FRAMES: usize = 32;
@@ -46,6 +48,62 @@ pub struct Band {
     /// Number of second-order sections for low and high cuts (1–8).
     pub sections: u8,
     pub placement: Placement,
+}
+
+/// The stereo transfer matrix at one frequency of filters applied one after another. Filters at
+/// different placements do not commute, so they are appended in the order the audio meets them.
+#[derive(Clone, Copy, Debug)]
+pub struct Transfer {
+    /// The left and right output for a unit left input, then for a unit right input.
+    columns: [[Complex64; 2]; 2],
+}
+
+impl Transfer {
+    pub const IDENTITY: Self = Self {
+        columns: [
+            [Complex64::new(1.0, 0.0), Complex64::new(0.0, 0.0)],
+            [Complex64::new(0.0, 0.0), Complex64::new(1.0, 0.0)],
+        ],
+    };
+
+    /// Appends a filter with `response` on the channels `placement` names.
+    pub fn then(&mut self, placement: Placement, response: Complex64) {
+        for [left, right] in &mut self.columns {
+            match placement {
+                Placement::Stereo => {
+                    *left *= response;
+                    *right *= response;
+                }
+                Placement::Left => *left *= response,
+                Placement::Right => *right *= response,
+                Placement::Mid | Placement::Side => {
+                    let sign = if placement == Placement::Mid {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let delta = (response - 1.0) * 0.5 * (*left + *right * sign);
+                    *left += delta;
+                    *right += delta * sign;
+                }
+            }
+        }
+    }
+
+    /// The gain in dB, over both outputs, of a signal that is only on `input`. `Stereo` answers
+    /// for the left channel, which speaks for both when every filter is stereo.
+    pub fn gain_db(&self, input: Placement) -> f64 {
+        let [left, right] = self.columns;
+        let mixed = |sign: f64| [0, 1].map(|out| (left[out] + right[out] * sign) * FRAC_1_SQRT_2);
+        let output = match input {
+            Placement::Stereo | Placement::Left => left,
+            Placement::Right => right,
+            Placement::Mid => mixed(1.0),
+            Placement::Side => mixed(-1.0),
+        };
+        let power: f64 = output.iter().map(Complex64::norm_sqr).sum();
+        10.0 * power.max(1e-30).log10()
+    }
 }
 
 #[derive(Default, Clone, Copy)]

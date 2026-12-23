@@ -6,6 +6,8 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
+use rustfft::num_complex::Complex64;
+
 use super::{Band, Shape};
 
 /// Most sections one band can use (a 96 dB/oct cut).
@@ -65,20 +67,35 @@ pub(super) fn design(band: &Band, rate_hz: u32, sections: &mut [Coefficients; 8]
 
 /// The band's magnitude at `hz`, computed from the coefficients that process the audio.
 pub fn response_db(band: &Band, rate_hz: u32, hz: f64) -> f64 {
+    section_responses(band, rate_hz, hz, |sections| {
+        // The floor keeps exact zeros (notch, cuts at DC) finite for drawing.
+        sections
+            .map(|response| 10.0 * response.norm_sqr().max(1e-30).log10())
+            .sum()
+    })
+}
+
+/// The band's complex response at `hz`, computed from the coefficients that process the audio.
+pub fn response(band: &Band, rate_hz: u32, hz: f64) -> Complex64 {
+    section_responses(band, rate_hz, hz, |sections| sections.product())
+}
+
+/// Hands the response of each of the band's serial sections at `hz` to `combine`.
+fn section_responses<T>(
+    band: &Band,
+    rate_hz: u32,
+    hz: f64,
+    combine: impl FnOnce(&mut dyn Iterator<Item = Complex64>) -> T,
+) -> T {
     let mut sections = [Coefficients::default(); MAX_SECTIONS];
     let count = design(band, rate_hz, &mut sections);
     let rate = f64::from(rate_hz);
     let warped = (PI * hz.clamp(0.0, 0.5 * rate) / rate).tan();
-    sections[..count]
-        .iter()
-        .map(|section| {
-            let t = warped / section.g;
-            let numerator = (section.m2 - section.m0 * t * t).powi(2) + (section.m1 * t).powi(2);
-            let denominator = (1.0 - t * t).powi(2) + (section.k * t).powi(2);
-            // The floor keeps exact zeros (notch, cuts at DC) finite for drawing.
-            10.0 * (numerator / denominator).max(1e-30).log10()
-        })
-        .sum()
+    combine(&mut sections[..count].iter().map(|section| {
+        let t = warped / section.g;
+        Complex64::new(section.m2 - section.m0 * t * t, section.m1 * t)
+            / Complex64::new(1.0 - t * t, section.k * t)
+    }))
 }
 
 /// `(b0 + b1 z⁻¹ + b2 z⁻²) / (1 + a1 z⁻¹ + a2 z⁻²)`.

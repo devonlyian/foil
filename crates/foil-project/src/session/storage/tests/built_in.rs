@@ -1,8 +1,10 @@
 use serde_json::{Value, json};
 
 use super::*;
-use crate::session::automation::{AutomationEdit, AutomationOp};
-use crate::session::effects::BuiltInEffect;
+use crate::review::music::{ChannelProperty, MusicChangeKey as Key};
+use crate::session::automation::{AutomationEdit, AutomationOp, MAX_DEVICE_CURVES};
+use crate::session::effects::{BuiltInEffect, EffectParameter};
+use crate::session::versions::{ChangeSelection, RestoreSource};
 
 const OUTPUT: u64 = 0;
 const BAND_1_STATE: u64 = 32;
@@ -237,7 +239,6 @@ fn limiter_quality_defaults_to_high_and_stores_only_standard() {
     let device = session.channel(track).unwrap().inserts()[0];
     let quality = BuiltInEffect::Limiter.parameter(3).unwrap();
     assert!(!quality.spec().automatable);
-    assert!(quality.spec().structural);
     let setting = |session: &Session| session.plugin_state(device).unwrap().setting(quality);
     assert_eq!(setting(&session), Some(1.));
 
@@ -375,6 +376,77 @@ fn curves_that_do_not_match_their_built_in_parameter_are_rejected() {
             "invalid plug-in automation",
             "{field}"
         );
+    }
+}
+
+#[test]
+fn a_built_in_effect_keeps_every_curve_through_partial_restore_and_reopening() {
+    let (mut session, track, devices) = song();
+    let DeviceId::Plugin(device) = devices[0] else {
+        panic!("a plug-in device")
+    };
+    let mut parameters = BuiltInEffect::Equalizer
+        .parameters()
+        .filter(|parameter| parameter.spec().automatable);
+    let first: Vec<_> = parameters.by_ref().take(MAX_DEVICE_CURVES).collect();
+    let extra = parameters.next().unwrap();
+    let add = |session: &mut Session, parameter: EffectParameter| {
+        let description = parameter.description().unwrap();
+        draw(session, devices[0], description, parameter.address());
+    };
+    add(&mut session, extra);
+    let base = checkpoint(&mut session, "One curve");
+    session.execute(Command::Undo).unwrap();
+    for &parameter in &first {
+        add(&mut session, parameter);
+    }
+
+    let row = Key::Channel(
+        track,
+        ChannelProperty::Automation(Param::Plugin {
+            device,
+            address: extra.address(),
+        }),
+    );
+    let selection = ChangeSelection::new(&session, RestoreSource::Checkpoint(base), [row].into());
+    version(&mut session, VersionOp::RestoreChanges(selection));
+    assert_eq!(session.device_curves(device).count(), MAX_DEVICE_CURVES + 1);
+
+    let reopened = open(&document(&session)).unwrap();
+    assert!(
+        reopened
+            .device_curves(device)
+            .eq(session.device_curves(device))
+    );
+}
+
+#[test]
+fn a_built_in_effect_cannot_be_inserted_under_another_name() {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    let effect = BuiltInEffect::Equalizer;
+    for name in ["My EQ", "eq", "EQ "] {
+        let unit = PluginState::new(PluginKey::BuiltIn(effect), name, Arc::default())
+            .with_own(effect.unit().own().clone());
+        for operation in [
+            RoutingOp::Insert {
+                channel: track,
+                index: 0,
+                unit: unit.clone(),
+            },
+            RoutingOp::AddReturn {
+                source: Some(track),
+                unit: unit.clone(),
+            },
+        ] {
+            let edit = RoutingEdit::new(&session, operation);
+            assert_eq!(
+                session.execute(Command::Routing(edit)),
+                Err(EditError::InvalidPlugin),
+                "{name}"
+            );
+        }
     }
 }
 

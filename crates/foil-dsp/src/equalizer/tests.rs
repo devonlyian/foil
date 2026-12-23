@@ -437,6 +437,41 @@ fn reset_and_band_removal_restore_the_initial_behaviour() {
     assert!(process_in_blocks(&mut used, &input, 256) == input);
 }
 
+#[test]
+fn transfer_matches_the_processed_impulses_across_placements() {
+    const RATE: u32 = 48_000;
+    const FRAMES: usize = 1 << 15;
+    let bands = mixed_bands();
+    let fft = FftPlanner::<f64>::new().plan_fft_forward(FRAMES);
+    for (input, channel) in [(Placement::Left, 0), (Placement::Right, 1)] {
+        let mut block = vec![[0.0f32; 2]; FRAMES];
+        block[0][channel] = 1.0;
+        equalizer(RATE, &bands).process(&mut block);
+        let outputs = [0, 1].map(|out| {
+            let mut spectrum: Vec<_> = block
+                .iter()
+                .map(|frame| Complex::new(f64::from(frame[out]), 0.0))
+                .collect();
+            fft.process(&mut spectrum);
+            spectrum
+        });
+        for bin in [64, 256, 700, 2048, 6000] {
+            let hz = bin as f64 * f64::from(RATE) / FRAMES as f64;
+            let mut transfer = Transfer::IDENTITY;
+            for band in &bands {
+                transfer.then(band.placement, response(band, RATE, hz));
+            }
+            let power: f64 = outputs.iter().map(|output| output[bin].norm_sqr()).sum();
+            let measured = 10.0 * power.log10();
+            let predicted = transfer.gain_db(input);
+            assert!(
+                (predicted - measured).abs() < 0.01,
+                "{input:?} at {hz} Hz: {predicted} dB, measured {measured}"
+            );
+        }
+    }
+}
+
 /// Run with `cargo test --release -p foil-dsp --lib benchmark_stereo -- --ignored --nocapture`.
 #[test]
 #[ignore = "release timing"]

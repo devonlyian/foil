@@ -2206,7 +2206,7 @@ impl Renderer {
                         advanced: if delay == 0 { 0 } else { advanced },
                         direct_delay: None,
                     }
-                } else if controls.automation.is_empty() {
+                } else if controls.automation.is_empty() && !controls.has_built_ins {
                     AutomationClock::Held { frame: 0 }
                 } else {
                     let frame = self

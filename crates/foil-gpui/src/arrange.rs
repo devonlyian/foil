@@ -1057,6 +1057,7 @@ impl FoilApp {
             self.refresh_instruments(window, cx);
         }
         self.reconcile_piano(cx);
+        self.refresh_parameter_picker(window, cx);
         if self.document.modal() && self.missing_media_count() == 0 {
             self.close_missing_media(window, cx);
         }

@@ -211,17 +211,21 @@ fn true_peak_dbtp(block: &[[f32; 2]]) -> f64 {
     meter.finish().unwrap().true_peak_dbtp()
 }
 
-/// The peak of the band-limited waveform through `block` with silence around it, from an FFT
-/// that zero-pads the spectrum to 16x. It shares no filter with the limiter or the meter.
-fn reference_true_peak_dbtp(block: &[[f32; 2]]) -> f64 {
-    const FACTOR: usize = 16;
+/// Points per frame of [`reference_magnitudes`].
+const REFERENCE_FACTOR: usize = 16;
+
+/// The magnitude, of the louder channel, of the band-limited waveform through `block` with
+/// silence around it, from an FFT that zero-pads the spectrum. Point `REFERENCE_FACTOR * n`
+/// is frame `n`. It shares no filter with the limiter or the meter.
+fn reference_magnitudes(block: &[[f32; 2]]) -> Vec<f64> {
+    const FACTOR: usize = REFERENCE_FACTOR;
     const SILENCE: usize = 4096;
     let frames = (block.len() + 2 * SILENCE).next_power_of_two();
     let half = frames / 2;
     let mut planner = FftPlanner::<f64>::new();
     let forward = planner.plan_fft_forward(frames);
     let inverse = planner.plan_fft_inverse(frames * FACTOR);
-    let mut peak = 0.0_f64;
+    let mut magnitudes = vec![0.0_f64; block.len() * FACTOR];
     for channel in 0..2 {
         let mut bins = vec![Complex::default(); frames];
         for (bin, frame) in bins[SILENCE..].iter_mut().zip(block) {
@@ -234,11 +238,20 @@ fn reference_true_peak_dbtp(block: &[[f32; 2]]) -> f64 {
         padded[..=half].copy_from_slice(&bins[..=half]);
         padded[frames * FACTOR - half..].copy_from_slice(&bins[half..]);
         inverse.process(&mut padded);
-        peak = padded
-            .iter()
-            .fold(peak, |peak, value| peak.max(value.re.abs() / frames as f64));
+        for (magnitude, value) in magnitudes.iter_mut().zip(&padded[SILENCE * FACTOR..]) {
+            *magnitude = magnitude.max(value.re.abs() / frames as f64);
+        }
     }
-    20.0 * peak.log10()
+    magnitudes
+}
+
+fn peak_db(magnitudes: &[f64]) -> f64 {
+    20.0 * magnitudes.iter().copied().fold(0.0, f64::max).log10()
+}
+
+/// The true peak of the whole of `block`.
+fn reference_true_peak_dbtp(block: &[[f32; 2]]) -> f64 {
+    peak_db(&reference_magnitudes(block))
 }
 
 fn sample_peak(block: &[[f32; 2]]) -> f32 {
@@ -496,6 +509,36 @@ fn the_reduction_meter_is_positive_and_recovers() {
     limiter.take_reduction_db();
     let level = tail[tail.len() - 1][0];
     assert!((db(level / quiet) - 6.0).abs() < 0.01, "{level}");
+}
+
+#[test]
+fn a_new_ceiling_arrives_with_the_input_it_was_set_for() {
+    const CHANGE: usize = 4813;
+    let input = faded(|n| (TAU * (n as f64 / 4.0 + 0.125)).sin());
+    for quality in [LimiterQuality::Standard, LimiterQuality::HighQuality] {
+        for (before, after) in [(-1.0, -24.0), (-24.0, -1.0)] {
+            let mut limiter = Limiter::with_quality(RATE, quality);
+            limiter.set(6.0, before, 100.0);
+            let mut output = input[..9600].to_vec();
+            let (head, tail) = output.split_at_mut(CHANGE);
+            limiter.process(head);
+            limiter.set(6.0, after, 100.0);
+            limiter.process(tail);
+
+            let arrival = (CHANGE + limiter.latency()) * REFERENCE_FACTOR;
+            let magnitudes = reference_magnitudes(&output);
+            // The ends of the excerpt are left out: cutting the tone there rings.
+            let span = 1024 * REFERENCE_FACTOR;
+            let old = peak_db(&magnitudes[arrival - span..arrival]);
+            let new = peak_db(&magnitudes[arrival..arrival + span]);
+            let context = format!("{quality:?} {before} to {after}: {old:.3}, {new:.3} dBTP");
+            assert!(old <= f64::from(before), "{context}");
+            assert!(new <= f64::from(after), "{context}");
+            // Before the change the old ceiling is still in force, not the new one early.
+            let settled = peak_db(&magnitudes[arrival - span..arrival - span / 2]);
+            assert!(settled >= f64::from(before) - 0.5, "{context}");
+        }
+    }
 }
 
 #[test]

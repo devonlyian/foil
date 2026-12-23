@@ -1,5 +1,9 @@
-use super::*;
+use super::{
+    compressor::{readout, slider},
+    *,
+};
 use foil_project::session::effects::EffectParameter;
+use gpui_kit::ScrollDelta;
 
 /// Offsets of an EQ band's parameters from the band's first address.
 const STATE: u64 = 0;
@@ -521,4 +525,62 @@ async fn the_editor_fits_its_smallest_size_in_english(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn the_editor_fits_its_smallest_size_in_korean(cx: &mut TestAppContext) {
     editor_at_its_smallest(cx, "ko-KR").await;
+}
+
+#[gpui_kit::test]
+async fn a_drag_shows_in_the_band_controls_and_escape_reverts_them(cx: &mut TestAppContext) {
+    let (_, _, _, device, editor) = editor_with_band(cx).await;
+    let DeviceId::Plugin(uuid) = device else {
+        panic!("a built-in effect");
+    };
+    let shown = |w: &mut Window| {
+        [FREQUENCY, GAIN].map(|offset| {
+            let address = band_parameter(0, offset).address();
+            let readout = w.find(readout(uuid, address)).label().unwrap().to_owned();
+            let width = w.find(slider(uuid, address)).bounds().size.width;
+            let thumb = w
+                .within(slider(uuid, address))
+                .find(("slider-thumb", 0_u32))
+                .bounds()
+                .center();
+            (readout, thumb, width)
+        })
+    };
+    let before = act(cx, editor, |w, _| shown(w));
+
+    let end = act(cx, editor, |w, cx| {
+        let start = w.find("eq-band-1").bounds().center();
+        let end = start + point(px(48.), px(-32.));
+        w.pointer_down(start, MouseButton::Left, cx);
+        w.pointer_move(end, Some(MouseButton::Left), cx);
+        end
+    });
+    cx.run_until_parked();
+    act(cx, editor, |w, _| {
+        for (during, before) in shown(w).iter().zip(&before) {
+            assert_ne!(during.0, before.0);
+            assert!(during.1.x > before.1.x);
+            assert_eq!(during.2, before.2, "the slider keeps its width");
+        }
+    });
+
+    drive(cx, editor, |w, cx| {
+        w.press("escape", cx);
+        w.pointer_up(end, MouseButton::Left, cx);
+    });
+    act(cx, editor, |w, _| assert_eq!(shown(w), before));
+}
+
+#[gpui_kit::test]
+async fn the_wheel_moves_keyboard_focus_to_the_band_it_selects(cx: &mut TestAppContext) {
+    let (_, view, _, device, editor) = editor_with_band(cx).await;
+    // The second band lands on top of the first.
+    drive(cx, editor, |w, cx| w.click("eq-add-band", cx));
+    drive(cx, editor, |w, cx| tab_to(w, cx, "eq-band-1"));
+    drive(cx, editor, |w, cx| {
+        w.scroll("eq-band-2", ScrollDelta::Pixels(point(px(0.), px(40.))), cx);
+    });
+    drive(cx, editor, |w, cx| w.press("delete", cx));
+    assert_eq!(setting(cx, &view, device, 1, STATE), NONE);
+    assert_eq!(setting(cx, &view, device, 0, STATE), ON);
 }

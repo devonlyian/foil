@@ -130,7 +130,6 @@ const LIMITER: &[ParameterSpec] = &[
     // 0 is Standard (8x), 1 High Quality (16x), which projects saved without it also get.
     ParameterSpec {
         default: 1.,
-        structural: true,
         ..choice("Quality", 1.)
     },
 ];

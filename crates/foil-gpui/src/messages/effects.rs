@@ -32,6 +32,8 @@ catalog! { "equalizer":
         "밴드를 선택하거나 그래프를 두 번 클릭해 추가하세요.";
     pub(crate) const EQ_GRAPH = "EQ response", "EQ 응답";
     pub(crate) const EQ_GRAPH_EMPTY = "Double-click to add a band", "두 번 클릭해 밴드 추가";
+    pub(crate) const CHANNEL_RESPONSES = "Channel responses", "채널별 응답";
+    pub(crate) const DYNAMIC_REACH = "Dynamic range end", "다이내믹 범위 끝";
     pub(crate) const BAND_TITLE = "Band {number}", "밴드 {number}";
     pub(crate) const BAND_NAME = "Band {number}, {shape}", "밴드 {number}, {shape}";
     pub(crate) const BAND_NAME_OFF = "{name}, off", "{name}, 꺼짐";

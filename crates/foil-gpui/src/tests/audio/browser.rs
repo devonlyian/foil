@@ -298,7 +298,7 @@ async fn replace_unavailable_instrument(cx: &mut TestAppContext, narrow: bool) {
     let (width, height) = if narrow { (640., 480.) } else { (1628., 1044.) };
     cx.simulate_window_resize(h, size(px(width), px(height)));
     let (track, device, clip, beat, revision, trigger, return_target) = act(cx, h, |w, cx| {
-        crate::theme::change(!narrow, cx);
+        crate::theme::change(!narrow, None, cx);
         w.render_frame(cx);
         if !w.try_find("timeline-ruler").is_some_and(|s| s.visible()) {
             w.click("return-timeline", cx);

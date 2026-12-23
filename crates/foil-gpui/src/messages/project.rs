@@ -138,7 +138,7 @@ catalog! { "project":
         "“{name}”을 열지 못했습니다. 파일을 확인한 뒤 다시 시도하세요.\n{reason}";
 }
 
-pub(crate) const fn depth(locale: Locale, depth: ExportDepth) -> &'static str {
+pub(crate) fn depth(locale: Locale, depth: ExportDepth) -> &'static str {
     match depth {
         ExportDepth::Pcm16 => DEPTH_PCM16,
         ExportDepth::Pcm24 => DEPTH_PCM24,

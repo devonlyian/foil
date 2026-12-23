@@ -1,6 +1,6 @@
 # Creating and installing Foil extensions
 
-This is the **proposed design** from [PRD §7.3](prd.md). The package format and API below are implementation goals. The app does not currently have an extension manager.
+This is the design from [PRD §7.3](prd.md). Language and theme packs (Example 1) can be installed from local `.foil-ext` files today. Everything that runs code, including commands, menus, panels, permissions and development mode, is still **proposed**; Foil refuses such packages. An archive may hold up to 64 files and 4 MiB, a manifest 64 KiB and each resource 1 MiB.
 
 Foil extensions let users add custom themes, translations, and editing tools without rebuilding the app. As in VS Code, developers work on extensions in folders and users install them as packages, but Foil does not run VSIX packages or support the VS Code API. Audio plug-ins such as instruments and effects that process audio blocks use a separate VST3, CLAP, and AU host.
 

@@ -332,7 +332,7 @@ async fn au_instrument_preview_checkbox_stays_reachable_in_the_korean_editor(
     });
     let mut enabled = false;
     for (width, height, dark) in [(1628., 1044., true), (640., 480., false)] {
-        cx.update(|cx| crate::theme::change(dark, cx));
+        cx.update(|cx| crate::theme::change(dark, None, cx));
         cx.simulate_window_resize(h, size(px(width), px(height)));
         act(cx, h, |w, cx| {
             let id = "piano-preview-notes";

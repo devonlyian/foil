@@ -5,12 +5,13 @@ use std::{
 
 use anyhow::Context as _;
 use gpui_kit::{
-    App, Background, Font, FontFallbacks, FontFeatures, Hsla, Rems,
+    App, Background, Font, FontFallbacks, FontFeatures, Global, Hsla, Rems,
     component::{Colorize as _, Theme, ThemeMode},
     font, linear_color_stop, linear_gradient, px, rems, rgb,
 };
 
 use foil_project::session::ChannelId;
+use foil_registry::packs::Colors;
 
 const BASE_SIZE: f32 = 16.;
 pub(crate) const BODY: &str = "Geist";
@@ -452,18 +453,123 @@ pub(crate) fn dark(cx: &App) -> bool {
     Theme::global(cx).is_dark()
 }
 
-pub(crate) fn palette(cx: &App) -> Palette {
-    if dark(cx) { *DARK } else { *LIGHT }
+fn built_in(dark: bool) -> Palette {
+    if dark { *DARK } else { *LIGHT }
 }
 
-pub(crate) fn change(dark: bool, cx: &mut App) {
+struct Active {
+    dark: bool,
+    colors: Option<Colors>,
+    palette: Palette,
+}
+
+impl Global for Active {}
+
+pub(crate) fn palette(cx: &App) -> Palette {
+    let dark = dark(cx);
+    cx.try_global::<Active>()
+        .filter(|active| active.dark == dark)
+        .map_or_else(|| built_in(dark), |active| active.palette)
+}
+
+/// Whether this mode and these pack colors are the ones in use.
+pub(crate) fn is_active(dark: bool, colors: Option<Colors>, cx: &App) -> bool {
+    cx.try_global::<Active>()
+        .is_some_and(|active| (active.dark, active.colors) == (dark, colors))
+}
+
+impl Palette {
+    /// Panels and the bottom bar share one surface in both built-in palettes.
+    fn customized(mut self, colors: &Colors) -> Self {
+        for (slot, value) in [
+            (&mut self.bg, colors.bg),
+            (&mut self.panel, colors.panel),
+            (&mut self.footer, colors.panel),
+            (&mut self.control, colors.control),
+            (&mut self.hairline, colors.hairline),
+            (&mut self.outline, colors.outline),
+        ] {
+            if let Some(value) = value {
+                *slot = color(value);
+            }
+        }
+        self
+    }
+}
+
+fn contrast(a: Hsla, b: Hsla) -> f32 {
+    let luminance = |color: Hsla| {
+        let color = color.to_rgb();
+        let [r, g, b] = [color.r, color.g, color.b].map(|channel| {
+            if channel <= 0.040_45 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The surface token on which these colors would hide text, signals or control edges.
+/// Pairs that the built-in palette already draws fainter only have to match it.
+pub(crate) fn unreadable(dark: bool, colors: &Colors) -> Option<&'static str> {
+    let base = built_in(dark);
+    let custom = base.customized(colors);
+    let inks = [
+        (base.text, 4.5),
+        (base.value, 4.5),
+        (base.caption, 4.5),
+        (base.secondary, 4.5),
+        (base.accent, 3.),
+        (base.ink, 3.),
+        (base.ok, 3.),
+        (base.warn, 3.),
+        (base.danger, 3.),
+        (base.solo, 3.),
+    ];
+    let worse = |before: [Hsla; 2], after: [Hsla; 2], minimum: f32| {
+        let allowed = minimum.min(contrast(before[0], before[1]));
+        // Colors make a round trip through HSL.
+        contrast(after[0], after[1]) < allowed - 0.005
+    };
+    [
+        ("--bg", base.bg, custom.bg),
+        ("--panel", base.panel, custom.panel),
+        ("--control", base.control, custom.control),
+    ]
+    .into_iter()
+    .find(|(_, before, after)| {
+        inks.iter()
+            .any(|&(ink, minimum)| worse([ink, *before], [ink, *after], minimum))
+    })
+    .map(|(token, ..)| token)
+    .or_else(|| {
+        worse(
+            [base.outline, base.panel],
+            [custom.outline, custom.panel],
+            1.2,
+        )
+        .then_some("--outline")
+    })
+}
+
+pub(crate) fn change(dark: bool, colors: Option<Colors>, cx: &mut App) {
     let mode = if dark {
         ThemeMode::Dark
     } else {
         ThemeMode::Light
     };
     Theme::change(mode, None, cx);
-    let p = palette(cx);
+    let base = built_in(dark);
+    let p = colors.map_or(base, |colors| base.customized(&colors));
+    cx.set_global(Active {
+        dark,
+        colors,
+        palette: p,
+    });
     Theme::update(cx, |theme| {
         theme.font_family = BODY.into();
         theme.font_size = px(BASE_SIZE);
@@ -541,4 +647,36 @@ pub(crate) fn change(dark: bool, cx: &mut App) {
         // Replace built-in gradients as well as their representative colors.
         theme.tokens = theme.colors.into();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Colors, unreadable};
+
+    #[test]
+    fn pack_colors_must_keep_text_and_controls_visible() {
+        for dark in [true, false] {
+            assert_eq!(unreadable(dark, &Colors::default()), None);
+        }
+        let panel = |value| Colors {
+            panel: Some(value),
+            ..Colors::default()
+        };
+        // The dark palette's secondary text color.
+        assert_eq!(unreadable(true, &panel(0xA5A6A7)), Some("--panel"));
+        // A darker panel swallows the built-in outline unless the pack changes it too.
+        assert_eq!(unreadable(true, &panel(0x202226)), Some("--outline"));
+        let outlined = Colors {
+            outline: Some(0x3A3F45),
+            ..panel(0x202226)
+        };
+        assert_eq!(unreadable(true, &outlined), None);
+        assert_eq!(unreadable(false, &panel(0xFFFFFF)), None);
+        assert_eq!(unreadable(false, &panel(0x808080)), Some("--panel"));
+        let edgeless = Colors {
+            outline: Some(0x373A3D),
+            ..Colors::default()
+        };
+        assert_eq!(unreadable(true, &edgeless), Some("--outline"));
+    }
 }

@@ -1,5 +1,5 @@
 use super::{AudioWindow, FoilApp};
-use crate::messages::{Message, Notice, mixer as m};
+use crate::messages::{Message, Notice, catalog, mixer as m};
 use foil_audio::{
     AuEditorState, AudioEngine, EffectFailureKind, EffectSlotState, EffectSlotStatus,
 };
@@ -18,6 +18,15 @@ type Completion =
     Box<dyn FnOnce(&mut FoilApp, Result<(), Notice>, &mut Window, &mut Context<FoilApp>)>;
 
 const EDITOR_TIMEOUT: Duration = Duration::from_secs(11);
+
+catalog! { "effects":
+    const RECOVER_INSTRUMENT_HINT =
+        "Open the track’s instrument menu to retry or replace it.",
+        "트랙의 악기 메뉴에서 다시 시도하거나 악기를 교체하세요.";
+    const REPLACE_INSTRUMENT_HINT =
+        "Open the track’s instrument menu to replace it.",
+        "트랙의 악기 메뉴에서 악기를 교체하세요.";
+}
 
 struct Flush {
     serial: Option<u64>,
@@ -512,15 +521,6 @@ pub(super) fn instrument_failure(
     previous: &[EffectSlotStatus],
     slots: &[EffectSlotStatus],
 ) -> Option<Notice> {
-    const RECOVER: Message = Message::new(
-        "Open the track’s instrument menu to retry or replace it.",
-        "트랙의 악기 메뉴에서 다시 시도하거나 악기를 교체하세요.",
-    );
-    const REPLACE: Message = Message::new(
-        "Open the track’s instrument menu to replace it.",
-        "트랙의 악기 메뉴에서 악기를 교체하세요.",
-    );
-
     slots.iter().find_map(|slot| {
         if slot.state != EffectSlotState::Failed
             || previous.iter().any(|old| {
@@ -563,9 +563,9 @@ pub(super) fn instrument_failure(
             }
             text.push('\n');
             text.push_str(if failure == Some(EffectFailureKind::Unavailable) {
-                REPLACE.in_locale(locale)
+                REPLACE_INSTRUMENT_HINT.in_locale(locale)
             } else {
-                RECOVER.in_locale(locale)
+                RECOVER_INSTRUMENT_HINT.in_locale(locale)
             });
             text
         }))

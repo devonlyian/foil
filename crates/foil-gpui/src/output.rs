@@ -35,6 +35,8 @@ use crate::{
 actions!(foil_output, [OpenOutput]);
 
 mod effects;
+#[cfg(test)]
+pub(crate) use effects::CATALOG as EFFECTS_CATALOG;
 use effects::EffectEditors;
 
 // Below the console scale and below the useful numeric display range. Setting
@@ -1010,11 +1012,10 @@ impl FoilApp {
                                 let detail =
                                     effect.error.as_deref().map(str::to_owned).unwrap_or_else(
                                         || {
-                                            let count = effect.dropouts;
                                             crate::messages::sentence!(
                                                 locale,
-                                                "{count} dropouts",
-                                                "끊김 {count}회"
+                                                m::EFFECT_DROPOUTS,
+                                                count = effect.dropouts
                                             )
                                         },
                                     );

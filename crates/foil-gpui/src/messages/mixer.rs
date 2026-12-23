@@ -1,4 +1,4 @@
-use super::{Locale, Message, sentence};
+use super::{Locale, Message, catalog, sentence};
 
 use crate::messages::timeline::db;
 use foil_project::{
@@ -8,249 +8,277 @@ use foil_project::{
 };
 use std::{ops::Range, time::Duration};
 
-pub(crate) const INSERTS: Message = Message::new("Inserts", "인서트");
-pub(crate) const SENDS: Message = Message::new("Sends", "센드");
-pub(crate) const OUTPUT_BUS: Message = Message::new("Stereo out", "스테레오 출력");
-pub(crate) const TRACK: Message = Message::new("Track", "트랙");
-pub(crate) const INPUT: Message = Message::new("Input", "입력");
-pub(crate) const INSPECTOR_OUTPUT: Message = Message::new("Output", "출력");
-pub(crate) const MASTER: Message = Message::new("Master", "마스터");
-pub(crate) const CLIP: Message = Message::new("Clip", "클립");
-pub(crate) const CLIP_START: Message = Message::new("Start", "시작");
-pub(crate) const CLIP_END: Message = Message::new("End", "끝");
-pub(crate) const SHOW_EVENT_INSPECTOR: Message =
-    Message::new("Show event inspector", "이벤트 인스펙터 표시");
-pub(crate) const SHOW_CHANNEL_STRIP: Message =
-    Message::new("Show channel strip", "채널 스트립 표시");
-pub(crate) const SINGLE_CHANNEL: Message = Message::new("Single channel", "단일 채널");
-pub(crate) const SELECT_CHANNEL: Message = Message::new("Select channel", "채널 선택");
-pub(crate) const CHANNELS: Message = Message::new("Channels", "채널");
-pub(crate) const FILTER_CHANNELS: Message = Message::new("Filter channels", "채널 필터");
-pub(crate) const FILTER_KIND: Message = Message::new("Channel type", "채널 종류");
-pub(crate) const FILTER_AUDIO: Message = Message::new("Audio", "오디오");
-pub(crate) const NO_MATCHING_CHANNELS: Message =
-    Message::new("No matching channels", "일치하는 채널이 없습니다");
-pub(crate) const CLEAR_CHANNEL_FILTER: Message = Message::new("Clear filters", "필터 지우기");
-pub(crate) const CHANNEL_STRIP: Message = Message::new("Channel strip", "채널 스트립");
-pub(crate) const AUDIO_CHANNEL: Message = Message::new("Audio channel", "오디오 채널");
-pub(crate) const INSTRUMENT_CHANNEL: Message = Message::new("Instrument channel", "악기 채널");
-pub(crate) const NO_CHANNEL_SELECTED: Message =
-    Message::new("No channel selected", "선택된 채널 없음");
-pub(crate) const NO_TRACK_SELECTED: Message =
-    Message::new("No track is selected.", "선택된 트랙이 없습니다.");
-pub(crate) const TIME_RANGE: Message = Message::new("Time range", "시간 범위");
-pub(crate) const GAIN: Message = Message::new("Gain", "게인");
-pub(crate) const PAN: Message = Message::new("Pan", "팬");
-pub(crate) const CLOSE: Message = Message::new("Close", "닫기");
-pub(crate) const BACK_TO_INSERTS: Message =
-    Message::new("Back to inserts", "인서트 목록으로 돌아가기");
-pub(crate) const EMPTY: Message = Message::new("—", "—");
-pub(crate) const FX: Message = Message::new("FX", "FX");
-pub(crate) const SHOW_PREVIOUS: Message = Message::new("Previous mixer channel", "이전 믹서 채널");
-pub(crate) const SHOW_NEXT: Message = Message::new("Next mixer channel", "다음 믹서 채널");
-pub(crate) const ON: Message = Message::new("On", "켜짐");
-pub(crate) const OFF: Message = Message::new("Off", "꺼짐");
-pub(crate) const ENABLED: Message = Message::new("Enabled", "사용 중");
-pub(crate) const BYPASSED: Message = Message::new("Bypassed", "우회 중");
-pub(crate) const BYPASS: Message = Message::new("Bypass", "우회");
-pub(crate) const ENABLE: Message = Message::new("Enable", "사용");
-pub(crate) const EQ_BYPASSED: Message = Message::new("EQ bypassed", "EQ 우회 중");
-pub(crate) const EQ_WRITE_SCOPE: Message = Message::new(
-    "To change this EQ, approve the proposed range in Assistant or History.",
-    "구간 오토메이션만 변경합니다. 트랙 전체의 기본값은 유지됩니다.",
-);
-pub(crate) const VISUAL_DEVICE: Message = Message::new(
-    "Visual settings only. No plug-in or signal processing is running.",
-    "화면 데모용 장치입니다. 실제 오디오는 처리하지 않습니다.",
-);
-pub(crate) const NO_EVENT_SELECTED: Message =
-    Message::new("No event is selected.", "선택된 이벤트가 없습니다.");
-pub(crate) const SILENCE: Message = Message::new("−∞", "−∞");
-pub(crate) const LEVEL_UNIT: Message = Message::new("dBFS", "dBFS");
-pub(crate) const GAIN_UNIT: Message = Message::new("dB", "dB");
-pub(crate) const WORKING_RANGE: Message = Message::new("Working range", "현재 구간");
-pub(crate) const AT_PLAYHEAD: Message = Message::new("At playhead", "재생 헤드 위치");
-pub(crate) const PREVIEW_AT_PLAYHEAD: Message =
-    Message::new("Preview at playhead", "재생 헤드 위치의 미리 듣기");
-pub(crate) const PROPOSED_RANGE: Message = Message::new("Proposed range", "제안 구간");
-pub(crate) const BARS: Message = Message::new("Bars", "마디");
-pub(crate) const REVIEW_BARS: Message = Message::new("5–8", "5–8");
-pub(crate) const LIMITER_SHORT: Message = Message::new("Lim", "리미터");
-pub(crate) const LIMITER_BYPASSED: Message = Message::new("Lim×", "리미터×");
+catalog! { "mixer":
+    pub(crate) const INSERTS = "Inserts", "인서트";
+    pub(crate) const SENDS = "Sends", "센드";
+    pub(crate) const OUTPUT_BUS = "Stereo out", "스테레오 출력";
+    pub(crate) const TRACK = "Track", "트랙";
+    pub(crate) const INPUT = "Input", "입력";
+    pub(crate) const INSPECTOR_OUTPUT = "Output", "출력";
+    pub(crate) const MASTER = "Master", "마스터";
+    pub(crate) const CLIP = "Clip", "클립";
+    pub(crate) const CLIP_START = "Start", "시작";
+    pub(crate) const CLIP_END = "End", "끝";
+    pub(crate) const SHOW_EVENT_INSPECTOR = "Show event inspector", "이벤트 인스펙터 표시";
+    pub(crate) const SHOW_CHANNEL_STRIP = "Show channel strip", "채널 스트립 표시";
+    pub(crate) const SINGLE_CHANNEL = "Single channel", "단일 채널";
+    pub(crate) const SELECT_CHANNEL = "Select channel", "채널 선택";
+    pub(crate) const CHANNELS = "Channels", "채널";
+    pub(crate) const FILTER_CHANNELS = "Filter channels", "채널 필터";
+    pub(crate) const FILTER_KIND = "Channel type", "채널 종류";
+    pub(crate) const FILTER_AUDIO = "Audio", "오디오";
+    pub(crate) const NO_MATCHING_CHANNELS = "No matching channels", "일치하는 채널이 없습니다";
+    pub(crate) const CLEAR_CHANNEL_FILTER = "Clear filters", "필터 지우기";
+    pub(crate) const CHANNEL_STRIP = "Channel strip", "채널 스트립";
+    pub(crate) const AUDIO_CHANNEL = "Audio channel", "오디오 채널";
+    pub(crate) const INSTRUMENT_CHANNEL = "Instrument channel", "악기 채널";
+    pub(crate) const NO_CHANNEL_SELECTED = "No channel selected", "선택된 채널 없음";
+    pub(crate) const NO_TRACK_SELECTED = "No track is selected.", "선택된 트랙이 없습니다.";
+    pub(crate) const TIME_RANGE = "Time range", "시간 범위";
+    pub(crate) const GAIN = "Gain", "게인";
+    pub(crate) const PAN = "Pan", "팬";
+    pub(crate) const CLOSE = "Close", "닫기";
+    pub(crate) const BACK_TO_INSERTS = "Back to inserts", "인서트 목록으로 돌아가기";
+    pub(crate) const EMPTY = "—", "—";
+    pub(crate) const FX = "FX", "FX";
+    pub(crate) const SHOW_PREVIOUS = "Previous mixer channel", "이전 믹서 채널";
+    pub(crate) const SHOW_NEXT = "Next mixer channel", "다음 믹서 채널";
+    pub(crate) const ON = "On", "켜짐";
+    pub(crate) const OFF = "Off", "꺼짐";
+    pub(crate) const ENABLED = "Enabled", "사용 중";
+    pub(crate) const BYPASSED = "Bypassed", "우회 중";
+    pub(crate) const BYPASS = "Bypass", "우회";
+    pub(crate) const ENABLE = "Enable", "사용";
+    pub(crate) const EQ_BYPASSED = "EQ bypassed", "EQ 우회 중";
+    pub(crate) const EQ_WRITE_SCOPE =
+        "To change this EQ, approve the proposed range in Assistant or History.",
+        "구간 오토메이션만 변경합니다. 트랙 전체의 기본값은 유지됩니다.";
+    pub(crate) const VISUAL_DEVICE =
+        "Visual settings only. No plug-in or signal processing is running.",
+        "화면 데모용 장치입니다. 실제 오디오는 처리하지 않습니다.";
+    pub(crate) const NO_EVENT_SELECTED = "No event is selected.", "선택된 이벤트가 없습니다.";
+    pub(crate) const SILENCE = "−∞", "−∞";
+    pub(crate) const LEVEL_UNIT = "dBFS", "dBFS";
+    pub(crate) const GAIN_UNIT = "dB", "dB";
+    pub(crate) const WORKING_RANGE = "Working range", "현재 구간";
+    pub(crate) const AT_PLAYHEAD = "At playhead", "재생 헤드 위치";
+    pub(crate) const PREVIEW_AT_PLAYHEAD = "Preview at playhead", "재생 헤드 위치의 미리 듣기";
+    pub(crate) const PROPOSED_RANGE = "Proposed range", "제안 구간";
+    pub(crate) const BARS = "Bars", "마디";
+    pub(crate) const REVIEW_BARS = "5–8", "5–8";
+    pub(crate) const LIMITER_SHORT = "Lim", "리미터";
+    pub(crate) const LIMITER_BYPASSED = "Lim×", "리미터×";
+    pub(crate) const MISSING_DEVICE = "Missing insert", "찾을 수 없는 인서트";
+    pub(crate) const ADD_INSERT = "Add insert…", "인서트 추가…";
+    pub(crate) const ADD_SEND = "Add send…", "센드 추가…";
+    pub(crate) const ADD_FX = "Add FX return…", "FX 리턴 추가…";
+    pub(crate) const BROWSE_EFFECTS = "Browse effects…", "이펙트 찾아보기…";
+    pub(crate) const RESCAN = "Rescan Audio Units", "Audio Unit 다시 검색";
+    pub(crate) const RESCAN_SHORT = "Rescan", "다시 검색";
+    pub(crate) const EFFECT_FILTERS = "Local filters", "로컬 필터";
+    pub(crate) const NO_EFFECT_FILTERS = "No filters available", "사용 가능한 필터가 없습니다";
+    pub(crate) const EFFECT_TYPE = "Type", "종류";
+    pub(crate) const EFFECT_MANUFACTURER = "Manufacturer", "제조사";
+    pub(crate) const CLEAR_EFFECT_FILTERS = "Clear filters", "필터 지우기";
+    pub(crate) const RESET_EFFECT_SEARCH = "Show all effects", "모든 이펙트 보기";
+    pub(crate) const EFFECT_COLLECTION = "Effect collection", "이펙트 모음";
+    pub(crate) const EFFECT_FAVORITES = "Favorites", "즐겨찾기";
+    pub(crate) const EFFECT_RECENT = "Recent", "최근 사용";
+    pub(crate) const EFFECT_COLLECTION_SCOPE = "Kept in this window only", "이 창에서만 유지";
+    pub(crate) const EFFECT_RECENT_ORDER = "Most recent first", "최근 사용순";
+    pub(crate) const FAVORITE_EFFECT = "Add to favorites", "즐겨찾기에 추가";
+    pub(crate) const UNFAVORITE_EFFECT = "Remove from favorites", "즐겨찾기에서 제거";
+    pub(crate) const EFFECT_OPTIONS = "Effect options", "이펙트 옵션";
+    pub(crate) const NO_EFFECT_FAVORITES = "No favorite effects.", "즐겨찾기에 추가한 이펙트가 없습니다.";
+    pub(crate) const NO_RECENT_EFFECTS = "No recently added effects.", "최근 추가한 이펙트가 없습니다.";
+    pub(crate) const SCANNING = "Scanning Audio Units…", "Audio Unit 검색 중…";
+    pub(crate) const SCAN_FAILED = "Couldn’t scan Audio Units.", "Audio Unit을 검색하지 못했습니다.";
+    pub(crate) const NO_AUDIO_UNITS = "No Audio Units found.", "설치된 Audio Unit이 없습니다.";
+    pub(crate) const NO_MATCHING_UNITS = "No matching Audio Units.", "검색과 일치하는 Audio Unit이 없습니다.";
+    pub(crate) const STEREO = "Stereo", "스테레오";
+    pub(crate) const STEREO_UNCONFIRMED = "Stereo unconfirmed", "스테레오 미확인";
+    pub(crate) const PROBING = "Checking Audio Unit…", "Audio Unit 확인 중…";
+    pub(crate) const PROBE_FAILED = "Couldn’t add Audio Unit.", "Audio Unit을 추가하지 못했습니다.";
+    pub(crate) const RETRY = "Retry", "다시 시도";
+    pub(crate) const SKIP = "Skip", "건너뛰기";
+    pub(crate) const UNSKIP = "Show in chooser", "추가 목록에 다시 표시";
+    pub(crate) const SKIPPED = "Skipped", "건너뜀";
+    pub(crate) const PREPARING = "Preparing", "준비 중";
+    pub(crate) const PREPARED = "Ready", "준비됨";
+    pub(crate) const AUTO_BYPASSED = "Automatically bypassed", "자동 바이패스";
+    pub(crate) const EFFECT_FAILED = "Effect failed", "이펙트 오류";
+    pub(crate) const EDITOR_FAILED =
+        "Couldn’t control the Audio Unit editor.",
+        "Audio Unit 편집기를 제어하지 못했습니다.";
+    pub(crate) const FLUSH_FAILED =
+        "Couldn’t capture the Audio Unit edits. Retry before continuing.",
+        "Audio Unit 편집 상태를 가져오지 못했습니다. 계속하려면 다시 시도하세요.";
+    pub(crate) const FLUSHING = "Capturing Audio Unit edits…", "Audio Unit 편집 상태 확인 중…";
+    pub(crate) const FLUSH_STALE =
+        "The project changed while capturing Audio Unit edits. Try again.",
+        "Audio Unit 편집 상태를 가져오는 동안 곡이 변경되었습니다. 다시 시도하세요.";
+    pub(crate) const NO_EDITOR =
+        "Connect an audio engine to open the editor.",
+        "편집기를 열려면 오디오 엔진을 연결하세요.";
+    pub(crate) const EDITOR_NEEDS_OUTPUT =
+        "Choose an audio output before opening the editor.",
+        "편집기를 열려면 먼저 오디오 출력을 선택하세요.";
+    pub(crate) const OPEN_EDITOR = "Open editor…", "편집기 열기…";
+    pub(crate) const CLOSE_EDITOR = "Close editor", "편집기 닫기";
+    pub(crate) const FACTORY_PRESETS = "Factory presets…", "기본 프리셋…";
+    pub(crate) const REPLACE_INSTRUMENT = "Replace instrument…", "악기 교체…";
+    pub(crate) const INSTRUMENT_FAILED = "Instrument failed", "악기 오류";
+    pub(crate) const INSTRUMENT_UNCHECKED = "Not checked", "미확인";
+    pub(crate) const INSTRUMENT_UNSUPPORTED =
+        "Audio Unit instruments aren’t supported on this platform.",
+        "이 플랫폼에서는 Audio Unit 악기를 지원하지 않습니다.";
+    pub(crate) const MOVE_UP = "Move earlier", "앞으로 이동";
+    pub(crate) const MOVE_DOWN = "Move later", "뒤로 이동";
+    pub(crate) const REMOVE_INSERT = "Remove insert", "인서트 제거";
+    pub(crate) const REMOVE_FX = "Remove FX return", "FX 리턴 제거";
+    pub(crate) const SEND_DETAILS = "Send settings…", "센드 설정…";
+    pub(crate) const BACK_TO_SENDS = "Back to sends", "센드 목록으로";
+    pub(crate) const SEND_ENABLED = "Send enabled", "센드 켜기";
+    pub(crate) const PRE_FADER = "Pre-fader", "프리 페이더";
+    pub(crate) const POST_FADER = "Post-fader", "포스트 페이더";
+    pub(crate) const PAN_LOCK = "Follow channel pan", "채널 팬 따르기";
+    pub(crate) const DISCONNECT_SEND = "Disconnect send", "센드 연결 해제";
+    const FAILURE_UNAVAILABLE = "Unavailable", "사용할 수 없음";
+    const FAILURE_NOT_INSTALLED = "Not installed", "설치되지 않음";
+    const FAILURE_VERSION = "Version mismatch", "버전 불일치";
+    const FAILURE_AUTHORIZATION = "Awaiting authorization", "인증 대기 중";
+    const FAILURE_TIMEOUT = "Timed out", "응답 시간 초과";
+    const FAILURE_CRASH = "Host crashed", "호스트 비정상 종료";
+    const FAILURE_DEADLINE = "Missed audio deadline", "오디오 처리 지연";
+    const FAILURE_MIDI_OVERFLOW =
+        "Instrument MIDI overflow. Reduce note density and retry.",
+        "악기 MIDI 처리 한도를 초과했습니다. 음표 밀도를 줄이고 다시 시도하세요.";
+    const DROPOUT_COUNT = "Dropouts: {count}", "드롭아웃: {count}";
+    const ROUTING_STALE =
+        "The project changed. Prepare the routing edit again.",
+        "곡이 변경되었습니다. 라우팅 편집을 다시 시도하세요.";
+    const ROUTING_CHANNEL =
+        "The routing channel {channel} is unavailable.",
+        "라우팅 채널 {channel}을 사용할 수 없습니다.";
+    const ROUTING_DEVICE = "The insert is no longer on the selected channel.", "해당 채널에 인서트가 없습니다.";
+    const ROUTING_INDEX =
+        "Choose an existing insert position in this channel.",
+        "채널의 기존 인서트 위치를 선택하세요.";
+    const ROUTING_AUDIO_UNIT =
+        "Invalid Audio Unit identity or display name.",
+        "Audio Unit ID 또는 표시 이름이 유효하지 않습니다.";
+    const ROUTING_STATE_SIZE =
+        "The Audio Unit document state exceeds the supported size.",
+        "Audio Unit 상태가 지원 크기를 초과합니다.";
+    const ROUTING_RETURN_LIMIT =
+        "The project can contain at most {limit} FX returns.",
+        "FX 리턴은 최대 {limit}개까지 추가할 수 있습니다.";
+    const ROUTING_SEND =
+        "Sends must connect an existing source track to an existing FX return.",
+        "센드는 기존 소스 트랙과 FX 리턴을 연결해야 합니다.";
+    const ROUTING_DUPLICATE_SEND = "These channels are already connected.", "이미 연결된 채널입니다.";
+    const ROUTING_MISSING_SEND = "The send is no longer connected.", "센드 연결이 없습니다.";
+    const OPEN_DEVICE = "Open {channel} {device}…", "{channel}의 {device} 열기…";
+    const ENABLE_DEVICE = "Enable {channel} {device}", "{channel}의 {device} 사용";
+    const BYPASS_DEVICE = "Bypass {channel} {device}", "{channel}의 {device} 우회";
+    const CAPTURED_PEAK =
+        "{channel} captured stereo peak: left {left} dBFS, right {right} dBFS. Not clipped.",
+        "{channel} 캡처 스테레오 피크: 왼쪽 {left} dBFS, 오른쪽 {right} dBFS. 클리핑 없음.";
+    const CAPTURED_PEAK_SILENT =
+        "{channel} captured stereo peak: no signal.",
+        "{channel} 캡처 스테레오 피크: 신호 없음.";
+    const SAMPLE_PEAK_UNCONNECTED =
+        "{channel} sample peak: output unconnected.",
+        "{channel} 샘플 피크: 출력 연결 안 됨.";
+    const SAMPLE_PEAK_SILENT = "{channel} sample peak: no signal.", "{channel} 샘플 피크: 신호 없음.";
+    const SAMPLE_PEAK =
+        "{channel} sample peak: left {left} dBFS, right {right} dBFS.",
+        "{channel} 샘플 피크: 왼쪽 {left} dBFS, 오른쪽 {right} dBFS.";
+    const SAMPLE_PEAK_CLIPPED =
+        "{channel} sample peak: left {left} dBFS, right {right} dBFS. Clip latched.",
+        "{channel} 샘플 피크: 왼쪽 {left} dBFS, 오른쪽 {right} dBFS. 클립 표시가 켜져 있습니다.";
+    const RESET_CLIP_LATCH =
+        "Reset {channel} clip latch (not clipped)",
+        "{channel} 클립 표시 초기화 (클리핑 없음)";
+    const RESET_CLIP_LATCH_CLIPPED =
+        "Reset {channel} clip latch (clipped)",
+        "{channel} 클립 표시 초기화 (클리핑 발생)";
+    const MONO = "Mono", "모노";
+    const SOURCE_INFO = "{rate} · {layout} · File {duration}", "{rate} · {layout} · 파일 {duration}";
+    const CLIP_SOURCE =
+        "Clip {duration} · Source {start}–{end}",
+        "클립 {duration} · 소스 {start}–{end}";
+    const PRIMARY_CLIP = "Primary clip · {count} selected", "대표 클립 · {count}개 선택";
+    const TRACK_COUNT_ONE = "{count} track", "트랙 {count}개";
+    const TRACK_COUNT_MANY = "{count} tracks", "트랙 {count}개";
+    const OVERVIEW_SOURCE =
+        "{bounds} · {route} · {metadata} · Clip gain {gain}",
+        "{bounds} · {route} · {metadata} · 클립 게인 {gain}";
+    const INSERT_LIST_ONE = "{channel}: {count} insert…", "{channel}: 인서트 {count}개…";
+    const INSERT_LIST_MANY = "{channel}: {count} inserts…", "{channel}: 인서트 {count}개…";
+    const SEND_LIST_ONE = "{channel}: {count} send…", "{channel}: 센드 {count}개…";
+    const SEND_LIST_MANY = "{channel}: {count} sends…", "{channel}: 센드 {count}개…";
+    const APPLIED_VALUE = "Applied {value}", "적용됨 {value}";
+}
 const OUTPUT: &str = "Output 1/2";
 
 pub(crate) fn panel_title(channel: &str, section: &str) -> String {
     format!("{channel} · {section}")
 }
 
-pub(crate) const MISSING_DEVICE: Message = Message::new("Missing insert", "찾을 수 없는 인서트");
-
-pub(crate) const ADD_INSERT: Message = Message::new("Add insert…", "인서트 추가…");
-pub(crate) const ADD_SEND: Message = Message::new("Add send…", "센드 추가…");
-pub(crate) const ADD_FX: Message = Message::new("Add FX return…", "FX 리턴 추가…");
-pub(crate) const BROWSE_EFFECTS: Message = Message::new("Browse effects…", "이펙트 찾아보기…");
-pub(crate) const RESCAN: Message = Message::new("Rescan Audio Units", "Audio Unit 다시 검색");
-pub(crate) const RESCAN_SHORT: Message = Message::new("Rescan", "다시 검색");
-pub(crate) const EFFECT_FILTERS: Message = Message::new("Local filters", "로컬 필터");
-pub(crate) const NO_EFFECT_FILTERS: Message =
-    Message::new("No filters available", "사용 가능한 필터가 없습니다");
-pub(crate) const EFFECT_TYPE: Message = Message::new("Type", "종류");
-pub(crate) const EFFECT_MANUFACTURER: Message = Message::new("Manufacturer", "제조사");
-pub(crate) const CLEAR_EFFECT_FILTERS: Message = Message::new("Clear filters", "필터 지우기");
-pub(crate) const RESET_EFFECT_SEARCH: Message =
-    Message::new("Show all effects", "모든 이펙트 보기");
-pub(crate) const EFFECT_COLLECTION: Message = Message::new("Effect collection", "이펙트 모음");
-pub(crate) const EFFECT_FAVORITES: Message = Message::new("Favorites", "즐겨찾기");
-pub(crate) const EFFECT_RECENT: Message = Message::new("Recent", "최근 사용");
-pub(crate) const EFFECT_COLLECTION_SCOPE: Message =
-    Message::new("Kept in this window only", "이 창에서만 유지");
-pub(crate) const EFFECT_RECENT_ORDER: Message = Message::new("Most recent first", "최근 사용순");
-pub(crate) const FAVORITE_EFFECT: Message = Message::new("Add to favorites", "즐겨찾기에 추가");
-pub(crate) const UNFAVORITE_EFFECT: Message =
-    Message::new("Remove from favorites", "즐겨찾기에서 제거");
-pub(crate) const EFFECT_OPTIONS: Message = Message::new("Effect options", "이펙트 옵션");
-pub(crate) const NO_EFFECT_FAVORITES: Message = Message::new(
-    "No favorite effects.",
-    "즐겨찾기에 추가한 이펙트가 없습니다.",
-);
-pub(crate) const NO_RECENT_EFFECTS: Message = Message::new(
-    "No recently added effects.",
-    "최근 추가한 이펙트가 없습니다.",
-);
-pub(crate) const SCANNING: Message = Message::new("Scanning Audio Units…", "Audio Unit 검색 중…");
-pub(crate) const SCAN_FAILED: Message = Message::new(
-    "Couldn’t scan Audio Units.",
-    "Audio Unit을 검색하지 못했습니다.",
-);
-pub(crate) const NO_AUDIO_UNITS: Message =
-    Message::new("No Audio Units found.", "설치된 Audio Unit이 없습니다.");
-pub(crate) const NO_MATCHING_UNITS: Message = Message::new(
-    "No matching Audio Units.",
-    "검색과 일치하는 Audio Unit이 없습니다.",
-);
-pub(crate) const STEREO: Message = Message::new("Stereo", "스테레오");
-pub(crate) const STEREO_UNCONFIRMED: Message =
-    Message::new("Stereo unconfirmed", "스테레오 미확인");
-pub(crate) const PROBING: Message = Message::new("Checking Audio Unit…", "Audio Unit 확인 중…");
-pub(crate) const PROBE_FAILED: Message = Message::new(
-    "Couldn’t add Audio Unit.",
-    "Audio Unit을 추가하지 못했습니다.",
-);
-pub(crate) const RETRY: Message = Message::new("Retry", "다시 시도");
-pub(crate) const SKIP: Message = Message::new("Skip", "건너뛰기");
-pub(crate) const UNSKIP: Message = Message::new("Show in chooser", "추가 목록에 다시 표시");
-pub(crate) const SKIPPED: Message = Message::new("Skipped", "건너뜀");
-pub(crate) const PREPARING: Message = Message::new("Preparing", "준비 중");
-pub(crate) const PREPARED: Message = Message::new("Ready", "준비됨");
-pub(crate) const AUTO_BYPASSED: Message = Message::new("Automatically bypassed", "자동 바이패스");
-pub(crate) const EFFECT_FAILED: Message = Message::new("Effect failed", "이펙트 오류");
-pub(crate) const EDITOR_FAILED: Message = Message::new(
-    "Couldn’t control the Audio Unit editor.",
-    "Audio Unit 편집기를 제어하지 못했습니다.",
-);
-pub(crate) const FLUSH_FAILED: Message = Message::new(
-    "Couldn’t capture the Audio Unit edits. Retry before continuing.",
-    "Audio Unit 편집 상태를 가져오지 못했습니다. 계속하려면 다시 시도하세요.",
-);
-pub(crate) const FLUSHING: Message = Message::new(
-    "Capturing Audio Unit edits…",
-    "Audio Unit 편집 상태 확인 중…",
-);
-pub(crate) const FLUSH_STALE: Message = Message::new(
-    "The project changed while capturing Audio Unit edits. Try again.",
-    "Audio Unit 편집 상태를 가져오는 동안 곡이 변경되었습니다. 다시 시도하세요.",
-);
-pub(crate) const NO_EDITOR: Message = Message::new(
-    "Connect an audio engine to open the editor.",
-    "편집기를 열려면 오디오 엔진을 연결하세요.",
-);
-pub(crate) const EDITOR_NEEDS_OUTPUT: Message = Message::new(
-    "Choose an audio output before opening the editor.",
-    "편집기를 열려면 먼저 오디오 출력을 선택하세요.",
-);
-pub(crate) const OPEN_EDITOR: Message = Message::new("Open editor…", "편집기 열기…");
-pub(crate) const CLOSE_EDITOR: Message = Message::new("Close editor", "편집기 닫기");
-pub(crate) const FACTORY_PRESETS: Message = Message::new("Factory presets…", "기본 프리셋…");
-pub(crate) const REPLACE_INSTRUMENT: Message = Message::new("Replace instrument…", "악기 교체…");
-pub(crate) const INSTRUMENT_FAILED: Message = Message::new("Instrument failed", "악기 오류");
-pub(crate) const INSTRUMENT_UNCHECKED: Message = Message::new("Not checked", "미확인");
-pub(crate) const INSTRUMENT_UNSUPPORTED: Message = Message::new(
-    "Audio Unit instruments aren’t supported on this platform.",
-    "이 플랫폼에서는 Audio Unit 악기를 지원하지 않습니다.",
-);
-pub(crate) const MOVE_UP: Message = Message::new("Move earlier", "앞으로 이동");
-pub(crate) const MOVE_DOWN: Message = Message::new("Move later", "뒤로 이동");
-pub(crate) const REMOVE_INSERT: Message = Message::new("Remove insert", "인서트 제거");
-pub(crate) const REMOVE_FX: Message = Message::new("Remove FX return", "FX 리턴 제거");
-pub(crate) const SEND_DETAILS: Message = Message::new("Send settings…", "센드 설정…");
-pub(crate) const BACK_TO_SENDS: Message = Message::new("Back to sends", "센드 목록으로");
-pub(crate) const SEND_ENABLED: Message = Message::new("Send enabled", "센드 켜기");
-pub(crate) const PRE_FADER: Message = Message::new("Pre-fader", "프리 페이더");
-pub(crate) const POST_FADER: Message = Message::new("Post-fader", "포스트 페이더");
-pub(crate) const PAN_LOCK: Message = Message::new("Follow channel pan", "채널 팬 따르기");
-pub(crate) const DISCONNECT_SEND: Message = Message::new("Disconnect send", "센드 연결 해제");
-
 pub(crate) fn effect_failure(kind: foil_audio::EffectFailureKind) -> Message {
     use foil_audio::EffectFailureKind::*;
     match kind {
-        Unavailable => Message::new("Unavailable", "사용할 수 없음"),
-        Missing => Message::new("Not installed", "설치되지 않음"),
-        Version => Message::new("Version mismatch", "버전 불일치"),
-        Authorization => Message::new("Awaiting authorization", "인증 대기 중"),
-        Timeout => Message::new("Timed out", "응답 시간 초과"),
-        Crash => Message::new("Host crashed", "호스트 비정상 종료"),
+        Unavailable => FAILURE_UNAVAILABLE,
+        Missing => FAILURE_NOT_INSTALLED,
+        Version => FAILURE_VERSION,
+        Authorization => FAILURE_AUTHORIZATION,
+        Timeout => FAILURE_TIMEOUT,
+        Crash => FAILURE_CRASH,
         Render => EFFECT_FAILED,
-        Deadline => Message::new("Missed audio deadline", "오디오 처리 지연"),
-        InstrumentOverflow => Message::new(
-            "Instrument MIDI overflow. Reduce note density and retry.",
-            "악기 MIDI 처리 한도를 초과했습니다. 음표 밀도를 줄이고 다시 시도하세요.",
-        ),
+        Deadline => FAILURE_DEADLINE,
+        InstrumentOverflow => FAILURE_MIDI_OVERFLOW,
     }
 }
 
 pub(crate) fn dropout_count(locale: Locale, count: u64) -> String {
-    sentence!(locale, "Dropouts: {count}", "드롭아웃: {count}")
+    sentence!(locale, DROPOUT_COUNT, count)
 }
 
 pub(crate) fn routing_error(locale: Locale, error: &foil_project::session::EditError) -> String {
     use foil_project::session::EditError::*;
-    if locale == Locale::En {
-        return error.to_string();
-    }
-    match error {
-        StaleRouting => "곡이 변경되었습니다. 라우팅 편집을 다시 시도하세요.".into(),
-        RoutingChannel(channel) => format!("라우팅 채널 {channel:?}을 사용할 수 없습니다."),
-        RoutingDevice => "해당 채널에 인서트가 없습니다.".into(),
-        RoutingIndex => "채널의 기존 인서트 위치를 선택하세요.".into(),
-        InvalidAudioUnit => "Audio Unit ID 또는 표시 이름이 유효하지 않습니다.".into(),
-        AudioUnitStateSize => "Audio Unit 상태가 지원 크기를 초과합니다.".into(),
-        ReturnLimit(limit) => format!("FX 리턴은 최대 {limit}개까지 추가할 수 있습니다."),
-        InvalidSend => "센드는 기존 소스 트랙과 FX 리턴을 연결해야 합니다.".into(),
-        DuplicateSend => "이미 연결된 채널입니다.".into(),
-        MissingSend => "센드 연결이 없습니다.".into(),
-        _ => error.to_string(),
-    }
+    let message = match error {
+        StaleRouting => ROUTING_STALE,
+        RoutingChannel(channel) => {
+            return sentence!(
+                locale,
+                ROUTING_CHANNEL,
+                channel = format_args!("{channel:?}")
+            );
+        }
+        RoutingDevice => ROUTING_DEVICE,
+        RoutingIndex => ROUTING_INDEX,
+        InvalidAudioUnit => ROUTING_AUDIO_UNIT,
+        AudioUnitStateSize => ROUTING_STATE_SIZE,
+        ReturnLimit(limit) => return sentence!(locale, ROUTING_RETURN_LIMIT, limit),
+        InvalidSend => ROUTING_SEND,
+        DuplicateSend => ROUTING_DUPLICATE_SEND,
+        MissingSend => ROUTING_MISSING_SEND,
+        _ => return error.to_string(),
+    };
+    message.in_locale(locale).into()
 }
 
 pub(crate) fn open_device(locale: Locale, channel: &str, device: &str) -> String {
-    sentence!(
-        locale,
-        "Open {channel} {device}…",
-        "{channel}의 {device} 열기…"
-    )
+    sentence!(locale, OPEN_DEVICE, channel, device)
 }
 
 pub(crate) fn device_action(locale: Locale, channel: &str, device: &str, bypassed: bool) -> String {
-    let verb = if bypassed {
-        ENABLE.in_locale(locale)
+    if bypassed {
+        sentence!(locale, ENABLE_DEVICE, channel, device)
     } else {
-        BYPASS.in_locale(locale)
-    };
-    sentence!(
-        locale,
-        "{verb} {channel} {device}",
-        "{channel}의 {device} {verb}"
-    )
+        sentence!(locale, BYPASS_DEVICE, channel, device)
+    }
 }
 
 pub(crate) fn device_status(locale: Locale, bypassed: bool) -> &'static str {
@@ -294,16 +322,12 @@ pub(crate) fn meter_description(locale: Locale, channel: &str, levels: [Option<f
     match (left, right) {
         (Some(left), Some(right)) => sentence!(
             locale,
-            "{channel} captured stereo peak: left {} dBFS, right {} dBFS. Not clipped.",
-            "{channel} 캡처 스테레오 피크: 왼쪽 {} dBFS, 오른쪽 {} dBFS. 클리핑 없음.",
-            peak(left),
-            peak(right)
+            CAPTURED_PEAK,
+            channel,
+            left = peak(left),
+            right = peak(right)
         ),
-        _ => sentence!(
-            locale,
-            "{channel} captured stereo peak: no signal.",
-            "{channel} 캡처 스테레오 피크: 신호 없음."
-        ),
+        _ => sentence!(locale, CAPTURED_PEAK_SILENT, channel),
     }
 }
 
@@ -327,43 +351,25 @@ pub(crate) fn sample_meter_description(
     clipped: bool,
 ) -> String {
     if !connected {
-        return sentence!(
-            locale,
-            "{channel} sample peak: output unconnected.",
-            "{channel} 샘플 피크: 출력 연결 안 됨."
-        );
+        return sentence!(locale, SAMPLE_PEAK_UNCONNECTED, channel);
     }
     if hold == [None, None] {
-        return sentence!(
-            locale,
-            "{channel} sample peak: no signal.",
-            "{channel} 샘플 피크: 신호 없음."
-        );
+        return sentence!(locale, SAMPLE_PEAK_SILENT, channel);
     }
     let [left, right] = hold.map(|db| db.map_or_else(|| SILENCE.in_locale(locale).into(), peak));
-    let clip = if clipped {
-        Message::new(" Clip latched.", " 클립 표시가 켜져 있습니다.").in_locale(locale)
+    if clipped {
+        sentence!(locale, SAMPLE_PEAK_CLIPPED, channel, left, right)
     } else {
-        ""
-    };
-    sentence!(
-        locale,
-        "{channel} sample peak: left {left} dBFS, right {right} dBFS.{clip}",
-        "{channel} 샘플 피크: 왼쪽 {left} dBFS, 오른쪽 {right} dBFS.{clip}"
-    )
+        sentence!(locale, SAMPLE_PEAK, channel, left, right)
+    }
 }
 
 pub(crate) fn clip_latch(locale: Locale, channel: &str, clipped: bool) -> String {
-    let status = if clipped {
-        Message::new("clipped", "클리핑 발생").in_locale(locale)
+    if clipped {
+        sentence!(locale, RESET_CLIP_LATCH_CLIPPED, channel)
     } else {
-        Message::new("not clipped", "클리핑 없음").in_locale(locale)
-    };
-    sentence!(
-        locale,
-        "Reset {channel} clip latch ({status})",
-        "{channel} 클립 표시 초기화 ({status})"
-    )
+        sentence!(locale, RESET_CLIP_LATCH, channel)
+    }
 }
 
 pub(crate) fn master_route(master: &str) -> String {
@@ -382,17 +388,13 @@ pub(crate) fn elapsed(time: Time) -> String {
 }
 
 pub(crate) fn source_info(locale: Locale, rate_hz: u32, channels: u16, duration: Time) -> String {
-    let layout = if channels == 1 {
-        Message::new("Mono", "모노").in_locale(locale)
-    } else {
-        Message::new("Stereo", "스테레오").in_locale(locale)
-    };
+    let layout = if channels == 1 { MONO } else { STEREO }.in_locale(locale);
     sentence!(
         locale,
-        "{} · {layout} · File {}",
-        "{} · {layout} · 파일 {}",
-        super::output::rate(rate_hz),
-        elapsed(duration)
+        SOURCE_INFO,
+        rate = super::output::rate(rate_hz),
+        layout,
+        duration = elapsed(duration)
     )
 }
 
@@ -400,27 +402,22 @@ pub(crate) fn clip_source(locale: Locale, source: Range<Time>) -> String {
     let duration = Time::from_ticks(source.end.ticks() - source.start.ticks());
     sentence!(
         locale,
-        "Clip {} · Source {}–{}",
-        "클립 {} · 소스 {}–{}",
-        elapsed(duration),
-        elapsed(source.start),
-        elapsed(source.end)
+        CLIP_SOURCE,
+        duration = elapsed(duration),
+        start = elapsed(source.start),
+        end = elapsed(source.end)
     )
 }
 
 pub(crate) fn primary_clip(locale: Locale, count: usize) -> String {
-    sentence!(
-        locale,
-        "Primary clip · {count} selected",
-        "대표 클립 · {count}개 선택"
-    )
+    sentence!(locale, PRIMARY_CLIP, count)
 }
 
 pub(crate) fn time_range(locale: Locale, count: usize, time: &Range<Time>) -> (String, String) {
-    let count = match locale {
-        Locale::En if count == 1 => format!("{count} track"),
-        Locale::En => format!("{count} tracks"),
-        Locale::Ko => format!("트랙 {count}개"),
+    let count = if count == 1 {
+        sentence!(locale, TRACK_COUNT_ONE, count)
+    } else {
+        sentence!(locale, TRACK_COUNT_MANY, count)
     };
     (
         count,
@@ -437,20 +434,20 @@ pub(crate) fn overview_source(
 ) -> String {
     sentence!(
         locale,
-        "{bounds} · {route} · {metadata} · Clip gain {}",
-        "{bounds} · {route} · {metadata} · 클립 게인 {}",
-        db(gain)
+        OVERVIEW_SOURCE,
+        bounds,
+        route,
+        metadata,
+        gain = db(gain)
     )
 }
 
 pub(crate) fn slot_list_name(locale: Locale, channel: &str, inserts: bool, count: usize) -> String {
-    match (locale, inserts, count) {
-        (Locale::En, true, 1) => format!("{channel}: 1 insert…"),
-        (Locale::En, true, _) => format!("{channel}: {count} inserts…"),
-        (Locale::En, false, 1) => format!("{channel}: 1 send…"),
-        (Locale::En, false, _) => format!("{channel}: {count} sends…"),
-        (Locale::Ko, true, _) => format!("{channel}: 인서트 {count}개…"),
-        (Locale::Ko, false, _) => format!("{channel}: 센드 {count}개…"),
+    match (inserts, count) {
+        (true, 1) => sentence!(locale, INSERT_LIST_ONE, channel, count),
+        (true, _) => sentence!(locale, INSERT_LIST_MANY, channel, count),
+        (false, 1) => sentence!(locale, SEND_LIST_ONE, channel, count),
+        (false, _) => sentence!(locale, SEND_LIST_MANY, channel, count),
     }
 }
 
@@ -468,7 +465,7 @@ pub(crate) fn eq_band(row: Row) -> String {
 
 pub(crate) fn eq_range_value(locale: Locale, row: Row) -> String {
     if row.status == Status::Applied {
-        sentence!(locale, "Applied {}", "적용됨 {}", db(row.working_db))
+        sentence!(locale, APPLIED_VALUE, value = db(row.working_db))
     } else {
         format!("Δ {}", db(row.proposed.db))
     }

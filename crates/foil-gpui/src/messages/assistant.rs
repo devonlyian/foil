@@ -19,9 +19,6 @@ catalog! { "assistant":
     pub const NEW_REQUEST = "New request on current version", "현재 버전에서 새 요청";
     pub const EXCLUDE = "Exclude group", "그룹 제외";
     pub const RUN_PLAN = "Run plan…", "계획 실행…";
-    pub const RUN_PLAN_PROMPT =
-        "Use the approved scope to turn the preceding plan into a MIDI proposal.",
-        "승인된 범위에서 앞의 계획을 MIDI 제안으로 만들어 주세요.";
     pub const FOLLOW = "Refine the selected proposal", "선택한 제안 다듬기";
     pub const QUESTION = "Your request", "내 요청";
     pub const EXPLANATION = "Model explanation", "모델 설명";
@@ -109,9 +106,6 @@ catalog! { "assistant":
     const PHASE_REASONING = "Reasoning", "추론 중";
     const PHASE_TOOL_CALL = "Writing tool call", "도구 호출 작성 중";
     const PHASE_REPLY = "Writing reply", "답변 작성 중";
-    const COST_UNDETERMINED =
-        "This connection has no verified cost bound. No call was sent under the USD limit.",
-        "이 연결에는 검증된 최대 비용이 없습니다. USD 한도에 따라 호출을 보내지 않았습니다.";
     const BUDGET_EXCEEDED = "The next call would exceed the USD limit.", "다음 호출은 USD 한도를 초과합니다.";
     const CALL_LIMIT = "The request reached its call limit.", "요청이 호출 한도에 도달했습니다.";
     const OUTPUT_TOKENS = "{phase} · {tokens} output tokens", "{phase} · 출력 {tokens}토큰";
@@ -142,6 +136,16 @@ catalog! { "assistant":
         "{checked} of {groups} groups selected",
         "그룹 {checked}개 선택 / 전체 {groups}개";
 }
+
+// Sent to the model, so a pack must not change it.
+pub const RUN_PLAN_PROMPT: Message = Message::new(
+    "Use the approved scope to turn the preceding plan into a MIDI proposal.",
+    "승인된 범위에서 앞의 계획을 MIDI 제안으로 만들어 주세요.",
+);
+const COST_UNDETERMINED: Message = Message::new(
+    "This connection has no verified cost bound. No call was sent under the USD limit.",
+    "이 연결에는 검증된 최대 비용이 없습니다. USD 한도에 따라 호출을 보내지 않았습니다.",
+);
 
 pub const ASK: Message = Message::new("Ask", "질문");
 pub const REVIEW: Message = Message::new("Review", "검토");

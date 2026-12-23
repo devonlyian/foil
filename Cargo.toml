@@ -69,6 +69,7 @@ thiserror = "2.0.21"
 clap = { version = "4.6.10", features = ["derive"] }
 async-channel = "2.5.0"
 tempfile = "3.27.0"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [profile.release]
 lto = "thin"

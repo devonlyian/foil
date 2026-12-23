@@ -39,7 +39,7 @@ mod unit;
 mod window;
 
 use unit::Renderer;
-pub(super) use unit::{Change, Driven, Signals, Unit};
+pub(super) use unit::{Change, Driven, MAX_VALUES, Signals, Unit};
 use window::Edits;
 pub(super) use window::{Extent, View};
 
@@ -697,9 +697,13 @@ fn edit<F: Format>(
                 }
                 signals.report_delay(true);
                 let restored = main
-                    .call(move |host, _| host.unit(index)?.restore(&state, &own))
+                    .call(move |host, _| host.unit(index)?.restore(&state))
                     .flatten()
-                    .and_then(|ticket| applied(signals, index, ticket));
+                    .and_then(|ticket| {
+                        let shown = applied(signals, index, ticket);
+                        let resumed = main.call(move |host, _| host.unit(index)?.resume(&own))?;
+                        applied(signals, index, resumed?).and(shown)
+                    });
                 settle(signals);
                 signals.report_delay(false);
                 restored?;

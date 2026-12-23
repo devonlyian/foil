@@ -54,7 +54,7 @@ fn setup() {
         }
         let nested = folder.join("Vendor");
         std::fs::create_dir_all(&nested).unwrap();
-        install(&nested, "Fixture");
+        install(&nested, "Fixture", "clap");
         plugin::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
         plugin::set_test_search_paths(vec![folder]);
     });

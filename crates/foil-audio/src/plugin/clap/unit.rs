@@ -906,19 +906,8 @@ impl Render for ClapRender {
 
 /// The musical position at the first frame of `block`.
 fn transport_at(value: Transport, block: Block, rate_hz: f64) -> Option<TransportEvent> {
-    let frames_per_beat = rate_hz * 60. / value.tempo_bpm;
-    let moved = if value.moving {
-        (block.first_frame as f64 - value.anchor_frame as f64) / frames_per_beat
-    } else {
-        0.
-    };
-    let beat = value.beat + moved;
-    if !beat.is_finite() || !frames_per_beat.is_finite() || frames_per_beat <= 0. {
-        return None;
-    }
+    let (beat, bar) = value.position(block, rate_hz)?;
     let bar_beats = f64::from(value.numerator) * 4. / f64::from(value.denominator);
-    let bar =
-        value.bar_start_beat + ((beat - value.bar_start_beat) / bar_beats).floor() * bar_beats;
     let seconds = |beat: f64| SecondsTime::from_float(beat * 60. / value.tempo_bpm);
     let (loop_start, loop_end) = value.cycle.unwrap_or_default();
     let mut flags = TransportFlags::HAS_TEMPO

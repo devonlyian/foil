@@ -16,6 +16,7 @@ mod loopback;
 mod process;
 mod protocol;
 mod stream;
+mod vst3;
 
 pub use clap::run_clap_host;
 pub use library::{
@@ -29,6 +30,7 @@ pub use process::set_test_host_executable;
 pub use process::{Cancellation, run_host};
 use process::{Connection, EditorConnection, HostKind};
 pub(crate) use protocol::MAX_PARAMETER_EVENTS;
+pub use vst3::run_vst3_host;
 
 const MAX_CONTROL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STATE_BYTES: usize = MAX_CONTROL_BYTES / 4 * 3 - 1024;
@@ -130,20 +132,24 @@ impl UnitSpec {
                 settings,
                 driven,
             },
-            PluginKey::Clap { id, instrument, .. } => {
-                let path = library::locate(FileFormat::Clap, id, cancel)?;
-                UnitWire::File(FileUnit {
-                    path: path
-                        .into_os_string()
-                        .into_string()
-                        .map_err(|_| Error::Missing(id.as_ref().into()))?,
-                    id: id.as_ref().into(),
-                    instrument: *instrument,
-                    settings,
-                    driven,
-                })
-            }
-            PluginKey::Vst3 { .. } => return Err(Error::Unavailable),
+            PluginKey::Clap { id, instrument, .. } => UnitWire::File(FileUnit::find(
+                FileFormat::Clap,
+                id.as_ref().into(),
+                *instrument,
+                settings,
+                driven,
+                cancel,
+            )?),
+            PluginKey::Vst3 {
+                class, instrument, ..
+            } => UnitWire::File(FileUnit::find(
+                FileFormat::Vst3,
+                class.to_string(),
+                *instrument,
+                settings,
+                driven,
+                cancel,
+            )?),
         })
     }
 }
@@ -334,6 +340,26 @@ pub struct Transport {
     pub recording: bool,
     pub cycle: Option<(f64, f64)>,
     pub changed: bool,
+}
+
+#[cfg(any(target_os = "macos", windows))]
+impl Transport {
+    /// The beat at the first frame of `block`, and the beat its bar began at.
+    fn position(&self, block: Block, rate_hz: f64) -> Option<(f64, f64)> {
+        let frames_per_beat = rate_hz * 60. / self.tempo_bpm;
+        let moved = if self.moving {
+            (block.first_frame as f64 - self.anchor_frame as f64) / frames_per_beat
+        } else {
+            0.
+        };
+        let beat = self.beat + moved;
+        if !beat.is_finite() || !frames_per_beat.is_finite() || frames_per_beat <= 0. {
+            return None;
+        }
+        let bar_beats = f64::from(self.numerator) * 4. / f64::from(self.denominator);
+        let bars = ((beat - self.bar_start_beat) / bar_beats).floor();
+        Some((beat, self.bar_start_beat + bars * bar_beats))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

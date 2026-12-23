@@ -74,11 +74,11 @@ fn broken_files_do_not_hide_the_others_and_results_are_remembered() {
     let root = root.path();
     let folder = root.join("CLAP");
     std::fs::create_dir_all(&folder).unwrap();
-    let crashing = install(&folder, "a-crash-on-load");
-    let hanging = install(&folder, "b-hang-on-load");
-    let working = install(&folder, "c-working");
+    let crashing = install(&folder, "a-crash-on-load", "clap");
+    let hanging = install(&folder, "b-hang-on-load", "clap");
+    let working = install(&folder, "c-working", "clap");
     // A second copy offers the same plug-ins, which must not be listed twice.
-    install(&folder, "d-copy");
+    install(&folder, "d-copy", "clap");
     let cache = root.join("data").join("plugins.json");
     plugin::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
     plugin::set_test_search_paths(vec![folder.clone(), root.join("missing")]);

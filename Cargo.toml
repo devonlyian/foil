@@ -41,6 +41,9 @@ rubato = "5.1.1"
 clack-host = "0.2.0"
 clack-plugin = "0.2.0"
 clack-extensions = { version = "0.2.0", features = ["audio-ports", "gui", "latency", "log", "note-ports", "params", "raw-window-handle_06", "render", "state", "tail", "thread-check", "timer"] }
+vst3 = "0.3.0"
+libloading = "0.8.9"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFBase", "CFBundle", "CFNumber", "CFString", "CFURL"] }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 midly = { version = "0.5.3", default-features = false, features = ["std", "strict"] }
 

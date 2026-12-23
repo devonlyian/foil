@@ -25,6 +25,7 @@ use gpui_kit::{
     *,
 };
 use std::{borrow::Cow, collections::BTreeMap};
+use uuid::Uuid;
 
 const GAIN_MARKS: [(f32, f32); 6] = [
     (-48., 0.),
@@ -260,12 +261,15 @@ fn parse_value(param: Param, text: &str) -> Option<f32> {
         text.parse().ok()?
     };
     let value = value * scale;
-    ((f64::from(min)..=f64::from(max)).contains(&value)
-        && (!param.integral() || value.fract() == 0.))
-        .then(|| match param {
-            Param::Effect { parameter, .. } => parameter.quantize(value as f32),
-            _ => value as f32,
-        })
+    // An effect's bounds are decimals such as 0.025 held in `f32`, a hair off the typed `f64`.
+    let in_range = match param {
+        Param::Effect { .. } => (min..=max).contains(&(value as f32)),
+        _ => (f64::from(min)..=f64::from(max)).contains(&value),
+    };
+    (in_range && (!param.integral() || value.fract() == 0.)).then(|| match param {
+        Param::Effect { parameter, .. } => parameter.quantize(value as f32),
+        _ => value as f32,
+    })
 }
 
 /// One key step of a continuous effect setting: a twelfth of an octave on a logarithmic scale
@@ -411,6 +415,8 @@ pub(crate) struct Adjustments {
     pointer: Option<PointerDrag>,
     releasing: Option<ControlId>,
     live: Option<LiveValue>,
+    /// Effect settings a graph gesture is auditioning, by device.
+    previews: BTreeMap<Uuid, Vec<(EffectParameter, f32)>>,
     pub(crate) fade_drag: Option<FadeDrag>,
     input: Entity<InputState>,
     input_window: AnyWindowHandle,
@@ -482,6 +488,7 @@ impl Adjustments {
             pointer: None,
             releasing: None,
             live: None,
+            previews: BTreeMap::new(),
             fade_drag: None,
             input,
             input_window: window.window_handle(),
@@ -509,6 +516,8 @@ impl Adjustments {
         cx: &mut Context<FoilApp>,
     ) {
         self.controls.retain(|id, _| session.value(id.0).is_some());
+        self.previews
+            .retain(|&device, _| session.plugin_state(DeviceId::Plugin(device)).is_some());
         use Site::*;
         for c in session.channels() {
             self.add(
@@ -681,7 +690,42 @@ impl FoilApp {
                 _ => value,
             });
         }
-        self.manual_value(param)
+        self.previewed(param).or_else(|| self.manual_value(param))
+    }
+
+    fn previewed(&self, param: Param) -> Option<f32> {
+        let Param::Effect { device, parameter } = param else {
+            return None;
+        };
+        self.adjustments
+            .previews
+            .get(&device)?
+            .iter()
+            .find(|(previewed, _)| *previewed == parameter)
+            .map(|&(_, value)| value)
+    }
+
+    /// Plays and shows the values of a gesture that has not become an edit. `None` ends it.
+    pub(crate) fn audition_effect(
+        &mut self,
+        device: DeviceId,
+        values: Option<Vec<(EffectParameter, f32)>>,
+        cx: &mut Context<Self>,
+    ) {
+        let DeviceId::Plugin(uuid) = device else {
+            return;
+        };
+        self.preview_effect(device, values.as_deref(), cx);
+        match values {
+            Some(values) => {
+                self.adjustments.previews.insert(uuid, values);
+            }
+            None => {
+                if self.adjustments.previews.remove(&uuid).is_some() {
+                    cx.notify();
+                }
+            }
+        }
     }
 
     fn manual_value(&self, param: Param) -> Option<f32> {
@@ -743,12 +787,19 @@ impl FoilApp {
         };
         let handle = window.window_handle();
         let before = self.adjustments.controls.len();
-        self.adjustments.controls.retain(|id, control| {
-            !matches!(id, ControlId(Param::Effect { device, parameter }, Site::Effect)
-                if *device == uuid
-                    && (control.window != handle
-                        || parameter.band().is_some_and(|b| Some(b) != band)))
+        let mut reopened = false;
+        self.adjustments.controls.retain(|id, control| match id {
+            ControlId(Param::Effect { device, parameter }, Site::Effect) if *device == uuid => {
+                let stale = control.window != handle;
+                reopened |= stale;
+                !stale && parameter.band().is_none_or(|b| Some(b) == band)
+            }
+            _ => true,
         });
+        // An earlier window may have closed in the middle of a gesture.
+        if reopened {
+            self.adjustments.previews.remove(&uuid);
+        }
         if self.adjustments.controls.len() != before {
             let a = &self.adjustments;
             let entry = a.entry.as_ref().and_then(|entry| match entry.target {
@@ -1069,7 +1120,7 @@ impl FoilApp {
             None
         };
         let pan = matches!(param, Param::Pan(_) | Param::SendPan(..));
-        let fraction = match automation {
+        let fraction = match automation.or_else(|| self.previewed(param)) {
             Some(value) if pan => (value + 100.) / 200.,
             Some(value) => match param {
                 Param::Effect { parameter, .. } => parameter
@@ -1944,6 +1995,23 @@ mod tests {
         assert_eq!(parse_value(frequency, "k"), None);
         assert_eq!(parse_value(gain, "−3.04"), Some(-3.));
         assert_eq!(parse_value(gain, "1k"), None);
+    }
+
+    #[test]
+    fn effect_entry_accepts_decimal_minima() {
+        let compressor_attack = Param::Effect {
+            device: Default::default(),
+            parameter: BuiltInEffect::Compressor.parameter(2).unwrap(),
+        };
+        for (param, text, value) in [
+            (eq(36), "0.025", 0.025),
+            (eq(41), "0.1", 0.1),
+            (compressor_attack, "0.05", 0.05),
+        ] {
+            assert_eq!(parse_value(param, text), Some(value), "{text}");
+        }
+        assert_eq!(parse_value(eq(36), "0.0249"), None);
+        assert_eq!(parse_value(compressor_attack, "0.0499"), None);
     }
 
     #[test]

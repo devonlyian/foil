@@ -30,6 +30,14 @@ const MAX_WORKERS: usize = 4;
 const MAX_PLUGINS: usize = 1024;
 const MAX_TEXT: usize = 200;
 const MAX_VERSION_BYTES: usize = 255;
+/// Where a plug-in that is a folder keeps the program for this computer, inside `Contents`.
+pub(super) const PROGRAM: &str = if cfg!(target_os = "macos") {
+    "MacOS"
+} else if cfg!(target_arch = "aarch64") {
+    "arm64-win"
+} else {
+    "x86_64-win"
+};
 
 /// A plug-in format whose plug-ins are files that a host process loads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,7 +67,7 @@ impl FileFormat {
     fn folders(self) -> Vec<PathBuf> {
         match self {
             Self::Clap => clap::folders(),
-            Self::Vst3 => Vec::new(),
+            Self::Vst3 => vst3::folders(),
         }
     }
 
@@ -93,6 +101,30 @@ impl FileFormat {
         };
         key.is_valid().then_some(key)
     }
+}
+
+/// Where installers put the plug-ins of a format: for this user, then for everyone.
+pub(super) fn installed(name: &str) -> Vec<PathBuf> {
+    if cfg!(target_os = "macos") {
+        let folder = Path::new("Library/Audio/Plug-Ins").join(name);
+        let own = std::env::home_dir().map(|home| home.join(&folder));
+        return own
+            .into_iter()
+            .chain([Path::new("/").join(folder)])
+            .collect();
+    }
+    let below = |variable: &str, rest: &[&str]| {
+        let mut path = PathBuf::from(std::env::var_os(variable)?);
+        path.extend(rest);
+        Some(path)
+    };
+    [
+        below("LOCALAPPDATA", &["Programs", "Common", name]),
+        below("COMMONPROGRAMFILES", &[name]),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// One plug-in for the host to load.
@@ -188,7 +220,10 @@ impl Stamp {
             modified_ms: 0,
             bytes: 0,
         };
-        for file in fs::read_dir(path.join("Contents").join("MacOS"))? {
+        let contents = path.join("Contents");
+        // Without a file for this processor the host says what is wrong.
+        let files = fs::read_dir(contents.join(PROGRAM)).or_else(|_| fs::read_dir(contents))?;
+        for file in files {
             let stamp = of(fs::metadata(file?.path())?)?;
             total.modified_ms = total.modified_ms.max(stamp.modified_ms);
             total.bytes += stamp.bytes;
@@ -319,7 +354,16 @@ fn first_visit(path: &Path, seen: &mut HashSet<PathBuf>) -> bool {
     fs::canonicalize(path).is_ok_and(|real| seen.insert(real))
 }
 
-/// Lists plug-in files below `folder`. On macOS a plug-in is a folder and is not searched itself.
+/// Whether a plug-in in this format is at `path`. On macOS it is always a folder, and on Windows a
+/// VST3 plug-in may be one.
+fn is_plugin(format: FileFormat, path: &Path, is_folder: bool) -> bool {
+    if cfg!(target_os = "macos") || !is_folder {
+        return true;
+    }
+    format == FileFormat::Vst3 && path.join("Contents").is_dir()
+}
+
+/// Lists plug-in files below `folder`. A plug-in that is a folder is not searched itself.
 fn find_files(folder: &Path, depth: usize, seen: &mut HashSet<PathBuf>, found: &mut Vec<PathBuf>) {
     if !first_visit(folder, seen) {
         return;
@@ -331,7 +375,7 @@ fn find_files(folder: &Path, depth: usize, seen: &mut HashSet<PathBuf>, found: &
     paths.sort_unstable();
     for path in paths {
         let is_folder = path.is_dir();
-        if FileFormat::of(&path).is_some() && (cfg!(target_os = "macos") || !is_folder) {
+        if FileFormat::of(&path).is_some_and(|format| is_plugin(format, &path, is_folder)) {
             if first_visit(&path, seen) {
                 found.push(path);
             }
@@ -543,8 +587,9 @@ pub fn catalogue(
 pub fn supported(key: &PluginKey) -> bool {
     match key {
         PluginKey::AudioUnit { .. } => cfg!(target_os = "macos"),
-        PluginKey::Clap { .. } => cfg!(any(target_os = "macos", windows)),
-        PluginKey::Vst3 { .. } => false,
+        PluginKey::Clap { .. } | PluginKey::Vst3 { .. } => {
+            cfg!(any(target_os = "macos", windows))
+        }
     }
 }
 
@@ -607,7 +652,7 @@ mod tests {
     #[test]
     fn a_changed_bundle_has_another_stamp() {
         let folder = tempfile::tempdir().unwrap();
-        let contents = folder.path().join("Contents/MacOS");
+        let contents = folder.path().join("Contents").join(PROGRAM);
         fs::create_dir_all(&contents).unwrap();
         fs::write(contents.join("a"), [0; 3]).unwrap();
         let before = Stamp::read(folder.path()).unwrap();
@@ -616,6 +661,9 @@ mod tests {
         fs::write(contents.join("b"), [0; 2]).unwrap();
         assert_eq!(Stamp::read(folder.path()).unwrap().bytes, 5);
         assert!(Stamp::read(&folder.path().join("missing")).is_err());
+        // A plug-in for another processor is still listed, so that its problem can be shown.
+        fs::rename(&contents, folder.path().join("Contents/other")).unwrap();
+        assert!(Stamp::read(folder.path()).is_ok());
     }
 
     #[test]

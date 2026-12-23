@@ -1,4 +1,4 @@
-//! What CLAP plug-in files offer, remembered between launches.
+//! What CLAP and VST3 plug-in files offer, remembered between launches.
 //!
 //! This is only a cache. Any problem with it means searching the files again.
 

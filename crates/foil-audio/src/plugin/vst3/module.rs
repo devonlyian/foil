@@ -128,6 +128,8 @@ mod windows {
 
     use libloading::os::windows::{LOAD_WITH_ALTERED_SEARCH_PATH, Library as Dll};
 
+    use crate::plugin::library::PROGRAM;
+
     pub struct Library(Dll);
 
     /// A plug-in is a DLL, or a folder that holds one for each processor.
@@ -135,13 +137,8 @@ mod windows {
         if !path.is_dir() {
             return Ok(path.to_owned());
         }
-        let folder = if cfg!(target_arch = "aarch64") {
-            "arm64-win"
-        } else {
-            "x86_64-win"
-        };
         let name = path.file_name().ok_or("isn’t a plug-in bundle")?;
-        let file = path.join("Contents").join(folder).join(name);
+        let file = path.join("Contents").join(PROGRAM).join(name);
         if file.is_file() {
             Ok(file)
         } else {

@@ -28,6 +28,9 @@ pub(crate) const CHECKPOINTS_EMPTY: Message =
 pub(crate) const BRANCH_NAME: Message = Message::new("Branch name", "브랜치 이름");
 pub(crate) const CHECKPOINT_NAME: Message = Message::new("Checkpoint name", "체크포인트 이름");
 pub(crate) const WORKING: Message = Message::new("Current working copy", "현재 작업본");
+pub(crate) const WORKING_COPY: Message = Message::new("Working copy", "작업본");
+pub(crate) const WORKING_COPY_ACTIVE: Message =
+    Message::new("Working copy · Active", "작업본 · 현재 브랜치");
 pub(crate) const START_FROM: Message = Message::new("Start from", "시작 기준");
 pub(crate) const SWITCH_AFTER_CREATE: Message =
     Message::new("Switch to the new branch", "새 브랜치로 전환");

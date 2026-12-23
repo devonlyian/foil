@@ -24,6 +24,7 @@ use foil_project::{
 
 mod audition;
 mod filter;
+mod graph;
 mod merge;
 mod music;
 mod music_copy;

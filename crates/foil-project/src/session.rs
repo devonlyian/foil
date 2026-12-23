@@ -195,6 +195,17 @@ impl Channel {
         }
     }
 
+    /// The plug-in instrument, if there is one, then the inserts in order.
+    pub fn plugins(&self) -> impl Iterator<Item = Uuid> {
+        self.instrument_device()
+            .into_iter()
+            .chain(self.inserts.iter().copied())
+            .filter_map(|device| match device {
+                DeviceId::Plugin(id) => Some(id),
+                _ => None,
+            })
+    }
+
     pub fn is_instrument(&self) -> bool {
         matches!(self.id, ChannelId::Track(_)) && self.instrument.is_some()
     }

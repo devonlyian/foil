@@ -469,6 +469,7 @@ fn automation_point_value_changes_only_the_matching_track_axis() {
                 enabled: true,
                 points: 2,
                 changed: Some(changed),
+                plugin: None,
             }
         );
         assert_eq!(range(side).time, Time::ZERO..seconds(4));
@@ -503,6 +504,7 @@ fn automation_diffs_keep_empty_tracks_and_distinguish_mode_from_point_changes() 
             enabled: true,
             points: 1,
             changed: Some(first),
+            plugin: None,
         }
     );
 
@@ -520,6 +522,7 @@ fn automation_diffs_keep_empty_tracks_and_distinguish_mode_from_point_changes() 
             enabled: true,
             points: 1,
             changed: None,
+            plugin: None,
         }
     );
     assert_eq!(
@@ -528,6 +531,7 @@ fn automation_diffs_keep_empty_tracks_and_distinguish_mode_from_point_changes() 
             enabled: true,
             points: 2,
             changed: Some(tail),
+            plugin: None,
         }
     );
 
@@ -544,6 +548,7 @@ fn automation_diffs_keep_empty_tracks_and_distinguish_mode_from_point_changes() 
                 enabled,
                 points: 2,
                 changed: None,
+                plugin: None,
             }
         );
     }

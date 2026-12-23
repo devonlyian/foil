@@ -283,3 +283,99 @@ fn a_recording_comes_with_its_file_and_take_or_the_track_is_named() {
     session.execute(Command::Undo).unwrap();
     assert!(session.clips().is_empty() && session.takes().is_empty());
 }
+
+#[test]
+fn plugin_automation_comes_along_where_both_versions_have_the_curve() {
+    use crate::session::{
+        automation::PluginParameter,
+        versions::restore::tests::{parameter, route, unit},
+    };
+
+    let (mut session, piano, _) = song();
+    let unit_of = |session: &Session| session.channel(piano).unwrap().inserts()[0];
+    let insert = |session: &mut Session, name: &str| {
+        let operation = crate::session::routing::RoutingOp::Insert {
+            channel: piano,
+            index: 0,
+            unit: unit(name),
+        };
+        route(session, operation);
+        unit_of(session)
+    };
+    let filter = insert(&mut session, "Filter");
+    let gone = insert(&mut session, "Gone");
+    let draw = |session: &mut Session, param, name: &str, range, stepped, points: &[(u64, f32)]| {
+        let described = Arc::new(PluginParameter::new(name, "", range, stepped).unwrap());
+        for &(pulse, value) in points {
+            let point = AutomationPoint::new(pulse, value, Interpolation::Linear);
+            let op = AutomationOp::Insert(point);
+            let edit = AutomationEdit::plugin(session, param, Arc::clone(&described), op);
+            session.execute(Command::Automation(edit)).unwrap();
+        }
+    };
+    let [mode, resonance] = [1, 2].map(|address| parameter(filter, address));
+    let lost = parameter(gone, 1);
+    // The second point falls inside the bars, so the stepped value has to be held at both edges.
+    let points = [(0, 0.25), (50 * BAR, 1.)];
+    draw(&mut session, mode, "Mode", 0. ..4., true, &points);
+    draw(
+        &mut session,
+        resonance,
+        "Resonance",
+        0. ..1.,
+        false,
+        &points,
+    );
+    draw(&mut session, lost, "Mix", 0. ..1., false, &points);
+
+    let source = fork(&mut session);
+    let device = gone;
+    let channel = piano;
+    let remove = crate::session::routing::RoutingOp::Remove { channel, device };
+    route(&mut session, remove);
+    for param in [mode, resonance] {
+        for pulse in [0, 50 * BAR] {
+            let edit = AutomationEdit::new(&session, param, AutomationOp::Remove { pulse });
+            session.execute(Command::Automation(edit)).unwrap();
+        }
+    }
+    // Here the plug-in reports twice the range, so the same setting is half as far along.
+    let here = [(0, 0.5), (60 * BAR, 0.)];
+    draw(&mut session, mode, "Mode", 0. ..8., true, &here);
+
+    let song = session.versions().song(source).unwrap().clone();
+    let passage = Passage::new(&session, source, vec![piano], BARS, BARS.start);
+    assert!(passage.left_out(&song, &session).is_empty());
+    let passage = passage.with_automation(true);
+    let left: Vec<_> = passage
+        .left_out(&song, &session)
+        .into_iter()
+        .map(|curve| (curve.track, curve.device, curve.parameter))
+        .collect();
+    assert_eq!(
+        left,
+        [
+            (piano, "Gone".into(), "Mix".into()),
+            (piano, "Filter".into(), "Resonance".into())
+        ]
+    );
+    apply(&mut session, VersionOp::BringPassage(passage));
+    let curve = session.envelope(mode).unwrap();
+    let described = curve.parameter().unwrap();
+    let plain = |pulse: u64| described.plain(curve.value_at(pulse as f64));
+    assert_eq!(
+        [
+            BARS.start - 1,
+            BARS.start,
+            50 * BAR - 1,
+            50 * BAR,
+            BARS.end - 1,
+            BARS.end,
+            60 * BAR
+        ]
+        .map(plain),
+        [4., 1., 1., 4., 4., 4., 0.]
+    );
+    assert!(session.envelope(resonance).is_none());
+    reopen(&session);
+}

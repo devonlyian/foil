@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::session::{
-    automation::{self, Curve, Envelope},
+    automation::{self, AutomationPoint, Curve, Envelope},
     editing::{ClipClipboard, ClipEdit, Operation, Selection},
 };
 
@@ -65,7 +65,8 @@ impl Passage {
         }
     }
 
-    /// Also replaces volume and pan automation in the range.
+    /// Also replaces volume, pan and plug-in automation in the range. [`Self::left_out`] names the
+    /// curves that cannot come along.
     #[must_use]
     pub const fn with_automation(mut self, automation: bool) -> Self {
         self.automation = automation;
@@ -103,6 +104,17 @@ impl Passage {
         })
     }
 
+    /// Plug-in curves of the source that the bars would leave behind.
+    pub fn left_out(&self, source: &SongSnapshot, working: &Session) -> Vec<LeftOutCurve> {
+        if !self.automation {
+            return Vec::new();
+        }
+        self.tracks
+            .iter()
+            .flat_map(|&track| plugin_curves(source, working, track).1)
+            .collect()
+    }
+
     pub(super) fn bring(
         &self,
         source: &SongSnapshot,
@@ -129,6 +141,9 @@ impl Passage {
                 for param in [Param::Gain(track), Param::Pan(track)] {
                     self.bring_automation(source, &mut draft, param)?;
                 }
+                for param in plugin_curves(source, &draft, track).0 {
+                    self.bring_automation(source, &mut draft, param)?;
+                }
             }
         }
         Ok(draft.song_snapshot())
@@ -150,30 +165,49 @@ impl Passage {
         if to.is_some() && !enabled(to) {
             return Err(failed);
         }
-        let curve = |envelope: Option<&Envelope>, base: Option<f32>| {
-            Some((
-                envelope
-                    .filter(|envelope| envelope.enabled())
-                    .map(|envelope| envelope.points().to_vec())
-                    .unwrap_or_default(),
-                base?,
-            ))
+        let parameter = to.and_then(Envelope::parameter).cloned();
+        let stepped = parameter
+            .as_ref()
+            .is_some_and(|parameter| parameter.stepped());
+        let points = |envelope: Option<&Envelope>| {
+            envelope
+                .filter(|envelope| envelope.enabled())
+                .map(|envelope| envelope.points().to_vec())
+                .unwrap_or_default()
         };
-        let (Some(from), Some(to)) = (
-            curve(from, source.value(param)),
-            curve(to, draft.value(param)),
-        ) else {
+        // A plug-in curve only gets here with points on both sides, so nothing plays its base.
+        let base = |value: Option<f32>| match param {
+            Param::Plugin { .. } => Some(0.),
+            _ => value,
+        };
+        let (Some(from_base), Some(to_base)) =
+            (base(source.value(param)), base(draft.value(param)))
+        else {
             return Err(failed);
         };
+        let mut from_points = points(from);
+        if let (Some(old), Some(new)) = (from.and_then(Envelope::parameter), &parameter)
+            && old != new
+        {
+            // The versions were drawn against different ranges of the same parameter.
+            for point in &mut from_points {
+                let value = new.normalized(old.plain(point.value()));
+                *point = AutomationPoint::new(point.pulse(), value, point.interpolation());
+            }
+        }
+        let to_points = points(to);
         let envelope = automation::splice(
             param,
+            parameter,
             Curve {
-                points: &to.0,
-                base: to.1,
+                points: &to_points,
+                base: to_base,
+                stepped,
             },
             Curve {
-                points: &from.0,
-                base: from.1,
+                points: &from_points,
+                base: from_base,
+                stepped,
             },
             self.pulses.clone(),
             self.at,
@@ -185,6 +219,53 @@ impl Passage {
             .insert(param, envelope);
         Ok(())
     }
+}
+
+/// A plug-in curve that stays behind when bars are brought.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LeftOutCurve {
+    pub track: ChannelId,
+    pub device: Arc<str>,
+    pub parameter: Arc<str>,
+}
+
+/// The plug-in curves of a track that can be spliced, and those that cannot because one version
+/// has no plug-in or no curve to play. There the parameter keeps the plug-in's own value, which a
+/// song does not know.
+fn plugin_curves(
+    source: &SongSnapshot,
+    working: &Session,
+    track: ChannelId,
+) -> (Vec<Param>, Vec<LeftOutCurve>) {
+    let (mut shared, mut left) = (Vec::new(), Vec::new());
+    let from = source.channels().iter().find(|row| row.id == track);
+    for device in from.into_iter().flat_map(Channel::plugins) {
+        let addresses: BTreeSet<_> = source
+            .device_curves(device)
+            .chain(working.device_curves(device))
+            .filter(|(_, envelope)| envelope.enabled())
+            .map(|(address, _)| address)
+            .collect();
+        for address in addresses {
+            let param = Param::Plugin { device, address };
+            let curves = [source.envelope(param), working.envelope(param)];
+            if curves[0].is_some_and(Envelope::enabled) && curves[1].is_some() {
+                shared.push(param);
+                continue;
+            }
+            let parameter = curves.into_iter().flatten().find_map(Envelope::parameter);
+            left.push(LeftOutCurve {
+                track,
+                device: source
+                    .device_name(DeviceId::Plugin(device))
+                    .unwrap_or_default()
+                    .into(),
+                parameter: parameter.map_or("", |parameter| parameter.name()).into(),
+            });
+        }
+    }
+    (shared, left)
 }
 
 fn bring_clips(

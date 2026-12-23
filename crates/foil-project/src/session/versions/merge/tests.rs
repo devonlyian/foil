@@ -1,13 +1,14 @@
 use super::{
     super::restore::tests::{
-        apply, arrangements, checkpoint, clip_edit, keys, midi, note, note_at, patch, phrase,
-        piano, reopen, route, run, unit,
+        apply, arrangements, checkpoint, clip_edit, draw, keys, midi, note, note_at, parameter,
+        patch, phrase, piano, reopen, route, run, synth, unit,
     },
     *,
 };
 use crate::{
     history::Edit,
     session::{
+        automation::{AutomationEdit, AutomationOp},
         editing::{Edge, Operation, Selection},
         fixtures::{NEW_TRACK, add, at, source},
         media::{MediaRelink, RelinkAction},
@@ -254,7 +255,7 @@ fn removing_something_the_other_side_edited_is_one_conflict() {
         let returns = session.channels().iter();
         returns.map(Channel::id).nth(1).unwrap()
     }
-    let cases: [(&str, Change, Change); 5] = [
+    let cases: [(&str, Change, Change); 7] = [
         (
             "clip and an edited note",
             |session| {
@@ -312,6 +313,32 @@ fn removing_something_the_other_side_edited_is_one_conflict() {
                 session.execute(Command::Bypass(channel, device)).unwrap();
             },
         ),
+        (
+            "insert and its automation",
+            |session| {
+                let channel = session.channels()[0].id();
+                let device = session.channels()[0].inserts()[0];
+                route(session, RoutingOp::Remove { channel, device });
+            },
+            |session| {
+                let device = session.channels()[0].inserts()[0];
+                draw(session, parameter(device, 2), 0, 0.5);
+            },
+        ),
+        (
+            "instrument and its deleted automation",
+            |session| {
+                let channel = session.channels()[0].id();
+                let unit = None;
+                route(session, RoutingOp::SetInstrument { channel, unit });
+            },
+            |session| {
+                let device = session.channels()[0].instrument_device().unwrap();
+                let op = AutomationOp::Remove { pulse: 0 };
+                let edit = AutomationEdit::new(session, parameter(device, 2), op);
+                session.execute(Command::Automation(edit)).unwrap();
+            },
+        ),
     ];
     for (name, remove, change) in cases {
         for removed_here in [true, false] {
@@ -333,6 +360,15 @@ fn removing_something_the_other_side_edited_is_one_conflict() {
                     unit: unit("Delay"),
                 },
             );
+            route(
+                &mut session,
+                RoutingOp::SetInstrument {
+                    channel,
+                    unit: Some(synth("Synth")),
+                },
+            );
+            let device = session.channels()[0].instrument_device().unwrap();
+            draw(&mut session, parameter(device, 2), 0, 0.5);
             let other = fork(&mut session, "Alternate");
             let (here, there) = if removed_here {
                 (remove, change)
@@ -597,6 +633,7 @@ fn keeping_both_puts_the_other_clip_on_a_new_track_at_the_same_beat() {
         );
         let gate = device(session);
         session.execute(Command::Bypass(track, gate)).unwrap();
+        draw(session, parameter(gate, 2), 0, 0.5);
         route(
             session,
             RoutingOp::SetInstrument {
@@ -650,6 +687,9 @@ fn keeping_both_puts_the_other_clip_on_a_new_track_at_the_same_beat() {
         assert_eq!(session.plugin_state(old), session.plugin_state(new));
     }
     assert!(session.bypassed(new.id(), new.inserts()[0]));
+    let curve = |channel: &Channel| session.envelope(parameter(channel.inserts()[0], 2));
+    assert!(curve(old).is_some());
+    assert_eq!(curve(old), curve(new));
     assert_eq!(old.sends(), new.sends());
     assert_eq!(session.value(Param::Gain(new.id())), Some(-7.));
     assert!(session.solo(old.id()) && !session.solo(new.id()));

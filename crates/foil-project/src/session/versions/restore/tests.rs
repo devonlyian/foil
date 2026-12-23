@@ -2,7 +2,9 @@ use super::*;
 use crate::{
     history::Edit,
     session::{
-        automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
+        automation::{
+            AutomationEdit, AutomationOp, AutomationPoint, Interpolation, PluginParameter,
+        },
         editing::{ClipEdit, Edge, Operation, Selection},
         fixtures::{NEW_TRACK, add, at, recording_source, source},
         media::{MediaRelink, RelinkAction},
@@ -60,6 +62,41 @@ pub(in crate::session::versions) fn unit(name: &str) -> PluginState {
         name,
         Arc::from([1, 2]),
     )
+}
+
+pub(in crate::session::versions) fn synth(name: &str) -> PluginState {
+    let key = PluginKey::Clap {
+        id: format!("org.foil.{name}").into(),
+        version: "1.0".into(),
+        instrument: true,
+    };
+    PluginState::new(key, name, Arc::from([7]))
+}
+
+pub(in crate::session::versions) fn parameter(device: DeviceId, address: u64) -> Param {
+    let DeviceId::Plugin(device) = device else {
+        panic!("a plug-in device")
+    };
+    Param::Plugin { device, address }
+}
+
+/// Adds a point to a plug-in curve. Odd addresses are stepped.
+pub(in crate::session::versions) fn draw(
+    session: &mut Session,
+    param: Param,
+    pulse: u64,
+    value: f32,
+) {
+    let Param::Plugin { address, .. } = param else {
+        panic!("a plug-in parameter")
+    };
+    let stepped = address % 2 == 1;
+    let described = PluginParameter::new(format!("P{address}"), "", 0. ..10., stepped).unwrap();
+    run(session, |session| {
+        let point = AutomationPoint::new(pulse, value, Interpolation::Linear);
+        let op = AutomationOp::Insert(point);
+        Command::Automation(AutomationEdit::plugin(session, param, described.into(), op))
+    });
 }
 
 pub(in crate::session::versions) fn note(pitch: u8, start: u64) -> NoteInput {
@@ -458,6 +495,34 @@ pub(in crate::session::versions) fn arrangements() -> [SongSnapshot; 2] {
         });
     };
     automate(&mut session, 0, -6.);
+    route(
+        &mut session,
+        RoutingOp::Insert {
+            channel: a,
+            index: 1,
+            unit: unit("Warm"),
+        },
+    );
+    let warm = session.channel(a).unwrap().inserts()[1];
+    let guitar = session.clip(lead).unwrap().channel();
+    let play = |session: &mut Session, name: &str| {
+        route(
+            session,
+            RoutingOp::SetInstrument {
+                channel: guitar,
+                unit: Some(synth(name)),
+            },
+        );
+        session
+            .channel(guitar)
+            .unwrap()
+            .instrument_device()
+            .unwrap()
+    };
+    let first_synth = play(&mut session, "First");
+    for (device, address) in [(gate, 1), (gate, 2), (warm, 1), (warm, 2), (first_synth, 1)] {
+        draw(&mut session, parameter(device, address), 0, 0.2);
+    }
     session.execute(Command::SetTempo(100)).unwrap();
     let before = session.song_snapshot();
 
@@ -519,6 +584,15 @@ pub(in crate::session::versions) fn arrangements() -> [SongSnapshot; 2] {
             unit: unit("Comp"),
         },
     );
+    let comp = session.channel(a).unwrap().inserts()[0];
+    let second_synth = play(&mut session, "Second");
+    for (device, address) in [(comp, 2), (warm, 2), (warm, 3), (second_synth, 1)] {
+        draw(&mut session, parameter(device, address), 960, 0.8);
+    }
+    run(&mut session, |session| {
+        let op = AutomationOp::Remove { pulse: 0 };
+        Command::Automation(AutomationEdit::new(session, parameter(warm, 1), op))
+    });
     route(&mut session, RoutingOp::RemoveReturn(fx));
     route(
         &mut session,
@@ -582,4 +656,76 @@ fn every_row_restores_alone_or_names_what_it_needs() {
         assert!(keys(source, &whole).is_empty());
         assert_eq!(whole.end_time(), source.end_time());
     }
+}
+
+#[test]
+fn a_curve_returns_with_its_plugin_and_not_without_it() {
+    let mut session = Session::empty();
+    piano(&mut session, 0, vec![note(60, 0)], vec![]);
+    let track = session.channels()[0].id();
+    let insert = RoutingOp::Insert {
+        channel: track,
+        index: 0,
+        unit: unit("Gate"),
+    };
+    route(&mut session, insert);
+    let set = |session: &mut Session, unit| {
+        let channel = track;
+        route(session, RoutingOp::SetInstrument { channel, unit });
+    };
+    set(&mut session, Some(synth("First")));
+    let gate = session.channel(track).unwrap().inserts()[0];
+    let first = session.channel(track).unwrap().instrument_device();
+    let [on_gate, on_synth] = [gate, first.unwrap()].map(|device| parameter(device, 2));
+    for param in [on_gate, on_synth] {
+        draw(&mut session, param, 0, 0.5);
+    }
+    let base = checkpoint(&mut session);
+    let original = session.song_snapshot();
+    route(
+        &mut session,
+        RoutingOp::Remove {
+            channel: track,
+            device: gate,
+        },
+    );
+    set(&mut session, None);
+
+    let key = |property| Key::Channel(track, property);
+    use ChannelProperty as P;
+    let gate_row = key(P::Automation(on_gate));
+    let synth_row = key(P::Automation(on_synth));
+    let chain = key(P::Inserts);
+    let instrument = key(P::Instrument);
+    for (picked, reason, needs) in [
+        (gate_row, RestoreReason::Inserts(track), chain),
+        (chain, RestoreReason::Inserts(track), gate_row),
+        (synth_row, RestoreReason::Instrument(track), instrument),
+        (instrument, RestoreReason::Instrument(track), synth_row),
+    ] {
+        let op = restore(&session, base, &[picked]);
+        assert_eq!(
+            blocked(session.prepare_version(op)),
+            [(reason, [needs].into())]
+        );
+    }
+    let op = restore(&session, base, &[gate_row, chain, synth_row, instrument]);
+    apply(&mut session, op);
+    assert!(keys(&original, &session.song_snapshot()).is_empty());
+
+    // Settings of a plug-in that both versions have return without its curves.
+    draw(&mut session, on_synth, 960, 1.);
+    let curve = session.envelope(on_synth).cloned();
+    let state = RoutingOp::State {
+        channel: track,
+        device: first.unwrap(),
+        state: Arc::from([8]),
+        own: Arc::from([(2, 0.5)]),
+        version: None,
+    };
+    route(&mut session, state);
+    let op = restore(&session, base, &[instrument]);
+    apply(&mut session, op);
+    assert_eq!(session.plugin_state(first.unwrap()), Some(&synth("First")));
+    assert_eq!(session.envelope(on_synth).cloned(), curve);
 }

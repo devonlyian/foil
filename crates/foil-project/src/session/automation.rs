@@ -240,6 +240,7 @@ impl Envelope {
 pub(super) struct Curve<'a> {
     pub(super) points: &'a [AutomationPoint],
     pub(super) base: f32,
+    pub(super) stepped: bool,
 }
 
 impl Curve<'_> {
@@ -255,6 +256,7 @@ impl Curve<'_> {
         }
         match self.points.get(after) {
             None => flat(left.value),
+            Some(_) if self.stepped => flat(left.value),
             Some(right) if left.value == right.value => flat(left.value),
             Some(right) if left.interpolation == Interpolation::Linear => {
                 flat(left.interpolate(*right, pulse as f64))
@@ -269,6 +271,7 @@ impl Curve<'_> {
 /// through a shape that no point can reproduce.
 pub(super) fn splice(
     param: Param,
+    parameter: Option<Arc<PluginParameter>>,
     target: Curve<'_>,
     source: Curve<'_>,
     from: Range<u64>,
@@ -305,7 +308,7 @@ pub(super) fn splice(
     }));
     points.push(cut(target, end)?);
     points.extend(target.points.iter().filter(|point| point.pulse > end));
-    Envelope::from_points(param, None, true, points, tempo)
+    Envelope::from_points(param, parameter, true, points, tempo)
 }
 
 #[derive(Debug, Clone, Copy)]

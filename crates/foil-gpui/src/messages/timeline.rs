@@ -2,7 +2,7 @@ use super::{Locale, Message, catalog, sentence};
 
 use foil_project::{
     review::{Block, Row, Status},
-    session::EditError,
+    session::{EditError, automation::PluginParameter},
 };
 
 use super::clip_edit::SNAP;
@@ -186,6 +186,33 @@ pub(crate) fn db(value: f32) -> String {
     format!("{sign}{:.1} dB", value.abs())
 }
 
+/// A point's value in the plug-in's own range and unit.
+pub(crate) fn plugin_amount(parameter: &PluginParameter, value: f32) -> String {
+    let (minimum, maximum) = (parameter.minimum(), parameter.maximum());
+    let plain = parameter.plain(value);
+    let unit = parameter.unit();
+    if unit.is_empty() && !parameter.stepped() && (minimum, maximum) == (0., 1.) {
+        return format!("{:.1}%", plain * 100.);
+    }
+    let decimals = if parameter.stepped() {
+        0
+    } else {
+        (3. - (maximum - minimum).log10().floor()).clamp(0., 6.) as usize
+    };
+    let digits = format!("{:.decimals$}", plain.abs());
+    let sign = if plain < 0. && digits.contains(|digit| ('1'..='9').contains(&digit)) {
+        "−"
+    } else {
+        ""
+    };
+    let space = if unit.is_empty() || unit == "%" {
+        ""
+    } else {
+        " "
+    };
+    format!("{sign}{digits}{space}{unit}")
+}
+
 pub(crate) fn review_value(locale: Locale, row: Row, compact: bool) -> String {
     if let Some(work) = row.working.filter(|_| row.status == Status::Applied) {
         if compact {
@@ -221,4 +248,25 @@ pub(crate) fn review_block(locale: Locale, row: Row) -> Option<&'static str> {
         Block::OtherSolo => OTHER_SOLO.in_locale(locale),
         Block::Conflict => EQ_CHANGED.in_locale(locale),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_values_show_the_precision_their_range_needs() {
+        for (unit, range, stepped, value, expected) in [
+            ("", 0. ..1., false, 0.625, "62.5%"),
+            ("Hz", 20. ..20_020., false, 0.5, "10020 Hz"),
+            ("dB", -24. ..24., false, 0.25, "−12.00 dB"),
+            // Rounding to zero does not leave a sign behind.
+            ("dB", -24. ..24., false, 0.49999, "0.00 dB"),
+            ("%", 0. ..100., false, 0.5, "50.0%"),
+            ("", 0. ..1., true, 0.7, "1"),
+        ] {
+            let parameter = PluginParameter::new("Value", unit, range, stepped).unwrap();
+            assert_eq!(plugin_amount(&parameter, value), expected);
+        }
+    }
 }

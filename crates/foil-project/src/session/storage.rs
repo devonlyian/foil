@@ -398,13 +398,7 @@ struct DeviceEnvelopeEntry {
 impl DeviceEnvelopeEntry {
     fn capture(song: &SongSnapshot, channel: &Channel) -> Vec<Self> {
         channel
-            .instrument_device()
-            .iter()
-            .chain(channel.inserts())
-            .filter_map(|device| match *device {
-                DeviceId::Plugin(device) => Some(device),
-                _ => None,
-            })
+            .plugins()
             .flat_map(|device| {
                 song.device_curves(device).map(move |(address, envelope)| {
                     let parameter = envelope.parameter().expect("plug-in curve description");

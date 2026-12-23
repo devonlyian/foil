@@ -20,6 +20,15 @@ catalog! { "mixer":
     pub(crate) const INPUT = "Input", "입력";
     pub(crate) const INSPECTOR_OUTPUT = "Output", "출력";
     pub(crate) const MASTER = "Master", "마스터";
+    pub(crate) const GROUP = "Group", "그룹";
+    pub(crate) const NEW_GROUP = "New group…", "새 그룹…";
+    pub(crate) const NEW_GROUP_TITLE = "New group", "새 그룹";
+    pub(crate) const GROUP_NAME = "Group name", "그룹 이름";
+    pub(crate) const GROUP_MEMBERS = "Route to this group", "이 그룹으로 보낼 채널";
+    pub(crate) const CREATE_GROUP = "Create", "만들기";
+    pub(crate) const REMOVE_GROUP = "Remove group", "그룹 제거";
+    const DEFAULT_GROUP = "Group {number}", "그룹 {number}";
+    const CHANNEL_OUTPUT = "{channel} output: {output}", "{channel} 출력: {output}";
     pub(crate) const CLIP = "Clip", "클립";
     pub(crate) const CLIP_START = "Start", "시작";
     pub(crate) const CLIP_END = "End", "끝";
@@ -388,10 +397,21 @@ pub(crate) fn master_route(master: &str) -> String {
     format!("{master} → {OUTPUT}")
 }
 
-pub(crate) fn track_route(file: Option<&str>, track: &str) -> String {
+/// The name a new group starts with.
+pub(crate) fn default_group(locale: Locale, number: usize) -> String {
+    sentence!(locale, DEFAULT_GROUP, number)
+}
+
+pub(crate) fn channel_output(locale: Locale, channel: &str, output: &str) -> String {
+    sentence!(locale, CHANNEL_OUTPUT, channel, output)
+}
+
+/// `chain` names the channel and every bus its signal passes through, ending at Master.
+pub(crate) fn track_route(file: Option<&str>, chain: &[&str]) -> String {
+    let chain = chain.join(" → ");
     match file {
-        Some(file) => format!("{file} → {track} → Master → {OUTPUT}"),
-        None => format!("{track} → Master → {OUTPUT}"),
+        Some(file) => format!("{file} → {chain} → {OUTPUT}"),
+        None => format!("{chain} → {OUTPUT}"),
     }
 }
 

@@ -207,7 +207,7 @@ impl FoilApp {
         review: Option<ReviewState>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> impl IntoElement + ParentElement + use<> {
         let id = channel.id();
         let colors = palette(cx);
         let master = id == ChannelId::Master;
@@ -245,6 +245,7 @@ impl FoilApp {
         column()
             .id(channel_id("mix-strip", id))
             .test_support()
+            .relative()
             .w(unit(MIX_STRIP_WIDTH))
             .h_full()
             .flex_none()
@@ -263,7 +264,17 @@ impl FoilApp {
             .when(!master && density != Density::Compact, |v| {
                 v.child(track_rule(colors, id))
             })
-            .child(self.strip_controls(channel, DeviceSite::Strip, density, number, window, cx))
+            .child(self.strip_controls(
+                channel,
+                ControlsView {
+                    site: DeviceSite::Strip,
+                    owner: &owner,
+                    density,
+                    number,
+                },
+                window,
+                cx,
+            ))
             .child(name.flex_none())
     }
 
@@ -293,10 +304,10 @@ impl FoilApp {
             .border_color(colors.gutter_edge)
             .child(
                 self.strip_rack(channel, Rack::Inserts, rack, window, cx)
-                    .h(relative(if id.is_source() { 0.67 } else { 1. }))
+                    .h(relative(if id.can_send() { 0.67 } else { 1. }))
                     .flex_none(),
             )
-            .when(id.is_source(), |v| {
+            .when(id.can_send(), |v| {
                 v.child(
                     self.strip_rack(channel, Rack::Sends, rack, window, cx)
                         .flex_1()
@@ -324,9 +335,12 @@ impl FoilApp {
                     .child(
                         self.strip_controls(
                             channel,
-                            DeviceSite::Inspector,
-                            Density::Expanded(false),
-                            number,
+                            ControlsView {
+                                site: DeviceSite::Inspector,
+                                owner,
+                                density: Density::Expanded(false),
+                                number,
+                            },
                             window,
                             cx,
                         )
@@ -394,7 +408,7 @@ impl FoilApp {
                     window,
                     cx,
                 ));
-                if id.is_source() {
+                if id.can_send() {
                     rack = rack.child(self.rack_count(
                         DeviceSite::Strip,
                         channel,
@@ -422,7 +436,7 @@ impl FoilApp {
             .child(
                 div()
                     .h(unit(if has_send_rows { 50. } else { MIX_RACK_HEADER }))
-                    .when(id.is_source(), |v| {
+                    .when(id.can_send(), |v| {
                         v.child(
                             self.strip_rack(
                                 channel,
@@ -461,7 +475,7 @@ impl FoilApp {
         let populated = if sends {
             !channel.sends().is_empty()
         } else {
-            !channel.inserts().is_empty()
+            !channel.inserts().is_empty() || id.is_group()
         };
         let header = row()
             .flex_none()
@@ -579,8 +593,8 @@ impl FoilApp {
                     rows = rows.child(self.eq_summary(change, colors, cx));
                 }
             }
-            if site == DeviceSite::Inspector && !demo && matches!(id, ChannelId::Fx(_)) {
-                rows = rows.child(self.remove_return(site, id, cx));
+            if site == DeviceSite::Inspector && !demo {
+                rows = rows.children(self.bus_controls(site, channel, window, cx));
             }
         }
         if inspector {
@@ -593,12 +607,16 @@ impl FoilApp {
     fn strip_controls(
         &self,
         channel: &Channel,
-        site: DeviceSite,
-        density: Density,
-        number: Option<usize>,
+        view: ControlsView<'_>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let ControlsView {
+            site,
+            owner,
+            density,
+            number,
+        } = view;
         let id = channel.id();
         let master = id == ChannelId::Master;
         let demo = self.session.is_demo();
@@ -611,7 +629,7 @@ impl FoilApp {
             self.channel_toggle(site.prefix(), channel, false, cx),
             colors,
         ));
-        if id.is_source() {
+        if id.can_solo() {
             switches = switches.child(strip_switch(
                 self.channel_toggle(site.prefix(), channel, true, cx),
                 colors,
@@ -814,15 +832,30 @@ impl FoilApp {
                     .child(fader)
                     .child(div().w_2().flex_none())
             })
-            .child(
-                row()
+            .map(|column| {
+                let numbers = row()
                     .h_5()
                     .flex_none()
                     .justify_between()
                     .px_1()
                     .child(track_number(number, colors))
-                    .when(!master, |v| v.child(strip_glyph(channel, colors, cx))),
-            )
+                    .when(!master, |v| v.child(strip_glyph(channel, colors, cx)));
+                if site != DeviceSite::Strip || demo {
+                    return column.child(numbers);
+                }
+                let output = self.channel_output_button(site, channel, owner, window, cx);
+                if compact {
+                    // A compact strip has no row to spare: the output takes the number's.
+                    return match output {
+                        Some(output) => column.child(row().h_5().flex_none().child(output)),
+                        None => column.child(numbers),
+                    };
+                }
+                // Master's empty row keeps its fader level with the others.
+                column
+                    .child(row().h_5().flex_none().children(output))
+                    .child(numbers)
+            })
     }
 
     fn strip_record_buttons(
@@ -890,6 +923,14 @@ impl FoilApp {
 }
 
 #[derive(Clone, Copy)]
+struct ControlsView<'a> {
+    site: DeviceSite,
+    owner: &'a FocusHandle,
+    density: Density,
+    number: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
 struct RackView<'a> {
     site: DeviceSite,
     owner: &'a FocusHandle,
@@ -952,19 +993,14 @@ pub(super) fn strip_glyph(
     colors: Palette,
     cx: &App,
 ) -> impl IntoElement + use<> {
-    let glyph = if channel.is_instrument() {
-        StudioIcon::Instruments
+    let (glyph, label) = if channel.is_instrument() {
+        (StudioIcon::Instruments, m::INSTRUMENT_CHANNEL)
     } else if channel.id().is_source() {
-        StudioIcon::AudioTrack
+        (StudioIcon::AudioTrack, m::AUDIO_CHANNEL)
+    } else if channel.id().is_group() {
+        (StudioIcon::Console, m::GROUP)
     } else {
-        StudioIcon::Effects
-    };
-    let label = if channel.is_instrument() {
-        m::INSTRUMENT_CHANNEL
-    } else if channel.id().is_source() {
-        m::AUDIO_CHANNEL
-    } else {
-        m::FX
+        (StudioIcon::Effects, m::FX)
     };
     let label = label.text(cx);
     div()

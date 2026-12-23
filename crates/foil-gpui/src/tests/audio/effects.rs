@@ -1,6 +1,7 @@
 mod compare;
 mod compressor;
 mod dynamic_bands;
+mod groups;
 mod limiter;
 mod parameters;
 mod phase;
@@ -22,6 +23,11 @@ const SAVE: &str = if cfg!(target_os = "macos") {
     "cmd-s"
 } else {
     "ctrl-s"
+};
+const SELECT_ALL: &str = if cfg!(target_os = "macos") {
+    "cmd-a"
+} else {
+    "ctrl-a"
 };
 
 async fn unavailable_audio(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<FoilApp>) {

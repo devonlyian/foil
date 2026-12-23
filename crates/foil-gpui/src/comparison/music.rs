@@ -694,7 +694,7 @@ impl FoilApp {
             return changed;
         }
         let range = music.time_range(self);
-        let mode = if music.solo && self.selected.is_source() {
+        let mode = if music.solo && self.selected.can_solo() {
             ComparisonMode::Solo(self.selected)
         } else {
             ComparisonMode::Context
@@ -1097,7 +1097,7 @@ impl FoilApp {
                             button(id, text.text(cx))
                                 .outline()
                                 .selected(review.solo == solo)
-                                .disabled(solo && !self.selected.is_source())
+                                .disabled(solo && !self.selected.can_solo())
                                 .on_click(cx.listener(move |app, _, _, cx| {
                                     if let Some(music) = &mut app.comparison.music {
                                         music.solo = solo;

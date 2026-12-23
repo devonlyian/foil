@@ -573,7 +573,9 @@ impl FoilApp {
     pub(crate) fn reads_automation(&self, param: Param) -> bool {
         matches!(
             param,
-            Param::Gain(ChannelId::Track(_)) | Param::Pan(ChannelId::Track(_))
+            Param::Gain(ChannelId::Track(_))
+                | Param::Pan(ChannelId::Track(_))
+                | Param::Effect { .. }
         ) && self
             .session
             .envelope(param)
@@ -582,7 +584,12 @@ impl FoilApp {
 
     pub(crate) fn value(&self, param: Param) -> Option<f32> {
         if self.reads_automation(param) {
-            return self.session.effective_value(param, self.transport.beat);
+            let value = self.session.effective_value(param, self.transport.beat)?;
+            // A curve passes between the values an edit can store.
+            return Some(match param {
+                Param::Effect { parameter, .. } => parameter.quantize(value),
+                _ => value,
+            });
         }
         self.manual_value(param)
     }
@@ -882,7 +889,12 @@ impl FoilApp {
         let pan = matches!(param, Param::Pan(_) | Param::SendPan(..));
         let fraction = match automation {
             Some(value) if pan => (value + 100.) / 200.,
-            Some(value) => ratio(value),
+            Some(value) => match param {
+                Param::Effect { parameter, .. } => parameter
+                    .description()
+                    .map_or(0., |scale| scale.normalized(f64::from(value))),
+                _ => ratio(value),
+            },
             None => state.read(cx).percentage().end,
         };
         let channel_strip = matches!(site, Site::Strip | Site::Inspector);

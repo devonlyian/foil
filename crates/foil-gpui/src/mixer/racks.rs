@@ -541,8 +541,15 @@ impl FoilApp {
             .audio
             .as_ref()
             .is_some_and(|audio| audio.engine.is_some());
+        // Foil processes a built-in effect itself: there is no host to prepare, fail or retry.
+        let built_in = self
+            .session
+            .plugin_state(device)
+            .is_some_and(|unit| unit.key().built_in().is_some());
         let state = if bypassed {
             EffectSlotState::Bypassed
+        } else if built_in {
+            EffectSlotState::Prepared
         } else if !engine_available {
             EffectSlotState::Failed
         } else {
@@ -556,7 +563,7 @@ impl FoilApp {
             EffectSlotState::Failed => m::EFFECT_FAILED,
         };
         let mut detail = m::panel_title(name, summary.text(cx));
-        if !engine_available && !bypassed {
+        if !engine_available && !bypassed && !built_in {
             detail.push_str(" · ");
             detail.push_str(m::NO_EDITOR.text(cx));
         }

@@ -458,6 +458,10 @@ impl BrowserState {
             effects: Effects::new(cx),
         };
         browser.reconcile(session);
+        // Foil's own effects are listed before the first search.
+        browser
+            .effects
+            .filter(&browser.tabs[BrowserTab::Effects as usize]);
         browser
     }
 

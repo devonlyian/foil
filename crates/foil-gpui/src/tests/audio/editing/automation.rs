@@ -4,8 +4,14 @@ use super::super::*;
 use super::surface::{choose_arrange_option, zoom_before_adaptive_eighth};
 use super::{COPY, PASTE, clip_target, header_target, next_frame, ruler_at_beat, seek_beat};
 use crate::tests::responsive::select_menu_item;
+use foil_audio::AudioError;
 use foil_project::{
-    session::automation::{AutomationPoint, Interpolation},
+    session::{
+        DeviceId,
+        automation::{AutomationPoint, Interpolation},
+        effects::BuiltInEffect,
+        routing::RoutingOp,
+    },
     time::MIDI_PPQ,
 };
 use gpui_kit::{Bounds, Modifiers, component::Theme, test::ClickOptions};
@@ -90,6 +96,106 @@ fn scroll(w: &mut Window, cx: &mut App, dy: Pixels) {
         cx,
     );
     next_frame(w, cx);
+}
+
+#[gpui_kit::test]
+async fn a_built_in_band_is_picked_and_drawn_without_an_engine(cx: &mut TestAppContext) {
+    cx.update(crate::initialize).unwrap();
+    let (retry, _) = AudioEngine::with_manual_output(48_000).unwrap();
+    let (h, view) = open_mode(
+        cx,
+        1280.,
+        800.,
+        SessionMode::ManualAudioRecovery {
+            initial: AudioError::Plan("Test output disconnected"),
+            retry: Box::new(retry),
+        },
+    )
+    .await;
+    act(cx, h, |w, _| w.activate_window());
+    let (track, device) = act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            app.execute(Command::AddAudioTrack, w, cx);
+            let channel = app.selected;
+            app.routing_edit(
+                RoutingOp::Insert {
+                    channel,
+                    index: 0,
+                    unit: BuiltInEffect::Equalizer.unit(),
+                },
+                w,
+                cx,
+            );
+            let device = app.session.channel(channel).unwrap().inserts()[0];
+            // Band 1 exists; the other 23 stay out of the list.
+            let state = BuiltInEffect::Equalizer.parameter(32).unwrap();
+            app.execute(
+                Command::SetEffect {
+                    device,
+                    values: vec![(state, 1.)],
+                },
+                w,
+                cx,
+            );
+            (channel, device)
+        })
+    });
+    let DeviceId::Plugin(device) = device else {
+        panic!("a built-in effect is a plug-in device");
+    };
+    act(cx, h, |w, cx| w.click("arrange-automation", cx));
+    cx.run_until_parked();
+    act(cx, h, |w, cx| w.click(control("param", track), cx));
+    choose_open_menu(cx, h, "Plug-in parameters…").await;
+    act(cx, h, |w, cx| {
+        assert!(w.try_find_by_label("EQ · Output gain").is_some());
+        assert!(
+            w.try_find_by_label("EQ · Band 1 frequency · Band 1")
+                .is_some()
+        );
+        assert!(
+            w.try_find_by_label("EQ · Band 2 frequency · Band 2")
+                .is_none()
+        );
+        w.press("down", cx);
+        w.press("enter", cx);
+    });
+    cx.run_until_parked();
+    let frequency = Param::Plugin {
+        device,
+        address: 34,
+    };
+    let parameter = BuiltInEffect::Equalizer.parameter(34).unwrap();
+    let description = parameter.description().unwrap();
+    // Enter takes the song's own value, 1 kHz.
+    act(cx, h, |w, cx| w.press("enter", cx));
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        let app = view.read(cx);
+        assert_eq!(
+            points(app, frequency),
+            [AutomationPoint::new(
+                0,
+                description.normalized(1_000.),
+                Interpolation::Linear
+            )]
+        );
+        assert_eq!(app.value(Param::Effect { device, parameter }), Some(1_000.));
+        let at = position(w, app, frequency, track, 1., 0.25);
+        click_point(w, cx, track, at, ClickOptions::new().with_count(2));
+        let app = view.read(cx);
+        let points = points(app, frequency);
+        assert_eq!(points.len(), 2);
+        assert!((points[1].value() - 0.25).abs() < 0.01);
+        let curve = app
+            .session
+            .envelope(frequency)
+            .unwrap()
+            .parameter()
+            .unwrap();
+        assert_eq!(curve.name(), "Band 1 frequency");
+        assert!(curve.is_logarithmic());
+    });
 }
 
 #[gpui_kit::test]

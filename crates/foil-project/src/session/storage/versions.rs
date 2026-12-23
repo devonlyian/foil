@@ -696,6 +696,14 @@ impl VersionWire {
             .any(|object| matches!(object, Object::Track(track) if track.has_au_instrument()))
     }
 
+    pub(super) fn has_clap(&self) -> bool {
+        self.objects.values().any(|object| match object {
+            Object::Track(track) => track.has_clap(),
+            Object::Fx(fx) => fx.has_clap(),
+            _ => false,
+        })
+    }
+
     pub(super) fn has_recordings(&self) -> bool {
         self.objects.values().any(
             |object| matches!(object, Object::Take(entry) if entry.kind == TakeKindEntry::Recorded),

@@ -81,14 +81,17 @@ fn find<'a>(components: &'a [PluginInfo], names: &[[u8; 4]]) -> &'a PluginInfo {
 }
 
 fn au(component: &PluginInfo) -> AuKey {
-    let PluginKey::AudioUnit { component, .. } = component.key;
-    component
+    match component.key {
+        PluginKey::AudioUnit { component, .. } => component,
+        PluginKey::Clap { .. } => panic!("the Audio Unit catalogue lists only Audio Units"),
+    }
 }
 
 fn other_version(component: &PluginInfo) -> PluginInfo {
     let mut other = component.clone();
-    let PluginKey::AudioUnit { version, .. } = &mut other.key;
-    *version ^= 1;
+    if let PluginKey::AudioUnit { version, .. } = &mut other.key {
+        *version ^= 1;
+    }
     other
 }
 
@@ -115,7 +118,10 @@ fn instrument_catalogue() -> Vec<PluginInfo> {
 }
 
 fn instrument_id(component: &PluginInfo) -> String {
-    let PluginKey::AudioUnit { component, version } = &component.key;
+    let PluginKey::AudioUnit { version, .. } = &component.key else {
+        panic!("the Audio Unit catalogue lists only Audio Units");
+    };
+    let component = au(component);
     format!(
         "au-{:08x}-{:08x}-{:08x}-{version}",
         component.component_type, component.subtype, component.manufacturer
@@ -1901,6 +1907,7 @@ fn au_instrument_render_audition_cache_invalidates_same_slot_and_name_on_tone_ed
             channel: track,
             device,
             state: after,
+            version: None,
         },
     );
     let changed = audition(&session, &mut cache);

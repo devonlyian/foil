@@ -779,7 +779,9 @@ async fn real_au_routing_scan_add_drop_reorder_and_reopen(cx: &mut TestAppContex
         .await
         .unwrap();
     let au = |info: &plugin::PluginInfo| {
-        let PluginKey::AudioUnit { component, .. } = info.key;
+        let PluginKey::AudioUnit { component, .. } = info.key else {
+            panic!("an Audio Unit")
+        };
         component
     };
     let filter = [*b"lpas", *b"hpas", *b"hipa"]
@@ -804,7 +806,9 @@ async fn real_au_routing_scan_add_drop_reorder_and_reopen(cx: &mut TestAppContex
         })
         .unwrap_or(filter);
     let row_id_for = |info: &plugin::PluginInfo| {
-        let PluginKey::AudioUnit { version, .. } = &info.key;
+        let PluginKey::AudioUnit { version, .. } = &info.key else {
+            panic!("an Audio Unit")
+        };
         let key = au(info);
         format!(
             "au-{:08x}-{:08x}-{:08x}-{version}",

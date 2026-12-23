@@ -86,6 +86,8 @@ impl Render for EffectDrag {
 
 struct Entry {
     key: PluginKey,
+    kind: u32,
+    vendor: u32,
     id: SharedString,
     name: SharedString,
     manufacturer: SharedString,
@@ -95,9 +97,17 @@ struct Entry {
 
 impl From<PluginInfo> for Entry {
     fn from(info: PluginInfo) -> Self {
+        let (kind, vendor) = match &info.key {
+            PluginKey::AudioUnit { component, .. } => {
+                (component.component_type, component.manufacturer)
+            }
+            PluginKey::Clap { .. } => (EFFECT_TYPES[0], 0),
+        };
         Self {
             id: plugin_id(&info.key),
             key: info.key,
+            kind,
+            vendor,
             search: info.name.to_lowercase(),
             name: info.name.into(),
             manufacturer: info.maker.into(),
@@ -174,10 +184,9 @@ impl Effects {
         let keys: HashSet<_> = entries
             .iter()
             .map(|entry| {
-                let PluginKey::AudioUnit { component, .. } = &entry.key;
-                types.insert(component.component_type);
+                types.insert(entry.kind);
                 vendors
-                    .entry(component.manufacturer)
+                    .entry(entry.vendor)
                     .or_insert_with(|| entry.manufacturer.clone());
                 entry.key.clone()
             })
@@ -198,10 +207,9 @@ impl Effects {
     }
 
     fn matches(&self, entry: &Entry, query: &str) -> bool {
-        let PluginKey::AudioUnit { component, .. } = &entry.key;
         entry.search.contains(query)
-            && (self.types.is_empty() || self.types.contains(&component.component_type))
-            && (self.vendors.is_empty() || self.vendors.contains(&component.manufacturer))
+            && (self.types.is_empty() || self.types.contains(&entry.kind))
+            && (self.vendors.is_empty() || self.vendors.contains(&entry.vendor))
             && (self.collection != EffectCollection::Favorites
                 || self.favorites.contains(&entry.key))
     }
@@ -249,28 +257,32 @@ impl Effects {
 
 impl Entry {
     fn group(&self, sort: Sort) -> Option<Group> {
-        let PluginKey::AudioUnit { component, .. } = &self.key;
         match sort {
             Sort::Vendor => Some(Group {
-                id: format!("browser-group-vendor-{:08x}", component.manufacturer).into(),
+                id: format!("browser-group-vendor-{:08x}", self.vendor).into(),
                 name: GroupName::Text(self.manufacturer.clone()),
             }),
             Sort::Type => Some(Group {
-                id: format!("browser-group-type-{:08x}", component.component_type).into(),
-                name: GroupName::Message(effect_type_label(component.component_type)),
+                id: format!("browser-group-type-{:08x}", self.kind).into(),
+                name: GroupName::Message(effect_type_label(self.kind)),
             }),
             _ => None,
         }
     }
 
     fn metadata(&self, cx: &App) -> SharedString {
-        let PluginKey::AudioUnit { version, .. } = &self.key;
+        let version = match &self.key {
+            PluginKey::AudioUnit { version, .. } => format!(
+                "{}.{}.{}",
+                version >> 16,
+                (version >> 8) & 255,
+                version & 255
+            ),
+            PluginKey::Clap { version, .. } => version.as_ref().to_owned(),
+        };
         format!(
-            "{} · {}.{}.{} · {}",
+            "{} · {version} · {}",
             self.manufacturer,
-            version >> 16,
-            (version >> 8) & 255,
-            version & 255,
             if self.stereo {
                 m::STEREO
             } else {

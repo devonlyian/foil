@@ -331,11 +331,13 @@ impl TabState {
 }
 
 pub(crate) fn plugin_id(key: &PluginKey) -> SharedString {
-    let PluginKey::AudioUnit { component, version } = key;
-    format!(
-        "au-{:08x}-{:08x}-{:08x}-{version}",
-        component.component_type, component.subtype, component.manufacturer
-    )
+    match key {
+        PluginKey::AudioUnit { component, version } => format!(
+            "au-{:08x}-{:08x}-{:08x}-{version}",
+            component.component_type, component.subtype, component.manufacturer
+        ),
+        PluginKey::Clap { id, version, .. } => format!("clap-{id}-{version}"),
+    }
     .into()
 }
 

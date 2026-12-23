@@ -577,6 +577,7 @@ fn au_instrument_render_plan_keeps_device_slots_and_refreshes_editor_state() {
             channel: track,
             device,
             state: Arc::clone(&state),
+            version: None,
         },
     );
     session.execute(Command::Routing(edit)).unwrap();

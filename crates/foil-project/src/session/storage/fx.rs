@@ -39,9 +39,18 @@ struct ReturnEntry {
     muted: bool,
 }
 
+// Checkpoints are identified by the hash of this JSON, so an Audio Unit keeps its original,
+// untagged form.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum InsertEntry {
+    AudioUnit(UnitInsertEntry),
+    Clap(ClapInsertEntry),
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct InsertEntry {
+struct UnitInsertEntry {
     channel: ChannelRef,
     id: Uuid,
     component_type: u32,
@@ -53,12 +62,24 @@ struct InsertEntry {
     bypassed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClapInsertEntry {
+    channel: ChannelRef,
+    id: Uuid,
+    plugin: String,
+    version: String,
+    name: String,
+    state_base64: EncodedState,
+    bypassed: bool,
+}
+
 #[derive(Clone, PartialEq)]
 pub(super) struct EncodedState(Arc<str>);
 
 impl std::fmt::Debug for EncodedState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("<opaque AU state>")
+        f.write_str("<opaque plug-in state>")
     }
 }
 
@@ -80,8 +101,7 @@ impl EncodedState {
     }
 
     pub(super) fn decode(&self) -> Result<Arc<[u8]>, StorageError> {
-        const INVALID_STATE: StorageError =
-            StorageError::Invalid("invalid Audio Unit state or size");
+        const INVALID_STATE: StorageError = StorageError::Invalid("invalid plug-in state or size");
         if self.0.len() > MAX_PLUGIN_STATE_BYTES.div_ceil(3) * 4 {
             return Err(INVALID_STATE);
         }
@@ -154,17 +174,32 @@ impl FxWire {
                     unreachable!("project insert ID")
                 };
                 let unit = song.plugin_state(device).expect("stored plug-in");
-                let PluginKey::AudioUnit { component, version } = unit.key();
-                wire.inserts.push(InsertEntry {
-                    channel: reference,
-                    id: uuid,
-                    component_type: component.component_type,
-                    subtype: component.subtype,
-                    manufacturer: component.manufacturer,
-                    name: unit.name().to_owned(),
-                    version: *version,
-                    state_base64: EncodedState::encode(unit.state()),
-                    bypassed: song.bypassed(id, device),
+                let name = unit.name().to_owned();
+                let state_base64 = EncodedState::encode(unit.state());
+                let bypassed = song.bypassed(id, device);
+                wire.inserts.push(match unit.key() {
+                    PluginKey::AudioUnit { component, version } => {
+                        InsertEntry::AudioUnit(UnitInsertEntry {
+                            channel: reference,
+                            id: uuid,
+                            component_type: component.component_type,
+                            subtype: component.subtype,
+                            manufacturer: component.manufacturer,
+                            name,
+                            version: *version,
+                            state_base64,
+                            bypassed,
+                        })
+                    }
+                    PluginKey::Clap { id, version, .. } => InsertEntry::Clap(ClapInsertEntry {
+                        channel: reference,
+                        id: uuid,
+                        plugin: id.as_ref().to_owned(),
+                        version: version.as_ref().to_owned(),
+                        name,
+                        state_base64,
+                        bypassed,
+                    }),
                 });
             }
         }
@@ -173,6 +208,12 @@ impl FxWire {
 
     pub(super) fn is_empty(&self) -> bool {
         self.returns.is_empty() && self.inserts.is_empty() && self.sends.is_empty()
+    }
+
+    pub(super) fn has_clap(&self) -> bool {
+        self.inserts
+            .iter()
+            .any(|entry| matches!(entry, InsertEntry::Clap(_)))
     }
 
     pub(super) fn valid_values(&self) -> bool {
@@ -194,7 +235,6 @@ impl FxWire {
         ids: &mut HashSet<Uuid>,
     ) -> Result<(), StorageError> {
         const INVALID_RETURN: StorageError = StorageError::Invalid("invalid FX return");
-        const INVALID_INSERT: StorageError = StorageError::Invalid("invalid Audio Unit insert");
         const INVALID_SEND: StorageError = StorageError::Invalid("invalid or duplicate send link");
         if self.returns.len() > MAX_FX_RETURNS {
             return Err(StorageError::Invalid("too many FX returns"));
@@ -216,23 +256,47 @@ impl FxWire {
             .collect();
         let mut inserts = HashMap::<ChannelId, Vec<DeviceId>>::new();
         for entry in self.inserts {
-            let channel = entry.channel.id();
-            if !indices.contains_key(&channel) || !add_id(ids, entry.id) {
-                return Err(INVALID_INSERT);
+            let (channel, id, key, name, state, bypassed, invalid) = match entry {
+                InsertEntry::AudioUnit(entry) => (
+                    entry.channel.id(),
+                    entry.id,
+                    PluginKey::AudioUnit {
+                        component: AuKey::new(
+                            entry.component_type,
+                            entry.subtype,
+                            entry.manufacturer,
+                        ),
+                        version: entry.version,
+                    },
+                    entry.name,
+                    entry.state_base64,
+                    entry.bypassed,
+                    "invalid Audio Unit insert",
+                ),
+                InsertEntry::Clap(entry) => (
+                    entry.channel.id(),
+                    entry.id,
+                    PluginKey::Clap {
+                        id: entry.plugin.into(),
+                        version: entry.version.into(),
+                        instrument: false,
+                    },
+                    entry.name,
+                    entry.state_base64,
+                    entry.bypassed,
+                    "invalid CLAP insert",
+                ),
+            };
+            if !indices.contains_key(&channel) || !add_id(ids, id) {
+                return Err(StorageError::Invalid(invalid));
             }
-            let unit = PluginState::new(
-                PluginKey::AudioUnit {
-                    component: AuKey::new(entry.component_type, entry.subtype, entry.manufacturer),
-                    version: entry.version,
-                },
-                entry.name,
-                entry.state_base64.decode()?,
-            );
-            unit.validate().map_err(|_| INVALID_INSERT)?;
-            mix.units.insert(entry.id, unit);
-            let device = DeviceId::Plugin(entry.id);
+            let unit = PluginState::new(key, name, state.decode()?);
+            unit.validate()
+                .map_err(|_| StorageError::Invalid(invalid))?;
+            mix.units.insert(id, unit);
+            let device = DeviceId::Plugin(id);
             inserts.entry(channel).or_default().push(device);
-            if entry.bypassed {
+            if bypassed {
                 mix.bypassed.insert((channel, device));
             }
         }

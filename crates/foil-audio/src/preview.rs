@@ -543,7 +543,7 @@ enum NoteInstrument {
     Piano(Box<Piano>, Voice),
     Plugin {
         unit: PluginState,
-        host: ChainWorker,
+        host: Box<ChainWorker>,
         latency: u64,
     },
 }
@@ -573,7 +573,7 @@ impl NoteInstrument {
         }
         Ok(Self::Plugin {
             unit: unit.clone(),
-            host,
+            host: Box::new(host),
             latency: latency as u64,
         })
     }

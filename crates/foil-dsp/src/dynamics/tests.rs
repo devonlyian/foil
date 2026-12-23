@@ -211,6 +211,36 @@ fn true_peak_dbtp(block: &[[f32; 2]]) -> f64 {
     meter.finish().unwrap().true_peak_dbtp()
 }
 
+/// The peak of the band-limited waveform through `block` with silence around it, from an FFT
+/// that zero-pads the spectrum to 16x. It shares no filter with the limiter or the meter.
+fn reference_true_peak_dbtp(block: &[[f32; 2]]) -> f64 {
+    const FACTOR: usize = 16;
+    const SILENCE: usize = 4096;
+    let frames = (block.len() + 2 * SILENCE).next_power_of_two();
+    let half = frames / 2;
+    let mut planner = FftPlanner::<f64>::new();
+    let forward = planner.plan_fft_forward(frames);
+    let inverse = planner.plan_fft_inverse(frames * FACTOR);
+    let mut peak = 0.0_f64;
+    for channel in 0..2 {
+        let mut bins = vec![Complex::default(); frames];
+        for (bin, frame) in bins[SILENCE..].iter_mut().zip(block) {
+            bin.re = f64::from(frame[channel]);
+        }
+        forward.process(&mut bins);
+        // The Nyquist bin is shared between the positive and negative frequencies.
+        bins[half] *= 0.5;
+        let mut padded = vec![Complex::default(); frames * FACTOR];
+        padded[..=half].copy_from_slice(&bins[..=half]);
+        padded[frames * FACTOR - half..].copy_from_slice(&bins[half..]);
+        inverse.process(&mut padded);
+        peak = padded
+            .iter()
+            .fold(peak, |peak, value| peak.max(value.re.abs() / frames as f64));
+    }
+    20.0 * peak.log10()
+}
+
 fn sample_peak(block: &[[f32; 2]]) -> f32 {
     block
         .as_flattened()
@@ -279,23 +309,21 @@ fn band_limited_noise() -> Vec<[f32; 2]> {
 
 #[test]
 fn the_limited_true_peak_stays_at_the_ceiling() {
-    let signals: [(&str, Vec<[f32; 2]>, f64); 5] = [
-        ("sine 11.3 kHz", faded(|n| tone(11_300.0, n)), 0.05),
+    let signals = [
+        ("sine 11.3 kHz", faded(|n| tone(11_300.0, n))),
         (
             "fs/4 at 45 degrees",
             faded(|n| (TAU * (n as f64 / 4.0 + 0.125)).sin()),
-            0.05,
         ),
         (
             "15.5 + 8 kHz",
             faded(|n| 0.5 * (tone(15_500.0, n) + tone(8000.0, n))),
-            0.05,
         ),
-        ("noise below 20 kHz", band_limited_noise(), 0.05),
-        ("square 997 Hz", faded(|n| tone(997.0, n).signum()), 0.1),
+        ("noise below 20 kHz", band_limited_noise()),
+        ("square 997 Hz", faded(|n| tone(997.0, n).signum())),
     ];
     for gain_db in [6.0, 12.0] {
-        for (name, input, tolerance) in &signals {
+        for (name, input) in &signals {
             let output = limit(&mut limiter(RATE, gain_db, CEILING_DB), input);
             let true_peak = true_peak_dbtp(&output);
             let peak = sample_peak(&output);
@@ -305,7 +333,7 @@ fn the_limited_true_peak_stays_at_the_ceiling() {
                 db(peak)
             );
             assert!(
-                true_peak <= f64::from(CEILING_DB) + tolerance,
+                true_peak <= f64::from(CEILING_DB),
                 "{name} at {gain_db} dB: {true_peak} dBTP"
             );
             assert!(
@@ -322,9 +350,58 @@ fn the_limited_true_peak_stays_at_the_ceiling() {
 }
 
 #[test]
-fn hostile_input_stays_finite_and_under_the_sample_ceiling() {
-    // Full-band noise may exceed the true-peak ceiling by up to 0.9 dB from content next to
-    // Nyquist, so only its sample peak is a guarantee.
+fn full_band_noise_stays_at_the_ceiling_between_samples() {
+    let input = white_noise(8192);
+    for (gain_db, ceiling_db) in [
+        (6.0, CEILING_DB),
+        (24.0, CEILING_DB),
+        (12.0, 0.0),
+        (12.0, -24.0),
+    ] {
+        let output = limit(&mut limiter(RATE, gain_db, ceiling_db), &input);
+        let true_peak = reference_true_peak_dbtp(&output);
+        let over = true_peak - f64::from(ceiling_db);
+        eprintln!(
+            "full-band noise, gain {gain_db} dB, ceiling {ceiling_db} dBTP: FFT peak {true_peak:.3} dBTP"
+        );
+        assert!(
+            over <= 0.0,
+            "gain {gain_db} dB, ceiling {ceiling_db} dBTP: {over:.3} dB over"
+        );
+        // Holding the ceiling must not come from turning the signal far down.
+        assert!(
+            over >= -1.0,
+            "gain {gain_db} dB, ceiling {ceiling_db} dBTP: {over:.3} dB"
+        );
+    }
+}
+
+#[test]
+fn fast_release_preserves_the_ceiling_across_sample_rates() {
+    let input = white_noise(16_384);
+    for rate in [44_100, 48_000, 96_000, 192_000] {
+        let mut limiter = Limiter::new(rate);
+        limiter.set(12., CEILING_DB, 10.);
+        let output = limit(&mut limiter, &input[8192..]);
+        let peak = reference_true_peak_dbtp(&output);
+        assert!(peak <= f64::from(CEILING_DB), "{rate} Hz: {peak} dBTP");
+    }
+}
+
+#[test]
+fn quiet_full_band_audio_is_only_delayed() {
+    let mut input = white_noise(2048);
+    for frame in &mut input {
+        *frame = frame.map(|v| v * 0.1);
+    }
+    let mut limiter = limiter(RATE, 0., CEILING_DB);
+    let output = limit(&mut limiter, &input);
+    assert_eq!(&output[limiter.latency()..][..input.len()], &input);
+    assert_eq!(limiter.take_reduction_db(), 0.);
+}
+
+#[test]
+fn hostile_input_stays_finite_and_under_the_ceiling() {
     let noise = white_noise(RATE as usize);
     let mut bursts = vec![[0.0; 2]; 4800];
     for (n, frame) in bursts.iter_mut().enumerate() {
@@ -345,13 +422,17 @@ fn hostile_input_stays_finite_and_under_the_sample_ceiling() {
                     .all(|sample| sample.is_finite())
             );
             let peak = sample_peak(&output);
+            let true_peak = true_peak_dbtp(&output);
             eprintln!(
                 "limiter {name}, gain 24 dB, ceiling {ceiling_db} dBTP: \
-                 true peak {:.3} dBTP, sample peak {:.3} dBFS",
-                true_peak_dbtp(&output),
+                 true peak {true_peak:.3} dBTP, sample peak {:.3} dBFS",
                 db(peak)
             );
             assert!(peak <= amplitude(ceiling_db), "{name}: {peak}");
+            assert!(
+                true_peak <= f64::from(ceiling_db),
+                "{name}: {true_peak} dBTP"
+            );
             assert!(limiter.take_reduction_db().is_finite());
         }
     }

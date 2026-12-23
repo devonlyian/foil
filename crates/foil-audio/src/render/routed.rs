@@ -14,6 +14,11 @@ pub(super) struct RoutingCoefficients {
     returns: Box<[[AtomicU32; 2]]>,
     /// Indexed like [`RoutingPlan::built_ins`].
     effects: Box<[EffectCoefficients]>,
+    /// Post-fader signal of each channel, set once a view asks for it. Tracks and returns are
+    /// indexed like the render layout; an unrouted mix has no slots.
+    pub(super) track_monitors: Box<[OnceLock<Arc<EffectMonitor>>]>,
+    pub(super) return_monitors: Box<[OnceLock<Arc<EffectMonitor>>]>,
+    pub(super) master_monitor: Option<OnceLock<Arc<EffectMonitor>>>,
 }
 
 struct EffectCoefficients {
@@ -79,6 +84,20 @@ impl RoutingCoefficients {
                 .built_ins()
                 .map(EffectCoefficients::new)
                 .collect(),
+            track_monitors: (0..if mix.routing.is_empty() {
+                0
+            } else {
+                mix.tracks.len()
+            })
+                .map(|_| OnceLock::new())
+                .collect(),
+            return_monitors: mix
+                .routing
+                .returns
+                .iter()
+                .map(|_| OnceLock::new())
+                .collect(),
+            master_monitor: (!mix.routing.is_empty()).then(OnceLock::new),
         };
         result.write(mix, None);
         result
@@ -448,10 +467,11 @@ impl RoutedMix {
         let len = mixed.len();
         let automation_clock = block.clock;
         let song_frame = |index: usize, latency: u64| automation_clock.frame_at(index, latency);
-        let effects = &block.controls.channels.routing.effects;
+        let routing = &block.controls.channels.routing;
         let monitored = self.monitored;
         let monitor = |slot: usize| {
-            effects
+            routing
+                .effects
                 .get(slot)
                 .filter(|_| monitored)
                 .and_then(|effect| effect.monitor.get())
@@ -579,10 +599,12 @@ impl RoutedMix {
                 pre.advance(len as u32);
             }
             for frame in 0..len {
-                let stereo = stereo[frame];
-                let mono = mono[frame];
+                let wide = stereo[frame];
+                let narrow = mono[frame];
                 let (post, [l, r, x, y], gain) = automation.next(frame, track.fader.next());
-                let post = pan(stereo, mono, post);
+                let post = pan(wide, narrow, post);
+                // The input is consumed; the buffer now collects the post-fader signal.
+                stereo[frame] = post;
                 meters.readings[slot].sample(post, meters.serial);
                 add(&mut mixed[frame], path.dry.tick(post));
                 if path.sends.is_empty() {
@@ -591,7 +613,7 @@ impl RoutedMix {
                 let [a, b, c, d, fader] = pre.next();
                 let pre = [a * l, b * r, c * x, d * y, fader * gain];
                 for send_index in path.sends.clone() {
-                    let signal = self.sends[send_index].signal(audible, stereo, mono, post, pre);
+                    let signal = self.sends[send_index].signal(audible, wide, narrow, post, pre);
                     let send = &mut self.graph.sends[send_index];
                     add(
                         &mut self.graph.returns[send.target].samples[frame],
@@ -599,27 +621,50 @@ impl RoutedMix {
                     );
                 }
             }
+            if monitored && let Some(tap) = routing.track_monitors.get(slot).and_then(OnceLock::get)
+            {
+                tap.write_output(&stereo[..len]);
+            }
         }
         for (slot, bus) in self.graph.returns.iter_mut().enumerate() {
             let buffer = &mut bus.samples[..len];
             bus.chain
                 .process(clock, buffer, None, &song_frame, &monitor)?;
-            for (frame, &input) in buffer.iter().enumerate() {
+            for (frame, sample) in buffer.iter_mut().enumerate() {
                 let [l, r] = self.returns[slot].ramp.next();
-                let signal = [input[0] * l, input[1] * r];
-                meters.returns[slot].sample(signal, meters.serial);
-                add(&mut mixed[frame], bus.delay.tick(signal));
+                *sample = [sample[0] * l, sample[1] * r];
+                meters.returns[slot].sample(*sample, meters.serial);
+                add(&mut mixed[frame], bus.delay.tick(*sample));
+            }
+            if monitored
+                && let Some(tap) = routing.return_monitors.get(slot).and_then(OnceLock::get)
+            {
+                tap.write_output(buffer);
             }
         }
         self.graph
             .master
             .process(clock, mixed, None, &song_frame, &monitor)?;
         let master = &mut meters.readings[meters.track_count];
+        // The output carries the metronome, so a monitored Master collects its signal apart.
+        let mut tap = routing
+            .master_monitor
+            .as_ref()
+            .and_then(OnceLock::get)
+            .filter(|monitor| monitored && monitor.enabled())
+            .map(|monitor| (monitor, [[0.; 2]; BLOCK_FRAMES]));
         for (frame, sample) in mixed.iter_mut().enumerate() {
             let [l, r] = mixing.master.next();
-            master.sample([sample[0] * l, sample[1] * r], meters.serial);
+            let post = [sample[0] * l, sample[1] * r];
+            master.sample(post, meters.serial);
+            if let Some((_, buffer)) = &mut tap {
+                buffer[frame] = post;
+            }
             let click = block.click.map_or(0., |click| click[frame]);
             *sample = [(sample[0] + click) * l, (sample[1] + click) * r];
+        }
+        if let Some((monitor, buffer)) = tap {
+            monitor.write_output(&buffer[..len]);
         }
         self.graph.frame = Some(first + len as u64);
         Ok(true)

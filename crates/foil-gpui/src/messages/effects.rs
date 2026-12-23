@@ -15,6 +15,18 @@ catalog! { "equalizer":
     pub(crate) const SPECTRUM_OFF = "Spectrum: off", "스펙트럼: 끔";
     pub(crate) const SPECTRUM_OUTPUT = "Spectrum: post", "스펙트럼: 후";
     pub(crate) const SPECTRUM_BOTH = "Spectrum: pre + post", "스펙트럼: 전+후";
+    pub(crate) const COMPARE_WITH = "Compare with…", "비교 대상…";
+    pub(crate) const COMPARE_TITLE = "Compare with", "비교 대상";
+    pub(crate) const COMPARE_SELECTED = "Compare: {name}", "비교: {name}";
+    pub(crate) const COMPARE_NONE = "None", "없음";
+    pub(crate) const COMPARE_HELP =
+        "Overlay another track’s spectrum as a dashed line.",
+        "다른 트랙의 스펙트럼을 점선으로 겹쳐 봅니다.";
+    pub(crate) const COMPARISON_SPECTRUM = "Comparison spectrum", "비교 스펙트럼";
+    pub(crate) const POSSIBLE_MASKING = "Possible masking", "겹칠 수 있음";
+    pub(crate) const MASKING_HELP =
+        "Marked bands are loud in both spectra. This is a hint, not a measurement.",
+        "표시된 대역은 두 스펙트럼 모두 큽니다. 측정이 아니라 단서입니다.";
     pub(crate) const NO_BAND_SELECTED =
         "Select a band, or double-click the graph to add one.",
         "밴드를 선택하거나 그래프를 두 번 클릭해 추가하세요.";
@@ -164,6 +176,11 @@ pub(crate) fn band_off(locale: Locale, name: &str) -> String {
 
 pub(crate) fn automation_locked(locale: Locale, names: &str) -> String {
     sentence!(locale, AUTOMATION_LOCKED, names)
+}
+
+/// The comparison selector's text once a track is chosen.
+pub(crate) fn compare_selected(locale: Locale, name: &str) -> String {
+    sentence!(locale, COMPARE_SELECTED, name)
 }
 
 pub(crate) fn choice(locale: Locale, name: &str, value: &str) -> String {

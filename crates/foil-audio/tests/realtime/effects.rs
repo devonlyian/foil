@@ -1083,3 +1083,147 @@ fn a_limiter_meters_true_peaks_and_what_it_takes_away() {
         }
     }
 }
+
+const MINUS_3_DB: f32 = 0.707_946;
+const MINUS_6_DB: f32 = 0.501_187;
+
+/// The latest period of a channel, which has no input tap.
+#[track_caller]
+fn channel_tap(monitor: &EffectMonitor) -> Vec<[f32; 2]> {
+    let mut output = vec![[0.; 2]; PERIOD];
+    assert_eq!(monitor.input(&mut output), 0, "a channel fed the input tap");
+    assert_eq!(monitor.output(&mut output), PERIOD);
+    output
+}
+
+#[track_caller]
+fn assert_tap_peak(tap: &[[f32; 2]], expected: f32, step: &str) {
+    let peak = tap
+        .iter()
+        .flatten()
+        .fold(0., |peak: f32, s| peak.max(s.abs()));
+    assert!(
+        (peak - expected).abs() < 1e-5,
+        "{step}: peak {peak}, expected {expected}"
+    );
+}
+
+/// The master tap is exactly what was played, and is the sum of `feeds` through the master fader.
+#[track_caller]
+fn assert_master_tap(master: &[[f32; 2]], feeds: &[&[[f32; 2]]], played: &[f32], step: &str) {
+    let played = &played[played.len() - PERIOD..];
+    for (frame, (&tap, &sample)) in master.iter().zip(played).enumerate() {
+        let sum: f32 = feeds.iter().map(|feed| feed[frame][0]).sum();
+        assert!(
+            (tap[0] - sample).abs() <= 1e-6 && (tap[1] - sample).abs() <= 1e-6,
+            "{step}, frame {frame}: tapped {tap:?}, played {sample}"
+        );
+        assert!(
+            (sum * MINUS_6_DB - sample).abs() <= 1e-5,
+            "{step}, frame {frame}: fed {sum}, played {sample}"
+        );
+    }
+}
+
+#[test]
+fn channel_monitors_hear_after_the_fader_and_follow_their_channel() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        &directory.path().join("source.wav"),
+        48_000,
+        tone,
+    );
+    session.execute(Command::SetTempo(120)).unwrap();
+    let track = session.clips()[0].channel();
+    let [first, second] = [(); 2].map(|()| {
+        let add = RoutingOp::AddReturn {
+            source: Some(track),
+            unit: BuiltInEffect::Equalizer.unit(),
+        };
+        session
+            .execute(Command::Routing(RoutingEdit::new(&session, add)))
+            .unwrap();
+        session
+            .channels()
+            .iter()
+            .rfind(|channel| matches!(channel.id(), ChannelId::Fx(_)))
+            .unwrap()
+            .id()
+    });
+    for (param, db) in [
+        (Param::Gain(track), -6.),
+        (Param::Send(track, second), -6.),
+        (Param::Gain(second), -3.),
+        (Param::Gain(ChannelId::Master), -6.),
+    ] {
+        session.execute(Command::Set(param, db)).unwrap();
+    }
+    let at_track = AMPLITUDE * MINUS_6_DB;
+    let at_second = at_track * MINUS_6_DB * MINUS_3_DB;
+    let (mut engine, mut device) = looped(&session);
+    let channels = [track, first, second, ChannelId::Master];
+    let monitors = channels.map(|channel| engine.monitor_channel(channel, true).unwrap());
+    let [on_track, on_first, on_second, on_master] = &monitors;
+    pump(&mut device);
+    let played = render(&mut device, 2_400, 64);
+    let [dry, wet_first, wet_second, mix] = monitors.each_ref().map(|monitor| channel_tap(monitor));
+    assert_tap_peak(&dry, at_track, "track");
+    assert_tap_peak(&wet_first, at_track, "first return");
+    assert_tap_peak(&wet_second, at_second, "second return");
+    assert_master_tap(&mix, &[&dry, &wet_first, &wet_second], &played, "master");
+
+    for channel in channels {
+        engine.monitor_channel(channel, false).unwrap();
+    }
+    pump(&mut device);
+    assert!(monitors.iter().all(|monitor| !monitor.enabled()));
+    let held = monitors.each_ref().map(|monitor| channel_tap(monitor));
+    // A third of a period, so any further write would change what the taps hold.
+    render(&mut device, PERIOD / 3, 64);
+    assert_eq!(
+        monitors.each_ref().map(|monitor| channel_tap(monitor)),
+        held,
+        "written while disabled"
+    );
+    for channel in channels {
+        engine.monitor_channel(channel, true).unwrap();
+    }
+    // Re-enabling starts a fresh capture. Keep its last period across removal.
+    pump(&mut device);
+    render(&mut device, PERIOD, 64);
+    let removed = channel_tap(on_first);
+
+    // Removing the first return replaces the graph and moves the second into its place.
+    let remove = RoutingOp::RemoveReturn(first);
+    session
+        .execute(Command::Routing(RoutingEdit::new(&session, remove)))
+        .unwrap();
+    engine.apply_arrangement(&session, None).unwrap();
+    // A seamless switch preserves up to eight queued 2048-frame pages.
+    for _ in 0..8 {
+        pump(&mut device);
+        render(&mut device, 2048, 64);
+    }
+    pump(&mut device);
+    assert!(!on_first.enabled());
+    let played = render(&mut device, 2_400, 256);
+    let [dry, wet_second, mix] =
+        [on_track, on_second, on_master].map(|monitor| channel_tap(monitor));
+    assert_tap_peak(&dry, at_track, "track after the switch");
+    assert_tap_peak(&wet_second, at_second, "moved return");
+    assert_master_tap(
+        &mix,
+        &[&dry, &wet_second],
+        &played,
+        "master after the switch",
+    );
+    // A third of a period again, in case the removed tap was still fed a periodic signal.
+    render(&mut device, PERIOD / 3, 64);
+    assert_eq!(
+        channel_tap(on_first),
+        removed,
+        "a removed return was written"
+    );
+}

@@ -4,13 +4,13 @@ use super::{EffectWindow, graph::GraphState, spectrum::SpectrumMode};
 use crate::{
     adjustment::Site,
     arrange::{FoilApp, button, column, row},
-    messages::{Locale, Message, effects as m},
+    messages::{Locale, Message, effects as m, mixer},
     theme::{MONO, palette, unit},
 };
 use foil_audio::EffectMonitor;
 use foil_dsp::equalizer::{BANDS, linear_latency};
 use foil_project::session::{
-    Command, DeviceId, Param, Session,
+    ChannelId, Command, DeviceId, Param, Session,
     effects::{BuiltInEffect, EffectParameter},
 };
 use gpui_kit::{
@@ -106,6 +106,16 @@ pub(super) fn audition_rate_hz(app: &FoilApp) -> u32 {
 pub(super) fn is_linear_phase(app: &FoilApp, device: Uuid) -> bool {
     phase_parameter().and_then(|parameter| app.value(Param::Effect { device, parameter }))
         == Some(1.)
+}
+
+/// A channel's name as the comparison shows it; `None` once it has left the project.
+pub(super) fn comparison_name(session: &Session, id: ChannelId, locale: Locale) -> Option<String> {
+    let channel = session.channel(id)?;
+    Some(if id == ChannelId::Master {
+        mixer::MASTER.in_locale(locale).to_owned()
+    } else {
+        channel.name().to_owned()
+    })
 }
 
 /// Only bells and shelves have dynamics.
@@ -294,7 +304,8 @@ impl EffectWindow {
         row()
             .flex_none()
             .flex_wrap()
-            .gap_4()
+            .gap_x_4()
+            .gap_y_2()
             .px_4()
             .py_2()
             .children(self.bypass_button("eq-bypass", cx))
@@ -354,7 +365,76 @@ impl EffectWindow {
                         cx.notify();
                     })),
             )
+            .children(self.eq_compare(cx))
             .children(output.map(|output| output.ml_auto().w(unit(260.))))
+    }
+
+    /// Picks the channel whose spectrum lies over this one. The choice is not saved.
+    fn eq_compare(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let app = self.app.upgrade()?;
+        let locale = Locale::get(cx);
+        let session = &app.read(cx).session;
+        let channels: Vec<(ChannelId, SharedString)> = session
+            .channels()
+            .iter()
+            .filter(|channel| !channel.inserts().contains(&self.device))
+            .filter_map(|channel| {
+                let id = channel.id();
+                Some((id, comparison_name(session, id, locale)?.into()))
+            })
+            .collect();
+        let selected = self.spectrum.comparison();
+        let name = selected.and_then(|selected| {
+            channels
+                .iter()
+                .find(|(id, _)| *id == selected)
+                .map(|(_, name)| name.clone())
+        });
+        let none = m::COMPARE_NONE.in_locale(locale);
+        let label: SharedString = name.as_ref().map_or_else(
+            || m::COMPARE_WITH.in_locale(locale).into(),
+            |name| m::compare_selected(locale, name).into(),
+        );
+        let accessible = m::choice(
+            locale,
+            m::COMPARE_TITLE.in_locale(locale),
+            name.as_deref().unwrap_or(none),
+        );
+        let view = cx.weak_entity();
+        Some(
+            Button::new("eq-compare")
+                .outline()
+                .xsmall()
+                .compact()
+                .h_6()
+                .px_2()
+                .child(div().max_w(unit(180.)).truncate().child(label))
+                .dropdown_caret(true)
+                .tab_stop(true)
+                .accessibility_label(accessible)
+                .tooltip(m::COMPARE_HELP.in_locale(locale))
+                .dropdown_menu(move |menu, window, _| {
+                    let options = std::iter::once((None, SharedString::from(none)))
+                        .chain(channels.iter().map(|(id, name)| (Some(*id), name.clone())));
+                    let mut menu = menu
+                        .scrollable(true)
+                        .max_h(unit(280.).to_pixels(window.rem_size()));
+                    for (id, name) in options {
+                        let view = view.clone();
+                        menu =
+                            menu.item(PopupMenuItem::new(name).checked(id == selected).on_click(
+                                move |_, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.spectrum.compare(id);
+                                        cx.notify();
+                                    })
+                                    .ok();
+                                },
+                            ));
+                    }
+                    menu
+                }),
+        )
     }
 
     fn eq_band(

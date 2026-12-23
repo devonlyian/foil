@@ -1,10 +1,11 @@
 //! One loaded VST3 plug-in.
 
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     path::Path,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{
             AtomicBool, AtomicU64,
             Ordering::{AcqRel, Acquire, Relaxed, Release},
@@ -26,20 +27,19 @@ use vst3::Steinberg::Vst::{
     ProcessContext,
     ProcessContext_::StatesAndFlags_::*,
 };
+use vst3::{ComPtr, Steinberg::IPlugView};
 
 use super::{
     super::{
         Block, ChainConfig, InstrumentEvent, ParameterInfo, Transport,
-        host::{
-            Change, Driven, Extent, Failure, Format, Input, MAX_VALUES, MainThread, Render,
-            Signals, View,
-        },
+        host::{Change, Driven, Failure, Format, Input, MAX_VALUES, MainThread, Render, Signals},
         library::FileUnit,
         protocol::MAX_MIDI_EVENTS,
     },
     com::{CHANNELS, CONTROLLERS, Capacity, Layout, Parameter, Plugin, Processor, number},
     module::Module,
     objects::{Handler, Point},
+    view::{Frame, Vst3View},
 };
 
 const MAX_CHANNELS: u32 = 256;
@@ -56,11 +56,34 @@ pub(super) struct Asked {
     /// It wants to be created again, which only preparing the device does.
     pub reload: AtomicBool,
     pub remap: AtomicBool,
+    /// Its controls show other values than before, without saying which.
+    pub reread: AtomicBool,
+    /// Set once the plug-in is there to say what parameters it has.
+    values: OnceLock<Arc<Values>>,
 }
 
 impl Asked {
     pub fn changed(&self) {
         self.signals.changes.fetch_add(1, Relaxed);
+    }
+
+    /// Passes on a value that the user set in the plug-in's window. The half that renders does not
+    /// hear of it in any other way. Returns whether the parameter is known.
+    pub fn edited(&self, id: u32, value: f64) -> bool {
+        let Some(values) = self.values.get() else {
+            return false;
+        };
+        let Some(slot) = values.get(id).filter(|_| value.is_finite()) else {
+            return false;
+        };
+        if self.signals.is_driven(id.into()) {
+            // The curve decides, so the control goes back to where the curve is.
+            values.show_again(slot);
+        } else if values.edit(slot, value.clamp(0., 1.)) {
+            self.signals.edit_made();
+            self.changed();
+        }
+        true
     }
 }
 
@@ -73,13 +96,16 @@ struct Slot {
     value: AtomicU64,
     /// The controls have not been told yet.
     moved: AtomicBool,
+    /// The controls set the value, and the audio thread has not been told yet.
+    edited: AtomicBool,
 }
 
-/// Values on their way from the audio thread to the controls, by ID. Writing one never waits,
+/// Values on their way between the audio thread and the controls, by ID. Writing one never waits,
 /// and a value that was not read in time is replaced by the next.
 struct Values {
     slots: Box<[Slot]>,
     moved: AtomicBool,
+    edited: AtomicBool,
 }
 
 impl Values {
@@ -93,12 +119,14 @@ impl Values {
                 is_display: parameter.flags & kIsReadOnly != 0,
                 value: AtomicU64::new(plugin.value(parameter.id).unwrap_or_default().to_bits()),
                 moved: AtomicBool::new(false),
+                edited: AtomicBool::new(false),
             })
             .collect();
         slots.sort_unstable_by_key(|slot| slot.id);
         Self {
             slots: slots.into(),
             moved: AtomicBool::new(false),
+            edited: AtomicBool::new(false),
         }
     }
 
@@ -112,9 +140,34 @@ impl Values {
         if slot.value.swap(value.to_bits(), Relaxed) == value.to_bits() {
             return false;
         }
+        self.show_again(slot);
+        true
+    }
+
+    fn show_again(&self, slot: &Slot) {
         slot.moved.store(true, Release);
         self.moved.store(true, Release);
+    }
+
+    /// The other direction of [`Self::put`].
+    fn edit(&self, slot: &Slot, value: f64) -> bool {
+        if slot.value.swap(value.to_bits(), Relaxed) == value.to_bits() {
+            return false;
+        }
+        slot.edited.store(true, Release);
+        self.edited.store(true, Release);
         true
+    }
+
+    fn take_edits(&self, mut set: impl FnMut(u32, f64)) {
+        if !self.edited.swap(false, AcqRel) {
+            return;
+        }
+        for slot in &self.slots {
+            if slot.edited.swap(false, AcqRel) {
+                set(slot.id, f64::from_bits(slot.value.load(Relaxed)));
+            }
+        }
     }
 
     fn take(&self, mut show: impl FnMut(u32, f64)) {
@@ -193,6 +246,8 @@ pub(super) struct Vst3 {
     name: String,
     version: String,
     asked: Arc<Asked>,
+    index: usize,
+    main: MainThread<Self>,
     config: ChainConfig,
     instrument: bool,
     layout: Layout,
@@ -263,6 +318,19 @@ impl Vst3 {
             .take(|id, value| self.plugin.show_value(id, value));
     }
 
+    pub fn view(&self) -> Option<ComPtr<IPlugView>> {
+        self.plugin.view()
+    }
+
+    pub fn frame(&self) -> Frame {
+        Frame {
+            index: self.index,
+            main: self.main.clone(),
+            main_thread: self.asked.signals.main_thread,
+            resizing: Cell::new(false),
+        }
+    }
+
     fn steps(&self, id: u32) -> u32 {
         self.values.get(id).map_or(0, |slot| slot.steps)
     }
@@ -301,7 +369,7 @@ impl Vst3 {
 impl Format for Vst3 {
     type Stopped = Player;
     type Render = Vst3Render;
-    type View = NoView;
+    type View = Vst3View;
 
     fn scan(path: &Path) -> Result<Vec<PluginRecord>, Failure> {
         let module = Module::load(path).map_err(Failure::request)?;
@@ -329,6 +397,8 @@ impl Format for Vst3 {
             signals: Arc::clone(signals),
             reload: AtomicBool::new(false),
             remap: AtomicBool::new(true),
+            reread: AtomicBool::new(false),
+            values: OnceLock::new(),
         });
         let handler = Handler {
             asked: Arc::clone(&asked),
@@ -337,6 +407,7 @@ impl Format for Vst3 {
         let plugin = Plugin::new(&module.factory, class, handler).map_err(fail)?;
         plugin.arrange(spec.instrument);
         let layout = layout(&plugin, spec.instrument).map_err(fail)?;
+        let values = Arc::clone(asked.values.get_or_init(|| Arc::new(Values::new(&plugin))));
         Ok(Self {
             name: if record.name.is_empty() {
                 record.id
@@ -345,10 +416,12 @@ impl Format for Vst3 {
             },
             version: record.version,
             asked,
+            index,
+            main: main.clone(),
             config,
             instrument: spec.instrument,
             layout,
-            values: Arc::new(Values::new(&plugin)),
+            values,
             mapping: Arc::new(Mapping::new()),
             initial: Vec::new(),
             active: false,
@@ -379,11 +452,13 @@ impl Format for Vst3 {
         // Whatever it asked for until now is read below, and asking again now would never end.
         self.asked.signals.restart.store(false, Release);
         self.check_layout()?;
-        self.values = Arc::new(Values::new(&self.plugin));
         let capacity = Capacity {
-            points: Change::MAX + MAX_MIDI_EVENTS,
-            // The driven ones, those set by hand and the controllers.
-            parameters: MAX_DEVICE_CURVES + MAX_VALUES + CHANNELS * CONTROLLERS,
+            points: Change::MAX + MAX_MIDI_EVENTS + self.values.slots.len(),
+            // The driven ones, those set by hand or by a controller, and all of them in the window.
+            parameters: MAX_DEVICE_CURVES
+                + MAX_VALUES
+                + CHANNELS * CONTROLLERS
+                + self.values.slots.len(),
             notes: MAX_MIDI_EVENTS + CHANNELS * KEYS,
         };
         let mut player = Player {
@@ -398,6 +473,7 @@ impl Format for Vst3 {
             values: Arc::clone(&self.values),
             mapping: Arc::clone(&self.mapping),
             points: Vec::with_capacity(capacity.points),
+            edits: 0,
             held: [0; KEYS],
             release: false,
             instrument: self.instrument,
@@ -505,6 +581,9 @@ impl Format for Vst3 {
         if self.asked.remap.swap(false, AcqRel) {
             self.mapping.read(&self.plugin);
         }
+        if self.asked.reread.swap(false, AcqRel) {
+            self.values.reset(&self.plugin);
+        }
     }
 
     fn run_timers(&mut self, now: Instant) -> Option<Instant> {
@@ -533,6 +612,8 @@ pub(super) struct Player {
     values: Arc<Values>,
     mapping: Arc<Mapping>,
     points: Vec<Point>,
+    /// The count of edits in the window that `points` includes.
+    edits: u64,
     /// The channels on which each key sounds, one bit each.
     held: [u16; KEYS],
     /// The keys above must end before the next block, because nothing else will end them.
@@ -575,6 +656,15 @@ fn event(offset: u32, is_on: bool, channel: i16, pitch: i16, velocity: f32) -> E
 impl Player {
     fn queue(&mut self, changes: &[Change], notes: &[InstrumentEvent]) {
         self.points.clear();
+        self.edits = self.asked.signals.edits_made();
+        self.values.take_edits(|id, value| {
+            self.points.push(Point {
+                id,
+                value,
+                is_shown: true,
+                ..Point::default()
+            });
+        });
         for change in changes {
             if let Ok(id) = u32::try_from(change.address) {
                 let steps = self.values.get(id).map_or(0, |slot| slot.steps);
@@ -640,11 +730,17 @@ impl Player {
             data as f32,
         ));
     }
+    fn run(&mut self, frames: usize, context: &mut ProcessContext) -> bool {
+        let rendered = self.processor.process(frames, context);
+        self.asked.signals.edits_taken(self.edits);
+        rendered
+    }
+
     /// Passes values on without rendering.
     fn deliver(&mut self, changes: &[Change]) {
         self.queue(changes, &[]);
         let mut context = context(self.rate_hz, 0);
-        if !self.processor.process(0, &mut context) {
+        if !self.run(0, &mut context) {
             eprintln!("The plug-in did not take a value between two blocks");
         }
     }
@@ -652,7 +748,7 @@ impl Player {
     /// Tells the controls about every value of this block, and calls `moved` for each parameter
     /// that the plug-in moved by itself.
     fn report(&self, moved: impl Fn(&Slot)) {
-        for point in &self.points {
+        for point in self.points.iter().filter(|point| !point.is_shown) {
             if let Some(slot) = self.values.get(point.id) {
                 self.values.put(slot, point.value);
             }
@@ -735,7 +831,7 @@ impl Render for Vst3Render {
         if let Some(transport) = input.transport {
             locate(&mut context, transport, input.block);
         }
-        if !player.processor.process(frames, &mut context) {
+        if !player.run(frames, &mut context) {
             return Err("couldn’t process audio");
         }
         for (target, samples) in signal.iter_mut().zip(player.processor.outputs()) {
@@ -801,41 +897,6 @@ fn locate(context: &mut ProcessContext, transport: Transport, block: Block) {
     context.tempo = transport.tempo_bpm;
     context.timeSigNumerator = transport.numerator as i32;
     context.timeSigDenominator = transport.denominator as i32;
-}
-
-/// VST3 plug-ins have no window yet.
-pub(super) enum NoView {}
-
-impl View for NoView {
-    type Plugin = Vst3;
-
-    fn create(_: &mut Vst3) -> Option<Self> {
-        None
-    }
-
-    fn attach(&mut self, _: &mut Vst3, _: &winit::window::Window) -> bool {
-        match *self {}
-    }
-
-    fn size(&self, _: &mut Vst3) -> Option<Extent> {
-        match *self {}
-    }
-
-    fn is_resizable(&self, _: &mut Vst3) -> bool {
-        match *self {}
-    }
-
-    fn resize(&mut self, _: &mut Vst3, _: Extent) -> Option<Extent> {
-        match *self {}
-    }
-
-    fn set_scale(&mut self, _: &mut Vst3, _: f64) {
-        match *self {}
-    }
-
-    fn close(self, _: &mut Vst3) {
-        match self {}
-    }
 }
 
 #[cfg(test)]

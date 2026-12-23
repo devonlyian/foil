@@ -11,7 +11,10 @@ use std::{
     ptr::{self, null_mut},
     rc::Rc,
     slice,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering::Release},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::Ordering::{Relaxed, Release},
+    },
 };
 
 use foil_project::session::routing::MAX_PLUGIN_STATE_BYTES;
@@ -406,15 +409,30 @@ impl Class for Handler {
 
 impl IComponentHandlerTrait for Handler {
     unsafe fn beginEdit(&self, _: ParamID) -> tresult {
-        kNotImplemented
+        self.asked.signals.gestures.fetch_add(1, Relaxed);
+        kResultOk
     }
 
-    unsafe fn performEdit(&self, _: ParamID, _: ParamValue) -> tresult {
-        kNotImplemented
+    unsafe fn performEdit(&self, id: ParamID, value: ParamValue) -> tresult {
+        if self.asked.edited(id, value) {
+            kResultOk
+        } else {
+            kInvalidArgument
+        }
     }
 
     unsafe fn endEdit(&self, _: ParamID) -> tresult {
-        kNotImplemented
+        // A plug-in may end more edits than it began.
+        let ended = self
+            .asked
+            .signals
+            .gestures
+            .try_update(Relaxed, Relaxed, |count| (count > 0).then(|| count - 1));
+        if ended.is_ok() {
+            kResultOk
+        } else {
+            kResultFalse
+        }
     }
 
     unsafe fn restartComponent(&self, flags: i32) -> tresult {
@@ -426,10 +444,13 @@ impl IComponentHandlerTrait for Handler {
             self.asked.signals.restart.store(true, Release);
         }
         if has(kParamValuesChanged) {
+            self.asked.reread.store(true, Release);
             self.asked.changed();
         }
         if has(kMidiCCAssignmentChanged) {
             self.asked.remap.store(true, Release);
+        }
+        if has(kParamValuesChanged | kMidiCCAssignmentChanged) {
             self.main.wake();
         }
         kResultOk
@@ -465,6 +486,8 @@ pub(super) struct Point {
     /// Its place among the points at the same time.
     pub order: u32,
     pub value: ParamValue,
+    /// It came from the controls, so they know it.
+    pub is_shown: bool,
 }
 
 struct InputQueue {

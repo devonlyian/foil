@@ -12,6 +12,7 @@ use std::{
         mpsc::{Receiver, Sender, channel},
     },
     thread::ThreadId,
+    time::Instant,
 };
 
 use super::{
@@ -73,6 +74,10 @@ pub(in crate::plugin) struct Signals {
     applied: AtomicU64,
     pub changes: AtomicU64,
     pub gestures: AtomicI32,
+    /// Values set in the window that the host has to pass to the renderer, and how many of them
+    /// arrived there. Until then the settings do not include them.
+    edits_made: AtomicU64,
+    edits_taken: AtomicU64,
     /// In address order. Replaced as a whole, so one block sees one set.
     driven: Mutex<Arc<[Driven]>>,
     panel: Mutex<Panel>,
@@ -95,6 +100,8 @@ impl Signals {
             applied: AtomicU64::new(0),
             changes: AtomicU64::new(0),
             gestures: AtomicI32::new(0),
+            edits_made: AtomicU64::new(0),
+            edits_taken: AtomicU64::new(0),
             driven: Mutex::new(Arc::from([])),
             panel: Mutex::default(),
             edits,
@@ -107,6 +114,28 @@ impl Signals {
 
     fn driven(&self) -> MutexGuard<'_, Arc<[Driven]>> {
         self.driven.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn is_driven(&self, address: u64) -> bool {
+        Driven::contains(&self.driven(), address)
+    }
+
+    /// Asks the audio thread to take a value that waits for it.
+    pub fn edit_made(&self) {
+        self.edits_made.fetch_add(1, Release);
+        self.flush.store(true, Release);
+    }
+
+    pub fn edits_made(&self) -> u64 {
+        self.edits_made.load(Acquire)
+    }
+
+    pub fn edits_taken(&self, count: u64) {
+        self.edits_taken.store(count, Release);
+    }
+
+    pub(super) fn is_settled(&self) -> bool {
+        self.edits_taken.load(Acquire) >= self.edits_made()
     }
 
     pub(super) fn value_applied(&self, ticket: u64) -> bool {
@@ -129,6 +158,8 @@ pub(in crate::plugin) struct Unit<F: Format> {
     pub(super) signals: Arc<Signals>,
     pub(super) editor: Option<Editor<F::View>>,
     pub(super) capture: Option<Capture>,
+    /// When the window has to close, at the latest.
+    pub(super) closing: Option<Instant>,
     /// The settings a new instance starts with, which empty saved settings mean.
     factory: Vec<u8>,
     config: ChainConfig,
@@ -160,6 +191,7 @@ impl<F: Format> Unit<F> {
             signals: Arc::clone(&signals),
             editor: None,
             capture: None,
+            closing: None,
             factory: Vec::new(),
             config,
             latency_frames: 0,

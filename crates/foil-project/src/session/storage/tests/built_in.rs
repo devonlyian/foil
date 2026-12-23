@@ -222,6 +222,59 @@ fn limiter_settings_keep_their_stored_addresses() {
 }
 
 #[test]
+fn limiter_quality_defaults_to_high_and_stores_only_standard() {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    apply_route(
+        &mut session,
+        RoutingOp::Insert {
+            channel: track,
+            index: 0,
+            unit: BuiltInEffect::Limiter.unit(),
+        },
+    );
+    let device = session.channel(track).unwrap().inserts()[0];
+    let quality = BuiltInEffect::Limiter.parameter(3).unwrap();
+    assert!(!quality.spec().automatable);
+    assert!(quality.spec().structural);
+    let setting = |session: &Session| session.plugin_state(device).unwrap().setting(quality);
+    assert_eq!(setting(&session), Some(1.));
+
+    let high = document(&session);
+    assert_eq!(high["fx"]["inserts"][0].get("values"), None);
+    assert_eq!(setting(&open(&high).unwrap()), Some(1.));
+
+    for value in [-1., 0.5, 2., f32::NAN] {
+        let edit = Command::SetEffect {
+            device,
+            values: vec![(quality, value)],
+        };
+        assert_eq!(session.execute(edit), Err(EditError::Invalid), "{value}");
+    }
+    assert_eq!(setting(&session), Some(1.));
+
+    session
+        .execute(Command::SetEffect {
+            device,
+            values: vec![(quality, 0.)],
+        })
+        .unwrap();
+    let standard = document(&session);
+    assert_eq!(standard["fx"]["inserts"][0]["values"], json!([[3, 0.0]]));
+    assert_eq!(setting(&open(&standard).unwrap()), Some(0.));
+
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(setting(&session), Some(1.));
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(setting(&session), Some(0.));
+
+    let mut invalid = standard;
+    invalid["fx"]["inserts"][0]["values"] = json!([[3, 2.0]]);
+    assert_eq!(invalid_reason(&invalid), "invalid built-in effect");
+}
+
+#[test]
 fn a_v10_song_keeps_its_exact_records() {
     let (mut session, ..) = restore_fx_song();
     let (_, synth) = synth_track(&mut session, au_patch());

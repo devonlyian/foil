@@ -1,24 +1,27 @@
 //! The compressor and limiter editors: the compressor's static curve with the current input on it
-//! or the limiter's true peaks, the gain-reduction meter and the parameters.
+//! or the limiter's true peaks and quality mode, the gain-reduction meter and the parameters.
 
 use super::EffectWindow;
 use crate::{
     adjustment::Site,
-    arrange::{column, row},
+    arrange::{button, column, row},
     messages::{Locale, Message, effects as m},
     theme::{self, MONO, Palette, palette, unit},
 };
 use foil_audio::EffectMonitor;
 use foil_dsp::dynamics::CompressorSettings;
-use foil_project::session::{DeviceId, Param, effects::BuiltInEffect};
-use gpui_kit::{prelude::*, *};
+use foil_project::session::{Command, DeviceId, Param, effects::BuiltInEffect};
+use gpui_kit::{component::Selectable as _, prelude::*, *};
 use std::{
     cell::Cell,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
+use uuid::Uuid;
 
+/// The address of the limiter's Quality parameter: 0 Standard 8×, 1 High Quality 16×.
+const QUALITY: u64 = 3;
 /// The curve's two axes start here and end at 0 dBFS.
 const FLOOR_DB: f32 = -60.;
 /// The meter reads from 0 down to this much reduction.
@@ -248,10 +251,18 @@ impl EffectWindow {
             )
         };
         let meter = self.dynamics_meter(p, locale);
+        let quality = (self.effect == BuiltInEffect::Limiter)
+            .then(|| self.limiter_quality(device, locale, cx));
+        let (quality, warning) = match quality {
+            Some((quality, standard)) => (Some(quality), standard),
+            None => (None, false),
+        };
         let rows: Vec<Div> = self
             .app
             .update(cx, |app, cx| {
                 parameters
+                    // A mode is a choice in the header, not a slider.
+                    .filter(|parameter| parameter.spec().automatable)
                     .map(|parameter| {
                         app.parameter_row(
                             Site::Effect,
@@ -269,13 +280,27 @@ impl EffectWindow {
             .size_full()
             .min_h_0()
             .child(
-                row()
+                column()
                     .flex_none()
+                    .gap_1()
                     .px_4()
                     .py_2()
                     .border_b_1()
                     .border_color(p.hairline)
-                    .children(bypass),
+                    .child(row().gap_4().children(bypass).children(quality))
+                    .when(warning, |header| {
+                        let text = m::STANDARD_QUALITY_WARNING.in_locale(locale);
+                        header.child(
+                            div()
+                                .id("limiter-quality-warning")
+                                .test_support()
+                                .role(Role::Status)
+                                .aria_label(text)
+                                .text_xs()
+                                .text_color(p.secondary)
+                                .child(text),
+                        )
+                    }),
             )
             .child(
                 row()
@@ -302,6 +327,38 @@ impl EffectWindow {
                     .children(rows),
             )
             .into_any_element()
+    }
+
+    /// The quality switch, and whether the mode that warrants a warning is chosen.
+    fn limiter_quality(&self, device: Uuid, locale: Locale, cx: &mut Context<Self>) -> (Div, bool) {
+        let Some((parameter, current)) = self.app.upgrade().and_then(|app| {
+            let parameter = BuiltInEffect::Limiter.parameter(QUALITY)?;
+            let current = app.read(cx).value(Param::Effect { device, parameter })?;
+            Some((parameter, current))
+        }) else {
+            return (div(), false);
+        };
+        let param = Param::Effect { device, parameter };
+        let buttons = row().gap_1().children(
+            [
+                ("limiter-quality-standard", 0.),
+                ("limiter-quality-high", 1.),
+            ]
+            .map(|(id, value)| {
+                button(id, m::QUALITIES[usize::from(value != 0.)].in_locale(locale))
+                    .tab_stop(true)
+                    .toggled(current == value)
+                    .selected(current == value)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.app
+                            .update(cx, |app, cx| {
+                                app.execute(Command::Set(param, value), window, cx)
+                            })
+                            .ok();
+                    }))
+            }),
+        );
+        (buttons, current == 0.)
     }
 
     fn limiter_peaks(&self, p: Palette, locale: Locale) -> impl IntoElement + use<> {

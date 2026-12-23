@@ -80,13 +80,7 @@ impl TruePeak {
     pub fn process(&mut self, block: &[[f32; 2]]) -> f32 {
         let mut peak = 0_f32;
         for chunk in block.chunks(2 * BATCH) {
-            let mut peaks = [0.; 2 * BATCH];
-            for (side, history) in self.history.iter_mut().enumerate() {
-                for (dest, frame) in history[TAPS - 1..].iter_mut().zip(chunk) {
-                    *dest = frame[side];
-                }
-                Self::scan(&self.filters, history, chunk.len(), &mut peaks);
-            }
+            let peaks = self.peaks::<{ 2 * BATCH }>(chunk);
             peak = peaks[..chunk.len()].iter().copied().fold(peak, f32::max);
         }
         peak
@@ -96,11 +90,22 @@ impl TruePeak {
         self.history.fill([0.; TAPS - 1 + 2 * BATCH]);
     }
 
-    fn scan(
+    fn peaks<const N: usize>(&mut self, chunk: &[[f32; 2]]) -> [f32; N] {
+        let mut peaks = [0.; N];
+        for (side, history) in self.history.iter_mut().enumerate() {
+            for (dest, frame) in history[TAPS - 1..].iter_mut().zip(chunk) {
+                *dest = frame[side];
+            }
+            Self::scan(&self.filters, history, chunk.len(), &mut peaks);
+        }
+        peaks
+    }
+
+    fn scan<const N: usize>(
         filters: &[[f32; TAPS]; PHASES - 1],
         history: &mut [f32; TAPS - 1 + 2 * BATCH],
         used: usize,
-        peaks: &mut [f32; 2 * BATCH],
+        peaks: &mut [f32; N],
     ) {
         accumulate(peaks, history, filters);
         for (peak, &sample) in peaks.iter_mut().zip(&history[TAPS - 1 - DELAY..]) {
@@ -272,10 +277,21 @@ impl SlidingMinimum {
     }
 }
 
-/// Stereo-linked look-ahead limiter that holds true peaks under a ceiling.
-///
-/// Uses a 16x sidechain with additional headroom for energy near Nyquist.
-/// The signal itself receives only a linked gain and the compensated delay.
+/// Detector choice, fixed when the audio graph is prepared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimiterQuality {
+    /// 8× interpolation. Intersample peaks near Nyquist can exceed the ceiling.
+    Standard,
+    /// 16× interpolation with extra headroom near Nyquist.
+    HighQuality,
+}
+
+enum Detector {
+    Standard(Box<TruePeak>),
+    HighQuality(Box<PeakGuard>),
+}
+
+/// Stereo-linked look-ahead limiter. Both detector modes have the same latency.
 pub struct Limiter {
     rate_hz: u32,
     gain: f32,
@@ -284,7 +300,7 @@ pub struct Limiter {
     target: f32,
     /// One-pole coefficient of the gain's recovery.
     release: f64,
-    detector: PeakGuard,
+    detector: Detector,
     minimum: SlidingMinimum,
     /// The gain after the release stage.
     held: f64,
@@ -302,10 +318,21 @@ pub struct Limiter {
 
 impl Limiter {
     pub fn new(rate_hz: u32) -> Self {
+        Self::with_quality(rate_hz, LimiterQuality::HighQuality)
+    }
+
+    pub fn with_quality(rate_hz: u32, quality: LimiterQuality) -> Self {
         let latency =
             ((LOOKAHEAD_SECONDS * f64::from(rate_hz)).round() as usize).max(1) - 1 + DELAY;
-        let detector = PeakGuard::new(rate_hz, latency);
-        let lookahead = latency + 1 - detector.delay();
+        let (detector, delay) = match quality {
+            LimiterQuality::Standard => (Detector::Standard(Box::default()), DELAY),
+            LimiterQuality::HighQuality => {
+                let guard = Box::new(PeakGuard::new(rate_hz, latency));
+                let delay = guard.delay();
+                (Detector::HighQuality(guard), delay)
+            }
+        };
+        let lookahead = latency + 1 - delay;
         let mut limiter = Self {
             rate_hz,
             gain: 1.0,
@@ -340,7 +367,10 @@ impl Limiter {
     }
 
     pub fn reset(&mut self) {
-        self.detector.reset();
+        match &mut self.detector {
+            Detector::Standard(detector) => detector.reset(),
+            Detector::HighQuality(detector) => detector.reset(),
+        }
         self.minimum.reset();
         self.held = 1.0;
         self.average.fill(1.0);
@@ -356,7 +386,10 @@ impl Limiter {
             for sample in chunk.iter_mut().flatten() {
                 *sample *= self.gain;
             }
-            let peaks = self.detector.peaks(chunk);
+            let peaks = match &mut self.detector {
+                Detector::Standard(detector) => detector.peaks::<BATCH>(chunk),
+                Detector::HighQuality(detector) => detector.peaks(chunk),
+            };
             for (frame, peak) in chunk.iter_mut().zip(peaks) {
                 let wanted = if peak > self.target {
                     self.target / peak

@@ -8,7 +8,7 @@ use std::f32::consts::LN_10;
 
 use crate::equalizer::{Band, CONTROL_FRAMES, Equalizer, Placement, Shape};
 
-pub use limiter::{Limiter, TruePeak};
+pub use limiter::{Limiter, LimiterQuality, TruePeak};
 
 /// The detector low cut is bypassed at and below this frequency.
 const LOW_CUT_OFF_HZ: f32 = 20.0;

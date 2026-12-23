@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicU32, Ordering::SeqCst},
 };
 
-use foil_dsp::dynamics::{Compressor, CompressorSettings, Limiter, TruePeak};
+use foil_dsp::dynamics::{Compressor, CompressorSettings, Limiter, LimiterQuality, TruePeak};
 use foil_dsp::equalizer::{
     BANDS, Band, CONTROL_FRAMES, DynamicEqualizer, Dynamics, LinearPhase, Placement, Shape,
 };
@@ -120,7 +120,7 @@ impl Eq {
 enum Dsp {
     Equalizer(Box<Eq>),
     Compressor(Compressor),
-    Limiter(Box<Limiter>),
+    Limiter(Limiter),
 }
 
 impl Dsp {
@@ -219,7 +219,14 @@ impl BuiltIn {
         let dsp = match effect {
             BuiltInEffect::Equalizer => Dsp::Equalizer(Box::new(Eq::new(&values, processing))),
             BuiltInEffect::Compressor => Dsp::Compressor(Compressor::new(processing.rate_hz)),
-            BuiltInEffect::Limiter => Dsp::Limiter(Box::new(Limiter::new(processing.rate_hz))),
+            BuiltInEffect::Limiter => {
+                let quality = if values[3].current == 0. {
+                    LimiterQuality::Standard
+                } else {
+                    LimiterQuality::HighQuality
+                };
+                Dsp::Limiter(Limiter::with_quality(processing.rate_hz, quality))
+            }
         };
         let latency = match &dsp {
             Dsp::Limiter(limiter) => limiter.latency(),

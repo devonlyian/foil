@@ -501,21 +501,20 @@ fn the_reduction_meter_is_positive_and_recovers() {
 #[test]
 fn limiter_block_size_and_reset_do_not_change_the_output() {
     let input = white_noise(4096);
-    let mut whole = input.clone();
-    limiter(RATE, 12.0, CEILING_DB).process(&mut whole);
-    for size in [1, 7, 256] {
-        let mut split = input.clone();
-        let mut limiter = limiter(RATE, 12.0, CEILING_DB);
-        for block in split.chunks_mut(size) {
-            limiter.process(block);
+    for quality in [LimiterQuality::Standard, LimiterQuality::HighQuality] {
+        let mut limiter = Limiter::with_quality(RATE, quality);
+        limiter.set(12., CEILING_DB, 100.);
+        let mut whole = input.clone();
+        limiter.process(&mut whole);
+        for size in [1, 7, 31, 32, 33, 256] {
+            limiter.reset();
+            assert_eq!(limiter.take_reduction_db(), 0.0);
+            let mut split = input.clone();
+            for block in split.chunks_mut(size) {
+                limiter.process(block);
+            }
+            assert_eq!(split, whole, "{quality:?} block size {size} after reset");
         }
-        assert_eq!(split, whole, "block size {size}");
-
-        limiter.reset();
-        assert_eq!(limiter.take_reduction_db(), 0.0);
-        let mut again = input.clone();
-        limiter.process(&mut again);
-        assert_eq!(again, whole, "after reset");
     }
 }
 

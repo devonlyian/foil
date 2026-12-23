@@ -85,6 +85,7 @@ impl Panel {
 pub(super) struct Edit {
     pub unit: usize,
     pub state: Vec<u8>,
+    pub own: Vec<(u64, f64)>,
     pub timing: UnitInfo,
 }
 
@@ -134,6 +135,11 @@ impl Edits {
 pub(super) struct Capture {
     /// What the app already has.
     state: Vec<u8>,
+    /// Every value that no block moves, if blocks move others: the settings then differ with every
+    /// curve, so they cannot tell whether the user changed anything.
+    values: Vec<(u64, f64)>,
+    /// The count of reported changes that `state` includes.
+    reported: u64,
     latency_frames: u32,
     changes: u64,
     changed: Option<Instant>,
@@ -427,6 +433,8 @@ impl Unit {
         let changes = self.signals.changes.load(Relaxed);
         self.capture = Some(Capture {
             state: self.save()?,
+            values: self.still_values(),
+            reported: changes,
             latency_frames: self.latency_frames,
             changes,
             changed: None,
@@ -450,12 +458,28 @@ impl Unit {
         result
     }
 
+    fn still_values(&mut self) -> Vec<(u64, f64)> {
+        if self.own.is_empty() {
+            return Vec::new();
+        }
+        self.parameters()
+            .into_iter()
+            .filter(|parameter| !self.own.contains_key(&parameter.address))
+            .filter_map(|parameter| Some((parameter.address, parameter.value?)))
+            .collect()
+    }
+
     fn update(&mut self, capture: &mut Capture) -> Result<(), Failure> {
+        let reported = self.signals.changes.load(Relaxed);
         let state = self.save()?;
-        if state != capture.state {
+        let values = self.still_values();
+        if state != capture.state
+            && (self.own.is_empty() || reported != capture.reported || values != capture.values)
+        {
             let edit = Edit {
                 unit: self.index,
                 state: state.clone(),
+                own: self.own.iter().map(|(&id, &value)| (id, value)).collect(),
                 timing: self.timing(),
             };
             if !self.signals.edits.push(edit) {
@@ -469,6 +493,8 @@ impl Unit {
             // The project has nothing to apply, so nothing would prepare this chain again.
             self.signals.delay_changed.store(true, Relaxed);
         }
+        capture.values = values;
+        capture.reported = reported;
         capture.latency_frames = self.latency_frames;
         capture.changed = None;
         Ok(())

@@ -10,7 +10,8 @@ use foil_audio::{
     MidiMessage, MidiPort, MonitoringMode, PlaybackState, PreviewPhase, RecordSchedule,
     RecordingDestination, RecordingEnd, RecordingPlan, TrackInput,
     plugin::{
-        self, Cancellation, ChainConfig, ChainWorker, Error, InstrumentEvent, PluginInfo, UnitSpec,
+        self, Cancellation, ChainConfig, ChainWorker, Error, InstrumentEvent, ParameterEvent,
+        PluginInfo, UnitSpec,
     },
 };
 use foil_dsp::wav::{SampleFormat, WavReader, WavSpec, WavWriter};
@@ -402,6 +403,104 @@ fn apple_units_render_restore_and_isolate_crashes() {
     restored
         .close()
         .expect("close and reap the offline filter process");
+}
+
+/// Renders blocks of a sine from the start, with values scheduled into some of them.
+fn scheduled(worker: &mut ChainWorker, values: &[(u64, ParameterEvent)]) -> Vec<f32> {
+    let mut pcm = vec![0.; BLOCK * 2 * 4];
+    for (sequence, output) in (0..).zip(pcm.chunks_mut(BLOCK * 2)) {
+        let input: Vec<_> = (0..BLOCK * 2)
+            .map(|sample| 0.3 * ((sequence as usize * BLOCK + sample / 2) as f32 * 0.05).sin())
+            .collect();
+        let due = values.iter().filter(|(block, _)| *block == sequence);
+        worker.schedule(due.map(|(_, event)| *event));
+        worker
+            .process(1, sequence, sequence * BLOCK as u64, &input, output)
+            .expect("render a block with scheduled values");
+    }
+    pcm
+}
+
+#[test]
+fn au_parameters_follow_a_curve_and_return_to_their_own_values() {
+    plugin::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app")))
+        .expect("configure the real app binary as Audio Unit host");
+    let components = plugin::enumerate().expect("scan installed Audio Units");
+    let distortion = find(&components, &[*b"dist"]);
+    let prepare = || {
+        ChainWorker::prepare(&[unit(distortion, Arc::from([]))], config(false))
+            .expect("prepare the distortion")
+    };
+    let mut still = prepare();
+    let mut moved = prepare();
+    let parameters = moved.parameters(0).expect("list parameters");
+    // Most Apple effects apply a scheduled value to the whole block. This one honors its frame.
+    let decay = parameters
+        .iter()
+        .find(|parameter| parameter.name == "Decay" && parameter.automatable)
+        .unwrap_or_else(|| panic!("no decay among {parameters:?}"));
+    let missing = u64::MAX - 1;
+    assert_eq!(
+        moved.drive(0, &[decay.address, missing]).unwrap(),
+        [missing]
+    );
+    let reference = scheduled(&mut still, &[]);
+    let event = ParameterEvent::new(0, 100, decay.address, decay.minimum);
+    let curved = scheduled(&mut moved, &[(2, event)]);
+    let first = reference.iter().zip(&curved).position(|(a, b)| a != b);
+    assert_eq!(first.map(|sample| sample / 2), Some(BLOCK * 2 + 100));
+
+    let value = |worker: &mut ChainWorker| {
+        let parameters = worker.parameters(0).expect("read parameters");
+        let decay = parameters.iter().find(|p| p.address == decay.address);
+        decay.and_then(|parameter| parameter.value).unwrap()
+    };
+    let own = decay.value.unwrap();
+    // The settings hold the curve's value; only the value kept beside them brings this one back.
+    let state = moved.state(0).unwrap();
+    let saved = au_state(distortion, state).with_own(Arc::from([(decay.address, own)]));
+    let mut restored = ChainWorker::prepare(&[UnitSpec::from(&saved)], config(false)).unwrap();
+    assert!((value(&mut restored) - own).abs() < 1e-3);
+    restored.close().unwrap();
+    moved.drive(0, &[]).unwrap();
+    assert!((value(&mut moved) - own).abs() < 1e-3);
+
+    // The parameter's observers do hear scheduled values, which must not count as edits.
+    moved.drive(0, &[decay.address]).unwrap();
+    moved.open_editor(0).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !moved.editor_is_open(0).expect("read editor status") {
+        assert!(std::time::Instant::now() < deadline, "the window opens");
+        std::thread::park_timeout(std::time::Duration::from_millis(20));
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(700);
+    let span = decay.maximum - decay.minimum;
+    let (mut sequence, mut output) = (4, [0.; BLOCK * 2]);
+    while std::time::Instant::now() < until {
+        let level = decay.minimum + span * (sequence % 7) as f64 / 7.;
+        moved.schedule([ParameterEvent::new(0, 0, decay.address, level)]);
+        moved
+            .process(
+                1,
+                sequence,
+                sequence * BLOCK as u64,
+                &[0.; BLOCK * 2],
+                &mut output,
+            )
+            .unwrap();
+        sequence += 1;
+        std::thread::park_timeout(std::time::Duration::from_millis(2));
+    }
+    moved.flush_editor_state().unwrap();
+    assert!(moved.next_state_event().unwrap().is_none());
+    moved.drive(0, &[]).unwrap();
+    std::thread::park_timeout(std::time::Duration::from_millis(400));
+    moved.flush_editor_state().unwrap();
+    assert!(moved.next_state_event().unwrap().is_none());
+    moved.close_editor(0).unwrap();
+    for mut worker in [still, moved] {
+        worker.close().unwrap();
+    }
 }
 
 #[test]

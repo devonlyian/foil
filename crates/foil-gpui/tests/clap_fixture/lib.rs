@@ -1,9 +1,9 @@
 //! The CLAP plug-ins that `clap_host.rs` loads: an effect, an instrument and an effect with a
 //! second input. A file named `crash-on-load` or `hang-on-load` misbehaves before listing them.
 //!
-//! The gain has a view that turns the gain to 0.5 by itself, or if it is 0.25, changes the delay.
-//! The instrument opens a window of its
-//! own, which goes away by itself.
+//! The gain has a view that turns the gain to 0.5 by itself. If the gain is 0.25 it changes the
+//! delay instead, and if it is 0.75, the trim. The gain also echoes every value it is sent.
+//! The instrument opens a window of its own, which goes away by itself.
 
 use std::{
     cell::Cell,
@@ -43,6 +43,7 @@ use clack_plugin::{
 
 const GAIN: ClapId = ClapId::new(1);
 const LATENCY: ClapId = ClapId::new(2);
+const TRIM: ClapId = ClapId::new(3);
 const MAX_LATENCY: f64 = 4096.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,6 +80,7 @@ struct Shared<'a> {
     kind: Kind,
     host: HostSharedHandle<'a>,
     gain: AtomicU64,
+    trim: AtomicU64,
     latency: AtomicU32,
     active_latency: AtomicU32,
 }
@@ -88,9 +90,15 @@ impl Shared<'_> {
         f64::from_bits(self.gain.load(Relaxed))
     }
 
+    fn trim(&self) -> f64 {
+        f64::from_bits(self.trim.load(Relaxed))
+    }
+
     fn set(&self, id: ClapId, value: f64) {
         if id == GAIN {
             self.gain.store(value.to_bits(), Relaxed);
+        } else if id == TRIM {
+            self.trim.store(value.to_bits(), Relaxed);
         } else if id == LATENCY {
             self.latency.store(value as u32, Relaxed);
             if self.latency.load(Relaxed) != self.active_latency.load(Relaxed) {
@@ -100,12 +108,14 @@ impl Shared<'_> {
     }
 
     fn read(&self, events: &InputEvents) {
-        for event in events {
-            if let Some(CoreEventSpace::ParamValue(event)) = event.as_core_event()
-                && let Some(id) = event.param_id()
-            {
-                self.set(id, event.value());
-            }
+        events.iter().for_each(|event| self.receive(event));
+    }
+
+    fn receive(&self, event: &UnknownEvent) {
+        if let Some(CoreEventSpace::ParamValue(event)) = event.as_core_event()
+            && let Some(id) = event.param_id()
+        {
+            self.set(id, event.value());
         }
     }
 }
@@ -261,6 +271,8 @@ impl PluginTimerImpl for Main<'_> {
         } else if self.shared.gain() != 0.5 {
             if self.shared.gain() == 0.25 {
                 self.shared.set(LATENCY, 480.);
+            } else if self.shared.gain() == 0.75 {
+                self.shared.set(TRIM, 0.5);
             } else {
                 self.shared.set(GAIN, 0.5);
             }
@@ -279,12 +291,13 @@ impl PluginLatencyImpl for Main<'_> {
 
 impl PluginMainThreadParams for Main<'_> {
     fn count(&self) -> u32 {
-        2
+        3
     }
 
     fn get_info(&self, index: u32, writer: &mut ParamInfoWriter) {
         let (id, name, max_value, default_value, flags): (_, &[u8], _, _, _) = match index {
             0 => (GAIN, b"gain", 2., 1., ParamInfoFlags::IS_AUTOMATABLE),
+            2 => (TRIM, b"trim", 2., 1., ParamInfoFlags::IS_AUTOMATABLE),
             _ => (
                 LATENCY,
                 b"latency",
@@ -298,7 +311,7 @@ impl PluginMainThreadParams for Main<'_> {
             flags,
             cookie: Cookie::empty(),
             name,
-            module: b"",
+            module: if id == TRIM { b"Output/Level" } else { b"" },
             min_value: 0.,
             max_value,
             default_value,
@@ -308,6 +321,8 @@ impl PluginMainThreadParams for Main<'_> {
     fn get_value(&self, id: ClapId) -> Option<f64> {
         if id == GAIN {
             Some(self.shared.gain())
+        } else if id == TRIM {
+            Some(self.shared.trim())
         } else {
             (id == LATENCY).then(|| self.shared.latency.load(Relaxed).into())
         }
@@ -335,14 +350,18 @@ impl PluginStateImpl for Main<'_> {
     fn save(&self, output: &mut OutputStream) -> Result<(), PluginError> {
         output.write_all(&self.shared.gain().to_le_bytes())?;
         output.write_all(&self.shared.latency.load(Relaxed).to_le_bytes())?;
+        output.write_all(&self.shared.trim().to_le_bytes())?;
         Ok(())
     }
 
     fn load(&self, input: &mut InputStream) -> Result<(), PluginError> {
         let mut gain = [0; 8];
         let mut latency = [0; 4];
+        let mut trim = [0; 8];
         input.read_exact(&mut gain)?;
         input.read_exact(&mut latency)?;
+        input.read_exact(&mut trim)?;
+        self.shared.set(TRIM, f64::from_le_bytes(trim));
         self.shared.set(GAIN, f64::from_le_bytes(gain));
         self.shared.set(LATENCY, u32::from_le_bytes(latency).into());
         Ok(())
@@ -387,7 +406,6 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Processor<'a> {
         events: Events,
     ) -> Result<ProcessStatus, PluginError> {
         const LAYOUT: PluginError = PluginError::Message("unexpected audio layout");
-        self.shared.read(events.input);
         if self.shared.kind == Kind::Sidechain {
             let side = audio.input_port(1).ok_or(LAYOUT)?.channels()?;
             let mut side = side.into_f32().ok_or(LAYOUT)?.into_iter().flatten();
@@ -413,7 +431,6 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Processor<'a> {
             }
             return Ok(ProcessStatus::Continue);
         }
-        let gain = self.shared.gain() as f32;
         let mut port = audio.port_pair(0).ok_or(LAYOUT)?;
         let mut channels = port.channels()?.into_f32().ok_or(LAYOUT)?;
         let (
@@ -423,9 +440,20 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Processor<'a> {
         else {
             return Err(LAYOUT);
         };
-        for (((left, right), in_left), in_right) in
-            left.iter_mut().zip(right).zip(in_left).zip(in_right)
+        let mut queued = events.input.iter().peekable();
+        for (frame, (((left, right), in_left), in_right)) in left
+            .iter_mut()
+            .zip(right)
+            .zip(in_left)
+            .zip(in_right)
+            .enumerate()
         {
+            while let Some(event) = queued.next_if(|event| event.header().time() as usize <= frame)
+            {
+                self.shared.receive(event);
+                events.output.try_push(event)?;
+            }
+            let gain = (self.shared.gain() * self.shared.trim()) as f32;
             self.delay.push_back([*in_left, *in_right]);
             [*left, *right] = self.delay.pop_front().unwrap_or_default();
             *left *= gain;
@@ -501,6 +529,7 @@ impl PluginFactoryImpl for Factory {
                     kind,
                     host,
                     gain: AtomicU64::new(1_f64.to_bits()),
+                    trim: AtomicU64::new(1_f64.to_bits()),
                     latency: AtomicU32::new(0),
                     active_latency: AtomicU32::new(0),
                 })

@@ -19,7 +19,7 @@ use foil_registry::plugins::{self, BundleScan, PluginCache, PluginRecord};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Cancellation, Error, PluginInfo,
+    Cancellation, Error, PluginInfo, SettingsWire,
     process::{Connection, HostKind},
 };
 use crate::EffectFailureKind;
@@ -48,13 +48,16 @@ pub fn run_clap_host() -> Result<(), String> {
     Err("CLAP plug-ins are unavailable on this platform".into())
 }
 
-/// One plug-in for the host to load, with its saved settings in Base64.
+/// One plug-in for the host to load.
 #[derive(Serialize, Deserialize)]
 pub(super) struct ClapUnit {
     pub path: String,
     pub id: String,
     pub instrument: bool,
-    pub state: String,
+    #[serde(flatten)]
+    pub settings: SettingsWire,
+    #[serde(default)]
+    pub driven: Vec<u64>,
 }
 
 #[derive(Serialize, Deserialize)]

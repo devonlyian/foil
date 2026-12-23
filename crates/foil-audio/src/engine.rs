@@ -330,7 +330,7 @@ impl Arrangement {
         for (a, b) in previous
             .devices()
             .zip(next.devices())
-            .filter(|(a, b)| a.unit.state() != b.unit.state())
+            .filter(|(a, b)| (a.unit.state(), a.unit.own()) != (b.unit.state(), b.unit.own()))
         {
             for fault in telemetry.chains.iter().filter(|fault| !fault.primary) {
                 let Some(mirror) = fault
@@ -340,8 +340,7 @@ impl Arrangement {
                 else {
                     continue;
                 };
-                if let Err(reason) =
-                    mirror.submit(EditorAction::Restore(a.device, Arc::clone(b.unit.state())))
+                if let Err(reason) = mirror.submit(EditorAction::Restore(a.device, b.unit.clone()))
                 {
                     if !fault.is_instrument_mirror() {
                         return Err(AudioError::Plan(reason));
@@ -773,10 +772,10 @@ impl Client {
             if self
                 .mix
                 .routing
-                .editor_state_only(&mix.routing, |device, bytes| {
+                .editor_state_only(&mix.routing, |device, unit| {
                     editors
                         .iter()
-                        .any(|editor| editor.already_applied(device, bytes))
+                        .any(|editor| editor.already_applied(device, unit))
                 })
             {
                 plan.sync_mirrors(&self.mix.routing, &mix.routing)?;

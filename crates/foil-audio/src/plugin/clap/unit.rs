@@ -2,9 +2,10 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     ffi::CString,
     io::{self, Write},
+    ops::RangeInclusive,
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
@@ -58,8 +59,8 @@ use foil_registry::plugins::PluginRecord;
 
 use super::{
     super::{
-        Block, ChainConfig, InstrumentEvent, ParameterInfo, Transport, UnitInfo,
-        protocol::MAX_MIDI_EVENTS,
+        Block, ChainConfig, InstrumentEvent, ParameterEvent, ParameterInfo, Transport, UnitInfo,
+        protocol::{MAX_MIDI_EVENTS, MAX_PARAMETER_EVENTS},
     },
     ClapUnit,
     host::{Failure, MainThread},
@@ -69,6 +70,15 @@ use super::{
 const MAX_CHANNELS: u32 = 64;
 const MAX_DESCRIPTORS: usize = 1024;
 const MIN_TIMER: Duration = Duration::from_millis(10);
+/// Values set by hand that one block can take.
+const MAX_VALUES: usize = 256;
+
+/// A parameter that the blocks move. Its own value waits in [`Unit::own`].
+struct Driven {
+    address: u64,
+    id: ClapId,
+    range: RangeInclusive<f64>,
+}
 
 /// What a plug-in reports from whichever thread it happens to be on.
 pub(super) struct Signals {
@@ -87,6 +97,8 @@ pub(super) struct Signals {
     applied: AtomicU64,
     pub changes: AtomicU64,
     pub gestures: AtomicI32,
+    /// In address order. Replaced as a whole, so one block sees one set.
+    driven: Mutex<Arc<[Driven]>>,
     panel: Mutex<Panel>,
     pub edits: Arc<Edits>,
 }
@@ -94,6 +106,10 @@ pub(super) struct Signals {
 impl Signals {
     pub fn panel(&self) -> MutexGuard<'_, Panel> {
         self.panel.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn driven(&self) -> MutexGuard<'_, Arc<[Driven]>> {
+        self.driven.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -351,7 +367,10 @@ pub(super) struct Unit {
     config: PluginAudioConfiguration,
     layout: Layout,
     pub latency_frames: u32,
-    values: Sender<(ClapId, f64)>,
+    /// What the driven parameters are without the values from the blocks.
+    pub own: BTreeMap<u64, f64>,
+    missing: Vec<u64>,
+    values: Sender<Option<(ClapId, f64)>>,
     sent: u64,
 }
 
@@ -400,6 +419,7 @@ impl Unit {
             applied: AtomicU64::new(0),
             changes: AtomicU64::new(0),
             gestures: AtomicI32::new(0),
+            driven: Mutex::new(Arc::from([])),
             panel: Mutex::default(),
             edits,
         });
@@ -475,6 +495,8 @@ impl Unit {
             },
             layout,
             latency_frames: 0,
+            own: BTreeMap::new(),
+            missing: Vec::new(),
             values,
             sent: 0,
         };
@@ -482,6 +504,8 @@ impl Unit {
         if !state.is_empty() {
             unit.load_state(state)?;
         }
+        unit.set_inactive(&spec.settings.own);
+        unit.missing = unit.drive(&spec.driven)?.0;
         let stopped = unit.activate()?;
         let renderer = Renderer::new(&unit, stopped, queued);
         Ok((unit, renderer))
@@ -530,6 +554,7 @@ impl Unit {
             latency_seconds: f64::from(self.latency_frames) / rate,
             tail_seconds: f64::from(self.signals.tail_frames.load(Acquire)) / rate,
             version: Some(self.version.clone()),
+            missing: self.missing.clone(),
         }
     }
 
@@ -549,7 +574,97 @@ impl Unit {
             .ok_or_else(|| self.failure("couldn’t restore its saved settings"))
     }
 
-    pub fn restore(&mut self, bytes: &[u8]) -> Result<(), Failure> {
+    /// Sets values before the plug-in is activated.
+    fn set_inactive(&mut self, values: &[(u64, f64)]) {
+        let events: Vec<_> = values
+            .iter()
+            .filter_map(|&(address, value)| {
+                let event = ParamValueEvent::new(0, clap_id(address)?, Pckn::match_all(), value);
+                Some(HostEvent::Value(event))
+            })
+            .collect();
+        if events.is_empty() {
+            return;
+        }
+        if let (Some(params), Some(mut handle)) =
+            (self.params, self.instance.inactive_plugin_handle())
+        {
+            params.flush(
+                &mut handle,
+                &InputEvents::from_buffer(&Events(events)),
+                &mut OutputEvents::void(),
+            );
+        }
+    }
+
+    /// Chooses which parameters the blocks move. A new one keeps its present value aside; one that
+    /// is no longer driven takes its own back. Returns the parameters that cannot be driven and
+    /// the ticket for [`Signals::value_applied`].
+    pub fn drive(&mut self, addresses: &[u64]) -> Result<(Vec<u64>, u64), Failure> {
+        let mut driven = Vec::with_capacity(addresses.len());
+        let mut missing = Vec::new();
+        let mut own = BTreeMap::new();
+        if !addresses.is_empty() {
+            let known: HashMap<_, _> = self
+                .parameters()
+                .into_iter()
+                .filter(|parameter| parameter.automatable)
+                .map(|parameter| (parameter.address, parameter))
+                .collect();
+            for &address in addresses {
+                let present = known.get(&address);
+                let found = clap_id(address).zip(present).and_then(|(id, parameter)| {
+                    let own = self.own.get(&address).copied().or(parameter.value)?;
+                    Some((id, parameter.minimum..=parameter.maximum, own))
+                });
+                if let Some((id, range, value)) = found {
+                    own.insert(address, value);
+                    driven.push(Driven { address, id, range });
+                } else {
+                    missing.push(address);
+                }
+            }
+        }
+        driven.sort_unstable_by_key(|parameter| parameter.address);
+        // A value sent after this reaches the plug-in after the last one from a block.
+        *self.signals.driven() = driven.into();
+        let released = std::mem::replace(&mut self.own, own);
+        for (address, value) in released {
+            if !self.own.contains_key(&address)
+                && let Some(id) = clap_id(address)
+            {
+                self.send(Some((id, value)))?;
+            }
+        }
+        Ok((missing, self.sent))
+    }
+
+    /// Stops driving until [`Self::restore`]. The ticket passes once no block still does.
+    pub fn pause(&mut self) -> Result<u64, Failure> {
+        *self.signals.driven() = Arc::from([]);
+        self.send(None)?;
+        Ok(self.sent)
+    }
+
+    /// Restores settings, then the values kept beside them, after [`Self::pause`].
+    pub fn restore(&mut self, bytes: &[u8], own: &[(u64, f64)]) -> Result<u64, Failure> {
+        let driven: Vec<_> = self.own.keys().copied().collect();
+        if let Err(error) = self.restore_state(bytes) {
+            self.drive(&driven)?;
+            return Err(error);
+        }
+        self.own.clear();
+        for &(address, value) in own {
+            if driven.contains(&address) {
+                self.own.insert(address, value);
+            } else if let Some(id) = clap_id(address) {
+                self.send(Some((id, value)))?;
+            }
+        }
+        self.drive(&driven).map(|(_, ticket)| ticket)
+    }
+
+    fn restore_state(&mut self, bytes: &[u8]) -> Result<(), Failure> {
         if !bytes.is_empty() {
             return self.load_state(bytes);
         }
@@ -579,6 +694,7 @@ impl Unit {
             list.push(ParameterInfo {
                 address: info.id.get().into(),
                 name: String::from_utf8_lossy(info.name).into_owned(),
+                group: String::from_utf8_lossy(info.module).into_owned(),
                 unit: String::new(),
                 unit_id: 0,
                 minimum: info.min_value,
@@ -588,6 +704,10 @@ impl Unit {
                     .contains(ParamInfoFlags::IS_STEPPED)
                     .then_some(1.),
                 writable: !info.flags.contains(ParamInfoFlags::IS_READONLY),
+                automatable: info.flags.contains(ParamInfoFlags::IS_AUTOMATABLE)
+                    && !info
+                        .flags
+                        .intersects(ParamInfoFlags::IS_READONLY | ParamInfoFlags::IS_HIDDEN),
                 value: params
                     .get_value(&handle, info.id)
                     .filter(|value| value.is_finite()),
@@ -605,18 +725,22 @@ impl Unit {
                 && (parameter.step.is_none() || value.fract() == 0.)
         });
         let id = accepted
-            .and_then(|_| u32::try_from(address).ok())
-            .and_then(ClapId::from_raw)
+            .and_then(|_| clap_id(address))
             .ok_or_else(|| self.failure("can’t set this parameter to that value"))?;
-        self.values
-            .send((id, value))
-            .map_err(|_| self.failure("is not running"))?;
-        self.sent += 1;
+        self.send(Some((id, value)))?;
         Ok(self.sent)
     }
 
+    fn send(&mut self, value: Option<(ClapId, f64)>) -> Result<(), Failure> {
+        self.values
+            .send(value)
+            .map_err(|_| self.failure("is not running"))?;
+        self.sent += 1;
+        Ok(())
+    }
+
     pub fn value(&mut self, address: u64) -> Option<f64> {
-        let id = ClapId::from_raw(u32::try_from(address).ok()?)?;
+        let id = clap_id(address)?;
         self.params?
             .get_value(&self.instance.plugin_handle(), id)
             .filter(|value| value.is_finite())
@@ -660,6 +784,10 @@ impl Unit {
             self.instance.deactivate(stopped);
         }
     }
+}
+
+fn clap_id(address: u64) -> Option<ClapId> {
+    ClapId::from_raw(u32::try_from(address).ok()?)
 }
 
 fn layout(handle: &PluginMainThreadHandle, instrument: bool) -> Result<Layout, &'static str> {
@@ -769,21 +897,37 @@ impl InputEventBuffer for Events {
     }
 }
 
-/// Counts what changed without keeping it: the saved settings are the record of an edit.
-struct Changes<'a>(&'a Signals);
+/// Counts what changed without keeping it: the saved settings are the record of an edit. A driven
+/// parameter only follows its curve.
+struct Changes<'a> {
+    signals: &'a Signals,
+    driven: &'a [Driven],
+}
+
+impl Changes<'_> {
+    fn drives(&self, id: Option<ClapId>) -> bool {
+        id.is_some_and(|id| self.driven.iter().any(|parameter| parameter.id == id))
+    }
+}
 
 impl OutputEventBuffer for Changes<'_> {
     fn try_push(&mut self, event: &UnknownEvent) -> Result<(), TryPushError> {
         match event.as_core_event() {
-            Some(CoreEventSpace::ParamValue(_)) => {
-                self.0.changes.fetch_add(1, Relaxed);
+            Some(CoreEventSpace::ParamValue(event)) if !self.drives(event.param_id()) => {
+                self.signals.changes.fetch_add(1, Relaxed);
             }
-            Some(CoreEventSpace::ParamGestureBegin(_)) => {
-                self.0.gestures.fetch_add(1, Relaxed);
+            Some(CoreEventSpace::ParamGestureBegin(event)) if !self.drives(event.param_id()) => {
+                self.signals.gestures.fetch_add(1, Relaxed);
             }
-            Some(CoreEventSpace::ParamGestureEnd(_)) => {
-                self.0.gestures.fetch_sub(1, Relaxed);
-                self.0.changes.fetch_add(1, Relaxed);
+            Some(CoreEventSpace::ParamGestureEnd(event)) => {
+                // Driving may have begun or ended during the gesture.
+                let ended = self
+                    .signals
+                    .gestures
+                    .try_update(Relaxed, Relaxed, |count| (count > 0).then(|| count - 1));
+                if ended.is_ok() && !self.drives(event.param_id()) {
+                    self.signals.changes.fetch_add(1, Relaxed);
+                }
             }
             _ => {}
         }
@@ -800,7 +944,7 @@ pub(super) struct Renderer {
     pub signals: Arc<Signals>,
     params: Option<PluginParams>,
     tail: Option<PluginTail>,
-    values: Receiver<(ClapId, f64)>,
+    values: Receiver<Option<(ClapId, f64)>>,
     notes: Option<Dialect>,
     inputs: Vec<Port>,
     outputs: Vec<Port>,
@@ -811,7 +955,7 @@ pub(super) struct Renderer {
 }
 
 impl Renderer {
-    fn new(unit: &Unit, stopped: Stopped, values: Receiver<(ClapId, f64)>) -> Self {
+    fn new(unit: &Unit, stopped: Stopped, values: Receiver<Option<(ClapId, f64)>>) -> Self {
         let frames = unit.config.max_frames_count as usize;
         let ports = |channels: &[u32]| {
             channels
@@ -842,7 +986,9 @@ impl Renderer {
             output_list: list(outputs),
             inputs: ports(inputs),
             outputs: ports(outputs),
-            events: Events(Vec::with_capacity(MAX_MIDI_EVENTS + 256)),
+            events: Events(Vec::with_capacity(
+                MAX_MIDI_EVENTS + MAX_PARAMETER_EVENTS + MAX_VALUES,
+            )),
             rate_hz: unit.config.sample_rate,
         }
     }
@@ -906,11 +1052,13 @@ impl Renderer {
 
     fn queue_values(&mut self) -> u64 {
         let mut count = 0;
-        while self.events.0.len() < self.events.0.capacity()
-            && let Ok((id, value)) = self.values.try_recv()
+        while self.events.0.len() < MAX_VALUES
+            && let Ok(value) = self.values.try_recv()
         {
-            let event = ParamValueEvent::new(0, id, Pckn::match_all(), value);
-            self.events.0.push(HostEvent::Value(event));
+            if let Some((id, value)) = value {
+                let event = ParamValueEvent::new(0, id, Pckn::match_all(), value);
+                self.events.0.push(HostEvent::Value(event));
+            }
             count += 1;
         }
         count
@@ -924,22 +1072,54 @@ impl Renderer {
             return;
         }
         if let (Some(params), Some(processor)) = (self.params, &mut self.processor) {
+            let driven = Arc::clone(&self.signals.driven());
+            let mut changes = Changes {
+                signals: &self.signals,
+                driven: &driven,
+            };
             params.flush_active(
                 &mut processor.plugin_handle(),
                 &InputEvents::from_buffer(&self.events),
-                &mut OutputEvents::from_buffer(&mut Changes(&self.signals)),
+                &mut OutputEvents::from_buffer(&mut changes),
             );
         }
         self.signals.applied.fetch_add(values, Release);
     }
 
-    fn queue_notes(&mut self, notes: &[InstrumentEvent]) {
-        let Some(dialect) = self.notes else {
-            return;
-        };
-        self.events
-            .0
-            .extend(notes.iter().filter_map(|note| note_event(dialect, *note)));
+    /// Merges the block's values and notes in time order. At the same time, the value comes first.
+    fn queue_block(
+        &mut self,
+        parameters: &[ParameterEvent],
+        driven: &[Driven],
+        notes: &[InstrumentEvent],
+    ) {
+        let mut values = parameters
+            .iter()
+            .filter(|event| event.unit == self.index)
+            .filter_map(|event| {
+                let ix = driven
+                    .binary_search_by_key(&event.address, |parameter| parameter.address)
+                    .ok()?;
+                let Driven { id, range, .. } = &driven[ix];
+                let value = event.value.clamp(*range.start(), *range.end());
+                Some(ParamValueEvent::new(
+                    event.offset,
+                    *id,
+                    Pckn::match_all(),
+                    value,
+                ))
+            })
+            .peekable();
+        let notes = notes.iter().filter(|_| self.notes.is_some());
+        for note in notes {
+            while let Some(value) = values.next_if(|value| value.header().time() <= note.offset) {
+                self.events.0.push(HostEvent::Value(value));
+            }
+            self.events
+                .0
+                .extend(self.notes.and_then(|dialect| note_event(dialect, *note)));
+        }
+        self.events.0.extend(values.map(HostEvent::Value));
     }
 
     /// Renders one block in place. An instrument ignores and replaces `signal`.
@@ -947,6 +1127,7 @@ impl Renderer {
         &mut self,
         block: Block,
         transport: Option<Transport>,
+        parameters: &[ParameterEvent],
         notes: &[InstrumentEvent],
         signal: &mut [Vec<f32>; 2],
     ) -> Result<(), Failure> {
@@ -956,8 +1137,10 @@ impl Renderer {
         let frames = block.frames as usize;
         self.events.0.clear();
         self.signals.flush.store(false, Release);
+        // Read after the queue: a value sent when driving ended must follow the last driven one.
         let values = self.queue_values();
-        self.queue_notes(notes);
+        let driven = Arc::clone(&self.signals.driven());
+        self.queue_block(parameters, &driven, notes);
         for (index, port) in self.inputs.iter_mut().enumerate() {
             for (channel, samples) in port.iter_mut().enumerate() {
                 let samples = &mut samples[..frames];
@@ -990,12 +1173,16 @@ impl Renderer {
                 ),
             }));
         let transport = transport.and_then(|value| transport_at(value, block, self.rate_hz));
+        let mut changes = Changes {
+            signals: &self.signals,
+            driven: &driven,
+        };
         let rendered = match &mut self.processor {
             Some(PluginAudioProcessor::Started(processor)) => processor.process(
                 &inputs,
                 &mut outputs,
                 &InputEvents::from_buffer(&self.events),
-                &mut OutputEvents::from_buffer(&mut Changes(&self.signals)),
+                &mut OutputEvents::from_buffer(&mut changes),
                 Some(block.first_frame),
                 transport.as_ref(),
             ),

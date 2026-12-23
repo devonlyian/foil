@@ -16,7 +16,7 @@ static ALLOCATOR: foil_audio::CallbackAllocator = foil_audio::CallbackAllocator;
 use foil_audio::{
     AudioEngine, BufferChoice, EffectFailureKind, EffectSlotState, EngineStatus, ExportDepth,
     ExportJob, ExportSettings, ManualOutput, MidiMessage,
-    plugin::{self, ChainConfig, ChainWorker, Error, InstrumentEvent, UnitSpec},
+    plugin::{self, ChainConfig, ChainWorker, Error, InstrumentEvent, ParameterEvent, UnitSpec},
 };
 use foil_dsp::wav::{SampleFormat, WavReader, WavSpec, WavWriter};
 use foil_project::{
@@ -39,6 +39,7 @@ const TONE: &str = "org.foil.fixture.tone";
 const SIDECHAIN: &str = "org.foil.fixture.sidechain";
 const GAIN_VALUE: u64 = 1;
 const GAIN_LATENCY: u64 = 2;
+const GAIN_TRIM: u64 = 3;
 
 /// Every test shares the search folders, which belong to the process.
 fn setup() {
@@ -183,13 +184,15 @@ fn parameters_are_listed_and_refuse_values_outside_their_range() {
     let mut worker = worker(&[fresh(SIDECHAIN), fresh(GAIN)]);
     assert!(worker.parameters(0).unwrap().is_empty());
     let parameters = worker.parameters(1).unwrap();
-    let [gain, latency] = parameters.as_slice() else {
+    let [gain, latency, trim] = parameters.as_slice() else {
         panic!("{parameters:?}")
     };
     assert_eq!((gain.address, gain.name.as_str()), (GAIN_VALUE, "gain"));
     assert_eq!((gain.minimum, gain.maximum), (0., 2.));
     assert_eq!((gain.step, gain.value), (None, Some(1.)));
     assert_eq!(latency.step, Some(1.));
+    assert_eq!(trim.group, "Output/Level");
+    assert_eq!((gain.automatable, latency.automatable), (true, false));
 
     assert_eq!(worker.set_parameter(1, GAIN_VALUE, 1.25).unwrap(), 1.25);
     for (address, value) in [(GAIN_VALUE, 2.5), (GAIN_LATENCY, 0.5), (99, 1.)] {
@@ -293,6 +296,140 @@ fn an_unconnected_second_input_stays_silent() {
     let mut worker = worker(&[fresh(SIDECHAIN)]);
     let input = signal(BLOCK * 8);
     assert_eq!(process(&mut worker, &input).unwrap(), input);
+    worker.close().unwrap();
+}
+
+/// Renders the first block of `input` with these gain values.
+fn driven(worker: &mut ChainWorker, sequence: u64, values: &[(u32, u64, f64)]) -> Vec<f32> {
+    let input = [[1.; 2]; BLOCK];
+    let mut output = [[f32::NAN; 2]; BLOCK];
+    worker.schedule(
+        values
+            .iter()
+            .map(|&(offset, address, value)| ParameterEvent::new(0, offset, address, value)),
+    );
+    worker
+        .process(
+            1,
+            sequence,
+            sequence * BLOCK as u64,
+            input.as_flattened(),
+            output.as_flattened_mut(),
+        )
+        .unwrap();
+    output.iter().map(|frame| frame[0]).collect()
+}
+
+fn next_edit(worker: &mut ChainWorker) -> Option<plugin::StateEvent> {
+    worker.flush_editor_state().unwrap();
+    worker.next_state_event().unwrap()
+}
+
+#[test]
+fn a_driven_value_changes_on_its_frame_and_gives_the_parameter_back() {
+    setup();
+    let mut worker = worker(&[fresh(GAIN)]);
+    worker.set_parameter(0, GAIN_VALUE, 1.5).unwrap();
+    assert_eq!(
+        worker.drive(0, &[GAIN_VALUE, GAIN_LATENCY, 99]).unwrap(),
+        [GAIN_LATENCY, 99],
+        "only parameters that may change while playing"
+    );
+    let first = driven(
+        &mut worker,
+        0,
+        &[(100, GAIN_VALUE, 0.5), (101, GAIN_VALUE, 9.)],
+    );
+    assert!(first[..100].iter().all(|&sample| sample == 1.5));
+    assert_eq!(first[100], 0.5);
+    assert_eq!(first[101], 2., "the plug-in’s own range bounds the value");
+    let held = driven(&mut worker, 1, &[(0, GAIN_TRIM, 0.)]);
+    assert!(
+        held.iter().all(|&sample| sample == 2.),
+        "trim is not driven"
+    );
+
+    assert!(worker.drive(0, &[GAIN_TRIM]).unwrap().is_empty());
+    // A block that was already on its way cannot take the parameter again.
+    let released = driven(
+        &mut worker,
+        2,
+        &[(0, GAIN_VALUE, 0.25), (8, GAIN_TRIM, 0.5)],
+    );
+    assert_eq!((released[0], released[8]), (1.5, 0.75));
+    worker.drive(0, &[]).unwrap();
+    assert_eq!(driven(&mut worker, 3, &[])[0], 1.5);
+
+    worker.schedule([ParameterEvent::new(0, BLOCK as u32, GAIN_VALUE, 1.)]);
+    let refused = process(&mut worker, &[[0.; 2]; BLOCK]);
+    assert!(matches!(refused, Err(Error::Invalid(_))));
+    worker.close().unwrap();
+}
+
+#[test]
+fn settings_captured_under_a_curve_restore_the_value_from_before_it() {
+    setup();
+    let mut moved = worker(&[fresh(GAIN)]);
+    moved.set_parameter(0, GAIN_VALUE, 1.5).unwrap();
+    moved.drive(0, &[GAIN_VALUE]).unwrap();
+    driven(&mut moved, 0, &[(0, GAIN_VALUE, 0.75)]);
+    // The view changes the trim, which the curve does not touch.
+    moved.open_editor(0).unwrap();
+    let edit = wait_for(|| moved.next_state_event().unwrap());
+    assert_eq!(&*edit.own, [(GAIN_VALUE, 1.5)]);
+    moved.close_editor(0).unwrap();
+    assert!(next_edit(&mut moved).is_none(), "one change is one edit");
+    moved.close().unwrap();
+
+    let saved = PluginState::new(key(GAIN, "1.2.3"), "Gain", edit.state).with_own(edit.own);
+    let mut plain = worker(&[UnitSpec::from(&saved)]);
+    assert_eq!(
+        driven(&mut plain, 0, &[])[0],
+        0.75,
+        "1.5 with a trim of 0.5"
+    );
+    plain.close().unwrap();
+
+    let spec = UnitSpec::from(&saved).driven(Arc::from([GAIN_VALUE, 99]));
+    let mut prepared = worker(&[spec]);
+    assert_eq!(prepared.units()[0].missing, [99]);
+    assert_eq!(
+        driven(&mut prepared, 0, &[(4, GAIN_VALUE, 1.)])[..5],
+        [0.75, 0.75, 0.75, 0.75, 0.5]
+    );
+    prepared.drive(0, &[]).unwrap();
+    assert_eq!(driven(&mut prepared, 1, &[])[0], 0.75);
+    prepared.close().unwrap();
+}
+
+#[test]
+fn a_curve_moving_under_an_open_window_is_not_an_edit() {
+    setup();
+    let mut worker = worker(&[fresh(GAIN)]);
+    worker.drive(0, &[GAIN_VALUE]).unwrap();
+    driven(&mut worker, 0, &[(0, GAIN_VALUE, 0.5)]);
+    worker.open_editor(0).unwrap();
+    wait_for_window(&mut worker, 0, true);
+    let deadline = Instant::now() + Duration::from_millis(600);
+    let mut sequence = 1;
+    while Instant::now() < deadline {
+        // Once the view has looked at the gain it leaves it alone.
+        let value = if sequence < 200 {
+            0.5
+        } else {
+            1. + (sequence % 9) as f64 / 10.
+        };
+        driven(&mut worker, sequence, &[(0, GAIN_VALUE, value)]);
+        sequence += 1;
+        std::thread::park_timeout(Duration::from_millis(1));
+    }
+    assert!(next_edit(&mut worker).is_none());
+    worker.drive(0, &[]).unwrap();
+    assert!(
+        next_edit(&mut worker).is_none(),
+        "nor is the end of the curve"
+    );
+    worker.close_editor(0).unwrap();
     worker.close().unwrap();
 }
 
@@ -493,13 +630,22 @@ fn formats_mixed_in_one_chain_render_in_order_with_one_delay() {
     assert_eq!(chain.units().len(), 3);
     assert_eq!(process(&mut chain, &input).unwrap(), expected);
     // Numbers belong to the whole chain, though each process counts its own.
-    assert_eq!(chain.parameters(1).unwrap().len(), 2);
+    assert_eq!(chain.parameters(1).unwrap().len(), 3);
     assert!(chain.parameters(2).unwrap().len() > 2);
     assert_eq!(chain.state(1).unwrap(), gain);
     chain.close().unwrap();
-    let mut other = worker(&[clap, au.clone(), au.clone()]);
+    let mut other = worker(&[clap.clone(), au.clone(), au.clone()]);
     assert_ne!(process(&mut other, &input).unwrap(), expected);
     other.close().unwrap();
+
+    // Each process receives only the values for its own plug-ins.
+    let mut moved = worker(&[clap.clone(), au.clone(), clap]);
+    assert!(moved.drive(2, &[GAIN_VALUE]).unwrap().is_empty());
+    moved.schedule([ParameterEvent::new(2, 200, GAIN_VALUE, 0.)]);
+    process(&mut moved, &input[..BLOCK]).unwrap();
+    let gains = [0, 2].map(|unit| moved.parameters(unit).unwrap()[0].value);
+    assert_eq!(gains, [Some(2.), Some(0.)]);
+    moved.close().unwrap();
 
     let broken = [au.clone(), unit(GAIN, Arc::from([9]))];
     assert!(matches!(

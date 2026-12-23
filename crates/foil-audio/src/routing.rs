@@ -29,7 +29,7 @@ pub(crate) struct Insert {
 
 impl Insert {
     fn spec(&self) -> UnitSpec {
-        UnitSpec::new(self.unit.key().clone(), Arc::clone(self.unit.state()))
+        UnitSpec::from(&self.unit)
     }
 }
 
@@ -174,7 +174,7 @@ impl RoutingPlan {
     pub fn editor_state_only(
         &self,
         next: &Self,
-        applied: impl Fn(DeviceId, &[u8]) -> bool,
+        applied: impl Fn(DeviceId, &PluginState) -> bool,
     ) -> bool {
         let same_device = |a: &Insert, b: &Insert| {
             a == b
@@ -182,7 +182,7 @@ impl RoutingPlan {
                     && a.bypassed == b.bypassed
                     && a.unit.key().same_plugin(b.unit.key())
                     && a.unit.name() == b.unit.name()
-                    && applied(b.device, b.unit.state())
+                    && applied(b.device, &b.unit)
         };
         let same_chain = |a: &[Insert], b: &[Insert]| {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_device(a, b))

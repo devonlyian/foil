@@ -586,7 +586,7 @@ fn au_instrument_render_plan_keeps_device_slots_and_refreshes_editor_state() {
     let updated = &binding.mix.routing;
     assert!(!routing.same_graph(updated));
     assert!(!routing.editor_state_only(updated, |_, _| false));
-    assert!(routing.editor_state_only(updated, |id, bytes| id == device && bytes == &*state));
+    assert!(routing.editor_state_only(updated, |id, unit| id == device && unit.state() == &state));
 
     let mut moved = updated.clone();
     moved.instruments.swap(1, 2);

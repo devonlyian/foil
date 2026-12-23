@@ -553,7 +553,8 @@ impl NoteInstrument {
         match (self, requested) {
             (Self::Piano(..), None) => true,
             (Self::Plugin { unit, .. }, Some(requested)) => {
-                unit.key().same_plugin(requested.key()) && unit.state() == requested.state()
+                unit.key().same_plugin(requested.key())
+                    && (unit.state(), unit.own()) == (requested.state(), requested.own())
             }
             _ => false,
         }
@@ -564,7 +565,7 @@ impl NoteInstrument {
         rate_hz: u32,
         cancel: &Cancellation,
     ) -> Result<Self, plugin::Error> {
-        let spec = UnitSpec::new(unit.key().clone(), Arc::clone(unit.state()));
+        let spec = UnitSpec::from(unit);
         let config = ChainConfig::new(rate_hz, FRAMES as u32, false);
         let host = ChainWorker::prepare_cancellable(&[spec], config, cancel)?;
         let latency = (host.units()[0].latency_seconds * f64::from(rate_hz)).round();

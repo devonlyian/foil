@@ -1,5 +1,6 @@
 use std::{
     io::{self, ErrorKind},
+    ops::Range,
     path::PathBuf,
     process::{Child, ExitStatus},
     sync::{Arc, Mutex, Weak},
@@ -11,12 +12,12 @@ use foil_project::session::routing::PluginKey;
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{
-    Block, Error, InstrumentEvent, loopback,
+    Block, Error, InstrumentEvent, ParameterEvent, loopback,
     protocol::{self, Incoming, Request, Wire},
     stream::Stream,
 };
 
-pub(super) const PROTOCOL_VERSION: u32 = 3;
+pub(super) const PROTOCOL_VERSION: u32 = 4;
 const REAP_GRACE: Duration = Duration::from_millis(150);
 
 #[derive(Default)]
@@ -169,6 +170,7 @@ pub(super) struct Connection {
     child: Child,
     request_id: u64,
     io_buffer: Vec<u8>,
+    parameter_buffer: Vec<u8>,
     closed: bool,
 }
 
@@ -201,6 +203,7 @@ impl Connection {
             child,
             request_id: 0,
             io_buffer: vec![0; io_capacity],
+            parameter_buffer: Vec::new(),
             closed: false,
         };
         if let Some(cancel) = cancel {
@@ -255,6 +258,21 @@ impl Connection {
         Ok(())
     }
 
+    /// Sends the values that change inside the block that is rendered next.
+    pub(super) fn parameters(
+        &mut self,
+        block: Block,
+        units: Range<usize>,
+        events: &[ParameterEvent],
+    ) -> Result<(), Error> {
+        self.ensure_open()?;
+        if !protocol::write_parameters(&mut self.parameter_buffer, block, units, events) {
+            return Ok(());
+        }
+        let sent = Wire::new(&self.socket).send_parameters(&self.parameter_buffer);
+        self.finish(sent.map_err(Error::Io))
+    }
+
     pub(super) fn pcm(
         &mut self,
         block: Block,
@@ -276,8 +294,7 @@ impl Connection {
         output: &mut [f32],
     ) -> Result<(), Error> {
         self.render(block, output, |wire, buffer| {
-            let bytes = protocol::write_midi(buffer, block, events)?;
-            wire.send_midi(bytes)?;
+            wire.send_midi(protocol::write_midi(buffer, block, events))?;
             Ok(())
         })
     }

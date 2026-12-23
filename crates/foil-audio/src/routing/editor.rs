@@ -10,16 +10,21 @@ use std::{
     },
 };
 
-use foil_project::session::DeviceId;
+use foil_project::session::{
+    DeviceId,
+    routing::{ParameterValues, PluginState},
+};
 
 use crate::plugin::{ChainEditor, EditorPanel, Error, UnitInfo};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PluginEditorState {
     pub device: DeviceId,
     pub origin: u64,
     pub revision: u64,
     pub state: Arc<[u8]>,
+    /// As in `PluginState::own`.
+    pub own: ParameterValues,
     /// As in `EffectSlotStatus::installed_version`.
     pub version: Option<Arc<str>>,
 }
@@ -83,16 +88,24 @@ pub(crate) enum EditorAction {
     Open(DeviceId, EditorTag, Sender<Result<(), Arc<str>>>),
     Close(DeviceId, Option<u64>),
     Flush(u64),
-    Restore(DeviceId, Arc<[u8]>),
+    Restore(DeviceId, PluginState),
 }
 
 const MAX_PENDING: usize = 128;
+
+/// Settings that a plug-in already has, because the edit was made in its own window.
+struct Applied {
+    device: DeviceId,
+    state: Arc<[u8]>,
+    own: ParameterValues,
+    timing_changed: bool,
+}
 
 #[derive(Default)]
 struct EditorState {
     pending: VecDeque<EditorAction>,
     events: VecDeque<PluginEditorState>,
-    applied: Vec<(DeviceId, Arc<[u8]>, bool)>,
+    applied: Vec<Applied>,
     open: Vec<bool>,
     flush: Option<(u64, Result<(), Arc<str>>)>,
     error: Option<(Option<DeviceId>, EffectFailureKind, Arc<str>)>,
@@ -206,13 +219,21 @@ impl EditorControl {
 
     #[cfg(test)]
     pub fn acknowledge_state(&self, device: DeviceId, bytes: Arc<[u8]>) {
-        self.with(|state| state.applied.push((device, bytes, false)));
+        let applied = Applied {
+            device,
+            state: bytes,
+            own: Arc::default(),
+            timing_changed: false,
+        };
+        self.with(|state| state.applied.push(applied));
     }
 
-    pub fn already_applied(&self, device: DeviceId, bytes: &[u8]) -> bool {
+    pub fn already_applied(&self, device: DeviceId, unit: &PluginState) -> bool {
         self.with(|state| {
-            state.applied.iter().any(|(id, state, timing_changed)| {
-                *id == device && !timing_changed && &**state == bytes
+            state.applied.iter().any(|applied| {
+                applied.device == device
+                    && !applied.timing_changed
+                    && (&applied.state, &applied.own) == (unit.state(), unit.own())
             })
         })
     }
@@ -266,10 +287,10 @@ impl EditorWorker {
                         Ok(())
                     })
                 }
-                EditorAction::Restore(device, state) => {
+                EditorAction::Restore(device, unit) => {
                     let index = self.control.devices.iter().position(|id| id == device);
                     index.map_or(Ok(()), |i| {
-                        let timing = self.host.set_state(i, state)?;
+                        let timing = self.host.set_state(i, unit.state(), unit.own())?;
                         if fault.is_instrument_mirror() && timing.latency_seconds != self.latency[i]
                         {
                             return Err(Error::Invalid(
@@ -421,20 +442,21 @@ impl EditorWorker {
             watch.captured = true;
             let tag = watch.tag;
             let device = self.control.devices[event.unit];
-            let changed = self.latency[event.unit] != event.timing.latency_seconds;
+            let applied = Applied {
+                device,
+                state: Arc::clone(&event.state),
+                own: Arc::clone(&event.own),
+                timing_changed: self.latency[event.unit] != event.timing.latency_seconds,
+            };
             self.control.with(|state| {
-                if let Some(slot) = state.applied.iter_mut().find(|(id, ..)| *id == device) {
-                    *slot = (device, Arc::clone(&event.state), changed);
-                } else {
-                    state
-                        .applied
-                        .push((device, Arc::clone(&event.state), changed));
-                }
+                state.applied.retain(|applied| applied.device != device);
+                state.applied.push(applied);
                 state.events.push_back(PluginEditorState {
                     device,
                     origin: tag.origin,
                     revision: self.control.revision.load(Relaxed).max(tag.revision),
                     state: event.state,
+                    own: event.own,
                     version: event.timing.version.map(Arc::from),
                 });
                 self.control.sequence.fetch_add(1, Release);

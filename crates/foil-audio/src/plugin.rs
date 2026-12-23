@@ -4,7 +4,7 @@
 use std::{collections::HashSet, ops::Range, slice, sync::Arc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use foil_project::session::routing::{AuKey, PluginKey};
+use foil_project::session::routing::{AuKey, ParameterValues, PluginKey, PluginState};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 
@@ -25,6 +25,7 @@ pub use clap::{scan_count_for_test, set_test_search_paths};
 pub use process::set_test_host_executable;
 pub use process::{Cancellation, run_host};
 use process::{Connection, EditorConnection, HostKind};
+use protocol::MAX_PARAMETER_EVENTS;
 
 const MAX_CONTROL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STATE_BYTES: usize = MAX_CONTROL_BYTES / 4 * 3 - 1024;
@@ -90,20 +91,37 @@ impl From<ComponentWire> for PluginInfo {
 pub struct UnitSpec {
     key: PluginKey,
     state: Arc<[u8]>,
+    own: ParameterValues,
+    driven: Arc<[u64]>,
 }
 
 impl UnitSpec {
     pub fn new(key: PluginKey, state: Arc<[u8]>) -> Self {
-        Self { key, state }
+        Self {
+            key,
+            state,
+            own: Arc::default(),
+            driven: Arc::default(),
+        }
+    }
+
+    /// Lets blocks move these parameters. See [`ChainWorker::drive`].
+    pub fn driven(self, driven: Arc<[u64]>) -> Self {
+        Self { driven, ..self }
     }
 
     fn wire(&self, cancel: Option<&Cancellation>) -> Result<UnitWire, Error> {
-        let state = encode_state(&self.state)?;
+        let settings = SettingsWire {
+            state: encode_state(&self.state)?,
+            own: self.own.to_vec(),
+        };
+        let driven = self.driven.to_vec();
         Ok(match &self.key {
             PluginKey::AudioUnit { component, version } => UnitWire::AudioUnit {
                 description: (*component).into(),
                 version: *version,
-                state,
+                settings,
+                driven,
             },
             PluginKey::Clap { id, instrument, .. } => {
                 let path = clap::locate(id, cancel)?;
@@ -114,11 +132,28 @@ impl UnitSpec {
                         .map_err(|_| Error::Missing(id.as_ref().into()))?,
                     id: id.as_ref().into(),
                     instrument: *instrument,
-                    state,
+                    settings,
+                    driven,
                 })
             }
         })
     }
+}
+
+impl From<&PluginState> for UnitSpec {
+    fn from(unit: &PluginState) -> Self {
+        Self {
+            own: Arc::clone(unit.own()),
+            ..Self::new(unit.key().clone(), Arc::clone(unit.state()))
+        }
+    }
+}
+
+/// Saved settings in Base64, and the values to set after restoring them.
+#[derive(Serialize, Deserialize)]
+struct SettingsWire {
+    state: String,
+    own: Vec<(u64, f64)>,
 }
 
 #[derive(Serialize)]
@@ -127,7 +162,9 @@ enum UnitWire {
     AudioUnit {
         description: ComponentDescription,
         version: u32,
-        state: String,
+        #[serde(flatten)]
+        settings: SettingsWire,
+        driven: Vec<u64>,
     },
     Clap(ClapUnit),
 }
@@ -182,6 +219,9 @@ pub struct UnitInfo {
     /// The installed version of a CLAP plug-in, which may differ from the saved one.
     #[serde(default)]
     pub version: Option<String>,
+    /// Parameters the chain was prepared to move that the plug-in does not have or not let move.
+    #[serde(default)]
+    pub missing: Vec<u64>,
 }
 
 impl UnitInfo {
@@ -210,6 +250,27 @@ impl InstrumentEvent {
     }
 }
 
+/// A parameter value in the plug-in's own unit, at a sample offset within the next block.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct ParameterEvent {
+    pub unit: usize,
+    pub offset: u32,
+    pub address: u64,
+    pub value: f64,
+}
+
+impl ParameterEvent {
+    pub const fn new(unit: usize, offset: u32, address: u64, value: f64) -> Self {
+        Self {
+            unit,
+            offset,
+            address,
+            value,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FactoryPreset {
@@ -221,12 +282,16 @@ pub struct FactoryPreset {
 pub struct ParameterInfo {
     pub address: u64,
     pub name: String,
+    /// Where the plug-in files the parameter, from the outside in. Empty at the top.
+    pub group: String,
     pub unit: String,
     pub unit_id: u32,
     pub minimum: f64,
     pub maximum: f64,
     pub step: Option<f64>,
     pub writable: bool,
+    /// Whether it may change inside an audio block.
+    pub automatable: bool,
     pub value: Option<f64>,
 }
 
@@ -234,13 +299,16 @@ pub struct ParameterInfo {
 pub struct StateEvent {
     pub unit: usize,
     pub state: Arc<[u8]>,
+    /// What the driven parameters are without the values from the blocks.
+    pub own: ParameterValues,
     pub timing: UnitInfo,
 }
 
 #[derive(Deserialize)]
 struct StateEventWire {
     unit: usize,
-    state: String,
+    #[serde(flatten)]
+    settings: SettingsWire,
     timing: UnitInfo,
 }
 
@@ -409,6 +477,7 @@ pub struct ChainWorker {
     between: Vec<f32>,
     editor: Option<ChainEditor>,
     units: Vec<UnitInfo>,
+    parameters: Vec<ParameterEvent>,
     max_frames: u32,
     generation: Option<u64>,
     sequence: Option<u64>,
@@ -484,6 +553,7 @@ impl ChainWorker {
             between,
             editor: Some(ChainEditor { segments: editors }),
             units: infos,
+            parameters: Vec::new(),
             max_frames: config.max_frames,
             generation: None,
             sequence: None,
@@ -492,6 +562,34 @@ impl ChainWorker {
 
     pub fn units(&self) -> &[UnitInfo] {
         &self.units
+    }
+
+    /// Sets the values that change inside the next block, in time order. A value reaches only
+    /// parameters that [`Self::drive`] or the preparation named.
+    pub fn schedule(&mut self, events: impl IntoIterator<Item = ParameterEvent>) {
+        self.parameters.clear();
+        self.parameters.extend(events);
+    }
+
+    /// Takes the scheduled values, unless they do not fit `block`.
+    fn take_parameters(&mut self, block: Block) -> Result<Vec<ParameterEvent>, Error> {
+        let mut events = std::mem::take(&mut self.parameters);
+        let mut previous = 0;
+        let valid = events.iter().all(|event| {
+            let ordered = previous <= event.offset && event.offset < block.frames;
+            previous = event.offset;
+            ordered && event.unit < self.units.len() && event.value.is_finite()
+        });
+        let counts = |unit| events.iter().filter(|event| event.unit == unit).count();
+        if valid
+            && (events.len() <= MAX_PARAMETER_EVENTS
+                || (0..self.units.len()).all(|unit| counts(unit) <= MAX_PARAMETER_EVENTS))
+        {
+            return Ok(events);
+        }
+        events.clear();
+        self.parameters = events;
+        Err(Error::Invalid("invalid plug-in parameter values"))
     }
 
     pub fn process(
@@ -509,6 +607,7 @@ impl ChainWorker {
         if input.len() != output.len() || input.iter().any(|sample| !sample.is_finite()) {
             return Err(Error::Invalid("invalid interleaved stereo plug-in block"));
         }
+        let mut parameters = self.take_parameters(block)?;
         self.generation = Some(generation);
         self.sequence = Some(sequence);
         for (index, segment) in self.segments.iter_mut().enumerate() {
@@ -521,9 +620,12 @@ impl ChainWorker {
             };
             segment
                 .connection
-                .pcm(block, input, output)
+                .parameters(block, segment.units.clone(), &parameters)
+                .and_then(|()| segment.connection.pcm(block, input, output))
                 .map_err(|error| error.in_chain(segment.units.start))?;
         }
+        parameters.clear();
+        self.parameters = parameters;
         Ok(())
     }
 
@@ -545,14 +647,18 @@ impl ChainWorker {
             ));
         }
         let block = self.block(generation, sequence, first_frame, output.len())?;
+        protocol::validate_midi(block, events)?;
+        let mut parameters = self.take_parameters(block)?;
         // `validate_units` allows an instrument only on its own.
-        let result = self.segments[0].connection.midi(block, events, output);
-        // Only local event validation returns Invalid; the host has not seen that block.
-        if !matches!(result, Err(Error::Invalid(_))) {
-            self.mode = WorkerMode::InstrumentRendering;
-            self.generation = Some(generation);
-            self.sequence = Some(sequence);
-        }
+        let connection = &mut self.segments[0].connection;
+        let result = connection
+            .parameters(block, 0..1, &parameters)
+            .and_then(|()| connection.midi(block, events, output));
+        parameters.clear();
+        self.parameters = parameters;
+        self.mode = WorkerMode::InstrumentRendering;
+        self.generation = Some(generation);
+        self.sequence = Some(sequence);
         result
     }
 
@@ -658,6 +764,12 @@ impl ChainWorker {
         })
     }
 
+    /// Chooses which parameters of a unit the blocks move, and returns those it cannot move. A
+    /// parameter keeps its own value aside while it is driven and takes it back afterwards.
+    pub fn drive(&mut self, unit: usize, addresses: &[u64]) -> Result<Vec<u64>, Error> {
+        self.editor()?.drive(unit, addresses)
+    }
+
     /// List factory presets on a temporary instrument worker that has not rendered.
     /// This worker cannot be used for rendering after requesting presets.
     pub fn factory_presets(&mut self) -> Result<Vec<FactoryPreset>, Error> {
@@ -697,7 +809,7 @@ impl ChainWorker {
     }
 
     pub fn set_state(&mut self, unit: usize, state: &[u8]) -> Result<UnitInfo, Error> {
-        let info = self.editor()?.set_state(unit, state)?;
+        let info = self.editor()?.set_state(unit, state, &[])?;
         *self
             .units
             .get_mut(unit)
@@ -840,10 +952,24 @@ impl ChainEditor {
         Ok(state)
     }
 
-    pub(crate) fn set_state(&mut self, unit: usize, state: &[u8]) -> Result<UnitInfo, Error> {
+    pub(crate) fn drive(&mut self, unit: usize, addresses: &[u64]) -> Result<Vec<u64>, Error> {
+        self.request(unit, |unit| {
+            (
+                "automation",
+                json!({ "unit": unit, "addresses": addresses }),
+            )
+        })
+    }
+
+    pub(crate) fn set_state(
+        &mut self,
+        unit: usize,
+        state: &[u8],
+        own: &[(u64, f64)],
+    ) -> Result<UnitInfo, Error> {
         let state = encode_state(state)?;
         let info: UnitInfo = self.request(unit, |unit| {
-            ("state", json!({ "unit": unit, "state": state }))
+            ("state", json!({ "unit": unit, "state": state, "own": own }))
         })?;
         info.validate()?;
         Ok(info)
@@ -888,7 +1014,8 @@ impl ChainEditor {
                 }
                 return Ok(Some(StateEvent {
                     unit: segment.units.start + event.unit,
-                    state: decode_state(&event.state)?,
+                    state: decode_state(&event.settings.state)?,
+                    own: event.settings.own.into(),
                     timing: event.timing,
                 }));
             }

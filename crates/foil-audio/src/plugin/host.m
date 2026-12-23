@@ -7,16 +7,18 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <os/lock.h>
 #include <stdatomic.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 enum {
-    Control = 1, InputPCM = 2, OutputPCM = 3, InputMIDI = 4,
+    Control = 1, InputPCM = 2, OutputPCM = 3, InputMIDI = 4, InputParameters = 5,
     ControlLimit = 64 * 1024 * 1024, StateLimit = ControlLimit / 4 * 3 - 1024, PresetStateLimit = 32 * 1024 * 1024,
     PCMHeader = 28, MIDIHeader = PCMHeader + 4, MIDIEventSize = 7, MIDIEventLimit = 4096,
-    FrameLimit = 65536, ProtocolVersion = 3,
+    ParameterHeader = PCMHeader + 4, ParameterSize = 24, ParameterLimit = 4096,
+    FrameLimit = 65536, ProtocolVersion = 4,
 };
 static const uint64_t ExactFrameLimit = UINT64_C(1) << 53;
 
@@ -180,6 +182,9 @@ typedef struct {
 typedef struct {
     float *planes[2][2];
     float *input[2];
+    // Parameter values for the block being rendered, as read_parameters checked them.
+    const uint8_t *values;
+    uint32_t valueCount;
     double position, rate;
     uint32_t frames;
     BOOL discontinuity;
@@ -294,12 +299,36 @@ static NSData *state_bytes(NSDictionary *state) {
 static void *StateObservation = &StateObservation;
 static void *TreeObservation = &TreeObservation;
 
+// A parameter that the blocks move. Its own value waits in FoilUnit.own.
+typedef struct {
+    uint64_t address;
+    float minimum, maximum;
+} Driven;
+
+static int compare_driven(const void *a, const void *b) {
+    uint64_t first = ((const Driven *)a)->address, second = ((const Driven *)b)->address;
+    return (first > second) - (first < second);
+}
+
+static const Driven *find_driven(NSData *driven, uint64_t address) {
+    Driven key = {.address = address};
+    return driven.length ? bsearch(&key, driven.bytes, driven.length / sizeof(Driven), sizeof(Driven), compare_driven) : NULL;
+}
+
 typedef enum { InstrumentUnused, InstrumentRendering, InstrumentPresets } InstrumentUsage;
 
 @interface FoilUnit : NSObject <NSWindowDelegate>
 @property(nonatomic) AUAudioUnit *audio;
 @property(nonatomic, copy) AURenderBlock render;
 @property(nonatomic, copy) AUScheduleMIDIEventBlock scheduleMIDI;
+@property(nonatomic, copy) AUScheduleParameterBlock scheduleParameter;
+// Sorted Driven records, replaced as a whole while no block is rendering.
+@property(atomic) NSData *driven;
+// Parameters driven until recently. Observers hear of scheduled values a little later.
+@property(atomic) NSData *released;
+@property(nonatomic) NSTimeInterval releasedUntil;
+// What the driven parameters are without the values from the blocks. Main thread only.
+@property(nonatomic) NSMutableDictionary<NSNumber *, NSNumber *> *own;
 @property(nonatomic) BOOL instrument;
 // The render and editor sockets race to claim a previously unused instrument.
 @property(nonatomic) InstrumentUsage instrumentUsage;
@@ -308,6 +337,10 @@ typedef enum { InstrumentUnused, InstrumentRendering, InstrumentPresets } Instru
 @property(nonatomic, weak) FoilEvents *events;
 @property(nonatomic) NSDictionary *factoryState;
 @property(nonatomic) NSDictionary *baseline;
+// Settings differ with every curve, so while blocks move parameters a change must have been
+// reported, or show in a value that no block moves.
+@property(nonatomic) NSDictionary<NSNumber *, NSNumber *> *stillBaseline;
+@property(nonatomic) uint64_t reported;
 @property(nonatomic) AVAudioFormat *format;
 @property(nonatomic) AUAudioFrameCount maxFrames;
 // The native view stays mounted until the instance is retired. Some AUs
@@ -331,6 +364,11 @@ typedef enum { InstrumentUnused, InstrumentRendering, InstrumentPresets } Instru
 - (void)stopObserving;
 - (void)refresh;
 - (NSDictionary *)capture;
+- (NSArray<NSNumber *> *)drive:(NSArray<NSNumber *> *)addresses;
+- (void)replaceDriven:(NSData *)driven;
+- (void)schedule:(const RenderContext *)context;
+- (void)lockRender;
+- (void)unlockRender;
 - (void)closeEditor;
 - (void)showEditor:(NSViewController *)controller;
 - (void)restored;
@@ -371,12 +409,54 @@ static BOOL stepped(AUParameter *parameter) {
     }
 }
 
+static BOOL automatable(AUParameter *parameter) {
+    return writable(parameter) && readable(parameter) && !(parameter.flags & kAudioUnitParameterFlag_NonRealTime) &&
+           isfinite(parameter.minValue) && isfinite(parameter.maxValue);
+}
+
+static void name_groups(AUParameterGroup *group, NSString *path, NSMutableDictionary<NSNumber *, NSString *> *names) {
+    for (AUParameterNode *node in group.children) {
+        if ([node isKindOfClass:AUParameterGroup.class]) {
+            NSString *name = node.displayName ?: @"";
+            name_groups((AUParameterGroup *)node, path.length ? [NSString stringWithFormat:@"%@/%@", path, name] : name, names);
+        } else if (path.length) names[@(((AUParameter *)node).address)] = path;
+    }
+}
+
+static BOOL is_value_list(id object) {
+    if (![object isKindOfClass:NSArray.class]) return NO;
+    for (id pair in object) {
+        uint64_t address;
+        double value;
+        if (![pair isKindOfClass:NSArray.class] || [pair count] != 2 ||
+            !uint_value(pair[0], &address) || !float_value(pair[1], &value)) return NO;
+    }
+    return YES;
+}
+
+static BOOL is_address_list(id object) {
+    if (![object isKindOfClass:NSArray.class]) return NO;
+    uint64_t address;
+    for (id item in object) if (!uint_value(item, &address)) return NO;
+    return YES;
+}
+
+static void set_value(AUAudioUnit *unit, NSNumber *address, NSNumber *value) {
+    AUParameter *parameter = [unit.parameterTree parameterWithAddress:address.unsignedLongLongValue];
+    if (parameter && writable(parameter)) {
+        parameter.value = fminf(parameter.maxValue, fmaxf(parameter.minValue, value.floatValue));
+    }
+}
+
 static NSArray *parameters(AUAudioUnit *unit) {
     NSMutableArray *items = [NSMutableArray array];
+    NSMutableDictionary<NSNumber *, NSString *> *groups = [NSMutableDictionary dictionary];
+    if (unit.parameterTree) name_groups(unit.parameterTree, @"", groups);
     for (AUParameter *parameter in unit.parameterTree.allParameters) {
         if (!isfinite(parameter.minValue) || !isfinite(parameter.maxValue)) continue;
         float value = readable(parameter) ? parameter.value : NAN;
         [items addObject:@{@"address": @(parameter.address), @"name": parameter.displayName ?: @"",
+                           @"group": groups[@(parameter.address)] ?: @"", @"automatable": @(automatable(parameter)),
                            @"unit": parameter.unitName ?: @"", @"unit_id": @(parameter.unit),
                            @"minimum": @(parameter.minValue), @"maximum": @(parameter.maxValue),
                            @"step": stepped(parameter) ? @1 : NSNull.null, @"writable": @(writable(parameter)),
@@ -389,6 +469,83 @@ static NSArray *parameters(AUAudioUnit *unit) {
     AUParameterObserverToken _valueObserver, _automationObserver;
     _Atomic(uint64_t) _changes;
     _Atomic(bool) _treeChanged;
+    os_unfair_lock _rendering;
+}
+
+- (void)lockRender { os_unfair_lock_lock(&_rendering); }
+- (void)unlockRender { os_unfair_lock_unlock(&_rendering); }
+
+- (void)replaceDriven:(NSData *)driven {
+    // The last block that used the previous set has finished once the lock is taken.
+    [self lockRender];
+    self.driven = driven;
+    [self unlockRender];
+}
+
+- (void)schedule:(const RenderContext *)context {
+    NSData *driven = context->valueCount ? self.driven : nil;
+    if (!driven.length) return;
+    AUScheduleParameterBlock schedule = self.scheduleParameter;
+    const uint8_t *value = context->values + ParameterHeader;
+    for (uint32_t i = 0; i < context->valueCount; ++i, value += ParameterSize) {
+        if (OSReadLittleInt32(value, 0) != self.index) continue;
+        const Driven *parameter = find_driven(driven, OSReadLittleInt64(value, 8));
+        if (!parameter) continue;
+        uint64_t bits = OSReadLittleInt64(value, 16);
+        double plain;
+        memcpy(&plain, &bits, sizeof(plain));
+        schedule((AUEventSampleTime)context->position + OSReadLittleInt32(value, 4), 0, parameter->address,
+                 fminf(parameter->maximum, fmaxf(parameter->minimum, (float)plain)));
+    }
+}
+
+// Returns the addresses that cannot be driven. A new one keeps its present value aside; one that
+// is no longer driven takes its own back.
+- (NSArray<NSNumber *> *)drive:(NSArray<NSNumber *> *)addresses {
+    AUParameterTree *tree = self.audio.parameterTree;
+    NSMutableArray *missing = [NSMutableArray array];
+    NSMutableDictionary *own = [NSMutableDictionary dictionary];
+    NSMutableData *driven = [NSMutableData data];
+    for (NSNumber *address in addresses) {
+        AUParameter *parameter = [tree parameterWithAddress:address.unsignedLongLongValue];
+        NSNumber *value = self.own[address];
+        if (parameter && automatable(parameter) && !value) value = @(parameter.value);
+        if (!parameter || !automatable(parameter) || !isfinite(value.floatValue)) {
+            [missing addObject:address];
+            continue;
+        }
+        if (own[address]) continue;
+        own[address] = value;
+        Driven record = {parameter.address, parameter.minValue, parameter.maxValue};
+        [driven appendBytes:&record length:sizeof(record)];
+    }
+    qsort(driven.mutableBytes, driven.length / sizeof(Driven), sizeof(Driven), compare_driven);
+    NSDictionary *released = self.own;
+    self.own = own;
+    self.released = self.driven;
+    self.releasedUntil = NSProcessInfo.processInfo.systemUptime + 0.5;
+    [self replaceDriven:driven];
+    [released enumerateKeysAndObjectsUsingBlock:^(NSNumber *address, NSNumber *value, BOOL *stop __unused) {
+        if (!own[address]) set_value(self.audio, address, value);
+    }];
+    return missing;
+}
+
+- (NSDictionary *)stillValues {
+    if (!self.own.count) return nil;
+    NSMutableDictionary *values = [NSMutableDictionary dictionary];
+    for (AUParameter *parameter in self.audio.parameterTree.allParameters) {
+        NSNumber *address = @(parameter.address);
+        if (readable(parameter) && !self.own[address] && isfinite(parameter.value)) values[address] = @(parameter.value);
+    }
+    return values;
+}
+
+- (void)keepBaseline:(NSDictionary *)state {
+    self.baseline = state;
+    self.stillBaseline = [self stillValues];
+    self.reported = atomic_load_explicit(&_changes, memory_order_relaxed);
+    self.dirty = NO;
 }
 
 - (void)detachTree {
@@ -401,10 +558,13 @@ static NSArray *parameters(AUAudioUnit *unit) {
     [self detachTree];
     self.tree = self.audio.parameterTree;
     _Atomic(uint64_t) *changes = &_changes;
-    _valueObserver = [self.tree tokenByAddingParameterObserver:^(AUParameterAddress address __unused, AUValue value __unused) {
-        atomic_fetch_add_explicit(changes, 1, memory_order_relaxed);
-    }];
     __weak FoilUnit *weak = self;
+    // A driven parameter only follows its curve.
+    _valueObserver = [self.tree tokenByAddingParameterObserver:^(AUParameterAddress address, AUValue value __unused) {
+        if (!find_driven(weak.driven, address) && !find_driven(weak.released, address)) {
+            atomic_fetch_add_explicit(changes, 1, memory_order_relaxed);
+        }
+    }];
     _automationObserver = [self.tree tokenByAddingParameterAutomationObserver:^(NSInteger count, const AUParameterAutomationEvent *events) {
         for (NSInteger i = 0; i < count; ++i) {
             AUParameterAutomationEvent event = events[i];
@@ -413,7 +573,9 @@ static NSArray *parameters(AUAudioUnit *unit) {
                 FoilUnit *unit = weak;
                 if (!unit.timer) return;
                 NSNumber *address = @(event.address);
-                if (event.eventType == AUParameterAutomationEventTypeTouch) [unit.touches addObject:address];
+                if (event.eventType == AUParameterAutomationEventTypeTouch) {
+                    if (!find_driven(unit.driven, event.address)) [unit.touches addObject:address];
+                }
                 else if (event.eventType == AUParameterAutomationEventTypeRelease) {
                     [unit.touches removeObject:address];
                     if (!unit.touches.count) unit.snapshotError = [unit capture];
@@ -458,8 +620,15 @@ static NSArray *parameters(AUAudioUnit *unit) {
         [self attachTree];
         atomic_fetch_add_explicit(&_changes, 1, memory_order_relaxed);
     }
+    if (self.panel.isVisible) for (NSNumber *address in self.own) {
+        AUParameter *parameter = self.sliders[address] ? [self.tree parameterWithAddress:address.unsignedLongLongValue] : nil;
+        if (!parameter) continue;
+        self.sliders[address].floatValue = parameter.value;
+        self.labels[address].stringValue = [parameter stringFromValue:NULL] ?: @"";
+    }
     uint64_t change = atomic_load_explicit(&_changes, memory_order_relaxed);
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (self.released && now >= self.releasedUntil) self.released = nil;
     if (change != self.seen) {
         self.seen = change;
         self.lastChange = now;
@@ -477,7 +646,9 @@ static NSArray *parameters(AUAudioUnit *unit) {
 - (NSDictionary *)capture {
     if (!self.timer && !self.snapshotError) return nil;
     NSDictionary *state = self.audio.fullStateForDocument;
-    if ([state isEqual:self.baseline] || (!state && !self.baseline && !self.dirty)) {
+    BOOL unreported = self.own.count && atomic_load_explicit(&_changes, memory_order_relaxed) == self.reported &&
+                      [[self stillValues] isEqual:self.stillBaseline];
+    if (unreported || [state isEqual:self.baseline] || (!state && !self.baseline && !self.dirty)) {
         self.dirty = NO;
         return nil;
     }
@@ -489,18 +660,20 @@ static NSArray *parameters(AUAudioUnit *unit) {
         if (events.items.count >= 256 || bytes.length > StateLimit - events.bytes) {
             return unit_failure(@"Audio Unit editor events are waiting for the project to apply them", self.index);
         }
-        [events.items addObject:@{@"unit": @(self.index), @"state": bytes, @"timing": info}];
+        NSMutableArray *own = [NSMutableArray array];
+        for (NSNumber *address in [self.own.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+            [own addObject:@[address, self.own[address]]];
+        }
+        [events.items addObject:@{@"unit": @(self.index), @"state": bytes, @"own": own, @"timing": info}];
         events.bytes += bytes.length;
     }
-    self.baseline = read_state_bytes(bytes);
-    self.dirty = NO;
+    [self keepBaseline:read_state_bytes(bytes)];
     return nil;
 }
 
 - (void)restored {
-    self.baseline = read_state_bytes(state_bytes(self.audio.fullStateForDocument));
-    self.seen = atomic_load_explicit(&_changes, memory_order_relaxed);
-    self.dirty = NO;
+    [self keepBaseline:read_state_bytes(state_bytes(self.audio.fullStateForDocument))];
+    self.seen = self.reported;
     self.snapshotError = nil;
 }
 
@@ -533,7 +706,7 @@ static NSArray *parameters(AUAudioUnit *unit) {
     float value = sender.floatValue;
     if (stepped(parameter)) value = parameter.minValue + roundf(value - parameter.minValue);
     parameter.value = fminf(parameter.maxValue, fmaxf(parameter.minValue, value));
-    atomic_fetch_add_explicit(&_changes, 1, memory_order_relaxed);
+    if (!find_driven(self.driven, sender.address)) atomic_fetch_add_explicit(&_changes, 1, memory_order_relaxed);
 }
 
 - (NSViewController *)genericEditor {
@@ -661,14 +834,16 @@ static NSDictionary *configure_busses(FoilUnit *unit, AUAudioUnitBusArray *busse
 }
 
 static NSDictionary *configure(FoilUnit *unit, AVAudioFormat *format, uint32_t maxFrames,
-                               BOOL offline, NSString *encoded, RenderContext *context) {
+                               BOOL offline, NSDictionary *spec, RenderContext *context) {
     AUAudioUnit *audio = unit.audio;
+    NSString *encoded = spec[@"state"];
     unit.factoryState = read_state_bytes(state_bytes(audio.fullStateForDocument));
     if (encoded.length) {
         NSDictionary *state = state_dictionary(encoded);
         if (!state) return unit_failure(@"Invalid binary Audio Unit document state", unit.index);
         audio.fullStateForDocument = state;
     }
+    for (NSArray *pair in spec[@"own"]) set_value(audio, pair[0], pair[1]);
     AUAudioUnitBusArray *inputs = audio.inputBusses, *outputs = audio.outputBusses;
     if (unit.instrument) {
         NSString *problem = instrument_bus_problem(inputs, outputs);
@@ -683,6 +858,7 @@ static NSDictionary *configure(FoilUnit *unit, AVAudioFormat *format, uint32_t m
     audio.maximumFramesToRender = maxFrames;
     audio.renderingOffline = offline;
     install_context(audio, context);
+    unit.scheduleParameter = audio.scheduleParameterBlock;
     NSError *error = nil;
     if (![audio allocateRenderResourcesAndReturnError:&error]) {
         return plugin_error(error, @"Could not allocate stereo Audio Unit render resources", unit.index);
@@ -707,7 +883,8 @@ static FoilUnit *instantiate(id spec, NSUInteger index, FoilEvents *events, NSDi
     AudioComponentDescription description;
     uint64_t version;
     if (![spec isKindOfClass:NSDictionary.class] || !read_description(spec[@"description"], &description) ||
-        !uint_value(spec[@"version"], &version) || version > UINT32_MAX || ![spec[@"state"] isKindOfClass:NSString.class]) {
+        !uint_value(spec[@"version"], &version) || version > UINT32_MAX || ![spec[@"state"] isKindOfClass:NSString.class] ||
+        !is_value_list(spec[@"own"]) || !is_address_list(spec[@"driven"])) {
         *error = unit_failure(@"Invalid Audio Unit description, version, or state", index);
         return nil;
     }
@@ -801,6 +978,24 @@ static BOOL read_midi_count(const uint8_t *bytes, uint32_t length, uint32_t fram
     return YES;
 }
 
+// Checks the values for the block that follows them. Offsets do not decrease.
+static BOOL read_parameters(const uint8_t *bytes, uint32_t length, NSUInteger units, uint32_t *count) {
+    if (length < ParameterHeader) return NO;
+    uint32_t size = OSReadLittleInt32(bytes, PCMHeader), frames = OSReadLittleInt32(bytes, 24), previous = 0;
+    if (!size || size > ParameterLimit * units || length != ParameterHeader + ParameterSize * size) return NO;
+    const uint8_t *value = bytes + ParameterHeader;
+    for (uint32_t i = 0; i < size; ++i, value += ParameterSize) {
+        uint32_t offset = OSReadLittleInt32(value, 4);
+        uint64_t bits = OSReadLittleInt64(value, 16);
+        double plain;
+        memcpy(&plain, &bits, sizeof(plain));
+        if (OSReadLittleInt32(value, 0) >= units || offset < previous || offset >= frames || !isfinite(plain)) return NO;
+        previous = offset;
+    }
+    *count = size;
+    return YES;
+}
+
 static BOOL claim_instrument(FoilUnit *unit, InstrumentUsage usage) {
     @synchronized (unit) {
         if (unit.instrumentUsage == InstrumentUnused) unit.instrumentUsage = usage;
@@ -843,7 +1038,10 @@ static NSDictionary *render_pcm(NSArray<FoilUnit *> *units, AURenderPullInputBlo
         }
         StereoBuffers buffers = {2, {{1, length, context->planes[output][0]}, {1, length, context->planes[output][1]}}};
         AudioUnitRenderActionFlags flags = 0;
+        [unit lockRender];
+        [unit schedule:context];
         AUAudioUnitStatus status = unit.render(&flags, &stamp, frames, 0, (AudioBufferList *)&buffers, pull);
+        [unit unlockRender];
         if (status != noErr) {
             return failure(authorization_status(status) ? @"authorization" : @"unit",
                            [NSString stringWithFormat:@"%@: Audio Unit render status %d at frame %llu", unit.name, status, firstFrame], @(unit.index));
@@ -965,7 +1163,8 @@ static id edit_unit(NSString *op, NSDictionary *args, FoilUnit *unit, NSDictiona
             return [bytes base64EncodedStringWithOptions:0];
         }
         NSDictionary *state = [encoded isKindOfClass:NSString.class] && ![encoded length] ? unit.factoryState : state_dictionary(encoded);
-        if (!state) {
+        id values = args[@"own"] ?: @[];
+        if (!state || !is_value_list(values)) {
             *error = unit_failure(@"Invalid or unavailable Audio Unit document state", unit.index);
             return nil;
         }
@@ -979,17 +1178,37 @@ static id edit_unit(NSString *op, NSDictionary *args, FoilUnit *unit, NSDictiona
                 }
             }
         }
-        NSDictionary *prior = read_state_bytes(state_bytes(unit.audio.fullStateForDocument));
+        NSDictionary *prior = read_state_bytes(state_bytes(unit.audio.fullStateForDocument)), *priorOwn = unit.own;
+        NSArray<NSNumber *> *driven = unit.own.allKeys;
+        [unit replaceDriven:nil];
         unit.audio.fullStateForDocument = state;
         NSDictionary *info = timing(unit.audio);
         if (!info || !render_format_matches(unit)) {
             unit.audio.fullStateForDocument = prior;
+            unit.own = [priorOwn mutableCopy];
+            [unit drive:driven];
             [unit restored];
             *error = unit_failure(@"Audio Unit state changed the negotiated render format or timing", unit.index);
             return nil;
         }
+        unit.own = [NSMutableDictionary dictionary];
+        for (NSArray *pair in values) {
+            if (priorOwn[pair[0]]) unit.own[pair[0]] = pair[1];
+            else set_value(unit.audio, pair[0], pair[1]);
+        }
+        [unit drive:driven];
         if (unit.timer) [unit restored];
         return info;
+    }
+    if ([op isEqualToString:@"automation"]) {
+        if (!is_address_list(args[@"addresses"])) {
+            *error = unit_failure(@"Invalid Audio Unit parameter addresses", unit.index);
+            return nil;
+        }
+        if ((*error = [unit capture])) return nil;
+        NSArray *missing = [unit drive:args[@"addresses"]];
+        if (unit.timer) [unit restored];
+        return missing;
     }
     return nil;
 }
@@ -1077,7 +1296,8 @@ static void serve_editor(int fd, NSArray<FoilUnit *> *units, FoilEvents *events)
                 }
             }
             if (event) {
-                result = @{@"unit": event[@"unit"], @"state": [event[@"state"] base64EncodedStringWithOptions:0], @"timing": event[@"timing"]};
+                result = @{@"unit": event[@"unit"], @"state": [event[@"state"] base64EncodedStringWithOptions:0],
+                           @"own": event[@"own"], @"timing": event[@"timing"]};
             } else {
                 for (FoilUnit *unit in units) if ((error = unit.snapshotError)) break;
             }
@@ -1118,7 +1338,7 @@ static void serve_editor(int fd, NSArray<FoilUnit *> *units, FoilEvents *events)
                 if (units.count != 1 || !unit.instrument || !claim_instrument(unit, InstrumentPresets)) {
                     error = unit_failure(@"Factory presets require a single Audio Unit instrument that has not started rendering", unit.index);
                 } else dispatch_sync(dispatch_get_main_queue(), ^{ result = edit_unit(op, args, unit, &error); });
-            } else if ([op isEqualToString:@"parameter"] || [op isEqualToString:@"state"]) {
+            } else if ([op isEqualToString:@"parameter"] || [op isEqualToString:@"state"] || [op isEqualToString:@"automation"]) {
                 dispatch_sync(dispatch_get_main_queue(), ^{ result = edit_unit(op, args, unit, &error); });
             } else error = failure(@"request", @"Unexpected Audio Unit editor operation", nil);
         } else error = failure(@"request", @"Unknown Audio Unit slot", nil);
@@ -1150,7 +1370,7 @@ static void serve(int fd, int editor) {
     RenderContext context = {0};
     AURenderPullInputBlock pull = make_pull(&context);
     uint32_t capacity = 0, bufferLength = 0;
-    uint8_t *pcm = NULL;
+    uint8_t *pcm = NULL, *values = NULL;
     float *planar = NULL;
     BOOL prepared = NO, generationKnown = NO, sequenceKnown = NO, configured = NO;
     BOOL instrument = NO, instrumentStarted = NO;
@@ -1160,8 +1380,15 @@ static void serve(int fd, int editor) {
         uint8_t kind;
         uint32_t length;
         if (!receive_header(fd, &kind, &length)) break;
+        context.valueCount = 0;
+        if (kind == InputParameters) {
+            if (!prepared || length > ParameterHeader + ParameterSize * ParameterLimit * units.count || !transfer(fd, values, length, NO) ||
+                !read_parameters(values, length, units.count, &context.valueCount) ||
+                !receive_header(fd, &kind, &length) || (kind != InputPCM && kind != InputMIDI)) break;
+        }
         if (kind == InputPCM || kind == InputMIDI) {
             if (!prepared || length < PCMHeader || length > bufferLength || !transfer(fd, pcm, length, NO)) break;
+            if (context.valueCount && memcmp(pcm, values, PCMHeader)) break;
             uint64_t nextGeneration = OSReadLittleInt64(pcm, 0), nextSequence = OSReadLittleInt64(pcm, 8);
             uint64_t firstFrame = OSReadLittleInt64(pcm, 16);
             uint32_t frames = OSReadLittleInt32(pcm, 24);
@@ -1230,7 +1457,9 @@ static void serve(int fd, int editor) {
                     if (instrument) bufferLength = MAX(bufferLength, MIDIHeader + MIDIEventSize * MIDIEventLimit);
                     pcm = malloc(bufferLength);
                     planar = calloc(planes * capacity, sizeof(float));
-                    if (!pcm || !planar) error = failure(@"request", @"Could not allocate Audio Unit render buffers", nil);
+                    values = malloc(ParameterHeader + ParameterSize * ParameterLimit * [specs count]);
+                    context.values = values;
+                    if (!pcm || !planar || !values) error = failure(@"request", @"Could not allocate Audio Unit render buffers", nil);
                     else for (unsigned i = 0; i < planes; ++i) context.planes[i / 2][i % 2] = planar + i * capacity;
                 }
                 context.rate = (double)rate;
@@ -1246,8 +1475,11 @@ static void serve(int fd, int editor) {
                     if (!unit) { error = validation; break; }
                     [units addObject:unit];
                     dispatch_sync(dispatch_get_main_queue(), ^{
-                        error = configure(unit, format, (uint32_t)maxFrames, [config[@"offline"] boolValue], spec[@"state"], renderContext);
-                        if (!error) [infos addObject:timing(unit.audio)];
+                        error = configure(unit, format, (uint32_t)maxFrames, [config[@"offline"] boolValue], spec, renderContext);
+                        if (error) return;
+                        NSMutableDictionary *info = [timing(unit.audio) mutableCopy];
+                        info[@"missing"] = [unit drive:spec[@"driven"]];
+                        [infos addObject:info];
                     });
                 }
                 if (!error) {
@@ -1276,6 +1508,7 @@ static void serve(int fd, int editor) {
     close(editor);
     release_units(units);
     free(pcm);
+    free(values);
     free(planar);
 }
 

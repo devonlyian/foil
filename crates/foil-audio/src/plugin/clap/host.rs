@@ -22,8 +22,8 @@ use winit::{
 
 use super::{
     super::{
-        Block, ChainConfig, InstrumentEvent, Transport, UnitInfo, decode_state, encode_state,
-        loopback,
+        Block, ChainConfig, InstrumentEvent, ParameterEvent, SettingsWire, Transport, UnitInfo,
+        decode_state, encode_state, loopback,
         process::PROTOCOL_VERSION,
         protocol::{
             MAX_MIDI_EVENTS,
@@ -239,6 +239,7 @@ struct Chain {
     generation: Option<u64>,
     sequence: Option<u64>,
     bytes: Vec<u8>,
+    parameters: Vec<ParameterEvent>,
     notes: Vec<InstrumentEvent>,
     signal: [Vec<f32>; 2],
     failed: Option<Failure>,
@@ -264,7 +265,7 @@ impl Chain {
         let edits = Arc::<Edits>::default();
         let prepared = (|| {
             for (index, spec) in units.into_iter().enumerate() {
-                let state = decode_state(&spec.state)
+                let state = decode_state(&spec.settings.state)
                     .map_err(|_| Failure::unit(index, "couldn’t restore its saved settings"))?;
                 let (owner, audio_thread) = (main.clone(), Arc::clone(audio_thread));
                 let edits = Arc::clone(&edits);
@@ -286,6 +287,8 @@ impl Chain {
             }
         };
         let frames = config.max_frames as usize;
+        let capacity = server::block_capacity(config.max_frames, instrument)
+            .max(server::parameter_capacity(renderers.len()));
         let chain = Self {
             renderers,
             config,
@@ -293,7 +296,8 @@ impl Chain {
             transport: None,
             generation: None,
             sequence: None,
-            bytes: vec![0; server::block_capacity(config.max_frames, instrument)],
+            bytes: vec![0; capacity],
+            parameters: Vec::new(),
             notes: Vec::with_capacity(MAX_MIDI_EVENTS),
             signal: std::array::from_fn(|_| vec![0.; frames]),
             failed: None,
@@ -329,14 +333,29 @@ impl Chain {
     fn render(
         &mut self,
         pcm: &Stream,
-        kind: Kind,
-        length: usize,
+        mut kind: Kind,
+        mut length: usize,
         main: &MainThread,
     ) -> io::Result<()> {
         let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        let mut announced = None;
+        self.parameters.clear();
+        if kind == Kind::Parameters {
+            let bytes = self.bytes.get_mut(..length).ok_or_else(invalid)?;
+            server::read(pcm, bytes)?;
+            let block = server::block(bytes).ok_or_else(invalid)?;
+            if !server::parameters(bytes, block, self.renderers.len(), &mut self.parameters) {
+                return Err(invalid());
+            }
+            announced = Some(block);
+            (kind, length) = server::header(pcm, None, || {})?;
+        }
         let bytes = self.bytes.get_mut(..length).ok_or_else(invalid)?;
         server::read(pcm, bytes)?;
         let block = server::block(bytes).ok_or_else(invalid)?;
+        if announced.is_some_and(|announced| announced != block) {
+            return Err(invalid());
+        }
         let in_order = block.frames != 0
             && block.frames <= self.config.max_frames
             && self
@@ -370,7 +389,13 @@ impl Chain {
             return Err(error);
         }
         self.renderers.iter_mut().try_for_each(|renderer| {
-            renderer.process(block, self.transport, &self.notes, &mut self.signal)
+            renderer.process(
+                block,
+                self.transport,
+                &self.parameters,
+                &self.notes,
+                &mut self.signal,
+            )
         })
     }
 }
@@ -489,8 +514,12 @@ struct EditorArgs {
     unit: usize,
     action: Option<String>,
     state: Option<String>,
+    #[serde(default)]
+    own: Vec<(u64, f64)>,
     address: Option<u64>,
     value: Option<f64>,
+    #[serde(default)]
+    addresses: Vec<u64>,
 }
 
 fn serve_editor(editor: &Stream, units: &[Arc<Signals>], main: &MainThread) {
@@ -538,9 +567,7 @@ fn edit(
                     unit.capture()?;
                     unit.set_value(address, value)
                 })??;
-                if !wait_until(|| signals.value_applied(ticket)) {
-                    return Err(Failure::unit(index, "didn’t apply the value in time"));
-                }
+                applied(signals, index, ticket)?;
                 settle(signals);
                 main.call(move |host, _| {
                     let unit = host.unit(index)?;
@@ -562,8 +589,8 @@ fn edit(
             Some(state) => {
                 let state = decode_state(&state)
                     .map_err(|_| Failure::unit(index, "couldn’t restore its saved settings"))?;
-                signals.report_delay(true);
-                let restored = main.call(move |host, _| {
+                let own = args.own;
+                let paused = main.call(move |host, _| {
                     let unit = host.unit(index)?;
                     unit.capture()?;
                     if unit.signals.edits.contains(index) {
@@ -572,12 +599,19 @@ fn edit(
                             "has changes the project must apply before restoring its settings",
                         ));
                     }
-                    unit.restore(&state)?;
-                    unit.observed()
-                });
+                    (!unit.own.is_empty()).then(|| unit.pause()).transpose()
+                })??;
+                if let Some(ticket) = paused {
+                    applied(signals, index, ticket)?;
+                }
+                signals.report_delay(true);
+                let restored = main
+                    .call(move |host, _| host.unit(index)?.restore(&state, &own))
+                    .flatten()
+                    .and_then(|ticket| applied(signals, index, ticket));
                 settle(signals);
                 signals.report_delay(false);
-                restored??;
+                restored?;
                 main.call(move |host, _| {
                     let unit = host.unit(index)?;
                     unit.observed()?;
@@ -585,6 +619,17 @@ fn edit(
                 })?
             }
         },
+        ("automation", None) => {
+            let (missing, ticket) = main.call(move |host, _| {
+                let unit = host.unit(index)?;
+                unit.capture()?;
+                unit.drive(&args.addresses)
+            })??;
+            applied(signals, index, ticket)?;
+            settle(signals);
+            main.call(move |host, _| host.unit(index)?.observed())??;
+            Ok(json!(missing))
+        }
         ("editor", Some("open")) => {
             let ticket = signals.panel().begin();
             if let Some(ticket) = ticket {
@@ -623,10 +668,32 @@ fn edit(
             };
             let state = encode_state(&edit.state)
                 .map_err(|_| Failure::unit(edit.unit, "couldn’t save its settings"))?;
-            Ok(json!({ "unit": edit.unit, "state": state, "timing": edit.timing }))
+            let settings = SettingsWire {
+                state,
+                own: edit.own,
+            };
+            Ok(json!(StateEventReply {
+                unit: edit.unit,
+                settings,
+                timing: edit.timing,
+            }))
         }
         _ => Err(Failure::request("unexpected editor operation")),
     }
+}
+
+#[derive(Serialize)]
+struct StateEventReply {
+    unit: usize,
+    #[serde(flatten)]
+    settings: SettingsWire,
+    timing: UnitInfo,
+}
+
+fn applied(signals: &Signals, index: usize, ticket: u64) -> Result<(), Failure> {
+    wait_until(|| signals.value_applied(ticket))
+        .then_some(())
+        .ok_or_else(|| Failure::unit(index, "didn’t apply the value in time"))
 }
 
 /// Lets the audio thread finish a restart that a change caused, so that its latency is current.

@@ -439,10 +439,9 @@ impl FoilApp {
             };
             if event.revision != revision {
                 if let Some(flush) = &mut flush
-                    && self
-                        .session
-                        .plugin_state(event.device)
-                        .is_some_and(|unit| unit.state() != &event.state)
+                    && self.session.plugin_state(event.device).is_some_and(|unit| {
+                        (unit.state(), unit.own()) != (&event.state, &event.own)
+                    })
                 {
                     flush.result = Some(Err(m::FLUSH_STALE.into()));
                     if let Some(audio) = &mut self.audio
@@ -457,7 +456,7 @@ impl FoilApp {
                 channel: channel.id(),
                 device: event.device,
                 state: event.state,
-                own: Arc::default(),
+                own: event.own,
                 version: event.version,
             };
             if !self.apply_plugin_state(

@@ -1,11 +1,12 @@
 use std::{
     io::{self, IoSlice, Write},
+    ops::Range,
     time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::{Block, Error, InstrumentEvent, MAX_CONTROL_BYTES, stream::Stream};
+use super::{Block, Error, InstrumentEvent, MAX_CONTROL_BYTES, ParameterEvent, stream::Stream};
 use crate::MidiMessage;
 
 pub(super) const TIMEOUT: Duration = Duration::from_secs(10);
@@ -13,11 +14,16 @@ const CONTROL: u8 = 1;
 const INPUT_PCM: u8 = 2;
 const OUTPUT_PCM: u8 = 3;
 const INPUT_MIDI: u8 = 4;
+const INPUT_PARAMETERS: u8 = 5;
 const PCM_HEADER: usize = 28;
 const MIDI_HEADER: usize = PCM_HEADER + 4;
 const MIDI_EVENT_BYTES: usize = 7;
+const PARAMETER_HEADER: usize = PCM_HEADER + 4;
+const PARAMETER_BYTES: usize = 24;
 pub(super) const MAX_MIDI_EVENTS: usize = 4096;
 pub(super) const MAX_MIDI_BYTES: usize = midi_len(MAX_MIDI_EVENTS);
+/// How many values one plug-in can receive in a block.
+pub(super) const MAX_PARAMETER_EVENTS: usize = 4096;
 
 #[derive(Serialize)]
 pub(super) struct Request<P> {
@@ -140,42 +146,66 @@ pub(super) fn write_pcm(bytes: &mut [u8], block: Block, input: &[f32]) {
     }
 }
 
-pub(super) fn write_midi<'a>(
-    buffer: &'a mut [u8],
-    block: Block,
-    events: &[InstrumentEvent],
-) -> Result<&'a [u8], Error> {
+pub(super) fn validate_midi(block: Block, events: &[InstrumentEvent]) -> Result<(), Error> {
     if events.len() > MAX_MIDI_EVENTS {
         return Err(Error::Invalid(
             "a plug-in block allows at most 4096 MIDI events",
         ));
     }
-    let bytes = &mut buffer[..midi_len(events.len())];
     let mut previous = 0;
+    for event in events {
+        if event.offset >= block.frames || event.offset < previous {
+            return Err(Error::Invalid("invalid plug-in MIDI event offset"));
+        }
+        if MidiMessage::from_bytes(&event.message.bytes()).is_none() {
+            return Err(Error::Invalid("invalid plug-in MIDI event message"));
+        }
+        previous = event.offset;
+    }
+    Ok(())
+}
+
+pub(super) fn write_midi<'a>(
+    buffer: &'a mut [u8],
+    block: Block,
+    events: &[InstrumentEvent],
+) -> &'a [u8] {
+    let bytes = &mut buffer[..midi_len(events.len())];
     for (record, event) in bytes[MIDI_HEADER..]
         .as_chunks_mut::<MIDI_EVENT_BYTES>()
         .0
         .iter_mut()
         .zip(events)
     {
-        if event.offset >= block.frames || event.offset < previous {
-            return Err(Error::Invalid("invalid plug-in MIDI event offset"));
-        }
-        let message = [
-            event.message.status,
-            event.message.data1,
-            event.message.data2,
-        ];
-        if MidiMessage::from_bytes(&message).is_none() {
-            return Err(Error::Invalid("invalid plug-in MIDI event message"));
-        }
         record[..4].copy_from_slice(&event.offset.to_le_bytes());
-        record[4..].copy_from_slice(&message);
-        previous = event.offset;
+        record[4..].copy_from_slice(&event.message.bytes());
     }
     write_block(bytes, block);
     bytes[PCM_HEADER..MIDI_HEADER].copy_from_slice(&(events.len() as u32).to_le_bytes());
-    Ok(bytes)
+    bytes
+}
+
+/// Replaces `bytes` with the values for `units`, which the host counts from zero. Returns whether
+/// there are any: a block without values sends no frame.
+pub(super) fn write_parameters(
+    bytes: &mut Vec<u8>,
+    block: Block,
+    units: Range<usize>,
+    events: &[ParameterEvent],
+) -> bool {
+    bytes.clear();
+    bytes.resize(PARAMETER_HEADER, 0);
+    let mut count = 0_u32;
+    for event in events.iter().filter(|event| units.contains(&event.unit)) {
+        bytes.extend_from_slice(&((event.unit - units.start) as u32).to_le_bytes());
+        bytes.extend_from_slice(&event.offset.to_le_bytes());
+        bytes.extend_from_slice(&event.address.to_le_bytes());
+        bytes.extend_from_slice(&event.value.to_le_bytes());
+        count += 1;
+    }
+    write_block(bytes, block);
+    bytes[PCM_HEADER..PARAMETER_HEADER].copy_from_slice(&count.to_le_bytes());
+    count != 0
 }
 
 pub(super) fn read_pcm(bytes: &[u8], block: Block, output: &mut [f32]) -> Result<(), Error> {
@@ -278,6 +308,10 @@ impl<'a> Wire<'a> {
         self.send(INPUT_MIDI, bytes)
     }
 
+    pub fn send_parameters(&self, bytes: &[u8]) -> io::Result<()> {
+        self.send(INPUT_PARAMETERS, bytes)
+    }
+
     pub fn incoming(&self, pcm_capacity: usize) -> Result<Incoming, Error> {
         let mut length = [0; 4];
         self.read(&mut length)?;
@@ -308,6 +342,7 @@ pub(super) mod server {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Kind {
         Control,
+        Parameters,
         Pcm,
         Midi,
         Output,
@@ -353,6 +388,7 @@ pub(super) mod server {
         let length = u32::from_le_bytes([a, b, c, d]) as usize;
         let kind = match kind {
             CONTROL => Kind::Control,
+            INPUT_PARAMETERS => Kind::Parameters,
             INPUT_PCM => Kind::Pcm,
             INPUT_MIDI => Kind::Midi,
             _ => return Err(invalid()),
@@ -376,6 +412,7 @@ pub(super) mod server {
     pub fn send(stream: &Stream, kind: Kind, bytes: &[u8]) -> io::Result<()> {
         let kind = match kind {
             Kind::Control => CONTROL,
+            Kind::Parameters => INPUT_PARAMETERS,
             Kind::Pcm => INPUT_PCM,
             Kind::Midi => INPUT_MIDI,
             Kind::Output => OUTPUT_PCM,
@@ -460,6 +497,43 @@ pub(super) mod server {
         length
     }
 
+    pub const fn parameter_capacity(units: usize) -> usize {
+        PARAMETER_HEADER + units * MAX_PARAMETER_EVENTS * PARAMETER_BYTES
+    }
+
+    /// Reads the values for the block that follows, in time order.
+    pub fn parameters(
+        bytes: &[u8],
+        block: Block,
+        units: usize,
+        events: &mut Vec<ParameterEvent>,
+    ) -> bool {
+        events.clear();
+        let records = bytes.get(PARAMETER_HEADER..).unwrap_or_default();
+        let (records, []) = records.as_chunks::<PARAMETER_BYTES>() else {
+            return false;
+        };
+        let count = bytes.get(PCM_HEADER..).and_then(<[u8]>::first_chunk);
+        if records.is_empty()
+            || count.map(|count| u32::from_le_bytes(*count) as usize) != Some(records.len())
+        {
+            return false;
+        }
+        let mut previous = 0;
+        for record in records {
+            let field =
+                |at: usize| u64::from_le_bytes(*record[at..].first_chunk().expect("24 bytes"));
+            let (unit, offset) = (field(0) as u32 as usize, (field(0) >> 32) as u32);
+            let value = f64::from_bits(field(16));
+            if unit >= units || offset < previous || offset >= block.frames || !value.is_finite() {
+                return false;
+            }
+            events.push(ParameterEvent::new(unit, offset, field(8), value));
+            previous = offset;
+        }
+        true
+    }
+
     pub fn notes(bytes: &[u8], block: Block, notes: &mut Vec<InstrumentEvent>) -> bool {
         notes.clear();
         let Some(count) = bytes.get(PCM_HEADER..).and_then(<[u8]>::first_chunk) else {
@@ -536,7 +610,7 @@ mod tests {
             frames: 256,
         };
         let mut bytes = vec![0; MAX_MIDI_BYTES];
-        let empty = write_midi(&mut bytes, block, &[]).unwrap();
+        let empty = write_midi(&mut bytes, block, &[]);
         assert_eq!(empty.len(), 32);
         assert_eq!(&empty[28..], &[0; 4]);
 
@@ -547,7 +621,7 @@ mod tests {
         ];
         let (sender, receiver) = pair();
         Wire::new(&sender)
-            .send_midi(write_midi(&mut bytes, block, &events).unwrap())
+            .send_midi(write_midi(&mut bytes, block, &events))
             .unwrap();
 
         let mut frame = [0; 5 + 32 + 3 * 7];
@@ -566,6 +640,52 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn parameter_frames_name_the_units_of_one_host_and_reject_damage() {
+        let block = Block {
+            generation: 9,
+            sequence: 3,
+            first_frame: 128,
+            frames: 256,
+        };
+        let events = [
+            ParameterEvent::new(0, 0, 1, 0.5),
+            ParameterEvent::new(2, 7, u64::MAX, -1.5),
+            ParameterEvent::new(1, 7, 2, 3.),
+            ParameterEvent::new(2, 255, 4, 0.),
+        ];
+        let mut bytes = Vec::new();
+        assert!(!write_parameters(&mut bytes, block, 3..4, &events));
+        assert!(write_parameters(&mut bytes, block, 1..3, &events));
+        assert_eq!(bytes.len(), 32 + 3 * 24);
+        let mut read = Vec::new();
+        assert!(server::parameters(&bytes, block, 2, &mut read));
+        let local = events[1..].iter().map(|event| ParameterEvent {
+            unit: event.unit - 1,
+            ..*event
+        });
+        assert_eq!(read, local.collect::<Vec<_>>());
+        assert_eq!(server::block(&bytes), Some(block));
+
+        let damage = |at: usize, value: &[u8]| {
+            let mut bytes = bytes.clone();
+            bytes[at..at + value.len()].copy_from_slice(value);
+            bytes
+        };
+        for damaged in [
+            bytes[..bytes.len() - 1].to_vec(),
+            bytes[..32].to_vec(),
+            damage(28, &2_u32.to_le_bytes()),
+            damage(32, &2_u32.to_le_bytes()),
+            damage(36, &8_u32.to_le_bytes()),
+            damage(32 + 2 * 24 + 4, &256_u32.to_le_bytes()),
+            damage(48, &f64::NAN.to_le_bytes()),
+        ] {
+            assert!(!server::parameters(&damaged, block, 2, &mut read));
+        }
+    }
+
     #[test]
     fn au_instrument_midi_rejects_over_limit_and_malformed_events() {
         let block = Block {
@@ -578,12 +698,13 @@ mod tests {
         let first = midi_event(0, [0x90, 60, 100]);
         let last = midi_event(1, [0x8f, 60, 0]);
         let mut events = vec![last; 4097];
-        let written = write_midi(&mut bytes, block, &events[..4096]).unwrap();
+        validate_midi(block, &events[..4096]).unwrap();
+        let written = write_midi(&mut bytes, block, &events[..4096]);
         assert_eq!(written.len(), 32 + 7 * 4096);
         assert_eq!(&written[28..32], &4096_u32.to_le_bytes());
         assert_eq!(&written[written.len() - 7..], &[1, 0, 0, 0, 0x8f, 60, 0]);
         assert!(matches!(
-            write_midi(&mut bytes, block, &events),
+            validate_midi(block, &events),
             Err(Error::Invalid(_))
         ));
 
@@ -598,7 +719,7 @@ mod tests {
             events[0] = one;
             events[1] = two;
             assert!(matches!(
-                write_midi(&mut bytes, block, &events),
+                validate_midi(block, &events),
                 Err(Error::Invalid(_))
             ));
         }

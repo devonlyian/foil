@@ -6,16 +6,20 @@ use std::{
     collections::HashSet,
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, SystemTime},
 };
 
 use foil_project::session::routing::PluginKey;
+use foil_registry::plugins::{self, BundleScan, PluginCache, PluginRecord};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Cancellation, Error,
+    Cancellation, Error, PluginInfo,
     process::{Connection, HostKind},
 };
 use crate::EffectFailureKind;
@@ -26,6 +30,7 @@ mod host;
 mod unit;
 
 const MAX_DEPTH: usize = 8;
+const MAX_WORKERS: usize = 4;
 const MAX_PLUGINS: usize = 1024;
 const MAX_TEXT: usize = 200;
 const MAX_VERSION_BYTES: usize = 255;
@@ -55,51 +60,40 @@ struct HostScan {
     path: String,
 }
 
-/// What a file says about one of its plug-ins. Nothing here is trusted until `accept`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Descriptor {
-    id: String,
-    name: String,
-    vendor: String,
-    version: String,
-    features: Vec<String>,
-}
-
-impl Descriptor {
-    fn accept(self) -> Option<Self> {
-        let clean = |text: String| {
-            let text: String = text
-                .chars()
-                .filter(|character| !character.is_control())
-                .take(MAX_TEXT)
-                .collect();
-            text.trim().to_owned()
-        };
-        let mut version = clean(self.version);
-        while version.len() > MAX_VERSION_BYTES {
-            version.pop();
-        }
-        let key = PluginKey::Clap {
-            id: self.id.as_str().into(),
-            version: version.as_str().into(),
-            instrument: false,
-        };
-        if !key.is_valid() {
-            return None;
-        }
-        let name = clean(self.name);
-        Some(Self {
-            name: if name.is_empty() {
-                clean(self.id.clone())
-            } else {
-                name
-            },
-            id: self.id,
-            vendor: clean(self.vendor),
-            version,
-            features: self.features,
-        })
+/// Keeps what a file says about one of its plug-ins within limits, or refuses it.
+fn accept(plugin: PluginRecord) -> Option<PluginRecord> {
+    let clean = |text: &str| {
+        let text: String = text
+            .chars()
+            .filter(|character| !character.is_control())
+            .take(MAX_TEXT)
+            .collect();
+        text.trim().to_owned()
+    };
+    let mut version = clean(&plugin.version);
+    while version.len() > MAX_VERSION_BYTES {
+        version.pop();
     }
+    let key = PluginKey::Clap {
+        id: plugin.id.as_str().into(),
+        version: version.as_str().into(),
+        instrument: false,
+    };
+    if !key.is_valid() {
+        return None;
+    }
+    let name = clean(&plugin.name);
+    Some(PluginRecord {
+        name: if name.is_empty() {
+            clean(&plugin.id)
+        } else {
+            name
+        },
+        id: plugin.id,
+        vendor: clean(&plugin.vendor),
+        version,
+        features: plugin.features,
+    })
 }
 
 /// Changes whenever a plug-in file is replaced.
@@ -135,21 +129,63 @@ impl Stamp {
     }
 }
 
+type Scan = Result<Vec<PluginRecord>, (EffectFailureKind, String)>;
+
 struct Bundle {
     path: PathBuf,
     stamp: Stamp,
-    scan: Result<Vec<Descriptor>, (EffectFailureKind, String)>,
+    scan: Scan,
+}
+
+impl Bundle {
+    fn from_cache(saved: plugins::Bundle) -> Self {
+        Self {
+            path: saved.path.into(),
+            stamp: Stamp {
+                modified_ms: saved.modified_ms,
+                bytes: saved.bytes,
+            },
+            scan: match saved.scan {
+                BundleScan::Plugins(plugins) => {
+                    Ok(plugins.into_iter().filter_map(accept).collect())
+                }
+                BundleScan::Crashed => Err((
+                    EffectFailureKind::Crash,
+                    "It crashed when Foil last checked it.".into(),
+                )),
+            },
+        }
+    }
+
+    /// Other failures may pass, so they are remembered only until the app quits.
+    fn to_cache(&self) -> Option<plugins::Bundle> {
+        Some(plugins::Bundle {
+            path: self.path.to_str()?.into(),
+            modified_ms: self.stamp.modified_ms,
+            bytes: self.stamp.bytes,
+            scan: match &self.scan {
+                Ok(plugins) => BundleScan::Plugins(plugins.clone()),
+                Err((EffectFailureKind::Crash, _)) => BundleScan::Crashed,
+                Err(_) => return None,
+            },
+        })
+    }
 }
 
 struct Library {
     /// In search order: the first file that offers an ID provides it.
     bundles: Vec<Arc<Bundle>>,
+    cache: Option<PluginCache>,
+    /// The cache is read when plug-ins are first needed, not while the app starts.
+    cache_read: bool,
     #[cfg(feature = "test-support")]
     test_paths: Option<Vec<PathBuf>>,
 }
 
 static LIBRARY: Mutex<Library> = Mutex::new(Library {
     bundles: Vec::new(),
+    cache: None,
+    cache_read: false,
     #[cfg(feature = "test-support")]
     test_paths: None,
 });
@@ -157,7 +193,33 @@ static LIBRARY: Mutex<Library> = Mutex::new(Library {
 static SEARCH: Mutex<()> = Mutex::new(());
 
 fn library() -> MutexGuard<'static, Library> {
-    LIBRARY.lock().unwrap_or_else(PoisonError::into_inner)
+    let mut library = LIBRARY.lock().unwrap_or_else(PoisonError::into_inner);
+    if !library.cache_read {
+        library.cache_read = true;
+        library.bundles = library
+            .cache
+            .iter()
+            .flat_map(PluginCache::read)
+            .map(|saved| Arc::new(Bundle::from_cache(saved)))
+            .collect();
+    }
+    library
+}
+
+/// Sets where the results of a search are kept between launches. Call once, at launch.
+pub fn configure_cache(path: Option<PathBuf>) {
+    let mut library = LIBRARY.lock().unwrap_or_else(PoisonError::into_inner);
+    library.cache = path.map(PluginCache::new);
+    library.cache_read = false;
+}
+
+#[cfg(feature = "test-support")]
+static SCANS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many plug-in files this process has read in a host so far.
+#[cfg(feature = "test-support")]
+pub fn scan_count_for_test() -> usize {
+    SCANS.load(Ordering::Relaxed)
 }
 
 /// Replaces every search folder and forgets what was found in the previous ones.
@@ -225,12 +287,14 @@ fn find_files(folder: &Path, depth: usize, seen: &mut HashSet<PathBuf>, found: &
     }
 }
 
-fn read_bundle(path: &Path, cancel: Option<&Cancellation>) -> Result<Vec<Descriptor>, Error> {
+fn read_bundle(path: &Path, cancel: Option<&Cancellation>) -> Result<Vec<PluginRecord>, Error> {
+    #[cfg(feature = "test-support")]
+    SCANS.fetch_add(1, Ordering::Relaxed);
     let path = path
         .to_str()
         .ok_or(Error::Invalid("the plug-in’s path isn’t valid Unicode"))?;
     let mut connection = Connection::spawn(HostKind::Clap, 0, cancel, false)?;
-    let plugins: Vec<Descriptor> = connection.request("scan", HostScan { path: path.into() })?;
+    let plugins: Vec<PluginRecord> = connection.request("scan", HostScan { path: path.into() })?;
     // The answer is complete. How the plug-in unloads does not change it.
     if let Err(error) = connection.close() {
         eprintln!("A plug-in file did not unload cleanly: {error}");
@@ -238,7 +302,7 @@ fn read_bundle(path: &Path, cancel: Option<&Cancellation>) -> Result<Vec<Descrip
     Ok(plugins
         .into_iter()
         .take(MAX_PLUGINS)
-        .filter_map(Descriptor::accept)
+        .filter_map(accept)
         .collect())
 }
 
@@ -249,8 +313,16 @@ fn cancelled(cancel: Option<&Cancellation>) -> Result<(), Error> {
     Ok(())
 }
 
-/// Reads new and changed files. A file that failed is not tried again until it changes.
-fn search(cancel: Option<&Cancellation>) -> Result<(), Error> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanMode {
+    /// Reads new and changed files. A file that failed stays failed until it changes.
+    Changed,
+    /// Also tries the files that failed again.
+    RetryFailed,
+}
+
+/// Brings `LIBRARY` up to date, several files at a time. A cancelled search keeps its results.
+fn search(mode: ScanMode, cancel: Option<&Cancellation>) -> Result<(), Error> {
     let _search = loop {
         cancelled(cancel)?;
         match SEARCH.try_lock() {
@@ -264,34 +336,177 @@ fn search(cancel: Option<&Cancellation>) -> Result<(), Error> {
     for folder in search_paths() {
         find_files(&folder, 0, &mut seen, &mut files);
     }
-    let known = library().bundles.clone();
-    let mut bundles = Vec::with_capacity(files.len());
-    let mut result = Ok(());
-    for path in files {
-        let Ok(stamp) = Stamp::read(&path) else {
-            continue;
-        };
-        let unchanged = known
+    let previous = library().bundles.clone();
+    let slots: Vec<(PathBuf, Stamp, OnceLock<Arc<Bundle>>)> = files
+        .into_iter()
+        .filter_map(|path| {
+            let stamp = Stamp::read(&path).ok()?;
+            let slot = OnceLock::new();
+            let unchanged = previous.iter().find(|bundle| {
+                bundle.path == path
+                    && bundle.stamp == stamp
+                    && (bundle.scan.is_ok() || mode == ScanMode::Changed)
+            });
+            if let Some(bundle) = unchanged {
+                slot.get_or_init(|| Arc::clone(bundle));
+            }
+            Some((path, stamp, slot))
+        })
+        .collect();
+    let next = AtomicUsize::new(0);
+    let read = || {
+        while let Some((path, stamp, slot)) = slots.get(next.fetch_add(1, Ordering::Relaxed)) {
+            if slot.get().is_some() {
+                continue;
+            }
+            let scan = match read_bundle(path, cancel) {
+                Err(Error::Cancelled) => return,
+                scan => scan.map_err(|error| ((&error).into(), error.to_string())),
+            };
+            slot.get_or_init(|| {
+                Arc::new(Bundle {
+                    path: path.clone(),
+                    stamp: *stamp,
+                    scan,
+                })
+            });
+        }
+    };
+    let waiting = slots.iter().filter(|(.., slot)| slot.get().is_none());
+    let workers = waiting.count().min(MAX_WORKERS);
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(read);
+        }
+    });
+    let bundles: Vec<_> = slots
+        .into_iter()
+        .filter_map(|(.., slot)| slot.into_inner())
+        .collect();
+    let mut library = library();
+    let same = library.bundles.len() == bundles.len()
+        && library
+            .bundles
             .iter()
-            .find(|bundle| bundle.path == path && bundle.stamp == stamp);
-        if let Some(bundle) = unchanged {
-            bundles.push(Arc::clone(bundle));
-            continue;
-        }
-        if result.is_err() {
-            continue;
-        }
-        match read_bundle(&path, cancel) {
-            Err(Error::Cancelled) => result = Err(Error::Cancelled),
-            scan => bundles.push(Arc::new(Bundle {
-                path,
-                stamp,
-                scan: scan.map_err(|error| ((&error).into(), error.to_string())),
-            })),
+            .zip(&bundles)
+            .all(|(old, new)| Arc::ptr_eq(old, new));
+    library.bundles = bundles.clone();
+    let cache = library.cache.clone().filter(|_| !same);
+    drop(library);
+    if let Some(cache) = cache {
+        let saved: Vec<_> = bundles
+            .iter()
+            .filter_map(|bundle| bundle.to_cache())
+            .collect();
+        // The search itself succeeded. Without the cache the next launch only repeats it.
+        if let Err(error) = cache.write(&saved) {
+            eprintln!("Could not remember the plug-ins that were found: {error}");
         }
     }
-    library().bundles = bundles;
-    result
+    cancelled(cancel)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluginKind {
+    Effect,
+    Instrument,
+}
+
+impl PluginKind {
+    /// A plug-in that says neither, such as a note effect, is not listed.
+    fn of(plugin: &PluginRecord) -> Option<Self> {
+        let has = |feature: &str| plugin.features.iter().any(|name| name == feature);
+        if has("instrument") {
+            Some(Self::Instrument)
+        } else if has("audio-effect") || has("analyzer") {
+            Some(Self::Effect)
+        } else {
+            None
+        }
+    }
+}
+
+/// A plug-in file that could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BundleProblem {
+    pub path: PathBuf,
+    pub kind: EffectFailureKind,
+    pub reason: String,
+}
+
+#[derive(Debug)]
+pub struct Catalogue {
+    pub plugins: Vec<PluginInfo>,
+    pub problems: Vec<BundleProblem>,
+    /// Audio Units could not be listed. The CLAP plug-ins above are still complete.
+    pub au_error: Option<Error>,
+}
+
+/// Lists every installed plug-in of one kind. It fails only when cancelled.
+pub fn catalogue(
+    kind: PluginKind,
+    mode: ScanMode,
+    cancel: &Cancellation,
+) -> Result<Catalogue, Error> {
+    let (units, searched) = thread::scope(|scope| {
+        let units = scope.spawn(|| match kind {
+            _ if !cfg!(target_os = "macos") => Ok(Vec::new()),
+            PluginKind::Effect => super::enumerate_cancellable(cancel),
+            PluginKind::Instrument => super::enumerate_instruments_cancellable(cancel),
+        });
+        let searched = search(mode, Some(cancel));
+        let units = units.join().unwrap_or(Err(Error::Invalid(
+            "The Audio Unit list stopped unexpectedly.",
+        )));
+        (units, searched)
+    });
+    searched?;
+    let (mut plugins, au_error) = match units {
+        Ok(units) => (units, None),
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    let bundles = library().bundles.clone();
+    let mut ids = HashSet::new();
+    let mut problems = Vec::new();
+    for bundle in &bundles {
+        match &bundle.scan {
+            Ok(found) => plugins.extend(
+                found
+                    .iter()
+                    .filter(|plugin| ids.insert(plugin.id.as_str()))
+                    .filter(|plugin| PluginKind::of(plugin) == Some(kind))
+                    .map(|plugin| PluginInfo {
+                        key: PluginKey::Clap {
+                            id: plugin.id.as_str().into(),
+                            version: plugin.version.as_str().into(),
+                            instrument: kind == PluginKind::Instrument,
+                        },
+                        name: plugin.name.clone(),
+                        maker: plugin.vendor.clone(),
+                        stereo: plugin.features.iter().any(|name| name == "stereo"),
+                    }),
+            ),
+            Err((kind, reason)) => problems.push(BundleProblem {
+                path: bundle.path.clone(),
+                kind: *kind,
+                reason: reason.clone(),
+            }),
+        }
+    }
+    Ok(Catalogue {
+        plugins,
+        problems,
+        au_error,
+    })
+}
+
+/// Whether this system can load the format of `key` at all.
+pub fn supported(key: &PluginKey) -> bool {
+    match key {
+        PluginKey::AudioUnit { .. } => cfg!(target_os = "macos"),
+        PluginKey::Clap { .. } => cfg!(any(target_os = "macos", windows)),
+    }
 }
 
 fn known(id: &str) -> Option<PathBuf> {
@@ -313,7 +528,7 @@ pub(super) fn locate(id: &str, cancel: Option<&Cancellation>) -> Result<PathBuf,
     if let Some(path) = known(id) {
         return Ok(path);
     }
-    search(cancel)?;
+    search(ScanMode::Changed, cancel)?;
     known(id).ok_or_else(|| Error::Missing(id.into()))
 }
 
@@ -366,14 +581,13 @@ mod tests {
     #[test]
     fn a_plugin_describes_itself_within_limits() {
         let plugin = |id: &str, name: &str| {
-            Descriptor {
+            accept(PluginRecord {
                 id: id.into(),
                 name: name.into(),
                 vendor: " Maker\n".into(),
                 version: "é".repeat(200),
                 features: vec![],
-            }
-            .accept()
+            })
         };
         let accepted =
             plugin("com.maker.synth", &format!("Syn\u{7}th{}", "x".repeat(300))).unwrap();

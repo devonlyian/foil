@@ -1,11 +1,10 @@
 //! CLAP hosting through the real app binary and the plug-ins in `clap_fixture`.
 //!
-//! `cargo test -p foil-gpui` builds the plug-ins too. To run only these tests, first run
-//! `cargo build -p foil-gpui --example clap_fixture`: naming one test target skips examples.
+//! See `clap_fixture/bundle.rs` for how to run only these tests.
 
 use std::{
     f32::consts::TAU,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -29,6 +28,10 @@ use foil_project::{
     time::Time,
 };
 
+#[path = "clap_fixture/bundle.rs"]
+mod bundle;
+use bundle::install;
+
 const RATE: u32 = 48_000;
 const BLOCK: usize = 256;
 const GAIN: &str = "org.foil.fixture.gain";
@@ -36,41 +39,6 @@ const TONE: &str = "org.foil.fixture.tone";
 const SIDECHAIN: &str = "org.foil.fixture.sidechain";
 const GAIN_VALUE: u64 = 1;
 const GAIN_LATENCY: u64 = 2;
-
-/// Makes a plug-in file, or on macOS a bundle, as an installer would leave it.
-fn install(folder: &Path, name: &str) -> PathBuf {
-    let app = Path::new(env!("CARGO_BIN_EXE_foil-app"));
-    let library = app.with_file_name("examples").join(format!(
-        "{}clap_fixture{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    ));
-    let bundle = folder.join(name).with_extension("clap");
-    let target = if cfg!(target_os = "macos") {
-        let contents = bundle.join("Contents");
-        std::fs::create_dir_all(contents.join("MacOS")).unwrap();
-        std::fs::write(
-            contents.join("Info.plist"),
-            concat!(
-                r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>"#,
-                "<key>CFBundleExecutable</key><string>fixture</string>",
-                "<key>CFBundleIdentifier</key><string>org.foil.fixture</string>",
-                "<key>CFBundlePackageType</key><string>BNDL</string></dict></plist>",
-            ),
-        )
-        .unwrap();
-        contents.join("MacOS").join("fixture")
-    } else {
-        bundle.clone()
-    };
-    std::fs::copy(&library, target).unwrap_or_else(|error| {
-        panic!(
-            "{}: {error}. Run `cargo build -p foil-gpui --example clap_fixture`",
-            library.display()
-        )
-    });
-    bundle
-}
 
 /// Every test shares the search folders, which belong to the process.
 fn setup() {

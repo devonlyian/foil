@@ -53,13 +53,14 @@ use clack_host::{
     utils::{BeatTime, SecondsTime},
 };
 use foil_project::session::routing::MAX_PLUGIN_STATE_BYTES;
+use foil_registry::plugins::PluginRecord;
 
 use super::{
     super::{
         Block, ChainConfig, InstrumentEvent, ParameterInfo, Transport, UnitInfo,
         protocol::MAX_MIDI_EVENTS,
     },
-    ClapUnit, Descriptor,
+    ClapUnit,
     host::{Failure, MainThread},
 };
 
@@ -244,7 +245,7 @@ fn load(path: &Path) -> Result<PluginEntry, String> {
 }
 
 /// Reads what a file offers without creating any of its plug-ins.
-pub(super) fn scan(path: &Path) -> Result<Vec<Descriptor>, Failure> {
+pub(super) fn scan(path: &Path) -> Result<Vec<PluginRecord>, Failure> {
     let entry = load(path).map_err(Failure::request)?;
     let factory = entry
         .get_plugin_factory()
@@ -255,7 +256,7 @@ pub(super) fn scan(path: &Path) -> Result<Vec<Descriptor>, Failure> {
     Ok(factory
         .plugin_descriptors()
         .take(MAX_DESCRIPTORS)
-        .map(|plugin| Descriptor {
+        .map(|plugin| PluginRecord {
             id: text(plugin.id()),
             name: text(plugin.name()),
             vendor: text(plugin.vendor()),

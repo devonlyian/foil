@@ -99,6 +99,9 @@ fn main() {
         }
         return;
     }
+    foil_audio::plugin::configure_cache(
+        dirs::data_local_dir().map(|dir| dir.join("Foil").join("plugins.json")),
+    );
     gpui_kit::application()
         .with_assets(app_assets::FoilAssets)
         .run(|cx| {

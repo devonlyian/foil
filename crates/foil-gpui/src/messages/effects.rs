@@ -34,6 +34,7 @@ catalog! { "equalizer":
     pub(crate) const Q = "Q", "Q";
     pub(crate) const SLOPE = "Slope", "기울기";
     pub(crate) const PLACEMENT = "Placement", "위치";
+    pub(crate) const DYNAMIC_RANGE = "Dynamic range", "다이내믹 범위";
     pub(crate) const BELL = "Bell", "벨";
     pub(crate) const LOW_SHELF = "Low shelf", "로우셸프";
     pub(crate) const HIGH_SHELF = "High shelf", "하이셸프";
@@ -83,8 +84,19 @@ pub(crate) fn parameter_name(locale: Locale, parameter: EffectParameter) -> Stri
     // Each list is in address order.
     let message = match (parameter.effect(), parameter.band()) {
         (BuiltInEffect::Equalizer, None) => OUTPUT_GAIN,
-        (BuiltInEffect::Equalizer, Some(_)) => [STATE, SHAPE, FREQUENCY, GAIN, Q, SLOPE, PLACEMENT]
-            [(parameter.address() % 32) as usize],
+        (BuiltInEffect::Equalizer, Some(_)) => [
+            STATE,
+            SHAPE,
+            FREQUENCY,
+            GAIN,
+            Q,
+            SLOPE,
+            PLACEMENT,
+            DYNAMIC_RANGE,
+            THRESHOLD,
+            ATTACK,
+            RELEASE,
+        ][(parameter.address() % 32) as usize],
         (BuiltInEffect::Compressor, _) => [
             THRESHOLD,
             RATIO,

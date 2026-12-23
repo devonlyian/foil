@@ -4,7 +4,7 @@
 
 use super::{
     EffectWindow,
-    equalizer::{FREQUENCY, GAIN, PLACEMENT, Q, SHAPE, SLOPE, STATE, band_parameter},
+    equalizer::{FREQUENCY, GAIN, PLACEMENT, Q, RANGE, SHAPE, SLOPE, STATE, band_parameter},
 };
 use crate::{
     messages::{Locale, effects as m},
@@ -45,10 +45,13 @@ const Q_OCTAVE: f32 = 80.;
 /// The spectrum spans the plot's height from 0 dB down to this level, apart from the EQ's scale.
 const SPECTRUM_FLOOR_DB: f32 = -96.;
 
-/// Indices of the three values a gesture can change.
+/// Indices of the values a gesture can change.
 const F: usize = 0;
 const G: usize = 1;
 const WIDTH: usize = 2;
+const R: usize = 3;
+/// The band items behind those indices.
+const DRAGGED: [u32; 4] = [FREQUENCY, GAIN, Q, RANGE];
 
 #[derive(Default)]
 pub(super) struct GraphState {
@@ -75,14 +78,16 @@ struct Drag {
     band: usize,
     device: DeviceId,
     gesture: Gesture,
-    parameters: [EffectParameter; 3],
+    parameters: [EffectParameter; 4],
     /// Stored values when the gesture began. A change means another edit took over.
-    base: [f32; 3],
+    base: [f32; 4],
     /// Shown values when the gesture began, and as moved so far, before rounding.
-    start: [f64; 3],
-    raw: [f64; 3],
-    locked: [bool; 3],
+    start: [f64; 4],
+    raw: [f64; 4],
+    locked: [bool; 4],
     has_gain: bool,
+    /// Whether the pointer holds the dynamic range handle instead of the point.
+    handle: bool,
     previewed: bool,
 }
 
@@ -93,7 +98,7 @@ impl Drag {
     }
 
     fn changes(&self) -> Vec<(EffectParameter, f32)> {
-        (0..3)
+        (0..DRAGGED.len())
             .filter_map(|index| {
                 let value = self.value(index)?;
                 (value != self.base[index]).then_some((self.parameters[index], value))
@@ -119,13 +124,19 @@ struct BandPoint {
     q: f32,
     slope: f32,
     placement: f32,
-    locked: [bool; 3],
+    range: f32,
+    locked: [bool; 4],
 }
 
 impl BandPoint {
     fn has_gain(&self) -> bool {
         // Bell, the shelves and tilt.
         matches!(self.shape, 0..=2 | 7)
+    }
+
+    fn has_dynamics(&self) -> bool {
+        // Bell and the shelves.
+        self.shape <= 2
     }
 
     fn dsp(&self) -> Band {
@@ -162,10 +173,20 @@ impl BandPoint {
     }
 }
 
+/// One enabled band as the curves draw it.
+#[derive(PartialEq)]
+struct Response {
+    band: usize,
+    /// With the gain its dynamics have moved it to.
+    actual: Band,
+    /// With its gain at the end of the dynamic range, for a dynamic band.
+    reach: Option<Band>,
+}
+
 /// What the curves are computed from.
 #[derive(Default, PartialEq)]
 struct Inputs {
-    bands: Vec<(usize, Band)>,
+    bands: Vec<Response>,
     selected: Option<usize>,
     output_gain: f32,
     rate_hz: u32,
@@ -177,6 +198,8 @@ struct Curves {
     inputs: Inputs,
     total: Vec<f32>,
     selected: Vec<f32>,
+    /// The total with every dynamic band at the end of its range; empty without one.
+    reach: Vec<f32>,
     /// The spectrum before and after the effect; empty when there is nothing to draw.
     input: Vec<f32>,
     output: Vec<f32>,
@@ -190,15 +213,30 @@ impl Curves {
         self.total.clear();
         self.total.resize(columns + 1, inputs.output_gain);
         self.selected.clear();
-        for &(index, band) in &inputs.bands {
-            let selected = inputs.selected == Some(index);
+        for response in &inputs.bands {
+            let selected = inputs.selected == Some(response.band);
             for column in 0..=columns {
                 let hz = frequency_at(column as f64 / columns as f64);
-                let db = response_db(&band, inputs.rate_hz, hz) as f32;
+                let db = response_db(&response.actual, inputs.rate_hz, hz) as f32;
                 self.total[column] += db;
                 if selected {
                     self.selected.push(db);
                 }
+            }
+        }
+        self.reach.clear();
+        for response in &inputs.bands {
+            let Some(reach) = &response.reach else {
+                continue;
+            };
+            if self.reach.is_empty() {
+                self.reach.extend_from_slice(&self.total);
+            }
+            for (column, total) in self.reach.iter_mut().enumerate() {
+                let hz = frequency_at(column as f64 / columns as f64);
+                *total += (response_db(reach, inputs.rate_hz, hz)
+                    - response_db(&response.actual, inputs.rate_hz, hz))
+                    as f32;
             }
         }
         self.inputs = inputs;
@@ -327,10 +365,11 @@ impl EffectWindow {
             band_parameter(band, FREQUENCY)?,
             band_parameter(band, GAIN)?,
             band_parameter(band, Q)?,
+            band_parameter(band, RANGE)?,
         ];
-        let mut base = [0.; 3];
-        let mut start = [0.; 3];
-        let mut locked = [false; 3];
+        let mut base = [0.; 4];
+        let mut start = [0.; 4];
+        let mut locked = [false; 4];
         for (index, parameter) in parameters.into_iter().enumerate() {
             let param = Param::Effect { device, parameter };
             base[index] = app.session.value(param)?;
@@ -354,13 +393,16 @@ impl EffectWindow {
             raw: start,
             locked,
             has_gain: matches!(shape as u8, 0..=2 | 7),
+            handle: false,
             previewed: false,
         })
     }
 
+    /// A press on a band's point, or on its dynamic range handle.
     fn press_point(
         &mut self,
         band: usize,
+        handle: bool,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -377,10 +419,11 @@ impl EffectWindow {
         let Some(mut drag) = self.start_drag(band, gesture, cx) else {
             return;
         };
+        drag.handle = handle;
         if event.click_count == 2 {
-            // A double click returns the gain to 0 dB.
+            // A double click returns the gain or the range to 0 dB.
             if drag.has_gain {
-                drag.raw[G] = 0.;
+                drag.raw[if handle { R } else { G }] = 0.;
                 self.eq.graph.drag = Some(drag);
                 self.commit_graph(window, cx);
             }
@@ -413,7 +456,10 @@ impl EffectWindow {
             return;
         }
         let fine = if modifiers.shift { 0.1 } else { 1. };
-        if modifiers.alt {
+        if drag.handle {
+            let down = f64::from(delta.y / bounds.size.height) * fine;
+            drag.set(R, drag.raw[R] - down * 2. * range);
+        } else if modifiers.alt {
             let octaves = f64::from(-delta.y / q_octave) * fine;
             drag.set(WIDTH, drag.raw[WIDTH] * octaves.exp2());
         } else {
@@ -591,6 +637,7 @@ impl EffectWindow {
                 let (frequency, frequency_locked) = read(band, FREQUENCY)?;
                 let (gain, gain_locked) = read(band, GAIN)?;
                 let (q, q_locked) = read(band, Q)?;
+                let (dynamic_range, range_locked) = read(band, RANGE)?;
                 Some(BandPoint {
                     band,
                     on: state == 1.,
@@ -600,7 +647,8 @@ impl EffectWindow {
                     q,
                     slope: read(band, SLOPE)?.0,
                     placement: read(band, PLACEMENT)?.0,
-                    locked: [frequency_locked, gain_locked, q_locked],
+                    range: dynamic_range,
+                    locked: [frequency_locked, gain_locked, q_locked, range_locked],
                 })
             })
             .collect()
@@ -619,7 +667,11 @@ impl EffectWindow {
         let current = band_parameter(drag.band, STATE)
             .and_then(value)
             .is_some_and(|state| state != 0.)
-            && (0..3).all(|index| value(drag.parameters[index]) == Some(drag.base[index]));
+            && drag
+                .parameters
+                .iter()
+                .zip(drag.base)
+                .all(|(&parameter, base)| value(parameter) == Some(base));
         if !current {
             cx.defer_in(window, |this, _, cx| {
                 this.cancel_graph(cx);
@@ -683,7 +735,23 @@ impl EffectWindow {
             bands: points
                 .iter()
                 .filter(|point| point.on)
-                .map(|point| (point.band, point.dsp()))
+                .map(|point| {
+                    let fixed = point.dsp();
+                    let moved = |db: f32| Band {
+                        gain_db: fixed.gain_db + f64::from(db),
+                        ..fixed
+                    };
+                    let dynamic = point.has_dynamics();
+                    Response {
+                        band: point.band,
+                        actual: if dynamic {
+                            moved(self.eq.movements[point.band])
+                        } else {
+                            fixed
+                        },
+                        reach: (dynamic && point.range != 0.).then(|| moved(point.range)),
+                    }
+                })
                 .collect(),
             selected,
             output_gain,
@@ -694,7 +762,7 @@ impl EffectWindow {
             .iter()
             .find(|point| Some(point.band) == selected)
             .and_then(|point| {
-                let names = [FREQUENCY, GAIN, Q]
+                let names = DRAGGED
                     .into_iter()
                     .zip(point.locked)
                     .filter(|&(_, locked)| locked)
@@ -710,6 +778,10 @@ impl EffectWindow {
             .iter()
             .filter_map(|point| self.point_element(point, range, locale, p, cx))
             .collect::<Vec<_>>();
+        let handle = points
+            .iter()
+            .find(|point| Some(point.band) == selected && point.has_dynamics())
+            .and_then(|point| self.range_handle(point, range, locale, p, cx));
 
         let pointer = matches!(
             self.eq.graph.drag,
@@ -786,7 +858,8 @@ impl EffectWindow {
                         .child(locked),
                 )
             })
-            .children(dots);
+            .children(dots)
+            .children(handle);
 
         div()
             .id("eq-graph")
@@ -893,7 +966,7 @@ impl EffectWindow {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event, window, cx| {
-                        this.press_point(band, event, window, cx);
+                        this.press_point(band, false, event, window, cx);
                     }),
                 )
                 .on_scroll(cx.listener(move |this, event, window, cx| {
@@ -916,6 +989,56 @@ impl EffectWindow {
                         .line_height(unit(16.))
                         .text_color(if point.on { p.text } else { p.faint })
                         .child((band + 1).to_string()),
+                ),
+        )
+    }
+
+    /// The handle under a point that drags its dynamic range. It is for the pointer only; the
+    /// range slider below the graph is the keyboard's way.
+    fn range_handle(
+        &self,
+        point: &BandPoint,
+        range: f32,
+        locale: Locale,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let band = point.band;
+        let name = m::control_name(locale, band_parameter(band, RANGE)?);
+        Some(
+            div()
+                .id(SharedString::from(format!("eq-band-{}-range", band + 1)))
+                .test_support()
+                .role(Role::Slider)
+                .aria_label(name)
+                .aria_value(format!("{} dB", signed(point.range)))
+                .absolute()
+                .left(relative(x_of(f64::from(point.frequency))))
+                .top(relative(y_of(point.gain, range)))
+                .ml(unit(-12.))
+                .mt(unit(12.))
+                .w(unit(24.))
+                .h(unit(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(!point.locked[R], |handle| handle.cursor_ns_resize())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event, window, cx| {
+                        this.press_point(band, true, event, window, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .w(unit(12.))
+                        .h(unit(4.))
+                        .rounded_full()
+                        .bg(if point.locked[R] {
+                            p.faint
+                        } else {
+                            p.secondary
+                        }),
                 ),
         )
     }
@@ -949,7 +1072,7 @@ fn follow_pointer(view: WeakEntity<EffectWindow>, window: &mut Window) {
     });
 }
 
-/// Grid, the 0 dB line, the spectra, the selected band and the total response.
+/// Grid, the 0 dB line, the spectra, the selected band, the dynamic reach and the total response.
 fn paint_plot(
     bounds: Bounds<Pixels>,
     range: f32,
@@ -1047,5 +1170,6 @@ fn paint_plot(
         }
         stroke(&curves.selected, p.secondary, line, window);
     }
+    stroke(&curves.reach, p.faint, line, window);
     stroke(&curves.total, p.text, px(2.), window);
 }

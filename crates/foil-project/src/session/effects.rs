@@ -100,6 +100,11 @@ const EQ_BAND: &[ParameterSpec] = &[
     choice("Slope", 5.),
     // Stereo, left, right, mid, side.
     choice("Placement", 4.),
+    // Zero keeps the band static. Only bells and shelves move.
+    linear("Dynamic range", "dB", (-30., 30.), 0.),
+    linear("Threshold", "dB", (-80., 0.), -30.),
+    logarithmic("Attack", "ms", (0.1, 500.), 10.),
+    logarithmic("Release", "ms", (5., 5_000.), 100.),
 ];
 const COMPRESSOR: &[ParameterSpec] = &[
     linear("Threshold", "dB", (-60., 0.), -18.),

@@ -65,6 +65,7 @@ pub struct EffectMonitor {
     reduction: AtomicU32,
     input_peak: AtomicU32,
     output_peak: AtomicU32,
+    bands: [AtomicU32; foil_dsp::equalizer::BANDS],
     input: Tap,
     output: Tap,
 }
@@ -85,9 +86,23 @@ impl EffectMonitor {
         self.reduction.store(0, Relaxed);
         self.input_peak.store(0, Relaxed);
         self.output_peak.store(0, Relaxed);
+        self.record_bands(&[0.; foil_dsp::equalizer::BANDS]);
         for tap in [&self.input, &self.output] {
             tap.start.store(tap.published.load(Relaxed), Relaxed);
         }
+    }
+
+    pub(crate) fn record_bands(&self, movements: &[f32; foil_dsp::equalizer::BANDS]) {
+        for (cell, db) in self.bands.iter().zip(movements) {
+            cell.store(db.to_bits(), Relaxed);
+        }
+    }
+
+    /// Current signed change from each band's static gain, in dB.
+    pub fn band_movements(&self) -> [f32; foil_dsp::equalizer::BANDS] {
+        self.bands
+            .each_ref()
+            .map(|cell| f32::from_bits(cell.load(Relaxed)))
     }
 
     pub(crate) fn record_input(&self, peak: f32) {

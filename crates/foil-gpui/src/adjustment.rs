@@ -2012,13 +2012,20 @@ mod tests {
                         })
                         .collect::<Vec<_>>()
                 };
+                let expected = |band| {
+                    BuiltInEffect::Equalizer
+                        .parameters()
+                        .filter(|p| p.spec().automatable && p.band().is_none_or(|b| b == band))
+                        .map(|p| p.address())
+                        .collect::<Vec<_>>()
+                };
                 app.ensure_effect_controls(device, Some(0), window, cx);
-                assert_eq!(addresses(app), [0, 34, 35, 36]);
+                assert_eq!(addresses(app), expected(0));
                 app.ensure_effect_controls(device, Some(1), window, cx);
-                assert_eq!(addresses(app), [0, 66, 67, 68]);
+                assert_eq!(addresses(app), expected(1));
                 // A project edit made elsewhere keeps them.
                 app.execute(Command::AddAudioTrack, window, cx);
-                assert_eq!(addresses(app), [0, 66, 67, 68]);
+                assert_eq!(addresses(app), expected(1));
                 app.ensure_effect_controls(device, None, window, cx);
                 assert_eq!(addresses(app), [0]);
             });

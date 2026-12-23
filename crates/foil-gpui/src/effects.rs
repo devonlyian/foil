@@ -324,15 +324,21 @@ impl FoilApp {
         let now = cx.background_executor().now();
         let mut engine = audio.engine.as_mut().filter(|_| audio.project_ready);
         for open in &self.effect_windows {
+            let session = &self.session;
             open.view.update(cx, |view, cx| {
+                let dynamic = view.effect == BuiltInEffect::Equalizer
+                    && equalizer::has_dynamics(session, open.device);
                 let wanted = view.effect != BuiltInEffect::Equalizer
-                    || view.spectrum.mode() != spectrum::SpectrumMode::Off;
+                    || view.spectrum.mode() != spectrum::SpectrumMode::Off
+                    || dynamic;
                 // Fails while the graph lacks the effect; the next tick asks again.
                 let monitor = engine
                     .as_mut()
                     .and_then(|engine| engine.monitor_effect(open.device, wanted).ok());
                 match view.effect {
                     BuiltInEffect::Equalizer => {
+                        let moving = monitor.as_deref().filter(|_| playing && dynamic);
+                        view.update_movements(moving, cx);
                         view.update_spectrum(monitor, rate_hz, playing, now, cx);
                     }
                     BuiltInEffect::Compressor | BuiltInEffect::Limiter => {

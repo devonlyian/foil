@@ -5,6 +5,7 @@ use foil_project::session::effects::EffectParameter;
 const STATE: u64 = 0;
 const FREQUENCY: u64 = 2;
 const GAIN: u64 = 3;
+const RANGE: u64 = 7;
 
 const ON: f32 = 1.;
 const NONE: f32 = 0.;
@@ -234,6 +235,37 @@ async fn dragging_a_point_previews_then_commits_one_undo_step(cx: &mut TestAppCo
     act(cx, editor, |w, _| {
         assert_eq!(w.find("eq-band-1").bounds().center(), start);
     });
+}
+
+#[gpui_kit::test]
+async fn dragging_the_range_handle_previews_then_commits_one_undo_step(cx: &mut TestAppContext) {
+    let (_, view, _, device, editor) = editor_with_band(cx).await;
+    let gain = setting(cx, &view, device, 0, GAIN);
+    let edits = history_len(cx, &view);
+    let effect = cx.update(|cx| view.read(cx).effect_windows[0].view.clone());
+
+    let end = act(cx, editor, |w, cx| {
+        let start = w.find("eq-band-1-range").bounds().center();
+        let end = start + point(px(0.), px(32.));
+        w.pointer_down(start, MouseButton::Left, cx);
+        w.pointer_move(end, Some(MouseButton::Left), cx);
+        end
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let previewed = effect.read(cx).preview_value(band_parameter(0, RANGE));
+        assert!(previewed.unwrap() < 0.);
+    });
+    assert_eq!(setting(cx, &view, device, 0, RANGE), 0.);
+    assert_eq!(history_len(cx, &view), edits);
+
+    drive(cx, editor, |w, cx| w.pointer_up(end, MouseButton::Left, cx));
+    assert!(setting(cx, &view, device, 0, RANGE) < 0.);
+    assert_eq!(setting(cx, &view, device, 0, GAIN), gain);
+    assert_eq!(history_len(cx, &view), edits + 1);
+
+    drive(cx, editor, |w, cx| w.press(UNDO, cx));
+    assert_eq!(setting(cx, &view, device, 0, RANGE), 0.);
 }
 
 #[gpui_kit::test]

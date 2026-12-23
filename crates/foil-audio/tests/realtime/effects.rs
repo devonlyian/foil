@@ -24,6 +24,10 @@ const STATE: u64 = 32;
 const SHAPE: u64 = 33;
 const FREQUENCY: u64 = 34;
 const GAIN: u64 = 35;
+const RANGE: u64 = 39;
+const DYNAMIC_THRESHOLD: u64 = 40;
+const ATTACK: u64 = 41;
+const DYNAMIC_RELEASE: u64 = 42;
 /// One period of the 50 Hz test tone.
 const PERIOD: usize = 960;
 const AMPLITUDE: f32 = 0.1;
@@ -105,18 +109,22 @@ fn set(session: &mut Session, device: DeviceId, values: &[(u64, f32)]) {
 
 /// Edits the curve of the output gain.
 fn curve(session: &mut Session, device: DeviceId, op: AutomationOp) {
+    curve_of(session, device, OUTPUT_GAIN, op);
+}
+
+fn curve_of(session: &mut Session, device: DeviceId, address: u64, op: AutomationOp) {
     let DeviceId::Plugin(id) = device else {
         panic!("an inserted effect has a plug-in device ID");
     };
-    let output = parameter(OUTPUT_GAIN);
+    let automated = parameter(address);
     let param = Param::Effect {
         device: id,
-        parameter: output,
+        parameter: automated,
     };
     let edit = AutomationEdit::plugin(
         session,
         param.curve(),
-        Arc::new(output.description().unwrap()),
+        Arc::new(automated.description().unwrap()),
         op,
     );
     session.execute(Command::Automation(edit)).unwrap();
@@ -458,6 +466,111 @@ fn an_effect_monitor_follows_its_effect_only_while_enabled() {
     pump(&mut device);
     let played = render(&mut device, 2_400, 64);
     assert_tapped(&monitor, &played, AMPLITUDE * 0.501_187, "new layout");
+}
+
+/// A bell on the tone whose -20 dBFS level is 12 dB over its threshold, so it moves by half that,
+/// 6 dB, towards its range. The long release keeps the detector on the crests of the 50 Hz tone.
+fn dynamic_bell(path: &Path, gain_db: f32, range_db: f32) -> (Session, DeviceId) {
+    let (mut session, _, eq) = equalized(path, 48_000);
+    set(
+        &mut session,
+        eq,
+        &[
+            (STATE, 1.),
+            (FREQUENCY, 50.),
+            (GAIN, gain_db),
+            (RANGE, range_db),
+            (DYNAMIC_THRESHOLD, -32.),
+            (ATTACK, 0.1),
+            (DYNAMIC_RELEASE, 1_000.),
+        ],
+    );
+    (session, eq)
+}
+
+/// Once settled, band 1 has moved by `movement_db` and the tone is heard `gain_db` louder.
+#[track_caller]
+fn assert_band(
+    device: &mut ManualOutput,
+    monitor: &EffectMonitor,
+    block: usize,
+    movement_db: f32,
+    gain_db: f32,
+    step: &str,
+) {
+    render(device, 9_600, block);
+    let peak = settled_peak(device, block);
+    let heard = 20. * (peak / AMPLITUDE).log10();
+    assert!(
+        (heard - gain_db).abs() < 0.3,
+        "{step}, {block}-frame callbacks: {heard} dB heard, expected {gain_db}"
+    );
+    let movements = monitor.band_movements();
+    assert!(
+        (movements[0] - movement_db).abs() < 0.3,
+        "{step}, {block}-frame callbacks: moved {} dB, expected {movement_db}",
+        movements[0]
+    );
+    assert_eq!(movements[1..], [0.; 23], "{step}: unused bands moved");
+}
+
+#[test]
+fn a_dynamic_band_meters_how_far_it_moves() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut session, eq) = dynamic_bell(&directory.path().join("source.wav"), 0., -12.);
+    let (mut engine, mut device) = looped(&session);
+    let monitor = engine.monitor_effect(eq, true).unwrap();
+    pump(&mut device);
+    assert_band(&mut device, &monitor, 64, -6., -6., "cutting");
+
+    set(&mut session, eq, &[(RANGE, 12.)]);
+    engine.sync_mix(&session, None).unwrap();
+    assert_band(&mut device, &monitor, 256, 6., 6., "boosting");
+
+    // A range smaller than what the level asks for limits the movement.
+    set(&mut session, eq, &[(RANGE, -3.)]);
+    engine.sync_mix(&session, None).unwrap();
+    assert_band(&mut device, &monitor, 64, -3., -3., "limited by the range");
+
+    set(&mut session, eq, &[(DYNAMIC_THRESHOLD, 0.)]);
+    engine.sync_mix(&session, None).unwrap();
+    assert_band(&mut device, &monitor, 256, 0., 0., "below the threshold");
+}
+
+#[test]
+fn automating_the_range_to_zero_restores_the_static_band_without_allocating() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut session, eq) = dynamic_bell(&directory.path().join("source.wav"), 6., -12.);
+    let (mut engine, mut device) = looped(&session);
+    let monitor = engine.monitor_effect(eq, true).unwrap();
+    pump(&mut device);
+    // Curves are normalized over the range's -30..30 dB.
+    let range = |db: f32| AutomationPoint::new(0, (db + 30.) / 60., Interpolation::Linear);
+    let replace = |db: f32| AutomationOp::Replace {
+        pulse: 0,
+        point: range(db),
+    };
+
+    // `render` fails on any allocation in the callbacks that pick up these changes.
+    for block in [64, 256] {
+        let before = engine.poll();
+        assert_band(&mut device, &monitor, block, -6., 0., "without a curve");
+        for (op, movement_db, gain_db, step) in [
+            (AutomationOp::Insert(range(0.)), 0., 6., "curve at zero"),
+            (replace(12.), 6., 12., "curve raised"),
+            (replace(0.), 0., 6., "curve back at zero"),
+            (AutomationOp::SetEnabled(false), -6., 0., "curve disabled"),
+            (AutomationOp::SetEnabled(true), 0., 6., "curve enabled"),
+            (AutomationOp::Remove { pulse: 0 }, -6., 0., "curve removed"),
+        ] {
+            curve_of(&mut session, eq, RANGE, op);
+            engine.sync_mix(&session, None).unwrap();
+            assert_band(&mut device, &monitor, block, movement_db, gain_db, step);
+        }
+        let after = engine.poll();
+        assert_eq!(after.epoch, before.epoch);
+        assert_eq!(after.dropouts, before.dropouts);
+    }
 }
 
 /// Compressor parameter addresses.

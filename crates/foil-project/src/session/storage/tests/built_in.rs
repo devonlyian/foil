@@ -120,6 +120,26 @@ fn built_in_effects_round_trip_and_leave_defaults_out_of_the_file() {
 }
 
 #[test]
+fn equalizer_bands_saved_without_dynamics_reopen_static() {
+    let (session, _, devices) = song();
+    let mut doc = document(&session);
+    doc["fx"]["inserts"][0]["values"] = json!([[32, 1.0], [34, 440.0], [768, 1.0], [774, 4.0]]);
+
+    let reopened = open(&doc).unwrap();
+    let unit = reopened.plugin_state(devices[0]).unwrap();
+    let setting = |address| unit.setting(BuiltInEffect::Equalizer.parameter(address).unwrap());
+    // The first and last bands keep their addresses and gain static dynamics.
+    for (band, state) in [(32, 1.), (768, 1.)] {
+        assert_eq!(setting(band), Some(state));
+        for (item, default) in [(7, 0.), (8, -30.), (9, 10.), (10, 100.)] {
+            assert_eq!(setting(band + item), Some(default));
+        }
+    }
+    assert_eq!(setting(34), Some(440.));
+    assert_eq!(setting(774), Some(4.));
+}
+
+#[test]
 fn compressor_settings_keep_their_stored_addresses() {
     let mut session = Session::empty();
     session.execute(Command::AddAudioTrack).unwrap();

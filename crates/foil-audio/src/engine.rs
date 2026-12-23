@@ -244,7 +244,8 @@ struct Arrangement {
     controls: Arc<Coefficients>,
     routing: Mutex<RoutingPlan>,
     curves: Arc<CurveTable>,
-    fx: Mutex<FxTelemetry>,
+    /// Shared with the plan of a clip edit, which may arrive while the plug-ins still load.
+    fx: Arc<Mutex<FxTelemetry>>,
     editor: Arc<Mutex<EditorRequests>>,
     prepared: Mutex<Option<Arc<Prepared>>>,
 }
@@ -318,6 +319,15 @@ impl Arrangement {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .is_empty()
+    }
+
+    /// Whether loading ended without a graph. A plug-in that fails alone does not count.
+    fn effects_failed(&self) -> bool {
+        self.fx
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .error
+            .is_some()
     }
 
     fn editors(&self) -> Vec<Arc<EditorControl>> {
@@ -689,19 +699,9 @@ impl Client {
             editor: old
                 .filter(|_| clip_edit)
                 .map_or_else(Arc::default, |old| Arc::clone(&old.editor)),
-            fx: Mutex::new(if clip_edit {
-                old.map_or_else(FxTelemetry::default, |old| {
-                    let old = old.fx.lock().unwrap_or_else(|error| error.into_inner());
-                    FxTelemetry {
-                        latency: old.latency,
-                        chains: old.chains.clone(),
-                        exclusions: old.exclusions.clone(),
-                        error: old.error.clone(),
-                    }
-                })
-            } else {
-                FxTelemetry::default()
-            }),
+            fx: old
+                .filter(|_| clip_edit)
+                .map_or_else(Arc::default, |old| Arc::clone(&old.fx)),
             prepared: Mutex::default(),
         });
 
@@ -2615,6 +2615,8 @@ struct Control<B: OutputBackend + InputBackend> {
     idle_effects: Option<IdleEffects>,
     preparing: Option<Preparing>,
     pending_effects: Option<PendingEffects>,
+    /// The project whose plug-ins have been loaded, and so stay loaded while it is stopped.
+    loaded: Option<u64>,
     editor_error: Option<(u64, Arc<str>)>,
     active_input: Option<DeviceStream<B::InputStream>>,
     midi: MidiControl,
@@ -2662,6 +2664,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             idle_effects: None,
             preparing: None,
             pending_effects: None,
+            loaded: None,
             editor_error: None,
             active_input: None,
             midi: MidiControl::new(midi_input),
@@ -3246,6 +3249,9 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         let Some(pending) = self.pending_effects.take() else {
             return;
         };
+        if result.is_ok() {
+            self.loaded = request.plan.as_ref().map(|plan| plan.structure.origin);
+        }
         match pending.destination {
             EffectsDestination::Open(open) => {
                 if open.recording.is_some()
@@ -3369,6 +3375,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         if self.epoch == Some(request.epoch) {
             self.finish_effects(request);
             self.apply_editor_requests(request);
+            self.keep_effects_loaded(request);
             self.apply_preview(request);
             self.signals
                 .output_generation
@@ -3575,6 +3582,15 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             && arrangement.controls.layout.id == plan.controls.layout.id
         {
             *arrangement = Arc::clone(plan);
+        } else if !request.playing
+            && let Some(old) = self
+                .active
+                .as_ref()
+                .and_then(|active| active.arrangement.as_ref())
+        {
+            // The stream keeps the old plug-ins until it plays again, but the project no longer
+            // hears about changes in their windows.
+            old.editors().iter().for_each(|editor| editor.close_all());
         }
         self.retain_media(request);
         if self.apply_recording(request) {
@@ -3723,6 +3739,59 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             .unwrap_or(256)
     }
 
+    /// Loads the plug-ins of `plan` without playing it.
+    fn load_idle_effects(
+        &mut self,
+        request: &Request,
+        plan: &Arc<Arrangement>,
+    ) -> Result<(), String> {
+        let output = self
+            .status
+            .selected
+            .clone()
+            .ok_or("Select an output before opening a plug-in editor.")?;
+        resolve_output(&self.status.catalog, &output).map_err(|error| error.to_string())?;
+        let frames = self.device_frames(&output);
+        self.queue_effects(
+            request,
+            Arc::clone(plan),
+            output.rate_hz,
+            frames,
+            EffectsDestination::Idle {
+                output,
+                monitoring: request.monitoring,
+            },
+        );
+        Ok(())
+    }
+
+    /// An edit such as Undo can replace loaded plug-ins while nothing plays. Without this they
+    /// would only load again with the next playback.
+    fn keep_effects_loaded(&mut self, request: &Request) {
+        let Some(plan) = &request.plan else { return };
+        let is_current = self
+            .active
+            .as_ref()
+            .and_then(|active| active.arrangement.as_ref())
+            .is_some_and(|active| active.controls.layout.id == plan.controls.layout.id);
+        if self.loaded != Some(plan.structure.origin)
+            || is_current
+            || self.idle_effects.is_some()
+            || self.pending_effects.is_some()
+            || request.playing
+            || request.audition.is_some()
+            || request.recording.is_some()
+            || self.status.last_error.is_some()
+            || self.signals.panic.load(Acquire)
+            || plan.effects_empty()
+            || plan.effects_failed()
+        {
+            return;
+        }
+        // Without an output nothing can load yet, and the output says so itself.
+        self.load_idle_effects(request, plan).ok();
+    }
+
     /// The editor of the graph that plays `device`, or nothing while that graph is prepared.
     fn ready_editor(
         &mut self,
@@ -3753,23 +3822,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         }
         if active_layout != Some(layout) && self.idle_effects.is_none() {
             if self.pending_effects.is_none() {
-                let output = self
-                    .status
-                    .selected
-                    .clone()
-                    .ok_or("Select an output before opening a plug-in editor.")?;
-                resolve_output(&self.status.catalog, &output).map_err(|error| error.to_string())?;
-                let frames = self.device_frames(&output);
-                self.queue_effects(
-                    request,
-                    Arc::clone(plan),
-                    output.rate_hz,
-                    frames,
-                    EffectsDestination::Idle {
-                        output,
-                        monitoring: request.monitoring,
-                    },
-                );
+                self.load_idle_effects(request, plan)?;
             }
             return Ok(None);
         }

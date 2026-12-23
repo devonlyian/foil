@@ -1,4 +1,4 @@
-use std::{ops::Range, sync::Arc};
+use std::{cmp::Reverse, collections::BinaryHeap, ops::Range, sync::Arc};
 
 use foil_project::session::{
     ChannelId, DeviceId,
@@ -6,7 +6,7 @@ use foil_project::session::{
 };
 
 use crate::{
-    EffectMonitor, MAX_TRACKS, TrackMix,
+    EffectMonitor, MAX_BUSES, TrackMix,
     instrument::{INSTRUMENT_OVERFLOW, InstrumentEvents, MAX_INSTRUMENT_EVENTS, SourceEvent},
     plugin::{Cancellation, ChainConfig, ChainWorker, UnitSpec},
     render::BLOCK_FRAMES,
@@ -52,15 +52,45 @@ impl Insert {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Return {
+pub(crate) struct Bus {
     pub id: ChannelId,
     pub chain: Vec<Insert>,
     pub mix: TrackMix,
+    /// The bus this one plays into. `None` is Master.
+    pub output: Option<usize>,
+}
+
+/// A channel that plays into Master or a bus, by its slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Node {
+    Source(usize),
+    Bus(usize),
+}
+
+impl Default for Node {
+    fn default() -> Self {
+        Self::Source(0)
+    }
+}
+
+impl Node {
+    fn index(self, sources: usize) -> usize {
+        match self {
+            Self::Source(slot) => slot,
+            Self::Bus(slot) => sources + slot,
+        }
+    }
+
+    fn at(index: usize, sources: usize) -> Self {
+        index
+            .checked_sub(sources)
+            .map_or(Self::Source(index), Self::Bus)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Send {
-    pub source: usize,
+    pub source: Node,
     pub target: usize,
     pub level_db: f32,
     pub pan: f32,
@@ -78,10 +108,13 @@ impl Send {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct RoutingPlan {
     pub sources: Vec<Vec<Insert>>,
+    /// The bus each source plays into. `None` is Master.
+    pub outputs: Vec<Option<usize>>,
     /// Empty when no source has a plug-in instrument; otherwise indexed by source slot.
     pub instruments: Vec<Option<Insert>>,
     pub master: Vec<Insert>,
-    pub returns: Vec<Return>,
+    pub buses: Vec<Bus>,
+    /// Sorted by source.
     pub sends: Vec<Send>,
     /// In device order. A graph that is already running can play others.
     pub curves: Vec<DeviceCurves>,
@@ -99,12 +132,51 @@ struct ChainCurves {
 
 impl RoutingPlan {
     pub fn is_empty(&self) -> bool {
-        self.returns.is_empty() && !self.has_active_devices()
+        self.buses.is_empty() && !self.has_active_devices()
     }
 
     pub fn has_active_devices(&self) -> bool {
         self.devices()
             .any(|insert| !insert.bypassed || insert.unit.key().built_in().is_some())
+    }
+
+    /// Every source and bus after all the channels it hears, otherwise by slot, sources first.
+    /// `None` if a channel would hear itself.
+    pub fn order(&self) -> Option<Vec<Node>> {
+        let sources = self.sources.len();
+        let outputs = self
+            .outputs
+            .iter()
+            .copied()
+            .chain(self.buses.iter().map(|bus| bus.output))
+            .enumerate()
+            .filter_map(|(from, output)| Some((from, sources + output?)));
+        let sends = self
+            .sends
+            .iter()
+            .map(|send| (send.source.index(sources), sources + send.target));
+        let mut edges: Vec<_> = outputs.chain(sends).collect();
+        edges.sort_unstable();
+        let mut inputs = vec![0_usize; sources + self.buses.len()];
+        for &(_, to) in &edges {
+            inputs[to] += 1;
+        }
+        let mut ready: BinaryHeap<_> = (0..inputs.len())
+            .filter(|&index| inputs[index] == 0)
+            .map(Reverse)
+            .collect();
+        let mut order = Vec::with_capacity(inputs.len());
+        while let Some(Reverse(at)) = ready.pop() {
+            order.push(Node::at(at, sources));
+            let first = edges.partition_point(|&(from, _)| from < at);
+            for &(_, to) in edges[first..].iter().take_while(|&&(from, _)| from == at) {
+                inputs[to] -= 1;
+                if inputs[to] == 0 {
+                    ready.push(Reverse(to));
+                }
+            }
+        }
+        (order.len() == inputs.len()).then_some(order)
     }
 
     pub fn same_graph(&self, other: &Self) -> bool {
@@ -180,7 +252,7 @@ impl RoutingPlan {
         self.sources
             .iter()
             .flatten()
-            .chain(self.returns.iter().flat_map(|bus| &bus.chain))
+            .chain(self.buses.iter().flat_map(|bus| &bus.chain))
             .chain(&self.master)
     }
 
@@ -193,7 +265,7 @@ impl RoutingPlan {
         self.sources
             .iter_mut()
             .flatten()
-            .chain(self.returns.iter_mut().flat_map(|bus| &mut bus.chain))
+            .chain(self.buses.iter_mut().flat_map(|bus| &mut bus.chain))
             .chain(&mut self.master)
             .filter(|insert| insert.unit.key().built_in().is_some())
     }
@@ -231,13 +303,12 @@ impl RoutingPlan {
                 .iter()
                 .zip(&next.sources)
                 .all(|(a, b)| same_chain(a, b))
+            && self.outputs == next.outputs
             && same_chain(&self.master, &next.master)
-            && self.returns.len() == next.returns.len()
-            && self
-                .returns
-                .iter()
-                .zip(&next.returns)
-                .all(|(a, b)| a.id == b.id && same_chain(&a.chain, &b.chain))
+            && self.buses.len() == next.buses.len()
+            && self.buses.iter().zip(&next.buses).all(|(a, b)| {
+                (a.id, a.output) == (b.id, b.output) && same_chain(&a.chain, &b.chain)
+            })
             && self.sends.len() == next.sends.len()
             && self
                 .sends
@@ -248,8 +319,11 @@ impl RoutingPlan {
 
     pub fn valid(&self, tracks: usize) -> bool {
         let mut previous_source = None;
-        let mut destinations = [0_u64; MAX_TRACKS.div_ceil(64)];
+        let mut destinations = [0_u64; MAX_BUSES.div_ceil(64)];
+        let output = |slot: Option<usize>| slot.is_none_or(|slot| slot < self.buses.len());
         (self.sources.len() == tracks || self.is_empty() && self.sources.is_empty())
+            && self.outputs.len() == self.sources.len()
+            && self.outputs.iter().all(|&slot| output(slot))
             && (self.instruments.is_empty()
                 || self.instruments.len() == self.sources.len()
                     && self.instruments.iter().any(Option::is_some)
@@ -261,16 +335,19 @@ impl RoutingPlan {
             && self
                 .inserts()
                 .all(|insert| !insert.unit.key().is_instrument())
-            && self.returns.len() <= MAX_TRACKS
-            && self.returns.iter().enumerate().all(|(i, bus)| {
+            && self.buses.len() <= MAX_BUSES
+            && self.buses.iter().enumerate().all(|(i, bus)| {
                 matches!(bus.id, ChannelId::Fx(_))
-                    && !self.returns[..i]
-                        .iter()
-                        .any(|previous| previous.id == bus.id)
+                    && output(bus.output)
+                    && !self.buses[..i].iter().any(|previous| previous.id == bus.id)
             })
             && self.sends.iter().all(|send| {
-                if send.source >= tracks
-                    || send.target >= self.returns.len()
+                let known = match send.source {
+                    Node::Source(slot) => slot < tracks,
+                    Node::Bus(slot) => slot < self.buses.len(),
+                };
+                if !known
+                    || send.target >= self.buses.len()
                     || previous_source.is_some_and(|previous| send.source < previous)
                 {
                     return false;
@@ -285,6 +362,7 @@ impl RoutingPlan {
                 *word |= bit;
                 !duplicate
             })
+            && self.order().is_some()
     }
 }
 
@@ -298,6 +376,43 @@ fn native_latency(seconds: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bus(id: u128, output: Option<usize>) -> Bus {
+        Bus {
+            id: ChannelId::Fx(format!("{id:032x}").parse().unwrap()),
+            chain: Vec::new(),
+            mix: TrackMix::default(),
+            output,
+        }
+    }
+
+    #[test]
+    fn the_order_follows_slots_unless_an_input_comes_later() {
+        use Node::{Bus as B, Source as S};
+        let plan = RoutingPlan {
+            sources: vec![vec![]; 3],
+            outputs: vec![None; 3],
+            buses: vec![bus(1, None), bus(2, Some(0))],
+            sends: vec![Send {
+                source: S(0),
+                target: 1,
+                ..Send::default()
+            }],
+            ..RoutingPlan::default()
+        };
+        assert!(plan.valid(3));
+        assert_eq!(plan.order(), Some(vec![S(0), S(1), S(2), B(1), B(0)]));
+    }
+
+    #[test]
+    fn a_cycle_has_no_order() {
+        let plan = RoutingPlan {
+            buses: vec![bus(1, Some(1)), bus(2, Some(0))],
+            ..RoutingPlan::default()
+        };
+        assert_eq!(plan.order(), None);
+        assert!(!plan.valid(0));
+    }
 
     #[test]
     fn native_direct_limit_is_per_unit_in_seconds() {
@@ -615,9 +730,13 @@ enum Stage {
     BuiltIn(Box<BuiltIn>),
 }
 
-struct PreparationBudget {
+/// What all chains of a graph are prepared with.
+struct Preparation<'a> {
+    table: &'a Arc<CurveTable>,
+    processing: Processing,
+    cancel: &'a Cancellation,
+    /// Bounds all compensation and fallback lines together, not per plug-in.
     delay_frames: usize,
-    next_effect: usize,
 }
 
 struct PluginRun {
@@ -629,14 +748,13 @@ struct PluginRun {
 }
 
 impl Chain {
+    /// `effect` is the slot of the first built-in insert among [`RoutingPlan::built_ins`].
     fn prepare(
         mut inserts: &[Insert],
-        table: &Arc<CurveTable>,
+        mut effect: usize,
         upstream: usize,
-        processing: Processing,
         role: ChainRole,
-        budget: &mut PreparationBudget,
-        preparation: &Cancellation,
+        preparation: &mut Preparation<'_>,
     ) -> Result<Self, String> {
         let mut chain = Self {
             role,
@@ -648,18 +766,18 @@ impl Chain {
                 .checked_add(chain.latency)
                 .ok_or("Plug-in latency overflow.")?;
             let (stage, latency) = if first.unit.key().built_in().is_some() {
-                let effect = Box::new(BuiltIn::new(
+                let built_in = Box::new(BuiltIn::new(
                     first,
-                    budget.next_effect,
+                    effect,
                     before,
-                    processing,
-                    table,
-                    &mut budget.delay_frames,
+                    preparation.processing,
+                    preparation.table,
+                    &mut preparation.delay_frames,
                 )?);
-                budget.next_effect += 1;
+                effect += 1;
                 inserts = rest;
-                let latency = effect.latency();
-                (Stage::BuiltIn(effect), latency)
+                let latency = built_in.latency();
+                (Stage::BuiltIn(built_in), latency)
             } else {
                 let end = inserts
                     .iter()
@@ -670,15 +788,7 @@ impl Chain {
                 if external.iter().all(|insert| insert.bypassed) {
                     continue;
                 }
-                let run = PluginRun::prepare(
-                    external,
-                    table,
-                    before,
-                    processing,
-                    role,
-                    &mut budget.delay_frames,
-                    preparation,
-                )?;
+                let run = PluginRun::prepare(external, before, role, preparation)?;
                 let latency = run.latency;
                 (Stage::Plugins(run), latency)
             };
@@ -762,13 +872,16 @@ impl Chain {
 impl PluginRun {
     fn prepare(
         inserts: &[Insert],
-        table: &Arc<CurveTable>,
         upstream: usize,
-        processing: Processing,
         role: ChainRole,
-        budget: &mut usize,
-        preparation: &Cancellation,
+        preparation: &mut Preparation<'_>,
     ) -> Result<Self, String> {
+        let Preparation {
+            table,
+            processing,
+            cancel,
+            ref mut delay_frames,
+        } = *preparation;
         let Processing {
             rate_hz,
             quantum,
@@ -794,7 +907,7 @@ impl PluginRun {
         let mut latency = 0;
         let mut units: Arc<str> = names.join(" → ").into();
         let processor = {
-            let mut worker = ChainWorker::prepare_cancellable(&specs, config, preparation);
+            let mut worker = ChainWorker::prepare_cancellable(&specs, config, cancel);
             if matches!(worker, Err(crate::plugin::Error::Cancelled)) {
                 return Err(crate::plugin::Error::Cancelled.to_string());
             }
@@ -809,7 +922,7 @@ impl PluginRun {
                     }
                     let i = index;
                     index += 1;
-                    match crate::plugin::probe_cancellable(spec, config, preparation) {
+                    match crate::plugin::probe_cancellable(spec, config, cancel) {
                         Ok(_) => true,
                         Err(crate::plugin::Error::Cancelled) => {
                             cancelled = true;
@@ -845,7 +958,7 @@ impl PluginRun {
                     });
                     driven = specs.iter().map(UnitSpec::driven_addresses).collect();
                     units = names.join(" → ").into();
-                    worker = ChainWorker::prepare_cancellable(&specs, config, preparation);
+                    worker = ChainWorker::prepare_cancellable(&specs, config, cancel);
                 } else if specs.is_empty() {
                     return Ok(Self {
                         processor: Processor::Failed,
@@ -981,7 +1094,7 @@ impl PluginRun {
                 } else {
                     latency
                 },
-                budget,
+                delay_frames,
             )?,
             latency,
             units,
@@ -1093,13 +1206,20 @@ impl PluginRun {
     }
 }
 
+/// Where a channel plays after its fader, delayed until everything else arriving there.
+pub(crate) struct OutPath {
+    /// The slot of a bus. `None` is Master.
+    pub target: Option<usize>,
+    pub delay: Delay,
+}
+
 pub(crate) struct SourcePath {
     pub chain: Chain,
     pub instrument: Option<Chain>,
     pub score_allowed: bool,
     pub live_route: Option<(u64, u64)>,
     pub overdub_allowed: bool,
-    pub dry: Delay,
+    pub out: OutPath,
     pub mono_fallback: Delay,
     pub sends: Range<usize>,
     latency: usize,
@@ -1116,15 +1236,26 @@ pub(crate) struct SendPath {
     pub delay: Delay,
 }
 
-pub(crate) struct ReturnPath {
+pub(crate) struct BusPath {
     pub chain: Chain,
-    pub delay: Delay,
+    pub out: OutPath,
+    pub sends: Range<usize>,
+    /// What the inputs of this bus have added up to in the current block.
     pub samples: [[f32; 2]; BLOCK_FRAMES],
 }
 
+/// The devices of one source or bus while the rest of the graph is prepared.
+struct PreparedNode {
+    instrument: Option<Chain>,
+    chain: Chain,
+    latency: usize,
+}
+
 pub(crate) struct Graph {
+    /// Each source and bus after its inputs.
+    pub order: Vec<Node>,
     pub sources: Vec<SourcePath>,
-    pub returns: Vec<ReturnPath>,
+    pub buses: Vec<BusPath>,
     pub sends: Vec<SendPath>,
     pub master: Chain,
     pub latency: u64,
@@ -1138,129 +1269,159 @@ impl Graph {
         plan: &RoutingPlan,
         table: &Arc<CurveTable>,
         processing: Processing,
-        preparation: &Cancellation,
+        cancel: &Cancellation,
     ) -> Result<Option<Box<Self>>, String> {
-        if preparation.cancelled() {
+        if cancel.cancelled() {
             return Err(crate::plugin::Error::Cancelled.to_string());
         }
         if plan.is_empty() {
             return Ok(None);
         }
-        // Bound all compensation and fallback lines together, not per plug-in.
-        let mut budget = PreparationBudget {
+        let order = plan.order().ok_or("The channel routing has a cycle.")?;
+        let mut preparation = Preparation {
+            table,
+            processing,
+            cancel,
             delay_frames: 256 * 1024 * 1024 / size_of::<[f32; 2]>(),
-            next_effect: 0,
         };
         let direct = processing.direct;
-        let mut prepare = |inserts: &[Insert], upstream, role| {
-            Chain::prepare(
-                inserts,
-                table,
-                upstream,
-                processing,
-                role,
-                &mut budget,
-                preparation,
-            )
+        let count = plan.sources.len();
+        let mut next_effect = 0;
+        let mut effects = Vec::with_capacity(order.len());
+        for chain in plan
+            .sources
+            .iter()
+            .chain(plan.buses.iter().map(|bus| &bus.chain))
+        {
+            effects.push(next_effect);
+            next_effect += chain
+                .iter()
+                .filter(|insert| insert.unit.key().built_in().is_some())
+                .count();
+        }
+        let sends_of = |node| {
+            let first = plan.sends.partition_point(|send| send.source < node);
+            let end = plan.sends.partition_point(|send| send.source <= node);
+            first..end
         };
-        let mut sources = Vec::with_capacity(plan.sources.len());
+        let output_of = |node| match node {
+            Node::Source(slot) => plan.outputs[slot],
+            Node::Bus(slot) => plan.buses[slot].output,
+        };
+        // When the latest input of each bus, and of Master, arrives.
+        let mut arrivals = vec![0; plan.buses.len()];
         let mut summed = 0;
-        for (slot, chain) in plan.sources.iter().enumerate() {
-            let instrument = plan
-                .instruments
-                .get(slot)
-                .and_then(Option::as_ref)
-                .map(|unit| prepare(std::slice::from_ref(unit), 0, ChainRole::Instrument))
+        let mut nodes: Vec<_> = order.iter().map(|_| None).collect();
+        for &node in &order {
+            let index = node.index(count);
+            let (instrument, chain, arrival, role) = match node {
+                Node::Source(slot) => (
+                    plan.instruments.get(slot).and_then(Option::as_ref),
+                    &plan.sources[slot],
+                    0,
+                    ChainRole::Insert,
+                ),
+                Node::Bus(slot) => (
+                    None,
+                    &plan.buses[slot].chain,
+                    arrivals[slot],
+                    ChainRole::Return,
+                ),
+            };
+            let instrument = instrument
+                .map(|unit| {
+                    Chain::prepare(
+                        std::slice::from_ref(unit),
+                        0,
+                        0,
+                        ChainRole::Instrument,
+                        &mut preparation,
+                    )
+                })
                 .transpose()?;
-            let instrument_latency = instrument
+            let upstream = instrument
                 .as_ref()
-                .map_or(0, |instrument| instrument.latency);
-            let chain = prepare(chain, instrument_latency, ChainRole::Insert)?;
-            let latency = chain
-                .latency
-                .checked_add(instrument_latency)
+                .map_or(arrival, |instrument| instrument.latency);
+            let chain = Chain::prepare(chain, effects[index], upstream, role, &mut preparation)?;
+            let latency = upstream
+                .checked_add(chain.latency)
                 .ok_or("Plug-in latency overflow.")?;
-            summed = summed.max(latency);
-            sources.push(SourcePath {
-                chain,
+            let output = output_of(node).map_or(&mut summed, |slot| &mut arrivals[slot]);
+            *output = latency.max(*output);
+            for send in &plan.sends[sends_of(node)] {
+                arrivals[send.target] = arrivals[send.target].max(latency);
+            }
+            nodes[index] = Some(PreparedNode {
                 instrument,
-                score_allowed: false,
-                live_route: None,
-                overdub_allowed: false,
-                dry: Delay::default(),
-                mono_fallback: Delay::default(),
-                sends: 0..0,
+                chain,
                 latency,
             });
         }
-        let mut arrivals = vec![0; plan.returns.len()];
-        for send in &plan.sends {
-            arrivals[send.target] = arrivals[send.target].max(sources[send.source].latency);
-        }
-        let return_chains = plan
-            .returns
-            .iter()
-            .zip(&arrivals)
-            .map(|(bus, &arrival)| prepare(&bus.chain, arrival, ChainRole::Return))
-            .collect::<Result<Vec<_>, _>>()?;
-        for (arrival, chain) in arrivals.iter().zip(&return_chains) {
-            summed = summed.max(
-                arrival
-                    .checked_add(chain.latency)
-                    .ok_or("Plug-in latency overflow.")?,
-            );
-        }
-        let master = prepare(&plan.master, summed, ChainRole::Insert)?;
-        let mut budget = budget.delay_frames;
+        let master = Chain::prepare(
+            &plan.master,
+            next_effect,
+            summed,
+            ChainRole::Insert,
+            &mut preparation,
+        )?;
+        let mut budget = preparation.delay_frames;
         let latency = summed
             .checked_add(master.latency)
             .ok_or("Plug-in latency overflow.")?;
-        let mut next_send = 0;
+        let mut sources = Vec::with_capacity(count);
+        let mut buses = Vec::with_capacity(plan.buses.len());
         let mut sends = Vec::with_capacity(plan.sends.len());
-        for (slot, source) in sources.iter_mut().enumerate() {
-            let first = next_send;
-            while let Some(send) = plan.sends.get(next_send).filter(|send| send.source == slot) {
+        for (index, prepared) in nodes.into_iter().flatten().enumerate() {
+            let PreparedNode {
+                instrument,
+                chain,
+                latency,
+            } = prepared;
+            let node = Node::at(index, count);
+            let range = sends_of(node);
+            for send in &plan.sends[range.clone()] {
                 sends.push(SendPath {
                     target: send.target,
-                    delay: Delay::new(arrivals[send.target] - source.latency, &mut budget)?,
+                    delay: Delay::new(arrivals[send.target] - latency, &mut budget)?,
                 });
-                next_send += 1;
             }
-            source.sends = first..next_send;
-            source.dry = Delay::new(
-                if direct { 0 } else { summed - source.latency },
-                &mut budget,
-            )?;
-            source.mono_fallback = Delay::new(
-                if processing.offline || source.instrument.is_some() {
-                    0
-                } else {
-                    source.chain.latency
-                },
-                &mut budget,
-            )?;
-        }
-        let returns = return_chains
-            .into_iter()
-            .zip(arrivals)
-            .map(|(chain, arrival)| {
-                Ok(ReturnPath {
-                    delay: Delay::new(
-                        if direct {
+            let target = output_of(node);
+            let arrival = target.map_or(summed, |slot| arrivals[slot]);
+            let out = OutPath {
+                target,
+                delay: Delay::new(if direct { 0 } else { arrival - latency }, &mut budget)?,
+            };
+            match node {
+                Node::Source(_) => sources.push(SourcePath {
+                    mono_fallback: Delay::new(
+                        if processing.offline || instrument.is_some() {
                             0
                         } else {
-                            summed - arrival - chain.latency
+                            chain.latency
                         },
                         &mut budget,
                     )?,
                     chain,
+                    instrument,
+                    score_allowed: false,
+                    live_route: None,
+                    overdub_allowed: false,
+                    out,
+                    sends: range,
+                    latency,
+                }),
+                Node::Bus(_) => buses.push(BusPath {
+                    chain,
+                    out,
+                    sends: range,
                     samples: [[0.; 2]; BLOCK_FRAMES],
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+                }),
+            }
+        }
         Ok(Some(Box::new(Self {
+            order,
             sources,
-            returns,
+            buses,
             sends,
             master,
             latency: latency as u64,
@@ -1273,7 +1434,7 @@ impl Graph {
         self.sources
             .iter_mut()
             .flat_map(|source| source.instrument.iter_mut().chain([&mut source.chain]))
-            .chain(self.returns.iter_mut().map(|bus| &mut bus.chain))
+            .chain(self.buses.iter_mut().map(|bus| &mut bus.chain))
             .chain(std::iter::once(&mut self.master))
             .flat_map(|chain| &mut chain.stages)
     }
@@ -1324,7 +1485,7 @@ impl Graph {
         self.sources
             .iter()
             .flat_map(|source| source.instrument.iter().chain([&source.chain]))
-            .chain(self.returns.iter().map(|bus| &bus.chain))
+            .chain(self.buses.iter().map(|bus| &bus.chain))
             .chain(std::iter::once(&self.master))
             .flat_map(|chain| &chain.stages)
             .filter_map(|stage| match stage {
@@ -1345,15 +1506,15 @@ impl Graph {
             source.live_route = None;
             source.overdub_allowed = false;
             source.chain.reset();
-            source.dry.reset();
+            source.out.delay.reset();
             source.mono_fallback.reset();
         }
         for send in &mut self.sends {
             send.delay.reset();
         }
-        for bus in &mut self.returns {
+        for bus in &mut self.buses {
             bus.chain.reset();
-            bus.delay.reset();
+            bus.out.delay.reset();
         }
         self.master.reset();
     }
@@ -1374,6 +1535,7 @@ mod instrument_tests {
         );
         let plan = RoutingPlan {
             sources: vec![vec![], vec![]],
+            outputs: vec![None; 2],
             instruments: vec![
                 Some(Insert {
                     device,

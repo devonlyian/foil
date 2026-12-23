@@ -11,7 +11,7 @@ use foil_dsp::click::ClickSounds;
 use rtrb::{Consumer, Producer, PushError};
 
 use crate::{
-    MAX_TRACKS, MasterMix, MixSlot, MixState, TrackMix,
+    MAX_BUSES, MAX_TRACKS, MasterMix, MixSlot, MixState, TrackMix,
     midi::{MIDI_BLOCK_EVENTS, MidiBlock, MidiOutput, MidiRenderer, MidiSignals},
     preview::{PreviewGate, PreviewRender},
     recording::{
@@ -211,8 +211,8 @@ pub struct MeterFrame {
     /// Entries in project track order; use `tracks()` to exclude the unused capacity and Master.
     pub(crate) readings: [MeterReading; METER_SLOTS],
     pub(crate) track_count: usize,
-    pub(crate) returns: [MeterReading; MAX_TRACKS],
-    pub(crate) return_count: usize,
+    pub(crate) buses: [MeterReading; MAX_BUSES],
+    pub(crate) bus_count: usize,
 }
 
 impl Default for MeterFrame {
@@ -223,8 +223,8 @@ impl Default for MeterFrame {
             layout: 0,
             readings: [MeterReading::default(); METER_SLOTS],
             track_count: 0,
-            returns: [MeterReading::default(); MAX_TRACKS],
-            return_count: 0,
+            buses: [MeterReading::default(); MAX_BUSES],
+            bus_count: 0,
         }
     }
 }
@@ -234,8 +234,8 @@ impl MeterFrame {
         &self.readings[..self.track_count]
     }
 
-    pub fn returns(&self) -> &[MeterReading] {
-        &self.returns[..self.return_count]
+    pub fn buses(&self) -> &[MeterReading] {
+        &self.buses[..self.bus_count]
     }
 
     pub fn master(&self) -> MeterReading {
@@ -246,7 +246,7 @@ impl MeterFrame {
         if self.epoch == other.epoch
             && self.layout == other.layout
             && self.track_count == other.track_count
-            && self.return_count == other.return_count
+            && self.bus_count == other.bus_count
         {
             for (a, b) in self
                 .readings
@@ -256,10 +256,7 @@ impl MeterFrame {
             {
                 a.merge(b);
             }
-            for (a, b) in self.returns[..self.return_count]
-                .iter_mut()
-                .zip(other.returns())
-            {
+            for (a, b) in self.buses[..self.bus_count].iter_mut().zip(other.buses()) {
                 a.merge(*b);
             }
             self.serial = self.serial.max(other.serial);
@@ -400,7 +397,7 @@ struct ChannelCoefficients {
 pub(crate) struct RenderLayout {
     pub id: u64,
     pub tracks: Arc<[u64]>,
-    pub returns: Arc<[foil_project::session::ChannelId]>,
+    pub buses: Arc<[foil_project::session::ChannelId]>,
     pub overloads: Overloads,
 }
 
@@ -505,10 +502,10 @@ impl Coefficients {
                 .and_then(|index| routing.track_monitors.get(index)),
             _ => self
                 .layout
-                .returns
+                .buses
                 .iter()
                 .position(|&bus| bus == channel)
-                .and_then(|index| routing.return_monitors.get(index)),
+                .and_then(|index| routing.bus_monitors.get(index)),
         };
         slot.map(|slot| slot.get_or_init(|| monitor)).is_some()
     }
@@ -546,7 +543,7 @@ impl Coefficients {
         if previous.tracks != next.tracks
             || previous.master != next.master
             || previous.routing.sends != next.routing.sends
-            || previous.routing.returns != next.routing.returns
+            || previous.routing.buses != next.routing.buses
             || previous
                 .routing
                 .built_ins()
@@ -611,10 +608,10 @@ impl Coefficients {
                         .routing
                         .write_send(i, mix.routing.sends[i], live);
                 }
-                MixSlot::ReturnGain(i) | MixSlot::ReturnPan(i) => {
+                MixSlot::BusGain(i) | MixSlot::BusPan(i) => {
                     self.channels
                         .routing
-                        .write_return(i, mix.routing.returns[i].mix, live);
+                        .write_bus(i, mix.routing.buses[i].mix, live);
                 }
                 MixSlot::MasterGain | MixSlot::MasterBalance => {
                     store(
@@ -1068,7 +1065,7 @@ impl OfflineMix {
                 &crate::plugin::Cancellation::default(),
             )?,
             meter: Box::new(MeterFrame {
-                return_count: plan.routing.returns.len(),
+                bus_count: plan.routing.buses.len(),
                 serial: 1,
                 ..MeterFrame::default()
             }),
@@ -1131,14 +1128,14 @@ impl OfflineMix {
 /// Clip events survive a full meter queue and even closure before the next callback.
 pub(crate) struct Overloads {
     tracks: [AtomicU64; METER_SLOTS],
-    returns: [AtomicU64; MAX_TRACKS],
+    buses: [AtomicU64; MAX_BUSES],
 }
 
 impl Default for Overloads {
     fn default() -> Self {
         Self {
             tracks: array::from_fn(|_| AtomicU64::new(0)),
-            returns: array::from_fn(|_| AtomicU64::new(0)),
+            buses: array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 }
@@ -1149,7 +1146,7 @@ impl Overloads {
             .tracks
             .iter()
             .zip(&peaks.readings[..=peaks.track_count])
-            .chain(self.returns.iter().zip(peaks.returns()))
+            .chain(self.buses.iter().zip(peaks.buses()))
         {
             if reading.overload_serial == peaks.serial {
                 serial.store(peaks.serial, Release);
@@ -1162,19 +1159,19 @@ impl Overloads {
         epoch: u64,
         layout: u64,
         track_count: usize,
-        return_count: usize,
+        bus_count: usize,
     ) -> Option<MeterFrame> {
         let mut frame = MeterFrame {
             epoch,
             layout,
             track_count,
-            return_count,
+            bus_count,
             ..MeterFrame::default()
         };
         for (reading, serial) in frame.readings[..=track_count]
             .iter_mut()
             .zip(&self.tracks)
-            .chain(frame.returns[..return_count].iter_mut().zip(&self.returns))
+            .chain(frame.buses[..bus_count].iter_mut().zip(&self.buses))
         {
             if serial.load(Acquire) != 0 {
                 reading.overload_serial = serial.swap(0, AcqRel);
@@ -1717,7 +1714,7 @@ impl Renderer {
     fn send_meter(&mut self) {
         if self.meter_due && self.meters.push(self.peaks).is_ok() {
             self.peaks.readings[..=self.peaks.track_count].fill(MeterReading::default());
-            self.peaks.returns[..self.peaks.return_count].fill(MeterReading::default());
+            self.peaks.buses[..self.peaks.bus_count].fill(MeterReading::default());
             self.meter_due = false;
         }
     }
@@ -2141,7 +2138,7 @@ impl Renderer {
                 let controls = page.and_then(|page| page.controls.as_deref()).or(standby);
                 let Some(controls) = controls else { break };
                 self.peaks.track_count = controls.channels.tracks.len();
-                self.peaks.return_count = controls.layout.returns.len();
+                self.peaks.bus_count = controls.layout.buses.len();
                 let samples = &mut self.scratch[..n];
                 self.peaks.serial = self.signals.meter_serial.fetch_add(1, Relaxed) + 1;
                 let click = clock_grid.and_then(|grid| {

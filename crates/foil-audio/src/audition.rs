@@ -16,6 +16,7 @@ use crate::{
     AudioError, ClipSource, MediaKey, ProjectPlan, SourceOpener, frame_at,
     project::{SessionMix, WavSources},
     range_render::{RangeError, RangeRender},
+    routing::Node,
     streaming::{PAGE_FRAMES, Page},
 };
 
@@ -267,6 +268,12 @@ impl SidePlan {
             keep
         });
         slot = 0;
+        plan.mix.routing.outputs.retain(|_| {
+            let keep = remap[slot].is_some();
+            slot += 1;
+            keep
+        });
+        slot = 0;
         plan.mix.routing.instruments.retain(|_| {
             let keep = remap[slot].is_some();
             slot += 1;
@@ -275,14 +282,16 @@ impl SidePlan {
         if plan.mix.routing.instruments.iter().all(Option::is_none) {
             plan.mix.routing.instruments.clear();
         }
-        plan.mix.routing.sends.retain_mut(|send| {
-            if let Some(slot) = remap[send.source] {
-                send.source = slot;
-                true
-            } else {
-                false
-            }
-        });
+        plan.mix
+            .routing
+            .sends
+            .retain_mut(|send| match &mut send.source {
+                Node::Source(slot) => remap[*slot].is_some_and(|kept| {
+                    *slot = kept;
+                    true
+                }),
+                Node::Bus(_) => true,
+            });
         let needs_history = plan.mix.routing.has_active_devices();
         let mut relevant_media = HashSet::new();
         for track in &plan.tracks {

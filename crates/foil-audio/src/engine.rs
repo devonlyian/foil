@@ -85,7 +85,7 @@ pub struct EngineStatus {
     pub preview_generation: u64,
     pub structure: Option<StructureKey>,
     pub track_ids: Arc<[u64]>,
-    pub return_ids: Arc<[foil_project::session::ChannelId]>,
+    pub bus_ids: Arc<[foil_project::session::ChannelId]>,
     pub effects: Arc<[ChainStatus]>,
     pub effect_slots: Arc<[EffectSlotStatus]>,
     pub plugin_editor_sequence: u64,
@@ -734,7 +734,7 @@ impl Client {
                     Arc::new(RenderLayout {
                         id: self.layout_generation,
                         tracks: Arc::clone(&track_ids),
-                        returns: plan.mix.routing.returns.iter().map(|bus| bus.id).collect(),
+                        buses: plan.mix.routing.buses.iter().map(|bus| bus.id).collect(),
                         ..RenderLayout::default()
                     }),
                 )
@@ -931,13 +931,7 @@ impl Client {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner()),
             );
-            for (before, after) in self
-                .mix
-                .routing
-                .returns
-                .iter_mut()
-                .zip(&mix.routing.returns)
-            {
+            for (before, after) in self.mix.routing.buses.iter_mut().zip(&mix.routing.buses) {
                 before.mix = after.mix;
             }
             self.mix.routing.sends.copy_from_slice(&mix.routing.sends);
@@ -1178,8 +1172,8 @@ fn live_valid(live: Option<(MixSlot, f32)>, mix: &MixState) -> bool {
                     i < mix.routing.sends.len() && SendRoute::level_valid(value)
                 }
                 MixSlot::SendPan(i) => i < mix.routing.sends.len() && pan_valid(value),
-                MixSlot::ReturnGain(i) => i < mix.routing.returns.len() && gain_valid(value),
-                MixSlot::ReturnPan(i) => i < mix.routing.returns.len() && pan_valid(value),
+                MixSlot::BusGain(i) => i < mix.routing.buses.len() && gain_valid(value),
+                MixSlot::BusPan(i) => i < mix.routing.buses.len() && pan_valid(value),
                 MixSlot::MasterGain => gain_valid(value),
                 MixSlot::MasterBalance => pan_valid(value),
             }
@@ -1217,7 +1211,7 @@ fn validate_mix(
     if !live_valid(live, mix)
         || mix
             .routing
-            .returns
+            .buses
             .iter()
             .any(|bus| !gain_valid(bus.mix.gain_db) || !pan_valid(bus.mix.pan_percent))
         || mix
@@ -2558,7 +2552,7 @@ impl AudioEngine {
         let latest_epoch = result.epoch;
         let latest_structure = result.structure;
         let mut latest_ids = None;
-        let mut latest_returns = None;
+        let mut latest_buses = None;
         if result.epoch != request.epoch {
             let reuse_output = latest_structure
                 .is_some_and(|structure| request.reuses_structure(structure, &result.track_ids));
@@ -2571,11 +2565,12 @@ impl AudioEngine {
                     .as_ref()
                     .map_or_else(Arc::default, |plan| Arc::clone(&plan.track_ids)),
             ));
-            latest_returns = Some(std::mem::replace(
-                &mut result.return_ids,
-                request.plan.as_ref().map_or_else(Arc::default, |plan| {
-                    Arc::clone(&plan.controls.layout.returns)
-                }),
+            latest_buses = Some(std::mem::replace(
+                &mut result.bus_ids,
+                request
+                    .plan
+                    .as_ref()
+                    .map_or_else(Arc::default, |plan| Arc::clone(&plan.controls.layout.buses)),
             ));
             result.last_error = request.edit_fault.clone();
             result.state = if result.last_error.is_some() {
@@ -2645,7 +2640,7 @@ impl AudioEngine {
                     frame,
                     latest_structure,
                     latest_ids.as_deref().unwrap_or(&result.track_ids),
-                    latest_returns.as_deref().unwrap_or(&result.return_ids),
+                    latest_buses.as_deref().unwrap_or(&result.bus_ids),
                     &result,
                 )
             });
@@ -2724,7 +2719,7 @@ fn rebase_meter(
     frame: MeterFrame,
     structure: Option<StructureKey>,
     ids: &[u64],
-    returns: &[foil_project::session::ChannelId],
+    buses: &[foil_project::session::ChannelId],
     status: &EngineStatus,
 ) -> Option<MeterFrame> {
     if frame.epoch == status.epoch && structure == status.structure && !status.panic_latched {
@@ -2739,7 +2734,7 @@ fn rebase_meter(
     let mut rebased = MeterFrame {
         epoch: status.epoch,
         track_count: status.track_ids.len(),
-        return_count: status.return_ids.len(),
+        bus_count: status.bus_ids.len(),
         ..MeterFrame::default()
     };
     for (slot, id) in status.track_ids.iter().enumerate() {
@@ -2753,13 +2748,13 @@ fn rebase_meter(
             rebased.serial = rebased.serial.max(reading.overload_serial);
         }
     }
-    for (slot, id) in status.return_ids.iter().enumerate() {
-        if let Some(reading) = returns
+    for (slot, id) in status.bus_ids.iter().enumerate() {
+        if let Some(reading) = buses
             .iter()
             .position(|old| old == id)
-            .and_then(|index| frame.returns().get(index))
+            .and_then(|index| frame.buses().get(index))
         {
-            rebased.returns[slot].overload_serial = reading.overload_serial;
+            rebased.buses[slot].overload_serial = reading.overload_serial;
             rebased.serial = rebased.serial.max(reading.overload_serial);
         }
     }
@@ -2985,14 +2980,14 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                         self.status.epoch,
                         layout.id,
                         arrangement.track_ids.len(),
-                        layout.returns.len(),
+                        layout.buses.len(),
                     )
                     .and_then(|frame| {
                         rebase_meter(
                             frame,
                             Some(arrangement.structure),
                             &arrangement.track_ids,
-                            &layout.returns,
+                            &layout.buses,
                             &self.status,
                         )
                     })
@@ -3072,7 +3067,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 frame,
                 latest.structure,
                 &latest.track_ids,
-                &latest.return_ids,
+                &latest.bus_ids,
                 &self.status,
             )
         });
@@ -3817,14 +3812,15 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 .as_ref()
                 .map_or_else(Arc::default, |plan| Arc::clone(&plan.track_ids)),
         );
-        let old_returns = std::mem::replace(
-            &mut self.status.return_ids,
-            request.plan.as_ref().map_or_else(Arc::default, |plan| {
-                Arc::clone(&plan.controls.layout.returns)
-            }),
+        let old_buses = std::mem::replace(
+            &mut self.status.bus_ids,
+            request
+                .plan
+                .as_ref()
+                .map_or_else(Arc::default, |plan| Arc::clone(&plan.controls.layout.buses)),
         );
         self.closing_meter = self.closing_meter.take().and_then(|frame| {
-            rebase_meter(frame, old_structure, &old_ids, &old_returns, &self.status)
+            rebase_meter(frame, old_structure, &old_ids, &old_buses, &self.status)
         });
         self.status.position_ticks = request.anchor.resolve(&self.signals);
         self.signals
@@ -4006,7 +4002,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 self.status.epoch,
                 layout.id,
                 arrangement.track_ids.len(),
-                layout.returns.len(),
+                layout.buses.len(),
             ) {
                 merge_meter(&mut aggregate, frame);
             }
@@ -4375,7 +4371,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             *arrangement = Arc::clone(plan);
             self.status.structure = Some(plan.structure);
             self.status.track_ids = Arc::clone(&plan.track_ids);
-            self.status.return_ids = Arc::clone(&plan.controls.layout.returns);
+            self.status.bus_ids = Arc::clone(&plan.controls.layout.buses);
             self.closing_meter = None;
             self.retain_media(request);
         }
@@ -4952,13 +4948,15 @@ mod tests {
             unit: state(b"old"),
             bypassed: true,
         }]];
-        plan.mix.routing.returns = vec![crate::routing::Return {
+        plan.mix.routing.outputs = vec![None];
+        plan.mix.routing.buses = vec![crate::routing::Bus {
             id: ChannelId::Fx("00000000-0000-0000-0000-000000000002".parse().unwrap()),
             chain: Vec::new(),
             mix: TrackMix {
                 audible: true,
                 ..TrackMix::default()
             },
+            output: None,
         }];
         plan.mix.routing.sends = vec![crate::routing::Send {
             enabled: true,
@@ -4989,7 +4987,7 @@ mod tests {
         arrangement.fx.lock().unwrap().chains.push(fault);
         mix.routing.sources[0][0].unit = state(b"new");
         mix.routing.sends[0].level_db = -6.;
-        mix.routing.returns[0].mix.gain_db = -6.;
+        mix.routing.buses[0].mix.gain_db = -6.;
         driver.sync_mix(&mix, None).unwrap();
 
         assert_eq!(
@@ -5036,6 +5034,7 @@ mod tests {
         };
         plan.mix.tempo_bpm = Some(120);
         plan.mix.routing.sources = vec![vec![], vec![]];
+        plan.mix.routing.outputs = vec![None; 2];
         plan.mix.routing.instruments = vec![
             None,
             Some(crate::routing::Insert {
@@ -5101,6 +5100,7 @@ mod tests {
         with_au.mix.tracks.push(TrackMix::default());
         with_au.mix.tempo_bpm = Some(120);
         with_au.mix.routing.sources = vec![vec![], vec![]];
+        with_au.mix.routing.outputs = vec![None; 2];
         let device = DeviceId::Plugin("daae03be-195f-4057-91af-501fb9176623".parse().unwrap());
         with_au.mix.routing.instruments = vec![
             None,

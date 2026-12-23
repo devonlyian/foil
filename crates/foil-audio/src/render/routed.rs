@@ -4,20 +4,23 @@ use super::*;
 use crate::EffectMonitor;
 use crate::instrument::{EventKind, EventLayer, MAX_INSTRUMENT_EVENTS, SourceEvent};
 use crate::routing::{
-    CurveTable, Graph, Insert, Processing, RenderError, RoutingPlan, Send, TransportClock,
+    BusPath, CurveTable, Graph, Insert, Node, Processing, RenderError, RoutingPlan, Send,
+    TransportClock,
 };
 use foil_project::session::{effects::BuiltInEffect, routing::SEND_SILENCE_DB};
 
 pub(super) struct RoutingCoefficients {
     track: Box<[[AtomicU32; 5]]>,
     sends: Box<[[AtomicU32; 7]]>,
-    returns: Box<[[AtomicU32; 2]]>,
+    buses: Box<[[AtomicU32; 2]]>,
+    /// What `track` holds, for the sends of each bus.
+    bus_pre: Box<[[AtomicU32; 5]]>,
     /// Indexed like [`RoutingPlan::built_ins`].
     effects: Box<[EffectCoefficients]>,
-    /// Post-fader signal of each channel, set once a view asks for it. Tracks and returns are
+    /// Post-fader signal of each channel, set once a view asks for it. Tracks and buses are
     /// indexed like the render layout; an unrouted mix has no slots.
     pub(super) track_monitors: Box<[OnceLock<Arc<EffectMonitor>>]>,
-    pub(super) return_monitors: Box<[OnceLock<Arc<EffectMonitor>>]>,
+    pub(super) bus_monitors: Box<[OnceLock<Arc<EffectMonitor>>]>,
     pub(super) master_monitor: Option<OnceLock<Arc<EffectMonitor>>>,
 }
 
@@ -73,9 +76,15 @@ impl RoutingCoefficients {
                 .iter()
                 .map(|_| array::from_fn(|_| AtomicU32::default()))
                 .collect(),
-            returns: mix
+            buses: mix
                 .routing
-                .returns
+                .buses
+                .iter()
+                .map(|_| array::from_fn(|_| AtomicU32::default()))
+                .collect(),
+            bus_pre: mix
+                .routing
+                .buses
                 .iter()
                 .map(|_| array::from_fn(|_| AtomicU32::default()))
                 .collect(),
@@ -91,12 +100,7 @@ impl RoutingCoefficients {
             })
                 .map(|_| OnceLock::new())
                 .collect(),
-            return_monitors: mix
-                .routing
-                .returns
-                .iter()
-                .map(|_| OnceLock::new())
-                .collect(),
+            bus_monitors: mix.routing.buses.iter().map(|_| OnceLock::new()).collect(),
             master_monitor: (!mix.routing.is_empty()).then(OnceLock::new),
         };
         result.write(mix, None);
@@ -110,8 +114,8 @@ impl RoutingCoefficients {
         for (slot, send) in mix.routing.sends.iter().enumerate() {
             self.write_send(slot, *send, live);
         }
-        for (slot, bus) in mix.routing.returns.iter().enumerate() {
-            self.write_return(slot, bus.mix, live);
+        for (slot, bus) in mix.routing.buses.iter().enumerate() {
+            self.write_bus(slot, bus.mix, live);
         }
         for (effect, insert) in self.effects.iter().zip(mix.routing.built_ins()) {
             effect.write(insert);
@@ -141,16 +145,9 @@ impl RoutingCoefficients {
         }
     }
 
-    pub fn write_track(&self, slot: usize, mut track: TrackMix) {
+    pub fn write_track(&self, slot: usize, track: TrackMix) {
         if let Some(coeffs) = self.track.get(slot) {
-            let linear = if track.audible {
-                gain(track.gain_db)
-            } else {
-                0.
-            };
-            track.gain_db = 0.;
-            let [a, b, c, d] = track_coeffs(track);
-            store(coeffs, [a, b, c, d, linear]);
+            store(coeffs, pre_coeffs(track));
         }
     }
 
@@ -186,18 +183,18 @@ impl RoutingCoefficients {
         }
         for (slot, (old, new)) in previous
             .routing
-            .returns
+            .buses
             .iter()
-            .zip(&next.routing.returns)
+            .zip(&next.routing.buses)
             .enumerate()
         {
             if old.mix != new.mix
                 || override_changed(
                     slot,
-                    |id, slot| matches!(id, MixSlot::ReturnGain(i) | MixSlot::ReturnPan(i) if i == slot),
+                    |id, slot| matches!(id, MixSlot::BusGain(i) | MixSlot::BusPan(i) if i == slot),
                 )
             {
-                self.write_return(slot, new.mix, live);
+                self.write_bus(slot, new.mix, live);
             }
         }
         for (effect, (old, new)) in self
@@ -241,15 +238,28 @@ impl RoutingCoefficients {
         );
     }
 
-    pub fn write_return(&self, slot: usize, mut track: TrackMix, live: Option<(MixSlot, f32)>) {
+    pub fn write_bus(&self, slot: usize, mut track: TrackMix, live: Option<(MixSlot, f32)>) {
         match live {
-            Some((MixSlot::ReturnGain(i), db)) if i == slot => track.gain_db = db,
-            Some((MixSlot::ReturnPan(i), pan)) if i == slot => track.pan_percent = pan,
+            Some((MixSlot::BusGain(i), db)) if i == slot => track.gain_db = db,
+            Some((MixSlot::BusPan(i), pan)) if i == slot => track.pan_percent = pan,
             _ => {}
         }
         let [l, r, ..] = track_coeffs(track);
-        store(&self.returns[slot], [l, r]);
+        store(&self.buses[slot], [l, r]);
+        store(&self.bus_pre[slot], pre_coeffs(track));
     }
+}
+
+/// The pan of a channel at unity gain, then its gain.
+fn pre_coeffs(mut track: TrackMix) -> [f32; 5] {
+    let linear = if track.audible {
+        gain(track.gain_db)
+    } else {
+        0.
+    };
+    track.gain_db = 0.;
+    let [a, b, c, d] = track_coeffs(track);
+    [a, b, c, d, linear]
 }
 
 /// Whether a built-in effect's controls differ. Both sides are the same device.
@@ -314,7 +324,8 @@ pub(crate) struct RoutedMix {
     pub(super) graph: Box<Graph>,
     pre: Vec<PathRamp<5>>,
     sends: Vec<SendRamp>,
-    returns: Vec<PathRamp<2>>,
+    buses: Vec<PathRamp<2>>,
+    bus_pre: Vec<PathRamp<5>>,
     sequence: Option<u64>,
     /// Whether monitors hear this graph. Only the playback graph of a device feeds them, and
     /// not while it is primed ahead of playing.
@@ -343,9 +354,8 @@ impl RoutedMix {
                 .map(|_| PathRamp::default())
                 .collect(),
             sends: (0..plan.sends.len()).map(|_| SendRamp::default()).collect(),
-            returns: (0..plan.returns.len())
-                .map(|_| PathRamp::default())
-                .collect(),
+            buses: (0..plan.buses.len()).map(|_| PathRamp::default()).collect(),
+            bus_pre: (0..plan.buses.len()).map(|_| PathRamp::default()).collect(),
             sequence: None,
             monitored: processing.feeds_monitors(),
         })))
@@ -386,10 +396,12 @@ impl RoutedMix {
         } else {
             0
         };
-        for (path, coeffs) in self.pre.iter_mut().zip(&controls.routing.track) {
+        let pre = self.pre.iter_mut().zip(&controls.routing.track);
+        let bus_pre = self.bus_pre.iter_mut().zip(&controls.routing.bus_pre);
+        for (path, coeffs) in pre.chain(bus_pre) {
             path.target = load(coeffs);
         }
-        for (path, coeffs) in self.returns.iter_mut().zip(&controls.routing.returns) {
+        for (path, coeffs) in self.buses.iter_mut().zip(&controls.routing.buses) {
             path.target = load(coeffs);
         }
         for (path, coeffs) in self.sends.iter_mut().zip(&controls.routing.sends) {
@@ -403,10 +415,10 @@ impl RoutedMix {
         if expected != controls.sequence.load(SeqCst) {
             return self.sequence.is_some();
         }
-        for path in &mut self.pre {
+        for path in self.pre.iter_mut().chain(&mut self.bus_pre) {
             path.ramp.retarget(path.target, frames);
         }
-        for path in &mut self.returns {
+        for path in &mut self.buses {
             path.ramp.retarget(path.target, frames);
         }
         for path in &mut self.sends {
@@ -478,10 +490,64 @@ impl RoutedMix {
                 .map(Arc::as_ref)
         };
         mixed.fill([0.; 2]);
-        for bus in &mut self.graph.returns {
+        let Graph {
+            order,
+            sources,
+            buses,
+            sends,
+            master,
+            ..
+        } = &mut *self.graph;
+        for bus in &mut *buses {
             bus.samples[..len].fill([0.; 2]);
         }
-        for (slot, path) in self.graph.sources.iter_mut().enumerate() {
+        for &node in &*order {
+            let slot = match node {
+                Node::Source(slot) => slot,
+                Node::Bus(slot) => {
+                    let mut samples = [[0.; 2]; BLOCK_FRAMES];
+                    let samples = &mut samples[..len];
+                    let bus = &mut buses[slot];
+                    samples.copy_from_slice(&bus.samples[..len]);
+                    bus.chain
+                        .process(clock, samples, None, &song_frame, &monitor)?;
+                    let (output, routes) = (bus.out.target, bus.sends.clone());
+                    let pre = &mut self.bus_pre[slot].ramp;
+                    let audible = pre.target[4] != 0.;
+                    if routes.is_empty() {
+                        pre.advance(len as u32);
+                    }
+                    for (frame, sample) in samples.iter_mut().enumerate() {
+                        let [l, r] = self.buses[slot].ramp.next();
+                        let wide = *sample;
+                        let post = [wide[0] * l, wide[1] * r];
+                        *sample = post;
+                        meters.buses[slot].sample(post, meters.serial);
+                        let delayed = buses[slot].out.delay.tick(post);
+                        add(input_of(output, buses, mixed, frame), delayed);
+                        if routes.is_empty() {
+                            continue;
+                        }
+                        let pre = pre.next();
+                        for index in routes.clone() {
+                            let signal =
+                                self.sends[index].signal(audible, wide, [0.; 2], post, pre);
+                            let send = &mut sends[index];
+                            add(
+                                &mut buses[send.target].samples[frame],
+                                send.delay.tick(signal),
+                            );
+                        }
+                    }
+                    if monitored
+                        && let Some(tap) = routing.bus_monitors.get(slot).and_then(OnceLock::get)
+                    {
+                        tap.write_output(samples);
+                    }
+                    continue;
+                }
+            };
+            let path = &mut sources[slot];
             let track = &mut mixing.tracks[slot];
             let mut stereo = [[0.; 2]; BLOCK_FRAMES];
             let mut mono = [[0.; 2]; BLOCK_FRAMES];
@@ -606,7 +672,8 @@ impl RoutedMix {
                 // The input is consumed; the buffer now collects the post-fader signal.
                 stereo[frame] = post;
                 meters.readings[slot].sample(post, meters.serial);
-                add(&mut mixed[frame], path.dry.tick(post));
+                let delayed = path.out.delay.tick(post);
+                add(input_of(path.out.target, buses, mixed, frame), delayed);
                 if path.sends.is_empty() {
                     continue;
                 }
@@ -614,9 +681,9 @@ impl RoutedMix {
                 let pre = [a * l, b * r, c * x, d * y, fader * gain];
                 for send_index in path.sends.clone() {
                     let signal = self.sends[send_index].signal(audible, wide, narrow, post, pre);
-                    let send = &mut self.graph.sends[send_index];
+                    let send = &mut sends[send_index];
                     add(
-                        &mut self.graph.returns[send.target].samples[frame],
+                        &mut buses[send.target].samples[frame],
                         send.delay.tick(signal),
                     );
                 }
@@ -626,25 +693,7 @@ impl RoutedMix {
                 tap.write_output(&stereo[..len]);
             }
         }
-        for (slot, bus) in self.graph.returns.iter_mut().enumerate() {
-            let buffer = &mut bus.samples[..len];
-            bus.chain
-                .process(clock, buffer, None, &song_frame, &monitor)?;
-            for (frame, sample) in buffer.iter_mut().enumerate() {
-                let [l, r] = self.returns[slot].ramp.next();
-                *sample = [sample[0] * l, sample[1] * r];
-                meters.returns[slot].sample(*sample, meters.serial);
-                add(&mut mixed[frame], bus.delay.tick(*sample));
-            }
-            if monitored
-                && let Some(tap) = routing.return_monitors.get(slot).and_then(OnceLock::get)
-            {
-                tap.write_output(buffer);
-            }
-        }
-        self.graph
-            .master
-            .process(clock, mixed, None, &song_frame, &monitor)?;
+        master.process(clock, mixed, None, &song_frame, &monitor)?;
         let master = &mut meters.readings[meters.track_count];
         // The output carries the metronome, so a monitored Master collects its signal apart.
         let mut tap = routing
@@ -668,6 +717,19 @@ impl RoutedMix {
         }
         self.graph.frame = Some(first + len as u64);
         Ok(true)
+    }
+}
+
+/// The frame an output plays into: that of a bus, or of Master.
+fn input_of<'a>(
+    target: Option<usize>,
+    buses: &'a mut [BusPath],
+    mixed: &'a mut [[f32; 2]],
+    frame: usize,
+) -> &'a mut [f32; 2] {
+    match target {
+        Some(slot) => &mut buses[slot].samples[frame],
+        None => &mut mixed[frame],
     }
 }
 
@@ -975,6 +1037,60 @@ mod tests {
                 (24, Score, Some([0xb0, 1, 94]))
             ]
         );
+    }
+
+    #[test]
+    fn a_bus_can_play_into_another_bus_and_send() {
+        use crate::routing::Bus;
+        use foil_project::session::ChannelId;
+
+        let bus = |id: u128, gain_db, output| Bus {
+            id: ChannelId::Fx(format!("{id:032x}").parse().unwrap()),
+            chain: Vec::new(),
+            mix: TrackMix {
+                gain_db,
+                ..TrackMix::default()
+            },
+            output,
+        };
+        let half_db = 20. * 0.5_f32.log10();
+        let mix = MixState {
+            tracks: vec![TrackMix::default()],
+            clip_gains_db: vec![0.],
+            tempo_bpm: Some(120),
+            routing: RoutingPlan {
+                sources: vec![vec![]],
+                outputs: vec![Some(0)],
+                buses: vec![bus(1, half_db, Some(1)), bus(2, 0., None), bus(3, 0., None)],
+                sends: vec![Send {
+                    source: Node::Bus(0),
+                    target: 2,
+                    enabled: true,
+                    ..Send::default()
+                }],
+                ..RoutingPlan::default()
+            },
+            ..MixState::default()
+        };
+        assert!(mix.routing.valid(1));
+        let mut page = Page::new();
+        page.len = PAGE_FRAMES;
+        page.samples.resize(PAGE_FRAMES, [0.5; 2]);
+        page.spans.push(crate::streaming::Span {
+            start: 0,
+            end: PAGE_FRAMES,
+            clip_slot: 0,
+            mono: false,
+            auxiliary: None,
+        });
+        page.span_starts[1..].fill(1);
+        page.controls = Some(Arc::new(Coefficients::new(&mix)));
+        let mut offline = OfflineMix::new(48_000, &mix).unwrap();
+        let mut out = [[0.; 2]; 256];
+        assert!(offline.mix(&page, 0, &mut out).unwrap());
+        for [l, r] in out {
+            assert!((l - 0.5).abs() < 1e-6 && (r - 0.5).abs() < 1e-6, "{l} {r}");
+        }
     }
 
     #[test]

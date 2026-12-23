@@ -84,7 +84,7 @@ fn find<'a>(components: &'a [PluginInfo], names: &[[u8; 4]]) -> &'a PluginInfo {
 fn au(component: &PluginInfo) -> AuKey {
     match component.key {
         PluginKey::AudioUnit { component, .. } => component,
-        PluginKey::Clap { .. } | PluginKey::Vst3 { .. } => {
+        PluginKey::Clap { .. } | PluginKey::Vst3 { .. } | PluginKey::BuiltIn(_) => {
             panic!("the Audio Unit catalogue lists only Audio Units")
         }
     }

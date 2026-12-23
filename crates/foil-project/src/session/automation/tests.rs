@@ -5,6 +5,7 @@ use crate::{
     session::{
         Command, Placement,
         editing::{ClipEdit, Operation, Selection},
+        effects::BuiltInEffect,
         fixtures::{add, at, source},
         midi::{MidiEdit, MidiOp},
         routing::{AuKey, PluginKey, PluginState, RoutingEdit, RoutingOp},
@@ -404,6 +405,75 @@ fn automation_prevents_tempo_overflow_even_when_read_is_off() {
     );
     session.execute(Command::SetTempo(60)).unwrap();
     assert_eq!(session.tempo().bpm(), 60);
+}
+
+#[test]
+fn logarithmic_parameters_give_equal_ratios_equal_distances() {
+    let linear = PluginParameter::new("Frequency", "Hz", 10. ..1_000., false).unwrap();
+    let parameter = linear.logarithmic().unwrap();
+    assert!((parameter.plain(0.5) - 100.).abs() < 1e-9);
+    assert_eq!(parameter.normalized(100.), 0.5);
+    assert_eq!(parameter.normalized(0.), 0.);
+    for (range, stepped) in [(0. ..10., false), (1. ..10., true)] {
+        let parameter = PluginParameter::new("Frequency", "Hz", range, stepped).unwrap();
+        assert_eq!(parameter.logarithmic(), Err(EditError::Invalid));
+    }
+}
+
+#[test]
+fn effect_settings_change_together_and_an_enabled_curve_locks_the_whole_edit() {
+    let (mut session, track) = audio_track();
+    let equalizer = BuiltInEffect::Equalizer;
+    let operation = RoutingOp::Insert {
+        channel: track,
+        index: 0,
+        unit: equalizer.unit(),
+    };
+    route(&mut session, operation);
+    let device = session.channel(track).unwrap().inserts()[0];
+    let DeviceId::Plugin(id) = device else {
+        panic!("a plug-in device")
+    };
+    // Band 1's frequency and gain.
+    let [frequency, gain] = [34, 35].map(|address| equalizer.parameter(address).unwrap());
+    let value = |session: &Session, parameter| {
+        session.value(Param::Effect {
+            device: id,
+            parameter,
+        })
+    };
+    let structure = session.structure_revision();
+
+    let values = vec![(frequency, 200.), (gain, 6.)];
+    session
+        .execute(Command::SetEffect { device, values })
+        .unwrap();
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(value(&session, frequency), Some(1_000.));
+    assert_eq!(value(&session, gain), Some(0.));
+    session.execute(Command::Redo).unwrap();
+
+    let description = Arc::new(gain.description().unwrap());
+    start(
+        &mut session,
+        address(device, gain.address()),
+        &description,
+        1.,
+    );
+    let gain_param = Param::Effect {
+        device: id,
+        parameter: gain,
+    };
+    assert_eq!(session.effective_value(gain_param, 0.), Some(30.));
+    let before = stamp(&session);
+    let values = vec![(frequency, 500.), (gain, 0.)];
+    assert_eq!(
+        session.execute(Command::SetEffect { device, values }),
+        Err(EditError::AutomationReadOnly)
+    );
+    assert_eq!(stamp(&session), before);
+    assert_eq!(value(&session, frequency), Some(200.));
+    assert_eq!(session.structure_revision(), structure);
 }
 
 fn plug_in(name: &str, instrument: bool, state: u8) -> PluginState {

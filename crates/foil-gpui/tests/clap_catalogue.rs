@@ -32,7 +32,7 @@ fn ids(catalogue: &Catalogue) -> Vec<&str> {
         .filter_map(|info| match &info.key {
             PluginKey::Clap { id, .. } => Some(id.as_ref()),
             PluginKey::Vst3 { .. } => None,
-            PluginKey::AudioUnit { .. } => None,
+            PluginKey::AudioUnit { .. } | PluginKey::BuiltIn(_) => None,
         })
         .collect()
 }

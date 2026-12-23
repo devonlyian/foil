@@ -8,8 +8,9 @@ use super::{
 use crate::{
     history::Edit,
     session::{
-        automation::{AutomationEdit, AutomationOp},
+        automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
         editing::{Edge, Operation, Selection},
+        effects::BuiltInEffect,
         fixtures::{NEW_TRACK, add, at, source},
         media::{MediaRelink, RelinkAction},
         midi::{MidiChange, MidiClipInput, MidiOp, NoteInput},
@@ -696,6 +697,49 @@ fn keeping_both_puts_the_other_clip_on_a_new_track_at_the_same_beat() {
 
     session.execute(Command::Undo).unwrap();
     assert!(before.matches(&session));
+}
+
+#[test]
+fn keeping_both_copies_a_built_in_effect_with_its_settings_and_curves() {
+    let effect = BuiltInEffect::Equalizer;
+    let [frequency, gain] = [34, 35].map(|address| effect.parameter(address).unwrap());
+    let (mut session, other) = competing_phrases(|session, track| {
+        route(
+            session,
+            RoutingOp::Insert {
+                channel: track,
+                index: 0,
+                unit: effect.unit(),
+            },
+        );
+        let device = session.channel(track).unwrap().inserts()[0];
+        session
+            .execute(Command::SetEffect {
+                device,
+                values: vec![(gain, 6.)],
+            })
+            .unwrap();
+        run(session, |session| {
+            let point = AutomationPoint::new(960, 0.25, Interpolation::Linear);
+            let described = frequency.description().unwrap();
+            let op = AutomationOp::Insert(point);
+            Command::Automation(AutomationEdit::plugin(
+                session,
+                parameter(device, frequency.address()),
+                described.into(),
+                op,
+            ))
+        });
+    });
+    let ready = keep_both(&session, other);
+    apply(&mut session, merge(&ready));
+
+    let [old, new] = [0, 1].map(|ix| session.channels()[ix].inserts()[0]);
+    assert_ne!(old, new);
+    assert_eq!(session.plugin_state(old), session.plugin_state(new));
+    let curve = |device| session.envelope(parameter(device, frequency.address()));
+    assert!(curve(old).is_some());
+    assert_eq!(curve(old), curve(new));
 }
 
 #[test]

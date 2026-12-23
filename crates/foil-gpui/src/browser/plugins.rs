@@ -85,6 +85,7 @@ pub(super) fn format_name(key: &PluginKey) -> &'static str {
         PluginKey::AudioUnit { .. } => "AU",
         PluginKey::Clap { .. } => "CLAP",
         PluginKey::Vst3 { .. } => "VST3",
+        PluginKey::BuiltIn(_) => "Foil",
     }
 }
 

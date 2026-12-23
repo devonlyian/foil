@@ -128,11 +128,12 @@ pub(super) enum HostKind {
 }
 
 impl HostKind {
-    pub(super) fn of(key: &PluginKey) -> Self {
+    pub(super) fn of(key: &PluginKey) -> Option<Self> {
         match key {
-            PluginKey::AudioUnit { .. } => Self::AudioUnit,
-            PluginKey::Clap { .. } => Self::Clap,
-            PluginKey::Vst3 { .. } => Self::Vst3,
+            PluginKey::BuiltIn(_) => None,
+            PluginKey::AudioUnit { .. } => Some(Self::AudioUnit),
+            PluginKey::Clap { .. } => Some(Self::Clap),
+            PluginKey::Vst3 { .. } => Some(Self::Vst3),
         }
     }
 

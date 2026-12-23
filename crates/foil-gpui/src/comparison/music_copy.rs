@@ -561,6 +561,7 @@ fn param(param: Param) -> Message {
         Param::ClipGain(_) => a::CLIP_GAIN,
         Param::Velocity(_) => a::VELOCITY,
         Param::Plugin { .. } => AUTOMATION,
+        Param::Effect { .. } => INSERT_SETTINGS,
     }
 }
 

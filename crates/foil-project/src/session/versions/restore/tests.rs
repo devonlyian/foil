@@ -6,6 +6,7 @@ use crate::{
             AutomationEdit, AutomationOp, AutomationPoint, Interpolation, PluginParameter,
         },
         editing::{ClipEdit, Edge, Operation, Selection},
+        effects::BuiltInEffect,
         fixtures::{NEW_TRACK, add, at, recording_source, source},
         media::{MediaRelink, RelinkAction},
         midi::{CcInput, MidiChange, MidiClipInput, MidiEdit, MidiOp, NoteInput},
@@ -656,6 +657,47 @@ fn every_row_restores_alone_or_names_what_it_needs() {
         assert!(keys(source, &whole).is_empty());
         assert_eq!(whole.end_time(), source.end_time());
     }
+}
+
+#[test]
+fn built_in_settings_return_from_a_version_without_its_curves() {
+    let mut session = Session::empty();
+    piano(&mut session, 0, vec![note(60, 0)], vec![]);
+    let track = session.channels()[0].id();
+    let effect = BuiltInEffect::Equalizer;
+    let insert = RoutingOp::Insert {
+        channel: track,
+        index: 0,
+        unit: effect.unit(),
+    };
+    route(&mut session, insert);
+    let device = session.channel(track).unwrap().inserts()[0];
+    let base = checkpoint(&mut session);
+
+    let [output, frequency, gain] = [0, 34, 35].map(|address| effect.parameter(address).unwrap());
+    session
+        .execute(Command::SetEffect {
+            device,
+            values: vec![(frequency, 2000.), (gain, 3.)],
+        })
+        .unwrap();
+    let curve = parameter(device, output.address());
+    run(&mut session, |session| {
+        let point = AutomationPoint::new(960, 0.25, Interpolation::Linear);
+        let described = output.description().unwrap();
+        let op = AutomationOp::Insert(point);
+        Command::Automation(AutomationEdit::plugin(session, curve, described.into(), op))
+    });
+    let changed = session.plugin_state(device).cloned();
+    let drawn = session.envelope(curve).cloned();
+
+    let row = Key::Channel(track, ChannelProperty::InsertState(device));
+    let op = restore(&session, base, &[row]);
+    apply(&mut session, op);
+    assert_eq!(session.plugin_state(device), Some(&effect.unit()));
+    assert_eq!(session.envelope(curve).cloned(), drawn);
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.plugin_state(device).cloned(), changed);
 }
 
 #[test]

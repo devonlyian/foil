@@ -21,6 +21,7 @@ use crate::{
 
 pub mod automation;
 pub mod editing;
+pub mod effects;
 mod fades;
 #[cfg(test)]
 mod fixtures;
@@ -34,10 +35,11 @@ mod takes;
 pub mod versions;
 
 use editing::ClipEdit;
+use effects::{BuiltInEffect, EffectParameter};
 pub use fades::Crossfade;
 use media::MediaRelink;
 use midi::{MidiEdit, MidiPhrase, PIANO_NAME};
-use routing::{PluginState, RoutingEdit, SEND_SILENCE_DB, SendMode};
+use routing::{ParameterValues, PluginState, RoutingEdit, SEND_SILENCE_DB, SendMode};
 pub use takes::{CompSelection, RecordDelta, RecordedPass, RecordedTrack, Take, TakeId, TakeKind};
 
 pub const SONG: &str = "밤의 편지";
@@ -418,6 +420,12 @@ pub enum Param {
         device: Uuid,
         address: u64,
     },
+    /// The base value of a built-in effect's parameter, in its own unit. Its curve is under
+    /// [`Param::curve`].
+    Effect {
+        device: Uuid,
+        parameter: EffectParameter,
+    },
 }
 impl Param {
     pub fn accepts(self, value: f32) -> bool {
@@ -432,10 +440,30 @@ impl Param {
             Self::Pan(_) | Self::SendPan(..) => (-100., 100.),
             Self::Velocity(_) => (1., 200.),
             Self::Plugin { .. } => (0., 1.),
+            Self::Effect { parameter, .. } => {
+                let spec = parameter.spec();
+                (spec.minimum, spec.maximum)
+            }
         }
     }
     pub fn integral(self) -> bool {
-        matches!(self, Self::Pan(_) | Self::SendPan(..) | Self::Velocity(_))
+        match self {
+            Self::Pan(_) | Self::SendPan(..) | Self::Velocity(_) => true,
+            Self::Effect { parameter, .. } => {
+                matches!(parameter.spec().scale, effects::Scale::Stepped)
+            }
+            _ => false,
+        }
+    }
+    /// The parameter a curve is stored under.
+    pub fn curve(self) -> Param {
+        match self {
+            Self::Effect { device, parameter } => Self::Plugin {
+                device,
+                address: parameter.address(),
+            },
+            param => param,
+        }
     }
     pub fn is_silent_send(self, db: f32) -> bool {
         matches!(self, Self::Send(_, ChannelId::Fx(_))) && db == SEND_SILENCE_DB
@@ -450,6 +478,33 @@ pub struct Automation {
     pub end: f64,
     pub db: f32,
 }
+/// A change to a built-in effect's settings.
+#[derive(Debug, Clone)]
+pub struct EffectDelta {
+    pub device: DeviceId,
+    pub channel: ChannelId,
+    pub effect: BuiltInEffect,
+    pub before: ParameterValues,
+    pub after: ParameterValues,
+}
+
+impl EffectDelta {
+    /// Each changed parameter with its values before and after.
+    pub fn changes(&self) -> impl Iterator<Item = (EffectParameter, f32, f32)> {
+        self.before
+            .iter()
+            .zip(self.after.iter())
+            .filter(|(before, after)| before.1 != after.1)
+            .map(|(&(address, before), &(_, after))| {
+                let parameter = self
+                    .effect
+                    .parameter(address)
+                    .expect("built-in parameter address");
+                (parameter, before as f32, after as f32)
+            })
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 struct Mix {
     envelopes: BTreeMap<Param, automation::Envelope>,
@@ -665,11 +720,20 @@ impl Session {
     }
 
     pub fn value(&self, p: Param) -> Option<f32> {
-        self.mix.values.get(&p).copied()
+        match p {
+            Param::Effect { device, parameter } => self
+                .mix
+                .units
+                .get(&device)
+                .filter(|unit| unit.key().built_in() == Some(parameter.effect()))?
+                .setting(parameter),
+            _ => self.mix.values.get(&p).copied(),
+        }
     }
 
     pub fn reset_value(&self, p: Param) -> Option<f32> {
         match p {
+            Param::Effect { parameter, .. } => self.value(p).map(|_| parameter.spec().default),
             Param::Velocity(ClipId::Project(_)) => self.mix.values.contains_key(&p).then_some(100.),
             Param::Send(source, target) => self
                 .channel(source)?
@@ -943,6 +1007,11 @@ impl ImportDelta {
 pub enum Command {
     Automation(automation::AutomationEdit),
     Set(Param, f32),
+    /// Changes several of one built-in effect's parameters as a single edit.
+    SetEffect {
+        device: DeviceId,
+        values: Vec<(EffectParameter, f32)>,
+    },
     SetTempo(u16),
     Midi(MidiEdit),
     ApproveMidi(proposal::Approval),
@@ -1155,6 +1224,19 @@ impl Session {
                 Edit::Automation(delta)
             }
             Set(Param::Plugin { .. }, _) => return Err(EditError::Invalid),
+            Set(Param::Effect { device, parameter }, value) => {
+                let device = DeviceId::Plugin(device);
+                let Some(delta) = self.prepare_effect(device, &[(parameter, value)])? else {
+                    return Ok(());
+                };
+                Edit::Effect(Arc::new(delta))
+            }
+            SetEffect { device, values } => {
+                let Some(delta) = self.prepare_effect(device, &values)? else {
+                    return Ok(());
+                };
+                Edit::Effect(Arc::new(delta))
+            }
             Set(param, after) => {
                 if self
                     .envelope(param)
@@ -1324,6 +1406,58 @@ impl Session {
         };
         self.push_edit(edit)
     }
+    /// All values apply or none do. `None` if nothing would change.
+    fn prepare_effect(
+        &self,
+        device: DeviceId,
+        values: &[(EffectParameter, f32)],
+    ) -> Result<Option<EffectDelta>, EditError> {
+        if self.is_demo() {
+            return Err(EditError::Unavailable);
+        }
+        let DeviceId::Plugin(id) = device else {
+            return Err(EditError::Invalid);
+        };
+        let unit = self.mix.units.get(&id).ok_or(EditError::Invalid)?;
+        let effect = unit.key().built_in().ok_or(EditError::Invalid)?;
+        let channel = self
+            .channels
+            .iter()
+            .find(|channel| channel.inserts.contains(&device))
+            .ok_or(EditError::Invalid)?
+            .id;
+        for (ix, &(parameter, value)) in values.iter().enumerate() {
+            if parameter.effect() != effect
+                || !parameter.accepts(value)
+                || values[..ix].iter().any(|&(other, _)| other == parameter)
+            {
+                return Err(EditError::Invalid);
+            }
+        }
+        if values.iter().any(|&(parameter, _)| {
+            self.envelope(Param::Effect {
+                device: id,
+                parameter,
+            })
+            .is_some_and(automation::Envelope::enabled)
+        }) {
+            return Err(EditError::AutomationReadOnly);
+        }
+        let mut next = None;
+        for &(parameter, value) in values {
+            if unit.setting(parameter) != Some(value) {
+                next.get_or_insert_with(|| unit.clone())
+                    .set_setting(parameter, value);
+            }
+        }
+        Ok(next.map(|next| EffectDelta {
+            device,
+            channel,
+            effect,
+            before: Arc::clone(unit.own()),
+            after: Arc::clone(next.own()),
+        }))
+    }
     fn execute_switches(
         &mut self,
         switches: impl AsRef<[Switch]> + Into<Arc<[Switch]>>,
@@ -1451,6 +1585,18 @@ impl Session {
                 self.structure_revision += 1;
             }
             Edit::Automation(delta) => self.write_automation(delta, forward),
+            // The running graph takes new values, so the structure does not change.
+            Edit::Effect(delta) => {
+                let DeviceId::Plugin(id) = delta.device else {
+                    unreachable!("built-in effects are plug-in devices");
+                };
+                let values = if forward { &delta.after } else { &delta.before };
+                let unit = Arc::make_mut(&mut self.mix)
+                    .units
+                    .get_mut(&id)
+                    .expect("registered built-in effect");
+                *unit = unit.clone().with_own(Arc::clone(values));
+            }
             Edit::Routing(delta) => self.write_routing(delta, forward),
             Edit::Restore(delta) => {
                 self.install_song(delta.song(forward));

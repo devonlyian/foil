@@ -3,8 +3,8 @@ use std::sync::Arc;
 use crate::{
     review::{Decision, Status},
     session::{
-        Automation, ChangeId, Channel, ChannelId, DeviceId, ImportDelta, Param, RecordDelta,
-        RecordingRebases, editing::ClipDelta, media::RelinkDelta, midi::MidiDelta,
+        Automation, ChangeId, Channel, ChannelId, DeviceId, EffectDelta, ImportDelta, Param,
+        RecordDelta, RecordingRebases, editing::ClipDelta, media::RelinkDelta, midi::MidiDelta,
         routing::RoutingDelta, versions::RestoreDelta,
     },
 };
@@ -63,6 +63,7 @@ pub enum Edit {
     Relink(Arc<RelinkDelta>),
     Restore(Arc<RestoreDelta>),
     Routing(Arc<RoutingDelta>),
+    Effect(Arc<EffectDelta>),
 }
 
 #[derive(Debug, Clone)]

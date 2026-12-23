@@ -78,6 +78,7 @@ pub struct PluginParameter {
     minimum: f64,
     maximum: f64,
     stepped: bool,
+    logarithmic: bool,
 }
 
 impl PluginParameter {
@@ -107,7 +108,23 @@ impl PluginParameter {
             minimum,
             maximum,
             stepped,
+            logarithmic: false,
         })
+    }
+
+    /// Spaces the curve by ratio, so equal steps multiply the value by equal amounts.
+    pub fn logarithmic(self) -> Result<Self, EditError> {
+        if self.minimum <= 0. || self.stepped {
+            return Err(EditError::Invalid);
+        }
+        Ok(Self {
+            logarithmic: true,
+            ..self
+        })
+    }
+
+    pub const fn is_logarithmic(&self) -> bool {
+        self.logarithmic
     }
 
     pub fn name(&self) -> &str {
@@ -133,13 +150,23 @@ impl PluginParameter {
 
     /// The plug-in's own value for a point on the curve.
     pub fn plain(&self, value: f32) -> f64 {
-        let value = self.minimum + (self.maximum - self.minimum) * f64::from(value);
+        let value = f64::from(value);
+        let value = if self.logarithmic {
+            self.minimum * (self.maximum / self.minimum).powf(value)
+        } else {
+            self.minimum + (self.maximum - self.minimum) * value
+        };
         let value = if self.stepped { value.round() } else { value };
         value.clamp(self.minimum, self.maximum)
     }
 
     pub fn normalized(&self, plain: f64) -> f32 {
-        (((plain - self.minimum) / (self.maximum - self.minimum)) as f32).clamp(0., 1.)
+        let value = if self.logarithmic {
+            (plain.max(self.minimum) / self.minimum).ln() / (self.maximum / self.minimum).ln()
+        } else {
+            (plain - self.minimum) / (self.maximum - self.minimum)
+        };
+        (value as f32).clamp(0., 1.)
     }
 }
 
@@ -439,15 +466,18 @@ impl Session {
     }
 
     pub fn envelope(&self, param: Param) -> Option<&Envelope> {
-        self.mix.envelopes.get(&param)
+        self.mix.envelopes.get(&param.curve())
     }
 
     pub fn effective_value(&self, param: Param, beat: f64) -> Option<f32> {
-        if let Some(envelope) = self.envelope(param).filter(|curve| curve.enabled()) {
-            Some(envelope.value_at(beat * MIDI_PPQ as f64))
-        } else {
-            self.value(param)
-        }
+        let Some(envelope) = self.envelope(param).filter(|curve| curve.enabled()) else {
+            return self.value(param);
+        };
+        let value = envelope.value_at(beat * MIDI_PPQ as f64);
+        Some(match (param, envelope.parameter()) {
+            (Param::Effect { .. }, Some(parameter)) => parameter.plain(value) as f32,
+            _ => value,
+        })
     }
 
     pub fn check_automation(&self, edit: &AutomationEdit) -> Result<(), EditError> {
@@ -468,10 +498,25 @@ impl Session {
         self.automation_channel(param).ok_or(EditError::Invalid)?;
         let envelope = self.envelope(param);
         let parameter = match param {
-            Param::Plugin { device, .. } => {
+            Param::Plugin { device, address } => {
                 let parameter = envelope
                     .map_or(edit.parameter.as_ref(), Envelope::parameter)
                     .ok_or(EditError::Invalid)?;
+                // A built-in effect says what its parameters are, so a new curve must match.
+                if let Some(effect) = self
+                    .mix
+                    .units
+                    .get(&device)
+                    .and_then(|unit| unit.key().built_in())
+                {
+                    let built_in = effect
+                        .parameter(address)
+                        .filter(|parameter| parameter.spec().automatable)
+                        .ok_or(EditError::Invalid)?;
+                    if envelope.is_none() && **parameter != built_in.description()? {
+                        return Err(EditError::Invalid);
+                    }
+                }
                 if envelope.is_none() && self.device_curves(device).count() >= MAX_DEVICE_CURVES {
                     return Err(EditError::AutomationLimit(MAX_DEVICE_CURVES));
                 }

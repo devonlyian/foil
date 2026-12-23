@@ -1,6 +1,9 @@
 use std::{fmt, str::FromStr};
 
-use super::*;
+use super::{
+    effects::{BuiltInEffect, EffectParameter},
+    *,
+};
 
 pub const MAX_FX_RETURNS: usize = MAX_SOURCE_TRACKS;
 /// The finite stored endpoint of an FX send. This value represents silence, not −96 dB of gain.
@@ -95,13 +98,23 @@ pub enum PluginKey {
         version: Arc<str>,
         instrument: bool,
     },
+    /// An effect Foil processes itself.
+    BuiltIn(BuiltInEffect),
 }
 
 impl PluginKey {
+    pub const fn built_in(&self) -> Option<BuiltInEffect> {
+        match self {
+            Self::BuiltIn(effect) => Some(*effect),
+            _ => None,
+        }
+    }
+
     pub fn is_instrument(&self) -> bool {
         match self {
             Self::AudioUnit { component, .. } => component.component_type.to_be_bytes() == *b"aumu",
             Self::Clap { instrument, .. } | Self::Vst3 { instrument, .. } => *instrument,
+            Self::BuiltIn(_) => false,
         }
     }
 
@@ -134,7 +147,7 @@ impl PluginKey {
     /// The version a CLAP or VST3 plug-in had when its settings were last saved. It may be empty.
     pub const fn saved_version(&self) -> Option<&Arc<str>> {
         match self {
-            Self::AudioUnit { .. } => None,
+            Self::AudioUnit { .. } | Self::BuiltIn(_) => None,
             Self::Clap { version, .. } | Self::Vst3 { version, .. } => Some(version),
         }
     }
@@ -158,6 +171,7 @@ impl PluginKey {
                     && version.len() <= MAX_KEY_TEXT_BYTES
                     && !version.chars().any(char::is_control)
             }
+            Self::BuiltIn(_) => true,
         }
     }
 }
@@ -209,6 +223,21 @@ impl PluginState {
         &self.own
     }
 
+    /// The value of a built-in effect's parameter, without any curve.
+    pub fn setting(&self, parameter: EffectParameter) -> Option<f32> {
+        if self.key.built_in() != Some(parameter.effect()) {
+            return None;
+        }
+        self.own
+            .get(parameter.index())
+            .map(|&(_, value)| value as f32)
+    }
+
+    /// The caller has checked that this effect has `parameter` and that it accepts `value`.
+    pub(super) fn set_setting(&mut self, parameter: EffectParameter, value: f32) {
+        Arc::make_mut(&mut self.own)[parameter.index()].1 = f64::from(value);
+    }
+
     pub(super) fn validate(&self) -> Result<(), EditError> {
         if self.key.is_instrument() {
             return Err(EditError::InvalidPlugin);
@@ -227,8 +256,13 @@ impl PluginState {
         if !self.key.is_valid() || !versions::valid_name(self.name()) {
             return Err(EditError::InvalidPlugin);
         }
-        validate_state(&self.state)?;
-        validate_own(&self.own)
+        match self.key.built_in() {
+            Some(effect) => validate_built_in(effect, &self.state, &self.own),
+            None => {
+                validate_state(&self.state)?;
+                validate_own(&self.own)
+            }
+        }
     }
 }
 
@@ -253,6 +287,24 @@ fn validate_own(own: &[(u64, f64)]) -> Result<(), EditError> {
         || own.iter().any(|(_, value)| !value.is_finite())
         || own.windows(2).any(|pair| pair[0].0 >= pair[1].0)
     {
+        return Err(EditError::InvalidPlugin);
+    }
+    Ok(())
+}
+
+/// A built-in effect keeps no opaque settings and a value for each of its parameters.
+fn validate_built_in(
+    effect: BuiltInEffect,
+    state: &[u8],
+    own: &[(u64, f64)],
+) -> Result<(), EditError> {
+    let mut values = own.iter();
+    let complete = effect.parameters().all(|parameter| {
+        values.next().is_some_and(|&(address, value)| {
+            address == parameter.address() && parameter.accepts(value as f32)
+        })
+    });
+    if !state.is_empty() || !complete || values.next().is_some() {
         return Err(EditError::InvalidPlugin);
     }
     Ok(())
@@ -656,9 +708,13 @@ impl Session {
                     }
                     _ => after.device_index(channel_ix, device)?.1,
                 };
+                let current = &self.mix.units[&id];
+                // Its values change one by one, through `Command::SetEffect`.
+                if current.key.built_in().is_some() {
+                    return Err(EditError::InvalidPlugin);
+                }
                 validate_state(&state)?;
                 validate_own(&own)?;
-                let current = &self.mix.units[&id];
                 if current.state == state && current.own == own {
                     return Ok(None);
                 }

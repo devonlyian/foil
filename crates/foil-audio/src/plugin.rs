@@ -8,11 +8,16 @@ use foil_project::session::routing::{AuKey, PluginKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 
+mod clap;
 mod loopback;
 mod process;
 mod protocol;
 mod stream;
 
+use clap::ClapUnit;
+pub use clap::run_clap_host;
+#[cfg(feature = "test-support")]
+pub use clap::set_test_search_paths;
 #[cfg(feature = "test-support")]
 pub use process::set_test_host_executable;
 pub use process::{Cancellation, run_host};
@@ -89,23 +94,39 @@ impl UnitSpec {
         Self { key, state }
     }
 
-    fn wire(&self) -> Result<UnitWire, Error> {
-        let PluginKey::AudioUnit { component, version } = &self.key else {
-            return Err(Error::Unavailable);
-        };
-        Ok(UnitWire {
-            description: (*component).into(),
-            version: *version,
-            state: encode_state(&self.state)?,
+    fn wire(&self, cancel: Option<&Cancellation>) -> Result<UnitWire, Error> {
+        let state = encode_state(&self.state)?;
+        Ok(match &self.key {
+            PluginKey::AudioUnit { component, version } => UnitWire::AudioUnit {
+                description: (*component).into(),
+                version: *version,
+                state,
+            },
+            PluginKey::Clap { id, instrument, .. } => {
+                let path = clap::locate(id, cancel)?;
+                UnitWire::Clap(ClapUnit {
+                    path: path
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|_| Error::Missing(id.as_ref().into()))?,
+                    id: id.as_ref().into(),
+                    instrument: *instrument,
+                    state,
+                })
+            }
         })
     }
 }
 
 #[derive(Serialize)]
-struct UnitWire {
-    description: ComponentDescription,
-    version: u32,
-    state: String,
+#[serde(untagged)]
+enum UnitWire {
+    AudioUnit {
+        description: ComponentDescription,
+        version: u32,
+        state: String,
+    },
+    Clap(ClapUnit),
 }
 
 fn encode_state(bytes: &[u8]) -> Result<String, Error> {
@@ -127,7 +148,7 @@ fn decode_state(bytes: &str) -> Result<Arc<[u8]>, Error> {
         .ok_or(Error::Protocol("invalid document state"))
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct ChainConfig {
     rate_hz: u32,
     max_frames: u32,
@@ -151,10 +172,13 @@ impl ChainConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UnitInfo {
     pub latency_seconds: f64,
     pub tail_seconds: f64,
+    /// The installed version of a CLAP plug-in, which may differ from the saved one.
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 impl UnitInfo {
@@ -190,7 +214,7 @@ pub struct FactoryPreset {
     pub name: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ParameterInfo {
     pub address: u64,
     pub name: String,
@@ -219,7 +243,7 @@ struct StateEventWire {
 
 /// Musical context at the first frame of the next PCM block. Set it again when tempo, meter, or
 /// transport changes; otherwise the host advances the beat position from the anchor frame.
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Transport {
     pub anchor_frame: u64,
     pub tempo_bpm: f64,
@@ -345,7 +369,7 @@ fn probe_inner(
     let instrument = validate_units(slice::from_ref(unit))?;
     let preparation = Preparation {
         config,
-        units: vec![unit.wire()?],
+        units: vec![unit.wire(cancel)?],
     };
     let mut connection = Connection::spawn(HostKind::of(&unit.key), 0, cancel, instrument)?;
     let info: UnitInfo = connection.request("probe", preparation)?;
@@ -414,7 +438,10 @@ impl ChainWorker {
             let range = infos.len()..infos.len() + group.len();
             let preparation = Preparation {
                 config,
-                units: group.iter().map(UnitSpec::wire).collect::<Result<_, _>>()?,
+                units: group
+                    .iter()
+                    .map(|unit| unit.wire(cancel))
+                    .collect::<Result<_, _>>()?,
             };
             let host = HostKind::of(&group[0].key);
             let mut connection = Connection::spawn(host, config.max_frames, cancel, instrument)?;

@@ -16,7 +16,7 @@ use super::{
     stream::Stream,
 };
 
-const PROTOCOL_VERSION: u32 = 3;
+pub(super) const PROTOCOL_VERSION: u32 = 3;
 const REAP_GRACE: Duration = Duration::from_millis(150);
 
 #[derive(Default)]

@@ -20,6 +20,8 @@ pub struct PluginEditorState {
     pub origin: u64,
     pub revision: u64,
     pub state: Arc<[u8]>,
+    /// As in `EffectSlotStatus::installed_version`.
+    pub version: Option<Arc<str>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,6 +69,8 @@ pub struct EffectSlotStatus {
     pub failure: Option<EffectFailureKind>,
     pub reason: Option<Arc<str>>,
     pub dropouts: u64,
+    /// The version of a loaded CLAP plug-in, which may differ from the one in the song.
+    pub installed_version: Option<Arc<str>>,
 }
 
 #[derive(Clone, Copy)]
@@ -431,6 +435,7 @@ impl EditorWorker {
                     origin: tag.origin,
                     revision: self.control.revision.load(Relaxed).max(tag.revision),
                     state: event.state,
+                    version: event.timing.version.map(Arc::from),
                 });
                 self.control.sequence.fetch_add(1, Release);
             });

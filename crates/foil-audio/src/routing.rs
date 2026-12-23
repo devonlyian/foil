@@ -707,12 +707,15 @@ impl Chain {
                             .checked_add(2 * quantum)
                             .ok_or("Plug-in latency overflow.")?;
                         let devices: Arc<[_]> = devices.into();
-                        let fault = Arc::new(Fault::new(
-                            Arc::clone(&units),
-                            Arc::clone(&devices),
-                            role,
-                            Some(!processing.direct),
-                        ));
+                        let fault = Arc::new(
+                            Fault::new(
+                                Arc::clone(&units),
+                                Arc::clone(&devices),
+                                role,
+                                Some(!processing.direct),
+                            )
+                            .loaded(worker.units()),
+                        );
                         let lifetime = Cancellation::default();
                         let live = match worker.adopt(&lifetime) {
                             Ok(()) => LiveChain::new(

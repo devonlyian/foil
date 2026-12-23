@@ -462,6 +462,7 @@ fn editor_event(
                     origin: app.session.origin(),
                     revision: app.session.revision(),
                     state: Arc::from(bytes),
+                    version: None,
                 });
             app.audio_update(w, cx);
         })
@@ -557,6 +558,7 @@ async fn au_instrument_editor_state_survives_replacement_undo_but_late_events_do
             origin: app.session.origin(),
             revision: app.session.revision(),
             state: Arc::from(&b"late host update"[..]),
+            version: None,
         }
     });
     act(cx, h, |w, cx| {

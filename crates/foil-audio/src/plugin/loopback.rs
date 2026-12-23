@@ -13,7 +13,7 @@ use std::{
 
 use super::{Cancellation, Error, process::exit_error, protocol::TIMEOUT, stream::Stream};
 
-pub(super) const TOKEN_BYTES: usize = 32;
+const TOKEN_BYTES: usize = 32;
 /// Token, then one byte naming the stream: 0 for PCM, 1 for the editor.
 const GREETING_BYTES: usize = TOKEN_BYTES + 1;
 const GREETING_TIMEOUT: Duration = Duration::from_secs(1);
@@ -108,6 +108,22 @@ pub(super) fn start(
             Err(error)
         }
     }
+}
+
+/// Reads the greeting from standard input and connects the host's PCM and editor streams.
+#[cfg(any(target_os = "macos", windows))]
+pub(super) fn connect(greeting: &mut impl Read) -> io::Result<[TcpStream; 2]> {
+    let mut port = [0; 2];
+    let mut token = [0; TOKEN_BYTES];
+    greeting.read_exact(&mut port)?;
+    greeting.read_exact(&mut token)?;
+    let open = |role: u8| {
+        let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, u16::from_le_bytes(port)))?;
+        socket.set_nodelay(true)?;
+        socket.write_all(&[&token[..], &[role]].concat())?;
+        Ok::<_, io::Error>(socket)
+    };
+    Ok([open(0)?, open(1)?])
 }
 
 struct Waiting {

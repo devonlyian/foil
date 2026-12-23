@@ -3,7 +3,7 @@
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::{
-    io::{self, Read, Write},
+    io::{self, IoSlice, Read, Write},
     net::{Shutdown, TcpStream},
     time::Duration,
 };
@@ -30,8 +30,8 @@ impl Stream {
         each!(self, socket => (&mut &*socket).read(bytes))
     }
 
-    pub fn write(&self, bytes: &[u8]) -> io::Result<usize> {
-        each!(self, socket => (&mut &*socket).write(bytes))
+    pub fn write_vectored(&self, parts: &[IoSlice<'_>]) -> io::Result<usize> {
+        each!(self, socket => (&mut &*socket).write_vectored(parts))
     }
 
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {

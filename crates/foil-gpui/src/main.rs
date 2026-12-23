@@ -85,16 +85,19 @@ fn initialize(cx: &mut App) -> anyhow::Result<()> {
     Ok(())
 }
 fn main() {
-    #[cfg(target_os = "macos")]
-    {
-        let mut args = std::env::args_os().skip(1);
-        if args.next().is_some_and(|arg| arg == "--foil-au-host") && args.next().is_none() {
-            if let Err(error) = foil_audio::plugin::run_host() {
-                eprintln!("{error}");
-                std::process::exit(2);
-            }
-            return;
+    let mut args = std::env::args_os().skip(1);
+    let host = match (args.next(), args.next()) {
+        #[cfg(target_os = "macos")]
+        (Some(arg), None) if arg == "--foil-au-host" => Some(foil_audio::plugin::run_host()),
+        (Some(arg), None) if arg == "--foil-clap-host" => Some(foil_audio::plugin::run_clap_host()),
+        _ => None,
+    };
+    if let Some(result) = host {
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(2);
         }
+        return;
     }
     gpui_kit::application()
         .with_assets(app_assets::FoilAssets)

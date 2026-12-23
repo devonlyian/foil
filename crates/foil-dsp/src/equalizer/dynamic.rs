@@ -178,6 +178,18 @@ impl DynamicEqualizer {
             .set_band(index, band.map(|band| moved(band, *movement)));
     }
 
+    /// Takes over everything `other` has heard and is set to, without allocating. Both must run
+    /// at the same rate.
+    pub(super) fn copy_from(&mut self, other: &Self) {
+        self.equalizer
+            .slots
+            .clone_from_slice(&other.equalizer.slots);
+        self.states.copy_from_slice(&other.states);
+        self.movements = other.movements;
+        self.active = other.active;
+        self.phase = other.phase;
+    }
+
     pub fn reset(&mut self) {
         for (index, state) in self.states.iter_mut().enumerate() {
             state.detector.reset();

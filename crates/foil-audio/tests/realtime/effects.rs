@@ -1128,6 +1128,50 @@ fn a_limiter_quality_is_honored_live_exported_and_through_undo() {
 }
 
 #[test]
+fn changing_master_limiter_quality_keeps_the_track_compressor_envelope() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut session, _, compressor) = inserted(
+        &directory.path().join("source.wav"),
+        48_000,
+        |_| 0.5,
+        BuiltInEffect::Compressor,
+    );
+    compress(&mut session, compressor, &[(THRESHOLD, -30.), (RATIO, 4.)]);
+    let insert = RoutingOp::Insert {
+        channel: ChannelId::Master,
+        index: 0,
+        unit: BuiltInEffect::Limiter.unit(),
+    };
+    session
+        .execute(Command::Routing(RoutingEdit::new(&session, insert)))
+        .unwrap();
+    let master = session.channel(ChannelId::Master).unwrap().inserts()[0];
+    let (mut engine, mut output) = looped(&session);
+    let warm = play_on(&mut output, 12_288, 128);
+    let settled = *warm.last().unwrap();
+    assert!((0.05..0.08).contains(&settled));
+    for (quality, frames) in [
+        (STANDARD, 64),
+        (HIGH_QUALITY, 128),
+        (STANDARD, 512),
+        (HIGH_QUALITY, 24_576),
+    ] {
+        set_quality(&mut session, master, quality);
+        engine.sync_mix(&session, None).unwrap();
+        pump(&mut output);
+        for _ in 0..frames / 64 {
+            let block = render(&mut output, 64, 64);
+            assert!(
+                block.iter().all(|v| (v - settled).abs() < 1e-5),
+                "{block:?}"
+            );
+            pump(&mut output);
+        }
+    }
+    assert_eq!(engine.poll().dropouts, 0);
+}
+
+#[test]
 fn switching_the_limiter_quality_while_playing_neither_gaps_nor_shifts_the_song() {
     let directory = tempfile::tempdir().unwrap();
     let (mut session, _, limiter) =

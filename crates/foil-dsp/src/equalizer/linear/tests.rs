@@ -1,5 +1,5 @@
 use super::LinearPhase;
-use crate::equalizer::{BANDS, Band, Placement, Shape};
+use crate::equalizer::{BANDS, Band, DynamicEqualizer, Dynamics, Placement, Shape};
 use rustfft::{FftPlanner, num_complex::Complex};
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
@@ -28,8 +28,49 @@ fn slots(bands: &[Band]) -> [Option<Band>; BANDS] {
     std::array::from_fn(|index| bands.get(index).copied())
 }
 
-fn linear(bands: &[Band]) -> LinearPhase {
-    LinearPhase::new(RATE, slots(bands))
+/// The FIR with its dynamic equalizer, detectors hearing the input.
+struct Filter {
+    fir: LinearPhase,
+    realtime: DynamicEqualizer,
+}
+
+impl Filter {
+    fn new(rate: u32, bands: [Option<Band>; BANDS], dynamics: [Dynamics; BANDS]) -> Self {
+        let mut realtime = DynamicEqualizer::new(rate);
+        Self {
+            fir: LinearPhase::new(rate, bands, dynamics, &mut realtime),
+            realtime,
+        }
+    }
+
+    fn latency(&self) -> usize {
+        self.fir.latency()
+    }
+
+    fn set_band(&mut self, index: usize, band: Option<Band>) {
+        self.set_dynamic(index, band, Dynamics::default());
+    }
+
+    fn set_dynamic(&mut self, index: usize, band: Option<Band>, dynamics: Dynamics) {
+        self.fir.set_band(index, band, dynamics, &mut self.realtime);
+    }
+
+    fn process(&mut self, block: &mut [[f32; 2]]) {
+        let mut detector = [[0.0; 2]; 512];
+        for chunk in block.chunks_mut(detector.len()) {
+            let detector = &mut detector[..chunk.len()];
+            detector.copy_from_slice(chunk);
+            self.fir.process(chunk, detector, &mut self.realtime);
+        }
+    }
+
+    fn reset(&mut self) {
+        self.fir.reset(&mut self.realtime);
+    }
+}
+
+fn linear(bands: &[Band]) -> Filter {
+    Filter::new(RATE, slots(bands), [Dynamics::default(); BANDS])
 }
 
 /// Linear gain of the analog prototype, written independently of the filter design.
@@ -62,21 +103,21 @@ fn noise(frames: usize) -> Vec<[f32; 2]> {
     (0..frames).map(|_| [next(), next()]).collect()
 }
 
-fn process_in_blocks(filter: &mut LinearPhase, signal: &mut [[f32; 2]], size: usize) {
+fn process_in_blocks(filter: &mut Filter, signal: &mut [[f32; 2]], size: usize) {
     for block in signal.chunks_mut(size) {
         filter.process(block);
     }
 }
 
 /// The whole response to `input` on the first frame, fed in 128-frame callbacks.
-fn impulse(filter: &mut LinearPhase, input: [f32; 2]) -> Vec<[f32; 2]> {
+fn impulse(filter: &mut Filter, input: [f32; 2]) -> Vec<[f32; 2]> {
     let mut signal = vec![[0.0; 2]; filter.latency() + TAPS / 2 + 1024];
     signal[0] = input;
     process_in_blocks(filter, &mut signal, 128);
     signal
 }
 
-fn settle(filter: &mut LinearPhase) {
+fn settle(filter: &mut Filter) {
     let mut silence = vec![[0.0; 2]; SETTLE];
     process_in_blocks(filter, &mut silence, 128);
 }
@@ -160,7 +201,7 @@ fn flat_filter_is_a_pure_delay_of_the_reported_latency() {
         (176_400, 33_280),
         (192_000, 33_280),
     ] {
-        let mut filter = LinearPhase::new(rate, [None; BANDS]);
+        let mut filter = Filter::new(rate, [None; BANDS], [Dynamics::default(); BANDS]);
         assert_eq!(filter.latency(), latency, "{rate} Hz");
         assert_eq!(crate::equalizer::linear_latency(rate), latency);
         let input = noise(2048);
@@ -266,7 +307,7 @@ fn output_does_not_depend_on_the_callback_size() {
 
 /// The settled filter must be the one `new` would have built from `bands`.
 #[track_caller]
-fn assert_settled_to(filter: &mut LinearPhase, bands: &[Band]) {
+fn assert_settled_to(filter: &mut Filter, bands: &[Band]) {
     settle(filter);
     for input in [[1.0, 0.0], [0.0, 1.0]] {
         filter.reset();
@@ -357,6 +398,133 @@ fn reset_during_an_update_still_applies_it() {
     process_in_blocks(&mut filter, &mut noise(2_000), 128);
     filter.reset();
     assert_settled_to(&mut filter, &[next]);
+}
+
+/// Peak of the tone in the transition tests; a +12 dB bell raises it to [`BOOSTED`].
+const TONE: f32 = 0.05;
+const BOOSTED: f32 = 0.199_053_6;
+
+fn boost() -> Band {
+    band(Shape::Bell, 1000.0, 12.0, 1.0)
+}
+
+/// Dynamics that never reach their threshold.
+fn idle() -> Dynamics {
+    Dynamics {
+        range_db: -12.0,
+        threshold_db: 0.0,
+        ..Dynamics::default()
+    }
+}
+
+fn tone(frames: usize) -> Vec<[f32; 2]> {
+    (0..frames)
+        .map(|frame| {
+            let phase = 2.0 * PI * 1000.0 * frame as f64 / f64::from(RATE);
+            [TONE * phase.sin() as f32; 2]
+        })
+        .collect()
+}
+
+/// Every whole cycle of `signal` peaks at the boosted level, within 0.3 dB.
+#[track_caller]
+fn assert_stays_boosted(signal: &[[f32; 2]]) {
+    for (cycle, frames) in signal.as_chunks::<48>().0.iter().enumerate() {
+        let peak = frames.iter().fold(0.0f32, |peak, f| peak.max(f[0].abs()));
+        let error = 20.0 * (peak / BOOSTED).log10();
+        assert!(error.abs() <= 0.3, "cycle {cycle}: {error} dB");
+    }
+}
+
+/// Feeds a continuous tone, applying each change that many frames after the output has
+/// settled. The boost must be heard once, at full level, throughout.
+#[track_caller]
+fn assert_keeps_the_boost(start: Dynamics, changes: &[(usize, Dynamics)]) {
+    let mut filter = Filter::new(RATE, slots(&[boost()]), [start; BANDS]);
+    let settled = filter.latency() + TAPS / 2;
+    let mut signal = tone(settled + 2 * TAPS);
+    let mut done = 0;
+    for &(elapsed, dynamics) in changes {
+        let at = settled + elapsed;
+        process_in_blocks(&mut filter, &mut signal[done..at], 128);
+        filter.set_dynamic(0, Some(boost()), dynamics);
+        done = at;
+    }
+    process_in_blocks(&mut filter, &mut signal[done..], 128);
+    assert_stays_boosted(&signal[settled..]);
+}
+
+#[test]
+fn a_band_starting_to_move_keeps_its_gain_below_the_threshold() {
+    assert_keeps_the_boost(Dynamics::default(), &[(0, idle())]);
+}
+
+#[test]
+fn a_band_that_stops_moving_keeps_its_gain() {
+    assert_keeps_the_boost(idle(), &[(0, Dynamics::default())]);
+}
+
+#[test]
+fn changing_sides_again_during_an_update_keeps_the_gain() {
+    let still = Dynamics::default();
+    // During the design, around its fade, and after it.
+    for elapsed in [32, 1_000, 3_200, 3_584, 3_872, 4_096, 6_000] {
+        assert_keeps_the_boost(still, &[(0, idle()), (elapsed, still)]);
+        assert_keeps_the_boost(
+            idle(),
+            &[(0, still), (elapsed, idle()), (elapsed + 640, still)],
+        );
+    }
+}
+
+#[test]
+fn reset_while_a_band_changes_sides_keeps_the_gain() {
+    for elapsed in [32, 3_200, 3_584, 3_872, 8_000] {
+        let mut filter = linear(&[boost()]);
+        filter.set_dynamic(0, Some(boost()), idle());
+        process_in_blocks(&mut filter, &mut tone(elapsed), 128);
+        filter.reset();
+        let mut after = tone(2 * TAPS);
+        let settled = filter.latency() + TAPS / 2;
+        process_in_blocks(&mut filter, &mut after, 128);
+        assert_stays_boosted(&after[settled..]);
+    }
+}
+
+#[test]
+fn a_band_that_changed_sides_moves_with_the_level() {
+    let loud = Dynamics {
+        threshold_db: 20.0 * TONE.log10() - 12.0,
+        ..idle()
+    };
+    let mut filter = linear(&[boost()]);
+    filter.set_dynamic(0, Some(boost()), loud);
+    let mut signal = tone(3 * TAPS);
+    process_in_blocks(&mut filter, &mut signal, 128);
+    let peak = signal[2 * TAPS..]
+        .iter()
+        .fold(0.0f32, |peak, frame| peak.max(frame[0].abs()));
+    let gain_db = 20.0 * (peak / TONE).log10();
+    assert!((gain_db - 6.0).abs() <= 0.2, "{gain_db} dB");
+    assert!((filter.realtime.movements()[0] + 6.0).abs() <= 0.2);
+}
+
+#[test]
+fn a_change_of_sides_does_not_depend_on_the_callback_size() {
+    let input = noise(16_000);
+    let run = |size: usize| {
+        let mut filter = linear(&[boost()]);
+        let mut output = input.clone();
+        let (before, after) = output.split_at_mut(3_000);
+        process_in_blocks(&mut filter, before, size);
+        filter.set_dynamic(0, Some(boost()), idle());
+        process_in_blocks(&mut filter, after, size);
+        output
+    };
+    let whole = run(128);
+    for size in [1, 7, 511, 513] {
+        assert_same(&run(size), &whole, 1e-6);
+    }
 }
 
 /// Run with `cargo test --release -p foil-dsp --lib benchmark_linear_callback -- --ignored --nocapture`.

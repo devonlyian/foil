@@ -446,9 +446,7 @@ impl DeviceEnvelopeEntry {
             device: self.device,
             address: self.address,
         };
-        if automation::automation_channel(channels, param) != Some(track)
-            || mix.device_curves(self.device).count() >= MAX_DEVICE_CURVES
-        {
+        if automation::automation_channel(channels, param) != Some(track) {
             return Err(INVALID);
         }
         let parameter = PluginParameter::new(
@@ -478,6 +476,8 @@ impl DeviceEnvelopeEntry {
             if described.as_ref() != Some(&parameter) {
                 return Err(INVALID);
             }
+        } else if mix.device_curves(self.device).count() >= MAX_DEVICE_CURVES {
+            return Err(INVALID);
         }
         let envelope = EnvelopeEntry {
             enabled: self.enabled,

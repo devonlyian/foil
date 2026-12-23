@@ -15,6 +15,7 @@ use foil_project::{
 };
 
 use super::{CurveTable, DeviceCurves, Insert, Processing, TransportClock};
+use crate::EffectMonitor;
 
 /// Parameters ahead of the first band, and in each band.
 const GLOBAL: usize = 1;
@@ -234,12 +235,21 @@ impl BuiltIn {
     /// `song_frame` gives the song position that the frame at an offset of `block` plays, for
     /// material with a delay ahead of it. Values change only where the sample clock is a multiple
     /// of [`CONTROL_FRAMES`], so the output does not depend on how the callbacks split the song.
+    /// A `monitor` that is on gets what goes in and comes out, bypassed or not.
     pub(crate) fn process(
         &mut self,
         clock: TransportClock,
         block: &mut [[f32; 2]],
         song_frame: &dyn Fn(usize, u64) -> u64,
+        monitor: Option<&EffectMonitor>,
     ) {
+        let monitor = monitor.filter(|monitor| monitor.enabled());
+        if let Some(monitor) = monitor {
+            if self.fresh {
+                monitor.restart();
+            }
+            monitor.write_input(block);
+        }
         let mut offset = 0;
         while offset < block.len() {
             let phase = ((clock.sample + offset as u64) % CONTROL_FRAMES as u64) as usize;
@@ -249,6 +259,9 @@ impl BuiltIn {
             let end = block.len().min(offset + CONTROL_FRAMES - phase);
             self.render(&mut block[offset..end]);
             offset = end;
+        }
+        if let Some(monitor) = monitor {
+            monitor.write_output(block);
         }
     }
 
@@ -523,9 +536,8 @@ mod tests {
             recording: false,
             cycle: None,
         };
-        effect.process(clock, block, &|offset, latency| {
-            (sample + offset as u64).saturating_sub(latency)
-        });
+        let song_frame = |offset: usize, latency| (sample + offset as u64).saturating_sub(latency);
+        effect.process(clock, block, &song_frame, None);
     }
 
     fn gain(db: f32) -> f32 {

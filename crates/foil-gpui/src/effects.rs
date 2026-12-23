@@ -3,6 +3,7 @@
 
 mod equalizer;
 mod graph;
+mod spectrum;
 
 use crate::{
     arrange::{Dismiss, FoilApp, PlayPause, RedoEdit, UndoEdit},
@@ -11,6 +12,7 @@ use crate::{
 };
 use foil_project::session::{Channel, Command, DeviceId};
 use gpui_kit::{prelude::*, *};
+use std::{cell::Cell, rc::Rc};
 
 const CONTEXT: &str = "FoilEffect";
 const WIDTH: f32 = 1000.;
@@ -43,6 +45,15 @@ pub(crate) struct OpenEffect {
     caller: Option<FocusHandle>,
     /// A device id means nothing in another project.
     origin: u64,
+    /// The view's spectrum is still on screen. Shared because the clock cannot read a view
+    /// that is in the middle of its own update.
+    falling: Rc<Cell<bool>>,
+}
+
+impl OpenEffect {
+    pub(crate) fn spectrum_falling(&self) -> bool {
+        self.falling.get()
+    }
 }
 
 pub(crate) struct EffectWindow {
@@ -50,6 +61,7 @@ pub(crate) struct EffectWindow {
     device: DeviceId,
     focus: FocusHandle,
     eq: equalizer::EqState,
+    pub(crate) spectrum: spectrum::SpectrumView,
     title: String,
     /// Project origin, revision and selected band the controls were last made for.
     controls_for: Option<(u64, u64, Option<usize>)>,
@@ -89,6 +101,7 @@ impl EffectWindow {
             device,
             focus: cx.focus_handle(),
             eq: equalizer::EqState::default(),
+            spectrum: spectrum::SpectrumView::default(),
             title,
             controls_for: None,
             _subscriptions: [changed, activation, focus_lost],
@@ -249,6 +262,32 @@ impl FoilApp {
         }
     }
 
+    /// Feeds the spectrum of every open effect window; called on each tick of the audio clock.
+    pub(crate) fn update_effect_spectra(&mut self, cx: &mut Context<Self>) {
+        let Some(audio) = &mut self.audio else {
+            return;
+        };
+        let rate_hz = audio
+            .status
+            .actual
+            .as_ref()
+            .map(|actual| actual.choice.rate_hz)
+            .or_else(|| audio.status.selected.as_ref().map(|choice| choice.rate_hz));
+        let playing = self.transport.playing;
+        let now = cx.background_executor().now();
+        let mut engine = audio.engine.as_mut().filter(|_| audio.project_ready);
+        for open in &self.effect_windows {
+            open.view.update(cx, |view, cx| {
+                let wanted = view.spectrum.mode() != spectrum::SpectrumMode::Off;
+                // Fails while the graph lacks the effect; the next tick asks again.
+                let monitor = engine
+                    .as_mut()
+                    .and_then(|engine| engine.monitor_effect(open.device, wanted).ok());
+                view.update_spectrum(monitor, rate_hz, playing, now, cx);
+            });
+        }
+    }
+
     /// Closes the windows whose device left the project.
     pub(crate) fn reconcile_effect_windows(&self, cx: &mut Context<Self>) {
         let origin = self.session.origin();
@@ -275,6 +314,10 @@ impl FoilApp {
             return;
         };
         let open = self.effect_windows.remove(ix);
+        if let Some(engine) = self.audio.as_mut().and_then(|audio| audio.engine.as_mut()) {
+            // Nothing reads the monitor any more; an engine without it has nothing to stop.
+            engine.monitor_effect(open.device, false).ok();
+        }
         let main = self.window;
         let app = cx.entity();
         cx.notify();
@@ -360,9 +403,12 @@ fn open(app: Entity<FoilApp>, device: DeviceId, cx: &mut App) {
                 view: view.clone(),
                 caller,
                 origin,
+                falling: view.read(cx).spectrum.falling(),
             });
             // The device can have left while the window was being made.
             app.reconcile_effect_windows(cx);
+            // Monitoring starts with the window, not with the next tick of a stopped clock.
+            app.update_effect_spectra(cx);
             cx.notify();
             true
         });

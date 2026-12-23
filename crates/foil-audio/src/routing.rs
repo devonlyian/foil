@@ -6,7 +6,7 @@ use foil_project::session::{
 };
 
 use crate::{
-    MAX_TRACKS, TrackMix,
+    EffectMonitor, MAX_TRACKS, TrackMix,
     instrument::{INSTRUMENT_OVERFLOW, InstrumentEvents, MAX_INSTRUMENT_EVENTS, SourceEvent},
     plugin::{Cancellation, ChainConfig, ChainWorker, UnitSpec},
     render::BLOCK_FRAMES,
@@ -540,6 +540,11 @@ impl Processing {
         }
     }
 
+    /// Direct monitoring and offline renders are not what the effect views show.
+    pub(crate) fn feeds_monitors(self) -> bool {
+        !self.offline && !self.direct
+    }
+
     pub fn direct(mut self) -> Self {
         self.direct = true;
         self
@@ -701,12 +706,13 @@ impl Chain {
         }
     }
 
-    pub fn process(
+    pub fn process<'a>(
         &mut self,
         clock: TransportClock,
         block: &mut [[f32; 2]],
         mut wet: Option<&mut [bool]>,
         song_frame: &dyn Fn(usize, u64) -> u64,
+        monitor: &dyn Fn(usize) -> Option<&'a EffectMonitor>,
     ) -> Result<(), RenderError> {
         debug_assert!(self.role != ChainRole::Instrument);
         if let Some(wet) = wet.as_deref_mut() {
@@ -716,7 +722,7 @@ impl Chain {
             match stage {
                 Stage::Plugins(run) => run.process(self.role, clock, block, wet.as_deref_mut())?,
                 Stage::BuiltIn(effect) => {
-                    effect.process(clock, block, song_frame);
+                    effect.process(clock, block, song_frame, monitor(effect.slot));
                     if let Some(wet) = wet.as_deref_mut() {
                         wet.fill(true);
                     }
@@ -1418,7 +1424,7 @@ mod instrument_tests {
         samples.fill([0.5, -0.5]);
         live.sources[1]
             .chain
-            .process(clock, &mut samples, None)
+            .process(clock, &mut samples, None, &|_, _| 0, &|_| None)
             .unwrap();
         assert_eq!(samples, [[0.5, -0.5]; 64]);
 

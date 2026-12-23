@@ -479,6 +479,11 @@ impl Coefficients {
         Self::with_channels(Arc::clone(&self.channels), mix, Arc::clone(&self.layout))
     }
 
+    /// Lets the playback graph show the signal of one of [`crate::routing::RoutingPlan::built_ins`].
+    pub fn install_monitor(&self, slot: usize, monitor: Arc<crate::EffectMonitor>) {
+        self.channels.routing.install_monitor(slot, monitor);
+    }
+
     pub fn publish(
         &self,
         previous: &MixState,
@@ -1313,6 +1318,11 @@ impl EffectGraphs {
         // The disk pump also feeds the playing arrangement. Bound a stalled
         // batch across all its chains to one page of the existing read-ahead.
         let budget = Duration::from_secs_f64(PAGE_FRAMES as f64 / f64::from(rate_hz));
+        // What is primed has not been heard yet.
+        let monitored = mix
+            .routing
+            .as_mut()
+            .is_some_and(|routed| std::mem::replace(&mut routed.monitored, false));
         while offset < page.len && wanted() {
             let routed = mix.routing.as_mut().expect("latency requires a live graph");
             let count = (page.len - offset).min(routed.graph.prime_frames());
@@ -1330,6 +1340,9 @@ impl EffectGraphs {
                 break;
             }
             offset += count;
+        }
+        if let Some(routed) = &mut mix.routing {
+            routed.monitored = monitored;
         }
         self.playback = mix.routing;
         offset == page.len

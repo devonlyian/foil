@@ -8,6 +8,7 @@ mod engine;
 mod export;
 mod instrument;
 mod midi;
+mod monitor;
 mod piano;
 pub mod plugin;
 mod preview;
@@ -43,6 +44,7 @@ pub use export::{
     ExportSummary, LeftoverExport,
 };
 pub use midi::{MidiInputRoute, MidiInputSource, MidiMessage, MidiPort};
+pub use monitor::EffectMonitor;
 pub use preview::{PreviewPhase, PreviewStatus};
 pub use project::{pcm_format, probe_wav};
 pub use recording::{

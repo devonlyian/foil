@@ -1,6 +1,6 @@
 //! The EQ editor around its graph: the top row, the selected band's controls and band management.
 
-use super::{EffectWindow, graph::GraphState};
+use super::{EffectWindow, graph::GraphState, spectrum::SpectrumMode};
 use crate::{
     adjustment::Site,
     arrange::{button, column, row},
@@ -166,6 +166,11 @@ impl EffectWindow {
         let p = palette(cx);
         let locale = Locale::get(cx);
         let range = self.eq.range;
+        let spectrum = match self.spectrum.mode() {
+            SpectrumMode::Off => m::SPECTRUM_OFF,
+            SpectrumMode::Output => m::SPECTRUM_OUTPUT,
+            SpectrumMode::Both => m::SPECTRUM_BOTH,
+        };
         let output = BuiltInEffect::Equalizer
             .parameter(0)
             .and_then(|parameter| self.eq_parameter(device, parameter, cx));
@@ -233,6 +238,14 @@ impl EffectWindow {
                                 }))
                         }),
                     ),
+            )
+            .child(
+                button("eq-spectrum", spectrum.in_locale(locale))
+                    .tab_stop(true)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.spectrum.cycle();
+                        cx.notify();
+                    })),
             )
             .children(output.map(|output| output.ml_auto().w(unit(260.))))
     }

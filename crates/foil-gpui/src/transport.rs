@@ -266,6 +266,10 @@ impl FoilApp {
             self.transport.playing
                 || self.has_music_comparison()
                 || audio.decay_pending()
+                || self
+                    .effect_windows
+                    .iter()
+                    .any(|open| open.spectrum_falling())
                 || audio.task_pending()
                 || audio.plugin_polling()
                 || self.recording_busy()
@@ -292,6 +296,7 @@ impl FoilApp {
                 let updated = window.update(cx, |_, window, cx| {
                     view.update(cx, |app, cx| {
                         app.audio_update(window, cx);
+                        app.update_effect_spectra(cx);
                         let active = app.audio_clock_active();
                         if !active {
                             app.clock = None;

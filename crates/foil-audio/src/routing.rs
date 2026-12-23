@@ -586,7 +586,16 @@ enum Processor {
 
 pub(crate) struct Chain {
     role: ChainRole,
-    processor: Option<Processor>,
+    stages: Vec<Stage>,
+    latency: usize,
+}
+
+enum Stage {
+    Plugins(PluginRun),
+}
+
+struct PluginRun {
+    processor: Processor,
     dry: Delay,
     latency: usize,
     units: Arc<str>,
@@ -594,6 +603,93 @@ pub(crate) struct Chain {
 }
 
 impl Chain {
+    fn prepare(
+        inserts: &[Insert],
+        table: &Arc<CurveTable>,
+        upstream: usize,
+        processing: Processing,
+        role: ChainRole,
+        budget: &mut usize,
+        preparation: &Cancellation,
+    ) -> Result<Self, String> {
+        let mut chain = Self {
+            role,
+            stages: Vec::new(),
+            latency: 0,
+        };
+        if inserts.iter().any(|insert| !insert.bypassed) {
+            let run = PluginRun::prepare(
+                inserts,
+                table,
+                upstream,
+                processing,
+                role,
+                budget,
+                preparation,
+            )?;
+            chain.latency = run.latency;
+            chain.stages.push(Stage::Plugins(run));
+        }
+        Ok(chain)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.stages.iter().any(|stage| match stage {
+            Stage::Plugins(run) => !matches!(run.processor, Processor::Failed),
+        })
+    }
+
+    fn reset(&mut self) {
+        for stage in &mut self.stages {
+            match stage {
+                Stage::Plugins(run) => run.reset(),
+            }
+        }
+    }
+
+    pub fn process(
+        &mut self,
+        clock: TransportClock,
+        block: &mut [[f32; 2]],
+        mut wet: Option<&mut [bool]>,
+    ) -> Result<(), RenderError> {
+        debug_assert!(self.role != ChainRole::Instrument);
+        if let Some(wet) = wet.as_deref_mut() {
+            wet.fill(false);
+        }
+        for stage in &mut self.stages {
+            match stage {
+                Stage::Plugins(run) => run.process(self.role, clock, block, wet.as_deref_mut())?,
+            }
+        }
+        Ok(())
+    }
+
+    pub fn process_instrument(
+        &mut self,
+        clock: TransportClock,
+        events: &[SourceEvent],
+        block: &mut [[f32; 2]],
+    ) -> Result<(), RenderError> {
+        debug_assert!(self.role == ChainRole::Instrument);
+        match &mut self.stages[0] {
+            Stage::Plugins(run) => run.process_instrument(clock, events, block),
+        }
+    }
+
+    pub fn instrument_overflow(
+        &self,
+        clock: TransportClock,
+        frames: usize,
+    ) -> Result<(), RenderError> {
+        debug_assert!(self.role == ChainRole::Instrument);
+        match &self.stages[0] {
+            Stage::Plugins(run) => run.instrument_overflow(clock, frames),
+        }
+    }
+}
+
+impl PluginRun {
     fn prepare(
         inserts: &[Insert],
         table: &Arc<CurveTable>,
@@ -627,9 +723,7 @@ impl Chain {
         let mut statuses = Vec::new();
         let mut latency = 0;
         let mut units: Arc<str> = names.join(" → ").into();
-        let processor = if specs.is_empty() {
-            None
-        } else {
+        let processor = {
             let mut worker = ChainWorker::prepare_cancellable(&specs, config, preparation);
             if matches!(worker, Err(crate::plugin::Error::Cancelled)) {
                 return Err(crate::plugin::Error::Cancelled.to_string());
@@ -684,8 +778,7 @@ impl Chain {
                     worker = ChainWorker::prepare_cancellable(&specs, config, preparation);
                 } else if specs.is_empty() {
                     return Ok(Self {
-                        role,
-                        processor: Some(Processor::Failed),
+                        processor: Processor::Failed,
                         dry: Delay::default(),
                         latency,
                         units,
@@ -730,14 +823,14 @@ impl Chain {
                             upstream,
                             rate_hz,
                         );
-                        Some(Processor::Offline(Box::new(OfflineChain {
+                        Processor::Offline(Box::new(OfflineChain {
                             worker,
                             curves,
                             clock: None,
                             generation: 0,
                             reset_pending: false,
                             instrument: (role == ChainRole::Instrument).then(InstrumentEvents::new),
-                        })))
+                        }))
                     } else {
                         latency = latency
                             .checked_add(2 * quantum)
@@ -776,7 +869,7 @@ impl Chain {
                         match live {
                             Ok(live) => {
                                 statuses.push(fault);
-                                Some(Processor::Live(Box::new(live)))
+                                Processor::Live(Box::new(live))
                             }
                             Err((kind, reason)) if role == ChainRole::Instrument => {
                                 statuses.push(Arc::new(Fault::preparation_failed(
@@ -788,7 +881,7 @@ impl Chain {
                                     reason,
                                 )));
                                 latency = 0;
-                                Some(Processor::Failed)
+                                Processor::Failed
                             }
                             Err((_, reason)) => return Err(reason),
                         }
@@ -806,12 +899,11 @@ impl Chain {
                         (&error).into(),
                         error.to_string(),
                     )));
-                    Some(Processor::Failed)
+                    Processor::Failed
                 }
             }
         };
         Ok(Self {
-            role,
             processor,
             dry: Delay::new(
                 if offline || role.silent_on_failure() {
@@ -827,19 +919,12 @@ impl Chain {
         })
     }
 
-    pub fn is_active(&self) -> bool {
-        matches!(
-            self.processor,
-            Some(Processor::Live(_) | Processor::Offline(_))
-        )
-    }
-
     fn reset(&mut self) {
         self.dry.reset();
         match &mut self.processor {
-            Some(Processor::Live(live)) => live.reset(),
-            Some(Processor::Offline(offline)) => offline.reset(),
-            _ => {}
+            Processor::Live(live) => live.reset(),
+            Processor::Offline(offline) => offline.reset(),
+            Processor::Failed => {}
         }
     }
 
@@ -852,18 +937,20 @@ impl Chain {
         }
     }
 
-    pub fn process(
+    fn process(
         &mut self,
+        role: ChainRole,
         clock: TransportClock,
         block: &mut [[f32; 2]],
         wet: Option<&mut [bool]>,
     ) -> Result<(), RenderError> {
-        debug_assert!(self.role != ChainRole::Instrument);
         match &mut self.processor {
-            None => {}
-            Some(Processor::Failed) if self.role.silent_on_failure() => block.fill([0.; 2]),
-            Some(Processor::Failed) => {}
-            Some(Processor::Offline(offline)) => {
+            Processor::Failed if role.silent_on_failure() => block.fill([0.; 2]),
+            Processor::Failed => {}
+            Processor::Offline(offline) => {
+                if let Some(wet) = wet {
+                    wet.fill(true);
+                }
                 let mut out = [[0.; 2]; BLOCK_FRAMES];
                 let render = (|| {
                     offline.update(clock, block.len())?;
@@ -878,7 +965,7 @@ impl Chain {
                 render.map_err(|error| self.render_error(clock, block.len(), error.to_string()))?;
                 block.copy_from_slice(&out[..block.len()]);
             }
-            Some(Processor::Live(live)) => live.process(clock, block, &mut self.dry, wet),
+            Processor::Live(live) => live.process(clock, block, &mut self.dry, wet),
         }
         Ok(())
     }
@@ -889,12 +976,7 @@ impl Chain {
         events: &[SourceEvent],
         block: &mut [[f32; 2]],
     ) -> Result<(), RenderError> {
-        debug_assert!(self.role == ChainRole::Instrument);
-        match self
-            .processor
-            .as_mut()
-            .expect("instrument chain always has a processor")
-        {
+        match &mut self.processor {
             Processor::Failed => block.fill([0.; 2]),
             Processor::Live(live) => live.process_instrument(clock, events, block),
             Processor::Offline(offline) => {
@@ -929,8 +1011,7 @@ impl Chain {
         clock: TransportClock,
         frames: usize,
     ) -> Result<(), RenderError> {
-        debug_assert!(self.role == ChainRole::Instrument);
-        if matches!(self.processor, Some(Processor::Offline(_))) {
+        if matches!(self.processor, Processor::Offline(_)) {
             return Err(self.render_error(clock, frames, INSTRUMENT_OVERFLOW.into()));
         }
         if let Some(fault) = self.statuses.first()
@@ -1119,8 +1200,12 @@ impl Graph {
             .flat_map(|source| source.instrument.iter_mut().chain([&mut source.chain]))
             .chain(self.returns.iter_mut().map(|bus| &mut bus.chain))
             .chain(std::iter::once(&mut self.master))
-            .filter_map(|chain| match &mut chain.processor {
-                Some(Processor::Live(worker)) => Some(worker.as_mut()),
+            .flat_map(|chain| &mut chain.stages)
+            .filter_map(|stage| match stage {
+                Stage::Plugins(PluginRun {
+                    processor: Processor::Live(worker),
+                    ..
+                }) => Some(worker.as_mut()),
                 _ => None,
             })
     }
@@ -1156,7 +1241,10 @@ impl Graph {
             .flat_map(|source| source.instrument.iter().chain([&source.chain]))
             .chain(self.returns.iter().map(|bus| &bus.chain))
             .chain(std::iter::once(&self.master))
-            .flat_map(|chain| chain.statuses.iter().cloned())
+            .flat_map(|chain| &chain.stages)
+            .flat_map(|stage| match stage {
+                Stage::Plugins(run) => run.statuses.iter().cloned(),
+            })
     }
 
     pub fn reset(&mut self) {

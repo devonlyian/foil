@@ -1344,6 +1344,7 @@ fn sidechain_edits_validate_the_source_and_survive_state_changes() {
     let effect = insert(&mut session, a, unit());
     let limiter = insert(&mut session, a, BuiltInEffect::Limiter.unit());
     let compressor = insert(&mut session, master, BuiltInEffect::Compressor.unit());
+    let gate = insert(&mut session, master, BuiltInEffect::Gate.unit());
     let listen = |channel, device, source| RoutingOp::SetSidechain {
         channel,
         device,
@@ -1383,6 +1384,7 @@ fn sidechain_edits_validate_the_source_and_survive_state_changes() {
     let structure = session.structure_revision();
     route(&mut session, listen(a, effect, Some(b))).unwrap();
     route(&mut session, listen(master, compressor, Some(a))).unwrap();
+    route(&mut session, listen(master, gate, Some(a))).unwrap();
     assert!(session.structure_revision() > structure);
     let revision = session.revision();
     route(&mut session, listen(a, effect, Some(b))).unwrap();
@@ -1408,6 +1410,7 @@ fn sidechain_edits_validate_the_source_and_survive_state_changes() {
         .unwrap();
     assert_eq!(heard(&session, effect), Some(b));
     assert_eq!(heard(&session, compressor), Some(a));
+    assert_eq!(heard(&session, gate), Some(a));
 
     let room = add_return(&mut session, None);
     route(&mut session, listen(a, effect, Some(room))).unwrap();

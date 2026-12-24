@@ -173,6 +173,53 @@ fn compressor_settings_keep_their_stored_addresses() {
 }
 
 #[test]
+fn gate_settings_keep_their_stored_addresses() {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    apply_route(
+        &mut session,
+        RoutingOp::Insert {
+            channel: track,
+            index: 0,
+            unit: BuiltInEffect::Gate.unit(),
+        },
+    );
+    let device = session.channel(track).unwrap().inserts()[0];
+    // Threshold, range, attack, hold, release, detector low cut and high cut, and look-ahead.
+    let changed = [-30., -60., 2., 100., 250., 80., 9_000., 0.];
+    let values = (0..).zip(changed).map(|(address, value)| {
+        let parameter = BuiltInEffect::Gate.parameter(address).unwrap();
+        (parameter, value)
+    });
+    session
+        .execute(Command::SetEffect {
+            device,
+            values: values.collect(),
+        })
+        .unwrap();
+
+    let doc = document(&session);
+    let insert = &doc["fx"]["inserts"][0];
+    assert_eq!(insert["built_in"], "gate");
+    assert_eq!(
+        insert["values"],
+        json!([
+            [0, -30.0],
+            [1, -60.0],
+            [2, 2.0],
+            [3, 100.0],
+            [4, 250.0],
+            [5, 80.0],
+            [6, 9000.0],
+            [7, 0.0],
+        ])
+    );
+    let reopened = open(&doc).unwrap();
+    assert_eq!(reopened.plugin_state(device), session.plugin_state(device));
+}
+
+#[test]
 fn limiter_settings_keep_their_stored_addresses() {
     let mut session = Session::empty();
     session.execute(Command::AddAudioTrack).unwrap();

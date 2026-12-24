@@ -1,6 +1,7 @@
 mod compare;
 mod compressor;
 mod dynamic_bands;
+mod gate;
 mod groups;
 mod limiter;
 mod parameters;

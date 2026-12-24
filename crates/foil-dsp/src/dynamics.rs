@@ -1,5 +1,6 @@
-//! Stereo-linked dynamics processing: a zero-latency compressor and a look-ahead limiter.
+//! Stereo-linked dynamics processing: a zero-latency compressor, a gate and a look-ahead limiter.
 
+mod gate;
 mod limiter;
 #[cfg(test)]
 mod tests;
@@ -8,6 +9,7 @@ use std::f32::consts::LN_10;
 
 use crate::equalizer::{Band, CONTROL_FRAMES, Equalizer, Placement, Shape};
 
+pub use gate::{Gate, GateSettings, look_ahead_frames};
 pub use limiter::{Limiter, LimiterQuality, TruePeak};
 
 /// The detector low cut is bypassed at and below this frequency.

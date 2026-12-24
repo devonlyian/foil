@@ -192,13 +192,16 @@ impl EffectWindow {
         }
     }
 
-    fn bypass_button(&self, id: &'static str, cx: &mut Context<Self>) -> Option<Button> {
+    /// The effect's channel and whether it is bypassed there.
+    fn bypassed(&self, cx: &App) -> Option<(ChannelId, bool)> {
         let app = self.app.upgrade()?;
-        let (channel, bypassed) = {
-            let app = app.read(cx);
-            let channel = app.effect_channel(self.device)?.id();
-            (channel, app.session.bypassed(channel, self.device))
-        };
+        let app = app.read(cx);
+        let channel = app.effect_channel(self.device)?.id();
+        Some((channel, app.session.bypassed(channel, self.device)))
+    }
+
+    fn bypass_button(&self, id: &'static str, cx: &mut Context<Self>) -> Option<Button> {
+        let (channel, bypassed) = self.bypassed(cx)?;
         let message = if bypassed {
             effects::BYPASSED
         } else {
@@ -324,7 +327,9 @@ impl Render for EffectWindow {
         let p = palette(cx);
         let content = match self.effect {
             BuiltInEffect::Equalizer => self.equalizer(window, cx),
-            BuiltInEffect::Compressor | BuiltInEffect::Limiter => self.dynamics(cx),
+            BuiltInEffect::Compressor | BuiltInEffect::Gate | BuiltInEffect::Limiter => {
+                self.dynamics(cx)
+            }
             BuiltInEffect::Reverb | BuiltInEffect::Delay => self.spatial(cx),
         };
         let overlay = self
@@ -430,7 +435,9 @@ impl FoilApp {
                             || comparison.is_some()
                             || dynamic
                     }
-                    BuiltInEffect::Compressor | BuiltInEffect::Limiter => true,
+                    BuiltInEffect::Compressor | BuiltInEffect::Gate | BuiltInEffect::Limiter => {
+                        true
+                    }
                     BuiltInEffect::Reverb | BuiltInEffect::Delay => false,
                 };
                 // Fails while the graph lacks the effect; the next tick asks again.
@@ -449,7 +456,7 @@ impl FoilApp {
                         view.update_movements(moving, cx);
                         view.update_spectrum(monitor, reference, rate_hz, playing, now, cx);
                     }
-                    BuiltInEffect::Compressor | BuiltInEffect::Limiter => {
+                    BuiltInEffect::Compressor | BuiltInEffect::Gate | BuiltInEffect::Limiter => {
                         view.update_dynamics(monitor, playing, now, cx);
                     }
                     BuiltInEffect::Reverb | BuiltInEffect::Delay => {}
@@ -592,7 +599,7 @@ fn open(app: Entity<FoilApp>, device: DeviceId, cx: &mut App) {
             size(px(WIDTH), px(HEIGHT)),
             size(px(MIN_WIDTH), px(MIN_HEIGHT)),
         ),
-        BuiltInEffect::Compressor => {
+        BuiltInEffect::Compressor | BuiltInEffect::Gate => {
             let fixed = size(px(DYNAMICS_WIDTH), px(COMPRESSOR_HEIGHT));
             (fixed, fixed)
         }
@@ -634,7 +641,7 @@ fn open(app: Entity<FoilApp>, device: DeviceId, cx: &mut App) {
                 monitored: Cell::new(None),
                 falling: match effect {
                     BuiltInEffect::Equalizer => view.read(cx).spectrum.falling(),
-                    BuiltInEffect::Compressor | BuiltInEffect::Limiter => {
+                    BuiltInEffect::Compressor | BuiltInEffect::Gate | BuiltInEffect::Limiter => {
                         view.read(cx).dynamics.falling()
                     }
                     BuiltInEffect::Reverb | BuiltInEffect::Delay => Rc::default(),

@@ -16,7 +16,7 @@ fn source(cx: &mut TestAppContext, view: &Entity<FoilApp>, device: DeviceId) -> 
     })
 }
 
-fn speak(cx: &mut TestAppContext, system_tag: &'static str) {
+pub(super) fn speak(cx: &mut TestAppContext, system_tag: &'static str) {
     cx.update(|cx| {
         cx.set_global(crate::preferences::Preferences::load(
             None,
@@ -25,7 +25,7 @@ fn speak(cx: &mut TestAppContext, system_tag: &'static str) {
     });
 }
 
-fn route(
+pub(super) fn route(
     cx: &mut TestAppContext,
     h: AnyWindowHandle,
     view: &Entity<FoilApp>,

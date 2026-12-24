@@ -21,6 +21,7 @@ use foil_project::{
     time::Time,
 };
 
+use super::round_trip::export;
 use super::stems::{add_return, kick};
 use super::{RATE, callback, time};
 
@@ -1621,4 +1622,62 @@ fn a_delay_return_plays_like_its_export() {
     let values = [(0, 8.), (0, 0.), (1, 120.), (2, 80.), (3, 0.), (6, 60.)]
         .map(|(address, value)| change(address, value));
     assert_edits_do_not_interrupt(&mut session, bus, delay, &values);
+}
+
+#[test]
+fn gate_settings_change_while_playing_without_interrupting() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source.wav");
+    let (mut session, track, gate) = inserted(&path, 48_000, square, BuiltInEffect::Gate);
+    // Every setting but the look-ahead, which needs another graph.
+    let values = (0..)
+        .zip([-30., -60., 2., 100., 250., 80., 5_000.])
+        .map(|(address, value)| (BuiltInEffect::Gate.parameter(address).unwrap(), value))
+        .collect::<Vec<_>>();
+    assert_edits_do_not_interrupt(&mut session, track, gate, &values);
+}
+
+#[test]
+fn listening_plays_what_the_detector_hears_and_never_reaches_an_export() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+    let (mut session, _, gate) = inserted(
+        &directory.join("source.wav"),
+        48_000,
+        square,
+        BuiltInEffect::Gate,
+    );
+    // A threshold that the signal does not reach, and the most range.
+    let closed = [(0, 0.), (1, -72.)]
+        .map(|(address, value)| (BuiltInEffect::Gate.parameter(address).unwrap(), value));
+    session
+        .execute(Command::SetEffect {
+            device: gate,
+            values: closed.into(),
+        })
+        .unwrap();
+    let exported = export(&session, &directory.join("before.wav"));
+
+    let (mut engine, mut device) = looped(&session);
+    let monitor = engine.monitor_effect(gate, true).unwrap();
+    pump(&mut device);
+    let silent = |device: &mut ManualOutput, step: &str| {
+        let peak = settled_peak(device, 64);
+        assert!(peak < 0.001, "{step}: {peak}");
+    };
+    silent(&mut device, "closed");
+    assert!((monitor.take_reduction_db() - 72.).abs() < 0.1);
+
+    monitor.set_listening(true);
+    // The change fades in over 5 ms.
+    render(&mut device, 240, 64);
+    for sample in render(&mut device, PERIOD, 64) {
+        assert!((sample.abs() - LOUD).abs() <= 1e-6, "listening: {sample}");
+    }
+    pump(&mut device);
+    assert_eq!(export(&session, &directory.join("during.wav")), exported);
+
+    engine.monitor_effect(gate, false).unwrap();
+    assert!(!monitor.listening());
+    silent(&mut device, "after the window closed");
 }

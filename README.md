@@ -27,6 +27,7 @@ You can write and record a song, branch it into alternative versions, ask an AI 
 
 - **EQ:** up to 24 bands, with a live spectrum and another channel’s spectrum over it. Bells and shelves can react to the level. Choose zero latency or linear phase.
 - **Compressor** and true-peak **Limiter** with gain reduction meters.
+- **Gate** with hold, cuts on what it reacts to and a 2 ms look-ahead. **Listen** plays only what it reacts to.
 - **Reverb** with size, decay, pre-delay, damping, cuts and width.
 - **Delay** in time with the tempo or in milliseconds, stereo or ping-pong. Use it and the reverb on a send or as an insert. All these effects are built in and need no plug-ins.
 - Route tracks, FX returns and other groups into groups that have their own inserts, sends, fader, mute, solo and automation. Foil refuses connections that would feed back.
@@ -35,7 +36,7 @@ You can write and record a song, branch it into alternative versions, ask an AI 
 - **M** is lit on every channel that mute or solo silences. Press it to hear the channel: it joins the solo, or opens in its muted group. **S** is lit on every channel that a solo lets be heard. Press it to take the channel out of the solo.
 - Solo an FX return to hear it without the direct sound of the channels that send to it. **S** on Master solos everything that is heard, or ends every solo.
 - Shift-click **S** to make a channel solo safe: it stays open while others are soloed. FX returns start that way.
-- Let another channel trigger the compressor, the EQ’s dynamic bands or an external effect that has a sidechain input. A muted track still triggers it.
+- Let another channel trigger the compressor, the gate, the EQ’s dynamic bands or an external effect that has a sidechain input. A muted track still triggers it.
 - Playback and export line up channels delayed by effects and plug-ins.
 
 ### Versions and comparison
@@ -68,7 +69,7 @@ Each milestone builds on the previous one. The [product requirements](docs/prd.m
 |---|---|---|
 | **M1 · First public release** | Arrange and piano roll, built-in instrument, audio import, recording and playback, basic mixer, AI chat with MIDI tools, checkpoints and branches, range A/B comparison, WAV export, Korean/English and themes | Features in place. Remaining: verification on Windows and real audio/MIDI hardware, signed builds. |
 | **M2 · Arrangement and recording** | Automation, a multibranch version tree, Music Diff, partial apply and restore, three-way merge, external MCP, plug-in hosting (CLAP, VST3, AU) in floating windows, installable language and theme packs | In progress. Done: multitrack recording, takes and comping, automation of volume, pan and plug-in parameters, CLAP, VST3 and AU hosting, the version tree, comparison, partial restore and merging, language and theme packs, external MCP. Remaining: verification of plug-ins on Windows. |
-| **M3 · Mixing and mastering** | Buses, sidechains, latency compensation, plug-in state comparison, measurement-based AI mixing, reference tracks, a mastering chain, stems, Freeze, isolated plug-in processing, extensions with commands and panels | In progress. Done: group buses, sidechains, latency compensation, plug-in state comparison, plug-ins in separate processes, built-in EQ, compressor, limiter, reverb and delay. Remaining: AI mixing, reference tracks, a mastering chain, stems, Freeze, extensions with commands and panels. |
+| **M3 · Mixing and mastering** | Buses, sidechains, latency compensation, plug-in state comparison, measurement-based AI mixing, reference tracks, a mastering chain, stems, Freeze, isolated plug-in processing, extensions with commands and panels | In progress. Done: group buses, sidechains, latency compensation, plug-in state comparison, plug-ins in separate processes, built-in EQ, compressor, gate, limiter, reverb and delay. Remaining: AI mixing, reference tracks, a mastering chain, stems, Freeze, extensions with commands and panels. |
 | **M4 · Live and stable release** | Live sets with pinned arrangements, backing tracks and beat grids, low-latency chains, scenes, separate monitor and broadcast outputs, ASIO/WASAPI/CoreAudio verification, signed installers, published extension packages | Planned |
 
 ## License

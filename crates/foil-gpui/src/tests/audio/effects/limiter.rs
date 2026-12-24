@@ -104,7 +104,7 @@ async fn the_limiter_reads_true_peaks_while_playing(cx: &mut TestAppContext) {
 }
 
 /// Tabs to a control of the editor and activates it with the keyboard.
-fn press_control(cx: &mut TestAppContext, editor: AnyWindowHandle, id: &'static str) {
+pub(super) fn press_control(cx: &mut TestAppContext, editor: AnyWindowHandle, id: &'static str) {
     for _ in 0..32 {
         let mut focused = false;
         act(cx, editor, |w, _| {

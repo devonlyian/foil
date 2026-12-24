@@ -912,14 +912,7 @@ impl FoilApp {
                                         false,
                                         cx,
                                     ))
-                                    .when(id.can_solo(), |r| {
-                                        r.child(self.channel_toggle(
-                                            "single-channel",
-                                            channel,
-                                            true,
-                                            cx,
-                                        ))
-                                    })
+                                    .child(self.channel_toggle("single-channel", channel, true, cx))
                                     .child(div().h_8().child(meter(levels, [None; 2], colors))),
                             ),
                     )
@@ -1025,10 +1018,16 @@ impl FoilApp {
         };
         let proposed = self.comparison_parameter_mark(MusicChangeKey::Channel(id, property), cx);
         let lifted = !solo && !active && self.session.muted(id);
+        // A return stays open whatever is soloed.
+        let safe = solo && !active && !id.can_solo() && id != ChannelId::Master;
         let mut desc = m::panel_title(channel.name(), name);
         if lifted {
             desc.push_str(" · ");
             desc.push_str(track_copy::MUTE_LIFTED.text(cx));
+        }
+        if safe {
+            desc.push_str(" · ");
+            desc.push_str(track_copy::SOLO_SAFE.text(cx));
         }
         if let Some(mark) = &proposed {
             desc.push_str(" · ");
@@ -1048,6 +1047,7 @@ impl FoilApp {
             .when(active, |b| {
                 b.bg(fill).text_color(ink).font_weight(FontWeight::SEMIBOLD)
             })
+            .when(safe, |b| b.bg(colors.ok).text_color(colors.on_signal))
             .when(proposed.is_some(), |b| {
                 b.border_1().border_dashed().border_color(colors.ink)
             })

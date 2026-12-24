@@ -30,7 +30,8 @@ You can write and record a song, branch it into alternative versions, ask an AI 
 - Route tracks, FX returns and other groups into groups that have their own inserts, sends, fader, mute, solo and automation. Foil refuses connections that would feed back.
 - Send tracks and groups to FX returns, before or after the fader.
 - Muting a group also stops what its members send. Solo opens the soloed channel’s way through its groups, the returns and Master even if they are muted, and their mutes return when the solo ends.
-- **M** is lit on every channel that mute or solo silences. Press it to hear the channel: it joins the solo, or opens in its muted group. **S** is lit on every track and group that a solo lets be heard. Press it to take the channel out of the solo.
+- **M** is lit on every channel that mute or solo silences. Press it to hear the channel: it joins the solo, or opens in its muted group. **S** is lit on every channel that a solo lets be heard. Press it to take the channel out of the solo.
+- Solo an FX return to hear it without the direct sound of the channels that send to it. **S** on Master solos everything that is heard, or ends every solo.
 - Let another channel trigger the compressor, the EQ’s dynamic bands or an external effect that has a sidechain input. A muted track still triggers it.
 - Playback and export line up channels delayed by effects and plug-ins.
 

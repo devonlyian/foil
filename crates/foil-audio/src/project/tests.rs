@@ -2348,6 +2348,45 @@ fn solo_union_mute_precedence_and_live_gain_use_the_actual_session_slots() {
 }
 
 #[test]
+fn soloing_a_return_while_playing_fades_the_direct_signal() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = write_wav(&dir.path().join("dry.wav"), RATE_HZ, 48_000, |_| [8192; 2]);
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        vec![source],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let track = session.channels()[0].id();
+    let operation = RoutingOp::AddReturn {
+        source: Some(track),
+        unit: BuiltInEffect::Equalizer.unit(),
+    };
+    let edit = RoutingEdit::new(&session, operation);
+    session.execute(Command::Routing(edit)).unwrap();
+    let room = session.channels()[1].id();
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE_HZ).unwrap();
+    engine.set_project(&session).unwrap();
+    engine.play().unwrap();
+    pump(&mut output);
+    let mut out = [[0.; 2]; 1600];
+    output.render(out.as_flattened_mut(), 2);
+    let mut last = out[1599][0];
+    assert!((last - 0.5).abs() < 1e-5, "{last}");
+    for expected in [0.25, 0.5] {
+        session.execute(Command::Solo(room)).unwrap();
+        engine.sync_mix(&session, None).unwrap();
+        output.render(out.as_flattened_mut(), 2);
+        for [sample, _] in out {
+            assert!((sample - last).abs() < 0.01, "{last} to {sample}");
+            last = sample;
+        }
+        assert!((last - expected).abs() < 1e-5, "{last}");
+    }
+}
+
+#[test]
 fn automation_live_preview_locks_only_its_axis_and_preserves_mute_and_solo() {
     let dir = tempfile::tempdir().unwrap();
     let a = write_wav(&dir.path().join("automated.wav"), RATE_HZ, 16_000, |_| {

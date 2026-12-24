@@ -625,16 +625,16 @@ impl FoilApp {
         let pan = Param::Pan(id);
         let adjustment = site.adjustment();
         let compact = density == Density::Compact;
-        let mut switches = row().h_6().flex_none().justify_center().child(strip_switch(
-            self.channel_toggle(site.prefix(), channel, false, cx),
-            colors,
-        ));
-        if id.can_solo() {
-            switches = switches.child(strip_switch(
-                self.channel_toggle(site.prefix(), channel, true, cx),
-                colors,
-            ));
-        }
+        let switches = row()
+            .h_6()
+            .flex_none()
+            .justify_center()
+            .children([false, true].map(|solo| {
+                strip_switch(
+                    self.channel_toggle(site.prefix(), channel, solo, cx),
+                    colors,
+                )
+            }));
         let direct = (master && !demo && site == DeviceSite::Strip)
             .then(|| self.direct_monitor_button(cx))
             .flatten()

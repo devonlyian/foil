@@ -261,6 +261,7 @@ fn stems_line_up_whatever_delays_them() {
 }
 
 /// Which files hold sound, hold silence or are missing follows exports from Studio Pro 8.1.1.
+/// The exception is a soloed return: Studio Pro plays it, but exports silence.
 #[test]
 fn mute_and_solo_shape_stems_as_in_studio_pro() {
     use Command::{Mute, Solo};
@@ -277,7 +278,24 @@ fn mute_and_solo_shape_stems_as_in_studio_pro() {
 
     // What each file holds, in the order of `all`. `None` is no file.
     type Files = [Option<f32>; 8];
-    let cases: [(&[Command], Files); 13] = [
+    let cases: [(&[Command], Files); 15] = [
+        (
+            &[Solo(effect)],
+            [
+                Some(0.0625),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(0.0625),
+            ],
+        ),
+        (
+            &[Solo(master)],
+            [0.53125, 0.25, 0.125, 0.0625, 0.03125, 0.375, 0.375, 0.0625].map(Some),
+        ),
         (
             &[],
             [0.53125, 0.25, 0.125, 0.0625, 0.03125, 0.375, 0.375, 0.0625].map(Some),

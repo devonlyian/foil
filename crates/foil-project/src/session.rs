@@ -811,17 +811,17 @@ impl Session {
     pub fn solo(&self, id: ChannelId) -> bool {
         self.mix.solo.contains(&id)
     }
-    pub fn any_source_solo(&self) -> bool {
-        self.mix.solo.iter().any(|id| id.can_solo())
-    }
-    pub fn soloed_sources(&self) -> Vec<ChannelId> {
-        self.switched_sources(&self.mix.solo).collect()
+    pub fn soloed(&self) -> Vec<ChannelId> {
+        self.switched(&self.mix.solo).collect()
     }
     fn switched_sources(&self, switched: &BTreeSet<ChannelId>) -> impl Iterator<Item = ChannelId> {
+        self.switched(switched).filter(|id| id.can_solo())
+    }
+    fn switched(&self, switched: &BTreeSet<ChannelId>) -> impl Iterator<Item = ChannelId> {
         self.channels()
             .iter()
             .map(Channel::id)
-            .filter(move |id| id.can_solo() && switched.contains(id))
+            .filter(move |id| switched.contains(id))
     }
     pub fn bypassed(&self, id: ChannelId, d: DeviceId) -> bool {
         self.mix.bypassed.contains(&(id, d))
@@ -845,7 +845,9 @@ impl Session {
     fn switch_state(&self, switch: Switch) -> Option<bool> {
         match switch {
             Switch::Mute(c) if self.channel(c).is_some() => Some(self.muted(c)),
-            Switch::Solo(c) if c.can_solo() && self.channel(c).is_some() => Some(self.solo(c)),
+            Switch::Solo(c) if c != ChannelId::Master && self.channel(c).is_some() => {
+                Some(self.solo(c))
+            }
             Switch::Open(c) if self.channel(c).is_some() => Some(self.mix.open.contains(&c)),
             Switch::Bypass(c, d) if self.channel(c).is_some_and(|c| c.inserts().contains(&d)) => {
                 Some(self.bypassed(c, d))
@@ -1073,7 +1075,8 @@ pub enum Command {
     ApproveMidi(proposal::Approval),
     /// Presses M: mutes a channel that is heard, and opens one that mute or solo silences.
     Mute(ChannelId),
-    /// Presses S: solos a channel, or takes one that is heard in the solo out of it.
+    /// Presses S: solos a channel, or takes one that is heard in the solo out of it. On Master it
+    /// solos all that is heard, or ends every solo.
     Solo(ChannelId),
     ClearMute,
     ClearSolo,
@@ -1316,7 +1319,7 @@ impl Session {
             if self.muted(id) {
                 changes.push((Switch::Mute(id), false));
             }
-            if self.has_solo() && !output_groups(&self.channels, id).any(|group| self.solo(group)) {
+            if self.has_solo() && !self.in_solo(id) {
                 changes.push((Switch::Solo(id), true));
             } else if self.in_muted_group(id) {
                 let closed = std::iter::once(id)
@@ -1332,14 +1335,47 @@ impl Session {
         changes
     }
 
-    /// Whether a solo lets this track or group be heard: its own, one inside it or that of a
-    /// group it plays through.
+    /// Whether something is soloed and the channel is heard with it, beyond its sends.
     pub fn heard_in_solo(&self, id: ChannelId) -> bool {
-        self.has_solo() && id.can_solo() && !self.silenced(id)
+        self.has_solo() && !self.silenced(id) && !self.send_only(id)
+    }
+
+    /// Whether solo leaves only the sends of the channel, because one feeds a soloed return.
+    pub fn send_only(&self, id: ChannelId) -> bool {
+        self.has_solo()
+            && !self.muted(id)
+            && !self.opened_by_solo(id)
+            && !self.in_solo(id)
+            && self.feeds_solo(id)
+    }
+
+    /// Whether a group the channel plays through is soloed or feeds a soloed return.
+    fn in_solo(&self, id: ChannelId) -> bool {
+        output_groups(&self.channels, id).any(|group| self.solo(group) || self.send_only(group))
+    }
+
+    fn feeds_solo(&self, id: ChannelId) -> bool {
+        self.channel(id).is_some_and(|channel| {
+            channel.sends().iter().any(|&(target, _)| {
+                (self.solo(target)
+                    || output_groups(&self.channels, target).any(|group| self.solo(group)))
+                    && self.send_mode(id, target).is_none_or(|mode| mode.enabled)
+            })
+        })
     }
 
     /// The switches that pressing S changes, with what they become.
     fn press_solo(&self, id: ChannelId) -> Vec<(Switch, bool)> {
+        if id == ChannelId::Master && !self.has_solo() {
+            return self
+                .channels
+                .iter()
+                .filter(|channel| channel.output() == id && channel.id != id)
+                .map(Channel::id)
+                .filter(|&id| !self.silenced(id) && (!id.is_group() || self.plays(id, id)))
+                .map(|id| (Switch::Solo(id), true))
+                .collect();
+        }
         if !self.heard_in_solo(id) {
             return vec![(Switch::Solo(id), true)];
         }
@@ -1395,9 +1431,7 @@ impl Session {
             None
         } else if self.muted(id) {
             Some(Block::ChannelMuted)
-        } else if self.has_solo()
-            && !output_groups(&self.channels, id).any(|group| self.solo(group))
-        {
+        } else if self.has_solo() && !self.in_solo(id) && !self.feeds_solo(id) {
             Some(Block::OtherSolo)
         } else {
             None
@@ -1405,13 +1439,16 @@ impl Session {
     }
 
     pub(crate) fn route_gate(&self, id: ChannelId) -> Option<Block> {
-        std::iter::once(id)
-            .chain(output_groups(&self.channels, id))
-            .find_map(|id| self.source_gate(id))
-            .or_else(|| {
-                self.mute_holds(ChannelId::Master)
-                    .then_some(Block::MasterMuted)
-            })
+        for id in std::iter::once(id).chain(output_groups(&self.channels, id)) {
+            if let Some(block) = self.source_gate(id) {
+                return Some(block);
+            }
+            if self.send_only(id) {
+                return None;
+            }
+        }
+        self.mute_holds(ChannelId::Master)
+            .then_some(Block::MasterMuted)
     }
 
     pub fn history(&self) -> &History {
@@ -1488,7 +1525,7 @@ impl Session {
             }
             Solo(channel) => {
                 let switch = Switch::Solo(channel);
-                self.switch_state(switch).ok_or(EditError::Invalid)?;
+                self.channel(channel).ok_or(EditError::Invalid)?;
                 let on = !self.heard_in_solo(channel);
                 match pressed(switch, on, self.press_solo(channel)) {
                     Some(edit) => edit,
@@ -1508,10 +1545,7 @@ impl Session {
                 return self.execute_switches(switches, false);
             }
             ClearSolo => {
-                let switches: Vec<_> = self
-                    .switched_sources(&self.mix.solo)
-                    .map(Switch::Solo)
-                    .collect();
+                let switches: Vec<_> = self.switched(&self.mix.solo).map(Switch::Solo).collect();
                 return self.execute_switches(switches, false);
             }
             BypassAllInserts => {

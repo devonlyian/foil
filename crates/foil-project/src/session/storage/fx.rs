@@ -55,6 +55,8 @@ struct ReturnEntry {
     pan: f32,
     muted: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    solo: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     open_in_muted_group: bool,
     #[serde(
         default,
@@ -378,6 +380,7 @@ impl FxWire {
                         gain_db: value(Param::Gain(id)),
                         pan: value(Param::Pan(id)),
                         muted: song.muted(id),
+                        solo: song.solo(id),
                         open_in_muted_group: song.opened_by_hand(id),
                         output: stored_output(channel),
                     });
@@ -564,6 +567,9 @@ impl FxWire {
             channel.output = entry.output.map_or(ChannelId::Master, ChannelId::Group);
             channels.insert(channels.len() - 1, channel);
             mix.restore_channel(id, entry.gain_db, entry.pan, entry.muted);
+            if entry.solo {
+                mix.solo.insert(id);
+            }
             if entry.open_in_muted_group {
                 mix.open.insert(id);
             }

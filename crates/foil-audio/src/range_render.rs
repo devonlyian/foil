@@ -6,6 +6,9 @@ use crate::{
     streaming::{PAGE_FRAMES, PageReader, Prepared},
 };
 
+/// A sample above this is still heard: -90 dBFS.
+const TAIL_FLOOR: f32 = 3.162_277_7e-5;
+
 #[derive(Debug)]
 pub(crate) enum RangeError {
     Cancelled,
@@ -22,8 +25,9 @@ pub(crate) struct RangeRender {
     frames: Range<u64>,
     at: u64,
     latency: u64,
-    has_routing: bool,
     peak: f32,
+    /// One past the last project frame above `TAIL_FLOOR`.
+    heard_until: u64,
     rate_hz: u32,
 }
 
@@ -53,7 +57,6 @@ impl RangeRender {
             return Ok(None);
         }
         let latency = mix.latency();
-        let has_routing = !plan.mix.routing.is_empty();
         // Instruments and effects can retain history even when their latency is zero.
         let start = if plan.mix.routing.has_active_devices() {
             0
@@ -71,8 +74,8 @@ impl RangeRender {
             at: frames.start,
             frames,
             latency,
-            has_routing,
             peak: 0.,
+            heard_until: 0,
             rate_hz,
         }))
     }
@@ -117,19 +120,22 @@ impl RangeRender {
                     seconds: (self.at + index as u64) as f64 / f64::from(self.rate_hz),
                 });
             }
-            if self.has_routing {
-                self.peak = self.peak.max(l.abs()).max(r.abs());
+            let level = l.abs().max(r.abs());
+            self.peak = self.peak.max(level);
+            if level > TAIL_FLOOR {
+                self.heard_until = self.at + index as u64 + 1;
             }
         }
         self.at += block.len() as u64;
         Ok(Some(block))
     }
 
-    pub fn peak(&self) -> f32 {
-        if self.has_routing {
-            self.peak
-        } else {
-            self.mix.peak()
-        }
+    /// The largest absolute sample so far, before any output clipping.
+    pub const fn peak(&self) -> f32 {
+        self.peak
+    }
+
+    pub const fn heard_until(&self) -> u64 {
+        self.heard_until
     }
 }

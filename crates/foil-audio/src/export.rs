@@ -48,9 +48,20 @@ impl ExportDepth {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExportRange {
+    /// Zero to the end of the last clip, then up to `tail_seconds` more while it is still heard.
+    Song { tail_seconds: u32 },
+    /// Half-open project time.
+    Span(Range<Time>),
+}
+
+impl ExportRange {
+    pub const SONG: Self = Self::Song { tail_seconds: 0 };
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExportSettings {
-    /// Half-open project time. `None` is zero to the end of the last clip.
-    pub range: Option<Range<Time>>,
+    pub range: ExportRange,
     pub rate_hz: u32,
     pub depth: ExportDepth,
 }
@@ -105,6 +116,8 @@ pub struct ExportJob {
     plan: ProjectPlan,
     opener: Arc<dyn SourceOpener>,
     frames: Range<u64>,
+    /// The file never ends before this frame. What follows is a tail, kept while it is heard.
+    content_end: u64,
     rate_hz: u32,
     depth: ExportDepth,
     sources: Vec<PathBuf>,
@@ -133,9 +146,16 @@ impl ExportJob {
         if end == 0 {
             return Err(ExportError::Empty);
         }
-        let frames = settings.range.as_ref().map_or(0..end, |range| {
-            frame_at(range.start.ticks(), rate_hz)..frame_at(range.end.ticks(), rate_hz)
-        });
+        let (frames, content_end) = match &settings.range {
+            ExportRange::Song { tail_seconds } => {
+                let tail = u64::from(*tail_seconds) * u64::from(rate_hz);
+                (0..end + tail, end)
+            }
+            ExportRange::Span(range) => {
+                let end = frame_at(range.end.ticks(), rate_hz);
+                (frame_at(range.start.ticks(), rate_hz)..end, end)
+            }
+        };
         if frames.start >= frames.end {
             return Err(ExportError::EmptyRange);
         }
@@ -153,6 +173,7 @@ impl ExportJob {
             plan,
             opener: Arc::new(opener),
             frames,
+            content_end,
             rate_hz,
             depth: settings.depth,
             sources: session
@@ -163,6 +184,7 @@ impl ExportJob {
         })
     }
 
+    /// How many frames are rendered. The file is shorter if its tail fades out earlier.
     pub fn frame_count(&self) -> u64 {
         self.frames.end - self.frames.start
     }
@@ -185,9 +207,14 @@ impl ExportJob {
             return Err(ExportError::SourceMedia);
         }
         let total_frames = self.frame_count();
-        let render =
-            RangeRender::prepare(&self.plan, self.opener, self.frames, self.rate_hz, || true)?
-                .ok_or(ExportError::Cancelled)?;
+        let render = RangeRender::prepare(
+            &self.plan,
+            self.opener,
+            self.frames.clone(),
+            self.rate_hz,
+            || true,
+        )?
+        .ok_or(ExportError::Cancelled)?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let name = destination.file_name().ok_or_else(|| {
             io::Error::new(
@@ -238,7 +265,8 @@ impl ExportJob {
             temp,
             render,
             destination: destination.to_owned(),
-            total_frames: spec.frame_count,
+            frames: self.frames,
+            content_end: self.content_end,
             rate_hz: self.rate_hz,
             depth: self.depth,
         })
@@ -252,7 +280,8 @@ pub struct ExportRun {
     temp: TempFile,
     render: RangeRender,
     destination: PathBuf,
-    total_frames: u64,
+    frames: Range<u64>,
+    content_end: u64,
     rate_hz: u32,
     depth: ExportDepth,
 }
@@ -262,8 +291,12 @@ impl ExportRun {
         self.render.done_frames()
     }
 
+    const fn total_frames(&self) -> u64 {
+        self.frames.end - self.frames.start
+    }
+
     pub const fn is_complete(&self) -> bool {
-        self.done_frames() == self.total_frames
+        self.done_frames() == self.total_frames()
     }
 
     /// Writes at least `min_frames` more frames, or up to the end. On failure the unfinished
@@ -272,7 +305,7 @@ impl ExportRun {
         let target = self
             .done_frames()
             .saturating_add(min_frames)
-            .min(self.total_frames);
+            .min(self.total_frames());
         match self.write_until(target) {
             Ok(()) => Ok(self),
             Err(error) => {
@@ -294,23 +327,22 @@ impl ExportRun {
         Ok(())
     }
 
-    /// Completes the file and moves it over `destination`.
+    /// Cuts the silence after the tail, completes the file and moves it over `destination`.
     pub fn finish(self) -> Result<ExportSummary, ExportError> {
         let Self {
             writer,
             mut temp,
             render,
             destination,
-            total_frames,
+            frames,
+            content_end,
             rate_hz,
             depth,
             ..
         } = self;
-        let written = writer
-            .finish()
-            .map_err(ExportError::from)
-            .and_then(|sink| sink.into_inner().map_err(|error| error.into_error().into()))
-            .and_then(|file| Ok(file.sync_all()?));
+        let end = render.heard_until().clamp(content_end, frames.end);
+        let frame_count = end - frames.start;
+        let written = finish_file(writer, frame_count);
         if let Err(error) = written.and_then(|()| Ok(fs::rename(&temp.path, &destination)?)) {
             return Err(temp.remove(error));
         }
@@ -325,7 +357,7 @@ impl ExportRun {
         .sync_all()?;
         Ok(ExportSummary {
             path: destination,
-            frame_count: total_frames,
+            frame_count,
             rate_hz,
             depth,
             peak: render.peak(),
@@ -343,6 +375,14 @@ impl ExportRun {
         temp.settle();
         Ok(())
     }
+}
+
+fn finish_file(writer: WavWriter<BufWriter<File>>, frame_count: u64) -> Result<(), ExportError> {
+    let (sink, bytes) = writer.finish_at(frame_count)?;
+    let file = sink.into_inner().map_err(io::IntoInnerError::into_error)?;
+    file.set_len(bytes)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 /// The unfinished export file.

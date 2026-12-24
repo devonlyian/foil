@@ -3,7 +3,8 @@
 use std::{f32::consts::TAU, path::Path, sync::Arc};
 
 use foil_audio::{
-    AudioEngine, EffectMonitor, ExportDepth, ExportJob, ExportSettings, ManualOutput, probe_wav,
+    AudioEngine, EffectMonitor, ExportDepth, ExportJob, ExportRange, ExportSettings, ManualOutput,
+    probe_wav,
 };
 use foil_dsp::{
     equalizer::linear_latency,
@@ -28,7 +29,8 @@ pub(super) const PHASE: u64 = 1;
 pub(super) const STATE: u64 = 32;
 const SHAPE: u64 = 33;
 pub(super) const FREQUENCY: u64 = 34;
-const GAIN: u64 = 35;
+pub(super) const GAIN: u64 = 35;
+pub(super) const Q: u64 = 36;
 pub(super) const RANGE: u64 = 39;
 pub(super) const DYNAMIC_THRESHOLD: u64 = 40;
 const ATTACK: u64 = 41;
@@ -205,7 +207,7 @@ fn playback_and_export_hear_the_same_equalizer_at_any_callback_size() {
 
     let path = directory.path().join("export.wav");
     let settings = ExportSettings {
-        range: None,
+        range: ExportRange::SONG,
         rate_hz: RATE,
         depth: ExportDepth::Float32,
     };
@@ -747,7 +749,7 @@ pub(super) fn assert_live_matches_export(
     latency: u64,
 ) -> (Vec<f32>, f32) {
     let settings = ExportSettings {
-        range: None,
+        range: ExportRange::SONG,
         rate_hz: RATE,
         depth: ExportDepth::Float32,
     };

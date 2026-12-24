@@ -10,9 +10,9 @@ use foil_project::session::{
 
 use super::*;
 use crate::{
-    AudioEngine, BufferChoice, ExportDepth, ExportJob, ExportSettings, InputChoice, InputRoute,
-    InputSetup, ManualOutput, MidiInputRoute, MidiInputSource, PlaybackState, RecordSchedule,
-    RecordingDestination, RecordingPlan, TrackInput,
+    AudioEngine, BufferChoice, ExportDepth, ExportJob, ExportRange, ExportSettings, InputChoice,
+    InputRoute, InputSetup, ManualOutput, MidiInputRoute, MidiInputSource, PlaybackState,
+    RecordSchedule, RecordingDestination, RecordingPlan, TrackInput,
     project::tests::{
         add_piano, add_unavailable_instrument, assert_audio, import, on_half_a_worker_stack, time,
         write_wav,
@@ -220,7 +220,7 @@ fn audition_matches_loudness_without_changing_export_and_reuses_a() {
     assert_eq!(report.gains[0], 1.);
     assert!(report.gains[1] < 1.);
     let settings = ExportSettings {
-        range: None,
+        range: ExportRange::SONG,
         rate_hz: RATE,
         depth: ExportDepth::Float32,
     };

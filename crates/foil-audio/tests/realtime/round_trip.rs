@@ -2,7 +2,7 @@
 
 use std::{f64::consts::TAU, path::Path};
 
-use foil_audio::{AudioEngine, ExportDepth, ExportJob, ExportSettings, probe_wav};
+use foil_audio::{AudioEngine, ExportDepth, ExportJob, ExportRange, ExportSettings, probe_wav};
 use foil_dsp::{
     loudness::LoudnessMeter,
     wav::{SampleFormat, WavReader, WavSpec, WavWriter},
@@ -78,7 +78,7 @@ fn frequency_point(session: &mut Session, device: DeviceId, pulse: u64, hz: f64)
 /// The left and right samples of a 24-bit export of the first `EXPORTED` frames.
 fn export(session: &Session, path: &Path) -> Vec<f32> {
     let settings = ExportSettings {
-        range: Some(Time::ZERO..time(EXPORTED as u64)),
+        range: ExportRange::Span(Time::ZERO..time(EXPORTED as u64)),
         rate_hz: RATE,
         depth: ExportDepth::Pcm24,
     };

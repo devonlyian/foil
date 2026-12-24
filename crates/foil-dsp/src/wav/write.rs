@@ -108,11 +108,11 @@ fn header(
     header
 }
 
-/// Streams stereo frames into a RIFF WAVE file whose length is known up front, so the
-/// header is written once and the sink never needs to seek.
+/// Streams stereo frames into a RIFF WAVE file whose length is known up front, so only a file
+/// that `finish_at` shortens needs to seek.
 pub struct WavWriter<W> {
     sink: W,
-    format: SampleFormat,
+    spec: WavSpec,
     remaining_frames: u64,
     // Boxed because export passes the writer by value on worker threads with small stacks.
     scratch: Box<[u8; SCRATCH_BYTES]>,
@@ -125,7 +125,7 @@ impl<W: Write> WavWriter<W> {
             .map_err(WavError::Write)?;
         Ok(Self {
             sink,
-            format: spec.sample_format,
+            spec,
             remaining_frames: spec.frame_count,
             scratch: Box::new([0; SCRATCH_BYTES]),
         })
@@ -137,14 +137,15 @@ impl<W: Write> WavWriter<W> {
                 "more frames than the WAV header declares",
             ));
         }
-        let sample_bytes = self.format.bytes_per_sample();
-        let frame_bytes = sample_bytes * usize::from(CHANNELS);
+        let format = self.spec.sample_format;
+        let sample_bytes = format.bytes_per_sample();
+        let frame_bytes = self.spec.frame_bytes();
         for batch in frames.chunks(SCRATCH_BYTES / frame_bytes) {
             let bytes = &mut self.scratch[..batch.len() * frame_bytes];
             for (frame, out) in batch.iter().zip(bytes.chunks_exact_mut(frame_bytes)) {
                 let (left, right) = out.split_at_mut(sample_bytes);
-                self.format.encode(frame[0], left);
-                self.format.encode(frame[1], right);
+                format.encode(frame[0], left);
+                format.encode(frame[1], right);
             }
             self.sink.write_all(bytes).map_err(WavError::Write)?;
         }
@@ -153,13 +154,45 @@ impl<W: Write> WavWriter<W> {
     }
 
     pub fn finish(mut self) -> Result<W, WavError> {
+        self.check_written()?;
+        self.sink.flush().map_err(WavError::Write)?;
+        Ok(self.sink)
+    }
+
+    fn check_written(&self) -> Result<(), WavError> {
         if self.remaining_frames != 0 {
             return Err(WavError::Invalid(
                 "fewer frames than the WAV header declares",
             ));
         }
+        Ok(())
+    }
+}
+
+impl<W: Write + Seek> WavWriter<W> {
+    /// Completes a file that started at the beginning of the sink and keeps only its first
+    /// `frames`. Returns the sink and the byte length to truncate it to.
+    pub fn finish_at(mut self, frames: u64) -> Result<(W, u64), WavError> {
+        self.check_written()?;
+        if frames > self.spec.frame_count {
+            return Err(WavError::Invalid("more frames than the WAV file holds"));
+        }
+        let spec = WavSpec {
+            frame_count: frames,
+            ..self.spec
+        };
+        let (header, header_bytes) = spec.header()?;
+        if frames < self.spec.frame_count {
+            self.sink
+                .seek(SeekFrom::Start(0))
+                .map_err(WavError::Write)?;
+            self.sink
+                .write_all(&header[..header_bytes])
+                .map_err(WavError::Write)?;
+        }
         self.sink.flush().map_err(WavError::Write)?;
-        Ok(self.sink)
+        let bytes = header_bytes as u64 + frames * spec.frame_bytes() as u64;
+        Ok((self.sink, bytes))
     }
 }
 
@@ -467,6 +500,28 @@ mod tests {
         let writer =
             WavWriter::new(Cursor::new(Vec::new()), spec(SampleFormat::PcmI24, 2)).unwrap();
         assert!(matches!(writer.finish(), Err(WavError::Invalid(_))));
+    }
+
+    #[test]
+    fn finishing_early_rewrites_the_lengths() {
+        let frames: [[f32; 2]; 10] = std::array::from_fn(|at| {
+            let value = at as f32 / 16.;
+            [value, -value]
+        });
+        for format in [SampleFormat::PcmI16, SampleFormat::Float32] {
+            let written = || {
+                let mut writer = WavWriter::new(Cursor::new(Vec::new()), spec(format, 10)).unwrap();
+                writer.write_frames(&frames).unwrap();
+                writer
+            };
+            let (sink, bytes) = written().finish_at(4).unwrap();
+            let mut file = sink.into_inner();
+            file.truncate(bytes as usize);
+            let (info, samples) = read(file);
+            assert_eq!(info.frame_count, 4);
+            assert_eq!(samples, frames[..4].as_flattened());
+            assert!(written().finish_at(11).is_err());
+        }
     }
 
     #[test]

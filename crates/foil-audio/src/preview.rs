@@ -966,7 +966,9 @@ impl Drop for PreviewDisk {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AudioEngine, ExportDepth, ExportJob, ExportSettings, PlaybackState, probe_wav};
+    use crate::{
+        AudioEngine, ExportDepth, ExportJob, ExportRange, ExportSettings, PlaybackState, probe_wav,
+    };
     use foil_dsp::{
         piano::VoiceBank,
         wav::{SampleFormat, WavSpec, WavWriter},
@@ -996,7 +998,7 @@ mod tests {
         ExportJob::prepare(
             session,
             &ExportSettings {
-                range: None,
+                range: ExportRange::SONG,
                 rate_hz: 48_000,
                 depth: ExportDepth::Float32,
             },

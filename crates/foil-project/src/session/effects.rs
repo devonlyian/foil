@@ -158,13 +158,20 @@ impl BuiltInEffect {
         }
     }
 
+    /// The parameters outside any band.
+    const fn globals(self) -> &'static [ParameterSpec] {
+        match self {
+            Self::Equalizer => EQ_GLOBAL,
+            Self::Compressor => COMPRESSOR,
+            Self::Limiter => LIMITER,
+        }
+    }
+
     /// Every parameter, in address order.
     pub fn parameters(self) -> impl Iterator<Item = EffectParameter> + Clone {
-        let (global, band, bands) = match self {
-            Self::Equalizer => (EQ_GLOBAL.len() as u32, EQ_BAND.len() as u32, EQ_BANDS),
-            Self::Compressor => (COMPRESSOR.len() as u32, 0, 0),
-            Self::Limiter => (LIMITER.len() as u32, 0, 0),
-        };
+        let global = self.globals().len() as u32;
+        let band = EQ_BAND.len() as u32;
+        let bands = if self == Self::Equalizer { EQ_BANDS } else { 0 };
         (0..global)
             .chain(
                 (1..=bands)
@@ -186,8 +193,7 @@ impl BuiltInEffect {
                     _ => band <= EQ_BANDS && item < EQ_BAND.len(),
                 }
             }
-            Self::Compressor => (address as usize) < COMPRESSOR.len(),
-            Self::Limiter => (address as usize) < LIMITER.len(),
+            _ => (address as usize) < self.globals().len(),
         };
         exists.then_some(EffectParameter {
             effect: self,
@@ -214,23 +220,26 @@ impl EffectParameter {
         self.address as u64
     }
 
+    /// Its place among the globals or in its band.
+    const fn item(self) -> usize {
+        match self.effect {
+            BuiltInEffect::Equalizer => (self.address % BAND_STRIDE) as usize,
+            _ => self.address as usize,
+        }
+    }
+
     /// Where the value sits in [`PluginState::own`].
     pub fn index(self) -> usize {
-        let item = (self.address % BAND_STRIDE) as usize;
-        match (self.effect, self.band()) {
-            (BuiltInEffect::Equalizer, Some(band)) => EQ_GLOBAL.len() + band * EQ_BAND.len() + item,
-            (BuiltInEffect::Equalizer, None) => item,
-            (BuiltInEffect::Compressor | BuiltInEffect::Limiter, _) => item,
+        match self.band() {
+            Some(band) => EQ_GLOBAL.len() + band * EQ_BAND.len() + self.item(),
+            None => self.item(),
         }
     }
 
     pub fn spec(self) -> ParameterSpec {
-        let item = (self.address % BAND_STRIDE) as usize;
-        match (self.effect, self.band()) {
-            (BuiltInEffect::Equalizer, Some(_)) => EQ_BAND[item],
-            (BuiltInEffect::Equalizer, None) => EQ_GLOBAL[item],
-            (BuiltInEffect::Compressor, _) => COMPRESSOR[item],
-            (BuiltInEffect::Limiter, _) => LIMITER[item],
+        match self.band() {
+            Some(_) => EQ_BAND[self.item()],
+            None => self.effect.globals()[self.item()],
         }
     }
 
@@ -240,7 +249,7 @@ impl EffectParameter {
             BuiltInEffect::Equalizer => (self.address / BAND_STRIDE)
                 .checked_sub(1)
                 .map(|band| band as usize),
-            BuiltInEffect::Compressor | BuiltInEffect::Limiter => None,
+            _ => None,
         }
     }
 

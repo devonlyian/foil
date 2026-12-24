@@ -5,6 +5,7 @@ mod groups;
 mod limiter;
 mod parameters;
 mod phase;
+mod sidechain;
 mod spectrum_mode;
 mod window;
 

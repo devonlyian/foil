@@ -1,11 +1,13 @@
 //! Stereo effects built on delay lines.
 
+mod echo;
 mod reverb;
 #[cfg(test)]
 mod tests;
 
 use std::f32::consts::TAU;
 
+pub use echo::{ECHO_LIMIT_SECONDS, Echo, EchoSettings};
 pub use reverb::{Reverb, ReverbSettings};
 
 /// How long a moved read position takes to crossfade to its new place.

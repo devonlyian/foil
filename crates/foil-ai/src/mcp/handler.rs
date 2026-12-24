@@ -30,7 +30,7 @@ use crate::{
     provider::ToolCall as NativeCall,
     tools::{
         AddMidiClip, CreateInstrumentClip, EditMidi, MeasureRange, PermissionMode, ReadMidi,
-        ReplyKind, ToolCall, ToolError, ToolId, ToolName, parse_reply, schema,
+        ReplyKind, Subject, ToolCall, ToolError, ToolId, ToolName, parse_reply, schema,
     },
 };
 
@@ -217,7 +217,7 @@ fn parse(name: &str, arguments: JsonObject) -> Result<McpRequest, String> {
         });
     }
     let call = native(0, name.to_owned(), &arguments);
-    let reply = parse_reply(String::new(), &[call], PermissionMode::Ask)
+    let reply = parse_reply(String::new(), &[call], Subject::Midi, PermissionMode::Ask)
         .map_err(|error| error.to_string())?;
     match reply.calls.into_iter().next() {
         Some(ToolCall::SessionSummary) => Ok(McpRequest::Summary),
@@ -241,8 +241,13 @@ fn propose(arguments: Value) -> Result<McpRequest, String> {
         .enumerate()
         .map(|(index, edit)| native(index, edit.tool, &edit.arguments))
         .collect();
-    let reply = parse_reply(proposal.summary, &calls, PermissionMode::Agent)
-        .map_err(|error| error.to_string())?;
+    let reply = parse_reply(
+        proposal.summary,
+        &calls,
+        Subject::Midi,
+        PermissionMode::Agent,
+    )
+    .map_err(|error| error.to_string())?;
     if reply.kind != ReplyKind::Proposal {
         return Err(ToolError::InvalidReply.to_string());
     }

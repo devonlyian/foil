@@ -1,11 +1,16 @@
+mod mix;
+
 use std::{collections::VecDeque, ops::Range, time::Instant};
 
 use foil_ai::{
     CancellationToken,
     coordinator::{
-        ClipSummary, Host, HostError, MidiReadout, RangeMeasurement, RequestScope, SessionSummary,
+        ClipSummary, Host, HostError, MidiReadout, MixAnalysis, MixerReadout, RangeMeasurement,
+        RequestScope, SessionSummary,
     },
-    tools::{self, CcUpdate, MeasureRange, NoteUpdate, ReadMidi, ToolCall, ToolId, ToolReply},
+    tools::{
+        self, AnalyzeMix, CcUpdate, MeasureRange, NoteUpdate, ReadMidi, ToolCall, ToolId, ToolReply,
+    },
 };
 use foil_audio::{AuditionCache, AuditionJob};
 use foil_project::{
@@ -17,6 +22,7 @@ use foil_project::{
     },
     time::Time,
 };
+pub(super) use mix::MixContext;
 
 #[derive(Clone)]
 pub(super) enum Base {
@@ -309,6 +315,8 @@ pub(super) enum ReadResult {
     Summary(SessionSummary),
     Midi(MidiReadout),
     Measurement(RangeMeasurement),
+    Mixer(MixerReadout),
+    Mix(MixAnalysis),
 }
 
 #[derive(Default)]
@@ -321,6 +329,7 @@ impl Prepared {
     pub(super) fn verify(
         base: &Base,
         tempo: Option<u16>,
+        mix: Option<&MixContext>,
         reply: ToolReply,
         cancel: &CancellationToken,
         deadline: Instant,
@@ -339,11 +348,15 @@ impl Prepared {
                 if cancelled() {
                     return Err(HostError::Unavailable);
                 }
-                match call {
-                    ToolCall::SessionSummary => Ok(ReadResult::Summary(base.summary())),
-                    ToolCall::ReadMidi(query) => base.read(query).map(ReadResult::Midi),
-                    ToolCall::MeasureRange(query) => {
+                match (call, mix) {
+                    (ToolCall::SessionSummary, _) => Ok(ReadResult::Summary(base.summary())),
+                    (ToolCall::ReadMidi(query), _) => base.read(query).map(ReadResult::Midi),
+                    (ToolCall::MeasureRange(query), _) => {
                         base.measure(query, &cancelled).map(ReadResult::Measurement)
+                    }
+                    (ToolCall::ReadMixer, Some(_)) => Ok(ReadResult::Mixer(base.mixer())),
+                    (ToolCall::AnalyzeMix(query), Some(mix)) => {
+                        base.analyze(mix, query, &cancelled).map(ReadResult::Mix)
                     }
                     _ => Err(HostError::OutsideScope),
                 }
@@ -399,6 +412,20 @@ impl Host for RequestHost<'_> {
     ) -> Result<RangeMeasurement, HostError> {
         match self.next()? {
             ReadResult::Measurement(result) => Ok(result),
+            _ => Err(HostError::Unavailable),
+        }
+    }
+
+    fn read_mixer(&mut self, _: &RequestScope) -> Result<MixerReadout, HostError> {
+        match self.next()? {
+            ReadResult::Mixer(result) => Ok(result),
+            _ => Err(HostError::Unavailable),
+        }
+    }
+
+    fn analyze_mix(&mut self, _: &RequestScope, _: &AnalyzeMix) -> Result<MixAnalysis, HostError> {
+        match self.next()? {
+            ReadResult::Mix(result) => Ok(result),
             _ => Err(HostError::Unavailable),
         }
     }

@@ -15,7 +15,7 @@ use gpui_kit::{
 
 use super::{FoilApp, SessionMode, open_mode, responsive::choose_view};
 
-mod analysis;
+pub(crate) mod analysis;
 mod browser;
 mod comparison;
 mod document;

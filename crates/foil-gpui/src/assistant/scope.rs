@@ -4,6 +4,7 @@ use foil_ai::{
     coordinator::{Limits, MusicScope, Targets},
     tools::{PermissionMode, ToolId},
 };
+use foil_audio::ExportRange;
 use foil_project::{
     review::proposal::{EditScope, ProposalOperation, RequestScope, last_onset_notes},
     session::{ChannelId, Clip, ClipId, Session, editing::Selection, midi::EventId},
@@ -27,12 +28,16 @@ pub(super) enum Target {
     Unset,
     New,
     Tracks(BTreeSet<ChannelId>),
+    /// Every channel, over the song or the loop.
+    Mix,
 }
 
 pub(super) struct ScopeForm {
     pub(super) target: Target,
     pub(super) start: Entity<InputState>,
     pub(super) end: Entity<InputState>,
+    /// For the mix, whose range is not typed.
+    pub(super) loop_only: bool,
     pub(super) tempo: Entity<InputState>,
     tempo_explicit: bool,
     _tempo_events: Subscription,
@@ -80,6 +85,7 @@ impl Resolved {
                 Target::New => Targets::NewInstrument {
                     tempo_bpm: self.tempo,
                 },
+                Target::Mix => Targets::Mix,
                 _ => Targets::Tracks(self.tracks.iter().filter_map(to_track).collect()),
             },
             clips: self.clips.iter().filter_map(to_clip).collect(),
@@ -134,6 +140,7 @@ impl ScopeForm {
             },
             start: input("1".into(), window, cx),
             end: input("8".into(), window, cx),
+            loop_only: false,
             tempo,
             tempo_explicit: false,
             _tempo_events: tempo_events,
@@ -192,6 +199,7 @@ impl ScopeForm {
         self.locked_clips.clear();
         self.locked_events.clear();
         self.protect_last = false;
+        self.loop_only = false;
         let (start_value, end_value) = if matches!(self.target, Target::New) {
             (1, 8)
         } else {
@@ -204,13 +212,47 @@ impl ScopeForm {
         }
     }
 
+    /// What to measure if the target is the mix. A loop range that has disappeared falls back to
+    /// the song.
+    pub(super) fn mix_range(&self, loop_range: Option<Range<Time>>) -> Option<ExportRange> {
+        matches!(self.target, Target::Mix).then(|| {
+            loop_range
+                .filter(|_| self.loop_only)
+                .map_or(ExportRange::SONG, ExportRange::Span)
+        })
+    }
+
     pub(super) fn resolve(
         &self,
         session: &Session,
+        loop_range: Option<Range<Time>>,
         mode: PermissionMode,
         cx: &App,
     ) -> Result<Resolved, Notice> {
         let invalid = || Notice::from(m::INVALID_SCOPE);
+        if let Some(range) = self.mix_range(loop_range) {
+            let at = |time| session.tempo().pulse_at(time).map_err(|_| invalid());
+            let pulses = match &range {
+                ExportRange::Song { .. } => 0..at(session.end_time())?,
+                ExportRange::Span(time) => at(time.start)?..at(time.end)?,
+            };
+            if pulses.is_empty() || mode == PermissionMode::Agent {
+                return Err(invalid());
+            }
+            return Ok(Resolved {
+                target: Target::Mix,
+                pulses,
+                tempo: None,
+                key: None,
+                limits: self.limits(cx)?,
+                tracks: BTreeSet::new(),
+                clips: BTreeSet::new(),
+                notes: BTreeSet::new(),
+                locked_tracks: BTreeSet::new(),
+                locked_clips: BTreeSet::new(),
+                locked_events: BTreeSet::new(),
+            });
+        }
         let start: u64 = self
             .start
             .read(cx)
@@ -239,7 +281,7 @@ impl ScopeForm {
             return Err(invalid());
         }
         let tracks = match &self.target {
-            Target::Unset => return Err(invalid()),
+            Target::Unset | Target::Mix => return Err(invalid()),
             Target::New => BTreeSet::new(),
             Target::Tracks(tracks)
                 if tracks

@@ -10,15 +10,15 @@ use super::*;
 use crate::messages::{Locale, analysis as m, transport};
 
 /// Measuring in a debug build is slow.
-const ANALYSIS: Duration = Duration::from_secs(20);
+pub(crate) const ANALYSIS: Duration = Duration::from_secs(20);
 
 /// Four seconds of 1 kHz at −43 dBFS and four at −23 dBFS, the same on both sides.
-fn tone(dir: &Path, name: &str) -> PathBuf {
+pub(crate) fn tone(dir: &Path, name: &str) -> PathBuf {
     tone_with_overs(dir, name, &[])
 }
 
 /// Eight seconds of 1 kHz at −43 dBFS, the same on both sides.
-fn steady(dir: &Path, name: &str) -> PathBuf {
+pub(crate) fn steady(dir: &Path, name: &str) -> PathBuf {
     write_frames(dir, name, &sine(-43.))
 }
 
@@ -55,7 +55,7 @@ fn write_frames(dir: &Path, name: &str, frames: &[[f32; 2]]) -> PathBuf {
     path
 }
 
-fn import_tracks(
+pub(crate) fn import_tracks(
     cx: &mut TestAppContext,
     h: AnyWindowHandle,
     view: &Entity<FoilApp>,

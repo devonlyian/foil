@@ -1,5 +1,5 @@
 use foil_ai::{
-    coordinator::{Charge, ContentCategory, Error, State, UsageSummary},
+    coordinator::{Charge, ContentCategory, Error, HostError, State, UsageSummary},
     provider::{StreamPhase, StreamProgress},
     tools::{PermissionMode, ToolName},
 };
@@ -27,6 +27,7 @@ catalog! { "assistant":
     pub const RETRY = "Review retry…", "재시도 확인…";
     pub const CHECKPOINT_LABEL = "Before agent", "에이전트 실행 전";
     pub const NEW_PIANO = "New Foil Piano", "새 Foil Piano";
+    pub const WHOLE_MIX = "Whole mix", "전체 믹스";
     pub const NO_TRACK = "Choose instrument track", "악기 트랙 선택";
     pub const CHOOSE_TRACK = "Choose track", "트랙 선택";
     pub const USE_SELECTION = "Use timeline selection", "타임라인 선택 사용";
@@ -85,6 +86,9 @@ catalog! { "assistant":
     pub const INVALID_PROPOSAL =
         "The proposal did not pass MIDI validation. The working copy was not changed.",
         "제안이 MIDI 검증을 통과하지 못했습니다. 작업본은 변경되지 않았습니다.";
+    const READ_FAILED =
+        "Could not read what the model asked for.",
+        "모델이 요청한 정보를 읽지 못했습니다.";
     pub const UNKNOWN = "Unknown", "알 수 없음";
     const STATE_IDLE = "Ready", "준비됨";
     const STATE_RUNNING = "Waiting for the model", "모델 응답 대기 중";
@@ -98,6 +102,8 @@ catalog! { "assistant":
     const TOOL_SESSION_SUMMARY = "Read scope summary", "범위 요약 읽기";
     const TOOL_READ_MIDI = "Read MIDI events", "MIDI 이벤트 읽기";
     const TOOL_MEASURE_RANGE = "Measure range locally", "구간 로컬 측정";
+    const TOOL_READ_MIXER = "Read mixer", "믹서 읽기";
+    const TOOL_ANALYZE_MIX = "Analyze mix locally", "믹스 로컬 분석";
     const TOOL_CREATE_INSTRUMENT_CLIP = "Propose new piano and clip", "새 피아노와 클립 제안";
     const TOOL_ADD_MIDI_CLIP = "Propose MIDI clip", "MIDI 클립 제안";
     const TOOL_EDIT_MIDI = "Propose MIDI event changes", "MIDI 이벤트 변경 제안";
@@ -234,6 +240,13 @@ pub fn category(value: ContentCategory) -> Message {
             "Scoped MIDI events and numerical measurements when requested",
             "필요한 경우 승인 범위 내 MIDI 이벤트와 수치 측정값",
         ),
+        ContentCategory::TempoMeterAndRange => {
+            Message::new("Tempo, time signature and range", "템포, 박자, 범위")
+        }
+        ContentCategory::MixerAndAnalysis => Message::new(
+            "Channel names, mixer and effect settings, and analysis figures when requested",
+            "필요한 경우 채널 이름, 믹서와 이펙트 값, 분석 수치",
+        ),
     }
 }
 
@@ -242,6 +255,8 @@ pub fn tool(value: ToolName) -> Message {
         ToolName::SessionSummary => TOOL_SESSION_SUMMARY,
         ToolName::ReadMidi => TOOL_READ_MIDI,
         ToolName::MeasureRange => TOOL_MEASURE_RANGE,
+        ToolName::ReadMixer => TOOL_READ_MIXER,
+        ToolName::AnalyzeMix => TOOL_ANALYZE_MIX,
         ToolName::CreateInstrumentClip => TOOL_CREATE_INSTRUMENT_CLIP,
         ToolName::AddMidiClip => TOOL_ADD_MIDI_CLIP,
         ToolName::EditMidi => TOOL_EDIT_MIDI,
@@ -421,6 +436,7 @@ pub fn error(error: Error) -> super::Notice {
         Error::BudgetExceeded => BUDGET_EXCEEDED.into(),
         Error::CallLimit => CALL_LIMIT.into(),
         Error::CheckpointRequired => WAIT_CHECKPOINT.into(),
+        Error::Host(HostError::Unavailable) => Notice::detail(READ_FAILED, error),
         Error::Tool(_) | Error::ReplyNotAllowed | Error::Host(_) => {
             Notice::detail(INVALID_PROPOSAL, error)
         }

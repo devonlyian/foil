@@ -72,6 +72,11 @@ struct Point {
     tilt_db: f32,
 }
 
+/// Frames in one analysis window.
+pub(crate) const fn window_frames(rate_hz: u32) -> usize {
+    if rate_hz >= 88_200 { 16_384 } else { 8_192 }
+}
+
 /// Hann-windowed power spectrum of a stereo signal. Everything is allocated by [`Self::new`].
 pub(crate) struct PowerSpectrum {
     fft: Arc<dyn Fft<f32>>,
@@ -84,7 +89,7 @@ pub(crate) struct PowerSpectrum {
 
 impl PowerSpectrum {
     pub(crate) fn new(rate_hz: u32) -> Self {
-        let len: usize = if rate_hz >= 88_200 { 16_384 } else { 8_192 };
+        let len = window_frames(rate_hz);
         let fft = FftPlanner::new().plan_fft_forward(len);
         let window = (0..len)
             .map(|index| {
@@ -106,9 +111,9 @@ impl PowerSpectrum {
         self.window.len()
     }
 
-    /// Bins `0..=window_frames() / 2` of the last [`Self::window_frames`] frames of `samples`,
-    /// treating missing earlier frames as silence. A full-scale sine in both channels is 1.
-    pub(crate) fn measure(&mut self, samples: &[[f32; 2]]) -> &[f32] {
+    /// Transforms the last [`Self::window_frames`] frames of `samples`, treating missing earlier
+    /// frames as silence.
+    fn transform(&mut self, samples: &[[f32; 2]]) {
         let len = self.buffer.len();
         let samples = &samples[samples.len().saturating_sub(len)..];
         let (silent, filled) = self.buffer.split_at_mut(len - samples.len());
@@ -123,7 +128,13 @@ impl PowerSpectrum {
         }
         self.fft
             .process_with_scratch(&mut self.buffer, &mut self.scratch);
+    }
 
+    /// Bins `0..=window_frames() / 2` of the last [`Self::window_frames`] frames of `samples`,
+    /// treating missing earlier frames as silence. A full-scale sine in both channels is 1.
+    pub(crate) fn measure(&mut self, samples: &[[f32; 2]]) -> &[f32] {
+        self.transform(samples);
+        let len = self.buffer.len();
         // Bins k and len - k together hold both channels' power. The Hann
         // window sums to len / 2, so a sine of amplitude A peaks at A * len / 4.
         let scale = 4.0 / (len as f32 * len as f32);
@@ -132,6 +143,22 @@ impl PowerSpectrum {
             *power = (self.buffer[bin].norm_sqr() + self.buffer[mirror].norm_sqr()) * scale;
         }
         &self.power
+    }
+
+    /// The bins of [`Self::measure`], but the power of the left and of the right channel.
+    pub(crate) fn measure_sides(
+        &mut self,
+        samples: &[[f32; 2]],
+    ) -> impl Iterator<Item = [f32; 2]> + '_ {
+        self.transform(samples);
+        let len = self.buffer.len();
+        let scale = 4.0 / (len as f32 * len as f32);
+        (0..=len / 2).map(move |bin| {
+            // The transform of a real channel mirrors into its conjugate, which separates the two.
+            let value = self.buffer[bin];
+            let mirror = self.buffer[(len - bin) % len].conj();
+            [value + mirror, value - mirror].map(|side| side.norm_sqr() * scale)
+        })
     }
 }
 
@@ -313,6 +340,43 @@ mod tests {
         let samples = sine(48_000, 1_000.0, spectrum.window_frames(), [1.0, 0.0]);
         let (_, level) = peak(spectrum.update(&samples, Duration::ZERO));
         assert!((level + 3.01).abs() <= 0.5, "{level}");
+    }
+
+    #[test]
+    fn the_sides_average_to_the_power_of_both() {
+        let mut spectrum = PowerSpectrum::new(48_000);
+        let frames = spectrum.window_frames();
+        let mut samples = sine(48_000, 1_000.0, frames, [0.5, 0.1]);
+        for (sample, other) in samples
+            .iter_mut()
+            .zip(sine(48_000, 5_003.0, frames, [0.2, -0.7]))
+        {
+            sample[0] += other[0];
+            sample[1] += other[1];
+        }
+        let power = spectrum.measure(&samples).to_vec();
+        let sides: Vec<_> = spectrum.measure_sides(&samples).collect();
+        assert_eq!(sides.len(), power.len());
+        for (bin, (&power, [left, right])) in power.iter().zip(sides).enumerate() {
+            let mean = (left + right) / 2.0;
+            assert!(
+                (mean - power).abs() <= power * 1e-3,
+                "{bin}: {mean}, {power}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sound_in_one_ear_stays_out_of_the_other() {
+        let mut spectrum = PowerSpectrum::new(48_000);
+        let samples = sine(48_000, 1_000.0, spectrum.window_frames(), [1.0, 0.0]);
+        let (left, right) = spectrum
+            .measure_sides(&samples)
+            .fold((0.0_f32, 0.0_f32), |(left, right), side| {
+                (left.max(side[0]), right.max(side[1]))
+            });
+        assert!((10.0 * left.log10()).abs() < 1.5, "{left}");
+        assert!(10.0 * right.log10() < -100.0, "{right}");
     }
 
     #[test]

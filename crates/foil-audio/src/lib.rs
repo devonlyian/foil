@@ -26,7 +26,7 @@ use foil_project::session::automation::Envelope;
 
 pub use cpal::DeviceId;
 
-pub use analysis::{AnalysisError, AnalysisJob, AnalysisReport, AnalysisRun};
+pub use analysis::{AnalysisError, AnalysisJob, AnalysisReport, AnalysisRun, ChannelAnalysis};
 pub use audition::{
     AuditionCache, AuditionError, AuditionJob, AuditionPair, AuditionRate, AuditionReport,
     AuditionSide, AuditionState, AuditionStatus,

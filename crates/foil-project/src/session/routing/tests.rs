@@ -1367,6 +1367,11 @@ fn sidechain_edits_validate_the_source_and_survive_state_changes() {
             index: 0,
             unit: BuiltInEffect::Reverb.unit().with_sidechain(Some(b)),
         },
+        RoutingOp::Insert {
+            channel: a,
+            index: 0,
+            unit: BuiltInEffect::Delay.unit().with_sidechain(Some(b)),
+        },
         RoutingOp::AddReturn {
             source: Some(a),
             unit: unit().with_sidechain(Some(master)),

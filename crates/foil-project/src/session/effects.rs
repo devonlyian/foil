@@ -19,6 +19,7 @@ pub enum BuiltInEffect {
     Compressor,
     Limiter,
     Reverb,
+    Delay,
 }
 
 /// One parameter of a built-in effect. It exists only for an address its effect has.
@@ -145,6 +146,42 @@ const REVERB: &[ParameterSpec] = &[
     linear("Mix", "%", (0., 100.), 100.),
 ];
 const REVERB_MIX: u64 = 7;
+const DELAY: &[ParameterSpec] = &[
+    // 0 follows Time, the others the tempo: see `NOTE_BEATS`.
+    ParameterSpec {
+        default: 9.,
+        ..choice("Note", NOTE_BEATS.len() as f32)
+    },
+    logarithmic("Time", "ms", (1., 1_000. * LONGEST_DELAY_SECONDS), 500.),
+    linear("Feedback", "%", (0., 95.), 35.),
+    // Stereo, ping-pong.
+    choice("Mode", 1.),
+    logarithmic("Low cut", "Hz", (20., 1_000.), 100.),
+    logarithmic("High cut", "Hz", (1_000., 20_000.), 8_000.),
+    linear("Mix", "%", (0., 100.), 100.),
+];
+const DELAY_MIX: u64 = 6;
+/// The length in beats of each value of the delay's Note after the first: 1/32, 1/16T, 1/16, 1/8T,
+/// 1/16D, 1/8, 1/4T, 1/8D, 1/4, 1/2T, 1/4D, 1/2, 1/2D and 1/1.
+const NOTE_BEATS: [f32; 14] = [
+    0.125,
+    1. / 6.,
+    0.25,
+    1. / 3.,
+    0.375,
+    0.5,
+    2. / 3.,
+    0.75,
+    1.,
+    4. / 3.,
+    1.5,
+    2.,
+    3.,
+    4.,
+];
+/// The most time a delay can keep between its repeats.
+pub const LONGEST_DELAY_SECONDS: f32 = 4.;
+const SHORTEST_DELAY_SECONDS: f32 = 0.001;
 /// The first mix of a spatial effect that the direct sound also passes through.
 const INSERT_MIX: f32 = 25.;
 
@@ -154,6 +191,7 @@ impl BuiltInEffect {
         Self::Compressor,
         Self::Limiter,
         Self::Reverb,
+        Self::Delay,
     ];
 
     /// Stored in projects, so it never changes.
@@ -163,6 +201,7 @@ impl BuiltInEffect {
             Self::Compressor => "compressor",
             Self::Limiter => "limiter",
             Self::Reverb => "reverb",
+            Self::Delay => "delay",
         }
     }
 
@@ -176,6 +215,7 @@ impl BuiltInEffect {
             Self::Compressor => "Compressor",
             Self::Limiter => "Limiter",
             Self::Reverb => "Reverb",
+            Self::Delay => "Delay",
         }
     }
 
@@ -186,6 +226,7 @@ impl BuiltInEffect {
             Self::Compressor => COMPRESSOR,
             Self::Limiter => LIMITER,
             Self::Reverb => REVERB,
+            Self::Delay => DELAY,
         }
     }
 
@@ -233,11 +274,13 @@ impl BuiltInEffect {
     }
 
     /// [`Self::unit`], as first inserted on `channel`. Only a return leaves the direct sound to
-    /// the channels that feed it, so a reverb anywhere else starts mostly dry.
+    /// the channels that feed it, so a reverb or a delay anywhere else starts mostly
+    /// dry.
     pub fn unit_on(self, channel: ChannelId) -> PluginState {
         let mut unit = self.unit();
         let mix = match self {
             Self::Reverb => self.parameter(REVERB_MIX),
+            Self::Delay => self.parameter(DELAY_MIX),
             Self::Equalizer | Self::Compressor | Self::Limiter => None,
         };
         if let Some(mix) = mix.filter(|_| !matches!(channel, ChannelId::Fx(_))) {
@@ -245,6 +288,21 @@ impl BuiltInEffect {
         }
         unit
     }
+}
+
+/// The time between the repeats of a delay with these values of Note and Time. A note too long to
+/// keep at a slow tempo is halved until it fits, which stays in time.
+pub fn delay_seconds(note: f32, time_ms: f32, bpm: u16) -> f32 {
+    let beats = (note as usize)
+        .checked_sub(1)
+        .and_then(|index| NOTE_BEATS.get(index));
+    let mut seconds = beats.map_or(time_ms / 1_000., |beats| {
+        beats * 60. / f32::from(bpm.max(1))
+    });
+    while seconds > LONGEST_DELAY_SECONDS {
+        seconds /= 2.;
+    }
+    seconds.max(SHORTEST_DELAY_SECONDS)
 }
 
 impl EffectParameter {
@@ -348,26 +406,50 @@ mod tests {
     }
 
     #[test]
-    fn a_reverb_starts_mostly_dry_except_on_a_return() {
+    fn a_spatial_effect_starts_mostly_dry_except_on_a_return() {
         let mut session = Session::empty();
         session.execute(Command::AddAudioTrack).unwrap();
         let track = session.channels()[0].id();
-        let mix = BuiltInEffect::Reverb.parameter(REVERB_MIX).unwrap();
-        assert_eq!(mix.spec().name, "Mix");
         let id = uuid::Uuid::from_u128(1);
-        for (channel, expected) in [
-            (track, 25.),
-            (ChannelId::Group(id), 25.),
-            (ChannelId::Master, 25.),
-            (ChannelId::Fx(id), 100.),
+        for (effect, mix) in [
+            (BuiltInEffect::Reverb, REVERB_MIX),
+            (BuiltInEffect::Delay, DELAY_MIX),
         ] {
-            let unit = BuiltInEffect::Reverb.unit_on(channel);
-            assert_eq!(unit.setting(mix), Some(expected), "{channel:?}");
+            let mix = effect.parameter(mix).unwrap();
+            assert_eq!(mix.spec().name, "Mix");
+            for (channel, expected) in [
+                (track, 25.),
+                (ChannelId::Group(id), 25.),
+                (ChannelId::Master, 25.),
+                (ChannelId::Fx(id), 100.),
+            ] {
+                let unit = effect.unit_on(channel);
+                assert_eq!(unit.setting(mix), Some(expected), "{effect:?}, {channel:?}");
+            }
         }
         assert_eq!(
             BuiltInEffect::Compressor.unit_on(track),
             BuiltInEffect::Compressor.unit()
         );
+    }
+
+    #[test]
+    fn a_delay_follows_the_tempo_or_its_own_time() {
+        for (note, time_ms, bpm, expected) in [
+            (9., 250., 120, 0.5),
+            (8., 250., 120, 0.375),
+            // 240 s, halved six times.
+            (14., 250., 1, 3.75),
+            (0., 250., 120, 0.25),
+            (0., 4_000., 120, 4.),
+            (1., 250., u16::MAX, 0.001),
+        ] {
+            let seconds = delay_seconds(note, time_ms, bpm);
+            assert!(
+                (seconds - expected).abs() < 1e-6,
+                "note {note} at {bpm} BPM: {seconds}"
+            );
+        }
     }
 
     #[test]

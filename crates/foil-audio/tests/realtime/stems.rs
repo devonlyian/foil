@@ -274,14 +274,44 @@ fn a_muted_channel_is_heard_only_in_its_own_stem() {
         pan_locked: false,
     };
     route(&mut session, operation);
-    for (name, silence) in [("muted", Command::Mute(a)), ("soloed", Command::Solo(b))] {
-        session.execute(silence.clone()).unwrap();
-        let heard = stems(&session, directory, [a, b, effect, ChannelId::Master]);
-        for (stem, expected) in heard.iter().zip([0.25, 0.125, 0., 0.125]) {
-            assert_constant(stem, expected, name);
-        }
-        session.execute(silence).unwrap();
+    session.execute(Command::Mute(a)).unwrap();
+    let heard = stems(&session, directory, [a, b, effect, ChannelId::Master]);
+    for (stem, (name, expected)) in
+        heard
+            .iter()
+            .zip([("a", 0.25), ("b", 0.125), ("return", 0.), ("Master", 0.125)])
+    {
+        assert_constant(stem, expected, name);
     }
+}
+
+#[test]
+fn only_the_master_stem_follows_solo() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+    let (mut session, [a, muted, soloed]) = tracks(directory, [|_| 0.25, |_| 0.125, |_| 0.0625]);
+    let bus = group(&mut session, "Both", &[a, muted]);
+    let effect = add_return(&mut session, a);
+    // Its latency delays the mix, but not the stems beside it.
+    insert(&mut session, ChannelId::Master, BuiltInEffect::Limiter);
+    session.execute(Command::Mute(muted)).unwrap();
+    session.execute(Command::Solo(soloed)).unwrap();
+
+    let heard = mix(&session, directory, ExportRange::SONG);
+    let [a, bus, effect, soloed, master] = stems(
+        &session,
+        directory,
+        [a, bus, effect, soloed, ChannelId::Master],
+    );
+    assert_constant(&a, 0.25, "a");
+    assert_constant(&bus, 0.25, "the group without its muted member");
+    assert_constant(&effect, 0.25, "the return");
+    assert_constant(&soloed, 0.0625, "the soloed track");
+    assert!(master == heard, "the Master stem is not the mix");
+    assert!((master[FRAMES / 2][0] - 0.0625).abs() <= 1e-4);
+
+    let [alone] = stems(&session, directory, [ChannelId::Master]);
+    assert!(alone == heard);
 }
 
 #[test]

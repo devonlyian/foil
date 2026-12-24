@@ -13,12 +13,12 @@ use std::{
 
 use foil_dsp::wav::{SampleFormat, WavError, WavSpec, WavWriter};
 use foil_project::{
-    session::{Channel, ChannelId, Session},
+    session::{ChannelId, Session},
     time::Time,
 };
 
 use crate::{
-    AudioError, MixState, ProjectPlan, SourceOpener, frame_at,
+    AudioError, ProjectPlan, SourceOpener, frame_at,
     project::SessionMix,
     range_render::{RangeError, RangeRender},
     routing::{Node, Stem},
@@ -83,6 +83,8 @@ pub enum ExportError {
     EmptyRange,
     #[error("Choose at least one channel to export")]
     NoStems,
+    #[error("Solo silences the chosen channels. Choose one that is heard")]
+    SilencedStems,
     #[error("Choose at most {MAX_STEMS} channels at a time")]
     TooManyStems,
     #[error("The export was cancelled.")]
@@ -124,8 +126,7 @@ impl From<RangeError> for ExportError {
 
 /// One revision of the mix, prepared without I/O so later edits cannot reach the files.
 pub struct ExportJob {
-    /// Rendered side by side. Their outputs, in order, are the files.
-    plans: Vec<ProjectPlan>,
+    plan: ProjectPlan,
     opener: Arc<dyn SourceOpener>,
     frames: Range<u64>,
     /// The file never ends before this frame. What follows is a tail, kept while it is heard.
@@ -139,6 +140,7 @@ pub struct ExportJob {
 
 struct StemFolder {
     name: String,
+    /// In the order of the stems in the plan.
     files: Vec<String>,
 }
 
@@ -151,9 +153,10 @@ impl ExportJob {
         Self::prepare_render(session, settings)
     }
 
-    /// One file for each of `channels`, as it sounds after its effects, fader and pan. Master is
-    /// the mix as heard; solo does not change the others. Channels that are no longer in the
-    /// project are left out. `name` starts the folder and every file.
+    /// One file for each of `channels`, with what the mix hears of it after its effects, fader
+    /// and pan. A muted channel gives a silent file. While something is soloed, silenced channels
+    /// other than Master are left out, as are channels that are no longer in the project.
+    /// `name` starts the folder and every file.
     pub fn prepare_stems(
         session: &Session,
         settings: &ExportSettings,
@@ -164,7 +167,7 @@ impl ExportJob {
             .channels()
             .iter()
             .filter(|channel| channel.id() != ChannelId::Master);
-        let chosen: Vec<_> = session
+        let mut chosen: Vec<_> = session
             .channel(ChannelId::Master)
             .into_iter()
             .chain(others)
@@ -173,21 +176,38 @@ impl ExportJob {
         if chosen.is_empty() {
             return Err(ExportError::NoStems);
         }
+        if session.has_solo() {
+            chosen.retain(|channel| {
+                channel.id() == ChannelId::Master || !session.silenced(channel.id())
+            });
+        }
+        if chosen.is_empty() {
+            return Err(ExportError::SilencedStems);
+        }
         if chosen.len() > MAX_STEMS {
             return Err(ExportError::TooManyStems);
         }
         let mut job = Self::prepare_render(session, settings)?;
-        let mut plan = job.plans.swap_remove(0);
-        plan.mix.master.mute = false;
-        // Only Master follows solo, so then it needs a render of its own.
-        let mix_apart = session.has_solo() && channels.contains(&ChannelId::Master);
-        let rest = &chosen[usize::from(mix_apart)..];
-        if mix_apart {
-            job.plans.push(plan.clone());
+        let routing = &mut job.plan.mix.routing;
+        if !channels.contains(&ChannelId::Master) {
+            // No stem hears Master, so its plug-ins must not load or delay anything.
+            routing.master.clear();
         }
-        if !rest.is_empty() {
-            keep_stems(&mut plan, session, rest)?;
-            job.plans.push(plan);
+        for channel in &chosen {
+            let id = channel.id();
+            let node = if id == ChannelId::Master {
+                None
+            } else {
+                let mut sources = job.plan.tracks.iter();
+                let source = sources.position(|track| ChannelId::Track(track.id) == id);
+                let bus = routing.buses.iter().position(|bus| bus.id == id);
+                let node = source.map(Node::Source).or(bus.map(Node::Bus));
+                Some(node.ok_or(AudioError::Plan("A stem has no channel in the mix."))?)
+            };
+            routing.stems.push(Stem {
+                node,
+                silent: session.silenced(id),
+            });
         }
         job.stems = Some(StemFolder {
             name: format!("{} Stems", file_part(name, NAME_BYTES)),
@@ -239,7 +259,7 @@ impl ExportJob {
             error => ExportError::Wav(error),
         })?;
         Ok(Self {
-            plans: vec![plan],
+            plan,
             opener: Arc::new(opener),
             frames,
             content_end,
@@ -283,15 +303,14 @@ impl ExportJob {
             return Err(ExportError::SourceMedia);
         }
         let frame_count = self.frame_count();
-        let renders = self
-            .plans
-            .iter()
-            .map(|plan| {
-                let opener = Arc::clone(&self.opener);
-                RangeRender::prepare(plan, opener, self.frames.clone(), self.rate_hz, || true)?
-                    .ok_or(ExportError::Cancelled)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let render = RangeRender::prepare(
+            &self.plan,
+            self.opener,
+            self.frames.clone(),
+            self.rate_hz,
+            || true,
+        )?
+        .ok_or(ExportError::Cancelled)?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let destination = match &self.stems {
             Some(stems) => free_path(destination, &stems.name)?,
@@ -357,7 +376,7 @@ impl ExportJob {
         Ok(ExportRun {
             writers,
             temp,
-            renders,
+            render,
             destination,
             stems,
             frames: self.frames,
@@ -366,58 +385,6 @@ impl ExportJob {
             depth: self.depth,
         })
     }
-}
-
-/// Makes the outputs of `plan` the stems of `chosen`, none of which hears solo.
-fn keep_stems(
-    plan: &mut ProjectPlan,
-    session: &Session,
-    chosen: &[&Channel],
-) -> Result<(), ExportError> {
-    let sources = &plan.tracks;
-    let MixState {
-        tracks, routing, ..
-    } = &mut plan.mix;
-    for (source, fader) in sources.iter().zip(&mut *tracks) {
-        fader.audible = !session.muted(ChannelId::Track(source.id));
-    }
-    if chosen
-        .iter()
-        .all(|channel| channel.id() != ChannelId::Master)
-    {
-        // No stem hears Master, so its plug-ins must not load or delay anything.
-        routing.master.clear();
-    }
-    for channel in chosen {
-        let id = channel.id();
-        if id == ChannelId::Master {
-            routing.stems.push(Stem {
-                node: None,
-                detached: false,
-            });
-            continue;
-        }
-        let source = sources
-            .iter()
-            .position(|track| ChannelId::Track(track.id) == id);
-        let bus = routing.buses.iter().position(|bus| bus.id == id);
-        let (node, fader) = match (source, bus) {
-            (Some(slot), _) => (Node::Source(slot), &mut tracks[slot]),
-            (None, Some(slot)) => (Node::Bus(slot), &mut routing.buses[slot].mix),
-            (None, None) => {
-                return Err(AudioError::Plan("A stem has no channel in the mix.").into());
-            }
-        };
-        let detached = !std::mem::replace(&mut fader.audible, true);
-        if detached {
-            routing.sends.retain(|send| send.source != node);
-        }
-        routing.stems.push(Stem {
-            node: Some(node),
-            detached,
-        });
-    }
-    Ok(())
 }
 
 /// The first of `name`, `name 2`, `name 3` and so on that `directory` does not have.
@@ -470,11 +437,11 @@ fn stem_files<'a>(name: &str, channels: impl Iterator<Item = &'a str>) -> Vec<St
 
 /// An export in progress. Each step consumes the run so it can move to a worker thread.
 pub struct ExportRun {
-    /// One for each output of each of `renders`, in order. Declared before `temp`: a file must be
-    /// closed before it can be removed on Windows.
+    /// One for each output of `render`. Declared before `temp`: a file must be closed before it
+    /// can be removed on Windows.
     writers: Vec<WavWriter<BufWriter<File>>>,
     temp: TempFile,
-    renders: Vec<RangeRender>,
+    render: RangeRender,
     destination: PathBuf,
     /// Zero writes the mix.
     stems: usize,
@@ -485,19 +452,15 @@ pub struct ExportRun {
 }
 
 impl ExportRun {
-    pub fn done_frames(&self) -> u64 {
-        self.renders
-            .iter()
-            .map(RangeRender::done_frames)
-            .min()
-            .unwrap_or(0)
+    pub const fn done_frames(&self) -> u64 {
+        self.render.done_frames()
     }
 
     const fn total_frames(&self) -> u64 {
         self.frames.end - self.frames.start
     }
 
-    pub fn is_complete(&self) -> bool {
+    pub const fn is_complete(&self) -> bool {
         self.done_frames() == self.total_frames()
     }
 
@@ -519,18 +482,13 @@ impl ExportRun {
     }
 
     fn write_until(&mut self, target: u64) -> Result<(), ExportError> {
-        let mut writers = self.writers.as_mut_slice();
-        for render in &mut self.renders {
-            let (own, others) = writers.split_at_mut(render.peaks().len());
-            writers = others;
-            while render.done_frames() < target {
-                if render.next(|| true)?.is_none() {
-                    break;
-                }
-                for (index, writer) in own.iter_mut().enumerate() {
-                    // PCM clips at full scale like the output callback; float keeps the overshoot.
-                    writer.write_frames(render.output(index))?;
-                }
+        while self.done_frames() < target {
+            if self.render.next(|| true)?.is_none() {
+                break;
+            }
+            for (index, writer) in self.writers.iter_mut().enumerate() {
+                // PCM clips at full scale like the output callback; float keeps the overshoot.
+                writer.write_frames(self.render.output(index))?;
             }
         }
         Ok(())
@@ -541,7 +499,7 @@ impl ExportRun {
         let Self {
             writers,
             mut temp,
-            renders,
+            render,
             destination,
             stems,
             frames,
@@ -549,8 +507,7 @@ impl ExportRun {
             rate_hz,
             depth,
         } = self;
-        let heard_until = renders.iter().map(RangeRender::heard_until).max();
-        let end = heard_until.unwrap_or(0).clamp(content_end, frames.end);
+        let end = render.heard_until().clamp(content_end, frames.end);
         let frame_count = end - frames.start;
         let written = writers
             .into_iter()
@@ -571,18 +528,18 @@ impl ExportRun {
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or(Path::new(".")),
         )?;
-        let peaks = renders.iter().flat_map(RangeRender::peaks).copied();
+        let peaks = render.peaks();
         let clipped_files = if depth == ExportDepth::Float32 {
             0
         } else {
-            peaks.clone().filter(|&peak| peak > 1.).count()
+            peaks.iter().filter(|&&peak| peak > 1.).count()
         };
         Ok(ExportSummary {
             path: destination,
             frame_count,
             rate_hz,
             depth,
-            peak: peaks.fold(0., f32::max),
+            peak: peaks.iter().copied().fold(0., f32::max),
             clipped_files,
             stems,
         })

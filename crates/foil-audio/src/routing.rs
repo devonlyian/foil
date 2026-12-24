@@ -118,8 +118,8 @@ impl Send {
 pub(crate) struct Stem {
     /// `None` is Master.
     pub node: Option<Node>,
-    /// The mix has this channel muted: only its own stem hears it.
-    pub detached: bool,
+    /// Keeps silence, whatever the channel plays.
+    pub silent: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1450,7 +1450,7 @@ pub(crate) struct KeyPath {
 /// What a [`Stem`] has heard since the current page began.
 pub(crate) struct StemPath {
     pub node: Option<Node>,
-    pub detached: bool,
+    pub silent: bool,
     /// Lines it up with the output of Master.
     pub delay: Delay,
     pub samples: Vec<[f32; 2]>,
@@ -1649,7 +1649,7 @@ impl Graph {
                     .map_or(latency, |node| latencies[node.index(count)]);
                 Ok(StemPath {
                     node: stem.node,
-                    detached: stem.detached,
+                    silent: stem.silent,
                     delay: Delay::new(latency - own, &mut budget)?,
                     samples: Vec::with_capacity(PAGE_FRAMES),
                 })

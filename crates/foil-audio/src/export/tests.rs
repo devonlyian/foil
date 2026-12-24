@@ -764,8 +764,18 @@ fn stem_choices_are_checked_before_rendering() {
         prepare(&session, vec![removed]),
         Err(ExportError::NoStems)
     ));
-    let job = prepare(&session, vec![removed, sources(&session)[1]]).unwrap();
+    let [a, b] = sources(&session)[..] else {
+        panic!("two tracks")
+    };
+    let job = prepare(&session, vec![removed, b]).unwrap();
     assert_eq!(job.stems.unwrap().files, ["Song - b.wav"]);
+
+    let mut soloed = two_tracks(dir.path());
+    soloed.execute(Command::Solo(b)).unwrap();
+    assert!(matches!(
+        prepare(&soloed, vec![a]),
+        Err(ExportError::SilencedStems)
+    ));
 
     let mut full = Session::empty();
     for _ in 0..MAX_STEMS {

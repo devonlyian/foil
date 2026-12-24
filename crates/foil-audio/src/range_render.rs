@@ -17,7 +17,8 @@ pub(crate) enum RangeError {
     NonFinite { seconds: f64 },
 }
 
-/// One finite, half-open range of the playback mix at a fixed output rate.
+/// One finite, half-open range of the playback mix at a fixed output rate. Its outputs are the
+/// stems of the plan, or the mix alone if there are none.
 pub(crate) struct RangeRender {
     reader: PageReader,
     mix: OfflineMix,
@@ -25,8 +26,11 @@ pub(crate) struct RangeRender {
     frames: Range<u64>,
     at: u64,
     latency: u64,
-    peak: f32,
-    /// One past the last project frame above `TAIL_FLOOR`.
+    /// The part of the last page that `next` returned.
+    kept: Range<usize>,
+    /// Of each output.
+    peaks: Vec<f32>,
+    /// One past the last project frame above `TAIL_FLOOR` in any output.
     heard_until: u64,
     rate_hz: u32,
 }
@@ -74,7 +78,8 @@ impl RangeRender {
             at: frames.start,
             frames,
             latency,
-            peak: 0.,
+            kept: 0..0,
+            peaks: vec![0.; plan.mix.routing.stems.len().max(1)],
             heard_until: 0,
             rate_hz,
         }))
@@ -84,6 +89,7 @@ impl RangeRender {
         self.at - self.frames.start
     }
 
+    /// Renders the next block of every output and returns that of the mix.
     pub fn next(&mut self, wanted: impl Fn() -> bool) -> Result<Option<&[[f32; 2]]>, RangeError> {
         let remaining = self.frames.end - self.at;
         if remaining == 0 {
@@ -113,26 +119,41 @@ impl RangeRender {
                 break (skip, page.len);
             }
         };
-        let block = &self.block[skip..len];
-        for (index, &[l, r]) in block.iter().enumerate() {
-            if !l.is_finite() || !r.is_finite() {
-                return Err(RangeError::NonFinite {
-                    seconds: (self.at + index as u64) as f64 / f64::from(self.rate_hz),
-                });
+        self.kept = skip..len;
+        for index in 0..self.peaks.len() {
+            let mut peak = self.peaks[index];
+            let mut heard = 0;
+            for (frame, &[l, r]) in self.output(index).iter().enumerate() {
+                if !l.is_finite() || !r.is_finite() {
+                    return Err(RangeError::NonFinite {
+                        seconds: (self.at + frame as u64) as f64 / f64::from(self.rate_hz),
+                    });
+                }
+                let level = l.abs().max(r.abs());
+                peak = peak.max(level);
+                if level > TAIL_FLOOR {
+                    heard = frame + 1;
+                }
             }
-            let level = l.abs().max(r.abs());
-            self.peak = self.peak.max(level);
-            if level > TAIL_FLOOR {
-                self.heard_until = self.at + index as u64 + 1;
+            self.peaks[index] = peak;
+            if heard > 0 {
+                self.heard_until = self.heard_until.max(self.at + heard as u64);
             }
         }
-        self.at += block.len() as u64;
-        Ok(Some(block))
+        self.at += self.kept.len() as u64;
+        Ok(Some(&self.block[skip..len]))
     }
 
-    /// The largest absolute sample so far, before any output clipping.
-    pub const fn peak(&self) -> f32 {
-        self.peak
+    /// What `next` rendered of one output.
+    pub fn output(&self, index: usize) -> &[[f32; 2]] {
+        let stem = self.mix.stems().get(index);
+        let samples = stem.map_or(&self.block[..], |stem| &stem.samples);
+        &samples[self.kept.clone()]
+    }
+
+    /// The largest absolute sample of each output so far, before any output clipping.
+    pub fn peaks(&self) -> &[f32] {
+        &self.peaks
     }
 
     pub const fn heard_until(&self) -> u64 {

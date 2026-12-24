@@ -643,6 +643,153 @@ fn the_next_sweep_removes_what_a_killed_export_left_and_spares_running_ones() {
 }
 
 #[test]
+fn stem_files_are_named_after_their_channels() {
+    let long = "가".repeat(100);
+    let files = stem_files("Song", ["Kick", "kick", "A/B:C", "...", &long].into_iter());
+    assert_eq!(
+        files[..4],
+        [
+            "Song - Kick.wav",
+            "Song - kick 2.wav",
+            "Song - A_B_C.wav",
+            "Song - _.wav",
+        ]
+    );
+    let longest = stem_files(&long, [long.as_str(); 2].into_iter());
+    for file in [&files[4], &longest[1]] {
+        assert!(file.len() <= 231 && file.ends_with(".wav"), "{file}");
+        assert!(file.contains("가"));
+    }
+}
+
+/// Two short tracks named a and b, whose sources are in `directory`.
+fn two_tracks(directory: &Path) -> Session {
+    session_with(
+        ["a", "b"]
+            .map(|name| write_wav(&directory.join(format!("{name}.wav")), RATE_HZ, 9_000, ramp))
+            .to_vec(),
+    )
+}
+
+fn stem_job(session: &Session) -> ExportJob {
+    let channels = sources(session).into_iter().collect();
+    let settings = settings(None, RATE_HZ, ExportDepth::Pcm24);
+    ExportJob::prepare_stems(session, &settings, &channels, "Song").unwrap()
+}
+
+#[test]
+fn stems_appear_together_or_not_at_all() {
+    let media = tempfile::tempdir().unwrap();
+    let session = two_tracks(media.path());
+    let dir = tempfile::tempdir().unwrap();
+    let records = tempfile::tempdir().unwrap();
+    let journal = ExportJournal::new(records.path().to_owned());
+    let start = || {
+        stem_job(&session)
+            .start(dir.path(), Some(&journal))
+            .unwrap()
+            .advance(PAGE_FRAMES as u64)
+            .unwrap()
+    };
+    let assert_finished = |folders: &[&str]| {
+        assert_eq!(entries(dir.path()), folders);
+        assert_eq!(entries(records.path()), Vec::<String>::new());
+    };
+
+    let running = start();
+    let names = entries(dir.path());
+    assert_eq!(names.len(), 1);
+    assert!(names[0].starts_with(".Song Stems.tmp-"), "{names:?}");
+    let summary = running.advance(u64::MAX).unwrap().finish().unwrap();
+    assert_eq!(summary.path, dir.path().join("Song Stems"));
+    assert_eq!((summary.stems, summary.frame_count), (2, 9_000));
+    assert_finished(&["Song Stems"]);
+    assert_eq!(entries(&summary.path), ["Song - a.wav", "Song - b.wav"]);
+    for name in entries(&summary.path) {
+        assert_eq!(read_wav(&summary.path.join(name)).0.frame_count, 9_000);
+    }
+
+    let again = start().advance(u64::MAX).unwrap().finish().unwrap();
+    assert_eq!(again.path, dir.path().join("Song Stems 2"));
+    assert_finished(&["Song Stems", "Song Stems 2"]);
+
+    start().discard().unwrap();
+    assert_finished(&["Song Stems", "Song Stems 2"]);
+    drop(start());
+    assert_finished(&["Song Stems", "Song Stems 2"]);
+
+    let running = start();
+    fs::rename(media.path().join("b.wav"), media.path().join("c.wav")).unwrap();
+    let error = running.advance(u64::MAX).err().unwrap();
+    assert!(matches!(error, ExportError::Media(_)), "{error}");
+    assert_finished(&["Song Stems", "Song Stems 2"]);
+}
+
+#[test]
+fn a_sweep_removes_only_the_stems_of_a_killed_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = tempfile::tempdir().unwrap();
+    let journal = ExportJournal::new(records.path().to_owned());
+    let [killed, shared] = [1, 2].map(|id| {
+        let folder = dir.path().join(format!(".Song Stems.tmp-{id}-2"));
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("a.wav"), b"partial").unwrap();
+        journal.record_killed_export(&folder).unwrap();
+        folder
+    });
+    fs::write(shared.join("notes.txt"), b"keep me").unwrap();
+
+    let leftovers = journal.sweep();
+    assert!(!killed.exists());
+    assert_eq!(leftovers.len(), 1, "{leftovers:?}");
+    assert_eq!(leftovers[0].path, shared);
+    assert_eq!(entries(&shared), ["notes.txt"]);
+    assert_eq!(entries(records.path()).len(), 1);
+}
+
+#[test]
+fn stem_choices_are_checked_before_rendering() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = two_tracks(dir.path());
+    let whole = settings(None, RATE_HZ, ExportDepth::Pcm24);
+    let prepare = |session: &Session, channels: Vec<ChannelId>| {
+        ExportJob::prepare_stems(session, &whole, &channels.into_iter().collect(), "Song")
+    };
+    assert!(matches!(
+        prepare(&session, vec![]),
+        Err(ExportError::NoStems)
+    ));
+    let removed = ChannelId::Track(9_999);
+    assert!(matches!(
+        prepare(&session, vec![removed]),
+        Err(ExportError::NoStems)
+    ));
+    let [a, b] = sources(&session)[..] else {
+        panic!("two tracks")
+    };
+    let job = prepare(&session, vec![removed, b]).unwrap();
+    assert_eq!(job.stems.unwrap().files, ["Song - b.wav"]);
+
+    let mut soloed = two_tracks(dir.path());
+    soloed.execute(Command::Solo(b)).unwrap();
+    assert!(matches!(
+        prepare(&soloed, vec![a]),
+        Err(ExportError::SilencedStems)
+    ));
+
+    let mut full = Session::empty();
+    for _ in 0..MAX_STEMS {
+        full.execute(Command::AddAudioTrack).unwrap();
+    }
+    let all: Vec<_> = full.channels().iter().map(|channel| channel.id()).collect();
+    assert_eq!(all.len(), 129);
+    assert!(matches!(
+        prepare(&full, all),
+        Err(ExportError::TooManyStems)
+    ));
+}
+
+#[test]
 fn a_sweep_removes_a_record_a_crash_left_while_writing_it_but_spares_a_live_writer() {
     use std::{fs::File, time::SystemTime};
 

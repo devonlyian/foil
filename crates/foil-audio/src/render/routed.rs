@@ -5,7 +5,7 @@ use crate::EffectMonitor;
 use crate::instrument::{EventKind, EventLayer, MAX_INSTRUMENT_EVENTS, SourceEvent};
 use crate::routing::{
     BusPath, CurveTable, Graph, Insert, KeyPath, Node, Processing, RenderError, RoutingPlan, Send,
-    TransportClock,
+    StemPath, TransportClock,
 };
 use foil_project::session::{effects::BuiltInEffect, routing::SEND_SILENCE_DB};
 
@@ -496,6 +496,7 @@ impl RoutedMix {
             buses,
             sends,
             keys,
+            stems,
             master,
             ..
         } = &mut *self.graph;
@@ -549,6 +550,7 @@ impl RoutedMix {
                             );
                         }
                     }
+                    keep(stems, Some(node), samples);
                     if monitored
                         && let Some(tap) = routing.bus_monitors.get(slot).and_then(OnceLock::get)
                     {
@@ -712,6 +714,7 @@ impl RoutedMix {
                     );
                 }
             }
+            keep(stems, Some(node), &stereo[..len]);
             if monitored && let Some(tap) = routing.track_monitors.get(slot).and_then(OnceLock::get)
             {
                 tap.write_output(&stereo[..len]);
@@ -736,6 +739,7 @@ impl RoutedMix {
             let click = block.click.map_or(0., |click| click[frame]);
             *sample = [(sample[0] + click) * l, (sample[1] + click) * r];
         }
+        keep(stems, None, mixed);
         if let Some((monitor, buffer)) = tap {
             monitor.write_output(&buffer[..len]);
         }
@@ -763,6 +767,20 @@ fn tap(keys: &mut [KeyPath], node: Node, signal: impl Iterator<Item = [f32; 2]> 
         for (out, sample) in key.samples.iter_mut().zip(signal.clone()) {
             *out = key.delay.tick(sample);
         }
+    }
+}
+
+/// Adds the signal of a channel after its fader to its stem.
+fn keep(stems: &mut [StemPath], node: Option<Node>, signal: &[[f32; 2]]) {
+    for stem in stems.iter_mut().filter(|stem| stem.node == node) {
+        if stem.silent {
+            let len = stem.samples.len() + signal.len();
+            stem.samples.resize(len, [0.; 2]);
+            continue;
+        }
+        let delay = &mut stem.delay;
+        stem.samples
+            .extend(signal.iter().map(|&sample| delay.tick(sample)));
     }
 }
 

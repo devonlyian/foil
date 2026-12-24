@@ -1238,6 +1238,30 @@ impl Session {
         self.channel(id).is_some() && self.source_gate(id, self.has_solo()).is_none()
     }
 
+    /// Whether mute or solo silences the channel, as an export of single channels lists it.
+    /// A muted group silences what plays into it. Solo also silences a group unless something
+    /// soloed or a return plays into it, or it plays into a soloed group.
+    pub fn silenced(&self, id: ChannelId) -> bool {
+        let groups = |id| output_groups(&self.channels, id);
+        if self.muted(id) {
+            true
+        } else if id == ChannelId::Master || !self.has_solo() {
+            groups(id).any(|group| self.muted(group))
+        } else if id.is_group() {
+            let open = self.solo(id)
+                || groups(id).any(|group| self.solo(group))
+                || self
+                    .channels
+                    .iter()
+                    .map(Channel::id)
+                    .filter(|&input| self.solo(input) || matches!(input, ChannelId::Fx(_)))
+                    .any(|input| groups(input).any(|group| group == id));
+            !open
+        } else {
+            self.source_gate(id, true).is_some()
+        }
+    }
+
     fn source_gate(&self, channel: ChannelId, has_solo: bool) -> Option<Block> {
         if self.muted(channel) {
             Some(Block::ChannelMuted)

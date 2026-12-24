@@ -1080,6 +1080,13 @@ impl OfflineMix {
         self.routing.as_ref().map_or(0, |routing| routing.latency())
     }
 
+    /// What the stems of the plan heard in the last call to `mix`. Empty without stems.
+    pub fn stems(&self) -> &[crate::routing::StemPath] {
+        self.routing
+            .as_ref()
+            .map_or(&[], |routing| &routing.graph.stems)
+    }
+
     /// Mixes `out.len()` frames of `page` from `offset`. Returns false if the page has no controls.
     pub fn mix(
         &mut self,
@@ -1091,6 +1098,11 @@ impl OfflineMix {
             return Ok(false);
         };
         self.meter.track_count = controls.channels.tracks.len();
+        if let Some(routing) = &mut self.routing {
+            for stem in &mut routing.graph.stems {
+                stem.samples.clear();
+            }
+        }
         for (chunk, samples) in out.chunks_mut(BLOCK_FRAMES).enumerate() {
             let block = MixBlock {
                 clock: AutomationClock::Moving {

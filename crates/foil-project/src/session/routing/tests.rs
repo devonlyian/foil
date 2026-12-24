@@ -912,6 +912,37 @@ fn solo_follows_the_output_path_and_never_silences_groups() {
 }
 
 #[test]
+fn a_channel_is_silenced_by_its_groups_and_by_solo_elsewhere() {
+    let mut session = Session::empty();
+    let [a, b, c] = audio_tracks(&mut session);
+    let inner = add_group(&mut session, "Inner", &[a, b]);
+    let outer = add_group(&mut session, "Outer", &[inner]);
+    let room = add_return(&mut session, Some(c));
+    let wet = add_group(&mut session, "Wet", &[room]);
+    let all = [a, b, c, inner, outer, room, wet, ChannelId::Master];
+    let mut check = |commands: &[Command], expected: &[ChannelId]| {
+        for command in commands {
+            session.execute(command.clone()).unwrap();
+        }
+        let silenced: Vec<_> = all.into_iter().filter(|&id| session.silenced(id)).collect();
+        assert_eq!(silenced, expected, "{commands:?}");
+        for command in commands {
+            session.execute(command.clone()).unwrap();
+        }
+    };
+    use Command::{Mute, Solo};
+    check(&[], &[]);
+    check(&[Mute(a)], &[a]);
+    check(&[Mute(outer)], &[a, b, inner, outer]);
+    check(&[Mute(ChannelId::Master)], &[ChannelId::Master]);
+    check(&[Solo(a)], &[b, c]);
+    check(&[Solo(c)], &[a, b, inner, outer]);
+    check(&[Solo(inner)], &[c]);
+    check(&[Solo(outer)], &[c]);
+    check(&[Mute(b), Solo(inner)], &[b, c]);
+}
+
+#[test]
 fn sidechain_edits_validate_the_source_and_survive_state_changes() {
     let mut session = Session::empty();
     let [a, b] = audio_tracks(&mut session);

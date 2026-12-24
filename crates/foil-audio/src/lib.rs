@@ -1,5 +1,6 @@
-//! Disk-streamed stereo playback, mixing, offline WAV export, and output device control.
+//! Disk-streamed stereo playback, mixing, offline WAV export and analysis, and output device control.
 
+mod analysis;
 mod audition;
 #[cfg(feature = "test-support")]
 mod callback_allocator;
@@ -25,6 +26,7 @@ use foil_project::session::automation::Envelope;
 
 pub use cpal::DeviceId;
 
+pub use analysis::{AnalysisError, AnalysisJob, AnalysisReport, AnalysisRun};
 pub use audition::{
     AuditionCache, AuditionError, AuditionJob, AuditionPair, AuditionRate, AuditionReport,
     AuditionSide, AuditionState, AuditionStatus,

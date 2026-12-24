@@ -12,7 +12,11 @@ use foil_project::session::{
 use super::*;
 use crate::{project::tests::*, streaming::PAGE_FRAMES};
 
-fn settings(range: Option<Range<Time>>, rate_hz: u32, depth: ExportDepth) -> ExportSettings {
+pub(crate) fn settings(
+    range: Option<Range<Time>>,
+    rate_hz: u32,
+    depth: ExportDepth,
+) -> ExportSettings {
     ExportSettings {
         range: range.map_or(ExportRange::SONG, ExportRange::Span),
         rate_hz,
@@ -42,7 +46,7 @@ fn run(job: ExportJob, path: &Path) -> Result<ExportSummary, ExportError> {
     run.finish()
 }
 
-fn read_wav(path: &Path) -> (WavInfo, Vec<[f32; 2]>) {
+pub(crate) fn read_wav(path: &Path) -> (WavInfo, Vec<[f32; 2]>) {
     let mut reader = WavReader::open(path).unwrap();
     let info = *reader.info();
     assert_eq!(info.channels, 2);
@@ -63,7 +67,7 @@ fn entries(dir: &Path) -> Vec<String> {
     names
 }
 
-fn sources(session: &Session) -> Vec<ChannelId> {
+pub(crate) fn sources(session: &Session) -> Vec<ChannelId> {
     session
         .channels()
         .iter()
@@ -72,7 +76,7 @@ fn sources(session: &Session) -> Vec<ChannelId> {
         .collect()
 }
 
-fn session_with(sources: Vec<foil_project::session::SourceInfo>) -> Session {
+pub(crate) fn session_with(sources: Vec<foil_project::session::SourceInfo>) -> Session {
     let mut session = Session::empty();
     import(&mut session, sources, Time::ZERO, Placement::SeparateTracks);
     session

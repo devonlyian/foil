@@ -3579,7 +3579,7 @@ impl FoilApp {
         let app = cx.weak_entity();
         let id = channel.id();
         let muted = self.session.silenced(id);
-        let solo = self.session.solo(id);
+        let solo = self.session.heard_in_solo(id);
         let instrument = !self.session.is_demo() && channel.is_instrument();
         let focus = focus.clone();
         button(timeline_id("header-actions", id), "…")

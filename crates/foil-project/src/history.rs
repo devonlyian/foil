@@ -44,10 +44,10 @@ pub enum Edit {
         switch: Switch,
         before: bool,
     },
-    /// Muting or opening a channel that takes more than its own mute. Holds what each changed
-    /// switch became.
-    Mute {
-        channel: ChannelId,
+    /// Pressing M or S where that takes more than the pressed switch. Holds whether the button
+    /// is lit afterwards and what each changed switch became.
+    Press {
+        switch: Switch,
         on: bool,
         changes: Arc<[(Switch, bool)]>,
     },

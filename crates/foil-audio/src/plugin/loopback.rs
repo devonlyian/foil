@@ -17,6 +17,9 @@ const TOKEN_BYTES: usize = 32;
 /// Token, then one byte naming the stream: 0 for PCM, 1 for the editor.
 const GREETING_BYTES: usize = TOKEN_BYTES + 1;
 const GREETING_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long after its exit a host's last bytes may still arrive. Loopback delivers them after the
+/// host's own calls return, normally within a fraction of a millisecond.
+const DELIVERY_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_WAITING: usize = 16;
 
 #[cfg(not(windows))]
@@ -177,12 +180,16 @@ pub(super) fn accept(
     let deadline = Instant::now() + TIMEOUT;
     let mut waiting = Vec::<Waiting>::new();
     let mut streams = [None, None];
+    let mut ended = None;
     loop {
         if cancel.is_some_and(Cancellation::cancelled) {
             return Err(Error::Cancelled);
         }
-        // Read the exit first: whatever the host sent before exiting is already queued.
-        let status = exited()?;
+        if let Some(status) = exited()? {
+            ended.get_or_insert((status, Instant::now() + DELIVERY_TIMEOUT));
+        }
+        // Decided before reading, so that a last look always follows the wait.
+        let gone = ended.filter(|&(_, until)| Instant::now() >= until);
         while waiting.len() < MAX_WAITING {
             match listener.accept() {
                 Ok((socket, _)) => {
@@ -224,11 +231,11 @@ pub(super) fn accept(
             [Some(pcm), Some(editor)] => return Ok([pcm, editor]),
             partial => partial,
         };
-        if let Some(status) = status {
+        if let Some((status, _)) = gone {
             let detail = "the host exited before connecting";
             return Err(exit_error(status, true, detail.into()));
         }
-        if Instant::now() >= deadline {
+        if ended.is_none() && Instant::now() >= deadline {
             return Err(Error::Timeout);
         }
         thread::sleep(Duration::from_millis(1));
@@ -299,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn an_early_exit_or_cancellation_ends_the_wait_at_once() {
+    fn an_early_exit_or_cancellation_ends_the_wait_soon() {
         let (listener, connect) = listen();
         let _one_stream = connect(&greeting(TOKEN, 0));
         let start = Instant::now();
@@ -331,5 +338,21 @@ mod tests {
         let (listener, connect) = listen();
         let _host = [connect(&greeting(TOKEN, 0)), connect(&greeting(TOKEN, 1))];
         accept(&listener, &TOKEN, || Ok(Some(exit(1))), None).unwrap();
+    }
+
+    #[test]
+    fn streams_still_on_their_way_at_an_exit_are_kept() {
+        let (listener, connect) = listen();
+        let mut host = Vec::new();
+        let mut polls = 0;
+        let exited = || {
+            polls += 1;
+            // The exit has been seen twice by now.
+            if polls == 3 {
+                host.extend([0, 1].map(|role| connect(&greeting(TOKEN, role))));
+            }
+            Ok(Some(exit(1)))
+        };
+        accept(&listener, &TOKEN, exited, None).unwrap();
     }
 }

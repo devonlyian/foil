@@ -53,7 +53,7 @@ Theme packs can change only the surface colors listed in [Languages and themes](
 
 ## 5. Window
 
-- From top to bottom: title bar, toolbar, body, bottom bar. The body holds the Inspector, the track headers and timeline, and one right panel (Browser, Assistant or History).
+- From top to bottom: title bar, toolbar, body, bottom bar. The body holds the Inspector, the track headers and timeline, and one right panel (Browser, Assistant, History or Analysis).
 - Edit and Mix share one dock below the timeline. Pressing the active one folds it. On a large window the Inspector runs beside both the timeline and the dock.
 - The smallest window is 640×480 and the default is 1280×800. When panels do not fit, `layout.rs` folds the Inspector, moves the right panel into a band, or replaces the timeline with one panel. Never scroll the whole window.
 - Switching panels does not interrupt playback, change routing or lose the selection, loop, zoom or panel sizes.

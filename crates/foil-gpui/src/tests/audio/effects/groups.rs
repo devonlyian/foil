@@ -62,15 +62,6 @@ fn select(cx: &mut TestAppContext, h: AnyWindowHandle, view: &Entity<FoilApp>, i
     });
 }
 
-fn set_locale(cx: &mut TestAppContext, system_tag: &'static str) {
-    cx.update(|cx| {
-        cx.set_global(crate::preferences::Preferences::load(
-            None,
-            Some(system_tag),
-        ));
-    });
-}
-
 async fn creates_a_group_by_keyboard(
     cx: &mut TestAppContext,
     system_tag: &'static str,

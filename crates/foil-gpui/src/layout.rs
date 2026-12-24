@@ -109,6 +109,7 @@ pub(crate) enum Side {
     Assistant,
     History,
     Browser,
+    Analysis,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -136,7 +137,7 @@ pub(crate) struct Panels {
     lane_height: Option<f32>,
     workspace: Workspace,
     inspector_width: Option<f32>,
-    side_widths: [Option<f32>; 3],
+    side_widths: [Option<f32>; 4],
     dock_heights: [Option<f32>; 2],
 }
 
@@ -150,7 +151,7 @@ impl Default for Panels {
             lane_height: None,
             workspace: Workspace::Arrange,
             inspector_width: None,
-            side_widths: [None; 3],
+            side_widths: [None; 4],
             dock_heights: [None; 2],
         }
     }

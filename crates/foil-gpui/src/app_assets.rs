@@ -68,6 +68,7 @@ studio_icons! {
     Pool => "pool",
     Assistant => "assistant",
     History => "history",
+    Analysis => "analysis",
     Close => "close",
     Search => "search",
     Alert => "alert",

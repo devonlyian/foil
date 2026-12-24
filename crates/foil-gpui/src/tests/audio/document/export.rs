@@ -34,22 +34,6 @@ fn entries(dir: &Path) -> Vec<String> {
     names
 }
 
-fn label(w: &Window, id: &str) -> String {
-    w.find(SharedString::from(id.to_owned()))
-        .label()
-        .unwrap()
-        .to_owned()
-}
-
-fn choose(cx: &mut TestAppContext, h: AnyWindowHandle, id: &str, item: &str) {
-    act(cx, h, |w, cx| {
-        w.click(SharedString::from(id.to_owned()), cx);
-        let mut menu = w.within("popup-menu");
-        let item = menu.find_by_label(item);
-        menu.click(item.path().last().unwrap().clone(), cx);
-    });
-}
-
 /// Two seconds on tracks named Lead and Pad, with Pad muted.
 async fn lead_and_muted_pad(
     cx: &mut TestAppContext,
@@ -113,20 +97,6 @@ async fn wait_for_status(cx: &mut TestAppContext, h: AnyWindowHandle, expected: 
             .is_some_and(|status| status.label() == Some(expected))
     })
     .await;
-}
-
-fn assert_inside(w: &Window, id: &str) {
-    let size = w.viewport_size();
-    let control = w.find(SharedString::from(id.to_owned()));
-    let bounds = control.bounds();
-    assert!(control.visible(), "{id} is not visible");
-    assert!(
-        bounds.left() >= px(0.)
-            && bounds.right() <= size.width
-            && bounds.top() >= px(0.)
-            && bounds.bottom() <= size.height,
-        "{id} is outside the window: {bounds:?}"
-    );
 }
 
 /// A narrow window may shorten the filename, but the controls stay inside the window in order.
@@ -612,7 +582,7 @@ async fn the_stem_dialog_fits_the_smallest_window(
         assert!(!w.find(checkbox(last)).visible());
         tab_to(w, cx, &checkbox(last));
     });
-    act(cx, h, |w, _| assert_inside(w, &checkbox(last)));
+    act(cx, h, |w, _| assert_inside(w, checkbox(last)));
     act(cx, h, |w, cx| w.click("export-select-none", cx));
     act(cx, h, |w, cx| w.click("export-start", cx));
     act(cx, h, |w, _| {

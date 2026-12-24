@@ -1,4 +1,5 @@
 mod adjustment;
+mod analysis;
 mod app_assets;
 mod arrange;
 mod assistant;

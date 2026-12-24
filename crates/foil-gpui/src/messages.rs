@@ -1,4 +1,5 @@
 pub(crate) mod adjustment;
+pub(crate) mod analysis;
 pub(crate) mod assistant;
 pub(crate) mod browser;
 pub(crate) mod clip_edit;
@@ -348,6 +349,7 @@ catalog! { "app":
     pub const EDIT = "Edit", "편집";
     pub const BROWSER = "Browser", "브라우저";
     pub const HISTORY = "History", "기록";
+    pub const ANALYSIS = "Analysis", "분석";
     pub const ASSISTANT = "Assistant", "어시스턴트";
     pub const UNDO = "Undo", "실행 취소";
     pub const REDO = "Redo", "다시 실행";
@@ -377,6 +379,7 @@ pub(crate) fn translatable() -> impl Iterator<Item = Message> {
     [
         CATALOG,
         adjustment::CATALOG,
+        analysis::CATALOG,
         assistant::CATALOG,
         browser::CATALOG,
         clip_edit::CATALOG,

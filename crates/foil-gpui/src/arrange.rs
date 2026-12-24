@@ -1,6 +1,7 @@
 use crate::{
     SessionMode,
     adjustment::Adjustments,
+    analysis::AnalysisState,
     app_assets::StudioIcon,
     assistant::AssistantState,
     browser::{BrowserState, ShowFiles},
@@ -73,6 +74,7 @@ actions!(
         Browser,
         Assistant,
         History,
+        Analysis,
         SwitchTheme,
         PlayPause,
         UndoEdit,
@@ -87,6 +89,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     crate::timeline::bind_keys(cx);
     crate::clip_edit::bind_keys(cx);
     crate::adjustment::bind_keys(cx);
+    crate::analysis::bind_keys(cx);
     crate::mixer::bind_keys(cx);
     crate::comparison::bind_keys(cx);
     crate::assistant::bind_keys(cx);
@@ -257,6 +260,7 @@ pub(crate) struct FoilApp {
     pub session: Session,
     pub mixer: Mixer,
     pub comparison: Comparison,
+    pub(crate) analysis: AnalysisState,
     pub located: Option<ChangeId>,
     previous_location: Option<EditLocation>,
     branch_locations: BTreeMap<BranchId, BranchLocation>,
@@ -421,6 +425,7 @@ impl FoilApp {
             adjustments: Adjustments::new(&session, window, cx),
             mixer: Mixer::new(window, cx),
             comparison: Comparison::new(window, cx),
+            analysis: AnalysisState::new(cx),
             assistant: AssistantState::new(&session, 0, window, cx),
             external: ExternalTools::new(cx),
             located: None,
@@ -602,6 +607,7 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) {
         self.mixer = Mixer::new(window, cx);
+        self.analysis.reset();
         self.located = None;
         self.previous_location = None;
         self.adjustments = Adjustments::new(&self.session, window, cx);
@@ -1468,6 +1474,9 @@ impl FoilApp {
                     .menu(m::browser::FILES.text(cx), Box::new(ShowFiles))
                     .menu(m::ASSISTANT.text(cx), Box::new(Assistant))
                     .menu(m::HISTORY.text(cx), Box::new(History))
+                    .when(!demo, |menu| {
+                        menu.menu(m::ANALYSIS.text(cx), Box::new(Analysis))
+                    })
                     .separator()
                     .menu(m::preferences::OPEN.text(cx), Box::new(OpenPreferences))
                     .menu(
@@ -1942,6 +1951,13 @@ impl FoilApp {
             )
         };
         let mut tabs = tabs.child(div().flex_1());
+        let demo = self.session.is_demo();
+        let analysis = (
+            "analysis",
+            m::ANALYSIS.text(cx),
+            StudioIcon::Analysis,
+            Side::Analysis,
+        );
         for (id, name, icon, side) in [
             (
                 "assistant",
@@ -1955,7 +1971,10 @@ impl FoilApp {
                 StudioIcon::History,
                 Side::History,
             ),
-        ] {
+        ]
+        .into_iter()
+        .chain((!demo).then_some(analysis))
+        {
             tabs = tabs.child(
                 panel_tab_button(id, name, icon, self.panels.side == Some(side), cx)
                     .on_click(cx.listener(move |a, _, w, cx| a.side(Some(side), w, cx))),
@@ -1985,7 +2004,8 @@ impl FoilApp {
             .child(tabs)
             .child(match self.panels.side {
                 Some(Side::Browser) => self.browser_panel(cx),
-                Some(Side::Assistant) if !self.session.is_demo() => self.assistant_panel(cx),
+                Some(Side::Assistant) if !demo => self.assistant_panel(cx),
+                Some(Side::Analysis) if !demo => self.analysis_panel(cx),
                 _ => self.comparison(l, window, cx),
             })
             .into_any_element()
@@ -2616,6 +2636,11 @@ impl Render for FoilApp {
             .on_action(cx.listener(|a, _: &ShowFiles, w, cx| a.show_files(w, cx)))
             .on_action(cx.listener(|a, _: &Assistant, w, cx| a.side(Some(Side::Assistant), w, cx)))
             .on_action(cx.listener(|a, _: &History, w, cx| a.side(Some(Side::History), w, cx)))
+            .on_action(cx.listener(|a, _: &Analysis, w, cx| {
+                if !a.session.is_demo() {
+                    a.side(Some(Side::Analysis), w, cx)
+                }
+            }))
             .on_action(cx.listener(|app, _: &SwitchTheme, _, cx| app.quick_theme(cx)))
             .on_action(cx.listener(|app, _: &OpenPreferences, w, cx| {
                 app.open_preferences(Some(app.settings.trigger.clone()), w, cx);

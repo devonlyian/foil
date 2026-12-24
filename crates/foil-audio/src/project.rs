@@ -416,7 +416,8 @@ impl SessionMix {
         for (slot, entry) in self.mix.routing.buses.iter_mut().enumerate() {
             let id = entry.id;
             refresh(id, &mut entry.chain);
-            entry.mix = fader(id, self.mix.bus_automation.get(slot), !session.muted(id));
+            let curves = self.mix.bus_automation.get(slot);
+            entry.mix = fader(id, curves, session.source_audible(id));
         }
         let mut curves: Vec<_> = self
             .mix
@@ -444,7 +445,7 @@ impl SessionMix {
             send.level_db = value(Param::Send(source, target));
             send.pan = value(Param::SendPan(source, target));
             if let Some(mode) = session.send_mode(source, target) {
-                send.enabled = mode.enabled;
+                send.enabled = mode.enabled && !session.silenced(source);
                 send.pre = mode.pre_fader;
                 send.locked = mode.pan_locked;
             }
@@ -456,7 +457,7 @@ impl SessionMix {
         self.mix.master = MasterMix {
             gain_db: value(Param::Gain(master)),
             balance_percent: value(Param::Pan(master)),
-            mute: session.muted(master),
+            mute: session.silenced(master),
         };
     }
 }

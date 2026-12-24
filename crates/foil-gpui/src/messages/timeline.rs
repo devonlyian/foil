@@ -33,6 +33,7 @@ catalog! { "timeline":
     pub(crate) const VERSE = "Verse", "벌스";
     pub(crate) const CHORUS = "Chorus", "코러스";
     pub(crate) const MUTE = "Mute", "음소거";
+    pub(crate) const MUTE_LIFTED = "lifted by solo", "솔로 때문에 풀림";
     pub(crate) const SOLO = "Solo", "솔로";
     pub(crate) const GAIN = "Track gain", "트랙 게인";
     pub(crate) const TRACK_OPTIONS = "Track settings", "트랙 설정";

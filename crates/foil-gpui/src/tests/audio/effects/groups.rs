@@ -426,6 +426,35 @@ async fn a_group_strip_solos_sends_and_filters(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui_kit::test]
+async fn a_mute_that_solo_lifts_looks_lifted_and_takes_hold_again(cx: &mut TestAppContext) {
+    let (h, view) = unavailable_audio(cx).await;
+    let track = add_track(cx, h, &view);
+    add_group(cx, h, &view, "Group 1", &[track]);
+    cx.simulate_window_resize(h, size(px(1920.), px(1080.)));
+    let look = |w: &Window| {
+        let mute = w.find("mix-mute-Master");
+        (mute.label().map(str::to_owned), mute.checked())
+    };
+    act(cx, h, |w, cx| {
+        show_mix(w, cx);
+        w.click("mix-mute-Master", cx);
+    });
+    act(cx, h, |w, cx| {
+        assert_eq!(look(w), (Some("Master · Mute".into()), Some(true)));
+        w.click(format!("mix-solo-{track:?}"), cx);
+    });
+    act(cx, h, |w, cx| {
+        let lifted = "Master · Mute · lifted by solo";
+        assert_eq!(look(w), (Some(lifted.into()), Some(false)));
+        w.click("mix-mute-Master", cx);
+    });
+    act(cx, h, |w, cx| {
+        assert_eq!(look(w), (Some("Master · Mute".into()), Some(true)));
+        assert!(!view.read(cx).session.has_solo());
+    });
+}
+
 async fn group_rows_follow_tracks(cx: &mut TestAppContext, system_tag: &'static str) {
     use crate::messages::timeline as track;
 

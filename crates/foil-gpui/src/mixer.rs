@@ -1012,7 +1012,7 @@ impl FoilApp {
                 "mute",
                 "M",
                 track_copy::MUTE.text(cx),
-                self.session.muted(id),
+                self.session.mute_holds(id),
                 colors.danger,
                 colors.on_danger,
             )
@@ -1024,7 +1024,12 @@ impl FoilApp {
             ChannelProperty::Mute
         };
         let proposed = self.comparison_parameter_mark(MusicChangeKey::Channel(id, property), cx);
+        let lifted = !solo && !active && self.session.muted(id);
         let mut desc = m::panel_title(channel.name(), name);
+        if lifted {
+            desc.push_str(" · ");
+            desc.push_str(track_copy::MUTE_LIFTED.text(cx));
+        }
         if let Some(mark) = &proposed {
             desc.push_str(" · ");
             desc.push_str(mark);
@@ -1043,6 +1048,7 @@ impl FoilApp {
             .when(active, |b| {
                 b.bg(fill).text_color(ink).font_weight(FontWeight::SEMIBOLD)
             })
+            .when(lifted, |b| b.text_color(fill))
             .when(proposed.is_some(), |b| {
                 b.border_1().border_dashed().border_color(colors.ink)
             })

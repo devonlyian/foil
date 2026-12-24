@@ -926,8 +926,8 @@ fn a_channel_is_silenced_by_its_groups_and_by_solo_elsewhere() {
         }
         let silenced: Vec<_> = all.into_iter().filter(|&id| session.silenced(id)).collect();
         assert_eq!(silenced, expected, "{commands:?}");
-        for command in commands {
-            session.execute(command.clone()).unwrap();
+        for _ in commands {
+            session.execute(Command::Undo).unwrap();
         }
     };
     use Command::{Mute, Solo};
@@ -935,11 +935,64 @@ fn a_channel_is_silenced_by_its_groups_and_by_solo_elsewhere() {
     check(&[Mute(a)], &[a]);
     check(&[Mute(outer)], &[a, b, inner, outer]);
     check(&[Mute(ChannelId::Master)], &[ChannelId::Master]);
-    check(&[Solo(a)], &[b, c]);
-    check(&[Solo(c)], &[a, b, inner, outer]);
-    check(&[Solo(inner)], &[c]);
-    check(&[Solo(outer)], &[c]);
-    check(&[Mute(b), Solo(inner)], &[b, c]);
+    check(&[Mute(wet)], &[room, wet]);
+    // Solo leaves a return open, but not the group it plays into.
+    check(&[Solo(a)], &[b, c, wet]);
+    check(&[Solo(c)], &[a, b, inner, outer, wet]);
+    check(&[Solo(inner)], &[c, wet]);
+    check(&[Solo(outer)], &[c, wet]);
+    check(&[Mute(b), Solo(inner)], &[b, c, wet]);
+    // Solo lifts the mutes on its way, and only there.
+    for muted in [a, inner, outer, room, wet, ChannelId::Master] {
+        check(&[Mute(muted), Solo(a)], &[b, c, wet]);
+    }
+    check(&[Mute(inner), Solo(outer)], &[a, b, c, inner, wet]);
+}
+
+#[test]
+fn muting_what_solo_holds_open_ends_those_solos() {
+    let mut session = Session::empty();
+    let [a, b, c] = audio_tracks(&mut session);
+    let bus = add_group(&mut session, "Bus", &[a, b]);
+    let room = add_return(&mut session, None);
+    let master = ChannelId::Master;
+    use Command::{Mute, Redo, Solo, Undo};
+    // A mute that solo had lifted takes hold again instead of being switched off.
+    for lifted in [false, true] {
+        for (muted, solos) in [(a, vec![c]), (bus, vec![c]), (master, vec![])] {
+            if lifted {
+                session.execute(Mute(muted)).unwrap();
+            }
+            session.execute(Solo(a)).unwrap();
+            session.execute(Solo(c)).unwrap();
+            assert!(!session.silenced(muted));
+
+            session.execute(Mute(muted)).unwrap();
+            assert!(session.muted(muted) && session.silenced(muted));
+            assert_eq!(session.soloed_sources(), solos);
+            session.execute(Undo).unwrap();
+            assert_eq!(session.muted(muted), lifted);
+            assert_eq!(session.soloed_sources(), [a, c]);
+            session.execute(Redo).unwrap();
+            assert!(session.muted(muted));
+            assert_eq!(session.soloed_sources(), solos);
+
+            for _ in 0..3 + usize::from(lifted) {
+                session.execute(Undo).unwrap();
+            }
+            assert!(!session.muted(muted) && !session.has_solo());
+        }
+    }
+
+    // Nothing ends if the solos do not play through the channel, or a return is muted.
+    session.execute(Solo(a)).unwrap();
+    for muted in [b, c, room] {
+        session.execute(Mute(muted)).unwrap();
+        assert!(session.muted(muted) && session.solo(a));
+    }
+    assert!(!session.silenced(room));
+    session.execute(Solo(a)).unwrap();
+    assert!(session.silenced(room));
 }
 
 #[test]

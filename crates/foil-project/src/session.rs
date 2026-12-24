@@ -1230,45 +1230,48 @@ impl Session {
     }
     /// Whether the channel is open in the current mix, independent of demo inserts.
     pub fn is_audible(&self, id: ChannelId) -> bool {
-        self.channel(id).is_some() && self.route_gate(id, self.has_solo()).is_none()
+        self.channel(id).is_some() && self.route_gate(id).is_none()
     }
-    /// The channel's own mute/solo gate, excluding Master mute, so source meters stay
-    /// pre-Master while sharing the solo rules used by route explanations.
+    /// The gate of the channel alone, so meters stay pre-Master. A member of a muted group stays
+    /// open: the group can still be the key of a sidechain.
     pub fn source_audible(&self, id: ChannelId) -> bool {
-        self.channel(id).is_some() && self.source_gate(id, self.has_solo()).is_none()
+        self.channel(id).is_some() && self.source_gate(id).is_none()
     }
 
-    /// Whether mute or solo silences the channel, as an export of single channels lists it.
-    /// A muted group silences what plays into it. Solo also silences a group unless something
-    /// soloed or a return plays into it, or it plays into a soloed group.
+    /// Whether mute or solo silences the channel, its sends included. A muted group silences
+    /// what plays into it, except for returns while something is soloed.
     pub fn silenced(&self, id: ChannelId) -> bool {
-        let groups = |id| output_groups(&self.channels, id);
-        if self.muted(id) {
-            true
-        } else if id == ChannelId::Master || !self.has_solo() {
-            groups(id).any(|group| self.muted(group))
-        } else if id.is_group() {
-            let open = self.solo(id)
-                || groups(id).any(|group| self.solo(group))
-                || self
-                    .channels
-                    .iter()
-                    .map(Channel::id)
-                    .filter(|&input| self.solo(input) || matches!(input, ChannelId::Fx(_)))
-                    .any(|input| groups(input).any(|group| group == id));
-            !open
-        } else {
-            self.source_gate(id, true).is_some()
-        }
+        self.source_gate(id).is_some()
+            || (id.can_solo() || !self.has_solo())
+                && output_groups(&self.channels, id).any(|group| self.mute_holds(group))
     }
 
-    fn source_gate(&self, channel: ChannelId, has_solo: bool) -> Option<Block> {
-        if self.muted(channel) {
+    /// Whether the channel is muted and no solo lifts that.
+    pub fn mute_holds(&self, id: ChannelId) -> bool {
+        self.muted(id) && !self.opened_by_solo(id)
+    }
+
+    /// Solo opens the soloed channels, the groups they play through, every return and Master,
+    /// even if they are muted.
+    fn opened_by_solo(&self, id: ChannelId) -> bool {
+        self.has_solo() && (!id.can_solo() || self.solos_through(id).next().is_some())
+    }
+
+    fn solos_through(&self, id: ChannelId) -> impl Iterator<Item = ChannelId> {
+        self.mix.solo.iter().copied().filter(move |&solo| {
+            id == ChannelId::Master
+                || solo == id
+                || output_groups(&self.channels, solo).any(|group| group == id)
+        })
+    }
+
+    fn source_gate(&self, id: ChannelId) -> Option<Block> {
+        if self.opened_by_solo(id) {
+            None
+        } else if self.muted(id) {
             Some(Block::ChannelMuted)
-        } else if channel.is_source()
-            && has_solo
-            && !self.solo(channel)
-            && !output_groups(&self.channels, channel).any(|group| self.solo(group))
+        } else if self.has_solo()
+            && !output_groups(&self.channels, id).any(|group| self.solo(group))
         {
             Some(Block::OtherSolo)
         } else {
@@ -1276,15 +1279,14 @@ impl Session {
         }
     }
 
-    pub(crate) fn route_gate(&self, channel: ChannelId, has_solo: bool) -> Option<Block> {
-        match self.source_gate(channel, has_solo) {
-            Some(Block::ChannelMuted) => Some(Block::ChannelMuted),
-            _ if output_groups(&self.channels, channel).any(|group| self.muted(group)) => {
-                Some(Block::ChannelMuted)
-            }
-            _ if self.muted(ChannelId::Master) => Some(Block::MasterMuted),
-            gate => gate,
-        }
+    pub(crate) fn route_gate(&self, id: ChannelId) -> Option<Block> {
+        std::iter::once(id)
+            .chain(output_groups(&self.channels, id))
+            .find_map(|id| self.source_gate(id))
+            .or_else(|| {
+                self.mute_holds(ChannelId::Master)
+                    .then_some(Block::MasterMuted)
+            })
     }
 
     pub fn history(&self) -> &History {
@@ -1350,6 +1352,13 @@ impl Session {
             ApproveMidi(approval) => {
                 Edit::ApprovedMidi(Arc::new(self.prepare_approved_midi(&approval)?))
             }
+            Mute(channel) if self.solos_through(channel).next().is_some() => Edit::MuteOverSolo {
+                channel,
+                before: self
+                    .switch_state(Switch::Mute(channel))
+                    .ok_or(EditError::Invalid)?,
+                solos: self.solos_through(channel).collect(),
+            },
             Mute(_) | Solo(_) | Bypass(..) => {
                 let switch = match command {
                     Mute(c) => Switch::Mute(c),
@@ -1587,6 +1596,17 @@ impl Session {
             }
             Edit::Toggle { switch, before } => {
                 set_switch(Arc::make_mut(&mut self.mix), *switch, forward != *before);
+            }
+            Edit::MuteOverSolo {
+                channel,
+                before,
+                solos,
+            } => {
+                let mix = Arc::make_mut(&mut self.mix);
+                set_switch(mix, Switch::Mute(*channel), forward || *before);
+                for &solo in solos.iter() {
+                    set_switch(mix, Switch::Solo(solo), !forward);
+                }
             }
             Edit::Switches { switches, on } => {
                 let mix = Arc::make_mut(&mut self.mix);

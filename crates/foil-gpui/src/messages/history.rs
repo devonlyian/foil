@@ -467,6 +467,12 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 ),
             }
         }
+        Edit::MuteOverSolo { channel, .. } => sentence!(
+            locale,
+            MUTE_EDIT,
+            channel = name(*channel),
+            state = STATE_ON.in_locale(locale)
+        ),
         Edit::Switches { switches, on } => match (switches[0], *on) {
             (Switch::Mute(_), false) => UNMUTE_ALL,
             (Switch::Mute(_), true) => RESTORE_MUTES,

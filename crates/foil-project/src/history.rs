@@ -42,6 +42,12 @@ pub enum Edit {
         switch: Switch,
         before: bool,
     },
+    /// Mutes a channel that solo held open, so the solos that did so end with it.
+    MuteOverSolo {
+        channel: ChannelId,
+        before: bool,
+        solos: Arc<[ChannelId]>,
+    },
     /// Nonempty batch containing only the switches whose state changed.
     Switches {
         switches: Arc<[Switch]>,

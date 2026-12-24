@@ -127,7 +127,6 @@ fn same_target(left: Automation, right: Automation) -> bool {
 impl Session {
     pub fn review(&self, beat: f64) -> Option<ReviewState> {
         let proposals = self.proposals.as_ref()?;
-        let has_solo = self.has_solo();
         let rows = std::array::from_fn(|i| {
             let id = CHANGES[i];
             let Proposal {
@@ -150,7 +149,7 @@ impl Session {
             {
                 Some(Block::Conflict)
             } else if status != Status::Discarded {
-                self.route_block(target.channel, has_solo)
+                self.route_block(target.channel)
             } else {
                 None
             };
@@ -242,11 +241,11 @@ impl Session {
         }
     }
 
-    fn route_block(&self, channel: ChannelId, has_solo: bool) -> Option<Block> {
+    fn route_block(&self, channel: ChannelId) -> Option<Block> {
         if self.bypassed(channel, DeviceId::Eq) {
             Some(Block::EqBypassed)
         } else {
-            self.route_gate(channel, has_solo)
+            self.route_gate(channel)
         }
     }
 }
@@ -309,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn mute_outweighs_solo_and_master_mute_blocks_both_routes() {
+    fn a_mute_blocks_its_route_until_solo_lifts_it() {
         let mut session = both_selected();
         session.execute(Command::Solo(ChannelId::Vocal)).unwrap();
         let [vocal, piano] = demo_review(&session, 17.).rows;
@@ -318,10 +317,7 @@ mod tests {
         session.execute(Command::Mute(ChannelId::Vocal)).unwrap();
         let review = demo_review(&session, 17.);
         assert_eq!(review.rows[0].block, Some(Block::ChannelMuted));
-        assert_eq!(review.rows[1].block, Some(Block::OtherSolo));
-        assert_eq!(review.phase, Preview::Blocked);
-        assert!(!review.can_apply);
-        assert!(session.execute(Command::ApplySelected).is_err());
+        assert!(review.rows[1].active);
 
         session.execute(Command::Mute(ChannelId::Vocal)).unwrap();
         session.execute(Command::Mute(ChannelId::Master)).unwrap();
@@ -332,8 +328,9 @@ mod tests {
         }));
         assert!(session.execute(Command::ApplySelected).is_err());
 
-        session.execute(Command::Mute(ChannelId::Master)).unwrap();
+        session.execute(Command::Solo(ChannelId::Vocal)).unwrap();
         session.execute(Command::Solo(ChannelId::Piano)).unwrap();
+        assert!(session.muted(ChannelId::Master));
         let review = demo_review(&session, 17.);
         assert!(review.can_apply);
         assert!(review.rows.iter().all(|row| row.active));

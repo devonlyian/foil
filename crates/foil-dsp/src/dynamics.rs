@@ -1,5 +1,7 @@
-//! Stereo-linked dynamics processing: a zero-latency compressor, a gate and a look-ahead limiter.
+//! Stereo-linked dynamics processing: a zero-latency compressor, a gate, a
+//! de-esser and a look-ahead limiter.
 
+mod de_esser;
 mod gate;
 mod limiter;
 #[cfg(test)]
@@ -9,6 +11,7 @@ use std::f32::consts::LN_10;
 
 use crate::equalizer::{Band, CONTROL_FRAMES, Equalizer, Placement, Shape};
 
+pub use de_esser::{DeEsser, DeEsserSettings};
 pub use gate::{Gate, GateSettings, look_ahead_frames};
 pub use limiter::{Limiter, LimiterQuality, TruePeak};
 

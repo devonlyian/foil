@@ -816,6 +816,7 @@ fn dynamics(values: &[Value; BAND_ITEMS]) -> Dynamics {
         threshold_db: values[8].current,
         attack_ms: values[9].current,
         release_ms: values[10].current,
+        ..Dynamics::default()
     }
 }
 

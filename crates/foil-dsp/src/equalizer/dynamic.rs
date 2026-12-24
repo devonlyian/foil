@@ -12,10 +12,12 @@ use super::{BANDS, Band, CONTROL_FRAMES, Equalizer, Placement, Section, Shape, d
 pub struct Dynamics {
     /// Largest gain change, added to the band's gain; 0 keeps the band static.
     pub range_db: f32,
-    /// Detector peak level above which the gain moves, by 1 dB for every 2 dB.
+    /// Detector peak level above which the gain moves.
     pub threshold_db: f32,
     pub attack_ms: f32,
     pub release_ms: f32,
+    /// How many dB the gain moves for each dB over the threshold.
+    pub slope: f32,
 }
 
 impl Default for Dynamics {
@@ -25,6 +27,7 @@ impl Default for Dynamics {
             threshold_db: -30.0,
             attack_ms: 10.0,
             release_ms: 100.0,
+            slope: 0.5,
         }
     }
 }
@@ -38,7 +41,7 @@ impl Dynamics {
     /// Signed gain change for a linear detector level.
     fn movement_db(&self, level: f64) -> f32 {
         let over = 20.0 * level.log10() as f32 - self.threshold_db;
-        (0.5 * over)
+        (self.slope * over)
             .clamp(0.0, self.range_db.abs())
             .copysign(self.range_db)
     }

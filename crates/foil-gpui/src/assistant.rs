@@ -25,7 +25,7 @@ use foil_ai::{
 };
 use foil_audio::AnalysisJob;
 use foil_project::{
-    review::proposal::{ApprovalAuthor, EditScope, MidiProposal, MidiProposalBase, RequestScope},
+    review::proposal::{ApprovalAuthor, EditProposal, EditProposalBase, EditScope, RequestScope},
     session::{
         ChannelId, ClipId, Session,
         versions::{CheckpointId, VersionOp, VersionReason},
@@ -94,7 +94,7 @@ struct Request {
     project: ProjectStamp,
     route: Route,
     base: Base,
-    proof: MidiProposalBase,
+    proof: EditProposalBase,
     checkpoint: Option<CheckpointId>,
     tempo: Option<u16>,
     /// What to measure if the request is about the mix.
@@ -121,7 +121,7 @@ pub(crate) struct AssistantState {
     draft: Entity<TextareaState>,
     service: ConnectionService,
     selector: Entity<ConnectionSelector>,
-    coordinator: Coordinator<MidiProposal>,
+    coordinator: Coordinator<EditProposal>,
     request: Option<Request>,
     review: Option<PendingReview>,
     conversation: Vec<Exchange>,
@@ -348,7 +348,7 @@ impl FoilApp {
             .is_some_and(|review| review.revoke_if_connection_changed(&state.service));
         if request_revoked || review_revoked {
             state.revoke();
-            state.notice = Some(match self.session.revoke_midi_approvals() {
+            state.notice = Some(match self.session.revoke_approvals() {
                 Ok(()) => m::AUTH_CHANGED.into(),
                 Err(error) => proposal_error(error),
             });
@@ -504,7 +504,7 @@ impl FoilApp {
         let (proof, base, tempo) = if let Some(review) = follow {
             let proof = self
                 .session
-                .freeze_midi_proposal_base(&EditScope::new(project, []))
+                .freeze_proposal_base(&EditScope::new(project, []))
                 .map_err(proposal_error)?;
             let base = review
                 .proposal()
@@ -520,7 +520,7 @@ impl FoilApp {
             );
             let proof = self
                 .session
-                .freeze_midi_proposal_base(&resolved.edit_scope(project, mode))
+                .freeze_proposal_base(&resolved.edit_scope(project, mode))
                 .map_err(proposal_error)?;
             (proof.clone(), Base::Original(proof), resolved.tempo)
         };

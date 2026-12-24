@@ -12,7 +12,7 @@ use foil_ai::{
     tools::{MeasureRange, ReadMidi, ToolCall, ToolId, ToolReply},
 };
 use foil_project::{
-    review::proposal::{ApprovalAuthor, EditScope, MidiProposal, ProposalOperation, RequestScope},
+    review::proposal::{ApprovalAuthor, EditProposal, EditScope, ProposalOperation, RequestScope},
     session::{
         ChannelId, Clip, ClipId, Session,
         editing::Selection,
@@ -266,7 +266,7 @@ impl FoilApp {
                 [],
             );
         self.session
-            .freeze_midi_proposal_base(&EditScope::new(request, operations.iter().copied()))
+            .freeze_proposal_base(&EditScope::new(request, operations.iter().copied()))
             .map(Base::Original)
             .map_err(|_| McpRefusal::OutsideSong)
     }
@@ -424,7 +424,7 @@ impl FoilApp {
     fn publish_external(
         &mut self,
         incoming: Incoming,
-        proposal: MidiProposal,
+        proposal: EditProposal,
         cancel: foil_ai::CancellationToken,
         done: impl FnOnce(Answer) + 'static,
         window: &mut Window,
@@ -478,7 +478,7 @@ impl FoilApp {
     fn review_external(
         &mut self,
         incoming: Incoming,
-        proposal: MidiProposal,
+        proposal: EditProposal,
         cx: &mut Context<Self>,
     ) -> Answer {
         self.external_current(&incoming)?;

@@ -821,6 +821,7 @@ fn copy_track(
     if from.open.contains(&old.id) {
         mix.open.insert(id);
     }
+    mix.set_solo_safe(id, from.solo_safe(old.id));
     let kept: BTreeSet<_> = draft.channels.iter().map(Channel::id).collect();
     channel.sends = old
         .sends

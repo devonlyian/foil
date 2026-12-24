@@ -236,6 +236,9 @@ impl SongSnapshot {
     pub(crate) fn opened_by_hand(&self, channel: ChannelId) -> bool {
         self.0.mix.open.contains(&channel)
     }
+    pub(crate) fn solo_safe(&self, channel: ChannelId) -> bool {
+        self.0.mix.solo_safe(channel)
+    }
     pub fn solo(&self, channel: ChannelId) -> bool {
         self.0.mix.solo.contains(&channel)
     }

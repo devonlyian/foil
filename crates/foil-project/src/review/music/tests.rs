@@ -625,6 +625,18 @@ fn opening_a_member_of_a_muted_group_is_one_mute_change() {
     );
     assert_eq!(row.before().unwrap().value, MusicValue::Toggle(true));
     assert_eq!(row.after().unwrap().value, MusicValue::Toggle(false));
+
+    let opened = session.song_snapshot();
+    session.execute(Command::SoloSafe(track)).unwrap();
+    let changes = compare(&opened, &session.song_snapshot());
+    let [row] = changes.as_slice() else {
+        panic!("one solo safe edit: {changes:?}");
+    };
+    assert_eq!(
+        row.key(),
+        MusicChangeKey::Channel(track, ChannelProperty::SoloSafe)
+    );
+    assert_eq!(row.after().unwrap().value, MusicValue::Toggle(true));
 }
 
 #[test]

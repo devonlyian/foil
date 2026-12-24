@@ -1022,7 +1022,67 @@ fn assert_presses(
         session.execute(Command::Undo).unwrap();
     }
     assert!(session.mix.muted.is_empty() && session.mix.solo.is_empty());
-    assert!(session.mix.open.is_empty());
+    assert!(session.mix.open.is_empty() && session.mix.safe_switched.is_empty());
+}
+
+/// What is lit after each press follows Studio Pro 8.1.1.
+#[test]
+fn solo_safe_keeps_a_channel_open_but_not_its_group() {
+    let mut session = Session::empty();
+    let [a, b, c, d] = audio_tracks(&mut session);
+    let bus = add_group(&mut session, "Bus", &[a, b]);
+    let room = add_return(&mut session, Some(a));
+    let all = [a, b, c, d, bus, room];
+    use Command::{Mute, Solo, SoloSafe};
+    let cases: [Presses; 8] = [
+        &[
+            (SoloSafe(a), &[], &[]),
+            (Solo(d), &[a, d, room], &[d]),
+            (SoloSafe(a), &[d, room], &[d]),
+        ],
+        // Solo lifts the mute of a safe channel.
+        &[
+            (SoloSafe(a), &[], &[]),
+            (Mute(a), &[], &[]),
+            (Solo(d), &[a, d, room], &[d]),
+        ],
+        // A soloed channel leaves the solo when it becomes safe, and does not come back.
+        &[
+            (Solo(d), &[d, room], &[d]),
+            (SoloSafe(d), &[], &[]),
+            (SoloSafe(d), &[], &[]),
+        ],
+        &[
+            (Solo(bus), &[a, b, bus, room], &[bus]),
+            (SoloSafe(a), &[a, b, bus, room], &[b]),
+            (SoloSafe(a), &[b, bus, room], &[b]),
+        ],
+        // A safe group does not open its members, and leaves their solos alone.
+        &[(SoloSafe(bus), &[], &[]), (Solo(d), &[d, bus, room], &[d])],
+        &[
+            (Solo(a), &[a, bus, room], &[a]),
+            (SoloSafe(bus), &[a, bus, room], &[a]),
+        ],
+        // A return starts safe. Without that, solo silences it like any other channel.
+        &[
+            (SoloSafe(room), &[], &[]),
+            (Solo(a), &[a, bus], &[a]),
+            (Solo(room), &[a, bus, room], &[a, room]),
+        ],
+        &[
+            (Solo(room), &[room], &[room]),
+            (SoloSafe(room), &[room], &[room]),
+            (Solo(room), &[], &[]),
+        ],
+    ];
+    for presses in cases {
+        assert_presses(&mut session, &all, Session::heard_in_solo, presses);
+    }
+    assert_eq!(
+        session.execute(SoloSafe(ChannelId::Master)),
+        Err(EditError::Invalid)
+    );
+    assert!(!session.solo_safe(ChannelId::Master));
 }
 
 /// The presses and what is lit after each follow Studio Pro 8.1.1.

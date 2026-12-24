@@ -57,6 +57,8 @@ struct ReturnEntry {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     solo: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    solo_unsafe: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     open_in_muted_group: bool,
     #[serde(
         default,
@@ -75,6 +77,8 @@ struct GroupEntry {
     pan: f32,
     muted: bool,
     solo: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    solo_safe: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     open_in_muted_group: bool,
     #[serde(
@@ -353,6 +357,7 @@ impl FxWire {
                         pan: value(Param::Pan(id)),
                         muted: song.muted(id),
                         solo: song.solo(id),
+                        solo_safe: song.solo_safe(id),
                         open_in_muted_group: song.opened_by_hand(id),
                         output: stored_output(channel),
                         gain_automation: song.envelope(Param::Gain(id)).map(EnvelopeEntry::capture),
@@ -381,6 +386,7 @@ impl FxWire {
                         pan: value(Param::Pan(id)),
                         muted: song.muted(id),
                         solo: song.solo(id),
+                        solo_unsafe: !song.solo_safe(id),
                         open_in_muted_group: song.opened_by_hand(id),
                         output: stored_output(channel),
                     });
@@ -557,6 +563,7 @@ impl FxWire {
             if entry.open_in_muted_group {
                 mix.open.insert(id);
             }
+            mix.set_solo_safe(id, entry.solo_safe);
         }
         for entry in self.returns {
             if !add_id(ids, entry.id) || !super::super::versions::valid_name(&entry.name) {
@@ -573,6 +580,7 @@ impl FxWire {
             if entry.open_in_muted_group {
                 mix.open.insert(id);
             }
+            mix.set_solo_safe(id, !entry.solo_unsafe);
         }
         let indices: HashMap<_, _> = channels
             .iter()

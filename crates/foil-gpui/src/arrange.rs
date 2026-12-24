@@ -1810,7 +1810,8 @@ impl FoilApp {
                 | ChannelProperty::Sidechain(_)
                 | ChannelProperty::Inserts
                 | ChannelProperty::Mute
-                | ChannelProperty::Solo),
+                | ChannelProperty::Solo
+                | ChannelProperty::SoloSafe),
             ) if track.is_some() => {
                 self.panels.set_dock(Some(Dock::Mix));
                 self.reveal_mix_channel(track.expect("existing target"), window);

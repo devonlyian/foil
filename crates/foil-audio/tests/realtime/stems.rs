@@ -264,7 +264,7 @@ fn stems_line_up_whatever_delays_them() {
 /// The exception is a soloed return: Studio Pro plays it, but exports silence.
 #[test]
 fn mute_and_solo_shape_stems_as_in_studio_pro() {
-    use Command::{Mute, Solo};
+    use Command::{Mute, Solo, SoloSafe};
     let directory = tempfile::tempdir().unwrap();
     let directory = directory.path();
     let (mut session, [a, b, c, d]) =
@@ -278,7 +278,33 @@ fn mute_and_solo_shape_stems_as_in_studio_pro() {
 
     // What each file holds, in the order of `all`. `None` is no file.
     type Files = [Option<f32>; 8];
-    let cases: [(&[Command], Files); 15] = [
+    let cases: [(&[Command], Files); 17] = [
+        (
+            &[SoloSafe(d), Solo(c)],
+            [
+                Some(0.15625),
+                None,
+                None,
+                Some(0.0625),
+                Some(0.03125),
+                None,
+                None,
+                Some(0.0625),
+            ],
+        ),
+        (
+            &[SoloSafe(effect), Solo(c)],
+            [
+                Some(0.0625),
+                None,
+                None,
+                Some(0.0625),
+                None,
+                None,
+                None,
+                None,
+            ],
+        ),
         (
             &[Solo(effect)],
             [

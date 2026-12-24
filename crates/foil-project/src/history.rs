@@ -13,6 +13,8 @@ use crate::{
 pub enum Switch {
     Mute(ChannelId),
     Solo(ChannelId),
+    /// Keeps a channel open while others are soloed.
+    SoloSafe(ChannelId),
     /// Opens a channel although a group it plays through is muted.
     Open(ChannelId),
     Bypass(ChannelId, DeviceId),
@@ -44,8 +46,8 @@ pub enum Edit {
         switch: Switch,
         before: bool,
     },
-    /// Pressing M or S where that takes more than the pressed switch. Holds whether the button
-    /// is lit afterwards and what each changed switch became.
+    /// Pressing M or S, or changing solo safe, where that takes more than that switch. Holds
+    /// whether it is on afterwards and what each changed switch became.
     Press {
         switch: Switch,
         on: bool,

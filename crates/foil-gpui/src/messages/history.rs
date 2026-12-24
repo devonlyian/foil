@@ -116,6 +116,7 @@ catalog! { "history":
     const STATE_ON = "on", "켬";
     const MUTE_EDIT = "{channel} mute {state}", "{channel} 음소거 {state}";
     const SOLO_EDIT = "{channel} solo {state}", "{channel} 솔로 {state}";
+    const SOLO_SAFE_EDIT = "{channel} solo safe {state}", "{channel} 솔로 보호 {state}";
     const BYPASS_EDIT = "{channel} {device} bypass {state}", "{channel} {device} 우회 {state}";
     const UNMUTE_ALL = "Unmute all tracks", "모든 트랙 뮤트 해제";
     const RESTORE_MUTES = "Restore track mutes", "트랙 뮤트 복원";
@@ -464,6 +465,9 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                     sentence!(locale, MUTE_EDIT, channel = name(id), state)
                 }
                 Switch::Solo(id) => sentence!(locale, SOLO_EDIT, channel = name(id), state),
+                Switch::SoloSafe(id) => {
+                    sentence!(locale, SOLO_SAFE_EDIT, channel = name(id), state)
+                }
                 Switch::Bypass(id, device) => sentence!(
                     locale,
                     BYPASS_EDIT,
@@ -476,8 +480,8 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
         Edit::Switches { switches, on } => match (switches[0], *on) {
             (Switch::Mute(_), false) | (Switch::Open(_), true) => UNMUTE_ALL,
             (Switch::Mute(_), true) | (Switch::Open(_), false) => RESTORE_MUTES,
-            (Switch::Solo(_), false) => UNSOLO_ALL,
-            (Switch::Solo(_), true) => RESTORE_SOLOS,
+            (Switch::Solo(_), false) | (Switch::SoloSafe(_), true) => UNSOLO_ALL,
+            (Switch::Solo(_), true) | (Switch::SoloSafe(_), false) => RESTORE_SOLOS,
             (Switch::Bypass(..), true) => DEACTIVATE_INSERTS,
             (Switch::Bypass(..), false) => REACTIVATE_INSERTS,
         }

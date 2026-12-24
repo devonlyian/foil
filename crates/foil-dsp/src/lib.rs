@@ -1,5 +1,6 @@
-//! WAV I/O, sample-rate conversion, waveform peaks, loudness, metronome, piano synthesis, effects, and spectrum analysis.
+//! WAV I/O, sample-rate conversion, waveform peaks, loudness, metronome, piano synthesis, effects, spectrum, and mix analysis.
 
+pub mod analysis;
 pub mod click;
 pub mod dynamics;
 pub mod equalizer;

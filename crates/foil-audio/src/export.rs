@@ -5,10 +5,7 @@ use std::{
     io::{self, BufWriter},
     ops::Range,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use foil_dsp::wav::{SampleFormat, WavError, WavSpec, WavWriter};
@@ -18,11 +15,8 @@ use foil_project::{
 };
 
 use crate::{
-    AudioError, ProjectPlan, SourceOpener, frame_at,
-    project::SessionMix,
-    range_render::{RangeError, RangeRender},
-    routing::{Node, Stem},
-    streaming::Prepared,
+    AudioError,
+    range_render::{RangeError, RangePlan, RangePlanError, RangeRender},
 };
 
 mod journal;
@@ -124,13 +118,21 @@ impl From<RangeError> for ExportError {
     }
 }
 
+impl From<RangePlanError> for ExportError {
+    fn from(error: RangePlanError) -> Self {
+        match error {
+            RangePlanError::Rate(rate_hz) => Self::Rate(rate_hz),
+            RangePlanError::Audio(error) => Self::Audio(error),
+            RangePlanError::MissingMedia { count } => Self::MissingMedia { count },
+            RangePlanError::Empty => Self::Empty,
+            RangePlanError::EmptyRange => Self::EmptyRange,
+        }
+    }
+}
+
 /// One revision of the mix, prepared without I/O so later edits cannot reach the files.
 pub struct ExportJob {
-    plan: ProjectPlan,
-    opener: Arc<dyn SourceOpener>,
-    frames: Range<u64>,
-    /// The file never ends before this frame. What follows is a tail, kept while it is heard.
-    content_end: u64,
+    range: RangePlan,
     rate_hz: u32,
     depth: ExportDepth,
     sources: Vec<PathBuf>,
@@ -186,26 +188,13 @@ impl ExportJob {
             return Err(ExportError::TooManyStems);
         }
         let mut job = Self::prepare_render(session, settings)?;
-        let routing = &mut job.plan.mix.routing;
         if !channels.contains(&ChannelId::Master) {
             // No stem hears Master, so its plug-ins must not load or delay anything.
-            routing.master.clear();
+            job.range.plan.mix.routing.master.clear();
         }
         for channel in &chosen {
-            let id = channel.id();
-            let node = if id == ChannelId::Master {
-                None
-            } else {
-                let mut sources = job.plan.tracks.iter();
-                let source = sources.position(|track| ChannelId::Track(track.id) == id);
-                let bus = routing.buses.iter().position(|bus| bus.id == id);
-                let node = source.map(Node::Source).or(bus.map(Node::Bus));
-                Some(node.ok_or(AudioError::Plan("A stem has no channel in the mix."))?)
-            };
-            routing.stems.push(Stem {
-                node,
-                silent: session.silenced(id),
-            });
+            job.range
+                .add_stem(channel.id(), session.silenced(channel.id()))?;
         }
         job.stems = Some(StemFolder {
             name: format!("{} Stems", file_part(name, NAME_BYTES)),
@@ -216,40 +205,11 @@ impl ExportJob {
 
     fn prepare_render(session: &Session, settings: &ExportSettings) -> Result<Self, ExportError> {
         let rate_hz = settings.rate_hz;
-        if !EXPORT_RATES_HZ.contains(&rate_hz) {
-            return Err(ExportError::Rate(rate_hz));
-        }
-        let (plan, opener) = SessionMix::prepare_offline(session)?;
-        // Playback renders offline media as silence; an export must not do that silently,
-        // even when the clip lies outside the requested range.
-        let missing = session
-            .media_for_playback()
-            .filter(|media| media.is_offline())
-            .count();
-        if missing != 0 {
-            return Err(ExportError::MissingMedia { count: missing });
-        }
-        let end = Prepared::end_frame(&plan.tracks, rate_hz);
-        if end == 0 {
-            return Err(ExportError::Empty);
-        }
-        let (frames, content_end) = match &settings.range {
-            ExportRange::Song { tail_seconds } => {
-                let tail = u64::from(*tail_seconds) * u64::from(rate_hz);
-                (0..end + tail, end)
-            }
-            ExportRange::Span(range) => {
-                let end = frame_at(range.end.ticks(), rate_hz);
-                (frame_at(range.start.ticks(), rate_hz)..end, end)
-            }
-        };
-        if frames.start >= frames.end {
-            return Err(ExportError::EmptyRange);
-        }
+        let range = RangePlan::prepare(session, &settings.range, rate_hz)?;
         WavSpec {
             sample_rate_hz: rate_hz,
             sample_format: settings.depth.sample_format(),
-            frame_count: frames.end - frames.start,
+            frame_count: range.frame_count(),
         }
         .validate()
         .map_err(|error| match error {
@@ -257,10 +217,7 @@ impl ExportJob {
             error => ExportError::Wav(error),
         })?;
         Ok(Self {
-            plan,
-            opener: Arc::new(opener),
-            frames,
-            content_end,
+            range,
             rate_hz,
             depth: settings.depth,
             sources: session
@@ -279,7 +236,7 @@ impl ExportJob {
 
     /// How many frames are rendered. A file is shorter if the tail fades out earlier.
     pub fn frame_count(&self) -> u64 {
-        self.frames.end - self.frames.start
+        self.range.frame_count()
     }
 
     pub const fn rate_hz(&self) -> u32 {
@@ -302,9 +259,9 @@ impl ExportJob {
         }
         let frame_count = self.frame_count();
         let render = RangeRender::prepare(
-            &self.plan,
-            self.opener,
-            self.frames.clone(),
+            &self.range.plan,
+            self.range.opener,
+            self.range.frames.clone(),
             self.rate_hz,
             || true,
         )?
@@ -377,8 +334,8 @@ impl ExportJob {
             render,
             destination,
             stems,
-            frames: self.frames,
-            content_end: self.content_end,
+            frames: self.range.frames,
+            content_end: self.range.content_end,
             rate_hz: self.rate_hz,
             depth: self.depth,
         })
@@ -444,6 +401,7 @@ pub struct ExportRun {
     /// Zero writes the mix.
     stems: usize,
     frames: Range<u64>,
+    /// The file never ends before this frame. What follows is a tail, kept while it is heard.
     content_end: u64,
     rate_hz: u32,
     depth: ExportDepth,
@@ -654,4 +612,4 @@ impl ExportSummary {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

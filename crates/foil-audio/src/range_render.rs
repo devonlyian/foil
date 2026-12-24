@@ -1,13 +1,100 @@
 use std::{ops::Range, sync::Arc};
 
+use foil_project::session::{ChannelId, Session};
+
 use crate::{
-    ProjectPlan, SourceOpener,
+    AudioError, EXPORT_RATES_HZ, ExportRange, ProjectPlan, SourceOpener, frame_at,
+    project::SessionMix,
     render::{Coefficients, OfflineMix},
+    routing::{Node, Stem},
     streaming::{PAGE_FRAMES, PageReader, Prepared},
 };
 
 /// A sample above this is still heard: -90 dBFS.
 const TAIL_FLOOR: f32 = 3.162_277_7e-5;
+
+#[derive(Debug)]
+pub(crate) enum RangePlanError {
+    Rate(u32),
+    Audio(AudioError),
+    MissingMedia { count: usize },
+    Empty,
+    EmptyRange,
+}
+
+/// One revision of the mix and the frames of it to render, prepared without I/O.
+pub(crate) struct RangePlan {
+    pub plan: ProjectPlan,
+    pub opener: Arc<dyn SourceOpener>,
+    pub frames: Range<u64>,
+    /// Where a song or span ends. A tail follows it.
+    pub content_end: u64,
+}
+
+impl RangePlan {
+    pub fn prepare(
+        session: &Session,
+        range: &ExportRange,
+        rate_hz: u32,
+    ) -> Result<Self, RangePlanError> {
+        if !EXPORT_RATES_HZ.contains(&rate_hz) {
+            return Err(RangePlanError::Rate(rate_hz));
+        }
+        let (plan, opener) = SessionMix::prepare_offline(session).map_err(RangePlanError::Audio)?;
+        // Playback renders offline media as silence; a render must not do that silently,
+        // even when the clip lies outside the requested range.
+        let missing = session
+            .media_for_playback()
+            .filter(|media| media.is_offline())
+            .count();
+        if missing != 0 {
+            return Err(RangePlanError::MissingMedia { count: missing });
+        }
+        let end = Prepared::end_frame(&plan.tracks, rate_hz);
+        if end == 0 {
+            return Err(RangePlanError::Empty);
+        }
+        let (frames, content_end) = match range {
+            ExportRange::Song { tail_seconds } => {
+                let tail = u64::from(*tail_seconds) * u64::from(rate_hz);
+                (0..end + tail, end)
+            }
+            ExportRange::Span(range) => {
+                let end = frame_at(range.end.ticks(), rate_hz);
+                (frame_at(range.start.ticks(), rate_hz)..end, end)
+            }
+        };
+        if frames.start >= frames.end {
+            return Err(RangePlanError::EmptyRange);
+        }
+        Ok(Self {
+            plan,
+            opener: Arc::new(opener),
+            frames,
+            content_end,
+        })
+    }
+
+    pub const fn frame_count(&self) -> u64 {
+        self.frames.end - self.frames.start
+    }
+
+    /// Also renders what the mix hears of channel `id` after its effects, fader and pan.
+    pub fn add_stem(&mut self, id: ChannelId, silent: bool) -> Result<(), AudioError> {
+        let routing = &mut self.plan.mix.routing;
+        let node = if id == ChannelId::Master {
+            None
+        } else {
+            let mut sources = self.plan.tracks.iter();
+            let source = sources.position(|track| ChannelId::Track(track.id) == id);
+            let bus = routing.buses.iter().position(|bus| bus.id == id);
+            let node = source.map(Node::Source).or(bus.map(Node::Bus));
+            Some(node.ok_or(AudioError::Plan("A stem has no channel in the mix."))?)
+        };
+        routing.stems.push(Stem { node, silent });
+        Ok(())
+    }
+}
 
 #[derive(Debug)]
 pub(crate) enum RangeError {

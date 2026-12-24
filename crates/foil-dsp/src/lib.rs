@@ -7,6 +7,7 @@ pub mod loudness;
 pub mod peaks;
 pub mod piano;
 pub mod resample;
+pub mod spatial;
 pub mod spectrum;
 pub mod wav;
 

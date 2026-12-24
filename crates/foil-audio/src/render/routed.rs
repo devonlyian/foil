@@ -504,9 +504,6 @@ impl RoutedMix {
             bus.samples[..len].fill([0.; 2]);
         }
         for &node in &*order {
-            let detached = stems
-                .iter()
-                .any(|stem| stem.detached && stem.node == Some(node));
             let slot = match node {
                 Node::Source(slot) => slot,
                 Node::Bus(slot) => {
@@ -537,9 +534,7 @@ impl RoutedMix {
                         *sample = post;
                         meters.buses[slot].sample(post, meters.serial);
                         let delayed = buses[slot].out.delay.tick(post);
-                        if !detached {
-                            add(input_of(output, buses, mixed, frame), delayed);
-                        }
+                        add(input_of(output, buses, mixed, frame), delayed);
                         if routes.is_empty() {
                             continue;
                         }
@@ -704,9 +699,7 @@ impl RoutedMix {
                 stereo[frame] = post;
                 meters.readings[slot].sample(post, meters.serial);
                 let delayed = path.out.delay.tick(post);
-                if !detached {
-                    add(input_of(path.out.target, buses, mixed, frame), delayed);
-                }
+                add(input_of(path.out.target, buses, mixed, frame), delayed);
                 if path.sends.is_empty() {
                     continue;
                 }
@@ -780,6 +773,11 @@ fn tap(keys: &mut [KeyPath], node: Node, signal: impl Iterator<Item = [f32; 2]> 
 /// Adds the signal of a channel after its fader to its stem.
 fn keep(stems: &mut [StemPath], node: Option<Node>, signal: &[[f32; 2]]) {
     for stem in stems.iter_mut().filter(|stem| stem.node == node) {
+        if stem.silent {
+            let len = stem.samples.len() + signal.len();
+            stem.samples.resize(len, [0.; 2]);
+            continue;
+        }
         let delay = &mut stem.delay;
         stem.samples
             .extend(signal.iter().map(|&sample| delay.tick(sample)));

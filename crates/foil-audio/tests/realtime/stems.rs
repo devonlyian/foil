@@ -2,19 +2,19 @@
 
 use std::{collections::BTreeSet, f32::consts::TAU, fs::File, path::Path};
 
-use foil_audio::{ExportDepth, ExportError, ExportJob, ExportRange, ExportSettings, probe_wav};
+use foil_audio::{probe_wav, ExportDepth, ExportError, ExportJob, ExportRange, ExportSettings};
 use foil_dsp::wav::{RecordingWriter, WavReader};
 use foil_project::{
     session::{
-        ChannelId, Command, ImportBatch, Param, Placement, Session, effects::BuiltInEffect,
-        routing::RoutingOp,
+        effects::BuiltInEffect, routing::RoutingOp, ChannelId, Command, ImportBatch, Param,
+        Placement, Session,
     },
     time::Time,
 };
 
-use super::effects::{FREQUENCY, GAIN, PHASE, Q, RELEASE, STATE, THRESHOLD, compress, set};
-use super::groups::{IMPULSE, group, impulse, insert, route, tracks};
-use super::{RATE, time};
+use super::effects::{compress, set, FREQUENCY, GAIN, PHASE, Q, RELEASE, STATE, THRESHOLD};
+use super::groups::{group, impulse, insert, route, tracks, IMPULSE};
+use super::{time, RATE};
 
 const FRAMES: usize = 48_000;
 /// -90 dBFS.
@@ -260,58 +260,111 @@ fn stems_line_up_whatever_delays_them() {
     }
 }
 
+/// Which files hold sound, hold silence or are missing follows exports from Studio Pro 8.1.1.
 #[test]
-fn a_muted_channel_is_heard_only_in_its_own_stem() {
+fn mute_and_solo_shape_stems_as_in_studio_pro() {
+    use Command::{Mute, Solo};
     let directory = tempfile::tempdir().unwrap();
     let directory = directory.path();
-    let (mut session, [a, b]) = tracks(directory, [|_| 0.25, |_| 0.125]);
-    let effect = add_return(&mut session, a);
-    let operation = RoutingOp::SendMode {
-        source: a,
-        target: effect,
-        enabled: true,
-        pre_fader: true,
-        pan_locked: false,
-    };
-    route(&mut session, operation);
-    session.execute(Command::Mute(a)).unwrap();
-    let heard = stems(&session, directory, [a, b, effect, ChannelId::Master]);
-    for (stem, (name, expected)) in
-        heard
-            .iter()
-            .zip([("a", 0.25), ("b", 0.125), ("return", 0.), ("Master", 0.125)])
-    {
-        assert_constant(stem, expected, name);
+    let (mut session, [a, b, c, d]) =
+        tracks(directory, [|_| 0.25, |_| 0.125, |_| 0.0625, |_| 0.03125]);
+    let inner = group(&mut session, "Inner", &[a, b]);
+    let outer = group(&mut session, "Outer", &[inner]);
+    let effect = add_return(&mut session, c);
+    let master = ChannelId::Master;
+    let all = [master, a, b, c, d, inner, outer, effect];
+    let chosen = BTreeSet::from(all);
+
+    // What each file holds, in the order of `all`. `None` is no file.
+    type Files = [Option<f32>; 8];
+    let cases: [(&[Command], Files); 8] = [
+        (
+            &[],
+            [0.53125, 0.25, 0.125, 0.0625, 0.03125, 0.375, 0.375, 0.0625].map(Some),
+        ),
+        (
+            &[Mute(b)],
+            [0.40625, 0.25, 0., 0.0625, 0.03125, 0.25, 0.25, 0.0625].map(Some),
+        ),
+        (
+            &[Mute(outer)],
+            [0.15625, 0., 0., 0.0625, 0.03125, 0., 0., 0.0625].map(Some),
+        ),
+        (
+            &[Mute(effect)],
+            [0.46875, 0.25, 0.125, 0.0625, 0.03125, 0.375, 0.375, 0.].map(Some),
+        ),
+        (
+            &[Mute(master)],
+            [0., 0.25, 0.125, 0.0625, 0.03125, 0.375, 0.375, 0.0625].map(Some),
+        ),
+        (
+            &[Solo(a)],
+            [
+                Some(0.25),
+                Some(0.25),
+                None,
+                None,
+                None,
+                Some(0.25),
+                Some(0.25),
+                Some(0.),
+            ],
+        ),
+        (
+            &[Solo(d)],
+            [
+                Some(0.03125),
+                None,
+                None,
+                None,
+                Some(0.03125),
+                None,
+                None,
+                Some(0.),
+            ],
+        ),
+        (
+            &[Mute(b), Solo(inner)],
+            [
+                Some(0.25),
+                Some(0.25),
+                None,
+                None,
+                None,
+                Some(0.25),
+                Some(0.25),
+                Some(0.),
+            ],
+        ),
+    ];
+    for (switches, expected) in cases {
+        for switch in switches {
+            session.execute(switch.clone()).unwrap();
+        }
+        let folder =
+            ExportJob::prepare_stems(&session, &settings(ExportRange::SONG), &chosen, "Song")
+                .unwrap()
+                .start(directory, None)
+                .unwrap()
+                .advance(u64::MAX)
+                .unwrap()
+                .finish()
+                .unwrap()
+                .path;
+        for (id, expected) in all.into_iter().zip(expected) {
+            let name = session.channel(id).unwrap().name();
+            let file = folder.join(format!("Song - {name}.wav"));
+            let name = format!("{switches:?}: {name}");
+            assert_eq!(file.exists(), expected.is_some(), "{name}");
+            if let Some(expected) = expected {
+                assert_constant(&read(&file), expected, &name);
+            }
+        }
+        for switch in switches {
+            session.execute(switch.clone()).unwrap();
+        }
     }
-}
-
-#[test]
-fn only_the_master_stem_follows_solo() {
-    let directory = tempfile::tempdir().unwrap();
-    let directory = directory.path();
-    let (mut session, [a, muted, soloed]) = tracks(directory, [|_| 0.25, |_| 0.125, |_| 0.0625]);
-    let bus = group(&mut session, "Both", &[a, muted]);
-    let effect = add_return(&mut session, a);
-    // Its latency delays the mix, but not the stems beside it.
-    insert(&mut session, ChannelId::Master, BuiltInEffect::Limiter);
-    session.execute(Command::Mute(muted)).unwrap();
-    session.execute(Command::Solo(soloed)).unwrap();
-
-    let heard = mix(&session, directory, ExportRange::SONG);
-    let [a, bus, effect, soloed, master] = stems(
-        &session,
-        directory,
-        [a, bus, effect, soloed, ChannelId::Master],
-    );
-    assert_constant(&a, 0.25, "a");
-    assert_constant(&bus, 0.25, "the group without its muted member");
-    assert_constant(&effect, 0.25, "the return");
-    assert_constant(&soloed, 0.0625, "the soloed track");
-    assert!(master == heard, "the Master stem is not the mix");
-    assert!((master[FRAMES / 2][0] - 0.0625).abs() <= 1e-4);
-
-    let [alone] = stems(&session, directory, [ChannelId::Master]);
-    assert!(alone == heard);
 }
 
 #[test]
@@ -364,6 +417,6 @@ fn the_master_stem_is_the_mix() {
         ExportJob::prepare(&session, &settings(ExportRange::SONG)),
         Err(ExportError::MasterMuted)
     ));
-    stems(&session, directory, [ChannelId::Master]);
-    assert!(file("Song Stems 2") == expected);
+    let [silence] = stems(&session, directory, [ChannelId::Master]);
+    assert_constant(&silence, 0., "a muted Master");
 }

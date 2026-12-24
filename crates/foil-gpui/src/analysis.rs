@@ -2,7 +2,7 @@
 //! the channels cover each other. Results belong to the view. They are neither saved with the
 //! project nor part of Undo.
 
-use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc, time::Duration};
 
 use foil_audio::{AnalysisError, AnalysisJob, AnalysisReport, ChannelAnalysis, ExportRange};
 use foil_dsp::analysis::{MixMeasurement, OCTAVES_HZ, STEPS_PER_SECOND, Spot, WINDOW_STEPS};
@@ -21,6 +21,7 @@ use gpui_kit::{
 
 use crate::{
     arrange::{FoilApp, button, column, row},
+    layout::Side,
     messages::{Locale, Message, Notice, analysis as m, effects::choice, project, transport},
     output::choice_button,
     theme::{BODY_SIZE, CAPTION_SIZE, MONO, Palette, palette, unit},
@@ -339,6 +340,33 @@ impl FoilApp {
             .report
             .time_at((f64::from(fraction) * frames as f64) as u64);
         self.go_to_measured(self.session.tempo().beat_at(time), window, cx);
+    }
+
+    /// Where the channel is mostly covered: the first frame, the beats, and what covers it. Only
+    /// for the channel in the open panel, and only until an edit may have moved the places.
+    pub(crate) fn masked_passages(
+        &self,
+        id: ChannelId,
+    ) -> impl Iterator<Item = (u64, Range<f64>, &SharedString)> {
+        let result = self.analysis.result.as_ref().filter(|result| {
+            self.panels.side == Some(Side::Analysis) && result.revision == self.session.revision()
+        });
+        let channel = self.analysis.shown().filter(|channel| channel.id == id);
+        let masking = channel.and_then(|channel| channel.masking.as_ref());
+        result
+            .zip(masking)
+            .into_iter()
+            .flat_map(|(result, masking)| {
+                let report = &result.report;
+                masking.passages.iter().filter_map(|passage| {
+                    let mut channels = report.channels.iter();
+                    let masker = channels.position(|channel| channel.id == passage.masker)?;
+                    let beat = |frame| self.session.tempo().beat_at(report.time_at(frame));
+                    let frames = &passage.frames;
+                    let beats = beat(frames.start)..beat(frames.end);
+                    Some((frames.start, beats, &result.names[masker]))
+                })
+            })
     }
 
     pub(crate) fn analysis_panel(&self, cx: &mut Context<Self>) -> AnyElement {

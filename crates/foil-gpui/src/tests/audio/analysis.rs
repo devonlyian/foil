@@ -348,6 +348,86 @@ async fn a_covered_channel_names_what_covers_it_and_where(cx: &mut TestAppContex
     });
 }
 
+/// The mark on the lane of `track` for a passage that starts with the fourth second.
+fn covered_mark(track: ChannelId) -> String {
+    // The spectrum is measured every 4,096 frames, and this window is the first that Loud covers.
+    let start = 4_096 * 46 + 2_048;
+    format!("masked-{:?}", (track, start))
+}
+
+#[gpui_kit::test]
+async fn covered_passages_are_marked_on_the_lane_of_the_chosen_channel(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _output) = open_manual(cx).await;
+    let tracks = analyze_covered(cx, h, &view, dir.path()).await;
+    let marks = |cx: &mut TestAppContext| {
+        act(cx, h, |w, _| {
+            [0, 1].map(|track| w.try_find(covered_mark(tracks[track])).is_some())
+        })
+    };
+    assert_eq!(marks(cx), [false, false]);
+    act(cx, h, |w, cx| w.click(("analysis-row", 1_usize), cx));
+    assert_eq!(marks(cx), [true, false]);
+    act(cx, h, |w, cx| {
+        let mark = covered_mark(tracks[0]);
+        assert_eq!(label(w, &mark), "Masked by Loud, 003.01.01 – 004.04.04");
+        let bounds = w.find(mark).bounds();
+        let ruler = w.find("timeline-ruler").bounds();
+        let start = ruler.left() + ruler.size.width * beat_fraction(&view, cx, 7.94);
+        let distance = f32::from(bounds.left() - start).abs();
+        assert!(distance <= 2., "{distance}");
+        let lane = w.find(format!("timeline-lane-{:?}", tracks[0])).bounds();
+        assert_eq!(bounds.bottom(), lane.bottom());
+    });
+    act(cx, h, |w, cx| w.click(("analysis-row", 2_usize), cx));
+    assert_eq!(marks(cx), [false, false]);
+
+    act(cx, h, |w, cx| {
+        w.click(("analysis-row", 1_usize), cx);
+        w.click("history", cx);
+    });
+    assert_eq!(marks(cx), [false, false]);
+    act(cx, h, |w, cx| w.click("analysis", cx));
+    assert_eq!(marks(cx), [true, false]);
+
+    // An edit may have moved the places.
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            app.execute(Command::Set(Param::Gain(tracks[1]), -3.), w, cx);
+        });
+    });
+    assert_eq!(marks(cx), [false, false]);
+    act(cx, h, |w, _| {
+        assert!(w.find("analysis-stale").visible());
+        assert_eq!(label(w, "analysis-masked"), "Masked: 50 %");
+    });
+}
+
+#[gpui_kit::test]
+async fn a_clip_can_be_dragged_by_what_a_mark_covers(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _output) = open_manual(cx).await;
+    let tracks = analyze_covered(cx, h, &view, dir.path()).await;
+    act(cx, h, |w, cx| w.click(("analysis-row", 1_usize), cx));
+    let start = |cx: &App| {
+        let session = &view.read(cx).session;
+        let mut clips = session.clips().iter();
+        let clip = clips.find(|clip| clip.channel() == tracks[0]).unwrap();
+        clip.beat_range(session.tempo()).start
+    };
+    let edits = cx.update(|cx| view.read(cx).session.history().past().len());
+    act(cx, h, |w, cx| {
+        assert_eq!(start(cx), 0.);
+        let mark = w.find(covered_mark(tracks[0])).bounds();
+        let span = view.read(cx).time.viewport().span;
+        let beat = w.find("timeline-ruler").bounds().size.width / span as f32;
+        let from = point(mark.left() + px(10.), mark.top() + px(5.));
+        w.drag(from, from + point(beat * 2., px(0.)), cx);
+        assert_eq!(start(cx), 2.);
+        assert_eq!(view.read(cx).session.history().past().len(), edits + 1);
+    });
+}
+
 #[gpui_kit::test]
 async fn a_channel_alone_at_its_output_has_no_masking(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

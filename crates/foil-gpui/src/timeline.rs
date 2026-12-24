@@ -39,8 +39,9 @@ use crate::{
         RULER_STRIP_HEIGHT, RULER_TICKS_HEIGHT,
     },
     messages::{
-        self, clip_edit as edit_copy, editor as piano_copy, import as import_copy,
-        mixer as mixer_copy, recording as rec, timeline as m, transport::elapsed_time,
+        self, Locale, analysis as analysis_copy, clip_edit as edit_copy, editor as piano_copy,
+        import as import_copy, mixer as mixer_copy, recording as rec, timeline as m,
+        transport::elapsed_time,
     },
     recording::RecordingSetup,
     theme::{CAPTION_SIZE, MONO, Palette, RULER_TEXT_SIZE, palette, unit},
@@ -255,6 +256,8 @@ const RULER_TEXT_TOP: f32 = 2.5;
 /// Narrowest beat (pt) that gets a `bar.beat` ruler label.
 const RULER_BEAT_LABEL_MIN: f64 = 36.;
 const WHEEL_ZOOM_STEP: f32 = 40.;
+/// Lower lanes show where a channel is covered without the name of what covers it.
+const MASKED_NAME_MIN_LANE: f32 = 48.;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TimeAxis {
@@ -4038,6 +4041,7 @@ impl FoilApp {
                         ),
                 )
             }))
+            .children(self.masked_marks(id, axis, p, cx))
             .children(self.clip_lane_highlights(id, axis, p))
             .children(self.recorded_range(id).and_then(|range| {
                 self.recording_span(
@@ -4090,6 +4094,50 @@ impl FoilApp {
         } else {
             lane.into_any_element()
         }
+    }
+
+    /// Where the channel chosen in the Analysis panel is covered, along the bottom of its lane.
+    fn masked_marks(
+        &self,
+        id: ChannelId,
+        axis: TimeAxis,
+        p: Palette,
+        cx: &App,
+    ) -> impl Iterator<Item = impl IntoElement> {
+        let locale = Locale::get(cx);
+        let named = self.panels.lane() >= MASKED_NAME_MIN_LANE;
+        self.masked_passages(id)
+            .filter(move |(_, beats, _)| axis.intersects(beats.start, beats.end))
+            .map(move |(frame, beats, masker)| {
+                let start = beats.start.max(axis.first);
+                let (left, width) = axis.interval(start, beats.end.min(axis.last()));
+                div()
+                    .id(timeline_id("masked", (id, frame)))
+                    .test_support()
+                    .role(Role::Note)
+                    .aria_label(analysis_copy::masked_passage(locale, masker, &beats))
+                    .absolute()
+                    .left(left)
+                    .w(width)
+                    .min_w_1()
+                    .bottom_0()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .when(named, |mark| {
+                        mark.child(
+                            div()
+                                .max_w_full()
+                                .truncate()
+                                .px_1()
+                                .bg(p.panel)
+                                .text_color(p.text)
+                                .text_size(CAPTION_SIZE)
+                                .child(masker.clone()),
+                        )
+                    })
+                    .child(div().w_full().h_1().bg(p.secondary))
+            })
     }
 
     fn timeline_clip(

@@ -61,6 +61,7 @@ pub use routing::{
 
 pub use foil_project::time::TICKS_PER_SECOND;
 pub const MAX_TRACKS: usize = foil_project::session::MAX_SOURCE_TRACKS;
+pub const MAX_BUSES: usize = foil_project::session::routing::MAX_FX_RETURNS;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct StructureKey {
@@ -221,8 +222,8 @@ pub(crate) enum MixSlot {
     ClipGain(usize),
     SendLevel(usize),
     SendPan(usize),
-    ReturnGain(usize),
-    ReturnPan(usize),
+    BusGain(usize),
+    BusPan(usize),
     MasterGain,
     MasterBalance,
 }

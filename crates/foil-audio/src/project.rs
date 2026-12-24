@@ -18,11 +18,11 @@ use foil_project::{
 };
 
 use crate::{
-    AudioError, ClipPlan, ClipSource, FadePlan, INVALID_SOURCE_RANGE, MAX_TRACKS, MasterMix,
-    MediaKey, MixSlot, MixState, ProjectPlan, SourceChannels, SourceError, SourceOpener,
+    AudioError, ClipPlan, ClipSource, FadePlan, INVALID_SOURCE_RANGE, MAX_BUSES, MAX_TRACKS,
+    MasterMix, MediaKey, MixSlot, MixState, ProjectPlan, SourceChannels, SourceError, SourceOpener,
     SourceReader, StructureKey, TrackAutomation, TrackKind, TrackMix, TrackPlan,
     piano::MidiScore,
-    routing::{DeviceCurves, Insert, Return, RoutingPlan, Send},
+    routing::{Bus, DeviceCurves, Insert, Node, RoutingPlan, Send},
 };
 
 pub(crate) fn structure(session: &Session) -> StructureKey {
@@ -36,7 +36,7 @@ pub(crate) struct SessionMix {
     tracks: Vec<ChannelId>,
     slots: HashMap<ChannelId, usize>,
     send_slots: HashMap<(ChannelId, ChannelId), usize>,
-    return_slots: HashMap<ChannelId, usize>,
+    bus_slots: HashMap<ChannelId, usize>,
     wav_slots: HashMap<ClipId, usize>,
     pub(crate) mix: MixState,
     pub(crate) revision: u64,
@@ -199,7 +199,7 @@ impl SessionMix {
             .collect();
         let structure = structure(session);
         let mut routing = RoutingPlan::default();
-        let mut return_slots = HashMap::new();
+        let mut bus_slots = HashMap::new();
         let mut send_slots = HashMap::new();
         for channel in session.channels() {
             let id = channel.id();
@@ -217,11 +217,12 @@ impl SessionMix {
             match id {
                 ChannelId::Master => routing.master = chain,
                 ChannelId::Fx(_) => {
-                    return_slots.insert(id, routing.returns.len());
-                    routing.returns.push(Return {
+                    bus_slots.insert(id, routing.buses.len());
+                    routing.buses.push(Bus {
                         id,
                         chain,
                         mix: TrackMix::default(),
+                        output: None,
                     });
                 }
                 _ if id.is_source() => {
@@ -239,11 +240,12 @@ impl SessionMix {
                         });
                     }
                     routing.sources.push(chain);
+                    routing.outputs.push(None);
                 }
                 _ => {}
             }
         }
-        if routing.returns.len() > MAX_TRACKS {
+        if routing.buses.len() > MAX_BUSES {
             return Err(AudioError::Plan("Too many FX returns."));
         }
         for (source, &id) in tracks.iter().enumerate() {
@@ -251,12 +253,12 @@ impl SessionMix {
                 continue;
             };
             for &(target, _) in channel.sends() {
-                let Some(&target_slot) = return_slots.get(&target) else {
+                let Some(&target_slot) = bus_slots.get(&target) else {
                     return Err(AudioError::Plan("A send refers to a missing FX return."));
                 };
                 send_slots.insert((id, target), routing.sends.len());
                 routing.sends.push(Send {
-                    source,
+                    source: Node::Source(source),
                     target: target_slot,
                     ..Send::default()
                 });
@@ -294,7 +296,7 @@ impl SessionMix {
             },
             tracks,
             slots,
-            return_slots,
+            bus_slots,
             send_slots,
             wav_slots,
             revision: session.revision(),
@@ -318,16 +320,12 @@ impl SessionMix {
                 let slot = match param {
                     Param::Gain(ChannelId::Master) => Some(MixSlot::MasterGain),
                     Param::Pan(ChannelId::Master) => Some(MixSlot::MasterBalance),
-                    Param::Gain(channel @ ChannelId::Fx(_)) => self
-                        .return_slots
-                        .get(&channel)
-                        .copied()
-                        .map(MixSlot::ReturnGain),
-                    Param::Pan(channel @ ChannelId::Fx(_)) => self
-                        .return_slots
-                        .get(&channel)
-                        .copied()
-                        .map(MixSlot::ReturnPan),
+                    Param::Gain(channel @ ChannelId::Fx(_)) => {
+                        self.bus_slots.get(&channel).copied().map(MixSlot::BusGain)
+                    }
+                    Param::Pan(channel @ ChannelId::Fx(_)) => {
+                        self.bus_slots.get(&channel).copied().map(MixSlot::BusPan)
+                    }
                     Param::Gain(channel) => {
                         self.slots.get(&channel).copied().map(MixSlot::TrackGain)
                     }
@@ -395,7 +393,7 @@ impl SessionMix {
             refresh(id, chain);
         }
         refresh(master, &mut self.mix.routing.master);
-        for entry in &mut self.mix.routing.returns {
+        for entry in &mut self.mix.routing.buses {
             let id = entry.id;
             refresh(id, &mut entry.chain);
             entry.mix = TrackMix {

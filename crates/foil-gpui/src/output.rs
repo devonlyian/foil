@@ -276,7 +276,7 @@ impl AudioWindow {
                         .or_default()
                         .advance(Some(reading), Duration::ZERO);
                 }
-                for (&id, &reading) in status.return_ids.iter().zip(frame.returns()) {
+                for (&id, &reading) in status.bus_ids.iter().zip(frame.buses()) {
                     self.meters
                         .entry(id)
                         .or_default()
@@ -289,7 +289,7 @@ impl AudioWindow {
                 changed = true;
             }
             self.meters.retain(|id, _| match id {
-                ChannelId::Fx(_) => status.return_ids.contains(id),
+                ChannelId::Fx(_) => status.bus_ids.contains(id),
                 _ => true,
             });
             changed |= self.status != status;

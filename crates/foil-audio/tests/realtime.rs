@@ -394,7 +394,7 @@ fn effect_return_callbacks(directory: &tempfile::TempDir, out: &mut [f32]) {
     }
     let meters = engine.poll().meters.unwrap();
     assert_eq!(meters.tracks()[0].peak, [0.25; 2]);
-    assert_eq!(meters.returns()[0].peak, [0.25; 2]);
+    assert_eq!(meters.buses()[0].peak, [0.25; 2]);
     assert_eq!(meters.master().peak, [0.5; 2]);
     let preview = foil_audio::probe_wav(&directory.path().join("preview.wav")).unwrap();
     engine.start_preview(preview, true, 0.).unwrap();

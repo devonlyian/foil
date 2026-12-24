@@ -306,13 +306,13 @@ mod tests {
         let mut session = Session::demo();
         session.execute(Command::Solo(ChannelId::Vocal)).unwrap();
         session.execute(Command::Solo(ChannelId::Piano)).unwrap();
-        assert!(session.any_source_solo());
+        assert!(session.has_solo());
         let before = session.history().past().len();
 
         session.execute(Command::ClearSolo).unwrap();
         assert!(!session.solo(ChannelId::Vocal));
         assert!(!session.solo(ChannelId::Piano));
-        assert!(!session.any_source_solo());
+        assert!(!session.has_solo());
         assert!(matches!(
             &session.history().past()[before..],
             [Edit::Switches { switches, on: false }]

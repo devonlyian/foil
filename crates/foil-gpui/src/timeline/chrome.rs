@@ -521,7 +521,7 @@ impl FoilApp {
                 "unsolo-all",
                 "S",
                 m::GLOBAL_SOLO.text(cx),
-                self.session.any_source_solo(),
+                self.session.has_solo(),
                 p.solo,
                 p.on_signal,
             )
@@ -553,13 +553,13 @@ impl FoilApp {
 
     fn toggle_global_switch(&mut self, solo: bool, window: &mut Window, cx: &mut Context<Self>) {
         let active = if solo {
-            self.session.any_source_solo()
+            self.session.has_solo()
         } else {
             self.session.any_source_muted()
         };
         if active {
             let released = if solo {
-                self.session.soloed_sources()
+                self.session.soloed()
             } else {
                 self.session.muted_sources()
             };

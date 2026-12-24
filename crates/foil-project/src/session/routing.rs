@@ -1044,6 +1044,7 @@ impl Session {
                 }
                 mix.muted.remove(&channel);
                 mix.open.remove(&channel);
+                mix.solo.remove(&channel);
                 mix.values.remove(&Param::Gain(channel));
                 mix.values.remove(&Param::Pan(channel));
                 (channel, None, None)

@@ -133,7 +133,9 @@ fn song() -> (Session, [ChannelId; 2]) {
         session.execute(Command::Mute(open)).unwrap();
         assert!(!session.silenced(open));
     }
+    session.execute(Command::Solo(echo)).unwrap();
     session.execute(Command::Solo(drums)).unwrap();
+    assert!(session.solo(echo) && session.solo(drums));
     session.execute(Command::Bypass(drums, eq)).unwrap();
     (session, [drums, band])
 }

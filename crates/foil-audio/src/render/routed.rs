@@ -10,11 +10,11 @@ use crate::routing::{
 use foil_project::session::{effects::BuiltInEffect, routing::SEND_SILENCE_DB};
 
 pub(super) struct RoutingCoefficients {
-    track: Box<[[AtomicU32; 5]]>,
+    track: Box<[[AtomicU32; 6]]>,
     sends: Box<[[AtomicU32; 7]]>,
     buses: Box<[[AtomicU32; 2]]>,
     /// What `track` holds, for the sends of each bus.
-    bus_pre: Box<[[AtomicU32; 5]]>,
+    bus_pre: Box<[[AtomicU32; 6]]>,
     /// Indexed like [`RoutingPlan::built_ins`].
     effects: Box<[EffectCoefficients]>,
     /// Post-fader signal of each channel, set once a view asks for it. Tracks and buses are
@@ -222,7 +222,7 @@ impl RoutingCoefficients {
         let [a, b, c, d] = track_coeffs(TrackMix {
             gain_db: 0.,
             pan_percent: send.pan,
-            audible: true,
+            ..TrackMix::default()
         });
         store(
             &self.sends[slot],
@@ -250,8 +250,8 @@ impl RoutingCoefficients {
     }
 }
 
-/// The pan of a channel at unity gain, then its gain.
-fn pre_coeffs(mut track: TrackMix) -> [f32; 5] {
+/// The pan of a channel at unity gain, then its gain and how much of it plays into its output.
+fn pre_coeffs(mut track: TrackMix) -> [f32; 6] {
     let linear = if track.audible {
         gain(track.gain_db)
     } else {
@@ -259,7 +259,7 @@ fn pre_coeffs(mut track: TrackMix) -> [f32; 5] {
     };
     track.gain_db = 0.;
     let [a, b, c, d] = track_coeffs(track);
-    [a, b, c, d, linear]
+    [a, b, c, d, linear, f32::from(u8::from(track.direct))]
 }
 
 /// Whether a built-in effect's controls differ. Both sides are the same device.
@@ -322,10 +322,10 @@ impl<const N: usize> Default for PathRamp<N> {
 pub(crate) struct RoutedMix {
     events: Vec<SourceEvent>,
     pub(super) graph: Box<Graph>,
-    pre: Vec<PathRamp<5>>,
+    pre: Vec<PathRamp<6>>,
     sends: Vec<SendRamp>,
     buses: Vec<PathRamp<2>>,
-    bus_pre: Vec<PathRamp<5>>,
+    bus_pre: Vec<PathRamp<6>>,
     sequence: Option<u64>,
     /// Whether monitors hear this graph. Only the playback graph of a device feeds them, and
     /// not while it is primed ahead of playing.
@@ -534,11 +534,14 @@ impl RoutedMix {
                         *sample = post;
                         meters.buses[slot].sample(post, meters.serial);
                         let delayed = buses[slot].out.delay.tick(post);
-                        add(input_of(output, buses, mixed, frame), delayed);
+                        // Only a channel with sends can be heard through nothing else.
                         if routes.is_empty() {
+                            add(input_of(output, buses, mixed, frame), delayed);
                             continue;
                         }
-                        let [a, b, _, _, fader] = pre.next();
+                        let [a, b, _, _, fader, direct] = pre.next();
+                        let delayed = scaled(delayed, direct);
+                        add(input_of(output, buses, mixed, frame), delayed);
                         let pre = [a * pan[0], b * pan[1], 0., 0., fader * gain];
                         for index in routes.clone() {
                             let signal =
@@ -699,11 +702,14 @@ impl RoutedMix {
                 stereo[frame] = post;
                 meters.readings[slot].sample(post, meters.serial);
                 let delayed = path.out.delay.tick(post);
-                add(input_of(path.out.target, buses, mixed, frame), delayed);
+                let target = path.out.target;
                 if path.sends.is_empty() {
+                    add(input_of(target, buses, mixed, frame), delayed);
                     continue;
                 }
-                let [a, b, c, d, fader] = pre.next();
+                let [a, b, c, d, fader, direct] = pre.next();
+                let delayed = scaled(delayed, direct);
+                add(input_of(target, buses, mixed, frame), delayed);
                 let pre = [a * l, b * r, c * x, d * y, fader * gain];
                 for send_index in path.sends.clone() {
                     let signal = self.sends[send_index].signal(audible, wide, narrow, post, pre);

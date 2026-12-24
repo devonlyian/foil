@@ -190,7 +190,9 @@ impl FoilApp {
     /// Every channel the mix hears, without Master.
     fn active_channels(&self) -> BTreeSet<ChannelId> {
         let mut channels = self.all_channels();
-        channels.retain(|&id| id != ChannelId::Master && !self.session.silenced(id));
+        channels.retain(|&id| {
+            id != ChannelId::Master && !self.session.silenced(id) && !self.session.send_only(id)
+        });
         channels
     }
 

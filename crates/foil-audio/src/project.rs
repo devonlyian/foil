@@ -388,6 +388,7 @@ impl SessionMix {
                 value(Param::Pan(id))
             },
             audible,
+            direct: !session.send_only(id),
         };
         for (slot, (&id, track)) in self.tracks.iter().zip(&mut self.mix.tracks).enumerate() {
             let curves = self.mix.automation.get(slot);

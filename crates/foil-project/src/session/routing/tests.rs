@@ -894,7 +894,7 @@ fn solo_follows_the_output_path_and_never_silences_groups() {
     let room = add_return(&mut session, None);
 
     session.execute(Command::Solo(outer)).unwrap();
-    assert!(session.any_source_solo());
+    assert!(session.has_solo());
     assert!(session.is_audible(a));
     assert!(!session.is_audible(b));
     assert!(session.is_audible(inner));
@@ -969,13 +969,13 @@ fn muting_what_solo_holds_open_ends_those_solos() {
 
             session.execute(Mute(muted)).unwrap();
             assert!(session.muted(muted) && session.silenced(muted));
-            assert_eq!(session.soloed_sources(), solos);
+            assert_eq!(session.soloed(), solos);
             session.execute(Undo).unwrap();
             assert_eq!(session.muted(muted), lifted);
-            assert_eq!(session.soloed_sources(), [a, c]);
+            assert_eq!(session.soloed(), [a, c]);
             session.execute(Redo).unwrap();
             assert!(session.muted(muted));
-            assert_eq!(session.soloed_sources(), solos);
+            assert_eq!(session.soloed(), solos);
 
             for _ in 0..3 + usize::from(lifted) {
                 session.execute(Undo).unwrap();
@@ -1009,11 +1009,7 @@ fn assert_presses(
         let channels = channels.iter().copied();
         let now: Vec<_> = channels.filter(|&id| lit(session, id)).collect();
         assert_eq!(now, expected, "step {step} of {presses:?}");
-        assert_eq!(
-            session.soloed_sources(),
-            soloed,
-            "step {step} of {presses:?}"
-        );
+        assert_eq!(session.soloed(), soloed, "step {step} of {presses:?}");
     };
     let edits = session.history().past().len();
     for (step, (press, ..)) in presses.iter().enumerate() {
@@ -1036,8 +1032,7 @@ fn pressing_s_takes_what_is_heard_out_of_the_solo() {
     let [a, b, c, d] = audio_tracks(&mut session);
     let inner = add_group(&mut session, "Inner", &[a, b]);
     let outer = add_group(&mut session, "Outer", &[inner, c]);
-    let room = add_return(&mut session, None);
-    let all = [a, b, c, d, inner, outer, room];
+    let all = [a, b, c, d, inner, outer];
     use Command::{Mute, Solo};
     let cases: [Presses; 5] = [
         // A group lit by a member takes its members out.
@@ -1076,6 +1071,121 @@ fn pressing_s_takes_what_is_heard_out_of_the_solo() {
     for presses in cases {
         assert_presses(&mut session, &all, Session::heard_in_solo, presses);
     }
+}
+
+/// What S and M show after each press follows Studio Pro 8.1.1. A channel that lights neither is
+/// heard only through its sends.
+#[test]
+fn returns_and_master_solo_too() {
+    let mut session = Session::empty();
+    let [a, b, c, d] = audio_tracks(&mut session);
+    let bus = add_group(&mut session, "Bus", &[a, b]);
+    let room = add_return(&mut session, Some(a));
+    let connect = |session: &mut Session, source| {
+        let target = room;
+        route(session, RoutingOp::Connect { source, target }).unwrap();
+    };
+    connect(&mut session, c);
+    let master = ChannelId::Master;
+    let all = [a, b, c, d, bus, room, master];
+    use Command::{Mute, Solo};
+    let heard: [Presses; 6] = [
+        &[
+            (Solo(room), &[room, master], &[room]),
+            (Solo(b), &[b, bus, room, master], &[b, room]),
+            (Solo(room), &[b, bus, room, master], &[b]),
+            (Solo(b), &[], &[]),
+        ],
+        // A channel that feeds the return can be muted, and joins the solo when it is opened.
+        &[
+            (Solo(room), &[room, master], &[room]),
+            (Mute(a), &[room, master], &[room]),
+            (Mute(a), &[a, bus, room, master], &[a, room]),
+            (Mute(room), &[a, bus, room, master], &[a]),
+        ],
+        // Master solos what is heard and ends every solo.
+        &[
+            (Mute(d), &[], &[]),
+            (Solo(master), &[a, b, c, bus, room, master], &[c, bus, room]),
+            (Solo(c), &[a, b, bus, room, master], &[bus, room]),
+            (Solo(master), &[], &[]),
+        ],
+        &[
+            (Solo(a), &[a, bus, room, master], &[a]),
+            (Solo(master), &[], &[]),
+        ],
+        &[
+            (Solo(room), &[room, master], &[room]),
+            (Mute(master), &[], &[]),
+        ],
+        &[
+            (Mute(bus), &[], &[]),
+            (Solo(master), &[c, d, room, master], &[c, d, room]),
+        ],
+    ];
+    for presses in heard {
+        assert_presses(&mut session, &all, Session::heard_in_solo, presses);
+    }
+    let silenced: [Presses; 3] = [
+        &[
+            (Solo(room), &[b, d, bus], &[room]),
+            (Solo(b), &[d], &[b, room]),
+            (Solo(room), &[a, c, d], &[b]),
+        ],
+        &[
+            (Solo(room), &[b, d, bus], &[room]),
+            (Mute(a), &[a, b, d, bus], &[room]),
+            (Mute(a), &[b, d], &[a, room]),
+            (Mute(room), &[b, c, d], &[a]),
+        ],
+        &[
+            (Mute(d), &[d], &[]),
+            (Solo(master), &[d], &[c, bus, room]),
+            (Solo(c), &[d], &[bus, room]),
+        ],
+    ];
+    for presses in silenced {
+        assert_presses(&mut session, &all, Session::silenced, presses);
+    }
+
+    // What plays into a sending group is heard there, but the group goes nowhere else.
+    connect(&mut session, bus);
+    session.execute(Solo(room)).unwrap();
+    assert!(session.heard_in_solo(a) && session.heard_in_solo(b));
+    assert!(session.send_only(bus) && session.send_only(c));
+    assert!(
+        [a, b, c, bus, room]
+            .iter()
+            .all(|&id| session.is_audible(id))
+    );
+    let mode = RoutingOp::SendMode {
+        source: c,
+        target: room,
+        enabled: false,
+        pre_fader: false,
+        pan_locked: false,
+    };
+    route(&mut session, mode).unwrap();
+    assert!(session.silenced(c));
+    session.execute(Solo(room)).unwrap();
+
+    // Soloing its group solos the return as well.
+    let wet = add_group(&mut session, "Wet", &[room]);
+    session.execute(Solo(wet)).unwrap();
+    assert!(session.send_only(bus) && session.heard_in_solo(room));
+    session.execute(Solo(room)).unwrap();
+    assert!(!session.has_solo());
+
+    // While something else is soloed, a return is open already and its S has nothing to change.
+    session.execute(Solo(d)).unwrap();
+    let edits = session.history().past().len();
+    session.execute(Solo(room)).unwrap();
+    assert_eq!(session.history().past().len(), edits);
+    session.execute(Solo(d)).unwrap();
+
+    session.execute(Solo(room)).unwrap();
+    route(&mut session, RoutingOp::RemoveReturn(room)).unwrap();
+    assert!(!session.has_solo());
 }
 
 /// The presses and what is lit after each follow Studio Pro 8.1.1.

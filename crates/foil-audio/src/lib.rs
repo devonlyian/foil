@@ -156,6 +156,8 @@ pub(crate) struct TrackMix {
     pub gain_db: f32,
     pub pan_percent: f32,
     pub audible: bool,
+    /// Whether it plays into its output. Its sends do not depend on this.
+    pub direct: bool,
 }
 
 impl Default for TrackMix {
@@ -164,6 +166,7 @@ impl Default for TrackMix {
             gain_db: 0.0,
             pan_percent: 0.0,
             audible: true,
+            direct: true,
         }
     }
 }

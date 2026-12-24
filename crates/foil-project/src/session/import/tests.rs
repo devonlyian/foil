@@ -37,8 +37,6 @@ fn empty_session_only_has_master_and_rejects_edits_to_unknown_objects() {
         Command::Set(Param::Send(ChannelId::Master, missing), -12.),
         Command::Mute(missing),
         Command::Solo(missing),
-        Command::Solo(ChannelId::Master),
-        Command::Solo(ChannelId::Reverb),
         Command::Bypass(missing, DeviceId::Eq),
         Command::Bypass(ChannelId::Master, DeviceId::Eq),
     ] {

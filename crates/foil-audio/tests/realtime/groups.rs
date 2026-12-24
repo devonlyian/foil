@@ -168,7 +168,7 @@ fn a_muted_group_mutes_what_its_members_send() {
         pan_locked: false,
     };
     route(&mut session, operation);
-    add_return(&mut session, inner);
+    let echo = add_return(&mut session, inner);
     assert_constant(&session, path, 0.875, "open");
 
     for bus in [inner, outer] {
@@ -187,6 +187,14 @@ fn a_muted_group_mutes_what_its_members_send() {
     session.execute(Command::Mute(inner)).unwrap();
     assert_constant(&session, path, 0.625, "a group opened by hand");
     session.execute(Command::Mute(outer)).unwrap();
+
+    // A soloed return sounds without the direct signal of what feeds it. Other returns stay
+    // open, so `target` still sounds with `echo`, which needs `a` to play into its group.
+    for (soloed, expected) in [(target, 0.25), (echo, 0.5)] {
+        session.execute(Command::Solo(soloed)).unwrap();
+        assert_constant(&session, path, expected, "a soloed return");
+        session.execute(Command::Solo(soloed)).unwrap();
+    }
 
     // Solo opens a return, but not the group it plays into.
     let wet = group(&mut session, "Wet", &[target]);

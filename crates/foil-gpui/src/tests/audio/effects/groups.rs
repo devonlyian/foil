@@ -463,7 +463,7 @@ async fn m_and_s_show_what_mute_and_solo_leave_to_hear(cx: &mut TestAppContext) 
         assert!(!view.read(cx).session.has_solo());
         w.click(format!("mix-solo-{track:?}"), cx);
         w.click(format!("mix-mute-{other:?}"), cx);
-        assert_eq!(view.read(cx).session.soloed_sources(), [track, other]);
+        assert_eq!(view.read(cx).session.soloed(), [track, other]);
     });
     act(cx, h, |w, cx| {
         assert_eq!(lit(w), [false; 3]);
@@ -480,6 +480,50 @@ async fn m_and_s_show_what_mute_and_solo_leave_to_hear(cx: &mut TestAppContext) 
         w.click(format!("header-mute-{track:?}"), cx);
     });
     act(cx, h, |w, _| assert_eq!(lit(w), [false, false, true]));
+}
+
+#[gpui_kit::test]
+async fn returns_and_master_have_a_solo_button(cx: &mut TestAppContext) {
+    let (h, view) = unavailable_audio(cx).await;
+    let track = add_track(cx, h, &view);
+    let other = add_track(cx, h, &view);
+    cx.simulate_window_resize(h, size(px(1920.), px(1080.)));
+    let room = act(cx, h, |w, cx| {
+        show_mix(w, cx);
+        view.update(cx, |app, cx| {
+            let operation = RoutingOp::AddReturn {
+                source: Some(track),
+                unit: BuiltInEffect::Equalizer.unit(),
+            };
+            app.routing_edit(operation, w, cx);
+            let mut ids = app.session.channels().iter().map(|channel| channel.id());
+            ids.find(|id| matches!(id, ChannelId::Fx(_))).unwrap()
+        })
+    });
+    let on = |w: &Window, key: &str, id: ChannelId| {
+        let id = SharedString::from(format!("mix-{key}-{id:?}"));
+        assert_on_screen(w, id.clone());
+        w.find(id).checked().unwrap()
+    };
+    let label = |w: &Window| {
+        let solo = w.find(SharedString::from(format!("mix-solo-{room:?}")));
+        solo.label().unwrap().to_owned()
+    };
+    act(cx, h, |w, cx| {
+        assert!(!on(w, "solo", room) && !on(w, "solo", ChannelId::Master));
+        assert!(label(w).ends_with(" · Solo · not silenced by solo"));
+        w.click(format!("mix-solo-{room:?}"), cx);
+    });
+    act(cx, h, |w, cx| {
+        assert!(on(w, "solo", room) && on(w, "solo", ChannelId::Master));
+        assert!(label(w).ends_with(" · Solo"));
+        assert!(!on(w, "solo", track) && !on(w, "mute", track));
+        assert!(on(w, "mute", other));
+        w.click("mix-solo-Master", cx);
+        assert!(!view.read(cx).session.has_solo());
+        w.click("mix-solo-Master", cx);
+        assert_eq!(view.read(cx).session.soloed(), [track, other, room]);
+    });
 }
 
 async fn group_rows_follow_tracks(cx: &mut TestAppContext, system_tag: &'static str) {

@@ -177,9 +177,7 @@ impl ExportJob {
             return Err(ExportError::NoStems);
         }
         if session.has_solo() {
-            chosen.retain(|channel| {
-                channel.id() == ChannelId::Master || !session.silenced(channel.id())
-            });
+            chosen.retain(|channel| session.heard_in_solo(channel.id()));
         }
         if chosen.is_empty() {
             return Err(ExportError::SilencedStems);

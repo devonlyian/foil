@@ -1,4 +1,9 @@
-use super::{midi::MidiCc, storage::StorageError, *};
+use super::{
+    effects::eq::{self, EqBand, EqShape, band_parameter},
+    midi::MidiCc,
+    storage::{ChannelRef, StorageError},
+    *,
+};
 use crate::review::music::ChangeSide;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,7 +50,7 @@ impl ApprovalAuthor {
 }
 
 /// Only network-free attribution, target identities, and the approved musical values are persisted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalRecord {
     proposal_id: Uuid,
@@ -79,14 +84,39 @@ impl ApprovalRecord {
                 changes.push(ApprovedChange { before, after });
             }
         }
-        Ok(Self {
+        Ok(Self::with_changes(approval, changes))
+    }
+
+    /// Comparison rows only say that an EQ changed, so the mix is recorded from its own values.
+    pub(super) fn for_mix(approval: &Approval, edits: &[MixEdit]) -> Result<Self, EditError> {
+        let changes = edits
+            .iter()
+            .map(ApprovedChange::of_mix)
+            .collect::<Result<_, _>>()?;
+        Ok(Self::with_changes(approval, changes))
+    }
+
+    fn with_changes(approval: &Approval, changes: Vec<ApprovedChange>) -> Self {
+        Self {
             proposal_id: approval.proposal_id(),
             request_id: approval.proposal.scope().request.request_id,
             base_revision: approval.base_revision(),
             attribution: approval.author.clone(),
             groups: approval.checked().iter().copied().collect(),
             changes,
-        })
+        }
+    }
+
+    pub(in crate::session) fn has_mix(&self) -> bool {
+        self.changes
+            .iter()
+            .flat_map(|change| change.before.iter().chain(&change.after))
+            .any(|value| {
+                matches!(
+                    value,
+                    ApprovedValue::Level { .. } | ApprovedValue::EqBand { .. }
+                )
+            })
     }
 
     pub const fn proposal_id(&self) -> Uuid {
@@ -109,7 +139,7 @@ impl ApprovalRecord {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovedChange {
     before: Option<ApprovedValue>,
@@ -117,6 +147,51 @@ pub struct ApprovedChange {
 }
 
 impl ApprovedChange {
+    fn of_mix(edit: &MixEdit) -> Result<Self, EditError> {
+        let (before, after) = match *edit {
+            MixEdit::Level {
+                param,
+                before,
+                after,
+            } => {
+                let (channel, control) = match param {
+                    Param::Gain(channel) => (channel, LevelControl::Gain),
+                    Param::Pan(channel) => (channel, LevelControl::Pan),
+                    _ => return Err(EditError::Invalid),
+                };
+                let level = |value| ApprovedValue::Level {
+                    channel: ChannelRef::new(channel),
+                    control,
+                    value,
+                };
+                (Some(level(before)), level(after))
+            }
+            MixEdit::EqBand {
+                channel,
+                device,
+                band,
+                before,
+                after,
+            } => {
+                let place = u8::try_from(band).map_err(|_| EditError::Invalid)?;
+                let band = |values: EqBand| ApprovedValue::EqBand {
+                    channel: ChannelRef::new(channel),
+                    device,
+                    band: place,
+                    shape: values.shape,
+                    frequency_hz: values.frequency_hz,
+                    gain_db: values.gain_db,
+                    q: values.q,
+                };
+                (before.map(band), band(after))
+            }
+        };
+        Ok(Self {
+            before,
+            after: Some(after),
+        })
+    }
+
     pub const fn before(&self) -> Option<&ApprovedValue> {
         self.before.as_ref()
     }
@@ -125,7 +200,14 @@ impl ApprovedChange {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LevelControl {
+    Gain,
+    Pan,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ApprovedValue {
     Tempo {
@@ -153,6 +235,21 @@ pub enum ApprovedValue {
         point: MidiCc,
         pulses: Range<u64>,
     },
+    Level {
+        channel: ChannelRef,
+        control: LevelControl,
+        value: f32,
+    },
+    EqBand {
+        channel: ChannelRef,
+        device: Uuid,
+        /// Counted from 0.
+        band: u8,
+        shape: EqShape,
+        frequency_hz: f32,
+        gain_db: f32,
+        q: f32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -161,6 +258,8 @@ enum Target {
     Track(u64),
     Clip(u64),
     Event(EventId),
+    Level(ChannelRef, LevelControl),
+    EqBand(Uuid, u8),
 }
 
 impl ApprovedValue {
@@ -221,6 +320,10 @@ impl ApprovedValue {
             Self::Clip { id, .. } => Target::Clip(*id),
             Self::Note { note, .. } => Target::Event(note.id),
             Self::Cc { point, .. } => Target::Event(point.id),
+            Self::Level {
+                channel, control, ..
+            } => Target::Level(*channel, *control),
+            Self::EqBand { device, band, .. } => Target::EqBand(*device, *band),
         }
     }
 
@@ -228,6 +331,11 @@ impl ApprovedValue {
         let track_id = |id| id < counters.next_track_id;
         let clip_id = |id| id < counters.next_clip_id;
         let event_id = |id: EventId| id.0 > 0 && id.0 < counters.next_event_id;
+        let channel_id = |channel: &ChannelRef| match channel {
+            ChannelRef::Track(id) => track_id(*id),
+            ChannelRef::Fx(id) | ChannelRef::Group(id) => !id.is_nil(),
+            ChannelRef::Master => true,
+        };
         match self {
             Self::Tempo { bpm } => *bpm != 0,
             Self::Track { id, .. } => track_id(*id),
@@ -264,6 +372,36 @@ impl ApprovedValue {
                     && point.value <= 127
                     && !pulses.is_empty()
                     && point.pulse <= pulses.start
+            }
+            Self::Level {
+                channel,
+                control,
+                value,
+            } => {
+                let param = match control {
+                    LevelControl::Gain => Param::Gain(channel.id()),
+                    LevelControl::Pan => Param::Pan(channel.id()),
+                };
+                channel_id(channel) && param.accepts(*value)
+            }
+            Self::EqBand {
+                channel,
+                device,
+                band,
+                shape: _,
+                frequency_hz,
+                gain_db,
+                q,
+            } => {
+                let accepts = |item, value| {
+                    band_parameter(usize::from(*band), item)
+                        .is_some_and(|parameter| parameter.accepts(value))
+                };
+                channel_id(channel)
+                    && !device.is_nil()
+                    && accepts(eq::FREQUENCY, *frequency_hz)
+                    && accepts(eq::GAIN, *gain_db)
+                    && accepts(eq::Q, *q)
             }
         }
     }

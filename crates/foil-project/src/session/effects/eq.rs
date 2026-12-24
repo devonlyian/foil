@@ -1,9 +1,10 @@
 //! How the bands of [`BuiltInEffect::Equalizer`] are addressed, and what their values mean.
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use super::{BAND_STRIDE, BuiltInEffect, EffectParameter};
-use crate::session::routing::PluginState;
+use crate::session::{Param, Session, routing::PluginState};
 
 /// Items of a band, at the same offset from each band's first address.
 pub const STATE: u32 = 0;
@@ -93,4 +94,49 @@ impl EqBand {
             q: value(Q)?,
         })
     }
+
+    /// Every item of a new band in this place, so that nothing of an earlier one survives.
+    pub fn fresh(self, band: usize) -> Option<Vec<(EffectParameter, f32)>> {
+        [
+            (STATE, ENABLED),
+            (SHAPE, self.shape.value()),
+            (FREQUENCY, self.frequency_hz),
+            (
+                GAIN,
+                if self.shape.has_gain() {
+                    self.gain_db
+                } else {
+                    0.
+                },
+            ),
+            (Q, self.q),
+            (SLOPE, 0.),
+            (PLACEMENT, 0.),
+            (RANGE, 0.),
+            (THRESHOLD, -30.),
+            (ATTACK, 10.),
+            (RELEASE, 100.),
+        ]
+        .into_iter()
+        .map(|(item, value)| {
+            let parameter = band_parameter(band, item)?;
+            Some((parameter, parameter.quantize(value)))
+        })
+        .collect()
+    }
+}
+
+/// The bands that neither exist nor have a curve left over from an earlier one, lowest first.
+pub fn free_bands(session: &Session, device: Uuid) -> impl Iterator<Item = usize> {
+    let curved = session
+        .device_curves(device)
+        .filter_map(|(address, _)| BuiltInEffect::Equalizer.parameter(address)?.band())
+        .fold(0_u32, |bands, band| bands | 1 << band);
+    (0..)
+        .map_while(|band| Some((band, band_parameter(band, STATE)?)))
+        .filter(move |&(band, parameter)| {
+            curved & (1 << band) == 0
+                && session.value(Param::Effect { device, parameter }) == Some(0.)
+        })
+        .map(|(band, _)| band)
 }

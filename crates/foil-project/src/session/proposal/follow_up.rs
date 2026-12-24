@@ -18,7 +18,7 @@ impl EditProposal {
         checked: &BTreeSet<GroupId>,
         request_id: Uuid,
     ) -> Result<EditProposalFollowUp, EditError> {
-        if checked.is_empty() {
+        if checked.is_empty() || self.is_mix() {
             return Err(EditError::Unavailable);
         }
         if request_id.is_nil() || request_id == self.scope().request.request_id {
@@ -63,7 +63,9 @@ impl EditProposalFollowUp {
             .zip(1..)
             .map(|(draft, id)| (GroupId(id), draft))
             .collect();
-        let delta = validate::build(&candidate, &self.scope, &selected)?.delta;
+        let Delta::Midi(delta) = validate::build(&candidate, &self.scope, &selected)?.delta else {
+            return Err(EditError::Unavailable);
+        };
         if delta.is_empty() {
             return Err(EditError::Unavailable);
         }
@@ -72,7 +74,8 @@ impl EditProposalFollowUp {
         let mut scope = self.scope.clone();
         scope.provisional_clips.clear();
         let cumulative = compose(&original, &candidate, scope.request.pulses.end)?;
-        prepare_proposal(&original, &scope, cumulative)
+        let drafts = validate::group(&original, &scope, cumulative)?;
+        prepare_proposal(&original, &scope, drafts)
     }
 }
 

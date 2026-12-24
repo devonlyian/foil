@@ -1,4 +1,4 @@
-//! Host-authorized MIDI proposals. The model supplies only the operations, never a scope or approval.
+//! Host-authorized proposals for MIDI or the mix. The model supplies only the operations, never a scope or approval.
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -16,13 +16,15 @@ use crate::review::music::{
 };
 
 mod follow_up;
+mod mix;
 mod record;
 mod validate;
 
 pub use follow_up::EditProposalFollowUp;
+pub use mix::{EqBandEdit, MixEdit, MixOp};
 pub(super) use record::validate_approval_records;
-pub use record::{ApprovalAuthor, ApprovalRecord, ApprovedChange, ApprovedValue};
-use validate::{Draft, overlaps};
+pub use record::{ApprovalAuthor, ApprovalRecord, ApprovedChange, ApprovedValue, LevelControl};
+use validate::{Delta, Draft, overlaps};
 
 #[derive(Debug, Clone)]
 pub struct RequestScope {
@@ -151,6 +153,9 @@ pub enum ProposalOperation {
     CreateInstrument,
     AddClip,
     EditEvents,
+    /// Gain and pan.
+    SetLevel,
+    EditEqualizer,
 }
 
 #[derive(Debug, Clone)]
@@ -308,6 +313,7 @@ pub struct ProposalGroup {
     id: GroupId,
     draft: Draft,
     rows: Arc<[ProposalRow]>,
+    edits: Arc<[MixEdit]>,
 }
 
 impl ProposalGroup {
@@ -316,6 +322,11 @@ impl ProposalGroup {
     }
     pub fn rows(&self) -> &[ProposalRow] {
         &self.rows
+    }
+
+    /// The values that this group changes in the mix. Empty for MIDI.
+    pub fn edits(&self) -> &[MixEdit] {
+        &self.edits
     }
 }
 
@@ -339,7 +350,15 @@ impl EditProposalBase {
     }
 
     pub fn propose_midi(&self, operations: Vec<MidiOp>) -> Result<EditProposal, EditError> {
-        prepare_proposal(&self.song.open(), &self.scope, operations)
+        let session = self.song.open();
+        let drafts = validate::group(&session, &self.scope, operations)?;
+        prepare_proposal(&session, &self.scope, drafts)
+    }
+
+    pub fn propose_mix(&self, operations: Vec<MixOp>) -> Result<EditProposal, EditError> {
+        let session = self.song.open();
+        let drafts = mix::group(&session, &self.scope, operations)?;
+        prepare_proposal(&session, &self.scope, drafts)
     }
 }
 
@@ -406,13 +425,24 @@ impl Approval {
 
 #[derive(Debug)]
 pub struct ApprovedDelta {
-    midi: MidiDelta,
+    delta: Delta,
     record: Arc<ApprovalRecord>,
 }
 
 impl ApprovedDelta {
-    pub const fn midi(&self) -> &MidiDelta {
-        &self.midi
+    /// `None` if the approval is about the mix.
+    pub const fn midi(&self) -> Option<&MidiDelta> {
+        match &self.delta {
+            Delta::Midi(delta) => Some(delta),
+            Delta::Mix(_) => None,
+        }
+    }
+    /// The edits of the mix, in the order they were made. Empty for MIDI.
+    pub fn edits(&self) -> &[Edit] {
+        match &self.delta {
+            Delta::Midi(_) => &[],
+            Delta::Mix(edits) => edits,
+        }
     }
     pub fn record(&self) -> &ApprovalRecord {
         &self.record
@@ -441,6 +471,31 @@ impl EditProposal {
         &self.0.groups
     }
 
+    /// Whether this changes the mix rather than MIDI. It is never both.
+    pub fn is_mix(&self) -> bool {
+        self.groups().iter().any(|group| group.draft.is_mix())
+    }
+
+    /// The channels that have to be heard for `changes` to be judged by ear. A change of a group
+    /// or of Master also affects what plays into it, but that may well be muted.
+    pub fn targets<'a>(
+        &self,
+        changes: impl IntoIterator<Item = &'a MusicChange>,
+    ) -> BTreeSet<ChannelId> {
+        let mix = self.is_mix();
+        let mut targets = BTreeSet::new();
+        for change in changes {
+            match change.key() {
+                MusicChangeKey::Tempo => {}
+                MusicChangeKey::Channel(id, _) if mix => {
+                    targets.insert(id);
+                }
+                _ => targets.extend(change.affected_tracks()),
+            }
+        }
+        targets
+    }
+
     pub fn matches_checkpoint(&self, checkpoint: &versions::Checkpoint) -> bool {
         matches_checkpoint(self.base(), self.scope(), checkpoint)
     }
@@ -451,7 +506,7 @@ impl EditProposal {
         let mut candidate = self.base().open();
         if !selected.is_empty() {
             let built = validate::build(&candidate, self.scope(), &selected)?;
-            candidate.write_midi(&built.delta, true);
+            candidate.write_proposed(&built.delta, true);
         }
         Ok(candidate)
     }
@@ -468,7 +523,7 @@ impl EditProposal {
             return Ok((candidate, Vec::new()));
         }
         let built = validate::build(&candidate, self.scope(), &selected)?;
-        candidate.write_midi(&built.delta, true);
+        candidate.write_proposed(&built.delta, true);
         let rows = refresh_rows(
             self.base(),
             &candidate,
@@ -599,11 +654,12 @@ impl EditProposal {
             if !groups.is_empty() {
                 let refreshed = combined.and_then(|built| {
                     let mut candidate = base.open();
-                    candidate.write_midi(&built.delta, true);
-                    refresh_rows(&base, &candidate, &built, &groups)
+                    candidate.write_proposed(&built.delta, true);
+                    let rows = refresh_rows(&base, &candidate, &built, &groups)?;
+                    Ok((candidate, rows))
                 });
                 match refreshed {
-                    Ok(rows) => {
+                    Ok((candidate, rows)) => {
                         let mut by_group = BTreeMap::<_, Vec<_>>::new();
                         for row in rows {
                             by_group.entry(row.id.group).or_default().push(row);
@@ -613,6 +669,7 @@ impl EditProposal {
                                 .remove(&group.id)
                                 .expect("existing group has rows")
                                 .into();
+                            group.edits = mix::edits(&base, &candidate, &group.draft);
                         }
                     }
                     Err(reason) => {
@@ -657,6 +714,9 @@ impl EditProposal {
 
 impl ProposalGroup {
     fn conflicts(&self, scope: &EditScope, change: &MusicChange) -> bool {
+        if let Some(conflict) = self.draft.mix_conflict(change.key()) {
+            return conflict;
+        }
         let sides = change.before().into_iter().chain(change.after());
         let track_related = self
             .rows
@@ -759,7 +819,8 @@ impl Session {
         if !scope.provisional_clips.is_empty() {
             return Err(EditError::ProposalPermission);
         }
-        prepare_proposal(self, scope, edit.into_proposal_operations(self)?)
+        let drafts = validate::group(self, scope, edit.into_proposal_operations(self)?)?;
+        prepare_proposal(self, scope, drafts)
     }
 
     /// Session-bound variant for preparing an audition once the host has checked the live revision.
@@ -800,28 +861,43 @@ impl Session {
         let built = validate::build(self, proposal.scope(), &selected)?;
         let base = self.song_snapshot();
         let mut candidate = base.open();
-        candidate.write_midi(&built.delta, true);
+        candidate.write_proposed(&built.delta, true);
         let changes = music::compare(&base, &candidate.song_snapshot());
         if changes.is_empty() {
             return Err(EditError::Unavailable);
         }
-        if changes
-            .iter()
-            .filter(|change| change.key() != MusicChangeKey::Tempo)
-            .flat_map(MusicChange::affected_tracks)
-            .any(|track| !candidate.is_audible(track))
+        if proposal
+            .targets(&changes)
+            .into_iter()
+            .any(|channel| !candidate.is_audible(channel))
         {
             return Err(EditError::ProposalPermission);
         }
-        let record = ApprovalRecord::new(approval, &changes)?;
+        let record = if proposal.is_mix() {
+            let edits = selected
+                .iter()
+                .flat_map(|(_, draft)| mix::edits(&base, &candidate, draft).to_vec())
+                .collect::<Vec<_>>();
+            ApprovalRecord::for_mix(approval, &edits)?
+        } else {
+            ApprovalRecord::new(approval, &changes)?
+        };
         Ok(ApprovedDelta {
-            midi: built.delta,
+            delta: built.delta,
             record: Arc::new(record),
         })
     }
 
+    fn write_proposed(&mut self, delta: &Delta, forward: bool) {
+        match delta {
+            Delta::Midi(delta) => self.write_midi(delta, forward),
+            Delta::Mix(edits) if forward => edits.iter().for_each(|edit| self.write(edit, true)),
+            Delta::Mix(edits) => edits.iter().rev().for_each(|edit| self.write(edit, false)),
+        }
+    }
+
     pub(super) fn write_approved(&mut self, delta: &ApprovedDelta, forward: bool) {
-        self.write_midi(&delta.midi, forward);
+        self.write_proposed(&delta.delta, forward);
         let approvals = Arc::make_mut(&mut self.approvals);
         if forward {
             approvals.push(delta.record.clone());
@@ -909,9 +985,8 @@ fn refresh_rows<'a>(
 fn prepare_proposal(
     session: &Session,
     scope: &EditScope,
-    operations: Vec<MidiOp>,
+    drafts: Vec<Draft>,
 ) -> Result<EditProposal, EditError> {
-    let drafts = validate::group(session, scope, operations)?;
     let selected: Vec<_> = drafts
         .iter()
         .zip(1..)
@@ -920,7 +995,7 @@ fn prepare_proposal(
     let built = validate::build(session, scope, &selected)?;
     let base = session.song_snapshot();
     let mut candidate = base.open();
-    candidate.write_midi(&built.delta, true);
+    candidate.write_proposed(&built.delta, true);
     let mut rows = BTreeMap::<GroupId, Vec<_>>::new();
     for change in music::compare(&base, &candidate.song_snapshot()) {
         let group = built.group_for(&change).ok_or(EditError::ProposalBounds)?;
@@ -937,10 +1012,12 @@ fn prepare_proposal(
         .zip(1..)
         .filter_map(|(draft, ix)| {
             let id = GroupId(ix);
+            let rows = rows.remove(&id)?.into();
             Some(ProposalGroup {
                 id,
+                edits: mix::edits(&base, &candidate, &draft),
                 draft,
-                rows: rows.remove(&id)?.into(),
+                rows,
             })
         })
         .collect();

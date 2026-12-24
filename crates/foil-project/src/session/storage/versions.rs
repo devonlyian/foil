@@ -736,6 +736,12 @@ impl VersionWire {
         })
     }
 
+    pub(super) fn has_mix_approvals(&self) -> bool {
+        self.objects
+            .values()
+            .any(|object| matches!(object, Object::Approval(record) if record.has_mix()))
+    }
+
     pub(super) fn has_recordings(&self) -> bool {
         self.objects.values().any(
             |object| matches!(object, Object::Take(entry) if entry.kind == TakeKindEntry::Recorded),

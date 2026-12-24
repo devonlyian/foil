@@ -4,9 +4,10 @@ pub mod music;
 pub mod proposal {
     pub use crate::session::proposal::{
         Approval, ApprovalAuthor, ApprovalRecord, ApprovedChange, ApprovedDelta, ApprovedValue,
-        EditProposal, EditProposalBase, EditProposalFollowUp, EditScope, GroupId, GroupStatus,
-        ProposalBranchError, ProposalGroup, ProposalOperation, ProposalRow, ProposalRowId,
-        RequestScope, Revalidation, last_onset_notes,
+        EditProposal, EditProposalBase, EditProposalFollowUp, EditScope, EqBandEdit, GroupId,
+        GroupStatus, LevelControl, MixEdit, MixOp, ProposalBranchError, ProposalGroup,
+        ProposalOperation, ProposalRow, ProposalRowId, RequestScope, Revalidation,
+        last_onset_notes,
     };
 }
 

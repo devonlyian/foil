@@ -4,7 +4,7 @@ use super::{
 };
 
 const MAX_EVENTS: usize = 4096;
-const MAX_OPERATIONS: usize = 1024;
+pub(super) const MAX_OPERATIONS: usize = 1024;
 type Lane = (u8, u8);
 type Lanes = BTreeMap<Lane, BTreeMap<u64, u8>>;
 
@@ -23,6 +23,16 @@ pub(super) enum Draft {
         clip: ClipId,
         changes: Vec<MidiChange>,
     },
+    /// The value as it is stored.
+    Level { param: Param, value: f32 },
+    Equalizer {
+        channel: ChannelId,
+        device: Uuid,
+        /// Whether the proposal adds the device.
+        inserted: bool,
+        /// Each with its place, counted from 0, and its values as they are stored.
+        bands: Vec<(usize, mix::EqBandEdit)>,
+    },
 }
 
 impl Draft {
@@ -39,7 +49,7 @@ impl Draft {
             Self::Instrument { clip, .. } | Self::Clip { clip, .. } => {
                 Some(clip.start_pulse..clip.start_pulse + clip.length_pulses)
             }
-            Self::Patch { .. } => None,
+            Self::Patch { .. } | Self::Level { .. } | Self::Equalizer { .. } => None,
         }
     }
 
@@ -61,7 +71,7 @@ fn target(change: MidiChange) -> Option<EventId> {
     }
 }
 
-fn permission(scope: &EditScope, op: ProposalOperation) -> Result<(), EditError> {
+pub(super) fn permission(scope: &EditScope, op: ProposalOperation) -> Result<(), EditError> {
     if scope.allowed.contains(&op) {
         Ok(())
     } else {
@@ -342,23 +352,40 @@ fn find(root: &mut [usize], mut ix: usize) -> usize {
     ix
 }
 
+/// What the chosen groups write. A proposal is never both.
+#[derive(Debug)]
+pub(super) enum Delta {
+    Midi(Box<MidiDelta>),
+    /// In the order they were made. Undoing them takes the reverse order.
+    Mix(Arc<[Edit]>),
+}
+
 pub(super) struct Built {
-    pub(super) delta: MidiDelta,
-    owners: Owners,
+    pub(super) delta: Delta,
+    pub(super) owners: Owners,
 }
 
 #[derive(Default)]
-struct Owners {
+pub(super) struct Owners {
     tempo: Option<GroupId>,
     tracks: BTreeMap<ChannelId, GroupId>,
     clips: BTreeMap<ClipId, GroupId>,
     events: BTreeMap<EventId, GroupId>,
+    pub(super) levels: BTreeMap<Param, GroupId>,
+    pub(super) equalizers: BTreeMap<ChannelId, GroupId>,
 }
 
 impl Built {
     pub(super) fn group_for(&self, change: &MusicChange) -> Option<GroupId> {
         match change.key() {
             MusicChangeKey::Tempo => self.owners.tempo,
+            MusicChangeKey::Channel(_, ChannelProperty::Value(param)) => {
+                self.owners.levels.get(&param).copied()
+            }
+            MusicChangeKey::Channel(
+                id,
+                ChannelProperty::Inserts | ChannelProperty::InsertState(_),
+            ) => self.owners.equalizers.get(&id).copied(),
             MusicChangeKey::Channel(id, _) => self.owners.tracks.get(&id).copied(),
             MusicChangeKey::Clip(id, _) => self.owners.clips.get(&id).copied(),
             MusicChangeKey::Note(id, _) | MusicChangeKey::Cc(id, _) => {
@@ -376,6 +403,9 @@ pub(super) fn build(
     scope: &EditScope,
     groups: &[(GroupId, &Draft)],
 ) -> Result<Built, EditError> {
+    if groups.first().is_some_and(|(_, draft)| draft.is_mix()) {
+        return mix::build(session, scope, groups);
+    }
     let mut owners = Owners::default();
     let mut patches = TaggedPatches::new();
     let mut operations = Vec::new();
@@ -417,6 +447,7 @@ pub(super) fn build(
                     .extend(changes.iter().map(|&change| (group, change)));
                 continue;
             }
+            Draft::Level { .. } | Draft::Equalizer { .. } => return Err(EditError::Invalid),
         };
         owners
             .clips
@@ -511,7 +542,10 @@ pub(super) fn build(
     {
         return Err(EditError::ProposalBounds);
     }
-    Ok(Built { delta, owners })
+    Ok(Built {
+        delta: Delta::Midi(Box::new(delta)),
+        owners,
+    })
 }
 
 fn lanes(phrase: &MidiPhrase) -> Lanes {

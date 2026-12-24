@@ -26,13 +26,14 @@ pub const EXTENSION: &str = "foil";
 pub const RECOVERY_EXTENSION: &str = "foil-recovery";
 pub const MEDIA_DIR: &str = "media";
 const FORMAT: &str = "foil-project";
-const FORMAT_VERSION: u32 = 19;
+const FORMAT_VERSION: u32 = 20;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const RECORDINGS_DIR: &str = "recordings";
 
 mod fx;
 mod versions;
+pub use fx::ChannelRef;
 use fx::{EncodedState, FxWire};
 use versions::{CapturedVersions, VersionWire};
 
@@ -1663,6 +1664,21 @@ impl ProjectWire {
         {
             return Err(StorageError::Invalid(
                 "legacy project contains groups or sidechains",
+            ));
+        }
+        if self.format_version < 20
+            && (self
+                .approvals
+                .iter()
+                .flatten()
+                .any(super::proposal::ApprovalRecord::has_mix)
+                || self
+                    .versions
+                    .as_ref()
+                    .is_some_and(VersionWire::has_mix_approvals))
+        {
+            return Err(StorageError::Invalid(
+                "legacy project contains mix approvals",
             ));
         }
         if self.format_version == 1 {

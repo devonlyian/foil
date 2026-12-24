@@ -39,7 +39,7 @@ You can write and record a song, branch it into alternative versions, ask an AI 
 - Shift-click **S** to make a channel solo safe: it stays open while others are soloed. FX returns start that way.
 - Let another channel trigger the compressor, the gate, the EQ’s dynamic bands or an external effect that has a sidechain input. A muted track still triggers it.
 - Playback and export line up channels delayed by effects and plug-ins.
-- **Analysis:** measure the whole song or the loop in one pass, for the mix and every channel you hear. It shows loudness, true peak, dynamics, stereo width and frequency balance, and takes you to the loudest passage or to a peak.
+- **Analysis:** measure the whole song or the loop in one pass, for the mix and every channel you hear. It shows loudness, true peak, dynamics, stereo width and frequency balance, and takes you to the loudest passage or to a peak. It also estimates how much of a channel the others cover, by which channel and where.
 
 ### Versions and comparison
 

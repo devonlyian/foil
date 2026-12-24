@@ -98,6 +98,13 @@ catalog! { "assistant":
     pub const INVALID_PROPOSAL =
         "The proposal did not pass validation. The working copy was not changed.",
         "제안이 검증을 통과하지 못했습니다. 작업본은 변경되지 않았습니다.";
+    pub const REMEASURED = "Measured before → after", "측정값 전 → 후";
+    const REMEASURING = "Measuring the proposal… {percent}%", "제안을 재는 중… {percent}%";
+    pub const REMEASURE_FAILED = "Could not measure the proposal.", "제안을 재지 못했습니다.";
+    pub const NO_DIFFERENCE =
+        "No measurable difference in this range.",
+        "이 구간에서 잴 수 있는 차이가 없습니다.";
+    pub const MASKED_ESTIMATE = "Masked (estimate)", "가려짐(추정)";
     pub const WHOLE_SONG =
         "Gain, pan and EQ apply to the whole song.",
         "게인, 팬, EQ는 곡 전체에 적용됩니다.";
@@ -286,15 +293,24 @@ pub fn tool(value: ToolName) -> Message {
     }
 }
 
-/// One value that a proposal changes in the mix, as `Vocal · Gain 0.0 dB → −2.0 dB`.
-pub fn mix_edit(locale: Locale, channels: &[Channel], edit: &MixEdit) -> String {
-    let name = |id| match id {
+pub fn remeasuring(locale: Locale, done_frames: u64, total_frames: u64) -> String {
+    let percent = done_frames * 100 / total_frames.max(1);
+    sentence!(locale, REMEASURING, percent)
+}
+
+pub fn channel_name(locale: Locale, channels: &[Channel], id: ChannelId) -> &str {
+    match id {
         ChannelId::Master => super::mixer::MASTER.in_locale(locale),
         _ => channels
             .iter()
             .find(|channel| channel.id() == id)
             .map_or("", Channel::name),
-    };
+    }
+}
+
+/// One value that a proposal changes in the mix, as `Vocal · Gain 0.0 dB → −2.0 dB`.
+pub fn mix_edit(locale: Locale, channels: &[Channel], edit: &MixEdit) -> String {
+    let name = |id| channel_name(locale, channels, id);
     match *edit {
         MixEdit::Level {
             param,

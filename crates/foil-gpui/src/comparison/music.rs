@@ -1341,6 +1341,7 @@ impl FoilApp {
             "A / B".to_owned()
         };
         column()
+            .key_context(CONTEXT)
             .flex_1()
             .min_h_0()
             .min_w_0()

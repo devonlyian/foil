@@ -1,3 +1,5 @@
+mod remeasure;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -13,12 +15,16 @@ use foil_project::{
         MusicChangeKey, MusicRange, MusicValue,
     },
     review::proposal::{EditProposal, GroupId, GroupStatus, ProposalBranchError, ProposalGroup},
-    session::{ChannelId, Command, Session, versions::CheckpointId},
+    session::{
+        ChannelId, Command, Session,
+        versions::{CheckpointId, SongSnapshot},
+    },
     time::Time,
 };
 use gpui_kit::{Context, SharedString, Window};
 
-use super::{Authority, Publishing, Route, proposal_error, tools_ids};
+use self::remeasure::Remeasured;
+use super::{Authority, Publishing, Route, host::MixContext, proposal_error, tools_ids};
 use crate::{
     arrange::FoilApp,
     comparison::ComparisonInput,
@@ -43,9 +49,14 @@ pub(super) struct PendingReview {
     row_groups: BTreeMap<MusicChangeKey, GroupId>,
     preview_generation: u64,
     preview: Option<Preview>,
+    /// What the request measured. `None` if it was not about the mix.
+    mix: Option<MixContext>,
+    remeasured: Remeasured,
 }
 
 struct Preview {
+    /// B, with the checked changes.
+    song: SongSnapshot,
     audible: bool,
     master_muted: bool,
     tracks: BTreeSet<ChannelId>,
@@ -76,6 +87,7 @@ impl PendingReview {
         route: Route,
         checkpoint: CheckpointId,
         explanation: SharedString,
+        mix: Option<MixContext>,
     ) -> Self {
         let groups: BTreeSet<_> = proposal.groups().iter().map(|group| group.id()).collect();
         let mut state = Self {
@@ -95,6 +107,8 @@ impl PendingReview {
             row_groups: BTreeMap::new(),
             preview_generation: 0,
             preview: None,
+            mix,
+            remeasured: Remeasured::default(),
         };
         state.rebuild_rows();
         state
@@ -284,6 +298,7 @@ impl PendingReview {
         );
         key.checked = checked_rows;
         self.preview = Some(Preview {
+            song: b.clone(),
             audible,
             master_muted,
             tracks,
@@ -323,7 +338,10 @@ impl FoilApp {
             .and_then(|audio| audio.engine.as_ref())
             .map_or(48_000, |audio| audio.audition_rate().rate_hz);
         match review.comparison(&self.session, rate) {
-            Ok(input) => self.set_music_comparison(input, cx),
+            Ok(input) => {
+                self.set_music_comparison(input, cx);
+                self.remeasure_proposal(cx);
+            }
             Err(notice) => {
                 review.preview = None;
                 self.invalidate_music_comparison(cx);
@@ -466,6 +484,7 @@ impl FoilApp {
                 if let Some(proposal) = remaining.into_proposal() {
                     review.revalidation_base = proposal.clone();
                     review.proposal = proposal;
+                    review.remeasured = Remeasured::default();
                 }
                 if review.available.is_empty() {
                     self.assistant.notice =
@@ -508,6 +527,7 @@ impl FoilApp {
                     .collect();
                 if let Some(proposal) = result.into_proposal() {
                     review.proposal = proposal;
+                    review.remeasured = Remeasured::default();
                 }
                 review.preview = None;
                 review.rebuild_rows();

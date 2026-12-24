@@ -6,7 +6,7 @@ Keep one reversible outcome per PR (usually 50–1,000 changed lines). Use nativ
 
 Colocate code and tests in the nearest feature under `crates/foil-*/src`. [Dependency policy](docs/architecture.md) applies through helpers and build dependencies.
 `foil-project` (commands, permissions, history), `foil-dsp` (signal) and `foil-registry` (catalog) are leaves. Audio owns devices, routing and host IPC; AI owns model orchestration. Neither may depend on the other or the shells.
-`foil-gpui` (desktop) and `foil-cli` (headless) never import each other. Before GPUI work read [Foil GPUI rules](.agents/rules/foil-gpui.md) and `gpui-kit` Coding Guides. For UI also read `gpui-kit-design-guides` and [Foil design](.stitch/DESIGN.md).
+`foil-gpui` (desktop) and `foil-cli` (headless) never import each other. Before GPUI work read [Foil GPUI rules](.agents/rules/foil-gpui.md) and `gpui-kit` Coding Guides. For UI also read `gpui-kit-design-guides` and [Foil design](docs/design.md).
 Use the checked-out source, tests and Cargo.lock, not [roadmap requirements](docs/prd.md), as API evidence. Comment only non-obvious constraints. Keep procedures out of this file.
 Do not `unwrap`/`expect` recoverable errors. Propagate with `?` or expose the failure and recovery in UI/CLI; never claim a failed save or incomplete render succeeded.
 Parse and bound external data once at entry, then trust typed values. Use explicit units, tempo map and sample rate. Surface failures, preserve inputs and last valid results; never silently discard errors.

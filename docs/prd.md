@@ -269,7 +269,7 @@ Users can turn frequent edits into commands or install tools and themes made by 
 
 ### 8.4. Visual standards and responsive behavior
 
-Follow the tokens and density of the [Foil design system](../.stitch/DESIGN.md). Its Layout Principles and Window Sizes sections provide guidance for Live and shared controls. For overall window layout and workspaces, §3 and §8 of this document take precedence. Recording belongs to Arrange. Voice chat is a scene in Live.
+Follow the tokens and density of the [Foil design system](design.md). Its Layout Principles and Window Sizes sections provide guidance for Live and shared controls. For overall window layout and workspaces, §3 and §8 of this document take precedence. Recording belongs to Arrange. Voice chat is a scene in Live.
 
 - On neutral surfaces, use differences in brightness between bars and beats, lane boundaries and the contrast of waveforms and notes to communicate song structure. Limit track colors to header markers and associated clips and show track names alongside them. Distinguish AI change markers from track colors and channel selection.
 - Built-in themes use neutral backgrounds and panels, one blue accent and signal colors reserved for meters and status. Use product spacing tokens based on 4, 8, 16, 24 and 48. Use Plus Jakarta Sans for titles, Geist for body text, Wanted Sans for Korean and JetBrains Mono for numbers. Supply language-specific fallback fonts for missing glyphs. Keep Korean words together and align numbers using fixed-width digits.

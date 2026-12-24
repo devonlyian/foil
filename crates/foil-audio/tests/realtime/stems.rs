@@ -2,19 +2,19 @@
 
 use std::{collections::BTreeSet, f32::consts::TAU, fs::File, path::Path};
 
-use foil_audio::{probe_wav, ExportDepth, ExportError, ExportJob, ExportRange, ExportSettings};
+use foil_audio::{ExportDepth, ExportError, ExportJob, ExportRange, ExportSettings, probe_wav};
 use foil_dsp::wav::{RecordingWriter, WavReader};
 use foil_project::{
     session::{
-        effects::BuiltInEffect, routing::RoutingOp, ChannelId, Command, ImportBatch, Param,
-        Placement, Session,
+        ChannelId, Command, ImportBatch, Param, Placement, Session, effects::BuiltInEffect,
+        routing::RoutingOp,
     },
     time::Time,
 };
 
-use super::effects::{compress, set, FREQUENCY, GAIN, PHASE, Q, RELEASE, STATE, THRESHOLD};
-use super::groups::{group, impulse, insert, route, tracks, IMPULSE};
-use super::{time, RATE};
+use super::effects::{FREQUENCY, GAIN, PHASE, Q, RELEASE, STATE, THRESHOLD, compress, set};
+use super::groups::{IMPULSE, group, impulse, insert, route, tracks};
+use super::{RATE, time};
 
 const FRAMES: usize = 48_000;
 /// -90 dBFS.

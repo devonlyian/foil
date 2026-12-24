@@ -72,23 +72,18 @@ struct Point {
     tilt_db: f32,
 }
 
-/// Hann-windowed FFT of the latest samples with a falling display.
-///
-/// A full-scale sine at 1 kHz in both channels reads 0 dB; the display rises by
-/// 4.5 dB per octave around that frequency. Everything is allocated by [`Self::new`].
-pub struct Spectrum {
+/// Hann-windowed power spectrum of a stereo signal. Everything is allocated by [`Self::new`].
+pub(crate) struct PowerSpectrum {
     fft: Arc<dyn Fft<f32>>,
     window: Box<[f32]>,
     buffer: Box<[Complex32]>,
     scratch: Box<[Complex32]>,
     /// Mean of the two channels' squared peak amplitudes, bins `0..=len / 2`.
     power: Box<[f32]>,
-    points: Box<[Point; POINTS]>,
-    levels: Box<[f32; POINTS]>,
 }
 
-impl Spectrum {
-    pub fn new(rate_hz: u32) -> Self {
+impl PowerSpectrum {
+    pub(crate) fn new(rate_hz: u32) -> Self {
         let len: usize = if rate_hz >= 88_200 { 16_384 } else { 8_192 };
         let fft = FftPlanner::new().plan_fft_forward(len);
         let window = (0..len)
@@ -98,7 +93,62 @@ impl Spectrum {
             })
             .collect();
         let scratch = vec![Complex32::default(); fft.get_inplace_scratch_len()].into_boxed_slice();
+        Self {
+            fft,
+            window,
+            buffer: vec![Complex32::default(); len].into_boxed_slice(),
+            scratch,
+            power: vec![0.0; len / 2 + 1].into_boxed_slice(),
+        }
+    }
 
+    pub(crate) fn window_frames(&self) -> usize {
+        self.window.len()
+    }
+
+    /// Bins `0..=window_frames() / 2` of the last [`Self::window_frames`] frames of `samples`,
+    /// treating missing earlier frames as silence. A full-scale sine in both channels is 1.
+    pub(crate) fn measure(&mut self, samples: &[[f32; 2]]) -> &[f32] {
+        let len = self.buffer.len();
+        let samples = &samples[samples.len().saturating_sub(len)..];
+        let (silent, filled) = self.buffer.split_at_mut(len - samples.len());
+        silent.fill(Complex32::default());
+        // Left and right share one complex transform as real and imaginary parts.
+        for ((value, &[left, right]), &gain) in filled
+            .iter_mut()
+            .zip(samples)
+            .zip(&self.window[silent.len()..])
+        {
+            *value = Complex32::new(left * gain, right * gain);
+        }
+        self.fft
+            .process_with_scratch(&mut self.buffer, &mut self.scratch);
+
+        // Bins k and len - k together hold both channels' power. The Hann
+        // window sums to len / 2, so a sine of amplitude A peaks at A * len / 4.
+        let scale = 4.0 / (len as f32 * len as f32);
+        for (bin, power) in self.power.iter_mut().enumerate() {
+            let mirror = (len - bin) % len;
+            *power = (self.buffer[bin].norm_sqr() + self.buffer[mirror].norm_sqr()) * scale;
+        }
+        &self.power
+    }
+}
+
+/// Spectrum of the latest samples with a falling display.
+///
+/// A full-scale sine at 1 kHz in both channels reads 0 dB; the display rises by
+/// 4.5 dB per octave around that frequency. Everything is allocated by [`Self::new`].
+pub struct Spectrum {
+    spectrum: PowerSpectrum,
+    points: Box<[Point; POINTS]>,
+    levels: Box<[f32; POINTS]>,
+}
+
+impl Spectrum {
+    pub fn new(rate_hz: u32) -> Self {
+        let spectrum = PowerSpectrum::new(rate_hz);
+        let len = spectrum.window_frames();
         let nyquist = f64::from(rate_hz) / 2.0;
         let bin_hz = f64::from(rate_hz) / len as f64;
         let half_step = (HIGH_HZ / LOW_HZ).powf(0.5 / (POINTS - 1) as f64);
@@ -125,11 +175,7 @@ impl Spectrum {
         }));
 
         Self {
-            fft,
-            window,
-            buffer: vec![Complex32::default(); len].into_boxed_slice(),
-            scratch,
-            power: vec![0.0; len / 2 + 1].into_boxed_slice(),
+            spectrum,
             points,
             levels: Box::new([FLOOR_DB; POINTS]),
         }
@@ -137,24 +183,25 @@ impl Spectrum {
 
     /// Frames in one analysis window.
     pub fn window_frames(&self) -> usize {
-        self.window.len()
+        self.spectrum.window_frames()
     }
 
     /// Analyzes the last [`Self::window_frames`] frames of `samples`, treating
     /// missing earlier frames as silence, and returns [`POINTS`] levels in dB.
     /// A level rises immediately and falls by 24 dB per second of `elapsed`.
     pub fn update(&mut self, samples: &[[f32; 2]], elapsed: Duration) -> &[f32] {
-        self.transform(samples);
+        self.spectrum.measure(samples);
         self.sharpen_peaks();
+        let power = &self.spectrum.power;
 
         let fall = FALL_DB_PER_SECOND * elapsed.as_secs_f32();
         for (level, point) in self.levels.iter_mut().zip(self.points.iter()) {
             let power = match point.source {
                 Source::Loudest { first, last } => {
-                    self.power[first..=last].iter().copied().fold(0.0, f32::max)
+                    power[first..=last].iter().copied().fold(0.0, f32::max)
                 }
                 Source::Between { bin, fraction } => {
-                    self.power[bin] + (self.power[bin + 1] - self.power[bin]) * fraction
+                    power[bin] + (power[bin + 1] - power[bin]) * fraction
                 }
                 Source::AboveNyquist => 0.0,
             };
@@ -165,41 +212,17 @@ impl Spectrum {
         self.levels.as_slice()
     }
 
-    fn transform(&mut self, samples: &[[f32; 2]]) {
-        let len = self.buffer.len();
-        let samples = &samples[samples.len().saturating_sub(len)..];
-        let (silent, filled) = self.buffer.split_at_mut(len - samples.len());
-        silent.fill(Complex32::default());
-        // Left and right share one complex transform as real and imaginary parts.
-        for ((value, &[left, right]), &gain) in filled
-            .iter_mut()
-            .zip(samples)
-            .zip(&self.window[silent.len()..])
-        {
-            *value = Complex32::new(left * gain, right * gain);
-        }
-        self.fft
-            .process_with_scratch(&mut self.buffer, &mut self.scratch);
-
-        // Bins k and len - k together hold both channels' power. The Hann
-        // window sums to len / 2, so a sine of amplitude A peaks at A * len / 4.
-        let scale = 4.0 / (len as f32 * len as f32);
-        for (bin, power) in self.power.iter_mut().enumerate() {
-            let mirror = (len - bin) % len;
-            *power = (self.buffer[bin].norm_sqr() + self.buffer[mirror].norm_sqr()) * scale;
-        }
-    }
-
     /// A tone between two bins reads up to 1.4 dB low with a Hann window. A
     /// parabola through the logarithm of each local maximum restores its height.
     fn sharpen_peaks(&mut self) {
-        let mut below = self.power[0];
-        for bin in 1..self.power.len() - 1 {
-            let (peak, above) = (self.power[bin], self.power[bin + 1]);
+        let power = &mut self.spectrum.power;
+        let mut below = power[0];
+        for bin in 1..power.len() - 1 {
+            let (peak, above) = (power[bin], power[bin + 1]);
             if peak > below && peak >= above && below > 0.0 && above > 0.0 {
                 let (a, b, c) = (below.ln(), peak.ln(), above.ln());
                 let offset = 0.5 * (a - c) / (a - 2.0 * b + c);
-                self.power[bin] = (b - 0.25 * (a - c) * offset).exp();
+                power[bin] = (b - 0.25 * (a - c) * offset).exp();
             }
             below = peak;
         }

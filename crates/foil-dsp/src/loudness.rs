@@ -67,6 +67,20 @@ impl LoudnessMeter {
         Ok(())
     }
 
+    /// K-weighted mean energy of the last 100 ms. Silence is zero.
+    pub(crate) fn recent_energy(&self) -> Result<f64, LoudnessError> {
+        let lufs = self.meter.loudness_window(100)?;
+        Ok(10.0f64.powf((lufs + 0.691) / 10.0))
+    }
+
+    /// The higher true peak of the two channels within the last `add_frames`, linear.
+    pub(crate) fn recent_true_peak(&self) -> Result<f64, LoudnessError> {
+        Ok(self
+            .meter
+            .prev_true_peak(0)?
+            .max(self.meter.prev_true_peak(1)?))
+    }
+
     pub fn finish(mut self) -> Result<LoudnessMeasurement, LoudnessError> {
         let integrated_lufs = if self.remaining_gate_frames == 0 {
             let lufs = self.meter.loudness_global()?;

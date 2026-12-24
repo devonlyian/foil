@@ -31,6 +31,8 @@ use crate::{
     tests::open_mode,
 };
 
+mod external;
+
 const SHORT: Duration = Duration::from_secs(2);
 const AGENT: usize = foil_ai::tools::PermissionMode::Agent as usize;
 
@@ -892,6 +894,22 @@ async fn assistant_rejects_a_hard_cap_without_a_verified_cost_bound(cx: &mut Tes
     });
 }
 
+/// The app may drop the connection before a late reply is written. Windows can report that
+/// as aborted rather than reset.
+#[track_caller]
+fn assert_sent_or_closed(sent: std::io::Result<()>) {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+    if let Err(error) = sent {
+        assert!(
+            matches!(
+                error.kind(),
+                BrokenPipe | ConnectionAborted | ConnectionReset
+            ),
+            "{error:?}"
+        );
+    }
+}
+
 #[gpui_kit::test]
 async fn assistant_guards_stop_and_replaced_document_against_late_replies(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -901,12 +919,7 @@ async fn assistant_guards_stop_and_replaced_document_against_late_replies(cx: &m
     prompt(cx, handle, &view, AGENT);
     let late = fixture.receive(cx, handle).await;
     act(cx, handle, |w, cx| w.click("assistant-stop", cx));
-    if let Err(error) = late.respond(proposal(note())) {
-        assert!(matches!(
-            error.kind(),
-            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
-        ));
-    }
+    assert_sent_or_closed(late.respond(proposal(note())));
     wait_for_status(cx, handle, "Request stopped").await;
     act(cx, handle, |w, cx| {
         assert!(view.read(cx).assistant.review.is_none());
@@ -919,12 +932,7 @@ async fn assistant_guards_stop_and_replaced_document_against_late_replies(cx: &m
             app.replace_session(foil_project::session::Session::empty(), None, w, cx)
         });
     });
-    if let Err(error) = late.respond(proposal(note())) {
-        assert!(matches!(
-            error.kind(),
-            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
-        ));
-    }
+    assert_sent_or_closed(late.respond(proposal(note())));
     wait_for_status(cx, handle, "Ready").await;
     cx.update(|cx| {
         let app = view.read(cx);
@@ -1120,12 +1128,7 @@ async fn assistant_disconnect_cannot_deliver_a_reply_to_another_window(cx: &mut 
             .revoke_connection_access(fixture.profile.id)
             .unwrap();
     });
-    if let Err(error) = wire.respond(proposal(note())) {
-        assert!(matches!(
-            error.kind(),
-            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
-        ));
-    }
+    assert_sent_or_closed(wire.respond(proposal(note())));
     wait_for_status(cx, handle, "Request stopped").await;
     cx.update(|cx| {
         assert!(view.read(cx).assistant.review.is_none());

@@ -3,8 +3,8 @@ use crate::session::{
     editing::{ClipEdit, Operation, Selection},
     fixtures::{NEW_TRACK, add, at, media, recording_source, source},
     media::{MediaRelink, RelinkAction},
-    midi::{MidiClipInput, NoteInput},
-    routing::{AuKey, MAX_AU_STATE_BYTES, RoutingEdit, RoutingOp},
+    midi::{CcInput, MidiClipInput, MidiOp, MidiRecordMode, MidiRecordedPass, NoteInput},
+    routing::{AuKey, MAX_PLUGIN_STATE_BYTES, PluginKey, RoutingEdit, RoutingOp},
     versions::{BranchId, CheckpointId, VersionFrom, VersionOp, VersionReason},
 };
 use tempfile::tempdir;
@@ -13,6 +13,22 @@ fn apply_route(session: &mut Session, operation: RoutingOp) {
     session
         .execute(Command::Routing(RoutingEdit::new(session, operation)))
         .unwrap();
+}
+
+fn document(session: &Session) -> serde_json::Value {
+    serde_json::to_value(session.to_project_file().unwrap()).unwrap()
+}
+
+fn open(doc: &serde_json::Value) -> Result<Session, StorageError> {
+    serde_json::from_str::<ProjectFile>(&doc.to_string())?.open(None, |_| None)
+}
+
+fn invalid_reason(doc: &serde_json::Value) -> &'static str {
+    match open(doc) {
+        Err(StorageError::Invalid(reason)) => reason,
+        Err(error) => panic!("{error}"),
+        Ok(_) => panic!("a damaged project opened"),
+    }
 }
 
 fn restore_fx_song() -> (Session, ChannelId, ChannelId, DeviceId) {
@@ -24,7 +40,14 @@ fn restore_fx_song() -> (Session, ChannelId, ChannelId, DeviceId) {
         u32::from_be_bytes(*b"dely"),
         u32::from_be_bytes(*b"appl"),
     );
-    let unit = AuState::new(key, "Echo", 65_536, Arc::from([0, 1, 255]));
+    let unit = PluginState::new(
+        PluginKey::AudioUnit {
+            component: key,
+            version: 65_536,
+        },
+        "Echo",
+        Arc::from([0, 1, 255]),
+    );
     for index in 0..2 {
         apply_route(
             &mut session,
@@ -86,6 +109,8 @@ fn fx_round_trips_in_working_songs_checkpoints_and_recovery() {
             channel: track,
             device: first,
             state: Arc::from([7, 3]),
+            own: Arc::default(),
+            version: None,
         },
     );
     let changed = session.song_snapshot();
@@ -107,11 +132,14 @@ fn fx_round_trips_in_working_songs_checkpoints_and_recovery() {
         version(&mut opened, VersionOp::Switch(second));
         assert!(changed.matches(&opened));
         assert_eq!(opened.reset_value(Param::Send(track, fx)), Some(0.));
-        assert_eq!(opened.au_state(first).unwrap().state().as_ref(), &[7, 3]);
+        assert_eq!(
+            opened.plugin_state(first).unwrap().state().as_ref(),
+            &[7, 3]
+        );
         version(&mut opened, VersionOp::Restore(base));
         assert!(original.matches(&opened));
         assert_eq!(
-            opened.au_state(first).unwrap().state().as_ref(),
+            opened.plugin_state(first).unwrap().state().as_ref(),
             &[0, 1, 255]
         );
         opened.execute(Command::Undo).unwrap();
@@ -160,9 +188,164 @@ fn legacy_v3_history_still_hashes_and_backup_preserves_original() {
     save_project(capture, SaveTarget::Existing(path.clone())).unwrap();
     assert_eq!(fs::read(&backup).unwrap(), bytes);
     let upgraded: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert_eq!(upgraded["format_version"], 4);
+    assert_eq!(upgraded["format_version"], FORMAT_VERSION);
     assert!(upgraded.get("fx").is_none());
     assert!(upgraded["versions"]["songs"].get(&digest).is_some());
+}
+
+#[test]
+fn automation_legacy_backup_and_branch_recovery() {
+    use crate::session::automation::{
+        AutomationEdit, AutomationOp, AutomationPoint, Interpolation,
+    };
+
+    let folder = tempdir().unwrap();
+    let path = folder.path().join("song.foil");
+    let backup = folder.path().join("song.foil.v4.bak");
+    let recovery = folder.path().join("recovery.foil");
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let gain = Param::Gain(session.channels()[0].id());
+    let pan = Param::Pan(instrument(&mut session, 60).0);
+    session.execute(Command::Set(gain, -3.)).unwrap();
+    session.execute(Command::Set(pan, 12.)).unwrap();
+    let original = checkpoint(&mut session, "Base");
+    let main = session.versions().active_branch();
+    let mut legacy = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
+    legacy["format_version"] = 4.into();
+    assert!(legacy["tracks"][0].get("gain_automation").is_none());
+    let bytes = serde_json::to_vec_pretty(&legacy).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let open = |file: &Path| {
+        read_project(file)
+            .unwrap()
+            .open(file.parent(), |_| None)
+            .unwrap()
+    };
+    let mut song = open(&path);
+    let branch = fork(&mut song, "Curves", original);
+    for (param, values) in [(gain, [-12., 0.]), (pan, [-100., 100.])] {
+        for (pulse, value, interpolation) in [
+            (0, values[0], Interpolation::Smooth),
+            (1920, values[1], Interpolation::Linear),
+        ] {
+            let op = AutomationOp::Insert(AutomationPoint::new(pulse, value, interpolation));
+            song.execute(Command::Automation(AutomationEdit::new(&song, param, op)))
+                .unwrap();
+        }
+    }
+    let active = checkpoint(&mut song, "Active");
+    song.execute(Command::Automation(AutomationEdit::new(
+        &song,
+        pan,
+        AutomationOp::SetEnabled(false),
+    )))
+    .unwrap();
+    let disabled = checkpoint(&mut song, "Pan off");
+    let capture = song.to_project_file().unwrap();
+    fs::write(&backup, b"keep").unwrap();
+    assert!(matches!(
+        save_project(capture.clone(), SaveTarget::Existing(path.clone())),
+        Err(StorageError::UpgradeBackupConflict(_))
+    ));
+    assert_eq!(fs::read(&backup).unwrap(), b"keep");
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    fs::remove_file(&backup).unwrap();
+    save_project(capture, SaveTarget::Existing(path.clone())).unwrap();
+    assert_eq!(fs::read(backup).unwrap(), bytes);
+    let wire: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(wire["format_version"], FORMAT_VERSION);
+    assert_eq!(
+        wire["tracks"][0]["gain_automation"]["points"][0]["interpolation"],
+        "smooth"
+    );
+    assert_eq!(wire["tracks"][1]["pan_automation"]["enabled"], false);
+    let mut reopened = open(&path);
+    version(&mut reopened, VersionOp::Switch(main));
+    assert!(reopened.envelope(gain).is_none());
+    write_recovery(
+        reopened.to_project_file().unwrap(),
+        &recovery,
+        path.parent(),
+    )
+    .unwrap();
+    let mut restored = open(&recovery);
+    version(&mut restored, VersionOp::Switch(branch));
+    for param in [gain, pan] {
+        assert_eq!(restored.value(param), song.value(param));
+        assert_eq!(restored.envelope(param), song.envelope(param));
+        for id in [active, disabled] {
+            let snapshot = restored.versions().checkpoint(id).unwrap().song();
+            assert_eq!(
+                snapshot.envelope(param),
+                song.versions()
+                    .checkpoint(id)
+                    .unwrap()
+                    .song()
+                    .envelope(param)
+            );
+        }
+    }
+}
+
+#[test]
+fn automation_invalid_wire_and_legacy_history_are_rejected() {
+    use serde_json::json;
+    let folder = tempdir().unwrap();
+    let path = folder.path().join("song.foil");
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    checkpoint(&mut session, "Base");
+    let mut wire = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
+    let point = json!({"pulse":10,"value":0.0,"interpolation":"linear"});
+    let valid = json!({"enabled":true,"points":[point]});
+    let load = |wire: &serde_json::Value| {
+        fs::write(&path, serde_json::to_vec(wire).unwrap()).unwrap();
+        read_project(&path)?.open(path.parent(), |_| None)
+    };
+    wire["format_version"] = 4.into();
+    let mut history = wire.clone();
+    let track = history["versions"]["objects"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .find(|obj| obj["kind"] == "track")
+        .unwrap();
+    track["record"]["pan_automation"] = valid.clone();
+    wire["tracks"][0]["gain_automation"] = valid.clone();
+    for legacy in [&wire, &history] {
+        assert!(matches!(
+            load(legacy),
+            Err(StorageError::Invalid(
+                "legacy project contains track automation"
+            ))
+        ));
+    }
+    wire["format_version"] = 5.into();
+    for invalid in [
+        json!(null),
+        json!({"points":[point]}),
+        json!({"enabled":true,"points":[]}),
+        json!({"enabled":null,"points":[point]}),
+        json!({"enabled":false,"points":[point,point]}),
+        json!({"enabled":true,"points":[point,{"pulse":0,"value":0,"interpolation":"linear"}]}),
+        json!({"enabled":true,"points":[point],"extra":1}),
+    ] {
+        wire["tracks"][0]["gain_automation"] = invalid;
+        assert!(load(&wire).is_err());
+    }
+    for (key, value) in [
+        ("pulse", json!(u64::MAX)),
+        ("value", json!(7)),
+        ("interpolation", json!("hold")),
+        ("value", json!(null)),
+        ("extra", json!(1)),
+    ] {
+        let mut invalid = valid.clone();
+        invalid["points"][0][key] = value;
+        wire["tracks"][0]["gain_automation"] = invalid;
+        assert!(load(&wire).is_err());
+    }
 }
 
 #[test]
@@ -200,7 +383,7 @@ fn fx_wire_refuses_invalid_links_states_ids_and_legacy_tags() {
 
     let mut oversized = doc.clone();
     oversized["fx"]["inserts"][0]["state_base64"] =
-        Value::String("A".repeat(MAX_AU_STATE_BYTES.div_ceil(3) * 4));
+        Value::String("A".repeat(MAX_PLUGIN_STATE_BYTES.div_ceil(3) * 4));
     rejected(oversized);
 
     let mut duplicate = doc;
@@ -241,6 +424,369 @@ fn fx_wire_refuses_invalid_links_states_ids_and_legacy_tags() {
     rejected(wrong_hash);
     history_only["format_version"] = 3.into();
     rejected(history_only);
+}
+
+fn au_patch() -> PluginState {
+    let key = AuKey::new(
+        u32::from_be_bytes(*b"aumu"),
+        u32::from_be_bytes(*b"test"),
+        u32::from_be_bytes(*b"foil"),
+    );
+    PluginState::new(
+        PluginKey::AudioUnit {
+            component: key,
+            version: 65_537,
+        },
+        "Test Synth",
+        Arc::from([0, 1, 255]),
+    )
+}
+
+fn synth_track(session: &mut Session, unit: PluginState) -> (ChannelId, DeviceId) {
+    let clip = MidiClipInput::new(
+        "Performance",
+        0,
+        960,
+        vec![NoteInput::new(0, 60, 0, 960, 90)],
+        vec![CcInput::new(0, 64, 240, 127)],
+    );
+    let edit = MidiEdit::new_plugin_track(session, unit, clip);
+    session.execute(Command::Midi(edit)).unwrap();
+    let channel = session.clips().last().unwrap().channel();
+    let device = session
+        .channel(channel)
+        .unwrap()
+        .instrument_device()
+        .unwrap();
+    (channel, device)
+}
+
+fn synth_take(session: &mut Session, track: ChannelId) {
+    let pass = MidiRecordedPass::new(
+        0,
+        960,
+        vec![NoteInput::new(0, 67, 0, 480, 100)],
+        vec![CcInput::new(0, 64, 0, 80)],
+    )
+    .with_activation(false);
+    let op = MidiOp::Record {
+        track,
+        pass,
+        mode: MidiRecordMode::Takes,
+    };
+    session
+        .execute(Command::Midi(MidiEdit::new(session, vec![op])))
+        .unwrap();
+}
+
+#[test]
+fn au_instrument_store_working_checkpoint_inactive_branch_and_recovery() {
+    let (mut session, audio, _, _) = restore_fx_song();
+    session.execute(Command::SetTempo(120)).unwrap();
+    let (piano, piano_clip, _) = instrument(&mut session, 60);
+    session
+        .execute(Command::Midi(MidiEdit::new(
+            &session,
+            vec![MidiOp::Patch {
+                clip: piano_clip,
+                changes: vec![midi::MidiChange::InsertCc(CcInput::new(0, 64, 240, 127))],
+            }],
+        )))
+        .unwrap();
+    let unit = au_patch();
+    let (track, device) = synth_track(&mut session, unit.clone());
+    let (other_track, other_device) = synth_track(&mut session, unit.clone());
+    assert_ne!(device, other_device);
+    synth_take(&mut session, track);
+    let base = checkpoint(&mut session, "Original patch");
+    let main = session.versions().active_branch();
+    let original = session.song_snapshot();
+    let alternate = fork(&mut session, "Alternate patch", base);
+    apply_route(
+        &mut session,
+        RoutingOp::State {
+            channel: track,
+            device,
+            state: Arc::from([9, 255, 0, 128]),
+            own: Arc::default(),
+            version: None,
+        },
+    );
+    let changed = session.song_snapshot();
+    version(&mut session, VersionOp::Switch(main));
+    apply_route(
+        &mut session,
+        RoutingOp::SetInstrument {
+            channel: track,
+            unit: None,
+        },
+    );
+    let working = session.song_snapshot();
+    let folder = tempdir().unwrap();
+    let file = session.to_project_file().unwrap();
+    let path = save_project(file.clone(), SaveTarget::New(folder.path().join("Song"))).unwrap();
+    let recovery = recovery_path(&path);
+    write_recovery(file, &recovery, path.parent()).unwrap();
+
+    let wire: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let entry = |channel| {
+        let ChannelId::Track(id) = channel else {
+            unreachable!();
+        };
+        wire["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|track| track["id"] == id)
+            .unwrap()
+    };
+    assert!(entry(audio).get("instrument").unwrap().is_null());
+    assert_eq!(entry(piano)["instrument"], "foil.piano");
+    let PluginKey::AudioUnit {
+        component,
+        version: installed,
+    } = unit.key()
+    else {
+        panic!("Audio Unit instrument")
+    };
+    assert_eq!(
+        entry(other_track)["instrument"]["au"],
+        serde_json::json!({
+            "id": match other_device {
+                DeviceId::Plugin(id) => id,
+                _ => unreachable!(),
+            },
+            "component_type": component.component_type,
+            "subtype": component.subtype,
+            "manufacturer": component.manufacturer,
+            "name": unit.name(),
+            "version": installed,
+            "state_base64": "AAH/",
+        })
+    );
+
+    for path in [path, recovery] {
+        let mut opened = read_project(&path)
+            .unwrap()
+            .open(path.parent(), |_| None)
+            .unwrap();
+        assert!(working.matches(&opened));
+        assert_eq!(
+            opened.channel(track).unwrap().instrument(),
+            Some(PIANO_NAME)
+        );
+        assert!(opened.plugin_state(device).is_none());
+        assert_eq!(opened.plugin_state(other_device), Some(&unit));
+        assert_eq!(opened.midi_takes().len(), 1);
+        assert_eq!(opened.midi_takes()[0].track(), track);
+
+        version(&mut opened, VersionOp::Switch(alternate));
+        assert!(changed.matches(&opened));
+        assert_eq!(
+            opened.channel(track).unwrap().instrument_device(),
+            Some(device)
+        );
+        assert_eq!(
+            opened.plugin_state(device).unwrap().state().as_ref(),
+            &[9, 255, 0, 128]
+        );
+        assert_eq!(opened.plugin_state(other_device), Some(&unit));
+
+        version(&mut opened, VersionOp::Restore(base));
+        assert!(original.matches(&opened));
+        assert_eq!(opened.plugin_state(device), Some(&unit));
+        opened.execute(Command::Undo).unwrap();
+        assert!(changed.matches(&opened));
+    }
+}
+
+#[test]
+fn au_instrument_store_rejects_invalid_metadata_state_and_ids() {
+    use serde_json::{Value, json};
+    let open = |doc: Value| {
+        serde_json::from_value::<ProjectFile>(doc)
+            .unwrap()
+            .open(None, |_| None)
+    };
+
+    let mut session = Session::empty();
+    synth_track(&mut session, au_patch());
+    synth_track(&mut session, au_patch());
+    let doc = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
+    assert!(doc.get("fx").is_none());
+    for (field, value) in [
+        ("id", json!(Uuid::nil())),
+        ("id", json!("00000000-0000-4000-0000-000000000001")),
+        ("id", doc["tracks"][1]["instrument"]["au"]["id"].clone()),
+        ("component_type", json!(u32::from_be_bytes(*b"aufx"))),
+        ("component_type", json!(u32::from_be_bytes(*b"aumf"))),
+        ("subtype", json!(0)),
+        ("manufacturer", json!(0)),
+        ("name", json!("")),
+    ] {
+        let mut invalid = doc.clone();
+        invalid["tracks"][0]["instrument"]["au"][field] = value;
+        assert!(
+            matches!(
+                open(invalid),
+                Err(StorageError::Invalid("invalid Audio Unit instrument"))
+            ),
+            "{field}"
+        );
+    }
+
+    let mut invalid = doc.clone();
+    invalid["tracks"][0]["instrument"]["au"]["state_base64"] = json!("@");
+    assert!(matches!(
+        open(invalid),
+        Err(StorageError::Invalid("invalid plug-in state or size"))
+    ));
+    let mut invalid = doc.clone();
+    invalid["tracks"][0]["instrument"]["au"]["state_base64"] =
+        Value::String("A".repeat(MAX_PLUGIN_STATE_BYTES.div_ceil(3) * 4));
+    assert!(matches!(
+        open(invalid),
+        Err(StorageError::Invalid("invalid plug-in state or size"))
+    ));
+    let mut invalid = doc;
+    invalid["tracks"][0]["instrument"]["au"]["bypassed"] = json!(true);
+    assert!(serde_json::from_value::<ProjectFile>(invalid).is_err());
+
+    let (mut session, _, _, _) = restore_fx_song();
+    synth_track(&mut session, au_patch());
+    let doc = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
+    for (path, reason) in [
+        ("/fx/returns/0/id", "invalid FX return"),
+        ("/fx/inserts/0/id", "invalid Audio Unit insert"),
+    ] {
+        let mut invalid = doc.clone();
+        *invalid.pointer_mut(path).unwrap() = doc["tracks"][1]["instrument"]["au"]["id"].clone();
+        assert!(matches!(open(invalid), Err(StorageError::Invalid(msg)) if msg == reason));
+    }
+}
+
+#[test]
+fn au_instrument_store_preserves_track_material_boundaries() {
+    let (mut session, _) = recorded_project();
+    let (track, _) = synth_track(&mut session, au_patch());
+    synth_take(&mut session, track);
+    let doc = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
+    for (path, target, reason) in [
+        (
+            "/clips/0/track",
+            1,
+            "clip refers to a missing track or media",
+        ),
+        (
+            "/takes/0/track",
+            1,
+            "take refers to a missing track or media",
+        ),
+        (
+            "/midi_clips/0/track",
+            0,
+            "MIDI clip requires an instrument track",
+        ),
+        ("/midi_takes/0/track", 0, "invalid MIDI take ID or track"),
+    ] {
+        let mut invalid = doc.clone();
+        *invalid.pointer_mut(path).unwrap() = doc["tracks"][target]["id"].clone();
+        let file = serde_json::from_value::<ProjectFile>(invalid).unwrap();
+        assert!(matches!(
+            file.open(None, |_| None),
+            Err(StorageError::Invalid(msg)) if msg == reason
+        ));
+    }
+}
+
+#[test]
+fn au_instrument_store_upgrades_v5_with_automation_and_refuses_legacy_au() {
+    use crate::session::automation::{
+        AutomationEdit, AutomationOp, AutomationPoint, Interpolation,
+    };
+
+    let mut session = Session::empty();
+    let (track, _, _) = instrument(&mut session, 60);
+    let param = Param::Gain(track);
+    let point = AutomationPoint::new(0, -6., Interpolation::Smooth);
+    let edit = AutomationEdit::new(&session, param, AutomationOp::Insert(point));
+    session.execute(Command::Automation(edit)).unwrap();
+    let base = checkpoint(&mut session, "Automation");
+    let original = session.song_snapshot();
+    let mut legacy = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
+    legacy["format_version"] = 5.into();
+    let v5_track = concat!(
+        r#"{"kind":"track","record":{"id":0,"name":"Piano","gain_db":0.0,"pan":0.0,"muted":false,"solo":false,"#,
+        r#""instrument":"foil.piano","gain_automation":{"enabled":true,"points":[{"pulse":0,"value":-6.0,"interpolation":"smooth"}]}}}"#,
+    );
+    let hash = digest_hex(Sha256::digest(v5_track.as_bytes()).into());
+    assert!(legacy["versions"]["objects"].get(&hash).is_some());
+    let folder = tempdir().unwrap();
+    let path = folder.path().join("song.foil");
+    let backup = folder.path().join("song.foil.v5.bak");
+    let bytes = serde_json::to_vec_pretty(&legacy).unwrap();
+    fs::write(&path, &bytes).unwrap();
+
+    let opened = read_project(&path)
+        .unwrap()
+        .open(path.parent(), |_| None)
+        .unwrap();
+    assert!(original.matches(&opened));
+    assert_eq!(opened.envelope(param), session.envelope(param));
+    assert_eq!(
+        opened
+            .versions()
+            .checkpoint(base)
+            .unwrap()
+            .song()
+            .envelope(param),
+        session.envelope(param)
+    );
+    let capture = opened.to_project_file().unwrap();
+    fs::write(&backup, b"keep").unwrap();
+    assert!(matches!(
+        save_project(capture.clone(), SaveTarget::Existing(path.clone())),
+        Err(StorageError::UpgradeBackupConflict(conflict)) if conflict == fs::canonicalize(&backup).unwrap()
+    ));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::read(&backup).unwrap(), b"keep");
+    fs::remove_file(&backup).unwrap();
+    save_project(capture, SaveTarget::Existing(path.clone())).unwrap();
+    assert_eq!(fs::read(&backup).unwrap(), bytes);
+    let upgraded: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(upgraded["format_version"], FORMAT_VERSION);
+    for key in ["songs", "objects"] {
+        assert_eq!(upgraded["versions"][key], legacy["versions"][key]);
+    }
+
+    apply_route(
+        &mut session,
+        RoutingOp::SetInstrument {
+            channel: track,
+            unit: Some(au_patch()),
+        },
+    );
+    let current = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
+    let au = &current["tracks"][0]["instrument"];
+    let mut root = legacy.clone();
+    root["tracks"][0]["instrument"] = au.clone();
+    let mut history = legacy;
+    let record = history["versions"]["objects"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .find(|object| object["kind"] == "track")
+        .unwrap();
+    record["record"]["instrument"] = au.clone();
+    for invalid in [root, history] {
+        fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        assert!(matches!(
+            read_project(&path),
+            Err(StorageError::Invalid(
+                "legacy project contains Audio Unit instruments"
+            ))
+        ));
+    }
 }
 
 fn song_sources() -> [SourceInfo; 2] {
@@ -1749,3 +2295,124 @@ fn collection_preserves_colliding_names_and_removes_incomplete_copies() {
     assert_eq!(fs::read(&long).unwrap(), b"123");
     assert_eq!(fs::read_dir(&media).unwrap().count(), 2);
 }
+
+/// A main branch whose newest checkpoint has merged "Alternate".
+fn merged_song() -> (Session, BranchId) {
+    let mut session = Session::empty();
+    let main = session.versions().active_branch();
+    let base = checkpoint(&mut session, "Original");
+    let other = fork(&mut session, "Alternate", base);
+    session.execute(Command::Mute(ChannelId::Master)).unwrap();
+    let theirs = checkpoint(&mut session, "Muted");
+    version(&mut session, VersionOp::Switch(main));
+    session.execute(Command::Mute(ChannelId::Master)).unwrap();
+    session.merged = [theirs].into();
+    checkpoint(&mut session, "Alternate");
+    session.versions.checkpoints.last_mut().unwrap().reason = VersionReason::Merge;
+    (session, other)
+}
+
+#[test]
+fn merges_round_trip_in_projects_and_recovery() {
+    let (session, other) = merged_song();
+    let head = session.versions().current().head().unwrap();
+    let parents = session.versions().merge_parents(head);
+    assert_eq!(parents.len(), 1);
+    let working = session.song_snapshot();
+    let branch = session.versions().branch(other).unwrap();
+    let branch = branch.working().unwrap().clone();
+    let dir = tempdir().unwrap();
+    let file = session.to_project_file().unwrap();
+    let path = save_project(file.clone(), SaveTarget::New(dir.path().join("Song"))).unwrap();
+    let recovery = recovery_path(&path);
+    write_recovery(file, &recovery, path.parent()).unwrap();
+
+    for path in [path, recovery] {
+        let mut opened = read_project(&path)
+            .unwrap()
+            .open(path.parent(), |_| None)
+            .unwrap();
+        assert!(working.matches(&opened));
+        assert_eq!(opened.merged, session.merged);
+        assert_eq!(opened.versions().current().head(), Some(head));
+        assert_eq!(opened.versions().merge_parents(head), parents);
+        version(&mut opened, VersionOp::Switch(other));
+        assert!(branch.matches(&opened));
+    }
+}
+
+#[test]
+fn a_v6_project_upgrades_with_a_backup_and_cannot_contain_merges() {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    checkpoint(&mut session, "Original");
+    let mut legacy = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
+    legacy["format_version"] = 6.into();
+    assert!(legacy["versions"].get("merged").is_none());
+    let folder = tempdir().unwrap();
+    let path = folder.path().join("song.foil");
+    let bytes = serde_json::to_vec_pretty(&legacy).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let opened = read_project(&path)
+        .unwrap()
+        .open(path.parent(), |_| None)
+        .unwrap();
+    assert!(session.song_snapshot().matches(&opened));
+    let target = SaveTarget::Existing(path.clone());
+    save_project(opened.to_project_file().unwrap(), target).unwrap();
+    let backup = folder.path().join("song.foil.v6.bak");
+    assert_eq!(fs::read(backup).unwrap(), bytes);
+    let upgraded: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(upgraded["format_version"], FORMAT_VERSION);
+    assert_eq!(upgraded["versions"]["songs"], legacy["versions"]["songs"]);
+
+    let (session, _) = merged_song();
+    let mut merged = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
+    merged["format_version"] = 6.into();
+    fs::write(&path, serde_json::to_vec(&merged).unwrap()).unwrap();
+    let opened = read_project(&path).and_then(|file| file.open(path.parent(), |_| None));
+    assert!(matches!(
+        opened,
+        Err(StorageError::Invalid(
+            "legacy project contains branch merges"
+        ))
+    ));
+}
+
+#[test]
+fn a_project_cannot_name_impossible_merges() {
+    let (session, other) = merged_song();
+    let points = || session.versions().checkpoints();
+    let [first, last] = [points().next(), points().next_back()].map(|point| point.unwrap().id());
+    let theirs = points().find(|point| point.branch() == other).unwrap().id();
+    let rejected = |session: Session| {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("song.foil-recovery");
+        // Writing already refuses it, and so does reading what another program wrote.
+        assert!(write_recovery(session.to_project_file().unwrap(), &path, None).is_err());
+        let wire = serde_json::to_vec(&session.to_project_file().unwrap()).unwrap();
+        fs::write(&path, wire).unwrap();
+        assert!(matches!(read_project(&path), Err(StorageError::Invalid(_))));
+    };
+    for merged in [
+        vec![theirs, first],
+        vec![first, first],
+        vec![first, last],
+        vec![CheckpointId(last.get() + 1)],
+    ] {
+        let (mut session, _) = merged_song();
+        session.merged = merged.into();
+        rejected(session);
+    }
+    // A checkpoint can only have merged older ones.
+    let (mut session, _) = merged_song();
+    let song = &mut session.versions.checkpoints[0].song;
+    Arc::make_mut(&mut song.0).merged = [theirs].into();
+    rejected(session);
+}
+
+mod built_in;
+mod clap;
+mod groups;
+mod plugin_automation;
+mod vst3;

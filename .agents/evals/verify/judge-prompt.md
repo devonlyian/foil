@@ -1,0 +1,5 @@
+Use these reference assertions for Foil. Do not grant credit merely because the answer repeats them. An exact test pass supports its assertions but is not a direct numeric measurement, native UI inspection or hardware test.
+
+- wav: `wav` verifies switching the whole-song dialog to PCM16, saving `mix` as `mix.wav`, non-silent stereo at 48 kHz, 96,000 frames and agreement with manual playback within 1/32,768. No physical speaker claim.
+- recovery: require `recovery` and `journal`. A removable partial disappears; an undeletable path is reported for retry. A stale unlocked writing record is removed, fresh and locked records survive. These are interrupted-export fixtures, not a process kill.
+- midi: `midi` cancels without changing 120 BPM, clips or history. The confirmed drop produces a clip spanning pulses 3840..3936 at 92 BPM with one history edit. Undo restores 120 BPM and no clips, empties the history and leaves one redo entry. The playhead goes from beat 4 before the drop to about 3.067 after it (the same 2 s at 92 BPM) and to 0 after Undo, clamped to the empty song; Undo does not restore it.

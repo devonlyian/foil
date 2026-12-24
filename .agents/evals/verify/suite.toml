@@ -1,0 +1,10 @@
+skill = ".agents/skills/verify/SKILL.md"
+map = "docs/feature-map.md"
+cli = "script/agent-verify"
+catalog = "script/verification.toml"
+format = "libtest"
+
+[required]
+wav = ["wav"]
+recovery = ["recovery", "journal"]
+midi = ["midi"]

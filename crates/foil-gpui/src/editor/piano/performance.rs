@@ -178,6 +178,7 @@ impl FoilApp {
             && !self.settings.is_open()
             && !self.piano.form_open()
             && !self.takes.link_open()
+            && !self.parameter_picker_open()
             && !self.mixer.overlay_open()
     }
 
@@ -241,10 +242,23 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.allows_performance(cx) || self.piano.performance.pointer_held() {
+        if !self.allows_performance(cx)
+            || self.piano.performance.pointer_held()
+            || self.piano.preview_held
+        {
             return;
         }
         if !self.keyboard_performance() {
+            if self.piano.preview_notes {
+                self.piano.focus.focus(window, cx);
+                let channel = self
+                    .midi_route()
+                    .filter(|route| route.track == self.selected)
+                    .and_then(|route| route.channel)
+                    .unwrap_or(0);
+                self.preview_piano_note(channel, pitch, self.recording.key_velocity(), true, cx);
+                return;
+            }
             self.toggle_performance(window, cx);
         }
         if self.keyboard_performance() {
@@ -254,7 +268,24 @@ impl FoilApp {
         }
     }
 
+    pub(super) fn cancel_performance_pointer(&mut self, cx: &mut Context<Self>) {
+        let performance = &self.piano.performance;
+        if performance.pointer_held()
+            && performance.keys.iter().all(Option::is_none)
+            && !self.recording_busy()
+        {
+            // Lost capture silences the monitored pointer immediately. Ordinary
+            // release preserves the instrument's tail and supplies recording's Note Off.
+            self.release_performance_notes(cx);
+        } else {
+            self.release_performance_pointer(cx);
+        }
+    }
+
     pub(super) fn release_performance_pointer(&mut self, cx: &mut Context<Self>) {
+        if self.piano.preview_held {
+            self.stop_piano_preview(cx);
+        }
         if let Some(voice) = self.piano.performance.pointer.take() {
             self.finish_performance_note(voice, cx);
         }
@@ -262,6 +293,7 @@ impl FoilApp {
 
     fn start_performance_note(&mut self, pitch: u8, cx: &mut Context<Self>) -> Option<Voice> {
         let channel = self.midi_route()?.channel.unwrap_or(0);
+        self.stop_piano_preview(cx);
         self.send_performance_message(
             MidiMessage {
                 status: 0x90 | channel,

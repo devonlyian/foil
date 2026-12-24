@@ -13,12 +13,12 @@ use foil_project::{
     session::{
         ChannelId, ClipId,
         editing::Selection,
-        versions::{BranchId, CheckpointId, SongSnapshot},
+        versions::{BranchId, CheckpointId, MergePlan, RestoreSource, SongSnapshot},
     },
     time::Time,
 };
 
-use super::{music_copy as copy, *};
+use super::{merge::MergeReview, music_copy as copy, *};
 use crate::messages::{Locale, Message, Notice};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,7 +28,8 @@ pub(super) enum HistorySource {
 }
 
 /// In Assistant review, pass all proposal rows, including the unchecked ones,
-/// but give B only the checked candidate. In History, B is the whole working mix.
+/// but give B only the checked candidate. In History, B is the whole working mix
+/// and checks only choose what to restore from A.
 pub(crate) struct ComparisonInput {
     key: ComparisonCacheKey,
     songs: [SongSnapshot; 2],
@@ -36,6 +37,7 @@ pub(crate) struct ComparisonInput {
     rows: Arc<[MusicChange]>,
     preview_rows: Option<BTreeMap<MusicChangeKey, MusicChange>>,
     history: Option<HistorySource>,
+    merging: bool,
 }
 
 impl ComparisonInput {
@@ -52,6 +54,7 @@ impl ComparisonInput {
             rows,
             preview_rows: None,
             history: None,
+            merging: false,
         }
     }
 
@@ -66,6 +69,9 @@ impl ComparisonInput {
     }
 
     fn preview_row<'a>(&'a self, row: &'a MusicChange) -> Option<&'a MusicChange> {
+        if self.history.is_some() {
+            return Some(row);
+        }
         let key = row.key();
         if !self.key.checked.contains(&key) {
             return None;
@@ -89,6 +95,24 @@ impl ComparisonInput {
     }
 }
 
+/// Listening to the working copy (A) against the result of restoring the picked rows
+/// or of a merge (B).
+#[derive(Default)]
+pub(super) enum RestorePreview {
+    #[default]
+    Off,
+    /// The rows are being compared again after an edit.
+    Waiting,
+    Ready(SongSnapshot),
+    Blocked(Notice),
+}
+
+impl RestorePreview {
+    pub(super) const fn is_on(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 pub(super) struct MusicComparison {
     input: ComparisonInput,
     origin: u64,
@@ -103,7 +127,12 @@ pub(super) struct MusicComparison {
     solo: bool,
     prepared: Option<(Range<Time>, ComparisonMode, AuditionRate)>,
     track_rows: BTreeMap<ChannelId, Vec<usize>>,
-    history_unchecked: BTreeSet<MusicChangeKey>,
+    /// Indices of the rows that match the filter, if one is set.
+    matches: Option<Vec<usize>>,
+    /// Rows the user chose to restore. New differences never join on their own.
+    pub(super) restore_picked: BTreeSet<MusicChangeKey>,
+    pub(super) preview: RestorePreview,
+    pub(super) merge: Option<MergeReview>,
     loading_rows: Option<Task<()>>,
     list: UniformListScrollHandle,
 }
@@ -113,6 +142,10 @@ impl MusicComparison {
         let track_rows = input.track_index();
         let history = input.history;
         let solo = matches!(input.key.mode, ComparisonMode::Solo(_));
+        let merge = match history {
+            Some(HistorySource::Branch(branch)) if input.merging => Some(MergeReview::new(branch)),
+            _ => None,
+        };
         Self {
             input,
             origin: app.session.origin(),
@@ -125,17 +158,154 @@ impl MusicComparison {
             solo,
             prepared: None,
             track_rows,
-            history_unchecked: BTreeSet::new(),
+            matches: None,
+            restore_picked: BTreeSet::new(),
+            preview: if merge.is_some() {
+                RestorePreview::Waiting
+            } else {
+                RestorePreview::Off
+            },
+            merge,
             loading_rows: None,
             list: UniformListScrollHandle::new(),
         }
+    }
+
+    pub(super) fn rows(&self) -> &[MusicChange] {
+        &self.input.rows
+    }
+
+    pub(super) fn shared_rows(&self) -> Arc<[MusicChange]> {
+        Arc::clone(&self.input.rows)
+    }
+
+    pub(super) fn labels(&self) -> &[SharedString; 2] {
+        &self.input.labels
+    }
+
+    pub(super) fn is_located(&self, key: MusicChangeKey) -> bool {
+        self.located == Some(key)
+    }
+
+    pub(super) const fn is_filtered(&self) -> bool {
+        self.matches.is_some()
+    }
+
+    pub(super) fn visible_len(&self) -> usize {
+        self.matches
+            .as_ref()
+            .map_or(self.input.rows.len(), Vec::len)
+    }
+
+    fn visible_row(&self, ix: usize) -> Option<&MusicChange> {
+        let ix = match &self.matches {
+            Some(matches) => *matches.get(ix)?,
+            None => ix,
+        };
+        self.input.rows.get(ix)
+    }
+
+    pub(super) fn visible_rows(&self) -> impl Iterator<Item = &MusicChange> {
+        (0..self.visible_len()).filter_map(|ix| self.visible_row(ix))
+    }
+
+    pub(super) fn scroll_to_first(&self) {
+        if self.visible_len() != 0 {
+            self.list.scroll_to_item(0, ScrollStrategy::Top);
+        }
+    }
+
+    pub(super) fn songs(&self) -> &[SongSnapshot; 2] {
+        &self.input.songs
+    }
+
+    pub(super) fn source_label(&self) -> SharedString {
+        self.input.labels[0].clone()
+    }
+
+    /// Picked rows that still differ.
+    pub(super) fn picked(&self) -> &BTreeSet<MusicChangeKey> {
+        &self.input.key.checked
+    }
+
+    /// Shows these rows as part of B without making them a choice of the user.
+    pub(super) fn set_picked(&mut self, keys: BTreeSet<MusicChangeKey>) {
+        self.input.key.checked = keys;
+    }
+
+    pub(super) fn pick(&mut self, keys: impl IntoIterator<Item = MusicChangeKey>, picked: bool) {
+        for key in keys {
+            if picked {
+                self.restore_picked.insert(key);
+                self.input.key.checked.insert(key);
+            } else {
+                self.restore_picked.remove(&key);
+                self.input.key.checked.remove(&key);
+            }
+        }
+    }
+
+    pub(super) fn clear_picks(&mut self) {
+        self.restore_picked.clear();
+        self.input.key.checked.clear();
+    }
+
+    pub(super) fn restore_source(&self) -> Option<RestoreSource> {
+        self.history.map(|source| match source {
+            HistorySource::Checkpoint(id) => RestoreSource::Checkpoint(id),
+            HistorySource::Branch(id) => RestoreSource::Branch(id),
+        })
+    }
+
+    pub(super) fn is_loading(&self) -> bool {
+        self.loading_rows.is_some()
+    }
+
+    /// Forces the next refresh to render the current pair of songs.
+    pub(super) fn reset_prepared(&mut self) {
+        self.prepared = None;
+    }
+
+    /// The songs behind A and B with their names.
+    fn audible(&self, locale: Locale) -> [(&SongSnapshot, SharedString); 2] {
+        let [version, working] = &self.input.songs;
+        let [version_name, working_name] = &self.input.labels;
+        let restored = match &self.preview {
+            RestorePreview::Off => {
+                return [
+                    (version, version_name.clone()),
+                    (working, working_name.clone()),
+                ];
+            }
+            RestorePreview::Ready(song) => song,
+            RestorePreview::Waiting | RestorePreview::Blocked(_) => working,
+        };
+        let name = if self.merge.is_some() {
+            format!("{working_name} + {version_name}")
+        } else {
+            copy::restored(locale, working_name, self.picked().len())
+        };
+        [(working, working_name.clone()), (restored, name.into())]
+    }
+
+    /// Whether the listed rows describe the present working copy.
+    pub(super) fn is_current(&self, app: &FoilApp) -> bool {
+        self.loading_rows.is_none()
+            && self.origin == app.session.origin()
+            && self.revision == app.session.revision()
+            && self.book_generation == app.session.versions().generation()
     }
 
     fn time_range(&self, app: &FoilApp) -> Range<Time> {
         if self.history.is_some() {
             app.comparison_selection(self)
                 .or_else(|| app.audio_loop())
-                .unwrap_or_else(|| self.input.key.range.time.clone())
+                .unwrap_or_else(|| match &self.preview {
+                    RestorePreview::Ready(song) => {
+                        Time::ZERO..self.input.songs[1].end_time().max(song.end_time())
+                    }
+                    _ => self.input.key.range.time.clone(),
+                })
         } else {
             self.input.key.range.time.clone()
         }
@@ -162,7 +332,7 @@ impl FoilApp {
         }
     }
 
-    fn history_input(&self, source: HistorySource) -> Option<ComparisonInput> {
+    fn history_input(&self, source: HistorySource, merging: bool) -> Option<ComparisonInput> {
         let book = self.session.versions();
         let (branch, version, song, title) = match source {
             HistorySource::Checkpoint(id) => {
@@ -213,12 +383,12 @@ impl FoilApp {
             self.comparison_rate().rate_hz,
             ComparisonMode::Context,
         );
-        Some(ComparisonInput::new(
-            key,
-            [a, b],
-            [title.into(), book.current().name().to_owned().into()],
-            Arc::from([]),
-        ))
+        let labels = [title.into(), book.current().name().to_owned().into()];
+        Some(ComparisonInput {
+            history: Some(source),
+            merging,
+            ..ComparisonInput::new(key, [a, b], labels, Arc::from([]))
+        })
     }
 
     fn load_history_rows(&mut self, cx: &mut Context<Self>) {
@@ -228,13 +398,24 @@ impl FoilApp {
         let Some(history) = music.history else { return };
         let [before, after] = music.input.songs.clone();
         let identity = (history, music.origin, music.revision, music.book_generation);
+        let merge = music.merge.as_ref().map(|merge| {
+            let request = self.session.merge_request(merge.branch());
+            (request, merge.plan().cloned())
+        });
         let work = cx.background_spawn(async move {
             let rows: Arc<[_]> = diff::compare(&before, &after).into();
             let tracks = track_index(rows.iter().enumerate());
-            (rows, tracks)
+            let plan = merge.map(|(request, earlier)| {
+                let mut plan = request?.plan()?;
+                if let Some(earlier) = earlier {
+                    plan.adopt(&earlier)?;
+                }
+                Ok(plan)
+            });
+            (rows, tracks, plan)
         });
         music.loading_rows = Some(cx.spawn(async move |view, cx| {
-            let (rows, tracks) = work.await;
+            let (rows, tracks, plan) = work.await;
             let _closed_window = view.update(cx, |app, cx| {
                 if identity.1 != app.session.origin()
                     || identity.2 != app.session.revision()
@@ -251,32 +432,82 @@ impl FoilApp {
                 music.input.key.checked = rows
                     .iter()
                     .map(MusicChange::key)
-                    .filter(|key| !music.history_unchecked.contains(key))
+                    .filter(|key| music.restore_picked.contains(key))
                     .collect();
                 music.input.rows = rows;
                 music.track_rows = tracks;
                 music.loading_rows = None;
+                if let (Some(merge), Some(plan)) = (&mut music.merge, plan) {
+                    merge.finish(plan);
+                }
+                if music.merge.is_none() {
+                    app.refresh_change_filter(cx);
+                }
+                app.update_restore_preview(cx);
                 cx.notify();
             });
         }));
     }
 
+    pub(super) fn refresh_change_filter(&mut self, cx: &App) {
+        let query = self.comparison.filter.query().to_lowercase();
+        let Some(music) = &mut self.comparison.music else {
+            return;
+        };
+        let incoming = music
+            .merge
+            .is_some()
+            .then(|| music.merge_plan().map(MergePlan::incoming))
+            .map(Option::unwrap_or_default);
+        let narrowed = incoming.is_some() || !query.is_empty();
+        music.matches = (music.history.is_some() && narrowed).then(|| {
+            let locale = Locale::get(cx);
+            let words: Vec<_> = query.split_whitespace().collect();
+            let listed = |row: &MusicChange| {
+                incoming
+                    .as_ref()
+                    .is_none_or(|incoming| incoming.contains(&row.key()))
+            };
+            music
+                .input
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| listed(row))
+                .filter(|(_, row)| {
+                    // The words can name the property, track and position in any order.
+                    words.is_empty() || {
+                        let title = row_title(music, row, locale).to_lowercase();
+                        words.iter().all(|word| title.contains(word))
+                    }
+                })
+                .map(|(ix, _)| ix)
+                .collect()
+        });
+    }
+
     pub(super) fn compare_history(
         &mut self,
         source: HistorySource,
+        merging: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.version_pending() {
             return;
         }
-        let Some(mut input) = self.history_input(source) else {
+        let Some(input) = self.history_input(source, merging) else {
             return;
         };
-        input.history = Some(source);
+        self.clear_change_filter(window, cx);
         self.set_music_comparison(input, cx);
         if let Some(review) = &mut self.comparison.music {
-            review.return_focus = Some(self.comparison.versions.comparison_focus(source));
+            let versions = &self.comparison.versions;
+            review.return_focus = Some(if merging {
+                versions.merge_focus.clone()
+            } else {
+                versions.comparison_focus(source)
+            });
         }
         self.comparison.music_focus.focus(window, cx);
     }
@@ -381,26 +612,26 @@ impl FoilApp {
 
     fn listen_blocked(&self) -> Option<Message> {
         if self.recording_busy() || self.recording_permission_pending() || self.recording_modal() {
-            Some(copy::RECORDING)
+            Some(copy::LISTEN_WHILE_RECORDING)
         } else if self.audio_modal() {
-            Some(copy::OUTPUT)
+            Some(copy::LISTEN_WHILE_OUTPUT_CHANGES)
         } else if self
             .audio
             .as_ref()
             .is_some_and(|audio| audio.status.panic_latched)
         {
-            Some(copy::PANIC)
+            Some(copy::LISTEN_AFTER_PANIC)
         } else if self
             .audio
             .as_ref()
             .is_some_and(|audio| audio.status.monitoring)
         {
-            Some(copy::MONITORING)
+            Some(copy::LISTEN_WHILE_MONITORING)
         } else if self
             .midi_route()
             .is_some_and(|route| self.midi_monitored(route.track))
         {
-            Some(copy::MIDI)
+            Some(copy::LISTEN_WHILE_MIDI_INPUT)
         } else if self
             .comparison
             .audition
@@ -429,14 +660,17 @@ impl FoilApp {
             && (music.revision != self.session.revision()
                 || music.book_generation != self.session.versions().generation())
         {
-            let Some(input) = self.history_input(source) else {
+            let Some(input) = self.history_input(source, music.merge.is_some()) else {
                 self.clear_music_comparison(cx);
                 return true;
             };
             let current = self.comparison.music.take().expect("active comparison");
             let mut next = MusicComparison::new(input, self);
-            next.history_unchecked = current.history_unchecked;
-            next.history = current.history;
+            next.restore_picked = current.restore_picked;
+            if current.preview.is_on() {
+                next.preview = RestorePreview::Waiting;
+            }
+            next.merge = current.merge;
             next.return_focus = current.return_focus;
             next.located = current.located;
             next.location_selection = current.location_selection;
@@ -448,8 +682,19 @@ impl FoilApp {
             return false;
         }
         let music = self.comparison.music.as_ref().expect("active comparison");
+        if matches!(
+            music.preview,
+            RestorePreview::Waiting | RestorePreview::Blocked(_)
+        ) {
+            let changed = self.comparison.audition.has_request();
+            if changed {
+                self.invalidate_music_comparison(cx);
+                cx.notify();
+            }
+            return changed;
+        }
         let range = music.time_range(self);
-        let mode = if music.solo && self.selected.is_source() {
+        let mode = if music.solo && self.selected.can_solo() {
             ComparisonMode::Solo(self.selected)
         } else {
             ComparisonMode::Context
@@ -460,11 +705,27 @@ impl FoilApp {
         }
         let mut key = music.input.key.clone();
         if music.history.is_some() {
-            // History checks are display-only; B always represents the actual working mix.
+            // Checks choose what to restore; B always represents the actual working mix.
             key.checked.clear();
             key.range = MusicRange::new(prepared.0.clone(), None);
         }
         key.mode = mode;
+        let mut songs = music.input.songs.clone();
+        if let RestorePreview::Ready(song) = &music.preview {
+            let version = match &music.merge {
+                // Two ways to merge can take the same rows.
+                Some(merge) => ComparisonVersion::Preview {
+                    request_id: key.project_id,
+                    revision: merge.step(),
+                },
+                // The working copy, the version and the picked rows identify the restored song.
+                None => key.before.version,
+            };
+            key.after = ComparisonSideKey::new(key.before.branch, version, song);
+            key.before = music.input.key.after.clone();
+            key.checked = music.picked().clone();
+            songs = [songs[1].clone(), song.clone()];
+        }
         self.comparison.range = Some(prepared.0.clone());
         let music = self.comparison.music.as_mut().expect("active comparison");
         music.prepared = Some(prepared);
@@ -472,10 +733,7 @@ impl FoilApp {
         if rate_changed {
             self.comparison.audition.invalidate(cx);
         }
-        let changed = self
-            .comparison
-            .audition
-            .prepare(key, &music.input.songs, rate, cx);
+        let changed = self.comparison.audition.prepare(key, &songs, rate, cx);
         if changed {
             self.stop_music_output(false);
             cx.notify();
@@ -488,10 +746,11 @@ impl FoilApp {
         if self.listen_blocked().is_some() {
             return;
         }
-        let state = &mut self.comparison.audition;
-        let Some(pair) = state.pair().cloned() else {
+        let Some(pair) = self.comparison.audition.pair().cloned() else {
             return;
         };
+        self.stop_piano_preview(cx);
+        let state = &mut self.comparison.audition;
         let Some(engine) = self.audio.as_mut().and_then(|audio| audio.engine.as_mut()) else {
             return;
         };
@@ -595,7 +854,7 @@ impl FoilApp {
         true
     }
 
-    fn select_audition_side(&mut self, side: AuditionSide, cx: &mut Context<Self>) {
+    pub(super) fn select_audition_side(&mut self, side: AuditionSide, cx: &mut Context<Self>) {
         self.comparison.audition.side = side;
         if let Some(engine) = self.audio.as_ref().and_then(|audio| audio.engine.as_ref()) {
             engine.select_audition(side);
@@ -603,7 +862,7 @@ impl FoilApp {
         cx.notify();
     }
 
-    fn locate_music_row(
+    pub(super) fn locate_music_row(
         &mut self,
         key: MusicChangeKey,
         window: &mut Window,
@@ -642,7 +901,9 @@ impl FoilApp {
     }
 
     fn music_marks_visible(&self, music: &MusicComparison) -> bool {
+        // Marks carry the values of the working copy, which is not what a restore preview plays.
         self.comparison.audition.side == AuditionSide::B
+            && !music.preview.is_on()
             && music.origin == self.session.origin()
             && music.revision == self.session.revision()
     }
@@ -673,7 +934,7 @@ impl FoilApp {
         let change = match key {
             MusicChangeKey::Tempo => {
                 let music = self.comparison.music.as_ref()?;
-                if !self.music_marks_visible(music) || !music.input.key.checked.contains(&key) {
+                if !self.music_marks_visible(music) {
                     return None;
                 }
                 let row = music.input.rows.iter().find(|change| change.key() == key)?;
@@ -836,7 +1097,7 @@ impl FoilApp {
                             button(id, text.text(cx))
                                 .outline()
                                 .selected(review.solo == solo)
-                                .disabled(solo && !self.selected.is_source())
+                                .disabled(solo && !self.selected.can_solo())
                                 .on_click(cx.listener(move |app, _, _, cx| {
                                     if let Some(music) = &mut app.comparison.music {
                                         music.solo = solo;
@@ -859,10 +1120,8 @@ impl FoilApp {
             .child(
                 row().gap_2().items_start().children(
                     review
-                        .input
-                        .songs
-                        .iter()
-                        .zip(&review.input.labels)
+                        .audible(locale)
+                        .into_iter()
                         .enumerate()
                         .map(|(ix, (song, title))| {
                             let absent = self.comparison_solo_track().is_some_and(|track| {
@@ -964,8 +1223,8 @@ impl FoilApp {
                 .child(
                     row().gap_2().items_start().children(
                         [
-                            (copy::ORIGINAL, report.original),
-                            (copy::ADJUSTED, report.adjusted),
+                            (copy::ORIGINAL_MEASUREMENT, report.original),
+                            (copy::ADJUSTED_MEASUREMENT, report.adjusted),
                         ]
                         .map(|(heading, measurements)| {
                             column()
@@ -1022,14 +1281,20 @@ impl FoilApp {
     pub(crate) fn music_change_list(
         &self,
         p: Palette,
-        on_check: fn(&mut FoilApp, MusicChangeKey, bool, &mut Window, &mut Context<FoilApp>),
+        on_check: Option<OnCheck>,
         cx: &mut Context<Self>,
     ) -> Div {
         let Some(music) = &self.comparison.music else {
             return column();
         };
+        let filter = music
+            .history
+            .is_some()
+            .then(|| self.comparison.filter.render(p, cx));
         if music.input.rows.is_empty() {
-            return column().child(status_label(
+            // Keep a filter being typed mounted while an edit is compared again.
+            let filter = filter.filter(|_| music.is_loading());
+            return column().gap_1().children(filter).child(status_label(
                 "music-diff-empty",
                 if music.loading_rows.is_some() {
                     copy::LOADING_ROWS
@@ -1040,7 +1305,7 @@ impl FoilApp {
                 p.secondary,
             ));
         }
-        let count = music.input.rows.len();
+        let count = music.visible_len();
         let view = cx.weak_entity();
         let list = uniform_list("music-change-rows", count, move |range, _, cx| {
             let Some(entity) = view.upgrade() else {
@@ -1051,14 +1316,30 @@ impl FoilApp {
                 return Vec::new();
             };
             range
-                .filter_map(|ix| music.input.rows.get(ix))
+                .filter_map(|ix| music.visible_row(ix))
                 .map(|change| music_diff_row(app, music, change, &view, on_check, p, cx))
                 .collect()
         })
         .size_full()
         .track_scroll(&music.list);
         let scroll = music.list.0.borrow().base_handle.clone();
-        let total = m::selection(Locale::get(cx), music.input.key.checked.len(), count);
+        let locale = Locale::get(cx);
+        let filtered = !self.comparison.filter.query().is_empty();
+        let total = if music.merge.is_some() {
+            filtered.then(|| copy::shown_count(locale, count))
+        } else {
+            let total = m::selection(locale, music.input.key.checked.len(), music.rows().len());
+            Some(if music.is_filtered() {
+                copy::shown(locale, &total, count)
+            } else {
+                total
+            })
+        };
+        let columns = if music.preview.is_on() {
+            music.input.labels.join(" / ")
+        } else {
+            "A / B".to_owned()
+        };
         column()
             .flex_1()
             .min_h_0()
@@ -1069,9 +1350,26 @@ impl FoilApp {
                     .items_start()
                     .gap_1()
                     .justify_between()
-                    .child(muted(total, p))
-                    .child(muted("A / B", p)),
+                    .child(
+                        div().flex_none().children(total.map(|total| {
+                            status_label("music-selection-count", total, p.secondary)
+                        })),
+                    )
+                    .child(muted(columns, p).min_w_0().truncate()),
             )
+            .children(filter)
+            .when(count == 0, |list| {
+                list.child(status_label(
+                    "music-filter-empty",
+                    if filtered {
+                        copy::NO_MATCHES
+                    } else {
+                        copy::NO_INCOMING
+                    }
+                    .text(cx),
+                    p.secondary,
+                ))
+            })
             .child(
                 column()
                     .min_h_0()
@@ -1084,6 +1382,20 @@ impl FoilApp {
 
     pub(super) fn music_history(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let scroll = &self.comparison.music_scroll;
+        let music = self.comparison.music.as_ref();
+        let merge = music.and_then(|music| Some((music, music.merge.as_ref()?)));
+        // Kept out of the scrolling measurements so that a reason is visible in any window.
+        let hint = match music.map(|music| &music.preview) {
+            Some(RestorePreview::Blocked(reason)) => reason.render(cx),
+            Some(_) if let Some((music, _)) = merge => {
+                let [other, current] = &music.input.labels;
+                copy::merge_hint(Locale::get(cx), current, other).into()
+            }
+            Some(RestorePreview::Ready(_) | RestorePreview::Waiting) => {
+                copy::PREVIEW_CHECKS.text(cx).into()
+            }
+            Some(RestorePreview::Off) | None => copy::HISTORY_CHECKS.text(cx).into(),
+        };
         column()
             .id("music-comparison")
             .flex_1()
@@ -1098,7 +1410,26 @@ impl FoilApp {
             .child(
                 row()
                     .gap_1()
-                    .child(heading(copy::COMPARE.text(cx)).flex_1())
+                    .child(
+                        heading(
+                            if merge.is_some() {
+                                copy::MERGE
+                            } else {
+                                copy::COMPARE
+                            }
+                            .text(cx),
+                        )
+                        .flex_1(),
+                    )
+                    .when(merge.is_none(), |row| {
+                        row.child(
+                            button("history-bring-bars", copy::BRING_BARS.text(cx))
+                                .outline()
+                                .track_focus(&self.comparison.versions.passage_focus)
+                                .disabled(self.version_blocked(cx).is_some())
+                                .on_click(cx.listener(|app, _, w, cx| app.request_passage(w, cx))),
+                        )
+                    })
                     .child(
                         button("music-comparison-close", m::CLOSE_COMPARISON.text(cx)).on_click(
                             cx.listener(|app, _, w, cx| {
@@ -1111,8 +1442,8 @@ impl FoilApp {
                 column()
                     .relative()
                     .max_h(relative(0.55))
+                    // In short windows the measurements scroll so that rows stay selectable.
                     .min_h_0()
-                    .flex_none()
                     .child(
                         column()
                             .id("music-audition-scroll")
@@ -1122,28 +1453,28 @@ impl FoilApp {
                     )
                     .vertical_scrollbar(scroll),
             )
-            .child(muted(copy::HISTORY_CHECKS.text(cx), p))
-            .child(self.music_change_list(
-                p,
-                |app, key, checked, _, cx| {
-                    if let Some(music) = &mut app.comparison.music {
-                        if checked {
-                            music.input.key.checked.insert(key);
-                            music.history_unchecked.remove(&key);
-                        } else {
-                            music.input.key.checked.remove(&key);
-                            music.history_unchecked.insert(key);
-                        }
-                        cx.notify();
-                    }
-                },
-                cx,
-            ))
+            .child(status_label("restore-hint", hint, p.secondary))
+            .map(|panel| match merge {
+                Some((music, merge)) => panel
+                    .child(self.merge_changes(music, merge, p, cx).min_h_40())
+                    .child(self.merge_bar(music, p, cx)),
+                None => panel
+                    .child(
+                        self.music_change_list(
+                            p,
+                            Some(|app, key, checked, _, cx| app.pick_change(key, checked, cx)),
+                            cx,
+                        )
+                        .min_h_40(),
+                    )
+                    .child(self.restore_changes_bar(p, cx)),
+            })
     }
 
     fn page_music_rows(&self, direction: f32, cx: &mut Context<Self>) {
         if let Some(review) = &self.comparison.music {
-            let scroll = &review.list.0.borrow().base_handle;
+            let list = review.conflict_scroll().unwrap_or(&review.list);
+            let scroll = &list.0.borrow().base_handle;
             let offset = scroll.offset();
             let y = (offset.y - scroll.bounds().size.height * direction)
                 .clamp(-scroll.max_offset().y, Pixels::ZERO);
@@ -1153,32 +1484,16 @@ impl FoilApp {
     }
 }
 
-fn music_diff_row(
-    app: &FoilApp,
-    music: &MusicComparison,
-    change: &MusicChange,
-    view: &WeakEntity<FoilApp>,
-    on_check: fn(&mut FoilApp, MusicChangeKey, bool, &mut Window, &mut Context<FoilApp>),
-    p: Palette,
-    cx: &App,
-) -> impl IntoElement + use<> {
-    let key = change.key();
-    let checked = music.input.key.checked.contains(&key);
+type OnCheck = fn(&mut FoilApp, MusicChangeKey, bool, &mut Window, &mut Context<FoilApp>);
+
+/// The property, track and position that name a row in the list and its filter.
+pub(super) fn row_title(music: &MusicComparison, change: &MusicChange, locale: Locale) -> String {
     let projected = music.input.preview_row(change);
-    let preview = app.comparison.audition.side == AuditionSide::B && projected.is_some();
     let visible = projected.unwrap_or(change);
-    let locale = Locale::get(cx);
-    let sides = [visible.before(), visible.after()];
-    let values = [0, 1].map(|ix| {
-        sides[ix].map_or_else(
-            || "—".to_owned(),
-            |side| copy::value(visible.key(), side, music.input.songs[ix].tempo(), locale),
-        )
-    });
-    let target = sides[1]
+    let target = visible
+        .after()
         .zip(Some(&music.input.songs[1]))
-        .or_else(|| sides[0].zip(Some(&music.input.songs[0])));
-    let label = copy::property(key).text(cx);
+        .or_else(|| visible.before().zip(Some(&music.input.songs[0])));
     let location = target
         .map(|(side, song)| {
             let track = match (&music.input.preview_rows, projected, &side.value) {
@@ -1208,11 +1523,52 @@ fn music_diff_row(
             }
         })
         .unwrap_or_default();
-    let summary = format!("{label} · {location} · A: {} · B: {}", values[0], values[1]);
+    format!(
+        "{} · {location}",
+        copy::property(change.key()).in_locale(locale)
+    )
+}
+
+fn music_diff_row(
+    app: &FoilApp,
+    music: &MusicComparison,
+    change: &MusicChange,
+    view: &WeakEntity<FoilApp>,
+    on_check: Option<OnCheck>,
+    p: Palette,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let key = change.key();
+    let checked = music.input.key.checked.contains(&key);
+    let projected = music.input.preview_row(change);
+    let restoring = music.preview.is_on();
+    let preview = app.comparison.audition.side == AuditionSide::B
+        && projected.is_some()
+        && (!restoring || checked && matches!(music.preview, RestorePreview::Ready(_)));
+    // A restore preview plays the version's values as B.
+    let heard = usize::from(!restoring);
+    let visible = projected.unwrap_or(change);
+    let locale = Locale::get(cx);
+    let sides = [visible.before(), visible.after()];
+    let values = [0, 1].map(|ix| {
+        sides[ix].map_or_else(
+            || "—".to_owned(),
+            |side| copy::value(visible.key(), side, music.input.songs[ix].tempo(), locale),
+        )
+    });
+    let title = row_title(music, change, locale);
+    let [first, second] = if restoring {
+        music.input.labels.each_ref().map(SharedString::as_ref)
+    } else {
+        ["A", "B"]
+    };
+    let summary = format!("{title} · {first}: {} · {second}: {}", values[0], values[1]);
     let check_view = view.clone();
     let locate_view = view.clone();
     column()
         .id(music_id("music-change", key))
+        .w_full()
+        .min_w_0()
         .h_16()
         .justify_center()
         .px_1()
@@ -1224,29 +1580,25 @@ fn music_diff_row(
             row()
                 .gap_1()
                 .min_w_0()
-                .child(
-                    Checkbox::new(music_id("music-check", key))
-                        .xsmall()
-                        .size_6()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .accessibility_id(music_id("music-check", key))
-                        .accessibility_label(summary.clone())
-                        .checked(checked)
-                        .on_change(move |checked, w, cx| {
-                            check_view
-                                .update(cx, |app, cx| on_check(app, key, *checked, w, cx))
-                                .ok();
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(format!("{label} · {location}")),
-                )
+                .when_some(on_check, |row, on_check| {
+                    row.child(
+                        Checkbox::new(music_id("music-check", key))
+                            .xsmall()
+                            .size_6()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .accessibility_id(music_id("music-check", key))
+                            .accessibility_label(summary.clone())
+                            .checked(checked)
+                            .on_change(move |checked, w, cx| {
+                                check_view
+                                    .update(cx, |app, cx| on_check(app, key, *checked, w, cx))
+                                    .ok();
+                            }),
+                    )
+                })
+                .child(div().flex_1().min_w_0().truncate().child(title))
                 .child(
                     button(music_id("music-locate", key), m::LOCATE.text(cx))
                         .accessibility_label(summary.clone())
@@ -1267,10 +1619,10 @@ fn music_diff_row(
         .child(
             row()
                 .gap_2()
-                .pl_7()
+                .when(on_check.is_some(), |row| row.pl_7())
                 .min_w_0()
                 .children(values.into_iter().enumerate().map(|(ix, value)| {
-                    let highlighted = ix == 1 && preview;
+                    let highlighted = ix == heard && preview;
                     div()
                         .flex_1()
                         .min_w_0()
@@ -1281,7 +1633,12 @@ fn music_diff_row(
                             d.border_1().border_dashed().border_color(p.ink)
                         })
                         .child(if highlighted {
-                            format!("{} {value}", copy::sign(visible.kind()))
+                            let kind = if restoring {
+                                copy::reversed(visible.kind())
+                            } else {
+                                visible.kind()
+                            };
+                            format!("{} {value}", copy::sign(kind))
                         } else {
                             value
                         })

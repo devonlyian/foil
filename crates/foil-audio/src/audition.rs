@@ -16,6 +16,7 @@ use crate::{
     AudioError, ClipSource, MediaKey, ProjectPlan, SourceOpener, frame_at,
     project::{SessionMix, WavSources},
     range_render::{RangeError, RangeRender},
+    routing::Node,
     streaming::{PAGE_FRAMES, Page},
 };
 
@@ -212,8 +213,18 @@ impl SidePlan {
             let end = frame_at(end, rate_hz);
             start.max(frames.start) < end.min(frames.end)
         };
+        // A soloed group plays every track whose output path runs through it.
+        let soloed = |track| {
+            solo.is_none_or(|id| {
+                std::iter::successors(Some(ChannelId::Track(track)), |&at| {
+                    let output = session.channel(at)?.output();
+                    output.is_group().then_some(output)
+                })
+                .any(|at| at == id)
+            })
+        };
         let has_clips = plan.tracks.iter().any(|track| {
-            solo.is_none_or(|id| id == ChannelId::Track(track.id))
+            soloed(track.id)
                 && track
                     .clips
                     .iter()
@@ -224,16 +235,20 @@ impl SidePlan {
         let (mut track_slot, mut clip_slot) = (0, 0);
         let (mut kept_tracks, mut kept_clips) = (0, 0);
         let mut remap = [None; crate::MAX_TRACKS];
+        // Tracks that only the sidechains of other channels hear.
+        let mut keyed = [false; crate::MAX_TRACKS];
+        for insert in plan.mix.routing.inserts() {
+            if let Some(Node::Source(slot)) = insert.key {
+                keyed[slot] = true;
+            }
+        }
         plan.tracks.retain(|track| {
-            let mix = plan.mix.tracks[track_slot];
+            let mut mix = plan.mix.tracks[track_slot];
             let end = clip_slot + track.clips.len();
-            let audible = mix.audible
-                && !plan.mix.master.mute
-                && solo.is_none_or(|id| id == ChannelId::Track(track.id));
-            if audible {
-                if track_slot != kept_tracks {
-                    plan.mix.tracks[kept_tracks] = mix;
-                }
+            mix.audible &= soloed(track.id);
+            let kept = !plan.mix.master.mute && (mix.audible || keyed[track_slot]);
+            if kept {
+                plan.mix.tracks[kept_tracks] = mix;
                 if clip_slot != kept_clips {
                     plan.mix
                         .clip_gains_db
@@ -245,25 +260,59 @@ impl SidePlan {
             }
             track_slot += 1;
             clip_slot = end;
-            audible
+            kept
         });
         plan.mix.tracks.truncate(kept_tracks);
         plan.mix.clip_gains_db.truncate(kept_clips);
         let mut slot = 0;
+        let mut active = false;
+        plan.mix.automation.retain(|curve| {
+            let keep = remap[slot].is_some();
+            slot += 1;
+            active |= keep && curve.is_active();
+            keep
+        });
+        if !active {
+            plan.mix.automation.clear();
+        }
+        slot = 0;
         plan.mix.routing.sources.retain(|_| {
             let keep = remap[slot].is_some();
             slot += 1;
             keep
         });
-        plan.mix.routing.sends.retain_mut(|send| {
-            if let Some(slot) = remap[send.source] {
-                send.source = slot;
-                true
-            } else {
-                false
-            }
+        slot = 0;
+        plan.mix.routing.outputs.retain(|_| {
+            let keep = remap[slot].is_some();
+            slot += 1;
+            keep
         });
-        let needs_history = plan.mix.routing.has_active_inserts();
+        slot = 0;
+        plan.mix.routing.instruments.retain(|_| {
+            let keep = remap[slot].is_some();
+            slot += 1;
+            keep
+        });
+        if plan.mix.routing.instruments.iter().all(Option::is_none) {
+            plan.mix.routing.instruments.clear();
+        }
+        plan.mix
+            .routing
+            .sends
+            .retain_mut(|send| match &mut send.source {
+                Node::Source(slot) => remap[*slot].is_some_and(|kept| {
+                    *slot = kept;
+                    true
+                }),
+                Node::Bus(_) => true,
+            });
+        for insert in plan.mix.routing.inserts_mut() {
+            insert.key = insert.key.and_then(|node| match node {
+                Node::Source(slot) => remap[slot].map(Node::Source),
+                Node::Bus(_) => Some(node),
+            });
+        }
+        let needs_history = plan.mix.routing.has_active_devices();
         let mut relevant_media = HashSet::new();
         for track in &plan.tracks {
             let mut incoming = 0;
@@ -296,8 +345,12 @@ impl SidePlan {
             && self.plan.mix.tracks == other.plan.mix.tracks
             && self.plan.mix.clip_gains_db == other.plan.mix.clip_gains_db
             && self.plan.mix.routing == other.plan.mix.routing
-            && (!self.plan.mix.routing.has_active_inserts()
-                || self.plan.mix.tempo_bpm == other.plan.mix.tempo_bpm)
+            && self.plan.mix.automation == other.plan.mix.automation
+            && self.plan.mix.bus_automation == other.plan.mix.bus_automation
+            && (self.plan.mix.tempo_bpm == other.plan.mix.tempo_bpm
+                || (self.plan.mix.automation.is_empty()
+                    && self.plan.mix.bus_automation.is_empty()
+                    && !self.plan.mix.routing.has_active_devices()))
             && self.plan.tracks == other.plan.tracks
             && self.relevant_media == other.relevant_media
             && self

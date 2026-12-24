@@ -14,8 +14,10 @@ use crate::{
     session::{
         Channel, ChannelId, Clip, ClipId, Crossfade, DeviceId, Material, MediaId, MediaSource,
         Param, PcmFormat, SourceInfo, Take, TakeId, TakeKind,
+        automation::{AutomationPoint, Envelope, PluginParameter},
         midi::{EventId, MidiCc, MidiNote, MidiPhrase, MidiTake},
-        routing::SendMode,
+        output_groups,
+        routing::{PluginKey, PluginState, SendMode},
         versions::{BranchId, CheckpointId, SongSnapshot},
     },
     time::{TempoMap, Time},
@@ -31,8 +33,11 @@ pub enum ChannelProperty {
     InsertOrder(DeviceId),
     InsertBypass(DeviceId),
     InsertState(DeviceId),
+    Sidechain(DeviceId),
     SendMode(ChannelId),
+    Output,
     Value(Param),
+    Automation(Param),
     Mute,
     Solo,
 }
@@ -167,19 +172,42 @@ pub enum ClipSource {
     Midi,
 }
 
+/// The plug-in parameter a curve moves.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct AutomatedParameter {
+    pub device: Arc<str>,
+    pub parameter: Arc<PluginParameter>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum MusicValue {
     Tempo(TempoMap),
     Channel {
         name: Arc<str>,
-        instrument: Option<&'static str>,
+        instrument: Option<Arc<str>>,
     },
     Clip {
         name: Arc<str>,
         source: ClipSource,
     },
     Name(Arc<str>),
-    Instrument(Option<&'static str>),
+    Output {
+        target: ChannelId,
+        name: Arc<str>,
+    },
+    Sidechain {
+        /// The effect that listens.
+        name: Arc<str>,
+        source: Option<ChannelId>,
+        /// Empty with a source when the song no longer has that channel.
+        source_name: Option<Arc<str>>,
+    },
+    Instrument {
+        name: Option<Arc<str>>,
+        /// Only the settings of the same device changed.
+        state_changed: bool,
+    },
     Order(usize),
     Inserts(Arc<[Arc<str>]>),
     InsertOrder {
@@ -199,6 +227,14 @@ pub enum MusicValue {
         mode: SendMode,
     },
     Level(f32),
+    Automation {
+        enabled: bool,
+        points: usize,
+        /// The point at the first differing index, if present on this side.
+        changed: Option<AutomationPoint>,
+        /// Set exactly when the curve moves a plug-in parameter.
+        plugin: Option<AutomatedParameter>,
+    },
     Toggle(bool),
     /// Placement is carried by the side's track and absolute range.
     Position,
@@ -470,6 +506,47 @@ impl<'a> Rows<'a> {
         }
     }
 
+    fn automation(
+        &mut self,
+        key: MusicChangeKey,
+        envelopes: [Option<&Envelope>; 2],
+        devices: [Option<&str>; 2],
+    ) {
+        let [before, after] = envelopes.map(|envelope| envelope.map_or(&[][..], Envelope::points));
+        let changed_ix = if std::ptr::eq(before, after) {
+            None
+        } else {
+            before
+                .iter()
+                .zip(after)
+                .position(|(old, new)| old != new)
+                .or_else(|| (before.len() != after.len()).then(|| before.len().min(after.len())))
+        };
+        let [before_enabled, after_enabled] =
+            envelopes.map(|envelope| envelope.map(Envelope::enabled));
+        let [before_parameter, after_parameter] =
+            envelopes.map(|envelope| envelope.and_then(Envelope::parameter));
+        if changed_ix.is_some()
+            || before_enabled != after_enabled
+            || before_parameter != after_parameter
+        {
+            self.row(
+                key,
+                std::array::from_fn(|ix| {
+                    envelopes[ix].map(|envelope| MusicValue::Automation {
+                        enabled: envelope.enabled(),
+                        points: envelope.points().len(),
+                        changed: changed_ix.and_then(|ix| envelope.points().get(ix).copied()),
+                        plugin: envelope.parameter().map(|parameter| AutomatedParameter {
+                            device: devices[ix].unwrap_or_default().into(),
+                            parameter: Arc::clone(parameter),
+                        }),
+                    })
+                }),
+            );
+        }
+    }
+
     fn position(&mut self, key: MusicChangeKey, changed: bool) {
         if changed {
             self.row(
@@ -630,7 +707,7 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
             .collect::<HashMap<_, _>>()
     });
     let [before, after] = songs.map(indexed);
-    let solo_mode = songs.map(|song| routes.iter().any(|&id| song.solo(id)));
+    let solo_mode = songs.map(|song| song.channels().iter().any(|ch| song.solo(ch.id())));
     pair(before, after, |id, entries| {
         use ChannelProperty as P;
         let key = |property| MusicChangeKey::Channel(id, property);
@@ -639,6 +716,16 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
         let mut out = Rows::new(rows, locations);
         if master {
             out.extra_tracks = Arc::clone(&routes);
+        } else if id.is_group() {
+            out.extra_tracks = routes
+                .iter()
+                .copied()
+                .filter(|&route| {
+                    songs
+                        .iter()
+                        .any(|song| output_groups(song.channels(), route).any(|group| group == id))
+                })
+                .collect();
         }
         let [Some((old_ix, old)), Some((new_ix, new))] = entries else {
             out.row(
@@ -646,7 +733,7 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
                 entries.map(|entry| {
                     entry.map(|(_, channel)| MusicValue::Channel {
                         name: channel.shared_name(),
-                        instrument: channel.instrument(),
+                        instrument: channel.instrument().map(Arc::from),
                     })
                 }),
             );
@@ -658,11 +745,65 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
                 [old, new].map(|ch| Some(MusicValue::Name(ch.shared_name()))),
             );
         }
-        out.property(
-            key(P::Instrument),
-            [old.instrument(), new.instrument()],
-            MusicValue::Instrument,
-        );
+        let channels = [old, new];
+        if old.output() != new.output() {
+            out.row(
+                key(P::Output),
+                std::array::from_fn(|ix| {
+                    let target = channels[ix].output();
+                    songs[ix]
+                        .channels()
+                        .iter()
+                        .find(|channel| channel.id() == target)
+                        .map(|channel| MusicValue::Output {
+                            target,
+                            name: channel.shared_name(),
+                        })
+                }),
+            );
+        }
+        let devices = channels.map(Channel::instrument_device);
+        let names = channels.map(Channel::instrument);
+        let units = std::array::from_fn::<_, 2, _>(|ix| {
+            devices[ix].and_then(|device| songs[ix].plugin_state(device))
+        });
+        let same_plugin = match units.map(|unit| unit.map(PluginState::key)) {
+            [Some(old), Some(new)] => old.same_plugin(new),
+            [old, new] => old == new,
+        };
+        let replaced = devices[0] != devices[1] || names[0] != names[1] || !same_plugin;
+        let state_changed = !replaced
+            && matches!(units, [Some(old), Some(new)]
+                if (old.state(), old.own()) != (new.state(), new.own()));
+        if replaced || state_changed {
+            out.row(
+                key(P::Instrument),
+                std::array::from_fn(|ix| {
+                    Some(MusicValue::Instrument {
+                        name: names[ix].map(|name| match units[ix] {
+                            Some(unit) => match unit.key() {
+                                PluginKey::BuiltIn(_) => Arc::from(name),
+                                PluginKey::AudioUnit { version, .. } => {
+                                    Arc::from(format!("{name} (v{version})"))
+                                }
+                                PluginKey::Clap { version, .. }
+                                | PluginKey::Vst3 { version, .. }
+                                    if version.is_empty() =>
+                                {
+                                    Arc::from(name)
+                                }
+                                PluginKey::Clap { version, .. }
+                                | PluginKey::Vst3 { version, .. } => {
+                                    Arc::from(format!("{name} (v{version})"))
+                                }
+                            },
+                            None => Arc::from(name),
+                        }),
+                        state_changed,
+                    })
+                }),
+            );
+        }
         let chains = [old.inserts(), new.inserts()];
         let name = |ix: usize, device| songs[ix].device_name(device).expect("snapshot insert name");
         let names_changed = !chains[0]
@@ -727,7 +868,10 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
                     }),
                 );
             }
-            let states = songs.map(|song| song.au_state(device).map(|unit| unit.state()));
+            let states = songs.map(|song| {
+                song.plugin_state(device)
+                    .map(|unit| (unit.state(), unit.own()))
+            });
             if states[0] != states[1] {
                 out.row(
                     key(P::InsertState(device)),
@@ -735,6 +879,26 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
                         Some(MusicValue::InsertState {
                             name: Arc::from(name(ix, device)),
                             updated: ix == 1,
+                        })
+                    }),
+                );
+            }
+            let sidechains =
+                songs.map(|song| song.plugin_state(device).and_then(PluginState::sidechain));
+            if sidechains[0] != sidechains[1] {
+                out.row(
+                    key(P::Sidechain(device)),
+                    std::array::from_fn(|ix| {
+                        let source = sidechains[ix];
+                        let source_name = songs[ix]
+                            .channels()
+                            .iter()
+                            .find(|channel| Some(channel.id()) == source)
+                            .map(Channel::shared_name);
+                        Some(MusicValue::Sidechain {
+                            name: Arc::from(name(ix, device)),
+                            source,
+                            source_name,
                         })
                     }),
                 );
@@ -748,6 +912,31 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
         }
         for param in [Param::Gain(id), Param::Pan(id)] {
             out.level(key(P::Value(param)), songs.map(|song| song.value(param)));
+            if id.is_source() || id.is_group() {
+                out.automation(
+                    key(P::Automation(param)),
+                    songs.map(|song| song.envelope(param)),
+                    [None; 2],
+                );
+            }
+        }
+        let curves: BTreeSet<_> = channels
+            .iter()
+            .flat_map(|channel| channel.plugins())
+            .flat_map(|device| {
+                songs.into_iter().flat_map(move |song| {
+                    song.device_curves(device)
+                        .map(move |(address, _)| (device, address))
+                })
+            })
+            .collect();
+        for (device, address) in curves {
+            let param = Param::Plugin { device, address };
+            out.automation(
+                key(P::Automation(param)),
+                songs.map(|song| song.envelope(param)),
+                songs.map(|song| song.device_name(DeviceId::Plugin(device))),
+            );
         }
         pair(
             old.sends().iter().copied(),

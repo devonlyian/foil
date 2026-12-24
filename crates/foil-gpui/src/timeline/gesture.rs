@@ -22,7 +22,7 @@ struct Geometry {
     ruler: Bounds<Pixels>,
     lanes: Bounds<Pixels>,
     right: Pixels,
-    row_height: Pixels,
+    metrics: RowMetrics,
     scroll: Pixels,
     rem: Pixels,
     viewport: Viewport,
@@ -37,7 +37,6 @@ impl Geometry {
         if !self.lanes.contains(&position)
             || position.x < self.ruler.left()
             || position.x >= self.right
-            || self.row_height <= Pixels::ZERO
         {
             return None;
         }
@@ -45,8 +44,7 @@ impl Geometry {
     }
 
     fn row_at(self, y: Pixels, rows: usize) -> Option<usize> {
-        let row = ((y - self.lanes.top() - self.scroll) / self.row_height).floor();
-        (row >= 0. && row < rows as f32).then_some(row as usize)
+        self.metrics.hit(y - self.lanes.top() - self.scroll, rows)
     }
 
     fn beat_at(self, x: Pixels) -> f64 {
@@ -68,19 +66,22 @@ impl Geometry {
             return;
         }
         let rows = app.time.order.len();
-        let Some(first) = self.row_at(top, rows) else {
+        let y0 = self.lanes.top() + self.scroll;
+        let Some(first) = self.metrics.owner(top - y0, rows) else {
             return;
         };
-        let last = self.row_at(bottom, rows).unwrap_or(rows - 1);
-        let y0 = self.lanes.top() + self.scroll;
+        let last = self.metrics.owner(bottom - y0, rows).unwrap_or(rows - 1);
         let axis = self.axis();
         let origin = self.ruler.left();
         let tempo = app.session.tempo();
         for (index, track) in app.time.order[first..=last].iter().enumerate() {
-            let y = y0 + self.row_height * (first + index) as f32;
+            let y = y0 + self.metrics.top(first + index);
+            if y + self.metrics.lane <= top || y > bottom {
+                continue;
+            }
             let (top, bottom) = (
                 y.max(self.lanes.top()),
-                (y + self.row_height).min(self.lanes.bottom()),
+                (y + self.metrics.lane).min(self.lanes.bottom()),
             );
             if let Some(track) = app.time.tracks.get(track) {
                 for clip in app.visible_clips(track, axis) {
@@ -311,7 +312,7 @@ impl Gesture {
                 let track = from
                     .row
                     .checked_add_signed(delta)
-                    .and_then(|ix| app.time.order.get(ix).copied())
+                    .and_then(|ix| app.time.tracks().get(ix).copied())
                     .ok_or(EditError::TrackBounds)?;
                 Ok(Target::Move {
                     at: offset(from.at, false)?,
@@ -376,7 +377,7 @@ impl Gesture {
             self.retain_displayed(previous);
             return changed;
         }
-        let hit = self.geometry.hit(position, app.time.order.len());
+        let hit = self.geometry.hit(position, app.time.tracks().len());
         let target = hit.map_or(Err(EditError::TrackBounds), |(row, beat)| {
             self.target(app, row, beat, horizontal, shift)
         });
@@ -502,9 +503,9 @@ impl FoilApp {
         let rem = window.rem_size();
         let lanes = self.lanes.bounds();
         let ruler = self.time.ruler_bounds.get();
-        let scrollable = (self.time.order.len() + usize::from(!self.session.is_demo())) as f32
-            * l.lane
-            > l.lane_area();
+        let metrics = self.time.row_metrics(l, rem);
+        let scrollable = metrics.top(self.time.order.len() + usize::from(!self.session.is_demo()))
+            > unit(l.lane_area()).to_pixels(rem);
         let right = if scrollable {
             lanes.right() - Scrollbar::width()
         } else {
@@ -514,7 +515,7 @@ impl FoilApp {
             ruler,
             lanes,
             right: right.min(ruler.right()),
-            row_height: unit(l.lane).to_pixels(rem),
+            metrics,
             scroll: self.lanes.offset().y,
             rem,
             viewport: self.time.viewport,
@@ -541,10 +542,11 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) {
         let geometry = self.clip_geometry(window);
-        let Some((row, beat)) = geometry.hit(event.position, self.time.order.len()) else {
+        let Some((row, beat)) = geometry.hit(event.position, self.time.tracks().len()) else {
             return;
         };
         if self.refuse_during_recording(cx)
+            || self.time.gesturing()
             || self.time.order[row] != track
             || !self.clip_pointer_allowed(window, cx)
         {
@@ -727,7 +729,13 @@ impl FoilApp {
                 && let Some(view) = moving.upgrade()
                 && view.read(cx).time.gesturing()
             {
-                view.update(cx, |app, cx| app.move_clip_gesture(event, window, cx));
+                view.update(cx, |app, cx| {
+                    if app.time.automation.drag.is_some() {
+                        app.move_point_drag(event, window, cx);
+                    } else {
+                        app.move_clip_gesture(event, window, cx);
+                    }
+                });
             }
         });
         let release = app.clone();
@@ -737,7 +745,13 @@ impl FoilApp {
                 && let Some(view) = release.upgrade()
                 && view.read(cx).time.gesturing()
             {
-                view.update(cx, |app, cx| app.finish_clip_gesture(event, window, cx));
+                view.update(cx, |app, cx| {
+                    if app.time.automation.drag.is_some() {
+                        app.finish_point_drag(event, window, cx);
+                    } else {
+                        app.finish_clip_gesture(event, window, cx);
+                    }
+                });
             }
         });
         window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
@@ -787,7 +801,9 @@ impl FoilApp {
         if !gesture.still_current(self, window, cx) {
             return;
         }
-        let hit = gesture.geometry.hit(event.position, self.time.order.len());
+        let hit = gesture
+            .geometry
+            .hit(event.position, self.time.tracks().len());
         if hit.is_none() && !matches!(gesture.kind, Kind::Paint | Kind::Erase { .. }) {
             return;
         }
@@ -934,7 +950,7 @@ impl FoilApp {
     }
 
     pub(crate) fn cancel_clip_gesture(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.time.gesture.take().is_none() {
+        if self.time.gesture.take().is_none() && !self.cancel_point_drag() {
             return false;
         }
         cx.notify();
@@ -947,6 +963,7 @@ impl FoilApp {
             .gesture
             .as_ref()
             .is_some_and(|g| g.geometry != self.clip_geometry(window))
+            || self.point_drag_changed(window, cx)
         {
             self.cancel_clip_gesture(cx);
         }
@@ -970,12 +987,12 @@ impl FoilApp {
             return false;
         };
         let rem = window.rem_size();
-        let lane = unit(layout.lane).to_pixels(rem);
+        let metrics = self.time.row_metrics(layout, rem);
         let height = unit(layout.lane_area()).to_pixels(rem);
         let scroll = -self.lanes.offset().y;
         layout.show_arrange
-            && (lane * top as f32) < scroll + height
-            && (lane * (bottom + 1) as f32) > scroll
+            && metrics.top(top) < scroll + height
+            && metrics.top(bottom) + metrics.lane > scroll
     }
 
     fn clip_in_view(&self, clip: &Clip, window: &Window) -> bool {

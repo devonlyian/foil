@@ -4,12 +4,14 @@ use super::*;
 use crate::{
     session::{
         Command, ImportBatch, Placement, RecordedPass, RecordedTrack, Session,
+        automation::{AutomationEdit, AutomationOp, Interpolation},
         editing::{ClipEdit, Operation, Selection},
         media::{MediaRelink, RelinkAction},
         midi::{
             CcInput, MidiChange, MidiClipInput, MidiEdit, MidiOp, MidiRecordMode, MidiRecordedPass,
-            NoteInput,
+            NoteInput, PIANO_NAME,
         },
+        routing::{AuKey, PluginKey, PluginState, RoutingEdit, RoutingOp},
     },
     time::TICKS_PER_SECOND,
 };
@@ -176,6 +178,13 @@ fn music_added_instrument_includes_clip_and_notes_and_pure_tempo_edit_is_global(
             .all(|row| row.kind() == MusicChangeKind::Added && row.before().is_none())
     );
     assert_eq!(
+        changes[0].after().unwrap().value,
+        MusicValue::Channel {
+            name: Arc::from("Piano"),
+            instrument: Some(Arc::from(PIANO_NAME)),
+        }
+    );
+    assert_eq!(
         range(changes[1].after()),
         &pulses(session.tempo(), 960, 1920)
     );
@@ -202,6 +211,110 @@ fn music_added_instrument_includes_clip_and_notes_and_pure_tempo_edit_is_global(
     assert_eq!(range(row.before()).time, Time::ZERO..seconds(1));
     assert_eq!(range(row.after()).time, Time::ZERO..seconds(2));
     assert_eq!(affected(&changes).tracks, BTreeSet::from([track]));
+}
+
+#[test]
+fn au_instrument_diff_distinguishes_replacement_from_settings() {
+    let mut session = Session::empty();
+    midi(
+        &mut session,
+        vec![piano_clip(
+            960,
+            vec![note(0, 84)],
+            vec![CcInput::new(0, 64, 0, 127)],
+        )],
+    );
+    let track = session.clips()[0].channel();
+    let piano = session.song_snapshot();
+    let key = AuKey::new(
+        u32::from_be_bytes(*b"aumu"),
+        u32::from_be_bytes(*b"test"),
+        u32::from_be_bytes(*b"foil"),
+    );
+    let unit = |version| {
+        PluginState::new(
+            PluginKey::AudioUnit {
+                component: key,
+                version,
+            },
+            "Synth",
+            Arc::from([0, 255, 1]),
+        )
+    };
+    let route = |session: &mut Session, op| {
+        session
+            .execute(Command::Routing(RoutingEdit::new(session, op)))
+            .unwrap();
+    };
+    let replace = |session: &mut Session, unit| {
+        route(
+            session,
+            RoutingOp::SetInstrument {
+                channel: track,
+                unit,
+            },
+        );
+    };
+    let assert_diff = |before: &SongSnapshot, after: &SongSnapshot, old, new, state_changed| {
+        let changes = compare(before, after);
+        let [row] = changes.as_slice() else {
+            panic!("one instrument row: {changes:?}");
+        };
+        assert_eq!(
+            row.key(),
+            MusicChangeKey::Channel(track, ChannelProperty::Instrument)
+        );
+        assert_eq!(row.kind(), MusicChangeKind::Changed);
+        for (side, name) in [(row.before(), old), (row.after(), new)] {
+            assert_eq!(range(side), &pulses(&TempoMap::audio(), 960, 1920));
+            let side = side.unwrap();
+            assert_eq!(side.track, Some(track));
+            assert_eq!(
+                side.value,
+                MusicValue::Instrument {
+                    name: Some(Arc::from(name)),
+                    state_changed,
+                },
+            );
+        }
+    };
+
+    replace(&mut session, Some(unit(1)));
+    let original = session.song_snapshot();
+    let device = session.channel(track).unwrap().instrument_device().unwrap();
+    assert_diff(&piano, &original, PIANO_NAME, "Synth (v1)", false);
+
+    route(
+        &mut session,
+        RoutingOp::State {
+            channel: track,
+            device,
+            state: Arc::from([0, 255, 2]),
+            own: Arc::default(),
+            version: None,
+        },
+    );
+    let edited = session.song_snapshot();
+    assert_diff(&original, &edited, "Synth (v1)", "Synth (v1)", true);
+
+    replace(&mut session, None);
+    replace(&mut session, Some(unit(1)));
+    assert_diff(
+        &original,
+        &session.song_snapshot(),
+        "Synth (v1)",
+        "Synth (v1)",
+        false,
+    );
+
+    replace(&mut session, Some(unit(2)));
+    assert_diff(
+        &original,
+        &session.song_snapshot(),
+        "Synth (v1)",
+        "Synth (v2)",
+        false,
+    );
 }
 
 #[test]
@@ -305,6 +418,140 @@ fn music_mixer_gain_and_cross_track_move_report_their_track_scopes() {
         BTreeSet::from([old_track, new_track])
     );
     assert_eq!(affected(&changes).time, Some(Time::ZERO..seconds(5)));
+}
+
+fn automate(session: &mut Session, param: Param, op: AutomationOp) {
+    session
+        .execute(Command::Automation(AutomationEdit::new(session, param, op)))
+        .unwrap();
+}
+
+#[test]
+fn automation_point_value_changes_only_the_matching_track_axis() {
+    let mut session = Session::empty();
+    import(&mut session);
+    let track = session.clips()[0].channel();
+    let gain = Param::Gain(track);
+    let other_axis = Param::Pan(track);
+    let first = AutomationPoint::new(0, -12., Interpolation::Linear);
+    let tail = AutomationPoint::new(960, -3., Interpolation::Smooth);
+    automate(&mut session, gain, AutomationOp::Insert(first));
+    automate(&mut session, gain, AutomationOp::Insert(tail));
+    automate(
+        &mut session,
+        other_axis,
+        AutomationOp::Insert(AutomationPoint::new(0, 50., Interpolation::Linear)),
+    );
+    let before = session.song_snapshot();
+
+    let changed = AutomationPoint::new(tail.pulse(), -6., tail.interpolation());
+    automate(
+        &mut session,
+        gain,
+        AutomationOp::Replace {
+            pulse: tail.pulse(),
+            point: changed,
+        },
+    );
+    let changes = compare(&before, &session.song_snapshot());
+    let [row] = changes.as_slice() else {
+        panic!("one volume automation row, no base value row: {changes:?}");
+    };
+    assert_eq!(
+        row.key(),
+        MusicChangeKey::Channel(track, ChannelProperty::Automation(gain))
+    );
+    assert_eq!(row.kind(), MusicChangeKind::Changed);
+    for (side, changed) in [(row.before(), tail), (row.after(), changed)] {
+        assert_eq!(
+            side.unwrap().value,
+            MusicValue::Automation {
+                enabled: true,
+                points: 2,
+                changed: Some(changed),
+                plugin: None,
+            }
+        );
+        assert_eq!(range(side).time, Time::ZERO..seconds(4));
+    }
+    assert_eq!(affected(&changes).tracks, BTreeSet::from([track]));
+}
+
+#[test]
+fn automation_diffs_keep_empty_tracks_and_distinguish_mode_from_point_changes() {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    let pan = Param::Pan(track);
+    let key = MusicChangeKey::Channel(track, ChannelProperty::Automation(pan));
+    let no_curve = session.song_snapshot();
+    let first = AutomationPoint::new(0, -20., Interpolation::Linear);
+    automate(&mut session, pan, AutomationOp::Insert(first));
+    let single = session.song_snapshot();
+
+    let added = compare(&no_curve, &single);
+    let [row] = added.as_slice() else {
+        panic!("one new pan curve: {added:?}");
+    };
+    assert_eq!(row.key(), key);
+    assert!(row.before().is_none());
+    let side = row.after().unwrap();
+    assert_eq!(side.track, Some(track));
+    assert!(side.range.is_none());
+    assert_eq!(
+        side.value,
+        MusicValue::Automation {
+            enabled: true,
+            points: 1,
+            changed: Some(first),
+            plugin: None,
+        }
+    );
+
+    let tail = AutomationPoint::new(1920, 20., Interpolation::Smooth);
+    automate(&mut session, pan, AutomationOp::Insert(tail));
+    let enabled = session.song_snapshot();
+    let appended = compare(&single, &enabled);
+    let [row] = appended.as_slice() else {
+        panic!("one pan curve with another point: {appended:?}");
+    };
+    assert_eq!(row.key(), key);
+    assert_eq!(
+        row.before().unwrap().value,
+        MusicValue::Automation {
+            enabled: true,
+            points: 1,
+            changed: None,
+            plugin: None,
+        }
+    );
+    assert_eq!(
+        row.after().unwrap().value,
+        MusicValue::Automation {
+            enabled: true,
+            points: 2,
+            changed: Some(tail),
+            plugin: None,
+        }
+    );
+
+    automate(&mut session, pan, AutomationOp::SetEnabled(false));
+    let disabled = compare(&enabled, &session.song_snapshot());
+    let [row] = disabled.as_slice() else {
+        panic!("one pan read state change: {disabled:?}");
+    };
+    assert_eq!(row.key(), key);
+    for (side, enabled) in [(row.before(), true), (row.after(), false)] {
+        assert_eq!(
+            side.unwrap().value,
+            MusicValue::Automation {
+                enabled,
+                points: 2,
+                changed: None,
+                plugin: None,
+            }
+        );
+    }
 }
 
 #[test]
@@ -534,4 +781,107 @@ fn music_compares_inactive_wav_and_midi_takes_without_timeline_clip_rows() {
         affected(&changes).tracks,
         BTreeSet::from([wav_track, midi_track])
     );
+}
+
+#[test]
+fn music_output_and_sidechain_changes_are_rows_apart_from_insert_state() {
+    let mut session = Session::empty();
+    for _ in 0..2 {
+        session.execute(Command::AddAudioTrack).unwrap();
+    }
+    // `track` listens to the group, so only another track can play into it.
+    let [track, member] = [0, 1].map(|ix| session.channels()[ix].id());
+    let route = |session: &mut Session, op| {
+        session
+            .execute(Command::Routing(RoutingEdit::new(session, op)))
+            .unwrap();
+    };
+    route(
+        &mut session,
+        RoutingOp::AddGroup {
+            name: "Drums".into(),
+            members: Vec::new(),
+        },
+    );
+    let group = session.channels()[2].id();
+    let key = AuKey::new(
+        u32::from_be_bytes(*b"aufx"),
+        u32::from_be_bytes(*b"dely"),
+        u32::from_be_bytes(*b"appl"),
+    );
+    let unit = PluginState::new(
+        PluginKey::AudioUnit {
+            component: key,
+            version: 1,
+        },
+        "Duck",
+        Arc::from([1]),
+    );
+    route(
+        &mut session,
+        RoutingOp::Insert {
+            channel: track,
+            index: 0,
+            unit,
+        },
+    );
+    let device = session.channel(track).unwrap().inserts()[0];
+    let before = session.song_snapshot();
+    route(
+        &mut session,
+        RoutingOp::SetSidechain {
+            channel: track,
+            device,
+            source: Some(group),
+        },
+    );
+    let sidechain = |source, source_name: Option<&str>| MusicValue::Sidechain {
+        name: "Duck".into(),
+        source,
+        source_name: source_name.map(Arc::from),
+    };
+    let key = MusicChangeKey::Channel(track, ChannelProperty::Sidechain(device));
+    let changes = compare(&before, &session.song_snapshot());
+    let [row] = changes.as_slice() else {
+        panic!("only the sidechain changed: {changes:?}")
+    };
+    assert_eq!(row.key(), key);
+    assert_eq!(row.before().unwrap().value, sidechain(None, None));
+    assert_eq!(
+        row.after().unwrap().value,
+        sidechain(Some(group), Some("Drums"))
+    );
+
+    let listening = session.song_snapshot();
+    route(
+        &mut session,
+        RoutingOp::SetOutput {
+            channel: member,
+            output: group,
+        },
+    );
+    session
+        .execute(Command::Set(Param::Gain(group), -6.))
+        .unwrap();
+    let changes = compare(&listening, &session.song_snapshot());
+    let row = |key| changes.iter().find(|change| change.key() == key).unwrap();
+    let output = row(MusicChangeKey::Channel(member, ChannelProperty::Output));
+    for (side, target, name) in [
+        (output.before(), ChannelId::Master, "Master"),
+        (output.after(), group, "Drums"),
+    ] {
+        let value = MusicValue::Output {
+            target,
+            name: name.into(),
+        };
+        assert_eq!(side.unwrap().value, value);
+    }
+    let level = ChannelProperty::Value(Param::Gain(group));
+    let level = row(MusicChangeKey::Channel(group, level));
+    assert!(level.affected_tracks().any(|id| id == member));
+
+    route(&mut session, RoutingOp::RemoveGroup(group));
+    let changes = compare(&before, &session.song_snapshot());
+    let row = changes.iter().find(|change| change.key() == key).unwrap();
+    assert_eq!(row.after().unwrap().value, sidechain(Some(group), None));
 }

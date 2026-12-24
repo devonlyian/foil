@@ -10,8 +10,14 @@ use std::{
 
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
+use uuid::{Variant, Version};
 
+use super::automation::{
+    AutomationPoint, Envelope, Interpolation, MAX_DEVICE_CURVES, PluginParameter,
+};
+use super::effects::BuiltInEffect;
 use super::midi::{MidiCc, MidiNote, MidiTake, MidiTakeClip};
+use super::routing::{AuKey, PluginKey, Vst3Class};
 use super::versions::{Counters, SongSnapshot, VersionBook};
 use super::*;
 use crate::time::SUPPORTED_SAMPLE_RATES_HZ;
@@ -20,14 +26,14 @@ pub const EXTENSION: &str = "foil";
 pub const RECOVERY_EXTENSION: &str = "foil-recovery";
 pub const MEDIA_DIR: &str = "media";
 const FORMAT: &str = "foil-project";
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION: u32 = 12;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const RECORDINGS_DIR: &str = "recordings";
 
 mod fx;
 mod versions;
-use fx::FxWire;
+use fx::{EncodedState, FxWire};
 use versions::{CapturedVersions, VersionWire};
 
 /// A cheap in-memory capture, or a decoded project file awaiting media resolution.
@@ -297,20 +303,392 @@ struct TrackEntry {
         skip_serializing_if = "Option::is_none"
     )]
     instrument: Option<Option<InstrumentEntry>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    gain_automation: Option<EnvelopeEntry>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pan_automation: Option<EnvelopeEntry>,
+    // Left out when empty, so that the digests of older tracks stay valid.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    device_automation: Vec<DeviceEnvelopeEntry>,
+    /// The group the track plays into. Master is left out.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    output: Option<Uuid>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The stored form of an output. Only a group is written, so older records stay unchanged.
+fn stored_output(channel: &Channel) -> Option<Uuid> {
+    match channel.output() {
+        ChannelId::Group(id) => Some(id),
+        _ => None,
+    }
+}
+
+impl TrackEntry {
+    fn has_au_instrument(&self) -> bool {
+        matches!(&self.instrument, Some(Some(InstrumentEntry::AudioUnit(_))))
+    }
+
+    fn has_clap(&self) -> bool {
+        matches!(&self.instrument, Some(Some(InstrumentEntry::Clap(_))))
+    }
+
+    fn has_vst3(&self) -> bool {
+        matches!(&self.instrument, Some(Some(InstrumentEntry::Vst3(_))))
+    }
+
+    // An instrument is never built in, so only the curve shape that came with them can appear.
+    fn has_built_in(&self) -> bool {
+        self.device_automation.iter().any(|curve| curve.logarithmic)
+    }
+
+    fn has_automation(&self) -> bool {
+        self.gain_automation.is_some() || self.pan_automation.is_some()
+    }
+
+    fn has_plugin_automation(&self) -> bool {
+        !self.device_automation.is_empty()
+            || match &self.instrument {
+                Some(Some(InstrumentEntry::AudioUnit(entry))) => !entry.own_values.is_empty(),
+                Some(Some(InstrumentEntry::Clap(entry))) => !entry.own_values.is_empty(),
+                Some(Some(InstrumentEntry::Vst3(entry))) => !entry.own_values.is_empty(),
+                _ => false,
+            }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvelopeEntry {
+    enabled: bool,
+    points: Vec<PointEntry>,
+}
+
+impl EnvelopeEntry {
+    fn capture(envelope: &Envelope) -> Self {
+        Self {
+            enabled: envelope.enabled(),
+            points: envelope
+                .points()
+                .iter()
+                .map(|point| PointEntry {
+                    pulse: point.pulse(),
+                    value: point.value(),
+                    interpolation: point.interpolation(),
+                })
+                .collect(),
+        }
+    }
+
+    fn restore(
+        self,
+        param: Param,
+        parameter: Option<Arc<PluginParameter>>,
+        tempo: TempoMap,
+    ) -> Result<Envelope, StorageError> {
+        let points = self
+            .points
+            .into_iter()
+            .map(|point| AutomationPoint::new(point.pulse, point.value, point.interpolation))
+            .collect();
+        Envelope::from_points(param, parameter, self.enabled, points, tempo)
+            .map_err(|_| StorageError::Invalid("invalid track automation"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceEnvelopeEntry {
+    device: Uuid,
+    address: u64,
+    name: String,
+    unit: String,
+    minimum: f64,
+    maximum: f64,
+    stepped: bool,
+    // Left out when false, so that the digests of older tracks stay valid.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    logarithmic: bool,
+    enabled: bool,
+    points: Vec<PointEntry>,
+}
+
+impl DeviceEnvelopeEntry {
+    fn capture(song: &SongSnapshot, channel: &Channel) -> Vec<Self> {
+        channel
+            .plugins()
+            .flat_map(|device| {
+                song.device_curves(device).map(move |(address, envelope)| {
+                    let parameter = envelope.parameter().expect("plug-in curve description");
+                    let EnvelopeEntry { enabled, points } = EnvelopeEntry::capture(envelope);
+                    Self {
+                        device,
+                        address,
+                        name: parameter.name().to_owned(),
+                        unit: parameter.unit().to_owned(),
+                        minimum: parameter.minimum(),
+                        maximum: parameter.maximum(),
+                        stepped: parameter.stepped(),
+                        logarithmic: parameter.is_logarithmic(),
+                        enabled,
+                        points,
+                    }
+                })
+            })
+            .collect()
+    }
+
+    fn restore(
+        self,
+        track: ChannelId,
+        channels: &[Channel],
+        mix: &mut Mix,
+        tempo: TempoMap,
+    ) -> Result<(), StorageError> {
+        const INVALID: StorageError = StorageError::Invalid("invalid plug-in automation");
+        let param = Param::Plugin {
+            device: self.device,
+            address: self.address,
+        };
+        if automation::automation_channel(channels, param) != Some(track) {
+            return Err(INVALID);
+        }
+        let parameter = PluginParameter::new(
+            self.name,
+            self.unit,
+            self.minimum..self.maximum,
+            self.stepped,
+        )
+        .and_then(|parameter| {
+            if self.logarithmic {
+                parameter.logarithmic()
+            } else {
+                Ok(parameter)
+            }
+        })
+        .map_err(|_| INVALID)?;
+        // A built-in effect says what its parameters are, so a stored curve must match.
+        if let Some(effect) = mix
+            .units
+            .get(&self.device)
+            .and_then(|unit| unit.key().built_in())
+        {
+            let described = effect
+                .parameter(self.address)
+                .filter(|parameter| parameter.spec().automatable)
+                .and_then(|parameter| parameter.description().ok());
+            if described.as_ref() != Some(&parameter) {
+                return Err(INVALID);
+            }
+        } else if mix.device_curves(self.device).count() >= MAX_DEVICE_CURVES {
+            return Err(INVALID);
+        }
+        let envelope = EnvelopeEntry {
+            enabled: self.enabled,
+            points: self.points,
+        }
+        .restore(param, Some(Arc::new(parameter)), tempo)?;
+        if mix.envelopes.insert(param, envelope).is_some() {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PointEntry {
+    pulse: u64,
+    value: f32,
+    interpolation: Interpolation,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 enum InstrumentEntry {
     #[serde(rename = "foil.piano")]
     Piano,
+    #[serde(rename = "au")]
+    AudioUnit(InstrumentUnitEntry),
+    #[serde(rename = "clap")]
+    Clap(ClapInstrumentEntry),
+    #[serde(rename = "vst3")]
+    Vst3(Vst3InstrumentEntry),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstrumentUnitEntry {
+    id: Uuid,
+    component_type: u32,
+    subtype: u32,
+    manufacturer: u32,
+    name: String,
+    version: u32,
+    state_base64: EncodedState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    own_values: Vec<(u64, f64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClapInstrumentEntry {
+    id: Uuid,
+    plugin: String,
+    version: String,
+    name: String,
+    state_base64: EncodedState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    own_values: Vec<(u64, f64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Vst3InstrumentEntry {
+    id: Uuid,
+    vst3_class: ClassText,
+    version: String,
+    name: String,
+    state_base64: EncodedState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    own_values: Vec<(u64, f64)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ClassText(Vst3Class);
+
+impl Serialize for ClassText {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for ClassText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = Cow::<str>::deserialize(deserializer)?;
+        text.parse()
+            .map(Self)
+            .map_err(|_| serde::de::Error::custom("invalid VST3 class"))
+    }
 }
 
 impl InstrumentEntry {
-    const fn display_name(self) -> &'static str {
-        match self {
-            Self::Piano => PIANO_NAME,
-        }
+    fn capture(song: &SongSnapshot, channel: &Channel) -> Option<Self> {
+        let Some(device) = channel.instrument_device() else {
+            return channel.is_instrument().then_some(Self::Piano);
+        };
+        let DeviceId::Plugin(id) = device else {
+            unreachable!("project instrument device ID");
+        };
+        let unit = song
+            .plugin_state(device)
+            .expect("stored plug-in instrument");
+        let name = unit.name().to_owned();
+        let state_base64 = EncodedState::encode(unit.state());
+        let own_values = unit.own().to_vec();
+        Some(match unit.key() {
+            PluginKey::AudioUnit { component, version } => Self::AudioUnit(InstrumentUnitEntry {
+                id,
+                component_type: component.component_type,
+                subtype: component.subtype,
+                manufacturer: component.manufacturer,
+                name,
+                version: *version,
+                state_base64,
+                own_values,
+            }),
+            PluginKey::Clap {
+                id: plugin,
+                version,
+                ..
+            } => Self::Clap(ClapInstrumentEntry {
+                id,
+                plugin: plugin.as_ref().to_owned(),
+                version: version.as_ref().to_owned(),
+                name,
+                state_base64,
+                own_values,
+            }),
+            PluginKey::Vst3 { class, version, .. } => Self::Vst3(Vst3InstrumentEntry {
+                id,
+                vst3_class: ClassText(*class),
+                version: version.as_ref().to_owned(),
+                name,
+                state_base64,
+                own_values,
+            }),
+            PluginKey::BuiltIn(_) => unreachable!("built-in effects are never instruments"),
+        })
     }
+
+    fn restore(self, mix: &mut Mix, ids: &mut HashSet<Uuid>) -> Result<Instrument, StorageError> {
+        let (id, key, name, state, own, invalid) = match self {
+            Self::Piano => return Ok(Instrument::BuiltIn(PIANO_NAME)),
+            Self::AudioUnit(entry) => (
+                entry.id,
+                PluginKey::AudioUnit {
+                    component: AuKey::new(entry.component_type, entry.subtype, entry.manufacturer),
+                    version: entry.version,
+                },
+                entry.name,
+                entry.state_base64,
+                entry.own_values,
+                "invalid Audio Unit instrument",
+            ),
+            Self::Clap(entry) => (
+                entry.id,
+                PluginKey::Clap {
+                    id: entry.plugin.into(),
+                    version: entry.version.into(),
+                    instrument: true,
+                },
+                entry.name,
+                entry.state_base64,
+                entry.own_values,
+                "invalid CLAP instrument",
+            ),
+            Self::Vst3(entry) => (
+                entry.id,
+                PluginKey::Vst3 {
+                    class: entry.vst3_class.0,
+                    version: entry.version.into(),
+                    instrument: true,
+                },
+                entry.name,
+                entry.state_base64,
+                entry.own_values,
+                "invalid VST3 instrument",
+            ),
+        };
+        if !add_id(ids, id) {
+            return Err(StorageError::Invalid(invalid));
+        }
+        let unit = PluginState::new(key, name, state.decode()?).with_own(own.into());
+        unit.validate_instrument()
+            .map_err(|_| StorageError::Invalid(invalid))?;
+        let slot = Instrument::Plugin {
+            id,
+            name: unit.shared_name(),
+        };
+        mix.units.insert(id, unit);
+        Ok(slot)
+    }
+}
+
+fn add_id(ids: &mut HashSet<Uuid>, id: Uuid) -> bool {
+    id.get_version() == Some(Version::Random)
+        && id.get_variant() == Variant::RFC4122
+        && ids.insert(id)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -401,10 +779,8 @@ impl MidiTakeEntry {
                     "invalid MIDI take source ID or track",
                 ));
             }
-            if !valid_param(
-                Param::Velocity(ClipId::Project(clip.id)),
-                f32::from(clip.velocity_percent),
-            ) {
+            if !Param::Velocity(ClipId::Project(clip.id)).accepts(f32::from(clip.velocity_percent))
+            {
                 return Err(StorageError::Invalid(
                     "MIDI take source velocity out of range",
                 ));
@@ -615,14 +991,20 @@ impl SongSnapshot {
                 let ChannelId::Track(id) = channel.id() else {
                     return None;
                 };
+                let gain = Param::Gain(channel.id());
+                let pan = Param::Pan(channel.id());
                 Some(TrackEntry {
                     id,
                     name: channel.name().to_owned(),
-                    gain_db: value(Param::Gain(channel.id())),
-                    pan: value(Param::Pan(channel.id())),
+                    gain_db: value(gain),
+                    pan: value(pan),
                     muted: self.muted(channel.id()),
                     solo: self.solo(channel.id()),
-                    instrument: Some(channel.is_instrument().then_some(InstrumentEntry::Piano)),
+                    instrument: Some(InstrumentEntry::capture(self, channel)),
+                    gain_automation: self.envelope(gain).map(EnvelopeEntry::capture),
+                    pan_automation: self.envelope(pan).map(EnvelopeEntry::capture),
+                    device_automation: DeviceEnvelopeEntry::capture(self, channel),
+                    output: stored_output(channel),
                 })
             })
             .collect();
@@ -779,9 +1161,14 @@ impl ProjectWire {
         let tracks: HashMap<_, _> = file
             .tracks
             .iter()
-            .map(|track| (track.id, track.instrument.flatten()))
+            .map(|track| {
+                (
+                    track.id,
+                    track.instrument.as_ref().is_some_and(Option::is_some),
+                )
+            })
             .collect();
-        let is_audio_track = |id| tracks.get(&id) == Some(&None);
+        let is_audio_track = |id| tracks.get(&id) == Some(&false);
         let mut clip_ids: HashSet<_> = file.clips.iter().map(|clip| clip.id).collect();
         let media: HashMap<_, _> = file.media.iter().map(|entry| (entry.id, entry)).collect();
         if tracks.len() != file.tracks.len()
@@ -842,7 +1229,7 @@ impl ProjectWire {
                 }
                 recorded_media.insert(take.media);
             }
-            if !valid_param(Param::ClipGain(ClipId::Project(0)), take.gain_db) {
+            if !Param::ClipGain(ClipId::Project(0)).accepts(take.gain_db) {
                 return Err(StorageError::Invalid("take gain out of range"));
             }
             if !fits_source(
@@ -888,7 +1275,7 @@ impl ProjectWire {
                 take.id == 0
                     || take.id >= next_take
                     || takes.binary_search_by_key(&take.id, |take| take.id).is_ok()
-                    || tracks.get(&take.track) != Some(&Some(InstrumentEntry::Piano))
+                    || tracks.get(&take.track) != Some(&true)
             })
         {
             return Err(StorageError::Invalid("invalid MIDI take ID or track"));
@@ -910,7 +1297,7 @@ impl ProjectWire {
             {
                 return Err(StorageError::Invalid("invalid MIDI clip or event ID"));
             }
-            if tracks.get(&clip.track) != Some(&Some(InstrumentEntry::Piano)) {
+            if tracks.get(&clip.track) != Some(&true) {
                 return Err(StorageError::Invalid(
                     "MIDI clip requires an instrument track",
                 ));
@@ -959,15 +1346,19 @@ impl ProjectWire {
         let channels = Arc::make_mut(&mut session.channels);
         channels.reserve(file.tracks.len());
         let mix = Arc::make_mut(&mut session.mix);
+        let mut device_ids = HashSet::new();
+        let mut device_curves = Vec::new();
         for (ix, track) in file.tracks.into_iter().enumerate() {
             let id = ChannelId::Track(track.id);
             let mut channel = Channel::plain(id, Arc::from(track.name));
-            channel.instrument = track
-                .instrument
-                .flatten()
-                .map(InstrumentEntry::display_name);
+            if let Some(instrument) = track.instrument.flatten() {
+                channel.instrument = Some(instrument.restore(mix, &mut device_ids)?);
+            }
+            channel.output = track.output.map_or(ChannelId::Master, ChannelId::Group);
             channels.insert(ix, channel);
             mix.restore_channel(id, track.gain_db, track.pan, track.muted);
+            mix.restore_fader_curves(id, track.gain_automation, track.pan_automation, tempo)?;
+            device_curves.extend(track.device_automation.into_iter().map(|entry| (id, entry)));
             if track.solo {
                 mix.solo.insert(id);
             }
@@ -979,7 +1370,18 @@ impl ProjectWire {
             file.master.muted,
         );
         if let Some(fx) = file.fx.take() {
-            fx.restore(channels, mix)?;
+            fx.restore(channels, mix, &mut device_ids, tempo, &mut device_curves)?;
+        }
+        for (track, entry) in device_curves {
+            entry.restore(track, channels, mix, tempo)?;
+        }
+        if channels.iter().any(|channel| {
+            channel.output.is_group() && !channels.iter().any(|group| group.id == channel.output)
+        }) {
+            return Err(StorageError::Invalid("invalid channel output"));
+        }
+        if super::routing::route_cycle(channels, &mix.units).is_some() {
+            return Err(StorageError::Invalid("routing cycle"));
         }
         let clips = Arc::make_mut(&mut session.clips);
         clips.reserve(file.clips.len() + midi_clips.len());
@@ -1081,6 +1483,22 @@ impl Mix {
             self.muted.insert(id);
         }
     }
+
+    fn restore_fader_curves(
+        &mut self,
+        id: ChannelId,
+        gain: Option<EnvelopeEntry>,
+        pan: Option<EnvelopeEntry>,
+        tempo: TempoMap,
+    ) -> Result<(), StorageError> {
+        for (param, entry) in [(Param::Gain(id), gain), (Param::Pan(id), pan)] {
+            if let Some(entry) = entry {
+                self.envelopes
+                    .insert(param, entry.restore(param, None, tempo)?);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl ClipEntry {
@@ -1108,11 +1526,6 @@ fn fits_source(
             Time::from_frames(media.frames, media.sample_rate_hz)
                 .is_ok_and(|duration| end <= duration.ticks())
         })
-}
-
-fn valid_param(param: Param, value: f32) -> bool {
-    let (min, max) = param.bounds();
-    (min..=max).contains(&value) && (!param.integral() || value.fract() == 0.)
 }
 
 impl ProjectWire {
@@ -1158,6 +1571,90 @@ impl ProjectWire {
         {
             return Err(StorageError::Invalid("legacy project contains FX routing"));
         }
+        if self.format_version < 5
+            && (self.tracks.iter().any(TrackEntry::has_automation)
+                || self
+                    .versions
+                    .as_ref()
+                    .is_some_and(VersionWire::has_track_automation))
+        {
+            return Err(StorageError::Invalid(
+                "legacy project contains track automation",
+            ));
+        }
+        if self.format_version < 6
+            && (self.tracks.iter().any(TrackEntry::has_au_instrument)
+                || self
+                    .versions
+                    .as_ref()
+                    .is_some_and(VersionWire::has_au_instruments))
+        {
+            return Err(StorageError::Invalid(
+                "legacy project contains Audio Unit instruments",
+            ));
+        }
+        if self.format_version < 7 && self.versions.as_ref().is_some_and(VersionWire::has_merges) {
+            return Err(StorageError::Invalid(
+                "legacy project contains branch merges",
+            ));
+        }
+        if self.format_version < 8
+            && (self.tracks.iter().any(TrackEntry::has_clap)
+                || self.fx.as_ref().is_some_and(FxWire::has_clap)
+                || self.versions.as_ref().is_some_and(VersionWire::has_clap))
+        {
+            return Err(StorageError::Invalid(
+                "legacy project contains CLAP plug-ins",
+            ));
+        }
+        if self.format_version < 9
+            && (self.tracks.iter().any(TrackEntry::has_plugin_automation)
+                || self.fx.as_ref().is_some_and(FxWire::has_own_values)
+                || self
+                    .versions
+                    .as_ref()
+                    .is_some_and(VersionWire::has_plugin_automation))
+        {
+            return Err(StorageError::Invalid(
+                "legacy project contains plug-in automation",
+            ));
+        }
+        if self.format_version < 10
+            && (self.tracks.iter().any(TrackEntry::has_vst3)
+                || self.fx.as_ref().is_some_and(FxWire::has_vst3)
+                || self.versions.as_ref().is_some_and(VersionWire::has_vst3))
+        {
+            return Err(StorageError::Invalid(
+                "legacy project contains VST3 plug-ins",
+            ));
+        }
+        if self.format_version < 11
+            && (self.tracks.iter().any(TrackEntry::has_built_in)
+                || self.fx.as_ref().is_some_and(FxWire::has_built_in)
+                || self
+                    .versions
+                    .as_ref()
+                    .is_some_and(VersionWire::has_built_in))
+        {
+            return Err(StorageError::Invalid(
+                "legacy project contains built-in effects",
+            ));
+        }
+        if self.format_version < 12
+            && (self.tracks.iter().any(|track| track.output.is_some())
+                || self
+                    .fx
+                    .as_ref()
+                    .is_some_and(FxWire::has_buses_or_sidechains)
+                || self
+                    .versions
+                    .as_ref()
+                    .is_some_and(VersionWire::has_buses_or_sidechains))
+        {
+            return Err(StorageError::Invalid(
+                "legacy project contains groups or sidechains",
+            ));
+        }
         if self.format_version == 1 {
             if self.takes.is_some()
                 || self.next_take_id.is_some()
@@ -1185,11 +1682,11 @@ impl ProjectWire {
                     track.instrument = Some(None);
                 }
             }
-            3 | FORMAT_VERSION => {}
+            3..=FORMAT_VERSION => {}
             version if version > FORMAT_VERSION => return Err(StorageError::NewerFormat(version)),
             _ => return Err(StorageError::Invalid("unsupported format version")),
         }
-        if self.format_version == 3 {
+        if self.format_version < FORMAT_VERSION {
             self.format_version = FORMAT_VERSION;
         }
         if self.fx.as_ref().is_some_and(FxWire::is_empty) {
@@ -1225,17 +1722,16 @@ impl ProjectWire {
 
     fn validate_mix(&self) -> Result<(), StorageError> {
         let master = ChannelId::Master;
-        if valid_param(Param::Gain(master), self.master.gain_db)
-            && valid_param(Param::Pan(master), self.master.pan)
+        if Param::Gain(master).accepts(self.master.gain_db)
+            && Param::Pan(master).accepts(self.master.pan)
             && self.tracks.iter().all(|track| {
                 let id = ChannelId::Track(track.id);
-                valid_param(Param::Gain(id), track.gain_db)
-                    && valid_param(Param::Pan(id), track.pan)
+                Param::Gain(id).accepts(track.gain_db) && Param::Pan(id).accepts(track.pan)
             })
             && self
                 .clips
                 .iter()
-                .all(|clip| valid_param(Param::ClipGain(ClipId::Project(clip.id)), clip.gain_db))
+                .all(|clip| Param::ClipGain(ClipId::Project(clip.id)).accepts(clip.gain_db))
             && self
                 .midi_clips
                 .iter()
@@ -1603,7 +2099,7 @@ fn preserve_legacy(path: &Path) -> Result<(), StorageError> {
         return Ok(());
     };
     match version {
-        1..=3 => {}
+        1..FORMAT_VERSION => {}
         newer if newer > FORMAT_VERSION => return Err(StorageError::NewerFormat(newer)),
         _ => return Ok(()),
     }

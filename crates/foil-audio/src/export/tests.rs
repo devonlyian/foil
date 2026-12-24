@@ -3,7 +3,9 @@ use std::{fs, path::Path};
 use foil_dsp::wav::{SampleFormat, WavInfo, WavReader};
 use foil_project::session::{
     ChannelId, Command, CompSelection, Param, PcmFormat, Placement, RecordedPass, RecordedTrack,
+    automation::{AutomationOp, AutomationPoint, Interpolation},
     midi::{MidiClipInput, NoteInput},
+    routing::{RoutingEdit, RoutingOp},
     storage::{read_project, write_recovery},
 };
 
@@ -138,6 +140,83 @@ fn float_export_matches_playback_at_44_1_and_48_khz() {
 }
 
 #[test]
+fn automation_float_exports_match_pcm_and_hold_the_prepared_curve_at_both_rates() {
+    let dir = tempfile::tempdir().unwrap();
+    for hz in [44_100, 48_000] {
+        let (mut session, track) = automation_stereo_project(dir.path(), hz);
+        let (first, last) = (u64::from(hz / 4), u64::from(hz * 3 / 4));
+        let at = |frame| Time::from_frames(frame, hz).unwrap();
+        let full = job(&session, &settings(None, hz, ExportDepth::Float32));
+        let excerpt = job(
+            &session,
+            &settings(Some(at(first)..at(last)), hz, ExportDepth::Float32),
+        );
+
+        edit_automation(
+            &mut session,
+            Param::Gain(track),
+            AutomationOp::Replace {
+                pulse: 1920,
+                point: AutomationPoint::new(1920, -24., Interpolation::Linear),
+            },
+        );
+        let changed = job(
+            &session,
+            &settings(Some(at(first)..at(last)), hz, ExportDepth::Float32),
+        );
+
+        let expected: Vec<_> = (0..2 * u64::from(hz))
+            .map(|frame| automation_stereo_pcm(frame, hz))
+            .collect();
+        for (name, export, pcm) in [
+            ("full", full, expected.as_slice()),
+            ("excerpt", excerpt, &expected[first as usize..last as usize]),
+        ] {
+            let path = dir.path().join(format!("automation-{name}-{hz}.wav"));
+            let summary = run(export, &path).unwrap();
+            let (info, actual) = read_wav(&path);
+            assert_eq!(info.sample_rate_hz, hz);
+            assert_eq!(info.sample_format, SampleFormat::Float32);
+            assert_eq!(summary.frame_count, pcm.len() as u64);
+            assert_audio(&actual, pcm);
+        }
+        let path = dir.path().join(format!("automation-changed-{hz}.wav"));
+        run(changed, &path).unwrap();
+        // At the 0.5 s midpoint the two gain points now interpolate to −18 dB.
+        let midpoint = ((last - first) / 2) as usize;
+        assert_audio(
+            &read_wav(&path).1[midpoint..midpoint + 1],
+            &[[0.25 * 10_f32.powf(-18. / 20.); 2]],
+        );
+    }
+}
+
+#[test]
+fn piano_export_leaves_half_of_a_worker_stack_free() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("piano.wav");
+    on_half_a_worker_stack(|| {
+        let mut session = Session::empty();
+        add_piano(
+            &mut session,
+            MidiClipInput::new(
+                "Note",
+                0,
+                960,
+                vec![NoteInput::new(0, 60, 0, 960, 96)],
+                vec![],
+            ),
+        );
+        run(
+            job(&session, &settings(None, 48_000, ExportDepth::Pcm16)),
+            &path,
+        )
+        .unwrap();
+    });
+    assert_eq!(read_wav(&path).0.frame_count, 24_000);
+}
+
+#[test]
 fn midi_wav_export_uses_the_same_partial_render_and_mix() {
     let dir = tempfile::tempdir().unwrap();
     let wav = write_wav(&dir.path().join("guide.wav"), RATE_HZ, RATE_HZ, |_| {
@@ -186,6 +265,31 @@ fn midi_wav_export_uses_the_same_partial_render_and_mix() {
         }
         session.execute(Command::Solo(tracks[1])).unwrap();
     }
+}
+
+#[test]
+fn au_instrument_render_export_keeps_captured_device_and_never_publishes_its_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mix.wav");
+    let mut session = Session::empty();
+    let track = add_unavailable_instrument(&mut session);
+    let settings = settings(Some(time(4097)..time(4609)), RATE_HZ, ExportDepth::Float32);
+    let captured = job(&session, &settings);
+    let edit = RoutingEdit::new(
+        &session,
+        RoutingOp::SetInstrument {
+            channel: track,
+            unit: None,
+        },
+    );
+    session.execute(Command::Routing(edit)).unwrap();
+
+    assert!(matches!(run(captured, &path), Err(ExportError::Effects(_))));
+    assert!(entries(dir.path()).is_empty());
+    run(job(&session, &settings), &path).unwrap();
+    let (_, samples) = read_wav(&path);
+    assert_eq!(samples.len(), 512);
+    assert!(samples.iter().any(|sample| sample[0].abs() > 1e-4));
 }
 
 #[test]

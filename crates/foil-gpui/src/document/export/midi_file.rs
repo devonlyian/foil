@@ -312,7 +312,7 @@ impl FoilApp {
         if self.refuse_during_recording(cx) || !self.allows_midi_export() {
             return;
         }
-        self.after_au_flush(window, cx, |app, result, window, cx| match result {
+        self.after_plugin_flush(window, cx, |app, result, window, cx| match result {
             Ok(()) if app.allows_midi_export() => app.open_midi_export_after_flush(window, cx),
             Ok(()) => {}
             Err(error) => {

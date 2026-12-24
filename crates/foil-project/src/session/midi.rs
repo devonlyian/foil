@@ -366,6 +366,7 @@ pub struct MidiEdit {
     origin: u64,
     revision: u64,
     pub(super) operations: Vec<MidiOp>,
+    instrument: Option<PluginState>,
 }
 
 impl MidiEdit {
@@ -373,6 +374,9 @@ impl MidiEdit {
         self,
         session: &Session,
     ) -> Result<Vec<MidiOp>, EditError> {
+        if self.instrument.is_some() {
+            return Err(EditError::Unavailable);
+        }
         if (self.origin, self.revision) != (session.origin, session.revision) {
             return Err(EditError::StaleMidiEdit);
         }
@@ -388,13 +392,27 @@ impl MidiEdit {
             origin: session.origin(),
             revision: session.revision(),
             operations,
+            instrument: None,
         }
+    }
+
+    pub fn new_plugin_track(session: &Session, unit: PluginState, clip: MidiClipInput) -> Self {
+        let mut edit = Self::new(
+            session,
+            vec![MidiOp::AddTrack {
+                name: unit.shared_name(),
+                clips: vec![clip],
+            }],
+        );
+        edit.instrument = Some(unit);
+        edit
     }
 }
 
 #[derive(Debug)]
 pub struct MidiDelta {
     channels: Vec<Channel>,
+    instrument: Option<(Uuid, PluginState)>,
     before: Vec<Arc<Clip>>,
     after: Vec<Arc<Clip>>,
     velocity: BTreeMap<ClipId, (u16, u16)>,
@@ -412,6 +430,7 @@ impl MidiDelta {
     fn new(session: &Session) -> Self {
         Self {
             channels: Vec::new(),
+            instrument: None,
             before: Vec::new(),
             after: Vec::new(),
             velocity: BTreeMap::new(),
@@ -630,11 +649,19 @@ impl Clip {
     }
 }
 
-fn tempo(bpm: u16) -> Result<TempoMap, EditError> {
+fn tempo(session: &Session, bpm: u16) -> Result<TempoMap, EditError> {
     if bpm == 0 {
         return Err(EditError::InvalidMidi);
     }
-    Ok(TempoMap::with_bpm(bpm))
+    let tempo = TempoMap::with_bpm(bpm);
+    for envelope in session.mix.envelopes.values() {
+        if let Some(last) = envelope.points().last() {
+            tempo
+                .time_at_pulse(last.pulse())
+                .map_err(|_| EditError::InvalidMidi)?;
+        }
+    }
+    Ok(tempo)
 }
 
 impl Session {
@@ -653,6 +680,12 @@ impl Session {
         }
         if (edit.origin, edit.revision) != (self.origin, self.revision) {
             return Err(EditError::StaleMidiEdit);
+        }
+        if let Some(unit) = &edit.instrument {
+            if !matches!(edit.operations.as_slice(), [MidiOp::AddTrack { .. }]) {
+                return Err(EditError::InvalidMidi);
+            }
+            unit.validate_instrument()?;
         }
         let mut prepared = Preparation {
             session: self,
@@ -675,7 +708,7 @@ impl Session {
                         && self.takes.is_empty()
                         && self.midi_takes.is_empty() =>
                 {
-                    prepared.delta.after_tempo = tempo(*bpm)?
+                    prepared.delta.after_tempo = tempo(self, *bpm)?
                 }
                 MidiOp::SetTempo(_) => return Err(EditError::InvalidMidi),
                 MidiOp::AddTrack { name, clips } => {
@@ -685,7 +718,16 @@ impl Session {
                     });
                     let track = ChannelId::Track(next_id(&mut next_channel)?);
                     let mut channel = Channel::plain(track, names.reserve(Arc::clone(name)));
-                    channel.instrument = Some(PIANO_NAME);
+                    channel.instrument = Some(if let Some(unit) = &edit.instrument {
+                        let id = routing::next_id(&self.channels, &self.mix);
+                        prepared.delta.instrument = Some((id, unit.clone()));
+                        Instrument::Plugin {
+                            id,
+                            name: unit.shared_name(),
+                        }
+                    } else {
+                        Instrument::BuiltIn(PIANO_NAME)
+                    });
                     prepared.delta.channels.push(channel);
                     for clip in clips {
                         prepared.add_clip(track, clip)?;
@@ -710,7 +752,7 @@ impl Session {
             return Err(EditError::Unavailable);
         }
         let mut delta = MidiDelta::new(self);
-        delta.after_tempo = tempo(bpm)?;
+        delta.after_tempo = tempo(self, bpm)?;
         if delta.before_tempo != delta.after_tempo {
             for take in self.midi_takes.iter() {
                 let range = take.pulse_range();
@@ -766,6 +808,9 @@ impl Session {
             if !delta.channels.is_empty() {
                 let ix = self.source_count();
                 Arc::make_mut(&mut self.channels).splice(ix..ix, delta.channels.iter().cloned());
+                if let Some((id, unit)) = &delta.instrument {
+                    Arc::make_mut(&mut self.mix).units.insert(*id, unit.clone());
+                }
             }
             self.next_clip = self.next_clip.max(delta.next_clip);
             self.next_event = self.next_event.max(delta.next_event);
@@ -783,6 +828,9 @@ impl Session {
             if !delta.channels.is_empty() {
                 let end = self.source_count();
                 Arc::make_mut(&mut self.channels).drain(end - delta.channels.len()..end);
+                if let Some((id, _)) = &delta.instrument {
+                    Arc::make_mut(&mut self.mix).units.remove(id);
+                }
             }
             for channel in &delta.channels {
                 self.remove_track_values(channel.id);

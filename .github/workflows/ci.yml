@@ -32,10 +32,10 @@ jobs:
         run: rustup toolchain install --profile minimal --no-self-update
       - name: Check production targets
         run: cargo check --locked --workspace --lib --bins
-      - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Test
-        run: cargo test --locked --workspace
+      - name: Clippy and Rust exceptions
+        run: python3 script/check_rust.py
+      - name: Test and require Foil regressions
+        run: python3 script/check_regressions.py --workspace
 
   repository:
     name: Formatting, workspace policy, and links
@@ -52,9 +52,11 @@ jobs:
         run: python3 script/test_check_workspace.py
       - name: Check workspace policy
         run: python3 script/check_workspace.py
+      - name: Validate verification scenarios without provider calls
+        run: python3 script/check_regressions.py --check-suite
       - name: Check local Markdown links
         uses: lycheeverse/lychee-action@82202e5e9c2f4ef1a55a3d02563e1cb6041e5332
         with:
-          args: --offline --no-progress README.md AGENTS.md 'docs/*.md'
+          args: --offline --no-progress README.md AGENTS.md 'docs/*.md' '.agents/rules/*.md' '.omp/commands/*.md' '.agents/evals/verify/*.md' .agents/skills/verify/SKILL.md
           fail: true
           token: ''

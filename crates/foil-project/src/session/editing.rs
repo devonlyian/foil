@@ -130,6 +130,32 @@ impl ClipClipboard {
             && self.matches_rows(|row| destination[row].is_instrument())
     }
 
+    /// Lets a copy from another version of the same project be pasted into `session`.
+    /// The caller supplies the media and takes named by [`Self::recordings`].
+    pub(super) fn adopt(&mut self, session: &Session) {
+        self.origin = session.origin();
+    }
+
+    pub(super) fn recordings(&self) -> impl Iterator<Item = (MediaId, Option<TakeId>)> + '_ {
+        self.pieces
+            .iter()
+            .filter_map(|piece| match piece.sound.kind {
+                SoundKind::Wav { media, take, .. } => Some((media, take)),
+                SoundKind::Midi { .. } => None,
+            })
+    }
+
+    /// Plays the same audio without its link to a take that cannot come along.
+    pub(super) fn detach_take(&mut self, id: TakeId) {
+        for piece in &mut self.pieces {
+            if let SoundKind::Wav { take, .. } = &mut piece.sound.kind
+                && *take == Some(id)
+            {
+                *take = None;
+            }
+        }
+    }
+
     fn matches_rows(&self, is_instrument: impl Fn(usize) -> bool) -> bool {
         if self.rectangular {
             self.instrument_rows

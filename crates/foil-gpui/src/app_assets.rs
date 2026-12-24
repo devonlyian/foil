@@ -78,6 +78,7 @@ studio_icons! {
     AudioTrack => "audio-track",
     TrackMonitor => "track-monitor",
     Settings => "settings",
+    Automation => "automation",
     Follow => "follow",
     TrackList => "track-list",
 }

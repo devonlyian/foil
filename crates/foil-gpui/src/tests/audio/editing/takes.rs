@@ -330,7 +330,7 @@ async fn linked_swipes_use_lane_position_and_change_both_tracks_in_one_undo(
         let clip = tabs.find_by_label("Clip").path().last().unwrap().clone();
         tabs.click(clip, cx);
         assert!(w.try_find("takes-editor").is_none());
-        crate::theme::change(false, cx);
+        crate::theme::change(false, None, cx);
         w.render_frame(cx);
         let mut tabs = w.within("editor-tabs");
         let takes = tabs.find_by_label("Takes").path().last().unwrap().clone();

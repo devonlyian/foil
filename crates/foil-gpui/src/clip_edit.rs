@@ -29,6 +29,7 @@ use replace::PendingReplace;
 const TIMELINE: &str = "FoilTimeline";
 const RULER: &str = "FoilTimeline > FoilRuler";
 const CLIP: &str = "FoilTimeline > FoilClip";
+pub(crate) const POOL_CLIP: &str = "FoilPoolClip";
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Tool {
     #[default]
@@ -216,6 +217,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-up", MoveUpTrack, Some(TIMELINE)),
         KeyBinding::new("alt-down", MoveDownTrack, Some(TIMELINE)),
         KeyBinding::new("shift-enter", ToggleClipSelection, Some(CLIP)),
+        KeyBinding::new("shift-enter", ToggleClipSelection, Some(POOL_CLIP)),
         KeyBinding::new("shift-left", ExtendRangeLeft, Some(RULER)),
         KeyBinding::new("shift-right", ExtendRangeRight, Some(RULER)),
         KeyBinding::new("shift-up", ExtendRangeUp, Some(RULER)),
@@ -376,7 +378,9 @@ impl FoilApp {
             ViewIntent::LaneHeight(height) => self.change_lane_height(height, w, cx),
         }
         let editing = self.clip_edit.as_ref().expect("audio editing is enabled");
-        self.timeline_action_target(editing, w, cx).focus(w, cx);
+        if !self.automation_focused(w, cx) {
+            self.timeline_action_target(editing, w, cx).focus(w, cx);
+        }
     }
 
     fn timeline_action_target(&self, editing: &ClipEditing, w: &Window, cx: &App) -> FocusHandle {
@@ -400,8 +404,12 @@ impl FoilApp {
             })
     }
 
+    pub(crate) fn clip_selection(&self) -> Option<&Selection> {
+        self.clip_edit.as_ref()?.selection.as_ref()
+    }
+
     fn trim_target(&self) -> Option<ClipId> {
-        match self.clip_edit.as_ref()?.selection.as_ref()? {
+        match self.clip_selection()? {
             Selection::Clips(ids) if ids.len() == 1 => ids.first().copied(),
             _ => None,
         }
@@ -416,6 +424,9 @@ impl FoilApp {
     }
 
     fn edit_clips(&mut self, intent: EditIntent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.automation_focused(w, cx) {
+            return;
+        }
         if !self.clip_actions_allowed(w, cx) {
             cx.propagate();
             return;
@@ -591,6 +602,9 @@ impl FoilApp {
     }
 
     fn extend_range(&mut self, direction: Direction, w: &mut Window, cx: &mut Context<Self>) {
+        if self.automation_focused(w, cx) {
+            return;
+        }
         if !self.clip_actions_allowed(w, cx) || !self.time.ruler_focus().is_focused(w) {
             cx.propagate();
             return;

@@ -91,7 +91,59 @@ async fn responsive_history_virtualizes_checkpoints_and_scrolls_keyboard_selecti
         w.press("escape", cx);
         assert_eq!(w.find("history-checkpoints").focused(), Some(true));
         w.press("home", cx);
+        let main = view.read(cx).session.versions().active_branch();
+        let row = w.find(("history-branch-row", main.get()));
+        assert!(row.visible());
+        assert_eq!(row.selected(), Some(true));
         assert!(w.find(("history-checkpoint-row", newest.get())).visible());
+    });
+}
+
+#[gpui_kit::test]
+async fn history_tree_switches_the_branch_chosen_by_keyboard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _) = open_history(cx, dir.path()).await;
+    let original = checkpoint(cx, h, &view, "Original").await;
+    act(cx, h, |w, cx| {
+        w.click(("history-checkpoint-row", original.get()), cx);
+        w.click("history-new-branch", cx);
+        w.click("history-from-checkpoint", cx);
+        w.click("history-name", cx);
+        w.input("Alternate", cx);
+        w.press("enter", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("history-dialog").is_none())
+        .await;
+    act(cx, h, |w, cx| {
+        assert!(w.try_find("history-merge").is_none());
+        tab_to(w, cx, "history-checkpoints");
+        w.press("home", cx);
+        let alternate = view
+            .read(cx)
+            .session
+            .versions()
+            .branches()
+            .next_back()
+            .unwrap()
+            .id();
+        let row = w.find(("history-branch-row", alternate.get()));
+        assert_eq!(row.selected(), Some(true));
+        assert_eq!(row.label(), Some("Alternate · Working copy"));
+        assert_eq!(w.find("history-restore").disabled(), Some(true));
+        assert!(w.find("history-merge").visible());
+        w.press("enter", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.find("active-branch").label() == Some("Alternate")
+    })
+    .await;
+    act(cx, h, |w, cx| {
+        assert_eq!(w.find("history-checkpoints").focused(), Some(true));
+        let active = view.read(cx).session.versions().active_branch();
+        assert_eq!(
+            w.find(("history-branch-row", active.get())).label(),
+            Some("Alternate · Working copy · Active")
+        );
     });
 }
 
@@ -220,6 +272,66 @@ async fn history_checkpoint_branch_switch_restores_view_and_preserves_draft(
 }
 
 #[gpui_kit::test]
+async fn automation_branch_switch_restores_the_lane_and_selected_point(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _) = open_history(cx, dir.path()).await;
+    let track = import_at_start(cx, h, &view, wav(dir.path(), "Lead.wav", 48_000, 96_000)).await;
+    let param = Param::Gain(track);
+    let lane = format!("automation-lane-{track:?}");
+    let original = checkpoint(cx, h, &view, "Unautomated").await;
+    act(cx, h, |w, cx| {
+        w.click(("history-checkpoint-row", original.get()), cx);
+        w.click("history-new-branch", cx);
+        w.click("history-from-checkpoint", cx);
+        w.click("history-name", cx);
+        w.input("Alternate", cx);
+        w.press("enter", cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("history-dialog").is_none())
+        .await;
+    act(cx, h, |w, cx| w.click("arrange-automation", cx));
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.try_find(lane.clone())
+            .is_some_and(|element| element.focused() == Some(true))
+    })
+    .await;
+    act(cx, h, |w, cx| {
+        w.press("enter", cx);
+        w.press("down", cx);
+        assert_eq!(view.read(cx).session.effective_value(param, 0.), Some(-1.));
+        pick_branch(w, cx, "Alternate");
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| w.click("history-switch", cx));
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.find("active-branch").label() == Some("Alternate")
+    })
+    .await;
+    act(cx, h, |w, cx| {
+        assert!(w.try_find(lane.clone()).is_none());
+        assert!(view.read(cx).session.envelope(param).is_none());
+        pick_branch(w, cx, "main");
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| w.click("history-switch", cx));
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.find("active-branch").label() == Some("main")
+    })
+    .await;
+    act(cx, h, |w, cx| {
+        assert!(w.find(lane.clone()).visible());
+        let app = view.read(cx);
+        let location = app.time.automation_location().unwrap();
+        assert_eq!((location.param, location.selected), (param, Some(0)));
+        assert_eq!(app.session.effective_value(param, 0.), Some(-1.));
+        tab_to(w, cx, &lane);
+        w.press("down", cx);
+        assert_eq!(view.read(cx).session.effective_value(param, 0.), Some(-2.));
+        assert_eq!(view.read(cx).session.value(param), Some(0.));
+    });
+}
+
+#[gpui_kit::test]
 async fn history_restore_confirms_whole_song_and_has_one_undo(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (h, view, _) = open_history(cx, dir.path()).await;
@@ -227,6 +339,7 @@ async fn history_restore_confirms_whole_song_and_has_one_undo(cx: &mut TestAppCo
     act(cx, h, |w, cx| {
         view.update(cx, |app, cx| app.execute(Command::SetTempo(96), w, cx));
         tab_to(w, cx, "history-checkpoints");
+        w.press("home", cx);
         w.press("down", cx);
         w.press("enter", cx);
         assert!(

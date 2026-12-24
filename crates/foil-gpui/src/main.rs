@@ -8,6 +8,8 @@ mod comparison;
 mod connections;
 mod document;
 mod editor;
+mod effects;
+mod external;
 mod import;
 mod layout;
 mod messages;
@@ -81,20 +83,28 @@ fn initialize(cx: &mut App) -> anyhow::Result<()> {
     preferences::Preferences::initialize(cx);
     theme::fonts(cx)?;
     arrange::bind_keys(cx);
+    effects::bind_keys(cx);
     Ok(())
 }
 fn main() {
-    #[cfg(target_os = "macos")]
-    {
-        let mut args = std::env::args_os().skip(1);
-        if args.next().is_some_and(|arg| arg == "--foil-au-host") && args.next().is_none() {
-            if let Err(error) = foil_audio::au::run_host() {
-                eprintln!("{error}");
-                std::process::exit(2);
-            }
-            return;
+    let mut args = std::env::args_os().skip(1);
+    let host = match (args.next(), args.next()) {
+        #[cfg(target_os = "macos")]
+        (Some(arg), None) if arg == "--foil-au-host" => Some(foil_audio::plugin::run_host()),
+        (Some(arg), None) if arg == "--foil-clap-host" => Some(foil_audio::plugin::run_clap_host()),
+        (Some(arg), None) if arg == "--foil-vst3-host" => Some(foil_audio::plugin::run_vst3_host()),
+        _ => None,
+    };
+    if let Some(result) = host {
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(2);
         }
+        return;
     }
+    foil_audio::plugin::configure_cache(
+        dirs::data_local_dir().map(|dir| dir.join("Foil").join("plugins.json")),
+    );
     gpui_kit::application()
         .with_assets(app_assets::FoilAssets)
         .run(|cx| {
@@ -103,6 +113,7 @@ fn main() {
                     dirs::config_dir().map(|dir| dir.join("Foil").join("settings.json")),
                     sys_locale::get_locale().as_deref(),
                 )
+                .with_packs(dirs::data_local_dir().map(|dir| dir.join("Foil").join("extensions")))
             });
             cx.spawn(async move |cx| {
                 let preferences = settings.await;
@@ -126,7 +137,9 @@ fn main() {
                 handle.update(cx, |_, window, cx| {
                     view.update(cx, |app, cx| {
                         app.sweep_exports(cx);
+                        app.report_missing_pack(cx);
                         app.offer_startup_recovery(window, cx);
+                        app.start_external_tools(window, cx);
                     });
                 })?;
                 anyhow::Ok(())
@@ -158,6 +171,8 @@ mod tests {
         height: f32,
         mode: SessionMode,
     ) -> (AnyWindowHandle, Entity<FoilApp>) {
+        // What this machine has installed must not change a test.
+        foil_audio::plugin::set_test_search_paths(Vec::new());
         let bounds = Bounds::new(Default::default(), size(px(width), px(height)));
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

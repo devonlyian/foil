@@ -214,6 +214,7 @@ impl FoilApp {
     pub(crate) fn allows_document(&self) -> bool {
         !self.session.is_demo()
             && !self.version_dialog_open()
+            && !self.parameter_picker_open()
             && !self.recording_busy()
             && !self.recording_modal()
             && !self.replacing()
@@ -231,11 +232,16 @@ impl FoilApp {
         project_stem(self.document.path.as_deref())
     }
 
+    /// The project name as shown to the user, also before it is first saved.
+    pub(crate) fn project_label(&self, cx: &App) -> String {
+        self.document.path.as_deref().map_or_else(
+            || m::UNTITLED.text(cx).to_owned(),
+            |path| project_stem(Some(path)).into_owned(),
+        )
+    }
+
     pub(crate) fn project_title(&self, cx: &App) -> String {
-        let name = self.document.path.as_deref().map_or_else(
-            || Cow::Borrowed(m::UNTITLED.text(cx)),
-            |path| project_stem(Some(path)),
-        );
+        let name = self.project_label(cx);
         m::title(
             crate::messages::Locale::get(cx),
             &name,
@@ -276,7 +282,7 @@ impl FoilApp {
             None if self
                 .audio
                 .as_ref()
-                .is_some_and(|audio| audio.au_flush_pending()) =>
+                .is_some_and(|audio| audio.plugin_flush_pending()) =>
             {
                 (
                     "project-progress",
@@ -337,13 +343,13 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.after_au_flush(window, cx, move |app, result, window, cx| match result {
+        self.after_plugin_flush(window, cx, move |app, result, window, cx| match result {
             Ok(())
                 if !app.replacing()
                     && app.document.busy.is_none()
                     && !app.refuse_during_recording(cx) =>
             {
-                app.write_after_au_flush(as_new, next, window, cx);
+                app.write_after_plugin_flush(as_new, next, window, cx);
             }
             Ok(()) => {
                 app.document.status = Some(m::SAVE_BLOCKED.into());
@@ -357,7 +363,7 @@ impl FoilApp {
         });
     }
 
-    fn write_after_au_flush(
+    fn write_after_plugin_flush(
         &mut self,
         as_new: bool,
         next: Option<Next>,
@@ -511,7 +517,11 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) {
         let structure = self.session.structure_revision();
+        let revision = self.session.revision();
         self.session.rebase_recordings(relocated);
+        if self.session.revision() != revision {
+            self.stop_piano_preview(cx);
+        }
         if self.session.structure_revision() != structure {
             let range = self.audio_loop();
             if let Some(audio) = &mut self.audio {
@@ -533,8 +543,8 @@ impl FoilApp {
         {
             return;
         }
-        self.after_au_flush(window, cx, move |app, result, window, cx| match result {
-            Ok(()) => app.request_after_au_flush(next, window, cx),
+        self.after_plugin_flush(window, cx, move |app, result, window, cx| match result {
+            Ok(()) => app.request_after_plugin_flush(next, window, cx),
             Err(error) => {
                 app.document.status = Some(error);
                 cx.notify();
@@ -542,7 +552,12 @@ impl FoilApp {
         });
     }
 
-    fn request_after_au_flush(&mut self, next: Next, window: &mut Window, cx: &mut Context<Self>) {
+    fn request_after_plugin_flush(
+        &mut self,
+        next: Next,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.session.dirty() {
             if self.document.autosave.is_some() {
                 self.discard_then(next, window, cx);

@@ -95,7 +95,7 @@ impl Base {
         }
     }
 
-    fn read(&self, query: &ReadMidi) -> Result<MidiReadout, HostError> {
+    pub(super) fn read(&self, query: &ReadMidi) -> Result<MidiReadout, HostError> {
         let clip = self.clip(query.clip_id)?;
         let range = self.range(query.start_pulse, query.end_pulse)?;
         let (Some(pulses), Material::Midi(phrase)) = (clip.pulse_range(), clip.material()) else {
@@ -141,7 +141,7 @@ impl Base {
         Ok(MidiReadout { notes, cc })
     }
 
-    fn measure(
+    pub(super) fn measure(
         &self,
         query: &MeasureRange,
         cancelled: &impl Fn() -> bool,
@@ -192,7 +192,11 @@ impl Base {
         })
     }
 
-    fn propose(&self, calls: &[ToolCall], tempo: Option<u16>) -> Result<MidiProposal, HostError> {
+    pub(super) fn propose(
+        &self,
+        calls: &[ToolCall],
+        tempo: Option<u16>,
+    ) -> Result<MidiProposal, HostError> {
         let mut operations = Vec::with_capacity(calls.len() + 1);
         if let Some(bpm) = tempo {
             operations.push(MidiOp::SetTempo(bpm));

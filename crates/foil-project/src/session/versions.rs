@@ -5,6 +5,14 @@ use uuid::Uuid;
 
 use super::{media::MediaChanges, storage::ProjectFile, *};
 
+mod merge;
+mod passage;
+mod restore;
+
+pub use merge::{MergeChoice, MergeConflict, MergePlan, MergeRequest};
+pub use passage::{LeftOutCurve, Passage, PassageError, PassagePlacement};
+pub use restore::{ChangeSelection, RestoreIssue, RestoreReason, RestoreSource};
+
 pub(super) const MAIN_BRANCH: &str = "main";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -33,14 +41,22 @@ pub enum VersionReason {
     BeforeSwitch,
     BeforeRestore,
     BeforeAgent,
+    BeforeMerge,
+    /// The other branch as it was merged.
+    MergeSource,
+    Merge,
 }
 
 impl VersionReason {
     pub(super) const fn is_safety(self) -> bool {
         matches!(
             self,
-            Self::BeforeSwitch | Self::BeforeRestore | Self::BeforeAgent
+            Self::BeforeSwitch | Self::BeforeRestore | Self::BeforeAgent | Self::BeforeMerge
         )
+    }
+
+    pub(super) const fn moves_head(self) -> bool {
+        matches!(self, Self::Manual | Self::Merge)
     }
 }
 
@@ -63,6 +79,12 @@ pub enum VersionOp {
     },
     Switch(BranchId),
     Restore(CheckpointId),
+    /// Restores only the selected differences, as one edit.
+    RestoreChanges(ChangeSelection),
+    /// Replaces bars on chosen tracks with bars from another version, as one edit.
+    BringPassage(Passage),
+    /// Combines another branch with the working copy, as one edit.
+    Merge(Box<MergePlan>),
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -81,6 +103,12 @@ pub enum VersionError {
     Demo,
     #[error("The project has exhausted its version identifiers")]
     Exhausted,
+    #[error("The selected changes depend on or conflict with changes that are not selected")]
+    Blocked(Vec<RestoreIssue>),
+    #[error("Choose a version for every conflict")]
+    Unresolved(usize),
+    #[error(transparent)]
+    Passage(#[from] PassageError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +163,7 @@ pub(super) struct Song {
     pub(super) midi_takes: Arc<Vec<midi::MidiTake>>,
     pub(super) crossfades: Arc<[Crossfade]>,
     pub(super) approvals: Arc<Vec<Arc<proposal::ApprovalRecord>>>,
+    pub(super) merged: Arc<[CheckpointId]>,
     pub(super) mix: Arc<Mix>,
     saved: Arc<Mix>,
 }
@@ -185,6 +214,19 @@ impl SongSnapshot {
     pub fn approvals(&self) -> &[Arc<proposal::ApprovalRecord>] {
         &self.0.approvals
     }
+    pub fn envelope(&self, param: Param) -> Option<&automation::Envelope> {
+        self.0.mix.envelopes.get(&param)
+    }
+    /// The curves that move one plug-in's parameters, in address order.
+    pub fn device_curves(
+        &self,
+        device: Uuid,
+    ) -> impl Iterator<Item = (u64, &automation::Envelope)> {
+        self.0.mix.device_curves(device)
+    }
+    pub fn automation_channel(&self, param: Param) -> Option<ChannelId> {
+        automation::automation_channel(&self.0.channels, param)
+    }
     pub fn value(&self, param: Param) -> Option<f32> {
         self.0.mix.values.get(&param).copied()
     }
@@ -197,8 +239,8 @@ impl SongSnapshot {
     pub fn bypassed(&self, channel: ChannelId, device: DeviceId) -> bool {
         self.0.mix.bypassed.contains(&(channel, device))
     }
-    pub fn au_state(&self, device: DeviceId) -> Option<&AuState> {
-        self.0.mix.au_state(device)
+    pub fn plugin_state(&self, device: DeviceId) -> Option<&PluginState> {
+        self.0.mix.plugin_state(device)
     }
     pub fn device_name(&self, device: DeviceId) -> Option<&str> {
         self.0.mix.device_name(device)
@@ -216,6 +258,7 @@ impl SongSnapshot {
             && same(&self.0.mix, &session.mix)
             && same(&self.0.crossfades, &session.crossfades)
             && same(&self.0.approvals, &session.approvals)
+            && same(&self.0.merged, &session.merged)
             && same(&self.0.takes, &session.takes)
             && same(&self.0.midi_takes, &session.midi_takes)
             && (Arc::ptr_eq(&self.0.clips, &session.clips)
@@ -257,16 +300,29 @@ impl SongSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreScope {
+    Song,
+    /// The number of selected differences.
+    Changes(usize),
+    Passage,
+    Merge,
+}
+
 #[derive(Debug, Clone)]
 pub struct RestoreDelta {
-    checkpoint: CheckpointId,
+    source: RestoreSource,
+    scope: RestoreScope,
     before: SongSnapshot,
     after: SongSnapshot,
 }
 
 impl RestoreDelta {
-    pub const fn checkpoint(&self) -> CheckpointId {
-        self.checkpoint
+    pub const fn source(&self) -> RestoreSource {
+        self.source
+    }
+    pub const fn scope(&self) -> RestoreScope {
+        self.scope
     }
     pub fn tempo(&self) -> (TempoMap, TempoMap) {
         (*self.before.tempo(), *self.after.tempo())
@@ -447,6 +503,36 @@ impl VersionBook {
             .ok()
             .map(|ix| &self.checkpoints[ix])
     }
+    fn song(&self, source: RestoreSource) -> Result<&SongSnapshot, VersionError> {
+        match source {
+            RestoreSource::Checkpoint(id) => self
+                .checkpoint(id)
+                .map(Checkpoint::song)
+                .ok_or(VersionError::MissingCheckpoint),
+            RestoreSource::Branch(id) => self
+                .branch(id)
+                .and_then(Branch::working)
+                .ok_or(VersionError::MissingBranch),
+        }
+    }
+    /// Checkpoints of other branches that this checkpoint added to its parent.
+    pub fn merge_parents(&self, id: CheckpointId) -> Vec<CheckpointId> {
+        let Some(checkpoint) = self.checkpoint(id) else {
+            return Vec::new();
+        };
+        let known = checkpoint
+            .parent
+            .and_then(|parent| self.checkpoint(parent))
+            .map_or(&[][..], |parent| &parent.song.0.merged);
+        let merged = checkpoint.song.0.merged.iter();
+        merged.copied().filter(|id| !known.contains(id)).collect()
+    }
+    fn newest_checkpoint(&self, branch: BranchId) -> Option<&Checkpoint> {
+        self.checkpoints
+            .iter()
+            .rev()
+            .find(|checkpoint| checkpoint.branch == branch)
+    }
     pub fn current(&self) -> &Branch {
         self.branch(self.active).expect("the active branch exists")
     }
@@ -460,6 +546,7 @@ impl VersionBook {
 
     fn add_checkpoint(
         &mut self,
+        branch: BranchId,
         label: Arc<str>,
         reason: VersionReason,
         song: SongSnapshot,
@@ -469,13 +556,13 @@ impl VersionBook {
             .next_checkpoint
             .checked_add(1)
             .ok_or(VersionError::Exhausted)?;
-        let branch = self
-            .branch_index(self.active)
-            .expect("the active branch exists");
+        let ix = self
+            .branch_index(branch)
+            .ok_or(VersionError::MissingBranch)?;
         self.checkpoints.push(Checkpoint {
             id,
-            branch: self.active,
-            parent: self.branches[branch].head,
+            branch,
+            parent: self.branches[ix].head,
             song,
             label,
             reason,
@@ -486,8 +573,8 @@ impl VersionBook {
             request_id: None,
         });
         // A fork may need to point at an uncommitted working copy without moving the source branch's head.
-        if reason == VersionReason::Manual {
-            self.branches[branch].head = Some(id);
+        if reason.moves_head() {
+            self.branches[ix].head = Some(id);
         }
         Ok(id)
     }
@@ -508,9 +595,10 @@ impl VersionBook {
                 VersionReason::BeforeSwitch => "Before switch",
                 VersionReason::BeforeRestore => "Before restore",
                 VersionReason::BeforeAgent => "Before agent",
+                VersionReason::BeforeMerge => "Before merge",
                 _ => unreachable!("safety checkpoint reason"),
             };
-            self.add_checkpoint(Arc::from(label), reason, song.clone())?;
+            self.add_checkpoint(self.active, Arc::from(label), reason, song.clone())?;
         }
         Ok(())
     }
@@ -661,6 +749,10 @@ impl VersionTransition {
     pub const fn changes_song(&self) -> bool {
         !matches!(self.kind, TransitionKind::Book)
     }
+    /// The song this transition would leave in the working copy.
+    pub const fn song(&self) -> &SongSnapshot {
+        &self.song
+    }
     pub const fn has_changes(&self) -> bool {
         self.book.generation != self.generation
     }
@@ -699,6 +791,7 @@ impl Session {
             midi_takes: self.midi_takes.clone(),
             crossfades: Arc::clone(&self.crossfades),
             approvals: self.approvals.clone(),
+            merged: Arc::clone(&self.merged),
             mix: self.mix.clone(),
             saved: self.saved.clone(),
         }))
@@ -715,6 +808,7 @@ impl Session {
         self.midi_takes.clone_from(&song.midi_takes);
         self.crossfades = Arc::clone(&song.crossfades);
         self.approvals.clone_from(&song.approvals);
+        self.merged = Arc::clone(&song.merged);
         self.mix.clone_from(&song.mix);
         self.saved.clone_from(&song.saved);
         self.versions.high_water = self
@@ -816,6 +910,7 @@ impl Session {
         let mut kind = TransitionKind::Book;
         let mut explicit = false;
         let mut switch_to = None;
+        let mut restore = None;
         match op {
             VersionOp::Checkpoint { label, reason } => {
                 let label = name(&label)?;
@@ -827,7 +922,7 @@ impl Session {
                             && checkpoint.song.matches(self)
                     })
                 {
-                    book.add_checkpoint(label, reason, before.clone())?;
+                    book.add_checkpoint(book.active, label, reason, before.clone())?;
                     explicit = !reason.is_safety();
                 }
             }
@@ -861,6 +956,7 @@ impl Session {
                         match matching {
                             Some(id) => id,
                             None => book.add_checkpoint(
+                                book.active,
                                 Arc::from("Branch base"),
                                 VersionReason::BranchBase,
                                 before.clone(),
@@ -895,17 +991,62 @@ impl Session {
             VersionOp::Switch(id) if id != book.active => switch_to = Some(id),
             VersionOp::Switch(_) => {}
             VersionOp::Restore(id) => {
-                let checkpoint = book.checkpoint(id).ok_or(VersionError::MissingCheckpoint)?;
-                if !checkpoint.song.matches(self) {
-                    song = checkpoint.song.clone();
-                    book.add_safety(self, VersionReason::BeforeRestore, &before)?;
+                let source = RestoreSource::Checkpoint(id);
+                restore = Some((book.song(source)?.clone(), source, RestoreScope::Song));
+            }
+            VersionOp::RestoreChanges(selection) => {
+                if (selection.origin, selection.revision) != (self.origin, self.revision) {
+                    return Err(VersionError::Stale);
+                }
+                let source = book.song(selection.source)?;
+                restore = Some((
+                    restore::merge(source, &before, &selection.changes)?,
+                    selection.source,
+                    RestoreScope::Changes(selection.changes.len()),
+                ));
+            }
+            VersionOp::BringPassage(passage) => {
+                if (passage.origin, passage.revision) != (self.origin, self.revision) {
+                    return Err(VersionError::Stale);
+                }
+                let source = book.song(passage.source)?;
+                restore = Some((
+                    passage.bring(source, &before)?,
+                    passage.source,
+                    RestoreScope::Passage,
+                ));
+            }
+            VersionOp::Merge(plan) => {
+                if !plan.is_current(self) {
+                    return Err(VersionError::Stale);
+                }
+                match plan.unresolved() {
+                    0 => {}
+                    count => return Err(VersionError::Unresolved(count)),
+                }
+                if !plan.is_empty() {
+                    song = plan.record(self, &before, &mut book)?;
+                    explicit = true;
                     kind = TransitionKind::Restore(Arc::new(RestoreDelta {
-                        checkpoint: id,
+                        source: RestoreSource::Branch(plan.branch()),
+                        scope: RestoreScope::Merge,
                         before: before.clone(),
                         after: song.clone(),
                     }));
                 }
             }
+        }
+        if let Some((after, source, scope)) = restore
+            && !after.matches(self)
+        {
+            song = after.clone();
+            book.add_safety(self, VersionReason::BeforeRestore, &before)?;
+            kind = TransitionKind::Restore(Arc::new(RestoreDelta {
+                source,
+                scope,
+                before: before.clone(),
+                after,
+            }));
         }
         if let Some(id) = switch_to {
             let incoming = book.branch_index(id).ok_or(VersionError::MissingBranch)?;

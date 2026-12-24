@@ -59,7 +59,7 @@ impl FoilApp {
         editing.primary = next_primary;
         editing.range = range;
         self.selected = channel;
-        self.reconcile_piano();
+        self.reconcile_piano(cx);
         self.sync_take_track();
         self.refresh_music_comparison(cx);
     }
@@ -115,17 +115,17 @@ impl FoilApp {
         true
     }
 
-    pub(crate) fn toggle_clip_selection(
+    pub(crate) fn toggle_clip(
         &mut self,
         id: ClipId,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.time.clip(id).is_none() {
-            return;
+            return false;
         }
         let Some(editing) = &mut self.clip_edit else {
-            return;
+            return false;
         };
         let mut ids = match editing.selection.take() {
             Some(Selection::Clips(ids)) => ids,
@@ -142,6 +142,18 @@ impl FoilApp {
             }
         };
         self.set_clip_selection(Some(Selection::Clips(ids)), primary, window, cx);
+        true
+    }
+
+    pub(crate) fn toggle_clip_selection(
+        &mut self,
+        id: ClipId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.toggle_clip(id, window, cx) {
+            return;
+        }
         self.focus_visible_clip_selection(Some(id), window, cx);
         self.refresh_waveforms(window);
         cx.notify();
@@ -180,7 +192,7 @@ impl FoilApp {
             self.focus.focus(window, cx);
         } else if let Some(id) = self.clip_id() {
             self.focus_timeline_clip(id, window, cx);
-        } else if self.selected.is_source()
+        } else if self.selected.can_send()
             && self.time.first_clip(self.selected).is_none()
             && self
                 .clip_edit

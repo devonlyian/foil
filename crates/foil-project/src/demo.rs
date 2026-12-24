@@ -21,7 +21,7 @@ pub(crate) fn channels() -> Vec<Channel> {
             &[(17, 33), (41, 61)],
         ),
         Channel {
-            instrument: Some("Studio Grand"),
+            instrument: Some(Instrument::BuiltIn("Studio Grand")),
             ..channel(
                 Piano,
                 &[Eq],
@@ -115,11 +115,14 @@ fn channel(
             ChannelId::Reverb => "Reverb",
             ChannelId::Delay => "Delay",
             ChannelId::Master => "Master",
-            ChannelId::Track(_) | ChannelId::Fx(_) => unreachable!("demo channels use fixed IDs"),
+            ChannelId::Track(_) | ChannelId::Fx(_) | ChannelId::Group(_) => {
+                unreachable!("demo channels use fixed IDs")
+            }
         }
         .into(),
         inserts: inserts.into(),
         sends: sends.into(),
+        output: ChannelId::Master,
         pan,
         gain_db,
         peak_dbfs,

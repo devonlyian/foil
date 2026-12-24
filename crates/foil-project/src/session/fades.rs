@@ -152,45 +152,54 @@ impl Session {
     }
 
     pub(super) fn valid_fades(&self) -> bool {
-        let valid_lengths = self.clips.iter().all(|clip| {
-            clip.fades().is_none_or(|(fade_in, fade_out)| {
-                let time = clip.time_range().expect("WAV time span");
-                fade_in
-                    .ticks()
-                    .checked_add(fade_out.ticks())
-                    .is_some_and(|len| len <= time.end.ticks() - time.start.ticks())
+        self.crossfades
+            .windows(2)
+            .all(|pair| pair[0].pair() < pair[1].pair())
+            && self.fade_faults().is_empty()
+    }
+
+    /// Clip pairs whose transition does not fit. A clip whose own fades are too long pairs with itself.
+    pub(super) fn fade_faults(&self) -> Vec<(ClipId, ClipId)> {
+        let mut faults: Vec<_> = self
+            .clips
+            .iter()
+            .filter(|clip| {
+                clip.fades().is_some_and(|(fade_in, fade_out)| {
+                    let time = clip.time_range().expect("WAV time span");
+                    fade_in
+                        .ticks()
+                        .checked_add(fade_out.ticks())
+                        .is_none_or(|len| len > time.end.ticks() - time.start.ticks())
+                })
             })
-        });
-        if !valid_lengths
-            || self
-                .crossfades
-                .windows(2)
-                .any(|pair| pair[0].pair() >= pair[1].pair())
-        {
-            return false;
-        }
+            .map(|clip| (clip.id(), clip.id()))
+            .collect();
         let mut space = CrossfadeSpace::default();
         let mut outgoing = std::collections::HashSet::new();
         let mut incoming = std::collections::HashSet::new();
         for &fade in self.crossfades.iter() {
-            if (fade.before_ticks == 0 && fade.after_ticks == 0)
-                || !outgoing.insert(fade.left)
-                || !incoming.insert(fade.right)
-            {
-                return false;
+            let first = outgoing.insert(fade.left) & incoming.insert(fade.right);
+            if !first || (fade.before_ticks == 0 && fade.after_ticks == 0) {
+                faults.push(fade.pair());
             }
             space.reserve(fade);
         }
-        self.crossfades.iter().all(|&fade| {
-            self.fade_edges(fade.left, fade.right)
-                .is_some_and(|(left, right)| {
-                    let [before, after] = space.limits(left, right);
-                    left.fade_out == 0
-                        && right.fade_in == 0
-                        && fade.before_ticks <= before
-                        && fade.after_ticks <= after
+        faults.extend(
+            self.crossfades
+                .iter()
+                .filter(|fade| {
+                    self.fade_edges(fade.left, fade.right)
+                        .is_none_or(|(left, right)| {
+                            let [before, after] = space.limits(left, right);
+                            left.fade_out != 0
+                                || right.fade_in != 0
+                                || fade.before_ticks > before
+                                || fade.after_ticks > after
+                        })
                 })
-        })
+                .map(|fade| fade.pair()),
+        );
+        faults
     }
 }
 

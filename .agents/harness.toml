@@ -1,0 +1,10 @@
+[routing]
+base = "dev"
+line_threshold = 300
+module = '^crates/([^/]+)/'
+high_risk = [
+    '^crates/foil-audio/src/',
+    '^crates/foil-project/src/session/storage[./]',
+    '^crates/foil-ai/src/(?:credentials|provider/codex/oauth)[./]',
+    '^crates/foil-gpui/src/(?:output|recording)[./]',
+]

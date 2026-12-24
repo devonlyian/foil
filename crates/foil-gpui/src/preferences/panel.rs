@@ -10,12 +10,15 @@ use gpui_kit::{
     *,
 };
 
-use super::{AudioTab, Draft, GeneralTab, Language, Page, Preferences, ThemeMode};
+use super::{
+    AudioTab, Draft, GeneralTab, Language, Page, Preferences, Subpage, ThemeMode,
+    packs::pack_notice,
+};
 use crate::{
     app_assets::StudioIcon,
     arrange::{FoilApp, button, column, row},
     import::import_backdrop,
-    messages::{Message, connections, import, output, preferences as m},
+    messages::{connections, extensions, external, import, output, preferences as m},
     output::choice_button,
     theme::{Palette, palette, unit},
 };
@@ -196,21 +199,39 @@ fn theme(app: &mut FoilApp, choice: ThemeMode, _: &mut Window, cx: &mut Context<
     app.preview_preferences(cx, |settings| settings.theme = choice);
 }
 
-fn choices<T: Copy + PartialEq, const N: usize>(
-    values: [(T, Message); N],
-    selected: T,
-    cx: &App,
+fn dark_theme(
+    app: &mut FoilApp,
+    choice: Option<String>,
+    _: &mut Window,
+    cx: &mut Context<FoilApp>,
+) {
+    app.preview_preferences(cx, |settings| settings.dark = choice);
+}
+
+fn light_theme(
+    app: &mut FoilApp,
+    choice: Option<String>,
+    _: &mut Window,
+    cx: &mut Context<FoilApp>,
+) {
+    app.preview_preferences(cx, |settings| settings.light = choice);
+}
+
+/// The selected label and the menu entries. `missing` names a selection that isn't in the list.
+fn choices<T: Clone + PartialEq>(
+    values: impl IntoIterator<Item = (T, String)>,
+    selected: &T,
+    missing: String,
 ) -> (String, Vec<(String, bool, Option<T>)>) {
-    let mut label = String::new();
+    let mut label = missing;
     let entries = values
         .into_iter()
-        .map(|(choice, message)| {
-            let text = message.text(cx);
-            let checked = choice == selected;
+        .map(|(choice, text)| {
+            let checked = choice == *selected;
             if checked {
-                label = text.to_owned();
+                label.clone_from(&text);
             }
-            (text.to_owned(), checked, Some(choice))
+            (text, checked, Some(choice))
         })
         .collect();
     (label, entries)
@@ -251,14 +272,24 @@ impl FoilApp {
         let saving = draft.request.is_some();
         let content = match draft.general_tab {
             GeneralTab::General => {
+                let packs = &cx.global::<Preferences>().packs;
+                let missing = match &draft.settings.language {
+                    Language::Pack(choice) => {
+                        format!("{} · {}", choice.locale, packs.name(&choice.pack))
+                    }
+                    _ => String::new(),
+                };
                 let (value, languages) = choices(
                     [
                         (Language::System, m::SYSTEM),
                         (Language::Ko, m::KOREAN),
                         (Language::En, m::ENGLISH),
-                    ],
-                    draft.settings.language,
-                    cx,
+                    ]
+                    .map(|(choice, label)| (choice, label.text(cx).to_owned()))
+                    .into_iter()
+                    .chain(packs.languages()),
+                    &draft.settings.language,
+                    missing,
                 );
                 column()
                     .gap_3()
@@ -273,15 +304,36 @@ impl FoilApp {
                     )))
                     .child(
                         settings_group(p).child(
-                            row().child(
-                                button("settings-connections", connections::OPEN.text(cx))
-                                    .outline()
-                                    .track_focus(&self.settings.connections_trigger)
-                                    .disabled(saving)
-                                    .on_click(cx.listener(|app, _, window, cx| {
-                                        app.open_connections(window, cx)
-                                    })),
-                            ),
+                            row()
+                                .gap_3()
+                                .flex_wrap()
+                                .child(
+                                    button("settings-connections", connections::OPEN.text(cx))
+                                        .outline()
+                                        .track_focus(&self.settings.connections_trigger)
+                                        .disabled(saving)
+                                        .on_click(cx.listener(|app, _, window, cx| {
+                                            app.open_connections(window, cx)
+                                        })),
+                                )
+                                .child(
+                                    button("settings-extensions", extensions::OPEN.text(cx))
+                                        .outline()
+                                        .track_focus(&self.settings.extensions_trigger)
+                                        .disabled(saving)
+                                        .on_click(cx.listener(|app, _, window, cx| {
+                                            app.open_extensions(window, cx)
+                                        })),
+                                )
+                                .child(
+                                    button("settings-external", external::OPEN.text(cx))
+                                        .outline()
+                                        .track_focus(&self.settings.external_trigger)
+                                        .disabled(saving)
+                                        .on_click(cx.listener(|app, _, window, cx| {
+                                            app.open_external(window, cx)
+                                        })),
+                                ),
                         ),
                     )
             }
@@ -291,34 +343,85 @@ impl FoilApp {
                         (ThemeMode::Dark, m::DARK),
                         (ThemeMode::Light, m::LIGHT),
                         (ThemeMode::System, m::SYSTEM),
-                    ],
-                    draft.settings.theme,
-                    cx,
+                    ]
+                    .map(|(choice, label)| (choice, label.text(cx).to_owned())),
+                    &draft.settings.theme,
+                    String::new(),
                 );
-                column()
-                    .gap_3()
-                    .child(settings_group(p).child(settings_choice(
-                        "settings-theme",
-                        m::THEME.text(cx),
-                        value,
-                        themes,
-                        saving,
-                        theme,
-                        cx,
-                    )))
+                let slots = [
+                    (
+                        true,
+                        "settings-theme-dark",
+                        extensions::DARK_THEME,
+                        dark_theme as fn(&mut FoilApp, _, &mut Window, &mut Context<FoilApp>),
+                    ),
+                    (
+                        false,
+                        "settings-theme-light",
+                        extensions::LIGHT_THEME,
+                        light_theme,
+                    ),
+                ]
+                .map(|(dark, id, label, pick)| {
+                    self.theme_slot(draft, dark, id, label.text(cx), pick, cx)
+                });
+                column().gap_3().child(
+                    settings_group(p)
+                        .child(settings_choice(
+                            "settings-theme",
+                            m::THEME.text(cx),
+                            value,
+                            themes,
+                            saving,
+                            theme,
+                            cx,
+                        ))
+                        .children(slots.into_iter().flatten()),
+                )
             }
         };
-        content.when_some(Preferences::problem_label(cx), |body, text| {
-            body.child(
-                div()
-                    .id("settings-problem")
-                    .role(Role::Alert)
-                    .test_support()
-                    .aria_label(text.clone())
-                    .text_color(p.secondary)
-                    .child(text),
-            )
-        })
+        content.children(pack_notice(p, cx)).when_some(
+            Preferences::problem_label(cx),
+            |body, text| {
+                body.child(
+                    div()
+                        .id("settings-problem")
+                        .role(Role::Alert)
+                        .test_support()
+                        .aria_label(text.clone())
+                        .text_color(p.secondary)
+                        .child(text),
+                )
+            },
+        )
+    }
+
+    /// A picker for one family's theme, once there is something to pick.
+    fn theme_slot(
+        &self,
+        draft: &Draft,
+        dark: bool,
+        id: &'static str,
+        label: &'static str,
+        pick: fn(&mut Self, Option<String>, &mut Window, &mut Context<Self>),
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let packs = &cx.global::<Preferences>().packs;
+        let mut themes = packs.themes(dark).peekable();
+        let selected = draft.settings.slot(dark).map(str::to_owned);
+        if themes.peek().is_none() && selected.is_none() {
+            return None;
+        }
+        let missing = selected.clone().unwrap_or_default();
+        let (value, themes) = choices(
+            [(None, extensions::BUILT_IN_THEME.text(cx).to_owned())]
+                .into_iter()
+                .chain(themes.map(|(id, label, _)| (Some(id), label))),
+            &selected,
+            missing,
+        );
+        let saving = draft.request.is_some();
+        Some(settings_choice(id, label, value, themes, saving, pick, cx))
     }
 
     fn audio_preferences_tabs(&self, processing: bool, blocked: bool, cx: &Context<Self>) -> Div {
@@ -356,10 +459,11 @@ impl FoilApp {
     pub(crate) fn preferences_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let draft = self.settings.draft.as_ref()?;
         let p = palette(cx);
-        let title = if self.settings.connections.is_some() {
-            connections::TITLE
-        } else {
-            m::TITLE
+        let title = match &self.settings.subpage {
+            Some(Subpage::Connections(_)) => connections::TITLE,
+            Some(Subpage::Extensions(_)) => extensions::TITLE,
+            Some(Subpage::External) => external::TITLE,
+            None => m::TITLE,
         }
         .text(cx);
         let card = column()
@@ -382,8 +486,13 @@ impl FoilApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             );
-        let card = if let Some(selector) = &self.settings.connections {
-            card.child(div().flex_1().min_h_0().px(INSET).child(selector.clone()))
+        let card = if let Some(subpage) = &self.settings.subpage {
+            let content = match subpage {
+                Subpage::Connections(selector) => selector.clone().into_any_element(),
+                Subpage::Extensions(page) => self.extensions_content(page, cx).into_any_element(),
+                Subpage::External => self.external_content(cx).into_any_element(),
+            };
+            card.child(div().flex_1().min_h_0().px(INSET).child(content))
                 .child(
                     row()
                         .flex_none()
@@ -396,7 +505,7 @@ impl FoilApp {
                                 .outline()
                                 .tab_stop(true)
                                 .on_click(cx.listener(|app, _, window, cx| {
-                                    app.back_from_connections(window, cx)
+                                    app.back_from_subpage(window, cx)
                                 })),
                         )
                         .child(

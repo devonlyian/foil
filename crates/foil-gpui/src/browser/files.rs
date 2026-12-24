@@ -471,6 +471,7 @@ impl FoilApp {
 
     pub(crate) fn refresh_browser_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_effects(window, cx);
+        self.refresh_instruments(window, cx);
         let visible = self.files_shown(window);
         if visible != self.browser.files.visible {
             if visible {
@@ -485,6 +486,7 @@ impl FoilApp {
     pub(crate) fn replace_browser_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hide_browser_files(cx);
         self.reset_effects_project();
+        self.reset_instruments_project();
         let files = &mut self.browser.files;
         files.selected = None;
         files.selected_ix = None;
@@ -496,6 +498,7 @@ impl FoilApp {
     }
 
     pub(crate) fn revise_browser_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_instruments(window, cx);
         let files = &self.browser.files;
         if files.scan.task.is_some() || files.probe.task.is_some() || files.picker.task.is_some() {
             self.browser.files.picker.cancel();
@@ -839,6 +842,7 @@ impl FoilApp {
             cx.notify();
             return;
         }
+        self.stop_piano_preview(cx);
         let files = &mut self.browser.files;
         let Some(Ok(source)) = files.source.as_ref() else {
             if files.probe.task.is_some() {
@@ -887,7 +891,7 @@ impl FoilApp {
                     .audio
                     .as_ref()
                     .and_then(|audio| audio.status.preview.as_ref())
-                    .is_some_and(foil_audio::PreviewStatus::is_active))
+                    .is_some_and(|status| status.note_track.is_none() && status.is_active()))
         {
             self.stop_browser_preview(cx);
             cx.notify();
@@ -901,8 +905,12 @@ impl FoilApp {
         if let Some(audio) = &mut self.audio
             && let Some(engine) = &mut audio.engine
         {
-            engine.stop_preview();
-            if let Some(status) = audio.status.preview.take() {
+            engine.stop_file_preview();
+            if let Some(status) = audio
+                .status
+                .preview
+                .take_if(|status| status.note_track.is_none())
+            {
                 self.browser.files.at = status.position();
                 cx.notify();
             }
@@ -917,22 +925,22 @@ impl FoilApp {
         {
             files.at = at.min(length);
             if let Some(audio) = &mut self.audio
-                && audio
+                && let Some(status) = audio
                     .status
                     .preview
                     .as_ref()
-                    .is_some_and(foil_audio::PreviewStatus::is_active)
+                    .filter(|s| s.note_track.is_none())
                 && let Some(engine) = &mut audio.engine
             {
-                files.preview_error = engine
-                    .seek_preview(files.at)
-                    .err()
-                    .map(|error| Notice::detail(copy::PREVIEW_FAILED, error));
-            } else if let Some(audio) = &mut self.audio {
-                if let Some(engine) = &mut audio.engine {
-                    engine.stop_preview();
+                if status.is_active() {
+                    files.preview_error = engine
+                        .seek_preview(files.at)
+                        .err()
+                        .map(|error| Notice::detail(copy::PREVIEW_FAILED, error));
+                } else {
+                    engine.stop_file_preview();
+                    audio.status.preview = None;
                 }
-                audio.status.preview = None;
             }
         }
         self.sync_audio_status(cx);
@@ -947,7 +955,7 @@ impl FoilApp {
                 .status
                 .preview
                 .as_ref()
-                .is_some_and(foil_audio::PreviewStatus::is_active)
+                .is_some_and(|status| status.note_track.is_none() && status.is_active())
             && let Some(engine) = &mut audio.engine
         {
             files.preview_error = engine
@@ -970,6 +978,7 @@ impl FoilApp {
                 .audio
                 .as_ref()
                 .and_then(|audio| audio.status.preview.as_ref())
+                .filter(|status| status.note_track.is_none())
             {
                 files.at = status.position();
             }
@@ -1310,7 +1319,8 @@ impl FoilApp {
         let status = self
             .audio
             .as_ref()
-            .and_then(|audio| audio.status.preview.as_ref());
+            .and_then(|audio| audio.status.preview.as_ref())
+            .filter(|status| status.note_track.is_none());
         let source = match files.source.as_ref() {
             Some(Ok(source)) => source,
             Some(Err(error)) => {

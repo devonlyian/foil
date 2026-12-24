@@ -2,6 +2,9 @@ use super::*;
 use crate::session::{
     editing::{ClipEdit, Operation, Selection},
     fixtures::{NEW_TRACK, add, media, source},
+    midi::{CcInput, MidiClipInput, NoteInput, PIANO_NAME},
+    routing::{AuKey, PluginKey, RoutingEdit, RoutingOp},
+    storage::{SaveTarget, read_project, recovery_path, save_project, write_recovery},
 };
 
 fn apply(session: &mut Session, op: VersionOp) {
@@ -48,6 +51,50 @@ fn versions_restore_preserves_the_checkpoint_tree_and_is_one_edit() {
     assert_eq!(session.value(gain), Some(0.));
 }
 
+#[test]
+fn automation_restore_and_undo_move_curve_and_base_together() {
+    use crate::session::automation::{
+        AutomationEdit, AutomationOp, AutomationPoint, Interpolation,
+    };
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let gain = Param::Gain(session.channels()[0].id());
+    session.execute(Command::Set(gain, -3.)).unwrap();
+    let insert = |session: &mut Session, db| {
+        let point = AutomationPoint::new(960, db, Interpolation::Smooth);
+        session
+            .execute(Command::Automation(AutomationEdit::new(
+                session,
+                gain,
+                AutomationOp::Insert(point),
+            )))
+            .unwrap();
+    };
+    insert(&mut session, -12.);
+    apply(
+        &mut session,
+        VersionOp::Checkpoint {
+            label: "Verse".into(),
+            reason: VersionReason::Manual,
+        },
+    );
+    let original = session.versions().current().head().unwrap();
+    session
+        .execute(Command::Automation(AutomationEdit::new(
+            &session,
+            gain,
+            AutomationOp::Remove { pulse: 960 },
+        )))
+        .unwrap();
+    session.execute(Command::Set(gain, -7.)).unwrap();
+    insert(&mut session, 2.);
+    apply(&mut session, VersionOp::Restore(original));
+    assert_eq!(session.value(gain), Some(-3.));
+    assert_eq!(session.effective_value(gain, 1.), Some(-12.));
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.value(gain), Some(-7.));
+    assert_eq!(session.effective_value(gain, 1.), Some(2.));
+}
 #[test]
 fn versions_forks_reuse_the_current_checkpoint_and_reject_duplicate_names() {
     let mut session = Session::empty();
@@ -145,6 +192,154 @@ fn versions_safety_checkpoints_are_deduplicated_without_dirtying_music() {
     }
     assert_eq!(session.versions().checkpoints().len(), 1);
     assert!(!session.checkpoint_is_saved(session.versions().checkpoints().next().unwrap().id()));
+}
+
+#[test]
+fn au_instrument_checkpoint_and_inactive_branch_survive_project_and_recovery() {
+    use crate::review::music::{ChannelProperty, MusicChangeKey, MusicValue, compare};
+
+    let mut session = Session::empty();
+    let main = session.versions().active_branch();
+    let key = AuKey::new(
+        u32::from_be_bytes(*b"aumu"),
+        u32::from_be_bytes(*b"test"),
+        u32::from_be_bytes(*b"foil"),
+    );
+    let original = [0, 255, 128, 1];
+    let alternate = [0, 128, 255, 2];
+    let key = PluginKey::AudioUnit {
+        component: key,
+        version: 123,
+    };
+    let unit = PluginState::new(key.clone(), "Synth", Arc::from(original));
+    let clip = MidiClipInput::new(
+        "Phrase",
+        0,
+        1920,
+        vec![NoteInput::new(0, 60, 0, 960, 90)],
+        vec![CcInput::new(0, 64, 960, 127)],
+    );
+    session
+        .execute(Command::Midi(MidiEdit::new_plugin_track(
+            &session, unit, clip,
+        )))
+        .unwrap();
+    let clip = &session.clips()[0];
+    let track = clip.channel();
+    let clip_id = clip.id();
+    let device = session.channel(track).unwrap().instrument_device().unwrap();
+    let original_song = session.song_snapshot();
+
+    apply(
+        &mut session,
+        VersionOp::Checkpoint {
+            label: "Original settings".into(),
+            reason: VersionReason::Manual,
+        },
+    );
+    let base = session.versions().current().head().unwrap();
+    apply(
+        &mut session,
+        VersionOp::CreateBranch {
+            name: "Alternate settings".into(),
+            from: VersionFrom::Checkpoint(base),
+            switch: true,
+        },
+    );
+    let branch = session.versions().active_branch();
+    let route = |session: &mut Session, op| {
+        session
+            .execute(Command::Routing(RoutingEdit::new(session, op)))
+            .unwrap();
+    };
+    route(
+        &mut session,
+        RoutingOp::State {
+            channel: track,
+            device,
+            state: Arc::from(alternate),
+            own: Arc::default(),
+            version: None,
+        },
+    );
+    apply(&mut session, VersionOp::Switch(main));
+    route(
+        &mut session,
+        RoutingOp::SetInstrument {
+            channel: track,
+            unit: None,
+        },
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = session.to_project_file().unwrap();
+    let path = save_project(file.clone(), SaveTarget::New(dir.path().join("Song"))).unwrap();
+    let recovery = recovery_path(&path);
+    write_recovery(file, &recovery, path.parent()).unwrap();
+
+    for path in [path, recovery] {
+        let mut opened = read_project(&path)
+            .unwrap()
+            .open(path.parent(), |_| None)
+            .unwrap();
+        assert_eq!(opened.versions().active_branch(), main);
+        assert_eq!(
+            opened.channel(track).unwrap().instrument(),
+            Some(PIANO_NAME)
+        );
+        assert!(opened.plugin_state(device).is_none());
+
+        let checkpoint = opened.versions().checkpoint(base).unwrap().song();
+        let inactive = opened.versions().branch(branch).unwrap().working().unwrap();
+        assert_eq!(
+            checkpoint.plugin_state(device).unwrap().state().as_ref(),
+            &original
+        );
+        assert_eq!(
+            inactive.plugin_state(device).unwrap().state().as_ref(),
+            &alternate
+        );
+        assert!(compare(&original_song, checkpoint).is_empty());
+        let changes = compare(checkpoint, inactive);
+        let [row] = changes.as_slice() else {
+            panic!("one instrument row: {changes:?}");
+        };
+        assert_eq!(
+            row.key(),
+            MusicChangeKey::Channel(track, ChannelProperty::Instrument)
+        );
+        for side in [row.before().unwrap(), row.after().unwrap()] {
+            assert_eq!(
+                side.value,
+                MusicValue::Instrument {
+                    name: Some(Arc::from("Synth (v123)")),
+                    state_changed: true,
+                }
+            );
+        }
+
+        let assert_settings = |session: &Session, state: &[u8]| {
+            let channel = session.channel(track).unwrap();
+            assert_eq!(channel.instrument_device(), Some(device));
+            assert!(channel.inserts().is_empty());
+            let unit = session.plugin_state(device).unwrap();
+            assert_eq!(unit.key(), &key);
+            assert_eq!(unit.state().as_ref(), state);
+            let Material::Midi(phrase) = session.clip(clip_id).unwrap().material() else {
+                panic!("expected preserved MIDI clip");
+            };
+            assert_eq!(phrase.notes()[0].pitch, 60);
+            assert_eq!(phrase.cc()[0].controller, 64);
+        };
+        apply(&mut opened, VersionOp::Switch(branch));
+        assert_settings(&opened, &alternate);
+        apply(&mut opened, VersionOp::Restore(base));
+        assert_settings(&opened, &original);
+        opened.execute(Command::Undo).unwrap();
+        assert_settings(&opened, &alternate);
+        opened.execute(Command::Redo).unwrap();
+        assert_settings(&opened, &original);
+    }
 }
 
 #[test]

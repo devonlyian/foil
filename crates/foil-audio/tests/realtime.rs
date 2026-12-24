@@ -1,5 +1,4 @@
 use std::{
-    alloc::System,
     io,
     sync::{
         Arc,
@@ -8,6 +7,7 @@ use std::{
     time::SystemTime,
 };
 
+use foil_audio::CallbackAllocator;
 use foil_audio::{
     AudioEngine, AudioError, AuditionCache, AuditionJob, AuditionSide, BufferChoice, InputChoice,
     InputRoute, InputSetup, ManualOutput, MediaKey, PlaybackState, RecordSchedule,
@@ -16,17 +16,29 @@ use foil_audio::{
 };
 use foil_project::{
     session::{
-        Command, ImportBatch, PcmFormat, Placement, Session, SourceInfo,
+        Command, ImportBatch, Param, PcmFormat, Placement, Session, SourceInfo,
+        automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
         editing::{ClipEdit, Edge, Operation, Selection},
         midi::{MidiClipInput, MidiEdit, MidiOp, NoteInput},
-        routing::{AuKey, AuState, RoutingEdit, RoutingOp},
+        routing::{AuKey, PluginKey, PluginState, RoutingEdit, RoutingOp},
     },
     time::Time,
 };
-use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
+
+#[path = "realtime/effects.rs"]
+mod effects;
+
+#[path = "realtime/groups.rs"]
+mod groups;
+
+#[path = "realtime/sidechain.rs"]
+mod sidechain;
+
+#[path = "realtime/round_trip.rs"]
+mod round_trip;
 
 #[global_allocator]
-static ALLOCATOR: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
+static ALLOCATOR: CallbackAllocator = CallbackAllocator;
 
 const FRAME_COUNTS: [usize; 5] = [1, 63, 128, 257, 4097];
 const RATE: u32 = 48_000;
@@ -88,11 +100,8 @@ fn import(session: &mut Session, path: std::path::PathBuf, frames: u64) {
 
 #[track_caller]
 fn measure(label: &str, frames: usize, callback: impl FnOnce()) {
-    let region = Region::new(ALLOCATOR);
-    callback();
-    let stats = region.change();
     assert_eq!(
-        (stats.allocations, stats.reallocations, stats.deallocations),
+        ALLOCATOR.measure(callback),
         (0, 0, 0),
         "{label}, {frames} frames (allocations, reallocations, deallocations)"
     );
@@ -118,6 +127,31 @@ fn capture_callback(device: &mut ManualOutput, input: &[f32], frame: u64) {
     let capture_ns = ns(frame);
     measure("input", input.len(), || {
         device.capture_at(input, 1, capture_ns)
+    });
+}
+
+#[test]
+fn callback_measurement_excludes_concurrent_worker_heap_operations() {
+    let start = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            while !start.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            ALLOCATOR.measure(|| {
+                let mut bytes = std::hint::black_box(Vec::<u8>::with_capacity(1));
+                bytes.reserve_exact(1024);
+                drop(std::hint::black_box(bytes));
+            })
+        });
+        let callback_ops = ALLOCATOR.measure(|| {
+            start.store(true, std::sync::atomic::Ordering::Release);
+            while !worker.is_finished() {
+                std::thread::yield_now();
+            }
+        });
+        assert_eq!(worker.join().unwrap(), (1, 1, 1));
+        assert_eq!(callback_ops, (0, 0, 0));
     });
 }
 
@@ -308,8 +342,10 @@ fn production_callback_does_not_allocate_reallocate_or_free() {
 
     audition_callbacks(&directory, &mut engine, &mut device, &mut out);
     arrangement_callbacks(&directory, &mut engine, &mut device, &mut out);
+    automation_callbacks(&directory, &mut engine, &mut device, &mut out);
     fade_callbacks(&directory, &mut engine, &mut device, &mut out);
     live_midi_callbacks(&mut engine, &mut device, &mut out);
+    au_instrument_swap_callbacks(&directory, &mut out);
     midi_recording_callbacks(&directory, &mut engine, &mut device, &mut out);
     recording_callbacks(&directory, &mut engine, &mut device, &mut out);
     effect_return_callbacks(&directory, &mut out);
@@ -330,10 +366,12 @@ fn effect_return_callbacks(directory: &tempfile::TempDir, out: &mut [f32]) {
             &session,
             RoutingOp::AddReturn {
                 source: Some(source),
-                unit: AuState::new(
-                    AuKey::new(u32::from_be_bytes(*b"aufx"), 1, 1),
+                unit: PluginState::new(
+                    PluginKey::AudioUnit {
+                        component: AuKey::new(u32::from_be_bytes(*b"aufx"), 1, 1),
+                        version: 1,
+                    },
                     "Bypassed return",
-                    1,
                     Arc::from([]),
                 ),
             },
@@ -362,7 +400,7 @@ fn effect_return_callbacks(directory: &tempfile::TempDir, out: &mut [f32]) {
     }
     let meters = engine.poll().meters.unwrap();
     assert_eq!(meters.tracks()[0].peak, [0.25; 2]);
-    assert_eq!(meters.returns()[0].peak, [0.25; 2]);
+    assert_eq!(meters.buses()[0].peak, [0.25; 2]);
     assert_eq!(meters.master().peak, [0.5; 2]);
     let preview = foil_audio::probe_wav(&directory.path().join("preview.wav")).unwrap();
     engine.start_preview(preview, true, 0.).unwrap();
@@ -650,6 +688,164 @@ fn live_midi_callbacks(engine: &mut AudioEngine, device: &mut ManualOutput, out:
     assert_eq!(out[out.len() - 4..], [0.; 4]);
 }
 
+fn au_instrument_swap_callbacks(directory: &tempfile::TempDir, out: &mut [f32]) {
+    use foil_audio::{EffectSlotState, MidiInputRoute, MidiInputSource, MidiMessage};
+    use foil_project::session::midi::MidiRecordMode;
+
+    // With a missing component, the expected PCM and latency are independent
+    // of installed AUs: the failed slot adds nothing to the guide.
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        directory.path().join("au-swap-guide.wav"),
+        48_000,
+    );
+    session
+        .execute(Command::Midi(MidiEdit::new(
+            &session,
+            vec![MidiOp::AddTrack {
+                name: "Instrument".into(),
+                clips: vec![MidiClipInput::new(
+                    "Held score note",
+                    0,
+                    1920,
+                    vec![NoteInput::new(0, 69, 0, 1900, 100)],
+                    vec![],
+                )],
+            }],
+        )))
+        .unwrap();
+    let track = session.channels()[1].id();
+    session
+        .execute(Command::Set(Param::Pan(track), 100.))
+        .unwrap();
+    let key = AuKey::new(
+        u32::from_be_bytes(*b"aumu"),
+        u32::from_be_bytes(*b"fTst"),
+        u32::from_be_bytes(*b"Foil"),
+    );
+    let swap = RoutingEdit::new(
+        &session,
+        RoutingOp::SetInstrument {
+            channel: track,
+            unit: Some(PluginState::new(
+                PluginKey::AudioUnit {
+                    component: key,
+                    version: 1,
+                },
+                "Unavailable instrument",
+                Arc::from([]),
+            )),
+        },
+    );
+    session.execute(Command::Routing(swap)).unwrap();
+    let au = session.channel(track).unwrap().instrument_device().unwrap();
+    session.execute(Command::Undo).unwrap();
+
+    let range = Time::ZERO..time(24_000);
+    let route = MidiInputRoute {
+        track,
+        source: MidiInputSource::ComputerKeyboard,
+        channel: None,
+        mode: MidiRecordMode::Merge,
+        monitor: true,
+    };
+    let check_guide = |pcm: &[f32]| {
+        let mut has_instrument = false;
+        for &[left, right, third, fourth] in pcm.as_chunks::<4>().0 {
+            assert_eq!([left, third, fourth], [0.25, 0., 0.], "guide interrupted");
+            assert!(right.is_finite());
+            has_instrument |= right != 0.25;
+        }
+        has_instrument
+    };
+
+    for frames in FRAME_COUNTS {
+        for undo in [false, true] {
+            let (mut engine, mut device) =
+                AudioEngine::with_manual_source(RATE, Arc::new(Source::default())).unwrap();
+            engine.set_project(&session).unwrap();
+            engine.set_midi_input(Some(route.clone())).unwrap();
+            engine.set_loop(Some(range.clone())).unwrap();
+            // Align the first wrap so every queued page contains a full 2048 frames.
+            let start = 24_000 - 6 * 2048;
+            engine.seek(time(start));
+            engine.play().unwrap();
+            let queued = std::iter::from_fn(|| device.pump().then_some(2048)).sum::<usize>();
+            assert!(queued >= 2048);
+            let before = engine.poll();
+            let starts = device.output_starts();
+
+            session
+                .execute(if undo { Command::Undo } else { Command::Redo })
+                .unwrap();
+            engine
+                .apply_arrangement(&session, Some(range.clone()))
+                .unwrap();
+
+            let old_tail = usize::from(frames > 1);
+            let boundary = queued - old_tail;
+            let mut rendered = 0;
+            let mut heard_old = false;
+            while rendered < boundary {
+                let count = (boundary - rendered).min(out.len() / 4);
+                let block = &mut out[..count * 4];
+                timed_callback(&mut device, block, rendered as u64);
+                heard_old |= check_guide(block);
+                rendered += count;
+                while device.pump() {}
+            }
+            assert_eq!(heard_old, !undo);
+
+            // Note and sustain arrive on the first sample of the candidate page.
+            for bytes in [[0xb0, 64, 127], [0x90, 69, 98]] {
+                engine
+                    .send_midi_at(MidiMessage::from_bytes(&bytes).unwrap(), ns(queued as u64))
+                    .unwrap();
+            }
+            while device.pump() {}
+            let block = &mut out[..frames * 4];
+            timed_callback(&mut device, block, boundary as u64);
+            let old_pcm = &block[..old_tail * 4];
+            let new_pcm = &block[old_tail * 4..];
+            if undo {
+                assert!(!check_guide(old_pcm), "old AU page fell back to Piano");
+                check_guide(new_pcm);
+            } else {
+                check_guide(old_pcm);
+                assert!(!check_guide(new_pcm), "new AU page fell back to Piano");
+            }
+
+            let off = (boundary + frames) as u64;
+            for bytes in [[0x80, 69, 0], [0xb0, 64, 0]] {
+                engine
+                    .send_midi_at(MidiMessage::from_bytes(&bytes).unwrap(), ns(off))
+                    .unwrap();
+            }
+            while device.pump() {}
+            timed_callback(&mut device, &mut out[..128 * 4], off);
+            assert_eq!(check_guide(&out[..128 * 4]), undo);
+            while device.pump() {}
+
+            let status = engine.poll();
+            assert_eq!(status.epoch, before.epoch);
+            assert_eq!(status.dropouts, before.dropouts);
+            assert_eq!(status.track_ids, before.track_ids);
+            assert_eq!(status.position_frames, Some((start + off + 128) % 24_000));
+            assert_eq!(status.midi_input, Some(route.clone()));
+            assert!(!status.midi_overflow);
+            assert_eq!(device.output_starts(), starts);
+            assert_eq!(
+                status
+                    .effect_slots
+                    .iter()
+                    .any(|slot| { slot.device == au && slot.state == EffectSlotState::Failed }),
+                !undo
+            );
+        }
+    }
+}
+
 fn arrangement_callbacks(
     directory: &tempfile::TempDir,
     engine: &mut AudioEngine,
@@ -731,6 +927,92 @@ fn arrangement_callbacks(
             assert_eq!(status.position_frames, Some((boundary + frames) as u64));
             assert_eq!(status.track_ids.len(), if undo { 1 } else { 2 });
         }
+    }
+}
+
+fn automation_callbacks(
+    directory: &tempfile::TempDir,
+    engine: &mut AudioEngine,
+    device: &mut ManualOutput,
+    out: &mut [f32],
+) {
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        directory.path().join("automation.wav"),
+        48_000,
+    );
+    session.execute(Command::SetTempo(120)).unwrap();
+    let track = session.clips()[0].channel();
+    let gain = Param::Gain(track);
+    let pan = Param::Pan(track);
+    session.execute(Command::Set(gain, -18.)).unwrap();
+    for (param, first, last) in [(gain, -12., 0.), (pan, -100., 100.)] {
+        for (pulse, value) in [(0, first), (1920, last)] {
+            let op =
+                AutomationOp::Insert(AutomationPoint::new(pulse, value, Interpolation::Linear));
+            let edit = AutomationEdit::new(&session, param, op);
+            session.execute(Command::Automation(edit)).unwrap();
+        }
+    }
+
+    let check_audio = |pcm: &[f32], at: usize, auto_gain: bool| {
+        for (frame, &[left, right, third, fourth]) in (at..).zip(pcm.as_chunks::<4>().0) {
+            let t = frame as f32 / 48_000.;
+            let db = if auto_gain { -12. + 12. * t } else { -18. };
+            let pan = -1. + 2. * t;
+            let amplitude = 0.25 * 10_f32.powf(db / 20.);
+            assert!(
+                (left - amplitude * (1. - pan.max(0.))).abs() < 1e-5,
+                "left at {frame}"
+            );
+            assert!(
+                (right - amplitude * (1. + pan.min(0.))).abs() < 1e-5,
+                "right at {frame}"
+            );
+            assert_eq!([third, fourth], [0.; 2]);
+        }
+    };
+
+    for frames in FRAME_COUNTS {
+        engine.stop();
+        callback(device, &mut out[..4], 4);
+        engine.set_project(&session).unwrap();
+        engine.set_loop(None).unwrap();
+        engine.seek(Time::ZERO);
+        engine.play().unwrap();
+
+        let queued = std::iter::from_fn(|| device.pump().then_some(2048)).sum::<usize>();
+        assert!(queued >= 2048);
+        let before = engine.poll();
+        let edit = AutomationEdit::new(&session, gain, AutomationOp::SetEnabled(false));
+        session.execute(Command::Automation(edit)).unwrap();
+        engine.apply_arrangement(&session, None).unwrap();
+
+        // Leave one old sample at the boundary whenever this callback can span it.
+        let old_tail = usize::from(frames > 1);
+        let boundary = queued - old_tail;
+        let mut at = 0;
+        while at < boundary {
+            let count = (boundary - at).min(out.len() / 4);
+            let block = &mut out[..count * 4];
+            callback(device, block, 4);
+            check_audio(block, at, true);
+            at += count;
+            while device.pump() {}
+        }
+        let block = &mut out[..frames * 4];
+        measure("automation arrangement boundary", frames, || {
+            device.render(block, 4)
+        });
+        check_audio(&block[..old_tail * 4], boundary, true);
+        check_audio(&block[old_tail * 4..], queued, false);
+        let status = engine.poll();
+        assert_eq!(status.epoch, before.epoch);
+        assert_eq!(status.dropouts, before.dropouts);
+        assert_eq!(status.position_frames, Some((boundary + frames) as u64));
+
+        session.execute(Command::Undo).unwrap();
     }
 }
 
@@ -838,6 +1120,11 @@ fn recording_callbacks(
     let mut session = Session::empty();
     session.execute(Command::AddAudioTrack).unwrap();
     let track = session.channels()[0].id();
+    for (param, value) in [(Param::Gain(track), -6.), (Param::Pan(track), -100.)] {
+        let op = AutomationOp::Insert(AutomationPoint::new(0, value, Interpolation::Linear));
+        let edit = AutomationEdit::new(&session, param, op);
+        session.execute(Command::Automation(edit)).unwrap();
+    }
     engine.set_project(&session).unwrap();
     let catalog = engine.poll().input_catalog;
     let choice = InputChoice::new(catalog.devices[0].id.clone(), 1, BufferChoice::Default);
@@ -859,7 +1146,7 @@ fn recording_callbacks(
     capture_callback(device, &input[..128], 0);
     capture_callback(device, &input[..128], 128);
     let mut heard_monitor = false;
-    let mono = 0.25 * std::f32::consts::FRAC_1_SQRT_2;
+    let mono = 0.25 * 10_f32.powf(-6. / 20.);
     for frames in FRAME_COUNTS {
         io_callbacks(
             device,
@@ -871,7 +1158,8 @@ fn recording_callbacks(
         heard_monitor |= out[..frames * 4]
             .as_chunks::<4>()
             .0
-            .contains(&[mono, mono, 0., 0.]);
+            .iter()
+            .any(|&[l, r, a, b]| (l - mono).abs() < 1e-6 && [r, a, b] == [0.; 3]);
         frame += frames as u64;
     }
     assert!(heard_monitor);

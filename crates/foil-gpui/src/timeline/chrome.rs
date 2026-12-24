@@ -676,7 +676,7 @@ impl FoilApp {
         let p = palette(cx);
         let rem = window.rem_size();
         let rows = self.time.order.len() + usize::from(!self.session.is_demo());
-        let content = unit(rows as f32 * l.lane).to_pixels(rem);
+        let content = self.time.row_metrics(l, rem).top(rows);
         let area = unit(l.lane_area()).to_pixels(rem);
         let offset = self.lanes.offset().y;
         let overflow = content > area;
@@ -758,12 +758,14 @@ impl FoilApp {
         let l = self.layout(window);
         let rem = window.rem_size();
         let count = self.time.order.len() + usize::from(!self.session.is_demo());
-        let content = unit(count as f32 * l.lane).to_pixels(rem);
+        let metrics = self.time.row_metrics(l, rem);
+        let content = metrics.top(count);
         let area = unit(l.lane_area()).to_pixels(rem);
         let lowest = (area - content).min(Pixels::ZERO);
         let offset = self.lanes.offset();
-        let y = (offset.y - unit(rows * l.lane).to_pixels(rem)).clamp(lowest, Pixels::ZERO);
+        let y = (offset.y - metrics.lane * rows).clamp(lowest, Pixels::ZERO);
         if y != offset.y {
+            self.cancel_clip_gesture(cx);
             self.lanes.set_offset(point(offset.x, y));
             self.refresh_waveforms(window);
             cx.notify();

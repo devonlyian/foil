@@ -6,7 +6,10 @@ use crate::{
     TrackInput,
 };
 use foil_dsp::wav::WavReader;
-use foil_project::session::{ChannelId, Command, ImportBatch, PcmFormat, Placement, SourceInfo};
+use foil_project::session::{
+    ChannelId, Command, ImportBatch, PcmFormat, Placement, SourceInfo,
+    automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
+};
 
 struct RecordingDriver {
     engine: AudioEngine,
@@ -443,6 +446,155 @@ fn recording_monitor_uses_track_fader_and_master_without_advancing_stopped_song(
     driver.render(&mut out);
     assert_eq!(out, [0.; 32]);
     assert!(driver.engine.poll().actual_input.is_none());
+}
+
+fn automation_monitor_driver() -> RecordingDriver {
+    let mut driver = RecordingDriver::new(48_000, 1);
+    let track = driver.session.channels()[0].id();
+    driver.session.execute(Command::SetTempo(120)).unwrap();
+    for (param, values) in [
+        (Param::Gain(track), [0., -6., 0.]),
+        (Param::Pan(track), [100., -100., 100.]),
+    ] {
+        for (pulse, value) in [0, 960, 1920].into_iter().zip(values) {
+            let op =
+                AutomationOp::Insert(AutomationPoint::new(pulse, value, Interpolation::Linear));
+            let edit = AutomationEdit::new(&driver.session, param, op);
+            driver.session.execute(Command::Automation(edit)).unwrap();
+        }
+    }
+    driver
+}
+
+#[test]
+fn stopped_monitor_reads_effect_only_automation_at_the_seek_position() {
+    use foil_project::session::{
+        effects::BuiltInEffect,
+        routing::{RoutingEdit, RoutingOp},
+    };
+
+    let mut driver = RecordingDriver::new(48_000, 1);
+    let session = &mut driver.session;
+    session.execute(Command::SetTempo(120)).unwrap();
+    let channel = session.channels()[0].id();
+    let effect = BuiltInEffect::Equalizer;
+    let op = RoutingOp::Insert {
+        channel,
+        index: 0,
+        unit: effect.unit(),
+    };
+    session
+        .execute(Command::Routing(RoutingEdit::new(session, op)))
+        .unwrap();
+    let device = session.channels()[0].plugins().next().unwrap();
+    let parameter = effect.parameter(0).unwrap();
+    let param = Param::Effect { device, parameter }.curve();
+    for (pulse, value) in [(0, 0.5), (960, 0.375)] {
+        let edit = AutomationEdit::plugin(
+            session,
+            param,
+            Arc::new(parameter.description().unwrap()),
+            AutomationOp::Insert(AutomationPoint::new(pulse, value, Interpolation::Linear)),
+        );
+        session.execute(Command::Automation(edit)).unwrap();
+    }
+    driver.engine.set_project(session).unwrap();
+    let setup = driver.setup(0, true);
+    driver.engine.set_input(Some(setup)).unwrap();
+    let anchor = driver.time(24_000);
+    driver.engine.seek(anchor);
+    driver.pump();
+    let sample = |_, _| 0.5;
+    driver.capture(128, &sample);
+    driver.capture(128, &sample);
+    let expected = 0.5 * std::f32::consts::FRAC_1_SQRT_2 * 10_f32.powf(-6. / 20.);
+    driver.drive(512, &sample, |_, out| {
+        for &value in out {
+            assert!((value - expected).abs() < 1e-5, "{value} != {expected}");
+        }
+    });
+    assert_eq!(driver.engine.poll().position(), anchor);
+}
+
+#[test]
+fn automation_monitor_holds_the_song_anchor_when_stopped_and_during_count_in() {
+    for counting_in in [false, true] {
+        let mut driver = automation_monitor_driver();
+        let setup = driver.setup(0, true);
+        let anchor = driver.time(24_000);
+        let sample = |_, _| 0.5;
+        driver.engine.set_project(&driver.session).unwrap();
+        driver.engine.set_input(Some(setup.clone())).unwrap();
+        if counting_in {
+            let plan = driver.plan(setup, RecordSchedule::new(anchor, None, None, 1, false));
+            driver.engine.start_recording(plan).unwrap();
+            assert!(driver.device.pump_recording());
+        } else {
+            driver.engine.seek(anchor);
+        }
+        driver.pump();
+        driver.capture(128, &sample);
+        driver.capture(128, &sample);
+        let expected = 0.5 * 10_f32.powf(-6. / 20.);
+        driver.drive(512, &sample, |_, out| {
+            for &[left, right] in out.as_chunks::<2>().0 {
+                // Count-in adds the same click to both sides of the left-panned monitor.
+                assert!((left - right - expected).abs() < 1e-6);
+                if !counting_in {
+                    assert_eq!(right, 0.);
+                }
+            }
+        });
+        let status = driver.engine.poll();
+        assert_eq!(status.position(), anchor);
+        if counting_in {
+            assert_eq!(status.recording.phase, RecordingPhase::CountingIn(4));
+        } else {
+            assert!(status.monitoring);
+            assert_eq!(status.state, PlaybackState::Stopped);
+        }
+
+        driver.engine.panic_output();
+        let mut out = [f32::NAN; 32];
+        driver.render(&mut out);
+        assert_eq!(out, [0.; 32]);
+        assert!(driver.engine.poll().panic_latched);
+        if counting_in {
+            let result = driver.finish();
+            assert_eq!(result.end, RecordingEnd::Panic);
+            assert!(result.files.is_empty() && result.registration.is_none());
+        }
+    }
+}
+
+#[test]
+fn automation_recording_changes_the_monitor_but_not_the_dry_input_file() {
+    let mut driver = automation_monitor_driver();
+    let setup = driver.setup(0, true);
+    let anchor = driver.time(24_000);
+    driver.engine.set_project(&driver.session).unwrap();
+    driver.engine.set_input(Some(setup.clone())).unwrap();
+    let plan = driver.plan(setup, RecordSchedule::new(anchor, None, None, 0, false));
+    driver.engine.start_recording(plan).unwrap();
+    assert!(driver.device.pump_recording());
+    let sample = |_, _| -0.125;
+    driver.capture(128, &sample);
+    driver.capture(128, &sample);
+    driver.pump();
+    driver.drive(1024, &sample, |start, out| {
+        for (frame, &[left, right]) in (start..).zip(out.as_chunks::<2>().0) {
+            let t = frame as f32 / 24_000.;
+            let amplitude = -0.125 * 10_f32.powf((-6. + 6. * t) / 20.);
+            let (r, l) = (t * std::f32::consts::FRAC_PI_2).sin_cos();
+            assert!((left - amplitude * l).abs() < 1e-5, "left at {frame}");
+            assert!((right - amplitude * r).abs() < 1e-5, "right at {frame}");
+        }
+    });
+    driver.engine.stop_recording();
+    let result = driver.finish();
+    assert_eq!(result.end, RecordingEnd::Stopped);
+    assert_eq!(result.common_frames, 1024);
+    assert_eq!(wav_samples(&result.files[0].path), vec![-0.125; 1024]);
 }
 
 #[test]

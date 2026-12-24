@@ -10,7 +10,7 @@ use foil_audio::{
     OutputChoice, PlaybackState,
 };
 use foil_project::{
-    session::{ChannelId, Param, Session},
+    session::{ChannelId, DeviceId, Param, Session, effects::EffectParameter},
     time::Time,
 };
 use gpui_kit::{
@@ -35,6 +35,7 @@ use crate::{
 actions!(foil_output, [OpenOutput]);
 
 mod effects;
+pub(crate) use effects::CATALOG as EFFECTS_CATALOG;
 use effects::EffectEditors;
 
 // Below the console scale and below the useful numeric display range. Setting
@@ -247,7 +248,7 @@ impl AudioWindow {
         let mut input_error = None;
         if let Some(engine) = &mut self.engine {
             let mut status = engine.poll();
-            changed |= self.effects.poll(engine, now);
+            changed |= self.effects.poll(engine, &status.effect_slots, now);
             if self.status.input_error_serial != status.input_error_serial {
                 input_error = status.input_last_error.clone();
             }
@@ -275,7 +276,7 @@ impl AudioWindow {
                         .or_default()
                         .advance(Some(reading), Duration::ZERO);
                 }
-                for (&id, &reading) in status.return_ids.iter().zip(frame.returns()) {
+                for (&id, &reading) in status.bus_ids.iter().zip(frame.buses()) {
                     self.meters
                         .entry(id)
                         .or_default()
@@ -288,7 +289,7 @@ impl AudioWindow {
                 changed = true;
             }
             self.meters.retain(|id, _| match id {
-                ChannelId::Fx(_) => status.return_ids.contains(id),
+                ChannelId::Fx(_) | ChannelId::Group(_) => status.bus_ids.contains(id),
                 _ => true,
             });
             changed |= self.status != status;
@@ -327,13 +328,8 @@ impl AudioWindow {
         session: &Session,
         range: Option<std::ops::Range<Time>>,
     ) {
-        self.meters.retain(|id, _| session.channel(*id).is_some());
         self.effects.retain_devices(session);
-        if let Some(engine) = &mut self.engine {
-            let result = engine.apply_arrangement(session, range);
-            self.project_ready = result.is_ok();
-            self.record(result);
-        }
+        self.install_plan(session, |engine| engine.apply_arrangement(session, range));
     }
 
     fn install_plan(
@@ -393,12 +389,36 @@ impl FoilApp {
         }
     }
 
+    pub(crate) fn preview_effect(
+        &mut self,
+        device: DeviceId,
+        values: Option<&[(EffectParameter, f32)]>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(audio) = &mut self.audio
+            && audio.project_ready
+            && let Some(engine) = &mut audio.engine
+            && let Err(error) = engine.preview_effect(&self.session, device, values)
+        {
+            audio.record(Err(error));
+            cx.notify();
+        }
+    }
+
     pub(crate) fn sync_audio_mix(&mut self, live: Option<(Param, f32)>) {
         if let Some(audio) = &mut self.audio
             && audio.project_ready
             && let Some(engine) = &mut audio.engine
         {
-            let result = engine.sync_mix(&self.session, live);
+            // A built-in effect setting is not a mix control; the engine previews it per device.
+            let result = match live {
+                Some((Param::Effect { device, parameter }, value)) => engine.preview_effect(
+                    &self.session,
+                    DeviceId::Plugin(device),
+                    Some(&[(parameter, value)]),
+                ),
+                _ => engine.sync_mix(&self.session, live),
+            };
             if result.is_err() {
                 audio.record(result);
             }
@@ -411,7 +431,18 @@ impl FoilApp {
         };
         let previous_midi_error = audio.status.midi_last_error.clone();
         let previous_effects_error = audio.status.effects_error.clone();
+        let previous_slots = Arc::clone(&audio.status.effect_slots);
         let (changed, clear_monitors, input_error) = audio.poll(cx.background_executor().now());
+        let editor_open_error = audio.effects.take_open_error();
+        let instrument_error = (!Arc::ptr_eq(&previous_slots, &audio.status.effect_slots))
+            .then(|| {
+                effects::instrument_failure(
+                    &self.session,
+                    &previous_slots,
+                    &audio.status.effect_slots,
+                )
+            })
+            .flatten();
         // Editor and graph preparation fail on the engine thread after the request returned.
         let effects_error = audio
             .status
@@ -441,6 +472,14 @@ impl FoilApp {
             self.observe_midi_fault(cx);
         }
         if clear_monitors {
+            if self
+                .audio
+                .as_ref()
+                .and_then(|audio| audio.status.preview.as_ref())
+                .is_some_and(foil_audio::PreviewStatus::is_active)
+            {
+                self.stop_piano_preview(cx);
+            }
             self.release_performance_notes(cx);
             self.clear_input_monitors();
         }
@@ -450,12 +489,20 @@ impl FoilApp {
                 cx,
             );
         }
-        if let Some(error) = effects_error {
-            self.show_au_error(
+        if let Some(error) = instrument_error {
+            self.show_plugin_error(error, cx);
+        } else if let Some(error) = editor_open_error {
+            self.show_plugin_error(
+                Notice::detail(crate::messages::mixer::EDITOR_FAILED, error),
+                cx,
+            );
+        } else if let Some(error) = effects_error {
+            self.show_plugin_error(
                 Notice::detail(crate::messages::mixer::EFFECT_FAILED, error),
                 cx,
             );
         }
+        self.observe_piano_preview(cx);
         self.observe_music_comparison();
         self.update_recording_elapsed();
         self.sync_recording_timeline();
@@ -467,7 +514,8 @@ impl FoilApp {
 
     pub(crate) fn audio_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = self.sync_audio_status(cx);
-        self.update_au_editors(window, cx);
+        self.update_plugin_editors(window, cx);
+        self.receive_plugin_parameters(window, cx);
         self.update_browser_preview_position(window, cx);
         changed |= self.refresh_music_comparison(cx);
         if let Some(result) = self
@@ -553,6 +601,7 @@ impl FoilApp {
             }
             self.cancel_clip_gesture(cx);
             self.cancel_piano_gesture(cx);
+            self.stop_piano_preview(cx);
             self.release_performance_notes(cx);
             self.panic_music_comparison(cx);
             cx.notify();
@@ -735,6 +784,7 @@ impl FoilApp {
             self.select_audio_device_preferences(window, cx);
         }
         if accepted && changed {
+            self.stop_piano_preview(cx);
             self.clear_input_monitors();
         }
         self.audio_update(window, cx);
@@ -986,15 +1036,18 @@ impl FoilApp {
                                 let detail =
                                     effect.error.as_deref().map(str::to_owned).unwrap_or_else(
                                         || {
-                                            let count = effect.dropouts;
                                             crate::messages::sentence!(
                                                 locale,
-                                                "{count} dropouts",
-                                                "끊김 {count}회"
+                                                m::EFFECT_DROPOUTS,
+                                                count = effect.dropouts
                                             )
                                         },
                                     );
-                                div().child(format!("{}: {detail}", effect.units))
+                                div()
+                                    .when(effect.standard_monitoring, |d| {
+                                        d.child(m::STANDARD_MONITORING.text(cx)).child(" · ")
+                                    })
+                                    .child(format!("{}: {detail}", effect.units))
                             }),
                     )
                 },

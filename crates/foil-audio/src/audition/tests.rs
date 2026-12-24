@@ -2,7 +2,10 @@ use std::{cell::Cell, f32::consts::TAU, path::Path};
 
 use foil_project::session::{
     Command, Param, Placement,
+    automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
+    effects::BuiltInEffect,
     midi::{MidiClipInput, MidiEdit, MidiOp, MidiRecordMode, NoteInput},
+    routing::{RoutingEdit, RoutingOp},
 };
 
 use super::*;
@@ -10,7 +13,10 @@ use crate::{
     AudioEngine, BufferChoice, ExportDepth, ExportJob, ExportSettings, InputChoice, InputRoute,
     InputSetup, ManualOutput, MidiInputRoute, MidiInputSource, PlaybackState, RecordSchedule,
     RecordingDestination, RecordingPlan, TrackInput,
-    project::tests::{assert_audio, import, time, write_wav},
+    project::tests::{
+        add_piano, add_unavailable_instrument, assert_audio, import, on_half_a_worker_stack, time,
+        write_wav,
+    },
 };
 
 const RATE: u32 = 48_000;
@@ -138,6 +144,14 @@ fn audition_wraps_both_sides_and_retargets_a_five_millisecond_ramp() {
 }
 
 #[test]
+fn piano_audition_leaves_half_of_a_worker_stack_free() {
+    on_half_a_worker_stack(|| {
+        let song = piano();
+        assert_eq!(render(&song, &song, 0..4_800).frame_count(), 4_800);
+    });
+}
+
+#[test]
 fn audition_silent_baseline_against_new_eight_bar_piano() {
     let baseline = Session::empty();
     let proposal = piano();
@@ -238,6 +252,237 @@ fn audition_matches_loudness_without_changing_export_and_reuses_a() {
         .render(&mut cache, || false, |_, _| {}),
         Err(AuditionError::Media(_))
     ));
+}
+
+fn edit_automation(session: &mut Session, param: Param, op: AutomationOp) {
+    session
+        .execute(Command::Automation(AutomationEdit::new(session, param, op)))
+        .unwrap();
+}
+
+fn audition_first_frame(pair: &AuditionPair) -> [f32; 2] {
+    let mut bytes = [0; FRAME_BYTES];
+    pair.audio[0].read(0, &mut bytes).unwrap();
+    let [left, right] = *bytes.as_chunks::<4>().0.first_chunk().unwrap();
+    [f32::from_le_bytes(left), f32::from_le_bytes(right)]
+}
+
+#[test]
+fn soloing_a_nested_group_plays_its_tracks_and_no_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        vec![
+            write_wav(&dir.path().join("member.wav"), RATE, 64, |_| [8192; 2]),
+            write_wav(&dir.path().join("outside.wav"), RATE, 64, |_| [4096; 2]),
+        ],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let member = session.channels()[0].id();
+    // The member plays into Inner, which plays into Outer.
+    for name in ["Outer", "Inner"] {
+        let group = RoutingOp::AddGroup {
+            name: name.into(),
+            members: vec![member],
+        };
+        session
+            .execute(Command::Routing(RoutingEdit::new(&session, group)))
+            .unwrap();
+    }
+    let outer = session
+        .channels()
+        .iter()
+        .find(|channel| channel.name() == "Outer")
+        .unwrap()
+        .id();
+    let pair = AuditionJob::prepare(&session, &session, Time::ZERO..time(64), RATE, Some(outer))
+        .unwrap()
+        .render(&mut AuditionCache::default(), || false, |_, _| {})
+        .unwrap();
+    assert_audio(&[audition_first_frame(&pair)], &[[0.25; 2]]);
+}
+
+#[test]
+fn automation_audition_keeps_curves_for_original_slots_after_solo_and_mute() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        vec![
+            write_wav(&dir.path().join("first.wav"), RATE, 64, |_| [4096; 2]),
+            write_wav(&dir.path().join("second.wav"), RATE, 64, |_| [8192; 2]),
+        ],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let first = session.channels()[0].id();
+    let second = session.channels()[1].id();
+    for (param, value) in [
+        (Param::Pan(first), -100.),
+        (Param::Pan(second), 100.),
+        (Param::Gain(second), -6.),
+    ] {
+        edit_automation(
+            &mut session,
+            param,
+            AutomationOp::Insert(AutomationPoint::new(0, value, Interpolation::Linear)),
+        );
+    }
+    let expected = [[0., 0.25 * 10_f32.powf(-6. / 20.)]];
+    let mut cache = AuditionCache::default();
+    let listen = |session: &Session, solo, cache: &mut AuditionCache| {
+        AuditionJob::prepare(session, session, Time::ZERO..time(64), RATE, solo)
+            .unwrap()
+            .render(cache, || false, |_, _| {})
+            .unwrap()
+    };
+    let soloed = listen(&session, Some(second), &mut cache);
+    assert_audio(&[audition_first_frame(&soloed)], &expected);
+    session.execute(Command::Mute(first)).unwrap();
+    let muted = listen(&session, None, &mut cache);
+    assert_audio(&[audition_first_frame(&muted)], &expected);
+}
+
+#[test]
+fn comparing_one_track_keeps_its_muted_key_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        vec![
+            write_wav(&dir.path().join("kick.wav"), RATE, 4_864, |_| [16_384; 2]),
+            write_wav(&dir.path().join("bass.wav"), RATE, 4_864, |_| [3_277; 2]),
+        ],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let kick = session.channels()[0].id();
+    let bass = session.channels()[1].id();
+    let route = |session: &mut Session, operation| {
+        session
+            .execute(Command::Routing(RoutingEdit::new(session, operation)))
+            .unwrap();
+    };
+    let insert = RoutingOp::Insert {
+        channel: bass,
+        index: 0,
+        unit: BuiltInEffect::Compressor.unit(),
+    };
+    route(&mut session, insert);
+    let device = session.channel(bass).unwrap().inserts()[0];
+    let sidechain = RoutingOp::SetSidechain {
+        channel: bass,
+        device,
+        source: Some(kick),
+    };
+    route(&mut session, sidechain);
+    session.execute(Command::Mute(kick)).unwrap();
+
+    for solo in [Some(bass), None] {
+        let pair = AuditionJob::prepare(&session, &session, time(4_800)..time(4_864), RATE, solo)
+            .unwrap()
+            .render(&mut AuditionCache::default(), || false, |_, _| {})
+            .unwrap();
+        // The kick is 11.98 dB over the threshold, at a ratio of 3.
+        let [left, _] = audition_first_frame(&pair);
+        let expected = 0.1 * 10_f32.powf(-7.986 / 20.);
+        assert!((left - expected).abs() < 1e-3, "{solo:?}: {left}");
+    }
+}
+
+#[test]
+fn automation_audition_cache_tracks_curve_edits_and_wav_tempo() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = wav(&dir.path().join("constant.wav"), 24_064, |_| [8192; 2]);
+    session.execute(Command::SetTempo(120)).unwrap();
+    let param = Param::Gain(session.clips()[0].channel());
+    let point = |pulse, value| AutomationPoint::new(pulse, value, Interpolation::Linear);
+    edit_automation(&mut session, param, AutomationOp::Insert(point(0, -12.)));
+    edit_automation(&mut session, param, AutomationOp::Insert(point(1920, 0.)));
+    let mut cache = AuditionCache::default();
+    let listen = |session: &Session, cache: &mut AuditionCache| {
+        AuditionJob::prepare(session, session, time(24_000)..time(24_064), RATE, None)
+            .unwrap()
+            .render(cache, || false, |_, _| {})
+            .unwrap()
+    };
+    let expected = |db: f32| [[0.25 * 10_f32.powf(db / 20.); 2]];
+    let original = listen(&session, &mut cache);
+    assert_audio(&[audition_first_frame(&original)], &expected(-6.));
+    edit_automation(
+        &mut session,
+        param,
+        AutomationOp::Replace {
+            pulse: 1920,
+            point: point(1920, -6.),
+        },
+    );
+    let edited = listen(&session, &mut cache);
+    assert_audio(&[audition_first_frame(&edited)], &expected(-9.));
+    session.execute(Command::SetTempo(60)).unwrap();
+    let slower = listen(&session, &mut cache);
+    assert_audio(&[audition_first_frame(&slower)], &expected(-10.5));
+}
+
+#[test]
+fn au_instrument_render_audition_remaps_later_slots_without_preparing_excluded_units() {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let instrument = add_unavailable_instrument(&mut session);
+    add_piano(
+        &mut session,
+        MidiClipInput::new(
+            "Guide",
+            0,
+            1920,
+            vec![NoteInput::new(0, 60, 0, 960, 100)],
+            vec![],
+        ),
+    );
+    let piano = session.clips().last().unwrap().channel();
+    let (external, _) = SidePlan::prepare(&session, &(32..128), RATE, Some(instrument)).unwrap();
+    let [Some(slot)] = &external.plan.mix.routing.instruments[..] else {
+        panic!("the retained instrument must be in the compressed slot");
+    };
+    assert_eq!(
+        Some(slot.device),
+        session.channel(instrument).unwrap().instrument_device()
+    );
+
+    let pair = AuditionJob::prepare(&session, &session, time(32)..time(128), RATE, Some(piano))
+        .unwrap()
+        .render(&mut AuditionCache::default(), || false, |_, _| {})
+        .unwrap();
+    assert!(
+        audition_first_frame(&pair)
+            .into_iter()
+            .any(|sample| sample != 0.)
+    );
+}
+
+#[test]
+fn au_instrument_render_audition_invalidates_same_named_settings_changes() {
+    let mut session = Session::empty();
+    let track = add_unavailable_instrument(&mut session);
+    let device = session.channel(track).unwrap().instrument_device().unwrap();
+    let prepare = |session: &Session| SidePlan::prepare(session, &(0..128), RATE, None).unwrap().0;
+    let original = prepare(&session);
+    let edit = RoutingEdit::new(
+        &session,
+        RoutingOp::State {
+            channel: track,
+            device,
+            state: Arc::from([1]),
+            own: Arc::default(),
+            version: None,
+        },
+    );
+    session.execute(Command::Routing(edit)).unwrap();
+    let edited = prepare(&session);
+    assert!(!original.same_mix(&edited));
+    assert!(edited.same_mix(&prepare(&session)));
 }
 
 #[test]

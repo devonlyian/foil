@@ -1,12 +1,16 @@
 //! Disk-streamed stereo playback, mixing, offline WAV export, and output device control.
 
-pub mod au;
 mod audition;
+#[cfg(feature = "test-support")]
+mod callback_allocator;
 mod device;
 mod engine;
 mod export;
+mod instrument;
 mod midi;
+mod monitor;
 mod piano;
+pub mod plugin;
 mod preview;
 mod project;
 mod range_render;
@@ -17,6 +21,8 @@ mod streaming;
 
 use std::{error::Error, ops::Range, sync::Arc};
 
+use foil_project::session::automation::Envelope;
+
 pub use cpal::DeviceId;
 
 pub use audition::{
@@ -24,6 +30,8 @@ pub use audition::{
     AuditionSide, AuditionState, AuditionStatus,
 };
 
+#[cfg(feature = "test-support")]
+pub use callback_allocator::CallbackAllocator;
 pub use device::{
     BufferChoice, BufferSupport, DeviceCatalog, DeviceConfig, DeviceRecord, OutputChoice,
     OutputConfig, OutputSelectionError, SampleFormat, default_output, resolve_output,
@@ -36,6 +44,7 @@ pub use export::{
     ExportSummary, LeftoverExport,
 };
 pub use midi::{MidiInputRoute, MidiInputSource, MidiMessage, MidiPort};
+pub use monitor::EffectMonitor;
 pub use preview::{PreviewPhase, PreviewStatus};
 pub use project::{pcm_format, probe_wav};
 pub use recording::{
@@ -46,11 +55,14 @@ pub use recording::{
 };
 pub use render::{MeterBallistics, MeterFrame, MeterReading, MeterSide, peak_db};
 pub use routing::{
-    AuEditorState, ChainStatus, EffectFailureKind, EffectSlotState, EffectSlotStatus,
+    ChainStatus, EffectFailureKind, EffectSlotState, EffectSlotStatus, ParameterList,
+    PluginEditorState,
 };
 
 pub use foil_project::time::TICKS_PER_SECOND;
 pub const MAX_TRACKS: usize = foil_project::session::MAX_SOURCE_TRACKS;
+pub const MAX_BUSES: usize =
+    foil_project::session::routing::MAX_GROUPS + foil_project::session::routing::MAX_FX_RETURNS;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct StructureKey {
@@ -95,7 +107,7 @@ pub(crate) enum ClipSource {
         source_start_ticks: u64,
         source_duration_ticks: u64,
     },
-    Piano(Arc<piano::PianoScore>),
+    Midi(Arc<piano::MidiScore>),
 }
 
 const INVALID_SOURCE_RANGE: &str = "A WAV clip exceeds its source range.";
@@ -163,15 +175,45 @@ pub(crate) struct MasterMix {
     pub mute: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TrackAutomation {
+    pub gain: Option<Envelope>,
+    pub pan: Option<Envelope>,
+}
+
+impl TrackAutomation {
+    fn is_active(&self) -> bool {
+        self.gain.is_some() || self.pan.is_some()
+    }
+}
+
 /// Mix for exactly one structure. Use plan track order and flattened (track, clip) order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct MixState {
     pub structure: StructureKey,
     pub tracks: Vec<TrackMix>,
+    /// Empty when no track reads automation; otherwise indexed by track slot.
+    pub automation: Vec<TrackAutomation>,
+    /// Empty when no group reads automation; otherwise indexed by bus slot.
+    pub bus_automation: Vec<TrackAutomation>,
     pub clip_gains_db: Vec<f32>,
     pub master: MasterMix,
     pub tempo_bpm: Option<u16>,
     pub routing: routing::RoutingPlan,
+}
+
+impl MixState {
+    fn automation_reads(&self, slot: MixSlot) -> bool {
+        let entry = match slot {
+            MixSlot::TrackGain(i) | MixSlot::TrackPan(i) => self.automation.get(i),
+            MixSlot::BusGain(i) | MixSlot::BusPan(i) => self.bus_automation.get(i),
+            _ => None,
+        };
+        entry.is_some_and(|entry| match slot {
+            MixSlot::TrackGain(_) | MixSlot::BusGain(_) => entry.gain.is_some(),
+            _ => entry.pan.is_some(),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -181,8 +223,8 @@ pub(crate) enum MixSlot {
     ClipGain(usize),
     SendLevel(usize),
     SendPan(usize),
-    ReturnGain(usize),
-    ReturnPan(usize),
+    BusGain(usize),
+    BusPan(usize),
     MasterGain,
     MasterBalance,
 }

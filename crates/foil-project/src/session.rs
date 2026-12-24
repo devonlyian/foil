@@ -19,7 +19,9 @@ use crate::{
     time::{MIDI_PPQ, TICKS_PER_SECOND, TempoMap, Time},
 };
 
+pub mod automation;
 pub mod editing;
+pub mod effects;
 mod fades;
 #[cfg(test)]
 mod fixtures;
@@ -33,10 +35,11 @@ mod takes;
 pub mod versions;
 
 use editing::ClipEdit;
+use effects::{BuiltInEffect, EffectParameter};
 pub use fades::Crossfade;
 use media::MediaRelink;
 use midi::{MidiEdit, MidiPhrase, PIANO_NAME};
-use routing::{AuState, RoutingEdit, SEND_SILENCE_DB, SendMode};
+use routing::{ParameterValues, PluginState, RoutingEdit, SEND_SILENCE_DB, SendMode};
 pub use takes::{CompSelection, RecordDelta, RecordedPass, RecordedTrack, Take, TakeId, TakeKind};
 
 pub const SONG: &str = "밤의 편지";
@@ -61,13 +64,27 @@ pub enum ChannelId {
     Master,
     Track(u64),
     Fx(Uuid),
+    /// A bus that other channels play into.
+    Group(Uuid),
 }
 impl ChannelId {
-    pub fn is_source(self) -> bool {
+    pub const fn is_source(self) -> bool {
         !matches!(
             self,
-            Self::Reverb | Self::Delay | Self::Master | Self::Fx(_)
+            Self::Reverb | Self::Delay | Self::Master | Self::Fx(_) | Self::Group(_)
         )
+    }
+
+    pub const fn is_group(self) -> bool {
+        matches!(self, Self::Group(_))
+    }
+
+    pub const fn can_send(self) -> bool {
+        self.is_source() || self.is_group()
+    }
+
+    pub const fn can_solo(self) -> bool {
+        self.is_source() || self.is_group()
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -101,7 +118,7 @@ pub enum DeviceId {
     Plate,
     Tape,
     Limiter,
-    AudioUnit(Uuid),
+    Plugin(Uuid),
 }
 impl DeviceId {
     fn demo_name(self) -> Option<&'static str> {
@@ -112,7 +129,7 @@ impl DeviceId {
             Self::Plate => "Plate",
             Self::Tape => "Tape",
             Self::Limiter => "Limiter",
-            Self::AudioUnit(_) => return None,
+            Self::Plugin(_) => return None,
         })
     }
 }
@@ -120,6 +137,12 @@ impl DeviceId {
 pub enum ChangeId {
     VocalEq,
     PianoEq,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Instrument {
+    BuiltIn(&'static str),
+    Plugin { id: Uuid, name: Arc<str> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -131,8 +154,10 @@ pub struct Channel {
     pub(crate) gain_db: f32,
     pub(crate) pan: f32,
     pub(crate) sends: Arc<[(ChannelId, f32)]>,
+    /// Master or a group. Master's own value is unused.
+    pub(crate) output: ChannelId,
     pub(crate) peak_dbfs: Option<f32>,
-    pub(crate) instrument: Option<&'static str>,
+    pub(crate) instrument: Option<Instrument>,
     pub(crate) overview: Vec<(f64, f64)>,
 }
 impl Channel {
@@ -144,6 +169,7 @@ impl Channel {
             gain_db: 0.,
             pan: 0.,
             sends: Arc::default(),
+            output: ChannelId::Master,
             peak_dbfs: None,
             instrument: None,
             overview: Vec::new(),
@@ -170,16 +196,41 @@ impl Channel {
         &self.sends
     }
 
+    pub const fn output(&self) -> ChannelId {
+        self.output
+    }
+
     pub const fn peak_dbfs(&self) -> Option<f32> {
         self.peak_dbfs
     }
 
-    pub const fn instrument(&self) -> Option<&'static str> {
-        self.instrument
+    pub fn instrument(&self) -> Option<&str> {
+        Some(match self.instrument.as_ref()? {
+            Instrument::BuiltIn(name) => name,
+            Instrument::Plugin { name, .. } => name,
+        })
+    }
+
+    pub fn instrument_device(&self) -> Option<DeviceId> {
+        match self.instrument {
+            Some(Instrument::Plugin { id, .. }) => Some(DeviceId::Plugin(id)),
+            _ => None,
+        }
+    }
+
+    /// The plug-in instrument, if there is one, then the inserts in order.
+    pub fn plugins(&self) -> impl Iterator<Item = Uuid> {
+        self.instrument_device()
+            .into_iter()
+            .chain(self.inserts.iter().copied())
+            .filter_map(|device| match device {
+                DeviceId::Plugin(id) => Some(id),
+                _ => None,
+            })
     }
 
     pub fn is_instrument(&self) -> bool {
-        matches!(self.id, ChannelId::Track(_)) && self.instrument == Some(PIANO_NAME)
+        matches!(self.id, ChannelId::Track(_)) && self.instrument.is_some()
     }
 
     pub fn is_audio_track(&self) -> bool {
@@ -193,18 +244,34 @@ impl Channel {
     pub fn levels(&self) -> [Option<f32>; 2] {
         [self.peak_dbfs, self.peak_dbfs.map(|db| db - 2.)]
     }
-    pub fn input(&self) -> &'static str {
-        self.instrument.unwrap_or(match self.id {
+    pub fn input(&self) -> &str {
+        self.instrument().unwrap_or(match self.id {
             ChannelId::Master => "Mix bus",
             ChannelId::Delay | ChannelId::Reverb | ChannelId::Fx(_) => "FX return",
             ChannelId::Vocal => "In 1",
             ChannelId::Harmony => "In 2",
             ChannelId::Guitar => "In 3",
             ChannelId::Track(_) => "WAV",
+            ChannelId::Group(_) => "Group bus",
             _ => "MIDI",
         })
     }
 }
+/// The groups a channel plays through, nearest first. Routing has no cycles, so the walk ends.
+pub(crate) fn output_groups(
+    channels: &[Channel],
+    id: ChannelId,
+) -> impl Iterator<Item = ChannelId> + '_ {
+    let next = move |id| {
+        channels
+            .iter()
+            .find(|channel| channel.id == id)
+            .map(Channel::output)
+            .filter(|output| output.is_group())
+    };
+    std::iter::successors(next(id), move |&group| next(group))
+}
+
 #[derive(Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Clip {
@@ -384,8 +451,24 @@ pub enum Param {
     Pan(ChannelId),
     ClipGain(ClipId),
     Velocity(ClipId),
+    /// A plug-in's own parameter, from 0 to 1. Only a curve can hold one: its base value is part of
+    /// the plug-in's settings.
+    Plugin {
+        device: Uuid,
+        address: u64,
+    },
+    /// The base value of a built-in effect's parameter, in its own unit. Its curve is under
+    /// [`Param::curve`].
+    Effect {
+        device: Uuid,
+        parameter: EffectParameter,
+    },
 }
 impl Param {
+    pub fn accepts(self, value: f32) -> bool {
+        let (min, max) = self.bounds();
+        (min..=max).contains(&value) && (!self.integral() || value.fract() == 0.)
+    }
     pub fn bounds(self) -> (f32, f32) {
         match self {
             Self::Gain(_) | Self::ClipGain(_) => (-48., 6.),
@@ -393,10 +476,31 @@ impl Param {
             Self::Send(..) => (-48., 0.),
             Self::Pan(_) | Self::SendPan(..) => (-100., 100.),
             Self::Velocity(_) => (1., 200.),
+            Self::Plugin { .. } => (0., 1.),
+            Self::Effect { parameter, .. } => {
+                let spec = parameter.spec();
+                (spec.minimum, spec.maximum)
+            }
         }
     }
     pub fn integral(self) -> bool {
-        matches!(self, Self::Pan(_) | Self::SendPan(..) | Self::Velocity(_))
+        match self {
+            Self::Pan(_) | Self::SendPan(..) | Self::Velocity(_) => true,
+            Self::Effect { parameter, .. } => {
+                matches!(parameter.spec().scale, effects::Scale::Stepped)
+            }
+            _ => false,
+        }
+    }
+    /// The parameter a curve is stored under.
+    pub fn curve(self) -> Param {
+        match self {
+            Self::Effect { device, parameter } => Self::Plugin {
+                device,
+                address: parameter.address(),
+            },
+            param => param,
+        }
     }
     pub fn is_silent_send(self, db: f32) -> bool {
         matches!(self, Self::Send(_, ChannelId::Fx(_))) && db == SEND_SILENCE_DB
@@ -411,14 +515,42 @@ pub struct Automation {
     pub end: f64,
     pub db: f32,
 }
+/// A change to a built-in effect's settings.
+#[derive(Debug, Clone)]
+pub struct EffectDelta {
+    pub device: DeviceId,
+    pub channel: ChannelId,
+    pub effect: BuiltInEffect,
+    pub before: ParameterValues,
+    pub after: ParameterValues,
+}
+
+impl EffectDelta {
+    /// Each changed parameter with its values before and after.
+    pub fn changes(&self) -> impl Iterator<Item = (EffectParameter, f32, f32)> {
+        self.before
+            .iter()
+            .zip(self.after.iter())
+            .filter(|(before, after)| before.1 != after.1)
+            .map(|(&(address, before), &(_, after))| {
+                let parameter = self
+                    .effect
+                    .parameter(address)
+                    .expect("built-in parameter address");
+                (parameter, before as f32, after as f32)
+            })
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 struct Mix {
+    envelopes: BTreeMap<Param, automation::Envelope>,
     values: BTreeMap<Param, f32>,
     muted: BTreeSet<ChannelId>,
     solo: BTreeSet<ChannelId>,
     bypassed: BTreeSet<(ChannelId, DeviceId)>,
     eq: BTreeMap<ChangeId, Automation>,
-    units: BTreeMap<Uuid, AuState>,
+    units: BTreeMap<Uuid, PluginState>,
     send_modes: BTreeMap<(ChannelId, ChannelId), SendMode>,
 }
 
@@ -447,6 +579,8 @@ pub struct Session {
     midi_takes: Arc<Vec<midi::MidiTake>>,
     crossfades: Arc<[Crossfade]>,
     approvals: Arc<Vec<Arc<proposal::ApprovalRecord>>>,
+    /// Newest checkpoint of each other branch that this music already includes.
+    merged: Arc<[versions::CheckpointId]>,
     proposal_permission_generation: u64,
     tempo: TempoMap,
     end_time: Time,
@@ -514,6 +648,7 @@ impl Session {
             midi_takes: Arc::default(),
             crossfades: Arc::default(),
             approvals: Arc::default(),
+            merged: Arc::default(),
             proposal_permission_generation: 0,
             tempo,
             end_time,
@@ -622,11 +757,20 @@ impl Session {
     }
 
     pub fn value(&self, p: Param) -> Option<f32> {
-        self.mix.values.get(&p).copied()
+        match p {
+            Param::Effect { device, parameter } => self
+                .mix
+                .units
+                .get(&device)
+                .filter(|unit| unit.key().built_in() == Some(parameter.effect()))?
+                .setting(parameter),
+            _ => self.mix.values.get(&p).copied(),
+        }
     }
 
     pub fn reset_value(&self, p: Param) -> Option<f32> {
         match p {
+            Param::Effect { parameter, .. } => self.value(p).map(|_| parameter.spec().default),
             Param::Velocity(ClipId::Project(_)) => self.mix.values.contains_key(&p).then_some(100.),
             Param::Send(source, target) => self
                 .channel(source)?
@@ -641,7 +785,7 @@ impl Session {
         self.mix.muted.contains(&id)
     }
     pub fn any_source_muted(&self) -> bool {
-        self.mix.muted.iter().any(|id| id.is_source())
+        self.mix.muted.iter().any(|id| id.can_solo())
     }
     pub fn muted_sources(&self) -> Vec<ChannelId> {
         self.switched_sources(&self.mix.muted).collect()
@@ -650,7 +794,7 @@ impl Session {
         self.mix.solo.contains(&id)
     }
     pub fn any_source_solo(&self) -> bool {
-        self.mix.solo.iter().any(|id| id.is_source())
+        self.mix.solo.iter().any(|id| id.can_solo())
     }
     pub fn soloed_sources(&self) -> Vec<ChannelId> {
         self.switched_sources(&self.mix.solo).collect()
@@ -659,7 +803,7 @@ impl Session {
         self.channels()
             .iter()
             .map(Channel::id)
-            .filter(move |id| id.is_source() && switched.contains(id))
+            .filter(move |id| id.can_solo() && switched.contains(id))
     }
     pub fn bypassed(&self, id: ChannelId, d: DeviceId) -> bool {
         self.mix.bypassed.contains(&(id, d))
@@ -683,7 +827,7 @@ impl Session {
     fn switch_state(&self, switch: Switch) -> Option<bool> {
         match switch {
             Switch::Mute(c) if self.channel(c).is_some() => Some(self.muted(c)),
-            Switch::Solo(c) if c.is_source() && self.channel(c).is_some() => Some(self.solo(c)),
+            Switch::Solo(c) if c.can_solo() && self.channel(c).is_some() => Some(self.solo(c)),
             Switch::Bypass(c, d) if self.channel(c).is_some_and(|c| c.inserts().contains(&d)) => {
                 Some(self.bypassed(c, d))
             }
@@ -898,7 +1042,13 @@ impl ImportDelta {
 
 #[derive(Clone, Debug)]
 pub enum Command {
+    Automation(automation::AutomationEdit),
     Set(Param, f32),
+    /// Changes several of one built-in effect's parameters as a single edit.
+    SetEffect {
+        device: DeviceId,
+        values: Vec<(EffectParameter, f32)>,
+    },
     SetTempo(u16),
     Midi(MidiEdit),
     ApproveMidi(proposal::Approval),
@@ -925,6 +1075,12 @@ pub enum Command {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum EditError {
+    #[error("The project changed. Edit the automation again.")]
+    StaleAutomation,
+    #[error("Turn off automation read to edit the base value.")]
+    AutomationReadOnly,
+    #[error("A plug-in can have at most {0} automated parameters.")]
+    AutomationLimit(usize),
     #[error("Invalid edit target or value")]
     Invalid,
     #[error("This edit is unavailable")]
@@ -992,13 +1148,21 @@ pub enum EditError {
     #[error("Choose an existing insert position in this channel.")]
     RoutingIndex,
     #[error("Invalid Audio Unit identity or display name.")]
-    InvalidAudioUnit,
+    InvalidPlugin,
     #[error("The Audio Unit document state exceeds the supported size.")]
-    AudioUnitStateSize,
+    PluginStateSize,
     #[error("The project can contain at most {0} FX returns.")]
     ReturnLimit(usize),
-    #[error("Sends must connect an existing source track to an existing FX return.")]
+    #[error("That connection would create a feedback loop.")]
+    RoutingCycle,
+    #[error("The project can contain at most {0} groups.")]
+    GroupLimit(usize),
+    #[error("Choose Master or an existing group as the output.")]
+    InvalidOutput,
+    #[error("Sends must connect an existing track or group to an existing FX return.")]
     InvalidSend,
+    #[error("Choose another existing channel as the sidechain of a compressor, EQ or plug-in.")]
+    InvalidSidechain,
     #[error("These channels are already connected.")]
     DuplicateSend,
     #[error("The send is no longer connected.")]
@@ -1077,7 +1241,11 @@ impl Session {
     fn source_gate(&self, channel: ChannelId, has_solo: bool) -> Option<Block> {
         if self.muted(channel) {
             Some(Block::ChannelMuted)
-        } else if channel.is_source() && has_solo && !self.solo(channel) {
+        } else if channel.is_source()
+            && has_solo
+            && !self.solo(channel)
+            && !output_groups(&self.channels, channel).any(|group| self.solo(group))
+        {
             Some(Block::OtherSolo)
         } else {
             None
@@ -1087,6 +1255,9 @@ impl Session {
     pub(crate) fn route_gate(&self, channel: ChannelId, has_solo: bool) -> Option<Block> {
         match self.source_gate(channel, has_solo) {
             Some(Block::ChannelMuted) => Some(Block::ChannelMuted),
+            _ if output_groups(&self.channels, channel).any(|group| self.muted(group)) => {
+                Some(Block::ChannelMuted)
+            }
             _ if self.muted(ChannelId::Master) => Some(Block::MasterMuted),
             gate => gate,
         }
@@ -1098,9 +1269,34 @@ impl Session {
     pub fn execute(&mut self, command: Command) -> Result<(), EditError> {
         use Command::*;
         let edit = match command {
+            Automation(edit) => {
+                let Some(delta) = self.prepare_automation(&edit)? else {
+                    return Ok(());
+                };
+                Edit::Automation(delta)
+            }
+            Set(Param::Plugin { .. }, _) => return Err(EditError::Invalid),
+            Set(Param::Effect { device, parameter }, value) => {
+                let device = DeviceId::Plugin(device);
+                let Some(delta) = self.prepare_effect(device, &[(parameter, value)])? else {
+                    return Ok(());
+                };
+                Edit::Effect(Arc::new(delta))
+            }
+            SetEffect { device, values } => {
+                let Some(delta) = self.prepare_effect(device, &values)? else {
+                    return Ok(());
+                };
+                Edit::Effect(Arc::new(delta))
+            }
             Set(param, after) => {
-                let (min, max) = param.bounds();
-                if !(min..=max).contains(&after) || (param.integral() && after.fract() != 0.) {
+                if self
+                    .envelope(param)
+                    .is_some_and(automation::Envelope::enabled)
+                {
+                    return Err(EditError::AutomationReadOnly);
+                }
+                if !param.accepts(after) {
                     return Err(EditError::Invalid);
                 }
                 let before = self.value(param).ok_or(EditError::Invalid)?;
@@ -1262,6 +1458,58 @@ impl Session {
         };
         self.push_edit(edit)
     }
+    /// All values apply or none do. `None` if nothing would change.
+    fn prepare_effect(
+        &self,
+        device: DeviceId,
+        values: &[(EffectParameter, f32)],
+    ) -> Result<Option<EffectDelta>, EditError> {
+        if self.is_demo() {
+            return Err(EditError::Unavailable);
+        }
+        let DeviceId::Plugin(id) = device else {
+            return Err(EditError::Invalid);
+        };
+        let unit = self.mix.units.get(&id).ok_or(EditError::Invalid)?;
+        let effect = unit.key().built_in().ok_or(EditError::Invalid)?;
+        let channel = self
+            .channels
+            .iter()
+            .find(|channel| channel.inserts.contains(&device))
+            .ok_or(EditError::Invalid)?
+            .id;
+        for (ix, &(parameter, value)) in values.iter().enumerate() {
+            if parameter.effect() != effect
+                || !parameter.accepts(value)
+                || values[..ix].iter().any(|&(other, _)| other == parameter)
+            {
+                return Err(EditError::Invalid);
+            }
+        }
+        if values.iter().any(|&(parameter, _)| {
+            self.envelope(Param::Effect {
+                device: id,
+                parameter,
+            })
+            .is_some_and(automation::Envelope::enabled)
+        }) {
+            return Err(EditError::AutomationReadOnly);
+        }
+        let mut next = None;
+        for &(parameter, value) in values {
+            if unit.setting(parameter) != Some(value) {
+                next.get_or_insert_with(|| unit.clone())
+                    .set_setting(parameter, value);
+            }
+        }
+        Ok(next.map(|next| EffectDelta {
+            device,
+            channel,
+            effect,
+            before: Arc::clone(unit.own()),
+            after: Arc::clone(next.own()),
+        }))
+    }
     fn execute_switches(
         &mut self,
         switches: impl AsRef<[Switch]> + Into<Arc<[Switch]>>,
@@ -1387,6 +1635,19 @@ impl Session {
             Edit::Relink(delta) => {
                 self.write_relink(delta, forward);
                 self.structure_revision += 1;
+            }
+            Edit::Automation(delta) => self.write_automation(delta, forward),
+            // The running graph takes new values, so the structure does not change.
+            Edit::Effect(delta) => {
+                let DeviceId::Plugin(id) = delta.device else {
+                    unreachable!("built-in effects are plug-in devices");
+                };
+                let values = if forward { &delta.after } else { &delta.before };
+                let unit = Arc::make_mut(&mut self.mix)
+                    .units
+                    .get_mut(&id)
+                    .expect("registered built-in effect");
+                *unit = unit.clone().with_own(Arc::clone(values));
             }
             Edit::Routing(delta) => self.write_routing(delta, forward),
             Edit::Restore(delta) => {

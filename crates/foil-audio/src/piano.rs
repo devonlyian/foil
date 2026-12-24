@@ -9,11 +9,21 @@ use foil_project::{
 use crate::frame_at;
 
 #[derive(Debug, PartialEq)]
-pub(crate) struct PianoScore {
+pub(crate) struct MidiScore {
     pub phrase: Arc<MidiPhrase>,
     pub start_pulse: u64,
     pub tempo: TempoMap,
     pub velocity_percent: u16,
+}
+
+impl MidiScore {
+    pub(crate) fn frame_at_pulse(&self, pulse: u64, rate_hz: u32) -> u64 {
+        let time = self
+            .tempo
+            .time_at_pulse(self.start_pulse + pulse)
+            .expect("the session validates the clip's absolute pulse range");
+        frame_at(time.ticks(), rate_hz)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -81,19 +91,13 @@ pub(crate) struct PreparedScore {
 
 impl PreparedScore {
     pub fn prepare(
-        score: &PianoScore,
+        score: &MidiScore,
         piano: &Piano,
         rate_hz: u32,
         clip_end: u64,
         wanted: &impl Fn() -> bool,
     ) -> Option<Self> {
-        let to_frame = |pulse| {
-            let time = score
-                .tempo
-                .time_at_pulse(score.start_pulse + pulse)
-                .expect("the session validates the clip's absolute pulse range");
-            frame_at(time.ticks(), rate_hz)
-        };
+        let to_frame = |pulse| score.frame_at_pulse(pulse, rate_hz);
         let notes = score.phrase.notes();
         let cc = score.phrase.cc();
         let mut events = Vec::with_capacity(notes.len() * 2 + cc.len());

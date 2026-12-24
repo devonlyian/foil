@@ -1,4 +1,4 @@
-use super::{Locale, Message, sentence};
+use super::{Locale, catalog, sentence};
 
 use std::path::Path;
 
@@ -6,59 +6,73 @@ use foil_project::time::TempoMap;
 
 use super::transport::subgrid_time;
 
-pub(crate) const IMPORT_WAV: Message = Message::new("Import WAV…", "WAV 가져오기…");
-pub(crate) const ADD_TO_TRACK: Message =
-    Message::new("Add to selected track…", "선택한 트랙에 추가…");
-pub(crate) const OPEN_DEMO: Message = Message::new("Open demo", "데모 열기");
-pub(crate) const CLOSE: Message = Message::new("Close", "닫기");
-pub(crate) const CANCEL: Message = Message::new("Cancel", "취소");
-pub(crate) const PICKER: Message =
-    Message::new("Choose WAV files to import", "가져올 WAV 파일 선택");
-pub(crate) const PICKER_LOST: Message = Message::new(
-    "The file picker did not respond. Open Import WAV to try again.",
-    "파일 선택 창이 응답하지 않았습니다. 다시 시도하세요.",
-);
-pub(crate) const CHECKING: Message = Message::new("Checking WAV files…", "WAV 파일 확인 중…");
-pub(crate) const DETAILS: Message = Message::new("Details…", "상세…");
-pub(crate) const DETAILS_TITLE: Message = Message::new("WAV import details", "WAV 가져오기 상세");
-pub(crate) const EDIT_CANCELLED: Message = Message::new(
-    "Import canceled because the project changed. Import the files again.",
-    "프로젝트가 변경되어 가져오기를 취소했습니다. 파일을 다시 선택하세요.",
-);
-pub(crate) const PLACE_TITLE: Message = Message::new("Place WAV files", "WAV 파일 배치");
-pub(crate) const NEW_TRACK: Message = Message::new("New track", "새 트랙");
-pub(crate) const OCCUPIED: Message = Message::new("Overlaps existing audio", "기존 오디오와 겹침");
-pub(crate) const AUDIO_TRACK_REQUIRED: Message = Message::new(
-    "Choose an audio track or empty space",
-    "오디오 트랙 또는 빈 공간 선택",
-);
-pub(crate) const SEPARATE: Message = Message::new("Separate tracks", "각각 별도 트랙");
-pub(crate) const SEQUENCE: Message = Message::new("One track in sequence", "한 트랙에 순서대로");
-pub(crate) const IMPORT: Message = Message::new("Import", "가져오기");
-pub(crate) const MEDIA_EMPTY: Message = Message::new(
-    "No WAV files in this project",
-    "이 프로젝트에는 WAV 파일이 없습니다",
-);
-pub(crate) const BUILDING: Message = Message::new("Building waveform…", "파형 생성 중…");
-pub(crate) const UNAVAILABLE: Message =
-    Message::new("Media unavailable", "미디어를 사용할 수 없음");
-pub(crate) const WAVEFORM_FAILED: Message =
-    Message::new("Waveform unavailable", "파형을 사용할 수 없음");
-pub(crate) const RETRY: Message = Message::new("Retry", "다시 시도");
+catalog! { "import":
+    pub(crate) const IMPORT_WAV = "Import WAV…", "WAV 가져오기…";
+    pub(crate) const ADD_TO_TRACK = "Add to selected track…", "선택한 트랙에 추가…";
+    pub(crate) const OPEN_DEMO = "Open demo", "데모 열기";
+    pub(crate) const CLOSE = "Close", "닫기";
+    pub(crate) const CANCEL = "Cancel", "취소";
+    pub(crate) const PICKER = "Choose WAV files to import", "가져올 WAV 파일 선택";
+    pub(crate) const PICKER_LOST =
+        "The file picker did not respond. Open Import WAV to try again.",
+        "파일 선택 창이 응답하지 않았습니다. 다시 시도하세요.";
+    pub(crate) const CHECKING = "Checking WAV files…", "WAV 파일 확인 중…";
+    pub(crate) const DETAILS = "Details…", "상세…";
+    pub(crate) const DETAILS_TITLE = "WAV import details", "WAV 가져오기 상세";
+    pub(crate) const EDIT_CANCELLED =
+        "Import canceled because the project changed. Import the files again.",
+        "프로젝트가 변경되어 가져오기를 취소했습니다. 파일을 다시 선택하세요.";
+    pub(crate) const PLACE_TITLE = "Place WAV files", "WAV 파일 배치";
+    pub(crate) const NEW_TRACK = "New track", "새 트랙";
+    pub(crate) const OCCUPIED = "Overlaps existing audio", "기존 오디오와 겹침";
+    pub(crate) const AUDIO_TRACK_REQUIRED =
+        "Choose an audio track or empty space",
+        "오디오 트랙 또는 빈 공간 선택";
+    pub(crate) const SEPARATE = "Separate tracks", "각각 별도 트랙";
+    pub(crate) const SEQUENCE = "One track in sequence", "한 트랙에 순서대로";
+    pub(crate) const IMPORT = "Import", "가져오기";
+    pub(crate) const MEDIA_EMPTY = "No WAV files in this project", "이 프로젝트에는 WAV 파일이 없습니다";
+    pub(crate) const BUILDING = "Building waveform…", "파형 생성 중…";
+    pub(crate) const UNAVAILABLE = "Media unavailable", "미디어를 사용할 수 없음";
+    pub(crate) const WAVEFORM_FAILED = "Waveform unavailable", "파형을 사용할 수 없음";
+    pub(crate) const RETRY = "Retry", "다시 시도";
+    const WINDOW_FAILED =
+        "Could not open the demo: {error}. Open demo to try again.",
+        "데모를 열지 못했습니다. 데모 열기를 다시 시도하세요.\n{error}";
+    const PICKER_FAILED =
+        "Could not open the file picker: {error}. Open Import WAV to try again.",
+        "파일 선택 창을 열지 못했습니다. WAV 가져오기를 다시 시도하세요.\n{error}";
+    const MEDIA_CLIP =
+        "{file_and_track} · {clip} · Starts at {start}",
+        "{file_and_track} · {clip} · 시작: {start}";
+    const PROBE_FAILED =
+        "{file}: {error}. Check access and select a readable mono or stereo PCM or float32 WAV.",
+        "{file} 파일을 확인하지 못했습니다. 접근 권한을 확인하고 읽을 수 있는 모노 또는 스테레오 PCM/32비트 부동 소수점 WAV를 선택하세요.\n{error}";
+    const DROP_ONE = "{count} file · {target} · {position}", "파일 {count}개 · {target} · {position}";
+    const DROP_MANY = "{count} files · {target} · {position}", "파일 {count}개 · {target} · {position}";
+    const PLACEMENT =
+        "{target} · {position} · {added} new, {total} source tracks after import",
+        "{target} · {position} · 새 트랙 {added}개, 가져온 후 소스 트랙 {total}개";
+    const PLACEMENT_FILE = "{number}. {name} · {start}–{end} s", "{number}. {name} · {start}~{end}초";
+    const POSITION_FAILED =
+        "Cannot import at this position: {error}. Choose an earlier position and try again.",
+        "이 위치에 가져올 수 없습니다. 더 앞선 위치를 선택해 다시 시도하세요.\n{error}";
+    const MEDIA_CHANGED =
+        "Restore the original file before retrying, or import the changed file as a new source.\n{file}: {error}",
+        "{file} 파일이 변경되었습니다. 원본 파일을 복구한 뒤 다시 시도하거나 변경된 파일을 새 소스로 가져오세요.\n{error}";
+    const WAVEFORM_BUILD_FAILED =
+        "Couldn’t build the waveform for {file}. Check the file before retrying.\n{error}",
+        "{file}의 파형을 만들지 못했습니다. 파일을 확인한 뒤 다시 시도하세요.\n{error}";
+    const CACHE_UNAVAILABLE =
+        "Waveform disk cache unavailable; using memory only:\n{error}",
+        "파형 디스크 캐시를 사용할 수 없어 메모리만 사용합니다.\n{error}";
+}
 
 pub(crate) fn window_error(locale: Locale, error: &impl std::fmt::Display) -> String {
-    sentence!(
-        locale,
-        "Could not open the demo: {error:#}. Open demo to try again.",
-        "데모를 열지 못했습니다. 데모 열기를 다시 시도하세요.\n{error:#}"
-    )
+    sentence!(locale, WINDOW_FAILED, error = format_args!("{error:#}"))
 }
 pub(crate) fn picker_error(locale: Locale, error: &impl std::fmt::Display) -> String {
-    sentence!(
-        locale,
-        "Could not open the file picker: {error:#}. Open Import WAV to try again.",
-        "파일 선택 창을 열지 못했습니다. WAV 가져오기를 다시 시도하세요.\n{error:#}"
-    )
+    sentence!(locale, PICKER_FAILED, error = format_args!("{error:#}"))
 }
 pub(crate) fn file_name(path: &Path) -> String {
     path.file_name()
@@ -67,19 +81,10 @@ pub(crate) fn file_name(path: &Path) -> String {
         .into_owned()
 }
 pub(crate) fn media_clip(locale: Locale, file_and_track: &str, clip: &str, start: &str) -> String {
-    sentence!(
-        locale,
-        "{file_and_track} · {clip} · Starts at {start}",
-        "{file_and_track} · {clip} · 시작: {start}"
-    )
+    sentence!(locale, MEDIA_CLIP, file_and_track, clip, start)
 }
 pub(crate) fn probe_error(locale: Locale, path: &Path, error: &dyn std::fmt::Display) -> String {
-    sentence!(
-        locale,
-        "{}: {error}. Check access and select a readable mono or stereo PCM or float32 WAV.",
-        "{} 파일을 확인하지 못했습니다. 접근 권한을 확인하고 읽을 수 있는 모노 또는 스테레오 PCM/32비트 부동 소수점 WAV를 선택하세요.\n{error}",
-        file_name(path)
-    )
+    sentence!(locale, PROBE_FAILED, file = file_name(path), error)
 }
 pub(crate) fn project_position(beat: f64) -> String {
     let step = (beat * 4.).round() as u64;
@@ -92,10 +97,11 @@ pub(crate) fn drop_preview(
     count: usize,
     target: &str,
 ) -> String {
-    let files = if count == 1 { "file" } else { "files" };
-    let mut text = match locale {
-        Locale::En => format!("{count} {files} · {target} · {}", project_position(beat)),
-        Locale::Ko => format!("파일 {count}개 · {target} · {}", project_position(beat)),
+    let position = project_position(beat);
+    let mut text = if count == 1 {
+        sentence!(locale, DROP_ONE, count, target, position)
+    } else {
+        sentence!(locale, DROP_MANY, count, target, position)
     };
     if let Some(time) = subgrid_time(tempo, beat) {
         text.push_str(" · ");
@@ -112,9 +118,11 @@ pub(crate) fn placement(
 ) -> String {
     sentence!(
         locale,
-        "{target} · {} · {added} new, {total} source tracks after import",
-        "{target} · {} · 새 트랙 {added}개, 가져온 후 소스 트랙 {total}개",
-        project_position(at)
+        PLACEMENT,
+        target,
+        position = project_position(at),
+        added,
+        total
     )
 }
 pub(crate) fn placement_file(
@@ -126,26 +134,19 @@ pub(crate) fn placement_file(
 ) -> String {
     sentence!(
         locale,
-        "{}. {name} · {start:.3}–{end:.3} s",
-        "{}. {name} · {start:.3}~{end:.3}초",
-        ix + 1
+        PLACEMENT_FILE,
+        number = ix + 1,
+        name,
+        start = format_args!("{start:.3}"),
+        end = format_args!("{end:.3}")
     )
 }
 pub(crate) fn position_error(locale: Locale, error: &impl std::fmt::Display) -> String {
-    sentence!(
-        locale,
-        "Cannot import at this position: {error}. Choose an earlier position and try again.",
-        "이 위치에 가져올 수 없습니다. 더 앞선 위치를 선택해 다시 시도하세요.\n{error}"
-    )
+    sentence!(locale, POSITION_FAILED, error)
 }
 
 pub(crate) fn media_error(locale: Locale, path: &Path, error: &impl std::fmt::Display) -> String {
-    sentence!(
-        locale,
-        "Restore the original file before retrying, or import the changed file as a new source.\n{}: {error}",
-        "{} 파일이 변경되었습니다. 원본 파일을 복구한 뒤 다시 시도하거나 변경된 파일을 새 소스로 가져오세요.\n{error}",
-        file_name(path)
-    )
+    sentence!(locale, MEDIA_CHANGED, file = file_name(path), error)
 }
 
 pub(crate) fn waveform_error(
@@ -153,20 +154,11 @@ pub(crate) fn waveform_error(
     path: &Path,
     error: &impl std::fmt::Display,
 ) -> String {
-    sentence!(
-        locale,
-        "Couldn’t build the waveform for {}. Check the file before retrying.\n{error}",
-        "{}의 파형을 만들지 못했습니다. 파일을 확인한 뒤 다시 시도하세요.\n{error}",
-        file_name(path)
-    )
+    sentence!(locale, WAVEFORM_BUILD_FAILED, file = file_name(path), error)
 }
 
 pub(crate) fn cache_warning(locale: Locale, error: &impl std::fmt::Display) -> String {
-    sentence!(
-        locale,
-        "Waveform disk cache unavailable; using memory only:\n{error}",
-        "파형 디스크 캐시를 사용할 수 없어 메모리만 사용합니다.\n{error}"
-    )
+    sentence!(locale, CACHE_UNAVAILABLE, error)
 }
 
 #[cfg(test)]

@@ -1,58 +1,53 @@
-use super::{Locale, Message, sentence};
+use super::{Locale, Message, catalog, sentence};
 
 use std::time::Duration;
 
 use foil_project::time::{MIDI_PPQ, TICKS_PER_SECOND, TempoMap};
 
-pub(crate) const PLAY: Message = Message::new("Play", "재생");
-pub(crate) const PAUSE: Message = Message::new("Pause", "일시 정지");
-pub(crate) const PLAY_AT_END: Message = Message::new(
-    "Return to song start or seek before playing",
-    "재생하기 전에 곡의 시작이나 다른 위치로 이동하세요",
-);
-pub(crate) const STOP: Message = Message::new("Stop", "정지");
-pub(crate) const FOLLOW: Message = Message::new("Follow playhead", "재생 커서 따라가기");
-pub(crate) const RETURN_TO_START: Message =
-    Message::new("Return to song start", "곡 시작으로 이동");
-pub(crate) const LOOP: Message = Message::new("Loop", "루프");
-pub(crate) const LOOP_START: Message = Message::new("Loop start", "루프 시작");
-pub(crate) const LOOP_END: Message = Message::new("Loop end", "루프 끝");
-pub(crate) const LOOP_RANGE: Message = Message::new("Loop bars 5–8", "5–8마디 반복");
-pub(crate) const LOOP_WHOLE: Message = Message::new("Loop whole song", "곡 전체 반복");
-pub(crate) const SET_LOOP_START: Message = Message::new("Set loop start", "루프 시작 설정");
-pub(crate) const SET_LOOP_END: Message = Message::new("Set loop end", "루프 끝 설정");
-pub(crate) const LOOP_MINIMUM: Message = Message::new(
-    "Choose at least one beat, or loop the whole song.",
-    "한 박 이상 선택하거나 곡 전체를 반복하세요.",
-);
-pub(crate) const LOOP_MARKER: Message = Message::new("Loop range", "루프 범위");
-pub(crate) const LOOP_DRAG: Message = Message::new(
-    "Drag to set a range. Use the View menu to set a boundary at the cursor.",
-    "핸들을 드래그해 루프 범위를 변경하세요.",
-);
-pub(crate) const EMPTY_PLAY: Message = Message::new(
-    "Add a clip to play the project.",
-    "프로젝트를 재생하려면 클립을 추가하세요.",
-);
-pub(crate) const AUDIO_UNAVAILABLE: Message =
-    Message::new("Audio output unavailable", "오디오 출력을 사용할 수 없음");
+catalog! { "transport":
+    pub(crate) const PLAY = "Play", "재생";
+    pub(crate) const PAUSE = "Pause", "일시 정지";
+    pub(crate) const PLAY_AT_END =
+        "Return to song start or seek before playing",
+        "재생하기 전에 곡의 시작이나 다른 위치로 이동하세요";
+    pub(crate) const STOP = "Stop", "정지";
+    pub(crate) const FOLLOW = "Follow playhead", "재생 커서 따라가기";
+    pub(crate) const RETURN_TO_START = "Return to song start", "곡 시작으로 이동";
+    pub(crate) const LOOP = "Loop", "루프";
+    pub(crate) const LOOP_START = "Loop start", "루프 시작";
+    pub(crate) const LOOP_END = "Loop end", "루프 끝";
+    pub(crate) const LOOP_RANGE = "Loop bars 5–8", "5–8마디 반복";
+    pub(crate) const LOOP_WHOLE = "Loop whole song", "곡 전체 반복";
+    pub(crate) const SET_LOOP_START = "Set loop start", "루프 시작 설정";
+    pub(crate) const SET_LOOP_END = "Set loop end", "루프 끝 설정";
+    pub(crate) const LOOP_MINIMUM =
+        "Choose at least one beat, or loop the whole song.",
+        "한 박 이상 선택하거나 곡 전체를 반복하세요.";
+    pub(crate) const LOOP_MARKER = "Loop range", "루프 범위";
+    pub(crate) const LOOP_DRAG =
+        "Drag to set a range. Use the View menu to set a boundary at the cursor.",
+        "핸들을 드래그해 루프 범위를 변경하세요.";
+    pub(crate) const EMPTY_PLAY = "Add a clip to play the project.", "프로젝트를 재생하려면 클립을 추가하세요.";
+    pub(crate) const AUDIO_UNAVAILABLE = "Audio output unavailable", "오디오 출력을 사용할 수 없음";
+    pub(crate) const CLICK = "Click", "메트로놈";
+    pub(crate) const ARRANGEMENT_MONITORING =
+        "Turn off input monitoring before changing audio track slots.",
+        "오디오 트랙 위치를 바꾸려면 먼저 입력 모니터링을 끄세요.";
+    pub(crate) const TEMPO = "Tempo (BPM)", "템포(BPM)";
+    pub(crate) const TEMPO_CAPTION = "Tempo", "템포";
+    pub(crate) const INVALID_TEMPO =
+        "Enter a whole number from 1 to 65,535 BPM.",
+        "1~65,535 BPM 사이의 정수를 입력하세요.";
+    pub(crate) const METER = "Meter", "박자";
+    pub(crate) const LOOP_BOUNDS = "Loop {start} – {end}", "루프 {start} – {end}";
+    pub(crate) const EDIT_TEMPO = "Edit tempo · {bpm} BPM", "템포 편집 · {bpm} BPM";
+}
+
 pub(crate) const RECORD: Message = Message::new("Record", "녹음");
 pub(crate) const RECORD_UNAVAILABLE: Message = Message::new(
     "Recording requires an audio engine",
     "녹음에는 오디오 엔진이 필요합니다",
 );
-pub(crate) const CLICK: Message = Message::new("Click", "메트로놈");
-pub(crate) const ARRANGEMENT_MONITORING: Message = Message::new(
-    "Turn off input monitoring before changing audio track slots.",
-    "오디오 트랙 위치를 바꾸려면 먼저 입력 모니터링을 끄세요.",
-);
-pub(crate) const TEMPO: Message = Message::new("Tempo (BPM)", "템포(BPM)");
-pub(crate) const TEMPO_CAPTION: Message = Message::new("Tempo", "템포");
-pub(crate) const INVALID_TEMPO: Message = Message::new(
-    "Enter a whole number from 1 to 65,535 BPM.",
-    "1~65,535 BPM 사이의 정수를 입력하세요.",
-);
-pub(crate) const METER: Message = Message::new("Meter", "박자");
 
 pub(crate) fn musical_position(tempo: TempoMap, beat: f64) -> Option<String> {
     let time = tempo.time_at(beat).ok()?;
@@ -99,10 +94,9 @@ pub(crate) fn loop_bounds(locale: Locale, tempo: TempoMap, start: f64, end: f64)
     };
     sentence!(
         locale,
-        "Loop {} – {}",
-        "루프 {} – {}",
-        position(start),
-        position(end)
+        LOOP_BOUNDS,
+        start = position(start),
+        end = position(end)
     )
 }
 
@@ -126,7 +120,7 @@ pub(crate) fn elapsed_time(elapsed: Duration) -> String {
 }
 
 pub(crate) fn edit_tempo(locale: Locale, bpm: u16) -> String {
-    sentence!(locale, "Edit tempo · {bpm} BPM", "템포 편집 · {bpm} BPM")
+    sentence!(locale, EDIT_TEMPO, bpm)
 }
 
 #[cfg(test)]

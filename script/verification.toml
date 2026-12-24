@@ -1,0 +1,13 @@
+[cases]
+layout = "tests::audio::document::export::export_controls_stay_inside_supported_window_widths"
+recovery = "tests::audio::document::export::launch_sweep_removes_killed_exports_and_reports_what_remains"
+journal = "export::tests::a_sweep_removes_a_record_a_crash_left_while_writing_it_but_spares_a_live_writer"
+wav = "tests::audio::document::export::export_dialog_writes_the_chosen_format_like_playback"
+midi = "tests::audio::document::midi_file::midi_file_menu_cancel_and_drop_commit_one_undo"
+ime = "adjustment::tests::composing_korean_does_not_dismiss_or_start_transport"
+panic = "tests::audio::panic_beats_ime_and_requires_resume_then_play"
+settings = "preferences::tests::preferences_preview_cancel_apply_and_reload"
+appearance = "preferences::tests::preferences_system_appearance_keeps_input_and_panic"
+save-failure = "preferences::tests::preferences_save_failure_preserves_draft_and_saved_settings"
+stale = "tests::audio::document::midi_file::midi_file_stale_picker_never_publishes"
+close = "tests::audio::edits_and_window_close_discard_unfinished_imports"

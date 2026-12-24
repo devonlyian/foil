@@ -11,8 +11,8 @@ use foil_dsp::click::ClickSounds;
 use rtrb::{Consumer, Producer, PushError};
 
 use crate::{
-    MAX_TRACKS, MasterMix, MixSlot, MixState, TrackMix,
-    midi::{MIDI_BLOCK_EVENTS, MidiBlock, MidiRenderer, MidiSignals},
+    MAX_BUSES, MAX_TRACKS, MasterMix, MixSlot, MixState, TrackMix,
+    midi::{MIDI_BLOCK_EVENTS, MidiBlock, MidiOutput, MidiRenderer, MidiSignals},
     preview::{PreviewGate, PreviewRender},
     recording::{
         BeatGrid, CaptureSignals, CommitBlock, LiveTrack, Monitor, MonitorBlock, MonitorMask,
@@ -21,9 +21,11 @@ use crate::{
     streaming::{PAGE_COUNT, PAGE_FRAMES, Page, is_prereading},
 };
 
+mod automation;
+use automation::{AutomationClock, AutomationTables, FaderCursor};
 mod routed;
 pub(crate) use routed::RoutedMix;
-use routed::RoutingCoefficients;
+use routed::{RoutingCoefficients, effect_changed};
 
 pub(crate) const BLOCK_FRAMES: usize = 256;
 const METER_SLOTS: usize = MAX_TRACKS + 1;
@@ -54,6 +56,7 @@ impl Gate {
 
 #[derive(Default)]
 pub(crate) struct Signals {
+    pub(crate) automation_anchor_ticks: AtomicU64,
     gate: AtomicU64,
     pub(crate) committing_epoch: AtomicU64,
     pub panic: AtomicBool,
@@ -208,8 +211,8 @@ pub struct MeterFrame {
     /// Entries in project track order; use `tracks()` to exclude the unused capacity and Master.
     pub(crate) readings: [MeterReading; METER_SLOTS],
     pub(crate) track_count: usize,
-    pub(crate) returns: [MeterReading; MAX_TRACKS],
-    pub(crate) return_count: usize,
+    pub(crate) buses: [MeterReading; MAX_BUSES],
+    pub(crate) bus_count: usize,
 }
 
 impl Default for MeterFrame {
@@ -220,8 +223,8 @@ impl Default for MeterFrame {
             layout: 0,
             readings: [MeterReading::default(); METER_SLOTS],
             track_count: 0,
-            returns: [MeterReading::default(); MAX_TRACKS],
-            return_count: 0,
+            buses: [MeterReading::default(); MAX_BUSES],
+            bus_count: 0,
         }
     }
 }
@@ -231,8 +234,8 @@ impl MeterFrame {
         &self.readings[..self.track_count]
     }
 
-    pub fn returns(&self) -> &[MeterReading] {
-        &self.returns[..self.return_count]
+    pub fn buses(&self) -> &[MeterReading] {
+        &self.buses[..self.bus_count]
     }
 
     pub fn master(&self) -> MeterReading {
@@ -243,7 +246,7 @@ impl MeterFrame {
         if self.epoch == other.epoch
             && self.layout == other.layout
             && self.track_count == other.track_count
-            && self.return_count == other.return_count
+            && self.bus_count == other.bus_count
         {
             for (a, b) in self
                 .readings
@@ -253,10 +256,7 @@ impl MeterFrame {
             {
                 a.merge(b);
             }
-            for (a, b) in self.returns[..self.return_count]
-                .iter_mut()
-                .zip(other.returns())
-            {
+            for (a, b) in self.buses[..self.bus_count].iter_mut().zip(other.buses()) {
                 a.merge(*b);
             }
             self.serial = self.serial.max(other.serial);
@@ -397,11 +397,16 @@ struct ChannelCoefficients {
 pub(crate) struct RenderLayout {
     pub id: u64,
     pub tracks: Arc<[u64]>,
-    pub returns: Arc<[foil_project::session::ChannelId]>,
+    pub buses: Arc<[foil_project::session::ChannelId]>,
     pub overloads: Overloads,
 }
 
 pub(crate) struct Coefficients {
+    plugin_instruments: [u64; 2],
+    pub(crate) has_built_ins: bool,
+    automation: Box<[crate::TrackAutomation]>,
+    bus_automation: Box<[crate::TrackAutomation]>,
+    tables: Option<&'static AutomationTables>,
     channels: Arc<ChannelCoefficients>,
     clips: Box<[AtomicU32]>,
     pub layout: Arc<RenderLayout>,
@@ -431,15 +436,37 @@ impl Coefficients {
         mix: &MixState,
         layout: Arc<RenderLayout>,
     ) -> Self {
+        let mut plugin_instruments = [0; 2];
+        for (slot, instrument) in mix.routing.instruments.iter().enumerate() {
+            if instrument.is_some() {
+                plugin_instruments[slot / 64] |= 1 << (slot % 64);
+            }
+        }
         Self {
+            plugin_instruments,
+            has_built_ins: mix.routing.built_ins().next().is_some(),
             channels,
             layout,
+            automation: mix.automation.as_slice().into(),
+            bus_automation: mix.bus_automation.as_slice().into(),
+            tables: (!mix.automation.is_empty() || !mix.bus_automation.is_empty())
+                .then(AutomationTables::get),
             clips: mix
                 .clip_gains_db
                 .iter()
                 .map(|&db| AtomicU32::new(gain(db).to_bits()))
                 .collect(),
         }
+    }
+
+    pub(crate) fn is_plugin_instrument(&self, slot: usize) -> bool {
+        self.plugin_instruments[slot / 64] & (1 << (slot % 64)) != 0
+    }
+
+    fn automated_axes(&self, slot: usize) -> (bool, bool) {
+        self.automation.get(slot).map_or((false, false), |track| {
+            (track.gain.is_some(), track.pan.is_some())
+        })
     }
 
     /// Only the clip slots change. The device's standby monitor and new pages
@@ -452,6 +479,38 @@ impl Coefficients {
     ) -> Self {
         self.publish_channels(previous, previous_live, mix, None);
         Self::with_channels(Arc::clone(&self.channels), mix, Arc::clone(&self.layout))
+    }
+
+    /// Lets the playback graph show the signal of one of [`crate::routing::RoutingPlan::built_ins`].
+    pub fn install_monitor(&self, slot: usize, monitor: Arc<crate::EffectMonitor>) {
+        self.channels.routing.install_monitor(slot, monitor);
+    }
+
+    /// Lets the playback graph show the post-fader signal of a channel. Returns whether the
+    /// routed mix has the channel; a slot keeps its first monitor.
+    pub fn install_channel_monitor(
+        &self,
+        channel: foil_project::session::ChannelId,
+        monitor: Arc<crate::EffectMonitor>,
+    ) -> bool {
+        use foil_project::session::ChannelId;
+        let routing = &self.channels.routing;
+        let slot = match channel {
+            ChannelId::Master => routing.master_monitor.as_ref(),
+            ChannelId::Track(id) => self
+                .layout
+                .tracks
+                .iter()
+                .position(|&track| track == id)
+                .and_then(|index| routing.track_monitors.get(index)),
+            _ => self
+                .layout
+                .buses
+                .iter()
+                .position(|&bus| bus == channel)
+                .and_then(|index| routing.bus_monitors.get(index)),
+        };
+        slot.map(|slot| slot.get_or_init(|| monitor)).is_some()
     }
 
     pub fn publish(
@@ -487,7 +546,12 @@ impl Coefficients {
         if previous.tracks != next.tracks
             || previous.master != next.master
             || previous.routing.sends != next.routing.sends
-            || previous.routing.returns != next.routing.returns
+            || previous.routing.buses != next.routing.buses
+            || previous
+                .routing
+                .built_ins()
+                .zip(next.routing.built_ins())
+                .any(|(old, new)| effect_changed(old, new))
             || previous_live.filter(channel_live) != live.filter(channel_live)
         {
             self.channels.sequence.fetch_add(1, SeqCst);
@@ -509,6 +573,14 @@ impl Coefficients {
                 .publish(previous, previous_live, next, live);
             self.channels.sequence.fetch_add(1, SeqCst);
         }
+    }
+
+    /// Previews values of the built-in effect at `slot` without changing the project. The caller
+    /// restores the committed values the same way.
+    pub fn publish_effect(&self, slot: usize, values: &[(u64, f32)]) {
+        self.channels.sequence.fetch_add(1, SeqCst);
+        self.channels.routing.write_effect(slot, values);
+        self.channels.sequence.fetch_add(1, SeqCst);
     }
 
     pub fn publish_preview(
@@ -539,10 +611,10 @@ impl Coefficients {
                         .routing
                         .write_send(i, mix.routing.sends[i], live);
                 }
-                MixSlot::ReturnGain(i) | MixSlot::ReturnPan(i) => {
+                MixSlot::BusGain(i) | MixSlot::BusPan(i) => {
                     self.channels
                         .routing
-                        .write_return(i, mix.routing.returns[i].mix, live);
+                        .write_bus(i, mix.routing.buses[i].mix, live);
                 }
                 MixSlot::MasterGain | MixSlot::MasterBalance => {
                     store(
@@ -707,11 +779,16 @@ impl TrackRamps {
     }
 }
 
+type RoutedMidi<'a> = Option<(usize, MidiOutput<'a>)>;
+type MidiRouteStamp = Option<(u64, u64)>;
+
 struct MixBlock<'a> {
+    clock: AutomationClock<'a>,
     page: Option<(&'a Page, usize)>,
     controls: &'a Coefficients,
     live: Option<MonitorBlock<'a>>,
-    midi: Option<(usize, &'a [f32])>,
+    midi: RoutedMidi<'a>,
+    midi_route: MidiRouteStamp,
     suppressed: [u64; 2],
     click: Option<&'a [f32]>,
     bpm: u16,
@@ -742,26 +819,29 @@ impl LiveSources<'_> {
 }
 
 fn mix_gap(
-    fader: &mut Ramp<4>,
+    fader: (&mut Ramp<4>, &mut FaderCursor<'_>),
     mixed: &mut [[f32; 2]],
     frames: std::ops::Range<usize>,
     live: LiveSources<'_>,
     meter: &mut MeterReading,
     serial: u64,
 ) {
+    let (base, cursor) = fader;
     if live.audio.is_some() || live.midi.is_some() {
         for frame in frames {
-            let signal = live.add(frame, fader.next(), [0.; 2]);
+            let signal = live.add(frame, cursor.next(frame, base.next()).0, [0.; 2]);
             meter.sample(signal, serial);
             mixed[frame][0] += signal[0];
             mixed[frame][1] += signal[1];
         }
     } else {
-        fader.advance(frames.len() as u32);
+        base.advance(frames.len() as u32);
     }
 }
 
 struct Mixing {
+    rate_hz: u32,
+    reset_fader: [bool; MAX_TRACKS],
     tracks: [TrackRamps; MAX_TRACKS],
     master: Ramp<2>,
     snapshot: TrackSnapshot,
@@ -773,6 +853,8 @@ struct Mixing {
 impl Mixing {
     fn new(rate_hz: u32) -> Self {
         Self {
+            rate_hz,
+            reset_fader: [false; MAX_TRACKS],
             tracks: [TrackRamps::default(); MAX_TRACKS],
             master: Ramp::default(),
             snapshot: TrackSnapshot::default(),
@@ -782,10 +864,13 @@ impl Mixing {
         }
     }
 
-    fn rearrange(&mut self, slots: Option<&[u8]>) {
-        if let Some(slots) = slots {
+    fn rearrange(&mut self, change: Option<(&[u8], &Coefficients, &Coefficients)>) {
+        if let Some((slots, old, new)) = change {
             let previous = self.tracks;
-            for (track, &old_ix) in self.tracks.iter_mut().zip(slots) {
+            for (slot, (track, &old_ix)) in self.tracks.iter_mut().zip(slots).enumerate() {
+                // An automated axis has a neutral base. Never ramp the old base through the new curve.
+                self.reset_fader[slot] =
+                    old.automated_axes(old_ix.into()) != new.automated_axes(slot);
                 *track = previous
                     .get(usize::from(old_ix))
                     .copied()
@@ -811,13 +896,16 @@ impl Mixing {
         } else {
             0
         };
-        for (track, target) in self
+        for ((track, target), reset) in self
             .tracks
             .iter_mut()
             .zip(self.snapshot.tracks)
+            .zip(&mut self.reset_fader)
             .take(controls.channels.tracks.len())
         {
-            track.fader.retarget(target, frames);
+            track
+                .fader
+                .retarget(target, if std::mem::take(reset) { 0 } else { frames });
         }
         self.master.retarget(self.snapshot.master, frames);
         self.sequence = Some(sequence);
@@ -826,18 +914,20 @@ impl Mixing {
 
     fn mix(&mut self, block: MixBlock<'_>, mixed: &mut [[f32; 2]], meter: &mut MeterFrame) -> bool {
         self.sync(block.controls);
-        // Never emit the default coefficients if the very first snapshot coincides with a writer.
-        if self.sequence.is_none() {
+        // A concurrent writer must not expose uninitialized or previous-layout faders.
+        if self.sequence.is_none() || self.force_snapshot {
             return false;
         }
         mixed.fill([0.0; 2]);
         for (index, track) in self.tracks.iter_mut().enumerate().take(meter.track_count) {
+            let automation = block.controls.automation.get(index);
+            let mut cursor = FaderCursor::new(&block, automation, self.rate_hz, 0);
             let live = LiveSources {
                 audio: block.live.as_ref().and_then(|live| live.track(index)),
-                midi: block
-                    .midi
-                    .filter(|(slot, _)| *slot == index)
-                    .map(|(_, mono)| mono),
+                midi: match block.midi {
+                    Some((slot, MidiOutput::Piano(mono))) if slot == index => Some(mono),
+                    _ => None,
+                },
             };
             let reading = &mut meter.readings[index];
             let mut pos = 0;
@@ -853,7 +943,7 @@ impl Mixing {
                     let b = span.end.min(end);
                     if pos < a - offset {
                         mix_gap(
-                            &mut track.fader,
+                            (&mut track.fader, &mut cursor),
                             mixed,
                             pos..a - offset,
                             live,
@@ -885,7 +975,7 @@ impl Mixing {
                         for ((frame, &[l, r]), &[other_l, other_r]) in
                             frames.zip(&input[a..b]).zip(auxiliary)
                         {
-                            let fader = track.fader.next();
+                            let fader = cursor.next(frame, track.fader.next()).0;
                             let [clip] = main.gain.next();
                             let [other_clip] = peer.gain.next();
                             add(
@@ -900,7 +990,7 @@ impl Mixing {
                         }
                     } else {
                         for (frame, &[l, r]) in frames.zip(&input[a..b]) {
-                            let fader = track.fader.next();
+                            let fader = cursor.next(frame, track.fader.next()).0;
                             let [clip] = main.gain.next();
                             add(
                                 frame,
@@ -914,7 +1004,7 @@ impl Mixing {
             }
             if pos < mixed.len() {
                 mix_gap(
-                    &mut track.fader,
+                    (&mut track.fader, &mut cursor),
                     mixed,
                     pos..mixed.len(),
                     live,
@@ -937,16 +1027,9 @@ impl Mixing {
 }
 
 fn compensated_frame(page: &Page, anchor: u64, consumed: u64, latency: u64) -> u64 {
-    let position = anchor + consumed.saturating_sub(latency);
-    if let Some(range) = page
-        .transport_loop
-        .as_ref()
-        .filter(|range| anchor < range.end && position >= range.end)
-    {
-        range.start + (position - range.start) % (range.end - range.start)
-    } else {
-        position
-    }
+    let cycle = page.transport_loop.as_ref();
+    let cycle = cycle.map(|range| [range.start, range.end]);
+    crate::routing::compensated(anchor, consumed, latency, cycle)
 }
 
 fn device_mix(
@@ -955,9 +1038,10 @@ fn device_mix(
     block: MixBlock<'_>,
     samples: &mut [[f32; 2]],
     meter: &mut MeterFrame,
+    recover_score: bool,
 ) -> bool {
     if let Some(routing) = routing {
-        match routing.mix(mixing, block, samples, meter) {
+        match routing.mix_recovering(mixing, block, samples, meter, recover_score) {
             Ok(ready) => ready,
             Err(_) => unreachable!("the device graph never uses an offline processor"),
         }
@@ -966,27 +1050,29 @@ fn device_mix(
     }
 }
 
-/// The playback mix without a device callback.
+/// The playback mix without a device callback. Its per-channel state is boxed because
+/// moving it through results by value can overflow the small stack of a worker thread.
 pub(crate) struct OfflineMix {
-    mixing: Mixing,
-    meter: MeterFrame,
+    mixing: Box<Mixing>,
+    meter: Box<MeterFrame>,
     routing: Option<Box<RoutedMix>>,
 }
 
 impl OfflineMix {
     pub fn new(rate_hz: u32, plan: &MixState) -> Result<Self, String> {
         Ok(Self {
-            mixing: Mixing::new(rate_hz),
+            mixing: Box::new(Mixing::new(rate_hz)),
             routing: RoutedMix::prepare(
                 &plan.routing,
+                &crate::routing::CurveTable::new(&plan.routing.curves),
                 crate::routing::Processing::offline(rate_hz),
-                &crate::au::Cancellation::default(),
+                &crate::plugin::Cancellation::default(),
             )?,
-            meter: MeterFrame {
-                return_count: plan.routing.returns.len(),
+            meter: Box::new(MeterFrame {
+                bus_count: plan.routing.buses.len(),
                 serial: 1,
                 ..MeterFrame::default()
-            },
+            }),
         })
     }
 
@@ -1007,10 +1093,17 @@ impl OfflineMix {
         self.meter.track_count = controls.channels.tracks.len();
         for (chunk, samples) in out.chunks_mut(BLOCK_FRAMES).enumerate() {
             let block = MixBlock {
+                clock: AutomationClock::Moving {
+                    page,
+                    anchor: 0,
+                    advanced: page.first + (offset + chunk * BLOCK_FRAMES) as u64,
+                    direct_delay: None,
+                },
                 page: Some((page, offset + chunk * BLOCK_FRAMES)),
                 controls,
                 live: None,
                 midi: None,
+                midi_route: None,
                 suppressed: [0; 2],
                 click: None,
                 bpm: page.tempo_bpm.unwrap_or(120),
@@ -1039,14 +1132,14 @@ impl OfflineMix {
 /// Clip events survive a full meter queue and even closure before the next callback.
 pub(crate) struct Overloads {
     tracks: [AtomicU64; METER_SLOTS],
-    returns: [AtomicU64; MAX_TRACKS],
+    buses: [AtomicU64; MAX_BUSES],
 }
 
 impl Default for Overloads {
     fn default() -> Self {
         Self {
             tracks: array::from_fn(|_| AtomicU64::new(0)),
-            returns: array::from_fn(|_| AtomicU64::new(0)),
+            buses: array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 }
@@ -1057,7 +1150,7 @@ impl Overloads {
             .tracks
             .iter()
             .zip(&peaks.readings[..=peaks.track_count])
-            .chain(self.returns.iter().zip(peaks.returns()))
+            .chain(self.buses.iter().zip(peaks.buses()))
         {
             if reading.overload_serial == peaks.serial {
                 serial.store(peaks.serial, Release);
@@ -1070,19 +1163,19 @@ impl Overloads {
         epoch: u64,
         layout: u64,
         track_count: usize,
-        return_count: usize,
+        bus_count: usize,
     ) -> Option<MeterFrame> {
         let mut frame = MeterFrame {
             epoch,
             layout,
             track_count,
-            return_count,
+            bus_count,
             ..MeterFrame::default()
         };
         for (reading, serial) in frame.readings[..=track_count]
             .iter_mut()
             .zip(&self.tracks)
-            .chain(frame.returns[..return_count].iter_mut().zip(&self.returns))
+            .chain(frame.buses[..bus_count].iter_mut().zip(&self.buses))
         {
             if serial.load(Acquire) != 0 {
                 reading.overload_serial = serial.swap(0, AcqRel);
@@ -1132,7 +1225,7 @@ static GRAPH_REAPER: std::sync::LazyLock<Result<std::sync::mpsc::Sender<Retireme
     std::sync::LazyLock::new(|| {
         let (send, receive) = std::sync::mpsc::channel::<Retirement>();
         std::thread::Builder::new()
-            .name("foil-au-reaper".into())
+            .name("foil-plugin-reaper".into())
             .spawn(move || {
                 for work in receive {
                     match work {
@@ -1145,13 +1238,13 @@ static GRAPH_REAPER: std::sync::LazyLock<Result<std::sync::mpsc::Sender<Retireme
                         }
                         Retirement::Drain(done) => {
                             if let Err(error) = done.send(()) {
-                                eprintln!("Could not acknowledge Audio Unit cleanup: {error}");
+                                eprintln!("Could not acknowledge plug-in cleanup: {error}");
                             }
                         }
                     }
                 }
             })
-            .map_err(|error| format!("Could not start the Audio Unit reaper: {error}"))?;
+            .map_err(|error| format!("Could not start the plug-in reaper: {error}"))?;
         Ok(send)
     });
 
@@ -1164,10 +1257,10 @@ pub(crate) fn drain_retired_graphs() -> Result<(), String> {
         .as_ref()
         .map_err(Clone::clone)?
         .send(Retirement::Drain(done))
-        .map_err(|error| format!("Could not drain retired Audio Units: {error}"))?;
+        .map_err(|error| format!("Could not drain retired plug-ins: {error}"))?;
     drained
         .recv()
-        .map_err(|error| format!("Could not finish Audio Unit cleanup: {error}"))
+        .map_err(|error| format!("Could not finish plug-in cleanup: {error}"))
 }
 
 impl Drop for EffectGraphs {
@@ -1189,7 +1282,7 @@ impl Drop for EffectGraphs {
         match GRAPH_REAPER.as_ref() {
             Ok(reaper) => {
                 if let Err(error) = reaper.send(Retirement::Graphs(retired)) {
-                    eprintln!("Could not retire Audio Units: {error}");
+                    eprintln!("Could not retire plug-ins: {error}");
                 }
             }
             Err(error) => eprintln!("{error}"),
@@ -1242,6 +1335,69 @@ impl EffectGraphs {
 
     pub fn latency(&self) -> u64 {
         self.playback.as_ref().map_or(0, |graph| graph.latency())
+    }
+
+    pub(crate) fn prime(&mut self, page: &Page, rate_hz: u32, wanted: impl Fn() -> bool) -> bool {
+        let mut mix = OfflineMix {
+            mixing: Box::new(Mixing::new(rate_hz)),
+            meter: Box::default(),
+            routing: self.playback.take(),
+        };
+        let mut scratch = [[0.; 2]; BLOCK_FRAMES];
+        let mut offset = 0;
+        // The disk pump also feeds the playing arrangement. Bound a stalled
+        // batch across all its chains to one page of the existing read-ahead.
+        let budget = Duration::from_secs_f64(PAGE_FRAMES as f64 / f64::from(rate_hz));
+        // What is primed has not been heard yet.
+        let monitored = mix
+            .routing
+            .as_mut()
+            .is_some_and(|routed| std::mem::replace(&mut routed.monitored, false));
+        while offset < page.len && wanted() {
+            let routed = mix.routing.as_mut().expect("latency requires a live graph");
+            let count = (page.len - offset).min(routed.graph.prime_frames());
+            match mix.mix(page, offset, &mut scratch[..count]) {
+                Ok(true) => {}
+                Ok(false) => {
+                    // A control snapshot was being published. No chain advanced.
+                    std::thread::yield_now();
+                    continue;
+                }
+                Err(error) => unreachable!("only live chains are primed: {error}"),
+            }
+            let routed = mix.routing.as_mut().expect("live graph");
+            if !routed.graph.finish_prime(Instant::now() + budget, &wanted) {
+                break;
+            }
+            offset += count;
+        }
+        if let Some(routed) = &mut mix.routing {
+            routed.monitored = monitored;
+        }
+        self.playback = mix.routing;
+        offset == page.len
+    }
+
+    fn take_native_midi<'a>(&self, block: &mut MixBlock<'a>) -> (RoutedMidi<'a>, MidiRouteStamp) {
+        if self.native_instruments
+            && block.midi.is_some_and(|(slot, output)| match output {
+                MidiOutput::Piano(_) => true,
+                MidiOutput::Instrument(_) => self
+                    .native
+                    .as_deref()
+                    .is_some_and(|graph| graph.has_instrument(slot)),
+            })
+        {
+            (block.midi.take(), block.midi_route.take())
+        } else {
+            (None, None)
+        }
+    }
+
+    fn reset(&mut self) {
+        for graph in [&mut self.playback, &mut self.native].into_iter().flatten() {
+            graph.reset();
+        }
     }
 
     fn reusable_with(&self, next: &Self) -> bool {
@@ -1337,6 +1493,8 @@ pub(crate) struct Renderer {
     mixing: Mixing,
     native_mixing: Mixing,
     routing_position: Option<(u64, u64)>,
+    routing_idle: bool,
+    recover_score: bool,
     audition_blend: Ramp<1>,
     scratch: [[f32; 2]; BLOCK_FRAMES],
     preview: Option<PreviewRender>,
@@ -1373,6 +1531,8 @@ impl Renderer {
             mixing: Mixing::new(rate_hz),
             native_mixing: Mixing::new(rate_hz),
             routing_position: None,
+            routing_idle: false,
+            recover_score: false,
             audition_blend: Ramp::default(),
             scratch: [[0.0; 2]; BLOCK_FRAMES],
             preview: None,
@@ -1405,26 +1565,39 @@ impl Renderer {
         out: &mut [T],
         channels: usize,
         convert: &impl Fn(f32) -> T,
+        state: (u64, Gate),
     ) {
         let Some(preview) = &mut self.preview else {
             return;
         };
         for chunk in out.chunks_mut(BLOCK_FRAMES * channels) {
-            if self.signals.panic.load(Acquire)
+            let generation = self.signals.preview.generation();
+            if self.signals.state() != state
+                || self.signals.panic.load(Acquire)
                 || self.signals.shutdown.load(Acquire)
-                || !preview.has_audio(self.signals.preview.generation())
+                || !preview.has_audio(generation)
             {
                 break;
             }
             let samples = &mut self.scratch[..chunk.len() / channels];
             samples.fill([0.0; 2]);
-            preview.add(&self.signals.preview, samples);
+            let preview_rendered = preview.add(&self.signals.preview, generation, samples);
+            if self.signals.committing_state() != state
+                || self.signals.panic.load(Acquire)
+                || self.signals.shutdown.load(Acquire)
+                || self.signals.preview.generation() != generation
+            {
+                break;
+            }
             for (dst, src) in chunk.chunks_exact_mut(channels).zip(samples) {
                 for (output, input) in dst.iter_mut().zip(src) {
                     if input.is_finite() {
                         *output = convert(input.clamp(-1., 1.));
                     }
                 }
+            }
+            if preview_rendered {
+                self.signals.preview.mark_rendered(generation);
             }
         }
     }
@@ -1505,14 +1678,8 @@ impl Renderer {
             self.offset = 0;
             self.expected = None;
             self.routing_position = None;
-            if let Some(setup) = &mut self.setup {
-                for graph in [&mut setup.graphs.playback, &mut setup.graphs.native]
-                    .into_iter()
-                    .flatten()
-                {
-                    graph.reset();
-                }
-            }
+            self.recover_score = false;
+            self.reset_routing();
             self.native_mixing.rearrange(None);
             self.audition_blend = Ramp::default();
             self.mixing.sequence = None;
@@ -1535,6 +1702,13 @@ impl Renderer {
         true
     }
 
+    fn reset_routing(&mut self) {
+        if let Some(setup) = &mut self.setup {
+            setup.graphs.reset();
+        }
+        self.routing_idle = false;
+    }
+
     fn pause_monitor(&mut self) {
         if let Some(monitor) = self.setup.as_mut().and_then(|setup| setup.monitor.as_mut()) {
             monitor.pause();
@@ -1544,12 +1718,12 @@ impl Renderer {
     fn send_meter(&mut self) {
         if self.meter_due && self.meters.push(self.peaks).is_ok() {
             self.peaks.readings[..=self.peaks.track_count].fill(MeterReading::default());
-            self.peaks.returns[..self.peaks.return_count].fill(MeterReading::default());
+            self.peaks.buses[..self.peaks.bus_count].fill(MeterReading::default());
             self.meter_due = false;
         }
     }
 
-    fn starve(&self, epoch: u64) {
+    fn starve(&mut self, epoch: u64) {
         if let Some(recording) = self
             .setup
             .as_ref()
@@ -1558,6 +1732,7 @@ impl Renderer {
             recording.run.stop(StopCause::Starved);
         }
         if self.signals.transition(epoch, Gate::Running, Gate::Starved) {
+            self.recover_score = true;
             self.signals.dropouts.fetch_add(1, Relaxed);
         }
     }
@@ -1721,7 +1896,7 @@ impl Renderer {
         }
         if !self.prepare(epoch) {
             self.pause_monitor();
-            self.render_preview_only(out, channels, &convert);
+            self.render_preview_only(out, channels, &convert, (epoch, mode));
             return;
         }
         self.send_meter();
@@ -1748,9 +1923,14 @@ impl Renderer {
             if let Some(setup) = &mut self.setup {
                 setup.midi.clear();
             }
+            // There is no graph block to carry releases while the callback is idle.
+            self.routing_idle = true;
             self.pause_monitor();
-            self.render_preview_only(out, channels, &convert);
+            self.render_preview_only(out, channels, &convert, (epoch, mode));
             return;
+        }
+        if self.routing_idle {
+            self.reset_routing();
         }
         let mut written = 0;
         let mut midi_budget = MIDI_BLOCK_EVENTS;
@@ -1802,7 +1982,13 @@ impl Renderer {
                 };
                 if next.epoch != epoch
                     || next.audition
-                    || self.expected.is_some_and(|expected| expected != next.first)
+                    || self.expected.is_some_and(|expected| {
+                        expected
+                            != next
+                                .layout_change
+                                .as_ref()
+                                .map_or(next.first, |change| change.expected)
+                    })
                 {
                     self.recycle(next);
                     self.starve(epoch);
@@ -1829,11 +2015,27 @@ impl Renderer {
                         .as_ref()
                         .filter(|change| change.from == setup.controls.layout.id && reuse)
                         .map(|change| &change.slots[..controls.layout.tracks.len()]);
-                    self.mixing.rearrange(slots);
+                    let change =
+                        slots.map(|slots| (slots, setup.controls.as_ref(), controls.as_ref()));
+                    self.mixing.rearrange(change);
+                    if reuse && setup.graphs.native_monitor {
+                        self.native_mixing.rearrange(change);
+                    }
                     if !reuse && let Some(graphs) = next.routing.take() {
+                        let old_latency = setup.graphs.latency();
+                        if let Some(anchor) = next
+                            .layout_change
+                            .as_ref()
+                            .and_then(|change| change.primed_at)
+                        {
+                            self.routing_position = Some((anchor, graphs.latency()));
+                            // This graph already consumed its own entry chase during priming.
+                            self.recover_score = false;
+                        } else if old_latency != graphs.latency() {
+                            self.routing_position = None;
+                        }
                         next.retired_routing = Some(std::mem::replace(&mut setup.graphs, graphs));
                         self.native_mixing.rearrange(None);
-                        self.routing_position = None;
                     }
                     // Recycle the last reference with the page, never release it in the callback.
                     next.retired_controls =
@@ -1940,7 +2142,7 @@ impl Renderer {
                 let controls = page.and_then(|page| page.controls.as_deref()).or(standby);
                 let Some(controls) = controls else { break };
                 self.peaks.track_count = controls.channels.tracks.len();
-                self.peaks.return_count = controls.layout.returns.len();
+                self.peaks.bus_count = controls.layout.buses.len();
                 let samples = &mut self.scratch[..n];
                 self.peaks.serial = self.signals.meter_serial.fetch_add(1, Relaxed) + 1;
                 let click = clock_grid.and_then(|grid| {
@@ -1957,7 +2159,8 @@ impl Renderer {
                     playback_ns.saturating_add(audio_offset_ns(written as u64, self.rate_hz));
                 let mut recording = recording;
                 let mut midi_renderer = midi_renderer;
-                let midi_route = self.signals.midi.route().and_then(|route| {
+                let midi_generation = self.signals.midi.generation.load(Acquire);
+                let route = self.signals.midi.route().and_then(|route| {
                     let slot = controls
                         .layout
                         .tracks
@@ -1966,7 +2169,7 @@ impl Renderer {
                     Some((route, slot))
                 });
                 let midi = midi_renderer.as_deref_mut().and_then(|midi| {
-                    let Some((route, slot)) = midi_route else {
+                    let Some((route, slot)) = route else {
                         midi.clear();
                         return None;
                     };
@@ -1980,21 +2183,55 @@ impl Renderer {
                             rate_hz: self.rate_hz,
                             len: n,
                             monitor: route.monitor,
+                            instrument: controls.is_plugin_instrument(slot),
+                            generation: midi_generation,
                         },
                         &mut midi_budget,
                         recording
                             .as_deref_mut()
                             .and_then(|rec| rec.midi_playback.as_mut()),
                     )
-                    .map(|samples| (slot, samples))
+                    .map(|output| (slot, output))
+                });
+                let midi_route = midi.and_then(|_| {
+                    route
+                        .filter(|(route, _)| route.monitor)
+                        .map(|(route, _)| (route.sequence, midi_generation))
                 });
                 let using_midi =
                     midi.is_some() || recording.as_ref().is_some_and(|rec| rec.midi_tap.is_some());
+                let clock = if let Some(page) = page {
+                    AutomationClock::Moving {
+                        page,
+                        anchor: if delay == 0 { position } else { anchor },
+                        advanced: if delay == 0 { 0 } else { advanced },
+                        direct_delay: None,
+                    }
+                } else if controls.tables.is_none() && !controls.has_built_ins {
+                    AutomationClock::Held { frame: 0 }
+                } else {
+                    let frame = self
+                        .signals
+                        .position(epoch)
+                        .filter(|&(_, hz)| hz == self.rate_hz)
+                        .map_or_else(
+                            || {
+                                crate::frame_at(
+                                    self.signals.automation_anchor_ticks.load(Acquire),
+                                    self.rate_hz,
+                                )
+                            },
+                            |(frame, _)| frame,
+                        );
+                    AutomationClock::Held { frame }
+                };
                 let mut block = MixBlock {
+                    clock,
                     page: page.map(|page| (page, self.offset)),
                     controls,
                     live,
                     midi,
+                    midi_route,
                     suppressed: suppress,
                     click,
                     bpm: clock_grid.map_or(120, |grid| grid.bpm),
@@ -2006,18 +2243,29 @@ impl Renderer {
                     let latency = graphs.latency();
                     if graphs.native_monitor {
                         let monitor = block.live.take();
-                        let native_midi = if graphs.native_instruments {
-                            block.midi.take()
-                        } else {
-                            None
-                        };
+                        let (native_midi, native_midi_route) = graphs.take_native_midi(&mut block);
                         if monitor.is_some() || native_midi.is_some() || graphs.native.is_some() {
                             direct = Some((
                                 graphs.native.as_deref_mut(),
                                 MixBlock {
+                                    clock: match clock {
+                                        AutomationClock::Moving {
+                                            page,
+                                            anchor,
+                                            advanced,
+                                            ..
+                                        } => AutomationClock::Moving {
+                                            page,
+                                            anchor,
+                                            advanced,
+                                            direct_delay: Some(latency),
+                                        },
+                                        held => held,
+                                    },
                                     page: None,
                                     live: monitor,
                                     midi: native_midi,
+                                    midi_route: native_midi_route,
                                     suppressed: [0; 2],
                                     click: None,
                                     ..block
@@ -2032,6 +2280,7 @@ impl Renderer {
                             block,
                             samples,
                             &mut self.peaks,
+                            self.recover_score,
                         ),
                         latency,
                     )
@@ -2049,6 +2298,7 @@ impl Renderer {
                         block,
                         &mut direct_samples[..n],
                         &mut self.peaks,
+                        false,
                     ) {
                         for (out, [left, right]) in samples.iter_mut().zip(direct_samples) {
                             out[0] += left;
@@ -2056,6 +2306,24 @@ impl Renderer {
                         }
                     }
                 }
+                let preview_generation = self.signals.preview.generation();
+                let mut preview_samples;
+                let preview = if let Some(preview) = self
+                    .preview
+                    .as_mut()
+                    .filter(|preview| preview.has_audio(preview_generation))
+                {
+                    preview_samples = [[0.; 2]; BLOCK_FRAMES];
+                    preview
+                        .add(
+                            &self.signals.preview,
+                            preview_generation,
+                            &mut preview_samples[..n],
+                        )
+                        .then_some(&preview_samples[..n])
+                } else {
+                    None
+                };
                 // A claim survives Stop/Panic racing the final check. Publish time,
                 // position and audio on the same side of that boundary.
                 self.signals.committing_epoch.store(epoch, SeqCst);
@@ -2139,8 +2407,13 @@ impl Renderer {
                     }
                 }
                 controls.layout.overloads.record(&self.peaks);
-                if let Some(preview) = &mut self.preview {
-                    preview.add(&self.signals.preview, samples);
+                let preview =
+                    preview.filter(|_| self.signals.preview.generation() == preview_generation);
+                if let Some(preview) = preview {
+                    for (sample, &[left, right]) in samples.iter_mut().zip(preview) {
+                        sample[0] += left;
+                        sample[1] += right;
+                    }
                 }
                 let mut non_finite = 0;
                 let out = &mut out[written * channels..(written + n) * channels];
@@ -2154,10 +2427,14 @@ impl Renderer {
                         };
                     }
                 }
+                if preview.is_some() {
+                    self.signals.preview.mark_rendered(preview_generation);
+                }
                 if non_finite != 0 {
                     self.signals.non_finite.fetch_add(non_finite, Relaxed);
                 }
                 if let Some(page) = page {
+                    self.recover_score = false;
                     self.offset += n;
                     let position = if latency == 0 {
                         page.position(self.offset)
@@ -2189,7 +2466,13 @@ impl Renderer {
                 && page.is_some_and(|page| {
                     page.eof
                         && !self.pipe.ready.peek().is_ok_and(|next| {
-                            next.epoch == epoch && next.first == page.next && next.len != 0
+                            next.epoch == epoch
+                                && next
+                                    .layout_change
+                                    .as_ref()
+                                    .map_or(next.first, |change| change.expected)
+                                    == page.next
+                                && next.len != 0
                         })
                 });
             if self.meter_frames == self.meter_period || eof {
@@ -2236,7 +2519,58 @@ impl Renderer {
         }
         if written != frames {
             self.pause_monitor();
-            self.render_preview_only(&mut out[written * channels..], channels, &convert);
+            self.render_preview_only(
+                &mut out[written * channels..],
+                channels,
+                &convert,
+                (epoch, mode),
+            );
         }
+    }
+}
+
+#[cfg(test)]
+mod instrument_tests {
+    use super::*;
+    use crate::instrument::{EventKind, EventLayer, SourceEvent};
+
+    #[test]
+    fn au_instrument_render_direct_keeps_au_events_on_standard_without_slot_mirror() {
+        let graphs = EffectGraphs::new(None, None, true, true).unwrap();
+        let controls = Coefficients::new(&MixState::default());
+        let events = [SourceEvent {
+            offset: 3,
+            source: EventLayer::Live,
+            event: EventKind::Message(crate::MidiMessage::from_bytes(&[0x90, 60, 100]).unwrap()),
+        }];
+        let mut block = MixBlock {
+            clock: AutomationClock::Held { frame: 0 },
+            page: None,
+            controls: &controls,
+            live: None,
+            midi: Some((0, MidiOutput::Instrument(&events))),
+            midi_route: Some((2, 1)),
+            suppressed: [0; 2],
+            click: None,
+            bpm: 120,
+            position: 0,
+            recording: false,
+        };
+        let (direct, direct_route) = graphs.take_native_midi(&mut block);
+        assert!(direct.is_none() && direct_route.is_none());
+        let Some((0, MidiOutput::Instrument(standard))) = block.midi else {
+            panic!("AU events must stay on the Standard route");
+        };
+        assert_eq!(standard, &events);
+        assert_eq!(block.midi_route, Some((2, 1)));
+
+        block.midi = Some((0, MidiOutput::Piano(&[0.25])));
+        let (direct, direct_route) = graphs.take_native_midi(&mut block);
+        let Some((0, MidiOutput::Piano(samples))) = direct else {
+            panic!("Foil Piano still uses native routing without an AU mirror");
+        };
+        assert_eq!(samples, &[0.25]);
+        assert_eq!(direct_route, Some((2, 1)));
+        assert!(block.midi.is_none() && block.midi_route.is_none());
     }
 }

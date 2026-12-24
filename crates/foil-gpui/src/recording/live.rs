@@ -791,6 +791,9 @@ impl FoilApp {
             self.recording_error(Notice::detail(m::MIDI_INPUT_ERROR, error), cx);
             return false;
         }
+        if enable {
+            self.stop_piano_preview(cx);
+        }
         self.release_performance_notes(cx);
         self.error = None;
         self.sync_audio_status(cx);
@@ -976,6 +979,7 @@ impl FoilApp {
             route
         });
         let midi_track = midi.as_ref().map(|route| route.track);
+        self.stop_piano_preview(cx);
         let Some(audio) = self.audio.as_mut().filter(|audio| audio.project_ready) else {
             self.recording_error(transport::AUDIO_UNAVAILABLE, cx);
             return;

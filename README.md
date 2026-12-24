@@ -12,16 +12,32 @@ You can write and record a song, branch it into alternative versions, ask an AI 
 
 - Arrange, Mix and Edit views of one project, with a mixer, inspector and Browser.
 - **Foil Piano**, a built-in instrument that needs no sample library.
+- **Plug-ins:** stereo CLAP and VST3 instruments and effects, and Audio Units on macOS, each kept outside the app so that a crash cannot take the project down. Plug-ins on Windows have not been tested yet.
+- Choose an instrument in Browser → Instruments to add a MIDI track. Use the track’s instrument slot to replace it, open its editor or, for an Audio Unit, choose a factory preset. The project saves the sound with the track.
+- If an instrument is unavailable, Foil keeps its settings and silences that instrument rather than substituting a piano. Install it again or explicitly replace it with Foil Piano before exporting the mix. An Audio Unit needs the version the project was saved with; a CLAP or VST3 plug-in may be another version, and its slot shows both.
 - Piano roll for notes, velocity and controller (CC) data, with snap, quantize, clipboard and full keyboard editing.
+- Turn on **Preview notes** in the piano roll to hear the track’s instrument while selecting, drawing or moving notes. It starts off and never records the preview or sends it through the mixer.
 - MIDI recording from a MIDI keyboard or the computer keyboard, in Merge, Takes or Replace mode.
+- Automate volume, pan and the parameters of built-in effects and plug-ins with curves that you can edit during playback. A parameter reads in its own unit, or as a percentage in a VST3 plug-in.
 - Multitrack audio recording with count-in, loop takes, punch in/out and a click.
 - Take lanes and comping, with non-destructive fades and equal-power crossfades.
 - Import WAV and Standard MIDI Files. Export the mix to WAV and the arrangement to MIDI.
 
+### Mix
+
+- **EQ:** up to 24 bands, with a live spectrum and another channel’s spectrum over it. Bells and shelves can react to the level. Choose zero latency or linear phase.
+- **Compressor** and true-peak **Limiter** with gain reduction meters. All three effects are built in and need no plug-ins.
+- Route tracks, FX returns and other groups into groups that have their own inserts, sends, fader, mute, solo and automation. Foil refuses connections that would feed back.
+- Send tracks and groups to FX returns, before or after the fader.
+- Let another channel trigger the compressor, the EQ’s dynamic bands or an external effect that has a sidechain input. A muted track still triggers it.
+- Playback and export line up channels delayed by effects and plug-ins.
+
 ### Versions and comparison
 
 - Undo and redo for every musical edit.
-- Checkpoints and branches inside the project file. Switch between versions or restore a whole song in one step.
+- Checkpoints and branches inside the project file, drawn as a tree. Switch between versions, merge a branch or restore a whole song in one step.
+- Restore only the changes you check from a checkpoint or another branch. Listen to the result against your current mix first. Foil names anything the changes depend on before you confirm, keeps your other work, and undoes the whole restore in one step.
+- Bring chosen bars of chosen tracks from another version, even one at a different tempo. Notes keep their beats and audio keeps its length. Foil shows both ranges in bars and time before you confirm. Automation comes along only if you ask, and never changes outside those bars.
 - Range A/B comparison of two versions, with loudness matching for fair listening.
 
 ### AI assistant
@@ -30,12 +46,13 @@ You can write and record a song, branch it into alternative versions, ask an AI 
 - Before anything is sent, Foil shows exactly what will leave your computer: no project names, file paths, audio or credentials.
 - Proposals arrive as isolated MIDI changes. Listen to them, pick the ones you want, apply them as a single Undo step, or keep them as a branch.
 - Connect ChatGPT (Codex sign-in), OpenAI, OpenRouter, Anthropic, Gemini, any OpenAI-compatible endpoint, or local models through Ollama, LM Studio and llama.cpp. API keys and tokens are stored encrypted, with the key held in the OS keychain.
+- External AI tools on your computer can read the open song and propose edits over MCP. This is off by default and needs a token, and edits need your permission for each project. Connected tools can see track and clip names and may send them to their own AI provider; audio is never shared.
 
 ### Everyday safety
 
 - Automatic recovery of unsaved projects and interrupted recordings.
 - A Panic control that silences all output until you resume.
-- Korean and English interface, with Dark, Light and System themes.
+- Korean and English interface, with Dark, Light and System themes. Add languages and themes from local packs that run no code; see [languages and themes](docs/customization.md).
 
 ## Roadmap
 
@@ -44,8 +61,8 @@ Each milestone builds on the previous one. The [product requirements](docs/prd.m
 | Milestone | Scope | Status |
 |---|---|---|
 | **M1 · First public release** | Arrange and piano roll, built-in instrument, audio import, recording and playback, basic mixer, AI chat with MIDI tools, checkpoints and branches, range A/B comparison, WAV export, Korean/English and themes | Features in place. Remaining: verification on Windows and real audio/MIDI hardware, signed builds. |
-| **M2 · Arrangement and recording** | Automation, a multibranch version tree, Music Diff, partial apply and restore, three-way merge, external MCP, plug-in hosting (CLAP, VST3, AU) in floating windows, installable language and theme packs | Planned. Multitrack recording, takes and comping are already done. |
-| **M3 · Mixing and mastering** | Buses, sidechains, latency compensation, plug-in state comparison, measurement-based AI mixing, reference tracks, a mastering chain, stems, Freeze, isolated plug-in processing, extensions with commands and panels | Planned |
+| **M2 · Arrangement and recording** | Automation, a multibranch version tree, Music Diff, partial apply and restore, three-way merge, external MCP, plug-in hosting (CLAP, VST3, AU) in floating windows, installable language and theme packs | In progress. Done: multitrack recording, takes and comping, automation of volume, pan and plug-in parameters, CLAP, VST3 and AU hosting, the version tree, comparison, partial restore and merging, language and theme packs, external MCP. Remaining: verification of plug-ins on Windows. |
+| **M3 · Mixing and mastering** | Buses, sidechains, latency compensation, plug-in state comparison, measurement-based AI mixing, reference tracks, a mastering chain, stems, Freeze, isolated plug-in processing, extensions with commands and panels | In progress. Done: group buses, sidechains, latency compensation, plug-in state comparison, plug-ins in separate processes, built-in EQ, compressor and limiter. Remaining: AI mixing, reference tracks, a mastering chain, stems, Freeze, extensions with commands and panels. |
 | **M4 · Live and stable release** | Live sets with pinned arrangements, backing tracks and beat grids, low-latency chains, scenes, separate monitor and broadcast outputs, ASIO/WASAPI/CoreAudio verification, signed installers, published extension packages | Planned |
 
 ## License
@@ -59,3 +76,5 @@ Foil is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY
 As an additional permission under section 7 of the GNU GPL, extensions that use only the Foil extension interface may use any license. See the [Foil Extension Exception](LICENSE-EXTENSION-EXCEPTION.md).
 
 Third-party files keep their own licenses: the bundled fonts are under the SIL Open Font License 1.1 (see the `OFL.txt` file next to each font), and the agent skills under `.agents/skills` keep the licenses of their upstream projects.
+
+VST is a trademark of Steinberg Media Technologies GmbH, registered in Europe and other countries.

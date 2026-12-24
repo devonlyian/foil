@@ -1,3 +1,4 @@
+pub(crate) const AUTOMATION_LANE_HEIGHT: f32 = 96.;
 pub(crate) const WINDOW_WIDTH: f32 = 1280.;
 pub(crate) const WINDOW_HEIGHT: f32 = 800.;
 pub(crate) const MIN_WINDOW_WIDTH: f32 = 640.;
@@ -51,7 +52,7 @@ pub(crate) const BROWSER_BAR_HEIGHT: f32 = 22.;
 pub(crate) const BROWSER_ROW_HEIGHT: f32 = 22.;
 pub(crate) const BROWSER_TREE_INDENT: f32 = 12.;
 pub(crate) const BROWSER_INFO_HEIGHT: f32 = 140.;
-pub(crate) const BROWSER_POOL_INFO_HEIGHT: f32 = 130.;
+pub(crate) const BROWSER_POOL_INFO_HEIGHT: f32 = 150.;
 pub(crate) const BROWSER_WAV_INFO_HEIGHT: f32 = 208.;
 pub(crate) const BROWSER_CARD_HEIGHT: f32 = 60.;
 pub(crate) const BROWSER_CARD_GAP: f32 = 10.;

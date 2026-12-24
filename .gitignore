@@ -1,3 +1,5 @@
 /target
+__pycache__/
+!/AGENTS.md
+!/docs/architecture.md
 .DS_Store
-/.stitch/prompts/

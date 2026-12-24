@@ -23,8 +23,14 @@ use foil_project::{
 };
 
 mod audition;
+mod filter;
+mod graph;
+mod merge;
 mod music;
 mod music_copy;
+pub(crate) use music_copy::CATALOG as CHANGES_CATALOG;
+mod passage;
+mod restore;
 mod versions;
 
 pub(crate) use music::{ComparisonInput, change_clip, mark_label, music_id};
@@ -49,6 +55,7 @@ pub(crate) struct Comparison {
     details: bool,
     versions: versions::VersionHistory,
     music: Option<music::MusicComparison>,
+    filter: filter::ChangeFilter,
     audition: audition::AuditionState,
     range: Option<std::ops::Range<foil_project::time::Time>>,
     music_focus: FocusHandle,
@@ -65,6 +72,7 @@ impl Comparison {
             details: false,
             versions: versions::VersionHistory::new(window, cx),
             music: None,
+            filter: filter::ChangeFilter::new(window, cx),
             audition: audition::AuditionState::default(),
             range: None,
             music_focus: cx.focus_handle(),

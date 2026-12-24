@@ -8,19 +8,25 @@ edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
 
+[workspace.lints.rust]
+unused_must_use = "forbid"
+unsafe_op_in_unsafe_fn = "forbid"
+
 [workspace.lints.clippy]
 dbg_macro = "deny"
 todo = "deny"
+unimplemented = "deny"
 
 [workspace.dependencies]
 foil-project = { path = "crates/foil-project" }
 foil-dsp = { path = "crates/foil-dsp" }
 foil-audio = { path = "crates/foil-audio" }
 foil-ai = { path = "crates/foil-ai" }
+foil-registry = { path = "crates/foil-registry" }
 
 # UI — gpui-kit pins and re-exports its matching GPUI; do not add `gpui` separately.
-gpui-kit = "0.13.0"
-jiff = { version = "0.2.46", default-features = false, features = ["std"] }
+gpui-kit = "1.1.0"
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 sys-locale = "0.3.2"
 
 # DSP & MR analysis
@@ -32,24 +38,37 @@ objc2 = "0.6.5"
 rustfft = "6.4.1"
 ebur128 = "0.1.11"
 rubato = "5.1.1"
+clack-host = "0.2.0"
+clack-plugin = "0.2.0"
+clack-extensions = { version = "0.2.0", features = ["audio-ports", "gui", "latency", "log", "note-ports", "params", "raw-window-handle_06", "render", "state", "tail", "thread-check", "timer"] }
+vst3 = "0.3.0"
+libloading = "0.8.9"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFBase", "CFBundle", "CFNumber", "CFString", "CFURL"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 midly = { version = "0.5.3", default-features = false, features = ["std", "strict"] }
 
 # AI orchestration
 reqwest = { version = "0.13.5", features = ["json"] }
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 schemars = "1.2.3"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time", "net"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time", "net"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 url = "2.5.9"
 
+# Local MCP server
+rmcp = { version = "3.17", default-features = false, features = ["server", "transport-streamable-http-server"] }
+hyper = { version = "1.13", features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+http-body-util = "0.1.5"
+
 # Storage & security
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "zeroize"] }
-dirs = "6.0.0"
+dirs = "7.0.0"
 keyring = "4.2.0"
 sha2 = "0.11.3"
 same-file = "1.0.6"
-base64 = "0.22.1"
+base64 = "0.23.1"
 getrandom = "0.4.4"
 zeroize = "1.9.2"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
@@ -58,15 +77,13 @@ uuid = { version = "1.29.3", features = ["v4", "serde"] }
 rtrb = "0.4.1"
 
 # Common
-cc = "1.14.0"
+cc = "1.15.0"
 anyhow = "1.0.105"
 thiserror = "2.0.21"
 clap = { version = "4.6.10", features = ["derive"] }
 async-channel = "2.5.0"
 tempfile = "3.27.0"
-
-# Testing
-stats_alloc = "0.1.10"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [profile.release]
 lto = "thin"

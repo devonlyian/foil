@@ -354,7 +354,7 @@ fn midi_record_crossed_same_pitch_overdubs_keep_their_release_frames() {
     }
 
     let mut budget = MIDI_BLOCK_EVENTS;
-    let pcm = renderer
+    let MidiOutput::Piano(pcm) = renderer
         .render(
             signals.route().unwrap(),
             &signals,
@@ -365,11 +365,16 @@ fn midi_record_crossed_same_pitch_overdubs_keep_their_release_frames() {
                 rate_hz: RATE,
                 len: 256,
                 monitor: false,
+                instrument: false,
+                generation: signals.generation.load(Acquire),
             },
             &mut budget,
             Some(&mut recorded),
         )
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("expected Foil Piano output");
+    };
     let mut expected = [0.; 256];
     let piano = Piano::new(NonZeroU32::new(RATE).unwrap());
     for (on, off, velocity) in [(0, 64, 96), (16, 32, 42)] {
@@ -423,9 +428,11 @@ fn midi_record_overdub_recurs_without_reentering_the_tap_or_releasing_live_keys(
             rate_hz: RATE,
             len: 128,
             monitor: true,
+            instrument: false,
+            generation: signals.generation.load(Acquire),
         };
         let mut budget = MIDI_BLOCK_EVENTS;
-        let pcm = renderer
+        let MidiOutput::Piano(pcm) = renderer
             .render(
                 render_route,
                 &signals,
@@ -433,7 +440,10 @@ fn midi_record_overdub_recurs_without_reentering_the_tap_or_releasing_live_keys(
                 &mut budget,
                 Some(&mut recorded),
             )
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected Foil Piano output");
+        };
         assert!(
             pcm[32..].iter().any(|&sample| sample.abs() > 0.002),
             "Overdub CC120 must leave the live voice intact"
@@ -462,9 +472,11 @@ fn midi_record_overdub_recurs_without_reentering_the_tap_or_releasing_live_keys(
         rate_hz: RATE,
         len: 128,
         monitor: true,
+        instrument: false,
+        generation: signals.generation.load(Acquire),
     };
     let mut budget = MIDI_BLOCK_EVENTS;
-    let pcm = renderer
+    let MidiOutput::Piano(pcm) = renderer
         .render(
             render_route,
             &signals,
@@ -472,8 +484,317 @@ fn midi_record_overdub_recurs_without_reentering_the_tap_or_releasing_live_keys(
             &mut budget,
             Some(&mut recorded),
         )
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("expected Foil Piano output");
+    };
     assert!(pcm[..32].iter().any(|&sample| sample != 0.0));
     assert!(pcm[32..].iter().all(|&sample| sample == 0.0));
     assert_eq!(renderer.tap(0).count(), 0);
+}
+
+fn instrument_block(signals: &MidiSignals, playback_ns: i64, stream_frame: u64) -> MidiBlock {
+    MidiBlock {
+        playback_ns,
+        stream_frame,
+        voice_frame: stream_frame,
+        rate_hz: RATE,
+        len: 12,
+        monitor: true,
+        instrument: true,
+        generation: signals.generation.load(Acquire),
+    }
+}
+
+fn source_event(offset: u32, source: EventLayer, message: MidiMessage) -> SourceEvent {
+    SourceEvent {
+        offset,
+        source,
+        event: EventKind::Message(message),
+    }
+}
+
+fn instrument_events(output: Option<MidiOutput<'_>>) -> &[SourceEvent] {
+    let Some(MidiOutput::Instrument(events)) = output else {
+        panic!("expected AU instrument events");
+    };
+    events
+}
+
+#[test]
+fn au_instrument_live_offsets_clamp_but_recording_preserves_timestamps() {
+    let signals = MidiSignals::default();
+    let route = keyboard(&session(vec![]));
+    signals.publish_route(Some(&route));
+    let render_route = signals.route().unwrap();
+    let (mut input, rx) = RingBuffer::new(MIDI_QUEUE_CAPACITY);
+    let mut renderer = MidiRenderer::new(rx, RATE, 125_000, false);
+    let late = MidiMessage::from_bytes(&[0x92, 62, 88]).unwrap();
+    let cc = MidiMessage::from_bytes(&[0xb2, 1, 65]).unwrap();
+    let off = MidiMessage::from_bytes(&[0x82, 62, 1]).unwrap();
+    for (ns, message) in [
+        (875_000, late),
+        (1_125_000, ON),
+        (1_250_000, cc),
+        (1_375_000, off),
+    ] {
+        enqueue_keyboard(&mut input, &signals, &route, message, ns).unwrap();
+    }
+
+    let mut budget = MIDI_BLOCK_EVENTS;
+    assert_eq!(
+        instrument_events(renderer.render(
+            render_route,
+            &signals,
+            instrument_block(&signals, 1_000_000, 100),
+            &mut budget,
+            None,
+        )),
+        [
+            source_event(0, EventLayer::Live, late),
+            source_event(0, EventLayer::Live, ON),
+            source_event(6, EventLayer::Live, cc),
+        ]
+    );
+    let tap = |midi: &MidiRenderer| {
+        midi.tap(10)
+            .map(|event| (event.frame, event.message))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tap(&renderer), [(78, late), (90, ON), (96, cc)]);
+
+    assert_eq!(
+        instrument_events(renderer.render(
+            render_route,
+            &signals,
+            instrument_block(&signals, 1_250_000, 112),
+            &mut budget,
+            None,
+        )),
+        [source_event(0, EventLayer::Live, off)]
+    );
+    assert_eq!(tap(&renderer), [(102, off)]);
+}
+
+#[test]
+fn au_instrument_coincident_events_keep_producer_order_and_overdub_layers() {
+    let signals = MidiSignals::default();
+    let route = keyboard(&session(vec![]));
+    signals.publish_route(Some(&route));
+    let render_route = signals.route().unwrap();
+    let (mut input, rx) = RingBuffer::new(MIDI_QUEUE_CAPACITY);
+    let (mut playback, mut recorded) = RingBuffer::new(MIDI_QUEUE_CAPACITY);
+    let mut renderer = MidiRenderer::new(rx, RATE, 0, true);
+
+    let pedal = MidiMessage::from_bytes(&[0xb0, 64, 127]).unwrap();
+    let off = MidiMessage::from_bytes(&[0x90, ON.data1, 0]).unwrap();
+    for message in [ON, pedal, off] {
+        enqueue_keyboard(&mut input, &signals, &route, message, 125_000).unwrap();
+    }
+    for (layer, message) in [(42, ON), (42, off), (7, pedal)] {
+        playback
+            .push(MidiPlaybackEvent {
+                frame: 6,
+                period_frames: 12,
+                layer,
+                message,
+            })
+            .unwrap();
+    }
+    let repeat = [
+        source_event(6, EventLayer::Overdub(42), ON),
+        source_event(6, EventLayer::Overdub(42), off),
+        source_event(6, EventLayer::Overdub(7), pedal),
+    ];
+    let mut budget = MIDI_BLOCK_EVENTS;
+    assert_eq!(
+        instrument_events(renderer.render(
+            render_route,
+            &signals,
+            instrument_block(&signals, 0, 0),
+            &mut budget,
+            Some(&mut recorded),
+        )),
+        [
+            source_event(6, EventLayer::Live, ON),
+            source_event(6, EventLayer::Live, pedal),
+            source_event(6, EventLayer::Live, off),
+            repeat[0],
+            repeat[1],
+            repeat[2],
+        ]
+    );
+    assert_eq!(
+        renderer
+            .tap(0)
+            .map(|event| event.message)
+            .collect::<Vec<_>>(),
+        [ON, pedal, off]
+    );
+
+    enqueue_keyboard(&mut input, &signals, &route, ON, 250_000).unwrap();
+    let mut block = instrument_block(&signals, 250_000, 12);
+    block.monitor = false;
+    assert_eq!(
+        instrument_events(renderer.render(
+            render_route,
+            &signals,
+            block,
+            &mut budget,
+            Some(&mut recorded),
+        )),
+        repeat
+    );
+    assert_eq!(
+        renderer
+            .tap(0)
+            .map(|event| (event.frame, event.message))
+            .collect::<Vec<_>>(),
+        [(12, ON)]
+    );
+
+    enqueue_keyboard(&mut input, &signals, &route, off, 500_000).unwrap();
+    let mut block = instrument_block(&signals, 500_000, 24);
+    block.monitor = false;
+    assert!(
+        renderer
+            .render(render_route, &signals, block, &mut budget, None)
+            .is_none()
+    );
+    assert_eq!(
+        renderer
+            .tap(0)
+            .map(|event| (event.frame, event.message))
+            .collect::<Vec<_>>(),
+        [(24, off)]
+    );
+}
+
+#[test]
+fn au_instrument_block_snapshot_leaves_new_generation_input_queued() {
+    let signals = MidiSignals::default();
+    let route = keyboard(&session(vec![]));
+    signals.publish_route(Some(&route));
+    let render_route = signals.route().unwrap();
+    let (mut input, rx) = RingBuffer::new(MIDI_QUEUE_CAPACITY);
+    let mut renderer = MidiRenderer::new(rx, RATE, 0, false);
+
+    let snapshot = instrument_block(&signals, 0, 0);
+    let generation = snapshot.generation;
+    signals.clear();
+    enqueue_keyboard(&mut input, &signals, &route, ON, 0).unwrap();
+    let mut budget = MIDI_BLOCK_EVENTS;
+    assert!(
+        instrument_events(renderer.render(render_route, &signals, snapshot, &mut budget, None))
+            .is_empty()
+    );
+    assert_eq!(renderer.generation(), generation);
+    assert!(!renderer.still_current(&signals));
+    assert_eq!(renderer.tap(0).count(), 0);
+
+    assert_eq!(
+        instrument_events(renderer.render(
+            render_route,
+            &signals,
+            instrument_block(&signals, 0, 0),
+            &mut budget,
+            None,
+        )),
+        [source_event(0, EventLayer::Live, ON)]
+    );
+    assert!(renderer.still_current(&signals));
+}
+
+#[test]
+fn au_instrument_overflow_drops_the_whole_block_and_allows_fresh_generation() {
+    let signals = MidiSignals::default();
+    let route = keyboard(&session(vec![]));
+    signals.publish_route(Some(&route));
+    let render_route = signals.route().unwrap();
+    let (mut input, rx) = RingBuffer::new(MIDI_QUEUE_CAPACITY);
+    let mut renderer = MidiRenderer::new(rx, RATE, 0, false);
+    let off = MidiMessage::from_bytes(&[0x80, ON.data1, 0]).unwrap();
+
+    for message in [ON, off, ON] {
+        enqueue_keyboard(&mut input, &signals, &route, message, 0).unwrap();
+    }
+    let snapshot = instrument_block(&signals, 0, 0);
+    let generation = snapshot.generation;
+    let mut budget = 1;
+    assert!(
+        renderer
+            .render(render_route, &signals, snapshot, &mut budget, None)
+            .is_none()
+    );
+    assert_eq!(renderer.tap(0).count(), 0);
+    assert!(matches!(
+        signals.fault_since(generation),
+        Some(StopCause::MidiOverflow)
+    ));
+    assert_eq!(signals.dropped.load(Relaxed), 3);
+    assert!(!renderer.still_current(&signals));
+
+    let faulted = instrument_block(&signals, 0, 0);
+    signals.clear();
+    enqueue_keyboard(&mut input, &signals, &route, off, 0).unwrap();
+    let mut budget = MIDI_BLOCK_EVENTS;
+    assert!(
+        renderer
+            .render(render_route, &signals, faulted, &mut budget, None)
+            .is_none()
+    );
+    assert_eq!(
+        instrument_events(renderer.render(
+            render_route,
+            &signals,
+            instrument_block(&signals, 0, 0),
+            &mut budget,
+            None,
+        )),
+        [source_event(0, EventLayer::Live, off)]
+    );
+    assert!(renderer.still_current(&signals));
+}
+
+#[test]
+fn au_instrument_switch_does_not_revive_old_piano_voices() {
+    let signals = MidiSignals::default();
+    let route = keyboard(&session(vec![]));
+    signals.publish_route(Some(&route));
+    let render_route = signals.route().unwrap();
+    let (mut input, rx) = RingBuffer::new(MIDI_QUEUE_CAPACITY);
+    let mut renderer = MidiRenderer::new(rx, RATE, 0, false);
+
+    enqueue_keyboard(&mut input, &signals, &route, ON, 0).unwrap();
+    let mut block = instrument_block(&signals, 0, 0);
+    block.instrument = false;
+    block.len = 128;
+    let mut budget = MIDI_BLOCK_EVENTS;
+    let Some(MidiOutput::Piano(pcm)) =
+        renderer.render(render_route, &signals, block, &mut budget, None)
+    else {
+        panic!("expected Foil Piano output");
+    };
+    assert!(pcm.iter().any(|sample| sample.abs() > 0.002));
+
+    assert!(
+        instrument_events(renderer.render(
+            render_route,
+            &signals,
+            instrument_block(&signals, 2_666_667, 128),
+            &mut budget,
+            None,
+        ))
+        .is_empty()
+    );
+
+    let mut block = instrument_block(&signals, 2_916_667, 140);
+    block.instrument = false;
+    block.len = 128;
+    let Some(MidiOutput::Piano(pcm)) =
+        renderer.render(render_route, &signals, block, &mut budget, None)
+    else {
+        panic!("expected Foil Piano output");
+    };
+    assert!(pcm.iter().all(|&sample| sample == 0.));
 }

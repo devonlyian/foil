@@ -4,11 +4,15 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use foil_dsp::equalizer::linear_latency;
 use foil_project::session::{
     ChannelId, Command, ImportBatch, Placement, SourceInfo,
+    automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
     editing::{ClipEdit, Edge, Operation, Selection},
+    effects::BuiltInEffect,
     media::{MediaRelink, RelinkAction},
     midi::{CcInput, MidiClipInput, MidiEdit, MidiOp, NoteInput},
+    routing::{AuKey, PluginKey, PluginState, RoutingEdit, RoutingOp},
     storage::{SaveTarget, read_project, save_project},
 };
 
@@ -16,9 +20,26 @@ use super::*;
 use crate::{
     AudioEngine, BufferChoice, InputChoice, InputRoute, InputSetup, ManualOutput,
     OutputSelectionError, PlaybackState, TrackInput,
+    plugin::Cancellation,
+    render::RoutedMix,
+    routing::{CurveTable, Processing},
+    streaming::{PAGE_COUNT, PAGE_FRAMES},
 };
 
 pub(crate) const RATE_HZ: u32 = 48_000;
+
+/// Runs offline work with half of the 512 KiB stack that macOS gives a worker thread.
+/// An overflow aborts the whole test process.
+pub(crate) fn on_half_a_worker_stack(work: impl FnOnce() + std::marker::Send) {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn_scoped(scope, work)
+            .unwrap()
+            .join()
+            .unwrap();
+    });
+}
 
 pub(crate) fn time(frames: u64) -> Time {
     Time::from_frames(frames, RATE_HZ).unwrap()
@@ -133,6 +154,102 @@ pub(crate) fn assert_audio(actual: &[[f32; 2]], expected: &[[f32; 2]]) {
         assert!(
             (a[0] - b[0]).abs() <= 1e-5 && (a[1] - b[1]).abs() <= 1e-5,
             "frame {i}: {a:?} != {b:?}"
+        );
+    }
+}
+
+pub(crate) fn edit_automation(session: &mut Session, param: Param, op: AutomationOp) {
+    let edit = AutomationEdit::new(session, param, op);
+    session.execute(Command::Automation(edit)).unwrap();
+}
+
+fn automation_curve(
+    session: &mut Session,
+    param: Param,
+    first: (u64, f32),
+    last: (u64, f32),
+    interpolation: Interpolation,
+) {
+    for (pulse, value) in [first, last] {
+        edit_automation(
+            session,
+            param,
+            AutomationOp::Insert(AutomationPoint::new(pulse, value, interpolation)),
+        );
+    }
+}
+
+pub(crate) fn automation_stereo_project(dir: &Path, hz: u32) -> (Session, ChannelId) {
+    let wav = write_wav(
+        &dir.join(format!("automation-source-{hz}.wav")),
+        hz,
+        2 * hz,
+        |_| [8192; 2],
+    );
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        vec![wav],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let track = session.clips()[0].channel();
+    let (gain, pan) = (Param::Gain(track), Param::Pan(track));
+    // Both base controls are non-neutral: neither should leak into the automated mix.
+    session.execute(Command::Set(gain, -9.)).unwrap();
+    session.execute(Command::Set(pan, 40.)).unwrap();
+    automation_curve(
+        &mut session,
+        gain,
+        (0, -12.),
+        (1920, 0.),
+        Interpolation::Linear,
+    );
+    automation_curve(
+        &mut session,
+        pan,
+        (0, -100.),
+        (1920, 100.),
+        Interpolation::Linear,
+    );
+    (session, track)
+}
+
+fn amplitude(db: f64) -> f64 {
+    10_f64.powf(db / 20.)
+}
+
+fn stereo_balance(pan: f64) -> [f64; 2] {
+    [1. - pan.max(0.), 1. + pan.min(0.)]
+}
+
+fn mono_balance(pan: f64) -> [f64; 2] {
+    let angle = (pan + 1.) * std::f64::consts::FRAC_PI_4;
+    [angle.cos(), angle.sin()]
+}
+
+pub(crate) fn automation_stereo_pcm(frame: u64, hz: u32) -> [f32; 2] {
+    let t = (frame as f64 / f64::from(hz)).min(1.);
+    let level = 0.25 * amplitude(-12. + 12. * t);
+    stereo_balance(2. * t - 1.).map(|balance| (level * balance) as f32)
+}
+
+#[test]
+fn automation_stereo_audio_matches_independent_pcm_at_both_device_rates_and_after_seek() {
+    let dir = tempfile::tempdir().unwrap();
+    for hz in [44_100, 48_000] {
+        let (session, _) = automation_stereo_project(dir.path(), hz);
+        let expected: Vec<_> = (0..2 * u64::from(hz))
+            .map(|frame| automation_stereo_pcm(frame, hz))
+            .collect();
+        let actual = render_from(&session, hz, 0);
+        assert_audio(&actual, &expected);
+        assert_eq!(actual[0][1], 0.);
+        assert_eq!(actual[hz as usize], [0., 0.25]);
+        let seek = hz / 3 + 7;
+        assert_audio(
+            &render_from(&session, hz, u64::from(seek)),
+            &expected[seek as usize..],
         );
     }
 }
@@ -271,6 +388,53 @@ fn fade_crosses_page_boundary_with_independent_stereo_and_mono_gain_and_pan() {
 }
 
 #[test]
+fn automation_crossfade_pans_stereo_and_mono_at_the_same_time_across_a_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, _, _) = fade_project(dir.path());
+    let track = session.clips()[0].channel();
+    // At 120 BPM these points are at frames 2000 and 2100, inside the overlap.
+    automation_curve(
+        &mut session,
+        Param::Gain(track),
+        (80, -18.),
+        (84, -3.),
+        Interpolation::Smooth,
+    );
+    automation_curve(
+        &mut session,
+        Param::Pan(track),
+        (80, -100.),
+        (84, 100.),
+        Interpolation::Linear,
+    );
+    let half_fade = 120;
+    let first = PAGE_FRAMES - half_fade - 1;
+    let last = PAGE_FRAMES + half_fade + 1;
+    let expected: Vec<_> = (first..last)
+        .map(|frame| {
+            let t = ((frame as f64 - 2000.) / 100.).clamp(0., 1.);
+            let level = amplitude(-18. + 15. * t * t * (3. - 2. * t));
+            let [stereo_l, stereo_r] = stereo_balance(2. * t - 1.);
+            let [mono_l, mono_r] = mono_balance(2. * t - 1.);
+            let fade = ((frame - first) as f64 - 1.) / (2 * half_fade - 1) as f64;
+            let angle = fade.clamp(0., 1.) * std::f64::consts::FRAC_PI_2;
+            let stereo = 0.25 * angle.cos();
+            let mono = -0.5 * angle.sin();
+            [
+                (level * (stereo * stereo_l + mono * mono_l)) as f32,
+                (level * (stereo * stereo_r + mono * mono_r)) as f32,
+            ]
+        })
+        .collect();
+    assert_audio(&render_from(&session, RATE_HZ, 0)[first..last], &expected);
+    let seek = PAGE_FRAMES + 1;
+    assert_audio(
+        &render_from(&session, RATE_HZ, seek as u64)[..last - seek],
+        &expected[seek - first..],
+    );
+}
+
+#[test]
 fn fade_single_frame_uses_zero_or_midpoint_and_zero_duration_is_a_hard_cut() {
     let dir = tempfile::tempdir().unwrap();
     let (mut session, [left, right], _) = fade_project(dir.path());
@@ -355,6 +519,184 @@ pub(crate) fn add_piano(session: &mut Session, clip: MidiClipInput) {
         }],
     );
     session.execute(Command::Midi(command)).unwrap();
+}
+
+pub(crate) fn add_unavailable_instrument(session: &mut Session) -> ChannelId {
+    let unit = PluginState::new(
+        PluginKey::AudioUnit {
+            component: AuKey::new(u32::from_be_bytes(*b"aumu"), u32::MAX, u32::MAX),
+            version: 1,
+        },
+        "Unavailable instrument",
+        Arc::from([]),
+    );
+    let clip = MidiClipInput::new(
+        "AU score",
+        0,
+        1920,
+        vec![NoteInput::new(0, 69, 0, 1440, 100)],
+        vec![CcInput::new(0, 64, 0, 127)],
+    );
+    let edit = MidiEdit::new_plugin_track(session, unit, clip);
+    session.execute(Command::Midi(edit)).unwrap();
+    session.clips().last().unwrap().channel()
+}
+
+#[test]
+fn direct_monitoring_hears_a_linear_phase_equalizer_without_latency() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = write_wav(&dir.path().join("source.wav"), RATE_HZ, 64, |_| [0; 2]);
+    let mut session = Session::empty();
+    session
+        .execute(Command::Import(ImportBatch::new(
+            session.origin(),
+            session.revision(),
+            vec![source],
+            Time::ZERO,
+            Placement::SeparateTracks,
+        )))
+        .unwrap();
+    let track = session.clips()[0].channel();
+    let insert = RoutingOp::Insert {
+        channel: track,
+        index: 0,
+        unit: BuiltInEffect::Equalizer.unit(),
+    };
+    session
+        .execute(Command::Routing(RoutingEdit::new(&session, insert)))
+        .unwrap();
+    let phase = BuiltInEffect::Equalizer.parameter(1).unwrap();
+    session
+        .execute(Command::SetEffect {
+            device: session.channel(track).unwrap().inserts()[0],
+            values: vec![(phase, 1.)],
+        })
+        .unwrap();
+    let (_, plan, _) = SessionMix::prepare(&session).unwrap();
+    let routing = &plan.mix.routing;
+
+    let live = Processing::live(RATE_HZ, 512, true);
+    for (processing, latency) in [(live, linear_latency(RATE_HZ) as u64), (live.direct(), 0)] {
+        let graph = RoutedMix::prepare(
+            routing,
+            &CurveTable::new(&routing.curves),
+            processing,
+            &Cancellation::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(graph.latency(), latency);
+    }
+}
+
+#[test]
+fn au_instrument_render_plan_keeps_device_slots_and_refreshes_editor_state() {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = add_unavailable_instrument(&mut session);
+    add_piano(
+        &mut session,
+        MidiClipInput::new(
+            "Piano",
+            0,
+            1920,
+            vec![NoteInput::new(0, 60, 0, 960, 100)],
+            vec![],
+        ),
+    );
+    let device = session.channel(track).unwrap().instrument_device().unwrap();
+    let (mut binding, plan, _) = SessionMix::prepare(&session).unwrap();
+    let routing = &plan.mix.routing;
+    assert_eq!(plan.tracks[1].kind, TrackKind::Instrument);
+    assert!(matches!(
+        plan.tracks[1].clips[0].source,
+        ClipSource::Midi(_)
+    ));
+    assert!(routing.valid(plan.tracks.len()));
+    assert!(routing.has_active_devices());
+    assert_eq!(routing.inserts().next().map(|insert| insert.device), None);
+    assert!(routing.devices().map(|insert| insert.device).eq([device]));
+    let [None, Some(slot), None] = &routing.instruments[..] else {
+        panic!("the instrument must occupy the middle source slot");
+    };
+    assert_eq!(slot.device, device);
+    assert!(!slot.bypassed);
+
+    let state: Arc<[u8]> = Arc::from([5, 3, 8]);
+    let edit = RoutingEdit::new(
+        &session,
+        RoutingOp::State {
+            channel: track,
+            device,
+            state: Arc::clone(&state),
+            own: Arc::default(),
+            version: None,
+        },
+    );
+    session.execute(Command::Routing(edit)).unwrap();
+    binding.read_values(&session);
+    let updated = &binding.mix.routing;
+    assert!(!routing.same_graph(updated));
+    assert!(!routing.editor_state_only(updated, |_, _| false));
+    assert!(routing.editor_state_only(updated, |id, unit| id == device && unit.state() == &state));
+
+    let mut moved = updated.clone();
+    moved.instruments.swap(1, 2);
+    assert!(!updated.same_graph(&moved));
+    assert!(!updated.editor_state_only(&moved, |_, _| true));
+    moved.instruments.pop();
+    assert!(!moved.valid(plan.tracks.len()));
+
+    let mut invalid = updated.clone();
+    let instrument = invalid.instruments[1].as_mut().unwrap();
+    instrument.bypassed = true;
+    assert!(!invalid.valid(plan.tracks.len()));
+    let mut invalid = updated.clone();
+    let instrument = invalid.instruments[1].take().unwrap();
+    invalid.instruments.clear();
+    invalid.sources[1].push(instrument);
+    assert!(!invalid.valid(plan.tracks.len()));
+}
+
+#[test]
+fn automation_piano_follows_equal_power_pan_and_reaches_exact_hard_pans() {
+    let mut session = Session::empty();
+    add_piano(
+        &mut session,
+        MidiClipInput::new(
+            "Sustained A4",
+            0,
+            1920,
+            vec![NoteInput::new(0, 69, 0, 1800, 127)],
+            vec![],
+        ),
+    );
+    let center = render_from(&session, RATE_HZ, 0);
+    let track = session.clips()[0].channel();
+    automation_curve(
+        &mut session,
+        Param::Pan(track),
+        (480, -100.),
+        (1440, 100.),
+        Interpolation::Linear,
+    );
+    let actual = render_from(&session, RATE_HZ, 0);
+    let left = RATE_HZ as usize / 4;
+    let right = left * 3;
+    let expected: Vec<_> = center
+        .iter()
+        .enumerate()
+        .map(|(i, sample)| {
+            let t = ((i as f64 - left as f64) / (right - left) as f64).clamp(0., 1.);
+            let dry = f64::from(sample[0]) * std::f64::consts::SQRT_2;
+            mono_balance(2. * t - 1.).map(|pan| (dry * pan) as f32)
+        })
+        .collect();
+    assert_audio(&actual, &expected);
+    assert!(actual[..left].iter().all(|frame| frame[1] == 0.));
+    assert!(actual[right..].iter().all(|frame| frame[0] == 0.));
+    assert!(actual[..left].iter().any(|frame| frame[0].abs() > 0.01));
+    assert!(actual[right..].iter().any(|frame| frame[1].abs() > 0.01));
 }
 
 #[test]
@@ -511,6 +853,147 @@ fn midi_short_loop_wraps_inside_pages_at_nonzero_start() {
             Some((start + (at - start + pcm.len()) % (end - start)) as u64)
         );
         assert_eq!(status.dropouts, 0);
+    }
+}
+
+#[test]
+fn automation_short_loop_plays_the_lead_in_once_then_repeats_the_timeline_curve() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = write_wav(&dir.path().join("loop.wav"), RATE_HZ, 2048, |_| [8192; 2]);
+    let mut session = Session::empty();
+    session.execute(Command::SetTempo(6000)).unwrap();
+    import(
+        &mut session,
+        vec![source],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let track = session.clips()[0].channel();
+    automation_curve(
+        &mut session,
+        Param::Gain(track),
+        (0, -18.),
+        (3840, 0.),
+        Interpolation::Smooth,
+    );
+    automation_curve(
+        &mut session,
+        Param::Pan(track),
+        (0, -100.),
+        (3840, 100.),
+        Interpolation::Linear,
+    );
+
+    // A beat is 480 frames at this tempo. The first pass includes a lead-in.
+    let (seek, start, end) = (917, 960, 1440);
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE_HZ).unwrap();
+    engine.set_project(&session).unwrap();
+    engine.set_loop(Some(time(start)..time(end))).unwrap();
+    engine.seek(time(seek));
+    engine.play().unwrap();
+    pump(&mut output);
+    let mut actual = [[0.; 2]; 4097];
+    output.render(actual.as_flattened_mut(), 2);
+    let frame_at = |offset| {
+        let frame = seek + offset;
+        if frame < end {
+            frame
+        } else {
+            start + (frame - end) % (end - start)
+        }
+    };
+    let expected: [_; 4097] = std::array::from_fn(|offset| {
+        let t = frame_at(offset as u64) as f64 / 1920.;
+        let level = 0.25 * amplitude(-18. + 18. * t * t * (3. - 2. * t));
+        stereo_balance(2. * t - 1.).map(|pan| (level * pan) as f32)
+    });
+    assert_audio(&actual, &expected);
+    let status = engine.poll();
+    assert_eq!(status.position_frames, Some(frame_at(actual.len() as u64)));
+    assert_eq!(status.dropouts, 0);
+}
+
+#[test]
+fn automation_arrangement_changes_and_undo_switch_gain_on_a_playing_page_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let tone = |frame: u32| 4096 + (frame % 1097) as i16;
+    let source = write_wav(&dir.path().join("swap.wav"), RATE_HZ, 2048, |frame| {
+        [tone(frame), -tone(frame)]
+    });
+    let mut session = Session::empty();
+    session.execute(Command::SetTempo(6000)).unwrap();
+    import(
+        &mut session,
+        vec![source],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let gain = Param::Gain(session.clips()[0].channel());
+    session.execute(Command::Set(gain, -12.)).unwrap();
+
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE_HZ).unwrap();
+    let (start, end, mut frame) = (960, 1440, 997);
+    let range = time(start)..time(end);
+    engine.set_project(&session).unwrap();
+    engine.set_loop(Some(range.clone())).unwrap();
+    engine.seek(time(frame));
+    engine.play().unwrap();
+    pump(&mut output);
+    let epoch = engine.poll().epoch;
+    let mut read = |engine: &mut AudioEngine, output: &mut ManualOutput, old_db, new_db| {
+        pump(output);
+        let mut actual = [[0.; 2]; PAGE_FRAMES];
+        output.render(actual.as_flattened_mut(), 2);
+        let new_gain = amplitude(new_db);
+        let new_sample = f64::from(tone(frame as u32)) / 32768. * new_gain;
+        let switched = (f64::from(actual[0][0]) - new_sample).abs() <= 1e-5;
+        let level = if switched {
+            new_gain
+        } else {
+            amplitude(old_db)
+        };
+        let expected: [_; PAGE_FRAMES] = std::array::from_fn(|_| {
+            let sample = (f64::from(tone(frame as u32)) / 32768. * level) as f32;
+            frame = if frame + 1 == end { start } else { frame + 1 };
+            [sample, -sample]
+        });
+        assert_audio(&actual, &expected);
+        let status = engine.poll();
+        assert_eq!(status.state, PlaybackState::Playing);
+        assert_eq!(status.epoch, epoch);
+        assert_eq!(status.position_frames, Some(frame));
+        assert_eq!(status.dropouts, 0);
+        switched
+    };
+    assert!(read(&mut engine, &mut output, -12., -12.));
+
+    let point = |db| AutomationPoint::new(0, db, Interpolation::Linear);
+    let mut old_db = -12.;
+    for (op, new_db) in [
+        (Some(AutomationOp::Insert(point(0.))), 0.),
+        (
+            Some(AutomationOp::Replace {
+                pulse: 0,
+                point: point(-6.),
+            }),
+            -6.,
+        ),
+        (None, 0.),
+        (None, -12.),
+    ] {
+        if let Some(op) = op {
+            edit_automation(&mut session, gain, op);
+        } else {
+            session.execute(Command::Undo).unwrap();
+        }
+        engine
+            .apply_arrangement(&session, Some(range.clone()))
+            .unwrap();
+        // The already buffered page stays old, with no ramp between gain modes at the swap.
+        assert!(!read(&mut engine, &mut output, old_db, new_db));
+        assert!((0..=PAGE_COUNT).any(|_| read(&mut engine, &mut output, old_db, new_db)));
+        assert!(read(&mut engine, &mut output, new_db, new_db));
+        old_db = new_db;
     }
 }
 
@@ -1861,6 +2344,117 @@ fn solo_union_mute_precedence_and_live_gain_use_the_actual_session_slots() {
     assert_eq!(meters.tracks()[0].peak, [0.25, 0.125]);
     assert_eq!(meters.tracks()[2].peak, [0., 0.]);
     assert_eq!(engine.poll().epoch, first.epoch);
+}
+
+#[test]
+fn automation_live_preview_locks_only_its_axis_and_preserves_mute_and_solo() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_wav(&dir.path().join("automated.wav"), RATE_HZ, 16_000, |_| {
+        [8192; 2]
+    });
+    let b = write_wav(&dir.path().join("manual.wav"), RATE_HZ, 16_000, |_| {
+        [4096, -2048]
+    });
+    for read_gain in [true, false] {
+        let mut session = Session::empty();
+        import(
+            &mut session,
+            vec![a.clone(), b.clone()],
+            Time::ZERO,
+            Placement::SeparateTracks,
+        );
+        let a = session.channels()[0].id();
+        let b = session.channels()[1].id();
+        let (locked, other, other_value, same_axis_b, b_value, low, high) = if read_gain {
+            (
+                Param::Gain(a),
+                Param::Pan(a),
+                -50.,
+                Param::Gain(b),
+                -6.,
+                -12.,
+                0.,
+            )
+        } else {
+            (
+                Param::Pan(a),
+                Param::Gain(a),
+                -6.,
+                Param::Pan(b),
+                100.,
+                -100.,
+                100.,
+            )
+        };
+        automation_curve(
+            &mut session,
+            locked,
+            (0, low),
+            (640, high),
+            Interpolation::Linear,
+        );
+        let (mut engine, mut output) = AudioEngine::with_manual_output(RATE_HZ).unwrap();
+        engine.set_project(&session).unwrap();
+        engine.play().unwrap();
+        pump(&mut output);
+        let mut frame = 0;
+        let mut check = |output: &mut ManualOutput, a_value, b_mix: [f64; 2]| {
+            pump(output);
+            let mut actual = [[0.; 2]; 512];
+            output.render(actual.as_flattened_mut(), 2);
+            // Ignore the manual 5 ms ramp, but verify the automation keeps advancing.
+            let expected: [_; 32] = std::array::from_fn(|i| {
+                let t = (frame + 480 + i) as f64 / 16_000.;
+                let mut mixed = b_mix;
+                if let Some(value) = a_value {
+                    let (db, pan) = if read_gain {
+                        (-12. + 12. * t, value)
+                    } else {
+                        (value, 2. * t - 1.)
+                    };
+                    for (sample, balance) in mixed.iter_mut().zip(stereo_balance(pan)) {
+                        *sample += 0.25 * amplitude(db) * balance;
+                    }
+                }
+                mixed.map(|sample| sample as f32)
+            });
+            assert_audio(&actual[480..], &expected);
+            frame += actual.len();
+        };
+
+        engine
+            .sync_mix(&session, Some((other, other_value)))
+            .unwrap();
+        assert!(engine.sync_mix(&session, Some((locked, 0.))).is_err());
+        let value = if read_gain { -0.5 } else { -6. };
+        let b_manual = [0.125, -0.0625];
+        check(&mut output, Some(value), b_manual);
+
+        engine
+            .sync_mix(&session, Some((same_axis_b, b_value)))
+            .unwrap();
+        let b_preview = if read_gain {
+            b_manual.map(|sample| sample * amplitude(-6.))
+        } else {
+            [0., b_manual[1]]
+        };
+        check(&mut output, Some(0.), b_preview);
+
+        session.execute(Command::Solo(a)).unwrap();
+        engine
+            .sync_mix(&session, Some((other, other_value)))
+            .unwrap();
+        check(&mut output, Some(value), [0.; 2]);
+
+        session.execute(Command::Mute(a)).unwrap();
+        engine.sync_mix(&session, None).unwrap();
+        check(&mut output, None, [0.; 2]);
+
+        session.execute(Command::Solo(a)).unwrap();
+        engine.sync_mix(&session, None).unwrap();
+        check(&mut output, None, b_manual);
+        assert_eq!(engine.poll().dropouts, 0);
+    }
 }
 
 #[test]

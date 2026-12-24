@@ -6,21 +6,25 @@ use std::{
 };
 
 use foil_ai::provider::{ConnectionId, ConnectionProfile, PublishProfiles, SettingsPublishError};
+use foil_registry::packs::Colors;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::{
     arrange::FoilApp,
     connections::{ConnectionSelector, ConnectionService},
     import::RequestFocus,
-    messages::{self, Locale, Message, output, preferences as m, project, recording},
+    messages::{self, Locale, Message, Notice, output, preferences as m, project, recording},
     theme,
 };
 
 actions!(foil, [OpenPreferences, ApplyPreferences]);
 
+mod packs;
 mod panel;
 
+pub(crate) use packs::PackProblem;
 pub(crate) use panel::{settings_choice, settings_group, settings_readout};
 
 #[cfg(test)]
@@ -34,13 +38,22 @@ pub(crate) fn bind_keys(cx: &mut App) {
     )]);
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Language {
     #[default]
     System,
     Ko,
     En,
+    #[serde(untagged)]
+    Pack(PackLanguage),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PackLanguage {
+    pack: String,
+    locale: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -52,10 +65,19 @@ enum ThemeMode {
     System,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Settings {
     language: Language,
     theme: ThemeMode,
+    /// `publisher.name/theme` for each family, or the built-in theme.
+    light: Option<String>,
+    dark: Option<String>,
+}
+
+impl Settings {
+    fn slot(&self, dark: bool) -> Option<&str> {
+        if dark { &self.dark } else { &self.light }.as_deref()
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -64,12 +86,27 @@ struct SettingsFile {
     version: u32,
     language: Language,
     theme: ThemeMode,
-    light: LightSlot,
-    dark: DarkSlot,
+    light: String,
+    dark: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     connections: Option<ConnectionSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external: Option<ExternalSettings>,
     #[serde(default, rename = "codex_executable", skip_serializing)]
     _legacy_codex_executable: Option<serde::de::IgnoredAny>,
+}
+
+/// Access for other apps on this computer. Permissions stay here rather than in projects, so
+/// opening someone else's project never brings one along.
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExternalSettings {
+    pub(crate) enabled: bool,
+    pub(crate) port: Option<u16>,
+    /// Identifies the access token in the credential store.
+    pub(crate) credential: ConnectionId,
+    /// Projects that accept edit proposals, oldest first.
+    pub(crate) projects: Vec<Uuid>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -85,27 +122,31 @@ impl Default for SettingsFile {
             version: VERSION,
             language: Language::default(),
             theme: ThemeMode::default(),
-            light: LightSlot::Light,
-            dark: DarkSlot::Dark,
+            light: LIGHT_SLOT.into(),
+            dark: DARK_SLOT.into(),
             connections: None,
+            external: None,
             _legacy_codex_executable: None,
         }
     }
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum LightSlot {
-    Light,
+impl SettingsFile {
+    fn uses_packs(&self) -> bool {
+        matches!(self.language, Language::Pack(_))
+            || self.light != LIGHT_SLOT
+            || self.dark != DARK_SLOT
+    }
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum DarkSlot {
-    Dark,
-}
+const LIGHT_SLOT: &str = "light";
+const DARK_SLOT: &str = "dark";
+const VERSION: u32 = 5;
 
-const VERSION: u32 = 3;
+/// The pack theme in a slot, or `None` for the slot's built-in theme.
+fn pack_theme(slot: &str, built_in: &str) -> Option<String> {
+    (slot != built_in).then(|| slot.to_owned())
+}
 
 #[derive(Debug)]
 enum Problem {
@@ -145,8 +186,16 @@ fn read_settings(path: &Path) -> Result<SettingsFile, Problem> {
         }
     })?;
     match wire.version {
+        1..=3 if wire.uses_packs() => Err(Problem::Invalid),
+        1..=4 if wire.external.is_some() => Err(Problem::Invalid),
         1 if wire.connections.is_none() && wire._legacy_codex_executable.is_none() => Ok(wire),
-        2 | VERSION => Ok(wire),
+        2 | 3 => Ok(wire),
+        4 | VERSION
+            if (wire.light == LIGHT_SLOT || wire.light.contains('/'))
+                && (wire.dark == DARK_SLOT || wire.dark.contains('/')) =>
+        {
+            Ok(wire)
+        }
         _ => Err(Problem::Invalid),
     }
 }
@@ -162,7 +211,17 @@ impl SettingsWriter {
         self.write(|file| {
             file.language = settings.language;
             file.theme = settings.theme;
+            file.light = settings.light.unwrap_or_else(|| LIGHT_SLOT.into());
+            file.dark = settings.dark.unwrap_or_else(|| DARK_SLOT.into());
         })
+    }
+
+    pub(crate) fn external(&self, settings: &ExternalSettings) -> Result<(), Notice> {
+        self.write(|file| file.external = Some(settings.clone()))
+            .map_err(|problem| {
+                let path = self.path.clone();
+                Notice::formatted(move |locale| problem.label(path.as_deref(), locale))
+            })
     }
 
     pub(crate) fn connections(
@@ -240,7 +299,7 @@ fn publish_settings(path: &Path, settings: &SettingsFile) -> Result<(), Problem>
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Save {
     id: u64,
     settings: Settings,
@@ -249,8 +308,10 @@ struct Save {
 #[derive(Default)]
 pub(crate) struct Preferences {
     writer: SettingsWriter,
+    packs: packs::Packs,
     connections: ConnectionService,
     connection_generation: u64,
+    external: ExternalSettings,
     system_locale: Locale,
     locale: Locale,
     appearance: WindowAppearance,
@@ -290,10 +351,13 @@ impl Preferences {
         Self {
             writer,
             connections,
+            external: file.external.unwrap_or_default(),
             system_locale: Locale::system(system_tag),
             saved: Settings {
                 language: file.language,
                 theme: file.theme,
+                light: pack_theme(&file.light, LIGHT_SLOT),
+                dark: pack_theme(&file.dark, DARK_SLOT),
             },
             problem,
             ..Self::default()
@@ -308,14 +372,17 @@ impl Preferences {
         let preferences = cx.global_mut::<Self>();
         preferences.appearance = appearance;
         preferences.locale = preferences.resolved_locale();
-        theme::change(preferences.dark(), cx);
+        let (dark, colors) = preferences.resolved_theme();
+        theme::change(dark, colors, cx);
         gpui_kit::component::set_locale(Self::locale(cx).tag());
     }
 
-    fn displayed(&self) -> Settings {
+    fn displayed(&self) -> &Settings {
+        let requested = || self.pending.as_ref().or(self.writing.as_ref());
         self.preview
-            .or_else(|| self.pending.or(self.writing).map(|save| save.settings))
-            .unwrap_or(self.saved)
+            .as_ref()
+            .or_else(|| requested().map(|save| &save.settings))
+            .unwrap_or(&self.saved)
     }
 
     pub(crate) fn locale(cx: &App) -> Locale {
@@ -323,11 +390,21 @@ impl Preferences {
     }
 
     fn resolved_locale(&self) -> Locale {
-        match self.displayed().language {
+        match &self.displayed().language {
             Language::System => self.system_locale,
             Language::Ko => Locale::Ko,
             Language::En => Locale::En,
+            Language::Pack(choice) => self
+                .packs
+                .locale(choice)
+                .unwrap_or_else(|| Locale::fallback(&choice.locale)),
         }
+    }
+
+    fn resolved_theme(&self) -> (bool, Option<Colors>) {
+        let dark = self.dark();
+        let slot = self.displayed().slot(dark);
+        (dark, slot.and_then(|id| self.packs.colors(id, dark)))
     }
 
     fn dark(&self) -> bool {
@@ -344,13 +421,13 @@ impl Preferences {
     fn sync(cx: &mut App) {
         let preferences = cx.global_mut::<Self>();
         preferences.locale = preferences.resolved_locale();
-        let dark = preferences.dark();
+        let (dark, colors) = preferences.resolved_theme();
         let language = preferences.locale.tag();
         if &*gpui_kit::component::locale() != language {
             gpui_kit::component::set_locale(language);
         }
-        if theme::dark(cx) != dark {
-            theme::change(dark, cx);
+        if theme::dark(cx) != dark || !theme::is_active(dark, colors, cx) {
+            theme::change(dark, colors, cx);
         } else {
             cx.refresh_windows();
         }
@@ -383,9 +460,10 @@ impl Preferences {
         let Some(save) = preferences.pending.take() else {
             return;
         };
-        preferences.writing = Some(save);
+        preferences.writing = Some(save.clone());
         let writer = preferences.writer.clone();
-        let result = cx.background_spawn(async move { writer.appearance(save.settings) });
+        let settings = save.settings.clone();
+        let result = cx.background_spawn(async move { writer.appearance(settings) });
         cx.spawn(async move |cx| {
             let result = result.await;
             cx.update(move |cx| {
@@ -409,6 +487,15 @@ impl Preferences {
 
     pub(crate) fn connections(cx: &App) -> ConnectionService {
         cx.global::<Self>().connections.clone()
+    }
+
+    /// As saved when the app started. The window keeps the current settings.
+    pub(crate) fn external(cx: &App) -> ExternalSettings {
+        cx.global::<Self>().external.clone()
+    }
+
+    pub(crate) fn writer(cx: &App) -> SettingsWriter {
+        cx.global::<Self>().writer.clone()
     }
 
     pub(crate) fn connection_changed(cx: &mut App) {
@@ -461,10 +548,18 @@ enum AudioTab {
     Processing,
 }
 
+enum Subpage {
+    Connections(Entity<ConnectionSelector>),
+    Extensions(packs::ExtensionsPage),
+    External,
+}
+
 pub(crate) struct SettingsWindow {
     draft: Option<Draft>,
-    connections: Option<Entity<ConnectionSelector>>,
+    subpage: Option<Subpage>,
     connections_trigger: FocusHandle,
+    extensions_trigger: FocusHandle,
+    external_trigger: FocusHandle,
     pub(crate) trap: FocusHandle,
     pub(crate) trigger: FocusHandle,
     locale: Locale,
@@ -478,8 +573,10 @@ impl SettingsWindow {
         let id = window.window_handle().window_id();
         Self {
             draft: None,
-            connections: None,
+            subpage: None,
             connections_trigger: cx.focus_handle().tab_stop(true),
+            extensions_trigger: cx.focus_handle().tab_stop(true),
+            external_trigger: cx.focus_handle().tab_stop(true),
             trap: cx.focus_handle(),
             trigger: cx.focus_handle().tab_stop(true),
             locale: Locale::get(cx),
@@ -506,15 +603,20 @@ impl SettingsWindow {
         self.draft.is_some()
     }
 
+    fn connections(&self) -> Option<&Entity<ConnectionSelector>> {
+        match &self.subpage {
+            Some(Subpage::Connections(view)) => Some(view),
+            _ => None,
+        }
+    }
+
     pub(crate) fn composing(&self, cx: &App) -> bool {
-        self.connections
-            .as_ref()
+        self.connections()
             .is_some_and(|view| view.read(cx).composing(cx))
     }
 
     pub(crate) fn typing(&self, window: &Window, cx: &App) -> bool {
-        self.connections
-            .as_ref()
+        self.connections()
             .is_some_and(|view| view.read(cx).typing(window, cx))
     }
 }
@@ -528,6 +630,7 @@ impl FoilApp {
             self.adjustments.relocalize(&self.session, cx);
             self.browser.relocalize(window, cx);
             self.mixer.relocalize(window, cx);
+            self.relocalize_change_filter(window, cx);
             self.draft.update(cx, |input, cx| {
                 input.set_placeholder(messages::DRAFT.text(cx), window, cx)
             });
@@ -588,13 +691,14 @@ impl FoilApp {
             || self.import.busy()
             || self.import.modal()
             || self.takes.link_open()
+            || self.parameter_picker_open()
             || self.replacing()
             || self.mixer.overlay_open()
             || self.adjustments.editing()
         {
             return;
         }
-        let settings = preferences.saved;
+        let settings = preferences.saved.clone();
         self.settings.draft = Some(Draft {
             settings,
             restore: RequestFocus(restore),
@@ -678,7 +782,7 @@ impl FoilApp {
         };
         let used_audio = self.audio_modal();
         self.discard_output_draft();
-        self.settings.connections = None;
+        self.settings.subpage = None;
         let preferences = cx.global_mut::<Preferences>();
         preferences.owner = None;
         if preferences.preview.take().is_some() {
@@ -728,13 +832,25 @@ impl FoilApp {
         let service = Preferences::connections(cx);
         let selector = cx.new(|cx| ConnectionSelector::new(service, cx));
         selector.update(cx, |selector, cx| selector.focus(window, cx));
-        self.settings.connections = Some(selector);
+        self.settings.subpage = Some(Subpage::Connections(selector));
         cx.notify();
     }
 
-    fn back_from_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.connections = None;
-        self.settings.connections_trigger.focus(window, cx);
+    fn open_external(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.external.opened();
+        self.settings.subpage = Some(Subpage::External);
+        self.settings.trap.focus(window, cx);
+        cx.notify();
+    }
+
+    fn back_from_subpage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let trigger = match self.settings.subpage.take() {
+            Some(Subpage::Connections(_)) => &self.settings.connections_trigger,
+            Some(Subpage::Extensions(_)) => &self.settings.extensions_trigger,
+            Some(Subpage::External) => &self.settings.external_trigger,
+            None => return,
+        };
+        trigger.focus(window, cx);
         cx.notify();
     }
 
@@ -743,14 +859,21 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if let Some(view) = self.settings.connections.clone() {
-            if !view.update(cx, |selector, cx| selector.dismiss(window, cx)) {
-                self.back_from_connections(window, cx);
+        let handled = match &mut self.settings.subpage {
+            Some(Subpage::Connections(view)) => {
+                let view = view.clone();
+                view.update(cx, |selector, cx| selector.dismiss(window, cx))
             }
-            true
+            Some(Subpage::Extensions(page)) => page.cancel(window, cx),
+            Some(Subpage::External) => false,
+            None => return self.close_preferences(window, cx),
+        };
+        if handled {
+            cx.notify();
         } else {
-            self.close_preferences(window, cx)
+            self.back_from_subpage(window, cx);
         }
+        true
     }
 
     fn preview_preferences(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Settings)) {
@@ -763,7 +886,7 @@ impl FoilApp {
             return;
         };
         change(&mut draft.settings);
-        cx.global_mut::<Preferences>().preview = Some(draft.settings);
+        cx.global_mut::<Preferences>().preview = Some(draft.settings.clone());
         Preferences::sync(cx);
         cx.notify();
     }
@@ -773,7 +896,7 @@ impl FoilApp {
     }
 
     fn submit_preferences(&mut self, close: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.connections.is_some() || self.composing(cx) {
+        if self.settings.subpage.is_some() || self.composing(cx) {
             cx.propagate();
             return;
         }
@@ -788,7 +911,7 @@ impl FoilApp {
             return;
         }
         if self.general_preferences_changed(draft, cx) {
-            let id = Preferences::request(draft.settings, cx);
+            let id = Preferences::request(draft.settings.clone(), cx);
             if let Some(draft) = &mut self.settings.draft {
                 draft.request = Some(SaveRequest { id, close });
             }
@@ -828,7 +951,7 @@ impl FoilApp {
         if preferences.owner.is_some() {
             return;
         }
-        let mut settings = preferences.displayed();
+        let mut settings = preferences.displayed().clone();
         settings.theme = if preferences.dark() {
             ThemeMode::Light
         } else {

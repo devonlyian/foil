@@ -6,13 +6,16 @@ use crate::{
     theme::{MONO, palette, unit},
 };
 use foil_project::{
-    session::{ChannelId, ClipId, Command, EditError, Param, Session},
+    session::{
+        ChannelId, ClipId, Command, DeviceId, EditError, Param, Session,
+        effects::{EffectParameter, Scale},
+    },
     time::Time,
 };
 use gpui_kit::{
-    base::{FocusTrapElement as _, Slider, SliderIndicator, SliderThumb, SliderTrack},
+    base::{ElementExt as _, FocusTrapElement as _, Slider, SliderTrack},
     component::{
-        Sizable,
+        Disableable, Sizable,
         button::{Button, ButtonVariants as _},
         input::{Escape as InputEscape, InputEvent, InputState},
         slider::{SliderEvent, SliderState, ValueMapping},
@@ -22,6 +25,7 @@ use gpui_kit::{
     *,
 };
 use std::{borrow::Cow, collections::BTreeMap};
+use uuid::Uuid;
 
 const GAIN_MARKS: [(f32, f32); 6] = [
     (-48., 0.),
@@ -74,6 +78,8 @@ pub(crate) enum Site {
     Slots,
     Transport,
     Header,
+    /// A built-in effect's window. Keep it last: it closes each parameter's range.
+    Effect,
 }
 
 impl Site {
@@ -85,6 +91,7 @@ impl Site {
             Self::Slots => "slots",
             Self::Transport => "transport",
             Self::Header => "header",
+            Self::Effect => "effect",
         }
     }
 }
@@ -109,6 +116,7 @@ impl ControlId {
                 ChannelId::Master => "master",
                 ChannelId::Track(id) => return Cow::Owned(format!("audio-{id}")),
                 ChannelId::Fx(id) => return Cow::Owned(format!("fx-{id}")),
+                ChannelId::Group(id) => return Cow::Owned(format!("group-{id}")),
             })
         }
         let site = self.1.key();
@@ -119,6 +127,12 @@ impl ControlId {
                 format!("{kind}-{site}-{}-send-pan-{}", channel(c), channel(to))
             }
             Param::Pan(c) => format!("{kind}-{site}-{}-pan", channel(c)),
+            Param::Plugin { device, address } => {
+                format!("{kind}-{site}-plugin-{device}-{address}")
+            }
+            Param::Effect { device, parameter } => {
+                format!("{kind}-{site}-effect-{device}-{}", parameter.address())
+            }
             Param::ClipGain(c) | Param::Velocity(c) => {
                 let clip = match c {
                     ClipId::Take3 => Cow::Borrowed("take3"),
@@ -161,12 +175,28 @@ fn name(session: &Session, param: Param, cx: &App) -> Option<String> {
         Param::Pan(c) => m::parameter(session.channel(c)?.name(), m::PAN.text(cx)),
         Param::ClipGain(c) => m::parameter(session.clip(c)?.name(), m::CLIP_GAIN.text(cx)),
         Param::Velocity(c) => m::parameter(session.clip(c)?.name(), m::VELOCITY.text(cx)),
+        Param::Plugin { device, .. } => m::parameter(
+            session.device_name(DeviceId::Plugin(device))?,
+            session.envelope(param)?.parameter()?.name(),
+        ),
+        Param::Effect { device, parameter } => m::parameter(
+            session.device_name(DeviceId::Plugin(device))?,
+            &crate::messages::effects::control_name(Locale::get(cx), parameter),
+        ),
     })
 }
 
 fn suffix(param: Param) -> &'static str {
     match param {
-        Param::Pan(_) | Param::SendPan(..) => "",
+        Param::Pan(_) | Param::SendPan(..) | Param::Plugin { .. } => "",
+        Param::Effect { parameter, .. } => match parameter.spec().unit {
+            "dB" => " dB",
+            "dBTP" => " dBTP",
+            "Hz" => " Hz",
+            "ms" => " ms",
+            "%" => "%",
+            _ => "",
+        },
         Param::Velocity(_) => "%",
         _ => " dB",
     }
@@ -174,9 +204,17 @@ fn suffix(param: Param) -> &'static str {
 
 fn readout_text(param: Param, value: f32, units: bool) -> String {
     match param {
-        Param::Pan(_) | Param::SendPan(..) if value < 0. => format!("L{:.0}", -value),
-        Param::Pan(_) | Param::SendPan(..) if value > 0. => format!("R{value:.0}"),
-        Param::Pan(_) | Param::SendPan(..) => "C".into(),
+        Param::Pan(_) | Param::SendPan(..) => {
+            let rounded = value.round();
+            if rounded < 0. {
+                format!("L{:.0}", -rounded)
+            } else if rounded > 0. {
+                format!("R{rounded:.0}")
+            } else {
+                "C".into()
+            }
+        }
+        Param::Effect { parameter, .. } => m::effect_value(parameter, value, units),
         _ if param.is_silent_send(value) => if units { "−∞ dB" } else { "−∞" }.into(),
         Param::Velocity(_) => format!("{value:.0}%"),
         _ => {
@@ -193,12 +231,28 @@ fn readout_text(param: Param, value: f32, units: bool) -> String {
     }
 }
 
+/// A frequency may be typed as `1200`, `1.2k` or `1.2 kHz`.
+fn frequency_text(text: &str) -> (&str, f64) {
+    let text = match text.len().checked_sub(2) {
+        Some(at) if text.as_bytes()[at..].eq_ignore_ascii_case(b"hz") => text[..at].trim_end(),
+        _ => text,
+    };
+    match text.strip_suffix(['k', 'K']) {
+        Some(thousands) => (thousands.trim_end(), 1_000.),
+        None => (text, 1.),
+    }
+}
+
 fn parse_value(param: Param, text: &str) -> Option<f32> {
     let text = text.trim();
     let (min, max) = param.bounds();
     if matches!(text, "−∞" | "-∞") && param.is_silent_send(min) {
         return Some(min);
     }
+    let (text, scale) = match param {
+        Param::Effect { parameter, .. } if parameter.spec().unit == "Hz" => frequency_text(text),
+        _ => (text, 1.),
+    };
     let value: f64 = if let Some(magnitude) = text.strip_prefix('−') {
         if magnitude.starts_with(['-', '+']) {
             return None;
@@ -207,12 +261,45 @@ fn parse_value(param: Param, text: &str) -> Option<f32> {
     } else {
         text.parse().ok()?
     };
-    ((f64::from(min)..=f64::from(max)).contains(&value)
-        && (!param.integral() || value.fract() == 0.))
-        .then_some(value as f32)
+    let value = value * scale;
+    // An effect's bounds are decimals such as 0.025 held in `f32`, a hair off the typed `f64`.
+    let in_range = match param {
+        Param::Effect { .. } => (min..=max).contains(&(value as f32)),
+        _ => (f64::from(min)..=f64::from(max)).contains(&value),
+    };
+    (in_range && (!param.integral() || value.fract() == 0.)).then(|| match param {
+        Param::Effect { parameter, .. } => parameter.quantize(value as f32),
+        _ => value as f32,
+    })
+}
+
+/// One key step of a continuous effect setting: a twelfth of an octave on a logarithmic scale
+/// (a forty-eighth with Shift), otherwise one unit (a tenth with Shift).
+fn effect_step(parameter: EffectParameter, current: f32, key: &str, fine: bool) -> Option<f32> {
+    let spec = parameter.spec();
+    let steps: f32 = match key {
+        "left" | "down" => -1.,
+        "right" | "up" => 1.,
+        "pagedown" => -10.,
+        "pageup" => 10.,
+        "home" => return Some(spec.minimum),
+        "end" => return Some(spec.maximum),
+        _ => return None,
+    };
+    let next = if spec.scale == Scale::Logarithmic {
+        current * (steps / if fine { 48. } else { 12. }).exp2()
+    } else {
+        current + steps * if fine { 0.1 } else { 1. }
+    };
+    Some(parameter.quantize(next))
 }
 
 fn keyboard_value(param: Param, current: f32, key: &str, fine: bool) -> Option<f32> {
+    if let Param::Effect { parameter, .. } = param
+        && !param.integral()
+    {
+        return effect_step(parameter, current, key, fine);
+    }
     let (min, max) = param.bounds();
     let step = if fine && !param.integral() { 0.1 } else { 1. };
     let next = match key {
@@ -235,6 +322,8 @@ fn keyboard_value(param: Param, current: f32, key: &str, fine: bool) -> Option<f
 }
 
 struct Control {
+    /// The window whose events the subscription and focus belong to.
+    window: AnyWindowHandle,
     state: Entity<SliderState>,
     _subscription: Subscription,
     focus: FocusHandle,
@@ -313,6 +402,7 @@ enum NumericTarget {
 }
 
 struct NumericEdit {
+    window: AnyWindowHandle,
     target: NumericTarget,
     restore: Option<FocusHandle>,
     invalid: bool,
@@ -326,15 +416,23 @@ pub(crate) struct Adjustments {
     pointer: Option<PointerDrag>,
     releasing: Option<ControlId>,
     live: Option<LiveValue>,
+    /// Effect settings a graph gesture is auditioning, by device.
+    previews: BTreeMap<Uuid, Vec<(EffectParameter, f32)>>,
     pub(crate) fade_drag: Option<FadeDrag>,
     input: Entity<InputState>,
+    input_window: AnyWindowHandle,
+    main_window: AnyWindowHandle,
     entry: Option<NumericEdit>,
     trap: FocusHandle,
     tempo_focus: FocusHandle,
 }
 
 impl Adjustments {
-    pub(crate) fn new(session: &Session, window: &mut Window, cx: &mut Context<FoilApp>) -> Self {
+    /// The numeric entry field reports to the window it was made in, so each window needs its own.
+    fn numeric_field(
+        window: &mut Window,
+        cx: &mut Context<FoilApp>,
+    ) -> (Entity<InputState>, Subscription) {
         let input = cx.new(|cx| InputState::new(window, cx));
         let subscription =
             cx.subscribe_in(&input, window, |app, input, event, w, cx| match event {
@@ -380,14 +478,22 @@ impl Adjustments {
                 }
                 _ => {}
             });
+        (input, subscription)
+    }
+
+    pub(crate) fn new(session: &Session, window: &mut Window, cx: &mut Context<FoilApp>) -> Self {
+        let (input, subscription) = Self::numeric_field(window, cx);
         let mut adjustments = Self {
             controls: BTreeMap::new(),
             _input_subscription: subscription,
             pointer: None,
             releasing: None,
             live: None,
+            previews: BTreeMap::new(),
             fade_drag: None,
             input,
+            input_window: window.window_handle(),
+            main_window: window.window_handle(),
             entry: None,
             trap: cx.focus_handle(),
             tempo_focus: cx.focus_handle().tab_stop(true),
@@ -411,73 +517,94 @@ impl Adjustments {
         cx: &mut Context<FoilApp>,
     ) {
         self.controls.retain(|id, _| session.value(id.0).is_some());
-        let mut add = |param: Param, sites: &[Site]| {
-            let (min, max) = param.bounds();
-            let Some(initial) = session.value(param) else {
-                return;
-            };
-            let mut caption: Option<SharedString> = None;
-            for &site in sites {
-                let id = ControlId(param, site);
-                let std::collections::btree_map::Entry::Vacant(entry) = self.controls.entry(id)
-                else {
-                    continue;
-                };
-                let caption = match &caption {
-                    Some(caption) => caption.clone(),
-                    None => {
-                        let Some(name) = name(session, param, cx) else {
-                            return;
-                        };
-                        caption.insert(name.into()).clone()
-                    }
-                };
-                let state = cx.new(|_| {
-                    let state = SliderState::new()
-                        .min(min)
-                        .max(max)
-                        .step(if param.integral() { 1. } else { 0.1 })
-                        .default_value(initial);
-                    if matches!(param, Param::Gain(_) | Param::ClipGain(_)) {
-                        state.mapping(ValueMapping::custom(ratio, gain_at))
-                    } else {
-                        state
-                    }
-                });
-                let subscription =
-                    cx.subscribe_in(&state, window, move |app, sender, event, window, cx| {
-                        if app
-                            .adjustments
-                            .controls
-                            .get(&id)
-                            .is_some_and(|control| control.state == *sender)
-                        {
-                            app.slider_event(id, event, window, cx);
-                        }
-                    });
-                entry.insert(Control {
-                    state,
-                    _subscription: subscription,
-                    focus: cx.focus_handle().tab_stop(true),
-                    name: caption,
-                    slider_id: id.id("slider"),
-                    readout_id: id.id("readout"),
-                });
-            }
-        };
+        self.previews
+            .retain(|&device, _| session.plugin_state(DeviceId::Plugin(device)).is_some());
         use Site::*;
         for c in session.channels() {
-            add(Param::Gain(c.id()), &[Strip, Inspector, Header]);
-            add(Param::Pan(c.id()), &[Strip, Inspector]);
+            self.add(
+                session,
+                Param::Gain(c.id()),
+                &[Strip, Inspector, Header],
+                window,
+                cx,
+            );
+            self.add(session, Param::Pan(c.id()), &[Strip, Inspector], window, cx);
             for &(to, _) in c.sends() {
-                add(Param::Send(c.id(), to), &[Strip, Inspector, Slots]);
+                let send = Param::Send(c.id(), to);
+                self.add(session, send, &[Strip, Inspector, Slots], window, cx);
                 if matches!(to, ChannelId::Fx(_)) {
-                    add(Param::SendPan(c.id(), to), &[Slots]);
+                    self.add(session, Param::SendPan(c.id(), to), &[Slots], window, cx);
                 }
             }
         }
         for clip in session.clips() {
-            add(clip.param(), &[Inspector, Editor]);
+            self.add(session, clip.param(), &[Inspector, Editor], window, cx);
+        }
+    }
+
+    /// Makes the controls of `param` that `sites` don't have yet.
+    fn add(
+        &mut self,
+        session: &Session,
+        param: Param,
+        sites: &[Site],
+        window: &mut Window,
+        cx: &mut Context<FoilApp>,
+    ) {
+        let (min, max) = param.bounds();
+        let Some(initial) = session.value(param) else {
+            return;
+        };
+        let mut caption: Option<SharedString> = None;
+        for &site in sites {
+            let id = ControlId(param, site);
+            let std::collections::btree_map::Entry::Vacant(entry) = self.controls.entry(id) else {
+                continue;
+            };
+            let caption = match &caption {
+                Some(caption) => caption.clone(),
+                None => {
+                    let Some(name) = name(session, param, cx) else {
+                        return;
+                    };
+                    caption.insert(name.into()).clone()
+                }
+            };
+            let state = cx.new(|_| {
+                let state = SliderState::new().min(min).max(max).default_value(initial);
+                match param {
+                    Param::Gain(_) | Param::ClipGain(_) => state
+                        .step(0.1)
+                        .mapping(ValueMapping::custom(ratio, gain_at)),
+                    // Continuous: `quantize` rounds what the pointer picks.
+                    Param::Effect { parameter, .. } => match parameter.spec().scale {
+                        Scale::Logarithmic => state.step(0.).mapping(ValueMapping::Logarithmic),
+                        Scale::Linear => state.step(0.),
+                        Scale::Stepped => state.step(1.),
+                    },
+                    _ => state.step(if param.integral() { 1. } else { 0.1 }),
+                }
+            });
+            let subscription =
+                cx.subscribe_in(&state, window, move |app, sender, event, window, cx| {
+                    if app
+                        .adjustments
+                        .controls
+                        .get(&id)
+                        .is_some_and(|control| control.state == *sender)
+                    {
+                        app.slider_event(id, event, window, cx);
+                    }
+                });
+            entry.insert(Control {
+                window: window.window_handle(),
+                state,
+                _subscription: subscription,
+                focus: cx.focus_handle().tab_stop(true),
+                name: caption,
+                slider_id: id.id("slider"),
+                readout_id: id.id("readout"),
+            });
         }
     }
 
@@ -528,7 +655,7 @@ impl Adjustments {
     fn sync_param(&self, param: Param, value: f32, window: &mut Window, cx: &mut App) {
         for (_, control) in self
             .controls
-            .range(ControlId(param, Site::Strip)..=ControlId(param, Site::Header))
+            .range(ControlId(param, Site::Strip)..=ControlId(param, Site::Effect))
         {
             Self::set_control_value(control, value, window, cx);
         }
@@ -543,7 +670,66 @@ impl FoilApp {
             .map(|live| (live.control.0, live.value))
     }
 
+    pub(crate) fn reads_automation(&self, param: Param) -> bool {
+        matches!(
+            param,
+            Param::Gain(ChannelId::Track(_))
+                | Param::Pan(ChannelId::Track(_))
+                | Param::Effect { .. }
+        ) && self
+            .session
+            .envelope(param)
+            .is_some_and(|curve| curve.enabled())
+    }
+
     pub(crate) fn value(&self, param: Param) -> Option<f32> {
+        if self.reads_automation(param) {
+            let value = self.session.effective_value(param, self.transport.beat)?;
+            // A curve passes between the values an edit can store.
+            return Some(match param {
+                Param::Effect { parameter, .. } => parameter.quantize(value),
+                _ => value,
+            });
+        }
+        self.previewed(param).or_else(|| self.manual_value(param))
+    }
+
+    fn previewed(&self, param: Param) -> Option<f32> {
+        let Param::Effect { device, parameter } = param else {
+            return None;
+        };
+        self.adjustments
+            .previews
+            .get(&device)?
+            .iter()
+            .find(|(previewed, _)| *previewed == parameter)
+            .map(|&(_, value)| value)
+    }
+
+    /// Plays and shows the values of a gesture that has not become an edit. `None` ends it.
+    pub(crate) fn audition_effect(
+        &mut self,
+        device: DeviceId,
+        values: Option<Vec<(EffectParameter, f32)>>,
+        cx: &mut Context<Self>,
+    ) {
+        let DeviceId::Plugin(uuid) = device else {
+            return;
+        };
+        self.preview_effect(device, values.as_deref(), cx);
+        match values {
+            Some(values) => {
+                self.adjustments.previews.insert(uuid, values);
+            }
+            None => {
+                if self.adjustments.previews.remove(&uuid).is_some() {
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn manual_value(&self, param: Param) -> Option<f32> {
         let committed = self.session.value(param)?;
         Some(
             self.adjustments
@@ -556,31 +742,159 @@ impl FoilApp {
 
     pub(crate) fn reconcile_adjustment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.end_adjustment_drag(window, cx);
-        if self
-            .adjustments
-            .entry
-            .as_ref()
-            .is_some_and(|entry| {
-                matches!(entry.target, NumericTarget::Parameter(control) if !self.adjustments.controls.contains_key(&control))
-                    || matches!(entry.target, NumericTarget::Fade(_, revision) if revision != self.session.revision())
-            })
-        {
-            self.adjustments.entry = None;
-            self.focus.focus(window, cx);
+        match self.adjustments.entry.as_ref().map(|entry| entry.target) {
+            Some(NumericTarget::Parameter(control)) if self.reads_automation(control.0) => {
+                self.close_numeric(window, cx);
+            }
+            Some(NumericTarget::Parameter(control))
+                if !self.adjustments.controls.contains_key(&control) =>
+            {
+                self.drop_numeric(window, cx);
+            }
+            Some(NumericTarget::Fade(_, revision)) if revision != self.session.revision() => {
+                self.drop_numeric(window, cx);
+            }
+            _ => {}
         }
     }
 
-    pub(crate) fn sync_adjustments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let adjusted_param_changed = self
+    /// Discards an entry whose target is gone. An effect window moves its own focus.
+    fn drop_numeric(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(entry) = self.adjustments.entry.take()
+            && entry.window == self.adjustments.main_window
+        {
+            focus_in(entry.window, self.focus.clone(), window, cx);
+        }
+    }
+
+    /// Keeps the effect window's controls to the global parameters and those of the selected
+    /// band. Controls made for an earlier window of the device are made again.
+    pub(crate) fn ensure_effect_controls(
+        &mut self,
+        device: DeviceId,
+        band: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let DeviceId::Plugin(uuid) = device else {
+            return;
+        };
+        let Some(effect) = self
+            .session
+            .plugin_state(device)
+            .and_then(|unit| unit.key().built_in())
+        else {
+            return;
+        };
+        let handle = window.window_handle();
+        let before = self.adjustments.controls.len();
+        let mut reopened = false;
+        self.adjustments.controls.retain(|id, control| match id {
+            ControlId(Param::Effect { device, parameter }, Site::Effect) if *device == uuid => {
+                let stale = control.window != handle;
+                reopened |= stale;
+                !stale && parameter.band().is_none_or(|b| Some(b) == band)
+            }
+            _ => true,
+        });
+        // An earlier window may have closed in the middle of a gesture.
+        if reopened {
+            self.adjustments.previews.remove(&uuid);
+        }
+        if self.adjustments.controls.len() != before {
+            let a = &self.adjustments;
+            let entry = a.entry.as_ref().and_then(|entry| match entry.target {
+                NumericTarget::Parameter(id) => Some(id),
+                _ => None,
+            });
+            let orphaned = [
+                a.pointer.as_ref().map(|drag| drag.control),
+                a.releasing,
+                a.live.as_ref().map(|live| live.control),
+                entry,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|id| !a.controls.contains_key(&id));
+            if orphaned {
+                self.reconcile_adjustment(window, cx);
+                cx.notify();
+            }
+        }
+        for parameter in effect.parameters() {
+            if parameter.spec().scale != Scale::Stepped
+                && parameter.band().is_none_or(|b| Some(b) == band)
+            {
+                let param = Param::Effect {
+                    device: uuid,
+                    parameter,
+                };
+                self.adjustments
+                    .add(&self.session, param, &[Site::Effect], window, cx);
+            }
+        }
+    }
+
+    /// Opens the numeric entry of an effect setting in `window`.
+    pub(crate) fn open_effect_value(
+        &mut self,
+        param: Param,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Param::Effect { device, parameter } = param else {
+            return;
+        };
+        let id = ControlId(param, Site::Effect);
+        if self
             .adjustments
-            .live
+            .controls
+            .get(&id)
+            .is_none_or(|control| control.window != window.window_handle())
+        {
+            self.ensure_effect_controls(DeviceId::Plugin(device), parameter.band(), window, cx);
+        }
+        if self.adjustments.controls.contains_key(&id) {
+            self.open_numeric(id, window, cx);
+        }
+    }
+
+    fn reject_automation_input(
+        &mut self,
+        param: Param,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.reads_automation(param) {
+            return false;
+        }
+        let a = &self.adjustments;
+        if a.pointer
             .as_ref()
-            .is_some_and(|live| self.session.value(live.control.0) != Some(live.original));
+            .is_some_and(|drag| drag.control.0 == param)
+            || a.releasing.is_some_and(|id| id.0 == param)
+            || a.live.as_ref().is_some_and(|live| live.control.0 == param)
+            || matches!(a.entry.as_ref().map(|entry| entry.target),
+                Some(NumericTarget::Parameter(id)) if id.0 == param)
+        {
+            self.reconcile_adjustment(window, cx);
+            cx.notify();
+        }
+        true
+    }
+
+    pub(crate) fn sync_adjustments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let adjusted_param_changed = self.adjustments.live.as_ref().is_some_and(|live| {
+            self.reads_automation(live.control.0)
+                || self.session.value(live.control.0) != Some(live.original)
+        });
         if adjusted_param_changed {
             self.end_adjustment_drag(window, cx);
         }
         for (id, control) in &self.adjustments.controls {
-            if let Some(value) = self.value(id.0) {
+            // Keep the input state on the base (or manual preview), not the
+            // playback curve, so disabling read restores the editable value.
+            if let Some(value) = self.manual_value(id.0) {
                 Adjustments::set_control_value(control, value, window, cx);
             }
         }
@@ -593,7 +907,7 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.recording_busy() {
+        if self.reject_automation_input(id.0, window, cx) || self.recording_busy() {
             return;
         }
         match event {
@@ -610,10 +924,10 @@ impl FoilApp {
                 // Base snaps from the minimum; quantize decimal dB here so returning
                 // to the original tenth really is a no-op in the project history.
                 let value = value.end();
-                let value = if id.0.integral() {
-                    value
-                } else {
-                    (value * 10.).round() / 10.
+                let value = match id.0 {
+                    Param::Effect { parameter, .. } => parameter.quantize(value),
+                    param if param.integral() => value,
+                    _ => (value * 10.).round() / 10.,
                 };
                 let Some(original) = self.session.value(id.0) else {
                     return;
@@ -682,7 +996,10 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.version_pending() || self.version_dialog_open() || self.refuse_during_recording(cx)
+        if self.reject_automation_input(id.0, window, cx)
+            || self.version_pending()
+            || self.version_dialog_open()
+            || self.refuse_during_recording(cx)
         {
             return;
         }
@@ -723,6 +1040,9 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.reject_automation_input(id.0, window, cx) {
+            return;
+        }
         let Some(pointer) = self
             .adjustments
             .pointer
@@ -763,6 +1083,7 @@ impl FoilApp {
             .pointer
             .as_ref()
             .is_some_and(|p| p.control == id)
+            || self.reject_automation_input(id.0, window, cx)
         {
             return;
         }
@@ -794,8 +1115,22 @@ impl FoilApp {
         } else {
             Axis::Horizontal
         };
-        let fraction = state.read(cx).percentage().end;
+        let automation = if self.reads_automation(param) {
+            self.session.effective_value(param, self.transport.beat)
+        } else {
+            None
+        };
         let pan = matches!(param, Param::Pan(_) | Param::SendPan(..));
+        let fraction = match automation.or_else(|| self.previewed(param)) {
+            Some(value) if pan => (value + 100.) / 200.,
+            Some(value) => match param {
+                Param::Effect { parameter, .. } => parameter
+                    .description()
+                    .map_or(0., |scale| scale.normalized(f64::from(value))),
+                _ => ratio(value),
+            },
+            None => state.read(cx).percentage().end,
+        };
         let channel_strip = matches!(site, Site::Strip | Site::Inspector);
         let console_pan = channel_strip && !vertical && matches!(param, Param::Pan(_));
         let console_fader = channel_strip && vertical && matches!(param, Param::Gain(_));
@@ -833,11 +1168,9 @@ impl FoilApp {
                     .border_color(p.gutter_edge)
             })
             .when(header_gain, |d| d.mt(unit(-2.5)).h(unit(5.)).rounded_full());
-        let thumb = SliderThumb::new(state)
-            .axis(axis)
-            // GPUI's native drag lifecycle is retained on the outer hit area;
-            // position is fed to Base after applying the product's Shift policy.
-            .disabled(true)
+        let thumb = div()
+            .id(("slider-thumb", 0_u32))
+            .test_support()
             .absolute()
             .rounded_sm()
             .bg(p.control)
@@ -846,7 +1179,7 @@ impl FoilApp {
             .flex()
             .items_center()
             .justify_center()
-            .hover(|d| d.bg(p.hover))
+            .when(automation.is_none(), |d| d.hover(|d| d.bg(p.hover)))
             .when(vertical, |d| {
                 d.w_6()
                     .h_3()
@@ -887,13 +1220,23 @@ impl FoilApp {
                     .bg(p.console_pan_marker)
             })
             .when(header_gain, |d| {
-                d.w_1()
-                    .ml(unit(-2.))
-                    .h(unit(5.))
-                    .mt(unit(-2.5))
-                    .border_0()
-                    .rounded_full()
-                    .bg(p.fader_cap)
+                d.border_0().rounded_full().when_else(
+                    automation.is_some(),
+                    |d| {
+                        d.size_3()
+                            .ml(unit(-6.))
+                            .mt(unit(-6.))
+                            .bg(p.panel)
+                            .child(automation_icon())
+                    },
+                    |d| {
+                        d.w_1()
+                            .ml(unit(-2.))
+                            .h(unit(5.))
+                            .mt(unit(-2.5))
+                            .bg(p.fader_cap)
+                    },
+                )
             })
             .when(!console_pan && !header_gain, |d| {
                 d.child(
@@ -909,57 +1252,85 @@ impl FoilApp {
                         .when(!vertical, |d| d.w(unit(1.)).h_2()),
                 )
             });
+        let indicator = div()
+            .absolute()
+            .when(vertical, |d| {
+                d.top(unit(END_INSET))
+                    .bottom(unit(END_INSET))
+                    .left_0()
+                    .right_0()
+            })
+            .when(!vertical, |d| {
+                d.left(unit(END_INSET))
+                    .right(unit(END_INSET))
+                    .top_0()
+                    .bottom_0()
+            })
+            .child(rail)
+            .when(!vertical && !console_pan, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(relative(0.5))
+                        .mt(unit(-2.))
+                        .h_1()
+                        .left(relative(bar_start))
+                        .right(relative(1. - bar_end))
+                        .bg(p.secondary)
+                        .when(header_gain, |d| {
+                            d.mt(unit(-2.5)).h(unit(5.)).rounded_full().bg(p.fader_cap)
+                        }),
+                )
+            })
+            .when(pan, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(relative(0.5))
+                        .mt(unit(-4.))
+                        .w(unit(1.))
+                        .h_2()
+                        .left(relative(0.5))
+                        .bg(p.outline),
+                )
+            })
+            .child(thumb);
+        let focus = control.focus.clone();
+        if let Some(value) = automation {
+            let help = self.automation_read_status(param, cx);
+            let label = div()
+                .id(control.slider_id.clone())
+                .test_support()
+                .role(Role::Label)
+                .aria_label(control.name.clone())
+                .aria_value(readout_text(param, value, true))
+                .aria_description(help.clone())
+                .track_focus(&focus)
+                .size_full()
+                .relative()
+                .when(console_fader, |d| d.overflow_hidden())
+                .tooltip(move |w, cx| Tooltip::new(help.clone()).build(w, cx))
+                .child(indicator);
+            return SliderFocus {
+                focus,
+                slider: label.into_any_element(),
+            }
+            .into_any_element();
+        }
         let track = SliderTrack::new(state)
             .axis(axis)
             .disabled(true)
             .relative()
             .size_full()
             .when(console_fader, |d| d.overflow_hidden())
-            .child(
-                SliderIndicator::new(state)
-                    .absolute()
-                    .when(vertical, |d| {
-                        d.top(unit(END_INSET))
-                            .bottom(unit(END_INSET))
-                            .left_0()
-                            .right_0()
-                    })
-                    .when(!vertical, |d| {
-                        d.left(unit(END_INSET))
-                            .right(unit(END_INSET))
-                            .top_0()
-                            .bottom_0()
-                    })
-                    .child(rail)
-                    .when(!vertical && !console_pan, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(relative(0.5))
-                                .mt(unit(-2.))
-                                .h_1()
-                                .left(relative(bar_start))
-                                .right(relative(1. - bar_end))
-                                .bg(p.secondary)
-                                .when(header_gain, |d| {
-                                    d.mt(unit(-2.5)).h(unit(5.)).rounded_full().bg(p.fader_cap)
-                                }),
-                        )
-                    })
-                    .when(pan, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(relative(0.5))
-                                .mt(unit(-4.))
-                                .w(unit(1.))
-                                .h_2()
-                                .left(relative(0.5))
-                                .bg(p.outline),
-                        )
-                    })
-                    .child(thumb),
-            );
+            .child(indicator.id("slider-bar").on_prepaint({
+                let state = state.clone();
+                move |bounds, _, cx| {
+                    if state.read(cx).bounds() != bounds {
+                        state.update(cx, |state, _| state.set_bounds(bounds));
+                    }
+                }
+            }));
         let body = Slider::new(state)
             .axis(axis)
             .disabled(self.recording_busy())
@@ -978,7 +1349,7 @@ impl FoilApp {
                 let keys = &event.keystroke;
                 let mut m = keys.modifiers;
                 m.shift = false;
-                if m.modified() {
+                if m.modified() || app.reject_automation_input(param, w, cx) {
                     return;
                 }
                 if let Some(next) = app
@@ -1046,6 +1417,34 @@ impl FoilApp {
     ) -> Option<Button> {
         let id = ControlId(param, site);
         let control = self.adjustments.controls.get(&id)?;
+        if self.reads_automation(param) {
+            let help = self.automation_read_status(param, cx);
+            let label = m::parameter(&control.name, &readout_text(param, value, true));
+            let units = matches!(
+                site,
+                Site::Inspector | Site::Editor | Site::Slots | Site::Effect
+            ) || site == Site::Strip && matches!(param, Param::Gain(_));
+            return Some(
+                Button::new(control.readout_id.clone())
+                    .ghost()
+                    .xsmall()
+                    .compact()
+                    .h_6()
+                    .min_w_6()
+                    .px_1()
+                    .font_family(MONO)
+                    .text_color(palette(cx).text)
+                    .disabled(true)
+                    .accessibility_label(label)
+                    .tooltip(help)
+                    .child(
+                        row()
+                            .gap(unit(2.))
+                            .child(automation_icon())
+                            .child(readout_text(param, value, units)),
+                    ),
+            );
+        }
         let label = SharedString::from(m::edit(
             crate::messages::Locale::get(cx),
             &control.name,
@@ -1059,6 +1458,18 @@ impl FoilApp {
             | Param::SendPan(track, _) => {
                 MusicChangeKey::Channel(track, ChannelProperty::Value(param))
             }
+            Param::Plugin { .. } => MusicChangeKey::Channel(
+                self.session.automation_channel(param)?,
+                ChannelProperty::Automation(param),
+            ),
+            Param::Effect { device, .. } => MusicChangeKey::Channel(
+                self.session
+                    .channels()
+                    .iter()
+                    .find(|channel| channel.inserts().contains(&DeviceId::Plugin(device)))?
+                    .id(),
+                ChannelProperty::Value(param),
+            ),
             Param::ClipGain(clip) | Param::Velocity(clip) => {
                 MusicChangeKey::Clip(clip, ClipProperty::Value(param))
             }
@@ -1072,7 +1483,10 @@ impl FoilApp {
                     readout_text(
                         param,
                         value,
-                        matches!(site, Site::Inspector | Site::Editor | Site::Slots),
+                        matches!(
+                            site,
+                            Site::Inspector | Site::Editor | Site::Slots | Site::Effect
+                        ),
                     )
                 }),
             )
@@ -1090,8 +1504,19 @@ impl FoilApp {
         )
     }
 
+    fn automation_read_status(&self, param: Param, cx: &App) -> SharedString {
+        let base = self
+            .session
+            .value(param)
+            .expect("automation has a base value");
+        m::reading_automation(Locale::get(cx), &readout_text(param, base, true)).into()
+    }
+
     fn open_numeric(&mut self, control: ControlId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.version_pending() || self.version_dialog_open() || self.refuse_during_recording(cx)
+        if self.reject_automation_input(control.0, window, cx)
+            || self.version_pending()
+            || self.version_dialog_open()
+            || self.refuse_during_recording(cx)
         {
             return;
         }
@@ -1161,7 +1586,15 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) {
         self.time.clear_drop_preview();
+        let handle = window.window_handle();
+        if self.adjustments.input_window != handle {
+            let (input, subscription) = Adjustments::numeric_field(window, cx);
+            self.adjustments.input = input;
+            self.adjustments._input_subscription = subscription;
+            self.adjustments.input_window = handle;
+        }
         self.adjustments.entry = Some(NumericEdit {
+            window: handle,
             target,
             restore: match target {
                 NumericTarget::Parameter(_) | NumericTarget::Fade(..) => window.focused(cx),
@@ -1183,15 +1616,20 @@ impl FoilApp {
         let Some(entry) = self.adjustments.entry.take() else {
             return false;
         };
-        entry
-            .restore
-            .as_ref()
-            .unwrap_or(&self.focus)
-            .focus(window, cx);
+        let fallback = (entry.window == self.adjustments.main_window).then(|| self.focus.clone());
+        if let Some(focus) = entry.restore.or(fallback) {
+            focus_in(entry.window, focus, window, cx);
+        }
         true
     }
 
     fn confirm_numeric(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(NumericTarget::Parameter(control)) =
+            self.adjustments.entry.as_ref().map(|entry| entry.target)
+            && self.reject_automation_input(control.0, window, cx)
+        {
+            return;
+        }
         let Some(entry) = &mut self.adjustments.entry else {
             return;
         };
@@ -1361,17 +1799,21 @@ impl FoilApp {
 
     pub(crate) fn numeric_overlay(
         &self,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let entry = self.adjustments.entry.as_ref()?;
+        let entry = self
+            .adjustments
+            .entry
+            .as_ref()
+            .filter(|entry| entry.window == window.window_handle())?;
         let locale = Locale::get(cx);
         let (title, help) = match entry.target {
             NumericTarget::Parameter(control) => {
                 let param = control.0;
                 let (min, max) = param.bounds();
                 (
-                    self.adjustments.controls[&control].name.clone(),
+                    self.adjustments.controls.get(&control)?.name.clone(),
                     if param.is_silent_send(min) {
                         m::allowed_send(locale, min, max, entry.invalid)
                     } else {
@@ -1484,6 +1926,23 @@ impl FoilApp {
     }
 }
 
+fn focus_in(owner: AnyWindowHandle, focus: FocusHandle, window: &mut Window, cx: &mut App) {
+    if owner == window.window_handle() {
+        focus.focus(window, cx);
+    } else {
+        cx.defer(move |cx| {
+            // A window that has closed has no focus left to restore.
+            owner
+                .update(cx, |_, window, cx| focus.focus(window, cx))
+                .ok();
+        });
+    }
+}
+
+fn automation_icon() -> impl IntoElement {
+    StudioIcon::Automation.icon().size(unit(12.))
+}
+
 #[derive(IntoElement)]
 struct SliderFocus {
     focus: FocusHandle,
@@ -1514,9 +1973,134 @@ impl RenderOnce for SliderFocus {
 mod tests {
     use super::{
         ChannelId, ClipId, ControlId, Param, PointerDrag, Site, gain_at, keyboard_value,
-        parse_value, ratio,
+        parse_value, ratio, readout_text,
     };
-    use gpui_kit::{Axis, Bounds, point, px, size};
+    use foil_project::session::effects::BuiltInEffect;
+    use gpui_kit::{AppContext as _, Axis, Bounds, point, px, size};
+
+    fn eq(address: u64) -> Param {
+        Param::Effect {
+            device: Default::default(),
+            parameter: BuiltInEffect::Equalizer.parameter(address).unwrap(),
+        }
+    }
+
+    #[test]
+    fn effect_entry_reads_kilohertz_and_rounds_like_an_edit() {
+        let (frequency, gain) = (eq(34), eq(35));
+        for text in ["1.2k", "1.2 kHz", "1200", "1200 Hz", "1.2K"] {
+            assert_eq!(parse_value(frequency, text), Some(1_200.), "{text}");
+        }
+        assert_eq!(parse_value(frequency, "1234.56"), Some(1_235.));
+        assert_eq!(parse_value(frequency, "31k"), None);
+        assert_eq!(parse_value(frequency, "k"), None);
+        assert_eq!(parse_value(gain, "−3.04"), Some(-3.));
+        assert_eq!(parse_value(gain, "1k"), None);
+    }
+
+    #[test]
+    fn effect_entry_accepts_decimal_minima() {
+        let compressor_attack = Param::Effect {
+            device: Default::default(),
+            parameter: BuiltInEffect::Compressor.parameter(2).unwrap(),
+        };
+        for (param, text, value) in [
+            (eq(36), "0.025", 0.025),
+            (eq(41), "0.1", 0.1),
+            (compressor_attack, "0.05", 0.05),
+        ] {
+            assert_eq!(parse_value(param, text), Some(value), "{text}");
+        }
+        assert_eq!(parse_value(eq(36), "0.0249"), None);
+        assert_eq!(parse_value(compressor_attack, "0.0499"), None);
+    }
+
+    #[test]
+    fn effect_keys_step_by_ratio_on_logarithmic_settings() {
+        let frequency = eq(34);
+        let octave_up = (0..12).fold(1_000., |value, _| {
+            keyboard_value(frequency, value, "right", false).unwrap()
+        });
+        assert!((octave_up - 2_000_f32).abs() <= 2., "{octave_up}");
+        assert_eq!(keyboard_value(frequency, 1_000., "left", true), Some(985.7));
+        assert_eq!(
+            keyboard_value(frequency, 30_000., "up", false),
+            Some(30_000.)
+        );
+        assert_eq!(keyboard_value(eq(35), 0., "up", false), Some(1.));
+        assert_eq!(keyboard_value(eq(35), 0., "down", true), Some(-0.1));
+    }
+
+    #[gpui_kit::test]
+    async fn an_effect_window_holds_controls_for_the_selected_band_only(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use foil_audio::{AudioEngine, AudioError};
+        use foil_project::session::{Command, DeviceId, routing::RoutingOp};
+
+        cx.update(crate::initialize).unwrap();
+        let (retry, _) = AudioEngine::with_manual_output(48_000).unwrap();
+        let (handle, view) = crate::tests::open_mode(
+            cx,
+            1280.,
+            800.,
+            crate::SessionMode::ManualAudioRecovery {
+                initial: AudioError::Plan("Test output disconnected"),
+                retry: Box::new(retry),
+            },
+        )
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |app, cx| {
+                app.execute(Command::AddAudioTrack, window, cx);
+                let channel = app.selected;
+                app.routing_edit(
+                    RoutingOp::Insert {
+                        channel,
+                        index: 0,
+                        unit: BuiltInEffect::Equalizer.unit(),
+                    },
+                    window,
+                    cx,
+                );
+                let device = app.session.channel(channel).unwrap().inserts()[0];
+                let DeviceId::Plugin(uuid) = device else {
+                    panic!("a built-in effect is a plug-in device");
+                };
+                let addresses = |app: &crate::arrange::FoilApp| {
+                    app.adjustments
+                        .controls
+                        .keys()
+                        .filter_map(|id| match id {
+                            ControlId(Param::Effect { device, parameter }, Site::Effect)
+                                if *device == uuid =>
+                            {
+                                Some(parameter.address())
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let expected = |band| {
+                    BuiltInEffect::Equalizer
+                        .parameters()
+                        .filter(|p| p.spec().automatable && p.band().is_none_or(|b| b == band))
+                        .map(|p| p.address())
+                        .collect::<Vec<_>>()
+                };
+                app.ensure_effect_controls(device, Some(0), window, cx);
+                assert_eq!(addresses(app), expected(0));
+                app.ensure_effect_controls(device, Some(1), window, cx);
+                assert_eq!(addresses(app), expected(1));
+                // A project edit made elsewhere keeps them.
+                app.execute(Command::AddAudioTrack, window, cx);
+                assert_eq!(addresses(app), expected(1));
+                app.ensure_effect_controls(device, None, window, cx);
+                assert_eq!(addresses(app), [0]);
+            });
+        })
+        .unwrap();
+    }
 
     #[gpui_kit::test]
     async fn composing_korean_does_not_dismiss_or_start_transport(
@@ -1574,6 +2158,14 @@ mod tests {
         assert!((ratio(-3.) - 0.68).abs() < 0.0001);
         assert!((gain_at(0.89) - 3.).abs() < 0.0001);
         assert_eq!(ratio(f32::NEG_INFINITY), 0.);
+    }
+
+    #[test]
+    fn automation_pan_readout_rounds_before_choosing_direction() {
+        let pan = Param::Pan(ChannelId::Track(0));
+        for (value, expected) in [(-0.5, "L1"), (-0.49, "C"), (0.49, "C"), (0.5, "R1")] {
+            assert_eq!(readout_text(pan, value, false), expected);
+        }
     }
 
     #[test]

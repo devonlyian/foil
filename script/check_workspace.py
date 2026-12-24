@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 import json
-from collections import deque
+from collections import defaultdict, deque
 from pathlib import Path
 import subprocess
 import sys
@@ -8,8 +8,20 @@ import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[1]
-REALTIME_CRATES = ("foil-dsp", "foil-audio")
-FORBIDDEN_CRATES = {"foil-gpui", "foil-ai"}
+LOWER_ROLES = ("foil-project", "foil-dsp", "foil-registry", "foil-audio", "foil-ai")
+ALLOWED_ROLES = {
+    "foil-project": (),
+    "foil-dsp": (),
+    "foil-registry": (),
+    "foil-audio": ("foil-project", "foil-dsp", "foil-registry"),
+    "foil-ai": ("foil-project", "foil-registry"),
+    "foil-gpui": LOWER_ROLES,
+    "foil-cli": LOWER_ROLES,
+}
+DEPENDENCY_TABLES = (
+    "dependencies", "build-dependencies", "dev-dependencies",
+    "build_dependencies", "dev_dependencies",
+)
 
 
 def forbidden_chains(graph, source):
@@ -17,7 +29,7 @@ def forbidden_chains(graph, source):
     pending = deque([source])
     while pending:
         package = pending.popleft()
-        if package in FORBIDDEN_CRATES:
+        if package != source and package in ALLOWED_ROLES and package not in ALLOWED_ROLES[source]:
             chain = []
             step = package
             while step is not None:
@@ -30,40 +42,102 @@ def forbidden_chains(graph, source):
                 pending.append(dependency)
 
 
+def dependency_name(alias, declaration):
+    return declaration.get("package", alias) if isinstance(declaration, dict) else alias
+
+
+def manifest_dependencies(document):
+    for table in DEPENDENCY_TABLES:
+        for alias, declaration in document.get(table, {}).items():
+            yield table, alias, declaration
+    for target, tables in document.get("target", {}).items():
+        for table in DEPENDENCY_TABLES:
+            for alias, declaration in tables.get(table, {}).items():
+                yield f"target.{target!r}.{table}", alias, declaration
+
+
 def violations(metadata):
+    with (ROOT / "Cargo.toml").open("rb") as file:
+        root = tomllib.load(file)
+    shared = root.get("workspace", {}).get("dependencies", {})
+    unused = set(shared)
+    shared_names = set()
+    for alias, declaration in shared.items():
+        name = dependency_name(alias, declaration)
+        shared_names.add(name)
+        if name == "gpui":
+            yield f"Cargo.toml: [workspace.dependencies] {alias!r} declares gpui directly. Use gpui-kit instead."
+
+    # Path overrides do not appear as local edges in the declared dependency graph.
+    overrides = {f"patch.{source!r}": entries for source, entries in root.get("patch", {}).items()}
+    overrides["replace"] = root.get("replace", {})
+    for table, entries in overrides.items():
+        for alias, declaration in entries.items():
+            if isinstance(declaration, dict) and "path" in declaration:
+                yield (
+                    f"Cargo.toml: [{table}] {alias!r} uses a local path override. "
+                    "Declare local dependencies as workspace members instead."
+                )
+
     member_ids = set(metadata["workspace_members"])
-    members = {
-        Path(package["manifest_path"]).parent.resolve(): package
-        for package in metadata["packages"]
-        if package["id"] in member_ids
-    }
-    graph = {}
-    for package in members.values():
+    members = {}
+    for package in metadata["packages"]:
+        if package["id"] in member_ids:
+            manifest = Path(package["manifest_path"]).resolve()
+            if manifest.is_relative_to(ROOT):
+                members[manifest] = package
+            else:
+                yield f"{manifest}: workspace member {package['name']!r} is outside the repository."
+
+    member_names = {manifest.parent: package["name"] for manifest, package in members.items()}
+    graph = {name: [] for name in member_names.values()}
+    users = defaultdict(set)
+    direct = []
+    for manifest, package in members.items():
         name = package["name"]
-        graph[name] = []
-        manifest = Path(package["manifest_path"])
         location = manifest.relative_to(ROOT)
         with manifest.open("rb") as file:
-            if tomllib.load(file).get("lints", {}).get("workspace") is not True:
-                yield f"{location}: add [lints] with workspace = true to inherit workspace lints."
+            document = tomllib.load(file)
+        if document.get("lints", {}).get("workspace") is not True:
+            yield f"{location}: add [lints] with workspace = true to inherit workspace lints."
+        for table, alias, declaration in manifest_dependencies(document):
+            if isinstance(declaration, dict) and declaration.get("workspace") is True:
+                unused.discard(alias)
+            else:
+                direct.append((location, table, alias, dependency_name(alias, declaration)))
+
+        # Cargo provides effective inherited features and actual package names, independent of aliases.
         non_dev_aliases = set()
         for dependency in package["dependencies"]:
             kind = dependency["kind"]
+            dep_name = dependency["name"]
+            alias = dependency["rename"] or dep_name
+            target = f" for {dependency['target']}" if dependency["target"] else ""
+            subject = f"{location}: {kind or 'normal'} dependency {alias!r}{target}"
+            users[dep_name].add(name)
+            if dep_name == "gpui":
+                yield f"{subject} depends on gpui directly. Use gpui-kit instead."
+            elif dep_name == "gpui-kit" and name != "foil-gpui":
+                yield f"{subject} depends on gpui-kit. Only foil-gpui may depend on gpui-kit."
             if kind == "dev":
                 continue
-            alias = dependency["rename"] or dependency["name"]
             non_dev_aliases.add(alias)
             if "test-support" in dependency["features"]:
-                target = f" for {dependency['target']}" if dependency["target"] else ""
                 yield (
-                    f"{location}: {kind or 'normal'} dependency {alias!r}{target} enables "
-                    "test-support. Remove the feature (including inherited workspace features) "
-                    "or make the dependency dev-only."
+                    f"{subject} enables test-support. Remove the feature "
+                    "(including inherited workspace features) or make the dependency dev-only."
                 )
-            if dependency.get("path"):
-                member = members.get(Path(dependency["path"]).resolve())
-                if member is not None:
-                    graph[name].append(member["name"])
+            if path := dependency.get("path"):
+                member_name = member_names.get(Path(path).resolve())
+                if member_name is None:
+                    yield (
+                        f"{subject} uses a local path outside the workspace: {path}. "
+                        "Use an in-repository workspace member or make the dependency dev-only."
+                    )
+                else:
+                    graph[name].append(member_name)
+            elif dep_name in ALLOWED_ROLES:
+                yield f"{subject} must refer to the workspace member {dep_name!r}, not an external package."
 
         for feature, entries in package["features"].items():
             for entry in entries:
@@ -74,13 +148,26 @@ def violations(metadata):
                         "Enable test-support only in dev-dependencies."
                     )
 
-    for name in sorted((set(REALTIME_CRATES) | FORBIDDEN_CRATES) - graph.keys()):
+    for alias in sorted(unused):
+        yield (
+            f"Cargo.toml: unused [workspace.dependencies] entry {alias!r}. "
+            "Remove it or inherit it in a workspace member."
+        )
+    shared_names.update(name for name, packages in users.items() if len(packages) > 1)
+    for location, table, alias, name in direct:
+        if name in shared_names:
+            yield (
+                f"{location}: [{table}] dependency {alias!r} must inherit {name!r} "
+                "from [workspace.dependencies] with workspace = true."
+            )
+
+    for name in sorted(ALLOWED_ROLES.keys() - graph.keys()):
         yield (
             f"Missing workspace member {name!r}. "
             "Restore it or update the dependency policy in script/check_workspace.py."
         )
 
-    for source in REALTIME_CRATES:
+    for source in ALLOWED_ROLES:
         if source in graph:
             for chain in forbidden_chains(graph, source):
                 yield f"Forbidden non-dev dependency chain: {chain}. Break this dependency path."

@@ -101,6 +101,8 @@ pub(super) trait Format: Sized + 'static {
 
     fn name(&self) -> &str;
     fn version(&self) -> &str;
+    /// Whether a sidechain can feed one of its inputs.
+    fn has_sidechain(&self) -> bool;
 
     fn activate(&mut self) -> Result<Self::Stopped, String>;
     fn deactivate(&mut self, stopped: Self::Stopped);
@@ -146,6 +148,18 @@ pub(super) struct Input<'a> {
     pub changes: &'a [Change],
     pub driven: &'a [Driven],
     pub notes: &'a [InstrumentEvent],
+    pub side: Option<&'a [Vec<f32>; 2]>,
+}
+
+/// Fills one channel of a side bus from the stereo sidechain. `channels` is the bus width, 1 or 2.
+pub(super) fn feed_side(target: &mut [f32], side: &[Vec<f32>; 2], channel: usize, channels: usize) {
+    if channels == 1 {
+        for ((sample, left), right) in target.iter_mut().zip(&side[0]).zip(&side[1]) {
+            *sample = (left + right) * 0.5;
+        }
+    } else {
+        target.copy_from_slice(&side[channel][..target.len()]);
+    }
 }
 
 type Task<F> = Box<dyn FnOnce(&mut Host<F>, &ActiveEventLoop) + Send>;
@@ -335,6 +349,8 @@ struct Chain<F: Format> {
     parameters: Vec<ParameterEvent>,
     notes: Vec<InstrumentEvent>,
     signal: [Vec<f32>; 2],
+    /// The sidechain of the first unit, if the chain is keyed.
+    side: Option<[Vec<f32>; 2]>,
     failed: Option<Failure>,
 }
 
@@ -351,9 +367,12 @@ impl<F: Format> Chain<F> {
                 preparation.config.validate().is_ok()
                     && !units.is_empty()
                     && (units.len() == 1 || !units.iter().any(|unit| unit.instrument))
+                    && !units.iter().skip(1).any(|unit| unit.sidechain)
+                    && !units.iter().any(|unit| unit.instrument && unit.sidechain)
             })
             .ok_or_else(|| Failure::request("invalid render configuration"))?;
         let instrument = units[0].instrument;
+        let keyed = units[0].sidechain;
         let mut renderers = Vec::with_capacity(units.len());
         let edits = Arc::<Edits>::default();
         let prepared = (|| {
@@ -380,7 +399,7 @@ impl<F: Format> Chain<F> {
             }
         };
         let frames = config.max_frames as usize;
-        let capacity = server::block_capacity(config.max_frames, instrument)
+        let capacity = server::block_capacity(config.max_frames, instrument, keyed)
             .max(server::parameter_capacity(renderers.len()));
         let chain = Self {
             renderers,
@@ -393,6 +412,7 @@ impl<F: Format> Chain<F> {
             parameters: Vec::new(),
             notes: Vec::with_capacity(MAX_MIDI_EVENTS),
             signal: std::array::from_fn(|_| vec![0.; frames]),
+            side: keyed.then(|| std::array::from_fn(|_| vec![0.; frames])),
             failed: None,
         };
         Ok((chain, infos))
@@ -461,7 +481,9 @@ impl<F: Format> Chain<F> {
                 .is_none_or(|previous| previous < block.sequence);
         let read = match kind {
             Kind::Midi if self.instrument => server::notes(bytes, block, &mut self.notes),
-            Kind::Pcm if !self.instrument => server::samples(bytes, block, &mut self.signal),
+            Kind::Pcm if !self.instrument => {
+                server::samples(bytes, block, &mut self.signal, self.side.as_mut())
+            }
             _ => false,
         };
         if !in_order || !read {
@@ -483,15 +505,19 @@ impl<F: Format> Chain<F> {
         if let Some(error) = self.failed.take() {
             return Err(error);
         }
-        self.renderers.iter_mut().try_for_each(|renderer| {
-            renderer.process(
-                block,
-                self.transport,
-                &self.parameters,
-                &self.notes,
-                &mut self.signal,
-            )
-        })
+        self.renderers
+            .iter_mut()
+            .enumerate()
+            .try_for_each(|(index, renderer)| {
+                renderer.process(
+                    block,
+                    self.transport,
+                    &self.parameters,
+                    &self.notes,
+                    self.side.as_ref().filter(|_| index == 0),
+                    &mut self.signal,
+                )
+            })
     }
 }
 

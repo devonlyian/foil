@@ -18,7 +18,7 @@ enum {
     ControlLimit = 64 * 1024 * 1024, StateLimit = ControlLimit / 4 * 3 - 1024, PresetStateLimit = 32 * 1024 * 1024,
     PCMHeader = 28, MIDIHeader = PCMHeader + 4, MIDIEventSize = 7, MIDIEventLimit = 4096,
     ParameterHeader = PCMHeader + 4, ParameterSize = 24, ParameterLimit = 8192,
-    FrameLimit = 65536, ProtocolVersion = 4,
+    FrameLimit = 65536, ProtocolVersion = 5,
 };
 static const uint64_t ExactFrameLimit = UINT64_C(1) << 53;
 
@@ -884,7 +884,7 @@ static FoilUnit *instantiate(id spec, NSUInteger index, FoilEvents *events, NSDi
     uint64_t version;
     if (![spec isKindOfClass:NSDictionary.class] || !read_description(spec[@"description"], &description) ||
         !uint_value(spec[@"version"], &version) || version > UINT32_MAX || ![spec[@"state"] isKindOfClass:NSString.class] ||
-        !is_value_list(spec[@"own"]) || !is_address_list(spec[@"driven"])) {
+        !is_value_list(spec[@"own"]) || !is_address_list(spec[@"driven"]) || !is_bool(spec[@"sidechain"])) {
         *error = unit_failure(@"Invalid Audio Unit description, version, or state", index);
         return nil;
     }
@@ -1479,6 +1479,7 @@ static void serve(int fd, int editor) {
                         if (error) return;
                         NSMutableDictionary *info = [timing(unit.audio) mutableCopy];
                         info[@"missing"] = [unit drive:spec[@"driven"]];
+                        info[@"sidechain"] = @NO;
                         [infos addObject:info];
                     });
                 }

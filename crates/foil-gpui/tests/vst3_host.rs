@@ -93,6 +93,7 @@ fn process(worker: &mut ChainWorker, input: &[[f32; 2]]) -> Result<Vec<[f32; 2]>
             index as u64,
             (index * BLOCK) as u64,
             input.as_flattened(),
+            None,
             output.as_flattened_mut(),
         )?;
     }
@@ -122,6 +123,7 @@ fn driven(worker: &mut ChainWorker, sequence: u64, values: &[(u32, u64, f64)]) -
             sequence,
             sequence * BLOCK as u64,
             input.as_flattened(),
+            None,
             output.as_flattened_mut(),
         )
         .unwrap();
@@ -334,6 +336,7 @@ fn a_delay_change_restarts_the_plugin_and_stops_the_old_chain() {
         1,
         BLOCK as u64,
         input[..BLOCK].as_flattened(),
+        None,
         &mut output,
     );
     let Err(Error::Unit { detail, .. }) = failed else {

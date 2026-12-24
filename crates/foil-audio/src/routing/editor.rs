@@ -79,6 +79,8 @@ pub struct EffectSlotStatus {
     pub installed_version: Option<Arc<str>>,
     /// Parameters with a curve that the loaded plug-in does not have or does not let move.
     pub missing_parameters: Arc<[u64]>,
+    /// Whether the loaded plug-in has a sidechain input.
+    pub sidechain: bool,
 }
 
 #[derive(Clone, Copy)]

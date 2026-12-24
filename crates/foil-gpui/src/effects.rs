@@ -18,6 +18,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
+pub(crate) use sidechain::Sidechain;
 use std::{cell::Cell, rc::Rc};
 
 const CONTEXT: &str = "FoilEffect";

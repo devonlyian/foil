@@ -1,5 +1,6 @@
 use super::*;
 use crate::browser::{EffectDestination, EffectDrag};
+use crate::effects::Sidechain;
 use foil_audio::{EffectFailureKind, EffectSlotState, EffectSlotStatus, plugin};
 use foil_project::session::routing::RoutingOp;
 use gpui_kit::component::menu::PopupMenu;
@@ -707,7 +708,7 @@ impl FoilApp {
             .tooltip(detail)
             .when(failed, |button| button.text_color(colors.danger))
             .when(bypassed, |button| button.text_color(colors.warn))
-            .dropdown_menu(move |mut menu, _, cx| {
+            .dropdown_menu(move |mut menu, window, cx| {
                 let Some(app) = view.upgrade() else {
                     return menu;
                 };
@@ -722,6 +723,17 @@ impl FoilApp {
                 else {
                     return menu;
                 };
+                // A built-in effect shows its sidechain in its own window. One that is connected can
+                // be disconnected even if its plug-in is bypassed or did not load.
+                let sidechain = Sidechain::new(&app.session, id, device)
+                    .filter(|_| !built_in)
+                    .filter(|sidechain| {
+                        let slot = app
+                            .audio
+                            .as_ref()
+                            .and_then(|audio| audio.plugin_slot(device));
+                        sidechain.is_connected() || slot.is_some_and(|slot| slot.sidechain)
+                    });
                 let open = view.clone();
                 menu = menu.item(
                     PopupMenuItem::new(m::OPEN_EDITOR.text(cx))
@@ -781,6 +793,13 @@ impl FoilApp {
                                 .ok();
                         },
                     ));
+                }
+                if let Some(sidechain) = sidechain {
+                    let app = view.clone();
+                    let label = m::SIDECHAIN.in_locale(locale);
+                    menu = menu.submenu(label, window, cx, move |menu, window, _| {
+                        sidechain.items(menu, &app, locale, window)
+                    });
                 }
                 let remove = view.clone();
                 menu.separator()

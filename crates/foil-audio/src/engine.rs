@@ -4333,6 +4333,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                     dropouts: 0,
                     installed_version: None,
                     missing_parameters: Arc::default(),
+                    sidechain: false,
                 };
                 if insert.bypassed {
                     fallback()

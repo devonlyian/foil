@@ -99,6 +99,7 @@ pub struct UnitSpec {
     state: Arc<[u8]>,
     own: ParameterValues,
     driven: Arc<[u64]>,
+    sidechain: bool,
 }
 
 impl UnitSpec {
@@ -108,6 +109,15 @@ impl UnitSpec {
             state,
             own: Arc::default(),
             driven: Arc::default(),
+            sidechain: false,
+        }
+    }
+
+    /// Lets the unit hear a sidechain. Only the first unit of a chain can.
+    pub fn keyed(self) -> Self {
+        Self {
+            sidechain: true,
+            ..self
         }
     }
 
@@ -126,6 +136,7 @@ impl UnitSpec {
             own: self.own.to_vec(),
         };
         let driven = self.driven.to_vec();
+        let sidechain = self.sidechain;
         Ok(match &self.key {
             PluginKey::BuiltIn(_) => return Err(NO_HOST),
             PluginKey::AudioUnit { component, version } => UnitWire::AudioUnit {
@@ -133,11 +144,13 @@ impl UnitSpec {
                 version: *version,
                 settings,
                 driven,
+                sidechain,
             },
             PluginKey::Clap { id, instrument, .. } => UnitWire::File(FileUnit::find(
                 FileFormat::Clap,
                 id.as_ref().into(),
                 *instrument,
+                sidechain,
                 settings,
                 driven,
                 cancel,
@@ -148,6 +161,7 @@ impl UnitSpec {
                 FileFormat::Vst3,
                 class.to_string(),
                 *instrument,
+                sidechain,
                 settings,
                 driven,
                 cancel,
@@ -160,6 +174,7 @@ impl From<&PluginState> for UnitSpec {
     fn from(unit: &PluginState) -> Self {
         Self {
             own: Arc::clone(unit.own()),
+            sidechain: unit.sidechain().is_some(),
             ..Self::new(unit.key().clone(), Arc::clone(unit.state()))
         }
     }
@@ -181,6 +196,7 @@ enum UnitWire {
         #[serde(flatten)]
         settings: SettingsWire,
         driven: Vec<u64>,
+        sidechain: bool,
     },
     File(FileUnit),
 }
@@ -238,6 +254,9 @@ pub struct UnitInfo {
     /// Parameters the chain was prepared to move that the plug-in does not have or not let move.
     #[serde(default)]
     pub missing: Vec<u64>,
+    /// Whether the plug-in has an input that a sidechain can feed.
+    #[serde(default)]
+    pub sidechain: bool,
 }
 
 impl UnitInfo {
@@ -424,7 +443,7 @@ fn enumerate_inner(
     op: &'static str,
     cancel: Option<&Cancellation>,
 ) -> Result<Vec<PluginInfo>, Error> {
-    let mut connection = Connection::spawn(HostKind::AudioUnit, 0, cancel, false)?;
+    let mut connection = Connection::spawn(HostKind::AudioUnit, 0, cancel, false, false)?;
     let components: Vec<ComponentWire> = connection.request(op, ())?;
     connection.close()?;
     Ok(components.into_iter().map(PluginInfo::from).collect())
@@ -464,7 +483,24 @@ fn validate_units(units: &[UnitSpec]) -> Result<bool, Error> {
             "A plug-in instrument must be prepared on its own",
         ));
     }
+    if units.iter().skip(1).any(|unit| unit.sidechain) {
+        return Err(Error::Invalid(
+            "Only the first plug-in of a chain can take a sidechain.",
+        ));
+    }
+    if instrument && units.iter().any(|unit| unit.sidechain) {
+        return Err(Error::Invalid(
+            "A plug-in instrument cannot take a sidechain.",
+        ));
+    }
     Ok(instrument)
+}
+
+fn require_sidechain(spec: &UnitSpec, info: &UnitInfo) -> Result<(), Error> {
+    if spec.sidechain && !info.sidechain {
+        return Err(Error::Invalid("This plug-in has no sidechain input."));
+    }
+    Ok(())
 }
 
 fn probe_inner(
@@ -479,10 +515,11 @@ fn probe_inner(
         units: vec![unit.wire(cancel)?],
     };
     let host = HostKind::of(&unit.key).ok_or(NO_HOST)?;
-    let mut connection = Connection::spawn(host, 0, cancel, instrument)?;
+    let mut connection = Connection::spawn(host, 0, cancel, instrument, false)?;
     let info: UnitInfo = connection.request("probe", preparation)?;
     info.validate()?;
     connection.close()?;
+    require_sidechain(unit, &info)?;
     Ok(info)
 }
 
@@ -553,7 +590,9 @@ impl ChainWorker {
                     .collect::<Result<_, _>>()?,
             };
             let host = HostKind::of(&group[0].key).ok_or(NO_HOST)?;
-            let mut connection = Connection::spawn(host, config.max_frames, cancel, instrument)?;
+            let keyed = group[0].sidechain;
+            let mut connection =
+                Connection::spawn(host, config.max_frames, cancel, instrument, keyed)?;
             let prepared: Vec<UnitInfo> = connection
                 .request("prepare", preparation)
                 .map_err(|error| error.in_chain(range.start))?;
@@ -563,6 +602,7 @@ impl ChainWorker {
             for info in &prepared {
                 info.validate()?;
             }
+            require_sidechain(&group[0], &prepared[0])?;
             infos.extend(prepared);
             editors.push(EditorSegment {
                 connection: connection
@@ -595,6 +635,13 @@ impl ChainWorker {
             generation: None,
             sequence: None,
         })
+    }
+
+    /// Whether the first unit hears a sidechain.
+    pub(crate) fn keyed(&self) -> bool {
+        self.segments
+            .first()
+            .is_some_and(|segment| segment.connection.is_keyed())
     }
 
     pub fn units(&self) -> &[UnitInfo] {
@@ -635,6 +682,7 @@ impl ChainWorker {
         sequence: u64,
         first_frame: u64,
         input: &[f32],
+        side: Option<&[f32]>,
         output: &mut [f32],
     ) -> Result<(), Error> {
         if !matches!(self.mode, WorkerMode::Effects) {
@@ -643,6 +691,11 @@ impl ChainWorker {
         let block = self.block(generation, sequence, first_frame, output.len())?;
         if input.len() != output.len() || input.iter().any(|sample| !sample.is_finite()) {
             return Err(Error::Invalid("invalid interleaved stereo plug-in block"));
+        }
+        if side.is_some_and(|side| {
+            side.len() != input.len() || side.iter().any(|sample| !sample.is_finite())
+        }) {
+            return Err(Error::Invalid("invalid plug-in sidechain block"));
         }
         let mut parameters = self.take_parameters(block)?;
         self.generation = Some(generation);
@@ -655,10 +708,12 @@ impl ChainWorker {
                 between.copy_from_slice(output);
                 between
             };
+            // A keyed unit is the first of the chain.
+            let side = side.filter(|_| index == 0);
             segment
                 .connection
                 .parameters(block, segment.units.clone(), &parameters)
-                .and_then(|()| segment.connection.pcm(block, input, output))
+                .and_then(|()| segment.connection.pcm(block, input, side, output))
                 .map_err(|error| error.in_chain(segment.units.start))?;
         }
         parameters.clear();

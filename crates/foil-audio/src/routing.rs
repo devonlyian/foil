@@ -813,7 +813,7 @@ pub(crate) struct Chain {
 enum Stage {
     /// Waits for the signal that keys the next stage.
     Align(Delay),
-    Plugins(PluginRun),
+    Plugins(PluginRun, StageKey),
     BuiltIn(Box<BuiltIn>, StageKey),
 }
 
@@ -902,13 +902,7 @@ impl Chain {
                 .checked_add(chain.latency)
                 .ok_or("Plug-in latency overflow.")?;
             let (stage, latency) = if first.unit.key().built_in().is_some() {
-                let (key, wait) = preparation.key(first, before)?;
-                if wait > 0 {
-                    let delay = Delay::new(wait, &mut preparation.delay_frames)?;
-                    chain.stages.push(Stage::Align(delay));
-                    chain.latency += wait;
-                }
-                let before = before + wait;
+                let (key, before) = chain.align(first, before, preparation)?;
                 let built_in = Box::new(BuiltIn::new(
                     first,
                     effect,
@@ -922,18 +916,24 @@ impl Chain {
                 let latency = built_in.latency();
                 (Stage::BuiltIn(built_in, key), latency)
             } else {
+                // Only the first plug-in of a run can hear a sidechain.
                 let end = inserts
                     .iter()
-                    .position(|insert| insert.unit.key().built_in().is_some())
-                    .unwrap_or(inserts.len());
+                    .skip(1)
+                    .position(|insert| {
+                        insert.unit.key().built_in().is_some()
+                            || !insert.bypassed && insert.unit.sidechain().is_some()
+                    })
+                    .map_or(inserts.len(), |index| index + 1);
                 let (external, rest) = inserts.split_at(end);
                 inserts = rest;
-                if external.iter().all(|insert| insert.bypassed) {
+                let Some(first) = external.iter().find(|insert| !insert.bypassed) else {
                     continue;
-                }
+                };
+                let (key, before) = chain.align(first, before, preparation)?;
                 let run = PluginRun::prepare(external, before, role, preparation)?;
                 let latency = run.latency;
-                (Stage::Plugins(run), latency)
+                (Stage::Plugins(run, key), latency)
             };
             chain.latency = chain
                 .latency
@@ -944,9 +944,26 @@ impl Chain {
         Ok(chain)
     }
 
+    /// Delays the chain until the signal that keys `insert` arrives, if it is later than `before`.
+    /// Returns that key and how late the input of `insert` is then.
+    fn align(
+        &mut self,
+        insert: &Insert,
+        before: usize,
+        preparation: &mut Preparation<'_>,
+    ) -> Result<(StageKey, usize), String> {
+        let (key, wait) = preparation.key(insert, before)?;
+        if wait > 0 {
+            let delay = Delay::new(wait, &mut preparation.delay_frames)?;
+            self.stages.push(Stage::Align(delay));
+            self.latency += wait;
+        }
+        Ok((key, before + wait))
+    }
+
     pub fn is_active(&self) -> bool {
         self.stages.iter().any(|stage| match stage {
-            Stage::Plugins(run) => !matches!(run.processor, Processor::Failed),
+            Stage::Plugins(run, _) => !matches!(run.processor, Processor::Failed),
             Stage::Align(_) | Stage::BuiltIn(..) => true,
         })
     }
@@ -954,7 +971,7 @@ impl Chain {
     fn reset(&mut self) {
         for stage in &mut self.stages {
             match stage {
-                Stage::Plugins(run) => run.reset(),
+                Stage::Plugins(run, _) => run.reset(),
                 Stage::BuiltIn(effect, _) => effect.reset(),
                 Stage::Align(delay) => delay.reset(),
             }
@@ -976,7 +993,10 @@ impl Chain {
         }
         for stage in &mut self.stages {
             match stage {
-                Stage::Plugins(run) => run.process(self.role, clock, block, wet.as_deref_mut())?,
+                Stage::Plugins(run, key) => {
+                    let side = key.samples(keys, block.len());
+                    run.process(self.role, clock, block, side, wet.as_deref_mut())?;
+                }
                 Stage::Align(delay) => {
                     for sample in block.iter_mut() {
                         *sample = delay.tick(*sample);
@@ -1002,7 +1022,7 @@ impl Chain {
     ) -> Result<(), RenderError> {
         debug_assert!(self.role == ChainRole::Instrument);
         match &mut self.stages[0] {
-            Stage::Plugins(run) => run.process_instrument(clock, events, block),
+            Stage::Plugins(run, _) => run.process_instrument(clock, events, block),
             _ => unreachable!("an instrument is a single plug-in"),
         }
     }
@@ -1014,7 +1034,7 @@ impl Chain {
     ) -> Result<(), RenderError> {
         debug_assert!(self.role == ChainRole::Instrument);
         match &self.stages[0] {
-            Stage::Plugins(run) => run.instrument_overflow(clock, frames),
+            Stage::Plugins(run, _) => run.instrument_overflow(clock, frames),
             _ => unreachable!("an instrument is a single plug-in"),
         }
     }
@@ -1277,6 +1297,7 @@ impl PluginRun {
         role: ChainRole,
         clock: TransportClock,
         block: &mut [[f32; 2]],
+        side: Option<&[[f32; 2]]>,
         wet: Option<&mut [bool]>,
     ) -> Result<(), RenderError> {
         match &mut self.processor {
@@ -1294,13 +1315,14 @@ impl PluginRun {
                         clock.sample,
                         clock.sample,
                         block.as_flattened(),
+                        side.map(<[_]>::as_flattened),
                         out[..block.len()].as_flattened_mut(),
                     )
                 })();
                 render.map_err(|error| self.render_error(clock, block.len(), error.to_string()))?;
                 block.copy_from_slice(&out[..block.len()]);
             }
-            Processor::Live(live) => live.process(clock, block, &mut self.dry, wet),
+            Processor::Live(live) => live.process(clock, block, side, &mut self.dry, wet),
         }
         Ok(())
     }
@@ -1626,10 +1648,13 @@ impl Graph {
 
     fn live_chains(&mut self) -> impl Iterator<Item = &mut LiveChain> {
         self.stages_mut().filter_map(|stage| match stage {
-            Stage::Plugins(PluginRun {
-                processor: Processor::Live(worker),
-                ..
-            }) => Some(worker.as_mut()),
+            Stage::Plugins(
+                PluginRun {
+                    processor: Processor::Live(worker),
+                    ..
+                },
+                _,
+            ) => Some(worker.as_mut()),
             _ => None,
         })
     }
@@ -1667,7 +1692,7 @@ impl Graph {
             .chain(std::iter::once(&self.master))
             .flat_map(|chain| &chain.stages)
             .filter_map(|stage| match stage {
-                Stage::Plugins(run) => Some(&run.statuses),
+                Stage::Plugins(run, _) => Some(&run.statuses),
                 _ => None,
             })
             .flatten()

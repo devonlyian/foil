@@ -133,6 +133,8 @@ pub(super) struct FileUnit {
     pub path: String,
     pub id: String,
     pub instrument: bool,
+    #[serde(default)]
+    pub sidechain: bool,
     #[serde(flatten)]
     pub settings: SettingsWire,
     #[serde(default)]
@@ -145,6 +147,7 @@ impl FileUnit {
         format: FileFormat,
         id: String,
         instrument: bool,
+        sidechain: bool,
         settings: SettingsWire,
         driven: Vec<u64>,
         cancel: Option<&Cancellation>,
@@ -154,6 +157,7 @@ impl FileUnit {
                 path,
                 id,
                 instrument,
+                sidechain,
                 settings,
                 driven,
             }),
@@ -395,7 +399,7 @@ fn read_bundle(
     let path = path
         .to_str()
         .ok_or(Error::Invalid("the plug-in’s path isn’t valid Unicode"))?;
-    let mut connection = Connection::spawn(format.host(), 0, cancel, false)?;
+    let mut connection = Connection::spawn(format.host(), 0, cancel, false, false)?;
     let plugins: Vec<PluginRecord> = connection.request("scan", HostScan { path: path.into() })?;
     // The answer is complete. How the plug-in unloads does not change it.
     if let Err(error) = connection.close() {

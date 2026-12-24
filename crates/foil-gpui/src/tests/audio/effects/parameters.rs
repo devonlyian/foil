@@ -248,6 +248,7 @@ async fn a_lane_survives_only_while_its_plugin_does(cx: &mut TestAppContext) {
                 dropouts: 0,
                 installed_version: None,
                 missing_parameters: Arc::from([CUTOFF]),
+                sidechain: false,
             }]);
             cx.notify();
         });

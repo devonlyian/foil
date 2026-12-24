@@ -15,7 +15,7 @@ static ALLOCATOR: foil_audio::CallbackAllocator = foil_audio::CallbackAllocator;
 
 use foil_audio::{
     AudioEngine, BufferChoice, EffectFailureKind, EffectSlotState, EngineStatus, ExportDepth,
-    ExportJob, ExportSettings, ManualOutput, MidiMessage,
+    ExportError, ExportJob, ExportSettings, ManualOutput, MidiMessage,
     plugin::{self, ChainConfig, ChainWorker, Error, InstrumentEvent, ParameterEvent, UnitSpec},
 };
 use foil_dsp::wav::{SampleFormat, WavReader, WavSpec, WavWriter};
@@ -117,10 +117,46 @@ fn process(worker: &mut ChainWorker, input: &[[f32; 2]]) -> Result<Vec<[f32; 2]>
             index as u64,
             (index * BLOCK) as u64,
             input.as_flattened(),
+            None,
             output.as_flattened_mut(),
         )?;
     }
     Ok(output)
+}
+
+fn process_keyed(
+    worker: &mut ChainWorker,
+    input: &[[f32; 2]],
+    side: Option<&[[f32; 2]]>,
+) -> Vec<[f32; 2]> {
+    let mut output = vec![[f32::NAN; 2]; input.len()];
+    for (index, (input, output)) in input
+        .chunks(BLOCK)
+        .zip(output.chunks_mut(BLOCK))
+        .enumerate()
+    {
+        let first = index * BLOCK;
+        let side = side.map(|side| side[first..first + input.len()].as_flattened());
+        worker
+            .process(
+                1,
+                index as u64,
+                first as u64,
+                input.as_flattened(),
+                side,
+                output.as_flattened_mut(),
+            )
+            .unwrap();
+    }
+    output
+}
+
+fn summed(signal: &[[f32; 2]], side: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    signal
+        .iter()
+        .zip(side)
+        .map(|([left, right], [side_left, side_right])| [left + side_left, right + side_right])
+        .collect()
 }
 
 fn scaled(signal: &[[f32; 2]], gain: f32) -> Vec<[f32; 2]> {
@@ -267,6 +303,7 @@ fn a_delay_change_restarts_the_plugin_and_stops_the_old_chain() {
         1,
         BLOCK as u64,
         input[..BLOCK].as_flattened(),
+        None,
         &mut output,
     );
     let Err(Error::Unit {
@@ -304,6 +341,64 @@ fn an_unconnected_second_input_stays_silent() {
     worker.close().unwrap();
 }
 
+#[test]
+fn a_sidechain_feeds_the_second_input() {
+    setup();
+    let mut worker = worker(&[fresh(SIDECHAIN).keyed()]);
+    assert!(worker.units()[0].sidechain);
+    let input = signal(BLOCK * 4);
+    let side = vec![[0.125, -0.25]; input.len()];
+    assert_eq!(
+        process_keyed(&mut worker, &input, Some(&side)),
+        summed(&input, &side)
+    );
+    worker.reset(1).unwrap();
+    // The last block's sidechain must not linger.
+    assert_eq!(process_keyed(&mut worker, &input, None), input);
+    worker.close().unwrap();
+}
+
+#[test]
+fn only_the_first_unit_hears_a_sidechain() {
+    setup();
+    let mut worker = worker(&[fresh(SIDECHAIN).keyed(), fresh(SIDECHAIN)]);
+    let input = signal(BLOCK * 4);
+    let side = vec![[0.125, -0.25]; input.len()];
+    assert_eq!(
+        process_keyed(&mut worker, &input, Some(&side)),
+        summed(&input, &side)
+    );
+    worker.close().unwrap();
+}
+
+#[test]
+fn a_plugin_without_a_sidechain_input_says_so() {
+    setup();
+    let refused = [
+        ChainWorker::prepare(&[fresh(GAIN).keyed()], config(false)).err(),
+        plugin::probe(&fresh(GAIN).keyed(), config(false)).err(),
+    ];
+    for error in refused {
+        assert!(
+            matches!(
+                error,
+                Some(Error::Invalid("This plug-in has no sidechain input."))
+            ),
+            "{error:?}"
+        );
+    }
+    let later = ChainWorker::prepare(&[fresh(GAIN), fresh(SIDECHAIN).keyed()], config(false)).err();
+    assert!(
+        matches!(
+            later,
+            Some(Error::Invalid(
+                "Only the first plug-in of a chain can take a sidechain."
+            ))
+        ),
+        "{later:?}"
+    );
+}
+
 /// Renders the first block of `input` with these gain values.
 fn driven(worker: &mut ChainWorker, sequence: u64, values: &[(u32, u64, f64)]) -> Vec<f32> {
     let input = [[1.; 2]; BLOCK];
@@ -319,6 +414,7 @@ fn driven(worker: &mut ChainWorker, sequence: u64, values: &[(u32, u64, f64)]) -
             sequence,
             sequence * BLOCK as u64,
             input.as_flattened(),
+            None,
             output.as_flattened_mut(),
         )
         .unwrap();
@@ -447,7 +543,7 @@ fn a_crash_stops_only_its_own_chain() {
     process(&mut lost, &input).unwrap();
     lost.kill_host_for_test().unwrap();
     let mut output = [0.; BLOCK * 2];
-    let failed = lost.process(1, 1, BLOCK as u64, input.as_flattened(), &mut output);
+    let failed = lost.process(1, 1, BLOCK as u64, input.as_flattened(), None, &mut output);
     assert!(matches!(failed, Err(Error::Crash(_))), "{failed:?}");
     assert_eq!(process(&mut kept, &input).unwrap(), input);
     kept.close().unwrap();
@@ -590,6 +686,153 @@ fn live_playback_and_export_agree_and_report_the_installed_version() {
 }
 
 /// The parameter `address` of the insert at `index`.
+/// A track playing `input` and a muted one playing `side`.
+fn keyed_tracks(
+    folder: &Path,
+    input: &[[f32; 2]],
+    side: &[[f32; 2]],
+) -> (Session, ChannelId, ChannelId) {
+    let mut session = Session::empty();
+    let track = add_wav(&mut session, &folder.join("input.wav"), input);
+    let source = add_wav(&mut session, &folder.join("side.wav"), side);
+    session.execute(Edit::Mute(source)).unwrap();
+    (session, track, source)
+}
+
+/// Lets the last insert of `track` hear `source`.
+fn connect(session: &mut Session, track: ChannelId, source: ChannelId) {
+    let device = *session.channel(track).unwrap().inserts().last().unwrap();
+    let op = RoutingOp::SetSidechain {
+        channel: track,
+        device,
+        source: Some(source),
+    };
+    session
+        .execute(Edit::Routing(RoutingEdit::new(session, op)))
+        .unwrap();
+}
+
+fn sidechain_unit() -> PluginState {
+    PluginState::new(key(SIDECHAIN, "1.2.3"), "Sidechain", Arc::from([]))
+}
+
+#[test]
+fn a_muted_source_still_keys_live_and_in_export() {
+    setup();
+    let folder = tempfile::tempdir().unwrap();
+    let input = signal(24_000);
+    let side = vec![[0.125, -0.25]; input.len()];
+    let (mut session, track, source) = keyed_tracks(folder.path(), &input, &side);
+    insert(&mut session, track, sidechain_unit());
+    connect(&mut session, track, source);
+    let expected = summed(&input, &side);
+    assert_eq!(export(&session, &folder.path().join("mix.wav")), expected);
+    let (live, status) = play_live(&session, input.len());
+    assert_eq!(live, expected);
+    assert!(status.effect_slots[0].sidechain);
+
+    // One that is not connected hears silence, but says what it could do.
+    insert(&mut session, track, sidechain_unit());
+    let (live, status) = play_live(&session, input.len());
+    assert_eq!(live, expected);
+    assert_eq!(status.effect_slots.len(), 2);
+    assert!(status.effect_slots.iter().all(|slot| slot.sidechain));
+}
+
+#[test]
+fn a_sidechain_stays_aligned_across_latency() {
+    setup();
+    let folder = tempfile::tempdir().unwrap();
+    let impulse = |level: f32| {
+        let mut frames = vec![[0.; 2]; 4_800];
+        frames[1_000] = [level; 2];
+        frames
+    };
+    let late = PluginState::new(key(GAIN, "1.2.3"), "Gain", gain_state(1., 480.));
+    for late_source in [false, true] {
+        let (mut session, track, source) =
+            keyed_tracks(folder.path(), &impulse(0.25), &impulse(0.5));
+        let channel = if late_source { source } else { track };
+        insert(&mut session, channel, late.clone());
+        insert(&mut session, track, sidechain_unit());
+        connect(&mut session, track, source);
+        let expected = impulse(0.75);
+        let path = folder.path().join(format!("late-source-{late_source}.wav"));
+        assert_eq!(export(&session, &path), expected, "{late_source}: export");
+        let (live, _) = play_live(&session, expected.len());
+        assert_eq!(live, expected, "{late_source}: live");
+    }
+}
+
+#[test]
+fn connecting_a_sidechain_while_stopped_rebuilds_the_chain() {
+    setup();
+    let folder = tempfile::tempdir().unwrap();
+    let input = signal(4_096);
+    let side = vec![[0.125, -0.25]; input.len()];
+    let (mut session, track, source) = keyed_tracks(folder.path(), &input, &side);
+    insert(&mut session, track, sidechain_unit());
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE).unwrap();
+    engine.set_project(&session).unwrap();
+    engine.play().unwrap();
+    while output.pump() {}
+    let mut heard = vec![[0.; 2]; 1_024];
+    render(&mut output, &mut heard);
+    engine.stop();
+    render(&mut output, &mut heard);
+
+    connect(&mut session, track, source);
+    engine.set_project(&session).unwrap();
+    engine.seek(Time::ZERO);
+    engine.play().unwrap();
+    while output.pump() {}
+    let latency = engine.poll().effects_latency_frames as usize;
+    let mut heard = vec![[0.; 2]; latency + input.len()];
+    render(&mut output, &mut heard);
+    assert_eq!(heard[latency..], summed(&input, &side));
+}
+
+#[test]
+fn a_missing_sidechain_input_bypasses_only_that_insert() {
+    setup();
+    let folder = tempfile::tempdir().unwrap();
+    let input = signal(4_096);
+    let side = vec![[0.125, -0.25]; input.len()];
+    let (mut session, track, source) = keyed_tracks(folder.path(), &input, &side);
+    for state in [gain_state(0.5, 0.), Arc::from([])] {
+        let unit = PluginState::new(key(GAIN, "1.2.3"), "Gain", state);
+        insert(&mut session, track, unit);
+    }
+    connect(&mut session, track, source);
+    const REASON: &str = "This plug-in has no sidechain input.";
+
+    let (live, status) = play_live(&session, input.len());
+    assert_eq!(live, scaled(&input, 0.5));
+    let keyed = *session.channel(track).unwrap().inserts().last().unwrap();
+    let slot = |device| {
+        status
+            .effect_slots
+            .iter()
+            .find(|slot| slot.device == device)
+    };
+    let slot = slot(keyed).unwrap();
+    assert_eq!(slot.state, EffectSlotState::AutoBypassed);
+    assert_eq!(slot.failure, Some(EffectFailureKind::Render));
+    assert_eq!(slot.reason.as_deref(), Some(REASON));
+
+    let settings = ExportSettings {
+        range: None,
+        rate_hz: RATE,
+        depth: ExportDepth::Float32,
+    };
+    let job = ExportJob::prepare(&session, &settings).unwrap();
+    let failed = job.start(&folder.path().join("failed.wav"), None).err();
+    assert!(
+        matches!(&failed, Some(ExportError::Effects(message)) if message.contains(REASON)),
+        "{failed:?}"
+    );
+}
+
 fn parameter(session: &Session, track: ChannelId, index: usize, address: u64) -> Param {
     let device = session
         .channel(track)
@@ -1329,6 +1572,7 @@ fn round_trip_time() {
                     block,
                     block * FRAMES as u64,
                     input.as_flattened(),
+                    None,
                     &mut output,
                 )
                 .unwrap();

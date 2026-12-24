@@ -123,6 +123,11 @@ pub(super) const fn pcm_len(frames: u32) -> usize {
     PCM_HEADER + frames as usize * 8
 }
 
+/// A keyed block carries the stereo sidechain after the main audio.
+pub(super) const fn input_len(frames: u32, sidechain: bool) -> usize {
+    PCM_HEADER + frames as usize * if sidechain { 16 } else { 8 }
+}
+
 const fn midi_len(events: usize) -> usize {
     MIDI_HEADER + events * MIDI_EVENT_BYTES
 }
@@ -142,6 +147,18 @@ pub(super) fn write_pcm(bytes: &mut [u8], block: Block, input: &[f32]) {
         .iter_mut()
         .zip(input)
     {
+        *chunk = sample.to_le_bytes();
+    }
+}
+
+/// Writes what follows the main audio of a keyed block. Without a `side` it is silent.
+pub(super) fn write_side(bytes: &mut [u8], side: Option<&[f32]>) {
+    let Some(side) = side else {
+        // The buffer still holds the last block.
+        bytes.fill(0);
+        return;
+    };
+    for (chunk, sample) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(side) {
         *chunk = sample.to_le_bytes();
     }
 }
@@ -455,8 +472,8 @@ pub(super) mod server {
         send(stream, Kind::Control, &bytes.0)
     }
 
-    pub fn block_capacity(max_frames: u32, notes: bool) -> usize {
-        pcm_len(max_frames).max(if notes { MAX_MIDI_BYTES } else { 0 })
+    pub fn block_capacity(max_frames: u32, notes: bool, sidechain: bool) -> usize {
+        input_len(max_frames, sidechain).max(if notes { MAX_MIDI_BYTES } else { 0 })
     }
 
     pub fn block(bytes: &[u8]) -> Option<Block> {
@@ -469,13 +486,25 @@ pub(super) mod server {
         })
     }
 
-    /// Splits interleaved stereo into its channels.
-    pub fn samples(bytes: &[u8], block: Block, channels: &mut [Vec<f32>; 2]) -> bool {
-        if bytes.len() != pcm_len(block.frames) || channels[0].len() < block.frames as usize {
+    /// Splits the main audio, and the sidechain of a keyed block, into their channels.
+    pub fn samples(
+        bytes: &[u8],
+        block: Block,
+        channels: &mut [Vec<f32>; 2],
+        side: Option<&mut [Vec<f32>; 2]>,
+    ) -> bool {
+        if bytes.len() != input_len(block.frames, side.is_some())
+            || channels[0].len() < block.frames as usize
+        {
             return false;
         }
-        let [left, right] = channels;
-        let frames = bytes[PCM_HEADER..].as_chunks::<8>().0;
+        let (main, keyed) = bytes[PCM_HEADER..].split_at(block.frames as usize * 8);
+        split(main, channels) && side.is_none_or(|side| split(keyed, side))
+    }
+
+    /// Splits interleaved stereo into its channels.
+    fn split(bytes: &[u8], [left, right]: &mut [Vec<f32>; 2]) -> bool {
+        let frames = bytes.as_chunks::<8>().0;
         for ((&[a, b, c, d, e, f, g, h], left), right) in frames.iter().zip(left).zip(right) {
             *left = f32::from_le_bytes([a, b, c, d]);
             *right = f32::from_le_bytes([e, f, g, h]);
@@ -638,6 +667,35 @@ mod tests {
                 0, 0, 0, 0, 0xb3, 64, 127, 255, 0, 0, 0, 0x83, 60, 0, 255, 0, 0, 0, 0x93, 60, 100,
             ]
         );
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn a_keyed_block_carries_the_side_after_the_main_audio() {
+        let block = Block {
+            generation: 9,
+            sequence: 3,
+            first_frame: 128,
+            frames: 2,
+        };
+        let mut bytes = [0xff; input_len(2, true)];
+        assert_eq!(bytes.len(), 60);
+        write_pcm(&mut bytes[..pcm_len(2)], block, &[1., 2., 3., 4.]);
+        write_side(&mut bytes[pcm_len(2)..], Some(&[5., 6., 7., 8.]));
+        let mut main = std::array::from_fn(|_| vec![0.; 2]);
+        let mut side = std::array::from_fn(|_| vec![0.; 2]);
+        assert!(server::samples(&bytes, block, &mut main, Some(&mut side)));
+        assert_eq!(main, [vec![1., 3.], vec![2., 4.]]);
+        assert_eq!(side, [vec![5., 7.], vec![6., 8.]]);
+
+        write_side(&mut bytes[pcm_len(2)..], None);
+        assert!(server::samples(&bytes, block, &mut main, Some(&mut side)));
+        assert_eq!(side, [[0.; 2].to_vec(), [0.; 2].to_vec()]);
+
+        let plain = &bytes[..pcm_len(2)];
+        assert_eq!(plain.len(), 44);
+        assert!(!server::samples(plain, block, &mut main, Some(&mut side)));
+        assert!(!server::samples(&bytes, block, &mut main, None));
     }
 
     #[cfg(any(target_os = "macos", windows))]

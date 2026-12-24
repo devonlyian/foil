@@ -506,6 +506,7 @@ impl FoilApp {
             },
             checkpoint,
             summary.into(),
+            None,
         );
         let changes = review.count();
         self.assistant.review = Some(review);

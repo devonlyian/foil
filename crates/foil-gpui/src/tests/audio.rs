@@ -286,7 +286,7 @@ fn zoom_out_from_start(w: &mut Window, cx: &mut App, view: &Entity<FoilApp>, las
     }
 }
 
-fn tab_to(w: &mut Window, cx: &mut App, id: &str) {
+pub(crate) fn tab_to(w: &mut Window, cx: &mut App, id: &str) {
     let id = SharedString::from(id.to_owned());
     for _ in 0..80 {
         if w.find(id.clone()).focused() == Some(true) {

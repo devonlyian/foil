@@ -39,6 +39,7 @@ You can write and record a song, branch it into alternative versions, ask an AI 
 - Shift-click **S** to make a channel solo safe: it stays open while others are soloed. FX returns start that way.
 - Let another channel trigger the compressor, the gate, the EQ’s dynamic bands or an external effect that has a sidechain input. A muted track still triggers it.
 - Playback and export line up channels delayed by effects and plug-ins.
+- **Analysis:** measure the whole song or the loop in one pass, for the mix and every channel you hear. It shows loudness, true peak, dynamics, stereo width and frequency balance, and takes you to the loudest passage or to a peak.
 
 ### Versions and comparison
 
@@ -70,7 +71,7 @@ Each milestone builds on the previous one. The [product requirements](docs/prd.m
 |---|---|---|
 | **M1 · First public release** | Arrange and piano roll, built-in instrument, audio import, recording and playback, basic mixer, AI chat with MIDI tools, checkpoints and branches, range A/B comparison, WAV export, Korean/English and themes | Features in place. Remaining: verification on Windows and real audio/MIDI hardware, signed builds. |
 | **M2 · Arrangement and recording** | Automation, a multibranch version tree, Music Diff, partial apply and restore, three-way merge, external MCP, plug-in hosting (CLAP, VST3, AU) in floating windows, installable language and theme packs | In progress. Done: multitrack recording, takes and comping, automation of volume, pan and plug-in parameters, CLAP, VST3 and AU hosting, the version tree, comparison, partial restore and merging, language and theme packs, external MCP. Remaining: verification of plug-ins on Windows. |
-| **M3 · Mixing and mastering** | Buses, sidechains, latency compensation, plug-in state comparison, measurement-based AI mixing, reference tracks, a mastering chain, stems, Freeze, isolated plug-in processing, extensions with commands and panels | In progress. Done: group buses, sidechains, latency compensation, plug-in state comparison, plug-ins in separate processes, built-in EQ, compressor, gate, de-esser, limiter, reverb and delay. Remaining: AI mixing, reference tracks, a mastering chain, stems, Freeze, extensions with commands and panels. |
+| **M3 · Mixing and mastering** | Buses, sidechains, latency compensation, plug-in state comparison, measurement-based AI mixing, reference tracks, a mastering chain, stems, Freeze, isolated plug-in processing, extensions with commands and panels | In progress. Done: group buses, sidechains, latency compensation, plug-in state comparison, plug-ins in separate processes, built-in EQ, compressor, gate, de-esser, limiter, reverb and delay, stems, mix analysis. Remaining: AI mixing, reference tracks, a mastering chain, Freeze, extensions with commands and panels. |
 | **M4 · Live and stable release** | Live sets with pinned arrangements, backing tracks and beat grids, low-latency chains, scenes, separate monitor and broadcast outputs, ASIO/WASAPI/CoreAudio verification, signed installers, published extension packages | Planned |
 
 ## License

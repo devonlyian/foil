@@ -7,14 +7,15 @@ use std::{
 use foil_audio::{AudioEngine, BufferChoice, ManualOutput, PlaybackState};
 use foil_project::session::{ChannelId, Command, Material, Param};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, ElementInputHandler, Entity, ExternalPaths, FileDropEvent,
-    MouseButton, Pixels, PlatformInput, Point, ScrollDelta, SharedString, TestAppContext,
-    VisualTestContext, Window, point, px, size,
+    AnyWindowHandle, App, AppContext, ElementId, ElementInputHandler, Entity, ExternalPaths,
+    FileDropEvent, MouseButton, Pixels, PlatformInput, Point, ScrollDelta, SharedString,
+    TestAppContext, VisualTestContext, Window, point, px, size,
     test::{TestAppContextExt, TestEventExt, TestInput, TestQueryExt, TestWindowExt},
 };
 
 use super::{FoilApp, SessionMode, open_mode, responsive::choose_view};
 
+mod analysis;
 mod browser;
 mod comparison;
 mod document;
@@ -153,6 +154,46 @@ fn act<T>(
         action(window, cx)
     })
     .unwrap()
+}
+
+fn set_locale(cx: &mut TestAppContext, system_tag: &'static str) {
+    cx.update(|cx| {
+        cx.set_global(crate::preferences::Preferences::load(
+            None,
+            Some(system_tag),
+        ));
+    });
+}
+
+fn label(w: &Window, id: &str) -> String {
+    w.find(SharedString::from(id.to_owned()))
+        .label()
+        .unwrap()
+        .to_owned()
+}
+
+fn choose(cx: &mut TestAppContext, h: AnyWindowHandle, id: &str, item: &str) {
+    act(cx, h, |w, cx| {
+        w.click(SharedString::from(id.to_owned()), cx);
+        let mut menu = w.within("popup-menu");
+        let item = menu.find_by_label(item);
+        menu.click(item.path().last().unwrap().clone(), cx);
+    });
+}
+
+fn assert_inside(w: &Window, id: impl Into<ElementId>) {
+    let id = id.into();
+    let size = w.viewport_size();
+    let control = w.find(id.clone());
+    let bounds = control.bounds();
+    assert!(control.visible(), "{id} is not visible");
+    assert!(
+        bounds.left() >= px(0.)
+            && bounds.right() <= size.width
+            && bounds.top() >= px(0.)
+            && bounds.bottom() <= size.height,
+        "{id} is outside the window: {bounds:?}"
+    );
 }
 
 fn show_browser(window: &mut Window, cx: &mut App) {

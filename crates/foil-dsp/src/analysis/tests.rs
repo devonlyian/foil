@@ -4,26 +4,26 @@ use ebur128::{EbuR128, Mode};
 
 use super::*;
 
-const RATE_HZ: u32 = 48_000;
+pub(crate) const RATE_HZ: u32 = 48_000;
 
-fn frames(seconds: f64) -> usize {
+pub(crate) fn frames(seconds: f64) -> usize {
     (seconds * f64::from(RATE_HZ)).round() as usize
 }
 
-fn seconds(frame: u64) -> f64 {
+pub(crate) fn seconds(frame: u64) -> f64 {
     frame as f64 / f64::from(RATE_HZ)
 }
 
-fn amplitude(db: f64) -> f64 {
+pub(crate) fn amplitude(db: f64) -> f64 {
     10_f64.powf(db / 20.)
 }
 
-fn sine(hz: f64, frame: usize) -> f64 {
+pub(crate) fn sine(hz: f64, frame: usize) -> f64 {
     (TAU * hz * frame as f64 / f64::from(RATE_HZ)).sin()
 }
 
 /// `signal` of the frame index for `length` seconds.
-fn stereo(length: f64, signal: impl Fn(usize) -> [f64; 2]) -> Vec<[f32; 2]> {
+pub(crate) fn stereo(length: f64, signal: impl Fn(usize) -> [f64; 2]) -> Vec<[f32; 2]> {
     (0..frames(length))
         .map(|frame| signal(frame).map(|sample| sample as f32))
         .collect()
@@ -46,7 +46,7 @@ fn measure(samples: &[[f32; 2]]) -> MixMeasurement {
 }
 
 /// Deterministic white noise in -1..1.
-fn noise(state: &mut u64) -> f64 {
+pub(crate) fn noise(state: &mut u64) -> f64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
     *state ^= *state << 17;

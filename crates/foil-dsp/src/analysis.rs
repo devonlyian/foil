@@ -1,7 +1,5 @@
 //! Offline measurement of a stereo signal: loudness, peaks, stereo image and spectral balance.
 
-use std::ops::Range;
-
 use crate::{
     loudness::{LoudnessError, LoudnessMeter},
     spectrum::PowerSpectrum,
@@ -14,6 +12,11 @@ pub const WINDOW_STEPS: usize = 30;
 pub const OCTAVES_HZ: [f32; 10] = [
     31.25, 62.5, 125., 250., 500., 1_000., 2_000., 4_000., 8_000., 16_000.,
 ];
+
+/// Third octaves, three for each of [`OCTAVES_HZ`].
+pub const BANDS: usize = 3 * OCTAVES_HZ.len();
+/// The power in each band of one window of the spectrum, left and right.
+pub type BandPower = [[f32; BANDS]; 2];
 
 /// A channel below this mean square has no correlation: -120 dBFS.
 const SILENT_POWER: f64 = 1e-12;
@@ -103,7 +106,10 @@ pub struct MixMeter {
     /// Less than one window of the spectrum.
     window: Vec<[f32; 2]>,
     windows: u64,
-    octave_bins: [Range<usize>; OCTAVES_HZ.len()],
+    /// The first bin of each band, and the end of the last.
+    band_edges: [usize; BANDS + 1],
+    /// Of the windows since [`Self::take_bands`].
+    bands: Vec<BandPower>,
     octave_power: [f64; OCTAVES_HZ.len()],
 }
 
@@ -112,10 +118,6 @@ impl MixMeter {
         let loudness = LoudnessMeter::new(rate_hz)?;
         let spectrum = PowerSpectrum::new(rate_hz);
         let len = spectrum.window_frames();
-        let bin = |hz: f64| {
-            let bin = (hz * len as f64 / f64::from(rate_hz)).ceil() as usize;
-            bin.min(len / 2 + 1)
-        };
         Ok(Self {
             loudness,
             step_frames: (rate_hz / STEPS_PER_SECOND) as usize,
@@ -125,10 +127,12 @@ impl MixMeter {
             window: Vec::with_capacity(len),
             spectrum,
             windows: 0,
-            octave_bins: OCTAVES_HZ.map(|hz| {
-                let hz = f64::from(hz);
-                bin(hz * 0.5_f64.sqrt())..bin(hz * 2_f64.sqrt())
+            band_edges: std::array::from_fn(|edge| {
+                let hz = f64::from(OCTAVES_HZ[0]) * (edge as f64 / 3. - 0.5).exp2();
+                let bin = (hz * len as f64 / f64::from(rate_hz)).ceil() as usize;
+                bin.min(len / 2 + 1)
             }),
+            bands: Vec::new(),
             octave_power: [0.; OCTAVES_HZ.len()],
         })
     }
@@ -174,14 +178,29 @@ impl MixMeter {
     }
 
     fn measure_octaves(&mut self) {
-        let power = self.spectrum.measure(&self.window);
-        for (sum, bins) in self.octave_power.iter_mut().zip(&self.octave_bins) {
-            *sum += power[bins.clone()]
-                .iter()
-                .map(|&bin| f64::from(bin))
-                .sum::<f64>();
+        let mut bins = self
+            .spectrum
+            .measure_sides(&self.window)
+            .skip(self.band_edges[0]);
+        let mut bands: BandPower = [[0.; BANDS]; 2];
+        for (band, edges) in self.band_edges.windows(2).enumerate() {
+            let (mut left, mut right) = (0., 0.);
+            for sides in bins.by_ref().take(edges[1] - edges[0]) {
+                left += f64::from(sides[0]);
+                right += f64::from(sides[1]);
+            }
+            self.octave_power[band / 3] += (left + right) / 2.;
+            bands[0][band] = left as f32;
+            bands[1][band] = right as f32;
         }
+        self.bands.push(bands);
         self.windows += 1;
+    }
+
+    /// The windows that were completed since the last call. Meters that were given the same
+    /// frames return equally many.
+    pub fn take_bands(&mut self) -> Vec<BandPower> {
+        std::mem::take(&mut self.bands)
     }
 
     pub fn finish(mut self) -> Result<MixMeasurement, LoudnessError> {
@@ -292,4 +311,4 @@ fn first_highest(values: &[f64], margin: f64) -> Option<(usize, f64)> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

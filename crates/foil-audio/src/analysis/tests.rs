@@ -37,7 +37,16 @@ fn measure(path: &std::path::Path) -> MixMeasurement {
 }
 
 fn ids(report: &AnalysisReport) -> Vec<ChannelId> {
-    report.channels.iter().map(|(id, _)| *id).collect()
+    report.channels.iter().map(|channel| channel.id).collect()
+}
+
+fn channel(report: &AnalysisReport, id: ChannelId) -> &ChannelAnalysis {
+    let mut channels = report.channels.iter();
+    channels.find(|channel| channel.id == id).unwrap()
+}
+
+fn masking(report: &AnalysisReport, id: ChannelId) -> &Masking<ChannelId> {
+    channel(report, id).masking.as_ref().unwrap()
 }
 
 fn route(session: &mut Session, operation: RoutingOp) {
@@ -120,16 +129,16 @@ fn every_channel_measures_like_its_stem_and_master_like_the_mix() {
     };
     let mix = ExportJob::prepare(&session, &settings).unwrap();
     let mix = finish(mix, &directory.path().join("mix.wav"));
-    assert_eq!(report.channels[0].1, measure(&mix));
+    assert_eq!(report.channels[0].mix, measure(&mix));
 
     let chosen = expected[1..].iter().copied().collect();
     let stems = ExportJob::prepare_stems(&session, &settings, &chosen, "Song").unwrap();
     let folder = finish(stems, directory.path());
-    for (id, measured) in &report.channels[1..] {
-        let name = session.channel(*id).unwrap().name();
-        assert!(measured.integrated_lufs.is_some(), "{name}");
+    for channel in &report.channels[1..] {
+        let name = session.channel(channel.id).unwrap().name();
+        assert!(channel.mix.integrated_lufs.is_some(), "{name}");
         let stem = folder.join(format!("Song - {name}.wav"));
-        assert_eq!(*measured, measure(&stem), "{name}");
+        assert_eq!(channel.mix, measure(&stem), "{name}");
     }
 }
 
@@ -176,12 +185,127 @@ fn a_position_in_a_range_is_project_time_whatever_the_steps() {
     let range = ExportRange::Span(time(rate)..time(3 * rate));
     let report = analyze(&session, &range, u64::MAX);
     assert_eq!(report.frames, rate..3 * rate);
-    let peak = report.channels[0].1.true_peak.unwrap();
+    let peak = report.channels[0].mix.true_peak.unwrap();
     let seconds = report.time_at(peak.frame).seconds();
     assert!((seconds - 1.5).abs() <= 0.1, "{seconds}");
     for step in [1, 4_097] {
         assert_eq!(analyze(&session, &range, step), report, "{step}");
     }
+}
+
+#[test]
+fn channels_are_compared_with_those_that_play_into_the_same_output() {
+    let directory = tempfile::tempdir().unwrap();
+    let write = |name: &str, gain| {
+        let path = directory.path().join(name);
+        let sample = move |frame| [tone(1_000., gain)(frame)[0]; 2];
+        write_wav(&path, RATE_HZ, 4 * RATE_HZ, sample)
+    };
+    let mut session = session_with(vec![
+        write("a.wav", 0.01),
+        write("b.wav", 0.1),
+        write("c.wav", 0.1),
+    ]);
+    let [a, b, c] = sources(&session)[..] else {
+        panic!("three tracks");
+    };
+    route(
+        &mut session,
+        RoutingOp::AddGroup {
+            name: "Group".into(),
+            members: vec![a, b],
+        },
+    );
+    let group = session.channel(a).unwrap().output();
+    assert_ne!(group, ChannelId::Master);
+
+    let before = analyze(&session, &ExportRange::SONG, u64::MAX);
+    let covered = masking(&before, a);
+    assert!(covered.percent.unwrap() >= 95., "{covered:?}");
+    assert_eq!(covered.maskers.len(), 1);
+    assert_eq!(covered.maskers[0].0, b);
+    assert!(masking(&before, group).percent.unwrap() <= 1.);
+
+    let lower = Command::Set(Param::Gain(group), -20.);
+    session.execute(lower).unwrap();
+    let after = analyze(&session, &ExportRange::SONG, u64::MAX);
+    let lowered = masking(&after, group);
+    assert!(lowered.percent.unwrap() >= 95., "{lowered:?}");
+    assert_eq!(lowered.maskers[0].0, c);
+    // Its members are measured before the fader of the group.
+    assert_eq!(masking(&after, a), covered);
+}
+
+#[test]
+fn a_channel_without_others_at_its_output_is_not_compared() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = routed(directory.path());
+    let tracks = sources(&session);
+    let report = analyze(&session, &ExportRange::SONG, u64::MAX);
+    for channel in &report.channels {
+        let is_master = channel.id == ChannelId::Master;
+        assert_eq!(channel.masking.is_none(), is_master, "{:?}", channel.id);
+    }
+
+    session.execute(Command::Mute(tracks[1])).unwrap();
+    let report = analyze(&session, &ExportRange::SONG, u64::MAX);
+    assert_eq!(channel(&report, tracks[0]).masking, None);
+
+    let info = write_wav(
+        &directory.path().join("alone.wav"),
+        RATE_HZ,
+        RATE_HZ,
+        tone(300., 0.1),
+    );
+    let report = analyze(&session_with(vec![info]), &ExportRange::SONG, u64::MAX);
+    assert_eq!(report.channels.len(), 2);
+    assert!(
+        report
+            .channels
+            .iter()
+            .all(|channel| channel.masking.is_none())
+    );
+}
+
+#[test]
+fn a_covered_passage_in_a_range_is_project_time_whatever_the_steps() {
+    let directory = tempfile::tempdir().unwrap();
+    let quiet = tone(1_000., 0.01);
+    let loud = tone(1_000., 0.1);
+    let session = session_with(vec![
+        write_wav(
+            &directory.path().join("quiet.wav"),
+            RATE_HZ,
+            8 * RATE_HZ,
+            &quiet,
+        ),
+        write_wav(
+            &directory.path().join("loud.wav"),
+            RATE_HZ,
+            8 * RATE_HZ,
+            |frame| {
+                if (3 * RATE_HZ..6 * RATE_HZ).contains(&frame) {
+                    loud(frame)
+                } else {
+                    [0; 2]
+                }
+            },
+        ),
+    ]);
+    let rate = u64::from(RATE_HZ);
+    let range = ExportRange::Span(time(rate)..time(7 * rate));
+    let report = analyze(&session, &range, u64::MAX);
+    let tracks = sources(&session);
+    let covered = masking(&report, tracks[0]);
+    let [passage] = &covered.passages[..] else {
+        panic!("{covered:?}");
+    };
+    assert_eq!(passage.masker, tracks[1]);
+    for (frame, expected) in [(passage.frames.start, 3.), (passage.frames.end, 6.)] {
+        let seconds = report.time_at(frame).seconds();
+        assert!((seconds - expected).abs() <= 0.15, "{seconds}");
+    }
+    assert_eq!(analyze(&session, &range, 4_097), report);
 }
 
 #[test]

@@ -1,10 +1,12 @@
-//! Measures the mix and every channel heard in it, from one offline render.
+//! Measures the mix and every channel heard in it, and how they cover each other, from one
+//! offline render.
 
 use std::{num::NonZero, ops::Range, panic, thread};
 
 use foil_dsp::{
     analysis::{MixMeasurement, MixMeter},
     loudness::LoudnessError,
+    masking::{Masking, MaskingMeter},
 };
 use foil_project::{
     session::{ChannelId, Session},
@@ -70,6 +72,8 @@ pub struct AnalysisJob {
     rate_hz: u32,
     /// In the order of the stems in the plan.
     channels: Vec<ChannelId>,
+    /// The positions in `channels` of those that play into the same output, two or more.
+    mixed: Vec<Vec<usize>>,
 }
 
 impl AnalysisJob {
@@ -84,21 +88,27 @@ impl AnalysisJob {
             return Err(AnalysisError::MasterMuted);
         }
         let mut range = RangePlan::prepare(session, range, rate_hz)?;
-        let channels: Vec<_> = session
-            .channels()
-            .iter()
-            .map(|channel| channel.id())
-            .filter(|&id| {
-                id != ChannelId::Master && !session.silenced(id) && !session.send_only(id)
-            })
-            .collect();
-        for &id in &channels {
+        let mut channels = Vec::new();
+        let mut outputs: Vec<(ChannelId, Vec<usize>)> = Vec::new();
+        for channel in session.channels() {
+            let id = channel.id();
+            if id == ChannelId::Master || session.silenced(id) || session.send_only(id) {
+                continue;
+            }
             range.add_stem(id, false)?;
+            let index = channels.len();
+            channels.push(id);
+            match outputs.iter_mut().find(|(id, _)| *id == channel.output()) {
+                Some((_, mixed)) => mixed.push(index),
+                None => outputs.push((channel.output(), vec![index])),
+            }
         }
+        let mixed = outputs.into_iter().map(|(_, mixed)| mixed);
         Ok(Self {
             range,
             rate_hz,
             channels,
+            mixed: mixed.filter(|mixed| mixed.len() > 1).collect(),
         })
     }
 
@@ -115,6 +125,7 @@ impl AnalysisJob {
             range,
             rate_hz,
             channels,
+            mixed,
         } = self;
         let render = RangeRender::prepare(
             &range.plan,
@@ -128,6 +139,15 @@ impl AnalysisJob {
             render,
             frames: range.frames,
             rate_hz,
+            mixed: mixed
+                .into_iter()
+                .map(|mixed| {
+                    let ids = mixed.iter().map(|&index| channels[index]).collect();
+                    // Master is measured first.
+                    let meters = mixed.into_iter().map(|index| index + 1).collect();
+                    (meters, MaskingMeter::new(ids, rate_hz))
+                })
+                .collect(),
             channels: std::iter::once(ChannelId::Master)
                 .chain(channels)
                 .map(|id| {
@@ -150,6 +170,8 @@ pub struct AnalysisRun {
     rate_hz: u32,
     /// Master, then one for each output of `render`.
     channels: Vec<ChannelMeter>,
+    /// The positions in `channels` of those that are mixed in one place.
+    mixed: Vec<(Vec<usize>, MaskingMeter<ChannelId>)>,
 }
 
 struct ChannelMeter {
@@ -203,6 +225,21 @@ impl AnalysisRun {
         self.done_frames() == self.total_frames()
     }
 
+    /// Measures what is pending in every channel, then compares the same windows of all.
+    fn measure(&mut self) -> Result<(), AnalysisError> {
+        measure_pending(&mut self.channels)?;
+        let bands: Vec<_> = self
+            .channels
+            .iter_mut()
+            .map(|channel| channel.meter.take_bands())
+            .collect();
+        for (mixed, meter) in &mut self.mixed {
+            let bands: Vec<_> = mixed.iter().map(|&index| bands[index].as_slice()).collect();
+            meter.add(&bands);
+        }
+        Ok(())
+    }
+
     /// Measures at least `min_frames` more frames, or up to the end.
     pub fn advance(mut self, min_frames: u64) -> Result<Self, AnalysisError> {
         let target = self
@@ -225,19 +262,30 @@ impl AnalysisRun {
                 channel.pending.extend_from_slice(self.render.output(index));
             }
             if self.channels[0].pending.len() >= self.rate_hz as usize {
-                measure_pending(&mut self.channels)?;
+                self.measure()?;
             }
         }
         Ok(self)
     }
 
     pub fn finish(mut self) -> Result<AnalysisReport, AnalysisError> {
-        measure_pending(&mut self.channels)?;
-        let channels = self
+        self.measure()?;
+        let mut channels = self
             .channels
             .into_iter()
-            .map(|channel| Ok((channel.id, channel.meter.finish()?)))
-            .collect::<Result<_, LoudnessError>>()?;
+            .map(|channel| {
+                Ok(ChannelAnalysis {
+                    id: channel.id,
+                    mix: channel.meter.finish()?,
+                    masking: None,
+                })
+            })
+            .collect::<Result<Vec<_>, LoudnessError>>()?;
+        for (mixed, meter) in self.mixed {
+            for (index, masking) in mixed.into_iter().zip(meter.finish()) {
+                channels[index].masking = Some(masking);
+            }
+        }
         Ok(AnalysisReport {
             frames: self.frames,
             rate_hz: self.rate_hz,
@@ -247,12 +295,21 @@ impl AnalysisRun {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct ChannelAnalysis {
+    pub id: ChannelId,
+    pub mix: MixMeasurement,
+    /// How much the others that play into the same output cover the channel. `None` if there are
+    /// no others, and for Master.
+    pub masking: Option<Masking<ChannelId>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct AnalysisReport {
     /// Project frames at `rate_hz`.
     pub frames: Range<u64>,
     pub rate_hz: u32,
     /// Master first, then in the order of the session.
-    pub channels: Vec<(ChannelId, MixMeasurement)>,
+    pub channels: Vec<ChannelAnalysis>,
 }
 
 impl AnalysisReport {

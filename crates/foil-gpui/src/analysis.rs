@@ -113,7 +113,7 @@ impl AnalysisState {
         self.result
             .iter()
             .flat_map(|result| &result.report.channels)
-            .position(|(id, _)| *id == self.selected)
+            .position(|channel| channel.id == self.selected)
             .unwrap_or(0)
     }
 }
@@ -247,8 +247,8 @@ impl FoilApp {
                             names: report
                                 .channels
                                 .iter()
-                                .map(|(id, _)| {
-                                    let name = names.iter().find(|(named, _)| named == id);
+                                .map(|channel| {
+                                    let name = names.iter().find(|(id, _)| *id == channel.id);
                                     name.map(|(_, name)| name.clone()).unwrap_or_default()
                                 })
                                 .collect(),
@@ -275,8 +275,8 @@ impl FoilApp {
         let Some(result) = &self.analysis.result else {
             return;
         };
-        if let Some((id, _)) = result.report.channels.get(ix) {
-            self.analysis.selected = *id;
+        if let Some(channel) = result.report.channels.get(ix) {
+            self.analysis.selected = channel.id;
             self.analysis
                 .list
                 .scroll_to_item(ix, ScrollStrategy::Nearest);
@@ -366,7 +366,11 @@ impl FoilApp {
                                     .child(self.analysis_table(result, p, cx))
                                     .child(self.analysis_details(result, ix, p, cx))
                                     .child(self.analysis_graph(result, ix, p, cx))
-                                    .child(analysis_octaves(&result.report.channels[ix].1, p, cx)),
+                                    .child(analysis_octaves(
+                                        &result.report.channels[ix].mix,
+                                        p,
+                                        cx,
+                                    )),
                             ),
                     )
                     .vertical_scrollbar(&analysis.scroll)
@@ -541,7 +545,7 @@ impl FoilApp {
     fn analysis_row(&self, ix: usize, view: &WeakEntity<Self>, cx: &App) -> Option<Button> {
         let locale = Locale::get(cx);
         let result = self.analysis.result.as_ref()?;
-        let (_, measured) = result.report.channels.get(ix)?;
+        let measured = &result.report.channels.get(ix)?.mix;
         let name = result.names.get(ix)?.clone();
         let loudness = measured.integrated_lufs;
         let peak = measured.true_peak.map(|spot| spot.value);
@@ -613,7 +617,8 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) -> Div {
         let locale = Locale::get(cx);
-        let (id, measured) = &result.report.channels[ix];
+        let channel = &result.report.channels[ix];
+        let measured = &channel.mix;
         let tempo = self.session.tempo();
         let beat =
             |spot: Option<Spot>| spot.map(|spot| tempo.beat_at(result.report.time_at(spot.frame)));
@@ -668,7 +673,7 @@ impl FoilApp {
             },
         ];
         // Only the mix is clipped on its way out; channels have room above full scale.
-        if *id == ChannelId::Master && !measured.overs.is_empty() {
+        if channel.id == ChannelId::Master && !measured.overs.is_empty() {
             details.push(
                 Detail {
                     warning: true,
@@ -715,7 +720,7 @@ impl FoilApp {
         let title = m::LOUDNESS_GRAPH.text(cx);
         let report = &result.report;
         let section = column().flex_none().gap_1().child(heading(title));
-        if report.channels[ix].1.short_term_lufs.is_empty() {
+        if report.channels[ix].mix.short_term_lufs.is_empty() {
             let text = m::TOO_SHORT.text(cx);
             return section.child(
                 div()
@@ -772,7 +777,7 @@ impl FoilApp {
                             canvas(
                                 move |bounds, _, _| measured_bounds.set(bounds),
                                 move |bounds, _, window, _| {
-                                    let (_, measured) = &report.channels[ix];
+                                    let measured = &report.channels[ix].mix;
                                     let seconds = span.end - span.start;
                                     paint_loudness(bounds, measured, seconds, playhead, p, window);
                                 },

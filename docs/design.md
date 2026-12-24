@@ -2,13 +2,13 @@
 
 ## 1. Visual Theme & Atmosphere
 
-Open directly into Arrange on Windows and macOS. Play, record, edit and review one song in one window. The timeline leads; conversation supports the selected music. Show the result in its editor, not just in a message. These rules describe supported interactions; each comparison prompt specifies one visible state, not every capability at once.
+Open directly into Arrange on Windows and macOS. Play, record, edit and review one song in one window. The timeline leads; conversation supports the selected music. Show the result in its editor, not just in a message.
 
 Default to Dark. Offer Light and System, which follows OS appearance without resetting work. Treat 60/30/10 as a visual budget: dominant neutral workspace, secondary neutral surfaces and at most a tenth for emphasis. Never fill a quota. Blue is the only UI accent. Track hues identify content; signal colors describe meters and operational status. No web navigation, marketing, card grids, nested cards, gradients, glow, colored shadows or decorative motion.
 
 ## 2. Design Tokens
 
-Resolve roles through the active theme. The table below takes precedence over generated Material palettes and component defaults. Map the window to `--bg`, panels to `--panel`, inputs to `--control` and tracks to their own paired roles. Do not substitute generic primary, tertiary, surface or error ramps. No ad hoc colors or pure black or white surfaces. Use solid fills, including clip beds, so the same object reads identically over the grid and loop.
+Resolve roles through the active theme. The table below takes precedence over component defaults. Map the window to `--bg`, panels to `--panel`, inputs to `--control` and tracks to their own paired roles. Do not substitute generic primary, tertiary, surface or error ramps. No ad hoc colors or pure black or white surfaces. Use solid fills, including clip beds, so the same object reads identically over the grid and loop.
 
 | Token | Dark | Light | Role |
 |---|---|---|---|

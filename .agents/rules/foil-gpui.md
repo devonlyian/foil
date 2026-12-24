@@ -5,7 +5,7 @@ globs: ["crates/foil-gpui/**"]
 
 # Foil desktop rules
 
-Use only `gpui_kit` and `gpui_kit::component`; verify signatures against the locked version. Read the [Coding Guides](../skills/gpui-kit/references/coding-guides.md). For interaction or visual changes also read `gpui-kit-design-guides` and [Foil design](../../.stitch/DESIGN.md).
+Use only `gpui_kit` and `gpui_kit::component`; verify signatures against the locked version. Read the [Coding Guides](../skills/gpui-kit/references/coding-guides.md). For interaction or visual changes also read `gpui-kit-design-guides` and [Foil design](../../docs/design.md).
 
 ## Input and presentation
 

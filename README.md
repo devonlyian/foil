@@ -54,7 +54,7 @@ You can write and record a song, branch it into alternative versions, ask an AI 
 - Ask, Review, Plan and Agent modes. Only Agent can propose edits, and only inside the range, tracks and locks you choose.
 - Before anything is sent, Foil shows exactly what will leave your computer: no project names, file paths, audio or credentials.
 - Ask about the whole mix. The assistant reads the mixer and measures every channel on your computer, then explains the figures. Only these requests send channel names.
-- Proposals arrive as isolated MIDI changes. Listen to them, pick the ones you want, apply them as a single Undo step, or keep them as a branch.
+- Proposals arrive as isolated changes of MIDI, or of gain, pan and EQ. Listen to them, pick the ones you want, apply them as a single Undo step, or keep them as a branch.
 - Connect ChatGPT (Codex sign-in), OpenAI, OpenRouter, Anthropic, Gemini, any OpenAI-compatible endpoint, or local models through Ollama, LM Studio and llama.cpp. API keys and tokens are stored encrypted, with the key held in the OS keychain.
 - External AI tools on your computer can read the open song and propose edits over MCP. This is off by default and needs a token, and edits need your permission for each project. Connected tools can see track and clip names and may send them to their own AI provider; audio is never shared.
 

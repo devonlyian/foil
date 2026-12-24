@@ -12,7 +12,7 @@ use foil_project::{
         ComparisonCacheKey, ComparisonMode, ComparisonSideKey, ComparisonVersion, MusicChange,
         MusicChangeKey, MusicRange, MusicValue,
     },
-    review::proposal::{EditProposal, GroupId, GroupStatus, ProposalBranchError},
+    review::proposal::{EditProposal, GroupId, GroupStatus, ProposalBranchError, ProposalGroup},
     session::{ChannelId, Command, Session, versions::CheckpointId},
     time::Time,
 };
@@ -100,24 +100,27 @@ impl PendingReview {
         state
     }
 
+    /// The groups that can still be chosen.
+    pub(super) fn groups(&self) -> impl Iterator<Item = &ProposalGroup> {
+        self.proposal.groups().iter().filter(|group| {
+            self.available.contains(&group.id()) && !self.excluded.contains(&group.id())
+        })
+    }
+
     fn rebuild_rows(&mut self) {
-        self.row_groups.clear();
-        self.rows = self
-            .proposal
+        let rows: Vec<_> = self
             .groups()
-            .iter()
-            .filter(|group| {
-                self.available.contains(&group.id()) && !self.excluded.contains(&group.id())
-            })
             .flat_map(|group| {
                 let id = group.id();
                 group.rows().iter().map(move |row| (id, row.change()))
             })
-            .map(|(id, change)| {
-                self.row_groups.insert(change.key(), id);
-                change.clone()
-            })
             .collect();
+        let row_groups = rows
+            .iter()
+            .map(|(id, change)| (change.key(), *id))
+            .collect();
+        self.rows = rows.into_iter().map(|(_, change)| change.clone()).collect();
+        self.row_groups = row_groups;
     }
 
     pub(super) fn proposal(&self) -> &EditProposal {
@@ -142,6 +145,7 @@ impl PendingReview {
     }
     pub(super) fn can_follow(&self, revision: u64) -> bool {
         matches!(self.route.authority, Authority::Model { .. })
+            && !self.proposal.is_mix()
             && !self.checked.is_empty()
             && !self.stale(revision)
     }
@@ -208,12 +212,12 @@ impl PendingReview {
             .preview_with(&self.checked)
             .map_err(proposal_error)?;
         let b = candidate.song_snapshot();
-        let tracks = preview_rows
-            .iter()
-            .map(|row| row.change())
+        let changes = || preview_rows.iter().map(|row| row.change());
+        let tracks = proposal.targets(changes());
+        let affected = changes()
             .filter(|change| change.key() != MusicChangeKey::Tempo)
             .flat_map(MusicChange::affected_tracks)
-            .collect::<BTreeSet<_>>();
+            .collect();
         let checked_rows = proposal
             .groups()
             .iter()
@@ -274,7 +278,7 @@ impl PendingReview {
             ComparisonSideKey::new(branch, working, &a),
             ComparisonSideKey::new(branch, preview, &b),
             MusicRange::new(time, Some(pulses)),
-            tracks.clone(),
+            affected,
             rate_hz,
             ComparisonMode::Context,
         );

@@ -228,6 +228,86 @@ fn each_subject_has_its_own_tools() {
 }
 
 #[test]
+fn only_agent_changes_the_mix_and_each_channel_once() {
+    let mix = |mode, calls| parse_reply("Because".into(), &reply(calls), Subject::Mix, mode);
+    let gain = |id: &str| call(ToolName::SetGain, json!({"channel_id":id,"gain_db":-2.5}));
+    let pan = |pan: i64| call(ToolName::SetPan, json!({"channel_id":"0","pan":pan}));
+    let band =
+        |band: u8| json!({"band":band,"shape":"low_cut","frequency_hz":80,"gain_db":0,"q":1});
+    let equalizer =
+        |bands: Vec<Value>| call(ToolName::EditEq, json!({"channel_id":"1","bands":bands}));
+
+    let batch = vec![
+        gain("0"),
+        gain("1"),
+        pan(-20),
+        equalizer(vec![band(0), band(0), band(24)]),
+    ];
+    for mode in [
+        PermissionMode::Ask,
+        PermissionMode::Review,
+        PermissionMode::Plan,
+    ] {
+        assert_eq!(
+            mix(mode, batch.clone()),
+            Err(ToolError::PermissionDenied(ToolName::SetGain))
+        );
+    }
+    let parsed = mix(PermissionMode::Agent, batch).unwrap();
+    assert_eq!(parsed.kind, ReplyKind::Proposal);
+    assert_eq!(parsed.text, "Because");
+    assert!(matches!(
+        &parsed.calls[3],
+        ToolCall::EditEq(edit)
+            if edit.bands[2] == EqBandInput {
+                band: 24,
+                shape: EqShape::LowCut,
+                frequency_hz: 80.,
+                gain_db: 0.,
+                q: 1.,
+            }
+    ));
+
+    let mut unknown = band(0);
+    unknown["shape"] = json!("wah");
+    let mut extra = band(0);
+    extra["slope"] = json!(24);
+    for (calls, error) in [
+        (vec![gain("0"), gain("00")], ToolError::DuplicateTarget),
+        (vec![pan(1), pan(2)], ToolError::DuplicateTarget),
+        (
+            vec![equalizer(vec![band(1)]), equalizer(vec![band(2)])],
+            ToolError::DuplicateTarget,
+        ),
+        (
+            vec![equalizer(vec![band(1), band(1)])],
+            ToolError::DuplicateTarget,
+        ),
+        (vec![equalizer(vec![])], ToolError::InvalidRange),
+        (vec![equalizer(vec![band(25)])], ToolError::InvalidRange),
+        (vec![equalizer(vec![band(0); 25])], ToolError::InvalidRange),
+        (
+            vec![pan(200)],
+            ToolError::InvalidArguments(ToolName::SetPan),
+        ),
+        (
+            vec![equalizer(vec![unknown])],
+            ToolError::InvalidArguments(ToolName::EditEq),
+        ),
+        (
+            vec![equalizer(vec![extra])],
+            ToolError::InvalidArguments(ToolName::EditEq),
+        ),
+        (
+            vec![gain("0"), call(ToolName::ReadMixer, json!({}))],
+            ToolError::InconsistentKind,
+        ),
+    ] {
+        assert_eq!(mix(PermissionMode::Agent, calls), Err(error));
+    }
+}
+
+#[test]
 fn repeated_or_unexpected_fields_never_become_tools() {
     let mut unknown = raw_call(ToolName::SessionSummary, "{}");
     unknown.name = "exec".into();
@@ -575,9 +655,12 @@ fn generated_tool_schemas_describe_the_strict_wire_objects() {
                 }
             }
             "array" => check(&node["items"]),
-            "string" | "integer" => {}
+            "string" | "integer" | "number" => {}
             other => panic!("unexpected schema type {other}"),
         }
+    }
+    for spec in tool_specs(Subject::Mix, PermissionMode::Agent) {
+        check(&spec.parameters);
     }
     let schemas = tool_specs(Subject::Midi, PermissionMode::Agent);
     for spec in &schemas {

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{BAND_STRIDE, BuiltInEffect, EffectParameter};
+use super::{BAND_STRIDE, BuiltInEffect, EQ_BANDS, EffectParameter};
 use crate::session::{Param, Session, routing::PluginState};
 
 /// Items of a band, at the same offset from each band's first address.
@@ -18,6 +18,8 @@ pub const RANGE: u32 = 7;
 pub const THRESHOLD: u32 = 8;
 pub const ATTACK: u32 = 9;
 pub const RELEASE: u32 = 10;
+
+pub const BANDS: usize = EQ_BANDS as usize;
 
 /// Values of [`STATE`]. Zero is no band.
 pub const ENABLED: f32 = 1.;

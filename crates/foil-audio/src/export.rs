@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeSet, HashSet},
     ffi::OsString,
     fs::{self, File},
     io::{self, BufWriter},
@@ -12,23 +13,29 @@ use std::{
 
 use foil_dsp::wav::{SampleFormat, WavError, WavSpec, WavWriter};
 use foil_project::{
-    session::{ChannelId, Session, storage::remove_recovery},
+    session::{ChannelId, Session},
     time::Time,
 };
 
 use crate::{
-    AudioError, ProjectPlan, SourceOpener, frame_at,
+    AudioError, MixState, ProjectPlan, SourceOpener, frame_at,
     project::SessionMix,
     range_render::{RangeError, RangeRender},
+    routing::{Node, Stem},
     streaming::Prepared,
 };
 
 mod journal;
 
-use journal::Record;
 pub use journal::{ExportJournal, LeftoverExport};
+use journal::{Record, remove_unfinished};
 
 pub const EXPORT_RATES_HZ: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
+/// Each stem keeps a file open, and macOS gives an app 256 descriptors.
+pub const MAX_STEMS: usize = 128;
+/// Longest parts of a stem's file name, so that the whole name fits any file system.
+const NAME_BYTES: usize = 120;
+const CHANNEL_BYTES: usize = 100;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExportDepth {
@@ -74,6 +81,10 @@ pub enum ExportError {
     Empty,
     #[error("The export range is empty")]
     EmptyRange,
+    #[error("Choose at least one channel to export")]
+    NoStems,
+    #[error("Choose at most {MAX_STEMS} channels at a time")]
+    TooManyStems,
     #[error("The export was cancelled.")]
     Cancelled,
     #[error("Unsupported export sample rate: {0} Hz")]
@@ -111,7 +122,7 @@ impl From<RangeError> for ExportError {
     }
 }
 
-/// One revision of the mix, prepared without I/O so later edits cannot reach the file.
+/// One revision of the mix, prepared without I/O so later edits cannot reach the files.
 pub struct ExportJob {
     plan: ProjectPlan,
     opener: Arc<dyn SourceOpener>,
@@ -121,18 +132,104 @@ pub struct ExportJob {
     rate_hz: u32,
     depth: ExportDepth,
     sources: Vec<PathBuf>,
+    /// `None` writes the mix to one file.
+    stems: Option<StemFolder>,
+}
+
+struct StemFolder {
+    name: String,
+    /// In the order of the stems in the plan.
+    files: Vec<String>,
 }
 
 impl ExportJob {
+    /// The mix as one file.
     pub fn prepare(session: &Session, settings: &ExportSettings) -> Result<Self, ExportError> {
+        if session.muted(ChannelId::Master) {
+            return Err(ExportError::MasterMuted);
+        }
+        Self::prepare_render(session, settings)
+    }
+
+    /// One file for each of `channels`, as it sounds after its effects, fader and pan. Channels
+    /// that are no longer in the project are left out. `name` starts the folder and every file.
+    pub fn prepare_stems(
+        session: &Session,
+        settings: &ExportSettings,
+        channels: &BTreeSet<ChannelId>,
+        name: &str,
+    ) -> Result<Self, ExportError> {
+        let others = session
+            .channels()
+            .iter()
+            .filter(|channel| channel.id() != ChannelId::Master);
+        let chosen: Vec<_> = session
+            .channel(ChannelId::Master)
+            .into_iter()
+            .chain(others)
+            .filter(|channel| channels.contains(&channel.id()))
+            .collect();
+        if chosen.is_empty() {
+            return Err(ExportError::NoStems);
+        }
+        if chosen.len() > MAX_STEMS {
+            return Err(ExportError::TooManyStems);
+        }
+        let mut job = Self::prepare_render(session, settings)?;
+        let sources = &job.plan.tracks;
+        let MixState {
+            tracks,
+            master,
+            routing,
+            ..
+        } = &mut job.plan.mix;
+        if !channels.contains(&ChannelId::Master) {
+            // No stem hears Master, so its plug-ins must not load or delay anything.
+            routing.master.clear();
+        }
+        for channel in &chosen {
+            let id = channel.id();
+            if id == ChannelId::Master {
+                master.mute = false;
+                routing.stems.push(Stem {
+                    node: None,
+                    detached: false,
+                });
+                continue;
+            }
+            let source = sources
+                .iter()
+                .position(|track| ChannelId::Track(track.id) == id);
+            let bus = routing.buses.iter().position(|bus| bus.id == id);
+            let (node, fader) = match (source, bus) {
+                (Some(slot), _) => (Node::Source(slot), &mut tracks[slot]),
+                (None, Some(slot)) => (Node::Bus(slot), &mut routing.buses[slot].mix),
+                (None, None) => {
+                    return Err(AudioError::Plan("A stem has no channel in the mix.").into());
+                }
+            };
+            let detached = !std::mem::replace(&mut fader.audible, true);
+            if detached {
+                routing.sends.retain(|send| send.source != node);
+            }
+            routing.stems.push(Stem {
+                node: Some(node),
+                detached,
+            });
+        }
+        job.stems = Some(StemFolder {
+            name: format!("{} Stems", file_part(name, NAME_BYTES)),
+            files: stem_files(name, chosen.iter().map(|channel| channel.name())),
+        });
+        Ok(job)
+    }
+
+    fn prepare_render(session: &Session, settings: &ExportSettings) -> Result<Self, ExportError> {
         let rate_hz = settings.rate_hz;
         if !EXPORT_RATES_HZ.contains(&rate_hz) {
             return Err(ExportError::Rate(rate_hz));
         }
         let (plan, opener) = SessionMix::prepare_offline(session)?;
-        if session.muted(ChannelId::Master) {
-            return Err(ExportError::MasterMuted);
-        }
         // Playback renders offline media as silence; an export must not do that silently,
         // even when the clip lies outside the requested range.
         let missing = session
@@ -181,10 +278,16 @@ impl ExportJob {
                 .iter()
                 .map(|media| media.fingerprint().path().to_owned())
                 .collect(),
+            stems: None,
         })
     }
 
-    /// How many frames are rendered. The file is shorter if its tail fades out earlier.
+    /// The name of the folder the stems go to, before it is made unique.
+    pub fn folder(&self) -> Option<&str> {
+        self.stems.as_ref().map(|stems| stems.name.as_str())
+    }
+
+    /// How many frames are rendered. A file is shorter if the tail fades out earlier.
     pub fn frame_count(&self) -> u64 {
         self.frames.end - self.frames.start
     }
@@ -194,7 +297,8 @@ impl ExportJob {
     }
 
     /// Creates a hidden temporary file beside `destination`; `ExportRun::finish` renames it.
-    /// With a journal, a later launch removes the file if this process is killed first.
+    /// Stems go to a new folder inside `destination` instead, which stays hidden until then.
+    /// With a journal, a later launch removes either if this process is killed first.
     pub fn start(
         self,
         destination: &Path,
@@ -206,7 +310,7 @@ impl ExportJob {
         {
             return Err(ExportError::SourceMedia);
         }
-        let total_frames = self.frame_count();
+        let frame_count = self.frame_count();
         let render = RangeRender::prepare(
             &self.plan,
             self.opener,
@@ -216,6 +320,10 @@ impl ExportJob {
         )?
         .ok_or(ExportError::Cancelled)?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
+        let destination = match &self.stems {
+            Some(stems) => free_path(destination, &stems.name)?,
+            None => destination.to_owned(),
+        };
         let name = destination.file_name().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -235,10 +343,15 @@ impl ExportJob {
         let record = journal
             .map(|journal| journal.record(&temp_path, &id))
             .transpose()?;
-        let file = match File::create_new(&temp_path) {
+        let created = if self.stems.is_some() {
+            fs::create_dir(&temp_path).map(|()| None)
+        } else {
+            File::create_new(&temp_path).map(Some)
+        };
+        let file = match created {
             Ok(file) => file,
             Err(error) => {
-                // The file was never created; an existing one at that path is not ours.
+                // Nothing was created; whatever exists at that path is not ours.
                 if let Some(record) = record {
                     record.release();
                 }
@@ -253,18 +366,27 @@ impl ExportJob {
         let spec = WavSpec {
             sample_rate_hz: self.rate_hz,
             sample_format: self.depth.sample_format(),
-            frame_count: total_frames,
+            frame_count,
         };
-        // A failed header write drops the sink, closing the file before removal.
-        let writer = match WavWriter::new(BufWriter::new(file), spec) {
-            Ok(writer) => writer,
-            Err(error) => return Err(temp.remove(error.into())),
+        let files = self.stems.iter().flat_map(|stems| &stems.files);
+        let stems = files.clone().count();
+        // A failure drops the writers so far, closing their files before removal.
+        let writers = file
+            .into_iter()
+            .map(Ok)
+            .chain(files.map(|file| File::create_new(temp.path.join(file))))
+            .map(|file| Ok(WavWriter::new(BufWriter::new(file?), spec)?))
+            .collect::<Result<Vec<_>, ExportError>>();
+        let writers = match writers {
+            Ok(writers) => writers,
+            Err(error) => return Err(temp.remove(error)),
         };
         Ok(ExportRun {
-            writer,
+            writers,
             temp,
             render,
-            destination: destination.to_owned(),
+            destination,
+            stems,
             frames: self.frames,
             content_end: self.content_end,
             rate_hz: self.rate_hz,
@@ -273,13 +395,64 @@ impl ExportJob {
     }
 }
 
+/// The first of `name`, `name 2`, `name 3` and so on that `directory` does not have.
+fn free_path(directory: &Path, name: &str) -> io::Result<PathBuf> {
+    let mut path = directory.join(name);
+    let mut number = 2;
+    loop {
+        match path.symlink_metadata() {
+            Ok(_) => path = directory.join(format!("{name} {number}")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(path),
+            Err(error) => return Err(error),
+        }
+        number += 1;
+    }
+}
+
+/// `text` as a part of a file name on any system, at most `bytes` long.
+fn file_part(text: &str, bytes: usize) -> String {
+    let text: String = text
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let text = text.trim();
+    let part = text[..text.floor_char_boundary(bytes)].trim_end_matches([' ', '.']);
+    if part.is_empty() { "_" } else { part }.to_owned()
+}
+
+/// The file name of each channel. Names that differ only in case get a number, because some
+/// file systems cannot tell them apart.
+fn stem_files<'a>(name: &str, channels: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let name = file_part(name, NAME_BYTES);
+    let mut used = HashSet::new();
+    channels
+        .map(|channel| {
+            let stem = format!("{name} - {}", file_part(channel, CHANNEL_BYTES));
+            let mut file = stem.clone();
+            let mut number = 2;
+            while !used.insert(file.to_lowercase()) {
+                file = format!("{stem} {number}");
+                number += 1;
+            }
+            file + ".wav"
+        })
+        .collect()
+}
+
 /// An export in progress. Each step consumes the run so it can move to a worker thread.
 pub struct ExportRun {
-    // Declared before `temp`: the file must be closed before it can be removed on Windows.
-    writer: WavWriter<BufWriter<File>>,
+    /// One for each output of `render`. Declared before `temp`: a file must be closed before it
+    /// can be removed on Windows.
+    writers: Vec<WavWriter<BufWriter<File>>>,
     temp: TempFile,
     render: RangeRender,
     destination: PathBuf,
+    /// Zero writes the mix.
+    stems: usize,
     frames: Range<u64>,
     content_end: u64,
     rate_hz: u32,
@@ -299,8 +472,8 @@ impl ExportRun {
         self.done_frames() == self.total_frames()
     }
 
-    /// Writes at least `min_frames` more frames, or up to the end. On failure the unfinished
-    /// file is removed.
+    /// Writes at least `min_frames` more frames, or up to the end. On failure everything
+    /// unfinished is removed.
     pub fn advance(mut self, min_frames: u64) -> Result<Self, ExportError> {
         let target = self
             .done_frames()
@@ -309,8 +482,8 @@ impl ExportRun {
         match self.write_until(target) {
             Ok(()) => Ok(self),
             Err(error) => {
-                let Self { writer, temp, .. } = self;
-                drop(writer);
+                let Self { writers, temp, .. } = self;
+                drop(writers);
                 Err(temp.remove(error))
             }
         }
@@ -318,60 +491,76 @@ impl ExportRun {
 
     fn write_until(&mut self, target: u64) -> Result<(), ExportError> {
         while self.done_frames() < target {
-            let Some(block) = self.render.next(|| true)? else {
+            if self.render.next(|| true)?.is_none() {
                 break;
-            };
-            // PCM clips at full scale like the output callback; float keeps the overshoot.
-            self.writer.write_frames(block)?;
+            }
+            for (index, writer) in self.writers.iter_mut().enumerate() {
+                // PCM clips at full scale like the output callback; float keeps the overshoot.
+                writer.write_frames(self.render.output(index))?;
+            }
         }
         Ok(())
     }
 
-    /// Cuts the silence after the tail, completes the file and moves it over `destination`.
+    /// Cuts the silence after the tail, completes the files and moves them to `destination`.
     pub fn finish(self) -> Result<ExportSummary, ExportError> {
         let Self {
-            writer,
+            writers,
             mut temp,
             render,
             destination,
+            stems,
             frames,
             content_end,
             rate_hz,
             depth,
-            ..
         } = self;
         let end = render.heard_until().clamp(content_end, frames.end);
         let frame_count = end - frames.start;
-        let written = finish_file(writer, frame_count);
+        let written = writers
+            .into_iter()
+            .try_for_each(|writer| finish_file(writer, frame_count))
+            .and_then(|()| {
+                if stems > 0 {
+                    sync_directory(&temp.path)?;
+                }
+                Ok(())
+            });
         if let Err(error) = written.and_then(|()| Ok(fs::rename(&temp.path, &destination)?)) {
             return Err(temp.remove(error));
         }
         temp.settle();
-        #[cfg(unix)]
-        File::open(
+        sync_directory(
             destination
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or(Path::new(".")),
-        )?
-        .sync_all()?;
+        )?;
+        let peaks = render.peaks();
+        let clipped_files = if depth == ExportDepth::Float32 {
+            0
+        } else {
+            peaks.iter().filter(|&&peak| peak > 1.).count()
+        };
         Ok(ExportSummary {
             path: destination,
             frame_count,
             rate_hz,
             depth,
-            peak: render.peak(),
+            peak: peaks.iter().copied().fold(0., f32::max),
+            clipped_files,
+            stems,
         })
     }
 
-    /// Stops the export and removes the unfinished file.
+    /// Stops the export and removes everything unfinished.
     pub fn discard(self) -> io::Result<()> {
         let Self {
-            writer, mut temp, ..
+            writers, mut temp, ..
         } = self;
-        drop(writer);
+        drop(writers);
         temp.armed = false;
-        remove_recovery(&temp.path)?;
+        remove_unfinished(&temp.path)?;
         temp.settle();
         Ok(())
     }
@@ -385,17 +574,23 @@ fn finish_file(writer: WavWriter<BufWriter<File>>, frame_count: u64) -> Result<(
     Ok(())
 }
 
-/// The unfinished export file.
+fn sync_directory(_path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(_path)?.sync_all()?;
+    Ok(())
+}
+
+/// The unfinished export file, or the folder of unfinished stems.
 struct TempFile {
     path: PathBuf,
-    /// The file may still exist and no caller has been told.
+    /// It may still exist and no caller has been told.
     armed: bool,
-    /// Held until the file is gone, so a later launch can remove a file this one could not.
+    /// Held until it is gone, so a later launch can remove what this one could not.
     record: Option<Record>,
 }
 
 impl TempFile {
-    /// The file was renamed or removed.
+    /// It was renamed or removed.
     fn settle(&mut self) {
         self.armed = false;
         if let Some(record) = self.record.take() {
@@ -405,7 +600,7 @@ impl TempFile {
 
     fn remove(mut self, error: ExportError) -> ExportError {
         self.armed = false;
-        match remove_recovery(&self.path) {
+        match remove_unfinished(&self.path) {
             Ok(()) => {
                 self.settle();
                 error
@@ -435,7 +630,7 @@ impl Drop for TempFile {
         if !self.armed {
             return;
         }
-        match remove_recovery(&self.path) {
+        match remove_unfinished(&self.path) {
             Ok(()) => self.settle(),
             // The record stays, so the next launch tries again.
             Err(error) => eprintln!(
@@ -448,18 +643,23 @@ impl Drop for TempFile {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExportSummary {
+    /// The file, or the folder of the stems.
     pub path: PathBuf,
     pub frame_count: u64,
     pub rate_hz: u32,
     pub depth: ExportDepth,
-    /// The largest absolute Master sample before clipping.
+    /// The largest absolute sample of any file before clipping.
     pub peak: f32,
+    /// How many PCM files were clipped at full scale.
+    pub clipped_files: usize,
+    /// How many stems were written. Zero is a mix.
+    pub stems: usize,
 }
 
 impl ExportSummary {
     /// Whether a PCM file was clipped at full scale.
     pub fn clipped(&self) -> bool {
-        self.depth != ExportDepth::Float32 && self.peak > 1.0
+        self.clipped_files > 0
     }
 }
 

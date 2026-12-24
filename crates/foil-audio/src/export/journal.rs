@@ -16,8 +16,8 @@ pub(super) const WRITING_EXTENSION: &str = "new";
 /// sweep removes one only once it is older than any writer could still be in that instant.
 pub(super) const WRITING_STALE_AFTER: Duration = Duration::from_secs(60);
 
-/// Records the unfinished file of each running export, so a later launch can remove what a
-/// killed process left beside the user's destination.
+/// Records the unfinished file or folder of each running export, so a later launch can remove
+/// what a killed process left beside the user's destination.
 ///
 /// A running export keeps its record locked. The operating system releases the lock when the
 /// process ends, however it ends, so a record that can be locked belongs to no running export.
@@ -160,11 +160,28 @@ fn sweep_record(record: &Path) -> Result<(), LeftoverExport> {
         .map_err(|error| leftover(record, error))?;
     // Delete only a name this module creates, whatever the record says.
     if let Some(temp) = path_from(bytes).filter(|temp| is_export_temp(temp)) {
-        // Keep the record while the file remains, so the next launch tries again.
-        remove_recovery(&temp).map_err(|error| leftover(&temp, error))?;
+        // Keep the record while anything remains, so the next launch tries again.
+        remove_unfinished(&temp).map_err(|error| leftover(&temp, error))?;
     }
     drop(file);
     remove_recovery(record).map_err(|error| leftover(record, error))
+}
+
+/// Removes an unfinished file, or the unfinished stems in a folder and then the folder. A folder
+/// that holds anything else stays, and that is an error.
+pub(super) fn remove_unfinished(path: &Path) -> io::Result<()> {
+    if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+        return remove_recovery(path);
+    }
+    // Listed first, because removing files while reading a folder can skip some.
+    let entries = fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?;
+    for entry in entries {
+        let file = entry.path();
+        if entry.file_type()?.is_file() && file.extension().is_some_and(|ext| ext == "wav") {
+            fs::remove_file(file)?;
+        }
+    }
+    fs::remove_dir(path)
 }
 
 /// The locked record of a running export.

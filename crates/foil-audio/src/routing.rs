@@ -10,6 +10,7 @@ use crate::{
     instrument::{INSTRUMENT_OVERFLOW, InstrumentEvents, MAX_INSTRUMENT_EVENTS, SourceEvent},
     plugin::{Cancellation, ChainConfig, ChainWorker, UnitSpec},
     render::BLOCK_FRAMES,
+    streaming::PAGE_FRAMES,
 };
 
 mod built_in;
@@ -112,6 +113,15 @@ impl Send {
     }
 }
 
+/// A channel whose signal after its fader an offline render keeps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Stem {
+    /// `None` is Master.
+    pub node: Option<Node>,
+    /// The mix has this channel muted: only its own stem hears it.
+    pub detached: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct RoutingPlan {
     pub sources: Vec<Vec<Insert>>,
@@ -125,6 +135,8 @@ pub(crate) struct RoutingPlan {
     pub sends: Vec<Send>,
     /// In device order. A graph that is already running can play others.
     pub curves: Vec<DeviceCurves>,
+    /// Empty in a live plan.
+    pub stems: Vec<Stem>,
 }
 
 /// What a chain needs to play its curves.
@@ -139,7 +151,7 @@ struct ChainCurves {
 
 impl RoutingPlan {
     pub fn is_empty(&self) -> bool {
-        self.buses.is_empty() && !self.has_active_devices()
+        self.buses.is_empty() && self.stems.is_empty() && !self.has_active_devices()
     }
 
     pub fn has_active_devices(&self) -> bool {
@@ -1435,6 +1447,15 @@ pub(crate) struct KeyPath {
     pub samples: [[f32; 2]; BLOCK_FRAMES],
 }
 
+/// What a [`Stem`] has heard since the current page began.
+pub(crate) struct StemPath {
+    pub node: Option<Node>,
+    pub detached: bool,
+    /// Lines it up with the output of Master.
+    pub delay: Delay,
+    pub samples: Vec<[f32; 2]>,
+}
+
 /// The devices of one source or bus while the rest of the graph is prepared.
 struct PreparedNode {
     instrument: Option<Chain>,
@@ -1448,6 +1469,7 @@ pub(crate) struct Graph {
     pub buses: Vec<BusPath>,
     pub sends: Vec<SendPath>,
     pub keys: Vec<KeyPath>,
+    pub stems: Vec<StemPath>,
     pub master: Chain,
     pub latency: u64,
     pub rate_hz: u32,
@@ -1617,12 +1639,29 @@ impl Graph {
                 }),
             }
         }
+        let stems = plan
+            .stems
+            .iter()
+            .map(|stem| {
+                // Every node plays into Master in the end, so none is later than its output.
+                let own = stem
+                    .node
+                    .map_or(latency, |node| latencies[node.index(count)]);
+                Ok(StemPath {
+                    node: stem.node,
+                    detached: stem.detached,
+                    delay: Delay::new(latency - own, &mut budget)?,
+                    samples: Vec::with_capacity(PAGE_FRAMES),
+                })
+            })
+            .collect::<Result<_, String>>()?;
         Ok(Some(Box::new(Self {
             order,
             sources,
             buses,
             sends,
             keys,
+            stems,
             master,
             latency: latency as u64,
             rate_hz: processing.rate_hz,
@@ -1717,6 +1756,10 @@ impl Graph {
         }
         for key in &mut self.keys {
             key.delay.reset();
+        }
+        for stem in &mut self.stems {
+            stem.delay.reset();
+            stem.samples.clear();
         }
         for bus in &mut self.buses {
             bus.chain.reset();

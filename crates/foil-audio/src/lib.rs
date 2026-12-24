@@ -41,7 +41,7 @@ pub use engine::ManualOutput;
 pub use engine::{AudioEngine, EngineStatus, MonitoringMode, PlaybackState};
 pub use export::{
     EXPORT_RATES_HZ, ExportDepth, ExportError, ExportJob, ExportJournal, ExportRange, ExportRun,
-    ExportSettings, ExportSummary, LeftoverExport,
+    ExportSettings, ExportSummary, LeftoverExport, MAX_STEMS,
 };
 pub use midi::{MidiInputRoute, MidiInputSource, MidiMessage, MidiPort};
 pub use monitor::EffectMonitor;

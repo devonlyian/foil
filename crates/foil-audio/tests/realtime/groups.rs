@@ -19,7 +19,7 @@ use super::effects::{OUTPUT_GAIN, PHASE, assert_live_matches_export, import, set
 
 const FRAMES: usize = 48_000;
 /// Where the impulses are.
-const IMPULSE: usize = 1_000;
+pub(super) const IMPULSE: usize = 1_000;
 
 pub(super) fn route(session: &mut Session, operation: RoutingOp) {
     session
@@ -80,7 +80,7 @@ fn assert_constant(session: &Session, directory: &Path, expected: f32, step: &st
     }
 }
 
-fn impulse(frame: usize) -> f32 {
+pub(super) fn impulse(frame: usize) -> f32 {
     if frame == IMPULSE { 0.25 } else { 0. }
 }
 

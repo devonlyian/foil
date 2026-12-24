@@ -1,5 +1,5 @@
-//! The compressor, gate and limiter editors: a static curve with the current input on it or the
-//! limiter's true peaks and quality mode, the gain-reduction meter and the parameters.
+//! The compressor, gate, de-esser and limiter editors: a static curve with the current input on it
+//! or the limiter's true peaks, the gain-reduction meter, the modes and the parameters.
 
 use super::EffectWindow;
 use crate::{
@@ -9,8 +9,8 @@ use crate::{
     theme::{self, MONO, Palette, palette, unit},
 };
 use foil_audio::EffectMonitor;
-use foil_dsp::dynamics::{CompressorSettings, GateSettings};
-use foil_project::session::{Command, DeviceId, Param, effects::BuiltInEffect};
+use foil_dsp::dynamics::{CompressorSettings, DeEsserSettings, GateSettings};
+use foil_project::session::{DeviceId, Param, effects::BuiltInEffect};
 use gpui_kit::{
     component::{Disableable as _, Selectable as _, button::Button},
     prelude::*,
@@ -26,6 +26,8 @@ use uuid::Uuid;
 
 /// The address of the limiter's Quality parameter: 0 Standard 8×, 1 High Quality 16×.
 const QUALITY: u64 = 3;
+/// The address of the de-esser's Shape parameter: 0 wide, 1 narrow.
+const SHAPE: u64 = 3;
 /// The address of the gate's Look-ahead parameter: 0 off, 1 on.
 const LOOK_AHEAD: u64 = 7;
 /// The curve's two axes start here and end at 0 dBFS.
@@ -149,6 +151,8 @@ impl DynamicsView {
 enum Curve {
     Compressor(CompressorSettings),
     Gate(GateSettings),
+    /// The levels are those around the de-esser's frequency.
+    DeEsser(DeEsserSettings),
 }
 
 impl Curve {
@@ -162,6 +166,7 @@ impl Curve {
                 input_db + 20. * (1. - wet + wet * gain).log10()
             }
             Self::Gate(settings) => input_db - settings.reduction_db(input_db),
+            Self::DeEsser(settings) => input_db - settings.reduction_db(input_db),
         }
     }
 
@@ -169,6 +174,7 @@ impl Curve {
         match self {
             Self::Compressor(_) => m::COMPRESSION_CURVE,
             Self::Gate(_) => m::GATE_CURVE,
+            Self::DeEsser(_) => m::DE_ESSING_CURVE,
         }
     }
 }
@@ -262,7 +268,7 @@ impl EffectWindow {
         let p = palette(cx);
         let locale = Locale::get(cx);
         let bypass = self.bypass_button("dynamics-bypass", cx);
-        let listen = (self.effect == BuiltInEffect::Gate)
+        let listen = matches!(self.effect, BuiltInEffect::Gate | BuiltInEffect::DeEsser)
             .then(|| self.listen_button(locale, cx))
             .flatten();
         let (display, columns) = if self.effect == BuiltInEffect::Limiter {
@@ -276,14 +282,19 @@ impl EffectWindow {
                         .unwrap_or(parameter.spec().default)
                 });
                 let mut next = || values.next().unwrap_or_default();
-                if self.effect == BuiltInEffect::Gate {
-                    Curve::Gate(GateSettings {
+                match self.effect {
+                    BuiltInEffect::Gate => Curve::Gate(GateSettings {
                         threshold_db: next(),
                         range_db: next(),
                         ..GateSettings::default()
-                    })
-                } else {
-                    Curve::Compressor(CompressorSettings {
+                    }),
+                    BuiltInEffect::DeEsser => Curve::DeEsser(DeEsserSettings {
+                        frequency_hz: next(),
+                        threshold_db: next(),
+                        range_db: next(),
+                        ..DeEsserSettings::default()
+                    }),
+                    _ => Curve::Compressor(CompressorSettings {
                         threshold_db: next(),
                         ratio: next(),
                         attack_ms: next(),
@@ -292,10 +303,18 @@ impl EffectWindow {
                         makeup_db: next(),
                         mix_percent: next(),
                         low_cut_hz: next(),
-                    })
+                    }),
                 }
             };
-            (self.dynamics_curve(curve, p, locale).into_any_element(), 2)
+            let columns = if self.effect == BuiltInEffect::DeEsser {
+                1
+            } else {
+                2
+            };
+            (
+                self.dynamics_curve(curve, p, locale).into_any_element(),
+                columns,
+            )
         };
         let meter = self.dynamics_meter(p, locale);
         let sidechain = match self.effect {
@@ -308,12 +327,23 @@ impl EffectWindow {
         let look_ahead = (self.effect == BuiltInEffect::Gate)
             .then(|| self.look_ahead_button(device, locale, cx))
             .flatten();
-        let quality = (self.effect == BuiltInEffect::Limiter)
-            .then(|| self.limiter_quality(device, locale, cx));
-        let (quality, warning) = match quality {
-            Some((quality, standard)) => (Some(quality), standard),
-            None => (None, false),
+        let modes = match self.effect {
+            BuiltInEffect::DeEsser => self.mode_buttons(
+                BuiltInEffect::DeEsser.parameter(SHAPE),
+                ["de-esser-wide", "de-esser-narrow"],
+                m::DE_ESSER_SHAPES,
+                cx,
+            ),
+            BuiltInEffect::Limiter => self.mode_buttons(
+                BuiltInEffect::Limiter.parameter(QUALITY),
+                ["limiter-quality-standard", "limiter-quality-high"],
+                m::QUALITIES,
+                cx,
+            ),
+            _ => None,
         };
+        let warning = self.effect == BuiltInEffect::Limiter
+            && modes.as_ref().is_some_and(|&(_, quality)| quality == 0.);
         let rows: Vec<Div> = self
             .app
             .update(cx, |app, cx| {
@@ -350,7 +380,7 @@ impl EffectWindow {
                             .children(bypass)
                             .children(sidechain)
                             .children(look_ahead)
-                            .children(quality)
+                            .children(modes.map(|(buttons, _)| buttons))
                             .children(listen),
                     )
                     .when(warning, |header| {
@@ -440,38 +470,6 @@ impl EffectWindow {
         )
     }
 
-    /// The quality switch, and whether the mode that warrants a warning is chosen.
-    fn limiter_quality(&self, device: Uuid, locale: Locale, cx: &mut Context<Self>) -> (Div, bool) {
-        let Some((parameter, current)) = self.app.upgrade().and_then(|app| {
-            let parameter = BuiltInEffect::Limiter.parameter(QUALITY)?;
-            let current = app.read(cx).value(Param::Effect { device, parameter })?;
-            Some((parameter, current))
-        }) else {
-            return (div(), false);
-        };
-        let param = Param::Effect { device, parameter };
-        let buttons = row().gap_1().children(
-            [
-                ("limiter-quality-standard", 0.),
-                ("limiter-quality-high", 1.),
-            ]
-            .map(|(id, value)| {
-                button(id, m::QUALITIES[usize::from(value != 0.)].in_locale(locale))
-                    .tab_stop(true)
-                    .toggled(current == value)
-                    .selected(current == value)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.app
-                            .update(cx, |app, cx| {
-                                app.execute(Command::Set(param, value), window, cx)
-                            })
-                            .ok();
-                    }))
-            }),
-        );
-        (buttons, current == 0.)
-    }
-
     fn limiter_peaks(&self, p: Palette, locale: Locale) -> impl IntoElement + use<> {
         let readout = |id: &'static str, label: Message, hold: Hold| {
             let label = label.in_locale(locale);
@@ -509,7 +507,7 @@ impl EffectWindow {
     fn dynamics_curve(&self, curve: Curve, p: Palette, locale: Locale) -> impl IntoElement + use<> {
         let input = self.dynamics.input_db.map(|db| {
             let output_db = match curve {
-                Curve::Compressor(_) => curve.output_db(db),
+                Curve::Compressor(_) | Curve::DeEsser(_) => curve.output_db(db),
                 // Off the curve while the gate stays open below its threshold.
                 Curve::Gate(_) => db - self.dynamics.reduction_db,
             };

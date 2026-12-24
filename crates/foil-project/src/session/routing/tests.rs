@@ -1361,6 +1361,11 @@ fn sidechain_edits_validate_the_source_and_survive_state_changes() {
         RoutingOp::Insert {
             channel: a,
             index: 0,
+            unit: BuiltInEffect::DeEsser.unit().with_sidechain(Some(b)),
+        },
+        RoutingOp::Insert {
+            channel: a,
+            index: 0,
             unit: BuiltInEffect::Limiter.unit().with_sidechain(Some(b)),
         },
         RoutingOp::Insert {

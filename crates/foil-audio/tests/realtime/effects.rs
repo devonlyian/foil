@@ -1681,3 +1681,31 @@ fn listening_plays_what_the_detector_hears_and_never_reaches_an_export() {
     assert!(!monitor.listening());
     silent(&mut device, "after the window closed");
 }
+
+#[test]
+fn a_de_esser_plays_like_its_export() {
+    /// 6 kHz at -6 dBFS: one period is 8 frames.
+    fn hiss(frame: usize) -> f32 {
+        LOUD * (TAU * (frame % 8) as f32 / 8.).sin()
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+    let (mut session, track, de_esser) = inserted(
+        &directory.join("source.wav"),
+        48_000,
+        hiss,
+        BuiltInEffect::DeEsser,
+    );
+    let (exported, _) = assert_live_matches_export(&session, &directory.join("export.wav"), 0);
+    let peak = exported[2 * 4_800..]
+        .iter()
+        .fold(0_f32, |peak, sample| peak.max(sample.abs()));
+    assert!((peak - 0.129).abs() <= 0.01, "{peak}");
+
+    // Frequency, threshold, range and shape.
+    let values = (0..)
+        .zip([8_000., -36., -6., 0.])
+        .map(|(address, value)| (BuiltInEffect::DeEsser.parameter(address).unwrap(), value))
+        .collect::<Vec<_>>();
+    assert_edits_do_not_interrupt(&mut session, track, de_esser, &values);
+}

@@ -11,7 +11,13 @@ use foil_audio::EffectMonitor;
 use foil_dsp::equalizer::{BANDS, linear_latency};
 use foil_project::session::{
     ChannelId, Command, DeviceId, Param, Session,
-    effects::{BuiltInEffect, EffectParameter},
+    effects::{
+        BuiltInEffect, EffectParameter,
+        eq::{
+            ATTACK, DISABLED, ENABLED, EqShape, FREQUENCY, GAIN, PLACEMENT, Q, RANGE, RELEASE,
+            SHAPE, SLOPE, STATE, THRESHOLD, band_parameter,
+        },
+    },
 };
 use gpui_kit::{
     component::{
@@ -27,25 +33,6 @@ use uuid::Uuid;
 /// The global address of the Phase parameter: 0 zero latency, 1 linear phase.
 const PHASE_ADDRESS: u64 = 1;
 
-/// Items of a band, at the same offset from each band's first address.
-pub(super) const STATE: u32 = 0;
-pub(super) const SHAPE: u32 = 1;
-pub(super) const FREQUENCY: u32 = 2;
-pub(super) const GAIN: u32 = 3;
-pub(super) const Q: u32 = 4;
-pub(super) const SLOPE: u32 = 5;
-pub(super) const PLACEMENT: u32 = 6;
-pub(super) const RANGE: u32 = 7;
-pub(super) const THRESHOLD: u32 = 8;
-pub(super) const ATTACK: u32 = 9;
-pub(super) const RELEASE: u32 = 10;
-
-const BAND_ENABLED: f32 = 1.;
-const BAND_DISABLED: f32 = 2.;
-const BELL: f32 = 0.;
-const HIGH_SHELF: f32 = 2.;
-const LOW_CUT: f32 = 3.;
-const HIGH_CUT: f32 = 4.;
 /// Where the add button puts a band.
 const ADDED_FREQUENCY: f32 = 1_000.;
 
@@ -68,12 +55,6 @@ impl Default for EqState {
             movements: [0.; BANDS],
         }
     }
-}
-
-/// `band` counts from 0. `None` past the last band.
-pub(super) fn band_parameter(band: usize, item: u32) -> Option<EffectParameter> {
-    let band = u32::try_from(band).ok()?;
-    BuiltInEffect::Equalizer.parameter(u64::from(32 * band.checked_add(1)? + item))
 }
 
 /// The lowest band that neither exists nor has a curve left over from an earlier one.
@@ -120,7 +101,10 @@ pub(super) fn comparison_name(session: &Session, id: ChannelId, locale: Locale) 
 
 /// Only bells and shelves have dynamics.
 fn has_dynamic_shape(shape: f32) -> bool {
-    (BELL..=HIGH_SHELF).contains(&shape)
+    matches!(
+        EqShape::from_value(shape),
+        Some(EqShape::Bell | EqShape::LowShelf | EqShape::HighShelf)
+    )
 }
 
 /// Whether an enabled band of this EQ can move its gain, by its range or a curve on it.
@@ -135,7 +119,7 @@ pub(super) fn has_dynamics(session: &Session, device: DeviceId) -> bool {
                 parameter: band_parameter(band, item)?,
             })
         };
-        value(STATE) == Some(BAND_ENABLED)
+        value(STATE) == Some(ENABLED)
             && value(SHAPE).is_some_and(has_dynamic_shape)
             && (value(RANGE).is_some_and(|range| range != 0.)
                 || band_parameter(band, RANGE).is_some_and(|range| {
@@ -465,10 +449,10 @@ impl EffectWindow {
             slope,
             placement,
         } = selected;
-        let enabled = state == BAND_ENABLED;
-        let cut = shape == LOW_CUT || shape == HIGH_CUT;
-        // Only bells, shelves and the tilt have a gain.
-        let has_gain = matches!(shape as u8, 0..=2 | 7);
+        let enabled = state == ENABLED;
+        let kind = EqShape::from_value(shape);
+        let cut = matches!(kind, Some(EqShape::LowCut | EqShape::HighCut));
+        let has_gain = kind.is_some_and(EqShape::has_gain);
         let choices = row()
             .flex_wrap()
             .gap_2()
@@ -487,7 +471,7 @@ impl EffectWindow {
                 .toggled(enabled)
                 .selected(enabled)
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    let state = if enabled { BAND_DISABLED } else { BAND_ENABLED };
+                    let state = if enabled { DISABLED } else { ENABLED };
                     this.set_band_value(band, STATE, state, window, cx);
                 })),
             )
@@ -581,17 +565,17 @@ impl EffectWindow {
             return;
         };
         let shape = if hz < 30. {
-            LOW_CUT
+            EqShape::LowCut
         } else if hz > 16_000. {
-            HIGH_CUT
+            EqShape::HighCut
         } else {
-            BELL
+            EqShape::Bell
         };
-        let gain = if shape == BELL { gain } else { 0. };
+        let gain = if shape.has_gain() { gain } else { 0. };
         // Every item, so that nothing of an earlier band in this slot survives.
         let values = [
-            (STATE, BAND_ENABLED),
-            (SHAPE, shape),
+            (STATE, ENABLED),
+            (SHAPE, shape.value()),
             (FREQUENCY, hz),
             (GAIN, gain),
             (Q, 1.),

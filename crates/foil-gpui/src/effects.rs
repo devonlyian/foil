@@ -15,7 +15,7 @@ use crate::{
 };
 use foil_project::session::{
     Channel, ChannelId, Command, DeviceId, Param,
-    effects::{BuiltInEffect, EffectParameter},
+    effects::{BuiltInEffect, EffectParameter, eq},
 };
 use gpui_kit::{
     component::{
@@ -165,7 +165,7 @@ impl EffectWindow {
             .controls_for
             .is_some_and(|(_, revision, _)| revision != state.session.revision())
             && let Some(band) = self.eq.selected
-            && let Some(parameter) = equalizer::band_parameter(band, equalizer::STATE)
+            && let Some(parameter) = eq::band_parameter(band, eq::STATE)
             && state
                 .session
                 .plugin_state(self.device)

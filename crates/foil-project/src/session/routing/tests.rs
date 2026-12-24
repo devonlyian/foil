@@ -994,6 +994,90 @@ fn muting_what_solo_holds_open_ends_those_solos() {
     assert!(session.silenced(room));
 }
 
+/// Presses of M and S, each with the channels whose button is lit after it and the soloed ones.
+type Presses<'a> = &'a [(Command, &'a [ChannelId], &'a [ChannelId])];
+
+/// Checks `session` after every press and again while undoing them.
+fn assert_presses(
+    session: &mut Session,
+    channels: &[ChannelId],
+    lit: fn(&Session, ChannelId) -> bool,
+    presses: Presses,
+) {
+    let check = |session: &Session, step: usize| {
+        let (_, expected, soloed) = presses[step];
+        let channels = channels.iter().copied();
+        let now: Vec<_> = channels.filter(|&id| lit(session, id)).collect();
+        assert_eq!(now, expected, "step {step} of {presses:?}");
+        assert_eq!(
+            session.soloed_sources(),
+            soloed,
+            "step {step} of {presses:?}"
+        );
+    };
+    let edits = session.history().past().len();
+    for (step, (press, ..)) in presses.iter().enumerate() {
+        session.execute(press.clone()).unwrap();
+        check(session, step);
+    }
+    assert_eq!(session.history().past().len(), edits + presses.len());
+    for step in (0..presses.len()).rev() {
+        check(session, step);
+        session.execute(Command::Undo).unwrap();
+    }
+    assert!(session.mix.muted.is_empty() && session.mix.solo.is_empty());
+    assert!(session.mix.open.is_empty());
+}
+
+/// The presses and what is lit after each follow Studio Pro 8.1.1.
+#[test]
+fn pressing_s_takes_what_is_heard_out_of_the_solo() {
+    let mut session = Session::empty();
+    let [a, b, c, d] = audio_tracks(&mut session);
+    let inner = add_group(&mut session, "Inner", &[a, b]);
+    let outer = add_group(&mut session, "Outer", &[inner, c]);
+    let room = add_return(&mut session, None);
+    let all = [a, b, c, d, inner, outer, room];
+    use Command::{Mute, Solo};
+    let cases: [Presses; 5] = [
+        // A group lit by a member takes its members out.
+        &[
+            (Solo(a), &[a, inner, outer], &[a]),
+            (Solo(d), &[a, d, inner, outer], &[a, d]),
+            (Solo(inner), &[d], &[d]),
+            (Solo(inner), &[a, b, d, inner, outer], &[d, inner]),
+            // A member leaves the solo of its group alone, and the last one ends it.
+            (Solo(a), &[b, d, inner, outer], &[b, d]),
+            (Solo(b), &[d], &[d]),
+        ],
+        // A muted member can join, and is muted again when it leaves.
+        &[
+            (Solo(inner), &[a, b, inner, outer], &[inner]),
+            (Mute(a), &[b, inner, outer], &[inner]),
+            (Solo(a), &[a, b, inner, outer], &[a, inner]),
+            (Solo(b), &[a, inner, outer], &[a]),
+            (Solo(a), &[], &[]),
+        ],
+        // Muted members do not take over the solo.
+        &[
+            (Mute(a), &[], &[]),
+            (Solo(inner), &[b, inner, outer], &[inner]),
+            (Solo(b), &[], &[]),
+        ],
+        &[
+            (Solo(outer), &[a, b, c, inner, outer], &[outer]),
+            (Solo(a), &[b, c, inner, outer], &[b, c]),
+        ],
+        &[
+            (Solo(outer), &[a, b, c, inner, outer], &[outer]),
+            (Solo(c), &[a, b, inner, outer], &[inner]),
+        ],
+    ];
+    for presses in cases {
+        assert_presses(&mut session, &all, Session::heard_in_solo, presses);
+    }
+}
+
 /// The presses and what is lit after each follow Studio Pro 8.1.1.
 #[test]
 fn pressing_m_opens_what_is_silenced_and_mutes_what_is_heard() {
@@ -1004,8 +1088,6 @@ fn pressing_m_opens_what_is_silenced_and_mutes_what_is_heard() {
     let room = add_return(&mut session, None);
     let all = [a, b, c, d, inner, outer, room];
     use Command::{Mute, Solo};
-    type Presses<'a> = &'a [(Command, &'a [ChannelId], &'a [ChannelId])];
-    // Each press, then where M is lit and what is soloed.
     let cases: [Presses; 9] = [
         // A silenced channel joins the solo and loses its own mute.
         &[
@@ -1067,26 +1149,7 @@ fn pressing_m_opens_what_is_silenced_and_mutes_what_is_heard() {
         ],
     ];
     for presses in cases {
-        let edits = session.history().past().len();
-        for (step, (press, lit, soloed)) in presses.iter().enumerate() {
-            session.execute(press.clone()).unwrap();
-            let now: Vec<_> = all.into_iter().filter(|&id| session.silenced(id)).collect();
-            assert_eq!(now, *lit, "step {step} of {presses:?}");
-            assert_eq!(
-                session.soloed_sources(),
-                *soloed,
-                "step {step} of {presses:?}"
-            );
-        }
-        assert_eq!(session.history().past().len(), edits + presses.len());
-        for (_, lit, soloed) in presses.iter().rev() {
-            let now: Vec<_> = all.into_iter().filter(|&id| session.silenced(id)).collect();
-            assert_eq!(now, *lit, "undoing {presses:?}");
-            assert_eq!(session.soloed_sources(), *soloed, "undoing {presses:?}");
-            session.execute(Command::Undo).unwrap();
-        }
-        assert!(session.mix.muted.is_empty() && session.mix.solo.is_empty());
-        assert!(session.mix.open.is_empty());
+        assert_presses(&mut session, &all, Session::silenced, presses);
     }
 }
 

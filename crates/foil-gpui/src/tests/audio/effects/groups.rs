@@ -427,20 +427,21 @@ async fn a_group_strip_solos_sends_and_filters(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn m_is_lit_where_mute_or_solo_silences(cx: &mut TestAppContext) {
+async fn m_and_s_show_what_mute_and_solo_leave_to_hear(cx: &mut TestAppContext) {
     let (h, view) = unavailable_audio(cx).await;
     let track = add_track(cx, h, &view);
     let other = add_track(cx, h, &view);
     let group = add_group(cx, h, &view, "Group 1", &[track]);
     cx.simulate_window_resize(h, size(px(1920.), px(1080.)));
-    let lit = |w: &Window| {
+    let button = |w: &Window, key: &str| {
         [track, other, group].map(|id| {
             let [strip, header] = ["mix", "header"]
-                .map(|region| w.find(SharedString::from(format!("{region}-mute-{id:?}"))));
+                .map(|region| w.find(SharedString::from(format!("{region}-{key}-{id:?}"))));
             assert_eq!(strip.checked(), header.checked());
             strip.checked().unwrap()
         })
     };
+    let lit = |w: &Window| button(w, "mute");
     let look = |w: &Window| {
         let mute = w.find("mix-mute-Master");
         (mute.label().map(str::to_owned), mute.checked())
@@ -457,11 +458,16 @@ async fn m_is_lit_where_mute_or_solo_silences(cx: &mut TestAppContext) {
         let lifted = "Master · Mute · lifted by solo";
         assert_eq!(look(w), (Some(lifted.into()), Some(false)));
         assert_eq!(lit(w), [false, true, false]);
+        assert_eq!(button(w, "solo"), [true, false, true]);
+        w.click(format!("header-solo-{group:?}"), cx);
+        assert!(!view.read(cx).session.has_solo());
+        w.click(format!("mix-solo-{track:?}"), cx);
         w.click(format!("mix-mute-{other:?}"), cx);
         assert_eq!(view.read(cx).session.soloed_sources(), [track, other]);
     });
     act(cx, h, |w, cx| {
         assert_eq!(lit(w), [false; 3]);
+        assert_eq!(button(w, "solo"), [true; 3]);
         w.click("mix-mute-Master", cx);
     });
     act(cx, h, |w, cx| {

@@ -257,6 +257,22 @@ impl Channel {
         })
     }
 }
+/// The edit for pressing a button, or `None` if that changes nothing.
+fn pressed(switch: Switch, on: bool, changes: Vec<(Switch, bool)>) -> Option<Edit> {
+    match changes[..] {
+        [] => None,
+        [(changed, on)] if changed == switch => Some(Edit::Toggle {
+            switch,
+            before: !on,
+        }),
+        _ => Some(Edit::Press {
+            switch,
+            on,
+            changes: changes.into(),
+        }),
+    }
+}
+
 /// The groups a channel plays through, nearest first. Routing has no cycles, so the walk ends.
 pub(crate) fn output_groups(
     channels: &[Channel],
@@ -1057,6 +1073,7 @@ pub enum Command {
     ApproveMidi(proposal::Approval),
     /// Presses M: mutes a channel that is heard, and opens one that mute or solo silences.
     Mute(ChannelId),
+    /// Presses S: solos a channel, or takes one that is heard in the solo out of it.
     Solo(ChannelId),
     ClearMute,
     ClearSolo,
@@ -1315,6 +1332,50 @@ impl Session {
         changes
     }
 
+    /// Whether a solo lets this track or group be heard: its own, one inside it or that of a
+    /// group it plays through.
+    pub fn heard_in_solo(&self, id: ChannelId) -> bool {
+        self.has_solo() && id.can_solo() && !self.silenced(id)
+    }
+
+    /// The switches that pressing S changes, with what they become.
+    fn press_solo(&self, id: ChannelId) -> Vec<(Switch, bool)> {
+        if !self.heard_in_solo(id) {
+            return vec![(Switch::Solo(id), true)];
+        }
+        let mut changes: Vec<_> = self
+            .solos_through(id)
+            .map(|id| (Switch::Solo(id), false))
+            .collect();
+        // A soloed group hands its solo to what else it lets be heard.
+        let soloed = output_groups(&self.channels, id)
+            .filter(|&group| self.solo(group))
+            .count();
+        let (mut child, mut left) = (id, soloed);
+        for group in output_groups(&self.channels, id) {
+            if left == 0 {
+                break;
+            }
+            let others = self
+                .channels
+                .iter()
+                .filter(|channel| channel.output() == group && channel.id != child)
+                .map(Channel::id)
+                .filter(|&other| {
+                    !self.solo(other)
+                        && self.heard_in_solo(other)
+                        && (!other.is_group() || self.plays(other, id))
+                });
+            changes.extend(others.map(|other| (Switch::Solo(other), true)));
+            if self.solo(group) {
+                changes.push((Switch::Solo(group), false));
+                left -= 1;
+            }
+            child = group;
+        }
+        changes
+    }
+
     /// Solo opens the soloed channels, the groups they play through, every return and Master,
     /// even if they are muted.
     fn opened_by_solo(&self, id: ChannelId) -> bool {
@@ -1417,26 +1478,25 @@ impl Session {
                 Edit::ApprovedMidi(Arc::new(self.prepare_approved_midi(&approval)?))
             }
             Mute(channel) => {
-                self.channel(channel).ok_or(EditError::Invalid)?;
-                match self.press_mute(channel)[..] {
-                    [] => return Ok(()),
-                    [(switch @ Switch::Mute(_), on)] => Edit::Toggle {
-                        switch,
-                        before: !on,
-                    },
-                    ref changes => Edit::Mute {
-                        channel,
-                        on: !self.silenced(channel),
-                        changes: changes.into(),
-                    },
+                let switch = Switch::Mute(channel);
+                self.switch_state(switch).ok_or(EditError::Invalid)?;
+                let on = !self.silenced(channel);
+                match pressed(switch, on, self.press_mute(channel)) {
+                    Some(edit) => edit,
+                    None => return Ok(()),
                 }
             }
-            Solo(_) | Bypass(..) => {
-                let switch = match command {
-                    Solo(c) => Switch::Solo(c),
-                    Bypass(c, d) => Switch::Bypass(c, d),
-                    _ => unreachable!(),
-                };
+            Solo(channel) => {
+                let switch = Switch::Solo(channel);
+                self.switch_state(switch).ok_or(EditError::Invalid)?;
+                let on = !self.heard_in_solo(channel);
+                match pressed(switch, on, self.press_solo(channel)) {
+                    Some(edit) => edit,
+                    None => return Ok(()),
+                }
+            }
+            Bypass(channel, device) => {
+                let switch = Switch::Bypass(channel, device);
                 let before = self.switch_state(switch).ok_or(EditError::Invalid)?;
                 Edit::Toggle { switch, before }
             }
@@ -1669,7 +1729,7 @@ impl Session {
             Edit::Toggle { switch, before } => {
                 set_switch(Arc::make_mut(&mut self.mix), *switch, forward != *before);
             }
-            Edit::Mute { changes, .. } => {
+            Edit::Press { changes, .. } => {
                 let mix = Arc::make_mut(&mut self.mix);
                 for &(switch, on) in changes.iter() {
                     set_switch(mix, switch, forward == on);

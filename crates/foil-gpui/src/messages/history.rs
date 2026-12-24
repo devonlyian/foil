@@ -453,8 +453,12 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 None => sentence!(locale, EFFECT_SETTINGS_EDIT, device),
             }
         }
-        Edit::Toggle { switch, before } => {
-            let state = if *before { STATE_OFF } else { STATE_ON }.in_locale(locale);
+        Edit::Toggle { switch, .. } | Edit::Press { switch, .. } => {
+            let off = matches!(
+                edit,
+                Edit::Toggle { before: true, .. } | Edit::Press { on: false, .. }
+            );
+            let state = if off { STATE_OFF } else { STATE_ON }.in_locale(locale);
             match *switch {
                 Switch::Mute(id) | Switch::Open(id) => {
                     sentence!(locale, MUTE_EDIT, channel = name(id), state)
@@ -469,12 +473,6 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 ),
             }
         }
-        Edit::Mute { channel, on, .. } => sentence!(
-            locale,
-            MUTE_EDIT,
-            channel = name(*channel),
-            state = if *on { STATE_ON } else { STATE_OFF }.in_locale(locale)
-        ),
         Edit::Switches { switches, on } => match (switches[0], *on) {
             (Switch::Mute(_), false) | (Switch::Open(_), true) => UNMUTE_ALL,
             (Switch::Mute(_), true) | (Switch::Open(_), false) => RESTORE_MUTES,

@@ -1003,7 +1003,7 @@ impl FoilApp {
                 "solo",
                 "S",
                 track_copy::SOLO.text(cx),
-                self.session.solo(id),
+                self.session.heard_in_solo(id),
                 colors.solo,
                 colors.on_signal,
             )

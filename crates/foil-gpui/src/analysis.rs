@@ -1,9 +1,10 @@
-//! The Analysis panel: measures the mix and every channel that is heard. Results belong to the
-//! view. They are neither saved with the project nor part of Undo.
+//! The Analysis panel: measures the mix and every channel that is heard, and estimates how much
+//! the channels cover each other. Results belong to the view. They are neither saved with the
+//! project nor part of Undo.
 
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
-use foil_audio::{AnalysisError, AnalysisJob, AnalysisReport, ExportRange};
+use foil_audio::{AnalysisError, AnalysisJob, AnalysisReport, ChannelAnalysis, ExportRange};
 use foil_dsp::analysis::{MixMeasurement, OCTAVES_HZ, STEPS_PER_SECOND, Spot, WINDOW_STEPS};
 use foil_project::{session::ChannelId, time::Time};
 use gpui_kit::{
@@ -30,7 +31,13 @@ const STEP_SECONDS: u64 = 10;
 const ROW_HEIGHT: f32 = 22.;
 /// A table that scrolls cuts a row.
 const VISIBLE_ROWS: f32 = 8.5;
-const NUMBER_WIDTH: f32 = 52.;
+const NUMBER_WIDTH: f32 = 44.;
+const MASKED_WIDTH: f32 = 48.;
+/// The channels that cover the most of another, and the least they cover to be named.
+const MAX_MASKERS: usize = 3;
+const MIN_MASKER_PERCENT: f64 = 1.;
+/// Less rounds to 0 %.
+const MIN_OCTAVE_PERCENT: f32 = 0.5;
 const POSITION_WIDTH: f32 = 76.;
 const GRAPH_HEIGHT: f32 = 96.;
 const OCTAVES_HEIGHT: f32 = 64.;
@@ -116,6 +123,12 @@ impl AnalysisState {
             .position(|channel| channel.id == self.selected)
             .unwrap_or(0)
     }
+
+    /// The channel whose values are shown.
+    fn shown(&self) -> Option<&ChannelAnalysis> {
+        let result = self.result.as_ref()?;
+        result.report.channels.get(self.selected_ix())
+    }
 }
 
 /// A row of the measured values.
@@ -160,6 +173,10 @@ fn decimal(value: f64) -> Option<String> {
 
 fn with_unit(value: Option<f64>, unit: &str) -> Option<String> {
     Some(format!("{} {unit}", decimal(value?)?))
+}
+
+fn percent(value: f64) -> String {
+    format!("{value:.0} %")
 }
 
 fn correlation(value: f64) -> String {
@@ -301,6 +318,9 @@ impl FoilApp {
     fn go_to_measured(&mut self, beat: f64, window: &Window, cx: &mut Context<Self>) {
         self.seek(beat, cx);
         self.reveal_beat(beat);
+        if let Some(channel) = self.analysis.shown() {
+            self.reveal_timeline_channel(channel.id, window);
+        }
         self.refresh_waveforms(window);
     }
 
@@ -365,12 +385,9 @@ impl FoilApp {
                                     .pb_3()
                                     .child(self.analysis_table(result, p, cx))
                                     .child(self.analysis_details(result, ix, p, cx))
+                                    .children(self.analysis_masking(result, ix, p, cx))
                                     .child(self.analysis_graph(result, ix, p, cx))
-                                    .child(analysis_octaves(
-                                        &result.report.channels[ix].mix,
-                                        p,
-                                        cx,
-                                    )),
+                                    .child(analysis_octaves(&result.report.channels[ix], p, cx)),
                             ),
                     )
                     .vertical_scrollbar(&analysis.scroll)
@@ -480,12 +497,8 @@ impl FoilApp {
         .track_scroll(&ui.list)
         .size_full();
         let scroll = ui.list.0.borrow().base_handle.clone();
-        let heading = |text: &'static str| {
-            div()
-                .flex_none()
-                .w(unit(NUMBER_WIDTH))
-                .text_right()
-                .child(text)
+        let heading = |width: f32, text: &'static str| {
+            div().flex_none().w(unit(width)).text_right().child(text)
         };
         column()
             .flex_none()
@@ -503,8 +516,9 @@ impl FoilApp {
                             .truncate()
                             .child(m::CHANNEL.text(cx)),
                     )
-                    .child(heading("LUFS"))
-                    .child(heading("dBTP")),
+                    .child(heading(NUMBER_WIDTH, "LUFS"))
+                    .child(heading(NUMBER_WIDTH, "dBTP"))
+                    .child(heading(MASKED_WIDTH, m::MASKED.text(cx))),
             )
             .child(
                 column()
@@ -545,7 +559,8 @@ impl FoilApp {
     fn analysis_row(&self, ix: usize, view: &WeakEntity<Self>, cx: &App) -> Option<Button> {
         let locale = Locale::get(cx);
         let result = self.analysis.result.as_ref()?;
-        let measured = &result.report.channels.get(ix)?.mix;
+        let channel = result.report.channels.get(ix)?;
+        let measured = &channel.mix;
         let name = result.names.get(ix)?.clone();
         let loudness = measured.integrated_lufs;
         let peak = measured.true_peak.map(|spot| spot.value);
@@ -553,18 +568,30 @@ impl FoilApp {
             with_unit(value, unit)
                 .unwrap_or_else(|| choice(locale, unit, m::NOT_MEASURABLE.in_locale(locale)))
         };
-        let summary = SharedString::from(format!(
+        let mut summary = format!(
             "{name}, {}, {}",
             spoken(loudness, "LUFS"),
             spoken(peak, "dBTP")
-        ));
-        let number = |value: Option<f64>| {
+        );
+        let masked = channel
+            .masking
+            .as_ref()
+            .map(|masking| masking.percent.map(percent));
+        if let Some(masked) = &masked {
+            let masked = masked
+                .as_deref()
+                .unwrap_or(m::NOT_MEASURABLE.in_locale(locale));
+            summary.push_str(", ");
+            summary.push_str(&choice(locale, m::MASKED.in_locale(locale), masked));
+        }
+        let summary = SharedString::from(summary);
+        let number = |width: f32, value: Option<String>| {
             div()
                 .flex_none()
-                .w(unit(NUMBER_WIDTH))
+                .w(unit(width))
                 .text_right()
                 .font_family(MONO)
-                .child(value.and_then(decimal).unwrap_or_else(|| "—".into()))
+                .child(value.unwrap_or_else(|| "—".into()))
         };
         let selected = ix == self.analysis.selected_ix();
         let view = view.clone();
@@ -592,18 +619,23 @@ impl FoilApp {
                         .w_full()
                         .gap_2()
                         .child(div().flex_1().min_w_0().truncate().child(name))
-                        .child(number(loudness))
-                        .child(number(peak)),
+                        .child(number(NUMBER_WIDTH, loudness.and_then(decimal)))
+                        .child(number(NUMBER_WIDTH, peak.and_then(decimal)))
+                        .child(number(MASKED_WIDTH, masked.flatten())),
                 ),
         )
     }
 
-    /// The beat of the next place over full scale after the playhead, or of the first.
-    fn next_over(&self, report: &AnalysisReport, overs: &[u64]) -> Option<f64> {
+    /// The beat of the next of these places after the playhead, or of the first.
+    fn next_place(
+        &self,
+        report: &AnalysisReport,
+        frames: impl Iterator<Item = u64> + Clone,
+    ) -> Option<f64> {
         let tempo = self.session.tempo();
         let now = tempo.time_at(self.transport.beat).unwrap_or(Time::ZERO);
         let after = now.seconds() + REACHED.as_secs_f64();
-        let mut times = overs.iter().map(|&frame| report.time_at(frame));
+        let mut times = frames.map(|frame| report.time_at(frame));
         let first = times.clone().next()?;
         let time = times.find(|time| time.seconds() > after).unwrap_or(first);
         Some(tempo.beat_at(time))
@@ -666,9 +698,7 @@ impl FoilApp {
                 ..Detail::new(
                     "analysis-width",
                     m::WIDTH,
-                    measured
-                        .width_percent
-                        .map(|percent| format!("{percent:.0} %")),
+                    measured.width_percent.map(percent),
                 )
             },
         ];
@@ -685,7 +715,7 @@ impl FoilApp {
                 }
                 .at(
                     "analysis-go-overs",
-                    self.next_over(&result.report, &measured.overs),
+                    self.next_place(&result.report, measured.overs.iter().copied()),
                 ),
             );
         }
@@ -708,6 +738,104 @@ impl FoilApp {
                     .into_iter()
                     .map(|detail| detail_row(detail, p, locale, cx)),
             )
+    }
+
+    /// How much of the channel the others cover, and which. Master has no others.
+    fn analysis_masking(
+        &self,
+        result: &Measured,
+        ix: usize,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let locale = Locale::get(cx);
+        let report = &result.report;
+        let channel = &report.channels[ix];
+        if channel.id == ChannelId::Master {
+            return None;
+        }
+        let section = column()
+            .flex_none()
+            .child(heading(m::MASKING.in_locale(locale)).pb_1());
+        let Some(masking) = &channel.masking else {
+            let text = m::NOTHING_TO_COMPARE.in_locale(locale);
+            return Some(
+                section.child(
+                    div()
+                        .id("analysis-no-masking")
+                        .role(Role::Status)
+                        .test_support()
+                        .aria_label(text)
+                        .text_color(p.secondary)
+                        .child(text),
+                ),
+            );
+        };
+        let starts = masking.passages.iter().map(|passage| passage.frames.start);
+        let masked = Detail {
+            help: Some(m::MASKING_HELP),
+            ..Detail::new("analysis-masked", m::MASKED, masking.percent.map(percent))
+        }
+        .at("analysis-go-masked", self.next_place(report, starts));
+        let maskers = masking
+            .maskers
+            .iter()
+            .filter(|(_, share)| *share >= MIN_MASKER_PERCENT)
+            .take(MAX_MASKERS)
+            .enumerate()
+            .filter_map(|(order, &(masker, share))| {
+                let ix = report.channels.iter().position(|c| c.id == masker)?;
+                let name = SharedString::from(m::masked_by(locale, &result.names[ix]));
+                let label = SharedString::from(choice(locale, &name, &percent(share)));
+                Some(
+                    row()
+                        .h_6()
+                        .gap_2()
+                        .child(
+                            Button::new(("analysis-masker", order))
+                                .ghost()
+                                .xsmall()
+                                .tab_stop(true)
+                                .flex_1()
+                                .min_w_0()
+                                // The highlight reaches past the text, which keeps its column.
+                                .mx_neg_1()
+                                .px_1()
+                                .text_size(BODY_SIZE)
+                                .accessibility_label(label.clone())
+                                .tooltip(label)
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    app.select_analysis(ix, window, cx)
+                                }))
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(p.secondary)
+                                                .child(name),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .font_family(MONO)
+                                                .child(percent(share)),
+                                        ),
+                                ),
+                        )
+                        .child(div().flex_none().w(unit(POSITION_WIDTH))),
+                )
+            })
+            .collect::<Vec<_>>();
+        Some(
+            section
+                .child(detail_row(masked, p, locale, cx))
+                .children(maskers),
+        )
     }
 
     fn analysis_graph(
@@ -855,8 +983,9 @@ fn detail_row(detail: Detail, p: Palette, locale: Locale, cx: &mut Context<FoilA
         .child(div().flex_none().w(unit(POSITION_WIDTH)).children(go))
 }
 
-fn analysis_octaves(measured: &MixMeasurement, p: Palette, cx: &App) -> Div {
-    let title = m::OCTAVES.text(cx);
+fn analysis_octaves(channel: &ChannelAnalysis, p: Palette, cx: &App) -> Div {
+    let locale = Locale::get(cx);
+    let title = m::OCTAVES.in_locale(locale);
     column().flex_none().gap_1().child(heading(title)).child(
         row()
             .id("analysis-octaves")
@@ -865,11 +994,18 @@ fn analysis_octaves(measured: &MixMeasurement, p: Palette, cx: &App) -> Div {
             .aria_label(title)
             .gap_1()
             .children(OCTAVE_MARKS.into_iter().enumerate().map(|(ix, mark)| {
-                let db = measured.octaves_db.map(|levels| levels[ix]);
-                let value = SharedString::from(
-                    with_unit(db.map(f64::from), "dB")
-                        .unwrap_or_else(|| m::NOT_MEASURABLE.text(cx).into()),
-                );
+                let db = channel.mix.octaves_db.map(|levels| levels[ix]);
+                let mut value = with_unit(db.map(f64::from), "dB")
+                    .unwrap_or_else(|| m::NOT_MEASURABLE.in_locale(locale).into());
+                let masked = channel
+                    .masking
+                    .as_ref()
+                    .and_then(|masking| masking.octaves_percent[ix])
+                    .filter(|percent| *percent >= MIN_OCTAVE_PERCENT);
+                if let Some(percent) = masked {
+                    value = m::octave_masked(locale, &value, percent);
+                }
+                let value = SharedString::from(value);
                 column()
                     .id(("analysis-octave", ix))
                     .role(Role::Meter)
@@ -887,7 +1023,10 @@ fn analysis_octaves(measured: &MixMeasurement, p: Palette, cx: &App) -> Div {
                                 .bottom_0()
                                 .w_full()
                                 .h(relative(db.map_or(0., level)))
-                                .bg(p.secondary),
+                                .bg(p.secondary)
+                                .children(masked.map(|percent| {
+                                    div().w_full().h(relative(percent / 100.)).bg(p.faint)
+                                })),
                         ),
                     )
                     .child(

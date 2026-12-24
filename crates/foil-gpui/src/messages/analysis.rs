@@ -34,6 +34,16 @@ catalog! { "analysis":
     pub(crate) const OVERS = "Over 0 dBFS", "0 dBFS 초과";
     const OVERS_FOUND = "{count} found", "{count}곳";
     const GO_TO = "Go to {position}", "{position} 위치로 이동";
+    pub(crate) const MASKED = "Masked", "가려짐";
+    pub(crate) const MASKING = "Masking · estimate", "마스킹 · 추정";
+    pub(crate) const MASKING_HELP =
+        "How much of this channel the others that play into the same output cover, by a model of hearing. Panning them apart lowers it.",
+        "같은 출력으로 나가는 다른 채널에 가려지는 비율을 청각 모델로 추정한 값입니다. 좌우로 벌리면 줄어듭니다.";
+    const MASKED_BY = "By {name}", "{name}에 가려짐";
+    pub(crate) const NOTHING_TO_COMPARE =
+        "No other channel plays into the same output.",
+        "같은 출력으로 나가는 다른 채널이 없습니다.";
+    const OCTAVE_MASKED = "{level} · {percent} % masked", "{level} · {percent} % 가려짐";
     pub(crate) const LOUDNESS_GRAPH = "Short-term loudness", "단기 라우드니스";
     pub(crate) const TOO_SHORT =
         "Shorter than 3 seconds, so there is no short-term loudness.",
@@ -49,6 +59,15 @@ pub(crate) fn progress(locale: Locale, done_frames: u64, total_frames: u64) -> S
 
 pub(crate) fn overs_found(locale: Locale, count: usize) -> String {
     sentence!(locale, OVERS_FOUND, count)
+}
+
+pub(crate) fn masked_by(locale: Locale, name: &str) -> String {
+    sentence!(locale, MASKED_BY, name)
+}
+
+pub(crate) fn octave_masked(locale: Locale, level: &str, percent: f32) -> String {
+    let percent = percent.round();
+    sentence!(locale, OCTAVE_MASKED, level, percent)
 }
 
 pub(crate) fn go_to(locale: Locale, position: &str) -> String {

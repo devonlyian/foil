@@ -589,7 +589,11 @@ impl FoilApp {
         }
         // Foil runs its own effects, so there is nothing to probe.
         if let Some(effect) = key.built_in() {
-            self.insert_effect(key, effect.unit(), destination, window, cx);
+            let unit = match destination {
+                EffectDestination::Insert(channel) => effect.unit_on(channel),
+                EffectDestination::Send(_) | EffectDestination::Return => effect.unit(),
+            };
+            self.insert_effect(key, unit, destination, window, cx);
             return;
         }
         let stamp = self.effect_stamp();
@@ -1119,6 +1123,8 @@ impl FoilApp {
             .h(unit(BROWSER_ROW_HEIGHT))
             .w_full()
             .min_w_0()
+            // Leave room for the overlay scrollbar so it never covers the options button.
+            .pr_4()
             .when(selected, |row| row.bg(colors.selected))
             .when(
                 !failure.is_some_and(|failure| failure.skipped)

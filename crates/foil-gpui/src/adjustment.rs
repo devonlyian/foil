@@ -194,6 +194,7 @@ fn suffix(param: Param) -> &'static str {
             "dBTP" => " dBTP",
             "Hz" => " Hz",
             "ms" => " ms",
+            "s" => " s",
             "%" => "%",
             _ => "",
         },

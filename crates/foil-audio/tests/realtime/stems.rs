@@ -72,11 +72,15 @@ fn stems<const N: usize>(
     })
 }
 
-/// Adds a return that `source` feeds.
-fn add_return(session: &mut Session, source: ChannelId) -> ChannelId {
+/// Adds a return with `effect` that `source` feeds.
+pub(super) fn add_return(
+    session: &mut Session,
+    source: ChannelId,
+    effect: BuiltInEffect,
+) -> ChannelId {
     let operation = RoutingOp::AddReturn {
         source: Some(source),
-        unit: BuiltInEffect::Equalizer.unit(),
+        unit: effect.unit(),
     };
     route(session, operation);
     session
@@ -167,8 +171,25 @@ fn a_tail_stops_at_its_limit() {
     assert_eq!(tailed.len(), 3 * FRAMES);
 }
 
+#[test]
+fn a_tail_holds_what_a_reverb_leaves() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+    let (mut session, [track]) = tracks(directory, [kick]);
+    add_return(&mut session, track, BuiltInEffect::Reverb);
+    let song = mix(&session, directory, ExportRange::SONG);
+    assert_eq!(song.len(), FRAMES);
+    let tailed = mix(&session, directory, ExportRange::Song { tail_seconds: 5 });
+    // Longer than the reverb's pre-delay and first reflections, and short of the limit.
+    assert!(
+        (2 * FRAMES..6 * FRAMES).contains(&tailed.len()),
+        "{} frames",
+        tailed.len()
+    );
+}
+
 /// A 60 Hz thump four times a second.
-fn kick(frame: usize) -> f32 {
+pub(super) fn kick(frame: usize) -> f32 {
     let at = (frame % 12_000) as f32 / RATE as f32;
     0.5 * (-at * 20.).exp() * (TAU * 60. * at).sin()
 }
@@ -230,7 +251,7 @@ fn stems_into_master_add_up_to_the_mix() {
         source: Some(kick),
     };
     route(&mut session, operation);
-    let ambience = add_return(&mut session, bass);
+    let ambience = add_return(&mut session, bass, BuiltInEffect::Equalizer);
     let routed = mix(&session, directory, ExportRange::SONG);
     assert_sum(
         &routed,
@@ -271,7 +292,7 @@ fn mute_and_solo_shape_stems_as_in_studio_pro() {
         tracks(directory, [|_| 0.25, |_| 0.125, |_| 0.0625, |_| 0.03125]);
     let inner = group(&mut session, "Inner", &[a, b]);
     let outer = group(&mut session, "Outer", &[inner]);
-    let effect = add_return(&mut session, c);
+    let effect = add_return(&mut session, c, BuiltInEffect::Equalizer);
     let master = ChannelId::Master;
     let all = [master, a, b, c, d, inner, outer, effect];
     let chosen = BTreeSet::from(all);

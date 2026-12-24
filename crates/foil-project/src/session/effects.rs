@@ -18,6 +18,7 @@ pub enum BuiltInEffect {
     Equalizer,
     Compressor,
     Limiter,
+    Reverb,
 }
 
 /// One parameter of a built-in effect. It exists only for an address its effect has.
@@ -133,9 +134,27 @@ const LIMITER: &[ParameterSpec] = &[
         ..choice("Quality", 1.)
     },
 ];
+const REVERB: &[ParameterSpec] = &[
+    linear("Size", "%", (0., 100.), 50.),
+    logarithmic("Decay", "s", (0.1, 20.), 2.),
+    linear("Pre-delay", "ms", (0., 250.), 20.),
+    logarithmic("Damping", "Hz", (1_000., 20_000.), 6_000.),
+    logarithmic("Low cut", "Hz", (20., 1_000.), 100.),
+    logarithmic("High cut", "Hz", (1_000., 20_000.), 12_000.),
+    linear("Width", "%", (0., 100.), 100.),
+    linear("Mix", "%", (0., 100.), 100.),
+];
+const REVERB_MIX: u64 = 7;
+/// The first mix of a spatial effect that the direct sound also passes through.
+const INSERT_MIX: f32 = 25.;
 
 impl BuiltInEffect {
-    pub const ALL: &[Self] = &[Self::Equalizer, Self::Compressor, Self::Limiter];
+    pub const ALL: &[Self] = &[
+        Self::Equalizer,
+        Self::Compressor,
+        Self::Limiter,
+        Self::Reverb,
+    ];
 
     /// Stored in projects, so it never changes.
     pub const fn id(self) -> &'static str {
@@ -143,6 +162,7 @@ impl BuiltInEffect {
             Self::Equalizer => "equalizer",
             Self::Compressor => "compressor",
             Self::Limiter => "limiter",
+            Self::Reverb => "reverb",
         }
     }
 
@@ -155,6 +175,7 @@ impl BuiltInEffect {
             Self::Equalizer => "EQ",
             Self::Compressor => "Compressor",
             Self::Limiter => "Limiter",
+            Self::Reverb => "Reverb",
         }
     }
 
@@ -164,6 +185,7 @@ impl BuiltInEffect {
             Self::Equalizer => EQ_GLOBAL,
             Self::Compressor => COMPRESSOR,
             Self::Limiter => LIMITER,
+            Self::Reverb => REVERB,
         }
     }
 
@@ -208,6 +230,20 @@ impl BuiltInEffect {
             .map(|parameter| (parameter.address(), f64::from(parameter.spec().default)))
             .collect();
         PluginState::new(PluginKey::BuiltIn(self), self.name(), Arc::default()).with_own(own)
+    }
+
+    /// [`Self::unit`], as first inserted on `channel`. Only a return leaves the direct sound to
+    /// the channels that feed it, so a reverb anywhere else starts mostly dry.
+    pub fn unit_on(self, channel: ChannelId) -> PluginState {
+        let mut unit = self.unit();
+        let mix = match self {
+            Self::Reverb => self.parameter(REVERB_MIX),
+            Self::Equalizer | Self::Compressor | Self::Limiter => None,
+        };
+        if let Some(mix) = mix.filter(|_| !matches!(channel, ChannelId::Fx(_))) {
+            unit.set_setting(mix, INSERT_MIX);
+        }
+        unit
     }
 }
 
@@ -309,6 +345,29 @@ mod tests {
 
     fn route(session: &mut Session, operation: RoutingOp) -> Result<(), EditError> {
         session.execute(Command::Routing(RoutingEdit::new(session, operation)))
+    }
+
+    #[test]
+    fn a_reverb_starts_mostly_dry_except_on_a_return() {
+        let mut session = Session::empty();
+        session.execute(Command::AddAudioTrack).unwrap();
+        let track = session.channels()[0].id();
+        let mix = BuiltInEffect::Reverb.parameter(REVERB_MIX).unwrap();
+        assert_eq!(mix.spec().name, "Mix");
+        let id = uuid::Uuid::from_u128(1);
+        for (channel, expected) in [
+            (track, 25.),
+            (ChannelId::Group(id), 25.),
+            (ChannelId::Master, 25.),
+            (ChannelId::Fx(id), 100.),
+        ] {
+            let unit = BuiltInEffect::Reverb.unit_on(channel);
+            assert_eq!(unit.setting(mix), Some(expected), "{channel:?}");
+        }
+        assert_eq!(
+            BuiltInEffect::Compressor.unit_on(track),
+            BuiltInEffect::Compressor.unit()
+        );
     }
 
     #[test]

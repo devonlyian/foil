@@ -88,6 +88,11 @@ catalog! { "equalizer":
     pub(crate) const QUALITY = "Quality", "품질";
     pub(crate) const STANDARD_QUALITY = "Standard 8×", "표준 8×";
     pub(crate) const HIGH_QUALITY = "High Quality 16×", "고품질 16×";
+    pub(crate) const SIZE = "Size", "크기";
+    pub(crate) const DECAY = "Decay", "디케이";
+    pub(crate) const PRE_DELAY = "Pre-delay", "프리딜레이";
+    pub(crate) const DAMPING = "Damping", "댐핑";
+    pub(crate) const WIDTH = "Width", "폭";
     pub(crate) const STANDARD_QUALITY_WARNING =
         "Peaks near Nyquist may exceed the ceiling. Use High Quality for export.",
         "나이퀴스트 근처 피크는 실링을 넘을 수 있습니다. 내보낼 때는 고품질을 사용하세요.";
@@ -154,6 +159,9 @@ pub(crate) fn parameter_name(locale: Locale, parameter: EffectParameter) -> Stri
         (BuiltInEffect::Limiter, _) => {
             [GAIN, CEILING, RELEASE, QUALITY][parameter.address() as usize]
         }
+        (BuiltInEffect::Reverb, _) => [
+            SIZE, DECAY, PRE_DELAY, DAMPING, LOW_CUT, HIGH_CUT, WIDTH, MIX,
+        ][parameter.address() as usize],
     };
     message.in_locale(locale).to_owned()
 }

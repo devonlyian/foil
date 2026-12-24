@@ -6,6 +6,7 @@ mod limiter;
 mod parameters;
 mod phase;
 mod sidechain;
+mod spatial;
 mod spectrum_mode;
 mod window;
 

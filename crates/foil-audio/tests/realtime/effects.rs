@@ -21,6 +21,7 @@ use foil_project::{
     time::Time,
 };
 
+use super::stems::{add_return, kick};
 use super::{RATE, callback, time};
 
 pub(super) const OUTPUT_GAIN: u64 = 0;
@@ -1518,4 +1519,79 @@ fn channel_monitors_hear_after_the_fader_and_follow_their_channel() {
         removed,
         "a removed return was written"
     );
+}
+
+/// A return on the track that plays `kick`, and the return's first insert.
+fn kick_through_return(directory: &Path, effect: BuiltInEffect) -> (Session, ChannelId, DeviceId) {
+    let mut session = Session::empty();
+    import(&mut session, &directory.join("source.wav"), 48_000, kick);
+    session.execute(Command::SetTempo(120)).unwrap();
+    let track = session.clips()[0].channel();
+    let bus = add_return(&mut session, track, effect);
+    let device = session.channel(bus).unwrap().inserts()[0];
+    (session, bus, device)
+}
+
+/// Changes every one of `values`, then bypasses and enables the effect, while a loop plays.
+#[track_caller]
+fn assert_edits_do_not_interrupt(
+    session: &mut Session,
+    channel: ChannelId,
+    effect: DeviceId,
+    values: &[(EffectParameter, f32)],
+) {
+    let (mut engine, mut device) = looped(session);
+    let before = engine.poll();
+    let mut play = |engine: &mut AudioEngine, session: &Session| {
+        engine.sync_mix(session, None).unwrap();
+        let mut peak = 0_f32;
+        for block in [64, 256] {
+            let mut out = vec![0.; block * 2];
+            for _ in 0..6_144 / block {
+                callback(&mut device, &mut out, 2);
+                pump(&mut device);
+                peak = out.iter().fold(peak, |peak, sample| peak.max(sample.abs()));
+            }
+        }
+        assert!((0.01..4.).contains(&peak), "peak {peak}");
+    };
+    play(&mut engine, session);
+    for &change in values {
+        session
+            .execute(Command::SetEffect {
+                device: effect,
+                values: vec![change],
+            })
+            .unwrap();
+        play(&mut engine, session);
+    }
+    for _ in 0..2 {
+        session.execute(Command::Bypass(channel, effect)).unwrap();
+        play(&mut engine, session);
+    }
+    let after = engine.poll();
+    assert_eq!(after.epoch, before.epoch);
+    assert_eq!(after.dropouts, before.dropouts);
+    assert_eq!(device.output_starts(), 1);
+}
+
+#[test]
+fn a_reverb_return_plays_like_its_export() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+    let (mut session, bus, reverb) = kick_through_return(directory, BuiltInEffect::Reverb);
+    let (exported, _) = assert_live_matches_export(&session, &directory.join("export.wav"), 0);
+    // The source is the same on both sides, so what differs between them is the reverb.
+    assert!(
+        exported
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|[left, right]| (left - right).abs() > 0.01)
+    );
+
+    // Size, decay, pre-delay and mix.
+    let values = [(0, 100.), (1, 8.), (2, 120.), (7, 60.)]
+        .map(|(address, value)| (BuiltInEffect::Reverb.parameter(address).unwrap(), value));
+    assert_edits_do_not_interrupt(&mut session, bus, reverb, &values);
 }

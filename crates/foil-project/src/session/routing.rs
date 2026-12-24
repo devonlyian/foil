@@ -243,9 +243,13 @@ impl PluginState {
         self.sidechain = sidechain;
     }
 
-    /// Instruments and the limiter have no detector input.
+    /// Instruments, the limiter and the reverb have no detector input.
     fn takes_sidechain(&self) -> bool {
-        !self.key.is_instrument() && self.key.built_in() != Some(BuiltInEffect::Limiter)
+        !self.key.is_instrument()
+            && !matches!(
+                self.key.built_in(),
+                Some(BuiltInEffect::Limiter | BuiltInEffect::Reverb)
+            )
     }
 
     /// The value of a built-in effect's parameter, without any curve.

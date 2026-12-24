@@ -842,6 +842,40 @@ fn a_missing_plugin_leaves_the_track_audible_and_says_so() {
     assert_eq!(status.effect_slots[0].installed_version, None);
 }
 
+#[test]
+fn a_missing_plugin_on_a_group_leaves_its_members_audible() {
+    setup();
+    let folder = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    let input = signal(4096);
+    let track = add_wav(&mut session, &folder.path().join("input.wav"), &input);
+    let op = RoutingOp::AddGroup {
+        name: "Group".into(),
+        members: vec![track],
+    };
+    session
+        .execute(Edit::Routing(RoutingEdit::new(&session, op)))
+        .unwrap();
+    let group = session.channel(track).unwrap().output();
+    for (id, state) in [
+        ("org.foil.gone", Arc::from([3])),
+        (GAIN, gain_state(0.5, 0.)),
+    ] {
+        insert(
+            &mut session,
+            group,
+            PluginState::new(key(id, "1"), id, state),
+        );
+    }
+    let (live, status) = play_live(&session, input.len());
+    assert_eq!(live, scaled(&input, 0.5));
+    let states: Vec<_> = status.effect_slots.iter().map(|slot| slot.state).collect();
+    assert_eq!(
+        states,
+        [EffectSlotState::AutoBypassed, EffectSlotState::Prepared]
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn formats_mixed_in_one_chain_render_in_order_with_one_delay() {

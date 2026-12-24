@@ -22,8 +22,8 @@ use foil_project::{
 
 use super::{RATE, callback, time};
 
-const OUTPUT_GAIN: u64 = 0;
-const PHASE: u64 = 1;
+pub(super) const OUTPUT_GAIN: u64 = 0;
+pub(super) const PHASE: u64 = 1;
 /// Band 1.
 const STATE: u64 = 32;
 const SHAPE: u64 = 33;
@@ -76,7 +76,7 @@ fn inserted(
 }
 
 /// Writes `signal` to `path` and imports it on a new track at the start of the song.
-fn import(session: &mut Session, path: &Path, frames: usize, signal: fn(usize) -> f32) {
+pub(super) fn import(session: &mut Session, path: &Path, frames: usize, signal: fn(usize) -> f32) {
     let samples: Vec<[f32; 2]> = (0..frames).map(|frame| [signal(frame); 2]).collect();
     let mut writer = WavWriter::new(
         std::fs::File::create(path).unwrap(),
@@ -100,7 +100,7 @@ fn import(session: &mut Session, path: &Path, frames: usize, signal: fn(usize) -
         .unwrap();
 }
 
-fn set(session: &mut Session, device: DeviceId, values: &[(u64, f32)]) {
+pub(super) fn set(session: &mut Session, device: DeviceId, values: &[(u64, f32)]) {
     session
         .execute(Command::SetEffect {
             device,
@@ -741,7 +741,11 @@ fn beside_inverse(
 /// Exports `session` and checks that playback, `latency` frames late, hears the same samples at
 /// any callback size. Returns the export and the loudest sample heard ahead of it.
 #[track_caller]
-fn assert_live_matches_export(session: &Session, path: &Path, latency: u64) -> (Vec<f32>, f32) {
+pub(super) fn assert_live_matches_export(
+    session: &Session,
+    path: &Path,
+    latency: u64,
+) -> (Vec<f32>, f32) {
     let settings = ExportSettings {
         range: None,
         rate_hz: RATE,

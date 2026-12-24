@@ -61,7 +61,8 @@ pub use routing::{
 
 pub use foil_project::time::TICKS_PER_SECOND;
 pub const MAX_TRACKS: usize = foil_project::session::MAX_SOURCE_TRACKS;
-pub const MAX_BUSES: usize = foil_project::session::routing::MAX_FX_RETURNS;
+pub const MAX_BUSES: usize =
+    foil_project::session::routing::MAX_GROUPS + foil_project::session::routing::MAX_FX_RETURNS;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct StructureKey {
@@ -193,6 +194,8 @@ pub(crate) struct MixState {
     pub tracks: Vec<TrackMix>,
     /// Empty when no track reads automation; otherwise indexed by track slot.
     pub automation: Vec<TrackAutomation>,
+    /// Empty when no group reads automation; otherwise indexed by bus slot.
+    pub bus_automation: Vec<TrackAutomation>,
     pub clip_gains_db: Vec<f32>,
     pub master: MasterMix,
     pub tempo_bpm: Option<u16>,
@@ -201,17 +204,15 @@ pub(crate) struct MixState {
 
 impl MixState {
     fn automation_reads(&self, slot: MixSlot) -> bool {
-        match slot {
-            MixSlot::TrackGain(i) => self
-                .automation
-                .get(i)
-                .is_some_and(|entry| entry.gain.is_some()),
-            MixSlot::TrackPan(i) => self
-                .automation
-                .get(i)
-                .is_some_and(|entry| entry.pan.is_some()),
-            _ => false,
-        }
+        let entry = match slot {
+            MixSlot::TrackGain(i) | MixSlot::TrackPan(i) => self.automation.get(i),
+            MixSlot::BusGain(i) | MixSlot::BusPan(i) => self.bus_automation.get(i),
+            _ => None,
+        };
+        entry.is_some_and(|entry| match slot {
+            MixSlot::TrackGain(_) | MixSlot::BusGain(_) => entry.gain.is_some(),
+            _ => entry.pan.is_some(),
+        })
     }
 }
 

@@ -3,6 +3,7 @@ use std::{array, sync::LazyLock};
 use foil_project::{session::automation::Envelope, time::MIDI_PPQ};
 
 use super::{MixBlock, Page, TrackCoeffs, TrackMix, compensated_frame, gain, track_coeffs};
+use crate::TrackAutomation;
 
 const GAIN_MIN: f32 = -48.;
 const GAIN_STEPS_PER_DB: usize = 32;
@@ -159,11 +160,11 @@ pub(super) struct FaderCursor<'a> {
 impl<'a> FaderCursor<'a> {
     pub(super) fn new(
         block: &MixBlock<'a>,
-        slot: usize,
+        automation: Option<&'a TrackAutomation>,
         rate_hz: u32,
         source_latency: u64,
     ) -> Self {
-        let active = block.controls.automation.get(slot).and_then(|automation| {
+        let active = automation.and_then(|automation| {
             let gain = automation.gain.as_ref().map(CurveCursor::new);
             let pan = automation.pan.as_ref().map(CurveCursor::new);
             if gain.is_none() && pan.is_none() {
@@ -206,7 +207,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{MixState, TrackAutomation, render::Coefficients};
+    use crate::{MixState, render::Coefficients};
 
     const RATE: u32 = 48_000;
     const SOURCE_LATENCY: u64 = 128;
@@ -258,6 +259,11 @@ mod tests {
         }
     }
 
+    fn cursor<'a>(block: &MixBlock<'a>, source_latency: u64) -> FaderCursor<'a> {
+        let automation = block.controls.automation.first();
+        FaderCursor::new(block, automation, RATE, source_latency)
+    }
+
     fn assert_fader_at(cursor: &mut FaderCursor<'_>, index: usize, song_frame: u64) {
         let base = track_coeffs(TrackMix::default());
         let (post, _, _) = cursor.next(index, base);
@@ -291,7 +297,7 @@ mod tests {
                 direct_delay: None,
             },
         );
-        let mut cursor = FaderCursor::new(&block, 0, RATE, SOURCE_LATENCY);
+        let mut cursor = cursor(&block, SOURCE_LATENCY);
         assert_fader_at(&mut cursor, 0, 23_872);
         for index in 123..=132 {
             assert_fader_at(&mut cursor, index, 23_872 + index as u64);
@@ -311,7 +317,7 @@ mod tests {
                 direct_delay: None,
             },
         );
-        let mut cursor = FaderCursor::new(&block, 0, RATE, SOURCE_LATENCY);
+        let mut cursor = cursor(&block, SOURCE_LATENCY);
         for index in 0..750 {
             let raw = 23_800 + (index as u64).saturating_sub(2);
             let expected = if raw < 24_100 {
@@ -337,8 +343,8 @@ mod tests {
             },
         );
         let held = block(&controls, AutomationClock::Held { frame: 48_000 });
-        let mut direct = FaderCursor::new(&direct, 0, RATE, SOURCE_LATENCY);
-        let mut held = FaderCursor::new(&held, 0, RATE, SOURCE_LATENCY);
+        let mut direct = cursor(&direct, SOURCE_LATENCY);
+        let mut held = cursor(&held, SOURCE_LATENCY);
         for index in [0, 1, 127, 255] {
             assert_fader_at(&mut direct, index, 24_000 + index as u64);
             assert_fader_at(&mut held, index, 48_000);
@@ -351,8 +357,8 @@ mod tests {
         let left = block(&controls, AutomationClock::Held { frame: 0 });
         let right = block(&controls, AutomationClock::Held { frame: 48_000 });
         let base = track_coeffs(TrackMix::default());
-        let (left, _, _) = FaderCursor::new(&left, 0, RATE, 0).next(0, base);
-        let (right, _, _) = FaderCursor::new(&right, 0, RATE, 0).next(0, base);
+        let (left, _, _) = cursor(&left, 0).next(0, base);
+        let (right, _, _) = cursor(&right, 0).next(0, base);
         assert_eq!([left[1], left[3], right[0], right[2]], [0.; 4]);
     }
 }

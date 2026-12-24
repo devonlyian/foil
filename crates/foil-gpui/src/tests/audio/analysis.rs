@@ -17,26 +17,40 @@ fn tone(dir: &Path, name: &str) -> PathBuf {
     tone_with_overs(dir, name, &[])
 }
 
+/// Eight seconds of 1 kHz at −43 dBFS, the same on both sides.
+fn steady(dir: &Path, name: &str) -> PathBuf {
+    write_frames(dir, name, &sine(-43.))
+}
+
 /// The tone, with a sample over full scale at each of `overs` in seconds.
 fn tone_with_overs(dir: &Path, name: &str, overs: &[u32]) -> PathBuf {
+    let mut frames = sine(-23.);
+    frames[..4 * 48_000].copy_from_slice(&sine(-43.)[..4 * 48_000]);
+    for &second in overs {
+        frames[second as usize * 48_000] = [1.5; 2];
+    }
+    write_frames(dir, name, &frames)
+}
+
+/// Eight seconds of 1 kHz.
+fn sine(db: f64) -> Vec<[f32; 2]> {
+    (0..8 * 48_000)
+        .map(|frame| {
+            let sample = 10_f64.powf(db / 20.) * (TAU * f64::from(frame) / 48.).sin();
+            [sample as f32; 2]
+        })
+        .collect()
+}
+
+fn write_frames(dir: &Path, name: &str, frames: &[[f32; 2]]) -> PathBuf {
     let path = dir.join(name);
     let spec = WavSpec {
         sample_rate_hz: 48_000,
         sample_format: SampleFormat::Float32,
-        frame_count: 8 * 48_000,
+        frame_count: frames.len() as u64,
     };
-    let mut frames: Vec<_> = (0..8 * 48_000)
-        .map(|frame| {
-            let db = if frame < 4 * 48_000 { -43. } else { -23. };
-            let sample = 10_f64.powf(db / 20.) * (TAU * f64::from(frame) / 48.).sin();
-            [sample as f32; 2]
-        })
-        .collect();
-    for &second in overs {
-        frames[second as usize * 48_000] = [1.5; 2];
-    }
     let mut writer = WavWriter::new(File::create(&path).unwrap(), spec).unwrap();
-    writer.write_frames(&frames).unwrap();
+    writer.write_frames(frames).unwrap();
     writer.finish().unwrap();
     path
 }
@@ -277,6 +291,81 @@ async fn overs_are_visited_one_after_another(cx: &mut TestAppContext) {
         w.click(("analysis-row", 1_usize), cx);
         assert_eq!(label(w, "analysis-title"), "Hot");
         assert!(w.try_find("analysis-overs").is_none());
+    });
+}
+
+/// Quiet, which Loud covers from the fourth second on.
+async fn analyze_covered(
+    cx: &mut TestAppContext,
+    h: AnyWindowHandle,
+    view: &Entity<FoilApp>,
+    dir: &Path,
+) -> Vec<ChannelId> {
+    let files = [steady(dir, "Quiet.wav"), tone(dir, "Loud.wav")];
+    let tracks = import_tracks(cx, h, view, &files);
+    act(cx, h, |w, cx| w.click("analysis", cx));
+    analyze(cx, h).await;
+    tracks
+}
+
+#[gpui_kit::test]
+async fn a_covered_channel_names_what_covers_it_and_where(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _output) = open_manual(cx).await;
+    analyze_covered(cx, h, &view, dir.path()).await;
+    act(cx, h, |w, cx| {
+        assert!(row(w, 0).ends_with(" dBTP"), "{}", row(w, 0));
+        assert!(row(w, 1).ends_with(" dBTP, Masked: 50 %"), "{}", row(w, 1));
+        assert!(row(w, 2).ends_with(" dBTP, Masked: 0 %"), "{}", row(w, 2));
+        for id in ["analysis-masked", "analysis-no-masking"] {
+            assert!(w.try_find(id).is_none(), "{id}");
+        }
+
+        w.click(("analysis-row", 1_usize), cx);
+        assert_eq!(label(w, "analysis-masked"), "Masked: 50 %");
+        let masker = w.find(("analysis-masker", 0_usize));
+        assert_eq!(masker.label(), Some("By Loud: 50 %"));
+        assert!(w.try_find(("analysis-masker", 1_usize)).is_none());
+        assert_eq!(label(w, "analysis-go-masked"), "Go to 003.01.01");
+        let octave = w.find(("analysis-octave", 5_usize));
+        assert_eq!(octave.value(), Some("0.0 dB · 50 % masked"));
+        w.click("analysis-go-masked", cx);
+    });
+    let covered = beat(cx, &view);
+    assert!((covered - 8.).abs() <= 0.2, "{covered}");
+
+    act(cx, h, |w, cx| {
+        tab_to(w, cx, "analysis-go-masked");
+        w.press("tab", cx);
+        let masker = w.find(("analysis-masker", 0_usize));
+        assert_eq!(masker.focused(), Some(true));
+        w.press("enter", cx);
+        assert_eq!(label(w, "analysis-title"), "Loud");
+        assert_eq!(w.find("analysis-channels").focused(), Some(true));
+        assert_eq!(label(w, "analysis-masked"), "Masked: 0 %");
+        assert!(w.try_find("analysis-go-masked").is_none());
+        assert!(w.try_find(("analysis-masker", 0_usize)).is_none());
+    });
+}
+
+#[gpui_kit::test]
+async fn a_channel_alone_at_its_output_has_no_masking(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _output) = open_manual(cx).await;
+    import_tracks(cx, h, &view, &[tone(dir.path(), "Tone.wav")]);
+    act(cx, h, |w, cx| w.click("analysis", cx));
+    analyze(cx, h).await;
+    act(cx, h, |w, cx| {
+        for id in ["analysis-masked", "analysis-no-masking"] {
+            assert!(w.try_find(id).is_none(), "{id}");
+        }
+        w.click(("analysis-row", 1_usize), cx);
+        assert_eq!(
+            label(w, "analysis-no-masking"),
+            m::NOTHING_TO_COMPARE.in_locale(Locale::En)
+        );
+        assert!(w.try_find("analysis-masked").is_none());
+        assert!(row(w, 1).ends_with(" dBTP"), "{}", row(w, 1));
     });
 }
 

@@ -37,6 +37,9 @@ mod sidechain;
 #[path = "realtime/round_trip.rs"]
 mod round_trip;
 
+#[path = "realtime/stems.rs"]
+mod stems;
+
 #[global_allocator]
 static ALLOCATOR: CallbackAllocator = CallbackAllocator;
 

@@ -295,7 +295,7 @@ async fn record_refuses_setup_modal_import_picker_and_active_export(cx: &mut Tes
             let job = ExportJob::prepare(
                 &app.session,
                 &ExportSettings {
-                    range: None,
+                    range: ExportRange::SONG,
                     rate_hz: RATE,
                     depth: ExportDepth::Float32,
                 },

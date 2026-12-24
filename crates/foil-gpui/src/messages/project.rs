@@ -53,6 +53,7 @@ catalog! { "project":
     pub(crate) const EXPORT_RANGE = "Range", "범위";
     pub(crate) const EXPORT_WHOLE = "Whole song", "곡 전체";
     pub(crate) const EXPORT_NO_LOOP = "Loop range (none set)", "루프 범위 (지정되지 않음)";
+    pub(crate) const EXPORT_TAIL = "Auto tail", "자동 테일";
     pub(crate) const EXPORT_DEPTH = "Bit depth", "비트 깊이";
     pub(crate) const EXPORT_START = "Export…", "내보내기…";
     pub(crate) const EXPORT_CANCELING = "Canceling export…", "내보내기 취소 중…";
@@ -65,6 +66,8 @@ catalog! { "project":
     const DEPTH_PCM16 = "16-bit", "16비트";
     const DEPTH_PCM24 = "24-bit", "24비트";
     const DEPTH_FLOAT32 = "32-bit float", "32비트 부동 소수점";
+    const TAIL_OFF = "Off", "끔";
+    const TAIL_LIMIT = "Up to {seconds} s", "최대 {seconds}초";
     const EXPORT_LENGTH = "Length {length}", "길이 {length}";
     const EXPORTING_FILE = "Exporting “{file}”…", "“{file}” 내보내는 중…";
     const EXPORTED = "Exported “{file}”.", "“{file}”을 내보냈습니다.";
@@ -145,6 +148,15 @@ pub(crate) fn depth(locale: Locale, depth: ExportDepth) -> &'static str {
         ExportDepth::Float32 => DEPTH_FLOAT32,
     }
     .in_locale(locale)
+}
+
+/// A choice of Auto tail. Zero seconds is off.
+pub(crate) fn tail(locale: Locale, seconds: u32) -> String {
+    if seconds == 0 {
+        TAIL_OFF.in_locale(locale).to_owned()
+    } else {
+        sentence!(locale, TAIL_LIMIT, seconds)
+    }
 }
 
 pub(crate) fn export_file(project: &str) -> String {

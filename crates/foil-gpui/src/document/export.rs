@@ -1,6 +1,8 @@
-use std::{ops::Range, time::Duration};
+use std::time::Duration;
 
-use foil_audio::{EXPORT_RATES_HZ, ExportDepth, ExportJob, ExportJournal, ExportSettings, peak_db};
+use foil_audio::{
+    EXPORT_RATES_HZ, ExportDepth, ExportJob, ExportJournal, ExportRange, ExportSettings, peak_db,
+};
 use foil_project::time::{TICKS_PER_SECOND, Time};
 use gpui_kit::{
     assets::IconName,
@@ -22,6 +24,8 @@ mod midi_file;
 
 const DEPTHS: [ExportDepth; 3] = [ExportDepth::Pcm16, ExportDepth::Pcm24, ExportDepth::Float32];
 const DEFAULT_RATE_HZ: u32 = 48_000;
+/// The choices of Auto tail, in seconds. Zero is off.
+const TAILS: [u32; 5] = [0, 2, 5, 10, 30];
 /// Audio per background step; progress and cancellation are checked between steps.
 const STEP_SECONDS: u64 = 10;
 /// Room for the progress action and file name before the name is shortened.
@@ -44,6 +48,8 @@ pub(crate) struct ExportState {
 struct ExportDialog {
     restore: Option<FocusHandle>,
     loop_only: bool,
+    /// Applies to the whole song only.
+    tail_seconds: u32,
     rate_hz: u32,
     depth: ExportDepth,
     error: Option<Notice>,
@@ -80,6 +86,10 @@ fn pick_range(app: &mut FoilApp, loop_only: bool, _: &mut Window, cx: &mut Conte
     app.edit_export_dialog(cx, |dialog| dialog.loop_only = loop_only);
 }
 
+fn pick_tail(app: &mut FoilApp, tail_seconds: u32, _: &mut Window, cx: &mut Context<FoilApp>) {
+    app.edit_export_dialog(cx, |dialog| dialog.tail_seconds = tail_seconds);
+}
+
 fn pick_rate(app: &mut FoilApp, rate_hz: u32, _: &mut Window, cx: &mut Context<FoilApp>) {
     app.edit_export_dialog(cx, |dialog| dialog.rate_hz = rate_hz);
 }
@@ -111,6 +121,7 @@ impl FoilApp {
         self.document.export.dialog = Some(ExportDialog {
             restore: window.focused(cx),
             loop_only: false,
+            tail_seconds: 0,
             rate_hz,
             depth: ExportDepth::Pcm24,
             error: None,
@@ -142,8 +153,13 @@ impl FoilApp {
     }
 
     /// The range the dialog exports. A loop range that has disappeared falls back to the song.
-    fn export_range(&self, dialog: &ExportDialog) -> Option<Range<Time>> {
-        self.loop_region().filter(|_| dialog.loop_only)
+    fn export_range(&self, dialog: &ExportDialog) -> ExportRange {
+        self.loop_region().filter(|_| dialog.loop_only).map_or(
+            ExportRange::Song {
+                tail_seconds: dialog.tail_seconds,
+            },
+            ExportRange::Span,
+        )
     }
 
     fn confirm_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -513,7 +529,11 @@ impl FoilApp {
         let p = palette(cx);
         let tempo = *self.session.tempo();
         let loop_region = self.loop_region();
-        let range = self.export_range(dialog);
+        let (span, tail_seconds) = match self.export_range(dialog) {
+            ExportRange::Song { tail_seconds } => (None, tail_seconds),
+            ExportRange::Span(span) => (Some(span), 0),
+        };
+        let locale = crate::messages::Locale::get(cx);
         let loop_item = match &loop_region {
             Some(region) => (
                 transport::loop_bounds(
@@ -522,12 +542,12 @@ impl FoilApp {
                     tempo.beat_at(region.start),
                     tempo.beat_at(region.end),
                 ),
-                range.is_some(),
+                span.is_some(),
                 Some(true),
             ),
             None => (m::EXPORT_NO_LOOP.text(cx).to_owned(), false, None),
         };
-        let range_label = if range.is_some() {
+        let range_label = if span.is_some() {
             loop_item.0.clone()
         } else {
             m::EXPORT_WHOLE.text(cx).to_owned()
@@ -535,11 +555,23 @@ impl FoilApp {
         let range_items = vec![
             (
                 m::EXPORT_WHOLE.text(cx).to_owned(),
-                range.is_none(),
+                span.is_none(),
                 Some(false),
             ),
             loop_item,
         ];
+        let tail_items = TAILS
+            .iter()
+            .map(|&seconds| {
+                (
+                    m::tail(locale, seconds),
+                    seconds == tail_seconds,
+                    Some(seconds),
+                )
+            })
+            .collect();
+        let picking = dialog.picking;
+        let tail_disabled = picking || span.is_some();
         let rate_items = EXPORT_RATES_HZ
             .iter()
             .map(|&rate_hz| {
@@ -560,12 +592,11 @@ impl FoilApp {
                 )
             })
             .collect();
-        let span = range.unwrap_or(Time::ZERO..self.session.end_time());
+        let span = span.unwrap_or(Time::ZERO..self.session.end_time());
         let length_ticks = span.end.ticks().saturating_sub(span.start.ticks());
         let length = transport::elapsed_time(Duration::from_millis(
             length_ticks / (TICKS_PER_SECOND / 1000),
         ));
-        let picking = dialog.picking;
         Some(
             import_backdrop(p)
                 .id("export-dialog")
@@ -596,6 +627,15 @@ impl FoilApp {
                             range_items,
                             picking,
                             pick_range,
+                            cx,
+                        ))
+                        .child(choice_row(
+                            "export-tail",
+                            m::EXPORT_TAIL.text(cx),
+                            m::tail(locale, tail_seconds),
+                            tail_items,
+                            tail_disabled,
+                            pick_tail,
                             cx,
                         ))
                         .child(choice_row(

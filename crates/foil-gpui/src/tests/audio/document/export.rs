@@ -1,4 +1,4 @@
-use foil_audio::{ExportDepth, ExportJob, ExportJournal, ExportSettings};
+use foil_audio::{ExportDepth, ExportJob, ExportJournal, ExportRange, ExportSettings};
 use foil_dsp::wav::{SampleFormat, WavInfo, WavReader};
 use foil_project::time::Time;
 
@@ -46,7 +46,7 @@ fn choose(cx: &mut TestAppContext, h: AnyWindowHandle, id: &str, item: &str) {
 
 fn whole_job(cx: &mut TestAppContext, view: &Entity<FoilApp>, depth: ExportDepth) -> ExportJob {
     let settings = ExportSettings {
-        range: None,
+        range: ExportRange::SONG,
         rate_hz: 48_000,
         depth,
     };
@@ -346,6 +346,38 @@ async fn loop_range_export_and_blocked_project_commands(cx: &mut TestAppContext)
         }
     });
     wait_for_status(cx, h, &m::exported(crate::messages::Locale::En, "mix.wav")).await;
+}
+
+#[gpui_kit::test]
+async fn the_tail_applies_only_to_the_whole_song(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    import_at_start(cx, h, &view, wav(dir.path(), "Lead.wav", 48_000, 96_000)).await;
+    act(cx, h, |_, cx| {
+        view.update(cx, |app, cx| app.set_audio_loop_beats(0., 2., cx));
+    });
+    let loop_label = cx.update(|cx| {
+        let tempo = *view.read(cx).session.tempo();
+        transport::loop_bounds(crate::messages::Locale::En, tempo, 0., 2.)
+    });
+    act(cx, h, |w, cx| w.press(EXPORT, cx));
+    act(cx, h, |w, _| {
+        assert_eq!(label(w, "export-tail"), "Auto tail: Off");
+    });
+    choose(cx, h, "export-tail", "Up to 5 s");
+    act(cx, h, |w, _| {
+        assert_eq!(label(w, "export-tail"), "Auto tail: Up to 5 s");
+    });
+    choose(cx, h, "export-range", &loop_label);
+    act(cx, h, |w, _| {
+        assert_eq!(label(w, "export-tail"), "Auto tail: Off");
+        assert!(w.find("export-tail").disabled().is_some());
+    });
+    choose(cx, h, "export-range", "Whole song");
+    act(cx, h, |w, _| {
+        assert_eq!(label(w, "export-tail"), "Auto tail: Up to 5 s");
+        assert!(w.find("export-tail").disabled().is_none());
+    });
 }
 
 #[gpui_kit::test]

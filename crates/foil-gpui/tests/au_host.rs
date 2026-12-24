@@ -5,10 +5,10 @@ use std::{f32::consts::TAU, path::Path, process::Command, sync::Arc};
 use foil_audio::CallbackAllocator;
 use foil_audio::{
     AudioEngine, AuditionCache, AuditionError, AuditionJob, BufferChoice, EffectFailureKind,
-    EffectSlotState, EngineStatus, ExportDepth, ExportError, ExportJob, ExportSettings,
-    InputChoice, InputRoute, InputSetup, ManualOutput, MidiInputRoute, MidiInputSource,
-    MidiMessage, MidiPort, MonitoringMode, PlaybackState, PreviewPhase, RecordSchedule,
-    RecordingDestination, RecordingEnd, RecordingPlan, TrackInput,
+    EffectSlotState, EngineStatus, ExportDepth, ExportError, ExportJob, ExportRange,
+    ExportSettings, InputChoice, InputRoute, InputSetup, ManualOutput, MidiInputRoute,
+    MidiInputSource, MidiMessage, MidiPort, MonitoringMode, PlaybackState, PreviewPhase,
+    RecordSchedule, RecordingDestination, RecordingEnd, RecordingPlan, TrackInput,
     plugin::{
         self, Cancellation, ChainConfig, ChainWorker, Error, InstrumentEvent, ParameterEvent,
         PluginInfo, UnitSpec,
@@ -878,7 +878,7 @@ fn routing(session: &mut Session, operation: RoutingOp) {
 
 fn export_settings(range: Option<std::ops::Range<Time>>) -> ExportSettings {
     ExportSettings {
-        range,
+        range: range.map_or(ExportRange::SONG, ExportRange::Span),
         rate_hz: RATE,
         depth: ExportDepth::Float32,
     }

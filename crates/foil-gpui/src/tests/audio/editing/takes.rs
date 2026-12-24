@@ -1,6 +1,6 @@
 use std::{fs, ops::Range};
 
-use foil_audio::{ExportDepth, ExportJob, ExportSettings};
+use foil_audio::{ExportDepth, ExportJob, ExportRange, ExportSettings};
 use foil_dsp::wav::{RecordingWriter, WavReader};
 use foil_project::{
     session::{
@@ -691,7 +691,7 @@ async fn a_reopened_comp_renders_and_exports_the_same_take_boundary(cx: &mut Tes
         assert_eq!(left, right);
     }
     let settings = ExportSettings {
-        range: Some(Range { start, end }),
+        range: ExportRange::Span(Range { start, end }),
         rate_hz: RATE,
         depth: ExportDepth::Float32,
     };

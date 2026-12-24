@@ -14,7 +14,7 @@ use crate::{project::tests::*, streaming::PAGE_FRAMES};
 
 fn settings(range: Option<Range<Time>>, rate_hz: u32, depth: ExportDepth) -> ExportSettings {
     ExportSettings {
-        range,
+        range: range.map_or(ExportRange::SONG, ExportRange::Span),
         rate_hz,
         depth,
     }
@@ -413,6 +413,25 @@ fn pcm16_export_of_a_unity_stereo_mix_is_bit_exact() {
     let exported = fs::read(&path).unwrap();
     assert_eq!(exported.len(), 44 + 36_000);
     assert_eq!(exported[44..], fs::read(&source).unwrap()[44..]);
+}
+
+#[test]
+fn silence_after_the_song_adds_no_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.wav");
+    let session = session_with(vec![write_wav(&source, RATE_HZ, 9_000, ramp)]);
+    let files = [0, 10].map(|tail_seconds| {
+        let path = dir.path().join(format!("tail-{tail_seconds}.wav"));
+        let settings = ExportSettings {
+            range: ExportRange::Song { tail_seconds },
+            rate_hz: RATE_HZ,
+            depth: ExportDepth::Pcm24,
+        };
+        let summary = run(job(&session, &settings), &path).unwrap();
+        assert_eq!(summary.frame_count, 9_000);
+        fs::read(path).unwrap()
+    });
+    assert!(files[0] == files[1], "the tail changed the file");
 }
 
 #[test]

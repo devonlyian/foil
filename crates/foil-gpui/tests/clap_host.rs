@@ -15,7 +15,7 @@ static ALLOCATOR: foil_audio::CallbackAllocator = foil_audio::CallbackAllocator;
 
 use foil_audio::{
     AudioEngine, BufferChoice, EffectFailureKind, EffectSlotState, EngineStatus, ExportDepth,
-    ExportError, ExportJob, ExportSettings, ManualOutput, MidiMessage,
+    ExportError, ExportJob, ExportRange, ExportSettings, ManualOutput, MidiMessage,
     plugin::{self, ChainConfig, ChainWorker, Error, InstrumentEvent, ParameterEvent, UnitSpec},
 };
 use foil_dsp::wav::{SampleFormat, WavReader, WavSpec, WavWriter};
@@ -595,7 +595,7 @@ fn insert(session: &mut Session, channel: ChannelId, unit: PluginState) {
 
 fn export(session: &Session, path: &Path) -> Vec<[f32; 2]> {
     let settings = ExportSettings {
-        range: None,
+        range: ExportRange::SONG,
         rate_hz: RATE,
         depth: ExportDepth::Float32,
     };
@@ -821,7 +821,7 @@ fn a_missing_sidechain_input_bypasses_only_that_insert() {
     assert_eq!(slot.reason.as_deref(), Some(REASON));
 
     let settings = ExportSettings {
-        range: None,
+        range: ExportRange::SONG,
         rate_hz: RATE,
         depth: ExportDepth::Float32,
     };

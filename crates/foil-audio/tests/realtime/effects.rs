@@ -25,12 +25,12 @@ use super::{RATE, callback, time};
 pub(super) const OUTPUT_GAIN: u64 = 0;
 pub(super) const PHASE: u64 = 1;
 /// Band 1.
-const STATE: u64 = 32;
+pub(super) const STATE: u64 = 32;
 const SHAPE: u64 = 33;
-const FREQUENCY: u64 = 34;
+pub(super) const FREQUENCY: u64 = 34;
 const GAIN: u64 = 35;
-const RANGE: u64 = 39;
-const DYNAMIC_THRESHOLD: u64 = 40;
+pub(super) const RANGE: u64 = 39;
+pub(super) const DYNAMIC_THRESHOLD: u64 = 40;
 const ATTACK: u64 = 41;
 const DYNAMIC_RELEASE: u64 = 42;
 /// One period of the 50 Hz test tone.
@@ -580,10 +580,10 @@ fn automating_the_range_to_zero_restores_the_static_band_without_allocating() {
 }
 
 /// Compressor parameter addresses.
-const THRESHOLD: u64 = 0;
-const RATIO: u64 = 1;
-const RELEASE: u64 = 3;
-const KNEE: u64 = 4;
+pub(super) const THRESHOLD: u64 = 0;
+pub(super) const RATIO: u64 = 1;
+pub(super) const RELEASE: u64 = 3;
+pub(super) const KNEE: u64 = 4;
 const MAKEUP: u64 = 5;
 const MIX: u64 = 6;
 /// -6.02 dBFS.
@@ -598,7 +598,7 @@ fn square(frame: usize) -> f32 {
     }
 }
 
-fn compress(session: &mut Session, device: DeviceId, values: &[(u64, f32)]) {
+pub(super) fn compress(session: &mut Session, device: DeviceId, values: &[(u64, f32)]) {
     session
         .execute(Command::SetEffect {
             device,

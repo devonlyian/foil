@@ -32,14 +32,21 @@ pub(crate) struct Insert {
     pub device: DeviceId,
     pub unit: PluginState,
     pub bypassed: bool,
+    /// What its sidechain hears. A sidechain without one hears silence.
+    pub key: Option<Node>,
 }
 
 impl Insert {
+    fn same_key(&self, other: &Self) -> bool {
+        self.key == other.key && self.unit.sidechain() == other.unit.sidechain()
+    }
+
     fn same_processor(&self, other: &Self) -> bool {
         let Some(effect) = self.unit.key().built_in() else {
             return self == other;
         };
         self.device == other.device
+            && self.same_key(other)
             && other.unit.key().built_in() == Some(effect)
             && effect
                 .parameters()
@@ -155,7 +162,17 @@ impl RoutingPlan {
             .sends
             .iter()
             .map(|send| (send.source.index(sources), sources + send.target));
-        let mut edges: Vec<_> = outputs.chain(sends).collect();
+        // Nothing hears Master, so its own keys never decide the order.
+        let chains = self
+            .sources
+            .iter()
+            .chain(self.buses.iter().map(|bus| &bus.chain));
+        let keys = chains.enumerate().flat_map(|(to, chain)| {
+            chain
+                .iter()
+                .filter_map(move |insert| Some((insert.key?.index(sources), to)))
+        });
+        let mut edges: Vec<_> = outputs.chain(sends).chain(keys).collect();
         edges.sort_unstable();
         let mut inputs = vec![0_usize; sources + self.buses.len()];
         for &(_, to) in &edges {
@@ -249,6 +266,21 @@ impl RoutingPlan {
                 *slot = None;
             }
         }
+        // The direct graph does not play the song, so there is nothing to key from.
+        for insert in self.inserts_mut() {
+            if insert.unit.sidechain().is_none() {
+                continue;
+            }
+            insert.key = None;
+            if !insert.bypassed {
+                exclusions.push(ChainStatus {
+                    units: Arc::from(insert.unit.name()),
+                    dropouts: 0,
+                    error: Some(Arc::from(NATIVE_SIDECHAIN_EXCLUSION)),
+                    standard_monitoring: false,
+                });
+            }
+        }
         if self.instruments.iter().all(Option::is_none) {
             self.instruments.clear();
         }
@@ -268,12 +300,16 @@ impl RoutingPlan {
             .filter(|insert| insert.unit.key().built_in().is_some())
     }
 
-    pub fn built_ins_mut(&mut self) -> impl Iterator<Item = &mut Insert> {
+    pub fn inserts_mut(&mut self) -> impl Iterator<Item = &mut Insert> {
         self.sources
             .iter_mut()
             .flatten()
             .chain(self.buses.iter_mut().flat_map(|bus| &mut bus.chain))
             .chain(&mut self.master)
+    }
+
+    pub fn built_ins_mut(&mut self) -> impl Iterator<Item = &mut Insert> {
+        self.inserts_mut()
             .filter(|insert| insert.unit.key().built_in().is_some())
     }
 
@@ -291,6 +327,7 @@ impl RoutingPlan {
                 || a.unit.key().built_in().is_none()
                     && a.device == b.device
                     && a.bypassed == b.bypassed
+                    && a.same_key(b)
                     && a.unit.key().same_plugin(b.unit.key())
                     && a.unit.name() == b.unit.name()
                     && applied(b.device, &b.unit)
@@ -328,6 +365,10 @@ impl RoutingPlan {
         let mut previous_source = None;
         let mut destinations = [0_u64; MAX_BUSES.div_ceil(64)];
         let output = |slot: Option<usize>| slot.is_none_or(|slot| slot < self.buses.len());
+        let known = |node| match node {
+            Node::Source(slot) => slot < tracks,
+            Node::Bus(slot) => slot < self.buses.len(),
+        };
         (self.sources.len() == tracks || self.is_empty() && self.sources.is_empty())
             && self.outputs.len() == self.sources.len()
             && self.outputs.iter().all(|&slot| output(slot))
@@ -341,7 +382,7 @@ impl RoutingPlan {
                         .all(|insert| !insert.bypassed && insert.unit.key().is_instrument()))
             && self
                 .inserts()
-                .all(|insert| !insert.unit.key().is_instrument())
+                .all(|insert| !insert.unit.key().is_instrument() && insert.key.is_none_or(known))
             && self.buses.len() <= MAX_BUSES
             && self.buses.iter().enumerate().all(|(i, bus)| {
                 matches!(bus.id, ChannelId::Group(_) | ChannelId::Fx(_))
@@ -349,11 +390,7 @@ impl RoutingPlan {
                     && !self.buses[..i].iter().any(|previous| previous.id == bus.id)
             })
             && self.sends.iter().all(|send| {
-                let known = match send.source {
-                    Node::Source(slot) => slot < tracks,
-                    Node::Bus(slot) => slot < self.buses.len(),
-                };
-                if !known
+                if !known(send.source)
                     || send.target >= self.buses.len()
                     || previous_source.is_some_and(|previous| send.source < previous)
                 {
@@ -376,12 +413,17 @@ impl RoutingPlan {
 const NATIVE_LATENCY_EXCLUSION: &str =
     "Reported latency exceeds 3 ms; excluded from Native Direct only.";
 
+const NATIVE_SIDECHAIN_EXCLUSION: &str =
+    "Native Direct monitoring does not hear the sidechain source.";
+
 fn native_latency(seconds: f64) -> bool {
     (0.0..=0.003).contains(&seconds)
 }
 
 #[cfg(test)]
 mod tests {
+    use foil_project::session::effects::BuiltInEffect;
+
     use super::*;
 
     fn bus(id: u128, output: Option<usize>) -> Bus {
@@ -422,6 +464,41 @@ mod tests {
     }
 
     #[test]
+    fn connecting_a_sidechain_is_never_a_change_of_settings_alone() {
+        use foil_project::session::routing::{AuKey, PluginKey};
+
+        let external = PluginState::new(
+            PluginKey::AudioUnit {
+                component: AuKey::new(u32::from_be_bytes(*b"aufx"), 1, 1),
+                version: 1,
+            },
+            "Gate",
+            Arc::from([]),
+        );
+        for unit in [external, BuiltInEffect::Compressor.unit()] {
+            let plan = |unit, key| RoutingPlan {
+                buses: vec![bus(1, None)],
+                master: vec![Insert {
+                    device: DeviceId::Plugin(
+                        "b7ede567-f6a5-48fd-8bf5-80f719efc3e9".parse().unwrap(),
+                    ),
+                    unit,
+                    bypassed: false,
+                    key,
+                }],
+                ..RoutingPlan::default()
+            };
+            let own = plan(unit.clone(), None);
+            let source = own.buses[0].id;
+            let missing = plan(unit.clone().with_sidechain(Some(source)), None);
+            let connected = plan(unit.with_sidechain(Some(source)), Some(Node::Bus(0)));
+            for (old, new) in [(&own, &missing), (&missing, &connected), (&connected, &own)] {
+                assert!(!old.editor_state_only(new, |_, _| true));
+            }
+        }
+    }
+
+    #[test]
     fn native_direct_limit_is_per_unit_in_seconds() {
         let sample = 1. / 48_000.;
         assert!(native_latency(144. * sample));
@@ -445,6 +522,7 @@ mod tests {
                 Arc::from([]),
             ),
             bypassed: false,
+            key: None,
         };
         let plan = RoutingPlan {
             sources: vec![vec![]; 4],
@@ -733,8 +811,32 @@ pub(crate) struct Chain {
 }
 
 enum Stage {
+    /// Waits for the signal that keys the next stage.
+    Align(Delay),
     Plugins(PluginRun),
-    BuiltIn(Box<BuiltIn>),
+    BuiltIn(Box<BuiltIn>, StageKey),
+}
+
+/// What the detector of a stage hears.
+#[derive(Clone, Copy)]
+enum StageKey {
+    /// Its own input.
+    Own,
+    /// A sidechain without a source.
+    Silent,
+    /// One of [`Graph::keys`].
+    Tap(usize),
+}
+
+impl StageKey {
+    fn samples(self, keys: &[KeyPath], frames: usize) -> Option<&[[f32; 2]]> {
+        const SILENCE: &[[f32; 2]] = &[[0.; 2]; BLOCK_FRAMES];
+        match self {
+            Self::Own => None,
+            Self::Silent => Some(&SILENCE[..frames]),
+            Self::Tap(index) => Some(&keys[index].samples[..frames]),
+        }
+    }
 }
 
 /// What all chains of a graph are prepared with.
@@ -744,6 +846,33 @@ struct Preparation<'a> {
     cancel: &'a Cancellation,
     /// Bounds all compensation and fallback lines together, not per plug-in.
     delay_frames: usize,
+    /// Of each node that is prepared, indexed by [`Node::index`].
+    latencies: Vec<usize>,
+    /// The number of sources.
+    sources: usize,
+    keys: Vec<KeyPath>,
+}
+
+impl Preparation<'_> {
+    /// What keys `insert`, whose input is `before` frames late, and how many frames that input
+    /// has to wait for it.
+    fn key(&mut self, insert: &Insert, before: usize) -> Result<(StageKey, usize), String> {
+        if insert.unit.sidechain().is_none() {
+            return Ok((StageKey::Own, 0));
+        }
+        let Some(source) = insert.key else {
+            return Ok((StageKey::Silent, 0));
+        };
+        let latency = self.latencies[source.index(self.sources)];
+        let delay = Delay::new(before.saturating_sub(latency), &mut self.delay_frames)?;
+        self.keys.push(KeyPath {
+            source,
+            delay,
+            samples: [[0.; 2]; BLOCK_FRAMES],
+        });
+        let key = StageKey::Tap(self.keys.len() - 1);
+        Ok((key, latency.saturating_sub(before)))
+    }
 }
 
 struct PluginRun {
@@ -773,6 +902,13 @@ impl Chain {
                 .checked_add(chain.latency)
                 .ok_or("Plug-in latency overflow.")?;
             let (stage, latency) = if first.unit.key().built_in().is_some() {
+                let (key, wait) = preparation.key(first, before)?;
+                if wait > 0 {
+                    let delay = Delay::new(wait, &mut preparation.delay_frames)?;
+                    chain.stages.push(Stage::Align(delay));
+                    chain.latency += wait;
+                }
+                let before = before + wait;
                 let built_in = Box::new(BuiltIn::new(
                     first,
                     effect,
@@ -784,7 +920,7 @@ impl Chain {
                 effect += 1;
                 inserts = rest;
                 let latency = built_in.latency();
-                (Stage::BuiltIn(built_in), latency)
+                (Stage::BuiltIn(built_in, key), latency)
             } else {
                 let end = inserts
                     .iter()
@@ -811,7 +947,7 @@ impl Chain {
     pub fn is_active(&self) -> bool {
         self.stages.iter().any(|stage| match stage {
             Stage::Plugins(run) => !matches!(run.processor, Processor::Failed),
-            Stage::BuiltIn(_) => true,
+            Stage::Align(_) | Stage::BuiltIn(..) => true,
         })
     }
 
@@ -819,7 +955,8 @@ impl Chain {
         for stage in &mut self.stages {
             match stage {
                 Stage::Plugins(run) => run.reset(),
-                Stage::BuiltIn(effect) => effect.reset(),
+                Stage::BuiltIn(effect, _) => effect.reset(),
+                Stage::Align(delay) => delay.reset(),
             }
         }
     }
@@ -831,6 +968,7 @@ impl Chain {
         mut wet: Option<&mut [bool]>,
         song_frame: &dyn Fn(usize, u64) -> u64,
         monitor: &dyn Fn(usize) -> Option<&'a EffectMonitor>,
+        keys: &[KeyPath],
     ) -> Result<(), RenderError> {
         debug_assert!(self.role != ChainRole::Instrument);
         if let Some(wet) = wet.as_deref_mut() {
@@ -839,8 +977,14 @@ impl Chain {
         for stage in &mut self.stages {
             match stage {
                 Stage::Plugins(run) => run.process(self.role, clock, block, wet.as_deref_mut())?,
-                Stage::BuiltIn(effect) => {
-                    effect.process(clock, block, song_frame, monitor(effect.slot));
+                Stage::Align(delay) => {
+                    for sample in block.iter_mut() {
+                        *sample = delay.tick(*sample);
+                    }
+                }
+                Stage::BuiltIn(effect, key) => {
+                    let side = key.samples(keys, block.len());
+                    effect.process(clock, block, side, song_frame, monitor(effect.slot));
                     if let Some(wet) = wet.as_deref_mut() {
                         wet.fill(true);
                     }
@@ -859,7 +1003,7 @@ impl Chain {
         debug_assert!(self.role == ChainRole::Instrument);
         match &mut self.stages[0] {
             Stage::Plugins(run) => run.process_instrument(clock, events, block),
-            Stage::BuiltIn(_) => unreachable!("built-in effects are not instruments"),
+            _ => unreachable!("an instrument is a single plug-in"),
         }
     }
 
@@ -871,7 +1015,7 @@ impl Chain {
         debug_assert!(self.role == ChainRole::Instrument);
         match &self.stages[0] {
             Stage::Plugins(run) => run.instrument_overflow(clock, frames),
-            Stage::BuiltIn(_) => unreachable!("built-in effects are not instruments"),
+            _ => unreachable!("an instrument is a single plug-in"),
         }
     }
 }
@@ -888,6 +1032,7 @@ impl PluginRun {
             processing,
             cancel,
             ref mut delay_frames,
+            ..
         } = *preparation;
         let Processing {
             rate_hz,
@@ -1229,6 +1374,8 @@ pub(crate) struct SourcePath {
     pub out: OutPath,
     pub mono_fallback: Delay,
     pub sends: Range<usize>,
+    /// Whether another channel's effect hears this source, even while it is silent.
+    pub keyed: bool,
     latency: usize,
 }
 
@@ -1258,11 +1405,18 @@ impl BusPath {
     }
 }
 
+/// The signal of a channel after its inserts and before its fader, as one effect hears it.
+pub(crate) struct KeyPath {
+    pub source: Node,
+    /// Lines it up with the input of the effect.
+    pub delay: Delay,
+    pub samples: [[f32; 2]; BLOCK_FRAMES],
+}
+
 /// The devices of one source or bus while the rest of the graph is prepared.
 struct PreparedNode {
     instrument: Option<Chain>,
     chain: Chain,
-    latency: usize,
 }
 
 pub(crate) struct Graph {
@@ -1271,6 +1425,7 @@ pub(crate) struct Graph {
     pub sources: Vec<SourcePath>,
     pub buses: Vec<BusPath>,
     pub sends: Vec<SendPath>,
+    pub keys: Vec<KeyPath>,
     pub master: Chain,
     pub latency: u64,
     pub rate_hz: u32,
@@ -1297,6 +1452,9 @@ impl Graph {
             processing,
             cancel,
             delay_frames: 256 * 1024 * 1024 / size_of::<[f32; 2]>(),
+            latencies: vec![0; order.len()],
+            sources: plan.sources.len(),
+            keys: Vec::new(),
         };
         let direct = processing.direct;
         let count = plan.sources.len();
@@ -1369,11 +1527,8 @@ impl Graph {
             for send in &plan.sends[sends_of(node)] {
                 arrivals[send.target] = arrivals[send.target].max(latency);
             }
-            nodes[index] = Some(PreparedNode {
-                instrument,
-                chain,
-                latency,
-            });
+            preparation.latencies[index] = latency;
+            nodes[index] = Some(PreparedNode { instrument, chain });
         }
         let master = Chain::prepare(
             &plan.master,
@@ -1382,7 +1537,12 @@ impl Graph {
             ChainRole::Insert,
             &mut preparation,
         )?;
-        let mut budget = preparation.delay_frames;
+        let Preparation {
+            delay_frames: mut budget,
+            latencies,
+            keys,
+            ..
+        } = preparation;
         let latency = summed
             .checked_add(master.latency)
             .ok_or("Plug-in latency overflow.")?;
@@ -1390,11 +1550,8 @@ impl Graph {
         let mut buses = Vec::with_capacity(plan.buses.len());
         let mut sends = Vec::with_capacity(plan.sends.len());
         for (index, prepared) in nodes.into_iter().flatten().enumerate() {
-            let PreparedNode {
-                instrument,
-                chain,
-                latency,
-            } = prepared;
+            let PreparedNode { instrument, chain } = prepared;
+            let latency = latencies[index];
             let node = Node::at(index, count);
             let range = sends_of(node);
             for send in &plan.sends[range.clone()] {
@@ -1426,6 +1583,7 @@ impl Graph {
                     overdub_allowed: false,
                     out,
                     sends: range,
+                    keyed: keys.iter().any(|key| key.source == node),
                     latency,
                 }),
                 Node::Bus(_) => buses.push(BusPath {
@@ -1442,6 +1600,7 @@ impl Graph {
             sources,
             buses,
             sends,
+            keys,
             master,
             latency: latency as u64,
             rate_hz: processing.rate_hz,
@@ -1460,8 +1619,8 @@ impl Graph {
 
     pub fn built_ins_mut(&mut self) -> impl Iterator<Item = &mut BuiltIn> {
         self.stages_mut().filter_map(|stage| match stage {
-            Stage::BuiltIn(effect) => Some(effect.as_mut()),
-            Stage::Plugins(_) => None,
+            Stage::BuiltIn(effect, _) => Some(effect.as_mut()),
+            _ => None,
         })
     }
 
@@ -1509,7 +1668,7 @@ impl Graph {
             .flat_map(|chain| &chain.stages)
             .filter_map(|stage| match stage {
                 Stage::Plugins(run) => Some(&run.statuses),
-                Stage::BuiltIn(_) => None,
+                _ => None,
             })
             .flatten()
             .cloned()
@@ -1530,6 +1689,9 @@ impl Graph {
         }
         for send in &mut self.sends {
             send.delay.reset();
+        }
+        for key in &mut self.keys {
+            key.delay.reset();
         }
         for bus in &mut self.buses {
             bus.chain.reset();
@@ -1567,6 +1729,7 @@ mod instrument_tests {
                         Arc::from([]),
                     ),
                     bypassed: false,
+                    key: None,
                 }),
                 None,
             ],
@@ -1606,7 +1769,7 @@ mod instrument_tests {
         samples.fill([0.5, -0.5]);
         live.sources[1]
             .chain
-            .process(clock, &mut samples, None, &|_, _| 0, &|_| None)
+            .process(clock, &mut samples, None, &|_, _| 0, &|_| None, &[])
             .unwrap();
         assert_eq!(samples, [[0.5, -0.5]; 64]);
 

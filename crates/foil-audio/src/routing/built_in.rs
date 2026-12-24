@@ -106,9 +106,13 @@ impl Eq {
         }
     }
 
-    fn process(&mut self, block: &mut [[f32; 2]], dry: &[[f32; 2]]) {
+    /// The dynamic bands hear `side`, or else the input, which `dry` holds late if the phase is
+    /// linear.
+    fn process(&mut self, block: &mut [[f32; 2]], dry: &[[f32; 2]], side: Option<&[[f32; 2]]>) {
         if let Some(linear) = &mut self.linear {
-            linear.process(block, dry, &mut self.realtime);
+            linear.process(block, side.unwrap_or(dry), &mut self.realtime);
+        } else if let Some(side) = side {
+            self.realtime.process_with_detector(block, side);
         } else {
             self.realtime.process(block);
         }
@@ -253,6 +257,8 @@ pub(crate) struct BuiltIn {
     blend: Blend,
     dsp: Dsp,
     dry: super::Delay,
+    /// Keeps a sidechain in line with what the detector of a linear-phase EQ would hear.
+    side: super::Delay,
     peaks: Option<Box<[TruePeak; 2]>>,
     /// The linear output gain.
     gain: f32,
@@ -331,6 +337,14 @@ impl BuiltIn {
             },
             dsp,
             dry: super::Delay::new(latency, budget)?,
+            side: super::Delay::new(
+                if insert.unit.sidechain().is_some() {
+                    latency
+                } else {
+                    0
+                },
+                budget,
+            )?,
             peaks: (effect == BuiltInEffect::Limiter && processing.feeds_monitors())
                 .then(Box::default),
             gain: 1.,
@@ -354,6 +368,7 @@ impl BuiltIn {
     pub(crate) fn reset(&mut self) {
         self.dsp.reset();
         self.dry.reset();
+        self.side.reset();
         if let Some(peaks) = &mut self.peaks {
             for peak in peaks.iter_mut() {
                 peak.reset();
@@ -403,11 +418,13 @@ impl BuiltIn {
     /// `song_frame` gives the song position that the frame at an offset of `block` plays, for
     /// material with a delay ahead of it. Values change only where the sample clock is a multiple
     /// of [`CONTROL_FRAMES`], so the output does not depend on how the callbacks split the song.
-    /// A `monitor` that is on gets what goes in and comes out, bypassed or not.
+    /// A `monitor` that is on gets what goes in and comes out, bypassed or not. The detector hears
+    /// `side`, as long as `block`, in place of it.
     pub(crate) fn process(
         &mut self,
         clock: TransportClock,
         block: &mut [[f32; 2]],
+        side: Option<&[[f32; 2]]>,
         song_frame: &dyn Fn(usize, u64) -> u64,
         monitor: Option<&EffectMonitor>,
     ) {
@@ -420,8 +437,9 @@ impl BuiltIn {
             if let Some(peaks) = &mut self.peaks {
                 monitor.record_input(peaks[0].process(block));
             } else if matches!(self.dsp, Dsp::Compressor(_)) {
+                // The dot on the curve shows what the compressor reacts to.
                 monitor.record_input(
-                    block
+                    side.unwrap_or(block)
                         .iter()
                         .flatten()
                         .fold(0_f32, |peak, x| peak.max(x.abs())),
@@ -435,7 +453,7 @@ impl BuiltIn {
                 self.control(clock, offset, song_frame);
             }
             let end = block.len().min(offset + CONTROL_FRAMES - phase);
-            self.render(&mut block[offset..end]);
+            self.render(&mut block[offset..end], side.map(|side| &side[offset..end]));
             offset = end;
         }
         let reduction = match &mut self.dsp {
@@ -608,7 +626,7 @@ impl BuiltIn {
     }
 
     /// Processes at most [`CONTROL_FRAMES`] frames.
-    fn render(&mut self, block: &mut [[f32; 2]]) {
+    fn render(&mut self, block: &mut [[f32; 2]], side: Option<&[[f32; 2]]>) {
         let settled = self.blend.remaining == 0;
         // Delayed processors stay warm so re-enabling never fades into an empty delay line.
         let delayed = self.latency() != 0;
@@ -624,9 +642,19 @@ impl BuiltIn {
         } else if crossfades {
             dry[..block.len()].copy_from_slice(block);
         }
+        let mut heard = [[0.; 2]; CONTROL_FRAMES];
+        let side = side.map(|side| {
+            for (out, &input) in heard.iter_mut().zip(side) {
+                *out = self.side.tick(input);
+            }
+            &heard[..block.len()]
+        });
         match &mut self.dsp {
-            Dsp::Equalizer(equalizer) => equalizer.process(block, &dry[..block.len()]),
-            Dsp::Compressor(compressor) => compressor.process(block),
+            Dsp::Equalizer(equalizer) => equalizer.process(block, &dry[..block.len()], side),
+            Dsp::Compressor(compressor) => match side {
+                Some(side) => compressor.process_with_detector(block, side),
+                None => compressor.process(block),
+            },
             Dsp::Limiter(limiter) => limiter.process(block),
         }
         if self.gain != 1. {
@@ -740,6 +768,7 @@ mod tests {
                 device: session.channels()[0].inserts()[0],
                 unit,
                 bypassed: false,
+                key: None,
             };
             Self {
                 session,
@@ -825,7 +854,7 @@ mod tests {
             cycle: None,
         };
         let song_frame = |offset: usize, latency| (sample + offset as u64).saturating_sub(latency);
-        effect.process(clock, block, &song_frame, None);
+        effect.process(clock, block, None, &song_frame, None);
     }
 
     fn gain(db: f32) -> f32 {

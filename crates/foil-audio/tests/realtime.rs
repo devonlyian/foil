@@ -31,6 +31,9 @@ mod effects;
 #[path = "realtime/groups.rs"]
 mod groups;
 
+#[path = "realtime/sidechain.rs"]
+mod sidechain;
+
 #[path = "realtime/round_trip.rs"]
 mod round_trip;
 

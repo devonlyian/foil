@@ -4,7 +4,7 @@ use super::*;
 use crate::EffectMonitor;
 use crate::instrument::{EventKind, EventLayer, MAX_INSTRUMENT_EVENTS, SourceEvent};
 use crate::routing::{
-    BusPath, CurveTable, Graph, Insert, Node, Processing, RenderError, RoutingPlan, Send,
+    BusPath, CurveTable, Graph, Insert, KeyPath, Node, Processing, RenderError, RoutingPlan, Send,
     TransportClock,
 };
 use foil_project::session::{effects::BuiltInEffect, routing::SEND_SILENCE_DB};
@@ -495,6 +495,7 @@ impl RoutedMix {
             sources,
             buses,
             sends,
+            keys,
             master,
             ..
         } = &mut *self.graph;
@@ -510,7 +511,8 @@ impl RoutedMix {
                     let bus = &mut buses[slot];
                     samples.copy_from_slice(&bus.samples[..len]);
                     bus.chain
-                        .process(clock, samples, None, &song_frame, &monitor)?;
+                        .process(clock, samples, None, &song_frame, &monitor, keys)?;
+                    tap(keys, node, samples.iter().copied());
                     let (output, routes) = (bus.out.target, bus.sends.clone());
                     let pre = &mut self.bus_pre[slot].ramp;
                     let audible = pre.target[4] != 0.;
@@ -560,13 +562,15 @@ impl RoutedMix {
             let mut stereo = [[0.; 2]; BLOCK_FRAMES];
             let mut mono = [[0.; 2]; BLOCK_FRAMES];
             let audible = self.pre[slot].ramp.target[4] != 0.;
+            // Another channel's effect can hear a source the listener does not.
+            let fed = audible || path.keyed;
             if let Some(instrument) = &mut path.instrument {
                 let score = block
                     .page
-                    .filter(|_| audible && !MonitorMask::contains(block.suppressed, slot));
+                    .filter(|_| fed && !MonitorMask::contains(block.suppressed, slot));
                 let live = match block.midi {
                     Some((target, crate::midi::MidiOutput::Instrument(events)))
-                        if audible && target == slot =>
+                        if fed && target == slot =>
                     {
                         Some(events)
                     }
@@ -637,11 +641,11 @@ impl RoutedMix {
                     add(mono, [sample; 2]);
                 }
             }
-            // A muted source cannot excite a plug-in; its existing tail still advances.
+            // A source nobody hears cannot excite a plug-in; its existing tail still advances.
             let mut wet = [false; BLOCK_FRAMES];
             if path.chain.is_active() {
                 for (stereo, mono) in stereo[..len].iter_mut().zip(&mut mono[..len]) {
-                    if audible {
+                    if fed {
                         add(stereo, scaled(*mono, std::f32::consts::FRAC_1_SQRT_2));
                         *mono = path.mono_fallback.tick(*mono);
                     } else {
@@ -655,6 +659,7 @@ impl RoutedMix {
                     Some(&mut wet[..len]),
                     &song_frame,
                     &monitor,
+                    keys,
                 )?;
                 for (stereo, (mono, &wet)) in
                     stereo[..len].iter_mut().zip(mono.iter_mut().zip(&wet))
@@ -665,6 +670,13 @@ impl RoutedMix {
                         add(stereo, scaled(*mono, -std::f32::consts::FRAC_1_SQRT_2));
                     }
                 }
+            }
+            if path.keyed {
+                let signal = stereo[..len].iter().zip(&mono).map(|(&wide, &narrow)| {
+                    let narrow = scaled(narrow, std::f32::consts::FRAC_1_SQRT_2);
+                    [wide[0] + narrow[0], wide[1] + narrow[1]]
+                });
+                tap(keys, node, signal);
             }
             let mut automation = FaderCursor::new(
                 &block,
@@ -705,7 +717,7 @@ impl RoutedMix {
                 tap.write_output(&stereo[..len]);
             }
         }
-        master.process(clock, mixed, None, &song_frame, &monitor)?;
+        master.process(clock, mixed, None, &song_frame, &monitor, keys)?;
         let master = &mut meters.readings[meters.track_count];
         // The output carries the metronome, so a monitored Master collects its signal apart.
         let mut tap = routing
@@ -742,6 +754,15 @@ fn input_of<'a>(
     match target {
         Some(slot) => &mut buses[slot].samples[frame],
         None => &mut mixed[frame],
+    }
+}
+
+/// Gives the signal of a channel ahead of its fader to every effect it keys.
+fn tap(keys: &mut [KeyPath], node: Node, signal: impl Iterator<Item = [f32; 2]> + Clone) {
+    for key in keys.iter_mut().filter(|key| key.source == node) {
+        for (out, sample) in key.samples.iter_mut().zip(signal.clone()) {
+            *out = key.delay.tick(sample);
+        }
     }
 }
 

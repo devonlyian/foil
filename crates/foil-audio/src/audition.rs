@@ -235,14 +235,20 @@ impl SidePlan {
         let (mut track_slot, mut clip_slot) = (0, 0);
         let (mut kept_tracks, mut kept_clips) = (0, 0);
         let mut remap = [None; crate::MAX_TRACKS];
+        // Tracks that only the sidechains of other channels hear.
+        let mut keyed = [false; crate::MAX_TRACKS];
+        for insert in plan.mix.routing.inserts() {
+            if let Some(Node::Source(slot)) = insert.key {
+                keyed[slot] = true;
+            }
+        }
         plan.tracks.retain(|track| {
-            let mix = plan.mix.tracks[track_slot];
+            let mut mix = plan.mix.tracks[track_slot];
             let end = clip_slot + track.clips.len();
-            let audible = mix.audible && !plan.mix.master.mute && soloed(track.id);
-            if audible {
-                if track_slot != kept_tracks {
-                    plan.mix.tracks[kept_tracks] = mix;
-                }
+            mix.audible &= soloed(track.id);
+            let kept = !plan.mix.master.mute && (mix.audible || keyed[track_slot]);
+            if kept {
+                plan.mix.tracks[kept_tracks] = mix;
                 if clip_slot != kept_clips {
                     plan.mix
                         .clip_gains_db
@@ -254,7 +260,7 @@ impl SidePlan {
             }
             track_slot += 1;
             clip_slot = end;
-            audible
+            kept
         });
         plan.mix.tracks.truncate(kept_tracks);
         plan.mix.clip_gains_db.truncate(kept_clips);
@@ -300,6 +306,12 @@ impl SidePlan {
                 }),
                 Node::Bus(_) => true,
             });
+        for insert in plan.mix.routing.inserts_mut() {
+            insert.key = insert.key.and_then(|node| match node {
+                Node::Source(slot) => remap[slot].map(Node::Source),
+                Node::Bus(_) => Some(node),
+            });
+        }
         let needs_history = plan.mix.routing.has_active_devices();
         let mut relevant_media = HashSet::new();
         for track in &plan.tracks {

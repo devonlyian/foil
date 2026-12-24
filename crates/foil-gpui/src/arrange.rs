@@ -7,8 +7,8 @@ use crate::{
     clip_edit::ClipEditing,
     comparison::Comparison,
     document::{
-        CancelExport, CollectMedia, DocumentState, ExportMidi, ExportWav, LocateMissingMedia,
-        NewProject, Next, OpenProject, SaveProject, SaveProjectAs,
+        CancelExport, CollectMedia, DocumentState, ExportMidi, ExportStems, ExportWav,
+        LocateMissingMedia, NewProject, Next, OpenProject, SaveProject, SaveProjectAs,
     },
     editor::{
         piano::{PianoState, ToggleKeyboardPerformance},
@@ -1687,6 +1687,11 @@ impl FoilApp {
                                     Box::new(ExportWav),
                                     export,
                                 )
+                                .menu_with_enable(
+                                    m::project::EXPORT_STEMS.text(cx),
+                                    Box::new(ExportStems),
+                                    export,
+                                )
                             }
                         })
                         .separator()
@@ -2545,7 +2550,12 @@ impl Render for FoilApp {
             }))
             .on_action(cx.listener(|app, _: &ExportWav, w, cx| {
                 if !app.composing(cx) {
-                    app.open_export(w, cx);
+                    app.open_export(false, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|app, _: &ExportStems, w, cx| {
+                if !app.composing(cx) {
+                    app.open_export(true, w, cx);
                 }
             }))
             .on_action(cx.listener(|app, _: &CancelExport, _, cx| app.cancel_export(cx)))

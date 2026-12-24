@@ -1,23 +1,30 @@
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use foil_audio::{
-    EXPORT_RATES_HZ, ExportDepth, ExportJob, ExportJournal, ExportRange, ExportSettings, peak_db,
+    EXPORT_RATES_HZ, ExportDepth, ExportJob, ExportJournal, ExportRange, ExportSettings,
+    ExportSummary, peak_db,
 };
-use foil_project::time::{TICKS_PER_SECOND, Time};
+use foil_project::{
+    session::{Channel, ChannelId},
+    time::{TICKS_PER_SECOND, Time},
+};
 use gpui_kit::{
     assets::IconName,
     base::FocusTrapElement as _,
-    component::{Disableable as _, button::ButtonVariants as _, tooltip::Tooltip},
+    component::{
+        Disableable as _, Sizable as _, button::ButtonVariants as _, checkbox::Checkbox,
+        scroll::ScrollableElement as _, tooltip::Tooltip,
+    },
 };
 
 use super::*;
 use crate::{
-    arrange::{button, row},
+    arrange::{button, column, row},
     import::{RequestFocus, import_backdrop, import_card},
     messages::{import::file_name, output, transport},
     mixer::icon_button,
     output::choice_row,
-    theme::{MONO, unit},
+    theme::{BODY_SIZE, MONO, unit},
 };
 
 mod midi_file;
@@ -28,6 +35,8 @@ const DEFAULT_RATE_HZ: u32 = 48_000;
 const TAILS: [u32; 5] = [0, 2, 5, 10, 30];
 /// Audio per background step; progress and cancellation are checked between steps.
 const STEP_SECONDS: u64 = 10;
+/// Room for six and a half channels of a stem export: a list that scrolls cuts a row.
+const STEMS_HEIGHT: f32 = 122.;
 /// Room for the progress action and file name before the name is shortened.
 const EXPORT_NAME_WIDTH: f32 = 200.;
 
@@ -47,6 +56,8 @@ pub(crate) struct ExportState {
 
 struct ExportDialog {
     restore: Option<FocusHandle>,
+    /// The channels that get a file of their own. `None` exports the mix.
+    stems: Option<BTreeSet<ChannelId>>,
     loop_only: bool,
     /// Applies to the whole song only.
     tail_seconds: u32,
@@ -74,6 +85,24 @@ enum Step {
     Continue,
     Cancel,
     Stale,
+}
+
+/// What a finished export says. The folder of stems may have been numbered to make it unique.
+fn exported(file: SharedString, summary: &ExportSummary) -> Notice {
+    let peak = peak_db(summary.peak);
+    if summary.stems > 0 {
+        let folder = file_name(&summary.path);
+        let (count, clipped) = (summary.stems, summary.clipped_files);
+        if summary.clipped() {
+            notice!(m::exported_stems_clipped, captured_folder = folder => ref, captured_clipped = clipped => copy, captured_count = count => copy, captured_peak = peak => copy)
+        } else {
+            notice!(m::exported_stems, captured_folder = folder => ref, captured_count = count => copy)
+        }
+    } else if summary.clipped() {
+        notice!(m::exported_clipped, captured_file = file => ref, captured_peak = peak => copy)
+    } else {
+        notice!(m::exported, captured_file = file => ref)
+    }
 }
 
 impl ExportState {
@@ -107,7 +136,8 @@ impl FoilApp {
         self.allows_document() && !self.exporting() && self.session.end_time() != Time::ZERO
     }
 
-    pub(crate) fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the dialog for one file of the mix, or for one file of each chosen channel.
+    pub(crate) fn open_export(&mut self, stems: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.refuse_during_recording(cx) || !self.allows_export() {
             return;
         }
@@ -120,6 +150,7 @@ impl FoilApp {
             .unwrap_or(DEFAULT_RATE_HZ);
         self.document.export.dialog = Some(ExportDialog {
             restore: window.focused(cx),
+            stems: stems.then(|| self.active_channels()),
             loop_only: false,
             tail_seconds: 0,
             rate_hz,
@@ -150,6 +181,29 @@ impl FoilApp {
             dialog.error = None;
             cx.notify();
         }
+    }
+
+    fn all_channels(&self) -> BTreeSet<ChannelId> {
+        self.session.channels().iter().map(Channel::id).collect()
+    }
+
+    /// Every channel the mix hears, without Master.
+    fn active_channels(&self) -> BTreeSet<ChannelId> {
+        let mut channels = self.all_channels();
+        channels.retain(|&id| id != ChannelId::Master && self.session.source_audible(id));
+        channels
+    }
+
+    fn choose_stem(&mut self, id: ChannelId, chosen: bool, cx: &mut Context<Self>) {
+        self.edit_export_dialog(cx, |dialog| {
+            if let Some(stems) = &mut dialog.stems {
+                if chosen {
+                    stems.insert(id);
+                } else {
+                    stems.remove(&id);
+                }
+            }
+        });
     }
 
     /// The range the dialog exports. A loop range that has disappeared falls back to the song.
@@ -184,8 +238,12 @@ impl FoilApp {
             depth: dialog.depth,
         };
         // The job pins this revision; edits made while the file dialog is open are not exported.
-        let job = ExportJob::prepare(&self.session, &settings);
-        let suggested = m::export_file(&self.project_name());
+        let name = self.project_name();
+        let job = match &dialog.stems {
+            Some(stems) => ExportJob::prepare_stems(&self.session, &settings, stems, &name),
+            None => ExportJob::prepare(&self.session, &settings),
+        };
+        let suggested = m::export_file(&name);
         let dir = self
             .document
             .path
@@ -203,6 +261,7 @@ impl FoilApp {
             Err(error) => {
                 dialog.error = Some(match error {
                     foil_audio::ExportError::Empty => m::EXPORT_EMPTY.into(),
+                    foil_audio::ExportError::NoStems => m::EXPORT_NO_STEMS.into(),
                     error => notice!(m::export_error, error = error => detail),
                 });
                 cx.notify();
@@ -211,7 +270,32 @@ impl FoilApp {
         };
         dialog.error = None;
         dialog.picking = true;
-        let selection = cx.prompt_for_new_path(&dir, Some(&suggested));
+        if job.folder().is_some() {
+            let selection = cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some(m::EXPORT_FOLDER.text(cx).into()),
+            });
+            let selection = async move {
+                let picked = selection.await;
+                picked.map(|paths| paths.map(|paths| paths.and_then(|mut paths| paths.pop())))
+            };
+            self.export_to_selection(job, selection, window, cx);
+        } else {
+            let selection = cx.prompt_for_new_path(&dir, Some(&suggested));
+            self.export_to_selection(job, selection, window, cx);
+        }
+    }
+
+    /// Runs `job` once the file dialog returns a file, or the folder that receives the stems.
+    fn export_to_selection<E: 'static>(
+        &mut self,
+        job: ExportJob,
+        selection: impl Future<Output = Result<anyhow::Result<Option<PathBuf>>, E>> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.document.export.task = Some(cx.spawn_in(window, async move |view, cx| {
             let selected = selection.await;
             view.update_in(cx, move |app, window, cx| {
@@ -222,7 +306,11 @@ impl FoilApp {
                 match selected {
                     Ok(Ok(Some(path))) => {
                         app.close_export(window, cx);
-                        app.render_export(job, path, window, cx);
+                        let folder = job.folder().map(|name| SharedString::from(name.to_owned()));
+                        match folder {
+                            Some(folder) => app.run_export(job, path, folder, window, cx),
+                            None => app.render_export(job, path, window, cx),
+                        }
                         return;
                     }
                     Ok(Ok(None)) => {}
@@ -238,7 +326,7 @@ impl FoilApp {
         cx.notify();
     }
 
-    /// Renders `job` to `path` in background steps while editing and playback continue.
+    /// Renders the mix of `job` to `path`, which may lack its extension.
     pub(crate) fn render_export(
         &mut self,
         job: ExportJob,
@@ -261,6 +349,19 @@ impl FoilApp {
             cx.notify();
             return;
         }
+        self.run_export(job, path, file, window, cx);
+    }
+
+    /// Renders `job` in background steps while editing and playback continue. `file` names it in
+    /// the toolbar.
+    fn run_export(
+        &mut self,
+        job: ExportJob,
+        path: PathBuf,
+        file: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let origin = self.session.origin();
         let step_frames = u64::from(job.rate_hz()) * STEP_SECONDS;
         self.document.export.running = Some(Running {
@@ -300,10 +401,7 @@ impl FoilApp {
                         }
                         Step::Continue if run.is_complete() => {
                             break match cx.background_spawn(async move { run.finish() }).await {
-                                Ok(summary) if summary.clipped() => Outcome::Finished(
-                                    notice!(m::exported_clipped, captured_file = file => ref, peak = peak_db(summary.peak) => copy),
-                                ),
-                                Ok(_) => Outcome::Finished(notice!(m::exported, captured_file = file => ref)),
+                                Ok(summary) => Outcome::Finished(exported(file, &summary)),
                                 Err(error) => {
                                     Outcome::Failed(notice!(m::export_file_error, captured_file = file => ref, error = error => detail))
                                 }
@@ -524,6 +622,78 @@ impl FoilApp {
         ]
     }
 
+    /// The channels to choose from, Master first, and buttons that choose many at once.
+    fn stem_choices(
+        &self,
+        chosen: &BTreeSet<ChannelId>,
+        disabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let locale = crate::messages::Locale::get(cx);
+        let (master, others): (Vec<_>, Vec<_>) = self
+            .session
+            .channels()
+            .iter()
+            .partition(|channel| channel.id() == ChannelId::Master);
+        let list = column()
+            .id("export-stems")
+            .role(Role::Group)
+            .test_support()
+            .aria_label(m::STEMS_CHANNELS.text(cx))
+            .gap_1()
+            .max_h(unit(STEMS_HEIGHT))
+            // Enter starts the export here too; Space changes the choice.
+            .on_action(cx.listener(|app, _: &StartExport, window, cx| {
+                app.confirm_export(window, cx);
+            }))
+            .children(master.into_iter().chain(others).map(|channel| {
+                let id = channel.id();
+                let label = if self.session.source_audible(id) {
+                    SharedString::from(channel.shared_name())
+                } else {
+                    m::stem_muted(locale, channel.name()).into()
+                };
+                Checkbox::new(format!("export-stem-{id:?}"))
+                    .small()
+                    .text_size(BODY_SIZE)
+                    .checked(chosen.contains(&id))
+                    .disabled(disabled)
+                    .label(label)
+                    .on_click(cx.listener(move |app, checked, _, cx| {
+                        app.choose_stem(id, *checked, cx);
+                    }))
+            }))
+            .overflow_y_scrollbar();
+        let select = |id, label: &'static str, channels: fn(&Self) -> BTreeSet<ChannelId>| {
+            button(id, label)
+                .outline()
+                .tab_stop(true)
+                .disabled(disabled)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let channels = channels(app);
+                    app.edit_export_dialog(cx, |dialog| dialog.stems = Some(channels));
+                }))
+        };
+        column().gap_2().child(list).child(
+            row()
+                .gap_2()
+                .child(div().w_24().child(m::STEMS_SELECT.text(cx)))
+                .child(select(
+                    "export-select-all",
+                    m::STEMS_ALL.text(cx),
+                    Self::all_channels,
+                ))
+                .child(select(
+                    "export-select-active",
+                    m::STEMS_ACTIVE.text(cx),
+                    Self::active_channels,
+                ))
+                .child(select("export-select-none", m::STEMS_NONE.text(cx), |_| {
+                    BTreeSet::new()
+                })),
+        )
+    }
+
     pub(crate) fn export_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dialog = self.document.export.dialog.as_ref()?;
         let p = palette(cx);
@@ -597,12 +767,21 @@ impl FoilApp {
         let length = transport::elapsed_time(Duration::from_millis(
             length_ticks / (TICKS_PER_SECOND / 1000),
         ));
+        let title = if dialog.stems.is_some() {
+            m::STEMS_TITLE.text(cx)
+        } else {
+            m::EXPORT_TITLE.text(cx)
+        };
+        let stems = dialog
+            .stems
+            .as_ref()
+            .map(|chosen| self.stem_choices(chosen, picking, cx));
         Some(
             import_backdrop(p)
                 .id("export-dialog")
                 .role(Role::Dialog)
                 .test_support()
-                .aria_label(m::EXPORT_TITLE.text(cx))
+                .aria_label(title)
                 .child(
                     import_card(p)
                         .key_context("FoilExport")
@@ -618,8 +797,9 @@ impl FoilApp {
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(m::EXPORT_TITLE.text(cx)),
+                                .child(title),
                         )
+                        .children(stems)
                         .child(choice_row(
                             "export-range",
                             m::EXPORT_RANGE.text(cx),

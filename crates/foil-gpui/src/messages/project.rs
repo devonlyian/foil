@@ -48,8 +48,15 @@ catalog! { "project":
         "Foil found changes from the last session that were not saved.",
         "복구 사본은 저장하지 않은 프로젝트로 열립니다.";
     pub(crate) const EXPORT = "Export WAV…", "WAV 내보내기…";
+    pub(crate) const EXPORT_STEMS = "Export stems…", "스템 내보내기…";
     pub(crate) const EXPORT_CANCEL = "Cancel export", "내보내기 취소";
     pub(crate) const EXPORT_TITLE = "Export WAV", "WAV 내보내기";
+    pub(crate) const STEMS_TITLE = "Export stems", "스템 내보내기";
+    pub(crate) const STEMS_CHANNELS = "Channels", "채널";
+    pub(crate) const STEMS_SELECT = "Select", "선택";
+    pub(crate) const STEMS_ALL = "All", "모두";
+    pub(crate) const STEMS_ACTIVE = "Active", "활성";
+    pub(crate) const STEMS_NONE = "None", "없음";
     pub(crate) const EXPORT_RANGE = "Range", "범위";
     pub(crate) const EXPORT_WHOLE = "Whole song", "곡 전체";
     pub(crate) const EXPORT_NO_LOOP = "Loop range (none set)", "루프 범위 (지정되지 않음)";
@@ -63,6 +70,9 @@ catalog! { "project":
         "내보내기를 취소했습니다. 파일을 쓰지 않았습니다.";
     pub(crate) const EXPORT_BLOCKS = "Finish or cancel the export first.", "내보내기를 완료하거나 취소하세요.";
     pub(crate) const EXPORT_EMPTY = "Add a clip before exporting.", "내보내려면 먼저 클립을 추가하세요.";
+    pub(crate) const EXPORT_NO_STEMS = "Choose at least one channel.", "채널을 하나 이상 선택하세요.";
+    pub(crate) const EXPORT_FOLDER = "Export here", "여기에 내보내기";
+    const STEM_MUTED = "{name} (Muted)", "{name} (뮤트)";
     const DEPTH_PCM16 = "16-bit", "16비트";
     const DEPTH_PCM24 = "24-bit", "24비트";
     const DEPTH_FLOAT32 = "32-bit float", "32비트 부동 소수점";
@@ -74,6 +84,15 @@ catalog! { "project":
     const EXPORTED_CLIPPED =
         "Exported “{file}”, but the mix peaked at +{peak} dBFS and was clipped. Lower the Master gain and export again.",
         "“{file}”을 내보냈지만 믹스가 +{peak} dBFS에 도달해 클리핑되었습니다. 마스터 게인을 낮추고 다시 내보내세요.";
+    const EXPORTED_STEMS_ONE =
+        "Exported {count} stem to “{folder}”.",
+        "“{folder}” 폴더에 스템 {count}개를 내보냈습니다.";
+    const EXPORTED_STEMS_MANY =
+        "Exported {count} stems to “{folder}”.",
+        "“{folder}” 폴더에 스템 {count}개를 내보냈습니다.";
+    const EXPORTED_STEMS_CLIPPED =
+        "Exported stems to “{folder}”, but {clipped} of {count} clipped. The highest peak was +{peak} dBFS. Choose 32-bit float to keep the peaks.",
+        "“{folder}” 폴더에 스템을 내보냈지만 {count}개 중 {clipped}개가 클리핑되었습니다. 최고 피크는 +{peak} dBFS입니다. 32비트 부동 소수점을 선택하면 피크가 보존됩니다.";
     const EXPORT_FAILED = "Could not export: {reason}.", "내보내지 못했습니다.\n{reason}";
     const EXPORT_FILE_FAILED =
         "Could not export “{file}”: {reason}.",
@@ -193,6 +212,35 @@ pub(crate) fn exported_clipped(locale: Locale, file: &str, peak_db: f32) -> Stri
         locale,
         EXPORTED_CLIPPED,
         file,
+        peak = format_args!("{peak_db:.1}")
+    )
+}
+
+pub(crate) fn stem_muted(locale: Locale, name: &str) -> String {
+    sentence!(locale, STEM_MUTED, name)
+}
+
+pub(crate) fn exported_stems(locale: Locale, folder: &str, count: usize) -> String {
+    if count == 1 {
+        sentence!(locale, EXPORTED_STEMS_ONE, count, folder)
+    } else {
+        sentence!(locale, EXPORTED_STEMS_MANY, count, folder)
+    }
+}
+
+pub(crate) fn exported_stems_clipped(
+    locale: Locale,
+    folder: &str,
+    clipped: usize,
+    count: usize,
+    peak_db: f32,
+) -> String {
+    sentence!(
+        locale,
+        EXPORTED_STEMS_CLIPPED,
+        folder,
+        clipped,
+        count,
         peak = format_args!("{peak_db:.1}")
     )
 }

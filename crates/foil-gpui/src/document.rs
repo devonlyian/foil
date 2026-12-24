@@ -43,6 +43,7 @@ actions!(
         LocateMissingMedia,
         CollectMedia,
         ExportWav,
+        ExportStems,
         ExportMidi,
         CancelExport,
         StartExport

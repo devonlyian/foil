@@ -1,9 +1,15 @@
 use foil_audio::{ExportDepth, ExportJob, ExportJournal, ExportRange, ExportSettings};
 use foil_dsp::wav::{SampleFormat, WavInfo, WavReader};
-use foil_project::time::Time;
+use foil_project::{
+    session::{ImportBatch, Placement, routing::RoutingOp},
+    time::Time,
+};
 
 use super::*;
-use crate::messages::transport;
+use crate::{
+    document::ExportStems,
+    messages::{Locale, transport},
+};
 
 const EXPORT: &str = if cfg!(target_os = "macos") {
     "cmd-e"
@@ -42,6 +48,54 @@ fn choose(cx: &mut TestAppContext, h: AnyWindowHandle, id: &str, item: &str) {
         let item = menu.find_by_label(item);
         menu.click(item.path().last().unwrap().clone(), cx);
     });
+}
+
+/// Two seconds on tracks named Lead and Pad, with Pad muted.
+async fn lead_and_muted_pad(
+    cx: &mut TestAppContext,
+    h: AnyWindowHandle,
+    view: &Entity<FoilApp>,
+    media: &Path,
+) -> [ChannelId; 2] {
+    let lead = import_at_start(cx, h, view, wav(media, "Lead.wav", 48_000, 96_000)).await;
+    let pad = wav(media, "Pad.wav", 48_000, 96_000);
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            let batch = ImportBatch::new(
+                app.session.origin(),
+                app.session.revision(),
+                vec![foil_audio::probe_wav(&pad).unwrap()],
+                Time::ZERO,
+                Placement::SeparateTracks,
+            );
+            app.execute(Command::Import(batch), w, cx);
+            let pad = app.session.clips()[1].channel();
+            app.execute(Command::Mute(pad), w, cx);
+            [lead, pad]
+        })
+    })
+}
+
+fn open_stems(cx: &mut TestAppContext, h: AnyWindowHandle) {
+    act(cx, h, |w, cx| w.dispatch_action(Box::new(ExportStems), cx));
+    cx.run_until_parked();
+}
+
+fn choose_folder(cx: &mut TestAppContext, path: &Path) {
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.directories && !options.files && !options.multiple);
+        Some(vec![path.to_path_buf()])
+    });
+}
+
+fn checkbox(id: ChannelId) -> SharedString {
+    format!("export-stem-{id:?}").into()
+}
+
+/// Which of `channels` are chosen.
+fn chosen<const N: usize>(w: &Window, channels: [ChannelId; N]) -> [bool; N] {
+    channels.map(|id| w.find(checkbox(id)).checked() == Some(true))
 }
 
 fn whole_job(cx: &mut TestAppContext, view: &Entity<FoilApp>, depth: ExportDepth) -> ExportJob {
@@ -378,6 +432,231 @@ async fn the_tail_applies_only_to_the_whole_song(cx: &mut TestAppContext) {
         assert_eq!(label(w, "export-tail"), "Auto tail: Up to 5 s");
         assert!(w.find("export-tail").disabled().is_none());
     });
+}
+
+#[gpui_kit::test]
+async fn stems_go_to_a_new_folder(cx: &mut TestAppContext) {
+    let media = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    let [lead, pad] = lead_and_muted_pad(cx, h, &view, media.path()).await;
+    open_stems(cx, h);
+    act(cx, h, |w, _| {
+        assert_eq!(w.find("export-dialog").label(), Some("Export stems"));
+        let channels = [ChannelId::Master, lead, pad];
+        assert_eq!(chosen(w, channels), [false, true, false]);
+        let rows = channels.map(|id| w.find(checkbox(id)));
+        assert_eq!(
+            rows.each_ref().map(|row| row.label().unwrap()),
+            ["Master", "Lead", "Pad (Muted)"]
+        );
+        assert!(rows.is_sorted_by_key(|row| row.bounds().top()));
+    });
+    for (folder, folders) in [
+        ("Untitled Stems", &["Untitled Stems"][..]),
+        ("Untitled Stems 2", &["Untitled Stems", "Untitled Stems 2"]),
+    ] {
+        act(cx, h, |w, cx| {
+            if w.try_find("export-dialog").is_none() {
+                w.dispatch_action(Box::new(ExportStems), cx);
+            }
+        });
+        act(cx, h, |w, cx| w.click("export-start", cx));
+        assert!(!cx.did_prompt_for_new_path());
+        choose_folder(cx, dir.path());
+        wait_for_status(cx, h, &m::exported_stems(Locale::En, folder, 1)).await;
+        assert_eq!(entries(dir.path()), folders);
+        let folder = dir.path().join(folder);
+        assert_eq!(entries(&folder), ["Untitled - Lead.wav"]);
+        let (info, samples) = read_wav(&folder.join("Untitled - Lead.wav"));
+        assert_eq!(info.sample_format, SampleFormat::PcmI24);
+        assert_eq!(info.frame_count, 96_000);
+        assert!(samples[0].abs() > 0.1);
+    }
+}
+
+#[gpui_kit::test]
+async fn the_select_buttons_follow_studio_pro(cx: &mut TestAppContext) {
+    let media = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    let [lead, pad] = lead_and_muted_pad(cx, h, &view, media.path()).await;
+    let channels = [ChannelId::Master, lead, pad];
+    open_stems(cx, h);
+    act(cx, h, |w, cx| w.click("export-select-all", cx));
+    act(cx, h, |w, cx| {
+        assert_eq!(chosen(w, channels), [true; 3]);
+        w.click("export-select-none", cx);
+    });
+    act(cx, h, |w, cx| {
+        assert_eq!(chosen(w, channels), [false; 3]);
+        w.click("export-start", cx);
+    });
+    assert!(!cx.did_prompt_for_paths());
+    act(cx, h, |w, cx| {
+        assert_eq!(label(w, "export-error"), "Choose at least one channel.");
+        w.click("export-select-active", cx);
+    });
+    act(cx, h, |w, _| {
+        assert_eq!(chosen(w, channels), [false, true, false]);
+        assert!(w.try_find("export-error").is_none());
+    });
+}
+
+#[gpui_kit::test]
+async fn solo_leaves_silenced_channels_out_of_the_stems(cx: &mut TestAppContext) {
+    let media = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    let [lead, pad] = lead_and_muted_pad(cx, h, &view, media.path()).await;
+    let bus = act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            app.execute(Command::Mute(pad), w, cx);
+            let operation = RoutingOp::AddGroup {
+                name: "Pads".into(),
+                members: vec![pad],
+            };
+            app.routing_edit(operation, w, cx);
+            app.execute(Command::Solo(lead), w, cx);
+            let mut ids = app.session.channels().iter().map(|channel| channel.id());
+            ids.find(|id| id.is_group()).unwrap()
+        })
+    });
+    open_stems(cx, h);
+    act(cx, h, |w, cx| {
+        assert_eq!(chosen(w, [lead, pad, bus]), [true, false, false]);
+        for (id, name) in [(lead, "Lead"), (pad, "Pad (Muted)"), (bus, "Pads (Muted)")] {
+            assert_eq!(w.find(checkbox(id)).label(), Some(name));
+        }
+        w.click(checkbox(lead), cx);
+    });
+    act(cx, h, |w, cx| w.click(checkbox(bus), cx));
+    act(cx, h, |w, cx| w.click("export-start", cx));
+    assert!(!cx.did_prompt_for_paths());
+    act(cx, h, |w, cx| {
+        assert_eq!(
+            label(w, "export-error"),
+            "Solo silences the chosen channels. Choose one that is heard."
+        );
+        w.click("export-select-all", cx);
+    });
+    act(cx, h, |w, cx| w.click("export-start", cx));
+    choose_folder(cx, dir.path());
+    wait_for_status(cx, h, &m::exported_stems(Locale::En, "Untitled Stems", 2)).await;
+    assert_eq!(
+        entries(&dir.path().join("Untitled Stems")),
+        ["Untitled - Lead.wav", "Untitled - Master.wav"]
+    );
+}
+
+#[gpui_kit::test]
+async fn stems_can_be_exported_with_the_keyboard(cx: &mut TestAppContext) {
+    let media = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    let [lead, pad] = lead_and_muted_pad(cx, h, &view, media.path()).await;
+    act(cx, h, |w, cx| tab_to(w, cx, "project-menu"));
+    open_stems(cx, h);
+    act(cx, h, |w, cx| {
+        tab_to(w, cx, &checkbox(lead));
+        w.press("space", cx);
+    });
+    act(cx, h, |w, cx| {
+        assert_eq!(chosen(w, [lead, pad]), [false, false]);
+        tab_to(w, cx, &checkbox(pad));
+        w.press("space", cx);
+    });
+    act(cx, h, |w, cx| {
+        assert_eq!(chosen(w, [lead, pad]), [false, true]);
+        w.press("escape", cx);
+    });
+    act(cx, h, |w, _| {
+        assert!(w.try_find("export-dialog").is_none());
+        assert_eq!(w.find("project-menu").focused(), Some(true));
+    });
+    open_stems(cx, h);
+    act(cx, h, |w, cx| {
+        tab_to(w, cx, &checkbox(lead));
+        w.press("enter", cx);
+    });
+    act(cx, h, |w, _| assert_eq!(chosen(w, [lead]), [true]));
+    choose_folder(cx, dir.path());
+    wait_for_status(cx, h, "Exported 1 stem to “Untitled Stems”.").await;
+}
+
+async fn the_stem_dialog_fits_the_smallest_window(
+    cx: &mut TestAppContext,
+    system_tag: &'static str,
+) {
+    let media = tempfile::tempdir().unwrap();
+    cx.update(crate::initialize).unwrap();
+    cx.update(|cx| {
+        cx.set_global(crate::preferences::Preferences::load(
+            None,
+            Some(system_tag),
+        ));
+    });
+    let (engine, _output) = AudioEngine::with_manual_output(48_000).unwrap();
+    let (h, view) = open_mode(cx, 640., 480., SessionMode::ManualAudio(Box::new(engine))).await;
+    import_at_start(cx, h, &view, wav(media.path(), "Lead.wav", 48_000, 48_000)).await;
+    let last = act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            for _ in 0..19 {
+                app.execute(Command::AddAudioTrack, w, cx);
+            }
+            app.selected
+        })
+    });
+    open_stems(cx, h);
+    // The keyboard scrolls the list to the channel it reaches.
+    act(cx, h, |w, cx| {
+        assert!(!w.find(checkbox(last)).visible());
+        tab_to(w, cx, &checkbox(last));
+    });
+    act(cx, h, |w, _| assert_inside(w, &checkbox(last)));
+    act(cx, h, |w, cx| w.click("export-select-none", cx));
+    act(cx, h, |w, cx| w.click("export-start", cx));
+    act(cx, h, |w, _| {
+        for id in [
+            "export-select-none",
+            "export-tail",
+            "export-error",
+            "export-close",
+            "export-start",
+        ] {
+            assert_inside(w, id);
+        }
+    });
+}
+
+#[gpui_kit::test]
+async fn the_stem_dialog_fits_the_smallest_window_in_english(cx: &mut TestAppContext) {
+    the_stem_dialog_fits_the_smallest_window(cx, "en-US").await;
+}
+
+#[gpui_kit::test]
+async fn the_stem_dialog_fits_the_smallest_window_in_korean(cx: &mut TestAppContext) {
+    the_stem_dialog_fits_the_smallest_window(cx, "ko-KR").await;
+}
+
+#[gpui_kit::test]
+async fn canceling_stems_leaves_no_folder(cx: &mut TestAppContext) {
+    let media = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    lead_and_muted_pad(cx, h, &view, media.path()).await;
+    open_stems(cx, h);
+    act(cx, h, |w, cx| w.click("export-start", cx));
+    choose_folder(cx, dir.path());
+    // One task at a time, because waiting for the window would let the export finish first.
+    while act(cx, h, |w, _| w.try_find("export-progress").is_none()) {
+        assert!(cx.executor().tick(), "the export never started");
+    }
+    act(cx, h, |w, cx| {
+        assert!(label(w, "export-progress").contains("“Untitled Stems”"));
+        w.click("export-cancel", cx);
+    });
+    wait_for_status(cx, h, m::EXPORT_CANCELED.in_locale(Locale::En)).await;
+    assert_eq!(entries(dir.path()), Vec::<String>::new());
 }
 
 #[gpui_kit::test]

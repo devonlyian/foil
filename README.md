@@ -21,7 +21,7 @@ You can write and record a song, branch it into alternative versions, ask an AI 
 - Automate volume, pan and the parameters of built-in effects and plug-ins with curves that you can edit during playback. A parameter reads in its own unit, or as a percentage in a VST3 plug-in.
 - Multitrack audio recording with count-in, loop takes, punch in/out and a click.
 - Take lanes and comping, with non-destructive fades and equal-power crossfades.
-- Import WAV and Standard MIDI Files. Export the mix to WAV and the arrangement to MIDI.
+- Import WAV and Standard MIDI Files. Export the mix or the stems of chosen channels to WAV, with the tail of reverbs and delays if you want it, and the arrangement to MIDI.
 
 ### Mix
 

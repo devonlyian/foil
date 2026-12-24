@@ -74,6 +74,46 @@ impl Host for FakeHost {
         })
     }
 
+    fn read_mixer(&mut self, _scope: &RequestScope) -> Result<MixerReadout, HostError> {
+        self.read_count += 1;
+        Ok(MixerReadout {
+            channels: vec![MixerChannel {
+                channel_id: ToolId(0),
+                name: self.title.clone(),
+                kind: ChannelKind::Master,
+                output_id: None,
+                gain_db: -1.5,
+                pan: 0.,
+                heard: true,
+                automated: Vec::new(),
+                sends: Vec::new(),
+                effects: Vec::new(),
+            }],
+        })
+    }
+
+    fn analyze_mix(
+        &mut self,
+        _scope: &RequestScope,
+        _query: &AnalyzeMix,
+    ) -> Result<MixAnalysis, HostError> {
+        self.read_count += 1;
+        Ok(MixAnalysis {
+            octaves_hz: [0.; 10],
+            channels: vec![ChannelReadout {
+                channel_id: ToolId(0),
+                integrated_lufs: Some(-14.2),
+                short_term_max_lufs: None,
+                true_peak_dbtp: None,
+                crest_db: None,
+                correlation: None,
+                width_percent: None,
+                octaves_db: None,
+                masking: None,
+            }],
+        })
+    }
+
     fn propose(
         &mut self,
         scope: &RequestScope,
@@ -196,6 +236,15 @@ fn context() -> MusicScope {
         locked_tracks: Vec::new(),
         locked_clips: Vec::new(),
         locked_events: vec![ToolId(58)],
+    }
+}
+
+fn mix_context() -> MusicScope {
+    MusicScope {
+        targets: Targets::Mix,
+        clips: Vec::new(),
+        locked_events: Vec::new(),
+        ..context()
     }
 }
 
@@ -528,6 +577,91 @@ fn coordinator_only_offers_plain_ask_if_the_model_cannot_call_tools() {
             .is_none()
     );
     assert_eq!(f.ui.turn().unwrap().kind(), ReplyKind::Answer);
+}
+
+#[test]
+fn coordinator_discloses_channel_names_only_for_the_mix_and_reads_it_with_tools() {
+    use ContentCategory as Content;
+
+    let mut f = Fixture::local(PermissionMode::Ask);
+    let profile = f.registry.connections().unwrap().remove(0);
+    let generation = f.registry.connection_generation(profile.id).unwrap();
+    let connection = Connection::new(&profile, generation, None).unwrap();
+    assert!(matches!(
+        f.ui.set_scope(
+            f.current,
+            mix_context(),
+            connection.clone().with_native_tools(Support::Unsupported),
+            Limits::default()
+        ),
+        Err(Error::ToolsUnsupported)
+    ));
+    assert!(f.ui.disclosure().is_none());
+
+    f.approval.request_id =
+        f.ui.set_scope(
+            f.current,
+            mix_context(),
+            connection.clone(),
+            Limits::default(),
+        )
+        .unwrap()
+        .id();
+    assert_eq!(
+        f.ui.disclosure().unwrap().categories,
+        [
+            Content::Request,
+            Content::TempoMeterAndRange,
+            Content::MixerAndAnalysis
+        ]
+    );
+    let first = f.send();
+    let second = f
+        .accept(
+            first,
+            Turn::tools(vec![
+                ("read_mixer", json!({})),
+                ("analyze_mix", json!({"start_pulse":0,"end_pulse":3840})),
+            ]),
+        )
+        .unwrap()
+        .unwrap();
+    let results: Vec<Value> = second
+        .request
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            ModelMessage::ToolResult { output_json, .. } => {
+                Some(serde_json::from_str(output_json).unwrap())
+            }
+            _ => None,
+        })
+        .collect();
+    let [mixer, analysis] = results.as_slice() else {
+        panic!("one result for each call: {results:?}");
+    };
+    assert_eq!(mixer["channels"][0]["name"], "Private Track Name");
+    assert_eq!(analysis["end_pulse"], 3840);
+    let measured = analysis["channels"][0].as_object().unwrap();
+    assert_eq!(measured["integrated_lufs"], -14.2);
+    assert_eq!(measured["true_peak_dbtp"], Value::Null);
+    f.accept(second, Turn::answer("It is loud enough."))
+        .unwrap();
+
+    let turn = f.ui.turn().unwrap().clone();
+    f.ui.begin(PermissionMode::Ask, "And now?".into(), Some(turn))
+        .unwrap();
+    f.ui.set_scope(f.current, mix_context(), connection, Limits::default())
+        .unwrap();
+    assert_eq!(
+        f.ui.disclosure().unwrap().categories,
+        [
+            Content::Request,
+            Content::ContinuedMessages,
+            Content::TempoMeterAndRange,
+            Content::MixerAndAnalysis
+        ]
+    );
 }
 
 #[tokio::test]

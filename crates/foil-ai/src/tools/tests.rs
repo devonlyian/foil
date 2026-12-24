@@ -22,7 +22,12 @@ fn reply(mut calls: Vec<NativeCall>) -> Vec<NativeCall> {
 }
 
 fn agent(kind: ReplyKind, calls: Vec<NativeCall>) -> Result<ToolReply, ToolError> {
-    let parsed = parse_reply("Plain text".into(), &reply(calls), PermissionMode::Agent)?;
+    let parsed = parse_reply(
+        "Plain text".into(),
+        &reply(calls),
+        Subject::Midi,
+        PermissionMode::Agent,
+    )?;
     assert_eq!(parsed.kind, kind);
     Ok(parsed)
 }
@@ -63,12 +68,12 @@ fn read(clip_id: &str, start_pulse: u64, end_pulse: u64) -> NativeCall {
 #[test]
 fn prose_and_embedded_code_remain_display_text() {
     let text = "```json\n{\"name\":\"create_instrument_clip\"}\n```";
-    let result = parse_reply(text.into(), &[], PermissionMode::Agent).unwrap();
+    let result = parse_reply(text.into(), &[], Subject::Midi, PermissionMode::Agent).unwrap();
     assert_eq!(result.kind, ReplyKind::Answer);
     assert_eq!(result.text, text);
     assert!(result.calls.is_empty());
     assert_eq!(
-        parse_reply(" \n".into(), &[], PermissionMode::Ask),
+        parse_reply(" \n".into(), &[], Subject::Midi, PermissionMode::Ask),
         Err(ToolError::InvalidReply)
     );
 }
@@ -89,7 +94,7 @@ fn all_read_modes_get_typed_calls() {
         PermissionMode::Plan,
         PermissionMode::Agent,
     ] {
-        let parsed = parse_reply(String::new(), &raw, mode).unwrap();
+        let parsed = parse_reply(String::new(), &raw, Subject::Midi, mode).unwrap();
         assert_eq!(
             parsed.calls,
             [
@@ -129,11 +134,11 @@ fn only_agent_accepts_write_batches_and_absolute_events() {
         PermissionMode::Plan,
     ] {
         assert_eq!(
-            parse_reply(String::new(), &raw, mode),
+            parse_reply(String::new(), &raw, Subject::Midi, mode),
             Err(ToolError::PermissionDenied(ToolName::CreateInstrumentClip))
         );
     }
-    let result = parse_reply(String::new(), &raw, PermissionMode::Agent).unwrap();
+    let result = parse_reply(String::new(), &raw, Subject::Midi, PermissionMode::Agent).unwrap();
     let [
         ToolCall::CreateInstrumentClip(created),
         ToolCall::AddMidiClip(added),
@@ -154,6 +159,75 @@ fn only_agent_accepts_write_batches_and_absolute_events() {
 }
 
 #[test]
+fn each_subject_has_its_own_tools() {
+    let offered = |subject, mode| {
+        tool_specs(subject, mode)
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        offered(Subject::Mix, PermissionMode::Ask),
+        ["read_mixer", "analyze_mix", "ask_clarification"]
+    );
+    assert_eq!(
+        offered(Subject::Midi, PermissionMode::Ask),
+        [
+            "session_summary",
+            "read_midi",
+            "measure_range",
+            "ask_clarification"
+        ]
+    );
+
+    let mixer = call(ToolName::ReadMixer, json!({}));
+    let analyze = |start: u64, end: u64| {
+        call(
+            ToolName::AnalyzeMix,
+            json!({"start_pulse":start,"end_pulse":end}),
+        )
+    };
+    let parse =
+        |subject, calls| parse_reply(String::new(), &reply(calls), subject, PermissionMode::Agent);
+    for (subject, call, name) in [
+        (Subject::Mix, read("4", 0, 960), ToolName::ReadMidi),
+        (
+            Subject::Mix,
+            call(ToolName::EditMidi, patch("4")),
+            ToolName::EditMidi,
+        ),
+        (Subject::Midi, mixer.clone(), ToolName::ReadMixer),
+        (Subject::Midi, analyze(0, 960), ToolName::AnalyzeMix),
+    ] {
+        assert_eq!(
+            parse(subject, vec![call]),
+            Err(ToolError::PermissionDenied(name))
+        );
+    }
+    let parsed = parse(Subject::Mix, vec![mixer.clone(), analyze(0, 960)]).unwrap();
+    assert_eq!(
+        parsed.calls,
+        [
+            ToolCall::ReadMixer,
+            ToolCall::AnalyzeMix(AnalyzeMix {
+                start_pulse: 0,
+                end_pulse: 960
+            })
+        ]
+    );
+    for (calls, error) in [
+        (vec![mixer.clone(), mixer], ToolError::DuplicateTarget),
+        (
+            vec![analyze(0, 960), analyze(0, 960)],
+            ToolError::DuplicateTarget,
+        ),
+        (vec![analyze(960, 960)], ToolError::InvalidRange),
+    ] {
+        assert_eq!(parse(Subject::Mix, calls), Err(error));
+    }
+}
+
+#[test]
 fn repeated_or_unexpected_fields_never_become_tools() {
     let mut unknown = raw_call(ToolName::SessionSummary, "{}");
     unknown.name = "exec".into();
@@ -163,7 +237,12 @@ fn repeated_or_unexpected_fields_never_become_tools() {
     );
     let empty_id = raw_call(ToolName::SessionSummary, "{}");
     assert_eq!(
-        parse_reply(String::new(), &[empty_id], PermissionMode::Agent),
+        parse_reply(
+            String::new(),
+            &[empty_id],
+            Subject::Midi,
+            PermissionMode::Agent
+        ),
         Err(ToolError::InvalidReply)
     );
     for raw in ["[]", "null", "{} true", "{", "{\"extra\":true}"] {
@@ -242,13 +321,18 @@ fn groups_of_incompatible_calls_never_share_a_turn() {
         "First\nSecond"
     );
     assert_eq!(
-        parse_reply(String::new(), &reply(vec![plan]), PermissionMode::Ask),
+        parse_reply(
+            String::new(),
+            &reply(vec![plan]),
+            Subject::Midi,
+            PermissionMode::Ask
+        ),
         Err(ToolError::PermissionDenied(ToolName::SubmitPlan)),
     );
     let mut calls = reply(vec![read("4", 0, 100), read("4", 100, 200)]);
     calls[1].id = calls[0].id.clone();
     assert_eq!(
-        parse_reply(String::new(), &calls, PermissionMode::Ask),
+        parse_reply(String::new(), &calls, Subject::Midi, PermissionMode::Ask),
         Err(ToolError::DuplicateTarget)
     );
 }
@@ -495,7 +579,7 @@ fn generated_tool_schemas_describe_the_strict_wire_objects() {
             other => panic!("unexpected schema type {other}"),
         }
     }
-    let schemas = tool_specs(PermissionMode::Agent);
+    let schemas = tool_specs(Subject::Midi, PermissionMode::Agent);
     for spec in &schemas {
         check(&spec.parameters);
     }
@@ -511,7 +595,7 @@ fn generated_tool_schemas_describe_the_strict_wire_objects() {
         edit.parameters["properties"]["update_notes"]["items"]["properties"]["velocity"]["type"],
         "integer"
     );
-    let ask = tool_specs(PermissionMode::Ask);
+    let ask = tool_specs(Subject::Midi, PermissionMode::Ask);
     assert!(
         ask.iter()
             .all(|spec| spec.name != "edit_midi" && spec.name != "submit_plan")

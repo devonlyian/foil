@@ -9,6 +9,8 @@ use super::{
     *,
 };
 
+pub mod eq;
+
 const EQ_BANDS: u32 = 24;
 /// Addresses below this are global. Band `b` starts at `BAND_STRIDE * (b + 1)`.
 const BAND_STRIDE: u32 = 32;

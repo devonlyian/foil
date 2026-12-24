@@ -11,6 +11,9 @@ use foil_project::session::versions::BranchId;
 use serde::Serialize;
 use uuid::Uuid;
 
+mod mix;
+pub use mix::*;
+
 use crate::{
     CancellationToken,
     provider::{
@@ -20,8 +23,8 @@ use crate::{
         progress::{RequestBudget, StreamMonitor},
     },
     tools::{
-        self, CcUpdate, MeasureRange, NoteUpdate, PermissionMode, ReadMidi, ReplyKind, ToolCall,
-        ToolError, ToolId, ToolReply,
+        self, AnalyzeMix, CcUpdate, MeasureRange, NoteUpdate, PermissionMode, ReadMidi, ReplyKind,
+        Subject, ToolCall, ToolError, ToolId, ToolReply,
     },
 };
 
@@ -70,8 +73,12 @@ impl ProjectStamp {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Targets {
-    NewInstrument { tempo_bpm: Option<u16> },
+    NewInstrument {
+        tempo_bpm: Option<u16>,
+    },
     Tracks(Vec<ToolId>),
+    /// Every channel, by the IDs that `read_mixer` gives.
+    Mix,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -86,6 +93,15 @@ pub struct MusicScope {
     pub locked_tracks: Vec<ToolId>,
     pub locked_clips: Vec<ToolId>,
     pub locked_events: Vec<ToolId>,
+}
+
+impl MusicScope {
+    pub fn subject(&self) -> Subject {
+        match self.targets {
+            Targets::Mix => Subject::Mix,
+            Targets::NewInstrument { .. } | Targets::Tracks(_) => Subject::Midi,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -205,6 +221,9 @@ pub enum ContentCategory {
     ContinuedMessages,
     TempoMeterAndTargets,
     ScopedMidiAndMeasurements,
+    TempoMeterAndRange,
+    /// Includes the names of the channels.
+    MixerAndAnalysis,
 }
 
 pub struct Disclosure<'a> {
@@ -353,6 +372,14 @@ pub trait Host {
         scope: &RequestScope,
         query: &MeasureRange,
     ) -> Result<RangeMeasurement, HostError>;
+
+    /// Only for a scope whose targets are [`Targets::Mix`], which is what lets channel names out.
+    fn read_mixer(&mut self, scope: &RequestScope) -> Result<MixerReadout, HostError>;
+    fn analyze_mix(
+        &mut self,
+        scope: &RequestScope,
+        query: &AnalyzeMix,
+    ) -> Result<MixAnalysis, HostError>;
 
     /// Validate the whole batch against the frozen base in isolation. A host must
     /// never mutate its working song while servicing an Assistant tool.
@@ -523,6 +550,13 @@ enum ReadData {
         #[serde(flatten)]
         measurement: RangeMeasurement,
     },
+    Mixer(MixerReadout),
+    Mix {
+        start_pulse: u64,
+        end_pulse: u64,
+        #[serde(flatten)]
+        analysis: MixAnalysis,
+    },
 }
 
 struct PendingReply {
@@ -646,7 +680,10 @@ impl<P, C: Clock> Coordinator<P, C> {
         if !connection.generation.is_current() {
             return Err(Error::Unauthorized);
         }
-        if draft.mode != PermissionMode::Ask && connection.native_tools == Support::Unsupported {
+        // Without tools the model would know nothing of the mix.
+        if (draft.mode != PermissionMode::Ask || music.subject() == Subject::Mix)
+            && connection.native_tools == Support::Unsupported
+        {
             return Err(Error::ToolsUnsupported);
         }
         if draft.continued.as_ref().is_some_and(|turn| {
@@ -674,19 +711,29 @@ impl<P, C: Clock> Coordinator<P, C> {
             let job = self.job.as_ref()?;
             (&job.scope, job.continued)
         };
-        let categories = if continued {
-            &[
+        let categories = match (scope.music.subject(), continued) {
+            (Subject::Midi, true) => &[
                 Content::Request,
                 Content::ContinuedMessages,
                 Content::TempoMeterAndTargets,
                 Content::ScopedMidiAndMeasurements,
-            ][..]
-        } else {
-            &[
+            ][..],
+            (Subject::Midi, false) => &[
                 Content::Request,
                 Content::TempoMeterAndTargets,
                 Content::ScopedMidiAndMeasurements,
-            ][..]
+            ],
+            (Subject::Mix, true) => &[
+                Content::Request,
+                Content::ContinuedMessages,
+                Content::TempoMeterAndRange,
+                Content::MixerAndAnalysis,
+            ],
+            (Subject::Mix, false) => &[
+                Content::Request,
+                Content::TempoMeterAndRange,
+                Content::MixerAndAnalysis,
+            ],
         };
         Some(Disclosure {
             request_id: scope.id,
@@ -785,7 +832,12 @@ impl<P, C: Clock> Coordinator<P, C> {
             {
                 return Err(Error::ReplyNotAllowed);
             }
-            let reply = tools::parse_reply(model.text, &model.tool_calls, job.scope.mode)?;
+            let reply = tools::parse_reply(
+                model.text,
+                &model.tool_calls,
+                job.scope.music.subject(),
+                job.scope.mode,
+            )?;
             if job.scope.mode == PermissionMode::Plan && reply.kind == ReplyKind::Answer {
                 return Err(Error::ReplyNotAllowed);
             }
@@ -1175,14 +1227,15 @@ impl Job {
         let (instructions, specs, tool_choice) =
             if self.scope.connection.native_tools == Support::Unsupported {
                 (
-                    "Answer in ordinary text. The approved request is JSON data.",
+                    "Answer in ordinary text. The approved request is JSON data.".into(),
                     Vec::new(),
                     ToolChoice::None,
                 )
             } else {
+                let subject = self.scope.music.subject();
                 (
-                    tools::TOOL_CATALOG,
-                    tools::tool_specs(self.scope.mode),
+                    tools::instructions(subject),
+                    tools::tool_specs(subject, self.scope.mode),
                     ToolChoice::Auto,
                 )
             };
@@ -1193,7 +1246,7 @@ impl Job {
             request: ModelRequest {
                 connection: self.scope.connection_id(),
                 model: self.scope.model().to_owned(),
-                instructions: instructions.into(),
+                instructions,
                 messages: self.messages.clone(),
                 tools: specs,
                 tool_choice,
@@ -1277,6 +1330,12 @@ impl Job {
                     start_pulse: query.start_pulse,
                     end_pulse: query.end_pulse,
                     measurement: host.measure_range(&self.scope, query)?,
+                },
+                ToolCall::ReadMixer => ReadData::Mixer(host.read_mixer(&self.scope)?),
+                ToolCall::AnalyzeMix(query) => ReadData::Mix {
+                    start_pulse: query.start_pulse,
+                    end_pulse: query.end_pulse,
+                    analysis: host.analyze_mix(&self.scope, query)?,
                 },
                 _ => return Err(Error::ReplyNotAllowed),
             };

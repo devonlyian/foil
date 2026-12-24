@@ -4,10 +4,7 @@
 
 use super::{
     EffectWindow,
-    equalizer::{
-        FREQUENCY, GAIN, PLACEMENT, Q, RANGE, SHAPE, SLOPE, STATE, audition_rate_hz,
-        band_parameter, comparison_name, is_linear_phase,
-    },
+    equalizer::{audition_rate_hz, comparison_name, is_linear_phase},
 };
 use crate::{
     messages::{Locale, effects as m},
@@ -16,7 +13,10 @@ use crate::{
 use foil_dsp::equalizer::{BANDS, Band, Placement, Shape, Transfer, analog_db, response};
 use foil_project::session::{
     Command, DeviceId, Param,
-    effects::{BuiltInEffect, EffectParameter},
+    effects::{
+        BuiltInEffect, EffectParameter,
+        eq::{FREQUENCY, GAIN, PLACEMENT, Q, RANGE, SHAPE, SLOPE, STATE, band_parameter},
+    },
 };
 use gpui_kit::{component::tooltip::Tooltip, prelude::*, *};
 use std::{

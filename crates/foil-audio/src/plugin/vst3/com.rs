@@ -234,6 +234,16 @@ pub(super) struct Layout {
     pub has_notes: bool,
 }
 
+impl Layout {
+    /// The width of the second input bus, if a sidechain can feed it.
+    pub fn side_channels(&self) -> Option<u32> {
+        self.inputs
+            .get(1)
+            .copied()
+            .filter(|channels| matches!(channels, 1 | 2))
+    }
+}
+
 /// The two halves of a plug-in, which may be one object. It belongs on the main thread.
 pub(super) struct Plugin {
     connection: Option<[ComPtr<IConnectionPoint>; 2]>,
@@ -315,7 +325,7 @@ impl Plugin {
     }
 
     /// Asks for stereo on the main buses, and turns on only what Foil connects.
-    pub fn arrange(&self, is_instrument: bool) {
+    pub fn arrange(&self, is_instrument: bool, sidechain: bool) {
         let current = |direction| -> Vec<SpeakerArrangement> {
             (0..self.buses(kAudio, direction))
                 .map(|index| {
@@ -344,14 +354,19 @@ impl Plugin {
                 outputs.len() as i32,
             );
         }
-        for (kind, direction, connected) in [
-            (kAudio, kInput, !is_instrument),
-            (kAudio, kOutput, true),
-            (kEvent, kInput, is_instrument),
-            (kEvent, kOutput, false),
+        let sidechain = sidechain
+            && !is_instrument
+            && self
+                .layout()
+                .is_some_and(|layout| layout.side_channels().is_some());
+        for (kind, direction, main, side) in [
+            (kAudio, kInput, !is_instrument, sidechain),
+            (kAudio, kOutput, true, false),
+            (kEvent, kInput, is_instrument, false),
+            (kEvent, kOutput, false, false),
         ] {
             for index in 0..self.buses(kind, direction) {
-                let state = (connected && index == 0).into();
+                let state = (index == 0 && main || index == 1 && side).into();
                 // SAFETY: See the module.
                 unsafe {
                     self.component

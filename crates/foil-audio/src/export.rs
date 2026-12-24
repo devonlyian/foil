@@ -147,7 +147,7 @@ struct StemFolder {
 impl ExportJob {
     /// The mix as one file.
     pub fn prepare(session: &Session, settings: &ExportSettings) -> Result<Self, ExportError> {
-        if session.muted(ChannelId::Master) {
+        if session.silenced(ChannelId::Master) {
             return Err(ExportError::MasterMuted);
         }
         Self::prepare_render(session, settings)

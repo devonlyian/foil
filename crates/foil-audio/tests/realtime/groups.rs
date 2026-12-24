@@ -144,6 +144,57 @@ fn solo_reaches_into_and_out_of_groups() {
 }
 
 #[test]
+fn a_muted_group_mutes_what_its_members_send() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (mut session, [a, b]) = tracks(path, [|_| 0.25, |_| 0.125]);
+    let inner = group(&mut session, "Inner", &[a]);
+    let outer = group(&mut session, "Outer", &[inner]);
+    let add_return = |session: &mut Session, source| {
+        let operation = RoutingOp::AddReturn {
+            source: Some(source),
+            unit: BuiltInEffect::Equalizer.unit(),
+        };
+        route(session, operation);
+        let mut channels = session.channels().iter().map(|channel| channel.id());
+        channels.rfind(|id| matches!(id, ChannelId::Fx(_))).unwrap()
+    };
+    let target = add_return(&mut session, a);
+    let operation = RoutingOp::SendMode {
+        source: a,
+        target,
+        enabled: true,
+        pre_fader: true,
+        pan_locked: false,
+    };
+    route(&mut session, operation);
+    add_return(&mut session, inner);
+    assert_constant(&session, path, 0.875, "open");
+
+    for bus in [inner, outer] {
+        session.execute(Command::Mute(bus)).unwrap();
+        assert_constant(&session, path, 0.125, "muted");
+        session.execute(Command::Solo(a)).unwrap();
+        assert_constant(&session, path, 0.75, "lifted by solo");
+        session.execute(Command::Solo(a)).unwrap();
+        assert_constant(&session, path, 0.125, "muted again");
+        session.execute(Command::Mute(bus)).unwrap();
+    }
+
+    // Solo opens a return, but not the group it plays into.
+    let wet = group(&mut session, "Wet", &[target]);
+    session.execute(Command::Solo(a)).unwrap();
+    assert_constant(&session, path, 0.5, "a return in a group");
+    session.execute(Command::Solo(wet)).unwrap();
+    assert_constant(&session, path, 0.75, "with that group soloed");
+    session.execute(Command::Mute(ChannelId::Master)).unwrap();
+    assert!(!session.has_solo());
+    session.execute(Command::Mute(ChannelId::Master)).unwrap();
+    session.execute(Command::Mute(b)).unwrap();
+    assert_constant(&session, path, 0.75, "without solo");
+}
+
+#[test]
 fn a_group_fader_curve_follows_the_audio() {
     let directory = tempfile::tempdir().unwrap();
     let [grouped, single] = [true, false].map(|grouped| {

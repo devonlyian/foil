@@ -584,8 +584,9 @@ fn music_solo_covers_other_routes_while_mute_targets_its_track() {
         Some(pulses(session.tempo(), 960, 5760).time)
     );
 
+    session.execute(Command::Undo).unwrap();
     session.execute(Command::Mute(tracks[0])).unwrap();
-    let changes = compare(&solo, &session.song_snapshot());
+    let changes = compare(&before, &session.song_snapshot());
     let [row] = changes.as_slice() else {
         panic!("one mute edit: {changes:?}");
     };

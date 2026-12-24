@@ -245,7 +245,7 @@ impl PendingReview {
             }
         }
         let audible = tracks.iter().all(|&track| candidate.is_audible(track));
-        let master_muted = b.muted(ChannelId::Master);
+        let master_muted = candidate.silenced(ChannelId::Master);
         let pulses = proposal.scope().request().pulses();
         let tempo = if a.clips().is_empty() {
             b.tempo()

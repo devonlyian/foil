@@ -26,7 +26,7 @@ pub const EXTENSION: &str = "foil";
 pub const RECOVERY_EXTENSION: &str = "foil-recovery";
 pub const MEDIA_DIR: &str = "media";
 const FORMAT: &str = "foil-project";
-const FORMAT_VERSION: u32 = 11;
+const FORMAT_VERSION: u32 = 12;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const RECORDINGS_DIR: &str = "recordings";
@@ -318,6 +318,21 @@ struct TrackEntry {
     // Left out when empty, so that the digests of older tracks stay valid.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     device_automation: Vec<DeviceEnvelopeEntry>,
+    /// The group the track plays into. Master is left out.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    output: Option<Uuid>,
+}
+
+/// The stored form of an output. Only a group is written, so older records stay unchanged.
+fn stored_output(channel: &Channel) -> Option<Uuid> {
+    match channel.output() {
+        ChannelId::Group(id) => Some(id),
+        _ => None,
+    }
 }
 
 impl TrackEntry {
@@ -989,6 +1004,7 @@ impl SongSnapshot {
                     gain_automation: self.envelope(gain).map(EnvelopeEntry::capture),
                     pan_automation: self.envelope(pan).map(EnvelopeEntry::capture),
                     device_automation: DeviceEnvelopeEntry::capture(self, channel),
+                    output: stored_output(channel),
                 })
             })
             .collect();
@@ -1338,17 +1354,10 @@ impl ProjectWire {
             if let Some(instrument) = track.instrument.flatten() {
                 channel.instrument = Some(instrument.restore(mix, &mut device_ids)?);
             }
+            channel.output = track.output.map_or(ChannelId::Master, ChannelId::Group);
             channels.insert(ix, channel);
             mix.restore_channel(id, track.gain_db, track.pan, track.muted);
-            for (param, entry) in [
-                (Param::Gain(id), track.gain_automation),
-                (Param::Pan(id), track.pan_automation),
-            ] {
-                if let Some(entry) = entry {
-                    mix.envelopes
-                        .insert(param, entry.restore(param, None, tempo)?);
-                }
-            }
+            mix.restore_fader_curves(id, track.gain_automation, track.pan_automation, tempo)?;
             device_curves.extend(track.device_automation.into_iter().map(|entry| (id, entry)));
             if track.solo {
                 mix.solo.insert(id);
@@ -1361,10 +1370,18 @@ impl ProjectWire {
             file.master.muted,
         );
         if let Some(fx) = file.fx.take() {
-            fx.restore(channels, mix, &mut device_ids)?;
+            fx.restore(channels, mix, &mut device_ids, tempo, &mut device_curves)?;
         }
         for (track, entry) in device_curves {
             entry.restore(track, channels, mix, tempo)?;
+        }
+        if channels.iter().any(|channel| {
+            channel.output.is_group() && !channels.iter().any(|group| group.id == channel.output)
+        }) {
+            return Err(StorageError::Invalid("invalid channel output"));
+        }
+        if super::routing::has_route_cycle(channels) {
+            return Err(StorageError::Invalid("routing cycle"));
         }
         let clips = Arc::make_mut(&mut session.clips);
         clips.reserve(file.clips.len() + midi_clips.len());
@@ -1465,6 +1482,22 @@ impl Mix {
         if muted {
             self.muted.insert(id);
         }
+    }
+
+    fn restore_fader_curves(
+        &mut self,
+        id: ChannelId,
+        gain: Option<EnvelopeEntry>,
+        pan: Option<EnvelopeEntry>,
+        tempo: TempoMap,
+    ) -> Result<(), StorageError> {
+        for (param, entry) in [(Param::Gain(id), gain), (Param::Pan(id), pan)] {
+            if let Some(entry) = entry {
+                self.envelopes
+                    .insert(param, entry.restore(param, None, tempo)?);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1605,6 +1638,21 @@ impl ProjectWire {
         {
             return Err(StorageError::Invalid(
                 "legacy project contains built-in effects",
+            ));
+        }
+        if self.format_version < 12
+            && (self.tracks.iter().any(|track| track.output.is_some())
+                || self
+                    .fx
+                    .as_ref()
+                    .is_some_and(FxWire::has_buses_or_sidechains)
+                || self
+                    .versions
+                    .as_ref()
+                    .is_some_and(VersionWire::has_buses_or_sidechains))
+        {
+            return Err(StorageError::Invalid(
+                "legacy project contains groups or sidechains",
             ));
         }
         if self.format_version == 1 {

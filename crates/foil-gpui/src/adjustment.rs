@@ -116,6 +116,7 @@ impl ControlId {
                 ChannelId::Master => "master",
                 ChannelId::Track(id) => return Cow::Owned(format!("audio-{id}")),
                 ChannelId::Fx(id) => return Cow::Owned(format!("fx-{id}")),
+                ChannelId::Group(id) => return Cow::Owned(format!("group-{id}")),
             })
         }
         let site = self.1.key();

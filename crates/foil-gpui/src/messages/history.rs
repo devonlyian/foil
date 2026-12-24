@@ -136,6 +136,10 @@ catalog! { "history":
     const CONNECT_SEND = "Connect send", "센드 연결";
     const DISCONNECT_SEND = "Disconnect send", "센드 연결 해제";
     const EDIT_SEND_MODE = "Edit send mode", "센드 모드 편집";
+    const ADD_GROUP = "Add group", "그룹 추가";
+    const REMOVE_GROUP = "Remove group", "그룹 제거";
+    const RENAME_GROUP = "Rename group", "그룹 이름 변경";
+    const CHANGE_OUTPUT = "Change output", "출력 변경";
     const RESTORE_SOURCE = "Restore {label}", "{label} 복원";
     const RESTORE_CHANGES_ONE = "Restore 1 change from {label}", "{label}에서 변경 1개 복원";
     const RESTORE_CHANGES_MANY = "Restore {count} changes from {label}", "{label}에서 변경 {count}개 복원";
@@ -499,6 +503,10 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 RoutingAction::Connect => CONNECT_SEND,
                 RoutingAction::Disconnect => DISCONNECT_SEND,
                 RoutingAction::SendMode => EDIT_SEND_MODE,
+                RoutingAction::AddGroup => ADD_GROUP,
+                RoutingAction::RemoveGroup => REMOVE_GROUP,
+                RoutingAction::RenameGroup => RENAME_GROUP,
+                RoutingAction::SetOutput => CHANGE_OUTPUT,
             }
             .in_locale(locale);
             if let Some(target) = delta.target() {

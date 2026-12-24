@@ -1,4 +1,8 @@
-use super::{Locale, Message, catalog, sentence};
+use super::{
+    Locale, Message, catalog,
+    clip_edit::{GROUP_LIMIT, INVALID_OUTPUT, ROUTING_CYCLE},
+    sentence,
+};
 
 use crate::messages::timeline::db;
 use foil_project::{
@@ -175,8 +179,8 @@ catalog! { "mixer":
         "The project can contain at most {limit} FX returns.",
         "FX 리턴은 최대 {limit}개까지 추가할 수 있습니다.";
     const ROUTING_SEND =
-        "Sends must connect an existing source track to an existing FX return.",
-        "센드는 기존 소스 트랙과 FX 리턴을 연결해야 합니다.";
+        "Sends must connect an existing track or group to an existing FX return.",
+        "센드는 기존 트랙이나 그룹과 FX 리턴을 연결해야 합니다.";
     const ROUTING_DUPLICATE_SEND = "These channels are already connected.", "이미 연결된 채널입니다.";
     const ROUTING_MISSING_SEND = "The send is no longer connected.", "센드 연결이 없습니다.";
     const OPEN_DEVICE = "Open {channel} {device}…", "{channel}의 {device} 열기…";
@@ -266,6 +270,9 @@ pub(crate) fn routing_error(locale: Locale, error: &foil_project::session::EditE
         InvalidPlugin => ROUTING_AUDIO_UNIT,
         PluginStateSize => ROUTING_STATE_SIZE,
         ReturnLimit(limit) => return sentence!(locale, ROUTING_RETURN_LIMIT, limit),
+        GroupLimit(limit) => return sentence!(locale, GROUP_LIMIT, limit),
+        RoutingCycle => ROUTING_CYCLE,
+        InvalidOutput => INVALID_OUTPUT,
         InvalidSend => ROUTING_SEND,
         DuplicateSend => ROUTING_DUPLICATE_SEND,
         MissingSend => ROUTING_MISSING_SEND,

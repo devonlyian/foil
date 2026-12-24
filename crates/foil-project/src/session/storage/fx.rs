@@ -1,7 +1,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 use super::*;
-use crate::session::routing::{MAX_FX_RETURNS, MAX_PLUGIN_STATE_BYTES};
+use crate::session::routing::{MAX_FX_RETURNS, MAX_GROUPS, MAX_PLUGIN_STATE_BYTES};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -9,6 +9,11 @@ pub(super) struct FxWire {
     returns: Vec<ReturnEntry>,
     inserts: Vec<InsertEntry>,
     sends: Vec<SendEntry>,
+    // Both are left out when empty, so that the digests of older FX records stay valid.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<GroupEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    group_sends: Vec<GroupSendEntry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,6 +21,7 @@ pub(super) struct FxWire {
 enum ChannelRef {
     Track(u64),
     Fx(Uuid),
+    Group(Uuid),
     Master,
 }
 
@@ -24,6 +30,7 @@ impl ChannelRef {
         match self {
             Self::Track(id) => ChannelId::Track(id),
             Self::Fx(id) => ChannelId::Fx(id),
+            Self::Group(id) => ChannelId::Group(id),
             Self::Master => ChannelId::Master,
         }
     }
@@ -37,6 +44,43 @@ struct ReturnEntry {
     gain_db: f32,
     pan: f32,
     muted: bool,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    output: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupEntry {
+    id: Uuid,
+    name: String,
+    gain_db: f32,
+    pan: f32,
+    muted: bool,
+    solo: bool,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    output: Option<Uuid>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    gain_automation: Option<EnvelopeEntry>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pan_automation: Option<EnvelopeEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    device_automation: Vec<DeviceEnvelopeEntry>,
 }
 
 // Checkpoints are identified by the hash of this JSON, so an Audio Unit keeps its original,
@@ -200,34 +244,81 @@ struct SendEntry {
     pan: f32,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupSendEntry {
+    source: Uuid,
+    target: Uuid,
+    level_db: f32,
+    enabled: bool,
+    pre_fader: bool,
+    pan_locked: bool,
+    pan: f32,
+}
+
 impl FxWire {
     pub(super) fn capture(song: &SongSnapshot) -> Option<Self> {
         let mut wire = Self {
             returns: Vec::new(),
             inserts: Vec::new(),
             sends: Vec::new(),
+            groups: Vec::new(),
+            group_sends: Vec::new(),
         };
         let value = |param| song.value(param).expect("stored routing value");
+        let send = |source: ChannelId, target: ChannelId| {
+            let ChannelId::Fx(fx) = target else {
+                unreachable!("project FX send")
+            };
+            let mode = song.send_mode(source, target).expect("stored send mode");
+            let level_db = value(Param::Send(source, target));
+            let pan = value(Param::SendPan(source, target));
+            (fx, level_db, mode, pan)
+        };
         for channel in song.channels() {
             let id = channel.id();
             let reference = match id {
                 ChannelId::Track(source) => {
                     for &(target, _) in channel.sends() {
-                        let ChannelId::Fx(fx) = target else {
-                            unreachable!("project FX send")
-                        };
-                        let mode = song.send_mode(id, target).expect("stored send mode");
+                        let (target, level_db, mode, pan) = send(id, target);
                         wire.sends.push(SendEntry {
                             source,
-                            target: fx,
-                            level_db: value(Param::Send(id, target)),
+                            target,
+                            level_db,
                             enabled: mode.enabled,
                             pre_fader: mode.pre_fader,
                             pan_locked: mode.pan_locked,
-                            pan: value(Param::SendPan(id, target)),
+                            pan,
                         });
                     }
                     ChannelRef::Track(source)
+                }
+                ChannelId::Group(group) => {
+                    wire.groups.push(GroupEntry {
+                        id: group,
+                        name: channel.name().to_owned(),
+                        gain_db: value(Param::Gain(id)),
+                        pan: value(Param::Pan(id)),
+                        muted: song.muted(id),
+                        solo: song.solo(id),
+                        output: stored_output(channel),
+                        gain_automation: song.envelope(Param::Gain(id)).map(EnvelopeEntry::capture),
+                        pan_automation: song.envelope(Param::Pan(id)).map(EnvelopeEntry::capture),
+                        device_automation: DeviceEnvelopeEntry::capture(song, channel),
+                    });
+                    for &(target, _) in channel.sends() {
+                        let (target, level_db, mode, pan) = send(id, target);
+                        wire.group_sends.push(GroupSendEntry {
+                            source: group,
+                            target,
+                            level_db,
+                            enabled: mode.enabled,
+                            pre_fader: mode.pre_fader,
+                            pan_locked: mode.pan_locked,
+                            pan,
+                        });
+                    }
+                    ChannelRef::Group(group)
                 }
                 ChannelId::Fx(fx) => {
                     wire.returns.push(ReturnEntry {
@@ -236,6 +327,7 @@ impl FxWire {
                         gain_db: value(Param::Gain(id)),
                         pan: value(Param::Pan(id)),
                         muted: song.muted(id),
+                        output: stored_output(channel),
                     });
                     ChannelRef::Fx(fx)
                 }
@@ -301,7 +393,17 @@ impl FxWire {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.returns.is_empty() && self.inserts.is_empty() && self.sends.is_empty()
+        self.returns.is_empty()
+            && self.inserts.is_empty()
+            && self.sends.is_empty()
+            && self.groups.is_empty()
+            && self.group_sends.is_empty()
+    }
+
+    pub(super) fn has_buses_or_sidechains(&self) -> bool {
+        !self.groups.is_empty()
+            || !self.group_sends.is_empty()
+            || self.returns.iter().any(|entry| entry.output.is_some())
     }
 
     pub(super) fn has_clap(&self) -> bool {
@@ -332,36 +434,75 @@ impl FxWire {
     }
 
     pub(super) fn valid_values(&self) -> bool {
-        self.returns.iter().all(|entry| {
-            let id = ChannelId::Fx(entry.id);
-            Param::Gain(id).accepts(entry.gain_db) && Param::Pan(id).accepts(entry.pan)
-        }) && self.sends.iter().all(|entry| {
+        let fader =
+            |id, gain_db, pan| Param::Gain(id).accepts(gain_db) && Param::Pan(id).accepts(pan);
+        let track_sends = self.sends.iter().map(|entry| {
             let source = ChannelId::Track(entry.source);
-            let target = ChannelId::Fx(entry.target);
-            Param::Send(source, target).accepts(entry.level_db)
-                && Param::SendPan(source, target).accepts(entry.pan)
-        })
+            (source, entry.target, entry.level_db, entry.pan)
+        });
+        let group_sends = self.group_sends.iter().map(|entry| {
+            let source = ChannelId::Group(entry.source);
+            (source, entry.target, entry.level_db, entry.pan)
+        });
+        self.returns
+            .iter()
+            .all(|entry| fader(ChannelId::Fx(entry.id), entry.gain_db, entry.pan))
+            && self
+                .groups
+                .iter()
+                .all(|entry| fader(ChannelId::Group(entry.id), entry.gain_db, entry.pan))
+            && track_sends
+                .chain(group_sends)
+                .all(|(source, target, level_db, pan)| {
+                    let target = ChannelId::Fx(target);
+                    Param::Send(source, target).accepts(level_db)
+                        && Param::SendPan(source, target).accepts(pan)
+                })
     }
 
+    /// Adds the buses, inserts and sends to the tracks and Master in `channels`. The curves of
+    /// group plug-ins join `device_curves`, to be restored with those of the tracks.
     pub(super) fn restore(
         self,
         channels: &mut Vec<Channel>,
         mix: &mut Mix,
         ids: &mut HashSet<Uuid>,
+        tempo: TempoMap,
+        device_curves: &mut Vec<(ChannelId, DeviceEnvelopeEntry)>,
     ) -> Result<(), StorageError> {
         const INVALID_RETURN: StorageError = StorageError::Invalid("invalid FX return");
+        const INVALID_GROUP: StorageError = StorageError::Invalid("invalid group");
         const INVALID_SEND: StorageError = StorageError::Invalid("invalid or duplicate send link");
         if self.returns.len() > MAX_FX_RETURNS {
             return Err(StorageError::Invalid("too many FX returns"));
         }
-        let master_ix = channels.len() - 1;
-        channels.reserve(self.returns.len());
-        for (index, entry) in self.returns.into_iter().enumerate() {
+        if self.groups.len() > MAX_GROUPS {
+            return Err(StorageError::Invalid("too many groups"));
+        }
+        channels.reserve(self.groups.len() + self.returns.len());
+        for entry in self.groups {
+            if !add_id(ids, entry.id) || !super::super::versions::valid_name(&entry.name) {
+                return Err(INVALID_GROUP);
+            }
+            let id = ChannelId::Group(entry.id);
+            let mut channel = Channel::plain(id, Arc::from(entry.name));
+            channel.output = entry.output.map_or(ChannelId::Master, ChannelId::Group);
+            channels.insert(channels.len() - 1, channel);
+            mix.restore_channel(id, entry.gain_db, entry.pan, entry.muted);
+            mix.restore_fader_curves(id, entry.gain_automation, entry.pan_automation, tempo)?;
+            device_curves.extend(entry.device_automation.into_iter().map(|curve| (id, curve)));
+            if entry.solo {
+                mix.solo.insert(id);
+            }
+        }
+        for entry in self.returns {
             if !add_id(ids, entry.id) || !super::super::versions::valid_name(&entry.name) {
                 return Err(INVALID_RETURN);
             }
             let id = ChannelId::Fx(entry.id);
-            channels.insert(master_ix + index, Channel::plain(id, Arc::from(entry.name)));
+            let mut channel = Channel::plain(id, Arc::from(entry.name));
+            channel.output = entry.output.map_or(ChannelId::Master, ChannelId::Group);
+            channels.insert(channels.len() - 1, channel);
             mix.restore_channel(id, entry.gain_db, entry.pan, entry.muted);
         }
         let indices: HashMap<_, _> = channels
@@ -458,26 +599,33 @@ impl FxWire {
             channels[indices[&id]].inserts = chain.into();
         }
         let mut sends = HashMap::<ChannelId, Vec<(ChannelId, f32)>>::new();
-        for entry in self.sends {
+        let track_sends = self.sends.into_iter().map(|entry| {
+            let mode = SendMode {
+                enabled: entry.enabled,
+                pre_fader: entry.pre_fader,
+                pan_locked: entry.pan_locked,
+            };
             let source = ChannelId::Track(entry.source);
-            let target = ChannelId::Fx(entry.target);
+            (source, entry.target, entry.level_db, entry.pan, mode)
+        });
+        let group_sends = self.group_sends.into_iter().map(|entry| {
+            let mode = SendMode {
+                enabled: entry.enabled,
+                pre_fader: entry.pre_fader,
+                pan_locked: entry.pan_locked,
+            };
+            let source = ChannelId::Group(entry.source);
+            (source, entry.target, entry.level_db, entry.pan, mode)
+        });
+        for (source, target, level_db, pan, mode) in track_sends.chain(group_sends) {
+            let target = ChannelId::Fx(target);
             if !indices.contains_key(&source)
                 || !indices.contains_key(&target)
                 || mix.send_mode(source, target).is_some()
             {
                 return Err(INVALID_SEND);
             }
-            mix.set_send(
-                source,
-                target,
-                entry.level_db,
-                entry.pan,
-                SendMode {
-                    enabled: entry.enabled,
-                    pre_fader: entry.pre_fader,
-                    pan_locked: entry.pan_locked,
-                },
-            );
+            mix.set_send(source, target, level_db, pan, mode);
             sends.entry(source).or_default().push((target, 0.));
         }
         for (id, sends) in sends {

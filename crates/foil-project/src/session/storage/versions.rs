@@ -728,6 +728,14 @@ impl VersionWire {
         })
     }
 
+    pub(super) fn has_buses_or_sidechains(&self) -> bool {
+        self.objects.values().any(|object| match object {
+            Object::Track(track) => track.output.is_some(),
+            Object::Fx(fx) => fx.has_buses_or_sidechains(),
+            _ => false,
+        })
+    }
+
     pub(super) fn has_recordings(&self) -> bool {
         self.objects.values().any(
             |object| matches!(object, Object::Take(entry) if entry.kind == TakeKindEntry::Recorded),

@@ -15,6 +15,22 @@ fn apply_route(session: &mut Session, operation: RoutingOp) {
         .unwrap();
 }
 
+fn document(session: &Session) -> serde_json::Value {
+    serde_json::to_value(session.to_project_file().unwrap()).unwrap()
+}
+
+fn open(doc: &serde_json::Value) -> Result<Session, StorageError> {
+    serde_json::from_str::<ProjectFile>(&doc.to_string())?.open(None, |_| None)
+}
+
+fn invalid_reason(doc: &serde_json::Value) -> &'static str {
+    match open(doc) {
+        Err(StorageError::Invalid(reason)) => reason,
+        Err(error) => panic!("{error}"),
+        Ok(_) => panic!("a damaged project opened"),
+    }
+}
+
 fn restore_fx_song() -> (Session, ChannelId, ChannelId, DeviceId) {
     let mut session = Session::empty();
     session.execute(Command::AddAudioTrack).unwrap();
@@ -2397,5 +2413,6 @@ fn a_project_cannot_name_impossible_merges() {
 
 mod built_in;
 mod clap;
+mod groups;
 mod plugin_automation;
 mod vst3;

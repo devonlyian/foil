@@ -64,13 +64,27 @@ pub enum ChannelId {
     Master,
     Track(u64),
     Fx(Uuid),
+    /// A bus that other channels play into.
+    Group(Uuid),
 }
 impl ChannelId {
-    pub fn is_source(self) -> bool {
+    pub const fn is_source(self) -> bool {
         !matches!(
             self,
-            Self::Reverb | Self::Delay | Self::Master | Self::Fx(_)
+            Self::Reverb | Self::Delay | Self::Master | Self::Fx(_) | Self::Group(_)
         )
+    }
+
+    pub const fn is_group(self) -> bool {
+        matches!(self, Self::Group(_))
+    }
+
+    pub const fn can_send(self) -> bool {
+        self.is_source() || self.is_group()
+    }
+
+    pub const fn can_solo(self) -> bool {
+        self.is_source() || self.is_group()
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -140,6 +154,8 @@ pub struct Channel {
     pub(crate) gain_db: f32,
     pub(crate) pan: f32,
     pub(crate) sends: Arc<[(ChannelId, f32)]>,
+    /// Master or a group. Master's own value is unused.
+    pub(crate) output: ChannelId,
     pub(crate) peak_dbfs: Option<f32>,
     pub(crate) instrument: Option<Instrument>,
     pub(crate) overview: Vec<(f64, f64)>,
@@ -153,6 +169,7 @@ impl Channel {
             gain_db: 0.,
             pan: 0.,
             sends: Arc::default(),
+            output: ChannelId::Master,
             peak_dbfs: None,
             instrument: None,
             overview: Vec::new(),
@@ -177,6 +194,10 @@ impl Channel {
 
     pub fn sends(&self) -> &[(ChannelId, f32)] {
         &self.sends
+    }
+
+    pub const fn output(&self) -> ChannelId {
+        self.output
     }
 
     pub const fn peak_dbfs(&self) -> Option<f32> {
@@ -231,10 +252,26 @@ impl Channel {
             ChannelId::Harmony => "In 2",
             ChannelId::Guitar => "In 3",
             ChannelId::Track(_) => "WAV",
+            ChannelId::Group(_) => "Group bus",
             _ => "MIDI",
         })
     }
 }
+/// The groups a channel plays through, nearest first. Routing has no cycles, so the walk ends.
+pub(crate) fn output_groups(
+    channels: &[Channel],
+    id: ChannelId,
+) -> impl Iterator<Item = ChannelId> + '_ {
+    let next = move |id| {
+        channels
+            .iter()
+            .find(|channel| channel.id == id)
+            .map(Channel::output)
+            .filter(|output| output.is_group())
+    };
+    std::iter::successors(next(id), move |&group| next(group))
+}
+
 #[derive(Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Clip {
@@ -748,7 +785,7 @@ impl Session {
         self.mix.muted.contains(&id)
     }
     pub fn any_source_muted(&self) -> bool {
-        self.mix.muted.iter().any(|id| id.is_source())
+        self.mix.muted.iter().any(|id| id.can_solo())
     }
     pub fn muted_sources(&self) -> Vec<ChannelId> {
         self.switched_sources(&self.mix.muted).collect()
@@ -757,7 +794,7 @@ impl Session {
         self.mix.solo.contains(&id)
     }
     pub fn any_source_solo(&self) -> bool {
-        self.mix.solo.iter().any(|id| id.is_source())
+        self.mix.solo.iter().any(|id| id.can_solo())
     }
     pub fn soloed_sources(&self) -> Vec<ChannelId> {
         self.switched_sources(&self.mix.solo).collect()
@@ -766,7 +803,7 @@ impl Session {
         self.channels()
             .iter()
             .map(Channel::id)
-            .filter(move |id| id.is_source() && switched.contains(id))
+            .filter(move |id| id.can_solo() && switched.contains(id))
     }
     pub fn bypassed(&self, id: ChannelId, d: DeviceId) -> bool {
         self.mix.bypassed.contains(&(id, d))
@@ -790,7 +827,7 @@ impl Session {
     fn switch_state(&self, switch: Switch) -> Option<bool> {
         match switch {
             Switch::Mute(c) if self.channel(c).is_some() => Some(self.muted(c)),
-            Switch::Solo(c) if c.is_source() && self.channel(c).is_some() => Some(self.solo(c)),
+            Switch::Solo(c) if c.can_solo() && self.channel(c).is_some() => Some(self.solo(c)),
             Switch::Bypass(c, d) if self.channel(c).is_some_and(|c| c.inserts().contains(&d)) => {
                 Some(self.bypassed(c, d))
             }
@@ -1116,7 +1153,13 @@ pub enum EditError {
     PluginStateSize,
     #[error("The project can contain at most {0} FX returns.")]
     ReturnLimit(usize),
-    #[error("Sends must connect an existing source track to an existing FX return.")]
+    #[error("That connection would create a feedback loop.")]
+    RoutingCycle,
+    #[error("The project can contain at most {0} groups.")]
+    GroupLimit(usize),
+    #[error("Choose Master or an existing group as the output.")]
+    InvalidOutput,
+    #[error("Sends must connect an existing track or group to an existing FX return.")]
     InvalidSend,
     #[error("These channels are already connected.")]
     DuplicateSend,
@@ -1196,7 +1239,11 @@ impl Session {
     fn source_gate(&self, channel: ChannelId, has_solo: bool) -> Option<Block> {
         if self.muted(channel) {
             Some(Block::ChannelMuted)
-        } else if channel.is_source() && has_solo && !self.solo(channel) {
+        } else if channel.is_source()
+            && has_solo
+            && !self.solo(channel)
+            && !output_groups(&self.channels, channel).any(|group| self.solo(group))
+        {
             Some(Block::OtherSolo)
         } else {
             None
@@ -1206,6 +1253,9 @@ impl Session {
     pub(crate) fn route_gate(&self, channel: ChannelId, has_solo: bool) -> Option<Block> {
         match self.source_gate(channel, has_solo) {
             Some(Block::ChannelMuted) => Some(Block::ChannelMuted),
+            _ if output_groups(&self.channels, channel).any(|group| self.muted(group)) => {
+                Some(Block::ChannelMuted)
+            }
             _ if self.muted(ChannelId::Master) => Some(Block::MasterMuted),
             gate => gate,
         }

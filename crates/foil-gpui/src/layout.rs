@@ -245,6 +245,11 @@ impl Panels {
     pub(crate) const LANE_HEIGHTS: [f32; 8] = [24., 32., 48., 64., 96., 128., 192., 256.];
     pub(crate) const DEFAULT_LANE_HEIGHT_INDEX: usize = 3;
 
+    pub(crate) fn lane(&self) -> f32 {
+        self.lane_height
+            .unwrap_or(Self::LANE_HEIGHTS[Self::DEFAULT_LANE_HEIGHT_INDEX])
+    }
+
     pub(crate) fn set_lane_height(&mut self, height: f32) {
         self.lane_height = Some(height.clamp(
             Self::LANE_HEIGHTS[0],
@@ -471,9 +476,7 @@ impl Panels {
             band,
             dock,
             dock_width,
-            lane: self
-                .lane_height
-                .unwrap_or(Self::LANE_HEIGHTS[Self::DEFAULT_LANE_HEIGHT_INDEX]),
+            lane: self.lane(),
             overview: if show_arrange
                 && upper >= RULER_HEIGHT + ARRANGE_STRIP_HEIGHT + OVERVIEW_HEIGHT
                 && self.overview.unwrap_or(false)

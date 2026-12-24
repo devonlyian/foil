@@ -1,4 +1,6 @@
-use super::{Locale, catalog, sentence};
+use std::ops::Range;
+
+use super::{Locale, catalog, sentence, transport::loop_position};
 
 catalog! { "analysis":
     pub(crate) const ANALYZE = "Analyze", "분석 시작";
@@ -40,6 +42,9 @@ catalog! { "analysis":
         "How much of this channel the others that play into the same output cover, by a model of hearing. Panning them apart lowers it.",
         "같은 출력으로 나가는 다른 채널에 가려지는 비율을 청각 모델로 추정한 값입니다. 좌우로 벌리면 줄어듭니다.";
     const MASKED_BY = "By {name}", "{name}에 가려짐";
+    const MASKED_PASSAGE =
+        "Masked by {name}, {start} – {end}",
+        "{name}에 가려짐, {start} – {end}";
     pub(crate) const NOTHING_TO_COMPARE =
         "No other channel plays into the same output.",
         "같은 출력으로 나가는 다른 채널이 없습니다.";
@@ -63,6 +68,12 @@ pub(crate) fn overs_found(locale: Locale, count: usize) -> String {
 
 pub(crate) fn masked_by(locale: Locale, name: &str) -> String {
     sentence!(locale, MASKED_BY, name)
+}
+
+pub(crate) fn masked_passage(locale: Locale, name: &str, beats: &Range<f64>) -> String {
+    let start = loop_position(beats.start);
+    let end = loop_position(beats.end);
+    sentence!(locale, MASKED_PASSAGE, name, start, end)
 }
 
 pub(crate) fn octave_masked(locale: Locale, level: &str, percent: f32) -> String {

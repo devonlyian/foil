@@ -92,6 +92,9 @@ catalog! { "equalizer":
         "Hear only what this effect reacts to. Turns off when the window closes.",
         "이 이펙트가 감지하는 소리만 듣습니다. 창을 닫으면 꺼집니다.";
     pub(crate) const GATE_CURVE = "Gate curve", "게이트 곡선";
+    pub(crate) const WIDE = "Wide", "넓게";
+    pub(crate) const NARROW = "Narrow", "좁게";
+    pub(crate) const DE_ESSING_CURVE = "De-essing curve", "디에싱 곡선";
     pub(crate) const COMPRESSION_CURVE = "Compression curve", "압축 곡선";
     pub(crate) const GAIN_REDUCTION = "Gain reduction", "게인 감쇄";
     pub(crate) const CEILING = "Ceiling", "실링";
@@ -149,6 +152,9 @@ pub(crate) const QUALITIES: [Message; 2] = [STANDARD_QUALITY, HIGH_QUALITY];
 /// In the order of the gate's Look-ahead parameter's values.
 pub(crate) const LOOK_AHEADS: [Message; 2] = [LOOK_AHEAD_OFF, LOOK_AHEAD_ON];
 
+/// In the order of the de-esser's Shape parameter's values.
+pub(crate) const DE_ESSER_SHAPES: [Message; 2] = [WIDE, NARROW];
+
 /// In the order of the delay's Note parameter's values.
 pub(crate) const NOTES: [Message; 15] = [
     NOTE_FREE, NOTE_32, NOTE_16T, NOTE_16, NOTE_8T, NOTE_16D, NOTE_8, NOTE_4T, NOTE_8D, NOTE_4,
@@ -166,6 +172,7 @@ pub(crate) fn mode_name(
     let modes: &[Message] = match (parameter.effect(), parameter.band(), parameter.address()) {
         (BuiltInEffect::Equalizer, None, 1) => &PHASES,
         (BuiltInEffect::Gate, _, 7) => &LOOK_AHEADS,
+        (BuiltInEffect::DeEsser, _, 3) => &DE_ESSER_SHAPES,
         (BuiltInEffect::Limiter, _, 3) => &QUALITIES,
         (BuiltInEffect::Delay, _, 0) => &NOTES,
         (BuiltInEffect::Delay, _, 3) => &DELAY_MODES,
@@ -212,6 +219,9 @@ pub(crate) fn parameter_name(locale: Locale, parameter: EffectParameter) -> Stri
             DETECTOR_HIGH_CUT,
             LOOK_AHEAD,
         ][parameter.address() as usize],
+        (BuiltInEffect::DeEsser, _) => {
+            [FREQUENCY, THRESHOLD, REDUCTION_RANGE, SHAPE][parameter.address() as usize]
+        }
         (BuiltInEffect::Limiter, _) => {
             [GAIN, CEILING, RELEASE, QUALITY][parameter.address() as usize]
         }

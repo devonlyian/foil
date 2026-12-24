@@ -3,7 +3,7 @@
 use super::EffectWindow;
 use crate::{
     adjustment::Site,
-    arrange::{FoilApp, button, column, row},
+    arrange::{FoilApp, column, row},
     messages::{Locale, adjustment, effects as m},
     theme::{MONO, Palette, palette, unit},
 };
@@ -11,7 +11,7 @@ use foil_project::session::{
     DeviceId, Param,
     effects::{BuiltInEffect, EffectParameter, delay_seconds},
 };
-use gpui_kit::{component::Selectable as _, prelude::*, *};
+use gpui_kit::{prelude::*, *};
 use uuid::Uuid;
 
 /// Addresses of the delay's parameters. Note 0 leaves the time to Time.
@@ -32,7 +32,15 @@ impl EffectWindow {
             row()
                 .gap_4()
                 .children(self.delay_note(device, cx))
-                .children(self.delay_mode(device, locale, cx))
+                .children(
+                    self.mode_buttons(
+                        BuiltInEffect::Delay.parameter(MODE),
+                        ["delay-mode-stereo", "delay-mode-ping-pong"],
+                        m::DELAY_MODES,
+                        cx,
+                    )
+                    .map(|(buttons, _)| buttons),
+                )
         });
         let rows: Vec<AnyElement> = self
             .app
@@ -90,31 +98,6 @@ impl EffectWindow {
         let parameter = BuiltInEffect::Delay.parameter(NOTE)?;
         let current = app.read(cx).value(Param::Effect { device, parameter })?;
         Self::choice_menu("delay-note", m::NOTE, parameter, &m::NOTES, current, cx)
-    }
-
-    fn delay_mode(&self, device: Uuid, locale: Locale, cx: &mut Context<Self>) -> Option<Div> {
-        let app = self.app.upgrade()?;
-        let parameter = BuiltInEffect::Delay.parameter(MODE)?;
-        let current = app.read(cx).value(Param::Effect { device, parameter })?;
-        let buttons = [("delay-mode-stereo", 0.), ("delay-mode-ping-pong", 1.)];
-        Some(
-            row()
-                .gap_1()
-                .children(
-                    buttons
-                        .into_iter()
-                        .zip(m::DELAY_MODES)
-                        .map(|((id, value), name)| {
-                            button(id, name.in_locale(locale))
-                                .tab_stop(true)
-                                .toggled(current == value)
-                                .selected(current == value)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.set_parameter(parameter, value, window, cx);
-                                }))
-                        }),
-                ),
-        )
     }
 }
 

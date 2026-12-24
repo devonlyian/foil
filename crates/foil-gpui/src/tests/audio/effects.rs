@@ -1,5 +1,6 @@
 mod compare;
 mod compressor;
+mod de_esser;
 mod dynamic_bands;
 mod gate;
 mod groups;

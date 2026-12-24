@@ -9,7 +9,7 @@ mod spatial;
 mod spectrum;
 
 use crate::{
-    arrange::{Dismiss, FoilApp, PlayPause, RedoEdit, UndoEdit, button},
+    arrange::{Dismiss, FoilApp, PlayPause, RedoEdit, UndoEdit, button, row},
     messages::{Locale, Message, Notice, effects, mixer as m},
     theme::{self, palette, unit},
 };
@@ -239,6 +239,40 @@ impl EffectWindow {
             .ok();
     }
 
+    /// A pair of buttons for the two values of a stepped `parameter`, 0 first, and the current value.
+    fn mode_buttons(
+        &self,
+        parameter: Option<EffectParameter>,
+        ids: [&'static str; 2],
+        names: [Message; 2],
+        cx: &mut Context<Self>,
+    ) -> Option<(Div, f32)> {
+        let DeviceId::Plugin(device) = self.device else {
+            return None;
+        };
+        let parameter = parameter?;
+        let locale = Locale::get(cx);
+        let current = self
+            .app
+            .upgrade()?
+            .read(cx)
+            .value(Param::Effect { device, parameter })?;
+        let buttons = ids
+            .into_iter()
+            .zip(names)
+            .zip([0., 1.])
+            .map(|((id, name), value)| {
+                button(id, name.in_locale(locale))
+                    .tab_stop(true)
+                    .toggled(current == value)
+                    .selected(current == value)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_parameter(parameter, value, window, cx);
+                    }))
+            });
+        Some((row().gap_1().children(buttons), current))
+    }
+
     /// A menu of `options`, which name the values of a stepped `parameter` from 0 up.
     fn choice_menu(
         id: &'static str,
@@ -327,9 +361,10 @@ impl Render for EffectWindow {
         let p = palette(cx);
         let content = match self.effect {
             BuiltInEffect::Equalizer => self.equalizer(window, cx),
-            BuiltInEffect::Compressor | BuiltInEffect::Gate | BuiltInEffect::Limiter => {
-                self.dynamics(cx)
-            }
+            BuiltInEffect::Compressor
+            | BuiltInEffect::Gate
+            | BuiltInEffect::DeEsser
+            | BuiltInEffect::Limiter => self.dynamics(cx),
             BuiltInEffect::Reverb | BuiltInEffect::Delay => self.spatial(cx),
         };
         let overlay = self
@@ -435,9 +470,10 @@ impl FoilApp {
                             || comparison.is_some()
                             || dynamic
                     }
-                    BuiltInEffect::Compressor | BuiltInEffect::Gate | BuiltInEffect::Limiter => {
-                        true
-                    }
+                    BuiltInEffect::Compressor
+                    | BuiltInEffect::Gate
+                    | BuiltInEffect::DeEsser
+                    | BuiltInEffect::Limiter => true,
                     BuiltInEffect::Reverb | BuiltInEffect::Delay => false,
                 };
                 // Fails while the graph lacks the effect; the next tick asks again.
@@ -456,7 +492,10 @@ impl FoilApp {
                         view.update_movements(moving, cx);
                         view.update_spectrum(monitor, reference, rate_hz, playing, now, cx);
                     }
-                    BuiltInEffect::Compressor | BuiltInEffect::Gate | BuiltInEffect::Limiter => {
+                    BuiltInEffect::Compressor
+                    | BuiltInEffect::Gate
+                    | BuiltInEffect::DeEsser
+                    | BuiltInEffect::Limiter => {
                         view.update_dynamics(monitor, playing, now, cx);
                     }
                     BuiltInEffect::Reverb | BuiltInEffect::Delay => {}
@@ -603,7 +642,7 @@ fn open(app: Entity<FoilApp>, device: DeviceId, cx: &mut App) {
             let fixed = size(px(DYNAMICS_WIDTH), px(COMPRESSOR_HEIGHT));
             (fixed, fixed)
         }
-        BuiltInEffect::Limiter => {
+        BuiltInEffect::DeEsser | BuiltInEffect::Limiter => {
             let fixed = size(px(DYNAMICS_WIDTH), px(LIMITER_HEIGHT));
             (fixed, fixed)
         }
@@ -641,9 +680,10 @@ fn open(app: Entity<FoilApp>, device: DeviceId, cx: &mut App) {
                 monitored: Cell::new(None),
                 falling: match effect {
                     BuiltInEffect::Equalizer => view.read(cx).spectrum.falling(),
-                    BuiltInEffect::Compressor | BuiltInEffect::Gate | BuiltInEffect::Limiter => {
-                        view.read(cx).dynamics.falling()
-                    }
+                    BuiltInEffect::Compressor
+                    | BuiltInEffect::Gate
+                    | BuiltInEffect::DeEsser
+                    | BuiltInEffect::Limiter => view.read(cx).dynamics.falling(),
                     BuiltInEffect::Reverb | BuiltInEffect::Delay => Rc::default(),
                 },
             });

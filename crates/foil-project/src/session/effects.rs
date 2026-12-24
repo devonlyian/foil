@@ -18,6 +18,7 @@ pub enum BuiltInEffect {
     Equalizer,
     Compressor,
     Gate,
+    DeEsser,
     Limiter,
     Reverb,
     Delay,
@@ -145,6 +146,17 @@ const GATE: &[ParameterSpec] = &[
         ..choice("Look-ahead", 1.)
     },
 ];
+const DE_ESSER: &[ParameterSpec] = &[
+    logarithmic("Frequency", "Hz", (2_000., 12_000.), 6_800.),
+    linear("Threshold", "dB", (-60., 0.), -30.),
+    // The most reduction.
+    linear("Range", "dB", (-24., 0.), -12.),
+    // 0 turns down everything from the frequency up, 1 only a band around it.
+    ParameterSpec {
+        default: 1.,
+        ..choice("Shape", 1.)
+    },
+];
 const LIMITER: &[ParameterSpec] = &[
     linear("Gain", "dB", (0., 24.), 0.),
     linear("Ceiling", "dBTP", (-24., 0.), -1.),
@@ -210,6 +222,7 @@ impl BuiltInEffect {
         Self::Equalizer,
         Self::Compressor,
         Self::Gate,
+        Self::DeEsser,
         Self::Limiter,
         Self::Reverb,
         Self::Delay,
@@ -221,6 +234,7 @@ impl BuiltInEffect {
             Self::Equalizer => "equalizer",
             Self::Compressor => "compressor",
             Self::Gate => "gate",
+            Self::DeEsser => "deesser",
             Self::Limiter => "limiter",
             Self::Reverb => "reverb",
             Self::Delay => "delay",
@@ -236,6 +250,7 @@ impl BuiltInEffect {
             Self::Equalizer => "EQ",
             Self::Compressor => "Compressor",
             Self::Gate => "Gate",
+            Self::DeEsser => "De-Esser",
             Self::Limiter => "Limiter",
             Self::Reverb => "Reverb",
             Self::Delay => "Delay",
@@ -248,6 +263,7 @@ impl BuiltInEffect {
             Self::Equalizer => EQ_GLOBAL,
             Self::Compressor => COMPRESSOR,
             Self::Gate => GATE,
+            Self::DeEsser => DE_ESSER,
             Self::Limiter => LIMITER,
             Self::Reverb => REVERB,
             Self::Delay => DELAY,
@@ -305,7 +321,7 @@ impl BuiltInEffect {
         let mix = match self {
             Self::Reverb => self.parameter(REVERB_MIX),
             Self::Delay => self.parameter(DELAY_MIX),
-            Self::Equalizer | Self::Compressor | Self::Gate | Self::Limiter => None,
+            Self::Equalizer | Self::Compressor | Self::Gate | Self::DeEsser | Self::Limiter => None,
         };
         if let Some(mix) = mix.filter(|_| !matches!(channel, ChannelId::Fx(_))) {
             unit.set_setting(mix, INSERT_MIX);

@@ -220,6 +220,44 @@ fn gate_settings_keep_their_stored_addresses() {
 }
 
 #[test]
+fn de_esser_settings_keep_their_stored_addresses() {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    apply_route(
+        &mut session,
+        RoutingOp::Insert {
+            channel: track,
+            index: 0,
+            unit: BuiltInEffect::DeEsser.unit(),
+        },
+    );
+    let device = session.channel(track).unwrap().inserts()[0];
+    // Frequency, threshold, range and shape.
+    let changed = [8_000., -36., -6., 0.];
+    let values = (0..).zip(changed).map(|(address, value)| {
+        let parameter = BuiltInEffect::DeEsser.parameter(address).unwrap();
+        (parameter, value)
+    });
+    session
+        .execute(Command::SetEffect {
+            device,
+            values: values.collect(),
+        })
+        .unwrap();
+
+    let doc = document(&session);
+    let insert = &doc["fx"]["inserts"][0];
+    assert_eq!(insert["built_in"], "deesser");
+    assert_eq!(
+        insert["values"],
+        json!([[0, 8000.0], [1, -36.0], [2, -6.0], [3, 0.0],])
+    );
+    let reopened = open(&doc).unwrap();
+    assert_eq!(reopened.plugin_state(device), session.plugin_state(device));
+}
+
+#[test]
 fn limiter_settings_keep_their_stored_addresses() {
     let mut session = Session::empty();
     session.execute(Command::AddAudioTrack).unwrap();

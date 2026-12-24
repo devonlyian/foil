@@ -6,8 +6,8 @@ use std::sync::{
 };
 
 use foil_dsp::dynamics::{
-    Compressor, CompressorSettings, Gate, GateSettings, Limiter, LimiterQuality, TruePeak,
-    look_ahead_frames,
+    Compressor, CompressorSettings, DeEsser, DeEsserSettings, Gate, GateSettings, Limiter,
+    LimiterQuality, TruePeak, look_ahead_frames,
 };
 use foil_dsp::equalizer::{
     BANDS, Band, CONTROL_FRAMES, DynamicEqualizer, Dynamics, LinearPhase, Placement, Shape,
@@ -218,6 +218,7 @@ enum Dsp {
     Equalizer(Box<Eq>),
     Compressor(Compressor),
     Gate(Box<Gate>),
+    DeEsser(Box<DeEsser>),
     Limiter(Box<LimiterPair>),
     Reverb(Box<Reverb>),
     Echo(Box<Echo>),
@@ -229,6 +230,7 @@ impl Dsp {
             Self::Equalizer(eq) => eq.reset(),
             Self::Compressor(compressor) => compressor.reset(),
             Self::Gate(gate) => gate.reset(),
+            Self::DeEsser(de_esser) => de_esser.reset(),
             Self::Limiter(limiter) => limiter.reset(),
             Self::Reverb(reverb) => reverb.reset(),
             Self::Echo(echo) => echo.reset(),
@@ -331,6 +333,7 @@ impl BuiltIn {
             BuiltInEffect::Equalizer => Dsp::Equalizer(Box::new(Eq::new(&values, processing))),
             BuiltInEffect::Compressor => Dsp::Compressor(Compressor::new(processing.rate_hz)),
             BuiltInEffect::Gate => Dsp::Gate(Box::new(Gate::new(processing.rate_hz))),
+            BuiltInEffect::DeEsser => Dsp::DeEsser(Box::new(DeEsser::new(processing.rate_hz))),
             BuiltInEffect::Limiter => Dsp::Limiter(Box::new(LimiterPair::new(
                 processing.rate_hz,
                 values[3].current,
@@ -344,7 +347,9 @@ impl BuiltIn {
             Dsp::Gate(_) if values[7].current == 1. && !processing.direct => {
                 look_ahead_frames(processing.rate_hz)
             }
-            Dsp::Gate(_) | Dsp::Compressor(_) | Dsp::Reverb(_) | Dsp::Echo(_) => 0,
+            Dsp::Gate(_) | Dsp::DeEsser(_) | Dsp::Compressor(_) | Dsp::Reverb(_) | Dsp::Echo(_) => {
+                0
+            }
         };
         let wet = if insert.bypassed { 0. } else { 1. };
         let (revision, curves) = table.read();
@@ -501,6 +506,7 @@ impl BuiltIn {
         let (level, reduction) = match &mut self.dsp {
             Dsp::Compressor(compressor) => (None, compressor.take_reduction_db()),
             Dsp::Gate(gate) => (Some(gate.take_level()), gate.reduction_db()),
+            Dsp::DeEsser(de_esser) => (Some(de_esser.take_level()), de_esser.reduction_db()),
             Dsp::Limiter(limiter) => (None, limiter.take_reduction_db()),
             Dsp::Equalizer(_) | Dsp::Reverb(_) | Dsp::Echo(_) => (None, 0.),
         };
@@ -685,6 +691,16 @@ impl BuiltIn {
                     high_cut_hz,
                 });
             }
+            Dsp::DeEsser(de_esser) => {
+                let [frequency_hz, threshold_db, range_db, shape] =
+                    std::array::from_fn(|i| self.values[i].current);
+                de_esser.set(DeEsserSettings {
+                    frequency_hz,
+                    threshold_db,
+                    range_db,
+                    narrow: shape == 1.,
+                });
+            }
             Dsp::Reverb(reverb) => {
                 let [
                     size_percent,
@@ -780,11 +796,16 @@ impl BuiltIn {
                 }
                 gate.process(block, key);
             }
+            Dsp::DeEsser(de_esser) => {
+                key.copy_from_slice(block);
+                de_esser.process(block, key);
+            }
             Dsp::Limiter(limiter) => limiter.process(block),
             Dsp::Reverb(reverb) => reverb.process(block),
             Dsp::Echo(echo) => echo.process(block),
         }
-        if matches!(self.dsp, Dsp::Gate(_)) && (self.listen.remaining != 0 || self.listen.wet != 0.)
+        if matches!(self.dsp, Dsp::Gate(_) | Dsp::DeEsser(_))
+            && (self.listen.remaining != 0 || self.listen.wet != 0.)
         {
             for (frame, key) in block.iter_mut().zip(key) {
                 let share = self.listen.next();
@@ -816,6 +837,7 @@ fn dynamics(values: &[Value; BAND_ITEMS]) -> Dynamics {
         threshold_db: values[8].current,
         attack_ms: values[9].current,
         release_ms: values[10].current,
+        ..Dynamics::default()
     }
 }
 

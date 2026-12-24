@@ -243,12 +243,17 @@ impl PluginState {
         self.sidechain = sidechain;
     }
 
-    /// Instruments, the limiter, the reverb and the delay have no detector input.
+    /// Instruments, the de-esser, the limiter, the reverb and the delay have no detector input.
     fn takes_sidechain(&self) -> bool {
         !self.key.is_instrument()
             && !matches!(
                 self.key.built_in(),
-                Some(BuiltInEffect::Limiter | BuiltInEffect::Reverb | BuiltInEffect::Delay)
+                Some(
+                    BuiltInEffect::DeEsser
+                        | BuiltInEffect::Limiter
+                        | BuiltInEffect::Reverb
+                        | BuiltInEffect::Delay
+                )
             )
     }
 

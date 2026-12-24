@@ -64,7 +64,7 @@ pub enum Edit {
     },
     Tempo(Arc<MidiDelta>),
     Midi(Arc<MidiDelta>),
-    ApprovedMidi(Arc<crate::session::proposal::ApprovedMidiDelta>),
+    Approved(Arc<crate::session::proposal::ApprovedDelta>),
     Import(Arc<ImportDelta>),
     AddAudioTrack(Arc<Channel>),
     RecordPass(Arc<RecordDelta>),

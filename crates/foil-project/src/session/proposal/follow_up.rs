@@ -5,19 +5,19 @@ use super::{
 
 /// A checked candidate for follow-up reads, with the original scope for cumulative validation.
 #[derive(Debug, Clone)]
-pub struct MidiProposalFollowUp {
+pub struct EditProposalFollowUp {
     base: SongSnapshot,
     candidate: SongSnapshot,
     scope: EditScope,
 }
 
-impl MidiProposal {
+impl EditProposal {
     /// Freeze the checked pending proposal for a new host request. No working data is changed.
     pub fn freeze_follow_up(
         &self,
         checked: &BTreeSet<GroupId>,
         request_id: Uuid,
-    ) -> Result<MidiProposalFollowUp, EditError> {
+    ) -> Result<EditProposalFollowUp, EditError> {
         if checked.is_empty() {
             return Err(EditError::Unavailable);
         }
@@ -38,7 +38,7 @@ impl MidiProposal {
                     .is_err()
             })
             .collect();
-        Ok(MidiProposalFollowUp {
+        Ok(EditProposalFollowUp {
             base,
             candidate,
             scope,
@@ -46,7 +46,7 @@ impl MidiProposal {
     }
 }
 
-impl MidiProposalFollowUp {
+impl EditProposalFollowUp {
     pub const fn song(&self) -> &SongSnapshot {
         &self.candidate
     }
@@ -54,7 +54,7 @@ impl MidiProposalFollowUp {
         &self.scope
     }
 
-    pub fn propose_midi(&self, operations: Vec<MidiOp>) -> Result<MidiProposal, EditError> {
+    pub fn propose_midi(&self, operations: Vec<MidiOp>) -> Result<EditProposal, EditError> {
         // Check against the exact B the assistant read before translating back to the original A.
         let mut candidate = self.candidate.open();
         let drafts = validate::group(&candidate, &self.scope, operations)?;

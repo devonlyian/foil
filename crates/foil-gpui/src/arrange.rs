@@ -864,7 +864,7 @@ impl FoilApp {
                 | Command::Comp(_)
                 | Command::SetTempo(_)
                 | Command::Midi(_)
-                | Command::ApproveMidi(_)
+                | Command::Approve(_)
         );
         let revision = self.session.revision();
         let basis = EditBasis {
@@ -968,7 +968,7 @@ impl FoilApp {
             let applied = applied.cloned();
             let midi = match &applied {
                 Some(ProjectEdit::Midi(delta)) => Some(delta.as_ref()),
-                Some(ProjectEdit::ApprovedMidi(delta)) => Some(delta.midi()),
+                Some(ProjectEdit::Approved(delta)) => Some(delta.midi()),
                 _ => None,
             };
             let tempo = midi.map(|delta| delta.tempo()).or_else(|| match &applied {
@@ -1010,7 +1010,7 @@ impl FoilApp {
                 ) => AudioStructureChange::Clips,
                 Some(ProjectEdit::Automation(_)) => AudioStructureChange::Arrangement,
                 Some(ProjectEdit::Routing(_)) => AudioStructureChange::Routing,
-                Some(ProjectEdit::Midi(_) | ProjectEdit::ApprovedMidi(_)) => {
+                Some(ProjectEdit::Midi(_) | ProjectEdit::Approved(_)) => {
                     if midi.is_some_and(|delta| delta.channels().is_empty()) {
                         AudioStructureChange::Clips
                     } else {

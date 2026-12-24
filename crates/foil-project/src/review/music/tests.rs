@@ -782,3 +782,51 @@ fn music_compares_inactive_wav_and_midi_takes_without_timeline_clip_rows() {
         BTreeSet::from([wav_track, midi_track])
     );
 }
+
+#[test]
+fn music_output_changes_name_the_target_and_group_levels_reach_members() {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    let route = |session: &mut Session, op| {
+        session
+            .execute(Command::Routing(RoutingEdit::new(session, op)))
+            .unwrap();
+    };
+    route(
+        &mut session,
+        RoutingOp::AddGroup {
+            name: "Drums".into(),
+            members: Vec::new(),
+        },
+    );
+    let group = session.channels()[1].id();
+    let before = session.song_snapshot();
+    route(
+        &mut session,
+        RoutingOp::SetOutput {
+            channel: track,
+            output: group,
+        },
+    );
+    session
+        .execute(Command::Set(Param::Gain(group), -6.))
+        .unwrap();
+
+    let changes = compare(&before, &session.song_snapshot());
+    let row = |key| changes.iter().find(|change| change.key() == key).unwrap();
+    let output = row(MusicChangeKey::Channel(track, ChannelProperty::Output));
+    for (side, target, name) in [
+        (output.before(), ChannelId::Master, "Master"),
+        (output.after(), group, "Drums"),
+    ] {
+        let value = MusicValue::Output {
+            target,
+            name: name.into(),
+        };
+        assert_eq!(side.unwrap().value, value);
+    }
+    let level = ChannelProperty::Value(Param::Gain(group));
+    let level = row(MusicChangeKey::Channel(group, level));
+    assert!(level.affected_tracks().any(|id| id == track));
+}

@@ -1798,6 +1798,7 @@ impl FoilApp {
             MusicChangeKey::Channel(
                 _,
                 property @ (ChannelProperty::Value(_)
+                | ChannelProperty::Output
                 | ChannelProperty::Inserts
                 | ChannelProperty::Mute
                 | ChannelProperty::Solo),

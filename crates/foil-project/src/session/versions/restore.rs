@@ -13,7 +13,7 @@ use crate::{
     },
     session::{
         midi::{EventId, MidiCc, MidiNote, MidiTake},
-        routing::MAX_FX_RETURNS,
+        routing::{self, MAX_FX_RETURNS, MAX_GROUPS, RouteKind},
     },
 };
 
@@ -51,6 +51,8 @@ pub enum RestoreReason {
     Track(ChannelId),
     /// Sends need this FX return.
     Return(ChannelId),
+    /// Channels play into this group.
+    Group(ChannelId),
     /// The insert chain of this channel changes as a whole, with the automation of its plug-ins.
     Inserts(ChannelId),
     /// The instrument of this track changes with its automation.
@@ -77,6 +79,9 @@ pub enum RestoreReason {
     Media(MediaId),
     TrackLimit,
     ReturnLimit,
+    GroupLimit,
+    /// Audio would feed back into the channel it came from.
+    RoutingCycle,
     /// A position would exceed the supported time range.
     TimeRange,
 }
@@ -357,6 +362,7 @@ impl Merge<'_> {
                     }
                     copy(&source.mix.envelopes, &mut mix.envelopes, param);
                 }
+                P::Output => row.output = old.output,
                 P::Mute => copy_flag(&source.mix.muted, &mut mix.muted, id),
                 P::Solo => copy_flag(&source.mix.solo, &mut mix.solo, id),
             }
@@ -370,11 +376,19 @@ impl Merge<'_> {
                 |key| matches!(key, Key::Channel(id, P::Presence) if id.is_source()),
             );
         }
-        if channels.len() - sources - 1 > MAX_FX_RETURNS {
+        if channels.iter().filter(|row| row.id.is_group()).count() > MAX_GROUPS {
             self.refuse(
-                RestoreReason::ReturnLimit,
-                |key| matches!(key, Key::Channel(id, P::Presence) if !id.is_source()),
+                RestoreReason::GroupLimit,
+                |key| matches!(key, Key::Channel(id, P::Presence) if id.is_group()),
             );
+        }
+        let returns = channels
+            .iter()
+            .filter(|row| matches!(row.id, ChannelId::Fx(_)));
+        if returns.count() > MAX_FX_RETURNS {
+            self.refuse(RestoreReason::ReturnLimit, |key| {
+                matches!(key, Key::Channel(ChannelId::Fx(_), P::Presence))
+            });
         }
         let ids: HashSet<_> = channels.iter().map(Channel::id).collect();
         for channel in &channels {
@@ -389,6 +403,33 @@ impl Merge<'_> {
                     );
                 }
             }
+        }
+        for channel in &channels {
+            let output = channel.output;
+            if !ids.contains(&output) && output != ChannelId::Master {
+                self.blame(
+                    RestoreReason::Group(output),
+                    [
+                        Key::Channel(output, P::Presence),
+                        Key::Channel(channel.id, P::Presence),
+                        Key::Channel(channel.id, P::Output),
+                    ],
+                );
+            }
+        }
+        if let Some(cycle) = routing::route_cycle(&channels) {
+            let rows = cycle.into_iter().flat_map(|edge| {
+                let (output, send) = match edge.kind {
+                    RouteKind::Output => (Some(Key::Channel(edge.from, P::Output)), None),
+                    RouteKind::Send => (None, Some(send_rows(edge.from, edge.to))),
+                };
+                [edge.from, edge.to]
+                    .map(|id| Key::Channel(id, P::Presence))
+                    .into_iter()
+                    .chain(output)
+                    .chain(send.into_iter().flatten())
+            });
+            self.blame(RestoreReason::RoutingCycle, rows);
         }
         self.song.channels = Arc::new(channels);
         self.song.mix = Arc::new(mix);
@@ -1059,6 +1100,16 @@ fn content_shift(old: &Clip, new: &Clip) -> i128 {
     }
 }
 
+/// The order of channel kinds in a project: tracks, groups, FX returns, then the master.
+const fn rank(id: ChannelId) -> u8 {
+    match id {
+        ChannelId::Group(_) => 1,
+        ChannelId::Fx(_) | ChannelId::Reverb | ChannelId::Delay => 2,
+        ChannelId::Master => 3,
+        _ => 0,
+    }
+}
+
 /// Puts each placed channel after its nearest preceding neighbor from the source order.
 fn place_channels(channels: &mut Vec<Channel>, source: &[Channel], placed: &BTreeSet<ChannelId>) {
     let mut moved = HashMap::new();
@@ -1073,21 +1124,14 @@ fn place_channels(channels: &mut Vec<Channel>, source: &[Channel], placed: &BTre
         if !placed.contains(&old.id) {
             continue;
         }
-        let group = |channel: &&Channel| channel.id.is_source() == old.id.is_source();
+        let kind = rank(old.id);
         let at = source[..ix]
             .iter()
             .rev()
-            .filter(group)
+            .filter(|before| rank(before.id) == kind)
             .find_map(|before| channels.iter().position(|channel| channel.id == before.id))
             .map_or_else(
-                || {
-                    // Sources come first, then FX returns, then the master.
-                    if old.id.is_source() {
-                        0
-                    } else {
-                        channels.iter().filter(|row| row.id.is_source()).count()
-                    }
-                },
+                || channels.iter().filter(|row| rank(row.id) < kind).count(),
                 |ix| ix + 1,
             );
         let channel = moved.remove(&old.id).unwrap_or_else(|| old.clone());

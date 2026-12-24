@@ -1380,7 +1380,7 @@ impl ProjectWire {
         }) {
             return Err(StorageError::Invalid("invalid channel output"));
         }
-        if super::routing::has_route_cycle(channels) {
+        if super::routing::route_cycle(channels).is_some() {
             return Err(StorageError::Invalid("routing cycle"));
         }
         let clips = Arc::make_mut(&mut session.clips);

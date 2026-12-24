@@ -16,6 +16,7 @@ use crate::{
         Param, PcmFormat, SourceInfo, Take, TakeId, TakeKind,
         automation::{AutomationPoint, Envelope, PluginParameter},
         midi::{EventId, MidiCc, MidiNote, MidiPhrase, MidiTake},
+        output_groups,
         routing::{PluginKey, PluginState, SendMode},
         versions::{BranchId, CheckpointId, SongSnapshot},
     },
@@ -33,6 +34,7 @@ pub enum ChannelProperty {
     InsertBypass(DeviceId),
     InsertState(DeviceId),
     SendMode(ChannelId),
+    Output,
     Value(Param),
     Automation(Param),
     Mute,
@@ -189,6 +191,10 @@ pub enum MusicValue {
         source: ClipSource,
     },
     Name(Arc<str>),
+    Output {
+        target: ChannelId,
+        name: Arc<str>,
+    },
     Instrument {
         name: Option<Arc<str>>,
         /// Only the settings of the same device changed.
@@ -693,7 +699,7 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
             .collect::<HashMap<_, _>>()
     });
     let [before, after] = songs.map(indexed);
-    let solo_mode = songs.map(|song| routes.iter().any(|&id| song.solo(id)));
+    let solo_mode = songs.map(|song| song.channels().iter().any(|ch| song.solo(ch.id())));
     pair(before, after, |id, entries| {
         use ChannelProperty as P;
         let key = |property| MusicChangeKey::Channel(id, property);
@@ -702,6 +708,16 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
         let mut out = Rows::new(rows, locations);
         if master {
             out.extra_tracks = Arc::clone(&routes);
+        } else if id.is_group() {
+            out.extra_tracks = routes
+                .iter()
+                .copied()
+                .filter(|&route| {
+                    songs
+                        .iter()
+                        .any(|song| output_groups(song.channels(), route).any(|group| group == id))
+                })
+                .collect();
         }
         let [Some((old_ix, old)), Some((new_ix, new))] = entries else {
             out.row(
@@ -722,6 +738,22 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
             );
         }
         let channels = [old, new];
+        if old.output() != new.output() {
+            out.row(
+                key(P::Output),
+                std::array::from_fn(|ix| {
+                    let target = channels[ix].output();
+                    songs[ix]
+                        .channels()
+                        .iter()
+                        .find(|channel| channel.id() == target)
+                        .map(|channel| MusicValue::Output {
+                            target,
+                            name: channel.shared_name(),
+                        })
+                }),
+            );
+        }
         let devices = channels.map(Channel::instrument_device);
         let names = channels.map(Channel::instrument);
         let units = std::array::from_fn::<_, 2, _>(|ix| {
@@ -852,7 +884,7 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
         }
         for param in [Param::Gain(id), Param::Pan(id)] {
             out.level(key(P::Value(param)), songs.map(|song| song.value(param)));
-            if id.is_source() {
+            if id.is_source() || id.is_group() {
                 out.automation(
                     key(P::Automation(param)),
                     songs.map(|song| song.envelope(param)),

@@ -5,7 +5,7 @@ use foil_project::{
         MusicChangeKind, MusicValue, NoteProperty, TakeProperty,
     },
     session::{
-        Param, Session, TakeKind,
+        ChannelId, Param, Session, TakeKind,
         automation::Interpolation,
         versions::{PassagePlacement, SongSnapshot},
     },
@@ -95,6 +95,10 @@ catalog! { "changes":
         "The audio file was relinked, so its earlier link can’t be restored.",
         "오디오 파일이 다시 연결되어 이전 연결을 복원할 수 없습니다.";
     pub(super) const TRACK_LIMIT = "The song would have too many tracks.", "트랙 수가 한도를 넘습니다.";
+    pub(super) const GROUP_LIMIT = "The song would have too many groups.", "그룹 수가 한도를 넘습니다.";
+    pub(super) const ROUTING_CYCLE =
+        "Restoring this would create a routing loop.",
+        "복원하면 라우팅이 순환됩니다.";
     pub(super) const RETURN_LIMIT =
         "The song would have too many FX returns.",
         "FX 리턴 수가 한도를 넘습니다.";
@@ -196,6 +200,9 @@ catalog! { "changes":
     pub(super) const NEEDS_RETURN =
         "Sends need the FX return “{track}”.",
         "‘{track}’ FX 리턴이 필요한 센드가 있습니다.";
+    pub(super) const NEEDS_GROUP =
+        "Routing needs the group “{track}”.",
+        "‘{track}’ 그룹이 필요한 라우팅이 있습니다.";
     pub(super) const WHOLE_INSERTS =
         "The inserts on “{track}” change together.",
         "‘{track}’의 인서트는 함께 바뀌어야 합니다.";
@@ -453,6 +460,10 @@ pub(super) fn needs_return(locale: Locale, track: &str) -> String {
     sentence!(locale, NEEDS_RETURN, track)
 }
 
+pub(super) fn needs_group(locale: Locale, track: &str) -> String {
+    sentence!(locale, NEEDS_GROUP, track)
+}
+
 pub(super) fn whole_inserts(locale: Locale, track: &str) -> String {
     sentence!(locale, WHOLE_INSERTS, track)
 }
@@ -578,6 +589,7 @@ pub(super) fn property(key: MusicChangeKey) -> Message {
             ChannelProperty::InsertBypass(_) => messages::mixer::BYPASS,
             ChannelProperty::InsertState(_) => INSERT_SETTINGS,
             ChannelProperty::SendMode(_) => SEND_MODE,
+            ChannelProperty::Output => messages::mixer::INSPECTOR_OUTPUT,
             ChannelProperty::Value(value) => param(value),
             ChannelProperty::Automation(Param::Gain(_)) => VOLUME_AUTOMATION,
             ChannelProperty::Automation(Param::Pan(_)) => PAN_AUTOMATION,
@@ -666,6 +678,10 @@ pub(super) fn value(
                 change.in_locale(locale)
             )
         }
+        MusicValue::Output { target, name } => match target {
+            ChannelId::Master => messages::mixer::MASTER.in_locale(locale).into(),
+            _ => name.to_string(),
+        },
         MusicValue::Order(order) => (order + 1).to_string(),
         MusicValue::Inserts(inserts) => inserts.join(", "),
         MusicValue::InsertOrder { name, index } => format!("{name} · {}", index + 1),

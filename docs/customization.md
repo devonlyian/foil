@@ -13,7 +13,7 @@ This guide is for implementers and creators of language packs and theme packs. F
 ## M1 · Built-in themes
 
 - **Dark** is the default mode. **Light** and **System** are also available. System maps the OS dark and light modes to independently selected themes. In M1, each slot uses its corresponding built-in theme. Starting in M2, users can choose a custom theme from the corresponding family for each slot.
-- The built-in Dark and Light palettes and role token names follow [design.md](design.md). The UI uses the active theme's role tokens rather than hard-coded color values.
+- The built-in Dark and Light palettes are defined in [`theme.rs`](../crates/foil-gpui/src/theme.rs), and the [design guide](design.md) explains how each color is used. The UI uses the active theme's role tokens rather than hard-coded color values.
 
 ## M2 · Language packs and theme packs
 

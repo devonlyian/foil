@@ -100,6 +100,36 @@ fn a_muted_kick_still_ducks_the_bass() {
 }
 
 #[test]
+fn a_look_ahead_opens_the_gate_before_the_sound_arrives() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut session, [low, drum]) = tracks(directory.path(), [bass, step]);
+    let gate = insert(&mut session, low, BuiltInEffect::Gate);
+    key(&mut session, low, gate, drum);
+    session.execute(Command::Mute(drum)).unwrap();
+    let change = |session: &mut Session, address, value| {
+        let parameter = BuiltInEffect::Gate.parameter(address).unwrap();
+        session
+            .execute(Command::SetEffect {
+                device: gate,
+                values: vec![(parameter, value)],
+            })
+            .unwrap();
+    };
+
+    // Attack and look-ahead.
+    change(&mut session, 2, 1.);
+    let (exported, _) =
+        assert_live_matches_export(&session, &directory.path().join("ahead.wav"), 96);
+    let at = |frame: usize| exported[frame * 2];
+    assert!((at(BURST) - 0.1).abs() <= 1e-6, "{}", at(BURST));
+    assert!((at(BURST - 100) - 0.001).abs() <= 1e-6);
+
+    change(&mut session, 7, 0.);
+    let (exported, _) = assert_live_matches_export(&session, &directory.path().join("late.wav"), 0);
+    assert!(exported[BURST * 2] < 0.01, "{}", exported[BURST * 2]);
+}
+
+#[test]
 fn the_duck_starts_with_the_kick_across_latency() {
     let directory = tempfile::tempdir().unwrap();
     for late_kick in [true, false] {

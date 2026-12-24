@@ -76,7 +76,7 @@ fn frequency_point(session: &mut Session, device: DeviceId, pulse: u64, hz: f64)
 }
 
 /// The left and right samples of a 24-bit export of the first `EXPORTED` frames.
-fn export(session: &Session, path: &Path) -> Vec<f32> {
+pub(super) fn export(session: &Session, path: &Path) -> Vec<f32> {
     let settings = ExportSettings {
         range: ExportRange::Span(Time::ZERO..time(EXPORTED as u64)),
         rate_hz: RATE,

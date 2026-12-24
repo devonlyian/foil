@@ -80,6 +80,18 @@ catalog! { "equalizer":
     pub(crate) const MAKEUP = "Makeup", "메이크업";
     pub(crate) const MIX = "Mix", "믹스";
     pub(crate) const DETECTOR_LOW_CUT = "Detector low cut", "감지 로우컷";
+    pub(crate) const DETECTOR_HIGH_CUT = "Detector high cut", "감지 하이컷";
+    pub(crate) const HOLD = "Hold", "홀드";
+    pub(crate) const REDUCTION_RANGE = "Range", "범위";
+    pub(crate) const LOOK_AHEAD = "Look-ahead", "룩어헤드";
+    pub(crate) const LOOK_AHEAD_BUTTON = "Look-ahead 2 ms", "룩어헤드 2 ms";
+    pub(crate) const LOOK_AHEAD_OFF = "Look-ahead off", "룩어헤드 끔";
+    pub(crate) const LOOK_AHEAD_ON = "Look-ahead on", "룩어헤드 켬";
+    pub(crate) const LISTEN = "Listen", "감지음 듣기";
+    pub(crate) const LISTEN_HELP =
+        "Hear only what this effect reacts to. Turns off when the window closes.",
+        "이 이펙트가 감지하는 소리만 듣습니다. 창을 닫으면 꺼집니다.";
+    pub(crate) const GATE_CURVE = "Gate curve", "게이트 곡선";
     pub(crate) const COMPRESSION_CURVE = "Compression curve", "압축 곡선";
     pub(crate) const GAIN_REDUCTION = "Gain reduction", "게인 감쇄";
     pub(crate) const CEILING = "Ceiling", "실링";
@@ -134,6 +146,9 @@ pub(crate) const PHASES: [Message; 2] = [ZERO_LATENCY, LINEAR_PHASE];
 /// In the order of the limiter's Quality parameter's values.
 pub(crate) const QUALITIES: [Message; 2] = [STANDARD_QUALITY, HIGH_QUALITY];
 
+/// In the order of the gate's Look-ahead parameter's values.
+pub(crate) const LOOK_AHEADS: [Message; 2] = [LOOK_AHEAD_OFF, LOOK_AHEAD_ON];
+
 /// In the order of the delay's Note parameter's values.
 pub(crate) const NOTES: [Message; 15] = [
     NOTE_FREE, NOTE_32, NOTE_16T, NOTE_16, NOTE_8T, NOTE_16D, NOTE_8, NOTE_4T, NOTE_8D, NOTE_4,
@@ -150,6 +165,7 @@ pub(crate) fn mode_name(
 ) -> Option<&'static str> {
     let modes: &[Message] = match (parameter.effect(), parameter.band(), parameter.address()) {
         (BuiltInEffect::Equalizer, None, 1) => &PHASES,
+        (BuiltInEffect::Gate, _, 7) => &LOOK_AHEADS,
         (BuiltInEffect::Limiter, _, 3) => &QUALITIES,
         (BuiltInEffect::Delay, _, 0) => &NOTES,
         (BuiltInEffect::Delay, _, 3) => &DELAY_MODES,
@@ -185,6 +201,16 @@ pub(crate) fn parameter_name(locale: Locale, parameter: EffectParameter) -> Stri
             MAKEUP,
             MIX,
             DETECTOR_LOW_CUT,
+        ][parameter.address() as usize],
+        (BuiltInEffect::Gate, _) => [
+            THRESHOLD,
+            REDUCTION_RANGE,
+            ATTACK,
+            HOLD,
+            RELEASE,
+            DETECTOR_LOW_CUT,
+            DETECTOR_HIGH_CUT,
+            LOOK_AHEAD,
         ][parameter.address() as usize],
         (BuiltInEffect::Limiter, _) => {
             [GAIN, CEILING, RELEASE, QUALITY][parameter.address() as usize]

@@ -17,6 +17,7 @@ const BAND_STRIDE: u32 = 32;
 pub enum BuiltInEffect {
     Equalizer,
     Compressor,
+    Gate,
     Limiter,
     Reverb,
     Delay,
@@ -125,6 +126,25 @@ const COMPRESSOR: &[ParameterSpec] = &[
     // The minimum leaves the detector unfiltered.
     logarithmic("Detector low cut", "Hz", (20., 500.), 20.),
 ];
+const GATE: &[ParameterSpec] = &[
+    linear("Threshold", "dB", (-60., 0.), -40.),
+    // The gain while closed.
+    linear("Range", "dB", (-72., 0.), -40.),
+    logarithmic("Attack", "ms", (0.05, 500.), 5.),
+    // The detector hears single samples, so the shortest hold has to outlast the 10 ms between the
+    // peaks of a 50 Hz tone.
+    logarithmic("Hold", "ms", (10., 1_000.), 50.),
+    logarithmic("Release", "ms", (5., 2_000.), 80.),
+    // The minimum of the low cut and the maximum of the high cut leave the detector unfiltered.
+    logarithmic("Detector low cut", "Hz", (20., 10_000.), 20.),
+    logarithmic("Detector high cut", "Hz", (100., 20_000.), 20_000.),
+    // 0 is off, 1 delays the signal by 2 ms so that the gate is open when a sound arrives.
+    ParameterSpec {
+        default: 1.,
+        structural: true,
+        ..choice("Look-ahead", 1.)
+    },
+];
 const LIMITER: &[ParameterSpec] = &[
     linear("Gain", "dB", (0., 24.), 0.),
     linear("Ceiling", "dBTP", (-24., 0.), -1.),
@@ -189,6 +209,7 @@ impl BuiltInEffect {
     pub const ALL: &[Self] = &[
         Self::Equalizer,
         Self::Compressor,
+        Self::Gate,
         Self::Limiter,
         Self::Reverb,
         Self::Delay,
@@ -199,6 +220,7 @@ impl BuiltInEffect {
         match self {
             Self::Equalizer => "equalizer",
             Self::Compressor => "compressor",
+            Self::Gate => "gate",
             Self::Limiter => "limiter",
             Self::Reverb => "reverb",
             Self::Delay => "delay",
@@ -213,6 +235,7 @@ impl BuiltInEffect {
         match self {
             Self::Equalizer => "EQ",
             Self::Compressor => "Compressor",
+            Self::Gate => "Gate",
             Self::Limiter => "Limiter",
             Self::Reverb => "Reverb",
             Self::Delay => "Delay",
@@ -224,6 +247,7 @@ impl BuiltInEffect {
         match self {
             Self::Equalizer => EQ_GLOBAL,
             Self::Compressor => COMPRESSOR,
+            Self::Gate => GATE,
             Self::Limiter => LIMITER,
             Self::Reverb => REVERB,
             Self::Delay => DELAY,
@@ -281,7 +305,7 @@ impl BuiltInEffect {
         let mix = match self {
             Self::Reverb => self.parameter(REVERB_MIX),
             Self::Delay => self.parameter(DELAY_MIX),
-            Self::Equalizer | Self::Compressor | Self::Limiter => None,
+            Self::Equalizer | Self::Compressor | Self::Gate | Self::Limiter => None,
         };
         if let Some(mix) = mix.filter(|_| !matches!(channel, ChannelId::Fx(_))) {
             unit.set_setting(mix, INSERT_MIX);

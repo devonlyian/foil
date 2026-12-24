@@ -62,6 +62,7 @@ impl Tap {
 #[derive(Default)]
 pub struct EffectMonitor {
     enabled: AtomicBool,
+    listening: AtomicBool,
     reduction: AtomicU32,
     input_peak: AtomicU32,
     output_peak: AtomicU32,
@@ -80,6 +81,20 @@ impl EffectMonitor {
             self.restart();
         }
         self.enabled.store(enabled, Release);
+        if !enabled {
+            self.set_listening(false);
+        }
+    }
+
+    /// Whether the effect plays what its detector hears instead of its output.
+    pub fn listening(&self) -> bool {
+        self.listening.load(Relaxed)
+    }
+
+    /// Only an effect with a detector listens, and only while the monitor is on: turning the
+    /// monitor off ends it. Exports never read a monitor.
+    pub fn set_listening(&self, listening: bool) {
+        self.listening.store(listening, Relaxed);
     }
 
     pub(crate) fn restart(&self) {
@@ -114,6 +129,11 @@ impl EffectMonitor {
         self.reduction.fetch_max(db.abs().to_bits(), Relaxed);
     }
 
+    /// For an effect whose reduction is shown as it is now: replaces what has not been read.
+    pub(crate) fn set_reduction(&self, db: f32) {
+        self.reduction.store(db.to_bits(), Relaxed);
+    }
+
     /// Maximum gain reduction since the last read, as a positive dB value.
     pub fn take_reduction_db(&self) -> f32 {
         f32::from_bits(self.reduction.swap(0, Relaxed))
@@ -128,7 +148,9 @@ impl EffectMonitor {
         f32::from_bits(self.output_peak.swap(0, Relaxed))
     }
 
-    /// Maximum linear input amplitude (true peak for the limiter) since the last read.
+    /// Maximum linear input amplitude (true peak for the limiter) since the last read. For an
+    /// effect that reports what its detector hears, 0 means that nothing has played since, and
+    /// silence is a little more.
     pub fn take_input_peak(&self) -> f32 {
         f32::from_bits(self.input_peak.swap(0, Relaxed))
     }

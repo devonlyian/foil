@@ -5,7 +5,10 @@ use std::sync::{
     atomic::{AtomicU32, Ordering::SeqCst},
 };
 
-use foil_dsp::dynamics::{Compressor, CompressorSettings, Limiter, LimiterQuality, TruePeak};
+use foil_dsp::dynamics::{
+    Compressor, CompressorSettings, Gate, GateSettings, Limiter, LimiterQuality, TruePeak,
+    look_ahead_frames,
+};
 use foil_dsp::equalizer::{
     BANDS, Band, CONTROL_FRAMES, DynamicEqualizer, Dynamics, LinearPhase, Placement, Shape,
 };
@@ -214,6 +217,7 @@ impl LimiterPair {
 enum Dsp {
     Equalizer(Box<Eq>),
     Compressor(Compressor),
+    Gate(Box<Gate>),
     Limiter(Box<LimiterPair>),
     Reverb(Box<Reverb>),
     Echo(Box<Echo>),
@@ -224,6 +228,7 @@ impl Dsp {
         match self {
             Self::Equalizer(eq) => eq.reset(),
             Self::Compressor(compressor) => compressor.reset(),
+            Self::Gate(gate) => gate.reset(),
             Self::Limiter(limiter) => limiter.reset(),
             Self::Reverb(reverb) => reverb.reset(),
             Self::Echo(echo) => echo.reset(),
@@ -231,7 +236,8 @@ impl Dsp {
     }
 }
 
-/// The share of the processed signal in the output, which crossfades a bypass.
+/// A share that ramps: of the processed signal in the output, which crossfades a bypass, or of
+/// the detector's signal.
 struct Blend {
     wet: f32,
     target: f32,
@@ -262,9 +268,12 @@ pub(crate) struct BuiltIn {
     values: Box<[Value]>,
     staged_bypass: bool,
     blend: Blend,
+    /// The share of what the detector hears, which replaces the output while listening to it.
+    listen: Blend,
     dsp: Dsp,
     dry: super::Delay,
-    /// Keeps a sidechain in line with what the detector of a linear-phase EQ would hear.
+    /// Keeps a sidechain in line with what the detector of a linear-phase EQ would hear. A gate
+    /// has none: its detector is meant to hear sooner than its input arrives.
     side: super::Delay,
     peaks: Option<Box<[TruePeak; 2]>>,
     /// The linear output gain.
@@ -321,6 +330,7 @@ impl BuiltIn {
         let dsp = match effect {
             BuiltInEffect::Equalizer => Dsp::Equalizer(Box::new(Eq::new(&values, processing))),
             BuiltInEffect::Compressor => Dsp::Compressor(Compressor::new(processing.rate_hz)),
+            BuiltInEffect::Gate => Dsp::Gate(Box::new(Gate::new(processing.rate_hz))),
             BuiltInEffect::Limiter => Dsp::Limiter(Box::new(LimiterPair::new(
                 processing.rate_hz,
                 values[3].current,
@@ -331,7 +341,10 @@ impl BuiltIn {
         let latency = match &dsp {
             Dsp::Limiter(limiter) => limiter.latency(),
             Dsp::Equalizer(eq) => eq.linear.as_ref().map_or(0, LinearPhase::latency),
-            Dsp::Compressor(_) | Dsp::Reverb(_) | Dsp::Echo(_) => 0,
+            Dsp::Gate(_) if values[7].current == 1. && !processing.direct => {
+                look_ahead_frames(processing.rate_hz)
+            }
+            Dsp::Gate(_) | Dsp::Compressor(_) | Dsp::Reverb(_) | Dsp::Echo(_) => 0,
         };
         let wet = if insert.bypassed { 0. } else { 1. };
         let (revision, curves) = table.read();
@@ -346,16 +359,21 @@ impl BuiltIn {
                 target: wet,
                 remaining: 0,
             },
-            dsp,
+            listen: Blend {
+                wet: 0.,
+                target: 0.,
+                remaining: 0,
+            },
             dry: super::Delay::new(latency, budget)?,
             side: super::Delay::new(
-                if insert.unit.sidechain().is_some() {
+                if insert.unit.sidechain().is_some() && !matches!(dsp, Dsp::Gate(_)) {
                     latency
                 } else {
                     0
                 },
                 budget,
             )?,
+            dsp,
             peaks: (effect == BuiltInEffect::Limiter && processing.feeds_monitors())
                 .then(Box::default),
             gain: 1.,
@@ -458,6 +476,18 @@ impl BuiltIn {
                 );
             }
         }
+        let listen = if monitor.is_some_and(EffectMonitor::listening) {
+            1.
+        } else {
+            0.
+        };
+        if self.listen.target != listen {
+            self.listen.target = listen;
+            self.listen.remaining = self.ramp_frames;
+        }
+        if self.fresh {
+            self.listen.snap();
+        }
         let mut offset = 0;
         while offset < block.len() {
             let phase = ((clock.sample + offset as u64) % CONTROL_FRAMES as u64) as usize;
@@ -468,17 +498,25 @@ impl BuiltIn {
             self.render(&mut block[offset..end], side.map(|side| &side[offset..end]));
             offset = end;
         }
-        let reduction = match &mut self.dsp {
-            Dsp::Compressor(compressor) => compressor.take_reduction_db(),
-            Dsp::Limiter(limiter) => limiter.take_reduction_db(),
-            Dsp::Equalizer(_) | Dsp::Reverb(_) | Dsp::Echo(_) => 0.,
+        let (level, reduction) = match &mut self.dsp {
+            Dsp::Compressor(compressor) => (None, compressor.take_reduction_db()),
+            Dsp::Gate(gate) => (Some(gate.take_level()), gate.reduction_db()),
+            Dsp::Limiter(limiter) => (None, limiter.take_reduction_db()),
+            Dsp::Equalizer(_) | Dsp::Reverb(_) | Dsp::Echo(_) => (None, 0.),
         };
         if let Some(monitor) = monitor {
             if let Dsp::Equalizer(eq) = &self.dsp {
                 monitor.record_bands(eq.realtime.movements());
             }
-            if reduction > 0. && self.blend.wet > 0. {
+            let reduction = if self.blend.wet > 0. { reduction } else { 0. };
+            if matches!(self.dsp, Dsp::Gate(_)) {
+                monitor.set_reduction(reduction);
+            } else {
                 monitor.record_reduction(reduction);
+            }
+            // After the reduction, so that a reader who sees this level has the reduction with it.
+            if let Some(level) = level {
+                monitor.record_input(level.max(f32::MIN_POSITIVE));
             }
             if let Some(peaks) = &mut self.peaks {
                 monitor.record_output(peaks[1].process(block));
@@ -627,6 +665,26 @@ impl BuiltIn {
                     low_cut_hz,
                 });
             }
+            Dsp::Gate(gate) => {
+                let [
+                    threshold_db,
+                    range_db,
+                    attack_ms,
+                    hold_ms,
+                    release_ms,
+                    low_cut_hz,
+                    high_cut_hz,
+                ] = std::array::from_fn(|i| self.values[i].current);
+                gate.set(GateSettings {
+                    threshold_db,
+                    range_db,
+                    attack_ms,
+                    hold_ms,
+                    release_ms,
+                    low_cut_hz,
+                    high_cut_hz,
+                });
+            }
             Dsp::Reverb(reverb) => {
                 let [
                     size_percent,
@@ -706,15 +764,32 @@ impl BuiltIn {
             }
             &heard[..block.len()]
         });
+        // What the detector hears, for the effects that can play it.
+        let mut key = [[0.; 2]; CONTROL_FRAMES];
+        let key = &mut key[..block.len()];
         match &mut self.dsp {
             Dsp::Equalizer(equalizer) => equalizer.process(block, &dry[..block.len()], side),
             Dsp::Compressor(compressor) => match side {
                 Some(side) => compressor.process_with_detector(block, side),
                 None => compressor.process(block),
             },
+            Dsp::Gate(gate) => {
+                key.copy_from_slice(side.unwrap_or(block));
+                if delayed {
+                    block.copy_from_slice(&dry[..block.len()]);
+                }
+                gate.process(block, key);
+            }
             Dsp::Limiter(limiter) => limiter.process(block),
             Dsp::Reverb(reverb) => reverb.process(block),
             Dsp::Echo(echo) => echo.process(block),
+        }
+        if matches!(self.dsp, Dsp::Gate(_)) && (self.listen.remaining != 0 || self.listen.wet != 0.)
+        {
+            for (frame, key) in block.iter_mut().zip(key) {
+                let share = self.listen.next();
+                *frame = [0, 1].map(|side| frame[side] + (key[side] - frame[side]) * share);
+            }
         }
         if self.gain != 1. {
             for sample in block.iter_mut().flatten() {
@@ -903,6 +978,24 @@ mod tests {
         play(&mut direct, 0, &mut impulse);
         assert!(impulse[0][0] > 1.);
         assert!(impulse[1..].iter().any(|p| p[0].abs() > 0.001));
+    }
+
+    #[test]
+    fn a_look_ahead_delays_a_gate_except_while_monitoring_directly() {
+        for (look_ahead, processing, expected) in [
+            (1., Processing::offline(RATE), 96),
+            (0., Processing::offline(RATE), 0),
+            (1., Processing::live(RATE, 128, true).direct(), 0),
+        ] {
+            let mut device = Device::with(BuiltInEffect::Gate);
+            let mut settings = device.insert.unit.own().to_vec();
+            settings[7].1 = look_ahead;
+            device.insert.unit = device.insert.unit.with_own(settings.into());
+            let mut budget = 1_024;
+            let gate =
+                BuiltIn::new(&device.insert, 0, 0, processing, &device.table, &mut budget).unwrap();
+            assert_eq!(gate.latency(), expected);
+        }
     }
 
     /// Plays `block` from `sample`, where the song position is the sample less the delay.

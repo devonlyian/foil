@@ -104,9 +104,11 @@ impl Sidechain {
 }
 
 impl EffectWindow {
+    /// `width` is the most room its label may take.
     pub(super) fn sidechain_menu(
         &self,
         id: &'static str,
+        width: f32,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let locale = Locale::get(cx);
@@ -125,7 +127,7 @@ impl EffectWindow {
                 .compact()
                 .h_6()
                 .px_2()
-                .child(div().max_w(unit(220.)).truncate().child(label.clone()))
+                .child(div().max_w(unit(width)).truncate().child(label.clone()))
                 .dropdown_caret(true)
                 .tab_stop(true)
                 .accessibility_label(label)

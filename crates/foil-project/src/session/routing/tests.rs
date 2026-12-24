@@ -735,12 +735,22 @@ fn groups_sit_before_returns_and_take_the_members_common_output() {
 }
 
 #[test]
-fn removing_a_group_moves_its_inputs_up() {
+fn removing_a_group_moves_its_inputs_up_and_leaves_sidechains_dangling() {
     let mut session = Session::empty();
-    let [a] = audio_tracks(&mut session);
+    let [a, b] = audio_tracks(&mut session);
     let inner = add_group(&mut session, "Inner", &[a]);
     let outer = add_group(&mut session, "Outer", &[inner]);
     let room = add_return(&mut session, Some(inner));
+    route(
+        &mut session,
+        RoutingOp::Insert {
+            channel: b,
+            index: 0,
+            unit: unit().with_sidechain(Some(inner)),
+        },
+    )
+    .unwrap();
+    let keyed = session.channel(b).unwrap().inserts()[0];
     route(
         &mut session,
         RoutingOp::Insert {
@@ -771,6 +781,10 @@ fn removing_a_group_moves_its_inputs_up() {
     assert!(session.envelope(Param::Gain(inner)).is_none());
     assert!(session.plugin_state(device).is_none());
     assert!(!session.muted(inner) && !session.solo(inner) && !session.bypassed(inner, device));
+    assert_eq!(
+        session.plugin_state(keyed).unwrap().sidechain(),
+        Some(inner)
+    );
     session.execute(Command::Undo).unwrap();
     assert!(grouped.matches(&session));
 }
@@ -801,6 +815,11 @@ fn routing_that_would_feed_back_is_refused_without_an_edit() {
         RoutingOp::Connect {
             source: inner,
             target: room,
+        },
+        RoutingOp::Insert {
+            channel: t,
+            index: 0,
+            unit: unit().with_sidechain(Some(outer)),
         },
     ] {
         assert_eq!(route(&mut session, op), Err(EditError::RoutingCycle));
@@ -890,4 +909,90 @@ fn solo_follows_the_output_path_and_never_silences_groups() {
     session.execute(Command::Solo(a)).unwrap();
     assert!(session.is_audible(a) && session.is_audible(inner) && session.is_audible(outer));
     assert!(!session.is_audible(b));
+}
+
+#[test]
+fn sidechain_edits_validate_the_source_and_survive_state_changes() {
+    let mut session = Session::empty();
+    let [a, b] = audio_tracks(&mut session);
+    let master = ChannelId::Master;
+    let insert = |session: &mut Session, channel, unit| {
+        let index = session.channel(channel).unwrap().inserts().len();
+        route(
+            session,
+            RoutingOp::Insert {
+                channel,
+                index,
+                unit,
+            },
+        )
+        .unwrap();
+        session.channel(channel).unwrap().inserts()[index]
+    };
+    let effect = insert(&mut session, a, unit());
+    let limiter = insert(&mut session, a, BuiltInEffect::Limiter.unit());
+    let compressor = insert(&mut session, master, BuiltInEffect::Compressor.unit());
+    let listen = |channel, device, source| RoutingOp::SetSidechain {
+        channel,
+        device,
+        source,
+    };
+    let heard = |session: &Session, device| session.plugin_state(device).unwrap().sidechain();
+
+    let gone = ChannelId::Track(99);
+    for op in [
+        listen(a, effect, Some(master)),
+        listen(a, effect, Some(a)),
+        listen(a, effect, Some(gone)),
+        listen(a, limiter, Some(b)),
+        RoutingOp::Insert {
+            channel: a,
+            index: 0,
+            unit: BuiltInEffect::Limiter.unit().with_sidechain(Some(b)),
+        },
+        RoutingOp::AddReturn {
+            source: Some(a),
+            unit: unit().with_sidechain(Some(master)),
+        },
+    ] {
+        assert_eq!(route(&mut session, op), Err(EditError::InvalidSidechain));
+    }
+
+    let structure = session.structure_revision();
+    route(&mut session, listen(a, effect, Some(b))).unwrap();
+    route(&mut session, listen(master, compressor, Some(a))).unwrap();
+    assert!(session.structure_revision() > structure);
+    let revision = session.revision();
+    route(&mut session, listen(a, effect, Some(b))).unwrap();
+    assert_eq!(session.revision(), revision);
+
+    route(
+        &mut session,
+        RoutingOp::State {
+            channel: a,
+            device: effect,
+            state: Arc::from([41]),
+            own: Arc::default(),
+            version: None,
+        },
+    )
+    .unwrap();
+    let threshold = BuiltInEffect::Compressor.parameter(0).unwrap();
+    session
+        .execute(Command::SetEffect {
+            device: compressor,
+            values: vec![(threshold, -12.)],
+        })
+        .unwrap();
+    assert_eq!(heard(&session, effect), Some(b));
+    assert_eq!(heard(&session, compressor), Some(a));
+
+    let room = add_return(&mut session, None);
+    route(&mut session, listen(a, effect, Some(room))).unwrap();
+    route(&mut session, RoutingOp::RemoveReturn(room)).unwrap();
+    let revision = session.revision();
+    route(&mut session, listen(a, effect, Some(room))).unwrap();
+    assert_eq!(session.revision(), revision);
+    route(&mut session, listen(a, effect, None)).unwrap();
+    assert_eq!(heard(&session, effect), None);
 }

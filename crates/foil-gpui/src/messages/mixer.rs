@@ -1,6 +1,6 @@
 use super::{
     Locale, Message, catalog,
-    clip_edit::{GROUP_LIMIT, INVALID_OUTPUT, ROUTING_CYCLE},
+    clip_edit::{GROUP_LIMIT, INVALID_OUTPUT, INVALID_SIDECHAIN, ROUTING_CYCLE},
     sentence,
 };
 
@@ -19,6 +19,9 @@ catalog! { "mixer":
     pub(crate) const TRACK = "Track", "트랙";
     pub(crate) const INPUT = "Input", "입력";
     pub(crate) const INSPECTOR_OUTPUT = "Output", "출력";
+    pub(crate) const SIDECHAIN = "Sidechain", "사이드체인";
+    pub(crate) const SIDECHAIN_NONE = "None", "없음";
+    pub(crate) const MISSING_SOURCE = "Missing source", "소스 없음";
     pub(crate) const MASTER = "Master", "마스터";
     pub(crate) const GROUP = "Group", "그룹";
     pub(crate) const NEW_GROUP = "New group…", "새 그룹…";
@@ -282,6 +285,7 @@ pub(crate) fn routing_error(locale: Locale, error: &foil_project::session::EditE
         GroupLimit(limit) => return sentence!(locale, GROUP_LIMIT, limit),
         RoutingCycle => ROUTING_CYCLE,
         InvalidOutput => INVALID_OUTPUT,
+        InvalidSidechain => INVALID_SIDECHAIN,
         InvalidSend => ROUTING_SEND,
         DuplicateSend => ROUTING_DUPLICATE_SEND,
         MissingSend => ROUTING_MISSING_SEND,

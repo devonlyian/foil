@@ -910,7 +910,7 @@ fn outputs_that_would_feed_back_together_become_one_conflict() {
 }
 
 #[test]
-fn keeping_both_copies_the_output() {
+fn keeping_both_copies_output_and_sidechain() {
     let (mut session, other) = competing_phrases(|session, track| {
         route(
             session,
@@ -919,12 +919,74 @@ fn keeping_both_copies_the_output() {
                 members: vec![track],
             },
         );
+        session.execute(Command::AddAudioTrack).unwrap();
+        let key = session.channels()[1].id();
+        route(
+            session,
+            RoutingOp::Insert {
+                channel: track,
+                index: 0,
+                unit: unit("Gate").with_sidechain(Some(key)),
+            },
+        );
     });
     let ready = keep_both(&session, other);
     apply(&mut session, merge(&ready));
 
-    let [old, new, group] = [0, 1, 2].map(|ix| &session.channels()[ix]);
+    let [old, new, key, group] = [0, 1, 2, 3].map(|ix| &session.channels()[ix]);
     assert!(group.id().is_group());
     assert_eq!(old.output(), group.id());
     assert_eq!(new.output(), group.id());
+    assert_ne!(old.inserts()[0], new.inserts()[0]);
+    let copied = session.plugin_state(new.inserts()[0]).unwrap();
+    assert_eq!(copied.sidechain(), Some(key.id()));
+}
+
+#[test]
+fn keeping_both_is_refused_when_the_copy_would_feed_back() {
+    let (mut session, other) = competing_phrases(|session, _| {
+        for name in ["K", "G", "H"] {
+            route(
+                session,
+                RoutingOp::AddGroup {
+                    name: name.into(),
+                    members: Vec::new(),
+                },
+            );
+        }
+    });
+    let [piano, k, g, h] = [0, 1, 2, 3].map(|ix| session.channels()[ix].id());
+    let play = |session: &mut Session, channel, output| {
+        route(session, RoutingOp::SetOutput { channel, output });
+    };
+    edit(&mut session, other, |session| {
+        play(session, piano, g);
+        route(
+            session,
+            RoutingOp::Insert {
+                channel: piano,
+                index: 0,
+                unit: unit("Duck").with_sidechain(Some(h)),
+            },
+        );
+    });
+    play(&mut session, g, h);
+    play(&mut session, piano, k);
+
+    let mut merging = plan(&session, other);
+    let output = Key::Channel(piano, ChannelProperty::Output);
+    let conflict = |plan: &MergePlan, of_output: bool| {
+        plan.conflicts()
+            .find(|(_, conflict)| conflict.rows().contains(&output) == of_output)
+            .unwrap()
+            .0
+    };
+    let ix = conflict(&merging, true);
+    merging.choose(ix, MergeChoice::Current).unwrap();
+    let clips = conflict(&merging, false);
+    merging.choose(clips, MergeChoice::Both).unwrap();
+    assert_eq!(
+        merging.conflict(clips).unwrap().both_blocked(),
+        Some(RestoreReason::RoutingCycle)
+    );
 }

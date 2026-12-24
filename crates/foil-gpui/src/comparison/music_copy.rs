@@ -203,6 +203,9 @@ catalog! { "changes":
     pub(super) const NEEDS_GROUP =
         "Routing needs the group “{track}”.",
         "‘{track}’ 그룹이 필요한 라우팅이 있습니다.";
+    pub(super) const NEEDS_SIDECHAIN =
+        "A sidechain needs the channel “{track}”.",
+        "사이드체인 소스인 ‘{track}’ 채널이 필요합니다.";
     pub(super) const WHOLE_INSERTS =
         "The inserts on “{track}” change together.",
         "‘{track}’의 인서트는 함께 바뀌어야 합니다.";
@@ -464,6 +467,10 @@ pub(super) fn needs_group(locale: Locale, track: &str) -> String {
     sentence!(locale, NEEDS_GROUP, track)
 }
 
+pub(super) fn needs_sidechain(locale: Locale, track: &str) -> String {
+    sentence!(locale, NEEDS_SIDECHAIN, track)
+}
+
 pub(super) fn whole_inserts(locale: Locale, track: &str) -> String {
     sentence!(locale, WHOLE_INSERTS, track)
 }
@@ -588,6 +595,7 @@ pub(super) fn property(key: MusicChangeKey) -> Message {
             ChannelProperty::InsertOrder(_) => INSERT_POSITION,
             ChannelProperty::InsertBypass(_) => messages::mixer::BYPASS,
             ChannelProperty::InsertState(_) => INSERT_SETTINGS,
+            ChannelProperty::Sidechain(_) => messages::mixer::SIDECHAIN,
             ChannelProperty::SendMode(_) => SEND_MODE,
             ChannelProperty::Output => messages::mixer::INSPECTOR_OUTPUT,
             ChannelProperty::Value(value) => param(value),
@@ -682,6 +690,18 @@ pub(super) fn value(
             ChannelId::Master => messages::mixer::MASTER.in_locale(locale).into(),
             _ => name.to_string(),
         },
+        MusicValue::Sidechain {
+            name,
+            source,
+            source_name,
+        } => {
+            let source = match (source, source_name) {
+                (_, Some(source_name)) => source_name.as_ref(),
+                (Some(_), None) => messages::mixer::MISSING_SOURCE.in_locale(locale),
+                (None, None) => messages::mixer::SIDECHAIN_NONE.in_locale(locale),
+            };
+            format!("{name}: {source}")
+        }
         MusicValue::Order(order) => (order + 1).to_string(),
         MusicValue::Inserts(inserts) => inserts.join(", "),
         MusicValue::InsertOrder { name, index } => format!("{name} · {}", index + 1),

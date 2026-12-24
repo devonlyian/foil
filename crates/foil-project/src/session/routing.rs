@@ -190,6 +190,7 @@ pub struct PluginState {
     name: Arc<str>,
     state: Arc<[u8]>,
     own: ParameterValues,
+    sidechain: Option<ChannelId>,
 }
 
 impl PluginState {
@@ -199,7 +200,13 @@ impl PluginState {
             name: name.into(),
             state,
             own: Arc::default(),
+            sidechain: None,
         }
+    }
+
+    /// The channel this effect listens to. It may name a channel the project no longer has.
+    pub fn with_sidechain(self, sidechain: Option<ChannelId>) -> Self {
+        Self { sidechain, ..self }
     }
 
     /// The values parameters have without their curves, when the settings were captured while the
@@ -226,6 +233,19 @@ impl PluginState {
 
     pub const fn own(&self) -> &ParameterValues {
         &self.own
+    }
+
+    pub const fn sidechain(&self) -> Option<ChannelId> {
+        self.sidechain
+    }
+
+    pub(super) fn set_sidechain(&mut self, sidechain: Option<ChannelId>) {
+        self.sidechain = sidechain;
+    }
+
+    /// Instruments and the limiter have no detector input.
+    fn takes_sidechain(&self) -> bool {
+        !self.key.is_instrument() && self.key.built_in() != Some(BuiltInEffect::Limiter)
     }
 
     /// The value of a built-in effect's parameter, without any curve.
@@ -260,6 +280,9 @@ impl PluginState {
     fn validate_common(&self) -> Result<(), EditError> {
         if !self.key.is_valid() || !versions::valid_name(self.name()) {
             return Err(EditError::InvalidPlugin);
+        }
+        if self.sidechain.is_some() && !self.takes_sidechain() {
+            return Err(EditError::InvalidSidechain);
         }
         match self.key.built_in() {
             // Projects store only the effect's id, so another name would not survive a reload.
@@ -398,6 +421,11 @@ pub enum RoutingOp {
         channel: ChannelId,
         output: ChannelId,
     },
+    SetSidechain {
+        channel: ChannelId,
+        device: DeviceId,
+        source: Option<ChannelId>,
+    },
 }
 
 #[derive(Clone)]
@@ -443,6 +471,7 @@ pub enum RoutingAction {
     RemoveGroup,
     RenameGroup,
     SetOutput,
+    SetSidechain,
 }
 
 impl From<&RoutingOp> for RoutingAction {
@@ -462,6 +491,7 @@ impl From<&RoutingOp> for RoutingAction {
             RoutingOp::RemoveGroup(_) => Self::RemoveGroup,
             RoutingOp::RenameGroup { .. } => Self::RenameGroup,
             RoutingOp::SetOutput { .. } => Self::SetOutput,
+            RoutingOp::SetSidechain { .. } => Self::SetSidechain,
         }
     }
 }
@@ -614,31 +644,56 @@ pub(super) struct RouteEdge {
 pub(super) enum RouteKind {
     Output,
     Send,
+    /// The effect `DeviceId` on the receiving channel listens to the sending one.
+    Sidechain(DeviceId),
 }
 
-fn route_edges(channels: &[Channel]) -> impl Iterator<Item = RouteEdge> {
-    channels
-        .iter()
-        .filter(|channel| channel.id != ChannelId::Master)
-        .flat_map(|channel| {
-            let from = channel.id;
+fn route_edges<'a>(
+    channels: &'a [Channel],
+    units: &'a BTreeMap<Uuid, PluginState>,
+) -> impl Iterator<Item = RouteEdge> + 'a {
+    channels.iter().flat_map(move |channel| {
+        let id = channel.id;
+        let played = (id != ChannelId::Master).then(|| {
             std::iter::once((channel.output, RouteKind::Output))
                 .chain(channel.sends.iter().map(|&(to, _)| (to, RouteKind::Send)))
-                .map(move |(to, kind)| RouteEdge { from, to, kind })
-        })
+                .map(move |(to, kind)| RouteEdge { from: id, to, kind })
+        });
+        let heard = channel.inserts.iter().filter_map(move |&device| {
+            let DeviceId::Plugin(unit) = device else {
+                return None;
+            };
+            let from = units.get(&unit)?.sidechain?;
+            let kind = RouteKind::Sidechain(device);
+            Some(RouteEdge { from, to: id, kind })
+        });
+        played.into_iter().flatten().chain(heard)
+    })
 }
 
-fn adjacency(channels: &[Channel]) -> BTreeMap<ChannelId, Vec<RouteEdge>> {
+/// The connections that leave each channel, among those with both ends in `channels`.
+fn adjacency(
+    channels: &[Channel],
+    units: &BTreeMap<Uuid, PluginState>,
+) -> BTreeMap<ChannelId, Vec<RouteEdge>> {
+    let known: BTreeSet<_> = channels.iter().map(Channel::id).collect();
     let mut next = BTreeMap::<_, Vec<_>>::new();
-    for edge in route_edges(channels) {
+    for edge in route_edges(channels, units)
+        .filter(|edge| known.contains(&edge.from) && known.contains(&edge.to))
+    {
         next.entry(edge.from).or_default().push(edge);
     }
     next
 }
 
 /// Whether audio leaving `from` arrives at `to`.
-fn reaches(channels: &[Channel], from: ChannelId, to: ChannelId) -> bool {
-    let next = adjacency(channels);
+fn reaches(
+    channels: &[Channel],
+    units: &BTreeMap<Uuid, PluginState>,
+    from: ChannelId,
+    to: ChannelId,
+) -> bool {
+    let next = adjacency(channels, units);
     let mut seen = BTreeSet::new();
     let mut pending = vec![from];
     while let Some(id) = pending.pop() {
@@ -653,7 +708,10 @@ fn reaches(channels: &[Channel], from: ChannelId, to: ChannelId) -> bool {
 }
 
 /// The connections of one loop that leads audio back to where it came from, if there is any.
-pub(super) fn route_cycle(channels: &[Channel]) -> Option<Vec<RouteEdge>> {
+pub(super) fn route_cycle(
+    channels: &[Channel],
+    units: &BTreeMap<Uuid, PluginState>,
+) -> Option<Vec<RouteEdge>> {
     // On success `path` holds the loop, and nothing else.
     fn visit(
         id: ChannelId,
@@ -678,7 +736,7 @@ pub(super) fn route_cycle(channels: &[Channel]) -> Option<Vec<RouteEdge>> {
         done.insert(id);
         false
     }
-    let next = adjacency(channels);
+    let next = adjacency(channels, units);
     let (mut done, mut path) = (BTreeSet::new(), Vec::new());
     channels
         .iter()
@@ -741,6 +799,18 @@ impl RoutingState {
         channel.add_send(target);
         Arc::make_mut(&mut self.mix).set_send(channel.id, target, 0., 0., SendMode::default());
     }
+
+    /// Checks that `holder` can listen to `source`: another channel that exists and is not
+    /// already fed by `holder`.
+    fn check_sidechain(&self, holder: ChannelId, source: ChannelId) -> Result<(), EditError> {
+        if source == ChannelId::Master || source == holder || self.channel_index(source).is_err() {
+            return Err(EditError::InvalidSidechain);
+        }
+        if reaches(&self.channels, &self.mix.units, holder, source) {
+            return Err(EditError::RoutingCycle);
+        }
+        Ok(())
+    }
 }
 
 impl Session {
@@ -758,7 +828,7 @@ impl Session {
 
     /// Whether audio can be connected from `from` to `to` without feeding back into itself.
     pub fn can_route(&self, from: ChannelId, to: ChannelId) -> bool {
-        from != to && !reaches(&self.channels, to, from)
+        from != to && !reaches(&self.channels, &self.mix.units, to, from)
     }
 
     pub(super) fn prepare_routing(
@@ -788,6 +858,9 @@ impl Session {
                     return Err(EditError::RoutingIndex);
                 }
                 unit.validate()?;
+                if let Some(source) = unit.sidechain {
+                    before.check_sidechain(channel, source)?;
+                }
                 (channel, Some(after.insert(channel_ix, index, unit)), None)
             }
             RoutingOp::Remove { channel, device } => {
@@ -940,9 +1013,14 @@ impl Session {
                 let mix = Arc::make_mut(&mut after.mix);
                 mix.values.insert(Param::Gain(id), 0.);
                 mix.values.insert(Param::Pan(id), 0.);
+                let sidechain = unit.sidechain;
                 let device = after.insert(index, 0, unit);
                 if let Some(source_ix) = source_ix {
                     after.connect(source_ix, id);
+                }
+                // The new return has to exist before anything can be checked against it.
+                if let Some(source) = sidechain {
+                    after.check_sidechain(id, source)?;
                 }
                 (id, Some(device), None)
             }
@@ -1107,6 +1185,30 @@ impl Session {
                 }
                 Arc::make_mut(&mut after.channels)[index].output = output;
                 (channel, None, Some(output))
+            }
+            RoutingOp::SetSidechain {
+                channel,
+                device,
+                source,
+            } => {
+                let channel_ix = after.channel_index(channel)?;
+                let (_, id) = after.device_index(channel_ix, device)?;
+                let current = &self.mix.units[&id];
+                if current.sidechain == source {
+                    return Ok(None);
+                }
+                if let Some(source) = source {
+                    if !current.takes_sidechain() {
+                        return Err(EditError::InvalidSidechain);
+                    }
+                    before.check_sidechain(channel, source)?;
+                }
+                Arc::make_mut(&mut after.mix)
+                    .units
+                    .get_mut(&id)
+                    .expect("registered plug-in")
+                    .set_sidechain(source);
+                (channel, Some(device), source)
             }
         };
         Ok(Some(RoutingDelta {

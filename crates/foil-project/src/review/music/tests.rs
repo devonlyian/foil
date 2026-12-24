@@ -784,10 +784,13 @@ fn music_compares_inactive_wav_and_midi_takes_without_timeline_clip_rows() {
 }
 
 #[test]
-fn music_output_changes_name_the_target_and_group_levels_reach_members() {
+fn music_output_and_sidechain_changes_are_rows_apart_from_insert_state() {
     let mut session = Session::empty();
-    session.execute(Command::AddAudioTrack).unwrap();
-    let track = session.channels()[0].id();
+    for _ in 0..2 {
+        session.execute(Command::AddAudioTrack).unwrap();
+    }
+    // `track` listens to the group, so only another track can play into it.
+    let [track, member] = [0, 1].map(|ix| session.channels()[ix].id());
     let route = |session: &mut Session, op| {
         session
             .execute(Command::Routing(RoutingEdit::new(session, op)))
@@ -800,22 +803,69 @@ fn music_output_changes_name_the_target_and_group_levels_reach_members() {
             members: Vec::new(),
         },
     );
-    let group = session.channels()[1].id();
+    let group = session.channels()[2].id();
+    let key = AuKey::new(
+        u32::from_be_bytes(*b"aufx"),
+        u32::from_be_bytes(*b"dely"),
+        u32::from_be_bytes(*b"appl"),
+    );
+    let unit = PluginState::new(
+        PluginKey::AudioUnit {
+            component: key,
+            version: 1,
+        },
+        "Duck",
+        Arc::from([1]),
+    );
+    route(
+        &mut session,
+        RoutingOp::Insert {
+            channel: track,
+            index: 0,
+            unit,
+        },
+    );
+    let device = session.channel(track).unwrap().inserts()[0];
     let before = session.song_snapshot();
     route(
         &mut session,
-        RoutingOp::SetOutput {
+        RoutingOp::SetSidechain {
             channel: track,
+            device,
+            source: Some(group),
+        },
+    );
+    let sidechain = |source, source_name: Option<&str>| MusicValue::Sidechain {
+        name: "Duck".into(),
+        source,
+        source_name: source_name.map(Arc::from),
+    };
+    let key = MusicChangeKey::Channel(track, ChannelProperty::Sidechain(device));
+    let changes = compare(&before, &session.song_snapshot());
+    let [row] = changes.as_slice() else {
+        panic!("only the sidechain changed: {changes:?}")
+    };
+    assert_eq!(row.key(), key);
+    assert_eq!(row.before().unwrap().value, sidechain(None, None));
+    assert_eq!(
+        row.after().unwrap().value,
+        sidechain(Some(group), Some("Drums"))
+    );
+
+    let listening = session.song_snapshot();
+    route(
+        &mut session,
+        RoutingOp::SetOutput {
+            channel: member,
             output: group,
         },
     );
     session
         .execute(Command::Set(Param::Gain(group), -6.))
         .unwrap();
-
-    let changes = compare(&before, &session.song_snapshot());
+    let changes = compare(&listening, &session.song_snapshot());
     let row = |key| changes.iter().find(|change| change.key() == key).unwrap();
-    let output = row(MusicChangeKey::Channel(track, ChannelProperty::Output));
+    let output = row(MusicChangeKey::Channel(member, ChannelProperty::Output));
     for (side, target, name) in [
         (output.before(), ChannelId::Master, "Master"),
         (output.after(), group, "Drums"),
@@ -828,5 +878,10 @@ fn music_output_changes_name_the_target_and_group_levels_reach_members() {
     }
     let level = ChannelProperty::Value(Param::Gain(group));
     let level = row(MusicChangeKey::Channel(group, level));
-    assert!(level.affected_tracks().any(|id| id == track));
+    assert!(level.affected_tracks().any(|id| id == member));
+
+    route(&mut session, RoutingOp::RemoveGroup(group));
+    let changes = compare(&before, &session.song_snapshot());
+    let row = changes.iter().find(|change| change.key() == key).unwrap();
+    assert_eq!(row.after().unwrap().value, sidechain(Some(group), None));
 }

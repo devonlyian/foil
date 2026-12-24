@@ -26,6 +26,16 @@ enum ChannelRef {
 }
 
 impl ChannelRef {
+    fn new(id: ChannelId) -> Self {
+        match id {
+            ChannelId::Track(id) => Self::Track(id),
+            ChannelId::Fx(id) => Self::Fx(id),
+            ChannelId::Group(id) => Self::Group(id),
+            ChannelId::Master => Self::Master,
+            _ => unreachable!("project channel ID"),
+        }
+    }
+
     fn id(self) -> ChannelId {
         match self {
             Self::Track(id) => ChannelId::Track(id),
@@ -94,6 +104,17 @@ enum InsertEntry {
     BuiltIn(BuiltInInsertEntry),
 }
 
+impl InsertEntry {
+    const fn sidechain(&self) -> Option<ChannelRef> {
+        match self {
+            Self::AudioUnit(entry) => entry.sidechain,
+            Self::Clap(entry) => entry.sidechain,
+            Self::Vst3(entry) => entry.sidechain,
+            Self::BuiltIn(entry) => entry.sidechain,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UnitInsertEntry {
@@ -108,6 +129,12 @@ struct UnitInsertEntry {
     bypassed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     own_values: Vec<(u64, f64)>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    sidechain: Option<ChannelRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -122,6 +149,12 @@ struct ClapInsertEntry {
     bypassed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     own_values: Vec<(u64, f64)>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    sidechain: Option<ChannelRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -136,6 +169,12 @@ struct Vst3InsertEntry {
     bypassed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     own_values: Vec<(u64, f64)>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    sidechain: Option<ChannelRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -148,6 +187,12 @@ struct BuiltInInsertEntry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     values: Vec<(u64, f32)>,
     bypassed: bool,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    sidechain: Option<ChannelRef>,
 }
 
 impl BuiltInInsertEntry {
@@ -172,6 +217,7 @@ impl BuiltInInsertEntry {
             built_in: effect.id().to_owned(),
             values,
             bypassed,
+            sidechain: unit.sidechain().map(ChannelRef::new),
         }
     }
 
@@ -350,6 +396,7 @@ impl FxWire {
                 let name = unit.name().to_owned();
                 let state_base64 = EncodedState::encode(unit.state());
                 let own_values = unit.own().to_vec();
+                let sidechain = unit.sidechain().map(ChannelRef::new);
                 wire.inserts.push(match unit.key() {
                     PluginKey::AudioUnit { component, version } => {
                         InsertEntry::AudioUnit(UnitInsertEntry {
@@ -363,6 +410,7 @@ impl FxWire {
                             state_base64,
                             bypassed,
                             own_values,
+                            sidechain,
                         })
                     }
                     PluginKey::Clap { id, version, .. } => InsertEntry::Clap(ClapInsertEntry {
@@ -374,6 +422,7 @@ impl FxWire {
                         state_base64,
                         bypassed,
                         own_values,
+                        sidechain,
                     }),
                     PluginKey::Vst3 { class, version, .. } => InsertEntry::Vst3(Vst3InsertEntry {
                         channel: reference,
@@ -384,6 +433,7 @@ impl FxWire {
                         state_base64,
                         bypassed,
                         own_values,
+                        sidechain,
                     }),
                     PluginKey::BuiltIn(_) => unreachable!("captured above"),
                 });
@@ -404,6 +454,7 @@ impl FxWire {
         !self.groups.is_empty()
             || !self.group_sends.is_empty()
             || self.returns.iter().any(|entry| entry.output.is_some())
+            || self.inserts.iter().any(|entry| entry.sidechain().is_some())
     }
 
     pub(super) fn has_clap(&self) -> bool {
@@ -512,6 +563,7 @@ impl FxWire {
             .collect();
         let mut inserts = HashMap::<ChannelId, Vec<DeviceId>>::new();
         for entry in self.inserts {
+            let sidechain = entry.sidechain().map(ChannelRef::id);
             let external = |key: PluginKey,
                             name: String,
                             state: EncodedState,
@@ -585,9 +637,13 @@ impl FxWire {
             if !indices.contains_key(&channel) || !add_id(ids, id) {
                 return Err(StorageError::Invalid(invalid));
             }
-            let unit = unit?;
+            let unit = unit?.with_sidechain(sidechain);
             unit.validate()
                 .map_err(|_| StorageError::Invalid(invalid))?;
+            // A source that is gone is kept; the effect hears silence.
+            if sidechain.is_some_and(|source| source == ChannelId::Master || source == channel) {
+                return Err(StorageError::Invalid("invalid sidechain"));
+            }
             mix.units.insert(id, unit);
             let device = DeviceId::Plugin(id);
             inserts.entry(channel).or_default().push(device);

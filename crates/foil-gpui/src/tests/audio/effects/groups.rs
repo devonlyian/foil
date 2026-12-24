@@ -1,5 +1,6 @@
 use super::*;
 use crate::{messages::mixer as m, tests::responsive::select_menu_item};
+use gpui_kit::Modifiers;
 
 /// Every channel's identity, name and output, in channel order.
 fn routing(cx: &mut TestAppContext, view: &Entity<FoilApp>) -> Vec<(ChannelId, String, ChannelId)> {
@@ -511,18 +512,43 @@ async fn returns_and_master_have_a_solo_button(cx: &mut TestAppContext) {
     };
     act(cx, h, |w, cx| {
         assert!(!on(w, "solo", room) && !on(w, "solo", ChannelId::Master));
-        assert!(label(w).ends_with(" · Solo · not silenced by solo"));
+        assert!(label(w).ends_with(" · Solo · Solo safe"));
         w.click(format!("mix-solo-{room:?}"), cx);
     });
     act(cx, h, |w, cx| {
         assert!(on(w, "solo", room) && on(w, "solo", ChannelId::Master));
-        assert!(label(w).ends_with(" · Solo"));
         assert!(!on(w, "solo", track) && !on(w, "mute", track));
         assert!(on(w, "mute", other));
         w.click("mix-solo-Master", cx);
         assert!(!view.read(cx).session.has_solo());
         w.click("mix-solo-Master", cx);
         assert_eq!(view.read(cx).session.soloed(), [track, other, room]);
+        w.click("mix-solo-Master", cx);
+    });
+
+    // Shift with a click or with Enter switches solo safe.
+    let safe = |cx: &App, id| view.read(cx).session.solo_safe(id);
+    let solo = SharedString::from(format!("mix-solo-{room:?}"));
+    act(cx, h, |w, cx| {
+        w.click_with_modifiers(solo.clone(), Modifiers::shift(), cx);
+        assert!(!safe(cx, room) && !view.read(cx).session.has_solo());
+    });
+    act(cx, h, |w, cx| {
+        assert!(label(w).ends_with(" · Solo"));
+        tab_to(w, cx, &format!("mix-solo-{track:?}"));
+        for key in ["shift-enter", "shift-space"] {
+            let before = safe(cx, track);
+            w.press(key, cx);
+            assert_ne!(safe(cx, track), before, "{key}");
+        }
+        assert!(!view.read(cx).session.has_solo());
+        for region in ["mix", "header"] {
+            let solo = format!("{region}-solo-{track:?}");
+            w.click_with_modifiers(solo, Modifiers::shift(), cx);
+        }
+        assert!(!safe(cx, track));
+        w.click_with_modifiers("mix-solo-Master", Modifiers::shift(), cx);
+        assert!(view.read(cx).session.has_solo());
     });
 }
 
@@ -574,7 +600,7 @@ async fn group_rows_follow_tracks(cx: &mut TestAppContext, system_tag: &'static 
         assert_on_screen(w, actions.clone());
         w.click(actions, cx);
         let menu = w.within("popup-menu");
-        for label in [track::MUTE, track::SOLO] {
+        for label in [track::MUTE, track::SOLO, track::SOLO_SAFE] {
             assert!(menu.try_find_by_label(label.text(cx)).is_some());
         }
         for label in [track::ARM, track::MONITOR] {

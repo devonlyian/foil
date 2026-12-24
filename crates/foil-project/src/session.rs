@@ -83,6 +83,11 @@ impl ChannelId {
         self.is_source() || self.is_group()
     }
 
+    /// Returns are solo safe until that is switched off, everything else once it is switched on.
+    const fn starts_solo_safe(self) -> bool {
+        !self.can_solo() && !matches!(self, Self::Master)
+    }
+
     pub const fn can_solo(self) -> bool {
         self.is_source() || self.is_group()
     }
@@ -564,12 +569,28 @@ struct Mix {
     values: BTreeMap<Param, f32>,
     muted: BTreeSet<ChannelId>,
     solo: BTreeSet<ChannelId>,
+    /// Where solo safe is not what [`ChannelId::starts_solo_safe`] says.
+    safe_switched: BTreeSet<ChannelId>,
     /// Opened by hand although a group they play through is muted.
     open: BTreeSet<ChannelId>,
     bypassed: BTreeSet<(ChannelId, DeviceId)>,
     eq: BTreeMap<ChangeId, Automation>,
     units: BTreeMap<Uuid, PluginState>,
     send_modes: BTreeMap<(ChannelId, ChannelId), SendMode>,
+}
+
+impl Mix {
+    fn solo_safe(&self, id: ChannelId) -> bool {
+        self.safe_switched.contains(&id) != id.starts_solo_safe()
+    }
+
+    fn set_solo_safe(&mut self, id: ChannelId, safe: bool) {
+        if safe == id.starts_solo_safe() {
+            self.safe_switched.remove(&id);
+        } else {
+            self.safe_switched.insert(id);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -811,6 +832,10 @@ impl Session {
     pub fn solo(&self, id: ChannelId) -> bool {
         self.mix.solo.contains(&id)
     }
+    /// Whether the channel stays open while others are soloed.
+    pub fn solo_safe(&self, id: ChannelId) -> bool {
+        self.mix.solo_safe(id)
+    }
     pub fn soloed(&self) -> Vec<ChannelId> {
         self.switched(&self.mix.solo).collect()
     }
@@ -847,6 +872,9 @@ impl Session {
             Switch::Mute(c) if self.channel(c).is_some() => Some(self.muted(c)),
             Switch::Solo(c) if c != ChannelId::Master && self.channel(c).is_some() => {
                 Some(self.solo(c))
+            }
+            Switch::SoloSafe(c) if c != ChannelId::Master && self.channel(c).is_some() => {
+                Some(self.solo_safe(c))
             }
             Switch::Open(c) if self.channel(c).is_some() => Some(self.mix.open.contains(&c)),
             Switch::Bypass(c, d) if self.channel(c).is_some_and(|c| c.inserts().contains(&d)) => {
@@ -1078,6 +1106,9 @@ pub enum Command {
     /// Presses S: solos a channel, or takes one that is heard in the solo out of it. On Master it
     /// solos all that is heard, or ends every solo.
     Solo(ChannelId),
+    /// Switches whether a channel stays open while others are soloed. A channel that becomes safe
+    /// leaves the solo it is in.
+    SoloSafe(ChannelId),
     ClearMute,
     ClearSolo,
     Bypass(ChannelId, DeviceId),
@@ -1263,12 +1294,12 @@ impl Session {
     }
 
     /// Whether mute or solo silences the channel, its sends included. A muted group silences
-    /// what plays into it, except for channels opened by hand and for returns while something is
-    /// soloed.
+    /// what plays into it, except for channels opened by hand and for solo safe ones while
+    /// something is soloed.
     pub fn silenced(&self, id: ChannelId) -> bool {
         self.source_gate(id).is_some()
             || !self.mix.open.contains(&id)
-                && (id.can_solo() || !self.has_solo())
+                && !(self.has_solo() && self.solo_safe(id))
                 && self.in_muted_group(id)
     }
 
@@ -1383,7 +1414,26 @@ impl Session {
             .solos_through(id)
             .map(|id| (Switch::Solo(id), false))
             .collect();
-        // A soloed group hands its solo to what else it lets be heard.
+        changes.extend(self.leave_soloed_groups(id));
+        changes
+    }
+
+    /// The switches that solo safe changes, with what they become.
+    fn press_solo_safe(&self, id: ChannelId) -> Vec<(Switch, bool)> {
+        let on = !self.solo_safe(id);
+        let mut changes = Vec::new();
+        if on && self.heard_in_solo(id) {
+            changes.extend(self.solo(id).then_some((Switch::Solo(id), false)));
+            changes.extend(self.leave_soloed_groups(id));
+        }
+        changes.push((Switch::SoloSafe(id), on));
+        changes
+    }
+
+    /// Takes the channel out of the groups that are soloed around it. Each hands its solo to what
+    /// else it lets be heard.
+    fn leave_soloed_groups(&self, id: ChannelId) -> Vec<(Switch, bool)> {
+        let mut changes = Vec::new();
         let soloed = output_groups(&self.channels, id)
             .filter(|&group| self.solo(group))
             .count();
@@ -1412,10 +1462,10 @@ impl Session {
         changes
     }
 
-    /// Solo opens the soloed channels, the groups they play through, every return and Master,
-    /// even if they are muted.
+    /// Solo opens the soloed channels, the groups they play through, everything solo safe and
+    /// Master, even if they are muted.
     fn opened_by_solo(&self, id: ChannelId) -> bool {
-        self.has_solo() && (!id.can_solo() || self.solos_through(id).next().is_some())
+        self.has_solo() && (self.solo_safe(id) || self.solos_through(id).next().is_some())
     }
 
     fn solos_through(&self, id: ChannelId) -> impl Iterator<Item = ChannelId> {
@@ -1528,6 +1578,14 @@ impl Session {
                 self.channel(channel).ok_or(EditError::Invalid)?;
                 let on = !self.heard_in_solo(channel);
                 match pressed(switch, on, self.press_solo(channel)) {
+                    Some(edit) => edit,
+                    None => return Ok(()),
+                }
+            }
+            SoloSafe(channel) => {
+                let switch = Switch::SoloSafe(channel);
+                let before = self.switch_state(switch).ok_or(EditError::Invalid)?;
+                match pressed(switch, !before, self.press_solo_safe(channel)) {
                     Some(edit) => edit,
                     None => return Ok(()),
                 }
@@ -1740,6 +1798,7 @@ impl Session {
             match switch {
                 Switch::Mute(c) => set(&mut mix.muted, c, on),
                 Switch::Solo(c) => set(&mut mix.solo, c, on),
+                Switch::SoloSafe(c) => mix.set_solo_safe(c, on),
                 Switch::Open(c) => set(&mut mix.open, c, on),
                 Switch::Bypass(c, d) => set(&mut mix.bypassed, (c, d), on),
             }

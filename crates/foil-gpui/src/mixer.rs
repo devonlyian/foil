@@ -1018,8 +1018,8 @@ impl FoilApp {
         };
         let proposed = self.comparison_parameter_mark(MusicChangeKey::Channel(id, property), cx);
         let lifted = !solo && !active && self.session.muted(id);
-        // A return stays open whatever is soloed.
-        let safe = solo && !active && !id.can_solo() && id != ChannelId::Master;
+        let can_be_safe = solo && id != ChannelId::Master;
+        let safe = can_be_safe && self.session.solo_safe(id);
         let mut desc = m::panel_title(channel.name(), name);
         if lifted {
             desc.push_str(" · ");
@@ -1033,6 +1033,20 @@ impl FoilApp {
             desc.push_str(" · ");
             desc.push_str(mark);
         }
+        let mut tooltip = desc.clone();
+        if can_be_safe {
+            tooltip.push_str(" · ");
+            tooltip.push_str(if safe {
+                track_copy::SOLO_SAFE_OFF_HINT.text(cx)
+            } else {
+                track_copy::SOLO_SAFE_ON_HINT.text(cx)
+            });
+        }
+        let fill = match (safe, active) {
+            (true, true) => fill.blend(colors.ok.opacity(0.3)),
+            (true, false) => colors.ok,
+            (false, _) => fill,
+        };
         let glyph: SharedString = match (proposed.is_some(), solo) {
             (true, true) => "SΔ",
             (true, false) => "MΔ",
@@ -1040,19 +1054,32 @@ impl FoilApp {
         }
         .into();
         button(SharedString::from(format!("{region}-{key}-{id:?}")), glyph)
-            .accessibility_label(desc.clone())
-            .tooltip(desc)
+            .accessibility_label(desc)
+            .tooltip(tooltip)
             .toggled(active)
-            .selected(active)
-            .when(active, |b| {
-                b.bg(fill).text_color(ink).font_weight(FontWeight::SEMIBOLD)
-            })
-            .when(safe, |b| b.bg(colors.ok).text_color(colors.on_signal))
+            // Only the selected state keeps its color under the pointer.
+            .selected(active || safe)
+            .when(active || safe, |b| b.bg(fill).text_color(ink))
+            .when(active, |b| b.font_weight(FontWeight::SEMIBOLD))
             .when(proposed.is_some(), |b| {
                 b.border_1().border_dashed().border_color(colors.ink)
             })
-            .on_click(cx.listener(move |app, _, window, cx| {
-                let command = if solo {
+            // A keyboard click never has modifiers.
+            .when(can_be_safe, |b| {
+                b.on_key_down(cx.listener(move |app, event: &KeyDownEvent, window, cx| {
+                    let stroke = &event.keystroke;
+                    if matches!(stroke.key.as_str(), "enter" | "space")
+                        && stroke.modifiers == Modifiers::shift()
+                    {
+                        cx.stop_propagation();
+                        app.execute(Command::SoloSafe(id), window, cx);
+                    }
+                }))
+            })
+            .on_click(cx.listener(move |app, event: &ClickEvent, window, cx| {
+                let command = if can_be_safe && event.modifiers().shift {
+                    Command::SoloSafe(id)
+                } else if solo {
                     Command::Solo(id)
                 } else {
                     Command::Mute(id)

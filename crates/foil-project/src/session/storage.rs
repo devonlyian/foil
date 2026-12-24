@@ -26,7 +26,7 @@ pub const EXTENSION: &str = "foil";
 pub const RECOVERY_EXTENSION: &str = "foil-recovery";
 pub const MEDIA_DIR: &str = "media";
 const FORMAT: &str = "foil-project";
-const FORMAT_VERSION: u32 = 14;
+const FORMAT_VERSION: u32 = 15;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const RECORDINGS_DIR: &str = "recordings";
@@ -299,6 +299,8 @@ struct TrackEntry {
     solo: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     open_in_muted_group: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    solo_safe: bool,
     #[serde(
         default,
         deserialize_with = "present",
@@ -1003,6 +1005,7 @@ impl SongSnapshot {
                     muted: self.muted(channel.id()),
                     solo: self.solo(channel.id()),
                     open_in_muted_group: self.opened_by_hand(channel.id()),
+                    solo_safe: self.solo_safe(channel.id()),
                     instrument: Some(InstrumentEntry::capture(self, channel)),
                     gain_automation: self.envelope(gain).map(EnvelopeEntry::capture),
                     pan_automation: self.envelope(pan).map(EnvelopeEntry::capture),
@@ -1368,6 +1371,7 @@ impl ProjectWire {
             if track.open_in_muted_group {
                 mix.open.insert(id);
             }
+            mix.set_solo_safe(id, track.solo_safe);
         }
         mix.restore_channel(
             ChannelId::Master,

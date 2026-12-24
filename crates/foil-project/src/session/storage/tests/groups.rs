@@ -133,6 +133,11 @@ fn song() -> (Session, [ChannelId; 2]) {
         session.execute(Command::Mute(open)).unwrap();
         assert!(!session.silenced(open));
     }
+    for switched in [key, band, room] {
+        let safe = session.solo_safe(switched);
+        session.execute(Command::SoloSafe(switched)).unwrap();
+        assert_ne!(session.solo_safe(switched), safe);
+    }
     session.execute(Command::Solo(echo)).unwrap();
     session.execute(Command::Solo(drums)).unwrap();
     assert!(session.solo(echo) && session.solo(drums));

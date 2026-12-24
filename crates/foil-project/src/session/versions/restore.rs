@@ -383,6 +383,7 @@ impl Merge<'_> {
                     copy_flag(&source.mix.open, &mut mix.open, id);
                 }
                 P::Solo => copy_flag(&source.mix.solo, &mut mix.solo, id),
+                P::SoloSafe => mix.set_solo_safe(id, source.mix.solo_safe(id)),
             }
         }
         place_channels(&mut channels, &source.channels, &placed);
@@ -1308,6 +1309,7 @@ fn copy_channel(from: &Mix, to: &mut Mix, channel: &Channel) {
     copy_flag(&from.muted, &mut to.muted, id);
     copy_flag(&from.open, &mut to.open, id);
     copy_flag(&from.solo, &mut to.solo, id);
+    copy_flag(&from.safe_switched, &mut to.safe_switched, id);
     for device in channel
         .inserts
         .iter()

@@ -40,6 +40,7 @@ pub enum ChannelProperty {
     Automation(Param),
     Mute,
     Solo,
+    SoloSafe,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -984,6 +985,11 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
             }
             out.property(key(P::Solo), solo, MusicValue::Toggle);
         }
+        out.property(
+            key(P::SoloSafe),
+            songs.map(|song| song.solo_safe(id)),
+            MusicValue::Toggle,
+        );
     });
 }
 

@@ -604,6 +604,7 @@ pub(super) fn property(key: MusicChangeKey) -> Message {
             ChannelProperty::Automation(_) => AUTOMATION,
             ChannelProperty::Mute => messages::timeline::MUTE,
             ChannelProperty::Solo => messages::timeline::SOLO,
+            ChannelProperty::SoloSafe => messages::timeline::SOLO_SAFE,
         },
         MusicChangeKey::Clip(_, property) => match property {
             ClipProperty::Presence => CLIP,

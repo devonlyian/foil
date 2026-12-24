@@ -29,7 +29,7 @@ Take every color from the active `Palette`. Add a role there instead of writing 
 - **Mute** is red, **solo** is yellow, **record arm** is red and **bypass** is amber. Each also has a letter, an icon or a label, because color alone is not enough.
 - M is lit on every channel that mute or solo silences, not only where it was pressed. If solo lifts a mute, M is unlit and its label says so.
 - S is lit on every channel that a solo lets be heard. While a return is soloed, a channel that is heard only through its sends lights neither M nor S.
-- S on a return is green while nothing is soloed, because solo does not silence returns.
+- S is green on a solo safe channel while nothing is soloed, and between green and yellow while something is. Its label says so.
 - **Meters** are green up to −12 dBFS, amber up to −3 dBFS and red above. Do not use these colors for proposals.
 - **Proposals** use a dashed outline, Δ and the proposed value.
 

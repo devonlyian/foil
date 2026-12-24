@@ -3580,6 +3580,7 @@ impl FoilApp {
         let id = channel.id();
         let muted = self.session.silenced(id);
         let solo = self.session.heard_in_solo(id);
+        let safe = self.session.solo_safe(id);
         let instrument = !self.session.is_demo() && channel.is_instrument();
         let focus = focus.clone();
         button(timeline_id("header-actions", id), "…")
@@ -3592,12 +3593,13 @@ impl FoilApp {
                     let labels = [
                         (m::MUTE.text(cx), muted, false),
                         (m::SOLO.text(cx), solo, false),
+                        (m::SOLO_SAFE.text(cx), safe, false),
                         (m::ARM.text(cx), arm.active, arm.disabled),
                         (m::MONITOR.text(cx), monitor.active, monitor.disabled),
                     ];
                     menu = menu.action_context(focus.clone());
                     // A group only mutes and solos.
-                    let commands = if id.is_group() { 2 } else { labels.len() };
+                    let commands = if id.is_group() { 3 } else { labels.len() };
                     for (index, (label, checked, disabled)) in
                         labels.into_iter().take(commands).enumerate()
                     {
@@ -3612,7 +3614,8 @@ impl FoilApp {
                                         app.update(cx, |app, cx| match index {
                                             0 => app.execute(Command::Mute(id), w, cx),
                                             1 => app.execute(Command::Solo(id), w, cx),
-                                            2 => app.toggle_track_arm(id, w, cx),
+                                            2 => app.execute(Command::SoloSafe(id), w, cx),
+                                            3 => app.toggle_track_arm(id, w, cx),
                                             _ => app.toggle_track_monitor(id, w, cx),
                                         })
                                         .ok();

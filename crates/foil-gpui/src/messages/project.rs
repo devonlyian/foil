@@ -71,6 +71,9 @@ catalog! { "project":
     pub(crate) const EXPORT_BLOCKS = "Finish or cancel the export first.", "내보내기를 완료하거나 취소하세요.";
     pub(crate) const EXPORT_EMPTY = "Add a clip before exporting.", "내보내려면 먼저 클립을 추가하세요.";
     pub(crate) const EXPORT_NO_STEMS = "Choose at least one channel.", "채널을 하나 이상 선택하세요.";
+    pub(crate) const EXPORT_SILENCED_STEMS =
+        "Solo silences the chosen channels. Choose one that is heard.",
+        "선택한 채널은 솔로 때문에 들리지 않습니다. 들리는 채널을 선택하세요.";
     pub(crate) const EXPORT_FOLDER = "Export here", "여기에 내보내기";
     const STEM_MUTED = "{name} (Muted)", "{name} (뮤트)";
     const DEPTH_PCM16 = "16-bit", "16비트";

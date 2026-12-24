@@ -190,7 +190,7 @@ impl FoilApp {
     /// Every channel the mix hears, without Master.
     fn active_channels(&self) -> BTreeSet<ChannelId> {
         let mut channels = self.all_channels();
-        channels.retain(|&id| id != ChannelId::Master && self.session.source_audible(id));
+        channels.retain(|&id| id != ChannelId::Master && !self.session.silenced(id));
         channels
     }
 
@@ -262,6 +262,7 @@ impl FoilApp {
                 dialog.error = Some(match error {
                     foil_audio::ExportError::Empty => m::EXPORT_EMPTY.into(),
                     foil_audio::ExportError::NoStems => m::EXPORT_NO_STEMS.into(),
+                    foil_audio::ExportError::SilencedStems => m::EXPORT_SILENCED_STEMS.into(),
                     error => notice!(m::export_error, error = error => detail),
                 });
                 cx.notify();
@@ -648,10 +649,10 @@ impl FoilApp {
             }))
             .children(master.into_iter().chain(others).map(|channel| {
                 let id = channel.id();
-                let label = if self.session.source_audible(id) {
-                    SharedString::from(channel.shared_name())
-                } else {
+                let label = if self.session.silenced(id) {
                     m::stem_muted(locale, channel.name()).into()
+                } else {
+                    SharedString::from(channel.shared_name())
                 };
                 Checkbox::new(format!("export-stem-{id:?}"))
                     .small()

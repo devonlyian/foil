@@ -1,7 +1,7 @@
 use foil_audio::{ExportDepth, ExportJob, ExportJournal, ExportRange, ExportSettings};
 use foil_dsp::wav::{SampleFormat, WavInfo, WavReader};
 use foil_project::{
-    session::{ImportBatch, Placement},
+    session::{ImportBatch, Placement, routing::RoutingOp},
     time::Time,
 };
 
@@ -500,6 +500,52 @@ async fn the_select_buttons_follow_studio_pro(cx: &mut TestAppContext) {
         assert_eq!(chosen(w, channels), [false, true, false]);
         assert!(w.try_find("export-error").is_none());
     });
+}
+
+#[gpui_kit::test]
+async fn solo_leaves_silenced_channels_out_of_the_stems(cx: &mut TestAppContext) {
+    let media = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    let [lead, pad] = lead_and_muted_pad(cx, h, &view, media.path()).await;
+    let bus = act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            app.execute(Command::Mute(pad), w, cx);
+            let operation = RoutingOp::AddGroup {
+                name: "Pads".into(),
+                members: vec![pad],
+            };
+            app.routing_edit(operation, w, cx);
+            app.execute(Command::Solo(lead), w, cx);
+            let mut ids = app.session.channels().iter().map(|channel| channel.id());
+            ids.find(|id| id.is_group()).unwrap()
+        })
+    });
+    open_stems(cx, h);
+    act(cx, h, |w, cx| {
+        assert_eq!(chosen(w, [lead, pad, bus]), [true, false, false]);
+        for (id, name) in [(lead, "Lead"), (pad, "Pad (Muted)"), (bus, "Pads (Muted)")] {
+            assert_eq!(w.find(checkbox(id)).label(), Some(name));
+        }
+        w.click(checkbox(lead), cx);
+    });
+    act(cx, h, |w, cx| w.click(checkbox(bus), cx));
+    act(cx, h, |w, cx| w.click("export-start", cx));
+    assert!(!cx.did_prompt_for_paths());
+    act(cx, h, |w, cx| {
+        assert_eq!(
+            label(w, "export-error"),
+            "Solo silences the chosen channels. Choose one that is heard."
+        );
+        w.click("export-select-all", cx);
+    });
+    act(cx, h, |w, cx| w.click("export-start", cx));
+    choose_folder(cx, dir.path());
+    wait_for_status(cx, h, &m::exported_stems(Locale::En, "Untitled Stems", 2)).await;
+    assert_eq!(
+        entries(&dir.path().join("Untitled Stems")),
+        ["Untitled - Lead.wav", "Untitled - Master.wav"]
+    );
 }
 
 #[gpui_kit::test]

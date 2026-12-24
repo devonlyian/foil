@@ -9,11 +9,11 @@ use foil_dsp::dynamics::{Compressor, CompressorSettings, Limiter, LimiterQuality
 use foil_dsp::equalizer::{
     BANDS, Band, CONTROL_FRAMES, DynamicEqualizer, Dynamics, LinearPhase, Placement, Shape,
 };
-use foil_dsp::spatial::{Reverb, ReverbSettings};
+use foil_dsp::spatial::{ECHO_LIMIT_SECONDS, Echo, EchoSettings, Reverb, ReverbSettings};
 use foil_project::{
     session::{
         DeviceId,
-        effects::{BuiltInEffect, EffectParameter, Scale},
+        effects::{BuiltInEffect, EffectParameter, LONGEST_DELAY_SECONDS, Scale, delay_seconds},
     },
     time::MIDI_PPQ,
 };
@@ -27,6 +27,8 @@ const BAND_ITEMS: usize = 11;
 /// The bit of [`BuiltIn::dirty`] for the output gain. The bits below it are the bands.
 const GAIN: u32 = 1 << BANDS;
 const ALL_DIRTY: u32 = GAIN | (GAIN - 1);
+// The time the project allows is the time the DSP can keep.
+const _: () = assert!(LONGEST_DELAY_SECONDS == ECHO_LIMIT_SECONDS);
 
 struct Value {
     parameter: EffectParameter,
@@ -214,6 +216,7 @@ enum Dsp {
     Compressor(Compressor),
     Limiter(Box<LimiterPair>),
     Reverb(Box<Reverb>),
+    Echo(Box<Echo>),
 }
 
 impl Dsp {
@@ -223,6 +226,7 @@ impl Dsp {
             Self::Compressor(compressor) => compressor.reset(),
             Self::Limiter(limiter) => limiter.reset(),
             Self::Reverb(reverb) => reverb.reset(),
+            Self::Echo(echo) => echo.reset(),
         }
     }
 }
@@ -265,6 +269,8 @@ pub(crate) struct BuiltIn {
     peaks: Option<Box<[TruePeak; 2]>>,
     /// The linear output gain.
     gain: f32,
+    /// The tempo a delay was last set for.
+    bpm: u16,
     /// The parts of the DSP whose values changed.
     dirty: u32,
     /// Nothing has played since the start or a reset, so there is nothing to ramp from.
@@ -320,11 +326,12 @@ impl BuiltIn {
                 values[3].current,
             ))),
             BuiltInEffect::Reverb => Dsp::Reverb(Box::new(Reverb::new(processing.rate_hz))),
+            BuiltInEffect::Delay => Dsp::Echo(Box::new(Echo::new(processing.rate_hz))),
         };
         let latency = match &dsp {
             Dsp::Limiter(limiter) => limiter.latency(),
             Dsp::Equalizer(eq) => eq.linear.as_ref().map_or(0, LinearPhase::latency),
-            Dsp::Compressor(_) | Dsp::Reverb(_) => 0,
+            Dsp::Compressor(_) | Dsp::Reverb(_) | Dsp::Echo(_) => 0,
         };
         let wet = if insert.bypassed { 0. } else { 1. };
         let (revision, curves) = table.read();
@@ -352,6 +359,7 @@ impl BuiltIn {
             peaks: (effect == BuiltInEffect::Limiter && processing.feeds_monitors())
                 .then(Box::default),
             gain: 1.,
+            bpm: 0,
             dirty: ALL_DIRTY,
             fresh: true,
             ramp_frames: ((processing.rate_hz + 100) / 200).max(1),
@@ -463,7 +471,7 @@ impl BuiltIn {
         let reduction = match &mut self.dsp {
             Dsp::Compressor(compressor) => compressor.take_reduction_db(),
             Dsp::Limiter(limiter) => limiter.take_reduction_db(),
-            Dsp::Equalizer(_) | Dsp::Reverb(_) => 0.,
+            Dsp::Equalizer(_) | Dsp::Reverb(_) | Dsp::Echo(_) => 0.,
         };
         if let Some(monitor) = monitor {
             if let Dsp::Equalizer(eq) = &self.dsp {
@@ -529,6 +537,10 @@ impl BuiltIn {
         if fresh {
             self.blend.snap();
             self.dirty = ALL_DIRTY;
+        }
+        if matches!(self.dsp, Dsp::Echo(_)) && self.bpm != clock.bpm {
+            self.bpm = clock.bpm;
+            self.dirty |= GAIN;
         }
         let entry = self.entry.map(|entry| &self.curves[entry]);
         let before = self.latency_before as u64;
@@ -637,6 +649,25 @@ impl BuiltIn {
                     mix_percent,
                 });
             }
+            Dsp::Echo(echo) => {
+                let [
+                    note,
+                    time_ms,
+                    feedback_percent,
+                    mode,
+                    low_cut_hz,
+                    high_cut_hz,
+                    mix_percent,
+                ] = std::array::from_fn(|i| self.values[i].current);
+                echo.set(EchoSettings {
+                    seconds: delay_seconds(note, time_ms, self.bpm),
+                    feedback_percent,
+                    ping_pong: mode == 1.,
+                    low_cut_hz,
+                    high_cut_hz,
+                    mix_percent,
+                });
+            }
             Dsp::Equalizer(equalizer) => {
                 if dirty & GAIN != 0 {
                     self.gain = 10_f32.powf(self.values[0].current / 20.);
@@ -683,6 +714,7 @@ impl BuiltIn {
             },
             Dsp::Limiter(limiter) => limiter.process(block),
             Dsp::Reverb(reverb) => reverb.process(block),
+            Dsp::Echo(echo) => echo.process(block),
         }
         if self.gain != 1. {
             for sample in block.iter_mut().flatten() {
@@ -765,7 +797,7 @@ mod tests {
     /// At this tempo and rate one pulse is 25 frames.
     const BPM: u16 = 120;
 
-    /// An EQ on a track, with its parameters' values as the engine shares them.
+    /// An effect on a track, with its parameters' values as the engine shares them.
     struct Device {
         session: Session,
         insert: Insert,
@@ -775,10 +807,14 @@ mod tests {
 
     impl Device {
         fn new() -> Self {
+            Self::with(BuiltInEffect::Equalizer)
+        }
+
+        fn with(effect: BuiltInEffect) -> Self {
             let mut session = Session::empty();
             session.execute(Command::AddAudioTrack).unwrap();
             let channel = session.channels()[0].id();
-            let unit = BuiltInEffect::Equalizer.unit();
+            let unit = effect.unit();
             let op = RoutingOp::Insert {
                 channel,
                 index: 0,
@@ -871,11 +907,15 @@ mod tests {
 
     /// Plays `block` from `sample`, where the song position is the sample less the delay.
     fn play(effect: &mut BuiltIn, sample: u64, block: &mut [[f32; 2]]) {
+        play_at(effect, BPM, sample, block);
+    }
+
+    fn play_at(effect: &mut BuiltIn, bpm: u16, sample: u64, block: &mut [[f32; 2]]) {
         let clock = TransportClock {
             sample,
             timeline: sample,
             rate_hz: RATE,
-            bpm: BPM,
+            bpm,
             moving: true,
             recording: false,
             cycle: None,
@@ -961,6 +1001,26 @@ mod tests {
         for offset in [0, 640, 1280, 2560] {
             let db = 12. * (offset as f32 / 2500.).min(1.);
             assert!((block[start + offset][0] - 0.25 * gain(db)).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn a_delay_follows_a_tempo_change_while_it_plays() {
+        let device = Device::with(BuiltInEffect::Delay);
+        let mut effect = device.effect(0);
+        let mut sample = 0;
+        // A quarter note at each tempo.
+        for (bpm, frames) in [(120, 24_000), (60, 48_000)] {
+            // Long enough for the new time to fade in and the last repeats to go.
+            let mut silence = vec![[0.; 2]; 20 * RATE as usize];
+            play_at(&mut effect, bpm, sample, &mut silence);
+            sample += silence.len() as u64;
+            let mut block = vec![[0.; 2]; frames + 32];
+            block[0] = [1.; 2];
+            play_at(&mut effect, bpm, sample, &mut block);
+            sample += block.len() as u64;
+            let first = block.iter().position(|frame| frame[0].abs() > 0.1);
+            assert_eq!(first, Some(frames), "{bpm} BPM");
         }
     }
 

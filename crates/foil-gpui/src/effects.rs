@@ -10,12 +10,19 @@ mod spectrum;
 
 use crate::{
     arrange::{Dismiss, FoilApp, PlayPause, RedoEdit, UndoEdit, button},
-    messages::{Locale, Notice, effects, mixer as m},
-    theme::{self, palette},
+    messages::{Locale, Message, Notice, effects, mixer as m},
+    theme::{self, palette, unit},
 };
-use foil_project::session::{Channel, ChannelId, Command, DeviceId, effects::BuiltInEffect};
+use foil_project::session::{
+    Channel, ChannelId, Command, DeviceId, Param,
+    effects::{BuiltInEffect, EffectParameter},
+};
 use gpui_kit::{
-    component::{Selectable as _, button::Button},
+    component::{
+        Selectable as _, Sizable as _,
+        button::Button,
+        menu::{DropdownMenu as _, PopupMenuItem},
+    },
     prelude::*,
     *,
 };
@@ -213,6 +220,70 @@ impl EffectWindow {
         )
     }
 
+    fn set_parameter(
+        &mut self,
+        parameter: EffectParameter,
+        value: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let DeviceId::Plugin(device) = self.device else {
+            return;
+        };
+        let command = Command::Set(Param::Effect { device, parameter }, value);
+        self.app
+            .update(cx, |app, cx| app.execute(command, window, cx))
+            .ok();
+    }
+
+    /// A menu of `options`, which name the values of a stepped `parameter` from 0 up.
+    fn choice_menu(
+        id: &'static str,
+        title: Message,
+        parameter: EffectParameter,
+        options: &'static [Message],
+        value: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let locale = Locale::get(cx);
+        let selected = value as usize;
+        let label = options.get(selected)?.in_locale(locale);
+        let view = cx.weak_entity();
+        Some(
+            Button::new(id)
+                .outline()
+                .xsmall()
+                .compact()
+                .h_6()
+                .px_2()
+                .label(label)
+                .dropdown_caret(true)
+                .tab_stop(true)
+                .accessibility_label(effects::choice(locale, title.in_locale(locale), label))
+                .tooltip(title.in_locale(locale))
+                .dropdown_menu(move |menu, window, _| {
+                    // The smallest windows are shorter than the longest menu.
+                    let room =
+                        window.viewport_size().height - unit(56.).to_pixels(window.rem_size());
+                    let mut menu = menu.scrollable(true).max_h(room);
+                    for (index, option) in options.iter().enumerate() {
+                        let view = view.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(option.in_locale(locale))
+                                .checked(index == selected)
+                                .on_click(move |_, window, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.set_parameter(parameter, index as f32, window, cx);
+                                    })
+                                    .ok();
+                                }),
+                        );
+                    }
+                    menu
+                }),
+        )
+    }
+
     fn history(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_graph(cx);
         self.app
@@ -254,7 +325,7 @@ impl Render for EffectWindow {
         let content = match self.effect {
             BuiltInEffect::Equalizer => self.equalizer(window, cx),
             BuiltInEffect::Compressor | BuiltInEffect::Limiter => self.dynamics(cx),
-            BuiltInEffect::Reverb => self.spatial(cx),
+            BuiltInEffect::Reverb | BuiltInEffect::Delay => self.spatial(cx),
         };
         let overlay = self
             .app
@@ -360,7 +431,7 @@ impl FoilApp {
                             || dynamic
                     }
                     BuiltInEffect::Compressor | BuiltInEffect::Limiter => true,
-                    BuiltInEffect::Reverb => false,
+                    BuiltInEffect::Reverb | BuiltInEffect::Delay => false,
                 };
                 // Fails while the graph lacks the effect; the next tick asks again.
                 let monitor = engine
@@ -381,7 +452,7 @@ impl FoilApp {
                     BuiltInEffect::Compressor | BuiltInEffect::Limiter => {
                         view.update_dynamics(monitor, playing, now, cx);
                     }
-                    BuiltInEffect::Reverb => {}
+                    BuiltInEffect::Reverb | BuiltInEffect::Delay => {}
                 }
             });
         }
@@ -529,7 +600,7 @@ fn open(app: Entity<FoilApp>, device: DeviceId, cx: &mut App) {
             let fixed = size(px(DYNAMICS_WIDTH), px(LIMITER_HEIGHT));
             (fixed, fixed)
         }
-        BuiltInEffect::Reverb => {
+        BuiltInEffect::Reverb | BuiltInEffect::Delay => {
             let fixed = size(px(DYNAMICS_WIDTH), px(SPATIAL_HEIGHT));
             (fixed, fixed)
         }
@@ -566,7 +637,7 @@ fn open(app: Entity<FoilApp>, device: DeviceId, cx: &mut App) {
                     BuiltInEffect::Compressor | BuiltInEffect::Limiter => {
                         view.read(cx).dynamics.falling()
                     }
-                    BuiltInEffect::Reverb => Rc::default(),
+                    BuiltInEffect::Reverb | BuiltInEffect::Delay => Rc::default(),
                 },
             });
             // The device can have left while the window was being made.

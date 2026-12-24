@@ -4,7 +4,7 @@ use super::{EffectWindow, graph::GraphState, spectrum::SpectrumMode};
 use crate::{
     adjustment::Site,
     arrange::{FoilApp, button, column, row},
-    messages::{Locale, Message, effects as m, mixer},
+    messages::{Locale, effects as m, mixer},
     theme::{MONO, palette, unit},
 };
 use foil_audio::EffectMonitor;
@@ -491,30 +491,26 @@ impl EffectWindow {
                     this.set_band_value(band, STATE, state, window, cx);
                 })),
             )
-            .children(Self::eq_choice(
-                "eq-shape",
-                m::SHAPE,
-                band,
-                SHAPE,
-                &m::SHAPES,
-                shape,
-                cx,
-            ))
+            .children(band_parameter(band, SHAPE).and_then(|parameter| {
+                Self::choice_menu("eq-shape", m::SHAPE, parameter, &m::SHAPES, shape, cx)
+            }))
             .children(
-                cut.then(|| {
-                    Self::eq_choice("eq-slope", m::SLOPE, band, SLOPE, &m::SLOPES, slope, cx)
-                })
-                .flatten(),
+                band_parameter(band, SLOPE)
+                    .filter(|_| cut)
+                    .and_then(|parameter| {
+                        Self::choice_menu("eq-slope", m::SLOPE, parameter, &m::SLOPES, slope, cx)
+                    }),
             )
-            .children(Self::eq_choice(
-                "eq-placement",
-                m::PLACEMENT,
-                band,
-                PLACEMENT,
-                &m::PLACEMENTS,
-                placement,
-                cx,
-            ))
+            .children(band_parameter(band, PLACEMENT).and_then(|parameter| {
+                Self::choice_menu(
+                    "eq-placement",
+                    m::PLACEMENT,
+                    parameter,
+                    &m::PLACEMENTS,
+                    placement,
+                    cx,
+                )
+            }))
             .child(div().flex_1())
             .child(
                 button("eq-delete-band", m::DELETE_BAND.in_locale(locale))
@@ -550,50 +546,6 @@ impl EffectWindow {
         )
     }
 
-    fn eq_choice(
-        id: &'static str,
-        title: Message,
-        band: usize,
-        item: u32,
-        options: &'static [Message],
-        value: f32,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
-        let locale = Locale::get(cx);
-        let selected = value as usize;
-        let label = options.get(selected)?.in_locale(locale);
-        let view = cx.weak_entity();
-        Some(
-            Button::new(id)
-                .outline()
-                .xsmall()
-                .compact()
-                .h_6()
-                .px_2()
-                .label(label)
-                .dropdown_caret(true)
-                .tab_stop(true)
-                .accessibility_label(m::choice(locale, title.in_locale(locale), label))
-                .tooltip(title.in_locale(locale))
-                .dropdown_menu(move |mut menu, _, _| {
-                    for (index, option) in options.iter().enumerate() {
-                        let view = view.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(option.in_locale(locale))
-                                .checked(index == selected)
-                                .on_click(move |_, window, cx| {
-                                    view.update(cx, |this, cx| {
-                                        this.set_band_value(band, item, index as f32, window, cx);
-                                    })
-                                    .ok();
-                                }),
-                        );
-                    }
-                    menu
-                }),
-        )
-    }
-
     fn eq_execute(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         self.app
             .update(cx, |app, cx| app.execute(command, window, cx))
@@ -608,15 +560,9 @@ impl EffectWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (DeviceId::Plugin(device), Some(parameter)) = (self.device, band_parameter(band, item))
-        else {
-            return;
-        };
-        self.eq_execute(
-            Command::Set(Param::Effect { device, parameter }, value),
-            window,
-            cx,
-        );
+        if let Some(parameter) = band_parameter(band, item) {
+            self.set_parameter(parameter, value, window, cx);
+        }
     }
 
     /// Adds a band in the lowest free slot and selects it. Its frequency picks the shape: a low

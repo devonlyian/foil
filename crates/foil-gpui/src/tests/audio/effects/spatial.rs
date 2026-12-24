@@ -7,6 +7,13 @@ const BYPASS: &str = "spatial-bypass";
 const REVERB: std::ops::Range<u64> = 0..8;
 const DECAY: u64 = 1;
 const REVERB_MIX: u64 = 7;
+/// The addresses of the delay's parameters that have a slider while it follows the tempo.
+const DELAY: [u64; 4] = [2, 4, 5, 6];
+const NOTE: u64 = 0;
+const TIME: u64 = 1;
+const MODE: u64 = 3;
+const DELAY_MIX: u64 = 6;
+const SYNCED: &str = "delay-time";
 
 fn speak(cx: &mut TestAppContext, system_tag: &'static str) {
     cx.update(|cx| {
@@ -101,4 +108,107 @@ async fn starts_with_the_mix_of_its_place(
 #[gpui_kit::test]
 async fn a_reverb_starts_with_the_mix_of_its_place(cx: &mut TestAppContext) {
     starts_with_the_mix_of_its_place(cx, BuiltInEffect::Reverb, REVERB_MIX).await;
+}
+
+#[gpui_kit::test]
+async fn a_delay_starts_with_the_mix_of_its_place(cx: &mut TestAppContext) {
+    starts_with_the_mix_of_its_place(cx, BuiltInEffect::Delay, DELAY_MIX).await;
+}
+
+/// Picks a note with the keyboard: the menu is longer than the window.
+fn pick_note(cx: &mut TestAppContext, editor: AnyWindowHandle, note: usize) {
+    drive(cx, editor, |w, cx| w.click("delay-note", cx));
+    drive(cx, editor, |w, cx| {
+        for _ in 0..=note {
+            w.press("down", cx);
+        }
+        w.press("enter", cx);
+    });
+}
+
+async fn the_delay_window_follows_the_tempo_or_its_own_time(
+    cx: &mut TestAppContext,
+    system_tag: &'static str,
+    named: [&str; 2],
+) {
+    speak(cx, system_tag);
+    let (h, view) = unavailable_audio(cx).await;
+    let track = add_track(cx, h, &view);
+    let (device, uuid) = add_effect(cx, h, &view, track, BuiltInEffect::Delay);
+    let editor = open_editor(cx, h, &view, track, device);
+    let edits = history_len(cx, &view);
+    let value = |cx: &mut TestAppContext, address| {
+        cx.update(|cx| inserted_value(view.read(cx), track, BuiltInEffect::Delay, address))
+    };
+    let controls = [
+        BYPASS,
+        "delay-note",
+        "delay-mode-stereo",
+        "delay-mode-ping-pong",
+    ];
+    let synced = |w: &Window| w.try_find(SYNCED).map(|e| e.value().unwrap().to_owned());
+
+    let place = act(cx, editor, |w, _| {
+        assert_eq!(w.viewport_size(), gpui_kit::size(px(480.), px(200.)));
+        for id in controls {
+            assert_on_screen(w, id);
+        }
+        for address in DELAY {
+            assert_on_screen(w, slider(uuid, address));
+            assert_on_screen(w, readout(uuid, address));
+        }
+        assert_on_screen(w, SYNCED);
+        assert_eq!(synced(w).as_deref(), Some("500 ms"));
+        assert!(w.try_find(slider(uuid, TIME)).is_none());
+        assert_eq!(w.find("delay-note").label(), Some(named[0]));
+        w.find(slider(uuid, DELAY[0])).bounds().top()
+    });
+
+    pick_note(cx, editor, 8);
+    assert_eq!(value(cx, NOTE), 8.);
+    act(cx, editor, |w, _| {
+        assert_eq!(synced(w).as_deref(), Some("375 ms"));
+    });
+    drive(cx, editor, |w, cx| w.press(UNDO, cx));
+
+    pick_note(cx, editor, 0);
+    assert_eq!(value(cx, NOTE), 0.);
+    act(cx, editor, |w, _| {
+        assert_eq!(w.find("delay-note").label(), Some(named[1]));
+        assert_eq!(synced(w), None);
+        assert_on_screen(w, slider(uuid, TIME));
+        assert_on_screen(w, readout(uuid, TIME));
+        assert_eq!(w.find(slider(uuid, DELAY[0])).bounds().top(), place);
+    });
+    drive(cx, editor, |w, cx| w.press(UNDO, cx));
+    act(cx, editor, |w, _| {
+        assert_eq!(synced(w).as_deref(), Some("500 ms"));
+    });
+
+    drive(cx, editor, |w, cx| w.click("delay-mode-ping-pong", cx));
+    assert_eq!(value(cx, MODE), 1.);
+    assert_eq!(history_len(cx, &view), edits + 1);
+    drive(cx, editor, |w, cx| w.press(UNDO, cx));
+    assert_eq!(value(cx, MODE), 0.);
+
+    // The time shown follows the song's tempo.
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| app.execute(Command::SetTempo(60), w, cx));
+    });
+    cx.run_until_parked();
+    act(cx, editor, |w, _| {
+        assert_eq!(synced(w).as_deref(), Some("1000 ms"));
+    });
+}
+
+#[gpui_kit::test]
+async fn the_delay_window_follows_the_tempo_or_its_own_time_in_english(cx: &mut TestAppContext) {
+    the_delay_window_follows_the_tempo_or_its_own_time(cx, "en-US", ["Note: 1/4", "Note: Free"])
+        .await;
+}
+
+#[gpui_kit::test]
+async fn the_delay_window_follows_the_tempo_or_its_own_time_in_korean(cx: &mut TestAppContext) {
+    the_delay_window_follows_the_tempo_or_its_own_time(cx, "ko-KR", ["음표: 1/4", "음표: 자유"])
+        .await;
 }

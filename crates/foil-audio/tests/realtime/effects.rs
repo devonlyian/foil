@@ -1595,3 +1595,30 @@ fn a_reverb_return_plays_like_its_export() {
         .map(|(address, value)| (BuiltInEffect::Reverb.parameter(address).unwrap(), value));
     assert_edits_do_not_interrupt(&mut session, bus, reverb, &values);
 }
+
+#[test]
+fn a_delay_return_plays_like_its_export() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+    let (mut session, bus, delay) = kick_through_return(directory, BuiltInEffect::Delay);
+    let change = |address, value| (BuiltInEffect::Delay.parameter(address).unwrap(), value);
+    let ping_pong = Command::SetEffect {
+        device: delay,
+        values: vec![change(3, 1.)],
+    };
+    session.execute(ping_pong).unwrap();
+    let (exported, _) = assert_live_matches_export(&session, &directory.join("export.wav"), 0);
+    // The source is the same on both sides, so what differs between them is the delay.
+    assert!(
+        exported
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|[left, right]| (left - right).abs() > 0.01)
+    );
+
+    // Note, time, feedback, mode and mix.
+    let values = [(0, 8.), (0, 0.), (1, 120.), (2, 80.), (3, 0.), (6, 60.)]
+        .map(|(address, value)| change(address, value));
+    assert_edits_do_not_interrupt(&mut session, bus, delay, &values);
+}

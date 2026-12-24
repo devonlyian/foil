@@ -93,6 +93,26 @@ catalog! { "equalizer":
     pub(crate) const PRE_DELAY = "Pre-delay", "프리딜레이";
     pub(crate) const DAMPING = "Damping", "댐핑";
     pub(crate) const WIDTH = "Width", "폭";
+    pub(crate) const NOTE = "Note", "음표";
+    pub(crate) const TIME = "Time", "시간";
+    pub(crate) const FEEDBACK = "Feedback", "피드백";
+    pub(crate) const MODE = "Mode", "방식";
+    pub(crate) const PING_PONG = "Ping-pong", "핑퐁";
+    pub(crate) const NOTE_FREE = "Free", "자유";
+    pub(crate) const NOTE_32 = "1/32", "1/32";
+    pub(crate) const NOTE_16T = "1/16T", "1/16T";
+    pub(crate) const NOTE_16 = "1/16", "1/16";
+    pub(crate) const NOTE_8T = "1/8T", "1/8T";
+    pub(crate) const NOTE_16D = "1/16D", "1/16D";
+    pub(crate) const NOTE_8 = "1/8", "1/8";
+    pub(crate) const NOTE_4T = "1/4T", "1/4T";
+    pub(crate) const NOTE_8D = "1/8D", "1/8D";
+    pub(crate) const NOTE_4 = "1/4", "1/4";
+    pub(crate) const NOTE_2T = "1/2T", "1/2T";
+    pub(crate) const NOTE_4D = "1/4D", "1/4D";
+    pub(crate) const NOTE_2 = "1/2", "1/2";
+    pub(crate) const NOTE_2D = "1/2D", "1/2D";
+    pub(crate) const NOTE_1 = "1/1", "1/1";
     pub(crate) const STANDARD_QUALITY_WARNING =
         "Peaks near Nyquist may exceed the ceiling. Use High Quality for export.",
         "나이퀴스트 근처 피크는 실링을 넘을 수 있습니다. 내보낼 때는 고품질을 사용하세요.";
@@ -114,18 +134,28 @@ pub(crate) const PHASES: [Message; 2] = [ZERO_LATENCY, LINEAR_PHASE];
 /// In the order of the limiter's Quality parameter's values.
 pub(crate) const QUALITIES: [Message; 2] = [STANDARD_QUALITY, HIGH_QUALITY];
 
+/// In the order of the delay's Note parameter's values.
+pub(crate) const NOTES: [Message; 15] = [
+    NOTE_FREE, NOTE_32, NOTE_16T, NOTE_16, NOTE_8T, NOTE_16D, NOTE_8, NOTE_4T, NOTE_8D, NOTE_4,
+    NOTE_2T, NOTE_4D, NOTE_2, NOTE_2D, NOTE_1,
+];
+/// In the order of the delay's Mode parameter's values.
+pub(crate) const DELAY_MODES: [Message; 2] = [STEREO, PING_PONG];
+
 /// The translated name of a value that is a mode rather than a number.
 pub(crate) fn mode_name(
     locale: Locale,
     parameter: EffectParameter,
     value: f32,
 ) -> Option<&'static str> {
-    let modes = match (parameter.effect(), parameter.band(), parameter.address()) {
-        (BuiltInEffect::Equalizer, None, 1) => PHASES,
-        (BuiltInEffect::Limiter, _, 3) => QUALITIES,
+    let modes: &[Message] = match (parameter.effect(), parameter.band(), parameter.address()) {
+        (BuiltInEffect::Equalizer, None, 1) => &PHASES,
+        (BuiltInEffect::Limiter, _, 3) => &QUALITIES,
+        (BuiltInEffect::Delay, _, 0) => &NOTES,
+        (BuiltInEffect::Delay, _, 3) => &DELAY_MODES,
         _ => return None,
     };
-    Some(modes[usize::from(value != 0.)].in_locale(locale))
+    modes.get(value as usize).map(|mode| mode.in_locale(locale))
 }
 
 /// A parameter's translated name without its band.
@@ -162,6 +192,9 @@ pub(crate) fn parameter_name(locale: Locale, parameter: EffectParameter) -> Stri
         (BuiltInEffect::Reverb, _) => [
             SIZE, DECAY, PRE_DELAY, DAMPING, LOW_CUT, HIGH_CUT, WIDTH, MIX,
         ][parameter.address() as usize],
+        (BuiltInEffect::Delay, _) => {
+            [NOTE, TIME, FEEDBACK, MODE, LOW_CUT, HIGH_CUT, MIX][parameter.address() as usize]
+        }
     };
     message.in_locale(locale).to_owned()
 }

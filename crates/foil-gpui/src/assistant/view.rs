@@ -25,6 +25,7 @@ use gpui_kit::{
 
 use super::{
     COMPOSE_CONTEXT, Publishing, SubmitPrompt, continuation,
+    review::PendingReview,
     scope::{Target, empty_project, target_allowed},
 };
 use crate::{
@@ -44,7 +45,7 @@ fn caption(text: impl Into<SharedString>, p: Palette) -> Div {
         .child(text.into())
 }
 
-fn status(id: &'static str, text: impl Into<SharedString>, p: Palette) -> impl IntoElement {
+fn status(id: impl Into<ElementId>, text: impl Into<SharedString>, p: Palette) -> impl IntoElement {
     let text = text.into();
     caption(text.clone(), p)
         .id(id)
@@ -196,7 +197,6 @@ impl FoilApp {
             );
         }
         if continuation(state).is_some_and(|turn| turn.kind() == ReplyKind::Plan)
-            && !matches!(state.scope.target, Target::Mix)
             && !state.busy()
             && !state.disclose
         {
@@ -368,11 +368,8 @@ impl FoilApp {
             .map(|channel| (channel.id(), channel.name().to_owned()))
             .collect::<Vec<_>>();
         let weak = cx.weak_entity();
-        let options = [
-            (state.mode != PermissionMode::Agent).then_some((m::WHOLE_MIX, Target::Mix)),
-            Some((m::NEW_PIANO, Target::New)),
-        ]
-        .map(|option| option.map(|(label, target)| (label.text(cx), target)));
+        let options = [(m::WHOLE_MIX, Target::Mix), (m::NEW_PIANO, Target::New)]
+            .map(|(label, target)| (label.text(cx), target));
         let mut controls = column().gap_2().min_w_0().child(
             row()
                 .flex_wrap()
@@ -383,7 +380,7 @@ impl FoilApp {
                         .px_2()
                         .tab_stop(true)
                         .dropdown_menu(move |mut menu, _, _| {
-                            for (label, target) in options.iter().flatten() {
+                            for (label, target) in &options {
                                 let view = weak.clone();
                                 let target = target.clone();
                                 menu = menu.item(PopupMenuItem::new(*label).on_click(
@@ -733,6 +730,11 @@ impl FoilApp {
                 m::selected(locale, review.checked().len(), review.count()),
                 p,
             ));
+        if review.proposal().is_mix() {
+            return results
+                .child(caption(m::WHOLE_SONG.text(cx), p))
+                .children(self.assistant_mix_edits(review, p, cx));
+        }
         if let Some(stats) = review.stats() {
             results = results.child(caption(m::MEASURED.text(cx), p));
             for (side, stats) in ["A", "B"].into_iter().zip(stats) {
@@ -762,6 +764,29 @@ impl FoilApp {
             ),
             p,
         ))
+    }
+
+    /// Every value the proposal changes. Those that are not checked are dimmed.
+    fn assistant_mix_edits(&self, review: &PendingReview, p: Palette, cx: &App) -> Vec<AnyElement> {
+        let locale = Locale::get(cx);
+        let channels = review.proposal().base().channels();
+        review
+            .groups()
+            .flat_map(|group| group.edits().iter().map(|edit| (group.id(), edit)))
+            .enumerate()
+            .map(|(ix, (group, edit))| {
+                let text = SharedString::from(m::mix_edit(locale, channels, edit));
+                caption(text.clone(), p)
+                    .id(("assistant-mix-edit", ix))
+                    .role(Role::Status)
+                    .test_support()
+                    .aria_label(text)
+                    .when(!review.checked().contains(&group), |line| {
+                        line.text_color(p.faint)
+                    })
+                    .into_any_element()
+            })
+            .collect()
     }
 
     fn assistant_conflicts(&self, p: Palette, cx: &mut Context<Self>) -> Div {

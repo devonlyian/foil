@@ -6,7 +6,7 @@ use foil_ai::{
         ChannelKind, ChannelReadout, EffectSetting, HostError, MaskedBy, MaskedPassage,
         MaskingReadout, MixAnalysis, MixerBand, MixerChannel, MixerEffect, MixerReadout, MixerSend,
     },
-    tools::{AnalyzeMix, ToolId},
+    tools::{AnalyzeMix, ToolCall, ToolId},
 };
 use foil_audio::{AnalysisJob, AnalysisReport, ExportRange};
 use foil_dsp::{
@@ -14,9 +14,12 @@ use foil_dsp::{
     equalizer::BANDS,
     masking::Masking,
 };
-use foil_project::session::{
-    Channel, ChannelId, DeviceId, Param, Session,
-    effects::{BuiltInEffect, eq::EqBand},
+use foil_project::{
+    review::proposal::{EditProposal, EqBandEdit, MixOp},
+    session::{
+        Channel, ChannelId, DeviceId, Param, Session,
+        effects::{BuiltInEffect, eq::EqBand},
+    },
 };
 
 use super::Base;
@@ -147,6 +150,52 @@ fn mixer_channel(session: &Session, place: usize, channel: &Channel) -> MixerCha
 }
 
 impl Base {
+    fn mix_channel(&self, id: ToolId) -> Result<ChannelId, HostError> {
+        usize::try_from(id.0)
+            .ok()
+            .and_then(|place| self.song().channels().get(place))
+            .map(Channel::id)
+            .ok_or(HostError::OutsideScope)
+    }
+
+    pub(super) fn propose_mix(&self, calls: &[ToolCall]) -> Result<EditProposal, HostError> {
+        let Self::Original(base) = self else {
+            return Err(HostError::InvalidProposal);
+        };
+        let operations = calls
+            .iter()
+            .map(|call| match call {
+                ToolCall::SetGain(args) => Ok(MixOp::Level {
+                    param: Param::Gain(self.mix_channel(args.channel_id)?),
+                    value: args.gain_db,
+                }),
+                ToolCall::SetPan(args) => Ok(MixOp::Level {
+                    param: Param::Pan(self.mix_channel(args.channel_id)?),
+                    value: f32::from(args.pan),
+                }),
+                ToolCall::EditEq(args) => Ok(MixOp::Equalizer {
+                    channel: self.mix_channel(args.channel_id)?,
+                    bands: args
+                        .bands
+                        .iter()
+                        .map(|input| EqBandEdit {
+                            band: usize::from(input.band).checked_sub(1),
+                            values: EqBand {
+                                shape: input.shape,
+                                frequency_hz: input.frequency_hz,
+                                gain_db: input.gain_db,
+                                q: input.q,
+                            },
+                        })
+                        .collect(),
+                }),
+                _ => Err(HostError::InvalidProposal),
+            })
+            .collect::<Result<_, _>>()?;
+        base.propose_mix(operations)
+            .map_err(|_| HostError::InvalidProposal)
+    }
+
     pub(super) fn mixer(&self) -> MixerReadout {
         let session = self.song().open();
         let channels = session.channels().iter().enumerate();

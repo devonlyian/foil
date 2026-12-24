@@ -267,6 +267,43 @@ fn audition_first_frame(pair: &AuditionPair) -> [f32; 2] {
 }
 
 #[test]
+fn soloing_a_nested_group_plays_its_tracks_and_no_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        vec![
+            write_wav(&dir.path().join("member.wav"), RATE, 64, |_| [8192; 2]),
+            write_wav(&dir.path().join("outside.wav"), RATE, 64, |_| [4096; 2]),
+        ],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let member = session.channels()[0].id();
+    // The member plays into Inner, which plays into Outer.
+    for name in ["Outer", "Inner"] {
+        let group = RoutingOp::AddGroup {
+            name: name.into(),
+            members: vec![member],
+        };
+        session
+            .execute(Command::Routing(RoutingEdit::new(&session, group)))
+            .unwrap();
+    }
+    let outer = session
+        .channels()
+        .iter()
+        .find(|channel| channel.name() == "Outer")
+        .unwrap()
+        .id();
+    let pair = AuditionJob::prepare(&session, &session, Time::ZERO..time(64), RATE, Some(outer))
+        .unwrap()
+        .render(&mut AuditionCache::default(), || false, |_, _| {})
+        .unwrap();
+    assert_audio(&[audition_first_frame(&pair)], &[[0.25; 2]]);
+}
+
+#[test]
 fn automation_audition_keeps_curves_for_original_slots_after_solo_and_mute() {
     let dir = tempfile::tempdir().unwrap();
     let mut session = Session::empty();

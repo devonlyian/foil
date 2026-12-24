@@ -70,6 +70,109 @@ impl FoilApp {
             }))
     }
 
+    pub(super) fn output_name<'a>(&'a self, channel: &Channel, cx: &App) -> &'a str {
+        match channel.output() {
+            ChannelId::Master => m::MASTER.text(cx),
+            output => self.session.channel(output).map_or("", Channel::name),
+        }
+    }
+
+    /// Master has no output to choose, and the demo's routing is fixed.
+    pub(super) fn channel_output_button(
+        &self,
+        site: DeviceSite,
+        channel: &Channel,
+        fallback: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let id = channel.id();
+        if id == ChannelId::Master || self.session.is_demo() {
+            return None;
+        }
+        let button_id: SharedString = format!("{}-output-{id:?}", site.prefix()).into();
+        let focus = keyed_focus(button_id.clone(), true, window, cx);
+        let name = self.output_name(channel, cx);
+        let description = m::channel_output(messages::Locale::get(cx), channel.name(), name);
+        let view = cx.weak_entity();
+        let trigger = focus.clone();
+        let fallback = fallback.clone();
+        let button = button(button_id, "")
+            .h_5()
+            .w_full()
+            .min_w_0()
+            .tab_stop(true)
+            .track_focus(&focus)
+            .accessibility_label(description.clone())
+            .tooltip(description)
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(SharedString::from(name.to_owned())),
+            )
+            .dropdown_menu(move |mut menu, _, cx| {
+                let Some(app) = view.upgrade() else {
+                    return menu;
+                };
+                let app = app.read(cx);
+                let Some(current) = app.session.channel(id).map(Channel::output) else {
+                    return menu;
+                };
+                let master = (ChannelId::Master, SharedString::from(m::MASTER.text(cx)));
+                let groups = app
+                    .session
+                    .channels()
+                    .iter()
+                    .filter(|group| group.id().is_group() && app.session.can_route(id, group.id()))
+                    .map(|group| (group.id(), SharedString::from(group.shared_name())));
+                for (output, name) in std::iter::once(master).chain(groups) {
+                    let view = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(name)
+                            .checked(output == current)
+                            .on_click(move |_, window, cx| {
+                                if output == current {
+                                    return;
+                                }
+                                view.update(cx, |app, cx| {
+                                    app.routing_edit(
+                                        RoutingOp::SetOutput {
+                                            channel: id,
+                                            output,
+                                        },
+                                        window,
+                                        cx,
+                                    )
+                                })
+                                .ok();
+                            }),
+                    );
+                }
+                let view = view.clone();
+                let trigger = trigger.clone();
+                let fallback = fallback.clone();
+                menu.separator()
+                    .item(PopupMenuItem::new(m::NEW_GROUP.text(cx)).on_click(
+                        move |_, window, cx| {
+                            let view = view.clone();
+                            let trigger = trigger.clone();
+                            let fallback = fallback.clone();
+                            // The closing menu would otherwise take focus back from the popover.
+                            window.defer(cx, move |window, cx| {
+                                view.update(cx, |app, cx| {
+                                    app.open_new_group(id, trigger, fallback, window, cx)
+                                })
+                                .ok();
+                            });
+                        },
+                    ))
+                    .scrollable(true)
+            });
+        // The menu's trigger takes the width of its text unless its row bounds it.
+        Some(div().flex_1().min_w_0().child(button))
+    }
+
     pub(super) fn rack_add(
         &self,
         site: DeviceSite,
@@ -113,7 +216,8 @@ impl FoilApp {
                 EffectDestination::Insert(channel_id),
             )
         };
-        let trigger = if count == 0 {
+        // A group's remove and rename controls live in its insert list, even while empty.
+        let trigger = if count == 0 && (sends || !channel_id.is_group()) {
             self.rack_add(site, channel_id, sends, cx)
                 .into_any_element()
         } else {

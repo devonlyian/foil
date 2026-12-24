@@ -1,0 +1,427 @@
+use super::*;
+use crate::{messages::mixer as m, tests::responsive::select_menu_item};
+
+/// Every channel's identity, name and output, in channel order.
+fn routing(cx: &mut TestAppContext, view: &Entity<FoilApp>) -> Vec<(ChannelId, String, ChannelId)> {
+    cx.update(|cx| {
+        view.read(cx)
+            .session
+            .channels()
+            .iter()
+            .map(|channel| (channel.id(), channel.name().to_owned(), channel.output()))
+            .collect()
+    })
+}
+
+fn groups(cx: &mut TestAppContext, view: &Entity<FoilApp>) -> Vec<ChannelId> {
+    routing(cx, view)
+        .into_iter()
+        .map(|channel| channel.0)
+        .filter(|id| id.is_group())
+        .collect()
+}
+
+fn output(cx: &mut TestAppContext, view: &Entity<FoilApp>, id: ChannelId) -> ChannelId {
+    cx.update(|cx| view.read(cx).session.channel(id).unwrap().output())
+}
+
+fn add_group(
+    cx: &mut TestAppContext,
+    h: AnyWindowHandle,
+    view: &Entity<FoilApp>,
+    name: &str,
+    members: &[ChannelId],
+) -> ChannelId {
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            app.routing_edit(
+                RoutingOp::AddGroup {
+                    name: name.into(),
+                    members: members.to_vec(),
+                },
+                w,
+                cx,
+            );
+            app.session
+                .channels()
+                .iter()
+                .find(|channel| channel.id().is_group() && channel.name() == name)
+                .unwrap()
+                .id()
+        })
+    })
+}
+
+fn select(cx: &mut TestAppContext, h: AnyWindowHandle, view: &Entity<FoilApp>, id: ChannelId) {
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            app.select_channel(id, w, cx);
+            cx.notify();
+        })
+    });
+}
+
+fn set_locale(cx: &mut TestAppContext, system_tag: &'static str) {
+    cx.update(|cx| {
+        cx.set_global(crate::preferences::Preferences::load(
+            None,
+            Some(system_tag),
+        ));
+    });
+}
+
+async fn creates_a_group_by_keyboard(
+    cx: &mut TestAppContext,
+    system_tag: &'static str,
+    name: &str,
+) {
+    set_locale(cx, system_tag);
+    let (h, view) = unavailable_audio(cx).await;
+    let a = add_track(cx, h, &view);
+    let b = add_track(cx, h, &view);
+    select(cx, h, &view, a);
+    cx.simulate_window_resize(h, size(px(640.), px(480.)));
+    let before = routing(cx, &view);
+    let edits = history_len(cx, &view);
+    let trigger = format!("mix-output-{a:?}");
+
+    act(cx, h, |w, cx| {
+        show_mix(w, cx);
+        assert_on_screen(w, SharedString::from(trigger.clone()));
+        tab_to(w, cx, &trigger);
+        w.press("enter", cx);
+        select_menu_item(w, cx, m::NEW_GROUP.text(cx));
+    });
+    act(cx, h, |w, cx| {
+        for id in ["new-group-name", "new-group-create", "mixer-overlay-close"] {
+            assert_on_screen(w, id);
+        }
+        assert_eq!(w.find("new-group-name").focused(), Some(true));
+        w.press("enter", cx);
+    });
+
+    let [group] = groups(cx, &view)[..] else {
+        panic!("one group");
+    };
+    let order: Vec<_> = routing(cx, &view).iter().map(|channel| channel.0).collect();
+    assert_eq!(order, [a, b, group, ChannelId::Master]);
+    assert_eq!(routing(cx, &view)[2].1, name);
+    assert_eq!(output(cx, &view, a), group);
+    assert_eq!(output(cx, &view, b), ChannelId::Master);
+    assert_eq!(history_len(cx, &view), edits + 1);
+    act(cx, h, |w, cx| {
+        assert!(w.try_find("mixer-overlay-close").is_none());
+        assert_eq!(
+            w.find(SharedString::from(trigger.clone())).focused(),
+            Some(true)
+        );
+        w.press(UNDO, cx);
+    });
+    assert_eq!(routing(cx, &view), before);
+    assert_eq!(history_len(cx, &view), edits);
+}
+
+#[gpui_kit::test]
+async fn a_group_is_created_by_keyboard_in_english(cx: &mut TestAppContext) {
+    creates_a_group_by_keyboard(cx, "en-US", "Group 1").await;
+}
+
+#[gpui_kit::test]
+async fn a_group_is_created_by_keyboard_in_korean(cx: &mut TestAppContext) {
+    creates_a_group_by_keyboard(cx, "ko-KR", "그룹 1").await;
+}
+
+async fn group_controls_fit(cx: &mut TestAppContext, system_tag: &'static str) {
+    set_locale(cx, system_tag);
+    let (h, view) = unavailable_audio(cx).await;
+    let track = add_track(cx, h, &view);
+    let group = add_group(cx, h, &view, "Drums", &[track]);
+    select(cx, h, &view, group);
+
+    for (width, height) in [(640., 480.), (1280., 800.)] {
+        cx.simulate_window_resize(h, size(px(width), px(height)));
+        act(cx, h, |w, cx| {
+            show_mix(w, cx);
+            let master = w.find("mix-peak-Master").bounds();
+            let reference = w
+                .find(SharedString::from(format!("mix-peak-{track:?}")))
+                .bounds();
+            for id in [track, group] {
+                for control in ["mix-output", "mix-mute", "mix-solo", "mix-channel"] {
+                    assert_on_screen(w, SharedString::from(format!("{control}-{id:?}")));
+                }
+                // The output row leaves every fader ending level with Master's.
+                let peak = w
+                    .find(SharedString::from(format!("mix-peak-{id:?}")))
+                    .bounds();
+                assert_eq!(peak.top(), reference.top());
+                assert_eq!(peak.bottom(), master.bottom());
+            }
+            choose(
+                w,
+                cx,
+                format!("mix-output-{group:?}"),
+                m::NEW_GROUP.text(cx),
+            );
+        });
+        act(cx, h, |w, cx| {
+            for id in ["new-group-name", "new-group-create", "mixer-overlay-close"] {
+                assert_on_screen(w, id);
+            }
+            w.press("escape", cx);
+        });
+    }
+    // The Inspector folds away in the smaller window.
+    act(cx, h, |w, cx| w.press("f4", cx));
+    act(cx, h, |w, _| {
+        assert_on_screen(w, "inspector-output");
+        for control in [
+            "inspector-output",
+            "inspector-group-name",
+            "inspector-remove-group",
+        ] {
+            assert_on_screen(w, SharedString::from(format!("{control}-{group:?}")));
+        }
+    });
+}
+
+#[gpui_kit::test]
+async fn group_controls_fit_both_windows_in_english(cx: &mut TestAppContext) {
+    group_controls_fit(cx, "en-US").await;
+}
+
+#[gpui_kit::test]
+async fn group_controls_fit_both_windows_in_korean(cx: &mut TestAppContext) {
+    group_controls_fit(cx, "ko-KR").await;
+}
+
+#[gpui_kit::test]
+async fn escape_closes_the_new_group_popover_without_an_edit(cx: &mut TestAppContext) {
+    let (h, view) = unavailable_audio(cx).await;
+    let track = add_track(cx, h, &view);
+    let edits = history_len(cx, &view);
+    let trigger = format!("mix-output-{track:?}");
+    act(cx, h, |w, cx| {
+        show_mix(w, cx);
+        choose(w, cx, trigger.clone(), "New group…");
+    });
+    act(cx, h, |w, cx| {
+        assert_eq!(w.find("new-group-name").focused(), Some(true));
+        w.press("escape", cx);
+    });
+    assert_eq!(history_len(cx, &view), edits);
+    act(cx, h, |w, _| {
+        assert!(w.try_find("mixer-overlay-close").is_none());
+        assert_eq!(w.find(SharedString::from(trigger)).focused(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+async fn every_group_action_is_one_undo_step(cx: &mut TestAppContext) {
+    let (h, view) = unavailable_audio(cx).await;
+    let a = add_track(cx, h, &view);
+    let b = add_track(cx, h, &view);
+    let edits = history_len(cx, &view);
+    let mut states = vec![routing(cx, &view)];
+    let mut record = |cx: &mut TestAppContext| {
+        states.push(routing(cx, &view));
+        assert_eq!(history_len(cx, &view), edits + states.len() - 1);
+    };
+
+    act(cx, h, |w, cx| {
+        show_mix(w, cx);
+        choose(w, cx, format!("mix-output-{a:?}"), "New group…");
+    });
+    act(cx, h, |w, cx| {
+        w.click(format!("new-group-member-{b:?}"), cx);
+        w.click("new-group-create", cx);
+    });
+    let [group] = groups(cx, &view)[..] else {
+        panic!("one group");
+    };
+    assert_eq!(output(cx, &view, a), group);
+    assert_eq!(output(cx, &view, b), group);
+    record(cx);
+
+    act(cx, h, |w, cx| {
+        choose(w, cx, format!("mix-output-{a:?}"), "Master");
+    });
+    assert_eq!(output(cx, &view, a), ChannelId::Master);
+    record(cx);
+
+    let name = format!("slots-group-name-{group:?}");
+    act(cx, h, |w, cx| {
+        w.click(format!("mix-inserts-{group:?}"), cx);
+    });
+    act(cx, h, |w, cx| {
+        w.click(SharedString::from(name.clone()), cx);
+        w.press(SELECT_ALL, cx);
+        w.input("Drums", cx);
+        w.press("enter", cx);
+    });
+    cx.update(|cx| {
+        let app = view.read(cx);
+        assert_eq!(app.session.channel(group).unwrap().name(), "Drums");
+    });
+    record(cx);
+    // Escape leaves the name field first, then closes the popover.
+    act(cx, h, |w, cx| {
+        w.press("escape", cx);
+        assert!(w.find("mixer-overlay-close").visible());
+        w.press("escape", cx);
+        assert!(w.try_find("mixer-overlay-close").is_none());
+    });
+
+    act(cx, h, |w, cx| {
+        w.click(format!("mix-inserts-{group:?}"), cx);
+    });
+    act(cx, h, |w, cx| {
+        w.click(format!("slots-remove-group-{group:?}"), cx);
+    });
+    assert!(groups(cx, &view).is_empty());
+    record(cx);
+
+    while states.pop().is_some() && !states.is_empty() {
+        act(cx, h, |w, cx| w.press(UNDO, cx));
+        assert_eq!(&routing(cx, &view), states.last().unwrap());
+    }
+    assert_eq!(history_len(cx, &view), edits);
+}
+
+#[gpui_kit::test]
+async fn a_typed_group_name_survives_selecting_another_group(cx: &mut TestAppContext) {
+    let (h, view) = unavailable_audio(cx).await;
+    let a = add_track(cx, h, &view);
+    let b = add_track(cx, h, &view);
+    let first = add_group(cx, h, &view, "Group 1", &[a]);
+    let second = add_group(cx, h, &view, "Group 2", &[b]);
+    select(cx, h, &view, first);
+    let edits = history_len(cx, &view);
+    act(cx, h, |w, cx| {
+        w.press("f4", cx);
+        show_mix(w, cx);
+        w.click(format!("inspector-group-name-{first:?}"), cx);
+        w.press(SELECT_ALL, cx);
+        w.input("Drums", cx);
+    });
+    act(cx, h, |w, cx| {
+        w.click(format!("mix-channel-{second:?}"), cx)
+    });
+    cx.run_until_parked();
+    let names: Vec<_> = routing(cx, &view)
+        .into_iter()
+        .filter(|channel| channel.0.is_group())
+        .map(|channel| channel.1)
+        .collect();
+    assert_eq!(names, ["Drums", "Group 2"]);
+    assert_eq!(history_len(cx, &view), edits + 1);
+}
+
+#[gpui_kit::test]
+async fn the_output_menu_omits_choices_that_would_loop(cx: &mut TestAppContext) {
+    let (h, view) = unavailable_audio(cx).await;
+    let track = add_track(cx, h, &view);
+    let outer = add_group(cx, h, &view, "Group 1", &[track]);
+    // The second group sits between the track and the first one.
+    let inner = add_group(cx, h, &view, "Group 2", &[track]);
+    assert_eq!(output(cx, &view, inner), outer);
+    act(cx, h, |w, cx| {
+        show_mix(w, cx);
+        w.click(format!("mix-output-{outer:?}"), cx);
+        let menu = w.within("popup-menu");
+        assert!(menu.try_find_by_label("Group 2").is_none());
+        assert_eq!(menu.find_by_label("Master").checked(), Some(true));
+        w.press("escape", cx);
+    });
+    act(cx, h, |w, cx| {
+        w.click(format!("mix-output-{inner:?}"), cx);
+        let menu = w.within("popup-menu");
+        assert_eq!(menu.find_by_label("Group 1").checked(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+async fn the_route_text_names_every_bus(cx: &mut TestAppContext) {
+    let (h, view) = unavailable_audio(cx).await;
+    let track = add_track(cx, h, &view);
+    add_group(cx, h, &view, "Group 1", &[track]);
+    select(cx, h, &view, track);
+    let name = cx.update(|cx| {
+        view.read(cx)
+            .session
+            .channel(track)
+            .unwrap()
+            .name()
+            .to_owned()
+    });
+    act(cx, h, |w, cx| {
+        w.press("f4", cx);
+        show_mix(w, cx);
+        let route = format!("{name} → Group 1 → Master → Output 1/2");
+        assert_eq!(w.find("audio-channel-route").label(), Some(route.as_str()));
+        assert_eq!(w.find("inspector-output").label(), Some("Output · Group 1"));
+    });
+}
+
+#[gpui_kit::test]
+async fn a_long_output_name_stays_inside_its_strip(cx: &mut TestAppContext) {
+    let (h, view) = unavailable_audio(cx).await;
+    let track = add_track(cx, h, &view);
+    add_group(
+        cx,
+        h,
+        &view,
+        "Every drum and percussion microphone",
+        &[track],
+    );
+    // Standard and Compact rows.
+    for window in [size(px(640.), px(480.)), size(px(1280.), px(800.))] {
+        cx.simulate_window_resize(h, window);
+        act(cx, h, |w, cx| {
+            show_mix(w, cx);
+            let bounds = |id: String| w.find(SharedString::from(id)).bounds();
+            let strip = bounds(format!("mix-strip-{track:?}"));
+            let output = bounds(format!("mix-output-{track:?}"));
+            assert!(
+                output.left() >= strip.left() && output.right() <= strip.right(),
+                "{output:?} in {strip:?}"
+            );
+        });
+    }
+}
+
+#[gpui_kit::test]
+async fn a_group_strip_solos_sends_and_filters(cx: &mut TestAppContext) {
+    let (h, view) = unavailable_audio(cx).await;
+    let track = add_track(cx, h, &view);
+    let group = add_group(cx, h, &view, "Group 1", &[track]);
+    cx.simulate_window_resize(h, size(px(1920.), px(1080.)));
+    act(cx, h, |w, cx| {
+        show_mix(w, cx);
+        for control in ["mix-mute", "mix-solo", "mix-add-send"] {
+            assert_on_screen(w, SharedString::from(format!("{control}-{group:?}")));
+        }
+        assert!(
+            w.try_find(SharedString::from(format!("mix-arm-{group:?}")))
+                .is_none()
+        );
+        let strip = w
+            .find(SharedString::from(format!("mix-strip-{group:?}")))
+            .bounds();
+        assert_eq!(w.find("mix-divider-groups").bounds().left(), strip.left());
+        w.click(format!("mix-solo-{group:?}"), cx);
+        assert!(view.read(cx).session.solo(group));
+        w.click("mix-filter-kind", cx);
+        select_menu_item(w, cx, "Group");
+    });
+    act(cx, h, |w, _| {
+        assert!(
+            w.find(SharedString::from(format!("mix-list-channel-{group:?}")))
+                .visible()
+        );
+        assert!(
+            w.try_find(SharedString::from(format!("mix-list-channel-{track:?}")))
+                .is_none()
+        );
+    });
+}

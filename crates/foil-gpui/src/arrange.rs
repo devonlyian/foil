@@ -126,6 +126,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Dismiss, Some("FoilModal")),
         KeyBinding::new("escape", Dismiss, Some("FoilMixFilter > Input")),
         KeyBinding::new("escape", Dismiss, Some("FoilChangeFilter > Input")),
+        KeyBinding::new("escape", Dismiss, Some("FoilGroupName > Input")),
     ]);
     if cfg!(target_os = "macos") {
         cx.bind_keys([KeyBinding::new("cmd-y", RedoEdit, Some("Foil"))]);
@@ -1156,6 +1157,7 @@ impl FoilApp {
     pub(crate) fn typing(&self, w: &Window, cx: &App) -> bool {
         self.adjustments.editing()
             || self.mixer.filter_typing(w, cx)
+            || self.mixer.name_typing(w, cx)
             || self.change_filter_typing(w, cx)
             || [&self.browser.input, &self.draft]
                 .iter()
@@ -1170,6 +1172,7 @@ impl FoilApp {
     pub(crate) fn composing(&self, cx: &App) -> bool {
         self.adjustments.composing(cx)
             || self.mixer.filter_composing(cx)
+            || self.mixer.name_composing(cx)
             || self.change_filter_composing(cx)
             || self.browser.input.read(cx).is_composing()
             || self.draft.read(cx).is_composing()
@@ -2429,6 +2432,7 @@ impl Render for FoilApp {
                 if a.dismiss_channel_filter_composition(w, cx)
                     || a.dismiss_change_filter_composition(w, cx)
                     || a.dismiss_parameter_composition(w, cx)
+                    || a.dismiss_group_name_composition(w, cx)
                 {
                     return;
                 }
@@ -2448,6 +2452,7 @@ impl Render for FoilApp {
                     && !(a.import.modal() && a.cancel_import(w, cx))
                     && !a.close_piano_form(w, cx)
                     && !a.cancel_adjustment(w, cx)
+                    && !a.dismiss_group_name(w, cx)
                     && !a.dismiss_mixer(w, cx)
                     && !a.dismiss_channel_filter(w, cx)
                     && !a.dismiss_change_filter(w, cx)

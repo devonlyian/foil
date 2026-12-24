@@ -91,9 +91,9 @@ Search and audition instruments, samples, effects and presets. Preview the desti
 
 ### Console and Master
 
-Pack fixed-width tracks and then returns from the left. Pin Master to the right edge outside the scrolling bank. Leave any surplus between the last return and Master as uninterrupted `--panel` space. Never stretch strips, draw empty channels or add a utility pane to fill it. When space runs out, scroll the bank horizontally without moving Master.
+Pack fixed-width tracks, then groups, then returns from the left. Pin Master to the right edge outside the scrolling bank. Leave any surplus between the last return and Master as uninterrupted `--panel` space. Never stretch strips, draw empty channels or add a utility pane to fill it. When space runs out, scroll the bank horizontally without moving Master.
 
-Separate the FX returns from ordinary tracks with one neutral divider and a small FX identifier beside each return name. Distinguish the pinned Master as an output with a stronger name, gain and boundary. Emphasize the selected channel’s name and gain by weight and luminance, not another hue. Keep slot controls and complete numeric values accessible when the bank scrolls.
+Separate groups and then FX returns from ordinary tracks with one neutral divider each, and a small group or FX identifier on each strip. Every strip except Master names its output (Master or a group) on a button that changes it or starts a new group. Distinguish the pinned Master as an output with a stronger name, gain and boundary. Emphasize the selected channel’s name and gain by weight and luminance, not another hue. Keep slot controls and complete numeric values accessible when the bank scrolls.
 
 Align name, inserts, sends, pan, peak, vertical fader with stereo meter, gain and M/S across the bank. Use one density for the whole bank (§6). Reserve unused slot rows so every fader starts at the same height. Use neutral value bars for sends and center-origin pan. Keep gain, peak and limiter status readable at every density.
 
@@ -179,7 +179,7 @@ Choose density by usable strip height **after** subtracting the open Channel Ove
 | 264 to <336 | Standard | Three rows: first insert, first send, pan. Show additional slot counts with access to the full lists. | 96 |
 | 336 and up | Expanded | Five rows: two inserts, two sends, pan. Keep further slots accessible in each list. | 120 |
 
-Use `--compact` for each routing row. In narrow Live strips the menu rule above takes precedence: retain only pan in this group. Keep all slots keyboard-accessible. At 1280×800 the default open Mix dock is 240; with the overview open, 208 remains. Compact uses five rows in total, leaving 88 for the fader. If a resize would leave less than 208, fold the overview first, then use the full work area rather than clipping the strip.
+In a project, every strip also has an output row: Compact reuses the track number row for it, and Standard and Expanded add one, so their thresholds are 20 higher (284 and 372). Use `--compact` for each routing row. In narrow Live strips the menu rule above takes precedence: retain only pan in this group. Keep all slots keyboard-accessible. At 1280×800 the default open Mix dock is 240; with the overview open, 208 remains. Compact uses five rows in total, leaving 88 for the fader. If a resize would leave less than 208, fold the overview first, then use the full work area rather than clipping the strip.
 
 ### Default Arrange window · 1280×800
 

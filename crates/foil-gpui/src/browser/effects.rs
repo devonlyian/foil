@@ -528,7 +528,7 @@ impl FoilApp {
             && match destination {
                 EffectDestination::Insert(channel) => self.session.channel(channel).is_some(),
                 EffectDestination::Send(source) => {
-                    source.is_source() && self.session.channel(source).is_some()
+                    source.can_send() && self.session.channel(source).is_some()
                 }
                 EffectDestination::Return => true,
             }

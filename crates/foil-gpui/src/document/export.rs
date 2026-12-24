@@ -136,18 +136,50 @@ impl FoilApp {
         self.allows_document() && !self.exporting() && self.session.end_time() != Time::ZERO
     }
 
+    /// The rate of the output device, or 48 kHz.
+    pub(crate) fn render_rate(&self) -> u32 {
+        self.audio
+            .as_ref()
+            .and_then(|audio| audio.status.actual.as_ref())
+            .map(|config| config.choice.rate_hz)
+            .filter(|rate_hz| EXPORT_RATES_HZ.contains(rate_hz))
+            .unwrap_or(DEFAULT_RATE_HZ)
+    }
+
+    /// The chosen range, then the whole song and the loop to choose from. Without a loop range,
+    /// `looped` falls back to the song.
+    pub(crate) fn range_choices(
+        &self,
+        looped: bool,
+        cx: &App,
+    ) -> (String, Vec<(String, bool, Option<bool>)>) {
+        let whole = m::EXPORT_WHOLE.text(cx).to_owned();
+        let Some(region) = self.loop_region() else {
+            let none = m::EXPORT_NO_LOOP.text(cx).to_owned();
+            return (
+                whole.clone(),
+                vec![(whole, true, Some(false)), (none, false, None)],
+            );
+        };
+        let tempo = *self.session.tempo();
+        let bounds = transport::loop_bounds(
+            crate::messages::Locale::get(cx),
+            tempo,
+            tempo.beat_at(region.start),
+            tempo.beat_at(region.end),
+        );
+        (
+            if looped { &bounds } else { &whole }.clone(),
+            vec![(whole, !looped, Some(false)), (bounds, looped, Some(true))],
+        )
+    }
+
     /// Opens the dialog for one file of the mix, or for one file of each chosen channel.
     pub(crate) fn open_export(&mut self, stems: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.refuse_during_recording(cx) || !self.allows_export() {
             return;
         }
-        let rate_hz = self
-            .audio
-            .as_ref()
-            .and_then(|audio| audio.status.actual.as_ref())
-            .map(|config| config.choice.rate_hz)
-            .filter(|rate_hz| EXPORT_RATES_HZ.contains(rate_hz))
-            .unwrap_or(DEFAULT_RATE_HZ);
+        let rate_hz = self.render_rate();
         self.document.export.dialog = Some(ExportDialog {
             restore: window.focused(cx),
             stems: stems.then(|| self.active_channels()),
@@ -700,39 +732,12 @@ impl FoilApp {
     pub(crate) fn export_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dialog = self.document.export.dialog.as_ref()?;
         let p = palette(cx);
-        let tempo = *self.session.tempo();
-        let loop_region = self.loop_region();
         let (span, tail_seconds) = match self.export_range(dialog) {
             ExportRange::Song { tail_seconds } => (None, tail_seconds),
             ExportRange::Span(span) => (Some(span), 0),
         };
         let locale = crate::messages::Locale::get(cx);
-        let loop_item = match &loop_region {
-            Some(region) => (
-                transport::loop_bounds(
-                    crate::messages::Locale::get(cx),
-                    tempo,
-                    tempo.beat_at(region.start),
-                    tempo.beat_at(region.end),
-                ),
-                span.is_some(),
-                Some(true),
-            ),
-            None => (m::EXPORT_NO_LOOP.text(cx).to_owned(), false, None),
-        };
-        let range_label = if span.is_some() {
-            loop_item.0.clone()
-        } else {
-            m::EXPORT_WHOLE.text(cx).to_owned()
-        };
-        let range_items = vec![
-            (
-                m::EXPORT_WHOLE.text(cx).to_owned(),
-                span.is_none(),
-                Some(false),
-            ),
-            loop_item,
-        ];
+        let (range_label, range_items) = self.range_choices(dialog.loop_only, cx);
         let tail_items = TAILS
             .iter()
             .map(|&seconds| {

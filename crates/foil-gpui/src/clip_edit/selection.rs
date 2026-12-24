@@ -192,7 +192,7 @@ impl FoilApp {
             self.focus.focus(window, cx);
         } else if let Some(id) = self.clip_id() {
             self.focus_timeline_clip(id, window, cx);
-        } else if self.selected.is_source()
+        } else if self.selected.can_send()
             && self.time.first_clip(self.selected).is_none()
             && self
                 .clip_edit

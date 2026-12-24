@@ -29,6 +29,16 @@ const SELECT_ALL: &str = if cfg!(target_os = "macos") {
 } else {
     "ctrl-a"
 };
+const COPY: &str = if cfg!(target_os = "macos") {
+    "cmd-c"
+} else {
+    "ctrl-c"
+};
+const PASTE: &str = if cfg!(target_os = "macos") {
+    "cmd-v"
+} else {
+    "ctrl-v"
+};
 
 async fn unavailable_audio(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<FoilApp>) {
     cx.update(crate::initialize).unwrap();

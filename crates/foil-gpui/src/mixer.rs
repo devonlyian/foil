@@ -2042,7 +2042,7 @@ impl FoilApp {
                 overlay.trigger.focus(window, cx);
             } else if let Some(fallback) = overlay.fallback.filter(|h| h.is_rendered(window)) {
                 fallback.focus(window, cx);
-            } else if overlay.channel.is_source() && self.layout(window).show_arrange {
+            } else if overlay.channel.can_send() && self.layout(window).show_arrange {
                 self.focus_timeline_channel(overlay.channel, window, cx);
             } else {
                 self.focus.focus(window, cx);

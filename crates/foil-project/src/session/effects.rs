@@ -18,6 +18,7 @@ pub enum BuiltInEffect {
     Equalizer,
     Compressor,
     Limiter,
+    Reverb,
 }
 
 /// One parameter of a built-in effect. It exists only for an address its effect has.
@@ -133,9 +134,27 @@ const LIMITER: &[ParameterSpec] = &[
         ..choice("Quality", 1.)
     },
 ];
+const REVERB: &[ParameterSpec] = &[
+    linear("Size", "%", (0., 100.), 50.),
+    logarithmic("Decay", "s", (0.1, 20.), 2.),
+    linear("Pre-delay", "ms", (0., 250.), 20.),
+    logarithmic("Damping", "Hz", (1_000., 20_000.), 6_000.),
+    logarithmic("Low cut", "Hz", (20., 1_000.), 100.),
+    logarithmic("High cut", "Hz", (1_000., 20_000.), 12_000.),
+    linear("Width", "%", (0., 100.), 100.),
+    linear("Mix", "%", (0., 100.), 100.),
+];
+const REVERB_MIX: u64 = 7;
+/// The first mix of a spatial effect that the direct sound also passes through.
+const INSERT_MIX: f32 = 25.;
 
 impl BuiltInEffect {
-    pub const ALL: &[Self] = &[Self::Equalizer, Self::Compressor, Self::Limiter];
+    pub const ALL: &[Self] = &[
+        Self::Equalizer,
+        Self::Compressor,
+        Self::Limiter,
+        Self::Reverb,
+    ];
 
     /// Stored in projects, so it never changes.
     pub const fn id(self) -> &'static str {
@@ -143,6 +162,7 @@ impl BuiltInEffect {
             Self::Equalizer => "equalizer",
             Self::Compressor => "compressor",
             Self::Limiter => "limiter",
+            Self::Reverb => "reverb",
         }
     }
 
@@ -155,16 +175,25 @@ impl BuiltInEffect {
             Self::Equalizer => "EQ",
             Self::Compressor => "Compressor",
             Self::Limiter => "Limiter",
+            Self::Reverb => "Reverb",
+        }
+    }
+
+    /// The parameters outside any band.
+    const fn globals(self) -> &'static [ParameterSpec] {
+        match self {
+            Self::Equalizer => EQ_GLOBAL,
+            Self::Compressor => COMPRESSOR,
+            Self::Limiter => LIMITER,
+            Self::Reverb => REVERB,
         }
     }
 
     /// Every parameter, in address order.
     pub fn parameters(self) -> impl Iterator<Item = EffectParameter> + Clone {
-        let (global, band, bands) = match self {
-            Self::Equalizer => (EQ_GLOBAL.len() as u32, EQ_BAND.len() as u32, EQ_BANDS),
-            Self::Compressor => (COMPRESSOR.len() as u32, 0, 0),
-            Self::Limiter => (LIMITER.len() as u32, 0, 0),
-        };
+        let global = self.globals().len() as u32;
+        let band = EQ_BAND.len() as u32;
+        let bands = if self == Self::Equalizer { EQ_BANDS } else { 0 };
         (0..global)
             .chain(
                 (1..=bands)
@@ -186,8 +215,7 @@ impl BuiltInEffect {
                     _ => band <= EQ_BANDS && item < EQ_BAND.len(),
                 }
             }
-            Self::Compressor => (address as usize) < COMPRESSOR.len(),
-            Self::Limiter => (address as usize) < LIMITER.len(),
+            _ => (address as usize) < self.globals().len(),
         };
         exists.then_some(EffectParameter {
             effect: self,
@@ -203,6 +231,20 @@ impl BuiltInEffect {
             .collect();
         PluginState::new(PluginKey::BuiltIn(self), self.name(), Arc::default()).with_own(own)
     }
+
+    /// [`Self::unit`], as first inserted on `channel`. Only a return leaves the direct sound to
+    /// the channels that feed it, so a reverb anywhere else starts mostly dry.
+    pub fn unit_on(self, channel: ChannelId) -> PluginState {
+        let mut unit = self.unit();
+        let mix = match self {
+            Self::Reverb => self.parameter(REVERB_MIX),
+            Self::Equalizer | Self::Compressor | Self::Limiter => None,
+        };
+        if let Some(mix) = mix.filter(|_| !matches!(channel, ChannelId::Fx(_))) {
+            unit.set_setting(mix, INSERT_MIX);
+        }
+        unit
+    }
 }
 
 impl EffectParameter {
@@ -214,23 +256,26 @@ impl EffectParameter {
         self.address as u64
     }
 
+    /// Its place among the globals or in its band.
+    const fn item(self) -> usize {
+        match self.effect {
+            BuiltInEffect::Equalizer => (self.address % BAND_STRIDE) as usize,
+            _ => self.address as usize,
+        }
+    }
+
     /// Where the value sits in [`PluginState::own`].
     pub fn index(self) -> usize {
-        let item = (self.address % BAND_STRIDE) as usize;
-        match (self.effect, self.band()) {
-            (BuiltInEffect::Equalizer, Some(band)) => EQ_GLOBAL.len() + band * EQ_BAND.len() + item,
-            (BuiltInEffect::Equalizer, None) => item,
-            (BuiltInEffect::Compressor | BuiltInEffect::Limiter, _) => item,
+        match self.band() {
+            Some(band) => EQ_GLOBAL.len() + band * EQ_BAND.len() + self.item(),
+            None => self.item(),
         }
     }
 
     pub fn spec(self) -> ParameterSpec {
-        let item = (self.address % BAND_STRIDE) as usize;
-        match (self.effect, self.band()) {
-            (BuiltInEffect::Equalizer, Some(_)) => EQ_BAND[item],
-            (BuiltInEffect::Equalizer, None) => EQ_GLOBAL[item],
-            (BuiltInEffect::Compressor, _) => COMPRESSOR[item],
-            (BuiltInEffect::Limiter, _) => LIMITER[item],
+        match self.band() {
+            Some(_) => EQ_BAND[self.item()],
+            None => self.effect.globals()[self.item()],
         }
     }
 
@@ -240,7 +285,7 @@ impl EffectParameter {
             BuiltInEffect::Equalizer => (self.address / BAND_STRIDE)
                 .checked_sub(1)
                 .map(|band| band as usize),
-            BuiltInEffect::Compressor | BuiltInEffect::Limiter => None,
+            _ => None,
         }
     }
 
@@ -300,6 +345,29 @@ mod tests {
 
     fn route(session: &mut Session, operation: RoutingOp) -> Result<(), EditError> {
         session.execute(Command::Routing(RoutingEdit::new(session, operation)))
+    }
+
+    #[test]
+    fn a_reverb_starts_mostly_dry_except_on_a_return() {
+        let mut session = Session::empty();
+        session.execute(Command::AddAudioTrack).unwrap();
+        let track = session.channels()[0].id();
+        let mix = BuiltInEffect::Reverb.parameter(REVERB_MIX).unwrap();
+        assert_eq!(mix.spec().name, "Mix");
+        let id = uuid::Uuid::from_u128(1);
+        for (channel, expected) in [
+            (track, 25.),
+            (ChannelId::Group(id), 25.),
+            (ChannelId::Master, 25.),
+            (ChannelId::Fx(id), 100.),
+        ] {
+            let unit = BuiltInEffect::Reverb.unit_on(channel);
+            assert_eq!(unit.setting(mix), Some(expected), "{channel:?}");
+        }
+        assert_eq!(
+            BuiltInEffect::Compressor.unit_on(track),
+            BuiltInEffect::Compressor.unit()
+        );
     }
 
     #[test]

@@ -5,6 +5,7 @@ mod dynamics;
 mod equalizer;
 mod graph;
 mod sidechain;
+mod spatial;
 mod spectrum;
 
 use crate::{
@@ -26,11 +27,11 @@ const WIDTH: f32 = 1000.;
 const HEIGHT: f32 = 620.;
 const MIN_WIDTH: f32 = 640.;
 const MIN_HEIGHT: f32 = 420.;
-/// The compressor and limiter hold a fixed set of controls, so their windows open at their
-/// smallest size.
+/// The other effects hold a fixed set of controls, so their windows open at their smallest size.
 const DYNAMICS_WIDTH: f32 = 480.;
 const COMPRESSOR_HEIGHT: f32 = 420.;
 const LIMITER_HEIGHT: f32 = 360.;
+const SPATIAL_HEIGHT: f32 = 200.;
 
 pub(crate) fn bind_keys(cx: &mut App) {
     let (undo, redo) = if cfg!(target_os = "macos") {
@@ -253,6 +254,7 @@ impl Render for EffectWindow {
         let content = match self.effect {
             BuiltInEffect::Equalizer => self.equalizer(window, cx),
             BuiltInEffect::Compressor | BuiltInEffect::Limiter => self.dynamics(cx),
+            BuiltInEffect::Reverb => self.spatial(cx),
         };
         let overlay = self
             .app
@@ -351,10 +353,15 @@ impl FoilApp {
                 let dynamic = view.effect == BuiltInEffect::Equalizer
                     && equalizer::has_dynamics(session, open.device);
                 let comparison = view.spectrum.comparison();
-                let wanted = view.effect != BuiltInEffect::Equalizer
-                    || view.spectrum.mode() != spectrum::SpectrumMode::Off
-                    || comparison.is_some()
-                    || dynamic;
+                let wanted = match view.effect {
+                    BuiltInEffect::Equalizer => {
+                        view.spectrum.mode() != spectrum::SpectrumMode::Off
+                            || comparison.is_some()
+                            || dynamic
+                    }
+                    BuiltInEffect::Compressor | BuiltInEffect::Limiter => true,
+                    BuiltInEffect::Reverb => false,
+                };
                 // Fails while the graph lacks the effect; the next tick asks again.
                 let monitor = engine
                     .as_mut()
@@ -374,6 +381,7 @@ impl FoilApp {
                     BuiltInEffect::Compressor | BuiltInEffect::Limiter => {
                         view.update_dynamics(monitor, playing, now, cx);
                     }
+                    BuiltInEffect::Reverb => {}
                 }
             });
         }
@@ -521,6 +529,10 @@ fn open(app: Entity<FoilApp>, device: DeviceId, cx: &mut App) {
             let fixed = size(px(DYNAMICS_WIDTH), px(LIMITER_HEIGHT));
             (fixed, fixed)
         }
+        BuiltInEffect::Reverb => {
+            let fixed = size(px(DYNAMICS_WIDTH), px(SPATIAL_HEIGHT));
+            (fixed, fixed)
+        }
     };
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, bounds, cx))),
@@ -554,6 +566,7 @@ fn open(app: Entity<FoilApp>, device: DeviceId, cx: &mut App) {
                     BuiltInEffect::Compressor | BuiltInEffect::Limiter => {
                         view.read(cx).dynamics.falling()
                     }
+                    BuiltInEffect::Reverb => Rc::default(),
                 },
             });
             // The device can have left while the window was being made.

@@ -208,6 +208,53 @@ fn limiter_settings_keep_their_stored_addresses() {
 }
 
 #[test]
+fn reverb_settings_keep_their_stored_addresses() {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    apply_route(
+        &mut session,
+        RoutingOp::Insert {
+            channel: track,
+            index: 0,
+            unit: BuiltInEffect::Reverb.unit(),
+        },
+    );
+    let device = session.channel(track).unwrap().inserts()[0];
+    // Size, decay, pre-delay, damping, low cut, high cut, width and mix.
+    let changed = [80., 5., 35., 4_000., 200., 9_000., 60., 25.];
+    let values = (0..).zip(changed).map(|(address, value)| {
+        let parameter = BuiltInEffect::Reverb.parameter(address).unwrap();
+        (parameter, value)
+    });
+    session
+        .execute(Command::SetEffect {
+            device,
+            values: values.collect(),
+        })
+        .unwrap();
+
+    let doc = document(&session);
+    let insert = &doc["fx"]["inserts"][0];
+    assert_eq!(insert["built_in"], "reverb");
+    assert_eq!(
+        insert["values"],
+        json!([
+            [0, 80.0],
+            [1, 5.0],
+            [2, 35.0],
+            [3, 4000.0],
+            [4, 200.0],
+            [5, 9000.0],
+            [6, 60.0],
+            [7, 25.0],
+        ])
+    );
+    let reopened = open(&doc).unwrap();
+    assert_eq!(reopened.plugin_state(device), session.plugin_state(device));
+}
+
+#[test]
 fn limiter_quality_defaults_to_high_and_stores_only_standard() {
     let mut session = Session::empty();
     session.execute(Command::AddAudioTrack).unwrap();

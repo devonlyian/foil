@@ -9,6 +9,7 @@ use foil_dsp::dynamics::{Compressor, CompressorSettings, Limiter, LimiterQuality
 use foil_dsp::equalizer::{
     BANDS, Band, CONTROL_FRAMES, DynamicEqualizer, Dynamics, LinearPhase, Placement, Shape,
 };
+use foil_dsp::spatial::{Reverb, ReverbSettings};
 use foil_project::{
     session::{
         DeviceId,
@@ -212,6 +213,7 @@ enum Dsp {
     Equalizer(Box<Eq>),
     Compressor(Compressor),
     Limiter(Box<LimiterPair>),
+    Reverb(Box<Reverb>),
 }
 
 impl Dsp {
@@ -220,6 +222,7 @@ impl Dsp {
             Self::Equalizer(eq) => eq.reset(),
             Self::Compressor(compressor) => compressor.reset(),
             Self::Limiter(limiter) => limiter.reset(),
+            Self::Reverb(reverb) => reverb.reset(),
         }
     }
 }
@@ -316,11 +319,12 @@ impl BuiltIn {
                 processing.rate_hz,
                 values[3].current,
             ))),
+            BuiltInEffect::Reverb => Dsp::Reverb(Box::new(Reverb::new(processing.rate_hz))),
         };
         let latency = match &dsp {
             Dsp::Limiter(limiter) => limiter.latency(),
             Dsp::Equalizer(eq) => eq.linear.as_ref().map_or(0, LinearPhase::latency),
-            Dsp::Compressor(_) => 0,
+            Dsp::Compressor(_) | Dsp::Reverb(_) => 0,
         };
         let wet = if insert.bypassed { 0. } else { 1. };
         let (revision, curves) = table.read();
@@ -459,7 +463,7 @@ impl BuiltIn {
         let reduction = match &mut self.dsp {
             Dsp::Compressor(compressor) => compressor.take_reduction_db(),
             Dsp::Limiter(limiter) => limiter.take_reduction_db(),
-            Dsp::Equalizer(_) => 0.,
+            Dsp::Equalizer(_) | Dsp::Reverb(_) => 0.,
         };
         if let Some(monitor) = monitor {
             if let Dsp::Equalizer(eq) = &self.dsp {
@@ -611,6 +615,28 @@ impl BuiltIn {
                     low_cut_hz,
                 });
             }
+            Dsp::Reverb(reverb) => {
+                let [
+                    size_percent,
+                    decay_s,
+                    pre_delay_ms,
+                    damping_hz,
+                    low_cut_hz,
+                    high_cut_hz,
+                    width_percent,
+                    mix_percent,
+                ] = std::array::from_fn(|i| self.values[i].current);
+                reverb.set(ReverbSettings {
+                    size_percent,
+                    decay_s,
+                    pre_delay_ms,
+                    damping_hz,
+                    low_cut_hz,
+                    high_cut_hz,
+                    width_percent,
+                    mix_percent,
+                });
+            }
             Dsp::Equalizer(equalizer) => {
                 if dirty & GAIN != 0 {
                     self.gain = 10_f32.powf(self.values[0].current / 20.);
@@ -656,6 +682,7 @@ impl BuiltIn {
                 None => compressor.process(block),
             },
             Dsp::Limiter(limiter) => limiter.process(block),
+            Dsp::Reverb(reverb) => reverb.process(block),
         }
         if self.gain != 1. {
             for sample in block.iter_mut().flatten() {

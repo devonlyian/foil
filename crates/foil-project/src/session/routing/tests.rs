@@ -984,15 +984,110 @@ fn muting_what_solo_holds_open_ends_those_solos() {
         }
     }
 
-    // Nothing ends if the solos do not play through the channel, or a return is muted.
+    // Solo keeps returns open, so their mute waits for its end. Pressing again changes nothing.
     session.execute(Solo(a)).unwrap();
-    for muted in [b, c, room] {
-        session.execute(Mute(muted)).unwrap();
-        assert!(session.muted(muted) && session.solo(a));
+    for _ in 0..2 {
+        session.execute(Mute(room)).unwrap();
+        assert!(session.muted(room) && !session.silenced(room) && session.solo(a));
     }
-    assert!(!session.silenced(room));
     session.execute(Solo(a)).unwrap();
     assert!(session.silenced(room));
+}
+
+/// The presses and what is lit after each follow Studio Pro 8.1.1.
+#[test]
+fn pressing_m_opens_what_is_silenced_and_mutes_what_is_heard() {
+    let mut session = Session::empty();
+    let [a, b, c, d] = audio_tracks(&mut session);
+    let inner = add_group(&mut session, "Inner", &[a, b]);
+    let outer = add_group(&mut session, "Outer", &[inner]);
+    let room = add_return(&mut session, None);
+    let all = [a, b, c, d, inner, outer, room];
+    use Command::{Mute, Solo};
+    type Presses<'a> = &'a [(Command, &'a [ChannelId], &'a [ChannelId])];
+    // Each press, then where M is lit and what is soloed.
+    let cases: [Presses; 9] = [
+        // A silenced channel joins the solo and loses its own mute.
+        &[
+            (Mute(b), &[b], &[]),
+            (Solo(a), &[b, c, d], &[a]),
+            (Mute(b), &[c, d], &[a, b]),
+            (Solo(a), &[a, c, d], &[b]),
+            (Solo(b), &[], &[]),
+        ],
+        &[
+            (Solo(d), &[a, b, c, inner, outer], &[d]),
+            (Mute(inner), &[c], &[d, inner]),
+            (Mute(a), &[a, c], &[d, inner]),
+            (Mute(a), &[c], &[d, inner]),
+            (Solo(d), &[c, d], &[inner]),
+        ],
+        // Muting all that a soloed group plays ends its solo.
+        &[
+            (Solo(inner), &[c, d], &[inner]),
+            (Mute(a), &[a, c, d], &[inner]),
+            (Mute(b), &[a, b], &[]),
+            (Mute(a), &[b], &[]),
+        ],
+        &[
+            (Solo(outer), &[c, d], &[outer]),
+            (Mute(inner), &[a, b, inner], &[]),
+        ],
+        // A member of a muted group opens alone, until the group is pressed.
+        &[
+            (Mute(inner), &[a, b, inner], &[]),
+            (Mute(a), &[b, inner], &[]),
+            (Mute(a), &[a, b, inner], &[]),
+            (Mute(a), &[b, inner], &[]),
+            (Mute(inner), &[], &[]),
+            (Mute(inner), &[a, b, inner], &[]),
+        ],
+        &[
+            (Mute(a), &[a], &[]),
+            (Mute(inner), &[a, b, inner], &[]),
+            (Mute(a), &[b, inner], &[]),
+            (Mute(inner), &[], &[]),
+        ],
+        &[
+            (Mute(a), &[a], &[]),
+            (Mute(inner), &[a, b, inner], &[]),
+            (Mute(inner), &[a], &[]),
+        ],
+        // A group opens with its members.
+        &[
+            (Mute(outer), &[a, b, inner, outer], &[]),
+            (Mute(inner), &[outer], &[]),
+            (Mute(a), &[a, outer], &[]),
+            (Mute(outer), &[], &[]),
+        ],
+        &[
+            (Mute(room), &[room], &[]),
+            (Solo(a), &[b, c, d], &[a]),
+            (Solo(a), &[room], &[]),
+        ],
+    ];
+    for presses in cases {
+        let edits = session.history().past().len();
+        for (step, (press, lit, soloed)) in presses.iter().enumerate() {
+            session.execute(press.clone()).unwrap();
+            let now: Vec<_> = all.into_iter().filter(|&id| session.silenced(id)).collect();
+            assert_eq!(now, *lit, "step {step} of {presses:?}");
+            assert_eq!(
+                session.soloed_sources(),
+                *soloed,
+                "step {step} of {presses:?}"
+            );
+        }
+        assert_eq!(session.history().past().len(), edits + presses.len());
+        for (_, lit, soloed) in presses.iter().rev() {
+            let now: Vec<_> = all.into_iter().filter(|&id| session.silenced(id)).collect();
+            assert_eq!(now, *lit, "undoing {presses:?}");
+            assert_eq!(session.soloed_sources(), *soloed, "undoing {presses:?}");
+            session.execute(Command::Undo).unwrap();
+        }
+        assert!(session.mix.muted.is_empty() && session.mix.solo.is_empty());
+        assert!(session.mix.open.is_empty());
+    }
 }
 
 #[test]

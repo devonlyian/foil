@@ -1012,7 +1012,7 @@ impl FoilApp {
                 "mute",
                 "M",
                 track_copy::MUTE.text(cx),
-                self.session.mute_holds(id),
+                self.session.silenced(id),
                 colors.danger,
                 colors.on_danger,
             )
@@ -1048,7 +1048,6 @@ impl FoilApp {
             .when(active, |b| {
                 b.bg(fill).text_color(ink).font_weight(FontWeight::SEMIBOLD)
             })
-            .when(lifted, |b| b.text_color(fill))
             .when(proposed.is_some(), |b| {
                 b.border_1().border_dashed().border_color(colors.ink)
             })

@@ -822,8 +822,8 @@ fn recording_monitor_mute_solo_balance_and_disable_do_not_change_dry_routes() {
     let mut driver = RecordingDriver::new(48_000, 3);
     let mono = driver.session.channels()[0].id();
     let stereo = driver.session.channels()[1].id();
-    driver.session.execute(Command::Solo(stereo)).unwrap();
     driver.session.execute(Command::Mute(mono)).unwrap();
+    driver.session.execute(Command::Solo(stereo)).unwrap();
     driver
         .session
         .execute(Command::Set(Param::Pan(stereo), 50.))

@@ -128,6 +128,11 @@ fn song() -> (Session, [ChannelId; 2]) {
         .execute(Command::Set(Param::Send(drums, echo), -12.))
         .unwrap();
     session.execute(Command::Mute(band)).unwrap();
+    // Opens one track, one group and one return in the muted group.
+    for open in [a, room, drums] {
+        session.execute(Command::Mute(open)).unwrap();
+        assert!(!session.silenced(open));
+    }
     session.execute(Command::Solo(drums)).unwrap();
     session.execute(Command::Bypass(drums, eq)).unwrap();
     (session, [drums, band])

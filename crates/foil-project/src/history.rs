@@ -13,6 +13,8 @@ use crate::{
 pub enum Switch {
     Mute(ChannelId),
     Solo(ChannelId),
+    /// Opens a channel although a group it plays through is muted.
+    Open(ChannelId),
     Bypass(ChannelId, DeviceId),
 }
 #[derive(Debug, Clone, Copy)]
@@ -42,11 +44,12 @@ pub enum Edit {
         switch: Switch,
         before: bool,
     },
-    /// Mutes a channel that solo held open, so the solos that did so end with it.
-    MuteOverSolo {
+    /// Muting or opening a channel that takes more than its own mute. Holds what each changed
+    /// switch became.
+    Mute {
         channel: ChannelId,
-        before: bool,
-        solos: Arc<[ChannelId]>,
+        on: bool,
+        changes: Arc<[(Switch, bool)]>,
     },
     /// Nonempty batch containing only the switches whose state changed.
     Switches {

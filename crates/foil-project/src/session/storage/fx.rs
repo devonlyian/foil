@@ -54,6 +54,8 @@ struct ReturnEntry {
     gain_db: f32,
     pan: f32,
     muted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    open_in_muted_group: bool,
     #[serde(
         default,
         deserialize_with = "present",
@@ -71,6 +73,8 @@ struct GroupEntry {
     pan: f32,
     muted: bool,
     solo: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    open_in_muted_group: bool,
     #[serde(
         default,
         deserialize_with = "present",
@@ -347,6 +351,7 @@ impl FxWire {
                         pan: value(Param::Pan(id)),
                         muted: song.muted(id),
                         solo: song.solo(id),
+                        open_in_muted_group: song.opened_by_hand(id),
                         output: stored_output(channel),
                         gain_automation: song.envelope(Param::Gain(id)).map(EnvelopeEntry::capture),
                         pan_automation: song.envelope(Param::Pan(id)).map(EnvelopeEntry::capture),
@@ -373,6 +378,7 @@ impl FxWire {
                         gain_db: value(Param::Gain(id)),
                         pan: value(Param::Pan(id)),
                         muted: song.muted(id),
+                        open_in_muted_group: song.opened_by_hand(id),
                         output: stored_output(channel),
                     });
                     ChannelRef::Fx(fx)
@@ -545,6 +551,9 @@ impl FxWire {
             if entry.solo {
                 mix.solo.insert(id);
             }
+            if entry.open_in_muted_group {
+                mix.open.insert(id);
+            }
         }
         for entry in self.returns {
             if !add_id(ids, entry.id) || !super::super::versions::valid_name(&entry.name) {
@@ -555,6 +564,9 @@ impl FxWire {
             channel.output = entry.output.map_or(ChannelId::Master, ChannelId::Group);
             channels.insert(channels.len() - 1, channel);
             mix.restore_channel(id, entry.gain_db, entry.pan, entry.muted);
+            if entry.open_in_muted_group {
+                mix.open.insert(id);
+            }
         }
         let indices: HashMap<_, _> = channels
             .iter()

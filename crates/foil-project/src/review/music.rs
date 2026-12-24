@@ -965,11 +965,13 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
                 }
             },
         );
-        out.property(
-            key(P::Mute),
-            songs.map(|song| song.muted(id)),
-            MusicValue::Toggle,
-        );
+        let mut muted = songs.map(|song| song.muted(id));
+        let in_muted_group =
+            |song: &SongSnapshot| output_groups(song.channels(), id).any(|group| song.muted(group));
+        if muted == [false; 2] && songs.iter().all(|song| in_muted_group(song)) {
+            muted = songs.map(|song| !song.opened_by_hand(id));
+        }
+        out.property(key(P::Mute), muted, MusicValue::Toggle);
         let solo = songs.map(|song| song.solo(id));
         if solo[0] != solo[1] {
             if solo_mode[0] != solo_mode[1] {

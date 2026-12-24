@@ -818,6 +818,9 @@ fn copy_track(
     if from.muted.contains(&old.id) {
         mix.muted.insert(id);
     }
+    if from.open.contains(&old.id) {
+        mix.open.insert(id);
+    }
     let kept: BTreeSet<_> = draft.channels.iter().map(Channel::id).collect();
     channel.sends = old
         .sends

@@ -3578,7 +3578,7 @@ impl FoilApp {
     ) -> AnyElement {
         let app = cx.weak_entity();
         let id = channel.id();
-        let muted = self.session.mute_holds(id);
+        let muted = self.session.silenced(id);
         let solo = self.session.solo(id);
         let instrument = !self.session.is_demo() && channel.is_instrument();
         let focus = focus.clone();

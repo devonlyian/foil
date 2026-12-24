@@ -378,7 +378,10 @@ impl Merge<'_> {
                     copy(&source.mix.envelopes, &mut mix.envelopes, param);
                 }
                 P::Output => row.output = old.output,
-                P::Mute => copy_flag(&source.mix.muted, &mut mix.muted, id),
+                P::Mute => {
+                    copy_flag(&source.mix.muted, &mut mix.muted, id);
+                    copy_flag(&source.mix.open, &mut mix.open, id);
+                }
                 P::Solo => copy_flag(&source.mix.solo, &mut mix.solo, id),
             }
         }
@@ -1303,6 +1306,7 @@ fn copy_channel(from: &Mix, to: &mut Mix, channel: &Channel) {
         copy(&from.envelopes, &mut to.envelopes, param);
     }
     copy_flag(&from.muted, &mut to.muted, id);
+    copy_flag(&from.open, &mut to.open, id);
     copy_flag(&from.solo, &mut to.solo, id);
     for device in channel
         .inserts

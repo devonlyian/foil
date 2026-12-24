@@ -178,8 +178,15 @@ fn a_muted_group_mutes_what_its_members_send() {
         assert_constant(&session, path, 0.75, "lifted by solo");
         session.execute(Command::Solo(a)).unwrap();
         assert_constant(&session, path, 0.125, "muted again");
+        session.execute(Command::Mute(a)).unwrap();
+        assert_constant(&session, path, 0.375, "opened by hand");
         session.execute(Command::Mute(bus)).unwrap();
+        assert_constant(&session, path, 0.875, "unmuted");
     }
+    session.execute(Command::Mute(outer)).unwrap();
+    session.execute(Command::Mute(inner)).unwrap();
+    assert_constant(&session, path, 0.625, "a group opened by hand");
+    session.execute(Command::Mute(outer)).unwrap();
 
     // Solo opens a return, but not the group it plays into.
     let wet = group(&mut session, "Wet", &[target]);

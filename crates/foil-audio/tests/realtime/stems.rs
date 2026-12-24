@@ -277,7 +277,7 @@ fn mute_and_solo_shape_stems_as_in_studio_pro() {
 
     // What each file holds, in the order of `all`. `None` is no file.
     type Files = [Option<f32>; 8];
-    let cases: [(&[Command], Files); 11] = [
+    let cases: [(&[Command], Files); 13] = [
         (
             &[],
             [0.53125, 0.25, 0.125, 0.0625, 0.03125, 0.375, 0.375, 0.0625].map(Some),
@@ -289,6 +289,23 @@ fn mute_and_solo_shape_stems_as_in_studio_pro() {
         (
             &[Mute(outer)],
             [0.15625, 0., 0., 0.0625, 0.03125, 0., 0., 0.0625].map(Some),
+        ),
+        (
+            &[Mute(outer), Mute(a)],
+            [0.15625, 0.25, 0., 0.0625, 0.03125, 0., 0., 0.0625].map(Some),
+        ),
+        (
+            &[Solo(d), Mute(c)],
+            [
+                Some(0.15625),
+                None,
+                None,
+                Some(0.0625),
+                Some(0.03125),
+                None,
+                None,
+                Some(0.0625),
+            ],
         ),
         (
             &[Mute(effect)],

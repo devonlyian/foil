@@ -27,7 +27,7 @@ Take every color from the active `Palette`. Add a role there instead of writing 
 - **Track colors** come in pairs: a strong color for the header stripe, the strip's name plate and the waveform or notes, and a muted bed for the clip. A track keeps its color when it is reordered. Groups, returns and Master are neutral.
 - **Selection** is a neutral fill or a solid neutral outline, never a track color.
 - **Mute** is red, **solo** is yellow, **record arm** is red and **bypass** is amber. Each also has a letter, an icon or a label, because color alone is not enough.
-- A mute that solo lifts keeps its red letter without the fill, and its label says so.
+- M is lit on every channel that mute or solo silences, not only where it was pressed. If solo lifts a mute, M is unlit and its label says so.
 - **Meters** are green up to −12 dBFS, amber up to −3 dBFS and red above. Do not use these colors for proposals.
 - **Proposals** use a dashed outline, Δ and the proposed value.
 

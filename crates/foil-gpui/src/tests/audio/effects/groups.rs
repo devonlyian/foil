@@ -427,11 +427,20 @@ async fn a_group_strip_solos_sends_and_filters(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn a_mute_that_solo_lifts_looks_lifted_and_takes_hold_again(cx: &mut TestAppContext) {
+async fn m_is_lit_where_mute_or_solo_silences(cx: &mut TestAppContext) {
     let (h, view) = unavailable_audio(cx).await;
     let track = add_track(cx, h, &view);
-    add_group(cx, h, &view, "Group 1", &[track]);
+    let other = add_track(cx, h, &view);
+    let group = add_group(cx, h, &view, "Group 1", &[track]);
     cx.simulate_window_resize(h, size(px(1920.), px(1080.)));
+    let lit = |w: &Window| {
+        [track, other, group].map(|id| {
+            let [strip, header] = ["mix", "header"]
+                .map(|region| w.find(SharedString::from(format!("{region}-mute-{id:?}"))));
+            assert_eq!(strip.checked(), header.checked());
+            strip.checked().unwrap()
+        })
+    };
     let look = |w: &Window| {
         let mute = w.find("mix-mute-Master");
         (mute.label().map(str::to_owned), mute.checked())
@@ -447,12 +456,24 @@ async fn a_mute_that_solo_lifts_looks_lifted_and_takes_hold_again(cx: &mut TestA
     act(cx, h, |w, cx| {
         let lifted = "Master · Mute · lifted by solo";
         assert_eq!(look(w), (Some(lifted.into()), Some(false)));
+        assert_eq!(lit(w), [false, true, false]);
+        w.click(format!("mix-mute-{other:?}"), cx);
+        assert_eq!(view.read(cx).session.soloed_sources(), [track, other]);
+    });
+    act(cx, h, |w, cx| {
+        assert_eq!(lit(w), [false; 3]);
         w.click("mix-mute-Master", cx);
     });
     act(cx, h, |w, cx| {
         assert_eq!(look(w), (Some("Master · Mute".into()), Some(true)));
         assert!(!view.read(cx).session.has_solo());
+        w.click(format!("mix-mute-{group:?}"), cx);
     });
+    act(cx, h, |w, cx| {
+        assert_eq!(lit(w), [true, false, true]);
+        w.click(format!("header-mute-{track:?}"), cx);
+    });
+    act(cx, h, |w, _| assert_eq!(lit(w), [false, false, true]));
 }
 
 async fn group_rows_follow_tracks(cx: &mut TestAppContext, system_tag: &'static str) {

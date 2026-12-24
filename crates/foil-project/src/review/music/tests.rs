@@ -601,6 +601,33 @@ fn music_solo_covers_other_routes_while_mute_targets_its_track() {
 }
 
 #[test]
+fn opening_a_member_of_a_muted_group_is_one_mute_change() {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    let operation = RoutingOp::AddGroup {
+        name: "Bus".into(),
+        members: vec![track],
+    };
+    let edit = RoutingEdit::new(&session, operation);
+    session.execute(Command::Routing(edit)).unwrap();
+    let group = session.channel(track).unwrap().output();
+    session.execute(Command::Mute(group)).unwrap();
+    let muted = session.song_snapshot();
+    session.execute(Command::Mute(track)).unwrap();
+    let changes = compare(&muted, &session.song_snapshot());
+    let [row] = changes.as_slice() else {
+        panic!("one mute edit: {changes:?}");
+    };
+    assert_eq!(
+        row.key(),
+        MusicChangeKey::Channel(track, ChannelProperty::Mute)
+    );
+    assert_eq!(row.before().unwrap().value, MusicValue::Toggle(true));
+    assert_eq!(row.after().unwrap().value, MusicValue::Toggle(false));
+}
+
+#[test]
 fn music_relink_ignores_path_only_but_not_a_changed_fingerprint() {
     let mut session = Session::empty();
     let clip = import(&mut session);

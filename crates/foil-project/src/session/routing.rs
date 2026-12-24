@@ -1043,6 +1043,7 @@ impl Session {
                     }
                 }
                 mix.muted.remove(&channel);
+                mix.open.remove(&channel);
                 mix.values.remove(&Param::Gain(channel));
                 mix.values.remove(&Param::Pan(channel));
                 (channel, None, None)
@@ -1149,6 +1150,7 @@ impl Session {
                     mix.remove_send(channel, target);
                 }
                 mix.muted.remove(&channel);
+                mix.open.remove(&channel);
                 mix.solo.remove(&channel);
                 for param in [Param::Gain(channel), Param::Pan(channel)] {
                     mix.values.remove(&param);

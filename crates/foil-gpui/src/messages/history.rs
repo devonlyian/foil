@@ -456,7 +456,9 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
         Edit::Toggle { switch, before } => {
             let state = if *before { STATE_OFF } else { STATE_ON }.in_locale(locale);
             match *switch {
-                Switch::Mute(id) => sentence!(locale, MUTE_EDIT, channel = name(id), state),
+                Switch::Mute(id) | Switch::Open(id) => {
+                    sentence!(locale, MUTE_EDIT, channel = name(id), state)
+                }
                 Switch::Solo(id) => sentence!(locale, SOLO_EDIT, channel = name(id), state),
                 Switch::Bypass(id, device) => sentence!(
                     locale,
@@ -467,15 +469,15 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 ),
             }
         }
-        Edit::MuteOverSolo { channel, .. } => sentence!(
+        Edit::Mute { channel, on, .. } => sentence!(
             locale,
             MUTE_EDIT,
             channel = name(*channel),
-            state = STATE_ON.in_locale(locale)
+            state = if *on { STATE_ON } else { STATE_OFF }.in_locale(locale)
         ),
         Edit::Switches { switches, on } => match (switches[0], *on) {
-            (Switch::Mute(_), false) => UNMUTE_ALL,
-            (Switch::Mute(_), true) => RESTORE_MUTES,
+            (Switch::Mute(_), false) | (Switch::Open(_), true) => UNMUTE_ALL,
+            (Switch::Mute(_), true) | (Switch::Open(_), false) => RESTORE_MUTES,
             (Switch::Solo(_), false) => UNSOLO_ALL,
             (Switch::Solo(_), true) => RESTORE_SOLOS,
             (Switch::Bypass(..), true) => DEACTIVATE_INSERTS,

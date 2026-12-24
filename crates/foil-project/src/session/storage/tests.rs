@@ -2416,3 +2416,62 @@ mod clap;
 mod groups;
 mod plugin_automation;
 mod vst3;
+
+#[test]
+fn a_v19_project_opens_and_cannot_contain_mix_approvals() {
+    use crate::review::proposal::{
+        ApprovalAuthor, EditScope, MixOp, ProposalOperation, RequestScope,
+    };
+
+    let folder = tempdir().unwrap();
+    let path = folder.path().join("song.foil");
+    let load = |wire: &serde_json::Value| {
+        fs::write(&path, serde_json::to_vec(wire).unwrap()).unwrap();
+        read_project(&path)?.open(path.parent(), |_| None)
+    };
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let mut old = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
+    old["format_version"] = 19.into();
+    assert!(session.song_snapshot().matches(&load(&old).unwrap()));
+
+    let request = RequestScope::new(&session, Uuid::new_v4(), Time::ZERO, 0..960);
+    let scope = EditScope::new(request, [ProposalOperation::SetLevel]);
+    let proposal = session
+        .freeze_proposal_base(&scope)
+        .unwrap()
+        .propose_mix(vec![MixOp::Level {
+            param: Param::Gain(ChannelId::Master),
+            value: -3.,
+        }])
+        .unwrap();
+    let checked = proposal.groups().iter().map(|group| group.id()).collect();
+    let approval = proposal
+        .approval(
+            checked,
+            ApprovalAuthor::new("Assistant", "codex", "fixture"),
+        )
+        .unwrap();
+    session.execute(Command::Approve(approval)).unwrap();
+    checkpoint(&mut session, "Approved");
+    let wire = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
+    let opened = load(&wire).unwrap();
+    assert_eq!(opened.approvals(), session.approvals());
+
+    let mut outside = wire.clone();
+    outside["approvals"][0]["changes"][0]["after"]["value"] = 6.5.into();
+    assert!(load(&outside).is_err());
+    let mut current = wire.clone();
+    let mut history = wire;
+    current["format_version"] = 19.into();
+    history["format_version"] = 19.into();
+    history.as_object_mut().unwrap().remove("approvals");
+    for legacy in [current, history] {
+        assert!(matches!(
+            load(&legacy),
+            Err(StorageError::Invalid(
+                "legacy project contains mix approvals"
+            ))
+        ));
+    }
+}

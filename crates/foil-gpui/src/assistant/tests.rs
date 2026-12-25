@@ -20,8 +20,8 @@ use foil_project::{
     time::MIDI_PPQ,
 };
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, ElementId, ElementInputHandler, Entity, ScrollDelta,
-    TestAppContext, Window, point, px,
+    AnyWindowHandle, App, AppContext, ElementId, ElementInputHandler, Entity, Focusable,
+    ScrollDelta, TestAppContext, Window, point, px,
     test::{TestAppContextExt, TestInput, TestQueryExt, TestWindowExt},
 };
 use serde_json::{Value, json};
@@ -639,6 +639,36 @@ async fn assistant_prompt_keys_preserve_newlines_text_undo_and_ime(cx: &mut Test
         assert!(w.try_find("assistant-disclosure").is_some());
     });
     assert!(fixture.requests.is_empty());
+}
+
+#[gpui_kit::test]
+async fn tab_leaves_the_assistant_prompt_without_changing_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::start();
+    fixture.configure(dir.path(), cx);
+    let (handle, view, _) = open(cx).await;
+    act(cx, handle, |w, cx| {
+        let draft = view.read(cx).assistant.draft().clone();
+        let prompt = draft.focus_handle(cx);
+        draft.update(cx, |draft, cx| draft.focus(w, cx));
+        w.input("Make a piano phrase", cx);
+        w.press("enter", cx);
+        w.input("in C", cx);
+
+        w.press("tab", cx);
+        assert_eq!(w.find("assistant-confirm-scope").focused(), Some(true));
+        w.press("shift-tab", cx);
+        assert!(prompt.is_focused(w));
+        w.press("shift-tab", cx);
+        assert!(!prompt.is_focused(w));
+        w.press("tab", cx);
+        assert!(prompt.is_focused(w));
+
+        w.press("secondary-a", cx);
+        w.press("tab", cx);
+        assert_eq!(w.find("assistant-confirm-scope").focused(), Some(true));
+        assert_eq!(draft.read(cx).value(), "Make a piano phrase\nin C");
+    });
 }
 
 #[gpui_kit::test]

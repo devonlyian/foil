@@ -31,7 +31,10 @@ use foil_project::{
     },
     time::Time,
 };
-use gpui_kit::{component::input::TextareaState, *};
+use gpui_kit::{
+    component::input::{IndentInline, OutdentInline, TextareaState},
+    *,
+};
 
 use crate::{
     arrange::FoilApp,
@@ -54,7 +57,13 @@ pub(crate) fn bind_keys(cx: &mut App) {
     } else {
         "ctrl-enter"
     };
-    cx.bind_keys([KeyBinding::new(key, SubmitPrompt, Some(COMPOSE_CONTEXT))]);
+    // A text area takes Tab for indenting. Unbound there, Tab moves the focus as in other fields.
+    let input = Some("FoilAssistantCompose > Input");
+    cx.bind_keys([
+        KeyBinding::new(key, SubmitPrompt, Some(COMPOSE_CONTEXT)),
+        KeyBinding::new("tab", Unbind(IndentInline.name().into()), input),
+        KeyBinding::new("shift-tab", Unbind(OutdentInline.name().into()), input),
+    ]);
 }
 
 #[derive(Clone)]

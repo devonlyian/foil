@@ -1100,7 +1100,7 @@ pub enum Command {
     },
     SetTempo(u16),
     Midi(MidiEdit),
-    ApproveMidi(proposal::Approval),
+    Approve(proposal::Approval),
     /// Presses M: mutes a channel that is heard, and opens one that mute or solo silences.
     Mute(ChannelId),
     /// Presses S: solos a channel, or takes one that is heard in the solo out of it. On Master it
@@ -1563,9 +1563,7 @@ impl Session {
                 }
                 Edit::Midi(Arc::new(delta))
             }
-            ApproveMidi(approval) => {
-                Edit::ApprovedMidi(Arc::new(self.prepare_approved_midi(&approval)?))
-            }
+            Approve(approval) => Edit::Approved(Arc::new(self.prepare_approved(&approval)?)),
             Mute(channel) => {
                 let switch = Switch::Mute(channel);
                 self.switch_state(switch).ok_or(EditError::Invalid)?;
@@ -1865,8 +1863,8 @@ impl Session {
                 self.write_midi(delta, forward);
                 self.structure_revision += 1;
             }
-            Edit::ApprovedMidi(delta) => {
-                self.write_approved_midi(delta, forward);
+            Edit::Approved(delta) => {
+                self.write_approved(delta, forward);
                 self.structure_revision += 1;
             }
             Edit::Import(delta) => {

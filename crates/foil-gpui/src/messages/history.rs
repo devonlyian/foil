@@ -273,7 +273,7 @@ fn channel_name(session: &Session, id: ChannelId) -> Cow<'_, str> {
                     Edit::AddAudioTrack(channel) if channel.id() == id => Some(channel.as_ref()),
                     Edit::Routing(delta) => delta.find_channel(id),
                     Edit::Midi(delta) => delta.channels().iter().find(|channel| channel.id() == id),
-                    Edit::ApprovedMidi(delta) => delta
+                    Edit::Approved(delta) => delta
                         .midi()
                         .channels()
                         .iter()
@@ -333,7 +333,7 @@ fn clip_name(session: &Session, id: ClipId) -> Cow<'_, str> {
                         .iter()
                         .chain(delta.after())
                         .find(|clip| clip.id() == id),
-                    Edit::ApprovedMidi(delta) => delta
+                    Edit::Approved(delta) => delta
                         .midi()
                         .before()
                         .iter()
@@ -595,7 +595,7 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 label
             }
         }
-        Edit::ApprovedMidi(delta) => {
+        Edit::Approved(delta) => {
             let author = delta.record().attribution();
             if author.provider() == EXTERNAL_PROVIDER {
                 super::external::applied(locale, author.author())

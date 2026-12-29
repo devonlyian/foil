@@ -19,7 +19,7 @@ mod follow_up;
 mod record;
 mod validate;
 
-pub use follow_up::MidiProposalFollowUp;
+pub use follow_up::EditProposalFollowUp;
 pub(super) use record::validate_approval_records;
 pub use record::{ApprovalAuthor, ApprovalRecord, ApprovedChange, ApprovedValue};
 use validate::{Draft, overlaps};
@@ -321,12 +321,12 @@ impl ProposalGroup {
 
 /// A frozen request input the background verifier can use after the user edits the working copy.
 #[derive(Debug, Clone)]
-pub struct MidiProposalBase {
+pub struct EditProposalBase {
     scope: EditScope,
     song: SongSnapshot,
 }
 
-impl MidiProposalBase {
+impl EditProposalBase {
     pub const fn scope(&self) -> &EditScope {
         &self.scope
     }
@@ -338,13 +338,13 @@ impl MidiProposalBase {
         matches_checkpoint(&self.song, &self.scope, checkpoint)
     }
 
-    pub fn propose_midi(&self, operations: Vec<MidiOp>) -> Result<MidiProposal, EditError> {
+    pub fn propose_midi(&self, operations: Vec<MidiOp>) -> Result<EditProposal, EditError> {
         prepare_proposal(&self.song.open(), &self.scope, operations)
     }
 }
 
 #[derive(Debug, Clone)]
-pub struct MidiProposal(Arc<Proposal>);
+pub struct EditProposal(Arc<Proposal>);
 
 #[derive(Debug)]
 struct Proposal {
@@ -367,24 +367,24 @@ pub enum GroupStatus {
 #[derive(Debug)]
 pub struct Revalidation {
     statuses: BTreeMap<GroupId, GroupStatus>,
-    proposal: Option<MidiProposal>,
+    proposal: Option<EditProposal>,
 }
 
 impl Revalidation {
     pub const fn statuses(&self) -> &BTreeMap<GroupId, GroupStatus> {
         &self.statuses
     }
-    pub fn into_proposal(self) -> Option<MidiProposal> {
+    pub fn into_proposal(self) -> Option<EditProposal> {
         self.proposal
     }
-    pub const fn proposal(&self) -> Option<&MidiProposal> {
+    pub const fn proposal(&self) -> Option<&EditProposal> {
         self.proposal.as_ref()
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct Approval {
-    proposal: MidiProposal,
+    proposal: EditProposal,
     checked: BTreeSet<GroupId>,
     author: ApprovalAuthor,
 }
@@ -405,12 +405,12 @@ impl Approval {
 }
 
 #[derive(Debug)]
-pub struct ApprovedMidiDelta {
+pub struct ApprovedDelta {
     midi: MidiDelta,
     record: Arc<ApprovalRecord>,
 }
 
-impl ApprovedMidiDelta {
+impl ApprovedDelta {
     pub const fn midi(&self) -> &MidiDelta {
         &self.midi
     }
@@ -427,7 +427,7 @@ pub enum ProposalBranchError {
     Version(#[from] VersionError),
 }
 
-impl MidiProposal {
+impl EditProposal {
     pub fn id(&self) -> Uuid {
         self.0.id
     }
@@ -731,7 +731,7 @@ impl Session {
     }
 
     /// Invalidates outstanding review/apply tokens when the host revokes permissions or discards a request.
-    pub fn revoke_midi_approvals(&mut self) -> Result<(), EditError> {
+    pub fn revoke_approvals(&mut self) -> Result<(), EditError> {
         self.proposal_permission_generation = self
             .proposal_permission_generation
             .checked_add(1)
@@ -739,15 +739,12 @@ impl Session {
         Ok(())
     }
 
-    pub fn freeze_midi_proposal_base(
-        &self,
-        scope: &EditScope,
-    ) -> Result<MidiProposalBase, EditError> {
+    pub fn freeze_proposal_base(&self, scope: &EditScope) -> Result<EditProposalBase, EditError> {
         scope.request.require_current(self)?;
         if !scope.provisional_clips.is_empty() {
             return Err(EditError::ProposalPermission);
         }
-        Ok(MidiProposalBase {
+        Ok(EditProposalBase {
             scope: scope.clone(),
             song: self.song_snapshot(),
         })
@@ -757,7 +754,7 @@ impl Session {
         &self,
         scope: &EditScope,
         edit: MidiEdit,
-    ) -> Result<MidiProposal, EditError> {
+    ) -> Result<EditProposal, EditError> {
         scope.request.require_current(self)?;
         if !scope.provisional_clips.is_empty() {
             return Err(EditError::ProposalPermission);
@@ -768,17 +765,14 @@ impl Session {
     /// Session-bound variant for preparing an audition once the host has checked the live revision.
     pub fn candidate_with(
         &self,
-        proposal: &MidiProposal,
+        proposal: &EditProposal,
         checked: &BTreeSet<GroupId>,
     ) -> Result<Session, EditError> {
         self.require_proposal_base(proposal)?;
         proposal.candidate_with(checked)
     }
 
-    pub(super) fn prepare_approved_midi(
-        &self,
-        approval: &Approval,
-    ) -> Result<ApprovedMidiDelta, EditError> {
+    pub(super) fn prepare_approved(&self, approval: &Approval) -> Result<ApprovedDelta, EditError> {
         self.require_proposal_base(&approval.proposal)?;
         if self.approvals.iter().any(|record| {
             record.proposal_id() == approval.proposal_id()
@@ -792,7 +786,7 @@ impl Session {
         self.prepare_approved_on_base(approval)
     }
 
-    fn require_proposal_base(&self, proposal: &MidiProposal) -> Result<(), EditError> {
+    fn require_proposal_base(&self, proposal: &EditProposal) -> Result<(), EditError> {
         proposal.scope().request.require_current(self)?;
         if proposal.base().0.counters != Counters::read(self) {
             return Err(EditError::StaleProposal);
@@ -800,10 +794,7 @@ impl Session {
         Ok(())
     }
 
-    fn prepare_approved_on_base(
-        &self,
-        approval: &Approval,
-    ) -> Result<ApprovedMidiDelta, EditError> {
+    fn prepare_approved_on_base(&self, approval: &Approval) -> Result<ApprovedDelta, EditError> {
         let proposal = &approval.proposal;
         let selected = proposal.selected(&approval.checked)?;
         let built = validate::build(self, proposal.scope(), &selected)?;
@@ -823,13 +814,13 @@ impl Session {
             return Err(EditError::ProposalPermission);
         }
         let record = ApprovalRecord::new(approval, &changes)?;
-        Ok(ApprovedMidiDelta {
+        Ok(ApprovedDelta {
             midi: built.delta,
             record: Arc::new(record),
         })
     }
 
-    pub(super) fn write_approved_midi(&mut self, delta: &ApprovedMidiDelta, forward: bool) {
+    pub(super) fn write_approved(&mut self, delta: &ApprovedDelta, forward: bool) {
         self.write_midi(&delta.midi, forward);
         let approvals = Arc::make_mut(&mut self.approvals);
         if forward {
@@ -841,7 +832,7 @@ impl Session {
 
     /// Prepares, but does not switch to, a branch keeping the approved subset on its original base.
     /// The caller must publish the transition through the same durable path as other version edits.
-    pub fn prepare_keep_midi_proposal(
+    pub fn prepare_keep_proposal(
         &self,
         name: String,
         checkpoint: CheckpointId,
@@ -870,7 +861,7 @@ impl Session {
             .max(Counters::read(&candidate))
             .install(&mut candidate);
         let delta = candidate.prepare_approved_on_base(approval)?;
-        let edit = Edit::ApprovedMidi(Arc::new(delta));
+        let edit = Edit::Approved(Arc::new(delta));
         candidate.write(&edit, true);
         candidate.history.push(edit);
         Ok(self.prepare_branch_from_proposal(name, checkpoint, candidate)?)
@@ -919,7 +910,7 @@ fn prepare_proposal(
     session: &Session,
     scope: &EditScope,
     operations: Vec<MidiOp>,
-) -> Result<MidiProposal, EditError> {
+) -> Result<EditProposal, EditError> {
     let drafts = validate::group(session, scope, operations)?;
     let selected: Vec<_> = drafts
         .iter()
@@ -956,7 +947,7 @@ fn prepare_proposal(
     if groups.is_empty() {
         return Err(EditError::Unavailable);
     }
-    Ok(MidiProposal(Arc::new(Proposal {
+    Ok(EditProposal(Arc::new(Proposal {
         id: Uuid::new_v4(),
         scope: scope.clone(),
         base,

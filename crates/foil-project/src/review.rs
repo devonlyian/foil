@@ -3,8 +3,8 @@ use crate::session::{Automation, ChangeId, ChannelId, DeviceId, RANGE, Session};
 pub mod music;
 pub mod proposal {
     pub use crate::session::proposal::{
-        Approval, ApprovalAuthor, ApprovalRecord, ApprovedChange, ApprovedMidiDelta, ApprovedValue,
-        EditScope, GroupId, GroupStatus, MidiProposal, MidiProposalBase, MidiProposalFollowUp,
+        Approval, ApprovalAuthor, ApprovalRecord, ApprovedChange, ApprovedDelta, ApprovedValue,
+        EditProposal, EditProposalBase, EditProposalFollowUp, EditScope, GroupId, GroupStatus,
         ProposalBranchError, ProposalGroup, ProposalOperation, ProposalRow, ProposalRowId,
         RequestScope, Revalidation, last_onset_notes,
     };

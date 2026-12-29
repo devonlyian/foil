@@ -12,7 +12,7 @@ use foil_project::{
         ComparisonCacheKey, ComparisonMode, ComparisonSideKey, ComparisonVersion, MusicChange,
         MusicChangeKey, MusicRange, MusicValue,
     },
-    review::proposal::{GroupId, GroupStatus, MidiProposal, ProposalBranchError},
+    review::proposal::{EditProposal, GroupId, GroupStatus, ProposalBranchError},
     session::{ChannelId, Command, Session, versions::CheckpointId},
     time::Time,
 };
@@ -27,9 +27,9 @@ use crate::{
 };
 
 pub(super) struct PendingReview {
-    proposal: MidiProposal,
-    revalidation_base: MidiProposal,
-    original: MidiProposal,
+    proposal: EditProposal,
+    revalidation_base: EditProposal,
+    original: EditProposal,
     route: Route,
     revoked: bool,
     checkpoint: CheckpointId,
@@ -72,7 +72,7 @@ impl NoteStats {
 
 impl PendingReview {
     pub(super) fn new(
-        proposal: MidiProposal,
+        proposal: EditProposal,
         route: Route,
         checkpoint: CheckpointId,
         explanation: SharedString,
@@ -120,7 +120,7 @@ impl PendingReview {
             .collect();
     }
 
-    pub(super) fn proposal(&self) -> &MidiProposal {
+    pub(super) fn proposal(&self) -> &EditProposal {
         &self.proposal
     }
     pub(super) fn checked(&self) -> &BTreeSet<GroupId> {
@@ -417,7 +417,7 @@ impl FoilApp {
             }
         };
         let revision = self.session.revision();
-        self.execute(Command::ApproveMidi(approval), window, cx);
+        self.execute(Command::Approve(approval), window, cx);
         if self.session.revision() == revision {
             if let Some(notice) = self.error.clone() {
                 self.assistant.fail(notice, cx);
@@ -547,7 +547,7 @@ impl FoilApp {
         self.assistant.request = None;
         self.assistant.review = None;
         self.assistant.branch_name = false;
-        if let Err(error) = self.session.revoke_midi_approvals() {
+        if let Err(error) = self.session.revoke_approvals() {
             self.assistant.fail(proposal_error(error), cx);
         }
         if self.assistant_owns_comparison() {
@@ -573,7 +573,7 @@ impl FoilApp {
                 .approval(review.checked.clone(), review.route.author.clone())
                 .map_err(proposal_error)?;
             self.session
-                .prepare_keep_midi_proposal(name, review.checkpoint, &approval)
+                .prepare_keep_proposal(name, review.checkpoint, &approval)
                 .map_err(|error| match error {
                     ProposalBranchError::Edit(error) => proposal_error(error),
                     ProposalBranchError::Version(error) => {

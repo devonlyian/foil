@@ -283,14 +283,14 @@ pub(in crate::session) fn validate_approval_records(
             || record.groups[0].0 == 0
             || record.changes.is_empty()
         {
-            return Err(StorageError::Invalid("invalid MIDI approval record"));
+            return Err(StorageError::Invalid("invalid approval record"));
         }
         let (request, groups) = approved
             .entry(record.proposal_id)
             .or_insert_with(|| (record.request_id, BTreeSet::new()));
         if *request != record.request_id || record.groups.iter().any(|&group| !groups.insert(group))
         {
-            return Err(StorageError::Invalid("duplicate MIDI approval group"));
+            return Err(StorageError::Invalid("duplicate approval group"));
         }
         let mut seen = BTreeSet::new();
         for change in &record.changes {
@@ -314,7 +314,7 @@ pub(in crate::session) fn validate_approval_records(
                     )
                 )
             {
-                return Err(StorageError::Invalid("invalid MIDI approval changes"));
+                return Err(StorageError::Invalid("invalid approval changes"));
             }
         }
     }

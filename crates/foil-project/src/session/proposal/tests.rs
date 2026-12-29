@@ -63,7 +63,7 @@ fn propose(
     session: &Session,
     scope: &EditScope,
     operations: Vec<MidiOp>,
-) -> Result<MidiProposal, EditError> {
+) -> Result<EditProposal, EditError> {
     session.propose_midi(scope, MidiEdit::new(session, operations))
 }
 
@@ -71,11 +71,11 @@ fn attribution() -> ApprovalAuthor {
     ApprovalAuthor::new("Assistant", "codex", "fixture-model")
 }
 
-fn checked(proposal: &MidiProposal) -> BTreeSet<GroupId> {
+fn checked(proposal: &EditProposal) -> BTreeSet<GroupId> {
     proposal.groups().iter().map(ProposalGroup::id).collect()
 }
 
-fn approval(proposal: &MidiProposal, checked: BTreeSet<GroupId>) -> Approval {
+fn approval(proposal: &EditProposal, checked: BTreeSet<GroupId>) -> Approval {
     proposal.approval(checked, attribution()).unwrap()
 }
 
@@ -287,9 +287,7 @@ fn proposal_partial_approval_updates_one_event_and_one_undo_entry() {
     let candidate = proposal.candidate_with(&first).unwrap();
     assert_eq!(phrase(&candidate, id).notes()[1], original[1]);
     let token = approval(&proposal, first.clone());
-    session
-        .execute(Command::ApproveMidi(token.clone()))
-        .unwrap();
+    session.execute(Command::Approve(token.clone())).unwrap();
     assert_eq!(phrase(&session, id).notes(), phrase(&candidate, id).notes());
     assert_eq!(session.history().past().len(), 2);
     let record = session.approvals()[0].clone();
@@ -299,7 +297,7 @@ fn proposal_partial_approval_updates_one_event_and_one_undo_entry() {
         matches!(record.changes()[0].after(), Some(ApprovedValue::Note { note, .. }) if note.pitch == 61 && note.velocity == 60)
     );
     assert_eq!(
-        session.execute(Command::ApproveMidi(token)),
+        session.execute(Command::Approve(token)),
         Err(EditError::StaleProposal)
     );
     let remaining = proposal
@@ -342,7 +340,7 @@ fn proposal_remaining_chord_notes_do_not_conflict_with_our_own_approval() {
     .unwrap();
     let first = BTreeSet::from([proposal.groups()[0].id()]);
     session
-        .execute(Command::ApproveMidi(approval(&proposal, first.clone())))
+        .execute(Command::Approve(approval(&proposal, first.clone())))
         .unwrap();
     let remaining = proposal
         .remaining_after(&session, &first)
@@ -369,7 +367,7 @@ fn proposal_follow_up_edits_provisional_music_and_keeps_original_checkpoint() {
         [ProposalOperation::CreateInstrument],
     )
     .with_empty_tempo(92);
-    let frozen = session.freeze_midi_proposal_base(&scope).unwrap();
+    let frozen = session.freeze_proposal_base(&scope).unwrap();
     let checkpoint = session.versions().checkpoint(base_id).unwrap();
     assert!(frozen.matches_checkpoint(checkpoint));
     let first = frozen
@@ -401,7 +399,7 @@ fn proposal_follow_up_edits_provisional_music_and_keeps_original_checkpoint() {
         [36, 100, 96]
     );
     session
-        .execute(Command::ApproveMidi(approval(
+        .execute(Command::Approve(approval(
             &cumulative,
             checked(&cumulative),
         )))
@@ -468,7 +466,7 @@ fn proposal_conflicts_show_both_values_while_unrelated_recording_survives_apply_
     let audio = session.channels()[1].id();
     let original = phrase(&session, id).notes().to_vec();
     let frozen = session
-        .freeze_midi_proposal_base(&scope(&session, id, 90..900))
+        .freeze_proposal_base(&scope(&session, id, 90..900))
         .unwrap();
     let range = Time::ZERO..Time::from_frames(480, 48_000).unwrap();
     session
@@ -523,10 +521,7 @@ fn proposal_conflicts_show_both_values_while_unrelated_recording_survives_apply_
     assert!(matches!(correct.statuses()[&safe], GroupStatus::Safe));
     let rebased = correct.into_proposal().unwrap();
     session
-        .execute(Command::ApproveMidi(approval(
-            &rebased,
-            BTreeSet::from([safe]),
-        )))
+        .execute(Command::Approve(approval(&rebased, BTreeSet::from([safe]))))
         .unwrap();
     assert_eq!(
         phrase(&session, id)
@@ -595,7 +590,7 @@ fn proposal_kept_branch_reissues_only_new_ids_and_round_trips_active_and_checkpo
         .unwrap();
     session.commit_version(transition).unwrap();
     let transition = session
-        .prepare_keep_midi_proposal("Keep proposal".into(), base_id, &token)
+        .prepare_keep_proposal("Keep proposal".into(), base_id, &token)
         .unwrap();
     session.commit_version(transition).unwrap();
     assert_eq!(session.versions().active_branch(), old_branch);
@@ -657,20 +652,14 @@ fn proposal_revocation_and_mute_block_approval_even_when_a_candidate_exists() {
     };
     let proposal = make(&session);
     assert_eq!(
-        session.execute(Command::ApproveMidi(approval(
-            &proposal,
-            checked(&proposal)
-        ))),
+        session.execute(Command::Approve(approval(&proposal, checked(&proposal)))),
         Err(EditError::ProposalPermission)
     );
     session.execute(Command::Mute(track)).unwrap();
     let proposal = make(&session);
-    session.revoke_midi_approvals().unwrap();
+    session.revoke_approvals().unwrap();
     assert_eq!(
-        session.execute(Command::ApproveMidi(approval(
-            &proposal,
-            checked(&proposal)
-        ))),
+        session.execute(Command::Approve(approval(&proposal, checked(&proposal)))),
         Err(EditError::ProposalPermission)
     );
     assert!(session.approvals().is_empty());
@@ -709,7 +698,7 @@ fn proposal_new_track_and_tempo_are_one_group_and_keep_row_identity_in_subset_pr
     assert_eq!(preview.channels()[0].name(), "Chorus");
     assert_eq!(preview.tempo(), session.tempo());
     session
-        .execute(Command::ApproveMidi(approval(
+        .execute(Command::Approve(approval(
             &proposal,
             BTreeSet::from([groups[0].id()]),
         )))

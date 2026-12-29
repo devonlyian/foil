@@ -14,7 +14,7 @@ use foil_ai::{
 };
 use foil_audio::{AuditionCache, AuditionJob};
 use foil_project::{
-    review::proposal::{EditScope, MidiProposal, MidiProposalBase, MidiProposalFollowUp},
+    review::proposal::{EditProposal, EditProposalBase, EditProposalFollowUp, EditScope},
     session::{
         ChannelId, Clip, ClipId, Material,
         midi::{CcInput, EventId, MidiChange, MidiClipInput, MidiOp, NoteInput, PIANO_NAME},
@@ -26,8 +26,8 @@ pub(super) use mix::MixContext;
 
 #[derive(Clone)]
 pub(super) enum Base {
-    Original(MidiProposalBase),
-    FollowUp(MidiProposalFollowUp),
+    Original(EditProposalBase),
+    FollowUp(EditProposalFollowUp),
 }
 
 impl Base {
@@ -202,7 +202,7 @@ impl Base {
         &self,
         calls: &[ToolCall],
         tempo: Option<u16>,
-    ) -> Result<MidiProposal, HostError> {
+    ) -> Result<EditProposal, HostError> {
         let mut operations = Vec::with_capacity(calls.len() + 1);
         if let Some(bpm) = tempo {
             operations.push(MidiOp::SetTempo(bpm));
@@ -322,7 +322,7 @@ pub(super) enum ReadResult {
 #[derive(Default)]
 pub(super) struct Prepared {
     reads: VecDeque<Result<ReadResult, HostError>>,
-    proposal: Option<Result<MidiProposal, HostError>>,
+    proposal: Option<Result<EditProposal, HostError>>,
 }
 
 impl Prepared {
@@ -385,7 +385,7 @@ impl RequestHost<'_> {
 }
 
 impl Host for RequestHost<'_> {
-    type Proposal = MidiProposal;
+    type Proposal = EditProposal;
 
     fn before_agent_saved(&self, scope: &RequestScope) -> bool {
         self.checkpoint.is_some() && self.base.scope().request().request_id() == scope.id()
@@ -430,7 +430,7 @@ impl Host for RequestHost<'_> {
         }
     }
 
-    fn propose(&mut self, _: &RequestScope, _: &[ToolCall]) -> Result<MidiProposal, HostError> {
+    fn propose(&mut self, _: &RequestScope, _: &[ToolCall]) -> Result<EditProposal, HostError> {
         self.prepared
             .proposal
             .take()

@@ -285,7 +285,7 @@ impl ExportJob {
         )?
         .ok_or(ExportError::Cancelled)?;
         let meter = match self.stems {
-            None => Some(LoudnessMeter::new(self.rate_hz)?),
+            None => Some(FileMeter::new(self.rate_hz, self.depth)?),
             Some(_) => None,
         };
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -430,7 +430,7 @@ pub struct ExportRun {
     rate_hz: u32,
     depth: ExportDepth,
     /// Hears what the mix file holds. `None` writes stems.
-    meter: Option<LoudnessMeter>,
+    meter: Option<FileMeter>,
     target_lufs: Option<f32>,
 }
 
@@ -474,8 +474,15 @@ impl ExportRun {
                 writer.write_frames(self.render.output(index))?;
             }
             if let Some(meter) = &mut self.meter {
-                let samples = self.render.output(0).as_flattened();
-                measure(meter, samples, self.depth)?;
+                // The file holds at least this much, however the render goes on.
+                let end = self
+                    .render
+                    .heard_until()
+                    .clamp(self.content_end, self.frames.end);
+                let block = self.render.output(0);
+                let start = self.frames.start + self.render.done_frames() - block.len() as u64;
+                let kept = end.saturating_sub(start).min(block.len() as u64);
+                meter.add(block, kept as usize)?;
             }
         }
         Ok(())
@@ -496,7 +503,7 @@ impl ExportRun {
             meter,
             target_lufs,
         } = self;
-        let loudness = match meter.map(LoudnessMeter::finish).transpose() {
+        let loudness = match meter.map(|meter| meter.meter.finish()).transpose() {
             Ok(loudness) => loudness,
             Err(error) => {
                 drop(writers);
@@ -556,26 +563,73 @@ impl ExportRun {
     }
 }
 
-/// Adds `samples` to `meter` as a file of this depth holds them.
-fn measure(
+/// Measures the frames a file ends up with, as its sample format holds them.
+struct FileMeter {
+    meter: LoudnessMeter,
+    format: SampleFormat,
+    /// Sub-threshold audio is retained only if a later echo makes it into the file.
+    pending: Vec<[f32; 2]>,
+    /// Don't buffer seconds of digital silence when a tail has already ended.
+    zeros: usize,
+}
+
+impl FileMeter {
+    fn new(rate_hz: u32, depth: ExportDepth) -> Result<Self, LoudnessError> {
+        Ok(Self {
+            meter: LoudnessMeter::new(rate_hz)?,
+            format: depth.sample_format(),
+            pending: Vec::new(),
+            zeros: 0,
+        })
+    }
+
+    /// Takes the next rendered `block`. The file is known to keep its first `kept` frames.
+    fn add(&mut self, block: &[[f32; 2]], kept: usize) -> Result<(), LoudnessError> {
+        let (kept, tail) = block.split_at(kept);
+        if !kept.is_empty() {
+            if !self.pending.is_empty() {
+                hear(&mut self.meter, self.format, &self.pending)?;
+                self.pending.clear();
+            }
+            if self.zeros > 0 {
+                const SILENCE: [f32; 2048] = [0.; 2048];
+                while self.zeros > 0 {
+                    let frames = self.zeros.min(SILENCE.len() / 2);
+                    self.meter.add_frames(&SILENCE[..frames * 2])?;
+                    self.zeros -= frames;
+                }
+            }
+            hear(&mut self.meter, self.format, kept)?;
+        }
+        if !tail.is_empty() {
+            if tail.iter().all(|frame| *frame == [0.; 2]) {
+                self.zeros += tail.len();
+            } else {
+                self.pending
+                    .resize(self.pending.len() + self.zeros, [0.; 2]);
+                self.zeros = 0;
+                self.pending.extend_from_slice(tail);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn hear(
     meter: &mut LoudnessMeter,
-    samples: &[f32],
-    depth: ExportDepth,
+    format: SampleFormat,
+    frames: &[[f32; 2]],
 ) -> Result<(), LoudnessError> {
-    if depth == ExportDepth::Float32 {
+    let samples = frames.as_flattened();
+    if format == SampleFormat::Float32 {
         return meter.add_frames(samples);
     }
-    // PCM clips at full scale. Only a block that goes over is copied.
-    let mut clipped = [0.; 512];
-    for chunk in samples.chunks(clipped.len()) {
-        if chunk.iter().all(|sample| sample.abs() <= 1.) {
-            meter.add_frames(chunk)?;
-            continue;
+    let mut stored = [0.; 512];
+    for chunk in samples.chunks(stored.len()) {
+        for (to, &sample) in stored.iter_mut().zip(chunk) {
+            *to = format.stored(sample);
         }
-        for (to, &sample) in clipped.iter_mut().zip(chunk) {
-            *to = sample.clamp(-1., 1.);
-        }
-        meter.add_frames(&clipped[..chunk.len()])?;
+        meter.add_frames(&stored[..chunk.len()])?;
     }
     Ok(())
 }

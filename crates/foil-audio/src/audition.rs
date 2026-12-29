@@ -535,6 +535,10 @@ impl AuditionJob {
         range: Range<Time>,
         rate_hz: u32,
     ) -> Result<Self, AuditionError> {
+        // Without the stage both sides would be the same audio.
+        if !session.mastering_on() {
+            return Err(AudioError::Plan("Mastering is off.").into());
+        }
         let mut job = Self::prepare(session, session, range, rate_hz, None)?;
         job.a.plan.mix.routing.mastering.clear();
         Ok(job)

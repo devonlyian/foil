@@ -971,14 +971,40 @@ fn recording_click_toggle_cuts_an_in_flight_tail_and_excludes_it_from_master_pea
     assert_eq!(engine.poll().meters.unwrap().master().peak, [0.25; 2]);
 }
 
-/// The first 4096 frames of a constant song, with or without the metronome.
+/// The frame of the only nonzero sample of an [`Impulse`] song.
+const IMPULSE: u64 = 2_048;
+
+struct Impulse;
+impl SourceOpener for Impulse {
+    fn validate(&self, _: MediaKey) -> Result<(), crate::SourceError> {
+        Ok(())
+    }
+    fn open(
+        &self,
+        _: MediaKey,
+        _: u32,
+    ) -> Result<Box<dyn crate::SourceReader>, crate::SourceError> {
+        Ok(Box::new(Self))
+    }
+}
+impl crate::SourceReader for Impulse {
+    fn read_at(&mut self, start: u64, out: &mut [[f32; 2]]) -> Result<usize, crate::SourceError> {
+        for (frame, sample) in (start..).zip(out.iter_mut()) {
+            *sample = if frame == IMPULSE { [0.25; 2] } else { [0.; 2] };
+        }
+        Ok(out.len())
+    }
+}
+
+/// The start of an impulse song, with or without the metronome. Long enough for the impulse to
+/// pass a linear-phase equalizer, and shorter than one beat.
 fn accompanied(session: &Session, click: bool) -> Vec<f32> {
     let (mut engine, mut device) =
-        AudioEngine::with_manual_source(48_000, Arc::new(Accompaniment)).unwrap();
+        AudioEngine::with_manual_source(48_000, Arc::new(Impulse)).unwrap();
     engine.set_project(session).unwrap();
     engine.set_click(click);
     engine.play().unwrap();
-    let mut out = vec![0.; 4_096 * 2];
+    let mut out = vec![0.; 16_384 * 2];
     for block in out.chunks_mut(256 * 2) {
         while device.pump() {}
         device.render(block, 2);
@@ -996,26 +1022,46 @@ fn mastering_delays_the_metronome_with_the_song_but_does_not_process_it() {
             session.revision(),
             vec![SourceInfo::new(
                 directory.path().join("accompaniment.wav"),
-                44 + 8_192 * 4,
+                44 + 48_000 * 4,
                 SystemTime::UNIX_EPOCH,
                 48_000,
                 2,
-                8_192,
+                48_000,
                 PcmFormat::I16,
             )],
             Time::ZERO,
             Placement::SeparateTracks,
         )))
         .unwrap();
-    let click = |session: &Session| -> Vec<f32> {
+    // The click on its own, and how far behind its start the song's impulse comes out.
+    let measure = |session: &Session| -> (Vec<f32>, usize, usize) {
         let song = accompanied(session, false);
-        let both = accompanied(session, true);
-        both.iter()
+        let impulse = (0..song.len())
+            .max_by(|&a, &b| song[a].abs().total_cmp(&song[b].abs()))
+            .unwrap();
+        assert!(song[impulse].abs() > 0.01);
+        let click: Vec<f32> = accompanied(session, true)
+            .iter()
             .zip(song)
             .map(|(both, song)| both - song)
-            .collect()
+            .collect();
+        let onset = click.iter().position(|sample| sample.abs() > 1e-4).unwrap();
+        (click, onset, impulse / 2 - onset / 2)
     };
-    let dry = click(&session);
+    let (dry, dry_onset, offset) = measure(&session);
+    let check = |session: &Session, stage: &str| -> usize {
+        let (click, onset, mastered_offset) = measure(session);
+        assert_eq!(mastered_offset, offset, "{stage}: click against the song");
+        let latency = onset - dry_onset;
+        for (index, (&mastered, &dry)) in click[latency..].iter().zip(&dry).enumerate() {
+            assert!(
+                (mastered - dry).abs() < 1e-5,
+                "{stage}, sample {index}: {mastered} {dry}"
+            );
+        }
+        latency
+    };
+
     session
         .execute(Command::Routing(RoutingEdit::new(
             &session,
@@ -1030,17 +1076,27 @@ fn mastering_delays_the_metronome_with_the_song_but_does_not_process_it() {
             values: vec![(parameter(0), 12.), (parameter(1), -12.)],
         })
         .unwrap();
-    let mastered = click(&session);
+    let limited = check(&session, "limiter");
+    assert!(limited > 0);
 
-    let onset = |samples: &[f32]| samples.iter().position(|sample| sample.abs() > 1e-4);
-    let latency = onset(&mastered).unwrap() - onset(&dry).unwrap();
-    assert!(latency > 0);
-    for (index, (&mastered, &dry)) in mastered[latency..].iter().zip(&dry).enumerate() {
-        assert!(
-            (mastered - dry).abs() < 1e-5,
-            "sample {index}: {mastered} {dry}"
-        );
-    }
+    let insert = RoutingOp::Insert {
+        channel: ChannelId::Mastering,
+        index: 0,
+        unit: BuiltInEffect::Equalizer.unit(),
+    };
+    session
+        .execute(Command::Routing(RoutingEdit::new(&session, insert)))
+        .unwrap();
+    let equalizer = session.mastering().unwrap().inserts()[0];
+    let phase = BuiltInEffect::Equalizer.parameter(1).unwrap();
+    session
+        .execute(Command::SetEffect {
+            device: equalizer,
+            values: vec![(phase, 1.)],
+        })
+        .unwrap();
+    let linear = check(&session, "linear-phase equalizer and limiter");
+    assert!(linear > limited);
 }
 
 #[test]

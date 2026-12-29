@@ -256,6 +256,100 @@ fn audition_matches_loudness_without_changing_export_and_reuses_a() {
     ));
 }
 
+fn side_samples(pair: &AuditionPair, side: usize) -> Vec<[f32; 2]> {
+    let mut samples = vec![[0.; 2]; pair.frame_count() as usize];
+    let mut bytes = Box::new([0; PAGE_FRAMES * FRAME_BYTES]);
+    for (page, block) in samples.chunks_mut(PAGE_FRAMES).enumerate() {
+        let first = (page * PAGE_FRAMES) as u64;
+        read_samples(&pair.audio[side], first, block, 1., &mut bytes).unwrap();
+    }
+    samples
+}
+
+#[test]
+fn mastering_audition_holds_the_dry_and_mastered_exports_of_a_delayed_middle_range() {
+    const RANGE: Range<u64> = 12_000..20_000;
+    const IMPULSE: u64 = 15_000;
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = wav(&dir.path().join("impulse.wav"), RATE, |frame| {
+        if u64::from(frame) == IMPULSE {
+            [8192; 2]
+        } else {
+            [0; 2]
+        }
+    });
+    let range = time(RANGE.start)..time(RANGE.end);
+    let off = |session: &Session| {
+        matches!(
+            AuditionJob::mastering(session, range.clone(), RATE),
+            Err(AuditionError::Audio(AudioError::Plan(_)))
+        )
+    };
+    assert!(off(&session), "there is no stage to compare yet");
+    let route = |session: &mut Session, op| {
+        let edit = RoutingEdit::new(session, op);
+        session.execute(Command::Routing(edit)).unwrap();
+    };
+    route(&mut session, RoutingOp::Mastering(true));
+    // Ahead of the limiter, a linear-phase equalizer that turns the song down.
+    route(
+        &mut session,
+        RoutingOp::Insert {
+            channel: ChannelId::Mastering,
+            index: 0,
+            unit: BuiltInEffect::Equalizer.unit(),
+        },
+    );
+    let parameter = |address| BuiltInEffect::Equalizer.parameter(address).unwrap();
+    session
+        .execute(Command::SetEffect {
+            device: session.mastering().unwrap().inserts()[0],
+            values: vec![(parameter(0), -6.), (parameter(1), 1.)],
+        })
+        .unwrap();
+
+    let pair = AuditionJob::mastering(&session, range.clone(), RATE)
+        .unwrap()
+        .render(&mut AuditionCache::default(), || false, |_, _| {})
+        .unwrap();
+    let sides = [side_samples(&pair, 0), side_samples(&pair, 1)];
+    let gains = [1., 10_f32.powf(-6. / 20.)];
+    for ((mastering, side), gain) in [false, true].into_iter().zip(&sides).zip(gains) {
+        // An error that both sides shared would still move them off the source's impulse.
+        let loudest = (0..side.len())
+            .max_by(|&a, &b| side[a][0].abs().total_cmp(&side[b][0].abs()))
+            .unwrap();
+        assert_eq!(loudest as u64, IMPULSE - RANGE.start);
+        assert!((side[loudest][0] - 0.25 * gain).abs() < 1e-3);
+
+        let path = dir.path().join(format!("mastered-{mastering}.wav"));
+        let settings = ExportSettings {
+            mastering,
+            range: ExportRange::Span(range.clone()),
+            rate_hz: RATE,
+            depth: ExportDepth::Float32,
+        };
+        ExportJob::prepare(&session, &settings)
+            .unwrap()
+            .start(&path, None)
+            .unwrap()
+            .advance(u64::MAX)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let mut exported = vec![[0.; 2]; side.len()];
+        let mut reader = foil_dsp::wav::WavReader::open(&path).unwrap();
+        assert_eq!(
+            reader.read_at(0, exported.as_flattened_mut()).unwrap(),
+            side.len()
+        );
+        assert_eq!(*side, exported, "mastering: {mastering}");
+    }
+
+    route(&mut session, RoutingOp::Mastering(false));
+    assert!(off(&session), "a stage that is off changes nothing");
+}
+
 fn edit_automation(session: &mut Session, param: Param, op: AutomationOp) {
     session
         .execute(Command::Automation(AutomationEdit::new(session, param, op)))

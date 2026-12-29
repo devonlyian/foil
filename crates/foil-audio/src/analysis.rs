@@ -47,6 +47,10 @@ pub enum AnalysisError {
     Io(#[from] io::Error),
     #[error("The song is too quiet or too short to measure")]
     Unmeasurable,
+    #[error(
+        "No measured gain kept the true peak under the ceiling. Turn down the mix or use High Quality."
+    )]
+    PeakCeiling,
 }
 
 impl From<RangePlanError> for AnalysisError {

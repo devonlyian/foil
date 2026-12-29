@@ -1,7 +1,7 @@
 use std::{fs, path::Path};
 
 use foil_dsp::{
-    loudness::LoudnessMeter,
+    loudness::{LoudnessMeasurement, LoudnessMeter},
     wav::{SampleFormat, WavInfo, WavReader},
 };
 use foil_project::session::{
@@ -427,21 +427,92 @@ fn pcm16_export_of_a_unity_stereo_mix_is_bit_exact() {
 #[test]
 fn silence_after_the_song_adds_no_tail() {
     let dir = tempfile::tempdir().unwrap();
+    // Too short to have a loudness, then long enough.
+    for frames in [9_000, RATE_HZ] {
+        let source = dir.path().join(format!("source-{frames}.wav"));
+        let session = session_with(vec![write_wav(&source, RATE_HZ, frames, ramp)]);
+        let [short, long] = [0, 10].map(|tail_seconds| {
+            let path = dir.path().join(format!("tail-{frames}-{tail_seconds}.wav"));
+            let settings = ExportSettings {
+                mastering: true,
+                range: ExportRange::Song { tail_seconds },
+                rate_hz: RATE_HZ,
+                depth: ExportDepth::Pcm24,
+            };
+            let summary = run(job(&session, &settings), &path).unwrap();
+            assert_eq!(summary.frame_count, u64::from(frames));
+            assert_eq!(summary.loudness, Some(file_loudness(&path)));
+            (fs::read(path).unwrap(), summary.loudness.unwrap())
+        });
+        assert!(short.0 == long.0, "the tail changed the file");
+        assert_eq!(short.1, long.1);
+        assert_eq!(short.1.integrated_lufs().is_some(), frames == RATE_HZ);
+    }
+}
+
+fn file_loudness(path: &Path) -> LoudnessMeasurement {
+    let (info, frames) = read_wav(path);
+    let mut meter = LoudnessMeter::new(info.sample_rate_hz).unwrap();
+    meter.add_frames(frames.as_flattened()).unwrap();
+    meter.finish().unwrap()
+}
+
+#[test]
+fn the_summary_measures_what_each_depth_holds_near_its_smallest_step() {
+    let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source.wav");
-    let session = session_with(vec![write_wav(&source, RATE_HZ, 9_000, ramp)]);
-    let files = [0, 10].map(|tail_seconds| {
-        let path = dir.path().join(format!("tail-{tail_seconds}.wav"));
-        let settings = ExportSettings {
-            mastering: true,
-            range: ExportRange::Song { tail_seconds },
-            rate_hz: RATE_HZ,
-            depth: ExportDepth::Pcm24,
-        };
-        let summary = run(job(&session, &settings), &path).unwrap();
-        assert_eq!(summary.frame_count, 9_000);
-        fs::read(path).unwrap()
-    });
-    assert!(files[0] == files[1], "the tail changed the file");
+    let mut session = session_with(vec![write_wav(&source, RATE_HZ, 4_800, |_| [1, -1])]);
+    let track = session.clips()[0].channel();
+    let path = dir.path().join("mix.wav");
+    // A 16-bit step with a further 48 dB cut is about one 24-bit step.
+    for track_db in [0., -48.] {
+        session
+            .execute(Command::Set(Param::Gain(track), track_db))
+            .unwrap();
+        for gain_db in [-12., -4.] {
+            session
+                .execute(Command::Set(Param::Gain(ChannelId::Master), gain_db))
+                .unwrap();
+            for depth in [ExportDepth::Pcm16, ExportDepth::Pcm24, ExportDepth::Float32] {
+                let export = job(&session, &settings(None, RATE_HZ, depth));
+                let summary = run(export, &path).unwrap();
+                assert_eq!(summary.loudness, Some(file_loudness(&path)), "{depth:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn silence_held_back_is_measured_only_if_the_file_keeps_it() {
+    let tone: Vec<[f32; 2]> = (0..RATE_HZ)
+        .map(|frame| [(frame as f32 * 0.13).sin() * 0.5; 2])
+        .collect();
+    let (first, second) = tone.split_at(tone.len() / 2);
+    let measured = |meter: FileMeter| meter.meter.finish().unwrap();
+    let expected = |frames: &[[f32; 2]]| {
+        let mut meter = FileMeter::new(RATE_HZ, ExportDepth::Pcm16).unwrap();
+        meter.add(frames, frames.len()).unwrap();
+        measured(meter)
+    };
+    let held = || {
+        let mut meter = FileMeter::new(RATE_HZ, ExportDepth::Pcm16).unwrap();
+        meter.add(first, 1_000).unwrap();
+        meter
+    };
+
+    assert_eq!(measured(held()), expected(&first[..1_000]));
+    let mut meter = held();
+    meter.add(second, second.len()).unwrap();
+    assert_eq!(measured(meter), expected(&tone));
+
+    let silence = [[0.; 2]; 2300];
+    let mut meter = held();
+    meter.add(&silence, 0).unwrap();
+    meter.add(second, second.len()).unwrap();
+    assert_eq!(
+        measured(meter),
+        expected(&[first, &silence, second].concat())
+    );
 }
 
 #[test]
@@ -937,14 +1008,7 @@ fn the_summary_measures_the_clipped_file_and_names_a_target_only_for_a_mastered_
     let summary = run(job(&session, &whole), &path).unwrap();
     assert!(summary.clipped());
     assert_eq!(summary.target_lufs, None);
-    let mut meter = LoudnessMeter::new(RATE_HZ).unwrap();
-    meter.add_frames(read_wav(&path).1.as_flattened()).unwrap();
-    let file = meter.finish().unwrap();
-    let measured = summary.loudness.unwrap();
-    let lufs = measured.integrated_lufs().unwrap() - file.integrated_lufs().unwrap();
-    assert!(lufs.abs() < 0.01, "{lufs}");
-    let peak = measured.true_peak_dbtp() - file.true_peak_dbtp();
-    assert!(peak.abs() < 0.01, "{peak}");
+    assert_eq!(summary.loudness, Some(file_loudness(&path)));
 
     master_louder(&mut session);
     let target =

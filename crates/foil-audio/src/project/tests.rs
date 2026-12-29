@@ -18,9 +18,10 @@ use foil_project::session::{
 
 use super::*;
 use crate::{
-    AudioEngine, BufferChoice, InputChoice, InputRoute, InputSetup, ManualOutput,
+    AudioEngine, BufferChoice, ExportRange, InputChoice, InputRoute, InputSetup, ManualOutput,
     OutputSelectionError, PlaybackState, TrackInput,
     plugin::Cancellation,
+    range_render::{RangePlan, RangeRender},
     render::RoutedMix,
     routing::{CurveTable, Processing},
     streaming::{PAGE_COUNT, PAGE_FRAMES},
@@ -2546,4 +2547,68 @@ fn manual_time_advances_only_with_output_and_a_rejected_or_cancelled_device_edit
     assert_eq!(status.selected, Some(selected));
     assert_eq!(status.dropouts, 0);
     assert_eq!(status.estimated_latency, None::<Duration>);
+}
+
+#[test]
+fn mastering_raises_the_mix_but_not_the_master_stem_and_keeps_them_aligned() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = write_wav(&dir.path().join("source.wav"), RATE_HZ, 4_800, |frame| {
+        let sample = (f64::from(frame) * 0.0576).sin() * 8_192.;
+        [sample as i16; 2]
+    });
+    let mut session = Session::empty();
+    session
+        .execute(Command::Import(ImportBatch::new(
+            session.origin(),
+            session.revision(),
+            vec![source],
+            Time::ZERO,
+            Placement::SeparateTracks,
+        )))
+        .unwrap();
+    for op in [
+        RoutingOp::Mastering(true),
+        RoutingOp::Insert {
+            channel: ChannelId::Mastering,
+            index: 0,
+            unit: BuiltInEffect::Equalizer.unit(),
+        },
+    ] {
+        session
+            .execute(Command::Routing(RoutingEdit::new(&session, op)))
+            .unwrap();
+    }
+    let parameter = |address| BuiltInEffect::Equalizer.parameter(address).unwrap();
+    let doubled = 20. * 2_f32.log10();
+    session
+        .execute(Command::SetEffect {
+            device: session.mastering().unwrap().inserts()[0],
+            values: vec![(parameter(0), doubled), (parameter(1), 1.)],
+        })
+        .unwrap();
+
+    let range = ExportRange::Span(Time::ZERO..time(4_800));
+    let mut range = RangePlan::prepare(&session, &range, RATE_HZ).unwrap();
+    range.add_stem(ChannelId::Master, false).unwrap();
+    let mut render =
+        RangeRender::prepare(&range.plan, range.opener, range.frames, RATE_HZ, || true)
+            .unwrap()
+            .unwrap();
+    let mut frames = 0;
+    let mut loudest = 0_f32;
+    while let Some(mix) = render.next(|| true).unwrap() {
+        let mix = mix.to_vec();
+        for (mastered, stem) in mix.iter().zip(render.output(0)) {
+            assert!(
+                (mastered[0] - 2. * stem[0]).abs() < 1e-3,
+                "frame {frames}: {} {}",
+                mastered[0],
+                stem[0]
+            );
+            loudest = loudest.max(stem[0].abs());
+            frames += 1;
+        }
+    }
+    assert_eq!(frames, 4_800);
+    assert!((loudest - 0.25).abs() < 1e-3, "{loudest}");
 }

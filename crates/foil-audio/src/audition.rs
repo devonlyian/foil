@@ -21,8 +21,8 @@ use crate::{
     streaming::{PAGE_FRAMES, Page},
 };
 
-const FRAME_BYTES: usize = 2 * size_of::<f32>();
-type PcmBytes = [u8; PAGE_FRAMES * FRAME_BYTES];
+pub(crate) const FRAME_BYTES: usize = 2 * size_of::<f32>();
+pub(crate) type PcmBytes = [u8; PAGE_FRAMES * FRAME_BYTES];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AuditionSide {
@@ -138,11 +138,11 @@ impl AuditionPair {
     }
 }
 
-struct SideAudio {
+pub(crate) struct SideAudio {
     // The cache and independent playback cursors can read the same unnamed file.
     // Seek/read are serialized only on disk workers, never on the output thread.
     file: Mutex<File>,
-    measurement: LoudnessMeasurement,
+    pub(crate) measurement: LoudnessMeasurement,
 }
 
 impl SideAudio {
@@ -180,7 +180,7 @@ impl SideAudio {
     }
 }
 
-fn read_samples(
+pub(crate) fn read_samples(
     audio: &SideAudio,
     first: u64,
     samples: &mut [[f32; 2]],
@@ -207,20 +207,24 @@ fn read_samples(
 }
 
 /// Stores one side and measures it on the way.
-struct SideWriter {
+pub(crate) struct SideWriter {
     file: File,
     meter: LoudnessMeter,
 }
 
 impl SideWriter {
-    fn new(rate_hz: u32) -> Result<Self, AuditionError> {
+    pub(crate) fn new(rate_hz: u32) -> Result<Self, AuditionError> {
         Ok(Self {
             file: tempfile::tempfile()?,
             meter: LoudnessMeter::new(rate_hz)?,
         })
     }
 
-    fn add(&mut self, block: &[[f32; 2]], bytes: &mut PcmBytes) -> Result<(), AuditionError> {
+    pub(crate) fn add(
+        &mut self,
+        block: &[[f32; 2]],
+        bytes: &mut PcmBytes,
+    ) -> Result<(), AuditionError> {
         let samples = block.as_flattened();
         self.meter.add_frames(samples)?;
         let buf = &mut bytes[..block.len() * FRAME_BYTES];
@@ -231,7 +235,7 @@ impl SideWriter {
         Ok(())
     }
 
-    fn finish(self) -> Result<Arc<SideAudio>, AuditionError> {
+    pub(crate) fn finish(self) -> Result<Arc<SideAudio>, AuditionError> {
         Ok(Arc::new(SideAudio {
             file: Mutex::new(self.file),
             measurement: self.meter.finish()?,
@@ -523,6 +527,17 @@ impl AuditionJob {
             frames,
             rate_hz,
         })
+    }
+
+    /// A is `range` of the song without mastering, B the same range with it.
+    pub fn mastering(
+        session: &Session,
+        range: Range<Time>,
+        rate_hz: u32,
+    ) -> Result<Self, AuditionError> {
+        let mut job = Self::prepare(session, session, range, rate_hz, None)?;
+        job.a.plan.mix.routing.mastering.clear();
+        Ok(job)
     }
 
     /// A is `range` of the song, B is the reference from `start`. If the reference ends first,

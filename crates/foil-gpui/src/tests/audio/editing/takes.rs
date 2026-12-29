@@ -691,6 +691,7 @@ async fn a_reopened_comp_renders_and_exports_the_same_take_boundary(cx: &mut Tes
         assert_eq!(left, right);
     }
     let settings = ExportSettings {
+        mastering: true,
         range: ExportRange::Span(Range { start, end }),
         rate_hz: RATE,
         depth: ExportDepth::Float32,

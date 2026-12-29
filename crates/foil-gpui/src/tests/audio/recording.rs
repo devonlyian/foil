@@ -444,6 +444,7 @@ async fn records_loop_passes_and_comps_a_selected_take_through_save_and_export(
     assert!(playback[1024] > 0.);
     let export_path = dir.path().join("comp.wav");
     let settings = ExportSettings {
+        mastering: true,
         range: ExportRange::Span(Range {
             start: Time::ZERO,
             end: Time::from_frames(1024, RATE).unwrap(),

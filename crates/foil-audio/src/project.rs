@@ -215,6 +215,26 @@ impl SessionMix {
             let source = slots.get(&id).copied().map(Node::Source);
             source.or_else(|| bus_slots.get(&id).copied().map(Node::Bus))
         };
+        let inserts = |channel: &Channel| {
+            let id = channel.id();
+            channel
+                .inserts()
+                .iter()
+                .filter_map(|&device| {
+                    session.plugin_state(device).map(|unit| Insert {
+                        device,
+                        unit: unit.clone(),
+                        bypassed: session.bypassed(id, device),
+                        key: unit.sidechain().and_then(node),
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        if session.mastering_on()
+            && let Some(channel) = session.mastering()
+        {
+            routing.mastering = inserts(channel);
+        }
         let mut send_slots = HashMap::new();
         for channel in session.channels() {
             let id = channel.id();
@@ -226,18 +246,7 @@ impl SessionMix {
                         .ok_or(AudioError::Plan("A channel plays into a missing group."))?,
                 ),
             };
-            let chain = channel
-                .inserts()
-                .iter()
-                .filter_map(|&device| {
-                    session.plugin_state(device).map(|unit| Insert {
-                        device,
-                        unit: unit.clone(),
-                        bypassed: session.bypassed(id, device),
-                        key: unit.sidechain().and_then(node),
-                    })
-                })
-                .collect::<Vec<_>>();
+            let chain = inserts(channel);
             match id {
                 ChannelId::Master => routing.master = chain,
                 ChannelId::Group(_) | ChannelId::Fx(_) => routing.buses.push(Bus {
@@ -414,6 +423,7 @@ impl SessionMix {
             refresh(id, chain);
         }
         refresh(master, &mut self.mix.routing.master);
+        refresh(ChannelId::Mastering, &mut self.mix.routing.mastering);
         for (slot, entry) in self.mix.routing.buses.iter_mut().enumerate() {
             let id = entry.id;
             refresh(id, &mut entry.chain);

@@ -878,6 +878,7 @@ fn routing(session: &mut Session, operation: RoutingOp) {
 
 fn export_settings(range: Option<std::ops::Range<Time>>) -> ExportSettings {
     ExportSettings {
+        mastering: true,
         range: range.map_or(ExportRange::SONG, ExportRange::Span),
         rate_hz: RATE,
         depth: ExportDepth::Float32,

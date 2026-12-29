@@ -8,9 +8,12 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use foil_dsp::wav::{SampleFormat, WavError, WavSpec, WavWriter};
+use foil_dsp::{
+    loudness::{LoudnessError, LoudnessMeasurement, LoudnessMeter},
+    wav::{SampleFormat, WavError, WavSpec, WavWriter},
+};
 use foil_project::{
-    session::{ChannelId, Session},
+    session::{ChannelId, Param, Session},
     time::Time,
 };
 
@@ -65,6 +68,8 @@ pub struct ExportSettings {
     pub range: ExportRange,
     pub rate_hz: u32,
     pub depth: ExportDepth,
+    /// Whether the files go through the mastering stage, if it is on. Stems never do.
+    pub mastering: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -104,6 +109,8 @@ pub enum ExportError {
     #[error(transparent)]
     Wav(#[from] WavError),
     #[error(transparent)]
+    Loudness(#[from] LoudnessError),
+    #[error(transparent)]
     Io(#[from] io::Error),
 }
 
@@ -138,6 +145,8 @@ pub struct ExportJob {
     sources: Vec<PathBuf>,
     /// `None` writes the mix to one file.
     stems: Option<StemFolder>,
+    /// The loudness target, when the whole song is written with mastering.
+    target_lufs: Option<f32>,
 }
 
 struct StemFolder {
@@ -188,6 +197,8 @@ impl ExportJob {
             return Err(ExportError::TooManyStems);
         }
         let mut job = Self::prepare_render(session, settings)?;
+        job.range.plan.mix.routing.mastering.clear();
+        job.target_lufs = None;
         if !channels.contains(&ChannelId::Master) {
             // No stem hears Master, so its plug-ins must not load or delay anything.
             job.range.plan.mix.routing.master.clear();
@@ -205,7 +216,11 @@ impl ExportJob {
 
     fn prepare_render(session: &Session, settings: &ExportSettings) -> Result<Self, ExportError> {
         let rate_hz = settings.rate_hz;
-        let range = RangePlan::prepare(session, &settings.range, rate_hz)?;
+        let mut range = RangePlan::prepare(session, &settings.range, rate_hz)?;
+        if !settings.mastering {
+            range.plan.mix.routing.mastering.clear();
+        }
+        let whole_song = matches!(settings.range, ExportRange::Song { .. });
         WavSpec {
             sample_rate_hz: rate_hz,
             sample_format: settings.depth.sample_format(),
@@ -226,6 +241,9 @@ impl ExportJob {
                 .map(|media| media.fingerprint().path().to_owned())
                 .collect(),
             stems: None,
+            target_lufs: (settings.mastering && whole_song && session.mastering_on())
+                .then(|| session.value(Param::MasteringTarget))
+                .flatten(),
         })
     }
 
@@ -266,6 +284,10 @@ impl ExportJob {
             || true,
         )?
         .ok_or(ExportError::Cancelled)?;
+        let meter = match self.stems {
+            None => Some(LoudnessMeter::new(self.rate_hz)?),
+            Some(_) => None,
+        };
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let destination = match &self.stems {
             Some(stems) => free_path(destination, &stems.name)?,
@@ -338,6 +360,8 @@ impl ExportJob {
             content_end: self.range.content_end,
             rate_hz: self.rate_hz,
             depth: self.depth,
+            meter,
+            target_lufs: self.target_lufs,
         })
     }
 }
@@ -405,6 +429,9 @@ pub struct ExportRun {
     content_end: u64,
     rate_hz: u32,
     depth: ExportDepth,
+    /// Hears what the mix file holds. `None` writes stems.
+    meter: Option<LoudnessMeter>,
+    target_lufs: Option<f32>,
 }
 
 impl ExportRun {
@@ -446,6 +473,10 @@ impl ExportRun {
                 // PCM clips at full scale like the output callback; float keeps the overshoot.
                 writer.write_frames(self.render.output(index))?;
             }
+            if let Some(meter) = &mut self.meter {
+                let samples = self.render.output(0).as_flattened();
+                measure(meter, samples, self.depth)?;
+            }
         }
         Ok(())
     }
@@ -462,7 +493,16 @@ impl ExportRun {
             content_end,
             rate_hz,
             depth,
+            meter,
+            target_lufs,
         } = self;
+        let loudness = match meter.map(LoudnessMeter::finish).transpose() {
+            Ok(loudness) => loudness,
+            Err(error) => {
+                drop(writers);
+                return Err(temp.remove(error.into()));
+            }
+        };
         let end = render.heard_until().clamp(content_end, frames.end);
         let frame_count = end - frames.start;
         let written = writers
@@ -498,6 +538,8 @@ impl ExportRun {
             peak: peaks.iter().copied().fold(0., f32::max),
             clipped_files,
             stems,
+            loudness,
+            target_lufs,
         })
     }
 
@@ -512,6 +554,30 @@ impl ExportRun {
         temp.settle();
         Ok(())
     }
+}
+
+/// Adds `samples` to `meter` as a file of this depth holds them.
+fn measure(
+    meter: &mut LoudnessMeter,
+    samples: &[f32],
+    depth: ExportDepth,
+) -> Result<(), LoudnessError> {
+    if depth == ExportDepth::Float32 {
+        return meter.add_frames(samples);
+    }
+    // PCM clips at full scale. Only a block that goes over is copied.
+    let mut clipped = [0.; 512];
+    for chunk in samples.chunks(clipped.len()) {
+        if chunk.iter().all(|sample| sample.abs() <= 1.) {
+            meter.add_frames(chunk)?;
+            continue;
+        }
+        for (to, &sample) in clipped.iter_mut().zip(chunk) {
+            *to = sample.clamp(-1., 1.);
+        }
+        meter.add_frames(&clipped[..chunk.len()])?;
+    }
+    Ok(())
 }
 
 fn finish_file(writer: WavWriter<BufWriter<File>>, frame_count: u64) -> Result<(), ExportError> {
@@ -602,6 +668,10 @@ pub struct ExportSummary {
     pub clipped_files: usize,
     /// How many stems were written. Zero is a mix.
     pub stems: usize,
+    /// The loudness of the mix file. `None` for stems.
+    pub loudness: Option<LoudnessMeasurement>,
+    /// The mastering target, when the whole song was written with mastering.
+    pub target_lufs: Option<f32>,
 }
 
 impl ExportSummary {

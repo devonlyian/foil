@@ -8,6 +8,7 @@ mod device;
 mod engine;
 mod export;
 mod instrument;
+mod mastering;
 mod midi;
 mod monitor;
 mod piano;
@@ -32,6 +33,7 @@ pub use audition::{
     AuditionCache, AuditionError, AuditionJob, AuditionPair, AuditionRate, AuditionReport,
     AuditionSide, AuditionState, AuditionStatus,
 };
+pub use mastering::{MasteringJob, MasteringMatch};
 
 #[cfg(feature = "test-support")]
 pub use callback_allocator::CallbackAllocator;

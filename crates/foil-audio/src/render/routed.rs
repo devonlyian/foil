@@ -498,6 +498,7 @@ impl RoutedMix {
             keys,
             stems,
             master,
+            mastering,
             ..
         } = &mut *self.graph;
         for bus in &mut *buses {
@@ -727,7 +728,6 @@ impl RoutedMix {
             }
         }
         master.process(clock, mixed, None, &song_frame, &monitor, keys)?;
-        let master = &mut meters.readings[meters.track_count];
         // The output carries the metronome, so a monitored Master collects its signal apart.
         let mut tap = routing
             .master_monitor
@@ -735,19 +735,27 @@ impl RoutedMix {
             .and_then(OnceLock::get)
             .filter(|monitor| monitored && monitor.enabled())
             .map(|monitor| (monitor, [[0.; 2]; BLOCK_FRAMES]));
-        for (frame, sample) in mixed.iter_mut().enumerate() {
+        // The metronome follows the fader of Master but is not mastered.
+        let mut clicks = [[0.; 2]; BLOCK_FRAMES];
+        for (frame, (sample, beat)) in mixed.iter_mut().zip(&mut clicks).enumerate() {
             let [l, r] = mixing.master.next();
-            let post = [sample[0] * l, sample[1] * r];
-            master.sample(post, meters.serial);
+            *sample = [sample[0] * l, sample[1] * r];
             if let Some((_, buffer)) = &mut tap {
-                buffer[frame] = post;
+                buffer[frame] = *sample;
             }
             let click = block.click.map_or(0., |click| click[frame]);
-            *sample = [(sample[0] + click) * l, (sample[1] + click) * r];
+            *beat = [click * l, click * r];
         }
         keep(stems, None, mixed);
         if let Some((monitor, buffer)) = tap {
             monitor.write_output(&buffer[..len]);
+        }
+        mastering.process(clock, mixed, None, &song_frame, &monitor, keys)?;
+        // The Master meter reads what goes out.
+        let master = &mut meters.readings[meters.track_count];
+        for (sample, &click) in mixed.iter_mut().zip(&clicks) {
+            master.sample(*sample, meters.serial);
+            add(sample, click);
         }
         self.graph.frame = Some(first + len as u64);
         Ok(true)

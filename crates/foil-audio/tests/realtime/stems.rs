@@ -22,6 +22,7 @@ const TAIL_FLOOR: f32 = 3.162_277_7e-5;
 
 fn settings(range: ExportRange) -> ExportSettings {
     ExportSettings {
+        mastering: true,
         range,
         rate_hz: RATE,
         depth: ExportDepth::Float32,

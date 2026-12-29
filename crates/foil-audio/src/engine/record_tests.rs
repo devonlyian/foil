@@ -7,8 +7,10 @@ use crate::{
 };
 use foil_dsp::wav::WavReader;
 use foil_project::session::{
-    ChannelId, Command, ImportBatch, PcmFormat, Placement, SourceInfo,
+    ChannelId, Command, DeviceId, ImportBatch, PcmFormat, Placement, SourceInfo,
     automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
+    effects::{BuiltInEffect, MASTERING_LIMITER},
+    routing::{RoutingEdit, RoutingOp},
 };
 
 struct RecordingDriver {
@@ -967,6 +969,78 @@ fn recording_click_toggle_cuts_an_in_flight_tail_and_excludes_it_from_master_pea
     device.render(&mut dry, 2);
     assert!(dry.iter().all(|&sample| sample == 0.25));
     assert_eq!(engine.poll().meters.unwrap().master().peak, [0.25; 2]);
+}
+
+/// The first 4096 frames of a constant song, with or without the metronome.
+fn accompanied(session: &Session, click: bool) -> Vec<f32> {
+    let (mut engine, mut device) =
+        AudioEngine::with_manual_source(48_000, Arc::new(Accompaniment)).unwrap();
+    engine.set_project(session).unwrap();
+    engine.set_click(click);
+    engine.play().unwrap();
+    let mut out = vec![0.; 4_096 * 2];
+    for block in out.chunks_mut(256 * 2) {
+        while device.pump() {}
+        device.render(block, 2);
+    }
+    out
+}
+
+#[test]
+fn mastering_delays_the_metronome_with_the_song_but_does_not_process_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    session
+        .execute(Command::Import(ImportBatch::new(
+            session.origin(),
+            session.revision(),
+            vec![SourceInfo::new(
+                directory.path().join("accompaniment.wav"),
+                44 + 8_192 * 4,
+                SystemTime::UNIX_EPOCH,
+                48_000,
+                2,
+                8_192,
+                PcmFormat::I16,
+            )],
+            Time::ZERO,
+            Placement::SeparateTracks,
+        )))
+        .unwrap();
+    let click = |session: &Session| -> Vec<f32> {
+        let song = accompanied(session, false);
+        let both = accompanied(session, true);
+        both.iter()
+            .zip(song)
+            .map(|(both, song)| both - song)
+            .collect()
+    };
+    let dry = click(&session);
+    session
+        .execute(Command::Routing(RoutingEdit::new(
+            &session,
+            RoutingOp::Mastering(true),
+        )))
+        .unwrap();
+    // A limiter that would flatten any click that went through it.
+    let parameter = |address| BuiltInEffect::Limiter.parameter(address).unwrap();
+    session
+        .execute(Command::SetEffect {
+            device: DeviceId::Plugin(MASTERING_LIMITER),
+            values: vec![(parameter(0), 12.), (parameter(1), -12.)],
+        })
+        .unwrap();
+    let mastered = click(&session);
+
+    let onset = |samples: &[f32]| samples.iter().position(|sample| sample.abs() > 1e-4);
+    let latency = onset(&mastered).unwrap() - onset(&dry).unwrap();
+    assert!(latency > 0);
+    for (index, (&mastered, &dry)) in mastered[latency..].iter().zip(&dry).enumerate() {
+        assert!(
+            (mastered - dry).abs() < 1e-5,
+            "sample {index}: {mastered} {dry}"
+        );
+    }
 }
 
 #[test]

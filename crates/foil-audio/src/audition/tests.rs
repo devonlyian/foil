@@ -221,6 +221,7 @@ fn audition_matches_loudness_without_changing_export_and_reuses_a() {
     assert_eq!(report.gains[0], 1.);
     assert!(report.gains[1] < 1.);
     let settings = ExportSettings {
+        mastering: true,
         range: ExportRange::SONG,
         rate_hz: RATE,
         depth: ExportDepth::Float32,

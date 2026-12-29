@@ -1,9 +1,13 @@
 use std::{fs, path::Path};
 
-use foil_dsp::wav::{SampleFormat, WavInfo, WavReader};
+use foil_dsp::{
+    loudness::LoudnessMeter,
+    wav::{SampleFormat, WavInfo, WavReader},
+};
 use foil_project::session::{
     ChannelId, Command, CompSelection, Param, PcmFormat, Placement, RecordedPass, RecordedTrack,
     automation::{AutomationOp, AutomationPoint, Interpolation},
+    effects::BuiltInEffect,
     midi::{MidiClipInput, NoteInput},
     routing::{RoutingEdit, RoutingOp},
     storage::{read_project, write_recovery},
@@ -21,6 +25,7 @@ pub(crate) fn settings(
         range: range.map_or(ExportRange::SONG, ExportRange::Span),
         rate_hz,
         depth,
+        mastering: true,
     }
 }
 
@@ -427,6 +432,7 @@ fn silence_after_the_song_adds_no_tail() {
     let files = [0, 10].map(|tail_seconds| {
         let path = dir.path().join(format!("tail-{tail_seconds}.wav"));
         let settings = ExportSettings {
+            mastering: true,
             range: ExportRange::Song { tail_seconds },
             rate_hz: RATE_HZ,
             depth: ExportDepth::Pcm24,
@@ -842,4 +848,121 @@ fn a_sweep_reports_a_file_it_cannot_remove_and_keeps_its_record() {
         assert_eq!(leftovers[0].path, stuck);
         assert_eq!(entries(records.path()).len(), 1);
     }
+}
+
+/// Mastering on, with an equalizer that turns the mix up by 6 dB.
+fn master_louder(session: &mut Session) {
+    let insert = RoutingOp::Insert {
+        channel: ChannelId::Mastering,
+        index: 0,
+        unit: BuiltInEffect::Equalizer.unit(),
+    };
+    for op in [RoutingOp::Mastering(true), insert] {
+        let edit = RoutingEdit::new(session, op);
+        session.execute(Command::Routing(edit)).unwrap();
+    }
+    let output = BuiltInEffect::Equalizer.parameter(0).unwrap();
+    session
+        .execute(Command::SetEffect {
+            device: session.mastering().unwrap().inserts()[0],
+            values: vec![(output, 6.)],
+        })
+        .unwrap();
+}
+
+#[test]
+fn mastering_is_left_out_on_request_and_never_reaches_stems() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = two_tracks(dir.path());
+    // Headroom, so the mastering limiter leaves the louder mix alone.
+    session
+        .execute(Command::Set(Param::Gain(ChannelId::Master), -12.))
+        .unwrap();
+    let with = settings(None, RATE_HZ, ExportDepth::Float32);
+    let without = ExportSettings {
+        mastering: false,
+        ..with.clone()
+    };
+    let mix = |session: &Session, settings: &ExportSettings, name: &str| {
+        let path = dir.path().join(name);
+        run(job(session, settings), &path).unwrap();
+        read_wav(&path).1
+    };
+    let stems = |session: &Session| {
+        let summary = run(stem_job(session), dir.path()).unwrap();
+        entries(&summary.path)
+            .iter()
+            .map(|file| read_wav(&summary.path.join(file)).1)
+            .collect::<Vec<_>>()
+    };
+
+    let dry = mix(&session, &with, "dry.wav");
+    let dry_stems = stems(&session);
+    master_louder(&mut session);
+
+    assert_eq!(mix(&session, &without, "left out.wav"), dry);
+    assert_eq!(stems(&session), dry_stems);
+    let peak = |frames: &[[f32; 2]]| {
+        frames
+            .as_flattened()
+            .iter()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+    };
+    let gain = peak(&mix(&session, &with, "mastered.wav")) / peak(&dry);
+    assert!((gain - 10_f32.powf(6. / 20.)).abs() < 0.01, "{gain}");
+}
+
+#[test]
+fn the_summary_measures_the_clipped_file_and_names_a_target_only_for_a_mastered_song() {
+    let dir = tempfile::tempdir().unwrap();
+    let square = |frame: u32| {
+        [if (frame / 24).is_multiple_of(2) {
+            30_000
+        } else {
+            -30_000
+        }; 2]
+    };
+    let mut session = session_with(vec![write_wav(
+        &dir.path().join("square.wav"),
+        RATE_HZ,
+        RATE_HZ,
+        square,
+    )]);
+    session
+        .execute(Command::Set(Param::Gain(ChannelId::Master), 6.))
+        .unwrap();
+    let path = dir.path().join("mix.wav");
+    let whole = settings(None, RATE_HZ, ExportDepth::Pcm24);
+
+    let summary = run(job(&session, &whole), &path).unwrap();
+    assert!(summary.clipped());
+    assert_eq!(summary.target_lufs, None);
+    let mut meter = LoudnessMeter::new(RATE_HZ).unwrap();
+    meter.add_frames(read_wav(&path).1.as_flattened()).unwrap();
+    let file = meter.finish().unwrap();
+    let measured = summary.loudness.unwrap();
+    let lufs = measured.integrated_lufs().unwrap() - file.integrated_lufs().unwrap();
+    assert!(lufs.abs() < 0.01, "{lufs}");
+    let peak = measured.true_peak_dbtp() - file.true_peak_dbtp();
+    assert!(peak.abs() < 0.01, "{peak}");
+
+    master_louder(&mut session);
+    let target =
+        |settings: &ExportSettings| run(job(&session, settings), &path).unwrap().target_lufs;
+    assert_eq!(target(&whole), Some(-14.));
+    let second = settings(
+        Some(Time::ZERO..session.end_time()),
+        RATE_HZ,
+        ExportDepth::Pcm24,
+    );
+    assert_eq!(target(&second), None);
+    assert_eq!(
+        target(&ExportSettings {
+            mastering: false,
+            ..whole.clone()
+        }),
+        None
+    );
+    let stems = run(stem_job(&session), dir.path()).unwrap();
+    assert_eq!((stems.loudness, stems.target_lufs), (None, None));
 }

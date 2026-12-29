@@ -1,7 +1,7 @@
 //! Measures the mix and every channel heard in it, and how they cover each other, from one
 //! offline render.
 
-use std::{num::NonZero, ops::Range, panic, thread};
+use std::{io, num::NonZero, ops::Range, panic, thread};
 
 use foil_dsp::{
     analysis::{MixMeasurement, MixMeter},
@@ -41,6 +41,12 @@ pub enum AnalysisError {
     NonFinite { seconds: f64 },
     #[error(transparent)]
     Loudness(#[from] LoudnessError),
+    #[error("The analysis was cancelled.")]
+    Cancelled,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("The song is too quiet or too short to measure")]
+    Unmeasurable,
 }
 
 impl From<RangePlanError> for AnalysisError {
@@ -58,7 +64,7 @@ impl From<RangePlanError> for AnalysisError {
 impl From<RangeError> for AnalysisError {
     fn from(error: RangeError) -> Self {
         match error {
-            RangeError::Cancelled => Self::Effects("The analysis was cancelled.".into()),
+            RangeError::Cancelled => Self::Cancelled,
             RangeError::Media(message) => Self::Media(message),
             RangeError::Effects(message) => Self::Effects(message),
             RangeError::NonFinite { seconds } => Self::NonFinite { seconds },
@@ -78,17 +84,26 @@ pub struct AnalysisJob {
 
 impl AnalysisJob {
     /// Measures Master and every channel that plays into it, each after its effects, fader and
-    /// pan. Channels that are muted, or silenced by a solo, are left out.
+    /// pan. Channels that are muted, or silenced by a solo, are left out. With `mastered`, and
+    /// mastering on, what comes out of mastering is measured before them.
     pub fn prepare(
         session: &Session,
         range: &ExportRange,
         rate_hz: u32,
+        mastered: bool,
     ) -> Result<Self, AnalysisError> {
         if session.silenced(ChannelId::Master) {
             return Err(AnalysisError::MasterMuted);
         }
         let mut range = RangePlan::prepare(session, range, rate_hz)?;
         let mut channels = Vec::new();
+        if !mastered {
+            range.plan.mix.routing.mastering.clear();
+        } else if session.mastering_on() {
+            // The mix is then what mastering returns, so Master needs an output of its own.
+            range.add_stem(ChannelId::Master, false)?;
+            channels.push(ChannelId::Master);
+        }
         let mut outputs: Vec<(ChannelId, Vec<usize>)> = Vec::new();
         for channel in session.channels() {
             let id = channel.id();
@@ -135,6 +150,12 @@ impl AnalysisJob {
             || true,
         )?
         .ok_or(RangeError::Cancelled)?;
+        // The first meter takes the mix, the others take the stems.
+        let mix = if channels.first() == Some(&ChannelId::Master) {
+            ChannelId::Mastering
+        } else {
+            ChannelId::Master
+        };
         Ok(AnalysisRun {
             render,
             frames: range.frames,
@@ -143,12 +164,12 @@ impl AnalysisJob {
                 .into_iter()
                 .map(|mixed| {
                     let ids = mixed.iter().map(|&index| channels[index]).collect();
-                    // Master is measured first.
+                    // The mix is measured first.
                     let meters = mixed.into_iter().map(|index| index + 1).collect();
                     (meters, MaskingMeter::new(ids, rate_hz))
                 })
                 .collect(),
-            channels: std::iter::once(ChannelId::Master)
+            channels: std::iter::once(mix)
                 .chain(channels)
                 .map(|id| {
                     Ok(ChannelMeter {
@@ -168,7 +189,7 @@ pub struct AnalysisRun {
     render: RangeRender,
     frames: Range<u64>,
     rate_hz: u32,
-    /// Master, then one for each output of `render`.
+    /// The mix, then one for each output of `render`.
     channels: Vec<ChannelMeter>,
     /// The positions in `channels` of those that are mixed in one place.
     mixed: Vec<(Vec<usize>, MaskingMeter<ChannelId>)>,
@@ -299,7 +320,7 @@ pub struct ChannelAnalysis {
     pub id: ChannelId,
     pub mix: MixMeasurement,
     /// How much the others that play into the same output cover the channel. `None` if there are
-    /// no others, and for Master.
+    /// no others, and for Master and Mastering.
     pub masking: Option<Masking<ChannelId>>,
 }
 
@@ -308,7 +329,8 @@ pub struct AnalysisReport {
     /// Project frames at `rate_hz`.
     pub frames: Range<u64>,
     pub rate_hz: u32,
-    /// Master first, then in the order of the session.
+    /// What goes out first: Mastering, followed by Master, or else Master. Then the channels in
+    /// the order of the session.
     pub channels: Vec<ChannelAnalysis>,
 }
 

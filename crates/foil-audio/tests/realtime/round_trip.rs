@@ -78,6 +78,7 @@ fn frequency_point(session: &mut Session, device: DeviceId, pulse: u64, hz: f64)
 /// The left and right samples of a 24-bit export of the first `EXPORTED` frames.
 pub(super) fn export(session: &Session, path: &Path) -> Vec<f32> {
     let settings = ExportSettings {
+        mastering: true,
         range: ExportRange::Span(Time::ZERO..time(EXPORTED as u64)),
         rate_hz: RATE,
         depth: ExportDepth::Pcm24,
@@ -144,6 +145,38 @@ fn amplitude(frames: impl ExactSizeIterator<Item = f32>, hz: f64) -> f64 {
             )
         });
     2. * f64::hypot(sin, cos) / count as f64
+}
+
+#[test]
+fn mastering_after_track_effects_matches_playback_and_reopens_sample_for_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    super::effects::import(&mut session, &dir.path().join("source.wav"), FRAMES, signal);
+    let track = session.clips()[0].channel();
+    let compressor = insert(&mut session, track, BuiltInEffect::Compressor);
+    compress(&mut session, compressor, &[(THRESHOLD, -18.)]);
+    let dry = export(&session, &dir.path().join("dry.wav"));
+    route(&mut session, RoutingOp::Mastering(true));
+    route(
+        &mut session,
+        RoutingOp::Insert {
+            channel: ChannelId::Mastering,
+            index: 0,
+            unit: BuiltInEffect::Equalizer.unit(),
+        },
+    );
+    let eq = session.mastering().unwrap().inserts()[0];
+    super::effects::set(&mut session, eq, &[(super::effects::OUTPUT_GAIN, 6.)]);
+    let mixed = export(&session, &dir.path().join("mixed.wav"));
+    assert!(mixed != dry);
+    assert!(played_difference(&session, &mixed) <= STEP);
+    let file = session.to_project_file().unwrap();
+    let saved = save_project(file, SaveTarget::New(dir.path().join("song"))).unwrap();
+    let reopened = read_project(&saved)
+        .unwrap()
+        .open(saved.parent(), |path| probe_wav(path).ok())
+        .unwrap();
+    assert!(export(&reopened, &dir.path().join("reopened.wav")) == mixed);
 }
 
 #[test]

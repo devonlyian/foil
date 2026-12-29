@@ -20,7 +20,7 @@ pub enum LoudnessError {
     Meter(#[from] ebur128::Error),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LoudnessMeasurement {
     integrated_lufs: Option<f64>,
     true_peak_dbtp: f64,

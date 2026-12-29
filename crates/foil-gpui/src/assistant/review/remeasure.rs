@@ -173,8 +173,9 @@ impl FoilApp {
         if review.checked.is_empty() {
             return;
         }
-        let prepare =
-            |song: &SongSnapshot| AnalysisJob::prepare(&song.open(), &mix.range, mix.rate_hz);
+        let prepare = |song: &SongSnapshot| {
+            AnalysisJob::prepare(&song.open(), &mix.range, mix.rate_hz, false)
+        };
         let before = match state.before {
             Some(_) => Ok(None),
             None => prepare(review.proposal.base()).map(Some),

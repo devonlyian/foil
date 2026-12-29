@@ -209,6 +209,7 @@ fn playback_and_export_hear_the_same_equalizer_at_any_callback_size() {
 
     let path = directory.path().join("export.wav");
     let settings = ExportSettings {
+        mastering: true,
         range: ExportRange::SONG,
         rate_hz: RATE,
         depth: ExportDepth::Float32,
@@ -751,6 +752,7 @@ pub(super) fn assert_live_matches_export(
     latency: u64,
 ) -> (Vec<f32>, f32) {
     let settings = ExportSettings {
+        mastering: true,
         range: ExportRange::SONG,
         rate_hz: RATE,
         depth: ExportDepth::Float32,

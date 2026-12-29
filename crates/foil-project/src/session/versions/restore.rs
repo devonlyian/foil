@@ -629,6 +629,7 @@ impl Merge<'_> {
             let side = |property| old.filter(|_| self.has(key(property))).unwrap_or(base);
             let placement = side(P::Position);
             let (name, channel) = (side(P::Name).shared_name(), placement.channel);
+            let muted = side(P::Mute).muted;
             let (span, material) = match &side(P::Source).span {
                 &ClipSpan::Wav {
                     source_start,
@@ -699,6 +700,7 @@ impl Merge<'_> {
                     span,
                     material,
                     volume: Vec::new(),
+                    muted,
                 }),
             );
         }

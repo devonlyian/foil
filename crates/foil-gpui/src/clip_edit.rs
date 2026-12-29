@@ -4,6 +4,7 @@ use foil_project::{
     session::{
         ChannelId, ClipId, Command, EditError,
         editing::{ClipClipboard, ClipEdit, Edge, Operation, Selection},
+        print::PrintEdit,
     },
     time::{TICKS_PER_SECOND, Time},
 };
@@ -160,7 +161,8 @@ actions!(
         ExtendRangeRight,
         ExtendRangeUp,
         ExtendRangeDown,
-        BounceTracks
+        BounceTracks,
+        MuteParts
     ]
 );
 
@@ -212,6 +214,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new(paste, PasteClips, Some(TIMELINE)),
         KeyBinding::new("d", DuplicateClips, Some(TIMELINE)),
         KeyBinding::new(bounce_tracks, BounceTracks, Some(TIMELINE)),
+        KeyBinding::new("shift-m", MuteParts, Some(TIMELINE)),
         KeyBinding::new("backspace", DeleteClips, Some(TIMELINE)),
         KeyBinding::new("delete", DeleteClips, Some(TIMELINE)),
         KeyBinding::new("alt-x", SplitClips, Some(TIMELINE)),
@@ -348,6 +351,7 @@ impl FoilApp {
         .on_action(handle!(ExtendRangeRight, extend_range, Direction::Later))
         .on_action(handle!(ExtendRangeUp, extend_range, Direction::Up))
         .on_action(handle!(ExtendRangeDown, extend_range, Direction::Down))
+        .on_action(cx.listener(|app, _: &MuteParts, w, cx| app.toggle_parts(w, cx)))
         .on_action(cx.listener(|app, _: &BounceTracks, w, cx| {
             if app.clip_actions_allowed(w, cx) && !app.automation_focused(w, cx) {
                 app.open_print(PrintRequest::Bounce, app.selected, None, w, cx);
@@ -412,6 +416,34 @@ impl FoilApp {
                 }),
                 Selection::Range { tracks, time } => self.time.range_contains_clips(tracks, time),
             })
+    }
+
+    /// The selected clips if all are MIDI, and whether all of them are muted.
+    fn selected_parts(&self) -> Option<(&[ClipId], bool)> {
+        let Some(Selection::Clips(ids)) = self.editable_selection() else {
+            return None;
+        };
+        let mut muted = true;
+        for &id in ids {
+            let clip = self.time.clip(id).filter(|clip| clip.is_midi())?;
+            muted &= clip.muted();
+        }
+        Some((ids, muted))
+    }
+
+    /// Mutes the selected parts, or brings them back if none of them plays.
+    fn toggle_parts(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.clip_actions_allowed(w, cx) || self.automation_focused(w, cx) {
+            cx.propagate();
+            return;
+        }
+        let Some((ids, muted)) = self.selected_parts() else {
+            return;
+        };
+        match PrintEdit::mute_parts(&self.session, ids, !muted) {
+            Ok(edit) => self.execute(Command::Print(Box::new(edit)), w, cx),
+            Err(error) => self.report_clip_error(error, cx),
+        }
     }
 
     pub(crate) fn clip_selection(&self) -> Option<&Selection> {

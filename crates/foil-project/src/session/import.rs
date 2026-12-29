@@ -257,6 +257,7 @@ impl Session {
                 },
                 material: Material::Wav(media_id),
                 volume: Vec::new(),
+                muted: false,
             }));
             delta.after_end = delta.after_end.max(end);
             if matches!(placement, Placement::Sequence { .. }) {

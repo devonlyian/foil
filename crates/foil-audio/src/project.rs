@@ -156,7 +156,9 @@ impl SessionMix {
             sources.media.insert(key, source.clone());
         }
         for clip in session.clips() {
-            if !included(clip.channel())
+            // A muted part sends neither notes nor controllers.
+            if clip.muted()
+                || !included(clip.channel())
                 || printed.as_ref().is_some_and(|(track, ids)| {
                     *track == clip.channel() && !ids.contains(&clip.id())
                 })

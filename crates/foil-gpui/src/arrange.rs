@@ -1043,6 +1043,9 @@ impl FoilApp {
                     | ProjectEdit::Tempo(_)
                     | ProjectEdit::Value { .. },
                 ) => AudioStructureChange::Clips,
+                Some(ProjectEdit::Print(delta)) if delta.mutes_parts() => {
+                    AudioStructureChange::Clips
+                }
                 Some(ProjectEdit::Automation(_)) => AudioStructureChange::Arrangement,
                 Some(ProjectEdit::Routing(_)) => AudioStructureChange::Routing,
                 // Of a mix only a new effect changes the structure.
@@ -1088,7 +1091,9 @@ impl FoilApp {
                 }
             } else if let Some(track) = added_track {
                 self.select_channel(track, window, cx);
-            } else if let Some(ProjectEdit::Print(delta)) = &applied {
+            } else if let Some(ProjectEdit::Print(delta)) = &applied
+                && !delta.mutes_parts()
+            {
                 let clips = if basis.undo {
                     delta.inputs()
                 } else {

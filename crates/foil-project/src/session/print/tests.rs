@@ -953,3 +953,98 @@ fn a_bounced_original_stays_silent_in_a_muted_group() {
     session.execute(Command::Solo(ids[1])).unwrap();
     assert!(session.silenced(ids[0]) && !session.silenced(copy));
 }
+
+fn mute(session: &mut Session, clips: &[ClipId], muted: bool) {
+    let edit = PrintEdit::mute_parts(session, clips, muted).unwrap();
+    session.execute(Command::Print(Box::new(edit))).unwrap();
+}
+
+#[test]
+fn a_muted_part_stays_muted_through_edits_and_prints_without_it() {
+    let (mut session, [audio, keys]) = band();
+    let parts = on(&session, keys);
+    let [first, second, third] = parts[..] else {
+        panic!("{parts:?}")
+    };
+    let state = |session: &Session, id| session.clip(id).unwrap().muted();
+    let before = session.song_snapshot();
+    mute(&mut session, &[first], true);
+    assert!(state(&session, first) && !state(&session, second));
+    let revision = session.revision();
+    mute(&mut session, &[first], true);
+    assert_eq!(session.revision(), revision, "nothing changed");
+    session.execute(Command::Undo).unwrap();
+    assert_same(&before, &session);
+    session.execute(Command::Redo).unwrap();
+
+    for clips in [vec![], vec![first, first], vec![on(&session, audio)[0]]] {
+        assert!(PrintEdit::mute_parts(&session, &clips, true).is_err());
+    }
+
+    // The plan leaves it out, and a track of muted parts has nothing to print.
+    let parts = plan(&session, &[keys]).unwrap().parts()[0].clips().to_vec();
+    assert_eq!(parts, [second, third]);
+    mute(&mut session, &[third, second], true);
+    assert!(matches!(
+        plan(&session, &[keys]),
+        Err(EditError::EmptySelection)
+    ));
+    mute(&mut session, &[second, third], false);
+    let muted = session.song_snapshot();
+    freeze(&mut session, &[keys]);
+    unfreeze(&mut session, &[keys]).unwrap();
+    assert_same(&muted, &session);
+
+    // The first part lasts one second.
+    edit(
+        &mut session,
+        Operation::Split {
+            clips: vec![first],
+            at: Time::from_ticks(TICKS_PER_SECOND / 2),
+        },
+    );
+    let ids = on(&session, keys);
+    assert_eq!(ids.len(), 4);
+    for &id in &ids {
+        let plays = [second, third].contains(&id);
+        assert_eq!(state(&session, id), !plays, "{id:?}");
+    }
+    let copied = session.copy_clips(&Selection::Clips(vec![first])).unwrap();
+    edit(
+        &mut session,
+        Operation::Paste {
+            content: Arc::new(copied),
+            at: at(20),
+            track: keys,
+        },
+    );
+    let pasted = *on(&session, keys).last().unwrap();
+    assert!(state(&session, pasted));
+    session.execute(Command::SetTempo(90)).unwrap();
+    assert!(state(&session, pasted) && !state(&session, second));
+}
+
+#[test]
+fn recording_over_a_muted_print_source_keeps_what_plays() {
+    let (mut session, [_, keys]) = band();
+    let first = on(&session, keys)[0];
+    mute(&mut session, &[first], true);
+    let record = |session: &mut Session, start, mode| {
+        let note = NoteInput::new(0, 72, 0, 240, 90);
+        let op = MidiOp::Record {
+            track: keys,
+            pass: MidiRecordedPass::new(start, 480, vec![note], vec![]),
+            mode,
+        };
+        let edit = MidiEdit::new(session, vec![op]);
+        session.execute(Command::Midi(edit)).unwrap();
+    };
+    record(&mut session, 480, MidiRecordMode::Merge);
+    assert!(session.clip(first).unwrap().muted());
+    record(&mut session, 480, MidiRecordMode::Takes);
+    let kept = session.midi_takes().iter().flat_map(|take| take.clips());
+    assert!(
+        kept.filter(|clip| clip.id() == first)
+            .any(|clip| clip.muted())
+    );
+}

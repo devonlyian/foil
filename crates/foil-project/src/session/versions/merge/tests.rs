@@ -1265,3 +1265,29 @@ fn a_printed_track_that_one_version_lacks_comes_back_whole() {
     unfreeze(&mut session, track);
     assert_eq!(session.clips()[0].id(), clip);
 }
+
+#[test]
+fn muting_a_print_source_merges_beside_other_edits_of_the_part() {
+    let (mut session, [_, keys]) = band();
+    let part = session.clips().iter().find(|clip| clip.channel() == keys);
+    let part = part.unwrap().id();
+    checkpoint(&mut session);
+    let other = fork(&mut session, "Alternate");
+    let mute = |session: &mut Session| {
+        let edit = PrintEdit::mute_parts(session, &[part], true).unwrap();
+        session.execute(Command::Print(Box::new(edit))).unwrap();
+    };
+    edit(&mut session, other, mute);
+    set(&mut session, Param::Velocity(part), 80.);
+    let ready = plan(&session, other);
+    assert_eq!(ready.conflicts().count(), 0);
+    let before = session.song_snapshot();
+    apply(&mut session, merge(&ready));
+    assert!(session.clip(part).unwrap().muted());
+    assert_eq!(session.value(Param::Velocity(part)), Some(80.));
+    assert_eq!(
+        keys_of(&before, &session.song_snapshot()),
+        [Key::Clip(part, ClipProperty::Mute)]
+    );
+    reopen(ready.song());
+}

@@ -313,6 +313,8 @@ pub struct Clip {
     pub(crate) span: ClipSpan,
     pub(crate) material: Material,
     pub(crate) volume: Vec<(f64, f32)>,
+    /// Only MIDI clips can be muted.
+    pub(crate) muted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -368,6 +370,15 @@ impl Clip {
 
     pub const fn material(&self) -> &Material {
         &self.material
+    }
+
+    pub const fn is_midi(&self) -> bool {
+        matches!(self.span, ClipSpan::Midi { .. })
+    }
+
+    /// Whether an instrument leaves this part out.
+    pub const fn muted(&self) -> bool {
+        self.muted
     }
 
     pub fn volume(&self) -> &[(f64, f32)] {
@@ -1745,7 +1756,13 @@ impl Session {
                 };
                 Edit::Relink(Arc::new(delta))
             }
-            Print(edit) => Edit::Print(self.prepare_print(*edit)?),
+            Print(edit) => {
+                let delta = self.prepare_print(*edit)?;
+                if delta.is_empty() {
+                    return Ok(());
+                }
+                Edit::Print(delta)
+            }
             Undo | Redo => {
                 let revision = self.revision.checked_add(1).ok_or(EditError::Exhausted)?;
                 let forward = matches!(command, Redo);
@@ -2035,6 +2052,7 @@ mod tests {
                 },
                 material: Material::Wav(MediaId(1)),
                 volume: Vec::new(),
+                muted: false,
             };
             assert_eq!(
                 clip.source_time_range(),

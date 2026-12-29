@@ -252,6 +252,7 @@ fn midi(
         span: ClipSpan::Demo(bar_beat(bars.start)..bar_beat(bars.end)),
         material: Material::DemoMidi(notes),
         volume: Vec::new(),
+        muted: false,
     }
 }
 
@@ -276,6 +277,7 @@ fn audio(
         span: ClipSpan::Demo(start..end),
         material: Material::Audio(waveform.peaks),
         volume: Vec::new(),
+        muted: false,
     }
 }
 

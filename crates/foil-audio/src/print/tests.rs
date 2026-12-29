@@ -5,13 +5,13 @@ use foil_project::{
     session::{
         ChannelId, Command, DeviceId, Param, Placement,
         automation::{AutomationOp, AutomationPoint, Interpolation},
-        editing::{ClipEdit, Edge, Operation},
+        editing::{ClipEdit, Edge, Operation, Selection},
         effects::BuiltInEffect,
-        midi::{MidiClipInput, NoteInput},
+        midi::{CcInput, MidiClipInput, MidiEdit, MidiOp, NoteInput},
         print::PrintKind,
         routing::{RoutingEdit, RoutingOp},
     },
-    time::Time,
+    time::{TICKS_PER_SECOND, Time},
 };
 
 use super::*;
@@ -564,4 +564,53 @@ fn a_mixed_comp_with_an_insert_prints_as_one_stereo_file() {
     let printed = print(plan(&session, &[track], RATE_HZ, Tail::Off), dir.path()).unwrap();
     apply(&mut session, printed);
     assert_audio(&mix(&session, dir.path(), RATE_HZ, end), &live);
+}
+
+#[test]
+fn muted_parts_send_nothing_to_playback_or_print() {
+    let dir = tempfile::tempdir().unwrap();
+    let part = |start, pitch, cc| {
+        let note = NoteInput::new(0, pitch, 0, 960, 100);
+        MidiClipInput::new("Part", start, 1_920, vec![note], cc)
+    };
+    // The pedal of the first part would hold the note of the second.
+    let pedal = part(0, 60, vec![CcInput::new(0, 64, 0, 127)]);
+    let mut session = Session::empty();
+    let piano = MidiEdit::new(
+        &session,
+        vec![MidiOp::AddTrack {
+            name: "Piano".into(),
+            clips: vec![pedal, part(1_920, 64, vec![])],
+        }],
+    );
+    session.execute(Command::Midi(piano)).unwrap();
+    let wave = write_float(&dir.path().join("wave.wav"), 48_000, true, 96_000, |at| {
+        [(at as f32 * 0.05).sin() * 0.4; 2]
+    });
+    let track = session.channels()[0].id();
+    import(
+        &mut session,
+        vec![wave],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let gain = session.clips().last().unwrap().param();
+    session.execute(Command::Set(gain, -6.)).unwrap();
+    let first = session.clips()[0].id();
+    let end = Time::from_ticks(3 * TICKS_PER_SECOND);
+
+    let muted = PrintEdit::mute_parts(&session, &[first], true).unwrap();
+    session.execute(Command::Print(Box::new(muted))).unwrap();
+    let quiet = mix(&session, dir.path(), 48_000, end);
+    let printed = print(plan(&session, &[track], 48_000, Tail::Off), dir.path()).unwrap();
+    let file = read(printed.sources().next().unwrap());
+    assert_eq!(file.len(), 48_000);
+    printed.discard().unwrap();
+
+    session.execute(Command::Undo).unwrap();
+    let whole = mix(&session, dir.path(), 48_000, end);
+    assert_ne!(whole, quiet);
+    let delete = Operation::Delete(Selection::Clips(vec![first]));
+    edit(&mut session, delete);
+    assert_eq!(mix(&session, dir.path(), 48_000, end), quiet);
 }

@@ -11,9 +11,11 @@ pub enum PrintAction {
     Freeze,
     Unfreeze,
     BounceTracks,
+    MuteParts,
+    UnmuteParts,
 }
 
-/// A finished print or an unfreeze, checked against one revision of the working copy.
+/// A finished print, or an edit that goes with one, checked against one revision of the working copy.
 #[derive(Debug, Clone)]
 pub struct PrintEdit {
     base: Base,
@@ -38,6 +40,19 @@ impl PrintDelta {
     /// The tracks this was asked for, in the order of the song.
     pub fn tracks(&self) -> &[ChannelId] {
         &self.tracks
+    }
+
+    /// Whether it only turns MIDI clips off or on.
+    pub fn mutes_parts(&self) -> bool {
+        matches!(
+            self.action,
+            PrintAction::MuteParts | PrintAction::UnmuteParts
+        )
+    }
+
+    /// Whether it would only add a step to the history.
+    pub(in crate::session) fn is_empty(&self) -> bool {
+        self.inputs.is_empty() && self.results.is_empty()
     }
 
     /// The clips it replaced or rendered, which an Undo brings back.
@@ -200,6 +215,42 @@ impl PrintEdit {
     }
 }
 
+impl PrintEdit {
+    /// Turns MIDI clips off or on again without touching their notes.
+    pub fn mute_parts(session: &Session, clips: &[ClipId], muted: bool) -> Result<Self, EditError> {
+        if clips.is_empty() {
+            return Err(EditError::EmptySelection);
+        }
+        let chosen: HashSet<_> = clips.iter().copied().collect();
+        let is_part = |&id: &ClipId| session.clip(id).is_some_and(|clip| clip.is_midi());
+        if chosen.len() != clips.len() || !clips.iter().all(is_part) {
+            return Err(EditError::Invalid);
+        }
+        let base = Base::read(session);
+        let mut draft = base.song.open();
+        let mut inputs = Vec::new();
+        for clip in Arc::make_mut(&mut draft.clips) {
+            if chosen.contains(&clip.id) && clip.muted != muted {
+                inputs.push(clip.id);
+                *clip = Arc::new(Clip {
+                    muted,
+                    ..Clip::clone(clip)
+                });
+            }
+        }
+        let changed = inputs.iter().filter_map(|&id| session.clip(id));
+        let changed: HashSet<_> = changed.map(|clip| clip.channel).collect();
+        let channels = session.channels().iter().map(Channel::id);
+        let tracks = channels.filter(|id| changed.contains(id)).collect();
+        let action = if muted {
+            PrintAction::MuteParts
+        } else {
+            PrintAction::UnmuteParts
+        };
+        Self::new(base, draft, action, tracks, inputs.clone(), inputs)
+    }
+}
+
 impl Session {
     pub(in crate::session) fn prepare_print(
         &self,
@@ -254,6 +305,7 @@ impl Session {
             span,
             material: Material::Wav(media),
             volume: Vec::new(),
+            muted: false,
         }));
         let values = &mut Arc::make_mut(&mut self.mix).values;
         values.insert(Param::ClipGain(clip), 0.);

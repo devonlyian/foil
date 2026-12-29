@@ -154,7 +154,7 @@ pub struct PrintPlan {
 }
 
 impl PrintPlan {
-    /// One file for each whole track.
+    /// One file for each whole track, without its muted parts.
     pub fn tracks(
         session: &Session,
         kind: PrintKind,
@@ -188,7 +188,7 @@ impl PrintPlan {
         }
         let mut clips = BTreeMap::<_, Vec<_>>::new();
         for clip in session.clips() {
-            if chosen.contains(&clip.channel) {
+            if chosen.contains(&clip.channel) && !clip.muted {
                 clips.entry(clip.channel).or_default().push(clip);
             }
         }

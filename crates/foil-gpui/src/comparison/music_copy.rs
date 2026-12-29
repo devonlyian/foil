@@ -628,6 +628,7 @@ pub(super) fn property(key: MusicChangeKey) -> Message {
             ClipProperty::Position => POSITION,
             ClipProperty::Source => SOURCE,
             ClipProperty::Value(value) => param(value),
+            ClipProperty::Mute => messages::timeline::MUTE,
             ClipProperty::FadeIn => messages::adjustment::FADE_IN,
             ClipProperty::FadeOut => messages::adjustment::FADE_OUT,
         },

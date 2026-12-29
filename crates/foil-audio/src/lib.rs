@@ -16,6 +16,7 @@ mod preview;
 mod project;
 mod range_render;
 pub mod recording;
+mod reference;
 mod render;
 mod routing;
 mod streaming;
@@ -55,6 +56,7 @@ pub use recording::{
     RecordingId, RecordingPhase, RecordingPlan, RecordingResult, RecordingStatus, TrackInput,
     request_input_access, resolve_input,
 };
+pub use reference::{ReferenceAudio, ReferenceAudioError};
 pub use render::{MeterBallistics, MeterFrame, MeterReading, MeterSide, peak_db};
 pub use routing::{
     ChainStatus, EffectFailureKind, EffectSlotState, EffectSlotStatus, ParameterList,

@@ -13,7 +13,8 @@ use foil_project::{
 };
 
 use crate::{
-    AudioError, ClipSource, MediaKey, ProjectPlan, SourceOpener, frame_at,
+    AudioError, ClipSource, MediaKey, ProjectPlan, ReferenceAudio, ReferenceAudioError,
+    SourceOpener, frame_at,
     project::{SessionMix, WavSources},
     range_render::{RangeError, RangeRender},
     routing::Node,
@@ -82,6 +83,17 @@ pub enum AuditionError {
     Loudness(#[from] LoudnessError),
     #[error("Could not access temporary comparison audio: {0}")]
     Io(#[from] io::Error),
+    #[error(transparent)]
+    Reference(ReferenceAudioError),
+}
+
+impl From<ReferenceAudioError> for AuditionError {
+    fn from(error: ReferenceAudioError) -> Self {
+        match error {
+            ReferenceAudioError::Cancelled => Self::Cancelled,
+            error => Self::Reference(error),
+        }
+    }
 }
 
 impl From<RangeError> for AuditionError {
@@ -192,6 +204,39 @@ fn read_samples(
         *sample = value;
     }
     Ok(())
+}
+
+/// Stores one side and measures it on the way.
+struct SideWriter {
+    file: File,
+    meter: LoudnessMeter,
+}
+
+impl SideWriter {
+    fn new(rate_hz: u32) -> Result<Self, AuditionError> {
+        Ok(Self {
+            file: tempfile::tempfile()?,
+            meter: LoudnessMeter::new(rate_hz)?,
+        })
+    }
+
+    fn add(&mut self, block: &[[f32; 2]], bytes: &mut PcmBytes) -> Result<(), AuditionError> {
+        let samples = block.as_flattened();
+        self.meter.add_frames(samples)?;
+        let buf = &mut bytes[..block.len() * FRAME_BYTES];
+        for (encoded, &sample) in buf.as_chunks_mut::<4>().0.iter_mut().zip(samples) {
+            *encoded = sample.to_le_bytes();
+        }
+        self.file.write_all(buf)?;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Arc<SideAudio>, AuditionError> {
+        Ok(Arc::new(SideAudio {
+            file: Mutex::new(self.file),
+            measurement: self.meter.finish()?,
+        }))
+    }
 }
 
 struct SidePlan {
@@ -371,27 +416,71 @@ impl SidePlan {
         let mut render =
             RangeRender::prepare(&self.plan, opener, frames, rate_hz, || !cancelled())?
                 .ok_or(AuditionError::Cancelled)?;
-        let mut file = tempfile::tempfile()?;
-        let mut meter = LoudnessMeter::new(rate_hz)?;
+        let mut writer = SideWriter::new(rate_hz)?;
         loop {
             check_cancelled(cancelled)?;
             let Some(block) = render.next(|| !cancelled())? else {
                 break;
             };
-            let samples = block.as_flattened();
-            meter.add_frames(samples)?;
-            let buf = &mut bytes[..block.len() * FRAME_BYTES];
-            for (encoded, &sample) in buf.as_chunks_mut::<4>().0.iter_mut().zip(samples) {
-                *encoded = sample.to_le_bytes();
-            }
-            file.write_all(buf)?;
+            writer.add(block, bytes)?;
             advance(block.len() as u64);
         }
-        Ok(Arc::new(SideAudio {
-            file: Mutex::new(file),
-            measurement: meter.finish()?,
-        }))
+        writer.finish()
     }
+}
+
+enum SideB {
+    Mix(Box<SidePlan>),
+    Reference {
+        audio: Arc<ReferenceAudio>,
+        start: Time,
+    },
+}
+
+fn render_reference(
+    audio: &ReferenceAudio,
+    start: Time,
+    frames: u64,
+    rate_hz: u32,
+    bytes: &mut PcmBytes,
+    cancelled: &impl Fn() -> bool,
+    mut advance: impl FnMut(u64),
+) -> Result<Arc<SideAudio>, AuditionError> {
+    let mut reader = audio.reader(rate_hz)?;
+    let mut writer = SideWriter::new(rate_hz)?;
+    let mut page = Box::new([[0.; 2]; PAGE_FRAMES]);
+    let mut first = frame_at(start.ticks(), rate_hz);
+    let end = first + frames;
+    while first < end {
+        check_cancelled(cancelled)?;
+        let next = end.min(first + PAGE_FRAMES as u64);
+        let block = &mut page[..(next - first) as usize];
+        reader
+            .read_window(first..next, block)
+            .map_err(ReferenceAudioError::from)?;
+        writer.add(block, bytes)?;
+        advance(next - first);
+        first = next;
+    }
+    writer.finish()
+}
+
+/// The frames of a comparison, if it can be prepared and stored.
+fn listening_frames(range: &Range<Time>, rate_hz: u32) -> Result<Range<u64>, AuditionError> {
+    if !crate::EXPORT_RATES_HZ.contains(&rate_hz) {
+        return Err(AuditionError::Rate(rate_hz));
+    }
+    let frames = frame_at(range.start.ticks(), rate_hz)..frame_at(range.end.ticks(), rate_hz);
+    if frames.is_empty() {
+        return Err(AuditionError::EmptyRange);
+    }
+    if (frames.end - frames.start)
+        .checked_mul(FRAME_BYTES as u64)
+        .is_none()
+    {
+        return Err(AuditionError::TooLong);
+    }
+    Ok(frames)
 }
 
 /// Holds the last successful A render. Keep this with the background comparison worker;
@@ -409,7 +498,7 @@ struct CachedSide {
 /// Captured, immutable comparison input; preparation does not open source audio.
 pub struct AuditionJob {
     a: SidePlan,
-    b: SidePlan,
+    b: SideB,
     frames: Range<u64>,
     rate_hz: u32,
 }
@@ -422,19 +511,7 @@ impl AuditionJob {
         rate_hz: u32,
         solo: Option<ChannelId>,
     ) -> Result<Self, AuditionError> {
-        if !crate::EXPORT_RATES_HZ.contains(&rate_hz) {
-            return Err(AuditionError::Rate(rate_hz));
-        }
-        let frames = frame_at(range.start.ticks(), rate_hz)..frame_at(range.end.ticks(), rate_hz);
-        if frames.is_empty() {
-            return Err(AuditionError::EmptyRange);
-        }
-        if (frames.end - frames.start)
-            .checked_mul(FRAME_BYTES as u64)
-            .is_none()
-        {
-            return Err(AuditionError::TooLong);
-        }
+        let frames = listening_frames(&range, rate_hz)?;
         let (a, a_has_clips) = SidePlan::prepare(a, &frames, rate_hz, solo)?;
         let (b, b_has_clips) = SidePlan::prepare(b, &frames, rate_hz, solo)?;
         if !a_has_clips && !b_has_clips {
@@ -442,7 +519,38 @@ impl AuditionJob {
         }
         Ok(Self {
             a,
-            b,
+            b: SideB::Mix(Box::new(b)),
+            frames,
+            rate_hz,
+        })
+    }
+
+    /// A is `range` of the song, B is the reference from `start`. If the reference ends first,
+    /// both end there.
+    pub fn against_reference(
+        session: &Session,
+        range: Range<Time>,
+        reference: Arc<ReferenceAudio>,
+        start: Time,
+        rate_hz: u32,
+    ) -> Result<Self, AuditionError> {
+        let mut frames = listening_frames(&range, rate_hz)?;
+        let left = frame_at(reference.duration().ticks(), rate_hz)
+            .saturating_sub(frame_at(start.ticks(), rate_hz));
+        if left == 0 {
+            return Err(AuditionError::EmptyRange);
+        }
+        frames.end = frames.end.min(frames.start + left);
+        let (a, has_clips) = SidePlan::prepare(session, &frames, rate_hz, None)?;
+        if !has_clips {
+            return Err(AuditionError::Empty);
+        }
+        Ok(Self {
+            a,
+            b: SideB::Reference {
+                audio: reference,
+                start,
+            },
             frames,
             rate_hz,
         })
@@ -490,13 +598,24 @@ impl AuditionJob {
                 &mut advance,
             )?
         };
-        let b = self.b.render(
-            self.frames.clone(),
-            self.rate_hz,
-            &mut bytes,
-            &cancelled,
-            &mut advance,
-        )?;
+        let b = match &self.b {
+            SideB::Mix(plan) => plan.render(
+                self.frames.clone(),
+                self.rate_hz,
+                &mut bytes,
+                &cancelled,
+                &mut advance,
+            )?,
+            SideB::Reference { audio, start } => render_reference(
+                audio,
+                *start,
+                frames,
+                self.rate_hz,
+                &mut bytes,
+                &cancelled,
+                &mut advance,
+            )?,
+        };
         let original = [a.measurement, b.measurement];
         let listening = listening_gains(original);
         let gains = listening.linear();

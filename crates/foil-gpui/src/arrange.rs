@@ -42,7 +42,7 @@ use foil_project::{
     session::editing::Selection,
     session::{
         BRANCH, ChangeId, ChannelId, Clip, ClipId, Command, DeviceId, SONG, Session,
-        versions::BranchId,
+        print::PrintEdit, versions::BranchId,
     },
     time::{TempoMap, Time},
 };
@@ -481,6 +481,7 @@ impl FoilApp {
         if self.version_pending()
             || self.refuse_during_recording(cx)
             || self.refuse_during_export(cx)
+            || self.refuse_during_print(cx)
         {
             return false;
         }
@@ -578,6 +579,7 @@ impl FoilApp {
         self.clear_music_comparison(cx);
         self.stop_listening(cx);
         self.reset_recording(cx);
+        self.document.print = Default::default();
         self.clear_song_gestures(window, cx);
         self.branch_locations.insert(previous, location);
         let destination = self
@@ -855,6 +857,26 @@ impl FoilApp {
         self.apply_project_command(command, window, cx)
     }
 
+    /// Whether `edit` is in the song now. `error` says why not.
+    pub(crate) fn apply_print(
+        &mut self,
+        edit: PrintEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if window.window_handle() != self.window
+            || self.version_pending()
+            || self.version_dialog_open()
+            || self.replacing()
+            || self.refuse_during_recording(cx)
+        {
+            return false;
+        }
+        let revision = self.session.revision();
+        self.apply_project_command(Command::Print(Box::new(edit)), window, cx)
+            && self.session.revision() > revision
+    }
+
     fn apply_project_command(
         &mut self,
         command: Command,
@@ -876,6 +898,7 @@ impl FoilApp {
                 | Command::SetTempo(_)
                 | Command::Midi(_)
                 | Command::Approve(_)
+                | Command::Print(_)
         );
         let revision = self.session.revision();
         let basis = EditBasis {
@@ -1065,6 +1088,13 @@ impl FoilApp {
                 }
             } else if let Some(track) = added_track {
                 self.select_channel(track, window, cx);
+            } else if let Some(ProjectEdit::Print(delta)) = &applied {
+                let clips = if basis.undo {
+                    delta.inputs()
+                } else {
+                    delta.results()
+                };
+                self.select_printed_clips(clips, window, cx);
             } else if !matches!(applied, Some(ProjectEdit::Automation(_)))
                 && !matches!(&applied, Some(ProjectEdit::Routing(delta))
                     if delta.action() == foil_project::session::routing::RoutingAction::SetInstrument)
@@ -2502,6 +2532,7 @@ impl Render for FoilApp {
                     && !a.close_missing_media(w, cx)
                     && !a.close_link_tracks(w, cx)
                     && !a.close_export(w, cx)
+                    && !a.close_print(w, cx)
                     && !a.close_recording_overlay(w, cx)
                     && !(a.import.modal() && a.cancel_import(w, cx))
                     && !a.close_piano_form(w, cx)
@@ -2714,6 +2745,7 @@ impl Render for FoilApp {
             .children(self.missing_overlay(cx))
             .children(self.link_tracks_overlay(cx))
             .children(self.export_overlay(cx))
+            .children(self.print_overlay(window, cx))
             .children(self.version_overlay(cx))
             .children(self.parameter_picker_overlay(cx))
             .children(self.preferences_overlay(cx))

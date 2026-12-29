@@ -18,18 +18,21 @@ use gpui_kit::{prelude::*, *};
 use crate::{
     arrange::FoilApp,
     import::check_file,
-    messages::{Notice, notice, project as m},
+    messages::{Message, Notice, notice, project as m},
     theme::palette,
 };
 
 mod collect;
 mod export;
 mod missing;
+mod print;
 mod recovery;
 
 pub(crate) use export::ExportRecords;
 use export::ExportState;
 use missing::MissingDialog;
+pub(crate) use print::PrintRequest;
+use print::PrintState;
 pub(crate) use recovery::RecoveryDir;
 use recovery::{RecordingRecovery, RecoveryFailure};
 
@@ -46,7 +49,8 @@ actions!(
         ExportStems,
         ExportMidi,
         CancelExport,
-        StartExport
+        StartExport,
+        StartPrint
     ]
 );
 
@@ -63,6 +67,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new(save_as, SaveProjectAs, Some("Foil")),
         KeyBinding::new(export, ExportWav, Some("Foil")),
         KeyBinding::new("enter", StartExport, Some("FoilExport")),
+        KeyBinding::new("enter", StartPrint, Some("FoilPrint")),
     ]);
 }
 
@@ -78,6 +83,7 @@ pub(crate) struct DocumentState {
     pub(crate) status: Option<Notice>,
     missing: Option<MissingDialog>,
     export: ExportState,
+    pub(crate) print: PrintState,
     trap: FocusHandle,
     pub(crate) autosave: Option<Task<()>>,
     autosave_failed: bool,
@@ -100,6 +106,7 @@ impl DocumentState {
             status: None,
             missing: None,
             export: ExportState::default(),
+            print: PrintState::default(),
             trap: cx.focus_handle(),
             autosave: None,
             autosave_failed: false,
@@ -118,7 +125,7 @@ impl DocumentState {
     }
 
     pub(crate) fn modal(&self) -> bool {
-        self.missing.is_some() || self.export.modal()
+        self.missing.is_some() || self.export.modal() || self.print.modal()
     }
 
     pub(crate) fn cancel_collection(&mut self) {
@@ -130,6 +137,7 @@ impl DocumentState {
         self.clear_request();
         self.missing = None;
         self.export = ExportState::default();
+        self.print = PrintState::default();
         self.autosave = None;
         self.autosave_failed = false;
     }
@@ -213,6 +221,11 @@ impl FoilApp {
     }
 
     pub(crate) fn allows_document(&self) -> bool {
+        self.allows_behind_print() && !self.document.print.modal()
+    }
+
+    /// `allows_document`, for the print dialog itself.
+    fn allows_behind_print(&self) -> bool {
         !self.session.is_demo()
             && !self.version_dialog_open()
             && !self.parameter_picker_open()
@@ -226,7 +239,8 @@ impl FoilApp {
             && !self.audio_modal()
             && self.document.busy.is_none()
             && self.document.prompt.is_none()
-            && !self.document.modal()
+            && self.document.missing.is_none()
+            && !self.document.export.modal()
     }
 
     pub(crate) fn project_name(&self) -> Cow<'_, str> {
@@ -541,6 +555,7 @@ impl FoilApp {
         if self.version_pending()
             || self.refuse_during_recording(cx)
             || self.refuse_during_export(cx)
+            || self.refuse_during_print(cx)
         {
             return;
         }
@@ -599,11 +614,13 @@ impl FoilApp {
                         Ok(0) => {
                             app.close_missing_media(window, cx);
                             app.close_export(window, cx);
+                            app.close_print(window, cx);
                             app.save_project(false, Some(next), window, cx);
                         }
                         Ok(1) if app.session.revision() == revision => {
                             app.close_missing_media(window, cx);
                             app.close_export(window, cx);
+                            app.close_print(window, cx);
                             app.discard_then(next, window, cx);
                         }
                         _ if matches!(next, Next::RecoverRecording) => {

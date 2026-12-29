@@ -32,6 +32,7 @@ use crate::{
     arrange::{FoilApp, Inspector, Overview, button, column, row, toolbar_icon_button},
     browser::InstrumentDrag,
     clip_edit::{ToggleClipSelection, Tool, menu::tool_menu},
+    document::PrintRequest,
     editor::material,
     import::ImportTarget,
     layout::{
@@ -40,8 +41,8 @@ use crate::{
     },
     messages::{
         self, Locale, analysis as analysis_copy, clip_edit as edit_copy, editor as piano_copy,
-        import as import_copy, mixer as mixer_copy, recording as rec, timeline as m,
-        transport::elapsed_time,
+        import as import_copy, mixer as mixer_copy, print as print_copy, recording as rec,
+        timeline as m, transport::elapsed_time,
     },
     recording::RecordingSetup,
     theme::{CAPTION_SIZE, MONO, Palette, RULER_TEXT_SIZE, palette, unit},
@@ -2129,7 +2130,13 @@ impl FoilApp {
             } else {
                 let menu =
                     menu.menu_with_enable(rec::SETUP.text(cx), Box::new(RecordingSetup), !busy);
-                Self::automation_menu(menu, menu_view.clone(), options.clone(), cx)
+                let menu = Self::automation_menu(menu, menu_view.clone(), options.clone(), cx);
+                match menu_view.upgrade().map(|app| app.read(cx).selected) {
+                    Some(track) if track.is_source() => {
+                        Self::print_menu(menu.separator(), track, &menu_view, &options, cx)
+                    }
+                    _ => menu,
+                }
             }
         });
         row()
@@ -3267,7 +3274,7 @@ impl FoilApp {
         let (leading, wrapped) = if layout.inline || layout.compact {
             (Some(controls), None)
         } else {
-            let actions = (!self.session.is_demo() && channel.is_instrument())
+            let actions = (!self.session.is_demo() && id.is_source())
                 .then(|| self.timeline_header_menu(channel, &track.actions_focus, None, cx));
             (actions, Some(controls))
         };
@@ -3397,14 +3404,19 @@ impl FoilApp {
     ) -> AnyElement {
         let id = channel.id();
         let channel_name = SharedString::from(channel.shared_name());
+        let accessible = if self.session.is_frozen(id) {
+            format!("{channel_name} · {}", print_copy::FROZEN.text(cx)).into()
+        } else {
+            channel_name.clone()
+        };
         let name = button(timeline_id("header-name", id), "")
             .track_focus(&track.name_focus)
             .w_full()
             .min_w_0()
             .h(unit(HEADER_ROW_HEIGHT))
             .px_0()
-            .accessibility_label(channel_name.clone())
-            .tooltip(channel_name.clone())
+            .accessibility_label(accessible.clone())
+            .tooltip(accessible)
             .child(
                 div()
                     .w_full()
@@ -3481,15 +3493,26 @@ impl FoilApp {
 
     #[cfg_attr(debug_assertions, inline(never))]
     fn timeline_header_kind(&self, channel: &Channel, fg: Hsla, cx: &App) -> AnyElement {
-        let (icon, kind) = if channel.is_instrument() {
-            (StudioIcon::Instruments, m::INSTRUMENT_TRACK)
-        } else if channel.id().is_group() {
-            (StudioIcon::Console, mixer_copy::GROUP)
-        } else {
-            (StudioIcon::AudioTrack, m::AUDIO_TRACK)
-        };
+        let frozen = self.session.is_frozen(channel.id());
+        let (icon, kind) =
+            if channel.is_instrument() || self.session.freezes_instrument(channel.id()) {
+                (StudioIcon::Instruments, m::INSTRUMENT_TRACK)
+            } else if channel.id().is_group() {
+                (StudioIcon::Console, mixer_copy::GROUP)
+            } else {
+                (StudioIcon::AudioTrack, m::AUDIO_TRACK)
+            };
+        let icon = if frozen { StudioIcon::Freeze } else { icon };
         let (detail, failed) = channel.instrument().map_or_else(
-            || (SharedString::from(kind.text(cx)), false),
+            || {
+                let kind = kind.text(cx);
+                let detail = if frozen {
+                    format!("{} · {kind}", print_copy::FROZEN.text(cx)).into()
+                } else {
+                    SharedString::from(kind)
+                };
+                (detail, false)
+            },
             |name| self.instrument_slot_detail(channel, name, cx),
         );
         div()
@@ -3502,7 +3525,7 @@ impl FoilApp {
                 detail.clone()
             })
             .flex_none()
-            .when(channel.is_instrument(), |element| {
+            .when(frozen || channel.is_instrument(), |element| {
                 element.tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
             })
             .child(icon.icon().size(unit(16.)).text_color(fg))
@@ -3524,16 +3547,22 @@ impl FoilApp {
         let mapping = self.recording.track(id);
         let monitored =
             mapping.is_some_and(|track| track.is_monitored()) || self.midi_monitored(id);
-        let recording_disabled = !channel.is_audio_track() && !channel.is_instrument();
+        let blocked = if self.session.is_frozen(id) {
+            Some([print_copy::RECORDING_FROZEN; 2])
+        } else if self.can_record(channel) {
+            None
+        } else {
+            Some([m::RECORD_UNAVAILABLE, m::MONITOR_UNAVAILABLE])
+        };
         let busy = self.recording_busy();
         let arm = HeaderToggle {
             active: mapping.is_some_and(|track| track.is_armed())
                 || self.recording.midi_arm() == Some(id),
-            disabled: recording_disabled || busy,
+            disabled: blocked.is_some() || busy,
         };
         let monitor = HeaderToggle {
             active: monitored,
-            disabled: recording_disabled || busy && (!monitored || channel.is_instrument()),
+            disabled: blocked.is_some() || busy && (!monitored || channel.is_instrument()),
         };
         if compact {
             return self.timeline_header_menu(
@@ -3547,8 +3576,8 @@ impl FoilApp {
         // A group has nothing to record or monitor.
         let recording = (!id.is_group()).then(|| {
             [
-                Self::timeline_header_arm(channel, arm, recording_disabled, p, cx),
-                Self::timeline_header_monitor(channel, monitor, recording_disabled, p, cx),
+                Self::timeline_header_arm(channel, arm, blocked.map(|b| b[0]), p, cx),
+                Self::timeline_header_monitor(channel, monitor, blocked.map(|b| b[1]), p, cx),
             ]
         });
         let mute = self.timeline_header_mix_toggle(channel, false, p, cx);
@@ -3571,6 +3600,37 @@ impl FoilApp {
             .into_any_element()
     }
 
+    /// What can be rendered from `track`. The dialog says why something cannot be.
+    fn print_menu(
+        menu: PopupMenu,
+        track: ChannelId,
+        view: &WeakEntity<Self>,
+        focus: &FocusHandle,
+        cx: &App,
+    ) -> PopupMenu {
+        let frozen = view
+            .upgrade()
+            .is_some_and(|app| app.read(cx).session.is_frozen(track));
+        let (request, label) = if frozen {
+            (PrintRequest::Unfreeze, print_copy::UNFREEZE_MENU)
+        } else {
+            (PrintRequest::Freeze, print_copy::FREEZE_MENU)
+        };
+        let (view, focus) = (view.clone(), focus.clone());
+        menu.item(
+            PopupMenuItem::new(label.text(cx)).on_click(move |_, window, cx| {
+                let (view, focus) = (view.clone(), focus.clone());
+                // The menu gives the focus back first.
+                window.defer(cx, move |window, cx| {
+                    view.update(cx, |app, cx| {
+                        app.open_print(request, track, Some(focus), window, cx);
+                    })
+                    .ok();
+                });
+            }),
+        )
+    }
+
     #[cfg_attr(debug_assertions, inline(never))]
     fn timeline_header_menu(
         &self,
@@ -3585,13 +3645,15 @@ impl FoilApp {
         let solo = self.session.heard_in_solo(id);
         let safe = self.session.solo_safe(id);
         let instrument = !self.session.is_demo() && channel.is_instrument();
+        let prints = !self.session.is_demo() && id.is_source();
         let focus = focus.clone();
         button(timeline_id("header-actions", id), "…")
             .track_focus(&focus)
             .h(unit(HEADER_ROW_HEIGHT))
             .accessibility_label(edit_copy::TRACK_ACTIONS.text(cx))
             .tooltip(edit_copy::TRACK_ACTIONS.text(cx))
-            .dropdown_menu(move |mut menu, _, cx| {
+            .dropdown_menu(move |menu, _, cx| {
+                let mut menu = menu.action_context(focus.clone());
                 if let Some((arm, monitor)) = toggles {
                     let labels = [
                         (m::MUTE.text(cx), muted, false),
@@ -3600,7 +3662,6 @@ impl FoilApp {
                         (m::ARM.text(cx), arm.active, arm.disabled),
                         (m::MONITOR.text(cx), monitor.active, monitor.disabled),
                     ];
-                    menu = menu.action_context(focus.clone());
                     // A group only mutes and solos.
                     let commands = if id.is_group() { 3 } else { labels.len() };
                     for (index, (label, checked, disabled)) in
@@ -3627,10 +3688,14 @@ impl FoilApp {
                         );
                     }
                 }
-                if instrument && let Some(view) = app.upgrade() {
+                if prints {
                     if toggles.is_some() {
                         menu = menu.separator();
                     }
+                    menu = Self::print_menu(menu, id, &app, &focus, cx);
+                }
+                if instrument && let Some(view) = app.upgrade() {
+                    menu = menu.separator();
                     view.read(cx)
                         .instrument_slot_menu(menu, id, &focus, &app, cx)
                 } else {
@@ -3655,7 +3720,7 @@ impl FoilApp {
     fn timeline_header_arm(
         channel: &Channel,
         arm: HeaderToggle,
-        recording_disabled: bool,
+        blocked: Option<messages::Message>,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -3674,8 +3739,8 @@ impl FoilApp {
         } else {
             p.track_header_button_idle
         };
-        let tooltip = if recording_disabled {
-            m::RECORD_UNAVAILABLE.text(cx).into()
+        let tooltip = if let Some(reason) = blocked {
+            reason.text(cx).into()
         } else if channel.is_instrument() {
             rec::MIDI_ARM_COMMAND.text(cx).into()
         } else {
@@ -3698,7 +3763,7 @@ impl FoilApp {
     fn timeline_header_monitor(
         channel: &Channel,
         monitor: HeaderToggle,
-        recording_disabled: bool,
+        blocked: Option<messages::Message>,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -3717,8 +3782,8 @@ impl FoilApp {
         } else {
             p.track_header_button_idle
         };
-        let tooltip = if recording_disabled {
-            m::MONITOR_UNAVAILABLE.text(cx).into()
+        let tooltip = if let Some(reason) = blocked {
+            reason.text(cx).into()
         } else if channel.is_instrument() {
             rec::MIDI_MONITOR_COMMAND.text(cx).into()
         } else {

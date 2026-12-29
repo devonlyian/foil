@@ -34,7 +34,7 @@ struct VersionRecovery {
     restart_autosave: bool,
 }
 
-fn recovery_dir(cx: &App) -> Option<&Path> {
+pub(super) fn recovery_dir(cx: &App) -> Option<&Path> {
     cx.try_global::<RecoveryDir>()?.0.as_deref()
 }
 

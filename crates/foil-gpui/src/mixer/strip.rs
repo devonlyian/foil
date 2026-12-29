@@ -44,7 +44,12 @@ impl FoilApp {
                                 .w_full()
                                 .gap_1()
                                 .child(track_number(id.is_source().then_some(ix + 1), colors))
-                                .child(strip_glyph(channel, colors, cx))
+                                .child(strip_glyph(
+                                    channel,
+                                    app.session.is_frozen(channel.id()),
+                                    colors,
+                                    cx,
+                                ))
                                 .child(div().w_1().h_4().flex_none().bg(colors.track(id).0))
                                 .child(div().flex_1().truncate().child(label)),
                         )
@@ -841,7 +846,9 @@ impl FoilApp {
                     .justify_between()
                     .px_1()
                     .child(track_number(number, colors))
-                    .when(!master, |v| v.child(strip_glyph(channel, colors, cx)));
+                    .when(!master, |v| {
+                        v.child(strip_glyph(channel, self.session.is_frozen(id), colors, cx))
+                    });
                 if site != DeviceSite::Strip || demo {
                     return column.child(numbers);
                 }
@@ -902,6 +909,7 @@ impl FoilApp {
         let id = channel.id();
         let colors = palette(cx);
         let instrument = channel.is_instrument();
+        let frozen = self.session.is_frozen(id);
         let mapping = self.recording.track(id);
         let armed =
             mapping.is_some_and(|track| track.is_armed()) || self.recording.midi_arm() == Some(id);
@@ -922,7 +930,9 @@ impl FoilApp {
                     .selected(active)
                     .toggled(active)
                     .accessibility_label(label.clone())
-                    .tooltip(if instrument {
+                    .tooltip(if frozen {
+                        messages::print::RECORDING_FROZEN.text(cx).into()
+                    } else if instrument {
                         hint.text(cx).into()
                     } else {
                         label
@@ -934,7 +944,7 @@ impl FoilApp {
             StudioIcon::Record,
             track_copy::ARM,
             armed,
-            self.recording_busy(),
+            frozen || self.recording_busy(),
             rec::MIDI_ARM_COMMAND,
             cx,
         )
@@ -945,7 +955,7 @@ impl FoilApp {
             StudioIcon::TrackMonitor,
             track_copy::MONITOR,
             monitored,
-            self.recording_busy() && (!monitored || instrument),
+            frozen || self.recording_busy() && (!monitored || instrument),
             rec::MIDI_MONITOR_COMMAND,
             cx,
         )
@@ -1025,10 +1035,13 @@ pub(super) fn track_number(number: Option<usize>, colors: Palette) -> Div {
 
 pub(super) fn strip_glyph(
     channel: &Channel,
+    frozen: bool,
     colors: Palette,
     cx: &App,
 ) -> impl IntoElement + use<> {
-    let (glyph, label) = if channel.is_instrument() {
+    let (glyph, label) = if frozen {
+        (StudioIcon::Freeze, messages::print::FROZEN)
+    } else if channel.is_instrument() {
         (StudioIcon::Instruments, m::INSTRUMENT_CHANNEL)
     } else if channel.id().is_source() {
         (StudioIcon::AudioTrack, m::AUDIO_CHANNEL)

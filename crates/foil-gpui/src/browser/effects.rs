@@ -6,8 +6,9 @@ use super::{
     row,
 };
 use crate::{
+    document::PrintRequest,
     layout::{BROWSER_INFO_HEIGHT, BROWSER_INSET, BROWSER_ROW_HEIGHT},
-    messages::{Message, Notice, mixer as m},
+    messages::{Message, Notice, mixer as m, print},
     theme::{palette, unit},
 };
 use foil_audio::{
@@ -526,7 +527,9 @@ impl FoilApp {
     fn allows_effect_destination(&self, destination: EffectDestination) -> bool {
         !self.session.is_demo()
             && match destination {
-                EffectDestination::Insert(channel) => self.session.channel(channel).is_some(),
+                EffectDestination::Insert(channel) => {
+                    self.session.channel(channel).is_some() && !self.session.is_frozen(channel)
+                }
                 EffectDestination::Send(source) => {
                     source.can_send() && self.session.channel(source).is_some()
                 }
@@ -714,7 +717,24 @@ impl FoilApp {
         id: SharedString,
         destination: EffectDestination,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> AnyElement {
+        if let EffectDestination::Insert(channel) = destination
+            && self.session.is_frozen(channel)
+        {
+            let label = print::UNFREEZE_TO_EDIT.text(cx);
+            return button(id, "+")
+                .xsmall()
+                .px_1()
+                .h_6()
+                .flex_none()
+                .tab_stop(true)
+                .accessibility_label(label)
+                .tooltip(label)
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.open_print(PrintRequest::Unfreeze, channel, None, window, cx);
+                }))
+                .into_any_element();
+        }
         let view = cx.weak_entity();
         let label = match destination {
             EffectDestination::Insert(_) => m::ADD_INSERT,
@@ -741,6 +761,7 @@ impl FoilApp {
                 app.read(cx)
                     .effect_chooser_items(menu, destination, &view, cx)
             })
+            .into_any_element()
     }
 
     fn effect_chooser_items(

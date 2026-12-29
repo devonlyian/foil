@@ -52,7 +52,7 @@ fn set_access(
     });
 }
 
-async fn open_recording(
+pub(super) async fn open_recording(
     cx: &mut TestAppContext,
     root: &Path,
 ) -> (AnyWindowHandle, Entity<FoilApp>, ManualOutput) {
@@ -62,7 +62,7 @@ async fn open_recording(
     (h, view, output)
 }
 
-fn select_input_and_route(cx: &mut TestAppContext, h: AnyWindowHandle) {
+pub(super) fn select_input_and_route(cx: &mut TestAppContext, h: AnyWindowHandle) {
     act(cx, h, |w, cx| {
         menu_item(w, cx, "input-device", "Manual input (1, 1 ch)")
     });
@@ -122,7 +122,7 @@ fn add_track(cx: &mut TestAppContext, h: AnyWindowHandle, view: &Entity<FoilApp>
     })
 }
 
-fn arm(cx: &mut TestAppContext, h: AnyWindowHandle, track: ChannelId) {
+pub(super) fn arm(cx: &mut TestAppContext, h: AnyWindowHandle, track: ChannelId) {
     act(cx, h, |w, cx| {
         w.click(format!("header-arm-{track:?}"), cx);
         assert!(
@@ -190,7 +190,7 @@ fn assert_feedback(cx: &mut TestAppContext, h: AnyWindowHandle, expected: &str) 
     });
 }
 
-fn dispatch(cx: &mut TestAppContext, h: AnyWindowHandle, action: impl gpui_kit::Action) {
+pub(super) fn dispatch(cx: &mut TestAppContext, h: AnyWindowHandle, action: impl gpui_kit::Action) {
     act(cx, h, |w, cx| w.dispatch_action(Box::new(action), cx));
     cx.run_until_parked();
 }

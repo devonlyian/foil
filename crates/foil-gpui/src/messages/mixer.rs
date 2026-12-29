@@ -293,6 +293,9 @@ pub(crate) fn routing_error(locale: Locale, error: &foil_project::session::EditE
         InvalidSend => ROUTING_SEND,
         DuplicateSend => ROUTING_DUPLICATE_SEND,
         MissingSend => ROUTING_MISSING_SEND,
+        FrozenTrack(_) | PrintDependency(_) => {
+            return super::clip_edit::edit_error(locale, error);
+        }
         _ => return error.to_string(),
     };
     message.in_locale(locale).into()

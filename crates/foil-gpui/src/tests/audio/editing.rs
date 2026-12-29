@@ -67,7 +67,7 @@ fn latest_edit(app: &FoilApp, count: usize, action: ClipAction) -> &ClipDelta {
     edit
 }
 
-fn next_frame(w: &mut Window, cx: &mut App) {
+pub(super) fn next_frame(w: &mut Window, cx: &mut App) {
     w.simulate_next_frame(cx);
     w.render_frame(cx);
 }

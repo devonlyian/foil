@@ -608,6 +608,7 @@ impl FoilApp {
             self.release_performance_notes(cx);
             self.panic_music_comparison(cx);
             self.stop_listening(cx);
+            self.stop_print(cx);
             cx.notify();
         }
     }

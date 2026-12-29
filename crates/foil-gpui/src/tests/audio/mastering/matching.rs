@@ -140,7 +140,7 @@ async fn a_cancelled_match_starts_again_from_the_edited_song(cx: &mut TestAppCon
 }
 
 /// A track with a bypassed plug-in, whose editor can report edits without being hosted.
-fn add_editor(
+pub(in crate::tests::audio) fn add_editor(
     cx: &mut TestAppContext,
     h: AnyWindowHandle,
     view: &Entity<FoilApp>,
@@ -180,7 +180,7 @@ fn request_behind_flush(
 }
 
 /// Lets the plug-in host answer, then waits for what follows.
-async fn answer_flush(
+pub(in crate::tests::audio) async fn answer_flush(
     cx: &mut TestAppContext,
     h: AnyWindowHandle,
     view: &Entity<FoilApp>,

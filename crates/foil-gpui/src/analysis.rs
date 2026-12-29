@@ -68,7 +68,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
 }
 
 pub(crate) struct AnalysisState {
-    loop_only: bool,
+    pub(crate) loop_only: bool,
     running: Option<Running>,
     result: Option<Measured>,
     error: Option<Notice>,
@@ -128,7 +128,7 @@ impl AnalysisState {
 
     /// Another project was opened. Its references are others.
     pub(crate) fn forget_reference(&mut self, cx: &App) {
-        std::mem::replace(&mut self.reference, ReferenceState::new(cx)).release(cx);
+        self.reference = ReferenceState::new(cx);
     }
 
     fn selected_ix(&self) -> usize {
@@ -989,7 +989,12 @@ fn heading(text: &'static str) -> Div {
     div().font_weight(FontWeight::SEMIBOLD).child(text)
 }
 
-fn status_line(id: &'static str, role: Role, text: SharedString, p: Palette) -> AnyElement {
+pub(crate) fn status_line(
+    id: &'static str,
+    role: Role,
+    text: SharedString,
+    p: Palette,
+) -> AnyElement {
     div()
         .id(id)
         .role(role)

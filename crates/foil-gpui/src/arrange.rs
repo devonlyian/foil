@@ -261,6 +261,7 @@ pub(crate) struct FoilApp {
     pub mixer: Mixer,
     pub comparison: Comparison,
     pub(crate) analysis: AnalysisState,
+    pub(crate) listening: crate::listening::Listening,
     pub located: Option<ChangeId>,
     previous_location: Option<EditLocation>,
     branch_locations: BTreeMap<BranchId, BranchLocation>,
@@ -426,6 +427,7 @@ impl FoilApp {
             mixer: Mixer::new(window, cx),
             comparison: Comparison::new(window, cx),
             analysis: AnalysisState::new(cx),
+            listening: Default::default(),
             assistant: AssistantState::new(&session, 0, window, cx),
             external: ExternalTools::new(cx),
             located: None,
@@ -509,12 +511,13 @@ impl FoilApp {
         self.document.cancel_collection();
         self.stop_playback(cx);
         self.clear_music_comparison(cx);
-        self.stop_reference(cx);
+        self.stop_listening(cx);
         self.reset_recording(cx);
         self.clear_song_gestures(window, cx);
         self.session = session;
         self.comparison = Comparison::new(window, cx);
         self.analysis.forget_reference(cx);
+        std::mem::take(&mut self.listening).release(cx);
         self.branch_locations.clear();
         self.assistant =
             AssistantState::new(&self.session, self.assistant.generation() + 1, window, cx);
@@ -569,7 +572,7 @@ impl FoilApp {
             .sync_default_tempo(self.session.tempo().bpm(), window, cx);
         self.stop_playback(cx);
         self.clear_music_comparison(cx);
-        self.stop_reference(cx);
+        self.stop_listening(cx);
         self.reset_recording(cx);
         self.clear_song_gestures(window, cx);
         self.branch_locations.insert(previous, location);
@@ -956,7 +959,7 @@ impl FoilApp {
     fn finish_edit(&mut self, basis: EditBasis, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_piano_preview(cx);
         self.invalidate_music_comparison(cx);
-        self.stop_reference(cx);
+        self.stop_listening(cx);
         self.cancel_clip_gesture(cx);
         self.cancel_piano_gesture(cx);
         self.close_piano_form(window, cx);

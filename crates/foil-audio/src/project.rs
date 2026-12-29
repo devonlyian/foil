@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     hash::{DefaultHasher, Hash, Hasher},
     io,
@@ -14,6 +14,7 @@ use foil_project::{
     session::{
         Channel, ChannelId, ClipId, DeviceId, Material, MediaSource, Param, PcmFormat, Session,
         SourceInfo,
+        print::{PrintPart, PrintPoint},
     },
     time::Time,
 };
@@ -47,7 +48,7 @@ impl SessionMix {
     pub(crate) fn prepare(
         session: &Session,
     ) -> Result<(Self, ProjectPlan, Arc<dyn SourceOpener>), AudioError> {
-        let (binding, tracks, sources) = Self::prepare_sources(session)?;
+        let (binding, tracks, sources) = Self::prepare_sources_for(session, None)?;
         let plan = ProjectPlan {
             structure: binding.mix.structure,
             tracks,
@@ -59,7 +60,23 @@ impl SessionMix {
     pub(crate) fn prepare_offline(
         session: &Session,
     ) -> Result<(ProjectPlan, WavSources), AudioError> {
-        let (binding, tracks, sources) = Self::prepare_sources(session)?;
+        Self::offline_plan(session, None)
+    }
+
+    /// Only what one printed file hears: its track with the chosen clips and a neutral fader, and
+    /// the channels that key its effects.
+    pub(crate) fn prepare_print(
+        session: &Session,
+        part: &PrintPart,
+    ) -> Result<(ProjectPlan, WavSources), AudioError> {
+        Self::offline_plan(session, Some(part))
+    }
+
+    fn offline_plan(
+        session: &Session,
+        print: Option<&PrintPart>,
+    ) -> Result<(ProjectPlan, WavSources), AudioError> {
+        let (binding, tracks, sources) = Self::prepare_sources_for(session, print)?;
         Ok((
             ProjectPlan {
                 structure: binding.mix.structure,
@@ -70,16 +87,26 @@ impl SessionMix {
         ))
     }
 
-    fn prepare_sources(
+    fn prepare_sources_for(
         session: &Session,
+        print: Option<&PrintPart>,
     ) -> Result<(Self, Vec<TrackPlan>, WavSources), AudioError> {
         if session.is_demo() {
             return Err(AudioError::Plan("The demo has no audio output."));
         }
-        let sources = session
-            .channels()
-            .iter()
-            .filter(|channel| channel.id().is_source());
+        let kept = print.map(|part| match part.point() {
+            PrintPoint::Inserts => session.print_dependencies(part.track()),
+        });
+        let included = |id: ChannelId| kept.as_ref().is_none_or(|kept| kept.contains(&id));
+        let printed: Option<(ChannelId, HashSet<ClipId>)> =
+            print.map(|part| (part.track(), part.clips().iter().copied().collect()));
+        let channels = || {
+            session
+                .channels()
+                .iter()
+                .filter(|channel| included(channel.id()))
+        };
+        let sources = channels().filter(|channel| channel.id().is_source());
         let count = sources.clone().count();
         if count > MAX_TRACKS {
             return Err(AudioError::TrackLimit { count });
@@ -129,6 +156,13 @@ impl SessionMix {
             sources.media.insert(key, source.clone());
         }
         for clip in session.clips() {
+            if !included(clip.channel())
+                || printed.as_ref().is_some_and(|(track, ids)| {
+                    *track == clip.channel() && !ids.contains(&clip.id())
+                })
+            {
+                continue;
+            }
             let source = match clip.material() {
                 Material::Wav(media) => {
                     let &(media, duration, channels) = media_plans
@@ -188,6 +222,17 @@ impl SessionMix {
                 .clips
                 .sort_unstable_by_key(|clip| clip.range_ticks.start);
         }
+        if print.is_some() {
+            let used: HashSet<_> = plans
+                .iter()
+                .flat_map(|track| &track.clips)
+                .filter_map(|clip| match clip.source {
+                    ClipSource::Wav { media, .. } => Some(media),
+                    ClipSource::Midi(_) => None,
+                })
+                .collect();
+            sources.media.retain(|media, _| used.contains(media));
+        }
         let clip_count = plans.iter().map(|track| track.clips.len()).sum();
         let wav_slots = plans
             .iter()
@@ -200,9 +245,7 @@ impl SessionMix {
             .collect();
         let structure = structure(session);
         let mut routing = RoutingPlan::default();
-        let bus_slots: HashMap<_, _> = session
-            .channels()
-            .iter()
+        let bus_slots: HashMap<_, _> = channels()
             .map(Channel::id)
             .filter(|id| matches!(id, ChannelId::Group(_) | ChannelId::Fx(_)))
             .enumerate()
@@ -220,6 +263,7 @@ impl SessionMix {
             channel
                 .inserts()
                 .iter()
+                .filter(|&&device| print.is_none() || !session.bypassed(id, device))
                 .filter_map(|&device| {
                     session.plugin_state(device).map(|unit| Insert {
                         device,
@@ -230,16 +274,19 @@ impl SessionMix {
                 })
                 .collect::<Vec<_>>()
         };
-        if session.mastering_on()
+        if print.is_none()
+            && session.mastering_on()
             && let Some(channel) = session.mastering()
         {
             routing.mastering = inserts(channel);
         }
         let mut send_slots = HashMap::new();
-        for channel in session.channels() {
+        for channel in channels() {
             let id = channel.id();
             let output = match channel.output() {
                 ChannelId::Master => None,
+                // A print has no use for what a channel plays into, unless that is a key.
+                group if !included(group) => None,
                 group => Some(
                     *bus_slots
                         .get(&group)
@@ -276,12 +323,15 @@ impl SessionMix {
                 _ => {}
             }
         }
-        for channel in session.channels() {
+        for channel in channels() {
             let id = channel.id();
             let Some(source) = node(id) else {
                 continue;
             };
             for &(target, _) in channel.sends() {
+                if !included(target) {
+                    continue;
+                }
                 let Some(&target_slot) = bus_slots.get(&target) else {
                     return Err(AudioError::Plan("A send refers to a missing FX return."));
                 };
@@ -299,9 +349,14 @@ impl SessionMix {
                 .filter(|curve| curve.enabled())
                 .cloned()
         };
-        let curves = |id| TrackAutomation {
-            gain: enabled(Param::Gain(id)),
-            pan: enabled(Param::Pan(id)),
+        let curves = |id| {
+            if print.is_some_and(|part| part.track() == id) {
+                return TrackAutomation::default();
+            }
+            TrackAutomation {
+                gain: enabled(Param::Gain(id)),
+                pan: enabled(Param::Pan(id)),
+            }
         };
         let mut automation: Vec<_> = tracks.iter().map(|&id| curves(id)).collect();
         let mut bus_automation: Vec<_> = routing.buses.iter().map(|bus| curves(bus.id)).collect();
@@ -329,6 +384,17 @@ impl SessionMix {
             revision: session.revision(),
         };
         binding.read_values(session);
+        if let Some(part) = print {
+            binding.mix.master = MasterMix::default();
+            let slot = binding.slots[&part.track()];
+            binding.mix.tracks[slot] = TrackMix {
+                gain_db: 0.,
+                // Hard left passes a mono signal through at unity, and its file keeps that side.
+                pan_percent: if part.channels() == 1 { -100. } else { 0. },
+                audible: true,
+                direct: true,
+            };
+        }
         Ok((binding, plans, sources))
     }
 
@@ -497,6 +563,14 @@ impl WavSources {
             ));
         }
         Ok(source)
+    }
+
+    /// How many files of this plan are missing.
+    pub(crate) fn offline(&self) -> usize {
+        self.media
+            .values()
+            .filter(|media| media.is_offline())
+            .count()
     }
 
     pub(crate) fn same_source(&self, other: &Self, key: MediaKey) -> bool {

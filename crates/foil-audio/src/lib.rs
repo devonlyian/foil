@@ -14,6 +14,7 @@ mod monitor;
 mod piano;
 pub mod plugin;
 mod preview;
+mod print;
 mod project;
 mod range_render;
 pub mod recording;
@@ -51,6 +52,7 @@ pub use export::{
 pub use midi::{MidiInputRoute, MidiInputSource, MidiMessage, MidiPort};
 pub use monitor::EffectMonitor;
 pub use preview::{PreviewPhase, PreviewStatus};
+pub use print::{PrintError, PrintJob, PrintedFiles};
 pub use project::{pcm_format, probe_wav};
 pub use recording::{
     FrameSchedule, InputAccess, InputAccessError, InputChoice, InputConfig, InputMeter, InputRoute,

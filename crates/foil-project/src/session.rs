@@ -28,6 +28,7 @@ mod fixtures;
 mod import;
 pub mod media;
 pub mod midi;
+pub mod print;
 pub(crate) mod proposal;
 pub mod references;
 pub mod routing;
@@ -1283,6 +1284,10 @@ pub enum EditError {
     CrossfadeBoundary,
     #[error("The crossfade can be at most {:.3} ms at this boundary.", .maximum.seconds() * 1000.0)]
     CrossfadeLimit { maximum: Time },
+    #[error(
+        "This track mixes mono and stereo clips. Select clips with the same number of channels, or put them on separate tracks."
+    )]
+    MixedPrintChannels(ChannelId),
     #[error("The project has exhausted its edit identifiers")]
     Exhausted,
 }

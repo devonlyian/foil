@@ -2,7 +2,8 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use super::{SAMPLE_RATES_HZ, SCRATCH_BYTES, SampleFormat, WavError};
 
-const CHANNELS: u16 = 2;
+const STEREO: u16 = 2;
+const MONO: u16 = 1;
 const PCM_HEADER_BYTES: usize = 44;
 pub const RECORDING_HEADER_BYTES: usize = 58;
 const FLOAT_HEADER_BYTES: usize = RECORDING_HEADER_BYTES;
@@ -15,8 +16,13 @@ pub struct WavSpec {
 }
 
 impl WavSpec {
+    /// Checks a stereo file.
     pub fn validate(&self) -> Result<(), WavError> {
-        self.data_bytes().map(|_| ())
+        self.data_bytes(STEREO).map(|_| ())
+    }
+
+    pub fn validate_mono(&self) -> Result<(), WavError> {
+        self.data_bytes(MONO).map(|_| ())
     }
 
     const fn header_bytes(&self) -> usize {
@@ -26,12 +32,12 @@ impl WavSpec {
         }
     }
 
-    const fn frame_bytes(&self) -> usize {
-        self.sample_format.bytes_per_sample() * CHANNELS as usize
+    const fn frame_bytes(&self, channels: u16) -> usize {
+        self.sample_format.bytes_per_sample() * channels as usize
     }
 
     /// The data chunk size. A plain RIFF header must fit the whole file size in 32 bits.
-    fn data_bytes(&self) -> Result<u32, WavError> {
+    fn data_bytes(&self, channels: u16) -> Result<u32, WavError> {
         if !SAMPLE_RATES_HZ.contains(&self.sample_rate_hz) {
             return Err(WavError::UnsupportedSampleRate(self.sample_rate_hz));
         }
@@ -39,19 +45,19 @@ impl WavSpec {
             return Err(WavError::Invalid("a WAV file needs at least one frame"));
         }
         self.frame_count
-            .checked_mul(self.frame_bytes() as u64)
+            .checked_mul(self.frame_bytes(channels) as u64)
             .filter(|&bytes| bytes <= riff_data_limit(self.header_bytes()))
             .map(|data_bytes| data_bytes as u32)
             .ok_or(WavError::Overflow("The WAV data"))
     }
 
-    fn header(&self) -> Result<([u8; FLOAT_HEADER_BYTES], usize), WavError> {
+    fn header(&self, channels: u16) -> Result<([u8; FLOAT_HEADER_BYTES], usize), WavError> {
         let header_bytes = self.header_bytes();
-        let data_bytes = self.data_bytes()?;
+        let data_bytes = self.data_bytes(channels)?;
         Ok((
             header(
                 self.sample_rate_hz,
-                CHANNELS,
+                channels,
                 self.sample_format,
                 self.frame_count as u32,
                 data_bytes,
@@ -108,24 +114,36 @@ fn header(
     header
 }
 
-/// Streams stereo frames into a RIFF WAVE file whose length is known up front, so only a file
-/// that `finish_at` shortens needs to seek.
+/// Streams frames into a RIFF WAVE file whose length is known up front, so only a file that
+/// `finish_at` shortens needs to seek.
 pub struct WavWriter<W> {
     sink: W,
     spec: WavSpec,
+    channels: u16,
     remaining_frames: u64,
     // Boxed because export passes the writer by value on worker threads with small stacks.
     scratch: Box<[u8; SCRATCH_BYTES]>,
 }
 
 impl<W: Write> WavWriter<W> {
-    pub fn new(mut sink: W, spec: WavSpec) -> Result<Self, WavError> {
-        let (header, header_bytes) = spec.header()?;
+    /// A stereo file.
+    pub fn new(sink: W, spec: WavSpec) -> Result<Self, WavError> {
+        Self::with_channels(sink, spec, STEREO)
+    }
+
+    /// A file with one channel, which holds the left sample of each frame.
+    pub fn new_mono(sink: W, spec: WavSpec) -> Result<Self, WavError> {
+        Self::with_channels(sink, spec, MONO)
+    }
+
+    fn with_channels(mut sink: W, spec: WavSpec, channels: u16) -> Result<Self, WavError> {
+        let (header, header_bytes) = spec.header(channels)?;
         sink.write_all(&header[..header_bytes])
             .map_err(WavError::Write)?;
         Ok(Self {
             sink,
             spec,
+            channels,
             remaining_frames: spec.frame_count,
             scratch: Box::new([0; SCRATCH_BYTES]),
         })
@@ -139,13 +157,14 @@ impl<W: Write> WavWriter<W> {
         }
         let format = self.spec.sample_format;
         let sample_bytes = format.bytes_per_sample();
-        let frame_bytes = self.spec.frame_bytes();
+        let frame_bytes = self.spec.frame_bytes(self.channels);
         for batch in frames.chunks(SCRATCH_BYTES / frame_bytes) {
             let bytes = &mut self.scratch[..batch.len() * frame_bytes];
             for (frame, out) in batch.iter().zip(bytes.chunks_exact_mut(frame_bytes)) {
-                let (left, right) = out.split_at_mut(sample_bytes);
-                format.encode(frame[0], left);
-                format.encode(frame[1], right);
+                // A mono frame has room for the left sample only.
+                for (&sample, out) in frame.iter().zip(out.chunks_exact_mut(sample_bytes)) {
+                    format.encode(sample, out);
+                }
             }
             self.sink.write_all(bytes).map_err(WavError::Write)?;
         }
@@ -181,7 +200,7 @@ impl<W: Write + Seek> WavWriter<W> {
             frame_count: frames,
             ..self.spec
         };
-        let (header, header_bytes) = spec.header()?;
+        let (header, header_bytes) = spec.header(self.channels)?;
         if frames < self.spec.frame_count {
             self.sink
                 .seek(SeekFrom::Start(0))
@@ -191,7 +210,7 @@ impl<W: Write + Seek> WavWriter<W> {
                 .map_err(WavError::Write)?;
         }
         self.sink.flush().map_err(WavError::Write)?;
-        let bytes = header_bytes as u64 + frames * spec.frame_bytes() as u64;
+        let bytes = header_bytes as u64 + frames * spec.frame_bytes(self.channels) as u64;
         Ok((self.sink, bytes))
     }
 }
@@ -522,6 +541,48 @@ mod tests {
             assert_eq!(samples, frames[..4].as_flattened());
             assert!(written().finish_at(11).is_err());
         }
+    }
+
+    #[test]
+    fn mono_files_keep_the_left_channel_in_every_length_field() {
+        let frames: [[f32; 2]; 10] = std::array::from_fn(|at| [at as f32 / 16., -1.]);
+        for format in [SampleFormat::PcmI16, SampleFormat::Float32] {
+            let mut writer =
+                WavWriter::new_mono(Cursor::new(Vec::new()), spec(format, 10)).unwrap();
+            writer.write_frames(&frames).unwrap();
+            let (sink, bytes) = writer.finish_at(7).unwrap();
+            let mut file = sink.into_inner();
+            let header_bytes = spec(format, 7).header_bytes();
+            let sample_bytes = format.bytes_per_sample();
+            assert_eq!(bytes as usize, header_bytes + 7 * sample_bytes);
+            file.truncate(bytes as usize);
+            let field = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
+            assert_eq!(field(4) as usize, file.len() - 8);
+            assert_eq!(field(28) as usize, 48_000 * sample_bytes);
+            assert_eq!(field(header_bytes - 4) as usize, 7 * sample_bytes);
+            assert_eq!(usize::from(file[32]), sample_bytes);
+
+            let mut reader = WavReader::from_reader(Cursor::new(file)).unwrap();
+            assert_eq!((reader.info().channels, reader.info().frame_count), (1, 7));
+            let mut samples = [0.; 7];
+            assert_eq!(reader.read_at(0, &mut samples).unwrap(), 7);
+            assert!(
+                samples
+                    .into_iter()
+                    .eq(frames[..7].iter().map(|frame| frame[0]))
+            );
+        }
+    }
+
+    #[test]
+    fn a_mono_file_can_hold_twice_the_frames_of_a_stereo_one() {
+        let largest = (u64::from(u32::MAX) - (FLOAT_HEADER_BYTES as u64 - 8)) / 4;
+        assert!(spec(SampleFormat::Float32, largest).validate().is_err());
+        assert!(spec(SampleFormat::Float32, largest).validate_mono().is_ok());
+        assert!(matches!(
+            spec(SampleFormat::Float32, largest + 1).validate_mono(),
+            Err(WavError::Overflow(_))
+        ));
     }
 
     #[test]

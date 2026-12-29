@@ -4280,6 +4280,11 @@ impl FoilApp {
         };
         let clip_element_id = timeline_id("timeline-clip", id);
         let name = SharedString::from(clip.shared_name());
+        let muted = clip.muted().then(|| print_copy::MUTED.text(cx));
+        let accessible = match muted {
+            Some(muted) => format!("{name} · {muted}").into(),
+            None => name.clone(),
+        };
         Some(
             div()
                 .id(clip_element_id.clone())
@@ -4308,7 +4313,7 @@ impl FoilApp {
                     })
                 })
                 .role(Role::Button)
-                .aria_label(name.clone())
+                .aria_label(accessible)
                 .aria_description(if demo || midi {
                     m::CLIP_EDIT.text(cx)
                 } else {
@@ -4380,7 +4385,12 @@ impl FoilApp {
                         .w(material_width)
                         .top_0()
                         .bottom_0()
-                        .child(material)
+                        .child(
+                            div()
+                                .size_full()
+                                .when(muted.is_some(), |notes| notes.opacity(0.35))
+                                .child(material),
+                        )
                         .child(
                             div()
                                 .absolute()
@@ -4408,6 +4418,15 @@ impl FoilApp {
                                 .truncate()
                                 .child(name),
                         )
+                        .children(muted.map(|muted| {
+                            div()
+                                .flex_none()
+                                .px_1()
+                                .bg(bed)
+                                .text_xs()
+                                .text_color(p.secondary)
+                                .child(muted)
+                        }))
                         .children(status),
                 )
                 .children(trim_handles)

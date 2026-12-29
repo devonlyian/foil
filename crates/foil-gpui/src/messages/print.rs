@@ -8,6 +8,9 @@ catalog! { "print":
     pub(crate) const FREEZE_MENU = "Freeze…", "프리즈…";
     pub(crate) const UNFREEZE_MENU = "Unfreeze…", "프리즈 해제…";
     pub(crate) const BOUNCE_MENU = "Bounce to New Track…", "새 트랙으로 바운스…";
+    pub(crate) const MUTE_PARTS = "Mute parts", "파트 음소거";
+    pub(crate) const UNMUTE_PARTS = "Unmute parts", "파트 음소거 해제";
+    pub(crate) const MUTED = "Muted", "음소거됨";
     pub(crate) const FREEZE_TITLE = "Freeze tracks", "트랙 프리즈";
     pub(crate) const UNFREEZE_TITLE = "Unfreeze tracks", "트랙 프리즈 해제";
     pub(crate) const BOUNCE_TITLE = "Bounce to new tracks", "새 트랙으로 바운스";

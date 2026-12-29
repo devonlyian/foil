@@ -599,6 +599,8 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 PrintAction::Freeze => FREEZE,
                 PrintAction::Unfreeze => UNFREEZE,
                 PrintAction::BounceTracks => BOUNCE_TRACKS,
+                PrintAction::MuteParts => super::print::MUTE_PARTS,
+                PrintAction::UnmuteParts => super::print::UNMUTE_PARTS,
             }
             .in_locale(locale);
             match delta.tracks() {

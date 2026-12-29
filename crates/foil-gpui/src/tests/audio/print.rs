@@ -1,4 +1,9 @@
-use foil_project::session::{Session, print::Tail};
+use foil_project::session::{
+    Session,
+    midi::{MidiClipInput, MidiEdit, MidiOp, NoteInput},
+    print::Tail,
+};
+use gpui_kit::Modifiers;
 
 use super::{
     editing::next_frame,
@@ -493,5 +498,51 @@ async fn print_shortcuts_leave_text_and_automation_alone(cx: &mut TestAppContext
     });
     act(cx, h, |w, _| {
         assert!(w.try_find("print-dialog").is_none());
+    });
+}
+
+#[gpui_kit::test]
+async fn print_sources_mute_part_by_part_from_the_keyboard(cx: &mut TestAppContext) {
+    let (h, view, _output) = open_manual(cx).await;
+    let part = |start| {
+        let note = NoteInput::new(0, 60, 0, 960, 100);
+        MidiClipInput::new("Part", start, 1_920, vec![note], vec![])
+    };
+    let [first, second] = act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            let edit = MidiEdit::new(
+                &app.session,
+                vec![MidiOp::AddTrack {
+                    name: "Piano".into(),
+                    clips: vec![part(0), part(1_920)],
+                }],
+            );
+            app.execute(Command::Midi(edit), w, cx);
+            [0, 1].map(|ix| app.session.clips()[ix].id())
+        })
+    });
+    let clip = |id| format!("timeline-clip-{id:?}");
+    act(cx, h, |w, cx| {
+        w.click(clip(first), cx);
+        w.press("shift-m", cx);
+    });
+    act(cx, h, |w, cx| {
+        assert_eq!(label(w, &clip(first)), "Part · Muted");
+        assert_eq!(label(w, &clip(second)), "Part");
+        assert_eq!(w.find(clip(first)).focused(), Some(true));
+        w.click_with_modifiers(clip(second), Modifiers::shift(), cx);
+        // One part still plays, so this mutes both.
+        w.press("shift-m", cx);
+    });
+    choose(cx, h, "clip-actions", "Unmute parts");
+    act(cx, h, |w, cx| {
+        assert_eq!(label(w, &clip(first)), "Part");
+        assert_eq!(label(w, &clip(second)), "Part");
+        w.press(UNDO, cx);
+    });
+    act(cx, h, |w, cx| {
+        assert_eq!(label(w, &clip(first)), "Part · Muted");
+        assert_eq!(label(w, &clip(second)), "Part · Muted");
+        assert_eq!(view.read(cx).session.history().past().len(), 3);
     });
 }

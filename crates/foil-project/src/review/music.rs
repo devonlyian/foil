@@ -54,6 +54,7 @@ pub enum ClipProperty {
     Position,
     Source,
     Value(Param),
+    Mute,
     FadeIn,
     FadeOut,
 }
@@ -1115,6 +1116,7 @@ fn compare_clips(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
         out.position(key(P::Position), clip_position(old) != clip_position(new));
         let sources = sources.map(|source| source.expect("present clip"));
         out.property(key(P::Source), sources, MusicValue::ClipSource);
+        out.property(key(P::Mute), [old.muted(), new.muted()], MusicValue::Toggle);
         if old.param() == new.param() {
             out.level(
                 key(P::Value(old.param())),

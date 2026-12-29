@@ -11,7 +11,7 @@ use crate::{
     app_assets::StudioIcon,
     arrange::{button, chrome_group, column, row, toolbar_button, toolbar_icon_button},
     layout::{Layout, TOOLBAR_GRID_MIN_WIDTH, TOOLBAR_SNAP_BUTTON_WIDTH},
-    messages::{Locale, transport::FOLLOW},
+    messages::{Locale, print, transport::FOLLOW},
     theme::{BODY_SIZE, CAPTION_SIZE, Palette, palette, unit},
 };
 
@@ -72,6 +72,7 @@ impl FoilApp {
                     group.is_some_and(|group| app.move_target(group, direction).is_ok())
                 });
                 let trim = app.trim_target().is_some();
+                let parts = app.selected_parts();
                 let current_tool = editing.tool;
                 let zoom = [-1, 1, 0].map(|direction| viewport.zoom_available(direction));
                 let move_trim = move |menu: PopupMenu, cx: &App| {
@@ -93,6 +94,8 @@ impl FoilApp {
                 let menu = tool_menu(
                     menu.accessibility_label(accessible.clone())
                         .action_context(app.timeline_action_target(editing, w, cx))
+                        // The default of half the window hides commands that fit below the toolbar.
+                        .max_h(w.viewport_size().height * 0.75)
                         .scrollable(true),
                     current_tool,
                     cx,
@@ -122,6 +125,14 @@ impl FoilApp {
                     m::DELETE.text(cx),
                     Box::new(DeleteClips),
                     selection.is_some(),
+                )
+                .menu_with_enable(
+                    match parts {
+                        Some((_, true)) => print::UNMUTE_PARTS.text(cx),
+                        _ => print::MUTE_PARTS.text(cx),
+                    },
+                    Box::new(MuteParts),
+                    parts.is_some(),
                 )
                 .separator();
                 let menu = if compact_menu {

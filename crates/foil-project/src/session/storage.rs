@@ -28,7 +28,7 @@ pub const EXTENSION: &str = "foil";
 pub const RECOVERY_EXTENSION: &str = "foil-recovery";
 pub const MEDIA_DIR: &str = "media";
 const FORMAT: &str = "foil-project";
-const FORMAT_VERSION: u32 = 23;
+const FORMAT_VERSION: u32 = 24;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const RECORDINGS_DIR: &str = "recordings";
@@ -801,6 +801,8 @@ struct MidiClipEntry {
     velocity_percent: u16,
     notes: Vec<MidiNote>,
     cc: Vec<MidiCc>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    muted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -815,6 +817,10 @@ struct MidiTakeEntry {
 }
 
 impl MidiTakeEntry {
+    fn has_muted_parts(&self) -> bool {
+        self.midi_clips.iter().any(|clip| clip.muted)
+    }
+
     fn from_take(take: &MidiTake) -> Self {
         let ChannelId::Track(track) = take.track() else {
             unreachable!("MIDI take instrument track");
@@ -843,6 +849,7 @@ impl MidiTakeEntry {
                         velocity_percent: clip.velocity_percent(),
                         notes: clip.phrase().notes().to_vec(),
                         cc: clip.phrase().cc().to_vec(),
+                        muted: clip.muted(),
                     }
                 })
                 .collect(),
@@ -903,6 +910,7 @@ impl MidiTakeEntry {
                 pulses: self.start_pulse + clip.start_pulse..self.start_pulse + end,
                 velocity_percent: clip.velocity_percent,
                 phrase: Arc::new(phrase),
+                muted: clip.muted,
             });
         }
         if self.kind == TakeKindEntry::Recorded
@@ -1198,6 +1206,7 @@ impl SongSnapshot {
                         velocity_percent: value(clip.param()) as u16,
                         notes: phrase.notes().to_vec(),
                         cc: phrase.cc().to_vec(),
+                        muted: clip.muted,
                     });
                 }
                 _ => unreachable!("project clip material matches its span"),
@@ -1554,6 +1563,7 @@ impl ProjectWire {
                 },
                 material: Material::Wav(MediaId(clip.media)),
                 volume: Vec::new(),
+                muted: false,
             }));
             session.end_time = session.end_time.max(end);
             mix.values.insert(Param::ClipGain(id), clip.gain_db);
@@ -1573,6 +1583,7 @@ impl ProjectWire {
                 span,
                 material: Material::Midi(Arc::new(phrase)),
                 volume: Vec::new(),
+                muted: clip.muted,
             };
             session.end_time = session
                 .end_time
@@ -1935,6 +1946,15 @@ impl ProjectWire {
         {
             return Err(StorageError::Invalid(
                 "legacy project contains rendered audio",
+            ));
+        }
+        if self.format_version < 24
+            && (self.midi_clips.iter().flatten().any(|clip| clip.muted)
+                || (self.midi_takes.iter().flatten()).any(MidiTakeEntry::has_muted_parts)
+                || (self.versions.as_ref()).is_some_and(VersionWire::has_muted_parts))
+        {
+            return Err(StorageError::Invalid(
+                "legacy project contains muted MIDI clips",
             ));
         }
         if self.format_version == 1 {

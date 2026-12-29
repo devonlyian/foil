@@ -219,10 +219,12 @@ impl FoilApp {
         let id = channel.id();
         match request {
             PrintRequest::Freeze if self.session.is_frozen(id) => Some(pm::FROZEN),
-            PrintRequest::Freeze | PrintRequest::Bounce if self.time.first_clip(id).is_none() => {
-                Some(pm::NO_CLIPS)
+            PrintRequest::Unfreeze => None,
+            PrintRequest::Freeze | PrintRequest::Bounce => {
+                let mut clips = self.session.clips().iter();
+                let plays = clips.any(|clip| clip.channel() == id && !clip.muted());
+                (!plays).then_some(pm::NO_CLIPS)
             }
-            _ => None,
         }
     }
 

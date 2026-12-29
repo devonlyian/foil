@@ -125,6 +125,7 @@ pub struct MidiTakeClip {
     pub(in crate::session) pulses: Range<u64>,
     pub(in crate::session) velocity_percent: u16,
     pub(in crate::session) phrase: Arc<MidiPhrase>,
+    pub(in crate::session) muted: bool,
 }
 
 impl MidiTakeClip {
@@ -142,6 +143,9 @@ impl MidiTakeClip {
     }
     pub fn phrase(&self) -> &MidiPhrase {
         &self.phrase
+    }
+    pub const fn muted(&self) -> bool {
+        self.muted
     }
 
     fn slice(
@@ -172,6 +176,7 @@ impl MidiTakeClip {
             pulses: start..end,
             velocity_percent: self.velocity_percent,
             phrase,
+            muted: self.muted,
         }))
     }
 }
@@ -227,6 +232,7 @@ impl Preparation<'_> {
             pulses: pulses.clone(),
             velocity_percent: 100,
             phrase: Arc::new(phrase),
+            muted: false,
         };
         if active {
             self.promote(track, &pulses, std::slice::from_ref(&recorded))?;
@@ -291,6 +297,7 @@ impl Preparation<'_> {
                 |&(_, after)| after,
             ),
             phrase: Arc::clone(phrase),
+            muted: clip.muted,
         }
     }
 
@@ -362,6 +369,7 @@ impl Preparation<'_> {
             pulses,
             velocity_percent,
             phrase,
+            muted,
         } = clip;
         let span = span(
             self.delta.after_tempo,
@@ -378,6 +386,7 @@ impl Preparation<'_> {
                 span,
                 material: Material::Midi(phrase),
                 volume: Vec::new(),
+                muted,
             }),
         );
         self.occupied.remove(&track);
@@ -448,12 +457,15 @@ impl Preparation<'_> {
                 continue;
             }
             let mut kept = None;
+            // Nothing that was heard falls silent, and no muted part comes back on its own.
+            let mut muted = has_clip;
             let mut notes = Vec::new();
             let mut cc = BTreeMap::new();
             for &(at, _, item) in cluster {
                 if let Item::Clip(ix) = item {
                     let clip = self.take_clip(&clips[ix]);
                     self.remove_clip(track, clip.id);
+                    muted &= clip.muted;
                     if kept.is_none() {
                         kept = Some((clip.id, clip.name));
                     }
@@ -506,6 +518,7 @@ impl Preparation<'_> {
                         cc.into_values().collect(),
                         end - start,
                     )?),
+                    muted,
                 },
             )?;
         }

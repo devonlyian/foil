@@ -761,6 +761,14 @@ impl VersionWire {
         })
     }
 
+    pub(super) fn has_muted_parts(&self) -> bool {
+        self.objects.values().any(|object| match object {
+            Object::MidiClip(clip) => clip.muted,
+            Object::MidiTake(take) => take.has_muted_parts(),
+            _ => false,
+        })
+    }
+
     pub(super) fn has_mix_approvals(&self) -> bool {
         self.objects
             .values()

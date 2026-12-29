@@ -344,3 +344,55 @@ fn a_missing_render_stops_a_save_and_a_located_one_has_to_be_float() {
     session.execute(accepted).unwrap();
     assert!(session.media(id).unwrap().is_rendered());
 }
+
+#[test]
+fn muted_parts_reopen_and_older_formats_cannot_contain_them() {
+    let (mut session, [_, keys]) = band();
+    let part = |session: &Session| {
+        let clips = session.clips().iter();
+        clips
+            .map(|clip| clip.as_ref())
+            .find(|clip| clip.channel() == keys)
+            .unwrap()
+            .id()
+    };
+    let id = part(&session);
+    checkpoint(&mut session);
+    let plain = document(&session);
+    assert!(!plain.to_string().contains("\"muted\":true"));
+    let mut legacy = plain.clone();
+    legacy["format_version"] = 23.into();
+    let known = open(&legacy).unwrap();
+    for key in ["midi_clips", "midi_takes", "versions"] {
+        assert_eq!(document(&known)[key], legacy[key], "{key}");
+    }
+
+    let edit = PrintEdit::mute_parts(&session, &[id], true).unwrap();
+    session.execute(Command::Print(Box::new(edit))).unwrap();
+    let muted = document(&session);
+    let opened = open(&muted).unwrap();
+    assert!(opened.clip(id).unwrap().muted());
+    assert_eq!(document(&opened), muted);
+
+    let old = |mut doc: Value| {
+        doc["format_version"] = 23.into();
+        doc
+    };
+    let gate = "legacy project contains muted MIDI clips";
+    assert_eq!(invalid_reason(&old(muted.clone())), gate);
+    let mut take = plain;
+    let clip = take["midi_takes"].as_array_mut().unwrap();
+    let mut clip = clip
+        .iter_mut()
+        .filter_map(|take| take.pointer_mut("/midi_clips/0"));
+    clip.next().unwrap()["muted"] = true.into();
+    assert_eq!(invalid_reason(&old(take)), gate);
+    checkpoint(&mut session);
+    let edit = PrintEdit::mute_parts(&session, &[id], false).unwrap();
+    session.execute(Command::Print(Box::new(edit))).unwrap();
+    assert_eq!(invalid_reason(&old(document(&session))), gate);
+
+    let mut audio = muted;
+    audio["clips"][0]["muted"] = true.into();
+    assert!(open(&audio).is_err(), "only MIDI clips can be muted");
+}

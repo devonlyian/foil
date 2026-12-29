@@ -211,6 +211,7 @@ enum SoundKind<P> {
         source_start: i128,
         original_length: u64,
         velocity: f32,
+        muted: bool,
     },
 }
 
@@ -239,11 +240,13 @@ impl<P> SoundKind<P> {
                 source_start,
                 original_length,
                 velocity,
+                muted,
             } => SoundKind::Midi {
                 phrase: map(phrase),
                 source_start,
                 original_length,
                 velocity,
+                muted,
             },
         }
     }
@@ -271,11 +274,13 @@ impl Sound<Arc<str>, Arc<MidiPhrase>> {
                 source_start,
                 original_length,
                 velocity,
+                muted,
             } => SoundKind::Midi {
                 phrase,
                 source_start: *source_start,
                 original_length: *original_length,
                 velocity: *velocity,
+                muted: *muted,
             },
         };
         Sound {
@@ -662,6 +667,7 @@ impl EditBasis {
                 source_start: 0,
                 original_length: *length_pulses,
                 velocity: value,
+                muted: clip.muted,
             },
             _ => return Err(EditError::Invalid),
         };
@@ -1190,6 +1196,7 @@ impl<'a> Plan<'a> {
                 });
                 (id, names.reserve(Arc::clone(sound.name)))
             };
+            let mut muted = false;
             let (span, material, value) = match sound.kind {
                 SoundKind::Wav {
                     media,
@@ -1221,7 +1228,9 @@ impl<'a> Plan<'a> {
                     source_start,
                     original_length,
                     velocity,
+                    muted: part_muted,
                 } => {
+                    muted = part_muted;
                     let start = pulse(basis.tempo, time.start)?;
                     let length = pulse(basis.tempo, time.end)? - start;
                     let phrase = if output.keep_id && source_start == 0 && original_length == length
@@ -1257,6 +1266,7 @@ impl<'a> Plan<'a> {
                     span,
                     material,
                     volume: Vec::new(),
+                    muted,
                 }),
                 value,
             ));

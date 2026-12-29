@@ -503,6 +503,7 @@ fn replace_phrase(clip: &Clip, span: ClipSpan, phrase: Arc<MidiPhrase>) -> Arc<C
         span,
         material: Material::Midi(phrase),
         volume: Vec::new(),
+        muted: clip.muted,
     })
 }
 
@@ -560,6 +561,7 @@ impl Preparation<'_> {
             span,
             material: Material::Midi(Arc::new(phrase)),
             volume: Vec::new(),
+            muted: false,
         });
         self.delta.after_end = self
             .delta

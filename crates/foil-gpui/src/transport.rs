@@ -181,7 +181,7 @@ impl FoilApp {
             self.stop_playback(cx);
             return;
         }
-        self.cancel_reference_preparation();
+        self.cancel_listening_preparation();
         if let Some(audio) = &mut self.audio {
             if self.session.end_time() != Time::ZERO
                 && audio.project_ready
@@ -266,7 +266,7 @@ impl FoilApp {
         self.audio.as_ref().is_some_and(|audio| {
             self.transport.playing
                 || self.has_music_comparison()
-                || self.listens_to_reference()
+                || self.listens()
                 || audio.decay_pending()
                 || self.effect_windows.iter().any(|open| open.falling())
                 || audio.task_pending()

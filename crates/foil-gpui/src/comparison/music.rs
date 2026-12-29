@@ -754,7 +754,7 @@ impl FoilApp {
             return;
         };
         self.stop_piano_preview(cx);
-        self.cancel_reference_preparation();
+        self.cancel_listening_preparation();
         let state = &mut self.comparison.audition;
         let Some(engine) = self.audio.as_mut().and_then(|audio| audio.engine.as_mut()) else {
             return;

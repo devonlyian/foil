@@ -1,28 +1,75 @@
 //! Hearing the mix and the reference in turn at the same loudness. Both sides are rendered
 //! before they play, and only when the user asks to listen.
 
-use std::sync::Mutex;
+use std::{
+    ops::Range,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use foil_audio::{
     AuditionCache, AuditionError, AuditionJob, AuditionPair, AuditionSide,
     AuditionState as Playback, AuditionStatus,
 };
 
-use super::*;
-use crate::comparison::music_copy as copy;
+use crate::{
+    analysis::status_line,
+    arrange::{FoilApp, button, column, row},
+    comparison::music_copy as copy,
+    messages::{Message, Notice, project, reference as r, transport},
+    theme::Palette,
+};
+use foil_project::{
+    session::references::ReferenceId,
+    time::{TICKS_PER_SECOND, Time},
+};
+use gpui_kit::{
+    component::{Disableable as _, Selectable as _},
+    prelude::*,
+    *,
+};
+
+/// Work in the background. Dropping it cancels it.
+pub(crate) struct Job {
+    pub(crate) cancelled: Arc<AtomicBool>,
+    pub(crate) _task: Task<()>,
+}
+
+impl Job {
+    pub(crate) fn is(&self, token: &Arc<AtomicBool>) -> bool {
+        Arc::ptr_eq(&self.cancelled, token)
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Subject {
+    Reference,
+}
+
+#[derive(Clone, PartialEq)]
+enum Source {
+    Reference { id: ReferenceId, start: Time },
+}
 
 /// Without a loop, this much is heard from the playhead on.
 const LISTEN_SECONDS: u64 = 30;
 
 #[derive(Default)]
-pub(super) struct Listening {
+pub(crate) struct Listening {
     side: AuditionSide,
     looping: bool,
     /// The last render, to listen again.
     ready: Option<(ListenKey, AuditionPair)>,
     preparing: Option<(ListenKey, Job)>,
-    /// Of the playback, while it is the reference that is heard.
-    generation: Option<u64>,
+    playing: Option<(u64, Subject)>,
     /// Why the passage of the key could not be heard.
     error: Option<(Option<ListenKey>, Notice)>,
     cache: Arc<Mutex<AuditionCache>>,
@@ -33,8 +80,7 @@ pub(super) struct Listening {
 struct ListenKey {
     origin: u64,
     revision: u64,
-    reference: ReferenceId,
-    start: Time,
+    source: Source,
     mix: Range<Time>,
     rate_hz: u32,
 }
@@ -74,7 +120,7 @@ fn listen_failed(error: AuditionError) -> Notice {
 impl FoilApp {
     /// What Listen plays now: the analyzed loop, or a while from the playhead on.
     fn listen_key(&self) -> Option<ListenKey> {
-        let (_, start) = self.open_reference_start()?;
+        let (id, start, _) = self.listening_reference()?;
         let mix = match self.loop_region().filter(|_| self.analysis.loop_only) {
             Some(region) => region,
             None => {
@@ -88,8 +134,7 @@ impl FoilApp {
         Some(ListenKey {
             origin: self.session.origin(),
             revision: self.session.revision(),
-            reference: self.analysis.reference.selected?,
-            start,
+            source: Source::Reference { id, start },
             mix,
             rate_hz: self.comparison_rate().rate_hz,
         })
@@ -104,7 +149,7 @@ impl FoilApp {
     }
 
     fn reference_playback(&self) -> Option<&AuditionStatus> {
-        let generation = self.analysis.reference.listening.generation?;
+        let (generation, _) = self.listening.playing?;
         let status = self.audio.as_ref()?.status.audition.as_ref()?;
         (status.generation == generation).then_some(status)
     }
@@ -120,8 +165,8 @@ impl FoilApp {
     }
 
     /// Whether the output still has to be watched for the end of the reference.
-    pub(crate) const fn listens_to_reference(&self) -> bool {
-        self.analysis.reference.listening.generation.is_some()
+    pub(crate) const fn listens(&self) -> bool {
+        self.listening.playing.is_some()
     }
 
     fn toggle_listening(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -131,7 +176,7 @@ impl FoilApp {
             self.sync_audio_status(cx);
             return;
         }
-        if self.analysis.reference.listening.preparing.take().is_some() {
+        if self.listening.preparing.take().is_some() {
             return;
         }
         if self.reference_blocked().is_some() {
@@ -156,7 +201,7 @@ impl FoilApp {
     }
 
     fn listening_failed(&mut self, error: Notice) {
-        self.analysis.reference.listening.error = Some((self.listen_key(), error));
+        self.listening.error = Some((self.listen_key(), error));
     }
 
     /// Plays the last render, or makes a new one if anything is different now.
@@ -167,11 +212,11 @@ impl FoilApp {
         let Some(key) = self.listen_key() else {
             return;
         };
-        let Some(loaded) = &self.analysis.reference.loaded else {
+        let Some((_, _, audio)) = self.listening_reference() else {
             return;
         };
-        let audio = Arc::clone(&loaded.audio);
-        let listening = &mut self.analysis.reference.listening;
+        let audio = Arc::clone(audio);
+        let listening = &mut self.listening;
         listening.error = None;
         if listening
             .ready
@@ -191,7 +236,7 @@ impl FoilApp {
         let work = cx.background_spawn(async move {
             let ListenKey {
                 mix,
-                start,
+                source: Source::Reference { start, .. },
                 rate_hz,
                 ..
             } = wanted;
@@ -218,12 +263,12 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) {
         cx.notify();
-        let preparing = &mut self.analysis.reference.listening.preparing;
+        let preparing = &mut self.listening.preparing;
         let Some((key, _job)) = preparing.take_if(|(_, job)| job.is(token)) else {
             return;
         };
         let current = self.listen_key().as_ref() == Some(&key);
-        let listening = &mut self.analysis.reference.listening;
+        let listening = &mut self.listening;
         match rendered {
             // The playhead, the loop or the output may have changed during the render.
             Ok(pair) if !current => discard(pair, cx),
@@ -242,12 +287,12 @@ impl FoilApp {
 
     /// Without a match one side could be far louder than the other, so neither is heard.
     fn play_reference(&mut self, cx: &mut Context<Self>) {
-        let ready = self.analysis.reference.listening.ready.as_ref();
+        let ready = self.listening.ready.as_ref();
         if !ready.is_some_and(|(_, pair)| pair.report().matched) {
             return;
         }
         self.stop_piano_preview(cx);
-        let listening = &mut self.analysis.reference.listening;
+        let listening = &mut self.listening;
         let Some((_, pair)) = &listening.ready else {
             return;
         };
@@ -260,8 +305,8 @@ impl FoilApp {
                 self.sync_audio_status(cx);
                 let audio = self.audio.as_ref();
                 let status = audio.and_then(|audio| audio.status.audition.as_ref());
-                self.analysis.reference.listening.generation =
-                    status.map(|status| status.generation);
+                self.listening.playing =
+                    status.map(|status| (status.generation, Subject::Reference));
             }
             Err(error) => {
                 self.listening_failed(Notice::detail(copy::PLAY_FAILED, error));
@@ -271,7 +316,7 @@ impl FoilApp {
     }
 
     fn select_reference_side(&mut self, side: AuditionSide, cx: &mut Context<Self>) {
-        self.analysis.reference.listening.side = side;
+        self.listening.side = side;
         if self.reference_playback().is_some()
             && let Some(engine) = self.audio.as_ref().and_then(|audio| audio.engine.as_ref())
         {
@@ -281,23 +326,23 @@ impl FoilApp {
     }
 
     /// Follows the output, which something else may have taken over.
-    pub(crate) fn observe_reference(&mut self) {
+    pub(crate) fn observe_listening(&mut self) {
         let fault = self.reference_playback().map(|status| {
             (status.state == Playback::Fault).then(|| match &status.failure {
                 Some(detail) => Notice::detail(copy::PLAY_FAILED, detail),
                 None => copy::PLAY_FAILED.into(),
             })
         });
-        let listening = &mut self.analysis.reference.listening;
+        let listening = &mut self.listening;
         match fault {
-            None => listening.generation = None,
+            None => listening.playing = None,
             Some(Some(error)) if listening.error.is_none() => self.listening_failed(error),
             Some(_) => {}
         }
     }
 
     /// Gives the output back once the reference has ended.
-    pub(crate) fn close_ended_reference(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn close_ended_listening(&mut self, cx: &mut Context<Self>) -> bool {
         let ended = self
             .reference_playback()
             .is_some_and(|status| matches!(status.state, Playback::Ended | Playback::Fault));
@@ -309,16 +354,16 @@ impl FoilApp {
     }
 
     /// Something else is about to be heard.
-    pub(crate) fn cancel_reference_preparation(&mut self) {
-        self.analysis.reference.listening.preparing = None;
+    pub(crate) fn cancel_listening_preparation(&mut self) {
+        self.listening.preparing = None;
     }
 
     /// Ends listening because the song, the reference or its start is about to be another.
-    pub(crate) fn stop_reference(&mut self, cx: &App) {
+    pub(crate) fn stop_listening(&mut self, cx: &App) {
         let playing = self.reference_playback().is_some();
-        let listening = &mut self.analysis.reference.listening;
+        let listening = &mut self.listening;
         listening.preparing = None;
-        listening.generation = None;
+        listening.playing = None;
         listening.error = None;
         if let Some(ready) = listening.ready.take() {
             discard(ready, cx);
@@ -328,10 +373,17 @@ impl FoilApp {
         }
     }
 
-    pub(super) fn listening_controls(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let state = &self.analysis.reference;
-        let listening = &state.listening;
-        let playing = self.reference_playing();
+    pub(crate) fn listening_controls(
+        &self,
+        subject: Subject,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let listening = &self.listening;
+        let playing = listening
+            .playing
+            .is_some_and(|(_, active)| active == subject)
+            && self.reference_playing();
         let preparing = listening.preparing.is_some();
         let blocked = self.reference_blocked().filter(|_| !playing);
         let action = if playing {
@@ -361,12 +413,6 @@ impl FoilApp {
             .flex_none()
             .relative()
             .gap_1()
-            .track_focus(&state.listen_focus)
-            .child(reveal_focused(
-                &state.listen_focus,
-                &state.listen_revealed,
-                &self.analysis.scroll,
-            ))
             .child(
                 row()
                     .gap_1()
@@ -405,7 +451,7 @@ impl FoilApp {
                             .disabled(playing)
                             .when(playing, |button| button.tooltip(copy::LOOP_HINT.text(cx)))
                             .on_click(cx.listener(|app, _, _, cx| {
-                                let listening = &mut app.analysis.reference.listening;
+                                let listening = &mut app.listening;
                                 listening.looping = !listening.looping;
                                 cx.notify();
                             })),

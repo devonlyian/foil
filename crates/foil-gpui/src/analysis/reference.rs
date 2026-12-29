@@ -24,8 +24,7 @@ use crate::{
     timeline::paint_focus,
 };
 
-mod listening;
-use listening::Listening;
+use crate::listening::{Job, Subject};
 
 /// The short-term loudness needs three seconds, so a comparison starts no later.
 const MIN_TICKS: u64 = 3 * TICKS_PER_SECOND;
@@ -65,7 +64,6 @@ pub(super) struct ReferenceState {
     start_focus: FocusHandle,
     start_revealed: Rc<Cell<bool>>,
     graph_bounds: Rc<Cell<Bounds<Pixels>>>,
-    listening: Listening,
     /// Around the controls for listening.
     listen_focus: FocusHandle,
     listen_revealed: Rc<Cell<bool>>,
@@ -80,24 +78,6 @@ struct Passage {
     range: Range<Time>,
     measured: Option<MixMeasurement>,
     job: Job,
-}
-
-/// Work in the background. Dropping it cancels it.
-struct Job {
-    cancelled: Arc<AtomicBool>,
-    _task: Task<()>,
-}
-
-impl Job {
-    fn is(&self, token: &Arc<AtomicBool>) -> bool {
-        Arc::ptr_eq(&self.cancelled, token)
-    }
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-    }
 }
 
 /// What a file is opened for.
@@ -128,14 +108,9 @@ impl ReferenceState {
             start_focus: cx.focus_handle().tab_stop(true),
             start_revealed: Rc::default(),
             graph_bounds: Rc::default(),
-            listening: Listening::default(),
             listen_focus: cx.focus_handle(),
             listen_revealed: Rc::default(),
         }
-    }
-
-    pub(super) fn release(self, cx: &App) {
-        self.listening.release(cx);
     }
 
     /// Another branch has the same references, but not the same loop.
@@ -219,7 +194,7 @@ impl FoilApp {
         if id.is_some() && id == state.selected && state.is_open() {
             return;
         }
-        self.stop_reference(cx);
+        self.stop_listening(cx);
         self.analysis.reference.select(id);
         if let Some(id) = id
             && let Some(reference) = self.session.reference(id)
@@ -344,7 +319,7 @@ impl FoilApp {
                 id
             }
         };
-        self.stop_reference(cx);
+        self.stop_listening(cx);
         let state = &mut self.analysis.reference;
         state.select(Some(id));
         state.loaded = Some(Loaded {
@@ -387,8 +362,8 @@ impl FoilApp {
     }
 
     /// The file can no longer be read as it was opened.
-    fn fail_reference(&mut self, error: ReferenceAudioError, cx: &App) {
-        self.stop_reference(cx);
+    pub(crate) fn fail_reference(&mut self, error: ReferenceAudioError, cx: &App) {
+        self.stop_listening(cx);
         let state = &mut self.analysis.reference;
         state.loaded = None;
         state.passage = None;
@@ -401,11 +376,16 @@ impl FoilApp {
         };
         let removed = self.session.remove_reference(id);
         if self.changed_references(removed, window, cx).is_some() {
-            self.stop_reference(cx);
+            self.stop_listening(cx);
             self.analysis.reference.select(None);
             // The button goes away.
             self.analysis.reference.choice_focus.focus(window, cx);
         }
+    }
+
+    pub(crate) fn listening_reference(&self) -> Option<(ReferenceId, Time, &Arc<ReferenceAudio>)> {
+        let (loaded, start) = self.open_reference_start()?;
+        Some((self.analysis.reference.selected?, start, &loaded.audio))
     }
 
     /// The open reference and where a comparison with part of the song starts in it.
@@ -434,7 +414,7 @@ impl FoilApp {
         }
         let set = self.session.set_reference_start(id, moved);
         if self.changed_references(set, window, cx).is_some() {
-            self.stop_reference(cx);
+            self.stop_listening(cx);
             self.refresh_reference_passage(cx);
         }
     }
@@ -663,7 +643,19 @@ impl FoilApp {
                 .when(!loaded.whole.short_term_lufs.is_empty(), |section| {
                     section.child(self.reference_start(loaded, start, p, cx))
                 })
-                .child(self.listening_controls(p, cx)),
+                .child({
+                    let state = &self.analysis.reference;
+                    column()
+                        .flex_none()
+                        .relative()
+                        .track_focus(&state.listen_focus)
+                        .child(reveal_focused(
+                            &state.listen_focus,
+                            &state.listen_revealed,
+                            &self.analysis.scroll,
+                        ))
+                        .child(self.listening_controls(Subject::Reference, p, cx))
+                }),
         )
     }
 

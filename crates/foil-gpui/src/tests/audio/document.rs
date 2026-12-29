@@ -23,7 +23,7 @@ pub(super) const OPEN: &str = if cfg!(target_os = "macos") {
 } else {
     "ctrl-o"
 };
-const SAVE: &str = if cfg!(target_os = "macos") {
+pub(super) const SAVE: &str = if cfg!(target_os = "macos") {
     "cmd-s"
 } else {
     "ctrl-s"

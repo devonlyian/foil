@@ -59,7 +59,11 @@ async fn unavailable_audio(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<
     .await
 }
 
-fn add_track(cx: &mut TestAppContext, h: AnyWindowHandle, view: &Entity<FoilApp>) -> ChannelId {
+pub(super) fn add_track(
+    cx: &mut TestAppContext,
+    h: AnyWindowHandle,
+    view: &Entity<FoilApp>,
+) -> ChannelId {
     act(cx, h, |w, cx| {
         view.update(cx, |app, cx| {
             app.execute(Command::AddAudioTrack, w, cx);
@@ -94,7 +98,7 @@ fn inserts(cx: &mut TestAppContext, view: &Entity<FoilApp>, id: ChannelId) -> Ve
     })
 }
 
-fn add_insert(
+pub(super) fn add_insert(
     cx: &mut TestAppContext,
     h: AnyWindowHandle,
     view: &Entity<FoilApp>,
@@ -475,7 +479,7 @@ async fn fx_return_and_send_controls_share_project_values_and_history(cx: &mut T
     });
 }
 
-fn editor_event(
+pub(super) fn editor_event(
     cx: &mut TestAppContext,
     h: AnyWindowHandle,
     view: &Entity<FoilApp>,

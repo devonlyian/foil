@@ -113,7 +113,7 @@ catalog! { "changes":
     pub(super) const ORIGINAL_MEASUREMENT = "Original", "원래 측정값";
     pub(super) const ADJUSTED_MEASUREMENT = "Listening", "청취 보정값";
     pub(crate) const MATCHED = "Loudness matched", "라우드니스 매칭됨";
-    pub(crate) const UNMATCHED = "Loudness not matched", "라우드니스 매칭 안 됨";
+    pub(super) const UNMATCHED = "Loudness not matched", "라우드니스 매칭 안 됨";
     pub(super) const CANCELLED = "Comparison render canceled", "비교 렌더링 취소됨";
     pub(crate) const PLAY_FAILED =
         "Couldn’t play the comparison. Check the output and try Listen again.",

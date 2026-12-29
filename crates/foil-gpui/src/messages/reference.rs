@@ -43,6 +43,9 @@ catalog! { "reference":
     pub(crate) const A_MIX = "A Mix", "A 믹스";
     pub(crate) const B_REFERENCE = "B Reference", "B 레퍼런스";
     pub(crate) const PREPARING = "Preparing…", "준비하는 중…";
+    pub(crate) const UNMATCHED =
+        "The loudness cannot be matched here. Choose a longer passage with sound.",
+        "이 구간은 음량을 맞출 수 없습니다. 소리가 있는 더 긴 구간을 고르세요.";
     pub(crate) const NO_CLIPS =
         "The song has no clips here.",
         "이 구간에는 곡의 클립이 없습니다.";

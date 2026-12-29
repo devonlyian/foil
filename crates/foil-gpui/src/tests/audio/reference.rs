@@ -1,14 +1,17 @@
 use std::fs;
 
 use foil_project::{
-    session::{ImportBatch, Placement},
+    session::{
+        ImportBatch, Placement,
+        versions::{VersionFrom, VersionOp},
+    },
     time::Time,
 };
 
 use super::{
     analysis::{analyze, import_tracks, sine, steady, tone, write_frames},
     comparison::{compare, ready, snapshot},
-    document::{NEW, OPEN, choose_open_path, save_untitled},
+    document::{NEW, OPEN, SAVE, choose_open_path, choose_save_path, save_untitled},
     *,
 };
 use crate::messages::{Locale, reference as m};
@@ -304,6 +307,130 @@ async fn references_are_saved_with_the_project_until_they_are_removed(cx: &mut T
     });
     assert!(paths(cx, &view).is_empty());
     assert!(reference.is_file());
+}
+
+#[gpui_kit::test]
+async fn a_file_that_opens_during_a_save_is_listed_after_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _output) = open_song(cx, dir.path()).await;
+    let file = loud(dir.path(), "Loud.wav");
+    act(cx, h, |w, cx| {
+        w.click("reference-add", cx);
+        w.press(SAVE, cx);
+    });
+    choose_open_path(cx, &file);
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    act(cx, h, |w, _| {
+        assert!(w.find("reference-opening").visible());
+        assert_eq!(w.find("reference-add").disabled(), Some(true));
+    });
+    assert!(paths(cx, &view).is_empty());
+
+    choose_save_path(cx, &dir.path().join("My Song"));
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("reference-title").is_some())
+        .await;
+    assert_eq!(paths(cx, &view), [file.canonicalize().unwrap()]);
+    cx.update(|cx| assert!(view.read(cx).session.dirty()));
+    let saved = fs::read_to_string(dir.path().join("My Song/My Song.foil")).unwrap();
+    assert!(!saved.contains("Loud.wav"));
+}
+
+#[gpui_kit::test]
+async fn the_last_choice_wins_and_another_branch_keeps_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _output) = open_song(cx, dir.path()).await;
+    cx.update(|cx| {
+        cx.set_global(crate::document::RecoveryDir(Some(dir.path().into())));
+    });
+    let first = loud(dir.path(), "First.wav");
+    add_reference(cx, h, &first);
+    add_reference(cx, h, &tone(dir.path(), "Second.wav"));
+    choose(cx, h, "reference-choice", "First.wav");
+    choose(cx, h, "reference-choice", "Second.wav");
+    cx.run_until_parked();
+    act(cx, h, |w, _| {
+        assert_eq!(label(w, "reference-title"), "Second.wav");
+        assert!(w.try_find("reference-opening").is_none());
+    });
+
+    // A file that is gone stays chosen, with the way to find it.
+    fs::remove_file(&first).unwrap();
+    choose(cx, h, "reference-choice", "First.wav");
+    cx.run_until_parked();
+    let branch = |cx: &mut TestAppContext, name: &str| {
+        act(cx, h, |w, cx| {
+            view.update(cx, |app, cx| {
+                let op = VersionOp::CreateBranch {
+                    name: name.into(),
+                    from: VersionFrom::Working,
+                    switch: true,
+                };
+                assert!(app.request_version(op, w, cx).is_ok_and(|begun| begun));
+            });
+        });
+    };
+    let on_branch =
+        |cx: &App, name: &str| view.read(cx).session.versions().current().name() == name;
+    branch(cx, "Other");
+    cx.wait_for(h, TIMEOUT, |_, cx| on_branch(cx, "Other"))
+        .await;
+    act(cx, h, |w, _| {
+        assert_eq!(label(w, "reference-choice"), "Reference: First.wav");
+        assert!(w.find("reference-error").visible());
+        assert!(w.find("reference-locate").visible());
+    });
+
+    // A file that opens during the switch is not lost.
+    act(cx, h, |w, cx| w.click("reference-add", cx));
+    branch(cx, "Third");
+    choose_open_path(cx, &loud(dir.path(), "Late.wav"));
+    cx.wait_for(h, TIMEOUT, |w, cx| {
+        on_branch(cx, "Third") && w.try_find("reference-title").is_some()
+    })
+    .await;
+    act(cx, h, |w, _| {
+        assert_eq!(label(w, "reference-title"), "Late.wav");
+    });
+    assert_eq!(paths(cx, &view).len(), 3);
+}
+
+#[gpui_kit::test]
+async fn a_shorter_file_in_place_of_a_reference_moves_its_start(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _output) = open_song(cx, dir.path()).await;
+    let long = loud(dir.path(), "Long.wav");
+    add_reference(cx, h, &long);
+    act(cx, h, |w, cx| {
+        tab_to(w, cx, "reference-start");
+        w.press("end", cx);
+        assert_eq!(w.find("reference-start").value(), Some("00:05.000"));
+    });
+    fs::remove_file(&long).unwrap();
+    for (seconds, expected) in [(4, 1), (2, 0)] {
+        choose(cx, h, "reference-choice", "No reference");
+        let listed = cx.update(|cx| {
+            let path = view.read(cx).session.references()[0].path().to_owned();
+            path.file_name().unwrap().to_string_lossy().into_owned()
+        });
+        choose(cx, h, "reference-choice", &listed);
+        cx.run_until_parked();
+        let short = write_frames(
+            dir.path(),
+            &format!("Short {seconds}.wav"),
+            &sine(-23.)[..seconds * 48_000],
+        );
+        act(cx, h, |w, cx| w.click("reference-locate", cx));
+        choose_open_path(cx, &short);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let start = view.read(cx).session.references()[0].start();
+            assert_eq!(start.seconds(), f64::from(expected), "{seconds}");
+        });
+        // The next one is gone too.
+        fs::remove_file(short).unwrap();
+    }
 }
 
 #[gpui_kit::test]

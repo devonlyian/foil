@@ -1,5 +1,5 @@
 use super::*;
-use crate::tools::{PermissionMode, tool_specs};
+use crate::tools::{PermissionMode, Subject, tool_specs};
 
 const SYSTEM: &str = "Read only the approved scope";
 const OUT: &str = r#"{"scope":"verified"}"#;
@@ -9,7 +9,7 @@ fn native_request(profile: &ConnectionProfile) -> ModelRequest {
     let mut request = request(profile);
     request.instructions = SYSTEM.into();
     request.output_schema = None;
-    request.tools = tool_specs(PermissionMode::Ask);
+    request.tools = tool_specs(Subject::Midi, PermissionMode::Ask);
     request.tool_choice = ToolChoice::Auto;
     request
 }

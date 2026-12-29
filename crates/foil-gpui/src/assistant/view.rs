@@ -32,6 +32,7 @@ use crate::{
     comparison::mark_label,
     editor::piano::pitch_name,
     messages::{self, Locale, Message, assistant as m},
+    output::choice_button,
     theme::{Palette, palette},
 };
 
@@ -195,6 +196,7 @@ impl FoilApp {
             );
         }
         if continuation(state).is_some_and(|turn| turn.kind() == ReplyKind::Plan)
+            && !matches!(state.scope.target, Target::Mix)
             && !state.busy()
             && !state.disclose
         {
@@ -344,11 +346,13 @@ impl FoilApp {
         let state = &self.assistant;
         let scope = &state.scope;
         let new = matches!(scope.target, Target::New);
+        let mix = matches!(scope.target, Target::Mix);
         let locale = Locale::get(cx);
         let target = match &scope.target {
             Target::Unset if state.mode != PermissionMode::Agent => m::CHOOSE_TRACK.text(cx).into(),
             Target::Unset => m::NO_TRACK.text(cx).into(),
             Target::New => m::NEW_PIANO.text(cx).into(),
+            Target::Mix => m::WHOLE_MIX.text(cx).into(),
             Target::Tracks(tracks) => tracks
                 .iter()
                 .filter_map(|&track| self.session.channel(track))
@@ -364,7 +368,11 @@ impl FoilApp {
             .map(|channel| (channel.id(), channel.name().to_owned()))
             .collect::<Vec<_>>();
         let weak = cx.weak_entity();
-        let new_label = m::NEW_PIANO.text(cx);
+        let options = [
+            (state.mode != PermissionMode::Agent).then_some((m::WHOLE_MIX, Target::Mix)),
+            Some((m::NEW_PIANO, Target::New)),
+        ]
+        .map(|option| option.map(|(label, target)| (label.text(cx), target)));
         let mut controls = column().gap_2().min_w_0().child(
             row()
                 .flex_wrap()
@@ -375,15 +383,18 @@ impl FoilApp {
                         .px_2()
                         .tab_stop(true)
                         .dropdown_menu(move |mut menu, _, _| {
-                            let view = weak.clone();
-                            menu = menu.item(PopupMenuItem::new(new_label).on_click(
-                                move |_, window, cx| {
-                                    view.update(cx, |app, cx| {
-                                        app.assistant_target(Target::New, window, cx)
-                                    })
-                                    .ok();
-                                },
-                            ));
+                            for (label, target) in options.iter().flatten() {
+                                let view = weak.clone();
+                                let target = target.clone();
+                                menu = menu.item(PopupMenuItem::new(*label).on_click(
+                                    move |_, window, cx| {
+                                        view.update(cx, |app, cx| {
+                                            app.assistant_target(target.clone(), window, cx)
+                                        })
+                                        .ok();
+                                    },
+                                ));
+                            }
                             for (track, name) in &tracks {
                                 let view = weak.clone();
                                 let track = *track;
@@ -409,7 +420,19 @@ impl FoilApp {
                     ),
                 ),
         );
-        if !matches!(scope.target, Target::Unset) {
+        if mix {
+            let (range, ranges) = self.range_choices(scope.loop_only, cx);
+            let label =
+                messages::effects::choice(locale, messages::project::EXPORT_RANGE.text(cx), &range);
+            controls = controls.child(row().child(choice_button(
+                button("assistant-mix-range", range).dropdown_caret(true),
+                label,
+                ranges,
+                false,
+                pick_mix_range,
+                cx,
+            )));
+        } else if !matches!(scope.target, Target::Unset) {
             let (start, end) = if new {
                 (m::START, m::LENGTH)
             } else {
@@ -423,7 +446,7 @@ impl FoilApp {
                     .child(field("assistant-range-end", end, &scope.end, p, cx).flex_1()),
             );
         }
-        if let Ok(resolved) = scope.resolve(&self.session, state.mode, cx) {
+        if let Ok(resolved) = scope.resolve(&self.session, self.loop_region(), state.mode, cx) {
             controls = controls.child(status(
                 "assistant-scope",
                 m::scope(
@@ -441,7 +464,7 @@ impl FoilApp {
                 controls = controls.child(field("assistant-tempo", m::TEMPO, &scope.tempo, p, cx));
             }
             controls = controls.child(field("assistant-key", m::KEY, &scope.key, p, cx));
-        } else if !matches!(scope.target, Target::Unset) {
+        } else if !mix && !matches!(scope.target, Target::Unset) {
             controls = controls.child(
                 action("assistant-locks", m::LOCKS, cx)
                     .selected(scope.locks_open)
@@ -520,7 +543,8 @@ impl FoilApp {
                         cx.notify();
                     })),
             );
-        if let Ok(resolved) = form.resolve(&self.session, self.assistant.mode, cx) {
+        let mode = self.assistant.mode;
+        if let Ok(resolved) = form.resolve(&self.session, self.loop_region(), mode, cx) {
             locks = locks.child(caption(
                 m::locked(
                     locale,
@@ -555,6 +579,7 @@ impl FoilApp {
         let locale = Locale::get(cx);
         let target = match &disclosure.music.targets {
             foil_ai::coordinator::Targets::NewInstrument { .. } => m::NEW_PIANO.text(cx).to_owned(),
+            foil_ai::coordinator::Targets::Mix => m::WHOLE_MIX.text(cx).to_owned(),
             foil_ai::coordinator::Targets::Tracks(ids) => ids
                 .iter()
                 .map(|id| {
@@ -606,15 +631,18 @@ impl FoilApp {
             .when_some(request.requested_key.clone(), |panel, key| {
                 panel.child(caption(m::key(locale, &key), p))
             })
-            .child(caption(
-                m::locked(
-                    locale,
-                    scope.locked_tracks.len(),
-                    scope.locked_clips.len(),
-                    scope.locked_events.len(),
-                ),
-                p,
-            ))
+            // The mix has nothing to lock.
+            .when(request.mix.is_none(), |panel| {
+                panel.child(caption(
+                    m::locked(
+                        locale,
+                        scope.locked_tracks.len(),
+                        scope.locked_clips.len(),
+                        scope.locked_events.len(),
+                    ),
+                    p,
+                ))
+            })
             .when(!scope.locked_events.is_empty(), |panel| {
                 let snapshot = request.base.song();
                 let locked = request.base.scope().locked_events();
@@ -976,6 +1004,11 @@ impl FoilApp {
                     .aria_label(m::QUESTION.text(cx)),
             )
     }
+}
+
+fn pick_mix_range(app: &mut FoilApp, loop_only: bool, _: &mut Window, cx: &mut Context<FoilApp>) {
+    app.assistant.scope.loop_only = loop_only;
+    cx.notify();
 }
 
 fn toggle<T: Ord>(values: &mut BTreeSet<T>, id: T, checked: bool) {

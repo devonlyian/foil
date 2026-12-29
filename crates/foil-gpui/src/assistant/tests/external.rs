@@ -7,7 +7,7 @@ use foil_ai::{
     credentials::{ApiKey, CredentialError, CredentialStore},
     mcp::{McpCall, McpRefusal, McpRequest},
     provider::{ConnectionId, ToolCall},
-    tools::{MeasureRange, PermissionMode, ReadMidi, ToolId, parse_reply},
+    tools::{MeasureRange, PermissionMode, ReadMidi, Subject, ToolId, parse_reply},
 };
 
 use super::*;
@@ -203,7 +203,13 @@ impl Song {
                 arguments_json: arguments.to_string(),
             })
             .collect();
-        let reply = parse_reply("Softer opening".into(), &calls, PermissionMode::Agent).unwrap();
+        let reply = parse_reply(
+            "Softer opening".into(),
+            &calls,
+            Subject::Midi,
+            PermissionMode::Agent,
+        )
+        .unwrap();
         let request = McpRequest::Propose {
             base_revision,
             reply,

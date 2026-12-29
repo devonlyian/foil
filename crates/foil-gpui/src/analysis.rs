@@ -35,8 +35,8 @@ const VISIBLE_ROWS: f32 = 8.5;
 const NUMBER_WIDTH: f32 = 44.;
 const MASKED_WIDTH: f32 = 48.;
 /// The channels that cover the most of another, and the least they cover to be named.
-const MAX_MASKERS: usize = 3;
-const MIN_MASKER_PERCENT: f64 = 1.;
+pub(crate) const MAX_MASKERS: usize = 3;
+pub(crate) const MIN_MASKER_PERCENT: f64 = 1.;
 /// Less rounds to 0 %.
 const MIN_OCTAVE_PERCENT: f32 = 0.5;
 const POSITION_WIDTH: f32 = 76.;
@@ -945,7 +945,7 @@ impl FoilApp {
     }
 }
 
-fn analysis_failed(error: AnalysisError) -> Notice {
+pub(crate) fn analysis_failed(error: AnalysisError) -> Notice {
     match error {
         AnalysisError::Empty => m::EMPTY.into(),
         AnalysisError::MasterMuted => m::MASTER_MUTED.into(),

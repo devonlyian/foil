@@ -23,6 +23,7 @@ use foil_ai::{
     provider::{ConnectionGeneration, ConnectionId, ProviderRegistry, Support},
     tools::{PermissionMode, ReplyKind, ToolId, ToolName},
 };
+use foil_audio::AnalysisJob;
 use foil_project::{
     review::proposal::{ApprovalAuthor, EditScope, MidiProposal, MidiProposalBase, RequestScope},
     session::{
@@ -34,6 +35,7 @@ use foil_project::{
 use gpui_kit::{component::input::TextareaState, *};
 
 use crate::{
+    analysis::analysis_failed,
     arrange::FoilApp,
     connections::{ConnectionSelector, ConnectionService},
     external::Lease,
@@ -41,7 +43,7 @@ use crate::{
     messages::{Notice, assistant as m},
     preferences::Preferences,
 };
-use host::{Base, Prepared, RequestHost};
+use host::{Base, MixContext, Prepared, RequestHost};
 use review::PendingReview;
 use scope::ScopeForm;
 
@@ -95,6 +97,8 @@ struct Request {
     proof: MidiProposalBase,
     checkpoint: Option<CheckpointId>,
     tempo: Option<u16>,
+    /// What to measure if the request is about the mix.
+    mix: Option<MixContext>,
     draft: SharedString,
     requested_key: Option<SharedString>,
     mode: PermissionMode,
@@ -410,17 +414,40 @@ impl FoilApp {
         false
     }
 
-    fn prepare_assistant_prompt(&mut self, cx: &mut Context<Self>) -> Result<(), Notice> {
-        let stamp = self.assistant.stamp(&self.session);
-        let (connection, route) = self.assistant.route()?;
-        let mode = self.assistant.mode;
-        let resolved = self.assistant.scope.resolve(&self.session, mode, cx);
-        let follow = self.assistant.review.as_ref().filter(|review| {
-            mode == PermissionMode::Agent
+    /// Whether the next request refines the waiting proposal instead of using the chosen scope.
+    fn assistant_follows(&self) -> bool {
+        self.assistant.review.as_ref().is_some_and(|review| {
+            self.assistant.mode == PermissionMode::Agent
                 && self.assistant.follow_up
                 && review.authorized(&self.assistant.service)
                 && review.can_follow(self.session.revision())
-        });
+        })
+    }
+
+    /// What the next request measures if it is about the mix.
+    fn assistant_mix(&self) -> Option<MixContext> {
+        let range = self.assistant.scope.mix_range(self.loop_region())?;
+        (!self.assistant_follows()).then(|| MixContext {
+            range,
+            rate_hz: self.render_rate(),
+        })
+    }
+
+    fn prepare_assistant_prompt(&mut self, cx: &mut Context<Self>) -> Result<(), Notice> {
+        let mix = self.assistant_mix();
+        if let Some(mix) = &mix {
+            AnalysisJob::prepare(&self.session, &mix.range, mix.rate_hz)
+                .map_err(analysis_failed)?;
+        }
+        let stamp = self.assistant.stamp(&self.session);
+        let (connection, route) = self.assistant.route()?;
+        let mode = self.assistant.mode;
+        let resolved = self
+            .assistant
+            .scope
+            .resolve(&self.session, self.loop_region(), mode, cx);
+        let follows = self.assistant_follows();
+        let follow = self.assistant.review.as_ref().filter(|_| follows);
         let cursor = self
             .session
             .tempo()
@@ -504,6 +531,7 @@ impl FoilApp {
             proof,
             checkpoint: None,
             tempo,
+            mix,
             draft,
             requested_key,
             mode,
@@ -529,16 +557,37 @@ impl FoilApp {
             return;
         }
         if !self.assistant.disclose {
-            if let Err(notice) = self.prepare_assistant_prompt(cx) {
-                self.assistant.fail(notice, cx);
+            if self.assistant_mix().is_none() {
+                self.disclose_assistant_prompt(cx);
+                return;
             }
-            cx.notify();
+            if self.refuse_during_recording(cx) {
+                return;
+            }
+            // The mixer and the analysis include what an open plug-in window has changed.
+            let epoch = self.assistant.epoch;
+            self.after_plugin_flush(window, cx, move |app, result, _, cx| {
+                if app.assistant.epoch != epoch || app.assistant.busy() || app.replacing() {
+                    return;
+                }
+                match result {
+                    Ok(()) => app.disclose_assistant_prompt(cx),
+                    Err(notice) => app.assistant.fail(notice, cx),
+                }
+            });
             return;
         }
         let result = self.send_assistant_disclosure(window, cx);
         if let Err(notice) = result {
             self.assistant.fail(notice, cx);
         }
+    }
+
+    fn disclose_assistant_prompt(&mut self, cx: &mut Context<Self>) {
+        if let Err(notice) = self.prepare_assistant_prompt(cx) {
+            self.assistant.fail(notice, cx);
+        }
+        cx.notify();
     }
 
     fn send_assistant_disclosure(
@@ -781,10 +830,10 @@ impl FoilApp {
         let reply = reply.clone();
         let base = request.base.clone();
         let tempo = request.tempo;
-        let prepared =
-            cx.background_spawn(
-                async move { Prepared::verify(&base, tempo, reply, &cancel, deadline) },
-            );
+        let mix = request.mix.clone();
+        let prepared = cx.background_spawn(async move {
+            Prepared::verify(&base, tempo, mix.as_ref(), reply, &cancel, deadline)
+        });
         self.assistant.task = Some(cx.spawn_in(window, async move |view, cx| {
             let prepared = prepared.await;
             view.update_in(cx, |app, window, cx| {

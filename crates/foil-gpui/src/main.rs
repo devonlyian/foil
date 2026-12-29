@@ -151,7 +151,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    mod audio;
+    pub(crate) mod audio;
     mod responsive;
     use super::{FoilApp, SessionMode};
     use gpui_kit::{

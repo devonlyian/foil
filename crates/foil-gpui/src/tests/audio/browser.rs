@@ -21,13 +21,13 @@ fn label(path: &Path) -> String {
     crate::messages::display_path(&path.canonicalize().unwrap()).to_string()
 }
 
-fn select_file(w: &mut Window, cx: &mut App, label: &str) {
+pub(super) fn select_file(w: &mut Window, cx: &mut App, label: &str) {
     let at = w.find_by_label(label).bounds().center();
     w.pointer_down(at, MouseButton::Left, cx);
     w.pointer_up(at, MouseButton::Left, cx);
 }
 
-async fn browse(cx: &mut TestAppContext, h: AnyWindowHandle, root: &Path, first: &str) {
+pub(super) async fn browse(cx: &mut TestAppContext, h: AnyWindowHandle, root: &Path, first: &str) {
     act(cx, h, |w, cx| {
         w.press("f9", cx);
         assert!(w.try_find("search").is_none());

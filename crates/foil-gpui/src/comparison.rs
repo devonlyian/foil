@@ -27,7 +27,7 @@ mod filter;
 mod graph;
 mod merge;
 mod music;
-mod music_copy;
+pub(crate) mod music_copy;
 pub(crate) use music_copy::CATALOG as CHANGES_CATALOG;
 mod passage;
 mod restore;

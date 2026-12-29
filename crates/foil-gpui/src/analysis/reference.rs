@@ -24,6 +24,9 @@ use crate::{
     timeline::paint_focus,
 };
 
+mod listening;
+use listening::Listening;
+
 /// The short-term loudness needs three seconds, so a comparison starts no later.
 const MIN_TICKS: u64 = 3 * TICKS_PER_SECOND;
 const VALUE_WIDTH: f32 = 80.;
@@ -62,6 +65,10 @@ pub(super) struct ReferenceState {
     start_focus: FocusHandle,
     start_revealed: Rc<Cell<bool>>,
     graph_bounds: Rc<Cell<Bounds<Pixels>>>,
+    listening: Listening,
+    /// Around the controls for listening.
+    listen_focus: FocusHandle,
+    listen_revealed: Rc<Cell<bool>>,
 }
 
 struct Loaded {
@@ -121,7 +128,14 @@ impl ReferenceState {
             start_focus: cx.focus_handle().tab_stop(true),
             start_revealed: Rc::default(),
             graph_bounds: Rc::default(),
+            listening: Listening::default(),
+            listen_focus: cx.focus_handle(),
+            listen_revealed: Rc::default(),
         }
+    }
+
+    pub(super) fn release(self, cx: &App) {
+        self.listening.release(cx);
     }
 
     /// Another branch has the same references, but not the same loop.
@@ -135,13 +149,6 @@ impl ReferenceState {
         self.passage = None;
         self.opening = None;
         self.error = None;
-    }
-
-    /// The file can no longer be read as it was opened.
-    fn fail(&mut self, error: impl std::fmt::Display) {
-        self.loaded = None;
-        self.passage = None;
-        self.error = Some(Notice::detail(r::OPEN_FAILED, error));
     }
 
     pub(super) const fn is_open(&self) -> bool {
@@ -208,11 +215,12 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let state = &mut self.analysis.reference;
+        let state = &self.analysis.reference;
         if id.is_some() && id == state.selected && state.is_open() {
             return;
         }
-        state.select(id);
+        self.stop_reference(cx);
+        self.analysis.reference.select(id);
         if let Some(id) = id
             && let Some(reference) = self.session.reference(id)
         {
@@ -336,6 +344,7 @@ impl FoilApp {
                 id
             }
         };
+        self.stop_reference(cx);
         let state = &mut self.analysis.reference;
         state.select(Some(id));
         state.loaded = Some(Loaded {
@@ -377,12 +386,22 @@ impl FoilApp {
         }
     }
 
+    /// The file can no longer be read as it was opened.
+    fn fail_reference(&mut self, error: ReferenceAudioError, cx: &App) {
+        self.stop_reference(cx);
+        let state = &mut self.analysis.reference;
+        state.loaded = None;
+        state.passage = None;
+        state.error = Some(Notice::detail(r::OPEN_FAILED, error));
+    }
+
     fn remove_reference(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.analysis.reference.selected else {
             return;
         };
         let removed = self.session.remove_reference(id);
         if self.changed_references(removed, window, cx).is_some() {
+            self.stop_reference(cx);
             self.analysis.reference.select(None);
             // The button goes away.
             self.analysis.reference.choice_focus.focus(window, cx);
@@ -415,6 +434,7 @@ impl FoilApp {
         }
         let set = self.session.set_reference_start(id, moved);
         if self.changed_references(set, window, cx).is_some() {
+            self.stop_reference(cx);
             self.refresh_reference_passage(cx);
         }
     }
@@ -481,7 +501,7 @@ impl FoilApp {
                 };
                 match measured {
                     Ok(measured) => passage.measured = Some(measured),
-                    Err(error) => state.fail(error),
+                    Err(error) => app.fail_reference(error, cx),
                 }
                 cx.notify();
             })
@@ -513,24 +533,16 @@ impl FoilApp {
             choices.push((name, selected, Some(Some(reference.id()))));
         }
         let label = choice(Locale::get(cx), r::REFERENCE.text(cx), &chosen);
-        let line = |id: &'static str, role: Role, text: SharedString| {
-            div()
-                .id(id)
-                .role(role)
-                .test_support()
-                .aria_label(text.clone())
-                .text_color(p.secondary)
-                .child(text)
-        };
         let status = if state.opening.is_some() {
-            Some(line(
+            Some(status_line(
                 "reference-opening",
                 Role::Status,
                 r::OPENING.text(cx).into(),
+                p,
             ))
         } else {
             let error = state.error.as_ref();
-            error.map(|error| line("reference-error", Role::Alert, error.render(cx)))
+            error.map(|error| status_line("reference-error", Role::Alert, error.render(cx), p))
         };
         let lost = state
             .selected
@@ -650,7 +662,8 @@ impl FoilApp {
                 .children(mix.map(|mix| reference_balance(mix, reference, p, locale)))
                 .when(!loaded.whole.short_term_lufs.is_empty(), |section| {
                     section.child(self.reference_start(loaded, start, p, cx))
-                }),
+                })
+                .child(self.listening_controls(p, cx)),
         )
     }
 

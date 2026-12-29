@@ -19,9 +19,9 @@ catalog! { "changes":
     pub(super) const COMPARE = "Compare", "비교";
     pub(super) const CHECKPOINT = "Compare checkpoint", "체크포인트 비교";
     pub(super) const TRACK = "Track", "트랙";
-    pub(super) const LISTEN = "Listen", "듣기";
+    pub(crate) const LISTEN = "Listen", "듣기";
     pub(super) const CONTEXT = "Context", "전체 믹스";
-    pub(super) const LOOP_HINT =
+    pub(crate) const LOOP_HINT =
         "Stop listening to change the audition loop.",
         "청취를 멈춘 뒤 반복 여부를 바꿀 수 있습니다.";
     pub(super) const SOLO = "Solo track", "트랙만 듣기";
@@ -112,19 +112,19 @@ catalog! { "changes":
     pub(super) const LOADING_ROWS = "Comparing versions…", "버전 비교 중…";
     pub(super) const ORIGINAL_MEASUREMENT = "Original", "원래 측정값";
     pub(super) const ADJUSTED_MEASUREMENT = "Listening", "청취 보정값";
-    pub(super) const MATCHED = "Loudness matched", "라우드니스 매칭됨";
+    pub(crate) const MATCHED = "Loudness matched", "라우드니스 매칭됨";
     pub(super) const UNMATCHED = "Loudness not matched", "라우드니스 매칭 안 됨";
     pub(super) const CANCELLED = "Comparison render canceled", "비교 렌더링 취소됨";
-    pub(super) const PLAY_FAILED =
+    pub(crate) const PLAY_FAILED =
         "Couldn’t play the comparison. Check the output and try Listen again.",
         "비교를 재생할 수 없습니다. 출력을 확인하고 다시 듣기를 누르세요.";
-    pub(super) const RENDER_FAILED =
+    pub(crate) const RENDER_FAILED =
         "Couldn’t render the comparison. Check its sources and retry.",
         "비교를 렌더링할 수 없습니다. 소스를 확인하고 다시 시도하세요.";
     pub(super) const EMPTY =
         "Neither version contains playable material in this range.",
         "두 버전 모두 이 구간에 재생할 자료가 없습니다.";
-    pub(super) const EMPTY_RANGE =
+    pub(crate) const EMPTY_RANGE =
         "This range is too short to compare. Select a longer range.",
         "비교하기에 구간이 너무 짧습니다. 더 긴 구간을 선택하세요.";
     pub(super) const LISTEN_WHILE_RECORDING =
@@ -142,7 +142,7 @@ catalog! { "changes":
     pub(super) const LISTEN_WHILE_OUTPUT_CHANGES =
         "Finish changing the output before listening.",
         "출력 설정을 마친 뒤 들을 수 있습니다.";
-    pub(super) const ANALYSIS_ONLY =
+    pub(crate) const ANALYSIS_ONLY =
         "48 kHz analysis only. Select an available output to listen.",
         "48 kHz 분석 전용입니다. 청취하려면 사용 가능한 출력을 선택하세요.";
     pub(super) const BUFFERING = "Preparing output…", "출력 준비 중…";

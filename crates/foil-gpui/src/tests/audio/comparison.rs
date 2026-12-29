@@ -12,7 +12,7 @@ use foil_project::{
 use super::*;
 use crate::{comparison::music_id, document::RecoveryDir};
 
-fn snapshot(app: &mut FoilApp) -> CheckpointId {
+pub(super) fn snapshot(app: &mut FoilApp) -> CheckpointId {
     let pending = app
         .session
         .prepare_version(VersionOp::Checkpoint {
@@ -41,12 +41,12 @@ fn add_piano(app: &mut FoilApp, w: &mut Window, cx: &mut gpui_kit::Context<FoilA
     app.execute(Command::Midi(music), w, cx);
 }
 
-fn compare(w: &mut Window, cx: &mut App, id: CheckpointId) {
+pub(super) fn compare(w: &mut Window, cx: &mut App, id: CheckpointId) {
     w.click(("history-checkpoint-row", id.get()), cx);
     w.click("history-compare-checkpoint", cx);
 }
 
-async fn ready(cx: &mut TestAppContext, h: AnyWindowHandle) {
+pub(super) async fn ready(cx: &mut TestAppContext, h: AnyWindowHandle) {
     cx.wait_for(h, TIMEOUT, |w, _| w.try_find("audition-match").is_some())
         .await;
 }

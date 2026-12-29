@@ -59,6 +59,7 @@ pub(super) struct CapturedVersions {
     high_water: Counters,
     branches: Vec<BranchEntry<SongSnapshot>>,
     checkpoints: Vec<CheckpointEntry<SongSnapshot>>,
+    references: Vec<Reference>,
 }
 
 impl CapturedVersions {
@@ -93,6 +94,7 @@ impl CapturedVersions {
                     request_id: checkpoint.request_id,
                 })
                 .collect(),
+            references: book.references.clone(),
         }
     }
 
@@ -142,6 +144,14 @@ impl CapturedVersions {
         root.next_media_id = self.high_water.next_media_id;
         root.next_take_id = Some(self.high_water.next_take_id);
         root.next_event_id = Some(self.high_water.next_event_id);
+        root.references = (!self.references.is_empty())
+            .then(|| {
+                self.references
+                    .iter()
+                    .map(ReferenceEntry::capture)
+                    .collect::<Result<_, _>>()
+            })
+            .transpose()?;
         let mut encoder = Encoder::default();
         let branches = self
             .branches
@@ -370,6 +380,7 @@ impl SongEntry {
                 };
                 fx.clone()
             }),
+            references: None,
             versions: None,
         }
     }

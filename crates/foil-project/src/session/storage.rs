@@ -17,6 +17,7 @@ use super::automation::{
 };
 use super::effects::BuiltInEffect;
 use super::midi::{MidiCc, MidiNote, MidiTake, MidiTakeClip};
+use super::references::{MAX_REFERENCES, Reference, ReferenceId};
 use super::routing::{AuKey, PluginKey, Vst3Class};
 use super::versions::{Counters, SongSnapshot, VersionBook};
 use super::*;
@@ -26,7 +27,7 @@ pub const EXTENSION: &str = "foil";
 pub const RECOVERY_EXTENSION: &str = "foil-recovery";
 pub const MEDIA_DIR: &str = "media";
 const FORMAT: &str = "foil-project";
-const FORMAT_VERSION: u32 = 20;
+const FORMAT_VERSION: u32 = 21;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const RECORDINGS_DIR: &str = "recordings";
@@ -229,7 +230,49 @@ struct ProjectWire {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
+    references: Option<Vec<ReferenceEntry>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     versions: Option<VersionWire>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReferenceEntry {
+    relative_path: Option<String>,
+    absolute_path: String,
+    start_ticks: u64,
+}
+
+impl ReferenceEntry {
+    fn capture(reference: &Reference) -> Result<Self, StorageError> {
+        let path = reference.path();
+        Ok(Self {
+            relative_path: None,
+            absolute_path: path
+                .to_str()
+                .ok_or_else(|| StorageError::PathEncoding(path.to_owned()))?
+                .to_owned(),
+            start_ticks: reference.start().ticks(),
+        })
+    }
+
+    /// A missing file stays in the list, at the place it was last seen.
+    fn open(self, id: u64, project_dir: Option<&Path>) -> Reference {
+        let path = project_dir
+            .zip(self.relative_path.as_deref())
+            .and_then(|(dir, path)| resolve(dir, path))
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| PathBuf::from(self.absolute_path));
+        Reference {
+            id: ReferenceId(id),
+            path: Arc::from(path),
+            start: Time::from_ticks(self.start_ticks),
+        }
+    }
 }
 
 // Version-specific keys distinguish explicit null from absence.
@@ -967,6 +1010,14 @@ impl Session {
     ) -> Result<Session, StorageError> {
         let mut file = file.into_wire()?;
         file.upgrade()?;
+        let references = file.references.take().unwrap_or_default();
+        if references.len() > MAX_REFERENCES
+            || references
+                .iter()
+                .any(|entry| entry.absolute_path.is_empty())
+        {
+            return Err(StorageError::Invalid("invalid references"));
+        }
         let versions = file.versions.take();
         let object_media = versions.as_ref().map_or(0, VersionWire::media_count);
         if sources.len() != file.media.len() + object_media {
@@ -978,6 +1029,11 @@ impl Session {
         if let Some(versions) = versions {
             versions.install(&mut session, project_dir, object_sources)?;
         }
+        session.versions.references = (1..)
+            .zip(references)
+            .map(|(id, entry)| entry.open(id, project_dir))
+            .collect();
+        session.versions.next_reference = session.versions.references.len() as u64 + 1;
         Ok(session)
     }
 }
@@ -1139,6 +1195,7 @@ impl SongSnapshot {
                     .collect()
             }),
             fx: FxWire::capture(self),
+            references: None,
             versions: None,
         })
     }
@@ -1681,6 +1738,9 @@ impl ProjectWire {
                 "legacy project contains mix approvals",
             ));
         }
+        if self.format_version < 21 && self.references.is_some() {
+            return Err(StorageError::Invalid("legacy project contains references"));
+        }
         if self.format_version == 1 {
             if self.takes.is_some()
                 || self.next_take_id.is_some()
@@ -1739,6 +1799,10 @@ impl ProjectWire {
     fn set_relative_paths(&mut self, project_dir: Option<&Path>) -> Result<(), StorageError> {
         for entry in &mut self.media {
             entry.set_relative(project_dir);
+        }
+        for entry in self.references.iter_mut().flatten() {
+            entry.relative_path =
+                project_dir.and_then(|dir| relative_to(dir, Path::new(&entry.absolute_path)));
         }
         if let Some(versions) = &mut self.versions {
             versions.set_relative_paths(project_dir)?;

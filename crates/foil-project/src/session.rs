@@ -45,6 +45,7 @@ pub use takes::{CompSelection, RecordDelta, RecordedPass, RecordedTrack, Take, T
 
 pub const SONG: &str = "밤의 편지";
 pub const BRANCH: &str = "main";
+pub const DEFAULT_TARGET_LUFS: f32 = -14.;
 pub const BPM: f64 = TempoMap::demo().bpm() as f64;
 pub const BARS: usize = 64;
 pub const RANGE: Range<f64> = 16.0..32.0;
@@ -63,6 +64,8 @@ pub enum ChannelId {
     Reverb,
     Delay,
     Master,
+    /// The stage after Master. Not one of [`Session::channels`].
+    Mastering,
     Track(u64),
     Fx(Uuid),
     /// A bus that other channels play into.
@@ -72,7 +75,12 @@ impl ChannelId {
     pub const fn is_source(self) -> bool {
         !matches!(
             self,
-            Self::Reverb | Self::Delay | Self::Master | Self::Fx(_) | Self::Group(_)
+            Self::Reverb
+                | Self::Delay
+                | Self::Master
+                | Self::Mastering
+                | Self::Fx(_)
+                | Self::Group(_)
         )
     }
 
@@ -86,7 +94,7 @@ impl ChannelId {
 
     /// Returns are solo safe until that is switched off, everything else once it is switched on.
     const fn starts_solo_safe(self) -> bool {
-        !self.can_solo() && !matches!(self, Self::Master)
+        !self.can_solo() && !matches!(self, Self::Master | Self::Mastering)
     }
 
     pub const fn can_solo(self) -> bool {
@@ -253,6 +261,7 @@ impl Channel {
     pub fn input(&self) -> &str {
         self.instrument().unwrap_or(match self.id {
             ChannelId::Master => "Mix bus",
+            ChannelId::Mastering => "Master",
             ChannelId::Delay | ChannelId::Reverb | ChannelId::Fx(_) => "FX return",
             ChannelId::Vocal => "In 1",
             ChannelId::Harmony => "In 2",
@@ -485,6 +494,7 @@ pub enum Param {
         device: Uuid,
         parameter: EffectParameter,
     },
+    MasteringTarget,
 }
 impl Param {
     pub fn accepts(self, value: f32) -> bool {
@@ -498,6 +508,7 @@ impl Param {
             Self::Send(..) => (-48., 0.),
             Self::Pan(_) | Self::SendPan(..) => (-100., 100.),
             Self::Velocity(_) => (1., 200.),
+            Self::MasteringTarget => (-30., -6.),
             Self::Plugin { .. } => (0., 1.),
             Self::Effect { parameter, .. } => {
                 let spec = parameter.spec();
@@ -564,8 +575,15 @@ impl EffectDelta {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct Mastering {
+    on: bool,
+    channel: Channel,
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 struct Mix {
+    mastering: Option<Mastering>,
     envelopes: BTreeMap<Param, automation::Envelope>,
     values: BTreeMap<Param, f32>,
     muted: BTreeSet<ChannelId>,
@@ -726,7 +744,19 @@ impl Session {
         &self.channels
     }
 
+    /// The mastering stage, once it has been turned on for the first time.
+    pub fn mastering(&self) -> Option<&Channel> {
+        self.mix.mastering.as_ref().map(|stage| &stage.channel)
+    }
+
+    pub fn mastering_on(&self) -> bool {
+        self.mix.mastering.as_ref().is_some_and(|stage| stage.on)
+    }
+
     pub fn channel(&self, id: ChannelId) -> Option<&Channel> {
+        if id == ChannelId::Mastering {
+            return self.mastering();
+        }
         self.channels.iter().find(|c| c.id == id)
     }
 
@@ -811,6 +841,7 @@ impl Session {
     pub fn reset_value(&self, p: Param) -> Option<f32> {
         match p {
             Param::Effect { parameter, .. } => self.value(p).map(|_| parameter.spec().default),
+            Param::MasteringTarget => self.mastering().map(|_| DEFAULT_TARGET_LUFS),
             Param::Velocity(ClipId::Project(_)) => self.mix.values.contains_key(&p).then_some(100.),
             Param::Send(source, target) => self
                 .channel(source)?
@@ -870,6 +901,13 @@ impl Session {
     }
     fn switch_state(&self, switch: Switch) -> Option<bool> {
         match switch {
+            Switch::Mute(ChannelId::Mastering)
+            | Switch::Solo(ChannelId::Mastering)
+            | Switch::SoloSafe(ChannelId::Mastering)
+            | Switch::Open(ChannelId::Mastering)
+            | Switch::Bypass(ChannelId::Mastering, DeviceId::Plugin(effects::MASTERING_LIMITER)) => {
+                None
+            }
             Switch::Mute(c) if self.channel(c).is_some() => Some(self.muted(c)),
             Switch::Solo(c) if c != ChannelId::Master && self.channel(c).is_some() => {
                 Some(self.solo(c))
@@ -1131,6 +1169,8 @@ pub enum Command {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum EditError {
+    #[error("The limiter at the end of mastering cannot be moved, removed or bypassed.")]
+    MasteringLimiter,
     #[error("The project changed. Edit the automation again.")]
     StaleAutomation,
     #[error("Turn off automation read to edit the base value.")]
@@ -1574,6 +1614,7 @@ impl Session {
                     None => return Ok(()),
                 }
             }
+            Solo(ChannelId::Mastering) => return Err(EditError::Invalid),
             Solo(channel) => {
                 let switch = Switch::Solo(channel);
                 self.channel(channel).ok_or(EditError::Invalid)?;
@@ -1590,6 +1631,9 @@ impl Session {
                     Some(edit) => edit,
                     None => return Ok(()),
                 }
+            }
+            Bypass(ChannelId::Mastering, DeviceId::Plugin(effects::MASTERING_LIMITER)) => {
+                return Err(EditError::MasteringLimiter);
             }
             Bypass(channel, device) => {
                 let switch = Switch::Bypass(channel, device);
@@ -1732,6 +1776,7 @@ impl Session {
         let channel = self
             .channels
             .iter()
+            .chain(self.mastering())
             .find(|channel| channel.inserts.contains(&device))
             .ok_or(EditError::Invalid)?
             .id;

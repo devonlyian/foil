@@ -333,7 +333,7 @@ impl SessionMix {
                 "The mix belongs to a different project structure.",
             ));
         }
-        live.filter(|(param, _)| !matches!(param, Param::Velocity(_)))
+        live.filter(|(param, _)| !matches!(param, Param::Velocity(_) | Param::MasteringTarget))
             .map(|(param, value)| {
                 let slot = match param {
                     Param::Gain(ChannelId::Master) => Some(MixSlot::MasterGain),

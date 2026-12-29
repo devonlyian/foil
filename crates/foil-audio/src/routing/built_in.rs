@@ -179,7 +179,11 @@ impl LimiterPair {
         }
         for (index, mode) in self.modes.iter_mut().enumerate() {
             if self.high.remaining != 0 || index == quality as usize {
-                mode.set(values[0].current, values[1].current, values[2].current);
+                mode.set(
+                    values[0].current + values[4].current,
+                    values[1].current,
+                    values[2].current,
+                );
             }
         }
     }

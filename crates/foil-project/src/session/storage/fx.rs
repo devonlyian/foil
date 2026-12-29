@@ -1,6 +1,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 use super::*;
+use crate::session::effects::MASTERING_LIMITER;
 use crate::session::routing::{MAX_FX_RETURNS, MAX_GROUPS, MAX_PLUGIN_STATE_BYTES};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -14,6 +15,21 @@ pub(super) struct FxWire {
     groups: Vec<GroupEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     group_sends: Vec<GroupSendEntry>,
+    // Left out when absent, for the same reason.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    mastering: Option<MasteringEntry>,
+}
+
+/// Its inserts are listed with those of the other channels.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MasteringEntry {
+    on: bool,
+    target_lufs: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -23,6 +39,7 @@ pub enum ChannelRef {
     Fx(Uuid),
     Group(Uuid),
     Master,
+    Mastering,
 }
 
 impl ChannelRef {
@@ -32,6 +49,7 @@ impl ChannelRef {
             ChannelId::Fx(id) => Self::Fx(id),
             ChannelId::Group(id) => Self::Group(id),
             ChannelId::Master => Self::Master,
+            ChannelId::Mastering => Self::Mastering,
             _ => unreachable!("project channel ID"),
         }
     }
@@ -42,6 +60,7 @@ impl ChannelRef {
             Self::Fx(id) => ChannelId::Fx(id),
             Self::Group(id) => ChannelId::Group(id),
             Self::Master => ChannelId::Master,
+            Self::Mastering => ChannelId::Mastering,
         }
     }
 }
@@ -320,6 +339,7 @@ impl FxWire {
             sends: Vec::new(),
             groups: Vec::new(),
             group_sends: Vec::new(),
+            mastering: None,
         };
         let value = |param| song.value(param).expect("stored routing value");
         let send = |source: ChannelId, target: ChannelId| {
@@ -331,7 +351,7 @@ impl FxWire {
             let pan = value(Param::SendPan(source, target));
             (fx, level_db, mode, pan)
         };
-        for channel in song.channels() {
+        for channel in song.channels().iter().chain(song.mastering()) {
             let id = channel.id();
             let reference = match id {
                 ChannelId::Track(source) => {
@@ -393,6 +413,13 @@ impl FxWire {
                     ChannelRef::Fx(fx)
                 }
                 ChannelId::Master => ChannelRef::Master,
+                ChannelId::Mastering => {
+                    wire.mastering = Some(MasteringEntry {
+                        on: song.mastering_on(),
+                        target_lufs: value(Param::MasteringTarget),
+                    });
+                    ChannelRef::Mastering
+                }
                 _ => unreachable!("project channel ID"),
             };
             for &device in channel.inserts() {
@@ -463,6 +490,11 @@ impl FxWire {
             && self.sends.is_empty()
             && self.groups.is_empty()
             && self.group_sends.is_empty()
+            && self.mastering.is_none()
+    }
+
+    pub(super) fn has_mastering(&self) -> bool {
+        self.mastering.is_some()
     }
 
     pub(super) fn has_buses_or_sidechains(&self) -> bool {
@@ -510,9 +542,13 @@ impl FxWire {
             let source = ChannelId::Group(entry.source);
             (source, entry.target, entry.level_db, entry.pan)
         });
-        self.returns
-            .iter()
-            .all(|entry| fader(ChannelId::Fx(entry.id), entry.gain_db, entry.pan))
+        self.mastering
+            .as_ref()
+            .is_none_or(|entry| Param::MasteringTarget.accepts(entry.target_lufs))
+            && self
+                .returns
+                .iter()
+                .all(|entry| fader(ChannelId::Fx(entry.id), entry.gain_db, entry.pan))
             && self
                 .groups
                 .iter()
@@ -539,6 +575,7 @@ impl FxWire {
         const INVALID_RETURN: StorageError = StorageError::Invalid("invalid FX return");
         const INVALID_GROUP: StorageError = StorageError::Invalid("invalid group");
         const INVALID_SEND: StorageError = StorageError::Invalid("invalid or duplicate send link");
+        const INVALID_MASTERING: StorageError = StorageError::Invalid("invalid mastering");
         if self.returns.len() > MAX_FX_RETURNS {
             return Err(StorageError::Invalid("too many FX returns"));
         }
@@ -581,6 +618,11 @@ impl FxWire {
                 mix.open.insert(id);
             }
             mix.set_solo_safe(id, !entry.solo_unsafe);
+        }
+        // Joins the channels while its inserts are restored; it leaves again below.
+        if self.mastering.is_some() {
+            let id = ChannelId::Mastering;
+            channels.push(Channel::plain(id, Arc::from("Mastering")));
         }
         let indices: HashMap<_, _> = channels
             .iter()
@@ -666,8 +708,13 @@ impl FxWire {
             let unit = unit?.with_sidechain(sidechain);
             unit.validate()
                 .map_err(|_| StorageError::Invalid(invalid))?;
+            if channel == ChannelId::Mastering && sidechain.is_some() {
+                return Err(INVALID_MASTERING);
+            }
             // A source that is gone is kept; the effect hears silence.
-            if sidechain.is_some_and(|source| source == ChannelId::Master || source == channel) {
+            if sidechain.is_some_and(|source| {
+                matches!(source, ChannelId::Master | ChannelId::Mastering) || source == channel
+            }) {
                 return Err(StorageError::Invalid("invalid sidechain"));
             }
             mix.units.insert(id, unit);
@@ -679,6 +726,23 @@ impl FxWire {
         }
         for (id, chain) in inserts {
             channels[indices[&id]].inserts = chain.into();
+        }
+        if let Some(entry) = self.mastering {
+            let channel = channels.pop().expect("the mastering channel");
+            let limiter = DeviceId::Plugin(MASTERING_LIMITER);
+            let ends_in_limiter = channel.inserts.last() == Some(&limiter)
+                && !mix.bypassed.contains(&(ChannelId::Mastering, limiter))
+                && mix.units.get(&MASTERING_LIMITER).is_some_and(|unit| {
+                    matches!(unit.key(), PluginKey::BuiltIn(BuiltInEffect::Limiter))
+                });
+            if !ends_in_limiter {
+                return Err(INVALID_MASTERING);
+            }
+            mix.values.insert(Param::MasteringTarget, entry.target_lufs);
+            mix.mastering = Some(Mastering {
+                on: entry.on,
+                channel,
+            });
         }
         let mut sends = HashMap::<ChannelId, Vec<(ChannelId, f32)>>::new();
         let track_sends = self.sends.into_iter().map(|entry| {

@@ -442,6 +442,11 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
             ),
             Param::Plugin { .. } => unreachable!("only curves set plug-in parameters"),
             Param::Effect { .. } => unreachable!("effect values have their own edit"),
+            Param::MasteringTarget => sentence!(
+                locale,
+                super::mastering::TARGET_EDIT,
+                value = crate::analysis::decimal(f64::from(*after)).unwrap_or_default()
+            ),
         },
         Edit::Effect(delta) => {
             let device = device_name(session, delta.device, locale);
@@ -532,6 +537,14 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 RoutingAction::RenameGroup => RENAME_GROUP,
                 RoutingAction::SetOutput => CHANGE_OUTPUT,
                 RoutingAction::SetSidechain => CHANGE_SIDECHAIN,
+                RoutingAction::Mastering => {
+                    let message = if delta.mastering_on() {
+                        super::mastering::TURNED_ON
+                    } else {
+                        super::mastering::TURNED_OFF
+                    };
+                    return message.in_locale(locale).into();
+                }
             }
             .in_locale(locale);
             // A sidechain's target is its source; the row names the effect that changed.

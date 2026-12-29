@@ -335,6 +335,7 @@ impl ApprovedValue {
             ChannelRef::Track(id) => track_id(*id),
             ChannelRef::Fx(id) | ChannelRef::Group(id) => !id.is_nil(),
             ChannelRef::Master => true,
+            ChannelRef::Mastering => false,
         };
         match self {
             Self::Tempo { bpm } => *bpm != 0,

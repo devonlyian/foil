@@ -159,6 +159,10 @@ const DE_ESSER: &[ParameterSpec] = &[
         ..choice("Shape", 1.)
     },
 ];
+/// Both branches must identify the same final limiter when they first enable mastering.
+pub const MASTERING_LIMITER: uuid::Uuid =
+    uuid::Uuid::from_u128(0x6f696c2d_6d61_4474_a572_696e676c696d);
+
 const LIMITER: &[ParameterSpec] = &[
     linear("Gain", "dB", (0., 24.), 0.),
     linear("Ceiling", "dBTP", (-24., 0.), -1.),
@@ -168,6 +172,8 @@ const LIMITER: &[ParameterSpec] = &[
         default: 1.,
         ..choice("Quality", 1.)
     },
+    // Keep Gain's normalized automation range unchanged.
+    linear("Input", "dB", (-24., 0.), 0.),
 ];
 const REVERB: &[ParameterSpec] = &[
     linear("Size", "%", (0., 100.), 50.),

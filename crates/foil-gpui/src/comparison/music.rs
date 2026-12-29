@@ -364,7 +364,9 @@ impl FoilApp {
         let tracks = a
             .channels()
             .iter()
+            .chain(a.mastering())
             .chain(b.channels())
+            .chain(b.mastering())
             .map(|channel| channel.id())
             .collect();
         let key = ComparisonCacheKey::new(

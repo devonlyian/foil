@@ -214,6 +214,7 @@ impl Palette {
             ChannelId::Reverb
             | ChannelId::Delay
             | ChannelId::Master
+            | ChannelId::Mastering
             | ChannelId::Fx(_)
             | ChannelId::Group(_) => {
                 return (self.secondary, self.panel);

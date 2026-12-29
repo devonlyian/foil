@@ -11,6 +11,7 @@ pub(crate) mod extensions;
 pub(crate) mod external;
 pub(crate) mod history;
 pub(crate) mod import;
+pub(crate) mod mastering;
 pub(crate) mod midi_file;
 pub(crate) mod mixer;
 pub(crate) mod output;
@@ -393,6 +394,7 @@ pub(crate) fn translatable() -> impl Iterator<Item = Message> {
         extensions::CATALOG,
         history::CATALOG,
         import::CATALOG,
+        mastering::CATALOG,
         midi_file::CATALOG,
         mixer::CATALOG,
         output::CATALOG,

@@ -3,6 +3,7 @@ use crate::{
     review::music::{ChannelProperty, MusicChangeKey, compare},
     session::{
         automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
+        effects::MASTERING_LIMITER,
         fixtures::{add, source},
         midi::{
             CcInput, MidiClipInput, MidiEdit, MidiOp, MidiRecordMode, MidiRecordedPass, NoteInput,
@@ -1321,6 +1322,117 @@ fn pressing_m_opens_what_is_silenced_and_mutes_what_is_heard() {
     for presses in cases {
         assert_presses(&mut session, &all, Session::silenced, presses);
     }
+}
+
+#[test]
+fn mastering_starts_with_its_limiter_and_keeps_its_chain_when_switched_off() {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let channels = session.channels().len();
+    let edits = session.history().past().len();
+    let limiter = DeviceId::Plugin(MASTERING_LIMITER);
+
+    route(&mut session, RoutingOp::Mastering(false)).unwrap();
+    assert!(session.mastering().is_none());
+    assert_eq!(session.history().past().len(), edits);
+
+    route(&mut session, RoutingOp::Mastering(true)).unwrap();
+    assert!(session.mastering_on());
+    assert_eq!(session.mastering().unwrap().inserts(), [limiter]);
+    assert_eq!(
+        session.value(Param::MasteringTarget),
+        Some(DEFAULT_TARGET_LUFS)
+    );
+    assert_eq!(session.history().past().len(), edits + 1);
+    assert_eq!(session.channels().len(), channels);
+    assert_eq!(session.channels().last().unwrap().id(), ChannelId::Master);
+    session.execute(Command::Undo).unwrap();
+    assert!(session.mastering().is_none() && !session.mastering_on());
+    session.execute(Command::Redo).unwrap();
+
+    route(
+        &mut session,
+        RoutingOp::Insert {
+            channel: ChannelId::Mastering,
+            index: 0,
+            unit: BuiltInEffect::Compressor.unit(),
+        },
+    )
+    .unwrap();
+    let chain = session.mastering().unwrap().inserts().to_vec();
+    assert_eq!(chain.len(), 2);
+    assert_eq!(chain[1], limiter);
+    route(&mut session, RoutingOp::Mastering(false)).unwrap();
+    assert!(!session.mastering_on());
+    route(&mut session, RoutingOp::Mastering(true)).unwrap();
+    assert_eq!(session.mastering().unwrap().inserts(), chain);
+}
+
+#[test]
+fn mastering_keeps_its_limiter_last_and_takes_no_sidechain() {
+    let mut session = Session::empty();
+    let [track] = audio_tracks(&mut session);
+    let mastering = ChannelId::Mastering;
+    route(&mut session, RoutingOp::Mastering(true)).unwrap();
+    let limiter = DeviceId::Plugin(MASTERING_LIMITER);
+    let insert = |index, unit| RoutingOp::Insert {
+        channel: mastering,
+        index,
+        unit,
+    };
+    assert_eq!(
+        route(&mut session, insert(1, unit())),
+        Err(EditError::RoutingIndex)
+    );
+    route(&mut session, insert(0, unit())).unwrap();
+    let effect = session.mastering().unwrap().inserts()[0];
+    let move_to = |device, index| RoutingOp::Move {
+        channel: mastering,
+        device,
+        index,
+    };
+
+    let revision = session.revision();
+    for op in [
+        RoutingOp::Remove {
+            channel: mastering,
+            device: limiter,
+        },
+        move_to(limiter, 0),
+        move_to(effect, 1),
+    ] {
+        assert_eq!(route(&mut session, op), Err(EditError::MasteringLimiter));
+    }
+    assert_eq!(
+        session.execute(Command::Bypass(mastering, limiter)),
+        Err(EditError::MasteringLimiter)
+    );
+    for op in [
+        insert(0, unit().with_sidechain(Some(track))),
+        RoutingOp::SetSidechain {
+            channel: mastering,
+            device: effect,
+            source: Some(track),
+        },
+    ] {
+        assert_eq!(route(&mut session, op), Err(EditError::InvalidSidechain));
+    }
+    assert_eq!(
+        session.execute(Command::Mute(mastering)),
+        Err(EditError::Invalid)
+    );
+    assert_eq!(session.revision(), revision);
+    assert_eq!(session.mastering().unwrap().inserts(), [effect, limiter]);
+
+    route(
+        &mut session,
+        RoutingOp::Remove {
+            channel: mastering,
+            device: effect,
+        },
+    )
+    .unwrap();
+    assert_eq!(session.mastering().unwrap().inserts(), [limiter]);
 }
 
 #[test]

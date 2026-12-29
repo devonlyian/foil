@@ -108,7 +108,7 @@ fn track_name(songs: &[SongSnapshot; 2], id: ChannelId) -> &str {
     songs
         .iter()
         .rev()
-        .flat_map(|song| song.channels())
+        .flat_map(|song| song.channels().iter().chain(song.mastering()))
         .find(|channel| channel.id() == id)
         .map_or("—", |channel| channel.name())
 }

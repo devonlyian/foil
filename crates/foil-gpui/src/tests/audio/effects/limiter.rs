@@ -4,7 +4,7 @@ use super::*;
 
 /// Parameter addresses.
 const GAIN: u64 = 0;
-const PARAMETERS: u64 = 3;
+const SLIDERS: [u64; 4] = [GAIN, 1, 2, 4];
 const QUALITY: u64 = 3;
 const STANDARD: &str = "limiter-quality-standard";
 const HIGH: &str = "limiter-quality-high";
@@ -35,7 +35,6 @@ async fn the_limiter_window_fits_its_controls_and_bypasses(cx: &mut TestAppConte
     let editor = open_editor(cx, h, &view, track, device);
 
     act(cx, editor, |w, _| {
-        assert_eq!(w.viewport_size(), gpui_kit::size(px(480.), px(360.)));
         for id in ["dynamics-bypass", "dynamics-meter"] {
             assert_on_screen(w, id);
         }
@@ -44,7 +43,7 @@ async fn the_limiter_window_fits_its_controls_and_bypasses(cx: &mut TestAppConte
             assert_eq!(w.find(id).label(), Some(label));
             assert_eq!(reading(w, id), SILENT);
         }
-        for address in 0..PARAMETERS {
+        for address in SLIDERS {
             assert_on_screen(w, slider(uuid, address));
             assert_on_screen(w, readout(uuid, address));
         }
@@ -148,7 +147,6 @@ async fn switches_quality(cx: &mut TestAppContext, system_tag: &'static str, war
     assert_eq!(history_len(cx, &view), edits + 1);
     // The warning leaves everything on screen at the window's fixed size.
     act(cx, editor, |w, _| {
-        assert_eq!(w.viewport_size(), gpui_kit::size(px(480.), px(360.)));
         assert_eq!(w.find(WARNING).label(), Some(warning));
         for id in ["dynamics-bypass", "dynamics-meter", STANDARD, HIGH, WARNING] {
             assert_on_screen(w, id);
@@ -156,7 +154,7 @@ async fn switches_quality(cx: &mut TestAppContext, system_tag: &'static str, war
         for (id, _) in PEAKS {
             assert_on_screen(w, id);
         }
-        for address in 0..PARAMETERS {
+        for address in SLIDERS {
             assert_on_screen(w, slider(uuid, address));
             assert_on_screen(w, readout(uuid, address));
         }

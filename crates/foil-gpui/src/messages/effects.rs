@@ -49,6 +49,7 @@ catalog! { "equalizer":
     pub(crate) const SHAPE = "Shape", "종류";
     pub(crate) const FREQUENCY = "Frequency", "주파수";
     pub(crate) const GAIN = "Gain", "게인";
+    pub(crate) const INPUT = "Input", "입력";
     pub(crate) const Q = "Q", "Q";
     pub(crate) const SLOPE = "Slope", "기울기";
     pub(crate) const PLACEMENT = "Placement", "위치";
@@ -223,7 +224,7 @@ pub(crate) fn parameter_name(locale: Locale, parameter: EffectParameter) -> Stri
             [FREQUENCY, THRESHOLD, REDUCTION_RANGE, SHAPE][parameter.address() as usize]
         }
         (BuiltInEffect::Limiter, _) => {
-            [GAIN, CEILING, RELEASE, QUALITY][parameter.address() as usize]
+            [GAIN, CEILING, RELEASE, QUALITY, INPUT][parameter.address() as usize]
         }
         (BuiltInEffect::Reverb, _) => [
             SIZE, DECAY, PRE_DELAY, DAMPING, LOW_CUT, HIGH_CUT, WIDTH, MIX,

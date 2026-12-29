@@ -194,6 +194,13 @@ impl SongSnapshot {
     pub fn channels(&self) -> &[Channel] {
         &self.0.channels
     }
+    /// The mastering stage, once it has been turned on for the first time.
+    pub fn mastering(&self) -> Option<&Channel> {
+        self.0.mix.mastering.as_ref().map(|stage| &stage.channel)
+    }
+    pub fn mastering_on(&self) -> bool {
+        self.0.mix.mastering.as_ref().is_some_and(|stage| stage.on)
+    }
     pub fn clips(&self) -> &[Arc<Clip>] {
         &self.0.clips
     }

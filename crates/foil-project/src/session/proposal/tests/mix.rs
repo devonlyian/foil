@@ -65,6 +65,17 @@ fn route(session: &mut Session, operation: RoutingOp) {
     session.execute(Command::Routing(edit)).unwrap();
 }
 
+#[test]
+fn mix_proposals_cannot_insert_a_mastering_eq() {
+    let mut session = Session::empty();
+    route(&mut session, RoutingOp::Mastering(true));
+    let op = equalizer(ChannelId::Mastering, [(None, bell(800., 2.))]);
+    assert!(matches!(
+        propose_mix(&session, vec![op]),
+        Err(EditError::RoutingChannel(ChannelId::Mastering))
+    ));
+}
+
 fn insert(session: &mut Session, channel: ChannelId, unit: PluginState) -> Uuid {
     let index = session.channel(channel).unwrap().inserts().len();
     route(

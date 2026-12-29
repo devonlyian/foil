@@ -41,6 +41,8 @@ pub enum ChannelProperty {
     Mute,
     Solo,
     SoloSafe,
+    /// Whether the mastering stage is turned on.
+    Active,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -621,11 +623,7 @@ pub fn compare(before: &SongSnapshot, after: &SongSnapshot) -> Vec<MusicChange> 
     compare_crossfades(songs, &mut changes);
 
     let mut track_order = HashMap::new();
-    for track in [after, before]
-        .into_iter()
-        .flat_map(|song| song.channels())
-        .map(Channel::id)
-    {
+    for track in [after, before].into_iter().flat_map(rows).map(Channel::id) {
         let next = track_order.len() + 1;
         track_order.entry(track).or_insert(next);
     }
@@ -644,7 +642,12 @@ pub fn compare(before: &SongSnapshot, after: &SongSnapshot) -> Vec<MusicChange> 
     changes
 }
 
-fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
+/// The channels that are compared: those of the mixer, then the mastering stage.
+fn rows(song: &SongSnapshot) -> impl Iterator<Item = &Channel> {
+    song.channels().iter().chain(song.mastering())
+}
+
+fn compare_channels(songs: [&SongSnapshot; 2], changes: &mut Vec<MusicChange>) {
     let playback = songs.map(Playback::new);
     let routes: Arc<[_]> = songs
         .into_iter()
@@ -673,7 +676,7 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
                 range: Some(range),
             }
         });
-        let mut out = Rows::new(rows, locations);
+        let mut out = Rows::new(changes, locations);
         out.extra_tracks = songs
             .into_iter()
             .flat_map(SongSnapshot::channels)
@@ -686,21 +689,11 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
     }
 
     fn indexed(song: &SongSnapshot) -> impl Iterator<Item = (ChannelId, (usize, &Channel))> {
-        song.channels()
-            .iter()
-            .enumerate()
-            .map(|(ix, ch)| (ch.id(), (ix, ch)))
+        rows(song).enumerate().map(|(ix, ch)| (ch.id(), (ix, ch)))
     }
-    let members = songs.map(|song| {
-        song.channels()
-            .iter()
-            .map(Channel::id)
-            .collect::<BTreeSet<_>>()
-    });
+    let members = songs.map(|song| rows(song).map(Channel::id).collect::<BTreeSet<_>>());
     let ranks: [_; 2] = std::array::from_fn(|ix| {
-        songs[ix]
-            .channels()
-            .iter()
+        rows(songs[ix])
             .map(Channel::id)
             .filter(|id| members[1 - ix].contains(id))
             .enumerate()
@@ -712,9 +705,9 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
     pair(before, after, |id, entries| {
         use ChannelProperty as P;
         let key = |property| MusicChangeKey::Channel(id, property);
-        let master = id == ChannelId::Master;
+        let master = matches!(id, ChannelId::Master | ChannelId::Mastering);
         let locations = playback.each_ref().map(|side| side.channel(id, master));
-        let mut out = Rows::new(rows, locations);
+        let mut out = Rows::new(changes, locations);
         if master {
             out.extra_tracks = Arc::clone(&routes);
         } else if id.is_group() {
@@ -910,6 +903,15 @@ fn compare_channels(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
                 key(P::Order),
                 [old_ix, new_ix].map(|ix| Some(MusicValue::Order(ix))),
             );
+        }
+        if id == ChannelId::Mastering {
+            out.property(
+                key(P::Active),
+                songs.map(SongSnapshot::mastering_on),
+                MusicValue::Toggle,
+            );
+            let target = Param::MasteringTarget;
+            out.level(key(P::Value(target)), songs.map(|song| song.value(target)));
         }
         for param in [Param::Gain(id), Param::Pan(id)] {
             out.level(key(P::Value(param)), songs.map(|song| song.value(param)));

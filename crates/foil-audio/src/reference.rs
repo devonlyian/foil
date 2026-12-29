@@ -50,6 +50,10 @@ impl ReferenceAudio {
         if cancelled() {
             return Err(ReferenceAudioError::Cancelled);
         }
+        // A path of another system would be looked up in the folder that Foil runs in.
+        if !path.is_absolute() {
+            return Err(io::Error::from(io::ErrorKind::NotFound).into());
+        }
         let path = path.canonicalize()?;
         let info = *WavReader::open(&path)?.info();
         if info.frame_count > MAX_SECONDS * u64::from(info.sample_rate_hz) {
@@ -196,6 +200,32 @@ pub(crate) mod tests {
         assert!(matches!(
             audio.measure(whole, || false),
             Err(ReferenceAudioError::Changed(_))
+        ));
+    }
+
+    #[test]
+    fn a_path_of_another_system_and_an_empty_file_are_refused() {
+        // This file exists in the folder that the test runs in.
+        assert!(Path::new("Cargo.toml").exists());
+        assert!(matches!(
+            ReferenceAudio::open(Path::new("Cargo.toml"), || false),
+            Err(ReferenceAudioError::Io(error)) if error.kind() == io::ErrorKind::NotFound
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty.wav");
+        write(&path, RATE, 1, [0.]);
+        let mut wav = std::fs::read(&path).unwrap();
+        // Leaves the header, with no sound behind it.
+        let data = wav.windows(4).position(|id| id == b"data").unwrap();
+        wav.truncate(data + 8);
+        wav[data + 4..].fill(0);
+        let size = wav.len() as u32 - 8;
+        wav[4..8].copy_from_slice(&size.to_le_bytes());
+        std::fs::write(&path, wav).unwrap();
+        assert!(matches!(
+            ReferenceAudio::open(&path, || false),
+            Err(ReferenceAudioError::Wav(WavError::Invalid(_)))
         ));
     }
 

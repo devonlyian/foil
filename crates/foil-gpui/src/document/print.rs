@@ -38,6 +38,7 @@ type Token = Arc<AtomicBool>;
 pub(crate) enum PrintRequest {
     Freeze,
     Unfreeze,
+    Bounce,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -128,6 +129,7 @@ impl PrintRequest {
         match self {
             Self::Freeze => pm::FREEZE_TITLE,
             Self::Unfreeze => pm::UNFREEZE_TITLE,
+            Self::Bounce => pm::BOUNCE_TITLE,
         }
     }
 
@@ -135,6 +137,7 @@ impl PrintRequest {
         match self {
             Self::Freeze => pm::FREEZE,
             Self::Unfreeze => pm::UNFREEZE,
+            Self::Bounce => pm::BOUNCE,
         }
     }
 
@@ -142,6 +145,7 @@ impl PrintRequest {
         match self {
             Self::Freeze => pm::FREEZE_HINT,
             Self::Unfreeze => pm::UNFREEZE_HINT,
+            Self::Bounce => pm::BOUNCE_HINT,
         }
     }
 
@@ -150,6 +154,7 @@ impl PrintRequest {
         match self {
             Self::Freeze => Some(PrintKind::Freeze),
             Self::Unfreeze => None,
+            Self::Bounce => Some(PrintKind::BounceTracks),
         }
     }
 }
@@ -214,7 +219,9 @@ impl FoilApp {
         let id = channel.id();
         match request {
             PrintRequest::Freeze if self.session.is_frozen(id) => Some(pm::FROZEN),
-            PrintRequest::Freeze if self.time.first_clip(id).is_none() => Some(pm::NO_CLIPS),
+            PrintRequest::Freeze | PrintRequest::Bounce if self.time.first_clip(id).is_none() => {
+                Some(pm::NO_CLIPS)
+            }
             _ => None,
         }
     }

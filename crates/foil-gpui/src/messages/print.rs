@@ -7,16 +7,20 @@ use super::{Locale, catalog, sentence};
 catalog! { "print":
     pub(crate) const FREEZE_MENU = "Freeze…", "프리즈…";
     pub(crate) const UNFREEZE_MENU = "Unfreeze…", "프리즈 해제…";
+    pub(crate) const BOUNCE_MENU = "Bounce to New Track…", "새 트랙으로 바운스…";
     pub(crate) const FREEZE_TITLE = "Freeze tracks", "트랙 프리즈";
     pub(crate) const UNFREEZE_TITLE = "Unfreeze tracks", "트랙 프리즈 해제";
+    pub(crate) const BOUNCE_TITLE = "Bounce to new tracks", "새 트랙으로 바운스";
     pub(crate) const FREEZE = "Freeze", "프리즈";
     pub(crate) const UNFREEZE = "Unfreeze", "프리즈 해제";
+    pub(crate) const BOUNCE = "Bounce", "바운스";
     pub(crate) const FREEZE_HINT =
         "Plays rendered audio while the instrument and inserts rest. Volume, pan, sends and output stay adjustable.",
         "렌더링한 오디오로 재생하고 악기와 인서트를 쉬게 합니다. 볼륨, 팬, 센드, 출력은 계속 조절할 수 있습니다.";
     pub(crate) const UNFREEZE_HINT =
         "Brings back the clips, instrument and inserts from before the freeze.",
         "프리즈하기 전의 클립, 악기, 인서트를 되돌립니다.";
+    pub(crate) const BOUNCE_HINT = "The originals will be muted.", "원본 트랙은 음소거됩니다.";
     pub(crate) const KEEPS_EDITS =
         "Edited audio moves to a muted track of its own.",
         "편집한 오디오는 음소거된 별도 트랙으로 옮깁니다.";

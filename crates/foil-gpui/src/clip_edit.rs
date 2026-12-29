@@ -15,6 +15,7 @@ use gpui_kit::{
 
 use crate::{
     arrange::FoilApp,
+    document::PrintRequest,
     layout::Panels,
     messages::clip_edit as m,
     timeline::{Grid, RulerUnit},
@@ -158,7 +159,8 @@ actions!(
         ExtendRangeLeft,
         ExtendRangeRight,
         ExtendRangeUp,
-        ExtendRangeDown
+        ExtendRangeDown,
+        BounceTracks
     ]
 );
 
@@ -187,10 +189,10 @@ pub(crate) struct SetLaneHeight {
 }
 
 pub(crate) fn bind_keys(cx: &mut App) {
-    let (copy, paste) = if cfg!(target_os = "macos") {
-        ("cmd-c", "cmd-v")
+    let (copy, paste, bounce_tracks) = if cfg!(target_os = "macos") {
+        ("cmd-c", "cmd-v", "cmd-alt-b")
     } else {
-        ("ctrl-c", "ctrl-v")
+        ("ctrl-c", "ctrl-v", "ctrl-alt-b")
     };
     cx.bind_keys([
         KeyBinding::new("1", PointerTool, Some(TIMELINE)),
@@ -209,6 +211,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new(copy, CopyClips, Some(TIMELINE)),
         KeyBinding::new(paste, PasteClips, Some(TIMELINE)),
         KeyBinding::new("d", DuplicateClips, Some(TIMELINE)),
+        KeyBinding::new(bounce_tracks, BounceTracks, Some(TIMELINE)),
         KeyBinding::new("backspace", DeleteClips, Some(TIMELINE)),
         KeyBinding::new("delete", DeleteClips, Some(TIMELINE)),
         KeyBinding::new("alt-x", SplitClips, Some(TIMELINE)),
@@ -345,6 +348,13 @@ impl FoilApp {
         .on_action(handle!(ExtendRangeRight, extend_range, Direction::Later))
         .on_action(handle!(ExtendRangeUp, extend_range, Direction::Up))
         .on_action(handle!(ExtendRangeDown, extend_range, Direction::Down))
+        .on_action(cx.listener(|app, _: &BounceTracks, w, cx| {
+            if app.clip_actions_allowed(w, cx) && !app.automation_focused(w, cx) {
+                app.open_print(PrintRequest::Bounce, app.selected, None, w, cx);
+            } else {
+                cx.propagate();
+            }
+        }))
         .on_modifiers_changed(cx.listener(|app, event: &ModifiersChangedEvent, _, _| {
             app.reset_zoom_wheel(event.modifiers);
         }))

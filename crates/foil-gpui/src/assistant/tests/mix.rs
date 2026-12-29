@@ -1,7 +1,9 @@
 use foil_ai::{coordinator::ContentCategory, tools::PermissionMode};
+use foil_project::{review::music::ChannelProperty, session::Param};
 
 use super::*;
 use crate::{
+    comparison::music_id,
     messages::{Locale, analysis as analysis_messages},
     tests::audio::analysis::{ANALYSIS, import_tracks, steady, tone},
 };
@@ -307,4 +309,305 @@ async fn assistant_stop_drops_an_analysis_in_progress(cx: &mut TestAppContext) {
         assert!(view.read(cx).assistant.conversation[0].reply.is_none());
     });
     assert!(fixture.requests.is_empty());
+}
+
+/// Runs an Agent request up to the reply that should propose something, and names the channels'
+/// IDs: Quiet, Loud and Master.
+async fn agent_reads(
+    fixture: &Fixture,
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    view: &Entity<FoilApp>,
+) -> (WireRequest, [String; 3]) {
+    disclose(cx, handle, view, AGENT, "Bring Quiet forward.");
+    send(cx, handle);
+    let first = fixture.receive(cx, handle).await;
+    first.reply(tool_reply(
+        "",
+        [("read_mixer", json!({})), analyze_call(0, SONG_PULSES)],
+    ));
+    let second = receive_measured(fixture, cx, handle).await;
+    let mixer = results(&second).swap_remove(0);
+    let ids = ["Quiet", "Loud", "Master"].map(|name| {
+        named(&mixer, name)["channel_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    });
+    (second, ids)
+}
+
+fn gain_call(id: &str, gain_db: f64) -> (&'static str, Value) {
+    ("set_gain", json!({"channel_id":id,"gain_db":gain_db}))
+}
+
+fn bell_call(id: &str, frequency_hz: f64, gain_db: f64) -> (&'static str, Value) {
+    (
+        "edit_eq",
+        json!({"channel_id":id,"bands":[
+            {"band":0,"shape":"bell","frequency_hz":frequency_hz,"gain_db":gain_db,"q":1.0}
+        ]}),
+    )
+}
+
+fn track(cx: &mut TestAppContext, view: &Entity<FoilApp>, name: &str) -> ChannelId {
+    cx.update(|cx| {
+        let mut channels = view.read(cx).session.channels().iter();
+        channels
+            .find(|channel| channel.name() == name)
+            .unwrap()
+            .id()
+    })
+}
+
+fn check(channel: ChannelId, property: ChannelProperty) -> gpui_kit::SharedString {
+    music_id("music-check", MusicChangeKey::Channel(channel, property))
+}
+
+async fn wait_for_comparison(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    cx.wait_for(handle, ANALYSIS, |w, _| {
+        w.try_find("audition-listen")
+            .is_some_and(|listen| listen.disabled() != Some(true))
+    })
+    .await;
+}
+
+/// The peak of the first beats as they are heard.
+fn played_peak(cx: &mut TestAppContext, handle: AnyWindowHandle, output: &mut ManualOutput) -> f32 {
+    act(cx, handle, |w, cx| {
+        w.click("return", cx);
+        w.click("play", cx);
+    });
+    let mut samples = [0.; 2_048];
+    for _ in 0..16 {
+        while output.pump() {}
+        output.render(&mut samples, 2);
+    }
+    act(cx, handle, |w, cx| w.click("stop", cx));
+    samples
+        .iter()
+        .fold(0., |peak: f32, sample| peak.max(sample.abs()))
+}
+
+#[gpui_kit::test]
+async fn assistant_applies_only_the_chosen_part_of_a_mix_after_listening(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::start();
+    fixture.configure(dir.path(), cx);
+    let (handle, view, mut output) = open_mix(cx, dir.path()).await;
+    let (quiet, loud) = (track(cx, &view, "Quiet"), track(cx, &view, "Loud"));
+    let original = played_peak(cx, handle, &mut output);
+    let edits =
+        |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).session.history().past().len());
+    let before = edits(cx);
+
+    let (wire, [quiet_id, loud_id, _]) = agent_reads(&fixture, cx, handle, &view).await;
+    wire.reply(tool_reply(
+        "Loud covers Quiet at 1 kHz.",
+        [gain_call(&quiet_id, -2.), bell_call(&loud_id, 1_000., -12.)],
+    ));
+    wait_for_status(cx, handle, "Proposal ready for review").await;
+    wait_for_comparison(cx, handle).await;
+    let edit = |w: &Window, ix: usize| {
+        let line = w.find(("assistant-mix-edit", ix));
+        line.label().unwrap().to_owned()
+    };
+    act(cx, handle, |w, cx| {
+        assert_eq!(edit(w, 0), "Quiet · Gain 0.0 dB → −2.0 dB");
+        assert_eq!(edit(w, 1), "Loud · EQ · Bell 1 kHz, −12.0 dB, Q 1");
+        assert!(w.try_find("assistant-follow-up").is_none());
+        let gain = check(quiet, ChannelProperty::Value(Param::Gain(quiet)));
+        reveal(w, gain.clone(), cx);
+        w.click(gain, cx);
+    });
+    wait_for_comparison(cx, handle).await;
+    act(cx, handle, |w, _| {
+        assert_eq!(
+            w.find("assistant-checked-groups").label(),
+            Some("1 of 2 groups selected")
+        );
+        assert_eq!(edit(w, 0), "Quiet · Gain 0.0 dB → −2.0 dB");
+    });
+    assert_eq!(edits(cx), before);
+    hear_preview(cx, handle, &mut output);
+    act(cx, handle, |w, cx| w.click("assistant-apply", cx));
+    cx.update(|cx| {
+        let session = &view.read(cx).session;
+        let inserts = session.channel(loud).unwrap().inserts();
+        assert_eq!(inserts.len(), 1);
+        assert_eq!(session.device_name(inserts[0]), Some("EQ"));
+        assert_eq!(session.value(Param::Gain(quiet)), Some(0.));
+    });
+    assert_eq!(edits(cx), before + 1);
+    act(cx, handle, |w, _| {
+        assert_eq!(edit(w, 0), "Quiet · Gain 0.0 dB → −2.0 dB");
+        assert!(w.try_find(("assistant-mix-edit", 1_usize)).is_none());
+        assert!(w.try_find("assistant-needs-review").is_none());
+        assert_eq!(w.find("assistant-apply").disabled(), Some(true));
+    });
+    // Both play the same tone, and a quarter of Loud is left.
+    let applied = played_peak(cx, handle, &mut output);
+    let expected = (1. + 10_f32.powf(-12. / 20.)) / 2.;
+    assert!(
+        (applied / original - expected).abs() < 0.02,
+        "{applied} of {original}"
+    );
+
+    act(cx, handle, |w, cx| {
+        view.update(cx, |app, cx| app.execute(Command::Undo, w, cx));
+        let session = &view.read(cx).session;
+        assert!(session.channel(loud).unwrap().inserts().is_empty());
+    });
+    let undone = played_peak(cx, handle, &mut output);
+    assert!((undone / original - 1.).abs() < 0.02, "{undone}");
+}
+
+#[gpui_kit::test]
+async fn assistant_refuses_mixes_it_may_not_or_cannot_make(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::start();
+    fixture.configure(dir.path(), cx);
+    let (handle, view, _output) = open_mix(cx, dir.path()).await;
+    let revision = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).session.revision());
+    let before = revision(cx);
+    let settings = |cx: &mut TestAppContext| {
+        act(cx, handle, |w, cx| {
+            if w.try_find("assistant-target").is_none() {
+                reveal(w, "assistant-request-settings", cx);
+                w.click("assistant-request-settings", cx);
+            }
+        });
+    };
+    for mode in [
+        PermissionMode::Ask,
+        PermissionMode::Review,
+        PermissionMode::Plan,
+    ] {
+        settings(cx);
+        disclose(cx, handle, &view, mode as usize, "Turn Quiet down.");
+        send(cx, handle);
+        let wire = fixture.receive(cx, handle).await;
+        wire.reply(tool_reply("", [gain_call("0", -2.)]));
+        wait_for_status(cx, handle, "Request failed").await;
+        assert!(fixture.requests.is_empty());
+    }
+    for calls in [
+        vec![gain_call("0", -2.), ("read_mixer", json!({}))],
+        vec![gain_call("0", -2.), gain_call("9", -2.)],
+        vec![gain_call("0", -2.), gain_call("1", 6.5)],
+        vec![gain_call("0", -2.), bell_call("1", 9., -3.)],
+    ] {
+        settings(cx);
+        disclose(cx, handle, &view, AGENT, "Turn Quiet down.");
+        send(cx, handle);
+        fixture
+            .receive(cx, handle)
+            .await
+            .reply(tool_reply("", calls));
+        wait_for_status(cx, handle, "Request failed").await;
+        act(cx, handle, |w, _| {
+            let notice = w.find("assistant-notice");
+            let notice = notice.label().unwrap();
+            assert!(
+                notice.starts_with("The proposal did not pass validation."),
+                "{notice}"
+            );
+            assert!(w.try_find("assistant-apply").is_none());
+        });
+    }
+    assert!(fixture.requests.is_empty());
+    assert_eq!(revision(cx), before);
+}
+
+#[gpui_kit::test]
+async fn assistant_recompares_a_mix_after_an_edit_and_keeps_it_on_a_branch(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::start();
+    fixture.configure(dir.path(), cx);
+    let (handle, view, mut output) = open_mix(cx, dir.path()).await;
+    let (quiet, loud) = (track(cx, &view, "Quiet"), track(cx, &view, "Loud"));
+    let (wire, [_, loud_id, _]) = agent_reads(&fixture, cx, handle, &view).await;
+    act(cx, handle, |w, cx| {
+        view.update(cx, |app, cx| {
+            app.execute(Command::Set(Param::Pan(quiet), 10.), w, cx)
+        });
+    });
+    wire.reply(tool_reply(
+        "Loud covers Quiet.",
+        [bell_call(&loud_id, 1_000., -6.)],
+    ));
+    cx.wait_for(handle, SHORT, |w, _| {
+        w.try_find("assistant-needs-review").is_some()
+    })
+    .await;
+    act(cx, handle, |w, cx| w.click("assistant-recompare", cx));
+    wait_for_comparison(cx, handle).await;
+    act(cx, handle, |w, _| {
+        assert!(w.try_find("assistant-needs-review").is_none());
+    });
+    hear_preview(cx, handle, &mut output);
+    act(cx, handle, |w, cx| {
+        assert_ne!(w.find("assistant-apply").disabled(), Some(true));
+        w.click("assistant-keep", cx);
+        w.click("assistant-branch-name", cx);
+        w.input("Softer Loud", cx);
+        w.click("assistant-keep-confirm", cx);
+    });
+    cx.wait_for(handle, SHORT, |w, _| {
+        w.try_find("assistant-notice").is_some_and(|notice| {
+            notice.label() == Some("Selected changes saved on a separate branch")
+        })
+    })
+    .await;
+    cx.update(|cx| {
+        let session = &view.read(cx).session;
+        assert!(session.channel(loud).unwrap().inserts().is_empty());
+        let mut branches = session.versions().branches();
+        let kept = branches
+            .find(|branch| branch.name() == "Softer Loud")
+            .unwrap();
+        let kept = kept.working().unwrap().open();
+        assert_eq!(kept.channel(loud).unwrap().inserts().len(), 1);
+    });
+}
+
+#[gpui_kit::test]
+async fn assistant_runs_a_plan_for_the_mix_only_after_a_new_confirmation(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::start();
+    fixture.configure(dir.path(), cx);
+    let (handle, view, _output) = open_mix(cx, dir.path()).await;
+    disclose(
+        cx,
+        handle,
+        &view,
+        PermissionMode::Plan as usize,
+        "How would you bring Quiet forward?",
+    );
+    send(cx, handle);
+    fixture.receive(cx, handle).await.reply(tool_reply(
+        "",
+        [("submit_plan", json!({"steps":["Turn Loud down by 6 dB"]}))],
+    ));
+    wait_for_status(cx, handle, "Ready").await;
+    act(cx, handle, |w, cx| {
+        reveal(w, "assistant-run-plan", cx);
+        w.click("assistant-run-plan", cx);
+    });
+    act(cx, handle, |w, cx| {
+        assert!(w.try_find("assistant-disclosure").is_none());
+        w.click("assistant-confirm-scope", cx);
+    });
+    cx.run_until_parked();
+    assert!(fixture.requests.is_empty());
+    act(cx, handle, |w, cx| {
+        let disclosure = view.read(cx).assistant.coordinator.disclosure().unwrap();
+        assert_eq!(disclosure.mode, PermissionMode::Agent);
+        assert_eq!(
+            w.find("assistant-disclosure-scope").label(),
+            Some("Whole mix · Pulses [0, 15360) · 4/4 · 120 BPM")
+        );
+    });
 }

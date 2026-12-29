@@ -194,7 +194,7 @@ impl McpCall {
 }
 
 /// A validated request. IDs, ranges and permissions still have to be checked against the song.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum McpRequest {
     Summary,
     ReadMidi(ReadMidi),

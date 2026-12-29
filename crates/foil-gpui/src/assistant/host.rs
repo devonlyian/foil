@@ -337,7 +337,10 @@ impl Prepared {
         let cancelled = || cancel.is_cancelled() || Instant::now() >= deadline;
         if reply.kind == tools::ReplyKind::Proposal {
             return Self {
-                proposal: Some(base.propose(&reply.calls, tempo)),
+                proposal: Some(match mix {
+                    Some(_) => base.propose_mix(&reply.calls),
+                    None => base.propose(&reply.calls, tempo),
+                }),
                 ..Self::default()
             };
         }

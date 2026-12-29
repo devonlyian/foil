@@ -203,7 +203,7 @@ fn suffix(param: Param) -> &'static str {
     }
 }
 
-fn readout_text(param: Param, value: f32, units: bool) -> String {
+pub(crate) fn readout_text(param: Param, value: f32, units: bool) -> String {
     match param {
         Param::Pan(_) | Param::SendPan(..) => {
             let rounded = value.round();

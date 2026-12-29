@@ -106,7 +106,11 @@ impl Resolved {
             (Target::Tracks(_), PermissionMode::Agent) => {
                 &[ProposalOperation::AddClip, ProposalOperation::EditEvents]
             }
-            _ => &[],
+            (Target::Mix, PermissionMode::Agent) => &[
+                ProposalOperation::SetLevel,
+                ProposalOperation::EditEqualizer,
+            ],
+            (Target::Unset, PermissionMode::Agent) => &[],
         };
         let mut scope = EditScope::new(request, allowed.iter().copied()).with_locks(
             self.locked_tracks.iter().copied(),
@@ -236,7 +240,7 @@ impl ScopeForm {
                 ExportRange::Song { .. } => 0..at(session.end_time())?,
                 ExportRange::Span(time) => at(time.start)?..at(time.end)?,
             };
-            if pulses.is_empty() || mode == PermissionMode::Agent {
+            if pulses.is_empty() {
                 return Err(invalid());
             }
             return Ok(Resolved {

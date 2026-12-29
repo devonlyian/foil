@@ -4,7 +4,19 @@ use foil_ai::{
     tools::{PermissionMode, ToolName},
 };
 
-use super::{Locale, Message, catalog, sentence};
+use foil_project::{
+    review::proposal::MixEdit,
+    session::{
+        Channel, ChannelId, Param,
+        effects::{
+            BuiltInEffect,
+            eq::{self, EqBand},
+        },
+    },
+};
+
+use super::{Locale, Message, adjustment, catalog, sentence};
+use crate::adjustment::readout_text;
 
 catalog! { "assistant":
     pub const STOP = "Stop", "중지";
@@ -84,8 +96,11 @@ catalog! { "assistant":
         "Set a valid track, nonempty range, and request before sending.",
         "보내기 전에 유효한 트랙과 비어 있지 않은 범위 및 요청을 지정하세요.";
     pub const INVALID_PROPOSAL =
-        "The proposal did not pass MIDI validation. The working copy was not changed.",
-        "제안이 MIDI 검증을 통과하지 못했습니다. 작업본은 변경되지 않았습니다.";
+        "The proposal did not pass validation. The working copy was not changed.",
+        "제안이 검증을 통과하지 못했습니다. 작업본은 변경되지 않았습니다.";
+    pub const WHOLE_SONG =
+        "Gain, pan and EQ apply to the whole song.",
+        "게인, 팬, EQ는 곡 전체에 적용됩니다.";
     const READ_FAILED =
         "Could not read what the model asked for.",
         "모델이 요청한 정보를 읽지 못했습니다.";
@@ -107,6 +122,9 @@ catalog! { "assistant":
     const TOOL_CREATE_INSTRUMENT_CLIP = "Propose new piano and clip", "새 피아노와 클립 제안";
     const TOOL_ADD_MIDI_CLIP = "Propose MIDI clip", "MIDI 클립 제안";
     const TOOL_EDIT_MIDI = "Propose MIDI event changes", "MIDI 이벤트 변경 제안";
+    const TOOL_SET_GAIN = "Propose gain", "게인 제안";
+    const TOOL_SET_PAN = "Propose pan", "팬 제안";
+    const TOOL_EDIT_EQ = "Propose EQ", "EQ 제안";
     const TOOL_ASK_CLARIFICATION = "Ask for clarification", "추가 설명 요청";
     const TOOL_SUBMIT_PLAN = "Present a plan", "계획 제시";
     const PHASE_REASONING = "Reasoning", "추론 중";
@@ -145,8 +163,8 @@ catalog! { "assistant":
 
 // Sent to the model, so a pack must not change it.
 pub const RUN_PLAN_PROMPT: Message = Message::new(
-    "Use the approved scope to turn the preceding plan into a MIDI proposal.",
-    "승인된 범위에서 앞의 계획을 MIDI 제안으로 만들어 주세요.",
+    "Use the approved scope to turn the preceding plan into a proposal.",
+    "승인된 범위에서 앞의 계획을 제안으로 만들어 주세요.",
 );
 const COST_UNDETERMINED: Message = Message::new(
     "This connection has no verified cost bound. No call was sent under the USD limit.",
@@ -201,8 +219,8 @@ pub fn permissions(value: PermissionMode) -> Message {
             "읽기 전용 · 계획 실행에는 별도 승인 필요",
         ),
         PermissionMode::Agent => Message::new(
-            "Isolated MIDI proposals only · You decide what to apply",
-            "격리된 MIDI 제안만 생성 · 적용할 변경은 직접 선택",
+            "Isolated proposals only · You decide what to apply",
+            "격리된 제안만 생성 · 적용할 변경은 직접 선택",
         ),
     }
 }
@@ -260,9 +278,72 @@ pub fn tool(value: ToolName) -> Message {
         ToolName::CreateInstrumentClip => TOOL_CREATE_INSTRUMENT_CLIP,
         ToolName::AddMidiClip => TOOL_ADD_MIDI_CLIP,
         ToolName::EditMidi => TOOL_EDIT_MIDI,
+        ToolName::SetGain => TOOL_SET_GAIN,
+        ToolName::SetPan => TOOL_SET_PAN,
+        ToolName::EditEq => TOOL_EDIT_EQ,
         ToolName::AskClarification => TOOL_ASK_CLARIFICATION,
         ToolName::SubmitPlan => TOOL_SUBMIT_PLAN,
     }
+}
+
+/// One value that a proposal changes in the mix, as `Vocal · Gain 0.0 dB → −2.0 dB`.
+pub fn mix_edit(locale: Locale, channels: &[Channel], edit: &MixEdit) -> String {
+    let name = |id| match id {
+        ChannelId::Master => super::mixer::MASTER.in_locale(locale),
+        _ => channels
+            .iter()
+            .find(|channel| channel.id() == id)
+            .map_or("", Channel::name),
+    };
+    match *edit {
+        MixEdit::Level {
+            param,
+            before,
+            after,
+        } => {
+            let (channel, control) = match param {
+                Param::Gain(channel) => (name(channel), adjustment::GAIN),
+                Param::Pan(channel) => (name(channel), adjustment::PAN),
+                _ => unreachable!("a proposal sets only gains and pans"),
+            };
+            let [before, after] = [before, after].map(|value| readout_text(param, value, true));
+            let control = adjustment::parameter(channel, control.in_locale(locale));
+            format!("{control} {before} → {after}")
+        }
+        MixEdit::EqBand {
+            channel,
+            before,
+            after,
+            ..
+        } => {
+            let device = adjustment::parameter(name(channel), BuiltInEffect::Equalizer.name());
+            let after = eq_band(locale, &after);
+            before.map_or_else(
+                || format!("{device} · {after}"),
+                |before| format!("{device} · {} → {after}", eq_band(locale, &before)),
+            )
+        }
+    }
+}
+
+/// A band as `Bell 3.2 kHz, −2.5 dB, Q 1`.
+fn eq_band(locale: Locale, band: &EqBand) -> String {
+    let value = |item, value| {
+        eq::band_parameter(0, item)
+            .map(|parameter| adjustment::effect_value(parameter, value, true))
+            .unwrap_or_default()
+    };
+    let shape = super::effects::SHAPES[band.shape.value() as usize].in_locale(locale);
+    let gain = if band.shape.has_gain() {
+        format!(", {}", value(eq::GAIN, band.gain_db))
+    } else {
+        String::new()
+    };
+    format!(
+        "{shape} {}{gain}, Q {}",
+        value(eq::FREQUENCY, band.frequency_hz),
+        value(eq::Q, band.q)
+    )
 }
 
 pub fn cost(locale: Locale, charge: Charge) -> String {

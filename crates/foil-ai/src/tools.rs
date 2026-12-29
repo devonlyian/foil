@@ -3,6 +3,7 @@
 
 use std::{collections::HashSet, fmt, marker::PhantomData, ops::Range};
 
+use foil_project::session::effects::eq::{self, EqShape};
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -64,12 +65,15 @@ pub enum ToolName {
     CreateInstrumentClip,
     AddMidiClip,
     EditMidi,
+    SetGain,
+    SetPan,
+    EditEq,
     AskClarification,
     SubmitPlan,
 }
 
 impl ToolName {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 13] = [
         Self::SessionSummary,
         Self::ReadMidi,
         Self::MeasureRange,
@@ -78,6 +82,9 @@ impl ToolName {
         Self::CreateInstrumentClip,
         Self::AddMidiClip,
         Self::EditMidi,
+        Self::SetGain,
+        Self::SetPan,
+        Self::EditEq,
         Self::AskClarification,
         Self::SubmitPlan,
     ];
@@ -92,6 +99,9 @@ impl ToolName {
             Self::CreateInstrumentClip => "create_instrument_clip",
             Self::AddMidiClip => "add_midi_clip",
             Self::EditMidi => "edit_midi",
+            Self::SetGain => "set_gain",
+            Self::SetPan => "set_pan",
+            Self::EditEq => "edit_eq",
             Self::AskClarification => "ask_clarification",
             Self::SubmitPlan => "submit_plan",
         }
@@ -104,7 +114,12 @@ impl ToolName {
             | Self::MeasureRange
             | Self::ReadMixer
             | Self::AnalyzeMix => ReplyKind::Read,
-            Self::CreateInstrumentClip | Self::AddMidiClip | Self::EditMidi => ReplyKind::Proposal,
+            Self::CreateInstrumentClip
+            | Self::AddMidiClip
+            | Self::EditMidi
+            | Self::SetGain
+            | Self::SetPan
+            | Self::EditEq => ReplyKind::Proposal,
             Self::AskClarification => ReplyKind::Clarify,
             Self::SubmitPlan => ReplyKind::Plan,
         }
@@ -113,7 +128,9 @@ impl ToolName {
     const fn allowed_in(self, subject: Subject, mode: PermissionMode) -> bool {
         let offered = match self {
             Self::AskClarification | Self::SubmitPlan => true,
-            Self::ReadMixer | Self::AnalyzeMix => matches!(subject, Subject::Mix),
+            Self::ReadMixer | Self::AnalyzeMix | Self::SetGain | Self::SetPan | Self::EditEq => {
+                matches!(subject, Subject::Mix)
+            }
             _ => matches!(subject, Subject::Midi),
         };
         offered
@@ -157,6 +174,15 @@ impl ToolName {
             Self::EditMidi => (
                 "Propose one patch to an approved clip. Provide every field for each updated event.",
                 schema::<EditMidi>(),
+            ),
+            Self::SetGain => (
+                "Propose a new fader gain for one channel.",
+                schema::<SetGain>(),
+            ),
+            Self::SetPan => ("Propose a new pan for one channel.", schema::<SetPan>()),
+            Self::EditEq => (
+                "Propose EQ bands for one channel. Provide every field of each band.",
+                schema::<EditEq>(),
             ),
             Self::AskClarification => (
                 "Ask the user a question when the task or its scope is unclear. This ends the turn.",
@@ -272,14 +298,14 @@ impl<'de> Deserialize<'de> for ToolId {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ToolReply {
     pub kind: ReplyKind,
     pub text: String,
     pub calls: Vec<ToolCall>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ToolCall {
     SessionSummary,
     ReadMidi(ReadMidi),
@@ -289,6 +315,9 @@ pub enum ToolCall {
     CreateInstrumentClip(CreateInstrumentClip),
     AddMidiClip(AddMidiClip),
     EditMidi(EditMidi),
+    SetGain(SetGain),
+    SetPan(SetPan),
+    EditEq(EditEq),
 }
 
 impl ToolCall {
@@ -302,6 +331,9 @@ impl ToolCall {
             Self::CreateInstrumentClip(_) => ToolName::CreateInstrumentClip,
             Self::AddMidiClip(_) => ToolName::AddMidiClip,
             Self::EditMidi(_) => ToolName::EditMidi,
+            Self::SetGain(_) => ToolName::SetGain,
+            Self::SetPan(_) => ToolName::SetPan,
+            Self::EditEq(_) => ToolName::EditEq,
         }
     }
 }
@@ -467,6 +499,40 @@ impl CcUpdate {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetGain {
+    pub channel_id: ToolId,
+    pub gain_db: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetPan {
+    pub channel_id: ToolId,
+    pub pan: i8,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EditEq {
+    pub channel_id: ToolId,
+    #[serde(deserialize_with = "object_list")]
+    pub bands: Vec<EqBandInput>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EqBandInput {
+    /// Counted from 1. Zero adds a band.
+    pub band: u8,
+    #[schemars(with = "String")]
+    pub shape: EqShape,
+    pub frequency_hz: f32,
+    pub gain_db: f32,
+    pub q: f32,
+}
+
 /// Diagnostics deliberately omit raw model text and tool arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ToolError {
@@ -540,6 +606,9 @@ pub fn parse_reply(
             }
             ToolName::AddMidiClip => ToolCall::AddMidiClip(arguments(name, args)?),
             ToolName::EditMidi => ToolCall::EditMidi(arguments(name, args)?),
+            ToolName::SetGain => ToolCall::SetGain(arguments(name, args)?),
+            ToolName::SetPan => ToolCall::SetPan(arguments(name, args)?),
+            ToolName::EditEq => ToolCall::EditEq(arguments(name, args)?),
             ToolName::AskClarification => {
                 let args: Clarification = arguments(name, args)?;
                 if args.question.trim().is_empty() {
@@ -637,6 +706,9 @@ struct BatchChecks {
     edited_clips: HashSet<ToolId>,
     edited_events: HashSet<ToolId>,
     changed_events: usize,
+    gains: HashSet<ToolId>,
+    pans: HashSet<ToolId>,
+    equalizers: HashSet<ToolId>,
 }
 
 impl BatchChecks {
@@ -671,7 +743,29 @@ impl BatchChecks {
                 Ok(())
             }
             ToolCall::EditMidi(args) => self.check_patch(args),
+            ToolCall::SetGain(args) => unique(self.gains.insert(args.channel_id)),
+            ToolCall::SetPan(args) => unique(self.pans.insert(args.channel_id)),
+            ToolCall::EditEq(args) => self.check_equalizer(args),
         }
+    }
+
+    /// The project checks the values of the bands.
+    fn check_equalizer(&mut self, args: &EditEq) -> Result<(), ToolError> {
+        unique(self.equalizers.insert(args.channel_id))?;
+        if args.bands.is_empty()
+            || args.bands.len() > eq::BANDS
+            || args
+                .bands
+                .iter()
+                .any(|edit| usize::from(edit.band) > eq::BANDS)
+        {
+            return Err(ToolError::InvalidRange);
+        }
+        let mut named = HashSet::new();
+        for edit in args.bands.iter().filter(|edit| edit.band != 0) {
+            unique(named.insert(edit.band))?;
+        }
+        Ok(())
     }
 
     fn check_clip(
@@ -833,6 +927,17 @@ Read tools (only the approved mix and range):
 - read_mixer {} — every channel: name, kind, output, gain, pan, sends, effects and Foil EQ bands. Start here.
 - analyze_mix {"start_pulse":0,"end_pulse":3840} — loudness, peaks, stereo, energy by octave and masking of
   every channel that is heard. Use the whole approved range unless only a part of it matters.
+
+Write tools (Agent only, in one turn after reading):
+- set_gain {"channel_id":"0","gain_db":-2.0} — the channel's new fader gain, −48 to +6 dB.
+- set_pan {"channel_id":"0","pan":-20} — the new pan, −100 (left) to 100 (right).
+- edit_eq {"channel_id":"1","bands":[{"band":0,"shape":"bell","frequency_hz":3200,"gain_db":-2.5,"q":1.0}]} —
+  use band 0 to add a band, or a number from read_mixer to replace that band's shape, frequency, gain and Q.
+Values are absolute, not relative. Shapes are bell, low_shelf, high_shelf, low_cut, high_cut, notch, band_pass
+and tilt; the cuts, notch and band_pass ignore gain_db, so send 0. New cuts are 12 dB per octave. Frequency is
+10–30000 Hz, EQ gain −30 to +30 dB, Q 0.025–40. A channel without a Foil EQ gets one. A value whose automation
+is on (see automated) cannot be set. Call each tool at most once per channel. Propose the fewest changes that
+answer the request, and say why in the text of the same reply.
 
 channel_id is an unsigned decimal string copied from read_mixer, never a JSON number. A channel that
 analyze_mix leaves out is muted or silenced by a solo. Levels are measured after the channel's effects,

@@ -17,6 +17,7 @@ use crate::{
         add_piano, add_unavailable_instrument, assert_audio, import, on_half_a_worker_stack, time,
         write_wav,
     },
+    reference::tests::{tone, write as write_reference},
 };
 
 const RATE: u32 = 48_000;
@@ -760,4 +761,107 @@ fn audition_refuses_monitoring_midi_recording_and_pending_output_rate_change() {
     assert!(
         matches!(engine.start_recording(record()), Err(AudioError::Plan(message)) if message.contains("comparison"))
     );
+}
+
+fn against(
+    song: &Session,
+    range: Range<u64>,
+    reference: &Path,
+    start: u64,
+) -> Result<AuditionPair, AuditionError> {
+    let reference = Arc::new(ReferenceAudio::open(reference, || false)?);
+    AuditionJob::against_reference(
+        song,
+        time(range.start)..time(range.end),
+        reference,
+        time(start),
+        RATE,
+    )?
+    .render(&mut AuditionCache::default(), || false, |_, _| {})
+}
+
+#[test]
+fn a_louder_reference_is_turned_down_to_the_song() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    let song = dir.path().join("song.wav");
+    write_reference(&song, RATE, 2, tone(RATE, 8, -43.));
+    import(
+        &mut session,
+        vec![crate::probe_wav(&song).unwrap()],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    for rate_hz in [48_000, 44_100] {
+        let path = dir.path().join(format!("{rate_hz}.wav"));
+        write_reference(&path, rate_hz, 2, tone(rate_hz, 8, -23.));
+        let pair = against(&session, 0..8 * u64::from(RATE), &path, 0).unwrap();
+        let report = pair.report();
+        let lufs = |side: LoudnessMeasurement| side.integrated_lufs().unwrap();
+        assert!((lufs(report.original[1]) - lufs(report.original[0]) - 20.).abs() < 0.1);
+        assert!(report.matched);
+        assert!((lufs(report.adjusted[1]) - lufs(report.adjusted[0])).abs() <= 0.5);
+        assert_eq!(report.gains[0], 1.);
+        assert_eq!(pair.frame_count(), 8 * u64::from(RATE));
+    }
+}
+
+#[test]
+fn a_reference_plays_from_its_start_and_ends_the_comparison() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = wav(&dir.path().join("song.wav"), 9_600, |_| [8192; 2]);
+    let path = dir.path().join("reference.wav");
+    write_reference(&path, RATE, 1, (0..3_000).map(|frame| frame as f32 / 8192.));
+    let pair = against(&song, 100..4_900, &path, 500).unwrap();
+    // Too short to measure, so both sides keep their level.
+    assert_eq!(pair.report().gains, [1.; 2]);
+    assert_eq!(pair.frame_count(), 2_500);
+    let (mut engine, mut output) = AudioEngine::with_manual_output(RATE).unwrap();
+    engine.start_audition(pair, false).unwrap();
+    pump(&mut output);
+    assert_eq!(sample(&mut output), [0.25; 2]);
+    engine.select_audition(AuditionSide::B);
+    let mut pcm = [[0.; 2]; 2_499];
+    output.render(pcm.as_flattened_mut(), 2);
+    for (index, frame) in pcm.iter().enumerate().skip(240) {
+        assert_audio(&[*frame], &[[(501 + index) as f32 / 8192.; 2]]);
+    }
+    assert_eq!(engine.poll().audition.unwrap().state, AuditionState::Ended);
+}
+
+#[test]
+fn a_reference_comparison_needs_clips_and_sound_left_in_the_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = wav(&dir.path().join("song.wav"), 9_600, |_| [8192; 2]);
+    let path = dir.path().join("reference.wav");
+    write_reference(&path, RATE, 1, [0.5; 3_000]);
+    assert!(matches!(
+        against(&song, 0..4_800, &path, 3_000),
+        Err(AuditionError::EmptyRange)
+    ));
+    assert!(matches!(
+        against(&song, 9_600..14_400, &path, 0),
+        Err(AuditionError::Empty)
+    ));
+    let reference = Arc::new(ReferenceAudio::open(&path, || false).unwrap());
+    let job = |reference: &Arc<ReferenceAudio>| {
+        AuditionJob::against_reference(
+            &song,
+            time(0)..time(4_800),
+            Arc::clone(reference),
+            Time::ZERO,
+            RATE,
+        )
+        .unwrap()
+    };
+    let mut cache = AuditionCache::default();
+    assert!(matches!(
+        job(&reference).render(&mut cache, || true, |_, _| {}),
+        Err(AuditionError::Cancelled)
+    ));
+    write_reference(&path, RATE, 1, [0.5; 2_000]);
+    assert!(matches!(
+        job(&reference).render(&mut cache, || false, |_, _| {}),
+        Err(AuditionError::Reference(ReferenceAudioError::Changed(_)))
+    ));
 }

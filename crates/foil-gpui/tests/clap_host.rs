@@ -15,7 +15,7 @@ static ALLOCATOR: foil_audio::CallbackAllocator = foil_audio::CallbackAllocator;
 
 use foil_audio::{
     AudioEngine, BufferChoice, EffectFailureKind, EffectSlotState, EngineStatus, ExportDepth,
-    ExportError, ExportJob, ExportRange, ExportSettings, ManualOutput, MidiMessage,
+    ExportError, ExportJob, ExportRange, ExportSettings, ManualOutput, MidiMessage, PrintJob,
     plugin::{self, ChainConfig, ChainWorker, Error, InstrumentEvent, ParameterEvent, UnitSpec},
 };
 use foil_dsp::wav::{SampleFormat, WavReader, WavSpec, WavWriter};
@@ -27,7 +27,8 @@ use foil_project::{
         },
         editing::{ClipEdit, Operation},
         effects::BuiltInEffect,
-        midi::{MidiClipInput, MidiEdit, NoteInput},
+        midi::{MidiClipInput, MidiEdit, MidiOp, NoteInput},
+        print::{PrintEdit, PrintKind, PrintPlan, Tail},
         routing::{ParameterValues, PluginKey, PluginState, RoutingEdit, RoutingOp},
     },
     time::Time,
@@ -893,6 +894,93 @@ fn a_curve_follows_the_song_live_and_in_an_export() {
             "{frame}: {live:?} {offline:?}"
         );
     }
+}
+
+fn print(session: &mut Session, plan: PrintPlan, folder: &Path) {
+    let job = PrintJob::prepare(plan).unwrap();
+    let mut printed = job
+        .run(&folder.join("renders"), None, || false, |_| {})
+        .unwrap();
+    let edit = printed.take_edit().unwrap();
+    session.execute(Edit::Print(Box::new(edit))).unwrap();
+    printed.commit();
+}
+
+fn assert_close(sound: &[[f32; 2]], expected: &[[f32; 2]]) {
+    assert_eq!(sound.len(), expected.len());
+    for (frame, (sound, expected)) in sound.iter().zip(expected).enumerate() {
+        let error = (sound[0] - expected[0])
+            .abs()
+            .max((sound[1] - expected[1]).abs());
+        assert!(error < 1e-5, "frame {frame}: {sound:?} / {expected:?}");
+    }
+}
+
+#[test]
+fn print_clap_freezes_without_the_plugins_and_brings_them_back_after_reopening() {
+    setup();
+    let folder = tempfile::tempdir().unwrap();
+    let input = signal(24_000);
+    let side = vec![[0.125, -0.25]; input.len()];
+    let (mut session, track, source) = keyed_tracks(folder.path(), &input, &side);
+    let gain = PluginState::new(key(GAIN, "1.2.3"), "Gain", gain_state(0.5, 480.));
+    insert(&mut session, track, gain);
+    insert(&mut session, track, sidechain_unit());
+    connect(&mut session, track, source);
+    let param = parameter(&session, track, 0, GAIN_VALUE);
+    draw(&mut session, param, &[(0, 0.), (480, 0.5)]);
+    let part = |start, pitch| {
+        let note = NoteInput::new(0, pitch, 60, 240, 100);
+        MidiClipInput::new("Tone", start, 480, vec![note], vec![])
+    };
+    let tone = PluginState::new(key(TONE, "1.2.3"), "Tone", Arc::from([]));
+    let tone = MidiEdit::new_plugin_track(&session, tone, part(0, 69));
+    session.execute(Edit::Midi(tone)).unwrap();
+    let keys = session.clips().last().unwrap().channel();
+    let clip = part(480, 72);
+    let more = MidiEdit::new(&session, vec![MidiOp::AddClip { track: keys, clip }]);
+    session.execute(Edit::Midi(more)).unwrap();
+    let mix = |session: &Session| export(session, &folder.path().join("mix.wav"));
+    let original = session.song_snapshot();
+    let expected = mix(&session);
+
+    let plan = |session: &Session, tracks: &[ChannelId]| {
+        PrintPlan::tracks(session, PrintKind::Freeze, tracks, RATE, Tail::Off).unwrap()
+    };
+    let both = plan(&session, &[track, keys]);
+    print(&mut session, both, folder.path());
+    assert_close(&mix(&session), &expected);
+    let (live, status) = play_live(&session, expected.len());
+    assert_close(&live, &expected);
+    assert_eq!(status.effect_slots.len(), 0, "no plug-in runs");
+    assert_eq!(status.effects_latency_frames, 0);
+
+    let file = session.to_project_file().unwrap();
+    let sources = session.media_sources().iter();
+    let sources = sources.map(|media| Some(media.fingerprint().clone()));
+    let mut session = Session::from_project_file(file, None, sources.collect()).unwrap();
+    let thaw = PrintEdit::unfreeze(&session, &[track, keys]).unwrap();
+    session.execute(Edit::Print(Box::new(thaw))).unwrap();
+    assert_eq!(
+        foil_project::review::music::compare(&original, &session.song_snapshot()),
+        [],
+        "the same devices, states and curves"
+    );
+    assert_eq!(mix(&session), expected);
+    let (live, status) = play_live(&session, expected.len());
+    assert_close(&live, &expected);
+    assert_eq!(status.effect_slots.len(), 3);
+
+    // One part of the instrument from a file, the other still played by the plug-in.
+    let clips = session.clips().iter();
+    let first = clips
+        .map(|clip| clip.as_ref())
+        .find(|clip| clip.channel() == keys);
+    let first = first.unwrap().id();
+    let one = PrintPlan::selection(&session, &[first], RATE).unwrap();
+    print(&mut session, one, folder.path());
+    assert!(session.clip(first).unwrap().muted());
+    assert_close(&mix(&session), &expected);
 }
 
 /// Appends an external gain with this delay, the built-in EQ and a second external gain, and

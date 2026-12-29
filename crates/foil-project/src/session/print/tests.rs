@@ -1048,3 +1048,192 @@ fn recording_over_a_muted_print_source_keeps_what_plays() {
             .any(|clip| clip.muted())
     );
 }
+
+fn bounce(session: &Session, clips: &[ClipId]) -> Result<Command, EditError> {
+    let plan = PrintPlan::selection(session, clips, RATE)?;
+    let files = files(&plan);
+    Ok(Command::Print(Box::new(plan.complete(files)?)))
+}
+
+/// One track with a one-second clip at each of `starts`.
+fn row(starts: &[u64]) -> (Session, ChannelId, Vec<ClipId>) {
+    let mut session = Session::empty();
+    let mut target = NEW_TRACK;
+    for (index, &start) in starts.iter().enumerate() {
+        let wav = source(&format!("{index}.wav"), RATE, u64::from(RATE));
+        add(&mut session, vec![wav], at(start), target);
+        let track = session.channels()[0].id();
+        target = Placement::Sequence {
+            target: Some(track),
+        };
+    }
+    let track = session.channels()[0].id();
+    let ids = on(&session, track);
+    (session, track, ids)
+}
+
+#[test]
+fn a_selection_prints_one_clip_in_place_of_the_chosen_ones() {
+    let (mut session, track, ids) = row(&[0, 2, 5]);
+    session
+        .execute(Command::Set(Param::Gain(track), -6.))
+        .unwrap();
+    insert(&mut session, track, BuiltInEffect::Compressor);
+    let before = session.song_snapshot();
+    let plan = PrintPlan::selection(&session, &[ids[1], ids[0]], RATE).unwrap();
+    let [part] = plan.parts() else {
+        panic!("{:?}", plan.parts())
+    };
+    assert_eq!(part.point(), PrintPoint::Events);
+    assert_eq!((part.span(), part.channels()), (at(0)..at(3), 2));
+    assert_eq!(part.clips(), [ids[0], ids[1]]);
+
+    session
+        .execute(bounce(&session, &ids[..2]).unwrap())
+        .unwrap();
+    let clips = on(&session, track);
+    assert_eq!(clips.len(), 2);
+    assert_eq!(clips[0], ids[2]);
+    let print = session.clip(clips[1]).unwrap();
+    assert_eq!(print.time_range(), Some(at(0)..at(3)));
+    assert_eq!(session.value(Param::Gain(track)), Some(-6.));
+    assert_eq!(session.channel(track).unwrap().inserts().len(), 1);
+    assert_eq!(session.value(Param::ClipGain(ids[0])), None);
+    session.execute(Command::Undo).unwrap();
+    assert_same(&before, &session);
+
+    // A clip in between would be lost.
+    assert!(matches!(
+        bounce(&session, &[ids[0], ids[2]]),
+        Err(EditError::SplitPrintSelection(id)) if id == track
+    ));
+    for clips in [vec![], vec![ids[0], ids[0]], vec![ClipId::Project(99)]] {
+        assert!(bounce(&session, &clips).is_err());
+    }
+    assert!(matches!(
+        PrintPlan::tracks(
+            &session,
+            PrintKind::BounceSelection,
+            &[track],
+            RATE,
+            Tail::Off
+        ),
+        Err(EditError::Invalid)
+    ));
+}
+
+#[test]
+fn a_selection_print_needs_both_sides_of_a_crossfade_and_keeps_the_takes() {
+    let (mut session, [audio, _]) = band();
+    let fade = session.crossfades()[0];
+    let takes = session.takes().to_vec();
+    let clips = on(&session, audio);
+    assert!(matches!(
+        bounce(&session, &[fade.left]),
+        Err(EditError::SplitPrintSelection(id)) if id == audio
+    ));
+    session.execute(bounce(&session, &clips).unwrap()).unwrap();
+    assert_eq!(session.crossfades(), []);
+    assert_eq!(on(&session, audio).len(), 1);
+    assert_eq!(session.takes(), takes);
+
+    // Printing the audio of a frozen track counts as an edit of it.
+    freeze(&mut session, &[audio]);
+    let print = on(&session, audio);
+    session.execute(bounce(&session, &print).unwrap()).unwrap();
+    assert!(session.is_frozen(audio) && session.keeps_frozen_edits(audio));
+}
+
+#[test]
+fn chosen_parts_print_onto_one_track_and_fall_silent() {
+    let (mut session, [audio, keys]) = band();
+    let parts = on(&session, keys);
+    session
+        .execute(Command::Set(Param::Gain(keys), -6.))
+        .unwrap();
+    session
+        .execute(Command::Set(Param::Pan(keys), 30.))
+        .unwrap();
+    let before = session.song_snapshot();
+    let mut chosen = on(&session, audio);
+    chosen.extend([parts[2], parts[0]]);
+    let plan = PrintPlan::selection(&session, &chosen, RATE).unwrap();
+    let points: Vec<_> = plan.parts().iter().map(PrintPart::point).collect();
+    assert_eq!(
+        points,
+        [PrintPoint::Events, PrintPoint::Fader, PrintPoint::Fader]
+    );
+    session.execute(bounce(&session, &chosen).unwrap()).unwrap();
+    let ids = session.channels().iter().map(Channel::id);
+    let ids: Vec<_> = ids.filter(|id| id.is_source()).collect();
+    assert_eq!(ids.len(), 3);
+    let copy = ids[2];
+    assert_eq!(ids[..2], [audio, keys]);
+    let clips = on(&session, copy);
+    assert_eq!(clips.len(), 2);
+    for (print, part) in clips.iter().zip([parts[0], parts[2]]) {
+        let [print, part] = [*print, part].map(|id| session.clip(id).unwrap());
+        assert_eq!(print.time_range(), part.time_range());
+        assert!(part.muted());
+    }
+    assert!(!session.clip(parts[1]).unwrap().muted());
+    assert!(!session.silenced(keys));
+    // The fader is in the file already.
+    assert_eq!(session.value(Param::Gain(copy)), Some(0.));
+    assert_eq!(session.value(Param::Pan(copy)), Some(0.));
+    session.execute(Command::Undo).unwrap();
+    assert_same(&before, &session);
+
+    mute(&mut session, &[parts[0]], true);
+    assert!(matches!(
+        bounce(&session, &parts),
+        Err(EditError::MutedPart(id)) if id == keys
+    ));
+}
+
+#[test]
+fn parts_that_feed_something_before_the_fader_refuse_a_selection_print() {
+    let (mut session, [audio, keys]) = band();
+    let part = on(&session, keys)[0];
+    let key = listen(&mut session, audio, keys);
+    assert!(matches!(
+        bounce(&session, &[part]),
+        Err(EditError::PrintSends(id)) if id == keys
+    ));
+    freeze(&mut session, &[audio]);
+    assert!(matches!(
+        bounce(&session, &[part]),
+        Err(EditError::PrintDependency(id)) if id == audio
+    ));
+    unfreeze(&mut session, &[audio]).unwrap();
+    route(
+        &mut session,
+        RoutingOp::SetSidechain {
+            channel: audio,
+            device: key,
+            source: None,
+        },
+    );
+    let unit = BuiltInEffect::Compressor.unit();
+    let source = Some(keys);
+    route(&mut session, RoutingOp::AddReturn { source, unit });
+    let target = session.channel(keys).unwrap().sends()[0].0;
+    session.execute(bounce(&session, &[part]).unwrap()).unwrap();
+    let copy = session.channels()[2].id();
+    assert_eq!(session.channel(copy).unwrap().sends()[0].0, target);
+    session.execute(Command::Undo).unwrap();
+    let send = |pre_fader, enabled| RoutingOp::SendMode {
+        source: keys,
+        target,
+        enabled,
+        pre_fader,
+        pan_locked: true,
+    };
+    route(&mut session, send(true, false));
+    assert!(bounce(&session, &[part]).is_ok(), "the send is off");
+    route(&mut session, send(true, true));
+    assert!(matches!(
+        bounce(&session, &[part]),
+        Err(EditError::PrintSends(id)) if id == keys
+    ));
+}

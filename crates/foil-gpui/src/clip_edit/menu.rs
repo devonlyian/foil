@@ -11,7 +11,7 @@ use crate::{
     app_assets::StudioIcon,
     arrange::{button, chrome_group, column, row, toolbar_button, toolbar_icon_button},
     layout::{Layout, TOOLBAR_GRID_MIN_WIDTH, TOOLBAR_SNAP_BUTTON_WIDTH},
-    messages::{Locale, print, transport::FOLLOW},
+    messages::{Locale, transport::FOLLOW},
     theme::{BODY_SIZE, CAPTION_SIZE, Palette, palette, unit},
 };
 
@@ -133,6 +133,11 @@ impl FoilApp {
                     },
                     Box::new(MuteParts),
                     parts.is_some(),
+                )
+                .menu_with_enable(
+                    print::BOUNCE_SELECTION.text(cx),
+                    Box::new(BounceSelection),
+                    matches!(selection, Some(Selection::Clips(_))),
                 )
                 .separator();
                 let menu = if compact_menu {

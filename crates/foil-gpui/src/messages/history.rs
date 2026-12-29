@@ -149,6 +149,7 @@ catalog! { "history":
     const FREEZE = "Freeze", "프리즈";
     const UNFREEZE = "Unfreeze", "프리즈 해제";
     const BOUNCE_TRACKS = "Bounce to new track", "새 트랙으로 바운스";
+    const BOUNCE_SELECTION = "Bounce selection", "선택 바운스";
     const PRINT_TRACKS = "{action} · {count} tracks", "{action} · 트랙 {count}개";
     const BRING_BARS = "Bring bars from {label}", "{label}에서 마디 가져오기";
     const TEMPO_EDIT = "Tempo · {before} → {after} BPM", "템포 · {before} → {after} BPM";
@@ -599,6 +600,7 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 PrintAction::Freeze => FREEZE,
                 PrintAction::Unfreeze => UNFREEZE,
                 PrintAction::BounceTracks => BOUNCE_TRACKS,
+                PrintAction::BounceSelection => BOUNCE_SELECTION,
                 PrintAction::MuteParts => super::print::MUTE_PARTS,
                 PrintAction::UnmuteParts => super::print::UNMUTE_PARTS,
             }

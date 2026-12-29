@@ -20,6 +20,7 @@ pub(super) use frozen::{FirstPrint, FrozenSource};
 pub enum PrintKind {
     Freeze,
     BounceTracks,
+    BounceSelection,
 }
 
 /// What to keep after the last clip, in seconds.
@@ -55,8 +56,12 @@ impl Tail {
 /// How much of the channel goes into the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrintPoint {
+    /// Only the clips, with their gain and fades.
+    Events,
     /// The clips, the instrument and the inserts, ahead of the fader.
     Inserts,
+    /// The same after the fader and pan.
+    Fader,
 }
 
 /// One file to render.
@@ -185,6 +190,7 @@ impl PrintPlan {
                 }
             }
             PrintKind::BounceTracks => session.check_track_limit(tracks.len())?,
+            PrintKind::BounceSelection => return Err(EditError::Invalid),
         }
         let mut clips = BTreeMap::<_, Vec<_>>::new();
         for clip in session.clips() {
@@ -210,6 +216,61 @@ impl PrintPlan {
             kind,
             rate_hz,
             tail,
+            parts,
+        })
+    }
+
+    /// One file for the chosen clips of each audio track, and one for each chosen MIDI part.
+    pub fn selection(session: &Session, clips: &[ClipId], rate_hz: u32) -> Result<Self, EditError> {
+        if session.is_demo() {
+            return Err(EditError::Unavailable);
+        }
+        if clips.is_empty() {
+            return Err(EditError::EmptySelection);
+        }
+        Time::from_frames(1, rate_hz).map_err(|_| EditError::Invalid)?;
+        let chosen: HashSet<_> = clips.iter().copied().collect();
+        if chosen.len() != clips.len() || clips.iter().any(|&id| session.clip(id).is_none()) {
+            return Err(EditError::Invalid);
+        }
+        let mut parts = Vec::new();
+        let mut instruments = 0;
+        for channel in session.channels() {
+            let clips = session
+                .clips
+                .iter()
+                .filter(|clip| clip.channel == channel.id && chosen.contains(&clip.id));
+            let mut clips: Vec<_> = clips.collect();
+            if clips.is_empty() {
+                continue;
+            }
+            if channel.is_audio_track() {
+                let part = PrintPart::new(session, channel, clips, PrintPoint::Events)?;
+                session.check_print_events(&part, &chosen)?;
+                parts.push(part);
+                continue;
+            }
+            if clips.iter().any(|clip| clip.muted) {
+                return Err(EditError::MutedPart(channel.id));
+            }
+            session.check_print_parts(channel)?;
+            instruments += 1;
+            clips.sort_unstable_by_key(|clip| (clip.time_range().map(|time| time.start), clip.id));
+            for clip in clips {
+                parts.push(PrintPart::new(
+                    session,
+                    channel,
+                    vec![clip],
+                    PrintPoint::Fader,
+                )?);
+            }
+        }
+        session.check_track_limit(instruments)?;
+        Ok(Self {
+            base: Base::read(session),
+            kind: PrintKind::BounceSelection,
+            rate_hz,
+            tail: Tail::Off,
             parts,
         })
     }
@@ -260,7 +321,7 @@ impl PrintPart {
         }
         Ok(Self {
             track: channel.id,
-            channels: print_channels(session, channel, &clips)?,
+            channels: print_channels(session, channel, &clips, point)?,
             clips: clips.iter().map(|clip| clip.id).collect(),
             span: start..end,
             point,
@@ -273,11 +334,17 @@ fn print_channels(
     session: &Session,
     channel: &Channel,
     clips: &[&Arc<Clip>],
+    point: PrintPoint,
 ) -> Result<u16, EditError> {
-    let processed = channel
-        .inserts()
-        .iter()
-        .any(|&device| !session.bypassed(channel.id, device));
+    if point == PrintPoint::Fader {
+        return Ok(2);
+    }
+    // Clips alone still go through the inserts, so only their own channels count.
+    let processed = point == PrintPoint::Inserts
+        && channel
+            .inserts()
+            .iter()
+            .any(|&device| !session.bypassed(channel.id, device));
     if processed || channel.instrument_device().is_some() {
         return Ok(2);
     }
@@ -302,6 +369,52 @@ fn print_channels(
 }
 
 impl Session {
+    /// One file replaces everything between the first and the last chosen clip.
+    fn check_print_events(
+        &self,
+        part: &PrintPart,
+        chosen: &HashSet<ClipId>,
+    ) -> Result<(), EditError> {
+        let between = self.clips.iter().any(|clip| {
+            clip.channel == part.track
+                && !chosen.contains(&clip.id)
+                && clip
+                    .time_range()
+                    .is_some_and(|time| time.start < part.span.end && part.span.start < time.end)
+        });
+        let torn = self
+            .crossfades
+            .iter()
+            .any(|fade| part.clips.contains(&fade.left) != part.clips.contains(&fade.right));
+        if between || torn {
+            return Err(EditError::SplitPrintSelection(part.track));
+        }
+        Ok(())
+    }
+
+    /// The bounced parts leave from after the fader of `channel`, on another track. What took the
+    /// signal earlier, or listens to the channel itself, would lose them.
+    fn check_print_parts(&self, channel: &Channel) -> Result<(), EditError> {
+        let id = channel.id;
+        if let Some(owner) = self.mix.frozen_listener(id) {
+            return Err(EditError::PrintDependency(owner));
+        }
+        let early = channel.sends().iter().any(|&(target, _)| {
+            self.send_mode(id, target)
+                .is_some_and(|mode| mode.enabled && mode.pre_fader)
+        });
+        if early
+            || self
+                .mix
+                .units
+                .values()
+                .any(|unit| unit.sidechain() == Some(id))
+        {
+            return Err(EditError::PrintSends(id));
+        }
+        Ok(())
+    }
+
     /// The track and every channel its active inserts listen to, directly or through others. What
     /// the track plays into is not among them.
     pub fn print_dependencies(&self, track: ChannelId) -> BTreeSet<ChannelId> {

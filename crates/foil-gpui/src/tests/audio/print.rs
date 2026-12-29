@@ -1,8 +1,10 @@
 use foil_project::session::{
-    Session,
+    ClipId, Session,
+    editing::{ClipEdit, Operation, Selection},
     midi::{MidiClipInput, MidiEdit, MidiOp, NoteInput},
     print::Tail,
 };
+use foil_project::time::{TICKS_PER_SECOND, Time};
 use gpui_kit::Modifiers;
 
 use super::{
@@ -39,6 +41,16 @@ fn frozen(cx: &mut TestAppContext, view: &Entity<FoilApp>, track: ChannelId) -> 
 
 fn revision(cx: &mut TestAppContext, view: &Entity<FoilApp>) -> u64 {
     cx.update(|cx| view.read(cx).session.revision())
+}
+
+const SELECTION: &str = if cfg!(target_os = "macos") {
+    "cmd-b"
+} else {
+    "ctrl-b"
+};
+
+fn clip(id: ClipId) -> String {
+    format!("timeline-clip-{id:?}")
 }
 
 /// The files that renders left behind, in any folder.
@@ -521,7 +533,6 @@ async fn print_sources_mute_part_by_part_from_the_keyboard(cx: &mut TestAppConte
             [0, 1].map(|ix| app.session.clips()[ix].id())
         })
     });
-    let clip = |id| format!("timeline-clip-{id:?}");
     act(cx, h, |w, cx| {
         w.click(clip(first), cx);
         w.press("shift-m", cx);
@@ -534,6 +545,15 @@ async fn print_sources_mute_part_by_part_from_the_keyboard(cx: &mut TestAppConte
         // One part still plays, so this mutes both.
         w.press("shift-m", cx);
     });
+    choose(cx, h, OPTIONS, FREEZE);
+    act(cx, h, |w, cx| {
+        let track = view.read(cx).selected;
+        assert_eq!(
+            w.find(checkbox(track)).label(),
+            Some("Piano · All parts muted")
+        );
+        w.press("escape", cx);
+    });
     choose(cx, h, "clip-actions", "Unmute parts");
     act(cx, h, |w, cx| {
         assert_eq!(label(w, &clip(first)), "Part");
@@ -544,5 +564,77 @@ async fn print_sources_mute_part_by_part_from_the_keyboard(cx: &mut TestAppConte
         assert_eq!(label(w, &clip(first)), "Part · Muted");
         assert_eq!(label(w, &clip(second)), "Part · Muted");
         assert_eq!(view.read(cx).session.history().past().len(), 3);
+    });
+}
+
+#[gpui_kit::test]
+async fn print_bounces_the_selected_clips_without_asking(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _output, track) = open_song(cx, dir.path()).await;
+    let ids = act(cx, h, |w, cx| {
+        zoom_out_from_start(w, cx, &view, 12.);
+        view.update(cx, |app, cx| {
+            // Two more copies, each after the last.
+            for _ in 0..2 {
+                let clips = Selection::Clips(vec![app.clip_id().unwrap()]);
+                let edit = ClipEdit::new(&app.session, Operation::Duplicate(clips));
+                app.execute(Command::EditClips(edit), w, cx);
+            }
+            let clips = app.session.clips().iter();
+            clips.map(|clip| clip.id()).collect::<Vec<_>>()
+        })
+    });
+    assert_eq!(ids.len(), 3);
+    act(cx, h, |w, cx| {
+        w.click(clip(ids[0]), cx);
+        w.click_with_modifiers(clip(ids[2]), Modifiers::shift(), cx);
+        w.press(SELECTION, cx);
+    });
+    act(cx, h, |w, cx| {
+        assert_eq!(w.find("print-dialog").label(), Some("Bounce selection"));
+        assert!(w.try_find("print-tracks").is_none());
+        let error = label(w, "print-error");
+        assert!(
+            error.starts_with("Lead: Select the intervening clips"),
+            "{error}"
+        );
+        assert_inside(w, "print-start");
+        w.press("escape", cx);
+    });
+    act(cx, h, |w, cx| {
+        assert_eq!(label(w, "clip-selection-summary"), "2 clips selected");
+        w.click(clip(ids[0]), cx);
+        w.click_with_modifiers(clip(ids[1]), Modifiers::shift(), cx);
+    });
+    choose(cx, h, "clip-actions", "Bounce selection");
+    wait_until_closed(cx, h).await;
+    act(cx, h, |w, cx| {
+        next_frame(w, cx);
+        let app = view.read(cx);
+        let clips: Vec<_> = app.session.clips().iter().map(|clip| clip.id()).collect();
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[0], ids[2]);
+        assert_eq!(app.clip_id(), Some(clips[1]));
+        assert_eq!(app.session.clip(clips[1]).unwrap().channel(), track);
+        assert_eq!(w.find(clip(clips[1])).focused(), Some(true));
+        w.press(UNDO, cx);
+    });
+    act(cx, h, |w, cx| {
+        assert_eq!(view.read(cx).session.clips().len(), 3);
+        assert_eq!(label(w, "clip-selection-summary"), "2 clips selected");
+        let range = Selection::Range {
+            tracks: vec![track],
+            time: Time::ZERO..Time::from_ticks(TICKS_PER_SECOND / 2),
+        };
+        view.update(cx, |app, cx| {
+            app.set_clip_selection(Some(range), None, w, cx);
+            app.focus_clip_selection(w, cx);
+        });
+    });
+    act(cx, h, |w, cx| w.press(SELECTION, cx));
+    act(cx, h, |w, cx| {
+        assert!(w.try_find("print-dialog").is_none());
+        let error = view.read(cx).error.as_ref().unwrap();
+        assert!(error.is(m::SELECT_CLIPS));
     });
 }

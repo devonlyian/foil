@@ -12,6 +12,7 @@ workspace = true
 rustfft.workspace = true
 ebur128.workspace = true
 rubato.workspace = true
+symphonia.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

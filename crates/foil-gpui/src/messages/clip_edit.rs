@@ -190,6 +190,9 @@ catalog! { "clip_edit":
     pub(crate) const INVALID_SIDECHAIN =
         "This effect can’t use that sidechain source.",
         "이 이펙트에는 해당 사이드체인 소스를 사용할 수 없습니다.";
+    pub(crate) const MIXED_PRINT_CHANNELS =
+        "This track mixes mono and stereo clips. Select clips with the same number of channels, or put them on separate tracks.",
+        "이 트랙에는 모노와 스테레오 클립이 섞여 있습니다. 채널 수가 같은 클립만 선택하거나 트랙을 나누세요.";
     pub(crate) const MASTERING_LIMITER =
         "The limiter at the end of mastering cannot be moved, removed or bypassed.",
         "마스터링 마지막의 리미터는 옮기거나 제거하거나 바이패스할 수 없습니다.";
@@ -362,6 +365,7 @@ pub(crate) fn edit_error(locale: Locale, error: &foil_project::session::EditErro
         EditError::InvalidOutput => INVALID_OUTPUT,
         EditError::InvalidSidechain => INVALID_SIDECHAIN,
         EditError::MasteringLimiter => MASTERING_LIMITER,
+        EditError::MixedPrintChannels(_) => MIXED_PRINT_CHANNELS,
         EditError::CrossfadeLimit { maximum } => {
             return sentence!(
                 locale,

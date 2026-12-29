@@ -676,7 +676,7 @@ pub(super) enum RouteKind {
     Sidechain(DeviceId),
 }
 
-fn route_edges<'a>(
+pub(super) fn route_edges<'a>(
     channels: &'a [Channel],
     units: &'a BTreeMap<Uuid, PluginState>,
 ) -> impl Iterator<Item = RouteEdge> + 'a {

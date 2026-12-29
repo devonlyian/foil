@@ -288,50 +288,17 @@ impl ExportJob {
             None => Some(FileMeter::new(self.rate_hz, self.depth)?),
             Some(_) => None,
         };
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         let destination = match &self.stems {
             Some(stems) => free_path(destination, &stems.name)?,
             None => destination.to_owned(),
         };
-        let name = destination.file_name().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{} has no file name", destination.display()),
-            )
-        })?;
-        let id = format!(
-            "{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let mut temp_name = OsString::from(".");
-        temp_name.push(name);
-        temp_name.push(format!(".tmp-{id}"));
-        let temp_path = destination.with_file_name(temp_name);
-        // Record before creating, so no moment exists where a kill leaves an unrecorded file.
-        let record = journal
-            .map(|journal| journal.record(&temp_path, &id))
-            .transpose()?;
-        let created = if self.stems.is_some() {
-            fs::create_dir(&temp_path).map(|()| None)
-        } else {
-            File::create_new(&temp_path).map(Some)
-        };
-        let file = match created {
-            Ok(file) => file,
-            Err(error) => {
-                // Nothing was created; whatever exists at that path is not ours.
-                if let Some(record) = record {
-                    record.release();
-                }
-                return Err(error.into());
+        let (temp, file) = TempFile::create(&destination, journal, |path| {
+            if self.stems.is_some() {
+                fs::create_dir(path).map(|()| None)
+            } else {
+                File::create_new(path).map(Some)
             }
-        };
-        let temp = TempFile {
-            path: temp_path,
-            armed: true,
-            record,
-        };
+        })?;
         let spec = WavSpec {
             sample_rate_hz: self.rate_hz,
             sample_format: self.depth.sample_format(),
@@ -552,14 +519,9 @@ impl ExportRun {
 
     /// Stops the export and removes everything unfinished.
     pub fn discard(self) -> io::Result<()> {
-        let Self {
-            writers, mut temp, ..
-        } = self;
+        let Self { writers, temp, .. } = self;
         drop(writers);
-        temp.armed = false;
-        remove_unfinished(&temp.path)?;
-        temp.settle();
-        Ok(())
+        temp.discard()
     }
 }
 
@@ -634,7 +596,10 @@ fn hear(
     Ok(())
 }
 
-fn finish_file(writer: WavWriter<BufWriter<File>>, frame_count: u64) -> Result<(), ExportError> {
+pub(crate) fn finish_file(
+    writer: WavWriter<BufWriter<File>>,
+    frame_count: u64,
+) -> Result<(), ExportError> {
     let (sink, bytes) = writer.finish_at(frame_count)?;
     let file = sink.into_inner().map_err(io::IntoInnerError::into_error)?;
     file.set_len(bytes)?;
@@ -642,15 +607,15 @@ fn finish_file(writer: WavWriter<BufWriter<File>>, frame_count: u64) -> Result<(
     Ok(())
 }
 
-fn sync_directory(_path: &Path) -> io::Result<()> {
+pub(crate) fn sync_directory(_path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     File::open(_path)?.sync_all()?;
     Ok(())
 }
 
 /// The unfinished export file, or the folder of unfinished stems.
-struct TempFile {
-    path: PathBuf,
+pub(crate) struct TempFile {
+    pub(crate) path: PathBuf,
     /// It may still exist and no caller has been told.
     armed: bool,
     /// Held until it is gone, so a later launch can remove what this one could not.
@@ -658,6 +623,60 @@ struct TempFile {
 }
 
 impl TempFile {
+    /// Lets `create` make a hidden file or folder beside `destination`. With a journal, a later
+    /// launch removes it if this process is killed first.
+    pub(crate) fn create<T>(
+        destination: &Path,
+        journal: Option<&ExportJournal>,
+        create: impl FnOnce(&Path) -> io::Result<T>,
+    ) -> io::Result<(Self, T)> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = destination.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} has no file name", destination.display()),
+            )
+        })?;
+        let id = format!(
+            "{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut temp_name = OsString::from(".");
+        temp_name.push(name);
+        temp_name.push(format!(".tmp-{id}"));
+        let path = destination.with_file_name(temp_name);
+        // Record before creating, so no moment exists where a kill leaves an unrecorded file.
+        let record = journal
+            .map(|journal| journal.record(&path, &id))
+            .transpose()?;
+        match create(&path) {
+            Ok(created) => Ok((
+                Self {
+                    path,
+                    armed: true,
+                    record,
+                },
+                created,
+            )),
+            Err(error) => {
+                // Nothing was created; whatever exists at that path is not ours.
+                if let Some(record) = record {
+                    record.release();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Removes what was created.
+    pub(crate) fn discard(mut self) -> io::Result<()> {
+        self.armed = false;
+        remove_unfinished(&self.path)?;
+        self.settle();
+        Ok(())
+    }
+
     /// It was renamed or removed.
     fn settle(&mut self) {
         self.armed = false;
@@ -666,13 +685,10 @@ impl TempFile {
         }
     }
 
-    fn remove(mut self, error: ExportError) -> ExportError {
-        self.armed = false;
-        match remove_unfinished(&self.path) {
-            Ok(()) => {
-                self.settle();
-                error
-            }
+    fn remove(self, error: ExportError) -> ExportError {
+        let path = self.path.clone();
+        match self.discard() {
+            Ok(()) => error,
             Err(cleanup) => {
                 let kind = match &error {
                     ExportError::Io(error) => error.kind(),
@@ -680,10 +696,7 @@ impl TempFile {
                 };
                 io::Error::new(
                     kind,
-                    format!(
-                        "{error}; could not remove {}: {cleanup}",
-                        self.path.display()
-                    ),
+                    format!("{error}; could not remove {}: {cleanup}", path.display()),
                 )
                 .into()
             }

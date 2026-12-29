@@ -1,6 +1,9 @@
 use std::{ops::Range, sync::Arc};
 
-use foil_project::session::{ChannelId, Session};
+use foil_project::session::{
+    ChannelId, Session,
+    print::{PrintPart, Tail},
+};
 
 use crate::{
     AudioError, EXPORT_RATES_HZ, ExportRange, ProjectPlan, SourceOpener, frame_at,
@@ -73,6 +76,41 @@ impl RangePlan {
             frames,
             content_end,
         })
+    }
+
+    /// What one printed file hears, as its only stem.
+    pub fn for_print(
+        session: &Session,
+        part: &PrintPart,
+        rate_hz: u32,
+        tail: Tail,
+    ) -> Result<Self, RangePlanError> {
+        if !EXPORT_RATES_HZ.contains(&rate_hz) {
+            return Err(RangePlanError::Rate(rate_hz));
+        }
+        let (plan, opener) =
+            SessionMix::prepare_print(session, part).map_err(RangePlanError::Audio)?;
+        let missing = opener.offline();
+        if missing != 0 {
+            return Err(RangePlanError::MissingMedia { count: missing });
+        }
+        let body = part
+            .frames(rate_hz)
+            .map_err(|error| RangePlanError::Audio(error.into()))?;
+        if body.start >= body.end {
+            return Err(RangePlanError::EmptyRange);
+        }
+        let tail = u64::from(tail.seconds()) * u64::from(rate_hz);
+        let mut range = Self {
+            plan,
+            opener: Arc::new(opener),
+            frames: body.start..body.end.saturating_add(tail),
+            content_end: body.end,
+        };
+        range
+            .add_stem(part.track(), false)
+            .map_err(RangePlanError::Audio)?;
+        Ok(range)
     }
 
     pub const fn frame_count(&self) -> u64 {

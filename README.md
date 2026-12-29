@@ -27,7 +27,7 @@ You can write and record a song, branch it into alternative versions, ask an AI 
 
 - **EQ:** up to 24 bands, with a live spectrum and another channel’s spectrum over it. Bells and shelves can react to the level. Choose zero latency or linear phase.
 - **Compressor** and true-peak **Limiter** with gain reduction meters.
-- **Mastering** after the Master fader. Add effects before the final limiter, set a LUFS target and peak ceiling, then choose **Match target**. Playback and WAV export use the same settings. Stems stay unmastered.
+- **Mastering** after the Master fader. Add effects before the final limiter, set a LUFS target and peak ceiling, then choose **Match target**. Compare before and after at equal loudness. WAV export uses the playback settings unless you clear **Include mastering**. Stems stay unmastered.
 - **Gate** with hold, cuts on what it reacts to and a 2 ms look-ahead. **Listen** plays only what it reacts to.
 - **De-Esser** for a band or for everything above a frequency, also with **Listen**.
 - **Reverb** with size, decay, pre-delay, damping, cuts and width.

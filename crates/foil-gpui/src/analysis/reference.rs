@@ -772,7 +772,10 @@ pub(crate) fn reveal_focused(
                 return;
             }
             // The next layout uses the offset, so it changes after this paint.
-            window.defer(cx, move |window, _| {
+            window.defer(cx, move |window, cx| {
+                if !focus.contains_focused(window, cx) {
+                    return;
+                }
                 let view = scroll.bounds();
                 let above = section.top() - view.top();
                 let below = section.bottom() - view.bottom();

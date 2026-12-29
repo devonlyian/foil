@@ -37,7 +37,7 @@ use crate::{
     analysis::{analysis_failed, decimal, reveal_focused, status_line},
     arrange::{FoilApp, button, column, row},
     browser::EffectDestination,
-    listening::Job,
+    listening::{Job, Subject},
     messages::{Locale, Message, Notice, analysis, mastering as m, mixer, project, sentence},
     theme::{Palette, palette},
 };
@@ -96,6 +96,17 @@ impl FoilApp {
                 .child(self.mastering_loudness(window, cx))
                 .child(self.mastering_match(p, window, cx))
                 .children(self.mastering_result(p, window, cx))
+                .child(
+                    self.mastering_section(
+                        "mastering-listening",
+                        column()
+                            .gap_2()
+                            .child(heading(m::BEFORE_AFTER, cx))
+                            .child(self.listening_controls(Subject::Mastering, p, cx)),
+                        window,
+                        cx,
+                    ),
+                )
         } else {
             content.child(status_line(
                 "mastering-intro",

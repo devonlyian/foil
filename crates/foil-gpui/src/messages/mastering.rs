@@ -27,6 +27,11 @@ catalog! { "mastering":
     pub(crate) const STRIP_ON = "Mastering is on. Open the panel.", "마스터링이 켜져 있습니다. 패널을 엽니다.";
     pub(crate) const STRIP_OFF = "Mastering is off. Open the panel.", "마스터링이 꺼져 있습니다. 패널을 엽니다.";
     pub(crate) const TARGET = "Target", "목표";
+    pub(crate) const BEFORE_AFTER = "Before and after", "전후 비교";
+    pub(crate) const A_BEFORE = "A Before", "A 적용 전";
+    pub(crate) const B_AFTER = "B After", "B 적용 후";
+    pub(crate) const INCLUDE = "Include mastering", "마스터링 포함";
+    pub(crate) const STEMS_DRY = "Stems do not include mastering.", "스템에는 마스터링이 들어가지 않습니다.";
     pub(crate) const TURNED_ON = "Turn on mastering", "마스터링 켜기";
     pub(crate) const TURNED_OFF = "Turn off mastering", "마스터링 끄기";
     pub(crate) const TARGET_EDIT = "Mastering target · {value} LUFS", "마스터링 목표 · {value} LUFS";

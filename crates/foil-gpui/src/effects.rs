@@ -37,7 +37,8 @@ const MIN_HEIGHT: f32 = 420.;
 /// The other effects hold a fixed set of controls, so their windows open at their smallest size.
 const DYNAMICS_WIDTH: f32 = 480.;
 const COMPRESSOR_HEIGHT: f32 = 420.;
-const LIMITER_HEIGHT: f32 = 360.;
+const DE_ESSER_HEIGHT: f32 = 360.;
+const LIMITER_HEIGHT: f32 = 388.;
 const SPATIAL_HEIGHT: f32 = 200.;
 
 pub(crate) fn bind_keys(cx: &mut App) {
@@ -642,7 +643,11 @@ fn open(app: Entity<FoilApp>, device: DeviceId, cx: &mut App) {
             let fixed = size(px(DYNAMICS_WIDTH), px(COMPRESSOR_HEIGHT));
             (fixed, fixed)
         }
-        BuiltInEffect::DeEsser | BuiltInEffect::Limiter => {
+        BuiltInEffect::DeEsser => {
+            let fixed = size(px(DYNAMICS_WIDTH), px(DE_ESSER_HEIGHT));
+            (fixed, fixed)
+        }
+        BuiltInEffect::Limiter => {
             let fixed = size(px(DYNAMICS_WIDTH), px(LIMITER_HEIGHT));
             (fixed, fixed)
         }

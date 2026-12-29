@@ -1,6 +1,6 @@
 use super::{
     Locale, Message, catalog,
-    clip_edit::{GROUP_LIMIT, INVALID_OUTPUT, INVALID_SIDECHAIN, ROUTING_CYCLE},
+    clip_edit::{GROUP_LIMIT, INVALID_OUTPUT, INVALID_SIDECHAIN, MASTERING_LIMITER, ROUTING_CYCLE},
     sentence,
 };
 
@@ -289,6 +289,7 @@ pub(crate) fn routing_error(locale: Locale, error: &foil_project::session::EditE
         RoutingCycle => ROUTING_CYCLE,
         InvalidOutput => INVALID_OUTPUT,
         InvalidSidechain => INVALID_SIDECHAIN,
+        MasteringLimiter => MASTERING_LIMITER,
         InvalidSend => ROUTING_SEND,
         DuplicateSend => ROUTING_DUPLICATE_SEND,
         MissingSend => ROUTING_MISSING_SEND,

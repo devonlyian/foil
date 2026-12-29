@@ -84,7 +84,7 @@ fn differences(
                 })
                 .collect();
             let rank = match before.id {
-                ChannelId::Master => 1,
+                ChannelId::Master | ChannelId::Mastering => 1,
                 id if changed.contains(&id) => 0,
                 _ => 2,
             };

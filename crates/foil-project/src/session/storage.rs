@@ -27,7 +27,7 @@ pub const EXTENSION: &str = "foil";
 pub const RECOVERY_EXTENSION: &str = "foil-recovery";
 pub const MEDIA_DIR: &str = "media";
 const FORMAT: &str = "foil-project";
-const FORMAT_VERSION: u32 = 21;
+const FORMAT_VERSION: u32 = 22;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const RECORDINGS_DIR: &str = "recordings";
@@ -1740,6 +1740,15 @@ impl ProjectWire {
         }
         if self.format_version < 21 && self.references.is_some() {
             return Err(StorageError::Invalid("legacy project contains references"));
+        }
+        if self.format_version < 22
+            && (self.fx.as_ref().is_some_and(FxWire::has_mastering)
+                || self
+                    .versions
+                    .as_ref()
+                    .is_some_and(VersionWire::has_mastering))
+        {
+            return Err(StorageError::Invalid("legacy project contains mastering"));
         }
         if self.format_version == 1 {
             if self.takes.is_some()

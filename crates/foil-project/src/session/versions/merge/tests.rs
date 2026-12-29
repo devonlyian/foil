@@ -990,3 +990,47 @@ fn keeping_both_is_refused_when_the_copy_would_feed_back() {
         Some(RestoreReason::RoutingCycle)
     );
 }
+
+#[test]
+fn mastering_turned_on_in_one_branch_merges_without_a_question() {
+    let mut session = Session::empty();
+    let other = fork(&mut session, "Alternate");
+    edit(&mut session, other, |session| {
+        route(session, RoutingOp::Mastering(true));
+        set(session, Param::MasteringTarget, -9.);
+    });
+    set(&mut session, MASTER, -6.);
+
+    let ready = plan(&session, other);
+    assert_eq!(ready.conflicts().count(), 0);
+    apply(&mut session, merge(&ready));
+    assert!(session.mastering_on());
+    assert_eq!(session.mastering().unwrap().inserts().len(), 1);
+    assert_eq!(session.value(Param::MasteringTarget), Some(-9.));
+    assert_eq!(session.value(MASTER), Some(-6.));
+}
+
+#[test]
+fn different_mastering_targets_are_one_conflict() {
+    let mut session = Session::empty();
+    route(&mut session, RoutingOp::Mastering(true));
+    checkpoint(&mut session);
+    let other = fork(&mut session, "Alternate");
+    edit(&mut session, other, |session| {
+        set(session, Param::MasteringTarget, -9.);
+    });
+    set(&mut session, Param::MasteringTarget, -20.);
+
+    let mut ready = plan(&session, other);
+    let (conflict, unit) = only_conflict(&ready);
+    assert_eq!(
+        unit.rows(),
+        [Key::Channel(
+            ChannelId::Mastering,
+            ChannelProperty::Value(Param::MasteringTarget)
+        )]
+    );
+    ready.choose(conflict, MergeChoice::Incoming).unwrap();
+    apply(&mut session, merge(&ready));
+    assert_eq!(session.value(Param::MasteringTarget), Some(-9.));
+}

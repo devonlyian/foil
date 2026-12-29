@@ -264,6 +264,8 @@ impl Merge<'_> {
         let (source, working) = (self.source, self.working);
         let mut channels = Vec::clone(&working.channels);
         let mut mix = Mix::clone(&working.mix);
+        // The mastering stage is edited and placed like the others, after all of them.
+        channels.extend(working.mix.mastering.as_ref().map(|s| s.channel.clone()));
         let mut placed = BTreeSet::new();
         for &key in self.picked {
             let Key::Channel(id, property) = key else {
@@ -384,9 +386,20 @@ impl Merge<'_> {
                 }
                 P::Solo => copy_flag(&source.mix.solo, &mut mix.solo, id),
                 P::SoloSafe => mix.set_solo_safe(id, source.mix.solo_safe(id)),
+                P::Active => {
+                    if let (Some(stage), Some(old)) = (&mut mix.mastering, &source.mix.mastering) {
+                        stage.on = old.on;
+                    }
+                }
             }
         }
         place_channels(&mut channels, &source.channels, &placed);
+        // A stage that only the source has arrived whole with `copy_channel`.
+        if let Some(channel) = channels.pop_if(|row| row.id == ChannelId::Mastering)
+            && let Some(stage) = &mut mix.mastering
+        {
+            stage.channel = channel;
+        }
 
         let sources = channels.iter().filter(|row| row.id.is_source()).count();
         if sources > MAX_SOURCE_TRACKS {
@@ -1159,6 +1172,7 @@ const fn rank(id: ChannelId) -> u8 {
         ChannelId::Group(_) => 1,
         ChannelId::Fx(_) | ChannelId::Reverb | ChannelId::Delay => 2,
         ChannelId::Master => 3,
+        ChannelId::Mastering => 4,
         _ => 0,
     }
 }
@@ -1209,7 +1223,11 @@ fn send_rows(source: ChannelId, target: ChannelId) -> [Key; 3] {
 }
 
 fn channel(song: &Song, id: ChannelId) -> Option<&Channel> {
-    song.channels.iter().find(|channel| channel.id == id)
+    let mastering = song.mix.mastering.as_ref().map(|stage| &stage.channel);
+    song.channels
+        .iter()
+        .chain(mastering)
+        .find(|channel| channel.id == id)
 }
 
 fn clip(song: &Song, id: ClipId) -> Option<&Arc<Clip>> {
@@ -1302,6 +1320,10 @@ fn copy_send(from: &Mix, to: &mut Mix, source: ChannelId, target: ChannelId) {
 /// Copies or removes everything the mix holds for a channel that only one version has.
 fn copy_channel(from: &Mix, to: &mut Mix, channel: &Channel) {
     let id = channel.id;
+    if id == ChannelId::Mastering {
+        to.mastering.clone_from(&from.mastering);
+        copy(&from.values, &mut to.values, Param::MasteringTarget);
+    }
     for param in [Param::Gain(id), Param::Pan(id)] {
         copy(&from.values, &mut to.values, param);
         copy(&from.envelopes, &mut to.envelopes, param);

@@ -115,6 +115,7 @@ fn channel(
             ChannelId::Reverb => "Reverb",
             ChannelId::Delay => "Delay",
             ChannelId::Master => "Master",
+            ChannelId::Mastering => "Mastering",
             ChannelId::Track(_) | ChannelId::Fx(_) | ChannelId::Group(_) => {
                 unreachable!("demo channels use fixed IDs")
             }

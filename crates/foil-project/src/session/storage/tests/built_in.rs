@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::review::music::{ChannelProperty, MusicChangeKey as Key};
 use crate::session::automation::{AutomationEdit, AutomationOp, MAX_DEVICE_CURVES};
-use crate::session::effects::{BuiltInEffect, EffectParameter};
+use crate::session::effects::{BuiltInEffect, EffectParameter, MASTERING_LIMITER};
 use crate::session::versions::{ChangeSelection, RestoreSource};
 
 const OUTPUT: u64 = 0;
@@ -642,4 +642,142 @@ fn damaged_built_in_effects_are_rejected() {
     // An entry has one shape: a built-in effect carries no plug-in data.
     doc["fx"]["inserts"][0]["state_base64"] = "".into();
     assert!(open(&doc).is_err());
+}
+
+/// A song with mastering turned on, an EQ ahead of the limiter and a target of -9 LUFS.
+fn mastered_song() -> Session {
+    let (mut session, ..) = song();
+    apply_route(&mut session, RoutingOp::Mastering(true));
+    apply_route(
+        &mut session,
+        RoutingOp::Insert {
+            channel: ChannelId::Mastering,
+            index: 0,
+            unit: BuiltInEffect::Equalizer.unit(),
+        },
+    );
+    session
+        .execute(Command::Set(Param::MasteringTarget, -9.))
+        .unwrap();
+    session
+}
+
+fn assert_same_mastering(actual: &Session, expected: &Session) {
+    assert_eq!(actual.mastering(), expected.mastering());
+    assert_eq!(actual.mastering_on(), expected.mastering_on());
+    assert_eq!(
+        actual.value(Param::MasteringTarget),
+        expected.value(Param::MasteringTarget)
+    );
+    for &device in expected.mastering().unwrap().inserts() {
+        assert_eq!(actual.plugin_state(device), expected.plugin_state(device));
+    }
+}
+
+#[test]
+fn mastering_reopens_as_it_was_on_or_off() {
+    let mut session = mastered_song();
+    assert_same_mastering(&open(&document(&session)).unwrap(), &session);
+
+    apply_route(&mut session, RoutingOp::Mastering(false));
+    let reopened = open(&document(&session)).unwrap();
+    assert!(!reopened.mastering_on());
+    assert_same_mastering(&reopened, &session);
+}
+
+#[test]
+fn each_checkpoint_and_branch_keeps_its_own_mastering() {
+    let mut session = mastered_song();
+    let main = session.versions().active_branch();
+    let base = checkpoint(&mut session, "Mastered");
+    let other = fork(&mut session, "Louder", base);
+    session
+        .execute(Command::Set(Param::MasteringTarget, -7.))
+        .unwrap();
+    apply_route(&mut session, RoutingOp::Mastering(false));
+    version(&mut session, VersionOp::Switch(main));
+
+    let mut reopened = open(&document(&session)).unwrap();
+    assert_same_mastering(&reopened, &session);
+    version(&mut session, VersionOp::Switch(other));
+    version(&mut reopened, VersionOp::Switch(other));
+    assert_same_mastering(&reopened, &session);
+    version(&mut session, VersionOp::Restore(base));
+    version(&mut reopened, VersionOp::Restore(base));
+    assert_same_mastering(&reopened, &session);
+}
+
+#[test]
+fn a_song_without_mastering_writes_no_mastering_and_opens_from_v21() {
+    let (session, ..) = song();
+    let mut doc = document(&session);
+    assert_eq!(doc["fx"].get("mastering"), None);
+    doc["format_version"] = 21.into();
+    assert_eq!(open(&doc).unwrap().mastering(), None);
+}
+
+#[test]
+fn older_formats_cannot_contain_mastering() {
+    let mut session = mastered_song();
+    let mut working = document(&session);
+    working.as_object_mut().unwrap().remove("versions");
+
+    checkpoint(&mut session, "Mastered");
+    // Takes back the target, the EQ and turning mastering on.
+    for _ in 0..3 {
+        session.execute(Command::Undo).unwrap();
+    }
+    assert_eq!(session.mastering(), None);
+    let history = document(&session);
+
+    for mut doc in [working, history] {
+        doc["format_version"] = 21.into();
+        assert_eq!(invalid_reason(&doc), "legacy project contains mastering");
+    }
+}
+
+#[test]
+fn damaged_mastering_is_rejected() {
+    let session = mastered_song();
+    let mut doc = document(&session);
+    doc.as_object_mut().unwrap().remove("versions");
+    assert!(open(&doc).is_ok());
+
+    let inserts = doc["fx"]["inserts"].as_array().unwrap();
+    let limiter = inserts
+        .iter()
+        .position(|insert| insert["id"] == json!(MASTERING_LIMITER))
+        .unwrap();
+    let equalizer = inserts
+        .iter()
+        .position(|insert| insert["channel"] == "mastering" && insert["built_in"] != "limiter")
+        .unwrap();
+
+    let mut missing = doc.clone();
+    missing["fx"]["inserts"]
+        .as_array_mut()
+        .unwrap()
+        .remove(limiter);
+    let mut not_last = doc.clone();
+    not_last["fx"]["inserts"]
+        .as_array_mut()
+        .unwrap()
+        .swap(equalizer, limiter);
+    let mut bypassed = doc.clone();
+    bypassed["fx"]["inserts"][limiter]["bypassed"] = true.into();
+    let mut renamed = doc.clone();
+    renamed["fx"]["inserts"][limiter]["id"] = json!("5f0c1c52-9d2e-4a57-9b0f-3f6f2f7f4c11");
+    let mut keyed = doc.clone();
+    keyed["fx"]["inserts"][equalizer]["sidechain"] = json!("master");
+    for invalid in [missing, not_last, bypassed, renamed, keyed] {
+        assert_eq!(invalid_reason(&invalid), "invalid mastering");
+    }
+
+    let mut target = doc.clone();
+    target["fx"]["mastering"]["target_lufs"] = json!(-31.0);
+    assert_eq!(invalid_reason(&target), "mixer value out of range");
+
+    // Without its entry there is no channel for the inserts.
+    doc["fx"].as_object_mut().unwrap().remove("mastering");
+    assert_eq!(invalid_reason(&doc), "invalid built-in effect");
 }

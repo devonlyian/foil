@@ -190,6 +190,9 @@ catalog! { "clip_edit":
     pub(crate) const INVALID_SIDECHAIN =
         "This effect can’t use that sidechain source.",
         "이 이펙트에는 해당 사이드체인 소스를 사용할 수 없습니다.";
+    pub(crate) const MASTERING_LIMITER =
+        "The limiter at the end of mastering cannot be moved, removed or bypassed.",
+        "마스터링 마지막의 리미터는 옮기거나 제거하거나 바이패스할 수 없습니다.";
     pub(crate) const DUPLICATE_SEND =
         "These channels are already connected.",
         "이미 연결된 센드입니다.";
@@ -358,6 +361,7 @@ pub(crate) fn edit_error(locale: Locale, error: &foil_project::session::EditErro
         EditError::RoutingCycle => ROUTING_CYCLE,
         EditError::InvalidOutput => INVALID_OUTPUT,
         EditError::InvalidSidechain => INVALID_SIDECHAIN,
+        EditError::MasteringLimiter => MASTERING_LIMITER,
         EditError::CrossfadeLimit { maximum } => {
             return sentence!(
                 locale,

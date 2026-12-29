@@ -580,12 +580,16 @@ fn param(param: Param) -> Message {
         Param::Velocity(_) => a::VELOCITY,
         Param::Plugin { .. } => AUTOMATION,
         Param::Effect { .. } => INSERT_SETTINGS,
+        Param::MasteringTarget => messages::mastering::TARGET,
     }
 }
 
 pub(super) fn property(key: MusicChangeKey) -> Message {
     match key {
         MusicChangeKey::Tempo => TEMPO,
+        MusicChangeKey::Channel(ChannelId::Mastering, ChannelProperty::Presence) => {
+            messages::mastering::MASTERING
+        }
         MusicChangeKey::Channel(_, property) => match property {
             ChannelProperty::Presence => TRACK,
             ChannelProperty::Name => NAME,
@@ -605,6 +609,7 @@ pub(super) fn property(key: MusicChangeKey) -> Message {
             ChannelProperty::Mute => messages::timeline::MUTE,
             ChannelProperty::Solo => messages::timeline::SOLO,
             ChannelProperty::SoloSafe => messages::timeline::SOLO_SAFE,
+            ChannelProperty::Active => messages::mastering::APPLY,
         },
         MusicChangeKey::Clip(_, property) => match property {
             ClipProperty::Presence => CLIP,
@@ -753,6 +758,9 @@ pub(super) fn value(
                 if param.is_silent_send(*value) =>
             {
                 "−∞ dB".into()
+            }
+            MusicChangeKey::Channel(_, ChannelProperty::Value(param @ Param::MasteringTarget)) => {
+                crate::adjustment::readout_text(param, *value, true)
             }
             MusicChangeKey::Clip(_, ClipProperty::Value(Param::Velocity(_))) => {
                 format!("{value:.0}%")

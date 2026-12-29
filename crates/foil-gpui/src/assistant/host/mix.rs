@@ -51,7 +51,7 @@ fn position(channels: &[Channel], id: ChannelId) -> Option<ToolId> {
 
 const fn kind(channel: &Channel) -> ChannelKind {
     match channel.id() {
-        ChannelId::Master => ChannelKind::Master,
+        ChannelId::Master | ChannelId::Mastering => ChannelKind::Master,
         ChannelId::Group(_) => ChannelKind::Group,
         ChannelId::Fx(_) | ChannelId::Reverb | ChannelId::Delay => ChannelKind::Return,
         _ => ChannelKind::Audio,

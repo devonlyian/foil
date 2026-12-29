@@ -5,7 +5,7 @@ use std::{
 };
 
 use super::{
-    effects::{BuiltInEffect, EffectParameter},
+    effects::{BuiltInEffect, EffectParameter, MASTERING_LIMITER},
     *,
 };
 
@@ -435,6 +435,8 @@ pub enum RoutingOp {
         device: DeviceId,
         source: Option<ChannelId>,
     },
+    /// Turns the mastering stage on or off. The first time, it gets its limiter and target.
+    Mastering(bool),
 }
 
 #[derive(Clone)]
@@ -481,6 +483,7 @@ pub enum RoutingAction {
     RenameGroup,
     SetOutput,
     SetSidechain,
+    Mastering,
 }
 
 impl From<&RoutingOp> for RoutingAction {
@@ -501,6 +504,7 @@ impl From<&RoutingOp> for RoutingAction {
             RoutingOp::RenameGroup { .. } => Self::RenameGroup,
             RoutingOp::SetOutput { .. } => Self::SetOutput,
             RoutingOp::SetSidechain { .. } => Self::SetSidechain,
+            RoutingOp::Mastering(_) => Self::Mastering,
         }
     }
 }
@@ -525,6 +529,15 @@ pub struct RoutingDelta {
 impl RoutingDelta {
     pub const fn action(&self) -> RoutingAction {
         self.action
+    }
+
+    /// Whether mastering is on afterwards.
+    pub fn mastering_on(&self) -> bool {
+        self.after
+            .mix
+            .mastering
+            .as_ref()
+            .is_some_and(|stage| stage.on)
     }
 
     pub fn is_instrument_state(&self) -> bool {
@@ -554,10 +567,15 @@ impl RoutingDelta {
     }
 
     pub fn find_channel(&self, id: ChannelId) -> Option<&Channel> {
+        let mastering = [&self.after, &self.before]
+            .into_iter()
+            .filter_map(|state| state.mix.mastering.as_ref())
+            .map(|stage| &stage.channel);
         self.after
             .channels
             .iter()
             .chain(self.before.channels.iter())
+            .chain(mastering)
             .find(|channel| channel.id == id)
     }
 }
@@ -761,16 +779,39 @@ impl RoutingState {
             .ok_or(EditError::RoutingChannel(channel))
     }
 
+    /// The inserts of a channel, or of the mastering stage.
+    fn inserts(&self, channel: ChannelId) -> Result<&Arc<[DeviceId]>, EditError> {
+        let row = if channel == ChannelId::Mastering {
+            self.mix.mastering.as_ref().map(|stage| &stage.channel)
+        } else {
+            self.channels.iter().find(|row| row.id == channel)
+        };
+        row.map(|row| &row.inserts)
+            .ok_or(EditError::RoutingChannel(channel))
+    }
+
+    fn inserts_mut(&mut self, channel: ChannelId) -> Result<&mut Arc<[DeviceId]>, EditError> {
+        let row = if channel == ChannelId::Mastering {
+            let mastering = &mut Arc::make_mut(&mut self.mix).mastering;
+            mastering.as_mut().map(|stage| &mut stage.channel)
+        } else {
+            let channels = Arc::make_mut(&mut self.channels);
+            channels.iter_mut().find(|row| row.id == channel)
+        };
+        row.map(|row| &mut row.inserts)
+            .ok_or(EditError::RoutingChannel(channel))
+    }
+
     fn device_index(
         &self,
-        channel_ix: usize,
+        channel: ChannelId,
         device: DeviceId,
     ) -> Result<(usize, Uuid), EditError> {
+        let inserts = self.inserts(channel)?;
         let DeviceId::Plugin(id) = device else {
             return Err(EditError::RoutingDevice);
         };
-        let index = self.channels[channel_ix]
-            .inserts
+        let index = inserts
             .iter()
             .position(|&slot| slot == device)
             .ok_or(EditError::RoutingDevice)?;
@@ -792,14 +833,20 @@ impl RoutingState {
         self.source_index(source)
     }
 
-    fn insert(&mut self, channel_ix: usize, index: usize, unit: PluginState, id: Uuid) -> DeviceId {
+    fn insert(
+        &mut self,
+        channel: ChannelId,
+        index: usize,
+        unit: PluginState,
+        id: Uuid,
+    ) -> Result<DeviceId, EditError> {
         let device = DeviceId::Plugin(id);
-        let channel = &mut Arc::make_mut(&mut self.channels)[channel_ix];
-        let mut inserts = channel.inserts.to_vec();
+        let slot = self.inserts_mut(channel)?;
+        let mut inserts = slot.to_vec();
         inserts.insert(index, device);
-        channel.inserts = inserts.into();
+        *slot = inserts.into();
         Arc::make_mut(&mut self.mix).units.insert(id, unit);
-        device
+        Ok(device)
     }
 
     fn connect(&mut self, source_ix: usize, target: ChannelId) {
@@ -809,9 +856,13 @@ impl RoutingState {
     }
 
     /// Checks that `holder` can listen to `source`: another channel that exists and is not
-    /// already fed by `holder`.
+    /// already fed by `holder`. The mastering stage listens to nothing.
     fn check_sidechain(&self, holder: ChannelId, source: ChannelId) -> Result<(), EditError> {
-        if source == ChannelId::Master || source == holder || self.channel_index(source).is_err() {
+        if holder == ChannelId::Mastering
+            || source == ChannelId::Master
+            || source == holder
+            || self.channel_index(source).is_err()
+        {
             return Err(EditError::InvalidSidechain);
         }
         if reaches(&self.channels, &self.mix.units, holder, source) {
@@ -851,8 +902,12 @@ impl Session {
             channels: Arc::clone(&self.channels),
             mix: Arc::clone(&self.mix),
         };
-        let channel_ix = before.channel_index(channel)?;
-        if index > self.channels[channel_ix].inserts.len() {
+        let mut end = before.inserts(channel)?.len();
+        // Nothing goes after the limiter that ends mastering.
+        if channel == ChannelId::Mastering {
+            end -= 1;
+        }
+        if index > end {
             return Err(EditError::RoutingIndex);
         }
         if self.mix.units.contains_key(&id) {
@@ -863,7 +918,7 @@ impl Session {
             before.check_sidechain(channel, source)?;
         }
         let mut after = before.clone();
-        let device = after.insert(channel_ix, index, unit, id);
+        let device = after.insert(channel, index, unit, id)?;
         Ok(RoutingDelta {
             before,
             after,
@@ -900,12 +955,14 @@ impl Session {
                 return self.prepare_insert(channel, index, unit, id).map(Some);
             }
             RoutingOp::Remove { channel, device } => {
-                let channel_ix = after.channel_index(channel)?;
-                let (old_ix, id) = after.device_index(channel_ix, device)?;
-                let row = &mut Arc::make_mut(&mut after.channels)[channel_ix];
-                let mut inserts = row.inserts.to_vec();
+                let (old_ix, id) = after.device_index(channel, device)?;
+                if channel == ChannelId::Mastering && id == MASTERING_LIMITER {
+                    return Err(EditError::MasteringLimiter);
+                }
+                let slot = after.inserts_mut(channel)?;
+                let mut inserts = slot.to_vec();
                 inserts.remove(old_ix);
-                row.inserts = inserts.into();
+                *slot = inserts.into();
                 let mix = Arc::make_mut(&mut after.mix);
                 mix.units.remove(&id);
                 mix.take_device_curves(id);
@@ -917,16 +974,20 @@ impl Session {
                 device,
                 index,
             } => {
-                let channel_ix = after.channel_index(channel)?;
-                let (old_ix, _) = after.device_index(channel_ix, device)?;
-                if index >= self.channels[channel_ix].inserts.len() {
+                let (old_ix, id) = after.device_index(channel, device)?;
+                let len = after.inserts(channel)?.len();
+                // The last place of mastering belongs to its limiter.
+                if channel == ChannelId::Mastering && (id == MASTERING_LIMITER || index == len - 1)
+                {
+                    return Err(EditError::MasteringLimiter);
+                }
+                if index >= len {
                     return Err(EditError::RoutingIndex);
                 }
                 if old_ix == index {
                     return Ok(None);
                 }
-                let inserts =
-                    Arc::make_mut(&mut Arc::make_mut(&mut after.channels)[channel_ix].inserts);
+                let inserts = Arc::make_mut(after.inserts_mut(channel)?);
                 if old_ix < index {
                     inserts[old_ix..=index].rotate_left(1);
                 } else {
@@ -941,14 +1002,10 @@ impl Session {
                 own,
                 version: installed,
             } => {
-                let channel_ix = after.channel_index(channel)?;
+                let instrument = self.channel(channel).and_then(Channel::instrument_device);
                 let id = match device {
-                    DeviceId::Plugin(id)
-                        if self.channels[channel_ix].instrument_device() == Some(device) =>
-                    {
-                        id
-                    }
-                    _ => after.device_index(channel_ix, device)?.1,
+                    DeviceId::Plugin(id) if instrument == Some(device) => id,
+                    _ => after.device_index(channel, device)?.1,
                 };
                 let current = &self.mix.units[&id];
                 // Its values change one by one, through `Command::SetEffect`.
@@ -1051,7 +1108,7 @@ impl Session {
                 mix.values.insert(Param::Pan(id), 0.);
                 let sidechain = unit.sidechain;
                 let device_id = next_id(&after.channels, &after.mix);
-                let device = after.insert(index, 0, unit, device_id);
+                let device = after.insert(id, 0, unit, device_id)?;
                 if let Some(source_ix) = source_ix {
                     after.connect(source_ix, id);
                 }
@@ -1143,7 +1200,7 @@ impl Session {
                 for (ix, &member) in members.iter().enumerate() {
                     let row = self
                         .channel(member)
-                        .filter(|_| member != ChannelId::Master)
+                        .filter(|_| !matches!(member, ChannelId::Master | ChannelId::Mastering))
                         .ok_or(EditError::RoutingChannel(member))?;
                     if members[..ix].contains(&member) {
                         return Err(EditError::Invalid);
@@ -1233,8 +1290,7 @@ impl Session {
                 device,
                 source,
             } => {
-                let channel_ix = after.channel_index(channel)?;
-                let (_, id) = after.device_index(channel_ix, device)?;
+                let (_, id) = after.device_index(channel, device)?;
                 let current = &self.mix.units[&id];
                 if current.sidechain == source {
                     return Ok(None);
@@ -1251,6 +1307,24 @@ impl Session {
                     .expect("registered plug-in")
                     .set_sidechain(source);
                 (channel, Some(device), source)
+            }
+            RoutingOp::Mastering(on) => {
+                if self.mastering_on() == on {
+                    return Ok(None);
+                }
+                let mix = Arc::make_mut(&mut after.mix);
+                if let Some(stage) = &mut mix.mastering {
+                    stage.on = on;
+                } else {
+                    let mut channel = Channel::plain(ChannelId::Mastering, "Mastering".into());
+                    channel.inserts = Arc::from([DeviceId::Plugin(MASTERING_LIMITER)]);
+                    mix.units
+                        .insert(MASTERING_LIMITER, BuiltInEffect::Limiter.unit());
+                    mix.values
+                        .insert(Param::MasteringTarget, DEFAULT_TARGET_LUFS);
+                    mix.mastering = Some(Mastering { on, channel });
+                }
+                (ChannelId::Mastering, None, None)
             }
         };
         Ok(Some(RoutingDelta {

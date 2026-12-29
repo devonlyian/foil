@@ -301,6 +301,7 @@ pub fn remeasuring(locale: Locale, done_frames: u64, total_frames: u64) -> Strin
 pub fn channel_name(locale: Locale, channels: &[Channel], id: ChannelId) -> &str {
     match id {
         ChannelId::Master => super::mixer::MASTER.in_locale(locale),
+        ChannelId::Mastering => super::mastering::MASTERING.in_locale(locale),
         _ => channels
             .iter()
             .find(|channel| channel.id() == id)

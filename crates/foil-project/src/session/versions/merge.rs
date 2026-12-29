@@ -352,7 +352,10 @@ fn units(
 }
 
 fn find_channel(song: &SongSnapshot, id: ChannelId) -> Option<&Channel> {
-    song.channels().iter().find(|channel| channel.id == id)
+    song.channels()
+        .iter()
+        .chain(song.mastering())
+        .find(|channel| channel.id == id)
 }
 
 fn one_sided_inserts(songs: &[SongSnapshot; 2], id: ChannelId) -> Vec<DeviceId> {

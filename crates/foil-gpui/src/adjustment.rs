@@ -114,6 +114,7 @@ impl ControlId {
                 ChannelId::Reverb => "reverb",
                 ChannelId::Delay => "delay",
                 ChannelId::Master => "master",
+                ChannelId::Mastering => "mastering",
                 ChannelId::Track(id) => return Cow::Owned(format!("audio-{id}")),
                 ChannelId::Fx(id) => return Cow::Owned(format!("fx-{id}")),
                 ChannelId::Group(id) => return Cow::Owned(format!("group-{id}")),
@@ -153,6 +154,7 @@ impl ControlId {
                 };
                 format!("{kind}-{site}-{clip}-{kind_of_value}")
             }
+            Param::MasteringTarget => format!("{kind}-{site}-mastering-target"),
         };
         id.into()
     }
@@ -183,6 +185,7 @@ fn name(session: &Session, param: Param, cx: &App) -> Option<String> {
             session.device_name(DeviceId::Plugin(device))?,
             &crate::messages::effects::control_name(Locale::get(cx), parameter),
         ),
+        Param::MasteringTarget => crate::messages::mastering::TARGET.text(cx).to_owned(),
     })
 }
 
@@ -199,6 +202,7 @@ fn suffix(param: Param) -> &'static str {
             _ => "",
         },
         Param::Velocity(_) => "%",
+        Param::MasteringTarget => " LUFS",
         _ => " dB",
     }
 }
@@ -1473,6 +1477,9 @@ impl FoilApp {
             ),
             Param::ClipGain(clip) | Param::Velocity(clip) => {
                 MusicChangeKey::Clip(clip, ClipProperty::Value(param))
+            }
+            Param::MasteringTarget => {
+                MusicChangeKey::Channel(ChannelId::Mastering, ChannelProperty::Value(param))
             }
         };
         let mark = self.comparison_parameter_mark(key, cx);

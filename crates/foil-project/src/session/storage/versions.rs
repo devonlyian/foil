@@ -747,6 +747,12 @@ impl VersionWire {
         })
     }
 
+    pub(super) fn has_mastering(&self) -> bool {
+        self.objects
+            .values()
+            .any(|object| matches!(object, Object::Fx(fx) if fx.has_mastering()))
+    }
+
     pub(super) fn has_mix_approvals(&self) -> bool {
         self.objects
             .values()

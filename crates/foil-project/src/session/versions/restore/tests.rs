@@ -933,3 +933,75 @@ fn restores_that_would_feed_back_are_refused() {
     assert_eq!(session.channel(inner).unwrap().output(), outer);
     assert_eq!(session.channel(outer).unwrap().output(), ChannelId::Master);
 }
+
+/// Turns mastering on, with an equalizer in front of its limiter and a target of -9 LUFS.
+fn master(session: &mut Session) -> DeviceId {
+    route(session, RoutingOp::Mastering(true));
+    let eq = RoutingOp::Insert {
+        channel: ChannelId::Mastering,
+        index: 0,
+        unit: BuiltInEffect::Equalizer.unit(),
+    };
+    route(session, eq);
+    session
+        .execute(Command::Set(Param::MasteringTarget, -9.))
+        .unwrap();
+    session.mastering().unwrap().inserts()[0]
+}
+
+#[test]
+fn the_mastering_stage_comes_and_goes_with_its_chain_switch_and_target() {
+    let mut session = Session::empty();
+    let plain = checkpoint(&mut session);
+    master(&mut session);
+    let mastered = checkpoint(&mut session);
+    let original = session.song_snapshot();
+    let presence = Key::Channel(ChannelId::Mastering, ChannelProperty::Presence);
+
+    let op = restore(&session, plain, &[presence]);
+    apply(&mut session, op);
+    assert_eq!(session.mastering(), None);
+    assert_eq!(session.value(Param::MasteringTarget), None);
+
+    let op = restore(&session, mastered, &[presence]);
+    apply(&mut session, op);
+    assert_eq!(session.mastering(), original.mastering());
+    assert!(session.mastering_on());
+    assert_eq!(session.value(Param::MasteringTarget), Some(-9.));
+    assert!(keys(&original, &session.song_snapshot()).is_empty());
+    reopen(&session.song_snapshot());
+}
+
+#[test]
+fn mastering_settings_return_without_the_rest_of_the_stage() {
+    let mut session = Session::empty();
+    let device = master(&mut session);
+    let base = checkpoint(&mut session);
+    let gain = BuiltInEffect::Equalizer.parameter(35).unwrap();
+    session
+        .execute(Command::SetEffect {
+            device,
+            values: vec![(gain, 3.)],
+        })
+        .unwrap();
+    session
+        .execute(Command::Set(Param::MasteringTarget, -20.))
+        .unwrap();
+    route(&mut session, RoutingOp::Mastering(false));
+
+    let settings = Key::Channel(ChannelId::Mastering, ChannelProperty::InsertState(device));
+    let op = restore(&session, base, &[settings]);
+    apply(&mut session, op);
+    assert_eq!(
+        session.plugin_state(device),
+        Some(&BuiltInEffect::Equalizer.unit())
+    );
+    assert_eq!(session.value(Param::MasteringTarget), Some(-20.));
+    assert!(!session.mastering_on());
+
+    let active = Key::Channel(ChannelId::Mastering, ChannelProperty::Active);
+    let op = restore(&session, base, &[active]);
+    apply(&mut session, op);
+    assert!(session.mastering_on());
+    assert_eq!(session.value(Param::MasteringTarget), Some(-20.));
+}

@@ -60,7 +60,11 @@ fn check_channel<'a>(
     if scope.locked_tracks.contains(&id) {
         return Err(EditError::ProposalLocked);
     }
-    session.channel(id).ok_or(EditError::RoutingChannel(id))
+    session
+        .channels()
+        .iter()
+        .find(|channel| channel.id() == id)
+        .ok_or(EditError::RoutingChannel(id))
 }
 
 /// The values as an edit stores them. Rounding moves a value into its range, so one outside is

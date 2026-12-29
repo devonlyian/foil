@@ -8,6 +8,7 @@ catalog! { "print":
     pub(crate) const FREEZE_MENU = "Freeze…", "프리즈…";
     pub(crate) const UNFREEZE_MENU = "Unfreeze…", "프리즈 해제…";
     pub(crate) const BOUNCE_MENU = "Bounce to New Track…", "새 트랙으로 바운스…";
+    pub(crate) const BOUNCE_SELECTION = "Bounce selection", "선택 바운스";
     pub(crate) const MUTE_PARTS = "Mute parts", "파트 음소거";
     pub(crate) const UNMUTE_PARTS = "Unmute parts", "파트 음소거 해제";
     pub(crate) const MUTED = "Muted", "음소거됨";
@@ -36,6 +37,7 @@ catalog! { "print":
     const TAIL_AT_MOST = "Up to {seconds} s", "최대 {seconds}초";
     const TAIL_EXACT = "{seconds} s", "{seconds}초";
     pub(crate) const NO_CLIPS = "No clips", "클립 없음";
+    pub(crate) const ALL_MUTED = "All parts muted", "모든 파트 음소거됨";
     pub(crate) const FROZEN = "Frozen", "프리즈됨";
     pub(crate) const EDITED = "Edited", "편집됨";
     pub(crate) const UNFREEZE_TO_EDIT =
@@ -44,6 +46,9 @@ catalog! { "print":
     pub(crate) const RECORDING_FROZEN =
         "Unfreeze the track before recording.",
         "녹음하기 전에 트랙 프리즈를 해제하세요.";
+    pub(crate) const SELECT_CLIPS =
+        "Bouncing needs selected clips. Split the range at its boundaries and select the clips.",
+        "바운스할 클립을 선택하세요. 구간은 경계에서 나눈 뒤 클립을 선택하면 됩니다.";
     pub(crate) const CHOOSE_TRACK = "Choose at least one track.", "트랙을 하나 이상 선택하세요.";
     pub(crate) const CAPTURING = "Preparing…", "준비 중…";
     const RENDERING = "Rendering… {percent}%", "렌더링 중… {percent}%";

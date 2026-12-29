@@ -18,7 +18,7 @@ use crate::{
     arrange::FoilApp,
     document::PrintRequest,
     layout::Panels,
-    messages::clip_edit as m,
+    messages::{clip_edit as m, print},
     timeline::{Grid, RulerUnit},
 };
 
@@ -162,6 +162,7 @@ actions!(
         ExtendRangeUp,
         ExtendRangeDown,
         BounceTracks,
+        BounceSelection,
         MuteParts
     ]
 );
@@ -191,10 +192,10 @@ pub(crate) struct SetLaneHeight {
 }
 
 pub(crate) fn bind_keys(cx: &mut App) {
-    let (copy, paste, bounce_tracks) = if cfg!(target_os = "macos") {
-        ("cmd-c", "cmd-v", "cmd-alt-b")
+    let (copy, paste, bounce_tracks, bounce) = if cfg!(target_os = "macos") {
+        ("cmd-c", "cmd-v", "cmd-alt-b", "cmd-b")
     } else {
-        ("ctrl-c", "ctrl-v", "ctrl-alt-b")
+        ("ctrl-c", "ctrl-v", "ctrl-alt-b", "ctrl-b")
     };
     cx.bind_keys([
         KeyBinding::new("1", PointerTool, Some(TIMELINE)),
@@ -214,6 +215,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new(paste, PasteClips, Some(TIMELINE)),
         KeyBinding::new("d", DuplicateClips, Some(TIMELINE)),
         KeyBinding::new(bounce_tracks, BounceTracks, Some(TIMELINE)),
+        KeyBinding::new(bounce, BounceSelection, Some(TIMELINE)),
         KeyBinding::new("shift-m", MuteParts, Some(TIMELINE)),
         KeyBinding::new("backspace", DeleteClips, Some(TIMELINE)),
         KeyBinding::new("delete", DeleteClips, Some(TIMELINE)),
@@ -351,6 +353,7 @@ impl FoilApp {
         .on_action(handle!(ExtendRangeRight, extend_range, Direction::Later))
         .on_action(handle!(ExtendRangeUp, extend_range, Direction::Up))
         .on_action(handle!(ExtendRangeDown, extend_range, Direction::Down))
+        .on_action(cx.listener(|app, _: &BounceSelection, w, cx| app.bounce_selection(w, cx)))
         .on_action(cx.listener(|app, _: &MuteParts, w, cx| app.toggle_parts(w, cx)))
         .on_action(cx.listener(|app, _: &BounceTracks, w, cx| {
             if app.clip_actions_allowed(w, cx) && !app.automation_focused(w, cx) {
@@ -429,6 +432,21 @@ impl FoilApp {
             muted &= clip.muted();
         }
         Some((ids, muted))
+    }
+
+    fn bounce_selection(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.clip_actions_allowed(w, cx) || self.automation_focused(w, cx) {
+            cx.propagate();
+            return;
+        }
+        match self.editable_selection() {
+            Some(Selection::Clips(ids)) => self.bounce_clips(ids.clone(), w, cx),
+            Some(Selection::Range { .. }) => {
+                self.error = Some(print::SELECT_CLIPS.into());
+                cx.notify();
+            }
+            None => {}
+        }
     }
 
     /// Mutes the selected parts, or brings them back if none of them plays.

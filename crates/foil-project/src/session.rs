@@ -1311,6 +1311,14 @@ pub enum EditError {
         "This track mixes mono and stereo clips. Select clips with the same number of channels, or put them on separate tracks."
     )]
     MixedPrintChannels(ChannelId),
+    #[error("Select the intervening clips and both sides of crossfades.")]
+    SplitPrintSelection(ChannelId),
+    #[error("Some of the selected parts are muted. Unmute them before bouncing.")]
+    MutedPart(ChannelId),
+    #[error(
+        "This instrument feeds a pre-fader send or a sidechain, which its bounced parts could not. Bounce the track to a new track instead."
+    )]
+    PrintSends(ChannelId),
     #[error("The song changed. Render again.")]
     StalePrint,
     #[error("This track is frozen. Unfreeze it to change its instrument, inserts or takes.")]

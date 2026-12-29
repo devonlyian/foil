@@ -11,6 +11,7 @@ pub enum PrintAction {
     Freeze,
     Unfreeze,
     BounceTracks,
+    BounceSelection,
     MuteParts,
     UnmuteParts,
 }
@@ -107,6 +108,7 @@ impl PrintPlan {
         let inputs = self.parts.iter().flat_map(|part| part.clips.iter());
         let inputs = inputs.copied().collect();
         let mut results = Vec::with_capacity(files.len());
+        let mut copy = None;
         for (part, (file, tail)) in self.parts.iter().zip(files) {
             let tail = Time::from_frames(tail, self.rate_hz);
             let end = tail.and_then(|tail| part.span.end.checked_add(tail));
@@ -114,13 +116,27 @@ impl PrintPlan {
             results.push(match self.kind {
                 PrintKind::Freeze => draft.freeze(part.track, file, time)?,
                 PrintKind::BounceTracks => draft.bounce_track(part.track, file, time)?,
+                PrintKind::BounceSelection if part.point == PrintPoint::Events => {
+                    draft.bounce_events(part, file, time)?
+                }
+                PrintKind::BounceSelection => {
+                    // The parts of one instrument go to one track.
+                    let target = match copy {
+                        Some((track, target)) if track == part.track => target,
+                        _ => draft.add_parts_track(part.track)?,
+                    };
+                    copy = Some((part.track, target));
+                    draft.bounce_part(part, target, file, time)?
+                }
             });
         }
         let action = match self.kind {
             PrintKind::Freeze => PrintAction::Freeze,
             PrintKind::BounceTracks => PrintAction::BounceTracks,
+            PrintKind::BounceSelection => PrintAction::BounceSelection,
         };
-        let tracks = self.parts.iter().map(|part| part.track).collect();
+        let mut tracks: Vec<_> = self.parts.iter().map(|part| part.track).collect();
+        tracks.dedup();
         PrintEdit::new(self.base, draft, action, tracks, inputs, results)
     }
 
@@ -395,6 +411,61 @@ impl Session {
         self.silence(track);
         let name = self.channel(copy).ok_or(EditError::Invalid)?.shared_name();
         Ok(self.add_print(copy, name, file, time)?.clip)
+    }
+
+    /// Puts one clip in the place of the clips of `part`. Their takes and the track stay as they
+    /// are.
+    fn bounce_events(
+        &mut self,
+        part: &PrintPart,
+        file: SourceInfo,
+        time: Range<Time>,
+    ) -> Result<ClipId, EditError> {
+        let first = part.clips.first().and_then(|&id| self.clip(id));
+        let name = first.ok_or(EditError::Invalid)?.shared_name();
+        let gone = |id| part.clips.contains(&id);
+        Arc::make_mut(&mut self.clips).retain(|clip| !gone(clip.id));
+        if self.crossfades.iter().any(|fade| gone(fade.left)) {
+            let kept = self.crossfades.iter().copied();
+            self.crossfades = kept.filter(|fade| !gone(fade.left)).collect();
+        }
+        let values = &mut Arc::make_mut(&mut self.mix).values;
+        for &id in &part.clips {
+            values.remove(&Param::ClipGain(id));
+        }
+        Ok(self.add_print(part.track, name, file, time)?.clip)
+    }
+
+    /// Adds a track for parts that already went through the fader of `track`.
+    fn add_parts_track(&mut self, track: ChannelId) -> Result<ChannelId, EditError> {
+        let copy = self.add_track_below(track, "Bounce")?;
+        let mix = Arc::make_mut(&mut self.mix);
+        if mix.solo.contains(&track) {
+            mix.solo.insert(copy);
+        }
+        for param in [Param::Gain(copy), Param::Pan(copy)] {
+            mix.values.insert(param, 0.);
+            mix.envelopes.remove(&param);
+        }
+        Ok(copy)
+    }
+
+    fn bounce_part(
+        &mut self,
+        part: &PrintPart,
+        target: ChannelId,
+        file: SourceInfo,
+        time: Range<Time>,
+    ) -> Result<ClipId, EditError> {
+        let mut name = None;
+        for clip in Arc::make_mut(&mut self.clips) {
+            if part.clips.contains(&clip.id) {
+                name = Some(clip.shared_name());
+                Arc::make_mut(clip).muted = true;
+            }
+        }
+        let name = name.ok_or(EditError::Invalid)?;
+        Ok(self.add_print(target, name, file, time)?.clip)
     }
 
     /// Adds an audio track with the mix of `old`, except its solo, right below it.

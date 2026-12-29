@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File},
     hash::{DefaultHasher, Hash, Hasher},
     io,
@@ -95,7 +95,8 @@ impl SessionMix {
             return Err(AudioError::Plan("The demo has no audio output."));
         }
         let kept = print.map(|part| match part.point() {
-            PrintPoint::Inserts => session.print_dependencies(part.track()),
+            PrintPoint::Events => BTreeSet::from([part.track()]),
+            PrintPoint::Inserts | PrintPoint::Fader => session.print_dependencies(part.track()),
         });
         let included = |id: ChannelId| kept.as_ref().is_none_or(|kept| kept.contains(&id));
         let printed: Option<(ChannelId, HashSet<ClipId>)> =
@@ -260,8 +261,14 @@ impl SessionMix {
             let source = slots.get(&id).copied().map(Node::Source);
             source.or_else(|| bus_slots.get(&id).copied().map(Node::Bus))
         };
+        let events_of = print
+            .filter(|part| part.point() == PrintPoint::Events)
+            .map(PrintPart::track);
         let inserts = |channel: &Channel| {
             let id = channel.id();
+            if events_of == Some(id) {
+                return Vec::new();
+            }
             channel
                 .inserts()
                 .iter()
@@ -352,7 +359,8 @@ impl SessionMix {
                 .cloned()
         };
         let curves = |id| {
-            if print.is_some_and(|part| part.track() == id) {
+            // Everything ahead of the fader is printed as if the fader were neutral.
+            if print.is_some_and(|part| part.track() == id && part.point() != PrintPoint::Fader) {
                 return TrackAutomation::default();
             }
             TrackAutomation {
@@ -389,13 +397,14 @@ impl SessionMix {
         if let Some(part) = print {
             binding.mix.master = MasterMix::default();
             let slot = binding.slots[&part.track()];
-            binding.mix.tracks[slot] = TrackMix {
-                gain_db: 0.,
+            let mix = &mut binding.mix.tracks[slot];
+            if part.point() != PrintPoint::Fader {
+                mix.gain_db = 0.;
                 // Hard left passes a mono signal through at unity, and its file keeps that side.
-                pan_percent: if part.channels() == 1 { -100. } else { 0. },
-                audible: true,
-                direct: true,
-            };
+                mix.pan_percent = if part.channels() == 1 { -100. } else { 0. };
+            }
+            mix.audible = true;
+            mix.direct = true;
         }
         Ok((binding, plans, sources))
     }

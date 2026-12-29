@@ -7,7 +7,7 @@ use std::{collections::BTreeSet, rc::Rc};
 
 use foil_audio::{PrintError, PrintJob};
 use foil_project::session::{
-    Channel, ChannelId, EditError,
+    Channel, ChannelId, ClipId, EditError,
     print::{PrintEdit, PrintKind, PrintPlan, Tail},
 };
 use gpui_kit::{
@@ -39,6 +39,8 @@ pub(crate) enum PrintRequest {
     Freeze,
     Unfreeze,
     Bounce,
+    /// The clips of [`PrintDialog::clips`], without anything to choose.
+    Selection,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,6 +61,7 @@ struct PrintDialog {
     /// Origin and revision that the dialog describes.
     song: (u64, u64),
     chosen: BTreeSet<ChannelId>,
+    clips: Vec<ClipId>,
     tail: TailKind,
     tail_seconds: u32,
     stage: Stage,
@@ -130,6 +133,7 @@ impl PrintRequest {
             Self::Freeze => pm::FREEZE_TITLE,
             Self::Unfreeze => pm::UNFREEZE_TITLE,
             Self::Bounce => pm::BOUNCE_TITLE,
+            Self::Selection => pm::BOUNCE_SELECTION,
         }
     }
 
@@ -137,25 +141,21 @@ impl PrintRequest {
         match self {
             Self::Freeze => pm::FREEZE,
             Self::Unfreeze => pm::UNFREEZE,
-            Self::Bounce => pm::BOUNCE,
+            Self::Bounce | Self::Selection => pm::BOUNCE,
         }
     }
 
-    const fn hint(self) -> Message {
+    const fn hint(self) -> Option<Message> {
         match self {
-            Self::Freeze => pm::FREEZE_HINT,
-            Self::Unfreeze => pm::UNFREEZE_HINT,
-            Self::Bounce => pm::BOUNCE_HINT,
+            Self::Freeze => Some(pm::FREEZE_HINT),
+            Self::Unfreeze => Some(pm::UNFREEZE_HINT),
+            Self::Bounce => Some(pm::BOUNCE_HINT),
+            Self::Selection => None,
         }
     }
 
-    /// The files it renders. Unfreezing renders none.
-    const fn kind(self) -> Option<PrintKind> {
-        match self {
-            Self::Freeze => Some(PrintKind::Freeze),
-            Self::Unfreeze => None,
-            Self::Bounce => Some(PrintKind::BounceTracks),
-        }
+    const fn has_tail(self) -> bool {
+        matches!(self, Self::Freeze | Self::Bounce)
     }
 }
 
@@ -165,6 +165,9 @@ const fn blamed(error: &EditError) -> Option<ChannelId> {
         EditError::FrozenTrack(id)
         | EditError::MixedPrintChannels(id)
         | EditError::PrintDependency(id)
+        | EditError::SplitPrintSelection(id)
+        | EditError::MutedPart(id)
+        | EditError::PrintSends(id)
         | EditError::SharedTakes(id)
         | EditError::OfflineOriginal(id) => Some(*id),
         _ => None,
@@ -219,11 +222,15 @@ impl FoilApp {
         let id = channel.id();
         match request {
             PrintRequest::Freeze if self.session.is_frozen(id) => Some(pm::FROZEN),
-            PrintRequest::Unfreeze => None,
+            PrintRequest::Unfreeze | PrintRequest::Selection => None,
             PrintRequest::Freeze | PrintRequest::Bounce => {
-                let mut clips = self.session.clips().iter();
-                let plays = clips.any(|clip| clip.channel() == id && !clip.muted());
-                (!plays).then_some(pm::NO_CLIPS)
+                let clips = self.session.clips().iter();
+                let mut clips = clips.filter(|clip| clip.channel() == id).peekable();
+                if clips.peek().is_none() {
+                    Some(pm::NO_CLIPS)
+                } else {
+                    clips.all(|clip| clip.muted()).then_some(pm::ALL_MUTED)
+                }
             }
         }
     }
@@ -244,14 +251,6 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.refuse_during_recording(cx) || self.document.modal() {
-            return;
-        }
-        if let Some(conflict) = self.print_conflict() {
-            self.error = Some(conflict.into());
-            cx.notify();
-            return;
-        }
         let chosen = self
             .print_candidates(request)
             .filter(|channel| {
@@ -259,12 +258,47 @@ impl FoilApp {
             })
             .map(Channel::id)
             .collect();
+        self.show_print(request, chosen, Vec::new(), restore, window, cx);
+    }
+
+    /// Bounces `clips` right away. The dialog only shows the progress and what went wrong.
+    pub(crate) fn bounce_clips(
+        &mut self,
+        clips: Vec<ClipId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tracks = clips.iter().filter_map(|&id| self.session.clip(id));
+        let tracks = tracks.map(|clip| clip.channel()).collect();
+        if self.show_print(PrintRequest::Selection, tracks, clips, None, window, cx) {
+            self.start_print(window, cx);
+        }
+    }
+
+    fn show_print(
+        &mut self,
+        request: PrintRequest,
+        chosen: BTreeSet<ChannelId>,
+        clips: Vec<ClipId>,
+        restore: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.refuse_during_recording(cx) || self.document.modal() {
+            return false;
+        }
+        if let Some(conflict) = self.print_conflict() {
+            self.error = Some(conflict.into());
+            cx.notify();
+            return false;
+        }
         self.error = None;
         self.document.print.dialog = Some(PrintDialog {
             request,
             restore: restore.or_else(|| window.focused(cx)),
             song: self.print_song(),
             chosen,
+            clips,
             tail: TailKind::Auto,
             tail_seconds: DEFAULT_TAIL_SECONDS,
             stage: Stage::Choosing,
@@ -273,6 +307,7 @@ impl FoilApp {
         });
         self.document.trap.focus(window, cx);
         cx.notify();
+        true
     }
 
     fn print_song(&self) -> (u64, u64) {
@@ -368,6 +403,14 @@ impl FoilApp {
     }
 
     fn start_print(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let song = self.print_song();
+        // Nothing was chosen against an older song, so trying again starts from this one.
+        if let Some(dialog) = &mut self.document.print.dialog
+            && dialog.request == PrintRequest::Selection
+            && !dialog.busy()
+        {
+            dialog.song = song;
+        }
         let Some(dialog) = self.document.print.dialog.as_ref().filter(|d| !d.busy()) else {
             return;
         };
@@ -410,12 +453,18 @@ impl FoilApp {
             return;
         };
         let tracks: Vec<_> = dialog.chosen.iter().copied().collect();
-        let tail = dialog.tail();
-        let kind = dialog.request.kind();
+        let (session, rate_hz, tail) = (&self.session, self.render_rate(), dialog.tail());
+        let whole = |kind| PrintPlan::tracks(session, kind, &tracks, rate_hz, tail);
+        let plan = || match dialog.request {
+            PrintRequest::Freeze => Some(whole(PrintKind::Freeze)),
+            PrintRequest::Bounce => Some(whole(PrintKind::BounceTracks)),
+            PrintRequest::Selection => Some(PrintPlan::selection(session, &dialog.clips, rate_hz)),
+            PrintRequest::Unfreeze => None,
+        };
         let failed = if let Err(notice) = self.print_ready(dialog) {
             notice
-        } else if let Some(kind) = kind {
-            match PrintPlan::tracks(&self.session, kind, &tracks, self.render_rate(), tail) {
+        } else if let Some(plan) = plan() {
+            match plan {
                 Ok(plan) => match recovery::recovery_dir(cx).map(|dir| dir.join("renders")) {
                     Some(root) => {
                         self.render_print(plan, root, token, window, cx);
@@ -688,7 +737,7 @@ impl FoilApp {
         let title = request.title().text(cx);
         let busy = dialog.busy();
         let tail = dialog.tail();
-        let tails = request.kind().is_some().then(|| {
+        let tails = request.has_tail().then(|| {
             let kinds = [
                 (TailKind::Off, pm::TAIL_OFF),
                 (TailKind::Auto, pm::TAIL_AUTO),
@@ -780,9 +829,12 @@ impl FoilApp {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(title),
                         )
-                        .child(self.print_track_choices(dialog, window, cx))
+                        .children(
+                            (request != PrintRequest::Selection)
+                                .then(|| self.print_track_choices(dialog, window, cx)),
+                        )
                         .children(tails.into_iter().flatten())
-                        .child(hint(request.hint().text(cx)))
+                        .children(request.hint().map(|text| hint(text.text(cx))))
                         .children(edited.then(|| hint(pm::KEEPS_EDITS.text(cx))))
                         .children(
                             status.map(|text: String| {

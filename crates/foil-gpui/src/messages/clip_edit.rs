@@ -193,6 +193,15 @@ catalog! { "clip_edit":
     pub(crate) const MIXED_PRINT_CHANNELS =
         "This track mixes mono and stereo clips. Select clips with the same number of channels, or put them on separate tracks.",
         "이 트랙에는 모노와 스테레오 클립이 섞여 있습니다. 채널 수가 같은 클립만 선택하거나 트랙을 나누세요.";
+    pub(crate) const SPLIT_PRINT_SELECTION =
+        "Select the intervening clips and both sides of crossfades.",
+        "사이에 있는 클립과 크로스페이드 양쪽을 모두 선택하세요.";
+    pub(crate) const MUTED_PART =
+        "Some of the selected parts are muted. Unmute them before bouncing.",
+        "선택한 파트 중 음소거된 것이 있습니다. 음소거를 해제한 뒤 바운스하세요.";
+    pub(crate) const PRINT_SENDS =
+        "This instrument feeds a pre-fader send or a sidechain, which its bounced parts could not. Bounce the track to a new track instead.",
+        "이 악기는 프리 페이더 센드나 사이드체인에 쓰여 파트만 바운스할 수 없습니다. 트랙 전체를 새 트랙으로 바운스하세요.";
     pub(crate) const STALE_PRINT =
         "The song changed. Render again.",
         "곡이 바뀌었습니다. 다시 렌더하세요.";
@@ -382,6 +391,9 @@ pub(crate) fn edit_error(locale: Locale, error: &foil_project::session::EditErro
         EditError::MasteringLimiter => MASTERING_LIMITER,
         EditError::MixedPrintChannels(_) => MIXED_PRINT_CHANNELS,
         EditError::StalePrint => STALE_PRINT,
+        EditError::SplitPrintSelection(_) => SPLIT_PRINT_SELECTION,
+        EditError::MutedPart(_) => MUTED_PART,
+        EditError::PrintSends(_) => PRINT_SENDS,
         EditError::FrozenTrack(_) => FROZEN_TRACK,
         EditError::PrintDependency(_) => PRINT_DEPENDENCY,
         EditError::SharedTakes(_) => SHARED_TAKES,

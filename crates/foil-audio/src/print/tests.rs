@@ -3,7 +3,7 @@ use std::{cell::Cell, fs, path::Path};
 use foil_dsp::wav::{WavReader, WavSpec, WavWriter};
 use foil_project::{
     session::{
-        ChannelId, Command, DeviceId, Param, Placement,
+        ChannelId, ClipId, Command, DeviceId, Param, Placement,
         automation::{AutomationOp, AutomationPoint, Interpolation},
         editing::{ClipEdit, Edge, Operation, Selection},
         effects::BuiltInEffect,
@@ -613,4 +613,145 @@ fn muted_parts_send_nothing_to_playback_or_print() {
     let delete = Operation::Delete(Selection::Clips(vec![first]));
     edit(&mut session, delete);
     assert_eq!(mix(&session, dir.path(), 48_000, end), quiet);
+}
+
+fn bounce(session: &mut Session, clips: &[ClipId], rate_hz: u32, root: &Path) -> Vec<SourceInfo> {
+    let plan = PrintPlan::selection(session, clips, rate_hz).unwrap();
+    let printed = print(plan, root).unwrap();
+    let files = printed.sources().cloned().collect();
+    apply(session, printed);
+    files
+}
+
+fn assert_close(left: &[[f32; 2]], right: &[[f32; 2]]) {
+    assert_eq!(left.len(), right.len());
+    let differ = left
+        .iter()
+        .zip(right)
+        .position(|(left, right)| left.iter().zip(right).any(|(a, b)| (a - b).abs() > 1e-5));
+    if let Some(at) = differ {
+        panic!("frame {at}: {:?} != {:?}", left[at], right[at]);
+    }
+}
+
+#[test]
+fn a_bounced_selection_prints_only_its_clips_and_sounds_the_same() {
+    for (rate_hz, mono) in [(44_100, true), (48_000, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let name = |index: u64| dir.path().join(format!("{index}.wav"));
+        let clip = |index: u64| {
+            write_float(&name(index), 48_000, mono, 48_000, move |at| {
+                let wave = (at as f32 * 0.01 * (index + 1) as f32).sin() * 0.3;
+                [wave, if mono { wave } else { -wave * 0.5 }]
+            })
+        };
+        let mut session = Session::empty();
+        // The second starts between two frames.
+        for (index, start) in [(0, 0), (1, 2 * TICKS_PER_SECOND + 7)] {
+            let target = sources(&session).first().copied();
+            let place = Placement::Sequence { target };
+            import(
+                &mut session,
+                vec![clip(index)],
+                Time::from_ticks(start),
+                place,
+            );
+        }
+        let track = sources(&session)[0];
+        let ids: Vec<_> = session.clips().iter().map(|clip| clip.id()).collect();
+        let gain = session.clips()[1].param();
+        session.execute(Command::Set(gain, -4.)).unwrap();
+        edit(
+            &mut session,
+            Operation::SetFades {
+                clip: ids[0],
+                fade_in: Time::from_ticks(TICKS_PER_SECOND / 4),
+                fade_out: Time::from_ticks(TICKS_PER_SECOND / 8),
+            },
+        );
+        for (param, value) in [(Param::Gain(track), -3.), (Param::Pan(track), 40.)] {
+            session.execute(Command::Set(param, value)).unwrap();
+        }
+        insert(&mut session, track, BuiltInEffect::Compressor, &[]);
+        let end = Time::from_ticks(3 * TICKS_PER_SECOND);
+        let live = mix(&session, dir.path(), rate_hz, end);
+        let files = bounce(&mut session, &ids, rate_hz, dir.path());
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].channels(), if mono { 1 } else { 2 });
+        let file = read(&files[0]);
+        let rate = rate_hz as usize;
+        assert!(
+            file[rate + 1..2 * rate]
+                .iter()
+                .all(|frame| *frame == [0.; 2])
+        );
+        assert_close(&mix(&session, dir.path(), rate_hz, end), &live);
+    }
+}
+
+#[test]
+fn bounced_parts_carry_the_fader_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let part = |start, pitch| {
+        let note = NoteInput::new(0, pitch, 0, 960, 100);
+        MidiClipInput::new("Part", start, 1_920, vec![note], vec![])
+    };
+    let mut session = Session::empty();
+    let piano = MidiEdit::new(
+        &session,
+        vec![MidiOp::AddTrack {
+            name: "Piano".into(),
+            clips: vec![part(0, 60), part(1_920, 64), part(3_840, 67)],
+        }],
+    );
+    session.execute(Command::Midi(piano)).unwrap();
+    let track = sources(&session)[0];
+    let ids: Vec<_> = session.clips().iter().map(|clip| clip.id()).collect();
+    session
+        .execute(Command::Set(Param::Pan(track), 60.))
+        .unwrap();
+    for (pulse, value) in [(0, 0.), (1_920, -24.)] {
+        let point = AutomationPoint::new(pulse, value, Interpolation::Linear);
+        edit_automation(
+            &mut session,
+            Param::Gain(track),
+            AutomationOp::Insert(point),
+        );
+    }
+    let unit = BuiltInEffect::Compressor.unit();
+    route(
+        &mut session,
+        RoutingOp::AddReturn {
+            source: Some(track),
+            unit,
+        },
+    );
+    // Only the parts themselves are printed, so nothing may ring on after them.
+    let end = Time::from_ticks(3 * TICKS_PER_SECOND);
+    let quiet = PrintEdit::mute_parts(&session, &ids[1..], true).unwrap();
+    session.execute(Command::Print(Box::new(quiet))).unwrap();
+    let first = mix(&session, dir.path(), 48_000, end);
+    session.execute(Command::Undo).unwrap();
+
+    let files = bounce(&mut session, &[ids[2], ids[0]], 48_000, dir.path());
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().all(|file| file.total_frames() == 48_000));
+    assert_ne!(read(&files[0]), read(&files[1]));
+    let muted = |session: &Session| -> Vec<_> {
+        ids.iter()
+            .map(|&id| session.clip(id).unwrap().muted())
+            .collect()
+    };
+    assert_eq!(muted(&session), [true, false, true]);
+
+    // On its own, the first part plays from its file as it did live.
+    let last = session.clips().last().unwrap().id();
+    edit(
+        &mut session,
+        Operation::Delete(Selection::Clips(vec![last])),
+    );
+    let middle = PrintEdit::mute_parts(&session, &[ids[1]], true).unwrap();
+    session.execute(Command::Print(Box::new(middle))).unwrap();
+    let printed = mix(&session, dir.path(), 48_000, end);
+    assert_close(&printed[..48_000], &first[..48_000]);
 }

@@ -509,6 +509,7 @@ impl FoilApp {
         self.document.cancel_collection();
         self.stop_playback(cx);
         self.clear_music_comparison(cx);
+        self.stop_reference(cx);
         self.reset_recording(cx);
         self.clear_song_gestures(window, cx);
         self.session = session;
@@ -568,6 +569,7 @@ impl FoilApp {
             .sync_default_tempo(self.session.tempo().bpm(), window, cx);
         self.stop_playback(cx);
         self.clear_music_comparison(cx);
+        self.stop_reference(cx);
         self.reset_recording(cx);
         self.clear_song_gestures(window, cx);
         self.branch_locations.insert(previous, location);
@@ -954,6 +956,7 @@ impl FoilApp {
     fn finish_edit(&mut self, basis: EditBasis, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_piano_preview(cx);
         self.invalidate_music_comparison(cx);
+        self.stop_reference(cx);
         self.cancel_clip_gesture(cx);
         self.cancel_piano_gesture(cx);
         self.close_piano_form(window, cx);
@@ -1795,7 +1798,7 @@ impl FoilApp {
             let first = tempo.beat_at(range.time.start);
             let last = tempo.beat_at(range.time.end);
             self.time.locate(first, first.max(last));
-            if !self.transport.playing && !self.music_audition_playing() {
+            if !self.transport.playing && !self.audition_playing() {
                 self.seek(first, cx);
             }
         }

@@ -177,10 +177,11 @@ impl FoilApp {
         if self.stop_live_recording(cx) {
             return;
         }
-        if self.transport.playing || self.music_audition_playing() {
+        if self.transport.playing || self.audition_playing() {
             self.stop_playback(cx);
             return;
         }
+        self.cancel_reference_preparation();
         if let Some(audio) = &mut self.audio {
             if self.session.end_time() != Time::ZERO
                 && audio.project_ready
@@ -265,6 +266,7 @@ impl FoilApp {
         self.audio.as_ref().is_some_and(|audio| {
             self.transport.playing
                 || self.has_music_comparison()
+                || self.listens_to_reference()
                 || audio.decay_pending()
                 || self.effect_windows.iter().any(|open| open.falling())
                 || audio.task_pending()
@@ -507,7 +509,7 @@ impl FoilApp {
         let p = palette(cx);
         let locale = Locale::get(cx);
         let tempo = *self.session.tempo();
-        let playing = self.transport.playing || self.music_audition_playing();
+        let playing = self.transport.playing || self.audition_playing();
         let recording = self.recording_busy();
         let compact = l.compact_transport();
         let hide_secondary = recording && !l.transport_click();

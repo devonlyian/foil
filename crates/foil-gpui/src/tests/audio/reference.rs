@@ -1,9 +1,13 @@
 use std::fs;
 
-use foil_project::time::Time;
+use foil_project::{
+    session::{ImportBatch, Placement},
+    time::Time,
+};
 
 use super::{
     analysis::{analyze, import_tracks, sine, steady, tone, write_frames},
+    comparison::{compare, ready, snapshot},
     document::{NEW, OPEN, choose_open_path, save_untitled},
     *,
 };
@@ -29,6 +33,22 @@ async fn open_song(
     import_tracks(cx, h, &view, &[steady(dir, "Song.wav")]);
     act(cx, h, |w, cx| w.click("analysis", cx));
     (h, view, output)
+}
+
+/// Adds a clip that starts at 16 seconds.
+fn import_later(cx: &mut TestAppContext, h: AnyWindowHandle, view: &Entity<FoilApp>, file: &Path) {
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            let batch = ImportBatch::new(
+                app.session.origin(),
+                app.session.revision(),
+                vec![foil_audio::probe_wav(file).unwrap()],
+                Time::from_ticks(16 * foil_project::time::TICKS_PER_SECOND),
+                Placement::SeparateTracks,
+            );
+            app.execute(Command::Import(batch), w, cx);
+        });
+    });
 }
 
 fn paths(cx: &mut TestAppContext, view: &Entity<FoilApp>) -> Vec<PathBuf> {
@@ -312,7 +332,270 @@ async fn reference_controls_fit_every_window_in_both_languages(cx: &mut TestAppC
                 }
                 tab_to(w, cx, "reference-start");
             });
-            act(cx, h, |w, _| assert_inside(w, "reference-start"));
+            act(cx, h, |w, cx| {
+                assert_inside(w, "reference-start");
+                tab_to(w, cx, "reference-loop");
+            });
+            act(cx, h, |w, _| {
+                for id in [
+                    "reference-a",
+                    "reference-b",
+                    "reference-listen",
+                    "reference-loop",
+                ] {
+                    assert_inside(w, id);
+                }
+            });
         }
     }
+}
+
+/// A song at −43 dBFS with an open reference at −23 dBFS.
+async fn open_pair(
+    cx: &mut TestAppContext,
+    dir: &Path,
+) -> (AnyWindowHandle, Entity<FoilApp>, ManualOutput) {
+    let (h, view, output) = open_song(cx, dir).await;
+    add_reference(cx, h, &loud(dir, "Loud.wav"));
+    (h, view, output)
+}
+
+/// Renders what is needed and starts to play.
+fn listen(cx: &mut TestAppContext, h: AnyWindowHandle) {
+    act(cx, h, |w, cx| w.click("reference-listen", cx));
+    cx.run_until_parked();
+}
+
+fn listening(cx: &mut TestAppContext, h: AnyWindowHandle, view: &Entity<FoilApp>) -> bool {
+    act(cx, h, |w, cx| {
+        let playing = view.read(cx).audition_playing();
+        let expected = if playing { "Stop" } else { "Listen" };
+        assert_eq!(label(w, "reference-listen"), expected);
+        playing
+    })
+}
+
+/// The peak of the next tenth of a second, in dBFS, after a change of the side has settled.
+fn peak_db(output: &mut ManualOutput) -> f32 {
+    render(output, 1024);
+    let mut frames = vec![0.; 2 * 4800];
+    for block in frames.chunks_mut(1024) {
+        pump(output);
+        output.render(block, 2);
+    }
+    20. * frames
+        .iter()
+        .fold(0_f32, |peak, value| peak.max(value.abs()))
+        .log10()
+}
+
+fn set_master(cx: &mut TestAppContext, h: AnyWindowHandle, view: &Entity<FoilApp>, db: f32) {
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            app.execute(Command::Set(Param::Gain(ChannelId::Master), db), w, cx);
+        });
+    });
+}
+
+#[gpui_kit::test]
+async fn the_mix_and_the_reference_are_heard_at_the_same_loudness(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, mut output) = open_pair(cx, dir.path()).await;
+    act(cx, h, |w, cx| {
+        w.click("reference-listen", cx);
+        assert!(w.find("reference-preparing").visible());
+        assert_eq!(label(w, "reference-listen"), "Cancel");
+    });
+    cx.run_until_parked();
+    assert!(listening(cx, h, &view));
+    act(cx, h, |w, _| {
+        assert_eq!(label(w, "reference-match"), "Loudness matched");
+        assert_eq!(w.find("reference-loop").disabled(), Some(true));
+    });
+    let generation = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let audio = view.read(cx).audio.as_ref().unwrap();
+            audio
+                .status
+                .audition
+                .as_ref()
+                .map(|status| status.generation)
+        })
+    };
+    let first = generation(cx);
+    let mix = peak_db(&mut output);
+    act(cx, h, |w, cx| w.click("reference-b", cx));
+    let reference = peak_db(&mut output);
+    assert!((mix + 43.).abs() <= 0.5, "{mix}");
+    assert!((reference - mix).abs() <= 0.5, "{reference}");
+    assert_eq!(generation(cx), first);
+
+    // Space stops the reference and does not start the song.
+    act(cx, h, |w, cx| {
+        view.read(cx).focus.clone().focus(w, cx);
+        w.press("space", cx);
+    });
+    assert!(!listening(cx, h, &view));
+    cx.update(|cx| assert!(!view.read(cx).transport.playing));
+
+    // The same again needs no render, and keeps the side.
+    act(cx, h, |w, cx| {
+        w.click("reference-listen", cx);
+        assert!(w.try_find("reference-preparing").is_none());
+    });
+    assert!(listening(cx, h, &view));
+
+    // At the end the output is free again.
+    render(&mut output, 9 * 48_000);
+    advance_meter(cx);
+    assert!(!listening(cx, h, &view));
+    assert_eq!(generation(cx), None);
+    act(cx, h, |w, cx| {
+        assert_ne!(w.find("reference-loop").disabled(), Some(true));
+        w.click("reference-loop", cx);
+    });
+    listen(cx, h);
+    render(&mut output, 9 * 48_000);
+    advance_meter(cx);
+    assert!(listening(cx, h, &view));
+}
+
+#[gpui_kit::test]
+async fn what_is_heard_is_never_older_than_the_song_or_the_choice(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _output) = open_pair(cx, dir.path()).await;
+    listen(cx, h);
+    assert!(listening(cx, h, &view));
+    set_master(cx, h, &view, -3.);
+    assert!(!listening(cx, h, &view));
+    act(cx, h, |w, _| {
+        assert!(w.try_find("reference-match").is_none());
+    });
+
+    // An edit during the render.
+    act(cx, h, |w, cx| {
+        w.click("reference-listen", cx);
+        assert!(w.find("reference-preparing").visible());
+    });
+    set_master(cx, h, &view, 0.);
+    cx.run_until_parked();
+    assert!(!listening(cx, h, &view));
+
+    // A cancelled render, a moved start, a moved playhead and playback of the song.
+    type Interrupt = fn(&mut Window, &mut App);
+    let interrupts: [Interrupt; 4] = [
+        |w, cx| w.click("reference-listen", cx),
+        |w, cx| {
+            tab_to(w, cx, "reference-start");
+            w.press("right", cx);
+        },
+        |w, cx| seek_ruler(w, cx, 0.2),
+        |w, cx| w.click("play", cx),
+    ];
+    for (ix, interrupt) in interrupts.into_iter().enumerate() {
+        act(cx, h, |w, cx| {
+            w.click("reference-listen", cx);
+            assert!(w.find("reference-preparing").visible(), "{ix}");
+            interrupt(w, cx);
+        });
+        cx.run_until_parked();
+        assert!(!listening(cx, h, &view), "{ix}");
+    }
+    cx.update(|cx| assert!(view.read(cx).transport.playing));
+
+    // The song stops for the reference, and removing the reference stops that.
+    listen(cx, h);
+    assert!(listening(cx, h, &view));
+    cx.update(|cx| assert!(!view.read(cx).transport.playing));
+    act(cx, h, |w, cx| w.click("reference-remove", cx));
+    advance_meter(cx);
+    cx.update(|cx| {
+        let app = view.read(cx);
+        assert!(!app.audition_playing());
+        assert!(app.audio.as_ref().unwrap().status.audition.is_none());
+    });
+}
+
+#[gpui_kit::test]
+async fn a_reference_does_not_resume_after_panic(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, mut output) = open_pair(cx, dir.path()).await;
+    listen(cx, h);
+    act(cx, h, |w, cx| w.press("ctrl-shift-.", cx));
+    act(cx, h, |w, cx| {
+        assert!(!view.read(cx).audition_playing());
+        assert_eq!(
+            label(w, "reference-blocked"),
+            "Resume output before listening."
+        );
+        assert_eq!(w.find("reference-listen").disabled(), Some(true));
+        w.click("resume-output", cx);
+    });
+    cx.run_until_parked();
+    assert!(!listening(cx, h, &view));
+    assert_eq!(render(&mut output, 4800), 0.);
+    act(cx, h, |w, _| {
+        assert!(w.try_find("reference-blocked").is_none());
+    });
+}
+
+#[gpui_kit::test]
+async fn only_one_comparison_is_heard_at_a_time(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _output) = open_pair(cx, dir.path()).await;
+    cx.update(|cx| {
+        cx.set_global(crate::document::RecoveryDir(Some(dir.path().into())));
+    });
+    choose_view(cx, h, "History").await;
+    act(cx, h, |w, cx| {
+        let before = view.update(cx, |app, _| snapshot(app));
+        view.update(cx, |app, cx| {
+            app.execute(Command::Set(Param::Gain(ChannelId::Master), -3.), w, cx);
+        });
+        w.render_frame(cx);
+        compare(w, cx, before);
+    });
+    ready(cx, h).await;
+    act(cx, h, |w, cx| {
+        w.click("audition-listen", cx);
+        assert_eq!(label(w, "audition-listen"), "Stop");
+        w.click("analysis", cx);
+    });
+    listen(cx, h);
+    assert!(listening(cx, h, &view));
+    act(cx, h, |w, cx| {
+        assert!(!view.read(cx).music_audition_playing());
+        w.click("history", cx);
+        assert_eq!(label(w, "audition-listen"), "Listen");
+        w.click("audition-listen", cx);
+        assert!(view.read(cx).music_audition_playing());
+        w.click("analysis", cx);
+        assert_eq!(label(w, "reference-listen"), "Listen");
+    });
+}
+
+#[gpui_kit::test]
+async fn a_loop_without_clips_says_why_it_cannot_be_heard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _output) = open_pair(cx, dir.path()).await;
+    let song = cx.update(|cx| view.read(cx).session.end_time());
+    assert_eq!(song.seconds(), 8.);
+    // The second clip leaves a gap after the first.
+    import_later(cx, h, &view, &steady(dir.path(), "Later.wav"));
+    act(cx, h, |_, cx| {
+        view.update(cx, |app, cx| {
+            app.set_audio_loop_beats(20., 24., cx);
+        });
+    });
+    let bounds = cx.update(|cx| {
+        let tempo = *view.read(cx).session.tempo();
+        crate::messages::transport::loop_bounds(Locale::En, tempo, 20., 24.)
+    });
+    choose(cx, h, "analysis-range", &bounds);
+    listen(cx, h);
+    act(cx, h, |w, _| {
+        let expected = m::NO_CLIPS.in_locale(Locale::En);
+        assert_eq!(label(w, "reference-listen-error"), expected);
+    });
+    assert!(!listening(cx, h, &view));
 }

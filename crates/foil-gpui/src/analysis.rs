@@ -128,7 +128,7 @@ impl AnalysisState {
 
     /// Another project was opened. Its references are others.
     pub(crate) fn forget_reference(&mut self, cx: &App) {
-        self.reference = ReferenceState::new(cx);
+        std::mem::replace(&mut self.reference, ReferenceState::new(cx)).release(cx);
     }
 
     fn selected_ix(&self) -> usize {
@@ -521,16 +521,7 @@ impl FoilApp {
 
     fn analysis_status(&self, p: Palette, cx: &App) -> Vec<AnyElement> {
         let analysis = &self.analysis;
-        let line = |id: &'static str, role: Role, text: SharedString| {
-            div()
-                .id(id)
-                .role(role)
-                .test_support()
-                .aria_label(text.clone())
-                .text_color(p.secondary)
-                .child(text)
-                .into_any_element()
-        };
+        let line = |id, role, text| status_line(id, role, text, p);
         if let Some(running) = &analysis.running {
             let text = m::progress(Locale::get(cx), running.done_frames, running.total_frames);
             return vec![line("analysis-progress", Role::Status, text.into())];
@@ -996,6 +987,17 @@ pub(crate) fn analysis_failed(error: AnalysisError) -> Notice {
 
 fn heading(text: &'static str) -> Div {
     div().font_weight(FontWeight::SEMIBOLD).child(text)
+}
+
+fn status_line(id: &'static str, role: Role, text: SharedString, p: Palette) -> AnyElement {
+    div()
+        .id(id)
+        .role(role)
+        .test_support()
+        .aria_label(text.clone())
+        .text_color(p.secondary)
+        .child(text)
+        .into_any_element()
 }
 
 /// The marks beside a graph of the short-term loudness, which is the next child.

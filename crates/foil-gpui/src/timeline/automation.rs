@@ -181,7 +181,7 @@ impl FoilApp {
     }
 
     fn automation_allowed(&self, window: &Window, cx: &App) -> bool {
-        self.clip_input_allowed(window, cx) && !self.music_audition_playing()
+        self.clip_input_allowed(window, cx) && !self.audition_playing()
     }
 
     fn edit_automation(

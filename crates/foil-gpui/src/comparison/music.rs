@@ -592,7 +592,7 @@ impl FoilApp {
         })
     }
 
-    fn comparison_rate(&self) -> AuditionRate {
+    pub(crate) fn comparison_rate(&self) -> AuditionRate {
         let mut rate = self
             .audio
             .as_ref()
@@ -610,7 +610,8 @@ impl FoilApp {
         rate
     }
 
-    fn listen_blocked(&self) -> Option<Message> {
+    /// Why no comparison can be heard now, whatever it compares.
+    pub(crate) fn output_busy(&self) -> Option<Message> {
         if self.recording_busy() || self.recording_permission_pending() || self.recording_modal() {
             Some(copy::LISTEN_WHILE_RECORDING)
         } else if self.audio_modal() {
@@ -632,16 +633,17 @@ impl FoilApp {
             .is_some_and(|route| self.midi_monitored(route.track))
         {
             Some(copy::LISTEN_WHILE_MIDI_INPUT)
-        } else if self
-            .comparison
-            .audition
-            .rate
-            .is_some_and(|rate| rate.analysis_only)
-        {
-            Some(copy::ANALYSIS_ONLY)
         } else {
             None
         }
+    }
+
+    fn listen_blocked(&self) -> Option<Message> {
+        self.output_busy().or_else(|| {
+            let rate = self.comparison.audition.rate;
+            rate.is_some_and(|rate| rate.analysis_only)
+                .then_some(copy::ANALYSIS_ONLY)
+        })
     }
 
     pub(crate) fn refresh_music_comparison(&mut self, cx: &mut Context<Self>) -> bool {
@@ -750,6 +752,7 @@ impl FoilApp {
             return;
         };
         self.stop_piano_preview(cx);
+        self.cancel_reference_preparation();
         let state = &mut self.comparison.audition;
         let Some(engine) = self.audio.as_mut().and_then(|audio| audio.engine.as_mut()) else {
             return;

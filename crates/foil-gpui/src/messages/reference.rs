@@ -40,6 +40,12 @@ catalog! { "reference":
         "{difference} dB · mix {mix}, reference {reference}",
         "{difference} dB · 믹스 {mix}, 레퍼런스 {reference}";
     pub(crate) const START = "Compare from", "비교 시작 위치";
+    pub(crate) const A_MIX = "A Mix", "A 믹스";
+    pub(crate) const B_REFERENCE = "B Reference", "B 레퍼런스";
+    pub(crate) const PREPARING = "Preparing…", "준비하는 중…";
+    pub(crate) const NO_CLIPS =
+        "The song has no clips here.",
+        "이 구간에는 곡의 클립이 없습니다.";
 }
 
 pub(crate) fn passage(locale: Locale, start: &str, length: &str) -> String {

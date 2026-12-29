@@ -1014,7 +1014,7 @@ impl Session {
         if references.len() > MAX_REFERENCES
             || references
                 .iter()
-                .any(|entry| entry.absolute_path.is_empty())
+                .any(|entry| !is_absolute_somewhere(&entry.absolute_path))
         {
             return Err(StorageError::Invalid("invalid references"));
         }
@@ -2401,6 +2401,16 @@ fn relative_to(base: &Path, target: &Path) -> Option<String> {
         relative.push_str(piece.as_os_str().to_str()?);
     }
     Some(relative)
+}
+
+/// Whether a path is absolute on some system. A project from another one keeps such paths, but
+/// a relative path would name a file by the folder that Foil happens to run in.
+fn is_absolute_somewhere(path: &str) -> bool {
+    match path.as_bytes() {
+        [b'/', ..] | [b'\\', b'\\', ..] => true,
+        [drive, b':', b'\\' | b'/', ..] => drive.is_ascii_alphabetic(),
+        _ => false,
+    }
 }
 
 fn resolve(project_dir: &Path, relative: &str) -> Option<PathBuf> {

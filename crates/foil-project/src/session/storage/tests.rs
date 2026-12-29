@@ -2544,9 +2544,23 @@ fn a_v20_project_opens_and_cannot_contain_references() {
         "legacy project contains references"
     );
 
-    let mut nameless = wire.clone();
-    nameless["references"][0]["absolute_path"] = "".into();
-    assert_eq!(invalid_reason(&nameless), "invalid references");
+    let with_path = |path: &str| {
+        let mut wire = wire.clone();
+        wire["references"][0]["absolute_path"] = path.into();
+        wire
+    };
+    for relative in ["", "a.wav", "../a.wav", "C:a.wav", "\\a.wav"] {
+        assert_eq!(
+            invalid_reason(&with_path(relative)),
+            "invalid references",
+            "{relative}"
+        );
+    }
+    // From another system.
+    for path in ["/a.wav", "C:\\a.wav", "\\\\server\\share\\a.wav"] {
+        let opened = open(&with_path(path)).unwrap();
+        assert_eq!(opened.references()[0].path(), Path::new(path));
+    }
     let mut crowded = wire;
     let entry = crowded["references"][0].clone();
     crowded["references"] = vec![entry; MAX_REFERENCES + 1].into();

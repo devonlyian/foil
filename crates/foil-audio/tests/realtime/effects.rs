@@ -1219,6 +1219,57 @@ fn switching_the_limiter_quality_while_playing_neither_gaps_nor_shifts_the_song(
     assert_eq!(device.output_starts(), 1);
 }
 
+#[test]
+fn the_limiter_input_turns_the_playing_song_down_without_clicks() {
+    const LEVEL: f32 = 0.5;
+    let directory = tempfile::tempdir().unwrap();
+    // A constant under the ceiling, so what plays is the input gain and any click shows.
+    let (mut session, _, limiter) = inserted(
+        &directory.path().join("source.wav"),
+        48_000,
+        |_| LEVEL,
+        BuiltInEffect::Limiter,
+    );
+    let input = BuiltInEffect::Limiter.parameter(4).unwrap();
+    let (mut engine, mut device) = looped(&session);
+    let mut from = *play_on(&mut device, 12_288, 128).last().unwrap();
+    assert_peak(from, LEVEL, "before any change");
+
+    for (quality, block) in [(HIGH_QUALITY, 64), (STANDARD, 257)] {
+        set_quality(&mut session, limiter, quality);
+        engine.sync_mix(&session, None).unwrap();
+        pump(&mut device);
+        play_on(&mut device, 4_096, block);
+        for db in [-24_f32, -6., 0., -24., 0.] {
+            session
+                .execute(Command::SetEffect {
+                    device: limiter,
+                    values: vec![(input, db)],
+                })
+                .unwrap();
+            engine.sync_mix(&session, None).unwrap();
+            pump(&mut device);
+            let heard = play_on(&mut device, 8_192, block);
+            let to = LEVEL * 10f32.powf(db / 20.);
+            let step = format!("quality {quality}, input {db} dB");
+            assert_peak(*heard.last().unwrap(), to, &step);
+            // The ramp takes several control periods, none of them most of the way, and never
+            // leaves the two levels it runs between.
+            let jump = 0.4 * (to - from).abs();
+            let range = from.min(to) - 1e-4..=from.max(to) + 1e-4;
+            let mut last = from;
+            for &sample in &heard {
+                assert!(range.contains(&sample), "{step}: {sample}");
+                assert!((sample - last).abs() <= jump, "{step}: {last} to {sample}");
+                last = sample;
+            }
+            from = last;
+        }
+    }
+    assert_eq!(engine.poll().dropouts, 0);
+    assert_eq!(device.output_starts(), 1);
+}
+
 /// Renders at least `frames`, preparing more pages as they are used up.
 #[track_caller]
 fn play_on(device: &mut ManualOutput, frames: usize, block: usize) -> Vec<f32> {

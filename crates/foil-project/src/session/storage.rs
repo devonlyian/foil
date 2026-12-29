@@ -734,7 +734,8 @@ impl InstrumentEntry {
 }
 
 fn add_id(ids: &mut HashSet<Uuid>, id: Uuid) -> bool {
-    id.get_version() == Some(Version::Random)
+    id != effects::MASTERING_LIMITER
+        && id.get_version() == Some(Version::Random)
         && id.get_variant() == Variant::RFC4122
         && ids.insert(id)
 }

@@ -717,6 +717,56 @@ fn a_song_without_mastering_writes_no_mastering_and_opens_from_v21() {
 }
 
 #[test]
+fn a_v21_limiter_keeps_its_four_settings_and_gets_no_input_cut() {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    apply_route(
+        &mut session,
+        RoutingOp::Insert {
+            channel: track,
+            index: 0,
+            unit: BuiltInEffect::Limiter.unit(),
+        },
+    );
+    let device = session.channel(track).unwrap().inserts()[0];
+    let parameter = |address| BuiltInEffect::Limiter.parameter(address).unwrap();
+    let saved = [(0, 6.), (1, -3.), (2, 250.), (3, 0.)];
+    session
+        .execute(Command::SetEffect {
+            device,
+            values: saved
+                .map(|(address, value)| (parameter(address), value))
+                .to_vec(),
+        })
+        .unwrap();
+    let mut doc = document(&session);
+    doc["format_version"] = 21.into();
+
+    let reopened = open(&doc).unwrap();
+    let unit = reopened.plugin_state(device).unwrap();
+    for (address, value) in saved.into_iter().chain([(4, 0.)]) {
+        assert_eq!(unit.setting(parameter(address)), Some(value), "{address}");
+    }
+}
+
+#[test]
+fn no_other_unit_can_take_the_mastering_limiter_id() {
+    let (session, ..) = song();
+    let mut doc = document(&session);
+    doc.as_object_mut().unwrap().remove("versions");
+    doc["fx"]["inserts"][0]["id"] = json!(MASTERING_LIMITER);
+    assert_eq!(invalid_reason(&doc), "invalid mastering");
+
+    let mut session = Session::empty();
+    synth_track(&mut session, au_patch());
+    let mut doc = document(&session);
+    doc.as_object_mut().unwrap().remove("versions");
+    doc["tracks"][0]["instrument"]["au"]["id"] = json!(MASTERING_LIMITER);
+    assert_eq!(invalid_reason(&doc), "invalid Audio Unit instrument");
+}
+
+#[test]
 fn older_formats_cannot_contain_mastering() {
     let mut session = mastered_song();
     let mut working = document(&session);

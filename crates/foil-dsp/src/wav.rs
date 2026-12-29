@@ -91,6 +91,14 @@ impl SampleFormat {
         }
     }
 
+    /// What a reader gets back after `value` is written in this format.
+    pub fn stored(self, value: f32) -> f32 {
+        let mut bytes = [0; 4];
+        let bytes = &mut bytes[..self.bytes_per_sample()];
+        self.encode(value, bytes);
+        self.decode(bytes)
+    }
+
     /// Rounds PCM to the nearest step without dither; values beyond full scale are clipped.
     fn encode(self, value: f32, out: &mut [u8]) {
         let pcm = value.clamp(-1.0, 1.0);

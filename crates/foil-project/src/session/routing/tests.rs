@@ -1325,6 +1325,15 @@ fn pressing_m_opens_what_is_silenced_and_mutes_what_is_heard() {
 }
 
 #[test]
+fn an_insert_cannot_claim_the_limiter_id_before_mastering_is_enabled() {
+    let session = Session::empty();
+    assert!(matches!(
+        session.prepare_insert(ChannelId::Master, 0, unit(), MASTERING_LIMITER),
+        Err(EditError::RoutingDevice)
+    ));
+}
+
+#[test]
 fn mastering_starts_with_its_limiter_and_keeps_its_chain_when_switched_off() {
     let mut session = Session::empty();
     session.execute(Command::AddAudioTrack).unwrap();
@@ -1349,6 +1358,8 @@ fn mastering_starts_with_its_limiter_and_keeps_its_chain_when_switched_off() {
     session.execute(Command::Undo).unwrap();
     assert!(session.mastering().is_none() && !session.mastering_on());
     session.execute(Command::Redo).unwrap();
+    // The limiter alone leaves nothing for "deactivate all".
+    assert!(!session.has_inserts());
 
     route(
         &mut session,
@@ -1366,6 +1377,11 @@ fn mastering_starts_with_its_limiter_and_keeps_its_chain_when_switched_off() {
     assert!(!session.mastering_on());
     route(&mut session, RoutingOp::Mastering(true)).unwrap();
     assert_eq!(session.mastering().unwrap().inserts(), chain);
+    session.execute(Command::Undo).unwrap();
+    assert!(!session.mastering_on());
+    assert_eq!(session.mastering().unwrap().inserts(), chain);
+    session.execute(Command::Redo).unwrap();
+    assert!(session.mastering_on());
 }
 
 #[test]
@@ -1421,8 +1437,37 @@ fn mastering_keeps_its_limiter_last_and_takes_no_sidechain() {
         session.execute(Command::Mute(mastering)),
         Err(EditError::Invalid)
     );
+    let switches = [
+        Switch::Bypass(mastering, limiter),
+        Switch::Mute(mastering),
+        Switch::Solo(mastering),
+    ];
+    session
+        .execute(Command::SetSwitches(switches.into(), true))
+        .unwrap();
+    let DeviceId::Plugin(limiter_unit) = limiter else {
+        unreachable!()
+    };
+    for param in [
+        Param::Plugin {
+            device: limiter_unit,
+            address: 0,
+        },
+        Param::MasteringTarget,
+    ] {
+        let point = AutomationPoint::new(0, 0.5, Interpolation::Linear);
+        let edit = AutomationEdit::new(&session, param, AutomationOp::Insert(point));
+        assert_eq!(
+            session.execute(Command::Automation(edit)),
+            Err(EditError::Invalid)
+        );
+    }
     assert_eq!(session.revision(), revision);
     assert_eq!(session.mastering().unwrap().inserts(), [effect, limiter]);
+
+    session.execute(Command::BypassAllInserts).unwrap();
+    assert!(!session.bypassed(mastering, limiter));
+    assert_eq!(session.revision(), revision);
 
     route(
         &mut session,

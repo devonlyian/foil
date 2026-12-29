@@ -649,7 +649,8 @@ impl Channel {
 pub(super) fn next_id(channels: &[Channel], mix: &Mix) -> Uuid {
     loop {
         let id = Uuid::new_v4();
-        if !mix.units.contains_key(&id)
+        if id != MASTERING_LIMITER
+            && !mix.units.contains_key(&id)
             && !channels.iter().any(
                 |row| matches!(row.id, ChannelId::Fx(used) | ChannelId::Group(used) if used == id),
             )
@@ -910,7 +911,7 @@ impl Session {
         if index > end {
             return Err(EditError::RoutingIndex);
         }
-        if self.mix.units.contains_key(&id) {
+        if id == MASTERING_LIMITER || self.mix.units.contains_key(&id) {
             return Err(EditError::RoutingDevice);
         }
         unit.validate()?;

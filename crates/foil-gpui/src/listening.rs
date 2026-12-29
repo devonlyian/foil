@@ -121,9 +121,16 @@ impl Subject {
 const LISTEN_SECONDS: u64 = 30;
 
 #[derive(Default)]
-pub(crate) struct Listening {
+struct Choices {
     side: AuditionSide,
     looping: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Listening {
+    reference: Choices,
+    mastering: Choices,
+    capturing: Option<Subject>,
     /// The last render, to listen again.
     ready: Option<(ListenKey, AuditionPair)>,
     preparing: Option<(ListenKey, Job)>,
@@ -162,6 +169,25 @@ fn discard<T: Send + 'static>(files: T, cx: &App) {
 }
 
 impl Listening {
+    fn choices(&self, subject: Subject) -> &Choices {
+        match subject {
+            Subject::Reference => &self.reference,
+            Subject::Mastering => &self.mastering,
+        }
+    }
+
+    fn choices_mut(&mut self, subject: Subject) -> &mut Choices {
+        match subject {
+            Subject::Reference => &mut self.reference,
+            Subject::Mastering => &mut self.mastering,
+        }
+    }
+
+    fn pending(&self) -> Option<Subject> {
+        self.capturing
+            .or_else(|| self.preparing.as_ref().map(|(key, _)| key.source.subject()))
+    }
+
     pub(super) fn release(self, cx: &App) {
         discard((self.ready, self.cache), cx);
     }
@@ -248,24 +274,23 @@ impl FoilApp {
             self.sync_audio_status(cx);
             return;
         }
-        let preparing = &mut self.listening.preparing;
-        if preparing
-            .take_if(|(key, _)| key.source.subject() == subject)
-            .is_some()
-        {
+        if self.listening.pending() == Some(subject) {
+            self.cancel_listening_preparation();
             return;
         }
         if self.listening_blocked(subject).is_some() {
             return;
         }
-        // Only the newest choice may start to play.
-        self.listening.preparing = None;
         // The playhead has to stand still, as it says what to render.
         self.stop_playback(cx);
         let Some(chosen) = self.listen_key(subject) else {
             return;
         };
-        self.after_plugin_flush(window, cx, move |app, flushed, _, cx| {
+        self.listening.capturing = Some(subject);
+        self.after_listening_flush(window, cx, move |app, flushed, _, cx| {
+            if app.listening.capturing.take() != Some(subject) {
+                return;
+            }
             cx.notify();
             // The choice may have changed while the plug-ins answered.
             if app
@@ -386,9 +411,10 @@ impl FoilApp {
         let Some(engine) = self.audio.as_mut().and_then(|audio| audio.engine.as_mut()) else {
             return;
         };
-        match engine.start_audition(pair.clone(), listening.looping) {
+        let choices = listening.choices(subject);
+        match engine.start_audition(pair.clone(), choices.looping) {
             Ok(()) => {
-                engine.select_audition(listening.side);
+                engine.select_audition(choices.side);
                 self.sync_audio_status(cx);
                 let audio = self.audio.as_ref();
                 let status = audio.and_then(|audio| audio.status.audition.as_ref());
@@ -401,9 +427,14 @@ impl FoilApp {
         self.ensure_audio_clock(cx);
     }
 
-    fn select_listening_side(&mut self, side: AuditionSide, cx: &mut Context<Self>) {
-        self.listening.side = side;
-        if self.listening_playback().is_some()
+    fn select_listening_side(
+        &mut self,
+        subject: Subject,
+        side: AuditionSide,
+        cx: &mut Context<Self>,
+    ) {
+        self.listening.choices_mut(subject).side = side;
+        if self.heard() == Some(subject)
             && let Some(engine) = self.audio.as_ref().and_then(|audio| audio.engine.as_ref())
         {
             engine.select_audition(side);
@@ -442,13 +473,23 @@ impl FoilApp {
     }
 
     /// Something else is about to be heard.
-    pub(crate) fn cancel_listening_preparation(&mut self) {
+    pub(crate) fn cancel_listening_preparation(&mut self) -> bool {
+        let pending = self.listening.pending().is_some();
+        self.listening.capturing = None;
         self.listening.preparing = None;
+        pending
     }
 
     /// Ends listening because the song, the reference or its start is about to be another.
     /// Mastering is part of the song.
     pub(crate) fn stop_listening(&mut self, cx: &App) {
+        self.listening.capturing = None;
+        self.invalidate_listening(cx);
+    }
+
+    /// A plug-in capture can itself edit the song. Its flush checks the revision before
+    /// allowing the request to render the newly captured settings.
+    pub(crate) fn invalidate_listening(&mut self, cx: &App) {
         let playing = self.listening_playback().is_some();
         let listening = &mut self.listening;
         listening.preparing = None;
@@ -472,8 +513,8 @@ impl FoilApp {
         let ids = subject.ids();
         let (a, b) = subject.sides();
         let playing = self.heard() == Some(subject);
-        let preparing = listening.preparing.as_ref();
-        let preparing = preparing.is_some_and(|(key, _)| key.source.subject() == subject);
+        let preparing = listening.pending() == Some(subject);
+        let choices = listening.choices(subject);
         let blocked = self.listening_blocked(subject).filter(|_| !playing);
         let action = if playing {
             transport::STOP
@@ -514,10 +555,10 @@ impl FoilApp {
                                 button(id, label.text(cx))
                                     .outline()
                                     .tab_stop(true)
-                                    .selected(listening.side == side)
-                                    .toggled(listening.side == side)
+                                    .selected(choices.side == side)
+                                    .toggled(choices.side == side)
                                     .on_click(cx.listener(move |app, _, _, cx| {
-                                        app.select_listening_side(side, cx);
+                                        app.select_listening_side(subject, side, cx);
                                     }))
                             },
                         ),
@@ -535,13 +576,13 @@ impl FoilApp {
                         button(ids.looping, transport::LOOP.text(cx))
                             .outline()
                             .tab_stop(true)
-                            .selected(listening.looping)
-                            .toggled(listening.looping)
+                            .selected(choices.looping)
+                            .toggled(choices.looping)
                             .disabled(playing)
                             .when(playing, |button| button.tooltip(copy::LOOP_HINT.text(cx)))
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                let listening = &mut app.listening;
-                                listening.looping = !listening.looping;
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                let choices = app.listening.choices_mut(subject);
+                                choices.looping = !choices.looping;
                                 cx.notify();
                             })),
                     ),

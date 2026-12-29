@@ -973,3 +973,44 @@ impl FoilApp {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ExportDepth, ExportSummary, Locale, exported, m, peak_db};
+    use foil_dsp::loudness::LoudnessMeter;
+
+    #[test]
+    fn a_clipping_warning_keeps_the_measurement_and_target_distance() {
+        let mut meter = LoudnessMeter::new(48_000).unwrap();
+        let samples: Vec<_> = (0..48_000)
+            .flat_map(|frame| [(frame as f32 * std::f32::consts::TAU / 48.).sin() * 0.2; 2])
+            .collect();
+        meter.add_frames(&samples).unwrap();
+        let loudness = meter.finish().unwrap();
+        let level = loudness.integrated_lufs().unwrap() as f32;
+        for (difference, suffix) in [
+            (2., " · 2.0 LU below the target"),
+            (-2., " · 2.0 LU above the target"),
+            (0.099, ""),
+            (-0.099, ""),
+            (0.101, " · 0.1 LU below the target"),
+            (-0.101, " · 0.1 LU above the target"),
+        ] {
+            let summary = ExportSummary {
+                path: "mix.wav".into(),
+                frame_count: 48_000,
+                rate_hz: 48_000,
+                depth: ExportDepth::Pcm24,
+                peak: 2.,
+                clipped_files: 1,
+                stems: 0,
+                loudness: Some(loudness),
+                target_lufs: Some(level + difference),
+            };
+            let text = exported("mix.wav".into(), &summary).in_locale(Locale::En);
+            assert!(text.starts_with(&m::exported_clipped(Locale::En, "mix.wav", peak_db(2.))));
+            assert!(text.contains(" LUFS · "));
+            assert!(text.ends_with(&format!(" dBTP{suffix}")), "{text}");
+        }
+    }
+}

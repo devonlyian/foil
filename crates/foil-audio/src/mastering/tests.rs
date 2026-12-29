@@ -1,4 +1,4 @@
-use std::{f64::consts::TAU, path::Path, time::Instant};
+use std::{cell::Cell, f64::consts::TAU, path::Path, time::Instant};
 
 use foil_dsp::loudness::{LoudnessMeasurement, LoudnessMeter};
 use foil_project::session::{
@@ -113,6 +113,18 @@ fn a_mix_louder_than_the_target_is_turned_down() {
 }
 
 #[test]
+fn the_quietest_setting_is_returned_when_the_mix_needs_more_than_24_db_of_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = mastered(dir.path(), 1, sine(-2.), -30., -1.);
+    let found = matched(&session);
+    assert_eq!(found.gain_db, -24.);
+    assert!(!found.reached());
+    set_limiter(&mut session, &[(4, found.gain_db)]);
+    let file = exported(&session, &dir.path().join("quietest.wav"));
+    assert!((lufs(file) + 26.).abs() < 0.1, "{file:?}");
+}
+
+#[test]
 fn the_ceiling_keeps_a_target_out_of_reach() {
     let directory = tempfile::tempdir().unwrap();
     let found = matched(&mastered(directory.path(), 8, sine(-30.), -6., -12.));
@@ -150,6 +162,194 @@ fn a_cancelled_match_gives_no_result() {
     let session = mastered(directory.path(), 8, sine(-30.), -14., -1.);
     let job = MasteringJob::prepare(&session, RATE_HZ).unwrap();
     let result = job.run(|| true, |_| {});
+    assert!(
+        matches!(result, Err(AnalysisError::Cancelled)),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_match_cancelled_at_its_last_step_gives_no_result() {
+    // Both searches end after one trial: on the target, and at the limiter's largest gain.
+    for (dbfs, gain_db) in [(-30., 16.), (-43., 24.)] {
+        let directory = tempfile::tempdir().unwrap();
+        let session = mastered(directory.path(), 1, sine(dbfs), -14., -1.);
+        assert_eq!(matched(&session).gain_db, gain_db);
+
+        let cancel = Cell::new(false);
+        let result = MasteringJob::prepare(&session, RATE_HZ)
+            .unwrap()
+            .run(|| cancel.get(), |done| cancel.set(done > RENDERED));
+        assert!(
+            matches!(result, Err(AnalysisError::Cancelled)),
+            "{dbfs} dBFS: {result:?}"
+        );
+    }
+}
+
+/// Full-scale clicks and bursts at the Nyquist frequency over a quiet tone.
+fn transients(frame: u32) -> [i16; 2] {
+    let sign = if frame.is_multiple_of(2) { 1 } else { -1 };
+    match frame % 4_800 {
+        0 => [i16::MAX, -i16::MAX],
+        500..600 => [sign * i16::MAX; 2],
+        _ => sine(-20.)(frame),
+    }
+}
+
+/// A quarter of the sample rate, sampled 45 degrees off its crests, so that every peak falls
+/// between samples, swelling to full scale twice a second.
+fn intersample_swells(frame: u32) -> [i16; 2] {
+    let at = f64::from(frame % (RATE_HZ / 2)) / f64::from(RATE_HZ / 10);
+    let swell = if at < 1. {
+        0.5 - 0.5 * (TAU * at).cos()
+    } else {
+        0.
+    };
+    let phase = TAU * (f64::from(frame % 4) / 4. + 0.125);
+    [(phase.sin() * (0.1 + 0.9 * swell) * 32_767.).round() as i16; 2]
+}
+
+#[test]
+fn the_exported_match_stays_under_the_ceiling_in_both_qualities() {
+    const CEILING: f32 = -3.;
+    type Signal = fn(u32) -> [i16; 2];
+    let cases: [(&str, Signal, f32); 4] = [
+        ("swells, standard", intersample_swells, 0.),
+        ("swells, high", intersample_swells, 1.),
+        ("transients, standard", transients, 0.),
+        ("transients, high", transients, 1.),
+    ];
+    for (name, signal, quality) in cases {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = mastered(directory.path(), 1, signal, -6., CEILING);
+        set_limiter(&mut session, &[(3, quality)]);
+        let found = matched(&session);
+        set_limiter(
+            &mut session,
+            &[(0, found.gain_db.max(0.)), (4, found.gain_db.min(0.))],
+        );
+        let path = directory.path().join("mix.wav");
+        let file = exported(&session, &path);
+        let sample_peak = read_wav(&path)
+            .1
+            .as_flattened()
+            .iter()
+            .fold(0_f32, |peak, sample| peak.max(sample.abs()));
+        assert!(
+            sample_peak <= 10_f32.powf(CEILING / 20.),
+            "{name}: {sample_peak}"
+        );
+        assert!(
+            file.true_peak_dbtp() <= f64::from(CEILING),
+            "{name}: {file:?}"
+        );
+        // What was measured while matching is what gets exported.
+        assert!(
+            (lufs(file) - lufs(found.output)).abs() <= 0.05,
+            "{name}: {file:?} {found:?}"
+        );
+        assert!(
+            (file.true_peak_dbtp() - found.output.true_peak_dbtp()).abs() <= 0.05,
+            "{name}: {file:?} {found:?}"
+        );
+    }
+}
+
+/// A short noise burst whose intersample crest the Standard detector under-reads.
+fn noise_burst(frame: u32) -> [i16; 2] {
+    const BURST: [i16; 16] = [
+        184, 1469, -2325, 1984, 89, -51, 716, -3173, -3045, -739, -2111, -1701, 1615, -3040, -849,
+        -1006,
+    ];
+    [BURST.get((frame % 1000) as usize).copied().unwrap_or(0) * 3; 2]
+}
+
+#[test]
+fn an_unavoidable_peak_reports_failure_instead_of_applying_an_unsafe_gain() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = mastered(dir.path(), 1, noise_burst, -6., -24.);
+    set_limiter(&mut session, &[(3, 0.)]);
+    for id in [session.clips()[0].channel(), ChannelId::Master] {
+        session.execute(Command::Set(Param::Gain(id), 6.)).unwrap();
+    }
+    let result = MasteringJob::prepare(&session, RATE_HZ)
+        .unwrap()
+        .run(|| false, |_| {});
+    assert!(
+        matches!(result, Err(AnalysisError::PeakCeiling)),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_gain_whose_peak_is_over_the_ceiling_is_not_accepted() {
+    const CEILING: f32 = -12.;
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = mastered(directory.path(), 2, noise_burst, -6., CEILING);
+    set_limiter(&mut session, &[(3, 0.)]);
+
+    // The gain that the loudness alone asks for does go over.
+    let job = MasteringJob::prepare(&session, RATE_HZ).unwrap();
+    let mut bytes = Box::new([0; PAGE_FRAMES * FRAME_BYTES]);
+    let audio = job.render(&mut bytes, &|| false, &mut |_| {}).unwrap();
+    let asked = f64::from(tenths(-6. - lufs(audio.measurement))) / 10.;
+    let unsafe_trial = job
+        .limit(&audio, asked as f32, &mut bytes, &|| false)
+        .unwrap();
+    assert!(
+        unsafe_trial.output.true_peak_dbtp() > f64::from(CEILING),
+        "{unsafe_trial:?}"
+    );
+
+    let mut attempts = 0;
+    let mut last = 0.;
+    let found = MasteringJob::prepare(&session, RATE_HZ)
+        .unwrap()
+        .run(
+            || false,
+            |progress| {
+                assert!((last..=1.).contains(&progress));
+                last = progress;
+                if progress > RENDERED {
+                    attempts += 1;
+                    if attempts == 1 {
+                        // Further candidates must use the cached mix even if the source disappears.
+                        std::fs::rename(
+                            directory.path().join("a.wav"),
+                            directory.path().join("moved.wav"),
+                        )
+                        .unwrap();
+                    }
+                }
+            },
+        )
+        .unwrap();
+    assert!((2..=8).contains(&attempts));
+    assert_eq!(found.gain_db, (found.gain_db * 10.).round() / 10.);
+    std::fs::rename(
+        directory.path().join("moved.wav"),
+        directory.path().join("a.wav"),
+    )
+    .unwrap();
+    assert!(
+        found.output.true_peak_dbtp() <= f64::from(CEILING),
+        "{found:?}"
+    );
+    assert!(f64::from(found.gain_db) < asked, "{found:?}");
+
+    set_limiter(
+        &mut session,
+        &[(0, found.gain_db.max(0.)), (4, found.gain_db.min(0.))],
+    );
+    let file = exported(&session, &directory.path().join("mix.wav"));
+    assert!(file.true_peak_dbtp() <= f64::from(CEILING), "{file:?}");
+
+    // Cancelling once the unsafe trial is done stops the search for a safe one.
+    let cancel = Cell::new(false);
+    let result = MasteringJob::prepare(&session, RATE_HZ)
+        .unwrap()
+        .run(|| cancel.get(), |done| cancel.set(done > RENDERED));
     assert!(
         matches!(result, Err(AnalysisError::Cancelled)),
         "{result:?}"

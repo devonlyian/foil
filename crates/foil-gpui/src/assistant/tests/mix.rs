@@ -85,6 +85,26 @@ async fn assistant_reads_the_mixer_and_measures_the_whole_mix(cx: &mut TestAppCo
     let fixture = Fixture::start();
     fixture.configure(dir.path(), cx);
     let (handle, view, _output) = open_mix(cx, dir.path()).await;
+    // A large mastering boost must not change what the assistant sees or measures.
+    act(cx, handle, |w, cx| {
+        use foil_project::session::{
+            DeviceId,
+            effects::{BuiltInEffect, MASTERING_LIMITER},
+            routing::RoutingOp,
+        };
+        view.update(cx, |app, cx| {
+            app.routing_edit(RoutingOp::Mastering(true), w, cx);
+            app.execute(
+                Command::SetEffect {
+                    device: DeviceId::Plugin(MASTERING_LIMITER),
+                    values: vec![(BuiltInEffect::Limiter.parameter(0).unwrap(), 20.)],
+                },
+                w,
+                cx,
+            );
+            assert!(app.session.mastering_on());
+        });
+    });
     let state = |cx: &mut TestAppContext| {
         cx.update(|cx| {
             let session = &view.read(cx).session;
@@ -136,6 +156,10 @@ async fn assistant_reads_the_mixer_and_measures_the_whole_mix(cx: &mut TestAppCo
     };
     let (quiet, loud) = (named(mixer, "Quiet"), named(mixer, "Loud"));
     let master = named(mixer, "Master");
+    assert_eq!(mixer["channels"].as_array().unwrap().len(), 3);
+    assert_eq!(whole["channels"].as_array().unwrap().len(), 3);
+    assert_eq!(master["effects"], json!([]));
+    assert_eq!(measured(first_half, master)["true_peak_dbtp"], -37.);
     for channel in [quiet, loud] {
         assert_eq!(channel["kind"], "audio");
         assert_eq!(channel["gain_db"], 0.);

@@ -19,11 +19,13 @@ use crate::{
 };
 
 /// The limiter's Gain and Input each reach this far, in tenths of a dB.
-const MAX_GAIN_TENTHS: f32 = 240.;
+const MAX_GAIN_TENTHS: i32 = 240;
 /// The most gains that are tried.
 const TRIALS: usize = 8;
 /// A trial this close to the target ends the search, in LU.
 const CLOSE_LU: f64 = 0.05;
+/// How far below the ceiling the peaks of a mix are put to keep the limiter out of the way, in dB.
+const HEADROOM_DB: f64 = 0.1;
 /// The share of the progress that the render takes, and that each trial adds to it.
 const RENDERED: f32 = 0.6;
 const PER_TRIAL: f32 = 0.1;
@@ -100,7 +102,8 @@ impl MasteringJob {
         })
     }
 
-    /// Run on a background worker. `progress` goes from 0 towards 1.
+    /// Run on a background worker. `progress` goes from 0 towards 1. The result never has a
+    /// true peak above the ceiling.
     pub fn run(
         self,
         cancelled: impl Fn() -> bool,
@@ -114,42 +117,62 @@ impl MasteringJob {
             .integrated_lufs()
             .ok_or(AnalysisError::Unmeasurable)?;
 
-        let mut gain = target - input;
+        let ceiling = f64::from(self.ceiling);
+        // A gain that leaves the limiter next to nothing to do, rounded down.
+        let quiet = ((ceiling - audio.measurement.true_peak_dbtp() - HEADROOM_DB) * 10.)
+            .floor()
+            .clamp(-f64::from(MAX_GAIN_TENTHS), f64::from(MAX_GAIN_TENTHS))
+            as i32;
+        let mut next = tenths(target - input);
+        // The lowest gain whose true peak went over the ceiling.
+        let mut over = MAX_GAIN_TENTHS + 1;
         let mut tried = [0; TRIALS];
         let mut previous: Option<(f64, f64)> = None;
         let mut best: Option<(f64, i32, MasteringMatch)> = None;
         for trial in 0..TRIALS {
-            let tenths = (gain as f32 * 10.)
-                .round()
-                .clamp(-MAX_GAIN_TENTHS, MAX_GAIN_TENTHS) as i32;
-            if tried[..trial].contains(&tenths) {
+            let gain = next.min(over - 1);
+            if gain < -MAX_GAIN_TENTHS || tried[..trial].contains(&gain) {
                 break;
             }
-            tried[trial] = tenths;
-            let found = self.limit(&audio, tenths as f32 / 10., &mut bytes, &cancelled)?;
+            tried[trial] = gain;
+            let found = self.limit(&audio, gain as f32 / 10., &mut bytes, &cancelled)?;
             progress((RENDERED + PER_TRIAL * (trial + 1) as f32).min(SEARCHED));
             let lufs = found
                 .output
                 .integrated_lufs()
                 .ok_or(AnalysisError::Unmeasurable)?;
             let error = target - lufs;
-            if best.as_ref().is_none_or(|&(distance, at, _)| {
-                error.abs() < distance || error.abs() == distance && tenths < at
-            }) {
-                best = Some((error.abs(), tenths, found));
-            }
-            if error.abs() <= CLOSE_LU {
-                break;
-            }
-            let at = f64::from(tenths) / 10.;
+            let at = f64::from(gain) / 10.;
             // How much louder the output gets for each dB of gain, less while limiting.
             let slope = previous.map_or(1., |(gain, loudness)| {
                 ((lufs - loudness) / (at - gain)).clamp(0.2, 1.)
             });
             previous = Some((at, lufs));
-            gain = at + error / slope;
+            if found.output.true_peak_dbtp() > ceiling {
+                over = gain;
+                // Halfway back to the best safe gain, once there is one.
+                next = best
+                    .as_ref()
+                    .map_or(quiet, |&(_, safe, _)| (safe + gain).div_euclid(2));
+                continue;
+            }
+            if best.as_ref().is_none_or(|&(distance, at, _)| {
+                error.abs() < distance || error.abs() == distance && gain < at
+            }) {
+                best = Some((error.abs(), gain, found));
+            }
+            if error.abs() <= CLOSE_LU {
+                break;
+            }
+            next = tenths(at + error / slope);
         }
-        let (_, _, found) = best.ok_or(AnalysisError::Unmeasurable)?;
+        // It may have been cancelled during the last page or the last `progress`.
+        if cancelled() {
+            return Err(AnalysisError::Cancelled);
+        }
+        let Some((_, _, found)) = best else {
+            return Err(AnalysisError::PeakCeiling);
+        };
         Ok(found)
     }
 
@@ -221,6 +244,13 @@ impl MasteringJob {
             reduction_db: limiter.take_reduction_db() + 0.,
         })
     }
+}
+
+/// `gain_db` in tenths of a dB, as far as the limiter reaches.
+fn tenths(gain_db: f64) -> i32 {
+    (gain_db as f32 * 10.)
+        .round()
+        .clamp(-(MAX_GAIN_TENTHS as f32), MAX_GAIN_TENTHS as f32) as i32
 }
 
 /// A [`SideWriter`] can only fail to store or to measure.

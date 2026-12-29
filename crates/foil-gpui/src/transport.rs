@@ -233,6 +233,9 @@ impl FoilApp {
     }
 
     pub(crate) fn stop_playback(&mut self, cx: &mut Context<Self>) {
+        if self.cancel_listening_preparation() {
+            cx.notify();
+        }
         if self.stop_live_recording(cx) {
             return;
         }

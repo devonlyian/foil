@@ -964,7 +964,7 @@ impl FoilApp {
     fn finish_edit(&mut self, basis: EditBasis, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_piano_preview(cx);
         self.invalidate_music_comparison(cx);
-        self.stop_listening(cx);
+        self.invalidate_listening(cx);
         self.cancel_clip_gesture(cx);
         self.cancel_piano_gesture(cx);
         self.close_piano_form(window, cx);
@@ -2611,6 +2611,8 @@ impl Render for FoilApp {
             .on_action(cx.listener(|a, _: &PlayPause, w, cx| {
                 if a.typing(w, cx) || a.composing(cx) || a.audio_modal() {
                     cx.propagate();
+                } else if a.cancel_listening_preparation() {
+                    cx.notify();
                 } else {
                     a.toggle_play(cx);
                 }

@@ -76,6 +76,7 @@ pub(crate) struct AnalysisState {
     /// Shown as Master while the result does not have it.
     selected: ChannelId,
     list_focus: FocusHandle,
+    list_revealed: Rc<Cell<bool>>,
     /// Shared by Analyze and Cancel, which replace each other.
     action_focus: FocusHandle,
     list: UniformListScrollHandle,
@@ -109,6 +110,7 @@ impl AnalysisState {
             error: None,
             selected: ChannelId::Mastering,
             list_focus: cx.focus_handle().tab_stop(true),
+            list_revealed: Rc::default(),
             action_focus: cx.focus_handle().tab_stop(true),
             list: UniformListScrollHandle::new(),
             scroll: ScrollHandle::new(),
@@ -627,6 +629,11 @@ impl FoilApp {
                             app.move_analysis(|_, last| last, w, cx)
                         }),
                     )
+                    .child(reveal_focused(
+                        &ui.list_focus,
+                        &ui.list_revealed,
+                        &ui.scroll,
+                    ))
                     .child(items)
                     .vertical_scrollbar(&scroll),
             )
@@ -982,6 +989,7 @@ pub(crate) fn analysis_failed(error: AnalysisError) -> Notice {
     match error {
         AnalysisError::Empty => m::EMPTY.into(),
         AnalysisError::Unmeasurable => crate::messages::mastering::UNMEASURABLE.into(),
+        AnalysisError::PeakCeiling => crate::messages::mastering::PEAK_CEILING.into(),
         AnalysisError::MasterMuted => m::MASTER_MUTED.into(),
         AnalysisError::MissingMedia { .. } => m::MISSING_MEDIA.into(),
         error => Notice::detail(m::FAILED, error),

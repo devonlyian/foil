@@ -140,13 +140,17 @@ async fn switches_quality(cx: &mut TestAppContext, system_tag: &'static str, war
     // Choosing the current mode edits nothing.
     drive(cx, editor, |w, cx| w.click(HIGH, cx));
     assert_eq!(history_len(cx, &view), edits);
-    act(cx, editor, |w, _| assert!(w.try_find(WARNING).is_none()));
+    let size = act(cx, editor, |w, _| {
+        assert!(w.try_find(WARNING).is_none());
+        w.viewport_size()
+    });
 
     press_control(cx, editor, STANDARD);
     assert_eq!(quality(cx), Some(0.));
     assert_eq!(history_len(cx, &view), edits + 1);
     // The warning leaves everything on screen at the window's fixed size.
     act(cx, editor, |w, _| {
+        assert_eq!(w.viewport_size(), size);
         assert_eq!(w.find(WARNING).label(), Some(warning));
         for id in ["dynamics-bypass", "dynamics-meter", STANDARD, HIGH, WARNING] {
             assert_on_screen(w, id);

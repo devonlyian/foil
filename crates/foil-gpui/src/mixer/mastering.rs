@@ -49,11 +49,25 @@ const INPUT: u64 = 4;
 
 #[derive(Default)]
 pub(crate) struct MasteringState {
-    /// The progress from 0 to 1, and the search.
-    running: Option<(f32, Job)>,
+    running: Option<MatchProgress>,
     result: Option<Matched>,
     error: Option<Notice>,
     scroll: ScrollHandle,
+}
+
+enum MatchProgress {
+    /// Open plug-in editors have yet to hand over their state.
+    Capturing,
+    /// The progress from 0 to 1, and the search.
+    Running(f32, Job),
+}
+
+impl MasteringState {
+    pub(crate) fn interrupt_for_recording(&mut self) {
+        if self.running.take().is_some() {
+            self.error = Some(crate::messages::recording::STOP_FIRST.into());
+        }
+    }
 }
 
 struct Matched {
@@ -269,7 +283,11 @@ impl FoilApp {
                 .disabled(blocked.is_some())
                 .on_click(cx.listener(|app, _, window, cx| app.start_mastering(window, cx)))
         };
-        let progress = state.running.as_ref().map(|(done, _)| {
+        let progress = state.running.as_ref().map(|running| {
+            let done = match running {
+                MatchProgress::Capturing => 0.,
+                MatchProgress::Running(done, _) => *done,
+            };
             let percent = format!("{:.0}", done * 100.);
             let text = sentence!(Locale::get(cx), m::MATCHING, percent);
             status_line("mastering-progress", Role::Status, text.into(), p)
@@ -337,24 +355,33 @@ impl FoilApp {
     }
 
     fn start_mastering(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.refuse_during_recording(cx) {
+        if self.mastering.running.is_some() || self.refuse_during_recording(cx) {
             return;
         }
-        self.after_plugin_flush(window, cx, |app, flushed, window, cx| {
+        self.mastering.error = None;
+        // Set before the flush, so that cancelling and replacing the song reach the request.
+        self.mastering.running = Some(MatchProgress::Capturing);
+        cx.notify();
+        self.after_matching_flush(window, cx, |app, flushed, window, cx| {
+            if !matches!(app.mastering.running, Some(MatchProgress::Capturing)) {
+                return;
+            }
+            app.mastering.running = None;
+            cx.notify();
             match flushed {
+                // Recording may have started while the plug-ins answered.
+                Ok(()) if app.recording_busy() || app.recording_permission_pending() => {
+                    app.mastering.error = Some(crate::messages::recording::STOP_FIRST.into());
+                }
                 Ok(()) => app.run_mastering(window, cx),
                 Err(error) => app.mastering.error = Some(error),
             }
-            cx.notify();
         });
     }
 
     /// Searches for the gain of this revision in the background.
     fn run_mastering(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mastering.running.is_some()
-            || !self.session.mastering_on()
-            || self.session.end_time() == Time::ZERO
-        {
+        if !self.session.mastering_on() || self.session.end_time() == Time::ZERO {
             return;
         }
         let origin = self.session.origin();
@@ -383,7 +410,7 @@ impl FoilApp {
         let task = cx.spawn_in(window, async move |view, cx| {
             while let Ok(done) = progress.recv().await {
                 let updated = view.update(cx, |app, cx| {
-                    if let Some((shown, job)) = &mut app.mastering.running
+                    if let Some(MatchProgress::Running(shown, job)) = &mut app.mastering.running
                         && job.is(&current)
                     {
                         *shown = done;
@@ -400,12 +427,11 @@ impl FoilApp {
             })
             .ok();
         });
-        self.mastering.error = None;
         let job = Job {
             cancelled,
             _task: task,
         };
-        self.mastering.running = Some((0., job));
+        self.mastering.running = Some(MatchProgress::Running(0., job));
     }
 
     /// Applies the gain as one edit, unless the song is no longer the one that was measured.
@@ -418,7 +444,9 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) {
         let running = &mut self.mastering.running;
-        let Some(_running) = running.take_if(|(_, job)| job.is(token)) else {
+        let Some(_running) = running
+            .take_if(|running| matches!(running, MatchProgress::Running(_, job) if job.is(token)))
+        else {
             return;
         };
         cx.notify();
@@ -441,9 +469,11 @@ impl FoilApp {
                 (input, found.gain_db.min(0.)),
             ],
         };
-        let unchanged = origin == self.session.origin()
-            && revision == self.session.revision()
-            && !self.recording_busy();
+        if self.recording_busy() || self.recording_permission_pending() {
+            self.mastering.error = Some(crate::messages::recording::STOP_FIRST.into());
+            return;
+        }
+        let unchanged = origin == self.session.origin() && revision == self.session.revision();
         if unchanged && self.apply_plugin_state(command, window, cx) {
             self.mastering.result = Some(Matched {
                 origin,

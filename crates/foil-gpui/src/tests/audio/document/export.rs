@@ -15,7 +15,7 @@ use super::{
 use crate::{
     analysis::decimal,
     document::ExportStems,
-    messages::{Locale, mastering, transport},
+    messages::{Locale, mastering, sentence, transport},
 };
 
 const EXPORT: &str = if cfg!(target_os = "macos") {
@@ -65,6 +65,14 @@ async fn lead_and_muted_pad(
             [lead, pad]
         })
     })
+}
+
+fn turn_mastering_on(cx: &mut TestAppContext, h: AnyWindowHandle, view: &Entity<FoilApp>) {
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            app.routing_edit(RoutingOp::Mastering(true), w, cx)
+        });
+    });
 }
 
 fn open_stems(cx: &mut TestAppContext, h: AnyWindowHandle) {
@@ -603,7 +611,8 @@ async fn stems_can_be_exported_with_the_keyboard(cx: &mut TestAppContext) {
     wait_for_status(cx, h, "Exported 1 stem to “Untitled Stems”.").await;
 }
 
-async fn the_stem_dialog_fits_the_smallest_window(
+/// Both export dialogs with mastering on, which adds a line to each.
+async fn the_export_dialogs_fit_the_smallest_window(
     cx: &mut TestAppContext,
     system_tag: &'static str,
 ) {
@@ -626,20 +635,38 @@ async fn the_stem_dialog_fits_the_smallest_window(
             app.selected
         })
     });
+    turn_mastering_on(cx, h, &view);
     open_stems(cx, h);
     // The keyboard scrolls the list to the channel it reaches.
     act(cx, h, |w, cx| {
+        assert_inside(w, checkbox(ChannelId::Master));
         assert!(!w.find(checkbox(last)).visible());
         tab_to(w, cx, &checkbox(last));
     });
     act(cx, h, |w, _| assert_inside(w, checkbox(last)));
     act(cx, h, |w, cx| w.click("export-select-none", cx));
     act(cx, h, |w, cx| w.click("export-start", cx));
-    act(cx, h, |w, _| {
+    act(cx, h, |w, cx| {
         for id in [
             "export-select-none",
+            "export-range",
             "export-tail",
+            "export-stems-unmastered",
             "export-error",
+            "export-close",
+            "export-start",
+        ] {
+            assert_inside(w, id);
+        }
+        w.press("escape", cx);
+    });
+    act(cx, h, |w, cx| w.press(EXPORT, cx));
+    act(cx, h, |w, _| {
+        assert_eq!(w.find("export-mastering").checked(), Some(true));
+        for id in [
+            "export-range",
+            "export-depth",
+            "export-mastering",
             "export-close",
             "export-start",
         ] {
@@ -649,13 +676,13 @@ async fn the_stem_dialog_fits_the_smallest_window(
 }
 
 #[gpui_kit::test]
-async fn the_stem_dialog_fits_the_smallest_window_in_english(cx: &mut TestAppContext) {
-    the_stem_dialog_fits_the_smallest_window(cx, "en-US").await;
+async fn the_export_dialogs_fit_the_smallest_window_in_english(cx: &mut TestAppContext) {
+    the_export_dialogs_fit_the_smallest_window(cx, "en-US").await;
 }
 
 #[gpui_kit::test]
-async fn the_stem_dialog_fits_the_smallest_window_in_korean(cx: &mut TestAppContext) {
-    the_stem_dialog_fits_the_smallest_window(cx, "ko-KR").await;
+async fn the_export_dialogs_fit_the_smallest_window_in_korean(cx: &mut TestAppContext) {
+    the_export_dialogs_fit_the_smallest_window(cx, "ko-KR").await;
 }
 
 #[gpui_kit::test]
@@ -913,8 +940,18 @@ async fn a_silent_mix_reports_only_the_peak(cx: &mut TestAppContext) {
     let silent = write_frames(dir.path(), "Silent.wav", &vec![[0.; 2]; 48_000]);
     import_at_start(cx, h, &view, silent).await;
     act(cx, h, |w, cx| w.press(EXPORT, cx));
-    let status = export_to(cx, h, &dir.path().join("mix.wav")).await;
+    let path = dir.path().join("mix.wav");
+    let status = export_to(cx, h, &path).await;
     assert_eq!(status, "Exported “mix.wav”. · −∞ dBTP");
+    assert!(read_wav(&path).1.iter().all(|&sample| sample == 0.));
+
+    // Silence has no loudness, so mastering has no target to report it against.
+    turn_mastering_on(cx, h, &view);
+    act(cx, h, |w, cx| w.press(EXPORT, cx));
+    let path = dir.path().join("mastered.wav");
+    let status = export_to(cx, h, &path).await;
+    assert_eq!(status, "Exported “mastered.wav”. · −∞ dBTP");
+    assert!(read_wav(&path).1.iter().all(|&sample| sample == 0.));
 }
 
 #[gpui_kit::test]
@@ -931,4 +968,27 @@ async fn a_clipped_mix_still_reports_its_measurement(cx: &mut TestAppContext) {
     let sentence = m::exported_clipped(Locale::En, "mix.wav", 3.);
     let status = wait_for_report(cx, h, &sentence).await;
     assert_eq!(status, format!("{sentence}{}", figures(&path)));
+
+    // The limiter holds the mastered file under full scale: it misses the target, unclipped.
+    turn_mastering_on(cx, h, &view);
+    act(cx, h, |w, cx| w.press(EXPORT, cx));
+    let mastered = dir.path().join("mastered.wav");
+    let status = export_to(cx, h, &mastered).await;
+    let distance = decimal(measure(&mastered).0 + 14.).unwrap();
+    let off_target = sentence!(Locale::En, mastering::OFF_TARGET_HIGH, distance);
+    let sentence = m::exported(Locale::En, "mastered.wav");
+    assert_eq!(
+        status,
+        format!("{sentence}{} · {off_target}", figures(&mastered))
+    );
+
+    // Left out of the file, mastering has no target to compare the clipped mix with.
+    let dry = dir.path().join("dry.wav");
+    act(cx, h, |w, cx| w.press(EXPORT, cx));
+    act(cx, h, |w, cx| w.click("export-mastering", cx));
+    act(cx, h, |w, cx| w.click("export-start", cx));
+    choose_save_path(cx, &dry);
+    let sentence = m::exported_clipped(Locale::En, "dry.wav", 3.);
+    let status = wait_for_report(cx, h, &sentence).await;
+    assert_eq!(status, format!("{sentence}{}", figures(&dry)));
 }

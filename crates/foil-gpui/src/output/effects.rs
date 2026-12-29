@@ -32,12 +32,19 @@ catalog! { "effects":
         "트랙의 악기 메뉴에서 악기를 교체하세요.";
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenderRequest {
+    Listen,
+    Match,
+}
+
 struct Flush {
     serial: Option<u64>,
     deadline: Instant,
     origin: u64,
     revision: u64,
     closing: Option<DeviceId>,
+    render: Option<RenderRequest>,
     result: Option<Result<(), Notice>>,
     completion: Completion,
 }
@@ -409,7 +416,7 @@ impl FoilApp {
                 completion(app, result, window, cx);
                 return;
             }
-            app.await_plugin_editor(Some(device), window, cx, Box::new(completion));
+            app.await_plugin_editor(Some(device), None, window, cx, Box::new(completion));
         });
     }
 
@@ -457,12 +464,68 @@ impl FoilApp {
             completion(self, Ok(()), window, cx);
             return;
         }
-        self.await_plugin_editor(None, window, cx, Box::new(completion));
+        self.await_plugin_editor(None, None, window, cx, Box::new(completion));
+    }
+
+    pub(crate) fn after_listening_flush(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        completion: impl FnOnce(&mut Self, Result<(), Notice>, &mut Window, &mut Context<Self>)
+        + 'static,
+    ) {
+        self.after_render_flush(RenderRequest::Listen, window, cx, completion);
+    }
+
+    pub(crate) fn after_matching_flush(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        completion: impl FnOnce(&mut Self, Result<(), Notice>, &mut Window, &mut Context<Self>)
+        + 'static,
+    ) {
+        self.after_render_flush(RenderRequest::Match, window, cx, completion);
+    }
+
+    fn after_render_flush(
+        &mut self,
+        request: RenderRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        completion: impl FnOnce(&mut Self, Result<(), Notice>, &mut Window, &mut Context<Self>)
+        + 'static,
+    ) {
+        if let Some(flush) = self
+            .audio
+            .as_mut()
+            .and_then(|audio| audio.effects.flush.as_mut())
+        {
+            if flush.render != Some(request) || flush.origin != self.session.origin() {
+                completion(self, Err(m::FLUSHING.into()), window, cx);
+                return;
+            }
+            // The old request was cancelled, not the host's capture. Drain its reply,
+            // then capture again so the replacement hears edits made in between.
+            flush.revision = self.session.revision();
+            flush.completion = Box::new(move |app, result, window, cx| match result {
+                Ok(()) => app.after_render_flush(request, window, cx, completion),
+                Err(error) => completion(app, Err(error), window, cx),
+            });
+        } else if self
+            .audio
+            .as_ref()
+            .is_some_and(AudioWindow::has_plugin_editors)
+        {
+            self.await_plugin_editor(None, Some(request), window, cx, Box::new(completion));
+        } else {
+            completion(self, Ok(()), window, cx);
+        }
     }
 
     fn await_plugin_editor(
         &mut self,
         closing: Option<DeviceId>,
+        render: Option<RenderRequest>,
         window: &mut Window,
         cx: &mut Context<Self>,
         completion: Completion,
@@ -478,6 +541,7 @@ impl FoilApp {
             origin: self.session.origin(),
             revision: self.session.revision(),
             closing,
+            render,
             result: None,
             completion,
         };

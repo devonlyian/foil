@@ -15,6 +15,11 @@ use crate::{
 
 const FREEZE: &str = "Freeze…";
 const UNFREEZE: &str = "Unfreeze…";
+const BOUNCE: &str = if cfg!(target_os = "macos") {
+    "cmd-alt-b"
+} else {
+    "ctrl-alt-b"
+};
 
 /// Acts on the selected track.
 const OPTIONS: &str = "arrange-track-options";
@@ -410,4 +415,83 @@ async fn print_asks_to_disarm_the_track_first(cx: &mut TestAppContext) {
     });
     freeze(cx, h).await;
     assert!(frozen(cx, &view, track));
+}
+
+#[gpui_kit::test]
+async fn print_bounce_adds_a_track_below_and_mutes_the_original(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _output, lead) = open_song(cx, dir.path()).await;
+    let empty = add_track(cx, h, &view);
+    let original = cx.update(|cx| view.read(cx).session.clips()[0].id());
+    act(cx, h, |w, cx| {
+        w.click(format!("timeline-clip-{original:?}"), cx);
+        w.press(BOUNCE, cx);
+    });
+    act(cx, h, |w, cx| {
+        assert_eq!(w.find("print-dialog").label(), Some("Bounce to new tracks"));
+        assert_eq!(w.find(checkbox(lead)).checked(), Some(true));
+        assert_eq!(w.find(checkbox(empty)).disabled(), Some(true));
+        w.press("enter", cx);
+    });
+    wait_until_closed(cx, h).await;
+    let bounced = act(cx, h, |w, cx| {
+        next_frame(w, cx);
+        let app = view.read(cx);
+        let ids: Vec<_> = app.time.tracks().to_vec();
+        assert_eq!((ids[0], ids[2]), (lead, empty));
+        assert!(app.session.silenced(lead));
+        assert!(!app.session.silenced(ids[1]));
+        assert_eq!(app.selected, ids[1]);
+        let clip = app.clip_id().unwrap();
+        let clip = w.find(format!("timeline-clip-{clip:?}"));
+        assert_eq!(clip.focused(), Some(true));
+        ids[1]
+    });
+    act(cx, h, |w, cx| w.press(UNDO, cx));
+    act(cx, h, |_, cx| {
+        let app = view.read(cx);
+        assert!(app.session.channel(bounced).is_none());
+        assert!(!app.session.silenced(lead));
+        assert_eq!(app.clip_id(), Some(original));
+    });
+
+    // A frozen track bounces the audio it plays.
+    freeze(cx, h).await;
+    act(cx, h, |w, cx| {
+        next_frame(w, cx);
+        w.press(BOUNCE, cx);
+    });
+    act(cx, h, |w, cx| {
+        assert_eq!(w.find(checkbox(lead)).checked(), Some(true));
+        w.press("enter", cx);
+    });
+    wait_until_closed(cx, h).await;
+    cx.update(|cx| {
+        let app = view.read(cx);
+        assert!(app.session.is_frozen(lead));
+        assert_eq!(app.time.tracks().len(), 3);
+    });
+}
+
+#[gpui_kit::test]
+async fn print_shortcuts_leave_text_and_automation_alone(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, _view, _output, track) = open_song(cx, dir.path()).await;
+    act(cx, h, |w, cx| {
+        show_browser(w, cx);
+        w.click("browser-tab-instruments", cx);
+        focus_browser_search(w, cx);
+        w.press(BOUNCE, cx);
+    });
+    act(cx, h, |w, cx| {
+        assert!(w.try_find("print-dialog").is_none());
+        w.click("arrange-automation", cx);
+    });
+    act(cx, h, |w, cx| {
+        tab_to(w, cx, &format!("automation-param-{track:?}"));
+        w.press(BOUNCE, cx);
+    });
+    act(cx, h, |w, _| {
+        assert!(w.try_find("print-dialog").is_none());
+    });
 }

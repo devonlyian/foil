@@ -3602,7 +3602,7 @@ impl FoilApp {
 
     /// What can be rendered from `track`. The dialog says why something cannot be.
     fn print_menu(
-        menu: PopupMenu,
+        mut menu: PopupMenu,
         track: ChannelId,
         view: &WeakEntity<Self>,
         focus: &FocusHandle,
@@ -3611,24 +3611,27 @@ impl FoilApp {
         let frozen = view
             .upgrade()
             .is_some_and(|app| app.read(cx).session.is_frozen(track));
-        let (request, label) = if frozen {
+        let freeze = if frozen {
             (PrintRequest::Unfreeze, print_copy::UNFREEZE_MENU)
         } else {
             (PrintRequest::Freeze, print_copy::FREEZE_MENU)
         };
-        let (view, focus) = (view.clone(), focus.clone());
-        menu.item(
-            PopupMenuItem::new(label.text(cx)).on_click(move |_, window, cx| {
-                let (view, focus) = (view.clone(), focus.clone());
-                // The menu gives the focus back first.
-                window.defer(cx, move |window, cx| {
-                    view.update(cx, |app, cx| {
-                        app.open_print(request, track, Some(focus), window, cx);
-                    })
-                    .ok();
-                });
-            }),
-        )
+        for (request, label) in [freeze, (PrintRequest::Bounce, print_copy::BOUNCE_MENU)] {
+            let (view, focus) = (view.clone(), focus.clone());
+            menu = menu.item(
+                PopupMenuItem::new(label.text(cx)).on_click(move |_, window, cx| {
+                    let (view, focus) = (view.clone(), focus.clone());
+                    // The menu gives the focus back first.
+                    window.defer(cx, move |window, cx| {
+                        view.update(cx, |app, cx| {
+                            app.open_print(request, track, Some(focus), window, cx);
+                        })
+                        .ok();
+                    });
+                }),
+            );
+        }
+        menu
     }
 
     #[cfg_attr(debug_assertions, inline(never))]

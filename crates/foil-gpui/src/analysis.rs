@@ -164,7 +164,7 @@ impl Detail {
 }
 
 /// A finite number with a real minus sign.
-fn decimal(value: f64) -> Option<String> {
+pub(crate) fn decimal(value: f64) -> Option<String> {
     // Adding zero turns a rounded "-0.0" into "0.0".
     let value = (value * 10.).round() / 10. + 0.;
     value
@@ -176,7 +176,7 @@ fn with_unit(value: Option<f64>, unit: &str) -> Option<String> {
     Some(format!("{} {unit}", decimal(value?)?))
 }
 
-fn percent(value: f64) -> String {
+pub(crate) fn percent(value: f64) -> String {
     format!("{value:.0} %")
 }
 
@@ -196,6 +196,28 @@ fn octave_name(hz: f32) -> String {
 /// The height of a level between the floor and 0.
 fn level(db: f32) -> f32 {
     (1. - db / FLOOR).clamp(0., 1.)
+}
+
+/// Measures in background steps. `progress` gets the measured frames after each step, and stops
+/// the analysis without a result by returning `false`.
+pub(crate) async fn measure(
+    job: AnalysisJob,
+    cx: &mut AsyncApp,
+    mut progress: impl FnMut(u64, &mut AsyncApp) -> bool,
+) -> Result<Option<AnalysisReport>, AnalysisError> {
+    let step_frames = u64::from(job.rate_hz()) * STEP_SECONDS;
+    let mut run = cx.background_spawn(async move { job.start() }).await?;
+    while !run.is_complete() {
+        run = cx
+            .background_spawn(async move { run.advance(step_frames) })
+            .await?;
+        if !progress(run.done_frames(), cx) {
+            return Ok(None);
+        }
+    }
+    cx.background_spawn(async move { run.finish() })
+        .await
+        .map(Some)
 }
 
 fn pick_range(app: &mut FoilApp, loop_only: bool, _: &mut Window, cx: &mut Context<FoilApp>) {
@@ -236,31 +258,23 @@ impl FoilApp {
             .map(|channel| (channel.id(), channel.shared_name().into()))
             .collect();
         let total_frames = job.frame_count();
-        let step_frames = u64::from(job.rate_hz()) * STEP_SECONDS;
         let task = cx.spawn(async move |view, cx| {
-            let measured = async {
-                let mut run = cx.background_spawn(async move { job.start() }).await?;
-                while !run.is_complete() {
-                    run = cx
-                        .background_spawn(async move { run.advance(step_frames) })
-                        .await?;
-                    let done_frames = run.done_frames();
-                    view.update(cx, |app, cx| {
-                        if let Some(running) = &mut app.analysis.running {
-                            running.done_frames = done_frames;
-                            cx.notify();
-                        }
-                    })
-                    .ok();
-                }
-                cx.background_spawn(async move { run.finish() }).await
-            }
+            let measured = measure(job, cx, |done_frames, cx| {
+                view.update(cx, |app, cx| {
+                    if let Some(running) = &mut app.analysis.running {
+                        running.done_frames = done_frames;
+                        cx.notify();
+                    }
+                })
+                .is_ok()
+            })
             .await;
             view.update(cx, |app, cx| {
                 let analysis = &mut app.analysis;
                 analysis.running = None;
                 match measured {
-                    Ok(report) => {
+                    Ok(None) => {}
+                    Ok(Some(report)) => {
                         analysis.result = Some(Measured {
                             names: report
                                 .channels

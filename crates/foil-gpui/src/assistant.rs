@@ -913,6 +913,7 @@ impl FoilApp {
                         request.route.clone(),
                         checkpoint,
                         turn.text().to_owned().into(),
+                        request.mix.clone(),
                     ));
                     if self.assistant_owns_comparison()
                         && self.assistant.review.as_ref().is_some_and(|review| {

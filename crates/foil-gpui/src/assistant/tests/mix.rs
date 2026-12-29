@@ -5,7 +5,10 @@ use super::*;
 use crate::{
     comparison::music_id,
     messages::{Locale, analysis as analysis_messages},
-    tests::audio::analysis::{ANALYSIS, import_tracks, steady, tone},
+    tests::audio::{
+        analysis::{ANALYSIS, import_tracks, steady, tone},
+        tab_to,
+    },
 };
 
 const ASK: usize = PermissionMode::Ask as usize;
@@ -417,8 +420,11 @@ async fn assistant_applies_only_the_chosen_part_of_a_mix_after_listening(cx: &mu
         assert_eq!(edit(w, 1), "Loud · EQ · Bell 1 kHz, −12.0 dB, Q 1");
         assert!(w.try_find("assistant-follow-up").is_none());
         let gain = check(quiet, ChannelProperty::Value(Param::Gain(quiet)));
-        reveal(w, gain.clone(), cx);
-        w.click(gain, cx);
+        w.blur(cx);
+        tab_to(w, cx, &gain);
+        w.press("space", cx);
+        assert_eq!(w.find(gain).checked(), Some(false));
+        assert!(!view.read(cx).transport.playing);
     });
     wait_for_comparison(cx, handle).await;
     act(cx, handle, |w, _| {
@@ -609,5 +615,109 @@ async fn assistant_runs_a_plan_for_the_mix_only_after_a_new_confirmation(cx: &mu
             w.find("assistant-disclosure-scope").label(),
             Some("Whole mix · Pulses [0, 15360) · 4/4 · 120 BPM")
         );
+    });
+}
+
+/// The measured differences of the proposal, in order.
+fn differences(w: &Window) -> Vec<String> {
+    (0_usize..)
+        .map_while(|ix| w.try_find(("assistant-measured", ix)))
+        .map(|line| line.label().unwrap().to_owned())
+        .collect()
+}
+
+/// Waits until the checked changes are measured.
+async fn remeasured(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Vec<String> {
+    cx.wait_for(handle, ANALYSIS, |w, _| {
+        w.try_find("assistant-remeasuring").is_none() && !differences(w).is_empty()
+    })
+    .await;
+    cx.update_window(handle, |_, w, _| differences(w)).unwrap()
+}
+
+fn before_and_after(lines: &[String], name: &str) -> [f64; 2] {
+    let line = lines.iter().find_map(|line| line.strip_prefix(name));
+    let line = line.unwrap_or_else(|| panic!("{name} in {lines:?}"));
+    let (before, after) = line.split_once(" → ").unwrap();
+    [before, after].map(|value| value.replace('−', "-").parse().unwrap())
+}
+
+#[gpui_kit::test]
+async fn assistant_measures_the_checked_changes_until_the_song_changes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::start();
+    fixture.configure(dir.path(), cx);
+    let (handle, view, _output) = open_mix(cx, dir.path()).await;
+    let (quiet, loud) = (track(cx, &view, "Quiet"), track(cx, &view, "Loud"));
+    let (wire, [_, loud_id, master_id]) = agent_reads(&fixture, cx, handle, &view).await;
+    wire.reply(tool_reply(
+        "Loud covers Quiet.",
+        [gain_call(&loud_id, -20.), gain_call(&master_id, -1.)],
+    ));
+    wait_for_status(cx, handle, "Proposal ready for review").await;
+    let both = remeasured(cx, handle).await;
+    let [before, after] = before_and_after(&both, "Loud · LUFS: ");
+    assert!((before - after - 20.).abs() < 0.11, "{both:?}");
+    assert!(
+        both.contains(&"Quiet · Masked (estimate): 50 % → 0 %".into()),
+        "{both:?}"
+    );
+    // The changed channels come first, and values that stay as they were are left out.
+    let mut channels: Vec<_> = both
+        .iter()
+        .map(|line| line.split(" · ").next().unwrap())
+        .collect();
+    channels.dedup();
+    assert_eq!(channels, ["Loud", "Master", "Quiet"]);
+    let revision = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).session.revision());
+    let unchanged = revision(cx);
+
+    let toggle = |cx: &mut TestAppContext| {
+        act(cx, handle, |w, cx| {
+            let gain = check(loud, ChannelProperty::Value(Param::Gain(loud)));
+            reveal(w, gain.clone(), cx);
+            w.click(gain, cx);
+        });
+    };
+    toggle(cx);
+    let master = remeasured(cx, handle).await;
+    assert_eq!(master.len(), 2, "{master:?}");
+    let [old, lower] = before_and_after(&master, "Master · LUFS: ");
+    assert!((old - lower - 1.).abs() < 0.11, "{master:?}");
+    toggle(cx);
+    act(cx, handle, |w, _| assert!(differences(w).is_empty()));
+    assert_eq!(remeasured(cx, handle).await, both);
+    assert_eq!(revision(cx), unchanged);
+
+    // An edit during the measurement leaves nothing of it behind.
+    toggle(cx);
+    act(cx, handle, |w, cx| {
+        assert!(w.try_find("assistant-remeasuring").is_some());
+        view.update(cx, |app, cx| {
+            app.execute(Command::Set(Param::Gain(quiet), 6.), w, cx)
+        });
+    });
+    cx.run_until_parked();
+    act(cx, handle, |w, cx| {
+        assert!(w.try_find("assistant-needs-review").is_some());
+        assert!(differences(w).is_empty());
+        w.click("assistant-recompare", cx);
+    });
+    // The edited song is what the proposal is measured against now.
+    let recompared = remeasured(cx, handle).await;
+    let [new, _] = before_and_after(&recompared, "Master · LUFS: ");
+    assert!((new - old).abs() > 0.5, "{old}: {recompared:?}");
+    assert!(fixture.requests.is_empty());
+
+    toggle(cx);
+    act(cx, handle, |w, cx| {
+        assert!(w.try_find("assistant-remeasuring").is_some());
+        reveal(w, "assistant-discard", cx);
+        w.click("assistant-discard", cx);
+    });
+    cx.run_until_parked();
+    act(cx, handle, |w, _| {
+        assert!(w.try_find("assistant-remeasuring").is_none());
+        assert!(differences(w).is_empty());
     });
 }

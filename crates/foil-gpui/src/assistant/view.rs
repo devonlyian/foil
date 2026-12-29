@@ -37,7 +37,7 @@ use crate::{
     theme::{Palette, palette},
 };
 
-fn caption(text: impl Into<SharedString>, p: Palette) -> Div {
+pub(super) fn caption(text: impl Into<SharedString>, p: Palette) -> Div {
     div()
         .min_w_0()
         .text_xs()
@@ -45,7 +45,11 @@ fn caption(text: impl Into<SharedString>, p: Palette) -> Div {
         .child(text.into())
 }
 
-fn status(id: impl Into<ElementId>, text: impl Into<SharedString>, p: Palette) -> impl IntoElement {
+pub(super) fn status(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    p: Palette,
+) -> impl IntoElement {
     let text = text.into();
     caption(text.clone(), p)
         .id(id)
@@ -132,6 +136,10 @@ impl FoilApp {
                             cx.listener(|app, _, _, cx| app.install_assistant_comparison(cx)),
                         ),
                 );
+            }
+            // Below the controls, which stay in place when a measurement ends.
+            if !stale {
+                body = body.children(review.measured(p, cx));
             }
         }
         if open_review

@@ -307,6 +307,26 @@ async fn references_are_saved_with_the_project_until_they_are_removed(cx: &mut T
 }
 
 #[gpui_kit::test]
+async fn an_mp3_is_compared_and_saved_under_its_own_name(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _output) = open_song(cx, dir.path()).await;
+    let song = dir.path().canonicalize().unwrap().join("Song.mp3");
+    let bytes = include_bytes!("../../../../foil-dsp/src/decode/tone.mp3");
+    fs::write(&song, bytes).unwrap();
+    add_reference(cx, h, &song);
+    analyze(cx, h).await;
+    act(cx, h, |w, _| {
+        assert_eq!(label(w, "reference-title"), "Song.mp3");
+        let integrated = label(w, "reference-integrated");
+        assert!(integrated.ends_with("reference −12.5 LUFS"), "{integrated}");
+    });
+    assert_eq!(paths(cx, &view), [song]);
+    let file = save_untitled(cx, h, dir.path()).await;
+    let saved = fs::read_to_string(file).unwrap();
+    assert!(saved.contains("Song.mp3") && !saved.contains("foil-reference-"));
+}
+
+#[gpui_kit::test]
 async fn reference_controls_fit_every_window_in_both_languages(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (h, _view, _output) = open_song(cx, dir.path()).await;

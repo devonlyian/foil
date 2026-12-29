@@ -1,18 +1,21 @@
 //! A finished song read from a file, to compare the mix with.
 
 use std::{
-    io,
+    fs::{self, File},
+    io::{self, Read},
     ops::Range,
     path::{Path, PathBuf},
 };
 
 use foil_dsp::{
     analysis::{MixMeasurement, MixMeter},
+    decode::{DecodeError, decode},
     loudness::LoudnessError,
     resample::RateReader,
     wav::{WavError, WavInfo, WavReader},
 };
 use foil_project::time::Time;
+use tempfile::TempPath;
 
 use crate::{frame_at, ticks_at};
 
@@ -26,6 +29,8 @@ pub enum ReferenceAudioError {
     #[error(transparent)]
     Wav(#[from] WavError),
     #[error(transparent)]
+    Decode(DecodeError),
+    #[error(transparent)]
     Loudness(#[from] LoudnessError),
     #[error("{} changed. Choose the reference again", .0.display())]
     Changed(PathBuf),
@@ -35,12 +40,32 @@ pub enum ReferenceAudioError {
     Cancelled,
 }
 
+impl From<DecodeError> for ReferenceAudioError {
+    fn from(error: DecodeError) -> Self {
+        match error {
+            DecodeError::TooLong => Self::TooLong,
+            DecodeError::Cancelled => Self::Cancelled,
+            error => Self::Decode(error),
+        }
+    }
+}
+
+/// A file with another signature is taken for a compressed one.
+fn is_wav(path: &Path) -> io::Result<bool> {
+    let mut signature = Vec::new();
+    File::open(path)?.take(4).read_to_end(&mut signature)?;
+    Ok(matches!(&signature[..], b"RIFF" | b"RF64" | b"RIFX"))
+}
+
 /// A reference file opened for measuring and listening. Every read opens the file again and
 /// checks that it is still the same.
 #[derive(Debug)]
 pub struct ReferenceAudio {
     /// Canonical.
     path: PathBuf,
+    /// The sound of a compressed file as WAV. It is deleted with this value.
+    decoded: Option<TempPath>,
+    /// Of the WAV that is read.
     info: WavInfo,
 }
 
@@ -51,13 +76,34 @@ impl ReferenceAudio {
             return Err(ReferenceAudioError::Cancelled);
         }
         let path = path.canonicalize()?;
-        let info = *WavReader::open(&path)?.info();
+        // Opening a FIFO can block, so the WAV reader refuses what is not a regular file.
+        let decoded = if fs::metadata(&path)?.is_file() && !is_wav(&path)? {
+            let mut wav = tempfile::Builder::new()
+                .prefix("foil-reference-")
+                .suffix(".wav")
+                .tempfile()?;
+            decode(
+                File::open(&path)?,
+                wav.as_file_mut(),
+                MAX_SECONDS,
+                cancelled,
+            )?;
+            Some(wav.into_temp_path())
+        } else {
+            None
+        };
+        let info = *WavReader::open(decoded.as_deref().unwrap_or(&path))?.info();
         if info.frame_count > MAX_SECONDS * u64::from(info.sample_rate_hz) {
             return Err(ReferenceAudioError::TooLong);
         }
-        Ok(Self { path, info })
+        Ok(Self {
+            path,
+            decoded,
+            info,
+        })
     }
 
+    /// The file that was opened, also if it had to be decoded.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -68,7 +114,7 @@ impl ReferenceAudio {
 
     /// Reads the file at `rate_hz`.
     pub(crate) fn reader(&self, rate_hz: u32) -> Result<RateReader, ReferenceAudioError> {
-        let reader = WavReader::open(&self.path)?;
+        let reader = WavReader::open(self.decoded.as_deref().unwrap_or(&self.path))?;
         if *reader.info() != self.info {
             return Err(ReferenceAudioError::Changed(self.path.clone()));
         }
@@ -196,6 +242,31 @@ pub(crate) mod tests {
         assert!(matches!(
             audio.measure(whole, || false),
             Err(ReferenceAudioError::Changed(_))
+        ));
+    }
+
+    #[test]
+    fn a_compressed_reference_is_read_from_a_copy_that_goes_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.mp3");
+        fs::write(&path, include_bytes!("../../foil-dsp/src/decode/tone.mp3")).unwrap();
+        let audio = ReferenceAudio::open(&path, || false).unwrap();
+        assert_eq!(audio.path(), path.canonicalize().unwrap());
+        assert!((audio.duration().seconds() - 1.).abs() < 0.03);
+        let whole = audio
+            .measure(Time::ZERO..audio.duration(), || false)
+            .unwrap();
+        // A quarter of full scale, which the encoder lowered by 0.4 dB.
+        assert_near(whole.integrated_lufs, -12.5);
+        let copy = audio.decoded.as_ref().unwrap().to_path_buf();
+        assert!(copy.is_file());
+        drop(audio);
+        assert!(!copy.exists());
+
+        fs::write(&path, "not audio").unwrap();
+        assert!(matches!(
+            ReferenceAudio::open(&path, || false),
+            Err(ReferenceAudioError::Decode(DecodeError::Unsupported))
         ));
     }
 

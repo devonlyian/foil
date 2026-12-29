@@ -118,6 +118,9 @@ pub(super) fn group(
                 if bands.is_empty() || !equalizers.insert(channel) {
                     return Err(EditError::Invalid);
                 }
+                if session.is_frozen(channel) {
+                    return Err(EditError::FrozenTrack(channel));
+                }
                 equalizer(session, row, bands)
             }
         })
@@ -352,7 +355,9 @@ impl Draft {
             Self::Equalizer {
                 channel, device, ..
             } => Some(property(*channel).is_some_and(|property| match property {
-                P::Presence | P::Inserts | P::InsertOrder(_) | P::InsertBypass(_) => true,
+                P::Presence | P::Inserts | P::InsertOrder(_) | P::InsertBypass(_) | P::Frozen => {
+                    true
+                }
                 P::InsertState(other) => other == DeviceId::Plugin(*device),
                 P::Automation(Param::Plugin { device: other, .. }) => other == *device,
                 _ => false,

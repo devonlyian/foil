@@ -186,12 +186,7 @@ impl Session {
             {
                 return Err(EditError::MediaMismatch(source.canonical_path));
             }
-            if source.format() != PcmFormat::F32
-                && self
-                    .takes
-                    .iter()
-                    .any(|take| take.media() == id && take.kind() == TakeKind::Recorded)
-            {
+            if source.format() != PcmFormat::F32 && (before.rendered || self.recorded_as_take(id)) {
                 return Err(EditError::InvalidSource(source.canonical_path));
             }
             if !before.offline && *original == source {
@@ -201,6 +196,7 @@ impl Session {
                 id,
                 fingerprint: Arc::new(source),
                 offline: false,
+                rendered: before.rendered,
             };
             changes.push((before.clone(), after));
         }
@@ -209,6 +205,15 @@ impl Session {
             changes: MediaChanges(changes),
             versions: VersionMediaDelta::default(),
         }))
+    }
+
+    /// Whether a recorded take plays this file, on a track or set aside by a freeze.
+    fn recorded_as_take(&self, id: MediaId) -> bool {
+        let frozen = self.mix.frozen.values();
+        self.takes
+            .iter()
+            .chain(frozen.flat_map(|frozen| &frozen.content.takes))
+            .any(|take| take.media() == id && take.kind() == TakeKind::Recorded)
     }
 
     pub(super) fn write_relink(&mut self, delta: &RelinkDelta, forward: bool) {

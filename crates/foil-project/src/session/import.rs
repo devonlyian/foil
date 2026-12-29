@@ -239,6 +239,7 @@ impl Session {
                     id,
                     fingerprint,
                     offline: false,
+                    rendered: false,
                 });
                 id
             };

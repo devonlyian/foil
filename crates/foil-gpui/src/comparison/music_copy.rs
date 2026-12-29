@@ -212,6 +212,12 @@ catalog! { "changes":
     pub(super) const WHOLE_INSTRUMENT =
         "The instrument on “{track}” changes with its automation.",
         "‘{track}’의 악기는 자동화와 함께 바뀌어야 합니다.";
+    pub(super) const WHOLE_FREEZE =
+        "Everything on “{track}” changes together, because it is frozen in one version.",
+        "‘{track}’은(는) 한 버전에서 프리즈되어 있어 트랙의 내용 전체가 함께 바뀌어야 합니다.";
+    pub(super) const FREEZE = "Freeze", "프리즈";
+    pub(super) const FROZEN_AUDIO = "Frozen audio track", "프리즈된 오디오 트랙";
+    pub(super) const FROZEN_INSTRUMENT = "Frozen instrument track", "프리즈된 악기 트랙";
     pub(super) const WHOLE_SEND =
         "The send “{source}” → “{target}” changes with its level, pan and mode.",
         "센드 ‘{source}’ → ‘{target}’의 레벨, 팬, 모드는 함께 바뀌어야 합니다.";
@@ -479,6 +485,10 @@ pub(super) fn whole_instrument(locale: Locale, track: &str) -> String {
     sentence!(locale, WHOLE_INSTRUMENT, track)
 }
 
+pub(super) fn whole_freeze(locale: Locale, track: &str) -> String {
+    sentence!(locale, WHOLE_FREEZE, track)
+}
+
 pub(super) fn passage_left_out(
     locale: Locale,
     track: &str,
@@ -610,6 +620,7 @@ pub(super) fn property(key: MusicChangeKey) -> Message {
             ChannelProperty::Solo => messages::timeline::SOLO,
             ChannelProperty::SoloSafe => messages::timeline::SOLO_SAFE,
             ChannelProperty::Active => messages::mastering::APPLY,
+            ChannelProperty::Frozen => FREEZE,
         },
         MusicChangeKey::Clip(_, property) => match property {
             ClipProperty::Presence => CLIP,
@@ -707,6 +718,14 @@ pub(super) fn value(
                 (None, None) => messages::mixer::SIDECHAIN_NONE.in_locale(locale),
             };
             format!("{name}: {source}")
+        }
+        MusicValue::Frozen { instrument, .. } => {
+            let frozen = if *instrument {
+                FROZEN_INSTRUMENT
+            } else {
+                FROZEN_AUDIO
+            };
+            frozen.in_locale(locale).into()
         }
         MusicValue::Order(order) => (order + 1).to_string(),
         MusicValue::Inserts(inserts) => inserts.join(", "),

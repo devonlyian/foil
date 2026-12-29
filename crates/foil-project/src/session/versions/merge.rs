@@ -14,7 +14,7 @@ use crate::{
     session::{
         editing::{ClipEdit, Operation, Selection},
         import::Names,
-        routing,
+        print, routing,
     },
 };
 
@@ -304,6 +304,24 @@ fn units(
         }
     }
 
+    let sides_of = songs.each_ref().map(|song| &*song.0);
+    let keys = at.keys().copied().collect();
+    let mut refrozen = HashMap::new();
+    for id in restore::refrozen(sides_of) {
+        let content = restore::content_rows(sides_of, id, &keys);
+        if let Some((first, rest)) = content.split_first() {
+            for key in rest {
+                groups.join(at[first], at[key]);
+            }
+            refrozen.insert(at[first], id);
+        }
+    }
+    // Two originals under one ID cannot stand next to each other.
+    let refrozen: HashMap<_, _> = refrozen
+        .into_iter()
+        .map(|(ix, id)| (groups.first(ix), RestoreReason::Frozen(id)))
+        .collect();
+
     let mut units = Vec::<(MergeConflict, [bool; 2])>::new();
     let mut places = HashMap::new();
     for (ix, row) in rows.iter().enumerate() {
@@ -314,6 +332,7 @@ fn units(
         });
         let (unit, sides) = &mut units[place];
         unit.rows.push(key);
+        unit.both_blocked = refrozen.get(&groups.first(ix)).copied();
         let changed = changed.each_ref().map(|changed| {
             let marked = |id, devices: Vec<DeviceId>| {
                 devices
@@ -437,6 +456,13 @@ impl MergeConflict {
     }
     pub const fn both_blocked(&self) -> Option<RestoreReason> {
         self.both_blocked
+    }
+
+    /// Joining conflicts can make other choices possible, but never two originals of one track.
+    fn keep_block(&mut self, blocked: Option<RestoreReason>) {
+        if let Some(RestoreReason::Frozen(_)) = blocked {
+            self.both_blocked = blocked;
+        }
     }
 
     fn accepts(&self, choice: MergeChoice) -> bool {
@@ -685,17 +711,22 @@ impl MergePlan {
                 whole.rows.extend(unit.rows);
                 whole.copies.extend(unit.copies);
                 whole.has_current_clip |= unit.has_current_clip;
+                whole.keep_block(unit.both_blocked);
                 continue;
             }
             places.insert(first, joined.len());
             joined.push(match reasons[first] {
-                Some(reason) => MergeConflict {
-                    rows: unit.rows,
-                    reason: Some(reason),
-                    copies: unit.copies,
-                    has_current_clip: unit.has_current_clip,
-                    ..MergeConflict::new()
-                },
+                Some(reason) => {
+                    let mut whole = MergeConflict {
+                        rows: unit.rows,
+                        reason: Some(reason),
+                        copies: unit.copies,
+                        has_current_clip: unit.has_current_clip,
+                        ..MergeConflict::new()
+                    };
+                    whole.keep_block(unit.both_blocked);
+                    whole
+                }
                 None => unit,
             });
         }
@@ -807,45 +838,9 @@ fn copy_track(
         },
         built_in => built_in,
     });
-    for (old, new) in [
-        (Param::Gain(old.id), Param::Gain(id)),
-        (Param::Pan(old.id), Param::Pan(id)),
-    ] {
-        if let Some(&value) = from.values.get(&old) {
-            mix.values.insert(new, value);
-        }
-        if let Some(envelope) = from.envelopes.get(&old) {
-            mix.envelopes.insert(new, envelope.clone());
-        }
-    }
-    if from.muted.contains(&old.id) {
-        mix.muted.insert(id);
-    }
-    if from.open.contains(&old.id) {
-        mix.open.insert(id);
-    }
-    mix.set_solo_safe(id, from.solo_safe(old.id));
     let kept: BTreeSet<_> = draft.channels.iter().map(Channel::id).collect();
-    channel.sends = old
-        .sends
-        .iter()
-        .copied()
-        .filter(|(target, _)| kept.contains(target))
-        .collect();
     // The copy plays into the group the original did, if this song has it.
-    if kept.contains(&old.output) {
-        channel.output = old.output;
-    }
-    for &(target, _) in channel.sends.iter() {
-        let value = |param| from.values.get(&param).copied();
-        if let (Some(level), Some(pan), Some(mode)) = (
-            value(Param::Send(old.id, target)),
-            value(Param::SendPan(old.id, target)),
-            from.send_mode(old.id, target),
-        ) {
-            mix.set_send(id, target, level, pan, mode);
-        }
-    }
+    print::copy_mix(from, old, mix, &mut channel, |id| kept.contains(&id));
     let at = draft
         .channels
         .iter()
@@ -853,7 +848,8 @@ fn copy_track(
         .map_or(draft.source_count(), |ix| ix + 1);
     Arc::make_mut(&mut draft.channels).insert(at, channel);
     // The copy feeds its group and is fed by its sidechains, which this song may join up.
-    if routing::route_cycle(&draft.channels, &draft.mix.units).is_some() {
+    let (channels, units) = draft.mix.routes(&draft.channels);
+    if routing::route_cycle(&channels, &units).is_some() {
         return Err(EditError::RoutingCycle);
     }
     Ok(id)

@@ -211,7 +211,11 @@ impl SongSnapshot {
         Session::referenced(
             &self.0.clips,
             &self.0.media,
-            self.0.takes.iter().map(Take::media),
+            self.0
+                .takes
+                .iter()
+                .map(Take::media)
+                .chain(self.0.mix.frozen_media()),
         )
     }
     pub fn takes(&self) -> &[Take] {
@@ -302,13 +306,8 @@ impl SongSnapshot {
         true
     }
 
-    fn rebase(&mut self, changes: &RecordingRebases<'_>) -> bool {
-        if !self
-            .0
-            .media
-            .iter()
-            .any(|source| changes.replacement(source).is_some())
-        {
+    pub(super) fn rebase(&mut self, changes: &RecordingRebases<'_>) -> bool {
+        if !refers_to([self], changes) {
             return false;
         }
         for source in Arc::make_mut(&mut Arc::make_mut(&mut self.0).media) {
@@ -316,6 +315,17 @@ impl SongSnapshot {
         }
         true
     }
+}
+
+/// Whether any of the songs uses a file that moved.
+pub(super) fn refers_to<const N: usize>(
+    songs: [&SongSnapshot; N],
+    changes: &RecordingRebases<'_>,
+) -> bool {
+    songs
+        .iter()
+        .flat_map(|song| song.0.media.iter())
+        .any(|source| changes.replacement(source).is_some())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,12 +361,7 @@ impl RestoreDelta {
     }
 
     pub(crate) fn rebase_recordings(delta: &mut Arc<Self>, changes: &RecordingRebases<'_>) {
-        if [&delta.before, &delta.after].iter().any(|song| {
-            song.0
-                .media
-                .iter()
-                .any(|source| changes.replacement(source).is_some())
-        }) {
+        if refers_to([&delta.before, &delta.after], changes) {
             let delta = Arc::make_mut(delta);
             delta.before.rebase(changes);
             delta.after.rebase(changes);

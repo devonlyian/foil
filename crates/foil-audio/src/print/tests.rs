@@ -3,8 +3,9 @@ use std::{cell::Cell, fs, path::Path};
 use foil_dsp::wav::{WavReader, WavSpec, WavWriter};
 use foil_project::{
     session::{
-        ChannelId, ClipId, Command, DeviceId, Param, Placement,
-        editing::{ClipEdit, Edge, Operation, Selection},
+        ChannelId, Command, DeviceId, Param, Placement,
+        automation::{AutomationOp, AutomationPoint, Interpolation},
+        editing::{ClipEdit, Edge, Operation},
         effects::BuiltInEffect,
         midi::{MidiClipInput, NoteInput},
         print::PrintKind,
@@ -17,7 +18,7 @@ use super::*;
 use crate::{
     ExportDepth, ExportJob,
     export::tests::{read_wav, session_with, settings, sources},
-    project::tests::*,
+    project::{SessionMix, tests::*},
     streaming::PAGE_FRAMES,
 };
 
@@ -131,33 +132,10 @@ fn mix(session: &Session, directory: &Path, rate_hz: u32, end: Time) -> Vec<[f32
     frames
 }
 
-/// Puts a printed file where its clips were and takes the effects out.
-fn replace(session: &mut Session, track: ChannelId, source: &SourceInfo) {
-    let clips: Vec<ClipId> = session
-        .clips()
-        .iter()
-        .filter(|clip| clip.channel() == track)
-        .map(|clip| clip.id())
-        .collect();
-    let start = clips
-        .iter()
-        .filter_map(|&id| session.clip(id)?.time_range())
-        .map(|time| time.start)
-        .min()
-        .unwrap();
-    edit(session, Operation::Delete(Selection::Clips(clips)));
-    for device in session.channel(track).unwrap().inserts().to_vec() {
-        let channel = track;
-        route(session, RoutingOp::Remove { channel, device });
-    }
-    import(
-        session,
-        vec![source.clone()],
-        start,
-        Placement::Sequence {
-            target: Some(track),
-        },
-    );
+fn apply(session: &mut Session, mut printed: PrintedFiles) {
+    let edit = printed.take_edit().unwrap();
+    session.execute(Command::Print(Box::new(edit))).unwrap();
+    printed.commit();
 }
 
 #[test]
@@ -180,7 +158,18 @@ fn printed_tracks_sound_like_the_live_ones_at_both_rates() {
         let at = Time::from_ticks(at);
         import(&mut session, vec![source], at, Placement::SeparateTracks);
     }
-    let [wide, narrow, keyed] = sources(&session)[..] else {
+    let part = MidiClipInput::new(
+        "Part",
+        111,
+        1_700,
+        vec![
+            NoteInput::new(0, 57, 0, 700, 100),
+            NoteInput::new(0, 69, 333, 1_300, 90),
+        ],
+        vec![],
+    );
+    add_piano(&mut session, part);
+    let [wide, narrow, keyed, piano] = sources(&session)[..] else {
         unreachable!()
     };
     let clip = session.clips()[0].id();
@@ -190,6 +179,8 @@ fn printed_tracks_sound_like_the_live_ones_at_both_rates() {
         (Param::Pan(narrow), 75.),
         (Param::Gain(keyed), 2.),
         (Param::Pan(keyed), -100.),
+        (Param::Gain(piano), 3.),
+        (Param::Pan(piano), 20.),
         (Param::Gain(ChannelId::Master), 3.),
     ] {
         session.execute(Command::Set(param, value)).unwrap();
@@ -264,21 +255,41 @@ fn printed_tracks_sound_like_the_live_ones_at_both_rates() {
         },
     );
     route(&mut session, RoutingOp::Mastering(true));
+    for (pulse, value) in [(0, -9.), (900, 2.)] {
+        let point = AutomationPoint::new(pulse, value, Interpolation::Linear);
+        edit_automation(
+            &mut session,
+            Param::Gain(narrow),
+            AutomationOp::Insert(point),
+        );
+    }
+    let all = [wide, narrow, keyed, piano];
     let end = Time::from_ticks(28_224_000);
     for hz in [44_100, 48_000] {
         let live = mix(&session, dir.path(), hz, end);
         assert!(live.iter().any(|frame| frame[0].abs() > 0.1));
-        // The key has to be there for the rest of the comparison to mean anything.
-        let plan = plan(&session, &[wide, narrow, keyed], hz, Tail::Off);
-        let printed = print(plan, &dir.path().join("renders")).unwrap();
-        let files: Vec<_> = printed.sources().cloned().collect();
-        let channels: Vec<_> = files.iter().map(SourceInfo::channels).collect();
-        assert_eq!(channels, [2, 1, 2]);
-        let mut frozen = session.song_snapshot().open();
-        for (track, file) in [wide, narrow, keyed].into_iter().zip(&files) {
-            replace(&mut frozen, track, file);
+        for kind in [PrintKind::Freeze, PrintKind::BounceTracks] {
+            let mut session = session.song_snapshot().open();
+            let plan = PrintPlan::tracks(&session, kind, &all, hz, Tail::Off).unwrap();
+            let printed = print(plan, &dir.path().join("renders")).unwrap();
+            let channels: Vec<_> = printed.sources().map(SourceInfo::channels).collect();
+            assert_eq!(channels, [2, 1, 2, 1]);
+            apply(&mut session, printed);
+            if kind == PrintKind::Freeze {
+                let (_, plan, _) = SessionMix::prepare(&session).unwrap();
+                let routing = &plan.mix.routing;
+                assert!(routing.instruments.is_empty());
+                assert!(routing.sources.iter().all(Vec::is_empty));
+            }
+            assert_audio(&mix(&session, dir.path(), hz, end), &live);
+            if kind == PrintKind::Freeze {
+                let thaw = PrintEdit::unfreeze(&session, &all).unwrap();
+                session.execute(Command::Print(Box::new(thaw))).unwrap();
+            } else {
+                session.execute(Command::Undo).unwrap();
+            }
+            assert_eq!(mix(&session, dir.path(), hz, end), live);
         }
-        assert_audio(&mix(&frozen, dir.path(), hz, end), &live);
     }
 }
 
@@ -532,4 +543,25 @@ fn a_print_fails_with_the_plug_in_it_needs_and_not_with_another() {
         Err(PrintError::Render(ExportError::Effects(_)))
     ));
     assert_eq!(entries(dir.path()).len(), 1);
+}
+
+#[test]
+fn a_mixed_comp_with_an_insert_prints_as_one_stereo_file() {
+    let dir = tempfile::tempdir().unwrap();
+    // Two clips of different rates and channel counts that fade into each other.
+    let (mut session, _, _) = fade_project(dir.path());
+    let track = sources(&session)[0];
+    session
+        .execute(Command::Set(Param::Pan(track), -40.))
+        .unwrap();
+    assert!(matches!(
+        PrintPlan::tracks(&session, PrintKind::Freeze, &[track], RATE_HZ, Tail::Off),
+        Err(EditError::MixedPrintChannels(id)) if id == track
+    ));
+    insert(&mut session, track, BuiltInEffect::Equalizer, &[(0, -2.)]);
+    let end = session.end_time();
+    let live = mix(&session, dir.path(), RATE_HZ, end);
+    let printed = print(plan(&session, &[track], RATE_HZ, Tail::Off), dir.path()).unwrap();
+    apply(&mut session, printed);
+    assert_audio(&mix(&session, dir.path(), RATE_HZ, end), &live);
 }
